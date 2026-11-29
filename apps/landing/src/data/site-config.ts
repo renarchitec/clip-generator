@@ -25,7 +25,10 @@ export const SITE_CONFIG = {
   repoUrl: 'https://github.com/renarchitec/clip-generator',
   webAppUrl: 'https://clipper.rencraft.site',
   webDemoHeroUrl: 'https://clipper.rencraft.site/register?src=landing_hero',
+  webDemoNavUrl: 'https://clipper.rencraft.site/register?src=landing_nav',
   webDemoRegisterUrl: 'https://clipper.rencraft.site/register?src=landing_web_demo',
+  webDemoClosingUrl: 'https://clipper.rencraft.site/register?src=landing_closing',
+  webDemoFooterUrl: 'https://clipper.rencraft.site/register?src=landing_footer',
   privacyUrl: 'https://clipper.rencraft.site/privacy',
   termsUrl: 'https://clipper.rencraft.site/terms',
   // Paste the public installer URLs after uploading the matching files. A null URL

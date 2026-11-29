@@ -25,12 +25,12 @@ export type LandingCopy = {
   meta: { title: string; description: string }
   nav: {
     brandLabel: string; links: Record<'studio' | 'demo' | 'comparison' | 'download' | 'faq', string>
-    downloadCta: string; menuLabel: string; closeMenuLabel: string
+    downloadCta: string; webDemoCta: string; menuLabel: string; closeMenuLabel: string
     themeLightLabel: string; themeDarkLabel: string; langToggleLabel: string
   }
   hero: {
     headlineBefore: string; headlineAccent: string; headlineAfter: string
-    subheadline: string; primaryCta: string; secondaryCta: string; watchDemoCta: string; metaLine: string
+    subheadline: string; primaryCta: string; secondaryCta: string; watchDemoCta: string; metaLine: string; demoMetaLine: string
     monitorLabels: Record<'scene' | 'source' | 'output' | 'realRenderBadge' | 'play' | 'pause' | 'mute' | 'unmute' | 'mode' | 'sourceMode' | 'outputMode' | 'platformView' | 'platformSwitcherAria', string>
   }
   studio: {
@@ -86,7 +86,8 @@ export type LandingCopy = {
     rows: Comparison[]
   }
   download: {
-    kicker: string; heading: string; subheading: string; freeNote: string
+    kicker: string; heading: string; subheading: string; freeNote: string; demoNotice: string
+    comingSoonBadge: string; comingSoonCta: string
     macosCard: DownloadCard; windowsCard: DownloadCard; selfHostedCard: SelfHostedCard
     requirementsJumpLabel: string
     dialog: Record<'title' | 'subtitleNotReady' | 'subtitleReady' | 'repoCta' | 'copyCommandLabel' | 'copiedLabel' | 'closeLabel', string>
@@ -108,7 +109,7 @@ export type LandingCopy = {
     dialog: Record<'title' | 'subtitleNotReady' | 'subtitleReady' | 'channelNotReadyBadge' | 'openChannelCta' | 'qrAlt' | 'qrHint' | 'repoCta' | 'closeLabel', string>
   }
   faq: { kicker: string; heading: string; items: { question: string; answer: string }[] }
-  closing: { headingBefore: string; headingAccent: string; subheading: string; downloadCta: string; repoCta: string }
+  closing: { headingBefore: string; headingAccent: string; subheading: string; demoSubheading: string; downloadCta: string; webDemoCta: string; repoCta: string }
   footer: { tagline: string; productLinksHeading: string; projectLinksHeading: string; webDemoLabel: string; privacyLabel: string; termsLabel: string; donateLabel: string; copyright: string }
 }
 
@@ -120,13 +121,14 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
     },
     nav: {
       brandLabel: 'DartClip', links: { studio: 'Studio', demo: 'Demo', comparison: 'Perbandingan', download: 'Unduh', faq: 'FAQ' },
-      downloadCta: 'Unduh Gratis', menuLabel: 'Menu', closeMenuLabel: 'Tutup menu',
+      downloadCta: 'Unduh Gratis', webDemoCta: 'Coba Demo Web', menuLabel: 'Menu', closeMenuLabel: 'Tutup menu',
       themeLightLabel: 'Pakai tema terang', themeDarkLabel: 'Pakai tema gelap', langToggleLabel: 'Switch to English',
     },
     hero: {
       headlineBefore: 'Dari video panjang', headlineAccent: 'jadi klip pendek', headlineAfter: 'di komputermu.',
       subheadline: 'Tempel URL YouTube, TikTok, atau Instagram. Pilih momennya, atur framing dan caption, lalu render di komputer sendiri tanpa langganan bulanan.',
       primaryCta: 'Unduh Gratis', secondaryCta: 'Coba Demo Web', watchDemoCta: 'Tonton video demo', metaLine: 'Gratis diunduh · Mac Apple Silicon · Windows 64-bit',
+      demoMetaLine: 'Demo web aktif sekarang · Aplikasi desktop & self-hosted segera hadir',
       monitorLabels: {
         scene: 'Klip contoh', source: 'Sumber', output: 'Hasil', realRenderBadge: 'Hasil render DartClip',
         play: 'Putar klip', pause: 'Jeda klip', mute: 'Matikan suara', unmute: 'Nyalakan suara',
@@ -244,6 +246,9 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
       kicker: 'Desktop & Self-hosted', heading: 'Unduh DartClip atau jalankan sendiri',
       subheading: 'Pilih installer desktop untuk render lokal, atau jalankan versi web secara self-hosted di server milikmu sendiri.',
       freeNote: 'Gratis diunduh dan dipakai saat ini. Tanpa paywall atau kredit bulanan yang hangus.',
+      demoNotice: 'Akses saat ini dibuka lewat Demo Platform Web terlebih dahulu. Aplikasi desktop dan opsi self-hosted sedang disiapkan untuk rilis berikutnya.',
+      comingSoonBadge: 'Segera hadir',
+      comingSoonCta: 'Segera hadir',
       macosCard: { title: 'macOS', description: 'Installer desktop untuk Mac dengan chip Apple Silicon.', cta: 'Unduh untuk macOS' },
       windowsCard: { title: 'Windows', description: 'Installer desktop untuk Windows 10 atau 11, 64-bit.', cta: 'Unduh untuk Windows' },
       selfHostedCard: {
@@ -332,7 +337,8 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
     closing: {
       headingBefore: 'Sudah nemu momennya?', headingAccent: 'Bikin klipnya.',
       subheading: 'Coba satu bagian dari stream atau podcast berikutnya. Pilih rentangnya dan render di komputermu.',
-      downloadCta: 'Unduh DartClip', repoCta: 'Lihat di GitHub',
+      demoSubheading: 'Coba langsung ruang kerja DartClip di browser. Tempel URL, pilih momennya, dan lihat hasil klipmu.',
+      downloadCta: 'Unduh DartClip', webDemoCta: 'Coba Demo Web', repoCta: 'Lihat di GitHub',
     },
     footer: {
       tagline: 'Potong, atur framing, dan render klip di komputer sendiri.', productLinksHeading: 'Produk', projectLinksHeading: 'Proyek',
@@ -346,13 +352,14 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
     },
     nav: {
       brandLabel: 'DartClip', links: { studio: 'Studio', demo: 'Demo', comparison: 'Compare', download: 'Download', faq: 'FAQ' },
-      downloadCta: 'Download Free', menuLabel: 'Menu', closeMenuLabel: 'Close menu',
+      downloadCta: 'Download Free', webDemoCta: 'Try Web Demo', menuLabel: 'Menu', closeMenuLabel: 'Close menu',
       themeLightLabel: 'Use light theme', themeDarkLabel: 'Use dark theme', langToggleLabel: 'Ganti ke Bahasa Indonesia',
     },
     hero: {
       headlineBefore: 'Turn long videos into', headlineAccent: 'short clips', headlineAfter: 'on your own computer.',
       subheadline: 'Paste a YouTube, TikTok, or Instagram URL. Pick the moment, set the framing and captions, then render locally with no monthly subscription.',
       primaryCta: 'Download Free', secondaryCta: 'Try Web Demo', watchDemoCta: 'Watch demo video', metaLine: 'Free to download · Apple Silicon Mac · 64-bit Windows',
+      demoMetaLine: 'Web demo live now · Desktop app & self-hosted coming soon',
       monitorLabels: {
         scene: 'Sample clip', source: 'Source', output: 'Output', realRenderBadge: 'Rendered with DartClip',
         play: 'Play clip', pause: 'Pause clip', mute: 'Mute', unmute: 'Unmute',
@@ -470,6 +477,9 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
       kicker: 'Desktop & Self-hosted', heading: 'Download DartClip or host it yourself',
       subheading: 'Pick a desktop installer for local rendering, or run the full web workspace self-hosted on your own server.',
       freeNote: 'Free to download and use right now. No paywall or expiring monthly credits.',
+      demoNotice: 'Access is currently open through the Web Platform Demo first. Desktop installers and self-hosting are being prepared for an upcoming release.',
+      comingSoonBadge: 'Coming soon',
+      comingSoonCta: 'Coming soon',
       macosCard: { title: 'macOS', description: 'Desktop installer for Apple Silicon Macs.', cta: 'Download for macOS' },
       windowsCard: { title: 'Windows', description: 'Desktop installer for 64-bit Windows 10 or 11.', cta: 'Download for Windows' },
       selfHostedCard: {
@@ -558,7 +568,8 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
     closing: {
       headingBefore: 'Found the moment?', headingAccent: 'Make it a clip.',
       subheading: 'Try a cut from your next stream or podcast. Pick the time range and render it on your computer.',
-      downloadCta: 'Download DartClip', repoCta: 'View on GitHub',
+      demoSubheading: 'Try the DartClip workspace right in your browser. Paste a URL, pick the moment, and preview your clips.',
+      downloadCta: 'Download DartClip', webDemoCta: 'Try Web Demo', repoCta: 'View on GitHub',
     },
     footer: {
       tagline: 'Cut, reframe, and render clips on your own computer.', productLinksHeading: 'Product', projectLinksHeading: 'Project',

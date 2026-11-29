@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react"
+import { SITE_CONFIG } from "../data/site-config.ts"
 import type { LandingCopy, Locale } from "../data/translations.ts"
-import { CloseIcon, MenuIcon, MoonIcon, SunIcon } from "./Icons.tsx"
+import type { LandingFeatureFlags } from "../lib/feature-flags.ts"
+import { CloseIcon, ExternalLinkIcon, GlobeIcon, MenuIcon, MoonIcon, SunIcon } from "./Icons.tsx"
 
 export type ThemeMode = "dark" | "light"
 
@@ -8,6 +10,7 @@ export interface NavbarProps {
   copy: LandingCopy
   locale: Locale
   theme: ThemeMode
+  flags: LandingFeatureFlags
   onToggleLocale: () => void
   onToggleTheme: () => void
 }
@@ -24,6 +27,7 @@ export function Navbar({
   copy,
   locale,
   theme,
+  flags,
   onToggleLocale,
   onToggleTheme,
 }: NavbarProps) {
@@ -119,12 +123,26 @@ export function Navbar({
               {theme === "dark" ? <SunIcon size={17} /> : <MoonIcon size={17} />}
             </button>
 
-            <a
-              href="#download"
-              className="ml-1 inline-flex h-9 items-center justify-center rounded-[10px] bg-[var(--accent-solid)] px-4 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
-            >
-              {copy.nav.downloadCta}
-            </a>
+            {flags.appDownloads ? (
+              <a
+                href="#download"
+                className="ml-1 inline-flex h-9 items-center justify-center rounded-[10px] bg-[var(--accent-solid)] px-4 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
+              >
+                {copy.nav.downloadCta}
+              </a>
+            ) : (
+              <a
+                href={SITE_CONFIG.webDemoNavUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-umami-event="cta_web_demo_nav"
+                className="ml-1 inline-flex h-9 items-center justify-center gap-1.5 rounded-[10px] bg-[var(--accent-solid)] px-4 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
+              >
+                <GlobeIcon size={14} />
+                <span>{copy.nav.webDemoCta}</span>
+                <ExternalLinkIcon size={12} />
+              </a>
+            )}
           </div>
 
           {/* Mobile Controls: Labeled Menu Button */}
@@ -206,13 +224,28 @@ export function Navbar({
                 </button>
               </div>
 
-              <a
-                href="#download"
-                onClick={() => setMobileOpen(false)}
-                className="flex min-h-[46px] w-full items-center justify-center rounded-[10px] bg-[var(--accent-solid)] px-4 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
-              >
-                {copy.nav.downloadCta}
-              </a>
+              {flags.appDownloads ? (
+                <a
+                  href="#download"
+                  onClick={() => setMobileOpen(false)}
+                  className="flex min-h-[46px] w-full items-center justify-center rounded-[10px] bg-[var(--accent-solid)] px-4 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
+                >
+                  {copy.nav.downloadCta}
+                </a>
+              ) : (
+                <a
+                  href={SITE_CONFIG.webDemoNavUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-umami-event="cta_web_demo_nav"
+                  onClick={() => setMobileOpen(false)}
+                  className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-[10px] bg-[var(--accent-solid)] px-4 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
+                >
+                  <GlobeIcon size={15} />
+                  <span>{copy.nav.webDemoCta}</span>
+                  <ExternalLinkIcon size={13} />
+                </a>
+              )}
             </div>
           </div>
         )}

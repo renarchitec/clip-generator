@@ -119,12 +119,14 @@ function ModalFrame({
 export interface DownloadDialogProps {
   platform: DownloadPlatform | null
   copy: LandingCopy["download"]
+  showRepoFallback?: boolean
   onClose: () => void
 }
 
 export function DownloadDialog({
   platform,
   copy,
+  showRepoFallback = true,
   onClose,
 }: DownloadDialogProps) {
   const [copied, setCopied] = useState(false)
@@ -200,7 +202,7 @@ export function DownloadDialog({
                 </span>
               </a>
             </div>
-          ) : (
+          ) : showRepoFallback ? (
             <div className="mt-5 space-y-3">
               {/* Clone command readout */}
               <div className="rounded-[10px] bg-[var(--bg)] p-3">
@@ -240,7 +242,7 @@ export function DownloadDialog({
                 </button>
               </div>
             </div>
-          )}
+          ) : null}
         </div>
       )}
     </ModalFrame>
@@ -251,6 +253,7 @@ export interface DonateDialogProps {
   open: boolean
   locale: Locale
   copy: LandingCopy["donate"]
+  showRepoLink?: boolean
   onClose: () => void
 }
 
@@ -258,6 +261,7 @@ export function DonateDialog({
   open,
   locale,
   copy,
+  showRepoLink = true,
   onClose,
 }: DonateDialogProps) {
   const hasActiveChannel =
@@ -392,18 +396,20 @@ export function DonateDialog({
       )}
 
       {/* Plain GitHub link footer */}
-      <div className="mt-3">
-        <a
-          href={SITE_CONFIG.repoUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-[10px] bg-[var(--surface-2)] px-4 text-sm font-medium text-[var(--ink)] transition-colors hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
-        >
-          <GithubIcon size={16} />
-          <span>{copy.dialog.repoCta}</span>
-          <ExternalLinkIcon size={14} />
-        </a>
-      </div>
+      {showRepoLink && (
+        <div className="mt-3">
+          <a
+            href={SITE_CONFIG.repoUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-[10px] bg-[var(--surface-2)] px-4 text-sm font-medium text-[var(--ink)] transition-colors hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+          >
+            <GithubIcon size={16} />
+            <span>{copy.dialog.repoCta}</span>
+            <ExternalLinkIcon size={14} />
+          </a>
+        </div>
+      )}
     </ModalFrame>
   )
 }

@@ -1,16 +1,18 @@
 import { SITE_CONFIG } from "../data/site-config.ts"
 import type { LandingCopy } from "../data/translations.ts"
-import { CoffeeCupIcon, ExternalLinkIcon, GithubIcon } from "./Icons.tsx"
+import type { LandingFeatureFlags } from "../lib/feature-flags.ts"
+import { CoffeeCupIcon, ExternalLinkIcon, GithubIcon, GlobeIcon } from "./Icons.tsx"
 import type { ThemeMode } from "./Navbar.tsx"
 import { Reveal } from "./Reveal.tsx"
 
 export interface FooterProps {
   copy: LandingCopy
   theme: ThemeMode
+  flags: LandingFeatureFlags
   onOpenDonate: () => void
 }
 
-export function Footer({ copy, theme, onOpenDonate }: FooterProps) {
+export function Footer({ copy, theme, flags, onOpenDonate }: FooterProps) {
   const { closing, footer, nav } = copy
 
   return (
@@ -34,28 +36,44 @@ export function Footer({ copy, theme, onOpenDonate }: FooterProps) {
                   </em>
                 </h2>
                 <p className="mt-3.5 text-base leading-relaxed text-[var(--ink-muted)]">
-                  {closing.subheading}
+                  {flags.appDownloads ? closing.subheading : closing.demoSubheading}
                 </p>
               </div>
 
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-                <a
-                  href="#download"
-                  className="inline-flex min-h-[46px] items-center justify-center rounded-[10px] bg-[var(--accent-solid)] px-6 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
-                >
-                  {closing.downloadCta}
-                </a>
+                {flags.appDownloads ? (
+                  <a
+                    href="#download"
+                    className="inline-flex min-h-[46px] items-center justify-center rounded-[10px] bg-[var(--accent-solid)] px-6 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
+                  >
+                    {closing.downloadCta}
+                  </a>
+                ) : (
+                  <a
+                    href={SITE_CONFIG.webDemoClosingUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-umami-event="cta_web_demo_closing"
+                    className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-[10px] bg-[var(--accent-solid)] px-6 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
+                  >
+                    <GlobeIcon size={15} />
+                    <span>{closing.webDemoCta}</span>
+                    <ExternalLinkIcon size={14} />
+                  </a>
+                )}
 
-                <a
-                  href={SITE_CONFIG.repoUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-[10px] bg-[var(--surface-2)] px-5 text-sm font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
-                >
-                  <GithubIcon size={16} />
-                  <span>{closing.repoCta}</span>
-                  <ExternalLinkIcon size={14} />
-                </a>
+                {flags.selfHosted && (
+                  <a
+                    href={SITE_CONFIG.repoUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-[10px] bg-[var(--surface-2)] px-5 text-sm font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                  >
+                    <GithubIcon size={16} />
+                    <span>{closing.repoCta}</span>
+                    <ExternalLinkIcon size={14} />
+                  </a>
+                )}
               </div>
             </div>
           </Reveal>
@@ -141,22 +159,25 @@ export function Footer({ copy, theme, onOpenDonate }: FooterProps) {
                   {footer.projectLinksHeading}
                 </h3>
                 <ul className="mt-3 space-y-1 text-sm">
+                  {flags.selfHosted && (
+                    <li>
+                      <a
+                        href={SITE_CONFIG.repoUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex min-h-[44px] items-center gap-1.5 text-[var(--ink-subtle)] transition-colors hover:text-[var(--ink)] md:min-h-[36px]"
+                      >
+                        <span>GitHub</span>
+                        <ExternalLinkIcon size={12} />
+                      </a>
+                    </li>
+                  )}
                   <li>
                     <a
-                      href={SITE_CONFIG.repoUrl}
+                      href={flags.appDownloads ? SITE_CONFIG.webAppUrl : SITE_CONFIG.webDemoFooterUrl}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex min-h-[44px] items-center gap-1.5 text-[var(--ink-subtle)] transition-colors hover:text-[var(--ink)] md:min-h-[36px]"
-                    >
-                      <span>GitHub</span>
-                      <ExternalLinkIcon size={12} />
-                    </a>
-                  </li>
-                  <li>
-                    <a
-                      href={SITE_CONFIG.webAppUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
+                      data-umami-event="cta_web_demo_footer"
                       className="inline-flex min-h-[44px] items-center gap-1.5 text-[var(--ink-subtle)] transition-colors hover:text-[var(--ink)] md:min-h-[36px]"
                     >
                       <span>{footer.webDemoLabel}</span>

@@ -4,6 +4,7 @@ import { test } from 'node:test'
 import { SITE_CONFIG } from './site-config.ts'
 import * as studioPresets from './studio-presets.ts'
 import { TRANSLATIONS } from './translations.ts'
+import { DEFAULT_FEATURE_FLAGS, parseBooleanFlag, resolveFeatureFlags } from '../lib/feature-flags.ts'
 
 function* collectStrings(value: unknown, path: string): Generator<[path: string, text: string]> {
   if (typeof value === 'string') {
@@ -160,8 +161,59 @@ function assertPublicHttpsLink(link: string) {
 }
 
 test('site config supplies valid HTTPS fallback links', () => {
-  const { repoUrl, webAppUrl, webDemoHeroUrl, webDemoRegisterUrl, privacyUrl, termsUrl } = SITE_CONFIG
-  for (const link of [repoUrl, webAppUrl, webDemoHeroUrl, webDemoRegisterUrl, privacyUrl, termsUrl]) assertPublicHttpsLink(link)
+  const {
+    repoUrl,
+    webAppUrl,
+    webDemoHeroUrl,
+    webDemoNavUrl,
+    webDemoRegisterUrl,
+    webDemoClosingUrl,
+    webDemoFooterUrl,
+    privacyUrl,
+    termsUrl,
+  } = SITE_CONFIG
+  for (const link of [
+    repoUrl,
+    webAppUrl,
+    webDemoHeroUrl,
+    webDemoNavUrl,
+    webDemoRegisterUrl,
+    webDemoClosingUrl,
+    webDemoFooterUrl,
+    privacyUrl,
+    termsUrl,
+  ]) {
+    assertPublicHttpsLink(link)
+  }
+})
+
+test('feature flags default to demo-only mode and honor runtime over env overrides', () => {
+  assert.deepEqual(DEFAULT_FEATURE_FLAGS, { appDownloads: false, selfHosted: false })
+  assert.deepEqual(resolveFeatureFlags(), { appDownloads: false, selfHosted: false })
+  assert.deepEqual(
+    resolveFeatureFlags({
+      env: { VITE_ENABLE_APP_DOWNLOADS: 'true', VITE_ENABLE_SELF_HOSTED: '1' },
+    }),
+    { appDownloads: true, selfHosted: true },
+  )
+  assert.deepEqual(
+    resolveFeatureFlags({
+      runtime: { enableAppDownloads: 'false', enableSelfHosted: true },
+      env: { VITE_ENABLE_APP_DOWNLOADS: 'true', VITE_ENABLE_SELF_HOSTED: 'false' },
+    }),
+    { appDownloads: false, selfHosted: true },
+  )
+  assert.deepEqual(
+    resolveFeatureFlags({
+      runtime: { enableAppDownloads: '', enableSelfHosted: 'invalid' },
+      env: { VITE_ENABLE_APP_DOWNLOADS: 'true', VITE_ENABLE_SELF_HOSTED: 'yes' },
+    }),
+    { appDownloads: true, selfHosted: true },
+  )
+  assert.equal(parseBooleanFlag('ON'), true)
+  assert.equal(parseBooleanFlag('off'), false)
+  assert.equal(parseBooleanFlag(''), undefined)
+  assert.equal(parseBooleanFlag(undefined), undefined)
 })
 
 test('site config supports optional donation links without preset amounts', () => {

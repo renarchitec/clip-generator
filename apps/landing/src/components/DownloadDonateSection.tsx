@@ -1,6 +1,7 @@
 import { SITE_CONFIG } from "../data/site-config.ts"
 import type { DownloadPlatform } from "../data/site-config.ts"
 import type { LandingCopy } from "../data/translations.ts"
+import type { LandingFeatureFlags } from "../lib/feature-flags.ts"
 import {
   AppleIcon,
   CheckIcon,
@@ -14,6 +15,7 @@ import { Reveal } from "./Reveal.tsx"
 export interface DownloadDonateSectionProps {
   download: LandingCopy["download"]
   donate: LandingCopy["donate"]
+  flags: LandingFeatureFlags
   onDownload: (platform: DownloadPlatform) => void
   onOpenDonate: () => void
 }
@@ -21,9 +23,12 @@ export interface DownloadDonateSectionProps {
 export function DownloadDonateSection({
   download,
   donate,
+  flags,
   onDownload,
   onOpenDonate,
 }: DownloadDonateSectionProps) {
+  const isDemoOnly = !flags.appDownloads && !flags.selfHosted
+
   return (
     <section
       id="download"
@@ -52,7 +57,7 @@ export function DownloadDonateSection({
             <div className="lg:col-span-5">
               <div className="flex items-start gap-2.5 rounded-[12px] bg-[var(--accent-soft)] px-4 py-3.5 text-sm leading-relaxed text-[var(--ink-subtle)]">
                 <CheckIcon size={16} className="mt-0.5 shrink-0 text-[var(--accent)]" />
-                <span>{download.freeNote}</span>
+                <span>{isDemoOnly ? download.demoNotice : download.freeNote}</span>
               </div>
             </div>
           </div>
@@ -69,7 +74,7 @@ export function DownloadDonateSection({
                     <AppleIcon size={20} />
                   </span>
                   <span className="font-mono-spec rounded-[6px] bg-[var(--surface-2)] px-2 py-0.5 text-[11px] text-[var(--ink-muted)]">
-                    {SITE_CONFIG.version}
+                    {flags.appDownloads ? SITE_CONFIG.version : download.comingSoonBadge}
                   </span>
                 </div>
 
@@ -84,15 +89,27 @@ export function DownloadDonateSection({
                 </p>
               </div>
 
-              <button
-                type="button"
-                onClick={() => onDownload("macos")}
-                data-umami-event="cta_download_macos"
-                className="mt-6 inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-[10px] bg-[var(--accent-solid)] px-4 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
-              >
-                <AppleIcon size={16} />
-                <span>{download.macosCard.cta}</span>
-              </button>
+              {flags.appDownloads ? (
+                <button
+                  type="button"
+                  onClick={() => onDownload("macos")}
+                  data-umami-event="cta_download_macos"
+                  className="mt-6 inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-[10px] bg-[var(--accent-solid)] px-4 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
+                >
+                  <AppleIcon size={16} />
+                  <span>{download.macosCard.cta}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled
+                  aria-disabled="true"
+                  className="mt-6 inline-flex min-h-[46px] w-full cursor-not-allowed items-center justify-center gap-2 rounded-[10px] border border-[var(--border)] bg-[var(--surface-2)]/70 px-4 text-sm font-semibold text-[var(--ink-muted)] opacity-75"
+                >
+                  <AppleIcon size={16} />
+                  <span>{download.comingSoonCta}</span>
+                </button>
+              )}
             </div>
           </Reveal>
 
@@ -105,7 +122,7 @@ export function DownloadDonateSection({
                     <WindowsIcon size={18} />
                   </span>
                   <span className="font-mono-spec rounded-[6px] bg-[var(--surface-2)] px-2 py-0.5 text-[11px] text-[var(--ink-muted)]">
-                    {SITE_CONFIG.version}
+                    {flags.appDownloads ? SITE_CONFIG.version : download.comingSoonBadge}
                   </span>
                 </div>
 
@@ -120,15 +137,27 @@ export function DownloadDonateSection({
                 </p>
               </div>
 
-              <button
-                type="button"
-                onClick={() => onDownload("windows")}
-                data-umami-event="cta_download_windows"
-                className="mt-6 inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-[10px] bg-[var(--surface-2)] px-4 text-sm font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
-              >
-                <WindowsIcon size={15} />
-                <span>{download.windowsCard.cta}</span>
-              </button>
+              {flags.appDownloads ? (
+                <button
+                  type="button"
+                  onClick={() => onDownload("windows")}
+                  data-umami-event="cta_download_windows"
+                  className="mt-6 inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-[10px] bg-[var(--surface-2)] px-4 text-sm font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                >
+                  <WindowsIcon size={15} />
+                  <span>{download.windowsCard.cta}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled
+                  aria-disabled="true"
+                  className="mt-6 inline-flex min-h-[46px] w-full cursor-not-allowed items-center justify-center gap-2 rounded-[10px] border border-[var(--border)] bg-[var(--surface-2)]/70 px-4 text-sm font-semibold text-[var(--ink-muted)] opacity-75"
+                >
+                  <WindowsIcon size={15} />
+                  <span>{download.comingSoonCta}</span>
+                </button>
+              )}
             </div>
           </Reveal>
 
@@ -140,8 +169,14 @@ export function DownloadDonateSection({
                   <span className="inline-flex h-10 w-10 items-center justify-center rounded-[10px] bg-[var(--surface-2)] text-[var(--ink)]">
                     <ServerIcon size={19} />
                   </span>
-                  <span className="font-mono-spec rounded-[6px] bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-subtle)]">
-                    {download.selfHostedCard.badge}
+                  <span
+                    className={`font-mono-spec rounded-[6px] px-2 py-0.5 text-[11px] font-medium ${
+                      flags.selfHosted
+                        ? "bg-[var(--accent-soft)] text-[var(--ink-subtle)]"
+                        : "bg-[var(--surface-2)] text-[var(--ink-muted)]"
+                    }`}
+                  >
+                    {flags.selfHosted ? download.selfHostedCard.badge : download.comingSoonBadge}
                   </span>
                 </div>
 
@@ -156,16 +191,28 @@ export function DownloadDonateSection({
                 </p>
               </div>
 
-              <a
-                href={SITE_CONFIG.repoUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                data-umami-event="cta_self_host_github"
-                className="mt-6 inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface-2)]/70 px-4 text-sm font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--surface-2)]"
-              >
-                <span>{download.selfHostedCard.cta}</span>
-                <ExternalLinkIcon size={14} />
-              </a>
+              {flags.selfHosted ? (
+                <a
+                  href={SITE_CONFIG.repoUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-umami-event="cta_self_host_github"
+                  className="mt-6 inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface-2)]/70 px-4 text-sm font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--surface-2)]"
+                >
+                  <span>{download.selfHostedCard.cta}</span>
+                  <ExternalLinkIcon size={14} />
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  disabled
+                  aria-disabled="true"
+                  className="mt-6 inline-flex min-h-[46px] w-full cursor-not-allowed items-center justify-center gap-2 rounded-[10px] border border-[var(--border)] bg-[var(--surface-2)]/70 px-4 text-sm font-semibold text-[var(--ink-muted)] opacity-75"
+                >
+                  <ServerIcon size={15} />
+                  <span>{download.comingSoonCta}</span>
+                </button>
+              )}
             </div>
           </Reveal>
         </div>

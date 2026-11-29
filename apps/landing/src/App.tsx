@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react"
 import { SITE_CONFIG } from "./data/site-config.ts"
 import type { DownloadPlatform } from "./data/site-config.ts"
+import { getFeatureFlags } from "./lib/feature-flags.ts"
 import {
   CAPTION_PRESETS,
   CLEAN_FACECAM_CLIP,
@@ -64,6 +65,7 @@ export function App() {
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme)
   const [downloadPlatform, setDownloadPlatform] = useState<DownloadPlatform | null>(null)
   const [donateOpen, setDonateOpen] = useState<boolean>(false)
+  const flags = useMemo(() => getFeatureFlags(), [])
 
   const copy = TRANSLATIONS[locale]
 
@@ -213,6 +215,7 @@ export function App() {
         copy={copy}
         locale={locale}
         theme={theme}
+        flags={flags}
         onToggleLocale={() => setLocale((prev) => (prev === "id" ? "en" : "id"))}
         onToggleTheme={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
       />
@@ -236,42 +239,75 @@ export function App() {
                   {copy.hero.subheadline}
                 </p>
 
-                <div className="hero-stagger-3 mt-7 flex flex-col gap-3 sm:flex-row sm:items-center">
-                  <a
-                    href="#download"
-                    data-umami-event="cta_download_hero"
-                    className="inline-flex min-h-[46px] items-center justify-center rounded-[10px] bg-[var(--accent-solid)] px-6 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
-                  >
-                    {copy.hero.primaryCta}
-                  </a>
+                {flags.appDownloads ? (
+                  <>
+                    <div className="hero-stagger-3 mt-7 flex flex-col gap-3 sm:flex-row sm:items-center">
+                      <a
+                        href="#download"
+                        data-umami-event="cta_download_hero"
+                        className="inline-flex min-h-[46px] items-center justify-center rounded-[10px] bg-[var(--accent-solid)] px-6 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
+                      >
+                        {copy.hero.primaryCta}
+                      </a>
 
-                  <a
-                    href={SITE_CONFIG.webDemoHeroUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    data-umami-event="cta_web_demo_hero"
-                    className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface)] px-5 text-sm font-semibold text-[var(--ink)] shadow-[var(--card-shadow)] transition-colors hover:bg-[var(--surface-2)]"
-                  >
-                    <GlobeIcon size={15} className="text-[var(--accent)]" />
-                    <span>{copy.hero.secondaryCta}</span>
-                    <ExternalLinkIcon size={13} className="text-[var(--ink-muted)]" />
-                  </a>
-                </div>
+                      <a
+                        href={SITE_CONFIG.webDemoHeroUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        data-umami-event="cta_web_demo_hero"
+                        className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface)] px-5 text-sm font-semibold text-[var(--ink)] shadow-[var(--card-shadow)] transition-colors hover:bg-[var(--surface-2)]"
+                      >
+                        <GlobeIcon size={15} className="text-[var(--accent)]" />
+                        <span>{copy.hero.secondaryCta}</span>
+                        <ExternalLinkIcon size={13} className="text-[var(--ink-muted)]" />
+                      </a>
+                    </div>
 
-                <div className="hero-stagger-4 mt-3.5">
-                  <a
-                    href="#demo"
-                    data-umami-event="cta_watch_demo_hero"
-                    className="inline-flex min-h-[44px] items-center gap-1.5 text-xs font-medium text-[var(--ink-subtle)] underline-offset-4 transition-colors hover:text-[var(--ink)] hover:underline sm:min-h-[32px]"
-                  >
-                    <PlayIcon size={12} className="text-[var(--accent)]" />
-                    <span>{copy.hero.watchDemoCta}</span>
-                  </a>
-                </div>
+                    <div className="hero-stagger-4 mt-3.5">
+                      <a
+                        href="#demo"
+                        data-umami-event="cta_watch_demo_hero"
+                        className="inline-flex min-h-[44px] items-center gap-1.5 text-xs font-medium text-[var(--ink-subtle)] underline-offset-4 transition-colors hover:text-[var(--ink)] hover:underline sm:min-h-[32px]"
+                      >
+                        <PlayIcon size={12} className="text-[var(--accent)]" />
+                        <span>{copy.hero.watchDemoCta}</span>
+                      </a>
+                    </div>
 
-                <p className="hero-stagger-4 font-mono-spec mt-3 text-xs text-[var(--ink-muted)]">
-                  {copy.hero.metaLine}
-                </p>
+                    <p className="hero-stagger-4 font-mono-spec mt-3 text-xs text-[var(--ink-muted)]">
+                      {copy.hero.metaLine}
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <div className="hero-stagger-3 mt-7 flex flex-col gap-3 sm:flex-row sm:items-center">
+                      <a
+                        href={SITE_CONFIG.webDemoHeroUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        data-umami-event="cta_web_demo_hero"
+                        className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-[10px] bg-[var(--accent-solid)] px-6 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
+                      >
+                        <GlobeIcon size={15} />
+                        <span>{copy.hero.secondaryCta}</span>
+                        <ExternalLinkIcon size={14} />
+                      </a>
+
+                      <a
+                        href="#demo"
+                        data-umami-event="cta_watch_demo_hero"
+                        className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface)] px-5 text-sm font-semibold text-[var(--ink)] shadow-[var(--card-shadow)] transition-colors hover:bg-[var(--surface-2)]"
+                      >
+                        <PlayIcon size={13} className="text-[var(--accent)]" />
+                        <span>{copy.hero.watchDemoCta}</span>
+                      </a>
+                    </div>
+
+                    <p className="hero-stagger-4 font-mono-spec mt-4 text-xs text-[var(--ink-muted)]">
+                      {copy.hero.demoMetaLine}
+                    </p>
+                  </>
+                )}
               </div>
 
               {/* Right 7 cols: Real DartClip Rendered Vertical Clips */}
@@ -346,7 +382,12 @@ export function App() {
         <DownloadDonateSection
           download={copy.download}
           donate={copy.donate}
-          onDownload={(platform) => setDownloadPlatform(platform)}
+          flags={flags}
+          onDownload={(platform) => {
+            if (flags.appDownloads) {
+              setDownloadPlatform(platform)
+            }
+          }}
           onOpenDonate={() => setDonateOpen(true)}
         />
 
@@ -361,20 +402,25 @@ export function App() {
       <Footer
         copy={copy}
         theme={theme}
+        flags={flags}
         onOpenDonate={() => setDonateOpen(true)}
       />
 
       {/* ACCESSIBLE ACTION DIALOGS */}
-      <DownloadDialog
-        platform={downloadPlatform}
-        copy={copy.download}
-        onClose={() => setDownloadPlatform(null)}
-      />
+      {flags.appDownloads && (
+        <DownloadDialog
+          platform={downloadPlatform}
+          copy={copy.download}
+          showRepoFallback={flags.selfHosted}
+          onClose={() => setDownloadPlatform(null)}
+        />
+      )}
 
       <DonateDialog
         open={donateOpen}
         locale={locale}
         copy={copy.donate}
+        showRepoLink={flags.selfHosted}
         onClose={() => setDonateOpen(false)}
       />
     </div>
