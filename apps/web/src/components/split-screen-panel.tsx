@@ -167,7 +167,7 @@ export function SplitScreenPanel({
               else { setThree(v); onChange({...legacy,enabled:true}) }
             }}
           />
-          {v.layout === 'three_panel' ? <>{(['top','bottom'] as const).map(side=><PanelImageInput key={side} label={side==='top'?t.topImage:t.bottomImage} name={panelImage(v,side)?.label} select={(id,name)=>selectImage(side,id,name)}/>)}</> : <>
+          {v.layout === 'three_panel' ? <div className="space-y-2">{(['top','bottom'] as const).map(side=>{const img=panelImage(v,side); return <PanelImageInput key={side} label={side==='top'?t.topImage:t.bottomImage} name={img?.label} mediaId={img?.mediaId} select={(id,name)=>selectImage(side,id,name)}/>})}</div> : <>
           <div className="flex items-center justify-between gap-1">
             <h4 className="text-sm font-medium">
               {t.broll} · {clips.length}/10

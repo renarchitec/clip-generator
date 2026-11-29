@@ -1,5 +1,5 @@
 import { SplitChoice } from "./split-choice"
-import { useState } from "react"
+import { useState, type ReactNode } from "react"
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query"
 import { Button } from "./ui/button"
 import { Input } from "./ui/input"
@@ -25,9 +25,11 @@ export function useSplitText() {
 export function MediaSourcePicker({
   value,
   allowImages = false,
+  header,
   onChange,
 }: {
   allowImages?: boolean
+  header?: ReactNode
   value: PrimaryMediaSource
   onChange: (source: PrimaryMediaSource) => void
 }) {
@@ -87,19 +89,23 @@ export function MediaSourcePicker({
   const query = value.kind === "upload" ? media : clips
   return (
     <div className="min-w-0 space-y-2">
-      <div role="group" aria-label={t.source} className="flex flex-wrap gap-1">
-        {(["url", "upload", "clip"] as const).map((kind) => (
-          <SplitChoice
-            selected={kind === value.kind}
-            key={kind}
-            disabled={upload.isPending}
-            onClick={() => {
-              if (kind !== value.kind) onChange({ kind })
-            }}
-          >
-            {t[kind]}
-          </SplitChoice>
-        ))}
+      <div className={header ? "flex flex-wrap items-center justify-between gap-2" : ""}>
+        {header}
+        <div role="group" aria-label={t.source} className="flex flex-wrap gap-1">
+          {(["url", "upload", "clip"] as const).map((kind) => (
+            <SplitChoice
+              selected={kind === value.kind}
+              key={kind}
+              disabled={upload.isPending}
+              className="min-h-10 px-2.5 text-xs sm:min-h-8"
+              onClick={() => {
+                if (kind !== value.kind) onChange({ kind })
+              }}
+            >
+              {t[kind]}
+            </SplitChoice>
+          ))}
+        </div>
       </div>
       {value.kind === "url" ? (
         <Input

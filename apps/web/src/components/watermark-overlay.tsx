@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react"
+import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react"
 import { LoaderCircle } from "lucide-react"
 import { HookThumbnailOverlay } from "@/components/hook-thumbnail-overlay"
 import { SubtitleOverlay } from "@/components/subtitle-overlay"
@@ -32,6 +32,10 @@ type Props = {
   onChangeLayer: (layerId: string, next: WatermarkSettings) => void
   /** When set, the real rendered frame replaces the dashed guide and overlays are dragged on top of it. */
   frame?: OverlayFrame | undefined
+  /** Optional schematic background rendered inside the output frame when no rendered frame is active. */
+  background?: ReactNode
+  /** Renders as a standalone aspect-fitted canvas inside a dedicated Output Preview stage instead of floating over another video. */
+  embedded?: boolean
   captions?: boolean
   captionStyle?: CaptionStyle
   twoSpeakers?: boolean
@@ -53,6 +57,8 @@ export function WatermarkOverlay({
   onSelectLayer,
   onChangeLayer,
   frame,
+  background,
+  embedded = false,
   captions = false,
   captionStyle,
   twoSpeakers = false,
@@ -174,26 +180,52 @@ export function WatermarkOverlay({
     moveLayerCenter(item, item.layer.x + move[0], item.layer.y + move[1])
   }
 
-  // Fit inside the monitor: wide frames are limited by width, everything else by height.
+  const [aspectW, aspectH] = frame
+    ? [frame.width, frame.height]
+    : aspectRatio === "9:16"
+      ? [9, 16]
+      : aspectRatio === "1:1"
+        ? [1, 1]
+        : [16, 9]
+
+  // Fit inside the monitor: embedded stage uses exact container-query min() math so the frame never stretches or clips.
   const wide = ratio !== null ? ratio > 16 / 9 : aspectRatio === "16:9"
-  const frameStyle = {
-    aspectRatio: ratio !== null ? `${frame?.width} / ${frame?.height}` : aspectRatio.replace(":", " / "),
-    height: wide ? "auto" : "100%",
-    width: wide ? "100%" : "auto",
-  }
+  const frameStyle = embedded
+    ? {
+        width: `min(100cqw, calc(100cqh * ${aspectW} / ${aspectH}))`,
+        height: `min(100cqh, calc(100cqw * ${aspectH} / ${aspectW}))`,
+      }
+    : {
+        aspectRatio: ratio !== null ? `${frame?.width} / ${frame?.height}` : aspectRatio.replace(":", " / "),
+        height: wide ? "auto" : "100%",
+        width: wide ? "100%" : "auto",
+      }
 
   return (
     <div
-      className={`absolute inset-0 z-10 grid place-items-center p-3 ${frame ? "bg-zinc-950" : "pointer-events-none"}`}
-      aria-hidden={!hasLayers && !frame && !showSubtitle && !safeZoneVisible && !showHookPreview}
+      className={
+        embedded
+          ? "relative grid size-full place-items-center"
+          : `absolute inset-0 z-10 grid place-items-center p-3 ${frame ? "bg-zinc-950" : "pointer-events-none"}`
+      }
+      style={embedded ? { containerType: "size" } : undefined}
+      aria-hidden={!embedded && !hasLayers && !frame && !showSubtitle && !safeZoneVisible && !showHookPreview}
     >
       <div
         ref={frameRef}
         data-testid={frame ? "watermark-frame-image" : "watermark-frame-guide"}
-        className={`relative max-h-full max-w-full overflow-hidden rounded-sm ${frame ? "shadow-2xl ring-1 ring-white/15" : "border border-dashed border-accent/60 shadow-[0_0_0_9999px_rgba(0,0,0,.16)]"}`}
+        className={`relative max-h-full max-w-full overflow-hidden ${
+          embedded
+            ? "rounded-lg bg-zinc-950 shadow-lg ring-1 ring-white/15"
+            : `rounded-sm ${frame ? "shadow-2xl ring-1 ring-white/15" : "border border-dashed border-accent/60 shadow-[0_0_0_9999px_rgba(0,0,0,.16)]"}`
+        }`}
         style={frameStyle}
       >
-        {frame && <img src={frame.imageUrl} alt={frame.alt} draggable={false} onError={frame.onImageError} className="absolute inset-0 size-full select-none object-fill" />}
+        {frame ? (
+          <img src={frame.imageUrl} alt={frame.alt} draggable={false} onError={frame.onImageError} className="absolute inset-0 size-full select-none object-fill" />
+        ) : background ? (
+          background
+        ) : null}
         {showHookPreview && (
           <HookThumbnailOverlay
             aspectRatio={aspectRatio}
@@ -221,9 +253,11 @@ export function WatermarkOverlay({
             </span>
           </div>
         )}
-        <span className="pointer-events-none absolute left-1.5 top-1.5 z-20 rounded-sm bg-black/50 px-1.5 py-0.5 font-mono text-[10px] text-white">
-          {frame ? frame.caption : aspectRatio}
-        </span>
+        {(!embedded || frame) && (
+          <span className="pointer-events-none absolute left-1.5 top-1.5 z-20 rounded-sm bg-black/60 px-1.5 py-0.5 font-mono text-[10px] text-white">
+            {frame ? frame.caption : aspectRatio}
+          </span>
+        )}
         {frame?.busy && (
           <div role="status" className="absolute inset-0 z-30 grid place-items-center bg-black/40">
             <LoaderCircle aria-hidden="true" className="size-6 animate-spin text-white motion-reduce:animate-none" />

@@ -1,14 +1,16 @@
-import {panelImage,setPanelImage} from "@/lib/panel-images"
+import {setPanelImage} from "@/lib/panel-images"
 import {attachReviewImage} from "@/lib/review-image"
 import {hookTemplates, parseHookTemplate} from "@/lib/hook-template"
 import {SplitChoice} from "@/components/split-choice"
 import {defaultSplit,sourceVideo,splitScreenRatioTopFraction,type PrimaryMediaSource} from '@/lib/split-screen'
 import {SplitScreenPanel} from '@/components/split-screen-panel'
 import {MediaSourcePicker,useSplitText} from '@/components/media-source-picker'
+import {WorkspaceLayoutPreview,useWorkspaceLayoutLabel} from "@/components/workspace-layout-preview"
+import {resolveWorkspaceLayout} from "@/lib/workspace-layout"
 import { createFileRoute, Link, redirect, useNavigate, useSearch } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useForm } from "@tanstack/react-form"
-import { ArrowDown, ArrowUp, ArrowUpRight, AudioLines, CalendarClock, Captions, CircleAlert, Image as ImageIcon, ListChecks, LoaderCircle, Lock, PanelTop, Play, Plus, Radio, Scan, Sparkles, Subtitles, Users, Video, X } from "lucide-react"
+import { ArrowDown, ArrowUp, ArrowUpRight, AudioLines, CalendarClock, Captions, CircleAlert, Image as ImageIcon, LayoutPanelTop, ListChecks, LoaderCircle, Lock, PanelTop, Play, Plus, Radio, Scan, Sparkles, Subtitles, Users, Video, X } from "lucide-react"
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { toast } from "sonner"
 import { Alert, AlertDescription } from "@/components/ui/alert"
@@ -646,14 +648,23 @@ function Dashboard() {
     { key: "black" as const, hex: "#000000" },
     { key: "white" as const, hex: "#FFFFFF" },
   ]
-  const editingPreview = (monitorView === "frame" && activeFrame) || appliedWatermarkLayers.length > 0
-  const showLayoutMonitor = splitScreen.enabled
-  const layoutTopFraction = threePanel ? 0.25 : splitScreenRatioTopFraction(splitScreen.ratio)
-  const monitorAspectClass = (!editingPreview && !splitScreen.enabled) || aspectRatio === "16:9"
-    ? "aspect-video"
-    : aspectRatio === "9:16"
-      ? "aspect-[4/5] min-h-[340px] sm:aspect-video sm:min-h-0"
-      : "aspect-square sm:aspect-video"
+  const workspaceLayout = useMemo(
+    () => resolveWorkspaceLayout({ aspectRatio, reframe, twoSpeakers, facecam, splitScreen }),
+    [aspectRatio, reframe, twoSpeakers, facecam, splitScreen],
+  )
+  const workspaceLayoutLabel = useWorkspaceLayoutLabel(workspaceLayout)
+  const stageColumnsClass =
+    aspectRatio === "16:9"
+      ? "@[540px]:grid-cols-2"
+      : aspectRatio === "1:1"
+        ? "@[540px]:grid-cols-[minmax(0,1.15fr)_minmax(232px,0.85fr)]"
+        : "@[540px]:grid-cols-[minmax(0,1.35fr)_minmax(220px,0.75fr)]"
+  const outputWellHeightClass =
+    aspectRatio === "9:16"
+      ? "h-[360px] shrink-0 sm:h-[400px] @[540px]:h-auto @[540px]:min-h-0 @[540px]:flex-1"
+      : aspectRatio === "1:1"
+        ? "h-[300px] shrink-0 sm:h-[340px] @[540px]:h-auto @[540px]:min-h-0 @[540px]:flex-1"
+        : "h-[240px] shrink-0 sm:h-[280px] @[540px]:h-auto @[540px]:min-h-0 @[540px]:flex-1"
 
   return <WorkspaceShell user={user}>
     <div className="grid min-w-0 grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(360px,400px)] lg:grid-rows-[minmax(560px,calc(100vh-120px))_auto]">
@@ -699,16 +710,15 @@ function Dashboard() {
               </Tooltip>
             )}
             {activeFrame && <ToggleGroup type="single" aria-label={t.frameViewLabel} size="sm" value={monitorView} onValueChange={(value) => { if (value) setMonitorView(value as "video" | "frame") }} className="shrink-0 gap-0.5 rounded-md border border-border bg-secondary/40 p-0.5 sm:gap-2">
-              <ToggleGroupItem value="video" className="min-h-9 gap-1.5 px-2 text-xs sm:min-h-8 sm:px-2.5 data-[state=on]:bg-card data-[state=on]:text-foreground data-[state=on]:shadow-xs"><Play aria-hidden="true" className="hidden size-3.5 sm:block"/>{t.frameViewVideo}</ToggleGroupItem>
+              <ToggleGroupItem value="video" className="min-h-9 gap-1.5 px-2 text-xs sm:min-h-8 sm:px-2.5 data-[state=on]:bg-card data-[state=on]:text-foreground data-[state=on]:shadow-xs"><LayoutPanelTop aria-hidden="true" className="hidden size-3.5 sm:block"/>{st.layoutView}</ToggleGroupItem>
               <ToggleGroupItem value="frame" className="min-h-9 gap-1.5 px-2 text-xs sm:min-h-8 sm:px-2.5 data-[state=on]:bg-card data-[state=on]:text-foreground data-[state=on]:shadow-xs"><ImageIcon aria-hidden="true" className="hidden size-3.5 sm:block"/>{t.frameViewFrame}</ToggleGroupItem>
             </ToggleGroup>}
           </div>
         </div>
         <div className="shrink-0 border-b border-border bg-secondary/20 px-4 py-2">
           <div className="flex flex-wrap items-center gap-2">
-            <label htmlFor="frame-time" className="flex shrink-0 items-center gap-1.5 text-xs font-medium text-foreground">
-              <ImageIcon aria-hidden="true" className="size-3.5 text-muted-foreground"/>
-              <span>{t.framePreview}</span>
+            <label htmlFor="frame-time" className="flex shrink-0 items-center gap-1.5 text-xs font-medium text-muted-foreground">
+              <span>{t.frameTime}</span>
             </label>
             <Input
               id="frame-time"
@@ -771,68 +781,97 @@ function Dashboard() {
           )}
           {frameError && <Alert variant="destructive" className="mt-2 px-2.5 py-1.5"><AlertDescription className="text-xs">{frameError}</AlertDescription></Alert>}
         </div>
-        <div className={`relative flex min-h-0 flex-1 items-center justify-center overflow-auto bg-muted p-4 ${showLayoutMonitor ? "" : ""}`}>
-          {showLayoutMonitor ? <div className="grid w-full max-w-5xl grid-cols-1 items-center gap-4 md:grid-cols-[minmax(0,1.15fr)_minmax(220px,.85fr)]">
-            <div className="min-w-0">
-              <p className="mb-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">{st.sourceVideo}</p>
-              <div className={`relative mx-auto overflow-hidden border border-border bg-black shadow-xl ${aspectRatio === "9:16" ? "aspect-[9/16] max-h-[min(58vh,620px)] w-auto max-w-full" : aspectRatio === "1:1" ? "aspect-square w-full max-w-[620px]" : "aspect-video w-full"}`}>
-                {videoSrc ? <video className="absolute inset-0 size-full object-contain" src={videoSrc} controls playsInline/> : embed ? <iframe key={embed.src} src={embed.src} title={embed.title} allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen referrerPolicy="strict-origin-when-cross-origin" className="absolute inset-0 size-full border-0"/> : <div className="absolute inset-0 grid place-items-center"><div className="max-w-xs px-5 text-center"><span className="mx-auto mb-4 grid size-14 place-items-center rounded-2xl border border-border bg-card text-primary shadow-sm"><Play className="ml-1 size-5"/></span><p className="font-display text-lg text-foreground">{t.sourceStatement}</p><p className="mt-1 text-sm leading-relaxed text-muted-foreground">{t.pasteToPreview}</p></div></div>}
+        <div className="@container relative min-h-0 flex-1 overflow-y-auto bg-muted/35">
+          <div className={`grid min-h-full grid-cols-1 @[540px]:h-full ${stageColumnsClass}`}>
+            <div className="flex min-h-0 min-w-0 flex-col">
+              <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-card/40 px-4">
+                <span className="truncate text-xs font-medium text-muted-foreground">{st.sourceVideo}</span>
+                <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{st[primarySource.kind]}</span>
               </div>
-            </div>
-            <div className="min-w-0">
-              <p className="mb-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">{st.layoutPreview}</p>
-              <div className="mx-auto flex w-full max-w-[280px] items-center justify-center rounded-xl border border-border bg-card/70 p-5 shadow-inner sm:p-7">
-                <div className="relative aspect-[9/16] w-full max-w-[180px] overflow-hidden rounded-lg border-2 border-foreground/20 bg-background shadow-lg">
-                  {threePanel ? <><div className="absolute inset-x-0 top-0 h-1/4 border-b border-primary/40 bg-primary/15"><span className="absolute inset-0 grid place-items-center text-[10px] font-medium text-muted-foreground">{st.topImage}</span></div><div className="absolute inset-x-0 top-1/4 h-1/2 bg-primary/30"><span className="absolute inset-0 grid place-items-center px-2 text-center text-xs font-semibold text-foreground">{st.mainVideo}</span><span className="absolute inset-x-0 top-0 h-1/4 bg-gradient-to-b from-black/30 to-transparent"/><span className="absolute inset-x-0 bottom-0 h-1/4 bg-gradient-to-t from-black/30 to-transparent"/></div><div className="absolute inset-x-0 bottom-0 grid h-1/4 place-items-center border-t border-primary/40 bg-primary/15 text-[10px] font-medium text-muted-foreground">{st.bottomImage}</div></> : <><div className="absolute inset-x-0 top-0 grid place-items-center bg-primary/15 text-xs font-medium text-muted-foreground" style={{height:`${layoutTopFraction*100}%`}}>{st.mainVideo}</div><div className="absolute inset-x-0 bottom-0 grid place-items-center border-t border-primary/40 bg-primary/30 text-xs font-medium text-foreground" style={{top:`${layoutTopFraction*100}%`}}>{st.broll}</div><div className="absolute inset-x-0 h-0.5 bg-primary" style={{top:`${layoutTopFraction*100}%`}}/></>}
+              <div className="flex min-h-0 flex-1 items-center justify-center p-4 sm:p-5">
+                <div className={`relative aspect-video w-full max-w-[760px] overflow-hidden rounded-lg shadow-md ${videoSrc || embed ? "border border-border/80 bg-black" : "border border-border bg-[radial-gradient(ellipse_at_center,var(--monitor-empty-center),var(--monitor-empty-edge))]"}`}>
+                  {videoSrc ? (
+                    <video className="absolute inset-0 size-full object-contain" src={videoSrc} controls playsInline />
+                  ) : embed ? (
+                    <iframe
+                      key={embed.src}
+                      src={embed.src}
+                      title={embed.title}
+                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                      allowFullScreen
+                      referrerPolicy="strict-origin-when-cross-origin"
+                      className="absolute inset-0 size-full border-0"
+                    />
+                  ) : (
+                    <div className="absolute inset-0 grid place-items-center">
+                      <div className="max-w-xs px-5 text-center">
+                        <span className="mx-auto mb-3 grid size-12 place-items-center rounded-xl border border-border bg-card text-primary shadow-xs">
+                          <Play aria-hidden="true" className="ml-0.5 size-5" />
+                        </span>
+                        <p className="font-display text-base font-medium text-foreground">{t.sourceStatement}</p>
+                        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{t.pasteToPreview}</p>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
-          </div> : <div className={`relative overflow-hidden shadow-xl ${threePanel ? "aspect-[9/16] h-full max-h-full w-auto max-w-full" : `w-full max-w-full ${monitorAspectClass}`} ${embed && monitorView === "video" ? "bg-black" : "border border-border bg-[radial-gradient(ellipse_at_center,var(--monitor-empty-center),var(--monitor-empty-edge))]"}`}>
-            {monitorView === "frame" && activeFrame ? <>
-              <WatermarkOverlay
-                aspectRatio={aspectRatio}
-                layers={appliedWatermarkLayers}
-                selectedLayerId={activeSelectedLayer?.layerId ?? null}
-                onSelectLayer={setSelectedLayerId}
-                onChangeLayer={(layerId, next) => updateWatermarkLayer(layerId, () => next)}
-                captions={captions}
-                captionStyle={splitScreen.enabled && captionStyle.positionY==null?{...captionStyle,positionY:seam}:captionStyle}
-                twoSpeakers={twoSpeakers}
-                onCaptionStyleChange={setCaptionStyle}
-                showSafeZone={showSafeZone && aspectRatio === "9:16"}
-                showHookPreview={showHookPreview && hookBanner}
-                hookTemplate={hookTemplate} hookPreviewText={effectiveHookPreviewText}
-                frame={{ imageUrl: activeFrame.imageUrl, width: activeFrame.width, height: activeFrame.height, alt: t.frameImageAlt.replace("{time}", formatFrameTime(activeFrame.atSec)), caption: `${activeFrame.width}×${activeFrame.height} · ${formatFrameTime(activeFrame.atSec)}`, busy: framePreview.running, onImageError: () => framePreview.markImageBroken(activeFrame.id) }}
-              />
-            </> : <>
-              <div className={threePanel ? "absolute inset-x-0 top-1/4 h-1/2 overflow-hidden bg-black" : "absolute inset-0"}>
-              {videoSrc ? <video className={`absolute inset-0 size-full ${threePanel ? "object-cover" : "object-contain"}`} src={videoSrc} controls playsInline/> : embed ? <iframe key={embed.src} src={embed.src} title={embed.title} allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen referrerPolicy="strict-origin-when-cross-origin" className={threePanel ? "absolute left-1/2 top-1/2 h-full min-w-full -translate-x-1/2 -translate-y-1/2 aspect-video border-0" : "absolute inset-0 size-full border-0"}/> : <div className="absolute inset-0 grid place-items-center"><div className="max-w-xs px-5 text-center"><span className="mx-auto mb-4 grid size-14 place-items-center rounded-2xl border border-border bg-card text-primary shadow-sm"><Play className="ml-1 size-5"/></span><p className="font-display text-lg text-foreground">{threePanel ? st.mainVideo : t.sourceStatement}</p><p className="mt-1 text-sm leading-relaxed text-muted-foreground">{t.pasteToPreview}</p></div></div>}
+            <div className="flex min-h-0 min-w-0 flex-col border-t border-border/70 bg-muted/65 dark:bg-zinc-950/55 @[540px]:border-l @[540px]:border-t-0">
+              <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-card/40 px-3">
+                <span className="shrink-0 text-xs font-medium text-muted-foreground">{st.outputPreview}</span>
+                <Badge variant="secondary" className="h-5 min-w-0 max-w-full rounded-sm px-1.5 font-mono text-[10px] font-medium tabular-nums">
+                  <span className="truncate">
+                    {monitorView === "frame" && activeFrame
+                      ? `${t.frameViewFrame} · ${formatFrameTime(activeFrame.atSec)}`
+                      : workspaceLayoutLabel}
+                  </span>
+                </Badge>
               </div>
-              {threePanel && <>{(['top','bottom'] as const).map(side=>{
-                const image=panelImage(splitScreen,side)
-                return <div key={side} className={`absolute inset-x-0 h-1/4 bg-muted ${side==='top'?'top-0':'bottom-0'}`}>{image?.mediaId ? <img alt={image.label} className="size-full object-cover" src={`/api/media/${encodeURIComponent(image.mediaId)}/file`}/> : <span className="grid size-full place-items-center text-xs font-medium text-muted-foreground">{side === "top" ? st.topImage : st.bottomImage}</span>}</div>
-              })}<div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-1/4 h-1/2" style={{background:'linear-gradient(to bottom,rgba(0,0,0,.65),transparent 4%,transparent 96%,rgba(0,0,0,.65))'}}/></>}
-              {(appliedWatermarkLayers.length > 0 || (captions && (embed||videoSrc)) || (showSafeZone && aspectRatio === "9:16") || (showHookPreview && hookBanner)) && (
+              <div className={`flex items-center justify-center p-4 ${outputWellHeightClass}`}>
                 <WatermarkOverlay
+                  embedded
                   aspectRatio={aspectRatio}
                   layers={appliedWatermarkLayers}
                   selectedLayerId={activeSelectedLayer?.layerId ?? null}
                   onSelectLayer={setSelectedLayerId}
                   onChangeLayer={(layerId, next) => updateWatermarkLayer(layerId, () => next)}
                   captions={captions}
-                  captionStyle={splitScreen.enabled && captionStyle.positionY==null?{...captionStyle,positionY:seam}:captionStyle}
+                  captionStyle={splitScreen.enabled && captionStyle.positionY == null ? { ...captionStyle, positionY: seam } : captionStyle}
                   twoSpeakers={twoSpeakers}
                   onCaptionStyleChange={setCaptionStyle}
                   showSafeZone={showSafeZone && aspectRatio === "9:16"}
                   showHookPreview={showHookPreview && hookBanner}
-                  hookTemplate={hookTemplate} hookPreviewText={effectiveHookPreviewText}
+                  hookTemplate={hookTemplate}
+                  hookPreviewText={effectiveHookPreviewText}
+                  background={<WorkspaceLayoutPreview layout={workspaceLayout} splitScreen={splitScreen} />}
+                  frame={
+                    monitorView === "frame" && activeFrame
+                      ? {
+                          imageUrl: activeFrame.imageUrl,
+                          width: activeFrame.width,
+                          height: activeFrame.height,
+                          alt: t.frameImageAlt.replace("{time}", formatFrameTime(activeFrame.atSec)),
+                          caption: `${activeFrame.width}×${activeFrame.height} · ${formatFrameTime(activeFrame.atSec)}`,
+                          busy: framePreview.running,
+                          onImageError: () => framePreview.markImageBroken(activeFrame.id),
+                        }
+                      : undefined
+                  }
                 />
-              )}
-            </>}
-            {!threePanel&&splitScreen.enabled&&aspectRatio==='9:16'&&<div className="pointer-events-none absolute inset-0 z-10 text-xs text-white"><div className="absolute inset-x-0 border-t border-white/80" style={{top:`${seam*100}%`}}/>{[false,true].map(bottom=><span key={String(bottom)} style={{top:bottom?`calc(${seam*100}% + 6px)`:6}} className="absolute left-2 rounded bg-black/75 px-2 py-1">{bottom?st.bottom:st.top}: {bottom!==splitScreen.swap?`${st.broll} · ${splitScreen.clips.length}`:st.pundit}</span>)}</div>}
-          </div>}
+              </div>
+            </div>
+          </div>
         </div>
-        <div className="max-h-64 shrink-0 space-y-2 overflow-y-auto border-t p-4"><h3 className="text-sm font-medium">{st.source}</h3><MediaSourcePicker value={primarySource.kind==='url'?{kind:'url',url:formValues.url}:primarySource} onChange={src=>{setPrimary(src);form.setFieldValue('url',src.kind==='url'?src.url??'':src.mediaId?'media://'+src.mediaId:src.clipId?'clip://'+src.clipId:'')}}/></div>
+        <div className="max-h-56 shrink-0 overflow-y-auto border-t border-border bg-card px-4 py-3">
+          <MediaSourcePicker
+            header={<h3 className="text-xs font-medium text-muted-foreground">{st.source}</h3>}
+            value={primarySource.kind === "url" ? { kind: "url", url: formValues.url } : primarySource}
+            onChange={(src) => {
+              setPrimary(src)
+              form.setFieldValue("url", src.kind === "url" ? src.url ?? "" : src.mediaId ? "media://" + src.mediaId : src.clipId ? "clip://" + src.clipId : "")
+            }}
+          />
+        </div>
       </section>
       <aside className="relative min-h-0 min-w-0 overflow-hidden rounded-xl border border-border bg-card lg:col-start-2 lg:row-start-1 lg:flex lg:h-full lg:max-h-full lg:flex-col"><div className="shrink-0 border-b border-border px-4 py-3"><h3 className="font-display text-lg font-medium">{t.settings}</h3></div><div className="relative min-h-0 flex-1 overflow-y-auto px-4 py-4"><div className="relative space-y-4">
           {aspectRatio==='9:16'&&<SplitScreenPanel selectImage={(side,id,name)=>setSplit(current=>setPanelImage(current,side,id,name))} targetDurationSec={formValues.duration} value={splitScreen} summaries={preview.data?.brollSummaries} onChange={next=>{if(next.enabled){setFacecam(false);setTwoSpeakers(false)}setSplit(next)}}/>}
