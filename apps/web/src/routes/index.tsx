@@ -647,6 +647,8 @@ function Dashboard() {
     { key: "white" as const, hex: "#FFFFFF" },
   ]
   const editingPreview = (monitorView === "frame" && activeFrame) || appliedWatermarkLayers.length > 0
+  const showLayoutMonitor = splitScreen.enabled
+  const layoutTopFraction = threePanel ? 0.25 : splitScreenRatioTopFraction(splitScreen.ratio)
   const monitorAspectClass = (!editingPreview && !splitScreen.enabled) || aspectRatio === "16:9"
     ? "aspect-video"
     : aspectRatio === "9:16"
@@ -769,8 +771,23 @@ function Dashboard() {
           )}
           {frameError && <Alert variant="destructive" className="mt-2 px-2.5 py-1.5"><AlertDescription className="text-xs">{frameError}</AlertDescription></Alert>}
         </div>
-        <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-muted p-4">
-          <div className={`relative overflow-hidden shadow-xl ${threePanel ? "aspect-[9/16] h-full max-h-full w-auto max-w-full" : `w-full max-w-full ${monitorAspectClass}`} ${embed && monitorView === "video" ? "bg-black" : "border border-border bg-[radial-gradient(ellipse_at_center,var(--monitor-empty-center),var(--monitor-empty-edge))]"}`}>
+        <div className={`relative flex min-h-0 flex-1 items-center justify-center overflow-auto bg-muted p-4 ${showLayoutMonitor ? "" : ""}`}>
+          {showLayoutMonitor ? <div className="grid w-full max-w-5xl grid-cols-1 items-center gap-4 md:grid-cols-[minmax(0,1.15fr)_minmax(220px,.85fr)]">
+            <div className="min-w-0">
+              <p className="mb-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">{st.sourceVideo}</p>
+              <div className={`relative mx-auto overflow-hidden border border-border bg-black shadow-xl ${aspectRatio === "9:16" ? "aspect-[9/16] max-h-[min(58vh,620px)] w-auto max-w-full" : aspectRatio === "1:1" ? "aspect-square w-full max-w-[620px]" : "aspect-video w-full"}`}>
+                {videoSrc ? <video className="absolute inset-0 size-full object-contain" src={videoSrc} controls playsInline/> : embed ? <iframe key={embed.src} src={embed.src} title={embed.title} allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen referrerPolicy="strict-origin-when-cross-origin" className="absolute inset-0 size-full border-0"/> : <div className="absolute inset-0 grid place-items-center"><div className="max-w-xs px-5 text-center"><span className="mx-auto mb-4 grid size-14 place-items-center rounded-2xl border border-border bg-card text-primary shadow-sm"><Play className="ml-1 size-5"/></span><p className="font-display text-lg text-foreground">{t.sourceStatement}</p><p className="mt-1 text-sm leading-relaxed text-muted-foreground">{t.pasteToPreview}</p></div></div>}
+              </div>
+            </div>
+            <div className="min-w-0">
+              <p className="mb-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">{st.layoutPreview}</p>
+              <div className="mx-auto flex w-full max-w-[280px] items-center justify-center rounded-xl border border-border bg-card/70 p-5 shadow-inner sm:p-7">
+                <div className="relative aspect-[9/16] w-full max-w-[180px] overflow-hidden rounded-lg border-2 border-foreground/20 bg-background shadow-lg">
+                  {threePanel ? <><div className="absolute inset-x-0 top-0 h-1/4 border-b border-primary/40 bg-primary/15"><span className="absolute inset-0 grid place-items-center text-[10px] font-medium text-muted-foreground">{st.topImage}</span></div><div className="absolute inset-x-0 top-1/4 h-1/2 bg-primary/30"><span className="absolute inset-0 grid place-items-center px-2 text-center text-xs font-semibold text-foreground">{st.mainVideo}</span><span className="absolute inset-x-0 top-0 h-1/4 bg-gradient-to-b from-black/30 to-transparent"/><span className="absolute inset-x-0 bottom-0 h-1/4 bg-gradient-to-t from-black/30 to-transparent"/></div><div className="absolute inset-x-0 bottom-0 grid h-1/4 place-items-center border-t border-primary/40 bg-primary/15 text-[10px] font-medium text-muted-foreground">{st.bottomImage}</div></> : <><div className="absolute inset-x-0 top-0 grid place-items-center bg-primary/15 text-xs font-medium text-muted-foreground" style={{height:`${layoutTopFraction*100}%`}}>{st.mainVideo}</div><div className="absolute inset-x-0 bottom-0 grid place-items-center border-t border-primary/40 bg-primary/30 text-xs font-medium text-foreground" style={{top:`${layoutTopFraction*100}%`}}>{st.broll}</div><div className="absolute inset-x-0 h-0.5 bg-primary" style={{top:`${layoutTopFraction*100}%`}}/></>}
+                </div>
+              </div>
+            </div>
+          </div> : <div className={`relative overflow-hidden shadow-xl ${threePanel ? "aspect-[9/16] h-full max-h-full w-auto max-w-full" : `w-full max-w-full ${monitorAspectClass}`} ${embed && monitorView === "video" ? "bg-black" : "border border-border bg-[radial-gradient(ellipse_at_center,var(--monitor-empty-center),var(--monitor-empty-edge))]"}`}>
             {monitorView === "frame" && activeFrame ? <>
               <WatermarkOverlay
                 aspectRatio={aspectRatio}
@@ -813,7 +830,7 @@ function Dashboard() {
               )}
             </>}
             {!threePanel&&splitScreen.enabled&&aspectRatio==='9:16'&&<div className="pointer-events-none absolute inset-0 z-10 text-xs text-white"><div className="absolute inset-x-0 border-t border-white/80" style={{top:`${seam*100}%`}}/>{[false,true].map(bottom=><span key={String(bottom)} style={{top:bottom?`calc(${seam*100}% + 6px)`:6}} className="absolute left-2 rounded bg-black/75 px-2 py-1">{bottom?st.bottom:st.top}: {bottom!==splitScreen.swap?`${st.broll} · ${splitScreen.clips.length}`:st.pundit}</span>)}</div>}
-          </div>
+          </div>}
         </div>
         <div className="max-h-64 shrink-0 space-y-2 overflow-y-auto border-t p-4"><h3 className="text-sm font-medium">{st.source}</h3><MediaSourcePicker value={primarySource.kind==='url'?{kind:'url',url:formValues.url}:primarySource} onChange={src=>{setPrimary(src);form.setFieldValue('url',src.kind==='url'?src.url??'':src.mediaId?'media://'+src.mediaId:src.clipId?'clip://'+src.clipId:'')}}/></div>
       </section>

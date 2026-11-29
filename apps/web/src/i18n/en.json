@@ -3,6 +3,8 @@
   "twoPanels": "Two panels",
   "threePanels": "Three panels",
   "mainVideo": "Main video",
+  "layoutPreview": "Layout preview",
+  "sourceVideo": "Source video",
   "topImage": "Top image",
   "bottomImage": "Bottom image",
   "needPanelImages": "Choose a top and bottom image.",
