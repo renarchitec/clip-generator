@@ -547,7 +547,8 @@ impl LlmClient {
                 break body;
             }
             if current == model && (status.as_u16() == 429 || status.is_server_error()) {
-                let configured = std::env::var("IMAGE_GEN_FALLBACK_MODELS").unwrap_or_default();
+                let configured = std::env::var("IMAGE_GEN_FALLBACK_MODELS")
+                    .unwrap_or_else(|_| "cx/gpt-image-1.5".to_owned());
                 let mut alternatives: Vec<String> = configured
                     .split(',')
                     .map(str::trim)
