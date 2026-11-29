@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import time
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import live_chat, llm, stt
@@ -1261,25 +1262,24 @@ def append_outro(clip_path: str, outro_path: str, timeout: Optional[float] = OUT
 def _apply_hook_intro_for_job(
     job: JobData, src_video: str, render_moment: llm.Moment, outdir: str, filename: str
 ) -> None:
-    if not job.hook_banner:
-        return
-    text = (render_moment.hook_text or render_moment.title or "").strip()
-    if not text:
-        return
     clip_path = os.path.join(outdir, filename)
-    png_path = clip_path + ".hook.png"
+    png_path = Path(clip_path + ".hook.png")
+    text = (render_moment.hook_text or "").strip() or (render_moment.title or "").strip()
     try:
+        # Never reuse a stale thumbnail after retrying a clip render.
+        png_path.unlink(missing_ok=True)
+        if not job.hook_banner or not text:
+            return
         frame = extract_cover_frame(src_video, render_moment.start, render_moment.end)
         width, height = OUTPUT_SIZES.get(str(job.aspect_ratio), OUTPUT_SIZES["9:16"])
-        render_hook_thumbnail(frame, text, width, height, png_path)
-        prepend_hook_intro(clip_path, png_path)
+        # Publish only a complete PNG. Keep it even if prepending the intro fails.
+        with tempfile.TemporaryDirectory(dir=outdir) as tmpdir:
+            temp_png = os.path.join(tmpdir, "hook.png")
+            render_hook_thumbnail(frame, text, width, height, temp_png)
+            os.replace(temp_png, png_path)
+        prepend_hook_intro(clip_path, str(png_path))
     except Exception as exc:
         log.warning("hook intro dilewati karena error: %s", exc)
-    finally:
-        try:
-            os.remove(png_path)
-        except OSError:
-            pass
 
 
 def _apply_outro_for_job(job: JobData, outdir: str, filename: str) -> None:

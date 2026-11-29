@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInThisContext } from 'node:vm';
@@ -34,11 +37,11 @@ runInThisContext(`(function (exports, require) { ${outputText}\n})`, { filename:
 );
 const { PublishService, publishJobId } = exports;
 
-function service(prisma: object, queue: object) {
+function service(prisma: object, queue: object, clipsDir = process.cwd()) {
   return new PublishService(
     prisma as ConstructorParameters<typeof Service>[0],
     queue as ConstructorParameters<typeof Service>[1],
-    { clipsDir: process.cwd() } as ConstructorParameters<typeof Service>[2],
+    { clipsDir } as ConstructorParameters<typeof Service>[2],
   );
 }
 
@@ -109,9 +112,12 @@ test('retrying a cancelled publication clears its schedule and promotes a leftov
 
 test('batch respects clip order, spaces slots, skips active/published pairs and uses platform captions with fallback', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: start });
+  const clipsDir = await mkdtemp(join(tmpdir(), 'batch-cover-'));
+  t.after(() => rm(clipsDir, { recursive: true, force: true }));
+  await writeFile(join(clipsDir, 'second.mp4.hook.png'), Buffer.from('89504e470d0a1a0a00', 'hex'));
   const clips = [
-    { id: 'best', title: '<Generic title>', caption: 'Generic #shared', hashtags: ['shared', 'extra'] },
-    { id: 'second', title: 'Other', caption: 'Old', hashtags: ['old'], platformCaptions: {
+    { id: 'best', title: '<Generic title>', caption: 'Generic #shared', hashtags: ['shared', 'extra'], filePath: 'best.mp4' },
+    { id: 'second', title: 'Other', caption: 'Old', hashtags: ['old'], filePath: 'second.mp4', platformCaptions: {
       youtube: { title: 'Specific title', caption: 'Specific caption', hashtags: ['new'] },
       tiktok: { caption: 'a'.repeat(2300), hashtags: [] },
     } },
@@ -150,7 +156,7 @@ test('batch respects clip order, spaces slots, skips active/published pairs and 
   const api = service(prisma, {
     getJob: async () => null,
     add: async (name, data, options) => enqueued.push([name, data.publicationId, options.delay]),
-  });
+  }, clipsDir);
   const { scheduled, skipped } = await api.batchSchedule('job', {
     clipIds: ['second', 'best'], accountIds: ['yt', 'tt'], intervalHours: 0.5,
   }, 'owner');
@@ -167,6 +173,9 @@ test('batch respects clip order, spaces slots, skips active/published pairs and 
   assert.equal(scheduled[1].mode, 'inbox');
   assert.equal(scheduled[2].title, 'Generic title');
   assert.equal(scheduled[2].caption, 'Generic #shared\n\n#extra');
+  assert.deepEqual([...created.values()].map(({ options }) => options), [
+    { coverFilePath: 'second.mp4.hook.png' }, undefined, undefined,
+  ]);
   assert.deepEqual(enqueued, [['upload', 'p1', undefined], ['upload', 'p2', undefined], ['upload', 'p3', 1_800_000]]);
 });
 
@@ -178,7 +187,7 @@ test('single-clip publish applies target schedules before the request default', 
   const rows = [];
   const delays = [];
   const prisma = {
-    clip: { findFirst: async () => ({ id: 'clip' }) },
+    clip: { findFirst: async () => ({ id: 'clip', filePath: 'clip.mp4' }) },
     socialAccount: { findMany: async () => accounts },
     publication: {
       findFirst: async () => null,

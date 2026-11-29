@@ -9,7 +9,7 @@ import { DemoService } from '../demo/demo.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { latestPerAccount } from '../publish/publish-helpers';
 import { sanitizePlatformCaptions } from '../queue/clip-social';
-import { resolveClipPath } from './clip-path';
+import { findHookThumbnail, hookThumbnailFilePath, resolveClipPath } from './clip-path';
 import { CLIP_PUBLICATION_SELECT } from './clip-publications';
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -104,6 +104,20 @@ export class ClipsService {
     this.send(absolutePath, res, range.start, range.end);
   }
 
+  async thumbnail(id: string, res: Response, userId: string): Promise<void> {
+    const clip = await this.prisma.clip.findFirst({
+      where: { id, deletedAt: null, job: { userId } },
+      select: { filePath: true },
+    });
+    const thumbnail = clip && await findHookThumbnail(this.config.clipsDir, clip.filePath);
+    if (!thumbnail) throw new NotFoundException(`Thumbnail clip ${id} tidak tersedia.`);
+
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Content-Length', thumbnail.size);
+    res.setHeader('Cache-Control', 'private, no-cache');
+    this.send(thumbnail.absolutePath, res);
+  }
+
   async download(id: string, res: Response, userId: string): Promise<void> {
     const { clip, absolutePath, size, mimeType } = await this.resolve(
       id,
@@ -143,6 +157,8 @@ export class ClipsService {
     }
 
     await this.prisma.clip.deleteMany({ where: { id, job: { userId } } });
+    const thumbnail = resolveClipPath(this.config.clipsDir, hookThumbnailFilePath(clip.filePath));
+    if (thumbnail) await unlink(thumbnail).catch(() => undefined);
     await rm(path.join(this.config.clipsDir, 'covers', clip.id), { recursive: true, force: true }).catch(() => undefined);
   }
 

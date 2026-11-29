@@ -43,6 +43,15 @@ export class ClipsController {
     return this.clips.stream(id, range, res, user.id);
   }
 
+  @Get(':id/thumbnail')
+  thumbnail(
+    @Param('id') id: string,
+    @Res() res: Response,
+    @CurrentUser() user: { id: string },
+  ) {
+    return this.clips.thumbnail(id, res, user.id);
+  }
+
   @Get(':id/download')
   download(
     @Param('id') id: string,

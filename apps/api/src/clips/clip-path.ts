@@ -1,3 +1,4 @@
+import { stat } from 'node:fs/promises';
 import path from 'node:path';
 
 /**
@@ -12,4 +13,16 @@ export function resolveClipPath(
   const target = path.resolve(root, filePath);
   if (target !== root && !target.startsWith(root + path.sep)) return null;
   return target;
+}
+
+export function hookThumbnailFilePath(clipFilePath: string): string {
+  return `${clipFilePath}.hook.png`;
+}
+
+export async function findHookThumbnail(base: string, clipFilePath: string) {
+  const filePath = hookThumbnailFilePath(clipFilePath);
+  const absolutePath = resolveClipPath(base, filePath);
+  if (!absolutePath) return null;
+  const stats = await stat(absolutePath).catch(() => null);
+  return stats?.isFile() && stats.size > 0 ? { filePath, absolutePath, size: stats.size } : null;
 }

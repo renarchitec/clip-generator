@@ -33,7 +33,7 @@ import {
   normalizeCustomHashtags,
 } from '@clipper/shared';
 import { BriefHistoryService } from '../briefs/brief-history.service';
-import { resolveClipPath } from '../clips/clip-path';
+import { hookThumbnailFilePath, resolveClipPath } from '../clips/clip-path';
 import { CLIP_PUBLICATION_SELECT } from '../clips/clip-publications';
 import { DemoService } from '../demo/demo.service';
 import { latestPerAccount } from '../publish/publish-helpers';
@@ -427,6 +427,8 @@ export class JobsService {
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
         }
+        const thumbnail = resolveClipPath(this.config.clipsDir, hookThumbnailFilePath(clip.filePath));
+        if (thumbnail) await unlink(thumbnail).catch(() => undefined);
       }
     }
 

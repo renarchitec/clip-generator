@@ -22,7 +22,7 @@ import type {
   PublishMode,
   PublishJobData,
 } from '@clipper/shared';
-import { resolveClipPath } from '../clips/clip-path';
+import { findHookThumbnail, resolveClipPath } from '../clips/clip-path';
 import { AppConfig } from '../config/app-config.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { PUBLISH_QUEUE_NAME } from '../queue/queue.constants';
@@ -120,6 +120,11 @@ export class PublishService {
     throw new BadRequestException('Cover thumbnail not found for this clip');
   }
 
+  private async automaticYoutubeCover(filePath: string): Promise<string | null> {
+    const thumbnail = await findHookThumbnail(this.config.clipsDir, filePath);
+    return thumbnail && thumbnail.size <= MAX_COVER_IMAGE_BYTES ? thumbnail.filePath : null;
+  }
+
   async publish(
     clipId: string,
     dto: PublishClipDto,
@@ -131,7 +136,7 @@ export class PublishService {
 
     const clip = await this.prisma.clip.findFirst({
       where: { id: clipId, job: { userId } },
-      select: { id: true, deletedAt: true },
+      select: { id: true, filePath: true, deletedAt: true },
     });
     if (!clip || clip.deletedAt) {
       throw new NotFoundException(`Clip ${clipId} tidak ditemukan.`);
@@ -165,7 +170,11 @@ export class PublishService {
     }
 
     const coverTimestampMs = typeof dto.coverTimestampMs === 'number' ? Math.round(dto.coverTimestampMs) : null;
-    const coverFilePath = dto.coverId != null ? await this.findCoverFilePath(clip.id, dto.coverId) : null;
+    const coverFilePath = dto.coverId != null
+      ? await this.findCoverFilePath(clip.id, dto.coverId)
+      : coverTimestampMs === null && accounts.some(({ platform }) => platform === 'youtube')
+        ? await this.automaticYoutubeCover(clip.filePath)
+        : null;
     const schedules = dto.targets.map((target) => parseScheduledAt(target.scheduledAt ?? dto.scheduledAt));
     const created = await this.prisma.$transaction(async (tx) => {
       const active = await tx.publication.findFirst({
@@ -213,7 +222,7 @@ export class PublishService {
         clips: {
           where: { deletedAt: null, ...(clipIds ? { id: { in: clipIds } } : {}) },
           orderBy: [{ viralScore: { sort: 'desc', nulls: 'last' } }, { createdAt: 'asc' }],
-          select: { id: true, title: true, caption: true, hashtags: true, platformCaptions: true },
+          select: { id: true, title: true, caption: true, hashtags: true, platformCaptions: true, filePath: true },
         },
       },
     });
@@ -263,6 +272,7 @@ export class PublishService {
         const slotDate = new Date(baseTime.getTime() + Math.round(i * dto.intervalHours * 3_600_000));
         const scheduledAt = uploadDelay(slotDate) > 15_000 ? slotDate : null;
         const variants = sanitizePlatformCaptions(clip.platformCaptions);
+        let automaticCover: string | null | undefined;
         for (const account of accounts) {
           if (blocked.has(JSON.stringify([clip.id, account.id]))) {
             skipped.push({ clipId: clip.id, accountId: account.id, reason: 'already_published_or_scheduled' });
@@ -281,8 +291,11 @@ export class PublishService {
             mode: dto.tiktokMode === 'direct' ? 'direct' : 'inbox',
             tiktok: dto.tiktok,
           } as const;
+          if (account.platform === 'youtube' && automaticCover === undefined) {
+            automaticCover = await this.automaticYoutubeCover(clip.filePath);
+          }
           publications.push(await tx.publication.create({
-            data: publicationData(clip.id, account, target, scheduledAt),
+            data: publicationData(clip.id, account, target, scheduledAt, null, automaticCover ?? null),
             include: PUBLICATION_INCLUDE,
           }));
         }
