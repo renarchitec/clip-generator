@@ -12,12 +12,14 @@ export function PanelImageInput({
   pct,
   name,
   mediaId,
+  defaultMode = null,
   select,
 }: {
   label: string
   pct?: number
   name?: string
   mediaId?: string
+  defaultMode?: "existing" | "generate" | null
   select: (id: string, name: string) => void
 }) {
   const t = useSplitText()
@@ -25,7 +27,7 @@ export function PanelImageInput({
   const inputId = useId()
   const promptId = useId()
   const inputRef = useRef<HTMLInputElement>(null)
-  const [mode, setMode] = useState<"existing" | "generate" | null>(null)
+  const [mode, setMode] = useState<"existing" | "generate" | null>(defaultMode)
   const [prompt, setPrompt] = useState("")
 
   const upload = useMutation({

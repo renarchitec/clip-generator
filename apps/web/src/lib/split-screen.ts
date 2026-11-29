@@ -155,6 +155,45 @@ export function panelImageAspectRatio(panelPct: number): "16:9" | "4:3" | "1:1" 
   return "1:1"
 }
 
+export function applyTwoPanelTopPct(
+  config: SplitScreenConfig,
+  nextTop: number,
+): SplitScreenConfig {
+  const clamped = Math.min(
+    SPLIT_TWO_PANEL_MAX_PCT,
+    Math.max(SPLIT_TWO_PANEL_MIN_PCT, Math.round(nextTop)),
+  )
+  const ratio: SplitScreenRatio =
+    clamped === 50 ? "50:50" : clamped === 40 ? "40:60" : clamped === 60 ? "60:40" : config.ratio
+  const isPresetRatio = clamped === 50 || clamped === 40 || clamped === 60
+  return { ...config, ratio, topPct: isPresetRatio ? undefined : clamped }
+}
+
+export function applyThreePanelPcts(
+  config: SplitScreenConfig,
+  nextTop: number,
+  nextBottom: number,
+  changed: "top" | "bottom" | "both" = "both",
+): SplitScreenConfig {
+  const maxSum = 100 - SPLIT_THREE_PANEL_MIN_CENTER_PCT
+  let topPct = Math.min(
+    SPLIT_THREE_PANEL_MAX_SIDE_PCT,
+    Math.max(SPLIT_THREE_PANEL_MIN_SIDE_PCT, Math.round(nextTop)),
+  )
+  let bottomPct = Math.min(
+    SPLIT_THREE_PANEL_MAX_SIDE_PCT,
+    Math.max(SPLIT_THREE_PANEL_MIN_SIDE_PCT, Math.round(nextBottom)),
+  )
+  if (topPct + bottomPct > maxSum) {
+    if (changed === "top") {
+      bottomPct = Math.max(SPLIT_THREE_PANEL_MIN_SIDE_PCT, maxSum - topPct)
+    } else {
+      topPct = Math.max(SPLIT_THREE_PANEL_MIN_SIDE_PCT, maxSum - bottomPct)
+    }
+  }
+  return { ...config, topPct, bottomPct }
+}
+
 export const defaultSplit: SplitScreenConfig = {
   enabled: false,
   ratio: "50:50",

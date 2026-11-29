@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { defaultSplit } from "./split-screen.ts"
+import { applyThreePanelPcts, applyTwoPanelTopPct, defaultSplit } from "./split-screen.ts"
 import { FACECAM_TOP_FRACTION, resolveWorkspaceLayout } from "./workspace-layout.ts"
 
 const base = {
@@ -86,6 +86,22 @@ assert.equal(threePanelCustom.topPct, 15)
 assert.equal(threePanelCustom.middlePct, 50)
 assert.equal(threePanelCustom.bottomPct, 35)
 assert.equal(threePanelCustom.proportionLabel, "15/50/35")
+
+// Proportion update helpers (shared by sidebar sliders and interactive Output Preview drags)
+const twoPreset = applyTwoPanelTopPct({ ...defaultSplit, enabled: true, topPct: 37 }, 40)
+assert.equal(twoPreset.ratio, "40:60")
+assert.equal(twoPreset.topPct, undefined)
+
+const twoCustomApply = applyTwoPanelTopPct({ ...defaultSplit, enabled: true }, 73)
+assert.equal(twoCustomApply.topPct, 73)
+
+const threeClampedTop = applyThreePanelPcts({ ...defaultSplit, enabled: true, layout: "three_panel" }, 55, 40, "top")
+assert.equal(threeClampedTop.topPct, 55)
+assert.equal(threeClampedTop.bottomPct, 25)
+
+const threeClampedBottom = applyThreePanelPcts({ ...defaultSplit, enabled: true, layout: "three_panel" }, 50, 45, "bottom")
+assert.equal(threeClampedBottom.topPct, 35)
+assert.equal(threeClampedBottom.bottomPct, 45)
 
 // 1:1 ignores portrait-only layouts (splitScreen/twoSpeakers/facecam) and reflects reframe
 const squareBlur = resolveWorkspaceLayout({

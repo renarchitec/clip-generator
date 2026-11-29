@@ -5,12 +5,12 @@ import {SplitChoice} from "@/components/split-choice"
 import {defaultSplit,resolveThreePanelPcts,resolveTwoPanelPcts,sourceVideo,type PrimaryMediaSource} from '@/lib/split-screen'
 import {SplitScreenPanel} from '@/components/split-screen-panel'
 import {MediaSourcePicker,useSplitText} from '@/components/media-source-picker'
-import {WorkspaceLayoutPreview,useWorkspaceLayoutLabel} from "@/components/workspace-layout-preview"
+import {OutputLayoutMenu,WorkspaceLayoutPreview,useWorkspaceLayoutLabel,type WorkspaceLayoutChoice} from "@/components/workspace-layout-preview"
 import {resolveWorkspaceLayout} from "@/lib/workspace-layout"
 import { createFileRoute, Link, redirect, useNavigate, useSearch } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useForm } from "@tanstack/react-form"
-import { ArrowDown, ArrowUp, ArrowUpRight, AudioLines, CalendarClock, Captions, CircleAlert, Image as ImageIcon, LayoutPanelTop, ListChecks, LoaderCircle, Lock, PanelTop, Play, Plus, Radio, Scan, Sparkles, Subtitles, Users, Video, X } from "lucide-react"
+import { ArrowDown, ArrowUp, ArrowUpRight, AudioLines, CalendarClock, Captions, ChevronDown, CircleAlert, Image as ImageIcon, LayoutPanelTop, ListChecks, LoaderCircle, Lock, PanelTop, Play, Plus, Radio, Scan, Sparkles, Subtitles, Users, Video, X } from "lucide-react"
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { toast } from "sonner"
 import { Alert, AlertDescription } from "@/components/ui/alert"
@@ -656,6 +656,54 @@ function Dashboard() {
     { key: "black" as const, hex: "#000000" },
     { key: "white" as const, hex: "#FFFFFF" },
   ]
+  const sourcePickerRef = useRef<HTMLDivElement>(null)
+  const focusSourcePicker = () => {
+    const el = sourcePickerRef.current
+    if (!el) return
+    el.scrollIntoView({ behavior: "smooth", block: "nearest" })
+    el.querySelector<HTMLElement>("input, button")?.focus()
+  }
+  const selectWorkspaceLayout = (choice: WorkspaceLayoutChoice) => {
+    switch (choice.kind) {
+      case "aspect":
+        changeAspectRatio(choice.aspectRatio)
+        return
+      case "reframe":
+        setSplit((v) => (v.enabled ? { ...v, enabled: false } : v))
+        setTwoSpeakers(false)
+        setFacecam(false)
+        setReframe(choice.reframe)
+        return
+      case "two_speakers":
+        setSplit((v) => (v.enabled ? { ...v, enabled: false } : v))
+        setFacecam(false)
+        setTwoSpeakers(true)
+        return
+      case "facecam":
+        setSplit((v) => (v.enabled ? { ...v, enabled: false } : v))
+        setTwoSpeakers(false)
+        setFacecam(true)
+        return
+      case "two_panel":
+        setTwoSpeakers(false)
+        setFacecam(false)
+        setSplit((v) =>
+          v.layout === "three_panel"
+            ? { ...defaultSplit, enabled: true }
+            : { ...v, enabled: true, layout: undefined },
+        )
+        return
+      case "three_panel":
+        setTwoSpeakers(false)
+        setFacecam(false)
+        setSplit((v) =>
+          v.layout === "three_panel"
+            ? { ...v, enabled: true }
+            : { ...defaultSplit, enabled: true, layout: "three_panel", secondaryFit: "cover" },
+        )
+        return
+    }
+  }
   const workspaceLayout = useMemo(
     () => resolveWorkspaceLayout({ aspectRatio, reframe, twoSpeakers, facecam, splitScreen }),
     [aspectRatio, reframe, twoSpeakers, facecam, splitScreen],
@@ -827,13 +875,23 @@ function Dashboard() {
             <div className="flex min-h-0 min-w-0 flex-col border-t border-border/70 bg-muted/65 dark:bg-zinc-950/55 @[540px]:border-l @[540px]:border-t-0">
               <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-card/40 px-3">
                 <span className="shrink-0 text-xs font-medium text-muted-foreground">{st.outputPreview}</span>
-                <Badge variant="secondary" className="h-5 min-w-0 max-w-full rounded-sm px-1.5 font-mono text-[10px] font-medium tabular-nums">
-                  <span className="truncate">
-                    {monitorView === "frame" && activeFrame
-                      ? `${t.frameViewFrame} · ${formatFrameTime(activeFrame.atSec)}`
-                      : workspaceLayoutLabel}
-                  </span>
-                </Badge>
+                {monitorView === "frame" && activeFrame ? (
+                  <Badge variant="secondary" className="h-5 min-w-0 max-w-full rounded-sm px-1.5 font-mono text-[10px] font-medium tabular-nums">
+                    <span className="truncate">{`${t.frameViewFrame} · ${formatFrameTime(activeFrame.atSec)}`}</span>
+                  </Badge>
+                ) : (
+                  <OutputLayoutMenu layout={workspaceLayout} onSelectLayout={selectWorkspaceLayout}>
+                    <button
+                      type="button"
+                      data-testid="output-layout-trigger"
+                      aria-label={`${workspaceLayoutLabel}. ${st.switchLayout}`}
+                      className="inline-flex h-5 min-w-0 max-w-full items-center gap-1 rounded-sm bg-secondary px-1.5 font-mono text-[10px] font-medium tabular-nums text-secondary-foreground outline-none transition-colors hover:bg-secondary/80 focus-visible:ring-1 focus-visible:ring-accent"
+                    >
+                      <span className="truncate">{workspaceLayoutLabel}</span>
+                      <ChevronDown aria-hidden="true" className="size-2.5 shrink-0 opacity-70" />
+                    </button>
+                  </OutputLayoutMenu>
+                )}
               </div>
               <div className={`flex items-center justify-center p-4 ${outputWellHeightClass}`}>
                 <WatermarkOverlay
@@ -851,7 +909,25 @@ function Dashboard() {
                   showHookPreview={showHookPreview && hookBanner}
                   hookTemplate={hookTemplate}
                   hookPreviewText={effectiveHookPreviewText}
-                  background={<WorkspaceLayoutPreview layout={workspaceLayout} splitScreen={splitScreen} />}
+                  background={
+                    <WorkspaceLayoutPreview
+                      layout={workspaceLayout}
+                      splitScreen={splitScreen}
+                      targetDurationSec={formValues.duration}
+                      onChangeSplitScreen={(next) => {
+                        if (next.enabled) {
+                          setFacecam(false)
+                          setTwoSpeakers(false)
+                        }
+                        setSplit(next)
+                      }}
+                      onSelectPanelImage={(side, id, name) =>
+                        setSplit((current) => setPanelImage(current, side, id, name))
+                      }
+                      onSelectLayout={selectWorkspaceLayout}
+                      onFocusSource={focusSourcePicker}
+                    />
+                  }
                   frame={
                     monitorView === "frame" && activeFrame
                       ? {
@@ -870,7 +946,7 @@ function Dashboard() {
             </div>
           </div>
         </div>
-        <div className="max-h-56 shrink-0 overflow-y-auto border-t border-border bg-card px-4 py-3">
+        <div ref={sourcePickerRef} className="max-h-56 shrink-0 overflow-y-auto border-t border-border bg-card px-4 py-3">
           <MediaSourcePicker
             header={<h3 className="text-xs font-medium text-muted-foreground">{st.source}</h3>}
             value={primarySource.kind === "url" ? { kind: "url", url: formValues.url } : primarySource}

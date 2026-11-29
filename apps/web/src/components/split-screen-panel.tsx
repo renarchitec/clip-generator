@@ -1,11 +1,12 @@
 import { PanelImageInput } from './panel-image-input'
 import { panelImage, type PanelSide } from '@/lib/panel-images'
 import {
+  applyThreePanelPcts,
+  applyTwoPanelTopPct,
   defaultSplit,
   resolveThreePanelPcts,
   resolveTwoPanelPcts,
   SPLIT_THREE_PANEL_MAX_SIDE_PCT,
-  SPLIT_THREE_PANEL_MIN_CENTER_PCT,
   SPLIT_THREE_PANEL_MIN_SIDE_PCT,
   SPLIT_TWO_PANEL_MAX_PCT,
   SPLIT_TWO_PANEL_MIN_PCT,
@@ -25,7 +26,6 @@ import {
   type PrimaryMediaSource,
   type SplitScreenConfig,
   type SplitScreenClipSource,
-  type SplitScreenRatio,
 } from "@/lib/split-screen"
 /** Tiny portrait preview of a layout, drawn in the choice's inherited text color. */
 function SplitLayoutDiagram({
@@ -138,26 +138,9 @@ export function SplitScreenPanel({
     clips = v.clips
   const twoPcts = resolveTwoPanelPcts(v.layout === "three_panel" ? legacy : v)
   const threePcts = resolveThreePanelPcts(v.layout === "three_panel" ? v : three)
-  const maxThreeSideSum = 100 - SPLIT_THREE_PANEL_MIN_CENTER_PCT
-  function setTwoTopPct(nextTop: number) {
-    const clamped = Math.min(SPLIT_TWO_PANEL_MAX_PCT, Math.max(SPLIT_TWO_PANEL_MIN_PCT, Math.round(nextTop)))
-    const ratio: SplitScreenRatio =
-      clamped === 50 ? "50:50" : clamped === 40 ? "40:60" : clamped === 60 ? "60:40" : v.ratio
-    const isPresetRatio = clamped === 50 || clamped === 40 || clamped === 60
-    patch({ ratio, topPct: isPresetRatio ? undefined : clamped })
-  }
-  function setThreePcts(nextTop: number, nextBottom: number, changed: "top" | "bottom" | "both" = "both") {
-    let topPct = Math.min(SPLIT_THREE_PANEL_MAX_SIDE_PCT, Math.max(SPLIT_THREE_PANEL_MIN_SIDE_PCT, Math.round(nextTop)))
-    let bottomPct = Math.min(SPLIT_THREE_PANEL_MAX_SIDE_PCT, Math.max(SPLIT_THREE_PANEL_MIN_SIDE_PCT, Math.round(nextBottom)))
-    if (topPct + bottomPct > maxThreeSideSum) {
-      if (changed === "top") {
-        bottomPct = Math.max(SPLIT_THREE_PANEL_MIN_SIDE_PCT, maxThreeSideSum - topPct)
-      } else {
-        topPct = Math.max(SPLIT_THREE_PANEL_MIN_SIDE_PCT, maxThreeSideSum - bottomPct)
-      }
-    }
-    patch({ topPct, bottomPct })
-  }
+  const setTwoTopPct = (nextTop: number) => onChange(applyTwoPanelTopPct(v, nextTop))
+  const setThreePcts = (nextTop: number, nextBottom: number, changed: "top" | "bottom" | "both" = "both") =>
+    onChange(applyThreePanelPcts(v, nextTop, nextBottom, changed))
   const update = (id: string, p: Partial<SplitScreenClipSource>) =>
     patch({ clips: clips.map((c) => (c.id === id ? { ...c, ...p } : c)) })
   function move(i: number, d: number) {
