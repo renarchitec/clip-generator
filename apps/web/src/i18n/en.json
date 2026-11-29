@@ -71,5 +71,7 @@
   "clipImageGenerate": "Generate one image for this clip",
   "clipImageAttached": "Clip image attached",
   "clipImageNoCues": "No transcript for this clip.",
-  "clipImageFull": "Remove a B-roll item to make room."
+  "clipImageFull": "Remove a B-roll item to make room.",
+  "previewImage": "Preview image",
+  "close": "Close"
 }

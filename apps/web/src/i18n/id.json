@@ -71,5 +71,7 @@
   "clipImageGenerate": "Buat satu gambar untuk klip ini",
   "clipImageAttached": "Gambar klip terpasang",
   "clipImageNoCues": "Tidak ada transkrip untuk klip ini.",
-  "clipImageFull": "Hapus satu B-roll untuk menambah gambar."
+  "clipImageFull": "Hapus satu B-roll untuk menambah gambar.",
+  "previewImage": "Pratinjau gambar",
+  "close": "Tutup"
 }

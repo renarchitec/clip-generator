@@ -1,6 +1,7 @@
 import { PanelImageInput } from './panel-image-input'
 import { panelImage, type PanelSide } from '@/lib/panel-images'
 import { defaultSplit } from '@/lib/split-screen'
+import { BrollImagePreview } from "./broll-image-preview"
 import { BrollTools } from "./broll-tools"
 import { SplitChoice } from "./split-choice"
 import { useState } from "react"
@@ -186,7 +187,13 @@ export function SplitScreenPanel({
                   onChange={(e) => update(c.id, { label: e.target.value })}
                 />
               </label>
-              {c.mediaType === "image" && c.mediaId && <img className="h-16 max-w-full rounded object-contain" src={`/api/media/${encodeURIComponent(c.mediaId)}/file`} alt={c.label || t.image}/> }
+              {c.mediaType === "image" && c.mediaId && (
+                <BrollImagePreview
+                  mediaId={c.mediaId}
+                  label={c.label || t.image}
+                  thumbnailClassName="h-16 max-w-full object-contain"
+                />
+              )}
               {c.mediaType !== "image" && (
                 <div className="grid grid-cols-2 gap-2">
                   {(["startSec", "endSec"] as const).map((k) => (

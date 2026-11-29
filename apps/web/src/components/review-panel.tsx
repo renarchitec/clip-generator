@@ -1,5 +1,6 @@
 import {api} from "@/lib/api"
 import {useSplitText} from "./media-source-picker"
+import {BrollImagePreview} from "./broll-image-preview"
 import {discussionPrompt, reviewImageId, imageSegment} from "@/lib/review-image"
 import {useRef,useState} from 'react'
 import {SplitTimelineEditor} from './split-timeline-editor'
@@ -116,7 +117,7 @@ export function ReviewPanel({ attachImage,splitScreen,preview, loading, error, t
             <span className="mt-1 block break-words text-xs leading-relaxed text-muted-foreground">{candidate.reason}</span>
           </span>
         </label>{checked && splitScreen?.enabled && <div className="flex flex-wrap items-center gap-2 px-3 py-2 text-xs">
-          {image ? <><img src={`/api/media/${encodeURIComponent(image.mediaId!)}/file`} alt="" className="h-9 w-16 rounded object-cover"/>{st.clipImageAttached}</> : <><Button type="button" size="sm" variant="outline" disabled={!prompt || !!pending || splitScreen.clips.length>=10} onClick={()=>prompt && void generate(candidate,index,prompt)}>{pending===keyFor(candidate)?st.working:st.clipImageGenerate}</Button>
+          {image ? <><BrollImagePreview mediaId={image.mediaId!} label={image.label || candidate.title} thumbnailClassName="h-9 w-16 object-cover"/>{st.clipImageAttached}</> : <><Button type="button" size="sm" variant="outline" disabled={!prompt || !!pending || splitScreen.clips.length>=10} onClick={()=>prompt && void generate(candidate,index,prompt)}>{pending===keyFor(candidate)?st.working:st.clipImageGenerate}</Button>
           {!prompt && <span>{st.clipImageNoCues}</span>}{splitScreen.clips.length>=10 && <span>{st.clipImageFull}</span>}{failed===keyFor(candidate)&&<span role="alert">{st.failed}</span>}</>}
         </div>}{splitScreen?.enabled&&<SplitTimelineEditor clips={splitScreen.clips} duration={candidate.end-candidate.start} value={timeline(candidate,index)??[]} original={candidate.splitTimeline} onChange={v=>setEdits(prev=>({...prev,[index]:v}))}/>}</div>
       })}</div></div>
