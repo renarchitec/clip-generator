@@ -32,6 +32,14 @@ export const SPLIT_SCREEN_RATIOS = ["50:50", "40:60", "60:40"] as const
 export type SplitScreenRatio = (typeof SPLIT_SCREEN_RATIOS)[number]
 export const DEFAULT_SPLIT_SCREEN_RATIO: SplitScreenRatio = "50:50"
 
+export const SPLIT_TWO_PANEL_MIN_PCT = 20
+export const SPLIT_TWO_PANEL_MAX_PCT = 80
+export const SPLIT_THREE_PANEL_MIN_SIDE_PCT = 10
+export const SPLIT_THREE_PANEL_MAX_SIDE_PCT = 60
+export const SPLIT_THREE_PANEL_MIN_CENTER_PCT = 20
+export const DEFAULT_THREE_PANEL_TOP_PCT = 25
+export const DEFAULT_THREE_PANEL_BOTTOM_PCT = 25
+
 export const SPLIT_PANEL_FITS = ["cover", "contain_blur"] as const
 export type SplitPanelFit = (typeof SPLIT_PANEL_FITS)[number]
 
@@ -68,6 +76,8 @@ export interface SplitScreenConfig {
   layout?: "three_panel"
   enabled: boolean
   ratio: SplitScreenRatio
+  topPct?: number
+  bottomPct?: number
   swap: boolean
   primaryFit: SplitPanelFit
   secondaryFit: SplitPanelFit
@@ -86,6 +96,63 @@ export function splitScreenRatioTopFraction(ratio: SplitScreenRatio): number {
     case "60:40":
       return 0.6
   }
+}
+
+export function resolveTwoPanelPcts(
+  config: Pick<SplitScreenConfig, "ratio" | "topPct">,
+): { topPct: number; bottomPct: number } {
+  const raw =
+    typeof config.topPct === "number" && Number.isFinite(config.topPct)
+      ? Math.round(config.topPct)
+      : Math.round(splitScreenRatioTopFraction(config.ratio) * 100)
+  const topPct = Math.min(SPLIT_TWO_PANEL_MAX_PCT, Math.max(SPLIT_TWO_PANEL_MIN_PCT, raw))
+  return { topPct, bottomPct: 100 - topPct }
+}
+
+export function resolveThreePanelPcts(
+  config: Pick<SplitScreenConfig, "topPct" | "bottomPct">,
+): { topPct: number; middlePct: number; bottomPct: number } {
+  const maxSum = 100 - SPLIT_THREE_PANEL_MIN_CENTER_PCT
+  let topPct = Math.min(
+    SPLIT_THREE_PANEL_MAX_SIDE_PCT,
+    Math.max(
+      SPLIT_THREE_PANEL_MIN_SIDE_PCT,
+      typeof config.topPct === "number" && Number.isFinite(config.topPct)
+        ? Math.round(config.topPct)
+        : DEFAULT_THREE_PANEL_TOP_PCT,
+    ),
+  )
+  let bottomPct = Math.min(
+    SPLIT_THREE_PANEL_MAX_SIDE_PCT,
+    Math.max(
+      SPLIT_THREE_PANEL_MIN_SIDE_PCT,
+      typeof config.bottomPct === "number" && Number.isFinite(config.bottomPct)
+        ? Math.round(config.bottomPct)
+        : DEFAULT_THREE_PANEL_BOTTOM_PCT,
+    ),
+  )
+  if (topPct + bottomPct > maxSum) {
+    bottomPct = Math.max(SPLIT_THREE_PANEL_MIN_SIDE_PCT, maxSum - topPct)
+    topPct = Math.min(topPct, maxSum - bottomPct)
+  }
+  return { topPct, middlePct: 100 - topPct - bottomPct, bottomPct }
+}
+
+export function formatSplitProportions(
+  config: Pick<SplitScreenConfig, "layout" | "ratio" | "topPct" | "bottomPct">,
+): string {
+  if (config.layout === "three_panel") {
+    const { topPct, middlePct, bottomPct } = resolveThreePanelPcts(config)
+    return `${topPct}/${middlePct}/${bottomPct}`
+  }
+  const { topPct, bottomPct } = resolveTwoPanelPcts(config)
+  return `${topPct}:${bottomPct}`
+}
+
+export function panelImageAspectRatio(panelPct: number): "16:9" | "4:3" | "1:1" {
+  if (panelPct <= 33) return "16:9"
+  if (panelPct <= 48) return "4:3"
+  return "1:1"
 }
 
 export const defaultSplit: SplitScreenConfig = {

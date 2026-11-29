@@ -43,12 +43,24 @@ assert.deepEqual(twoPanel, {
   kind: "two_panel",
   aspectRatio: "9:16",
   topFraction: 0.4,
+  topPct: 40,
+  bottomPct: 60,
+  proportionLabel: "40:60",
   swap: true,
   ratio: "40:60",
   primaryFit: "contain_blur",
   secondaryFit: "cover",
   clipCount: 0,
 })
+
+const twoPanelCustom = resolveWorkspaceLayout({
+  ...base,
+  splitScreen: { ...defaultSplit, enabled: true, ratio: "50:50", topPct: 35 },
+})
+assert.equal(twoPanelCustom.topFraction, 0.35)
+assert.equal(twoPanelCustom.topPct, 35)
+assert.equal(twoPanelCustom.bottomPct, 65)
+assert.equal(twoPanelCustom.proportionLabel, "35:65")
 
 const threePanel = resolveWorkspaceLayout({
   ...base,
@@ -58,8 +70,22 @@ assert.deepEqual(threePanel, {
   kind: "three_panel",
   aspectRatio: "9:16",
   topFraction: 0.25,
+  topPct: 25,
+  middlePct: 50,
+  bottomPct: 25,
+  proportionLabel: "25/50/25",
   clipCount: 0,
 })
+
+const threePanelCustom = resolveWorkspaceLayout({
+  ...base,
+  splitScreen: { ...defaultSplit, enabled: true, layout: "three_panel", topPct: 15, bottomPct: 35 },
+})
+assert.equal(threePanelCustom.topFraction, 0.15)
+assert.equal(threePanelCustom.topPct, 15)
+assert.equal(threePanelCustom.middlePct, 50)
+assert.equal(threePanelCustom.bottomPct, 35)
+assert.equal(threePanelCustom.proportionLabel, "15/50/35")
 
 // 1:1 ignores portrait-only layouts (splitScreen/twoSpeakers/facecam) and reflects reframe
 const squareBlur = resolveWorkspaceLayout({

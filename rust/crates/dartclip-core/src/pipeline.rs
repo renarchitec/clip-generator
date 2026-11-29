@@ -510,7 +510,7 @@ impl Pipeline {
         };
         let layout = split
             .filter(|_| panels.is_none())
-            .map(|split| split_screen::split_panel_dims(split.config.ratio, split.config.swap));
+            .map(|split| split_screen::split_panel_dims_for(&split.config));
         let style = subtitles::with_split_seam(
             options.caption_style.as_ref(),
             layout.map(|l| l.seam_y_frac),
@@ -651,9 +651,14 @@ impl Pipeline {
         })
         .await?;
         let reframe_graph = |subtitle| {
-            if panels.is_some() {
-                let (graph, base) =
-                    add_subtitles(split_screen::three_panel_graph(), "[stacked]", subtitle);
+            if let Some(split) = split.filter(|_| panels.is_some()) {
+                let (top_h, center_h, bottom_h) =
+                    split_screen::three_panel_dims(split.config.top_pct, split.config.bottom_pct);
+                let (graph, base) = add_subtitles(
+                    split_screen::three_panel_graph(top_h, center_h, bottom_h),
+                    "[stacked]",
+                    subtitle,
+                );
                 (graph, base, None)
             } else if let (Some(split), Some(layout)) = (split, layout) {
                 let graph = vec![
@@ -2034,7 +2039,7 @@ impl Pipeline {
                     .clips
                     .get(&split.catalog[0].id)
                     .context("missing B-roll source")?;
-                let layout = split_screen::split_panel_dims(split.config.ratio, split.config.swap);
+                let layout = split_screen::split_panel_dims_for(&split.config);
                 let subtitle = if request.captions {
                     let style = subtitles::with_split_seam(
                         request.caption_style.as_ref(),

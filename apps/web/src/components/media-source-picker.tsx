@@ -8,6 +8,7 @@ import { Progress } from "./ui/progress"
 import {
   api,
   listMedia,
+  mediaFileUrl,
   uploadMedia,
   deleteMedia,
   type RecentClip,
@@ -171,6 +172,14 @@ export function MediaSourcePicker({
                     })
                   }
                 >
+                  {m.image && (
+                    <img
+                      src={mediaFileUrl(m.id)}
+                      alt=""
+                      aria-hidden="true"
+                      className="size-6 shrink-0 rounded object-cover"
+                    />
+                  )}
                   <span className="truncate">{m.title}</span>
                   <Badge variant="secondary">
                     {m.image ? t.image : `${Math.round(m.seconds)}s`} {m.size}

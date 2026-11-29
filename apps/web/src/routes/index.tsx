@@ -2,7 +2,7 @@ import {setPanelImage} from "@/lib/panel-images"
 import {attachReviewImage} from "@/lib/review-image"
 import {hookTemplates, parseHookTemplate} from "@/lib/hook-template"
 import {SplitChoice} from "@/components/split-choice"
-import {defaultSplit,sourceVideo,splitScreenRatioTopFraction,type PrimaryMediaSource} from '@/lib/split-screen'
+import {defaultSplit,resolveThreePanelPcts,resolveTwoPanelPcts,sourceVideo,type PrimaryMediaSource} from '@/lib/split-screen'
 import {SplitScreenPanel} from '@/components/split-screen-panel'
 import {MediaSourcePicker,useSplitText} from '@/components/media-source-picker'
 import {WorkspaceLayoutPreview,useWorkspaceLayoutLabel} from "@/components/workspace-layout-preview"
@@ -134,7 +134,14 @@ function Dashboard() {
     if (!url.trim()) return t.urlRequired
     if (!/^https?:\/\//i.test(url.trim())) return t.urlInvalid
   }
-  const videoSrc=sourceVideo(primarySource), seam=threePanel ? 0.5 : splitScreenRatioTopFraction(splitScreen.ratio)
+  const videoSrc=sourceVideo(primarySource)
+  const seam = (() => {
+    if (threePanel) {
+      const { topPct, middlePct } = resolveThreePanelPcts(splitScreen)
+      return (topPct + middlePct / 2) / 100
+    }
+    return resolveTwoPanelPcts(splitScreen).topPct / 100
+  })()
   const [twoSpeakers, setTwoSpeakers] = useState(draft?.twoSpeakers ?? false)
   const [facecam, setFacecam] = useState(draft?.facecam ?? false)
   const [aspectRatio, setAspectRatio] = useState<Job["aspectRatio"]>(draft?.aspectRatio ?? "9:16")

@@ -1,5 +1,9 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { SPLIT_MATCH_MODES, SPLIT_PANEL_FITS, SPLIT_SCREEN_MAX_CLIPS, SPLIT_SCREEN_RATIOS } from '@clipper/shared';
+import {
+  DEFAULT_THREE_PANEL_BOTTOM_PCT, DEFAULT_THREE_PANEL_TOP_PCT, SPLIT_MATCH_MODES, SPLIT_PANEL_FITS,
+  SPLIT_SCREEN_MAX_CLIPS, SPLIT_SCREEN_RATIOS, SPLIT_THREE_PANEL_MAX_SIDE_PCT, SPLIT_THREE_PANEL_MIN_CENTER_PCT,
+  SPLIT_THREE_PANEL_MIN_SIDE_PCT, SPLIT_TWO_PANEL_MAX_PCT, SPLIT_TWO_PANEL_MIN_PCT,
+} from '@clipper/shared';
 import type { AspectRatio, PrimaryMediaSource, SplitScreenClipSource, SplitScreenConfig } from '@clipper/shared';
 import { assertAllowedUrl } from '../jobs/validation';
 import { PrismaService } from '../prisma/prisma.service';
@@ -54,11 +58,30 @@ export class MediaResolverService {
     if (opts.aspectRatio !== '9:16' || opts.twoSpeakers || opts.facecam) {
       throw new BadRequestException('Split screen hanya untuk 9:16 tanpa dua pembicara atau facecam.');
     }
-    const { ratio, swap, primaryFit, secondaryFit, secondaryVolume, matchMode, clips } = config;
+    const { ratio, topPct, bottomPct, swap, primaryFit, secondaryFit, secondaryVolume, matchMode, clips } = config;
     if (!SPLIT_SCREEN_RATIOS.includes(ratio) || !SPLIT_PANEL_FITS.includes(primaryFit) ||
         !SPLIT_PANEL_FITS.includes(secondaryFit) || !SPLIT_MATCH_MODES.includes(matchMode) ||
         typeof swap !== 'boolean' || !Number.isFinite(secondaryVolume)) {
       throw new BadRequestException('Pengaturan split screen tidak valid.');
+    }
+    const proportions: Pick<SplitScreenConfig, 'topPct' | 'bottomPct'> = {};
+    if (config.layout === 'three_panel') {
+      if ((topPct !== undefined && (!Number.isInteger(topPct) || topPct < SPLIT_THREE_PANEL_MIN_SIDE_PCT || topPct > SPLIT_THREE_PANEL_MAX_SIDE_PCT)) ||
+          (bottomPct !== undefined && (!Number.isInteger(bottomPct) || bottomPct < SPLIT_THREE_PANEL_MIN_SIDE_PCT || bottomPct > SPLIT_THREE_PANEL_MAX_SIDE_PCT))) {
+        throw new BadRequestException('Porsi panel atas dan bawah harus antara 10% dan 60%.');
+      }
+      const effectiveTop = topPct ?? DEFAULT_THREE_PANEL_TOP_PCT;
+      const effectiveBottom = bottomPct ?? DEFAULT_THREE_PANEL_BOTTOM_PCT;
+      if (effectiveTop + effectiveBottom > 100 - SPLIT_THREE_PANEL_MIN_CENTER_PCT) {
+        throw new BadRequestException('Panel video utama minimal 20%.');
+      }
+      if (topPct !== undefined) proportions.topPct = topPct;
+      if (bottomPct !== undefined) proportions.bottomPct = bottomPct;
+    } else if (topPct !== undefined) {
+      if (!Number.isInteger(topPct) || topPct < SPLIT_TWO_PANEL_MIN_PCT || topPct > SPLIT_TWO_PANEL_MAX_PCT) {
+        throw new BadRequestException('Porsi tata letak split screen harus antara 20% dan 80%.');
+      }
+      proportions.topPct = topPct;
     }
     if (!Array.isArray(clips) || clips.length < 1 || clips.length > SPLIT_SCREEN_MAX_CLIPS) {
       throw new BadRequestException(`Split screen butuh 1–${SPLIT_SCREEN_MAX_CLIPS} klip.`);
@@ -71,6 +94,7 @@ export class MediaResolverService {
     }
     return {
       ...(config.layout ? { layout: config.layout } : {}),
+      ...proportions,
       enabled: true, ratio, swap, primaryFit, secondaryFit, matchMode,
       secondaryVolume: Math.max(0, Math.min(1, secondaryVolume)),
       clips: resolved,

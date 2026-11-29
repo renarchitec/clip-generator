@@ -1,6 +1,15 @@
 import { PanelImageInput } from './panel-image-input'
 import { panelImage, type PanelSide } from '@/lib/panel-images'
-import { defaultSplit, splitScreenRatioTopFraction } from '@/lib/split-screen'
+import {
+  defaultSplit,
+  resolveThreePanelPcts,
+  resolveTwoPanelPcts,
+  SPLIT_THREE_PANEL_MAX_SIDE_PCT,
+  SPLIT_THREE_PANEL_MIN_CENTER_PCT,
+  SPLIT_THREE_PANEL_MIN_SIDE_PCT,
+  SPLIT_TWO_PANEL_MAX_PCT,
+  SPLIT_TWO_PANEL_MIN_PCT,
+} from '@/lib/split-screen'
 import { BrollImagePreview } from "./broll-image-preview"
 import { BrollTools } from "./broll-tools"
 import { SplitChoice } from "./split-choice"
@@ -16,17 +25,22 @@ import {
   type PrimaryMediaSource,
   type SplitScreenConfig,
   type SplitScreenClipSource,
+  type SplitScreenRatio,
 } from "@/lib/split-screen"
 /** Tiny portrait preview of a layout, drawn in the choice's inherited text color. */
 function SplitLayoutDiagram({
   variant,
   topFraction = 0.5,
+  threeTopPct = 25,
+  threeBottomPct = 25,
 }: {
   variant: "legacy" | "three_panel"
   topFraction?: number
+  threeTopPct?: number
+  threeBottomPct?: number
 }) {
-  // Legacy seam follows the selected ratio; three-panel is fixed at 25/50/25.
   const seam = Math.min(0.8, Math.max(0.2, topFraction)) * 100
+  const middlePct = Math.max(20, 100 - threeTopPct - threeBottomPct)
   return (
     <span
       aria-hidden="true"
@@ -49,18 +63,27 @@ function SplitLayoutDiagram({
         </>
       ) : (
         <>
-          <span className="absolute inset-x-0 top-0 h-1/4 bg-current/15" />
-          <span className="absolute inset-x-0 top-1/4 h-1/2 bg-current/30">
+          <span
+            className="absolute inset-x-0 top-0 bg-current/15"
+            style={{ height: `${threeTopPct}%` }}
+          />
+          <span
+            className="absolute inset-x-0 bg-current/30"
+            style={{ top: `${threeTopPct}%`, height: `${middlePct}%` }}
+          >
             <span className="absolute inset-x-0 top-0 h-1/4 bg-gradient-to-b from-black/40 to-transparent" />
             <span className="absolute inset-x-0 bottom-0 h-1/4 bg-gradient-to-t from-black/40 to-transparent" />
             <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 border-y-[2px] border-l-[3px] border-y-transparent border-l-current opacity-70" />
           </span>
-          <span className="absolute inset-x-0 bottom-0 h-1/4 bg-current/15" />
-          {["25%", "75%"].map((top) => (
+          <span
+            className="absolute inset-x-0 bottom-0 bg-current/15"
+            style={{ height: `${threeBottomPct}%` }}
+          />
+          {[threeTopPct, threeTopPct + middlePct].map((top) => (
             <span
               key={top}
               className="absolute inset-x-0 h-px bg-current/70"
-              style={{ top }}
+              style={{ top: `${top}%` }}
             />
           ))}
         </>
@@ -109,10 +132,32 @@ export function SplitScreenPanel({
   const t = useSplitText(),
     [adding, setAdding] = useState(false),
     [source, setSource] = useState<PrimaryMediaSource & Pick<SplitScreenClipSource,"startSec"|"endSec">>({ kind: "url" })
-  const [legacy,setLegacy] = useState(defaultSplit)
-  const [three,setThree] = useState<SplitScreenConfig>({...defaultSplit, layout:"three_panel", secondaryFit:"cover"})
+  const [legacy, setLegacy] = useState(defaultSplit)
+  const [three, setThree] = useState<SplitScreenConfig>({ ...defaultSplit, layout: "three_panel", secondaryFit: "cover" })
   const patch = (p: Partial<SplitScreenConfig>) => onChange({ ...v, ...p }),
     clips = v.clips
+  const twoPcts = resolveTwoPanelPcts(v.layout === "three_panel" ? legacy : v)
+  const threePcts = resolveThreePanelPcts(v.layout === "three_panel" ? v : three)
+  const maxThreeSideSum = 100 - SPLIT_THREE_PANEL_MIN_CENTER_PCT
+  function setTwoTopPct(nextTop: number) {
+    const clamped = Math.min(SPLIT_TWO_PANEL_MAX_PCT, Math.max(SPLIT_TWO_PANEL_MIN_PCT, Math.round(nextTop)))
+    const ratio: SplitScreenRatio =
+      clamped === 50 ? "50:50" : clamped === 40 ? "40:60" : clamped === 60 ? "60:40" : v.ratio
+    const isPresetRatio = clamped === 50 || clamped === 40 || clamped === 60
+    patch({ ratio, topPct: isPresetRatio ? undefined : clamped })
+  }
+  function setThreePcts(nextTop: number, nextBottom: number, changed: "top" | "bottom" | "both" = "both") {
+    let topPct = Math.min(SPLIT_THREE_PANEL_MAX_SIDE_PCT, Math.max(SPLIT_THREE_PANEL_MIN_SIDE_PCT, Math.round(nextTop)))
+    let bottomPct = Math.min(SPLIT_THREE_PANEL_MAX_SIDE_PCT, Math.max(SPLIT_THREE_PANEL_MIN_SIDE_PCT, Math.round(nextBottom)))
+    if (topPct + bottomPct > maxThreeSideSum) {
+      if (changed === "top") {
+        bottomPct = Math.max(SPLIT_THREE_PANEL_MIN_SIDE_PCT, maxThreeSideSum - topPct)
+      } else {
+        topPct = Math.max(SPLIT_THREE_PANEL_MIN_SIDE_PCT, maxThreeSideSum - bottomPct)
+      }
+    }
+    patch({ topPct, bottomPct })
+  }
   const update = (id: string, p: Partial<SplitScreenClipSource>) =>
     patch({ clips: clips.map((c) => (c.id === id ? { ...c, ...p } : c)) })
   function move(i: number, d: number) {
@@ -148,7 +193,7 @@ export function SplitScreenPanel({
                 <>
                   <SplitLayoutDiagram
                     variant="legacy"
-                    topFraction={splitScreenRatioTopFraction(v.ratio)}
+                    topFraction={twoPcts.topPct / 100}
                   />
                   {t.twoPanels}
                 </>,
@@ -156,7 +201,11 @@ export function SplitScreenPanel({
               [
                 "three_panel",
                 <>
-                  <SplitLayoutDiagram variant="three_panel" />
+                  <SplitLayoutDiagram
+                    variant="three_panel"
+                    threeTopPct={threePcts.topPct}
+                    threeBottomPct={threePcts.bottomPct}
+                  />
                   {t.threePanels}
                 </>,
               ],
@@ -167,7 +216,83 @@ export function SplitScreenPanel({
               else { setThree(v); onChange({...legacy,enabled:true}) }
             }}
           />
-          {v.layout === 'three_panel' ? <div className="space-y-2">{(['top','bottom'] as const).map(side=>{const img=panelImage(v,side); return <PanelImageInput key={side} label={side==='top'?t.topImage:t.bottomImage} name={img?.label} mediaId={img?.mediaId} select={(id,name)=>selectImage(side,id,name)}/>})}</div> : <>
+          {v.layout === 'three_panel' ? (
+            <div className="space-y-3">
+              <div className="space-y-2">
+                {(['top', 'bottom'] as const).map((side) => {
+                  const img = panelImage(v, side)
+                  return (
+                    <PanelImageInput
+                      key={side}
+                      label={side === 'top' ? t.topImage : t.bottomImage}
+                      pct={side === 'top' ? threePcts.topPct : threePcts.bottomPct}
+                      name={img?.label}
+                      mediaId={img?.mediaId}
+                      select={(id, name) => selectImage(side, id, name)}
+                    />
+                  )
+                })}
+              </div>
+              <fieldset className="space-y-2.5 rounded-lg border border-border bg-secondary/25 p-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <legend className="text-xs font-medium text-foreground">{t.proportion}</legend>
+                  <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                    {threePcts.topPct}/{threePcts.middlePct}/{threePcts.bottomPct}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {([
+                    [15, 15, "15/70/15"],
+                    [20, 20, "20/60/20"],
+                    [25, 25, "25/50/25"],
+                    [30, 30, "30/40/30"],
+                  ] as const).map(([topVal, bottomVal, label]) => (
+                    <SplitChoice
+                      key={label}
+                      selected={threePcts.topPct === topVal && threePcts.bottomPct === bottomVal}
+                      onClick={() => setThreePcts(topVal, bottomVal)}
+                    >
+                      {label}
+                    </SplitChoice>
+                  ))}
+                </div>
+                <div className="space-y-2 pt-0.5">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-muted-foreground">{t.topImage}</span>
+                      <span className="font-mono text-[11px] tabular-nums">{threePcts.topPct}%</span>
+                    </div>
+                    <Slider
+                      aria-label={t.topImage}
+                      min={SPLIT_THREE_PANEL_MIN_SIDE_PCT}
+                      max={SPLIT_THREE_PANEL_MAX_SIDE_PCT}
+                      step={1}
+                      value={[threePcts.topPct]}
+                      onValueChange={([nextTop]) => setThreePcts(nextTop, threePcts.bottomPct, "top")}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between rounded-md bg-background/70 px-2 py-1 text-xs">
+                    <span className="font-medium text-foreground">{t.mainVideo}</span>
+                    <span className="font-mono text-[11px] tabular-nums text-muted-foreground">{threePcts.middlePct}%</span>
+                  </div>
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-muted-foreground">{t.bottomImage}</span>
+                      <span className="font-mono text-[11px] tabular-nums">{threePcts.bottomPct}%</span>
+                    </div>
+                    <Slider
+                      aria-label={t.bottomImage}
+                      min={SPLIT_THREE_PANEL_MIN_SIDE_PCT}
+                      max={SPLIT_THREE_PANEL_MAX_SIDE_PCT}
+                      step={1}
+                      value={[threePcts.bottomPct]}
+                      onValueChange={([nextBottom]) => setThreePcts(threePcts.topPct, nextBottom, "bottom")}
+                    />
+                  </div>
+                </div>
+              </fieldset>
+            </div>
+          ) : <>
           <div className="flex items-center justify-between gap-1">
             <h4 className="text-sm font-medium">
               {t.broll} · {clips.length}/10
@@ -308,16 +433,39 @@ export function SplitScreenPanel({
             ]}
             change={(matchMode) => patch({ matchMode })}
           />
-          <Options
-            title={t.ratio}
-            value={v.ratio}
-            options={[
-              ["50:50", "50:50"],
-              ["40:60", "40:60"],
-              ["60:40", "60:40"],
-            ]}
-            change={(ratio) => patch({ ratio })}
-          />
+          <fieldset className="space-y-2.5 rounded-lg border border-border bg-secondary/25 p-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <legend className="text-xs font-medium text-foreground">{t.proportion}</legend>
+              <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                {twoPcts.topPct}:{twoPcts.bottomPct}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {([30, 40, 50, 60, 70] as const).map((pct) => (
+                <SplitChoice
+                  key={pct}
+                  selected={twoPcts.topPct === pct}
+                  onClick={() => setTwoTopPct(pct)}
+                >
+                  {pct}:{100 - pct}
+                </SplitChoice>
+              ))}
+            </div>
+            <div className="space-y-1.5 pt-0.5">
+              <Slider
+                aria-label={t.proportion}
+                min={SPLIT_TWO_PANEL_MIN_PCT}
+                max={SPLIT_TWO_PANEL_MAX_PCT}
+                step={1}
+                value={[twoPcts.topPct]}
+                onValueChange={([nextTop]) => setTwoTopPct(nextTop)}
+              />
+              <div className="flex items-center justify-between font-mono text-[11px] tabular-nums text-muted-foreground">
+                <span>{t.top} {twoPcts.topPct}%</span>
+                <span>{t.bottom} {twoPcts.bottomPct}%</span>
+              </div>
+            </div>
+          </fieldset>
           <SplitChoice
             selected={v.swap}
             onClick={() => patch({ swap: !v.swap })}

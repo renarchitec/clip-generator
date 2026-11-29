@@ -27,12 +27,25 @@ pub struct SplitPanelLayout {
     pub seam_y_frac: f64,
 }
 
+fn round_even(px: f64) -> u32 {
+    ((px / 2.0).round() as u32) * 2
+}
+
 pub fn split_panel_dims(ratio: SplitScreenRatio, swap: bool) -> SplitPanelLayout {
-    let top = match ratio {
-        SplitScreenRatio::FiftyFifty => 960,
-        SplitScreenRatio::FortySixty => 768,
-        SplitScreenRatio::SixtyForty => 1152,
-    };
+    split_panel_dims_with_pct(ratio, None, swap)
+}
+
+pub fn split_panel_dims_with_pct(
+    ratio: SplitScreenRatio,
+    top_pct: Option<u8>,
+    swap: bool,
+) -> SplitPanelLayout {
+    let pct = top_pct.map(|p| p.clamp(20, 80)).unwrap_or(match ratio {
+        SplitScreenRatio::FiftyFifty => 50,
+        SplitScreenRatio::FortySixty => 40,
+        SplitScreenRatio::SixtyForty => 60,
+    });
+    let top = round_even(1920.0 * f64::from(pct) / 100.0);
     let bottom = 1920 - top;
     SplitPanelLayout {
         primary_w: 1080,
@@ -42,6 +55,23 @@ pub fn split_panel_dims(ratio: SplitScreenRatio, swap: bool) -> SplitPanelLayout
         primary_on_top: !swap,
         seam_y_frac: f64::from(top) / 1920.,
     }
+}
+
+pub fn split_panel_dims_for(config: &SplitScreenConfig) -> SplitPanelLayout {
+    split_panel_dims_with_pct(config.ratio, config.top_pct, config.swap)
+}
+
+pub fn three_panel_dims(top_pct: Option<u8>, bottom_pct: Option<u8>) -> (u32, u32, u32) {
+    let mut top_p = top_pct.unwrap_or(25).clamp(10, 60);
+    let mut bottom_p = bottom_pct.unwrap_or(25).clamp(10, 60);
+    if top_p + bottom_p > 80 {
+        bottom_p = (80 - top_p).max(10);
+        top_p = top_p.min(80 - bottom_p);
+    }
+    let top_h = round_even(1920.0 * f64::from(top_p) / 100.0);
+    let bottom_h = round_even(1920.0 * f64::from(bottom_p) / 100.0);
+    let center_h = 1920 - top_h - bottom_h;
+    (top_h, center_h, bottom_h)
 }
 
 pub fn fit_panel_filter(
@@ -61,14 +91,14 @@ pub fn fit_panel_filter(
     }
 }
 
-/// The center video sets the time base. Darken its two 38px edge strips with
-/// a vertical gradient; unlike an overlay image this survives every encoder.
-pub(crate) fn three_panel_graph() -> Vec<String> {
+/// The center video sets the time base. Darken its top and bottom 4% edge strips
+/// with a vertical gradient; unlike an overlay image this survives every encoder.
+pub(crate) fn three_panel_graph(top_h: u32, center_h: u32, bottom_h: u32) -> Vec<String> {
     let mut filters = Vec::new();
-    for (index, name, height) in [(0, "center", 960), (1, "top", 480), (2, "bottom", 480)] {
+    for (index, name, height) in [(0, "center", center_h), (1, "top", top_h), (2, "bottom", bottom_h)] {
         filters.push(format!("[{index}:v]setpts=PTS-STARTPTS,fps=30,scale=1080:{height}:force_original_aspect_ratio=increase,crop=1080:{height},setsar=1,format=yuv420p[{name}]"));
     }
-    filters.push("color=black:s=1080x960:r=30[black];[center][black]blend=all_expr='A+(B-A)*0.65*max(0,1-min(Y,H-1-Y)/(H*0.04))':shortest=1[shaded];[top][shaded][bottom]vstack=inputs=3:shortest=1[stacked]".into());
+    filters.push(format!("color=black:s=1080x{center_h}:r=30[black];[center][black]blend=all_expr='A+(B-A)*0.65*max(0,1-min(Y,H-1-Y)/(H*0.04))':shortest=1[shaded];[top][shaded][bottom]vstack=inputs=3:shortest=1[stacked]"));
     filters
 }
 
@@ -571,7 +601,7 @@ pub async fn extract_split_cover_frame(
     out_path: &Path,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let layout = split_panel_dims(config.ratio, config.swap);
+    let layout = split_panel_dims_for(config);
     let mut graph = vec![
         "[0:v:0]setpts=PTS-STARTPTS[pcover]".to_owned(),
         "[1:v:0]setpts=PTS-STARTPTS[scover]".to_owned(),
@@ -592,7 +622,8 @@ pub async fn extract_split_cover_frame(
         stack_panels(layout),
     ];
     if bottom.is_some() {
-        graph = three_panel_graph();
+        let (top_h, center_h, bottom_h) = three_panel_dims(config.top_pct, config.bottom_pct);
+        graph = three_panel_graph(top_h, center_h, bottom_h);
     }
     let mut label = "[stacked]";
     if let Some(filter) = subtitle_filter {
@@ -929,5 +960,113 @@ mod tests {
         assert_eq!((info.width, info.height), (1080, 1920));
         assert!((info.duration - 3.0).abs() < 0.1);
         assert!(info.has_audio);
+    }
+
+    #[test]
+    fn custom_two_and_three_panel_dims_stay_even_and_clamped() {
+        for pct in 20..=80 {
+            let dims = split_panel_dims_with_pct(SplitScreenRatio::FiftyFifty, Some(pct), false);
+            assert_eq!(dims.primary_h % 2, 0);
+            assert_eq!(dims.secondary_h % 2, 0);
+            assert_eq!(dims.primary_h + dims.secondary_h, 1920);
+        }
+        let d35 = split_panel_dims_with_pct(SplitScreenRatio::FiftyFifty, Some(35), false);
+        assert_eq!((d35.primary_h, d35.secondary_h), (672, 1248));
+        assert!((d35.seam_y_frac - 0.35).abs() < 1e-6);
+
+        let clamped_low = split_panel_dims_with_pct(SplitScreenRatio::FiftyFifty, Some(5), false);
+        assert_eq!((clamped_low.primary_h, clamped_low.secondary_h), (384, 1536));
+
+        assert_eq!(three_panel_dims(None, None), (480, 960, 480));
+        assert_eq!(three_panel_dims(Some(15), Some(35)), (288, 960, 672));
+        assert_eq!(three_panel_dims(Some(20), Some(20)), (384, 1152, 384));
+
+        // Clamps when top + bottom would leave < 20% center
+        let (t, c, b) = three_panel_dims(Some(50), Some(50));
+        assert_eq!(t % 2, 0);
+        assert_eq!(c % 2, 0);
+        assert_eq!(b % 2, 0);
+        assert_eq!(t + c + b, 1920);
+        assert!(c >= 384);
+    }
+
+    #[tokio::test]
+    async fn custom_three_panel_and_two_panel_proportions_render_exact_regions() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = ToolPaths { ffmpeg: "ffmpeg".into(), ffprobe: "ffprobe".into(), ytdlp: "unused".into() };
+        if std::process::Command::new(&tools.ffmpeg).arg("-version").output().is_err() { return; }
+        let cancel = CancellationToken::new();
+        let timeout = Duration::from_secs(60);
+        tools::run(
+            tools::ffmpeg(&tools.ffmpeg)
+                .args(["-f", "lavfi", "-i", "color=white:s=320x180:r=30", "-f", "lavfi", "-i", "sine=frequency=440", "-t", "1", "-c:v", "libx264", "-c:a", "aac"])
+                .arg(dir.path().join("primary.mp4")),
+            timeout,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        for (name, color) in [("top.png", [255u8, 0, 0]), ("bottom.png", [0, 0, 255])] {
+            image::RgbImage::from_pixel(48, 32, image::Rgb(color)).save(dir.path().join(name)).unwrap();
+        }
+        let pipeline = Pipeline::new(PipelineConfig::new(tools.clone(), dir.path()));
+
+        // Three-panel 15 / 50 / 35 => top: 0..288 (red), center: 288..1248 (white), bottom: 1248..1920 (blue)
+        let three_payload = json!({
+            "primarySource": {"kind": "upload", "filePath": "primary.mp4"},
+            "splitScreen": {
+                "enabled": true,
+                "layout": "three_panel",
+                "topPct": 15,
+                "bottomPct": 35,
+                "clips": [
+                    {"id": "a", "kind": "upload", "mediaType": "image", "filePath": "top.png"},
+                    {"id": "b", "kind": "upload", "mediaType": "image", "filePath": "bottom.png"}
+                ]
+            },
+            "atSec": 0.2,
+            "outPath": ".frames/three-custom.jpg",
+            "aspectRatio": "9:16",
+            "captions": false
+        });
+        let frame: FrameRequest = serde_json::from_value(three_payload).unwrap();
+        let res = pipeline.run_frame(&frame, &cancel).await.unwrap();
+        let img = image::open(dir.path().join(res.file)).unwrap();
+        assert_eq!(img.dimensions(), (1080, 1920));
+        let px = |y| img.get_pixel(540, y).0;
+        assert!(px(140)[0] > 200 && px(140)[2] < 40, "top red: {:?}", px(140));
+        // y=400 would have been red under old fixed 25% (480px); now it must be center white!
+        assert!(px(400)[0] > 200 && px(400)[1] > 200 && px(400)[2] > 200, "center white at y=400: {:?}", px(400));
+        // y=1350 would have been center white under old fixed 25% (1440px); now it must be bottom blue!
+        assert!(px(1350)[2] > 200 && px(1350)[0] < 40, "bottom blue at y=1350: {:?}", px(1350));
+
+        // Two-panel 30:70 => top: 0..576 (white primary), bottom: 576..1920 (blue image)
+        let two_payload = json!({
+            "primarySource": {"kind": "upload", "filePath": "primary.mp4"},
+            "splitScreen": {
+                "enabled": true,
+                "ratio": "50:50",
+                "topPct": 30,
+                "swap": false,
+                "primaryFit": "cover",
+                "secondaryFit": "cover",
+                "secondaryVolume": 0.0,
+                "matchMode": "sequential",
+                "clips": [
+                    {"id": "b1", "kind": "upload", "mediaType": "image", "filePath": "bottom.png"}
+                ]
+            },
+            "atSec": 0.2,
+            "outPath": ".frames/two-custom.jpg",
+            "aspectRatio": "9:16",
+            "captions": false
+        });
+        let frame2: FrameRequest = serde_json::from_value(two_payload).unwrap();
+        let res2 = pipeline.run_frame(&frame2, &cancel).await.unwrap();
+        let img2 = image::open(dir.path().join(res2.file)).unwrap();
+        let px2 = |y| img2.get_pixel(540, y).0;
+        assert!(px2(300)[0] > 200 && px2(300)[1] > 200 && px2(300)[2] > 200, "top white: {:?}", px2(300));
+        // y=700 would be top under 50:50; now under 30:70 (seam=576) it must be bottom blue!
+        assert!(px2(700)[2] > 200 && px2(700)[0] < 40, "bottom blue at y=700: {:?}", px2(700));
     }
 }

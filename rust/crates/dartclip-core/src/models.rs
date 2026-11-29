@@ -161,6 +161,10 @@ pub struct SplitScreenConfig {
     pub layout: Option<String>,
     pub enabled: bool,
     pub ratio: SplitScreenRatio,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_pct: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bottom_pct: Option<u8>,
     pub swap: bool,
     pub primary_fit: SplitPanelFit,
     pub secondary_fit: SplitPanelFit,

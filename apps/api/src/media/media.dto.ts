@@ -1,9 +1,13 @@
 import { Transform, Type } from 'class-transformer';
 import {
-  ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsNotEmpty, IsNumber, IsObject,
+  ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsNotEmpty, IsNumber, IsObject,
   IsOptional, IsString, IsUrl, Max, MaxLength, Min, ValidateIf, ValidateNested,
 } from 'class-validator';
-import { MEDIA_SOURCE_KINDS, MEDIA_TYPES, MEDIA_UPLOAD_MAX_DURATION_SEC, SPLIT_MATCH_MODES, SPLIT_PANEL_FITS, SPLIT_SCREEN_MAX_CLIPS, SPLIT_SCREEN_RATIOS } from '@clipper/shared';
+import {
+  MEDIA_SOURCE_KINDS, MEDIA_TYPES, MEDIA_UPLOAD_MAX_DURATION_SEC, SPLIT_MATCH_MODES, SPLIT_PANEL_FITS,
+  SPLIT_SCREEN_MAX_CLIPS, SPLIT_SCREEN_RATIOS, SPLIT_THREE_PANEL_MAX_SIDE_PCT, SPLIT_THREE_PANEL_MIN_SIDE_PCT,
+  SPLIT_TWO_PANEL_MAX_PCT,
+} from '@clipper/shared';
 import type { GenerateImageJobData, MediaSourceKind, MediaType, SplitMatchMode, SplitPanelFit, SplitScreenRatio, SplitScreenSegment } from '@clipper/shared';
 
 const trim = ({ value }: { value: unknown }) => typeof value === 'string' ? value.trim() : value;
@@ -133,6 +137,18 @@ export class SplitScreenDto {
   @ValidateIf((config: SplitScreenDto) => config.enabled)
   @IsIn(SPLIT_SCREEN_RATIOS)
   ratio: SplitScreenRatio;
+
+  @IsOptional()
+  @IsInt()
+  @Min(SPLIT_THREE_PANEL_MIN_SIDE_PCT)
+  @Max(SPLIT_TWO_PANEL_MAX_PCT)
+  topPct?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(SPLIT_THREE_PANEL_MIN_SIDE_PCT)
+  @Max(SPLIT_THREE_PANEL_MAX_SIDE_PCT)
+  bottomPct?: number;
 
   @ValidateIf((config: SplitScreenDto) => config.enabled)
   @IsBoolean()

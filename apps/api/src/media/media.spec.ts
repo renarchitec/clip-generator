@@ -326,3 +326,61 @@ test('previews expose resolved options and worker summaries; frames enqueue reso
   assert.deepEqual(data.primarySource, response.primarySource);
   assert.deepEqual(data.splitScreen, response.splitScreen);
 });
+
+test('split-screen custom proportions validate bounds for two-panel and three-panel layouts', async () => {
+  const imageAsset = { id: 'img1', userId, name: 'Banner.png', mimeType: 'image/png', filePath: 'media/owner/img1.png', durationSec: 0 };
+  const imageAsset2 = { id: 'img2', userId, name: 'Footer.png', mimeType: 'image/png', filePath: 'media/owner/img2.png', durationSec: 0 };
+  const clipRow = { id: 'clip', title: 'Clip', filePath: 'job/clip.mp4', startSec: 20, endSec: 32, transcript: 'Transcript' };
+  const prisma = {
+    mediaAsset: {
+      findFirst: async ({ where }: { where: { id: string; userId: string } }) =>
+        where.userId !== userId ? null : [imageAsset, imageAsset2].find((a) => a.id === where.id) ?? null,
+    },
+    clip: {
+      findFirst: async ({ where }: { where: { id: string; deletedAt: null; job: { userId: string } } }) =>
+        where.id === clipRow.id && where.deletedAt === null && where.job.userId === userId ? clipRow : null,
+    },
+  };
+  const media = new MediaService(...[prisma, {}] as unknown as ConstructorParameters<typeof MediaService>);
+  const resolver = new MediaResolverService(...[prisma, media] as unknown as ConstructorParameters<typeof MediaResolverService>);
+
+  // Two-panel valid custom topPct
+  const twoCustom = await resolver.resolveSplitScreen(userId, { ...split, topPct: 35 }, opts);
+  assert.equal(twoCustom?.topPct, 35);
+  assert.equal(twoCustom?.bottomPct, undefined);
+
+  // Two-panel invalid topPct
+  for (const badTop of [19, 81, 35.5]) {
+    await assert.rejects(resolver.resolveSplitScreen(userId, { ...split, topPct: badTop }, opts), BadRequestException);
+  }
+
+  // Three-panel valid custom topPct/bottomPct
+  const threeClips = [
+    { id: 'panel-top', kind: 'upload' as const, mediaType: 'image' as const, mediaId: 'img1' },
+    { id: 'panel-bottom', kind: 'upload' as const, mediaType: 'image' as const, mediaId: 'img2' },
+  ];
+  const threeBase = { ...split, layout: 'three_panel' as const, clips: threeClips };
+  const threeCustom = await resolver.resolveSplitScreen(userId, { ...threeBase, topPct: 15, bottomPct: 35 }, opts);
+  assert.equal(threeCustom?.topPct, 15);
+  assert.equal(threeCustom?.bottomPct, 35);
+
+  // Three-panel invalid bounds (side out of 10..60 or center < 20%)
+  for (const bad of [{ topPct: 9, bottomPct: 25 }, { topPct: 61, bottomPct: 10 }, { topPct: 45, bottomPct: 40 }]) {
+    await assert.rejects(resolver.resolveSplitScreen(userId, { ...threeBase, ...bad }, opts), BadRequestException);
+  }
+
+  // DTO validation preserves valid custom proportions and rejects out-of-range values
+  const dto = await pipe.transform(
+    { mode: 'manual', primarySource: primary, splitScreen: { ...threeBase, topPct: 20, bottomPct: 30 }, ranges: [{ start: 0, end: 5 }] },
+    { type: 'body', metatype: CreateJobDto },
+  );
+  assert.equal(dto.splitScreen?.topPct, 20);
+  assert.equal(dto.splitScreen?.bottomPct, 30);
+  await assert.rejects(
+    pipe.transform(
+      { mode: 'manual', primarySource: primary, splitScreen: { ...threeBase, topPct: 5, bottomPct: 30 }, ranges: [{ start: 0, end: 5 }] },
+      { type: 'body', metatype: CreateJobDto },
+    ),
+    BadRequestException,
+  );
+});

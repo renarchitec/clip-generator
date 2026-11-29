@@ -1,4 +1,11 @@
-import { splitScreenRatioTopFraction, type SplitPanelFit, type SplitScreenConfig, type SplitScreenRatio } from "./split-screen.ts"
+import {
+  formatSplitProportions,
+  resolveThreePanelPcts,
+  resolveTwoPanelPcts,
+  type SplitPanelFit,
+  type SplitScreenConfig,
+  type SplitScreenRatio,
+} from "./split-screen.ts"
 
 export type WorkspaceAspectRatio = "9:16" | "1:1" | "16:9"
 export type WorkspaceReframe = "center_crop" | "face_tracking" | "blurred_fill" | "black_bars"
@@ -27,6 +34,10 @@ export type WorkspaceLayoutSpec = {
   aspectRatio: WorkspaceAspectRatio
   /** Fraction of output frame height occupied by the top panel (for stacked multi-panel layouts). */
   topFraction?: number
+  topPct?: number
+  middlePct?: number
+  bottomPct?: number
+  proportionLabel?: string
   swap?: boolean
   ratio?: SplitScreenRatio
   primaryFit?: SplitPanelFit
@@ -54,17 +65,26 @@ export function resolveWorkspaceLayout(input: WorkspaceLayoutInput): WorkspaceLa
 
   if (aspectRatio === "9:16" && splitScreen.enabled) {
     if (splitScreen.layout === "three_panel") {
+      const { topPct, middlePct, bottomPct } = resolveThreePanelPcts(splitScreen)
       return {
         kind: "three_panel",
         aspectRatio,
-        topFraction: 0.25,
+        topFraction: topPct / 100,
+        topPct,
+        middlePct,
+        bottomPct,
+        proportionLabel: formatSplitProportions(splitScreen),
         clipCount: splitScreen.clips.length,
       }
     }
+    const { topPct, bottomPct } = resolveTwoPanelPcts(splitScreen)
     return {
       kind: "two_panel",
       aspectRatio,
-      topFraction: splitScreenRatioTopFraction(splitScreen.ratio),
+      topFraction: topPct / 100,
+      topPct,
+      bottomPct,
+      proportionLabel: formatSplitProportions(splitScreen),
       swap: splitScreen.swap,
       ratio: splitScreen.ratio,
       primaryFit: splitScreen.primaryFit,

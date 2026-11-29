@@ -16,9 +16,9 @@ export function useWorkspaceLayoutLabel(layout: WorkspaceLayoutSpec): string {
 
   switch (layout.kind) {
     case "three_panel":
-      return `${layout.aspectRatio} · ${st.threePanels}`
+      return `${layout.aspectRatio} · ${st.threePanels} · ${layout.proportionLabel ?? "25/50/25"}`
     case "two_panel":
-      return `${layout.aspectRatio} · ${st.twoPanels} · ${layout.ratio ?? "50:50"}`
+      return `${layout.aspectRatio} · ${st.twoPanels} · ${layout.proportionLabel ?? layout.ratio ?? "50:50"}`
     case "two_speakers":
       return `${layout.aspectRatio} · ${t.twoSpeakers}`
     case "facecam":
@@ -126,35 +126,44 @@ export function WorkspaceLayoutPreview({ layout, splitScreen }: Props) {
   if (layout.kind === "three_panel") {
     const topImage = panelImage(splitScreen, "top")
     const bottomImage = panelImage(splitScreen, "bottom")
+    const topPct = layout.topPct ?? 25
+    const bottomPct = layout.bottomPct ?? 25
+    const middlePct = layout.middlePct ?? Math.max(20, 100 - topPct - bottomPct)
     const renderImageSlot = (
       side: "top" | "bottom",
       image: ReturnType<typeof panelImage>,
       label: string,
-    ) => (
-      <div
-        className={`relative flex h-1/4 w-full items-center justify-center overflow-hidden bg-zinc-900/95 ${
-          side === "top" ? "border-b border-white/15" : "border-t border-white/15"
-        }`}
-      >
-        {image?.mediaId ? (
-          <>
-            <img
-              src={`/api/media/${encodeURIComponent(image.mediaId)}/file`}
-              alt={image.label || label}
-              className="size-full object-cover"
-            />
-            <span className="pointer-events-none absolute bottom-1 right-1.5 rounded bg-black/65 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200">
-              {label}
-            </span>
-          </>
-        ) : (
-          <div className="flex flex-col items-center gap-1 px-2 text-center">
-            <ImageIcon aria-hidden="true" className="size-3.5 text-zinc-400" />
-            <span className="text-[10px] font-medium text-zinc-300">{label}</span>
-          </div>
-        )}
-      </div>
-    )
+      pct: number,
+    ) => {
+      const compact = pct <= 16
+      return (
+        <div
+          style={{ height: `${pct}%` }}
+          className={`relative flex w-full items-center justify-center overflow-hidden bg-zinc-900/95 ${
+            side === "top" ? "border-b border-white/15" : "border-t border-white/15"
+          }`}
+        >
+          {image?.mediaId ? (
+            <>
+              <img
+                src={`/api/media/${encodeURIComponent(image.mediaId)}/file`}
+                alt={image.label || label}
+                className="size-full object-cover"
+              />
+              <span className="pointer-events-none absolute bottom-1 right-1.5 rounded bg-black/65 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200">
+                {label} · {pct}%
+              </span>
+            </>
+          ) : (
+            <div className={`flex items-center px-2 text-center ${compact ? "flex-row gap-1.5" : "flex-col gap-0.5"}`}>
+              <ImageIcon aria-hidden="true" className="size-3.5 shrink-0 text-zinc-400" />
+              <span className="text-[10px] font-medium text-zinc-300">{label}</span>
+              <span className="font-mono text-[9px] text-zinc-400">{pct}%</span>
+            </div>
+          )}
+        </div>
+      )
+    }
 
     return (
       <div
@@ -162,8 +171,11 @@ export function WorkspaceLayoutPreview({ layout, splitScreen }: Props) {
         data-layout-kind="three_panel"
         className="absolute inset-0 flex flex-col bg-zinc-950 select-none"
       >
-        {renderImageSlot("top", topImage, st.topImage)}
-        <div className="relative flex h-1/2 w-full flex-col items-center justify-start overflow-hidden bg-[linear-gradient(160deg,#27272a_0%,#141418_100%)] px-3 pt-4 text-center">
+        {renderImageSlot("top", topImage, st.topImage, topPct)}
+        <div
+          style={{ height: `${middlePct}%` }}
+          className="relative flex w-full flex-col items-center justify-start overflow-hidden bg-[linear-gradient(160deg,#27272a_0%,#141418_100%)] px-3 pt-3.5 text-center"
+        >
           <div
             aria-hidden="true"
             className="pointer-events-none absolute inset-x-0 top-0 h-5 bg-gradient-to-b from-black/60 to-transparent"
@@ -174,23 +186,23 @@ export function WorkspaceLayoutPreview({ layout, splitScreen }: Props) {
           />
           <CornerBrackets className="inset-3 opacity-60" />
           <span className="text-[11px] font-semibold text-zinc-100">{st.mainVideo}</span>
-          <span className="mt-0.5 font-mono text-[9px] text-zinc-400">50%</span>
+          <span className="mt-0.5 font-mono text-[9px] text-zinc-400">{middlePct}%</span>
         </div>
-        {renderImageSlot("bottom", bottomImage, st.bottomImage)}
+        {renderImageSlot("bottom", bottomImage, st.bottomImage, bottomPct)}
       </div>
     )
   }
 
   if (layout.kind === "two_panel") {
-    const topPct = (layout.topFraction ?? 0.5) * 100
-    const bottomPct = 100 - topPct
+    const topPct = layout.topPct ?? Math.round((layout.topFraction ?? 0.5) * 100)
+    const bottomPct = layout.bottomPct ?? 100 - topPct
     const firstBrollImage = splitScreen.clips.find(
       (clip) => clip.mediaType === "image" && clip.mediaId,
     )
-    const brollMeta =
+    const brollMeta = (pct: number) =>
       splitScreen.clips.length > 0
-        ? `${splitScreen.clips.length}`
-        : undefined
+        ? `${pct}% · ${splitScreen.clips.length}`
+        : `${pct}%`
     const topIsBroll = Boolean(layout.swap)
 
     return (
@@ -202,7 +214,7 @@ export function WorkspaceLayoutPreview({ layout, splitScreen }: Props) {
         <div className="relative w-full" style={{ height: `${topPct}%` }}>
           <TwoPanelSlot
             title={topIsBroll ? st.broll : st.mainVideo}
-            meta={topIsBroll ? brollMeta : `${Math.round(topPct)}%`}
+            meta={topIsBroll ? brollMeta(topPct) : `${topPct}%`}
             fit={topIsBroll ? layout.secondaryFit : layout.primaryFit}
             emphasize={!topIsBroll}
             imageMediaId={topIsBroll ? firstBrollImage?.mediaId : undefined}
@@ -216,7 +228,7 @@ export function WorkspaceLayoutPreview({ layout, splitScreen }: Props) {
         <div className="relative w-full flex-1" style={{ height: `${bottomPct}%` }}>
           <TwoPanelSlot
             title={topIsBroll ? st.mainVideo : st.broll}
-            meta={topIsBroll ? `${Math.round(bottomPct)}%` : brollMeta}
+            meta={topIsBroll ? `${bottomPct}%` : brollMeta(bottomPct)}
             fit={topIsBroll ? layout.primaryFit : layout.secondaryFit}
             emphasize={topIsBroll}
             imageMediaId={!topIsBroll ? firstBrollImage?.mediaId : undefined}
