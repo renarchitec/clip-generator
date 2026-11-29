@@ -7,9 +7,9 @@ export type Device = 'Mobile' | 'Desktop'
 type PlatformKey = 'tiktok' | 'instagram' | 'youtube'
 
 const meta: Record<Platform, { key: PlatformKey; brand: string; handle: string; sound: string; tab: string }> = {
-  TikTok: { key: 'tiktok', brand: 'TikTok', handle: '@draftclip', sound: 'Original sound · DraftClip', tab: 'For You' },
-  'Instagram Reels': { key: 'instagram', brand: 'Instagram', handle: 'draftclip.studio', sound: 'Original audio · DraftClip', tab: 'Reels' },
-  'YouTube Shorts': { key: 'youtube', brand: 'YouTube', handle: '@draftclip', sound: 'DraftClip · Original audio', tab: 'Shorts' },
+  TikTok: { key: 'tiktok', brand: 'TikTok', handle: '@dartclip', sound: 'Original sound · DraftClip', tab: 'For You' },
+  'Instagram Reels': { key: 'instagram', brand: 'Instagram', handle: 'dartclip.studio', sound: 'Original audio · DraftClip', tab: 'Reels' },
+  'YouTube Shorts': { key: 'youtube', brand: 'YouTube', handle: '@dartclip', sound: 'DraftClip · Original audio', tab: 'Shorts' },
 }
 
 function TikTokLogo({ className = 'size-5' }: { className?: string }) {
@@ -128,7 +128,7 @@ function TikTokWeb({ stage }: { stage: ReactNode }) {
     <div className="grid min-h-0 min-w-0 place-items-center overflow-hidden">{stage}</div>
     <aside aria-hidden="true" className="hidden min-h-0 border-l border-white/10 px-3 py-4 text-[11px] sm:block">
       <div className="mb-3 font-semibold">Suggested creators</div>
-      {['@draftclip', '@hooklab', '@shortstudio'].map((name, index) => <div key={name} data-tiktok-suggestion className="mb-3 flex items-center gap-2">
+      {['@dartclip', '@hooklab', '@shortstudio'].map((name, index) => <div key={name} data-tiktok-suggestion className="mb-3 flex items-center gap-2">
         <span className={`size-7 rounded-full ${['bg-cyan-300/70', 'bg-fuchsia-400/70', 'bg-amber-300/70'][index]}`}/>
         <span className="min-w-0 flex-1 truncate text-white/80">{name}</span>
         <span className="rounded bg-[#fe2c55] px-1.5 py-0.5 text-[9px] font-semibold">Follow</span>
@@ -150,7 +150,7 @@ function ReelsWeb({ stage }: { stage: ReactNode }) {
         <div className="grid min-h-0 min-w-0 place-items-center overflow-hidden">{stage}</div>
         <div aria-hidden="true" className="hidden grid-cols-2 content-start gap-1.5 sm:grid">
           {['from-orange-400/70 to-fuchsia-700/70', 'from-fuchsia-500/60 to-purple-800/70', 'from-amber-300/60 to-rose-600/60', 'from-violet-500/60 to-sky-700/70'].map((gradient, index) => <div key={gradient} data-reel-tile className={`relative aspect-[9/16] rounded-md bg-gradient-to-br ${gradient}`}>
-            <span className="absolute inset-x-1 bottom-1 text-[8px] font-medium text-white/85">{index % 2 ? '@hooklab' : '@draftclip'}</span>
+            <span className="absolute inset-x-1 bottom-1 text-[8px] font-medium text-white/85">{index % 2 ? '@hooklab' : '@dartclip'}</span>
           </div>)}
         </div>
       </div>
@@ -174,7 +174,7 @@ function ShortsWeb({ stage }: { stage: ReactNode }) {
         <div className="grid min-h-0 min-w-0 place-items-center overflow-hidden">{stage}</div>
         <div aria-hidden="true" className="hidden flex-col gap-2 sm:flex">
           <span className="text-[10px] font-semibold">Up next</span>
-          {['8.2K views · @hooklab', '31K views · @draftclip', '4.7K views · @shortstudio'].map((label) => <div key={label} className="flex gap-2">
+          {['8.2K views · @hooklab', '31K views · @dartclip', '4.7K views · @shortstudio'].map((label) => <div key={label} className="flex gap-2">
             <div className="h-20 w-12 shrink-0 rounded bg-gradient-to-br from-[#ff0033]/70 to-purple-900/70"/>
             <span className="pt-1 text-[9px] leading-3 text-white/65">{label}</span>
           </div>)}
