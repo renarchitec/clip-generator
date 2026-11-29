@@ -24,6 +24,8 @@
   "editBroll": "Edit B-roll",
   "chooseBroll": "Choose B-roll",
   "switchLayout": "Switch layout",
+  "showSourceVideo": "Show source video",
+  "hideSourceVideo": "Hide source video",
   "noImageSelected": "No image chosen",
   "speakerTop": "Speaker 1",
   "speakerBottom": "Speaker 2",

@@ -10,7 +10,7 @@ import {resolveWorkspaceLayout} from "@/lib/workspace-layout"
 import { createFileRoute, Link, redirect, useNavigate, useSearch } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useForm } from "@tanstack/react-form"
-import { ArrowDown, ArrowUp, ArrowUpRight, AudioLines, CalendarClock, Captions, ChevronDown, CircleAlert, Image as ImageIcon, LayoutPanelTop, ListChecks, LoaderCircle, Lock, PanelTop, Play, Plus, Radio, Scan, Sparkles, Subtitles, Users, Video, X } from "lucide-react"
+import { ArrowDown, ArrowUp, ArrowUpRight, AudioLines, CalendarClock, Captions, ChevronDown, CircleAlert, Eye, EyeOff, Image as ImageIcon, LayoutPanelTop, ListChecks, LoaderCircle, Lock, PanelTop, Play, Plus, Radio, Scan, Sparkles, Subtitles, Users, Video, X } from "lucide-react"
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { toast } from "sonner"
 import { Alert, AlertDescription } from "@/components/ui/alert"
@@ -177,6 +177,7 @@ function Dashboard() {
   const [monitorView, setMonitorView] = useState<"video" | "frame">("video")
   const [showSafeZone, setShowSafeZone] = useState(false)
   const [showHookPreview, setShowHookPreview] = useState(false)
+  const [showSourceVideo, setShowSourceVideo] = useState(true)
   const [hookPreviewText, setHookPreviewText] = useState("")
   const [error, setError] = useState("")
   /** True while a new job must not be started (see `blockingJob` below). Read inside submit handlers. */
@@ -729,6 +730,30 @@ function Dashboard() {
         <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-border px-4 py-1.5 text-sm text-muted-foreground sm:py-0">
           <span className="min-w-0 flex-[1_1_100%] truncate sm:flex-[1_1_8rem]">{primarySource.label || (formValues.url.trim() ? sourceLabel(formValues.url.trim()) : t.noSource)}</span>
           <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5 sm:gap-2">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  data-testid="toggle-source-video"
+                  variant={showSourceVideo ? "secondary" : "outline"}
+                  size="sm"
+                  aria-pressed={showSourceVideo}
+                  aria-label={showSourceVideo ? st.hideSourceVideo : st.showSourceVideo}
+                  onClick={() => setShowSourceVideo((value) => !value)}
+                  className="min-h-9 gap-1.5 px-2 text-xs sm:min-h-8 sm:px-2.5"
+                >
+                  {showSourceVideo ? (
+                    <Eye aria-hidden="true" className="hidden size-3.5 sm:block" />
+                  ) : (
+                    <EyeOff aria-hidden="true" className="hidden size-3.5 sm:block" />
+                  )}
+                  {st.sourceVideo}
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">
+                {showSourceVideo ? st.hideSourceVideo : st.showSourceVideo}
+              </TooltipContent>
+            </Tooltip>
             {hookBanner && (
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -838,41 +863,55 @@ function Dashboard() {
           {frameError && <Alert variant="destructive" className="mt-2 px-2.5 py-1.5"><AlertDescription className="text-xs">{frameError}</AlertDescription></Alert>}
         </div>
         <div className="@container relative min-h-0 flex-1 overflow-y-auto bg-muted/35">
-          <div className={`grid min-h-full grid-cols-1 @[540px]:h-full ${stageColumnsClass}`}>
-            <div className="flex min-h-0 min-w-0 flex-col">
-              <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-card/40 px-4">
-                <span className="truncate text-xs font-medium text-muted-foreground">{st.sourceVideo}</span>
-                <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{st[primarySource.kind]}</span>
-              </div>
-              <div className="flex min-h-0 flex-1 items-center justify-center p-4 sm:p-5">
-                <div className={`relative aspect-video w-full max-w-[760px] overflow-hidden rounded-lg shadow-md ${videoSrc || embed ? "border border-border/80 bg-black" : "border border-border bg-[radial-gradient(ellipse_at_center,var(--monitor-empty-center),var(--monitor-empty-edge))]"}`}>
-                  {videoSrc ? (
-                    <video className="absolute inset-0 size-full object-contain" src={videoSrc} controls playsInline />
-                  ) : embed ? (
-                    <iframe
-                      key={embed.src}
-                      src={embed.src}
-                      title={embed.title}
-                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-                      allowFullScreen
-                      referrerPolicy="strict-origin-when-cross-origin"
-                      className="absolute inset-0 size-full border-0"
-                    />
-                  ) : (
-                    <div className="absolute inset-0 grid place-items-center">
-                      <div className="max-w-xs px-5 text-center">
-                        <span className="mx-auto mb-3 grid size-12 place-items-center rounded-xl border border-border bg-card text-primary shadow-xs">
-                          <Play aria-hidden="true" className="ml-0.5 size-5" />
-                        </span>
-                        <p className="font-display text-base font-medium text-foreground">{t.sourceStatement}</p>
-                        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{t.pasteToPreview}</p>
+          <div className={`grid min-h-full grid-cols-1 @[540px]:h-full ${showSourceVideo ? stageColumnsClass : ""}`}>
+            {showSourceVideo && (
+              <div data-testid="source-video-pane" className="flex min-h-0 min-w-0 flex-col">
+                <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-card/40 px-4">
+                  <span className="truncate text-xs font-medium text-muted-foreground">{st.sourceVideo}</span>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <span className="font-mono text-[10px] text-muted-foreground">{st[primarySource.kind]}</span>
+                    <button
+                      type="button"
+                      data-testid="hide-source-video-inline"
+                      title={st.hideSourceVideo}
+                      aria-label={st.hideSourceVideo}
+                      onClick={() => setShowSourceVideo(false)}
+                      className="grid size-6 place-items-center rounded text-muted-foreground outline-none transition-colors hover:bg-secondary hover:text-foreground focus-visible:ring-1 focus-visible:ring-accent"
+                    >
+                      <EyeOff aria-hidden="true" className="size-3.5" />
+                    </button>
+                  </div>
+                </div>
+                <div className="flex min-h-0 flex-1 items-center justify-center p-4 sm:p-5">
+                  <div className={`relative aspect-video w-full max-w-[760px] overflow-hidden rounded-lg shadow-md ${videoSrc || embed ? "border border-border/80 bg-black" : "border border-border bg-[radial-gradient(ellipse_at_center,var(--monitor-empty-center),var(--monitor-empty-edge))]"}`}>
+                    {videoSrc ? (
+                      <video className="absolute inset-0 size-full object-contain" src={videoSrc} controls playsInline />
+                    ) : embed ? (
+                      <iframe
+                        key={embed.src}
+                        src={embed.src}
+                        title={embed.title}
+                        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                        allowFullScreen
+                        referrerPolicy="strict-origin-when-cross-origin"
+                        className="absolute inset-0 size-full border-0"
+                      />
+                    ) : (
+                      <div className="absolute inset-0 grid place-items-center">
+                        <div className="max-w-xs px-5 text-center">
+                          <span className="mx-auto mb-3 grid size-12 place-items-center rounded-xl border border-border bg-card text-primary shadow-xs">
+                            <Play aria-hidden="true" className="ml-0.5 size-5" />
+                          </span>
+                          <p className="font-display text-base font-medium text-foreground">{t.sourceStatement}</p>
+                          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{t.pasteToPreview}</p>
+                        </div>
                       </div>
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </div>
               </div>
-            </div>
-            <div className="flex min-h-0 min-w-0 flex-col border-t border-border/70 bg-muted/65 dark:bg-zinc-950/55 @[540px]:border-l @[540px]:border-t-0">
+            )}
+            <div className={`flex min-h-0 min-w-0 flex-col bg-muted/65 dark:bg-zinc-950/55 ${showSourceVideo ? "border-t border-border/70 @[540px]:border-l @[540px]:border-t-0" : ""}`}>
               <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-card/40 px-3">
                 <span className="shrink-0 text-xs font-medium text-muted-foreground">{st.outputPreview}</span>
                 {monitorView === "frame" && activeFrame ? (
