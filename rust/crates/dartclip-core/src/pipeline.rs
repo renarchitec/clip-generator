@@ -2075,6 +2075,20 @@ impl Pipeline {
         template: HookTemplate,
         cancel: &CancellationToken,
     ) -> Result<()> {
+        let mut sidecar = clip.as_os_str().to_os_string();
+        sidecar.push(".hook.png");
+        let sidecar = PathBuf::from(sidecar);
+        // Retries can replace a clip without generating a new hook poster.
+        match fs::remove_file(&sidecar) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        // A requested cover path also indicates that the job has hooks enabled.
+        // The file itself may be missing if reframed cover extraction failed.
+        let Some(pre_reframed_cover) = pre_reframed_cover else {
+            return Ok(());
+        };
         let Some(text) = moment
             .hook_text
             .as_deref()
@@ -2084,14 +2098,15 @@ impl Pipeline {
         else {
             return Ok(());
         };
-        let dir = self.workdir("hook-")?;
-        let thumb = dir.path().join("hook.png");
+        let parent = clip.parent().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix(".hook-")
+            .tempdir_in(parent)?;
         let meta = tools::probe_media_cancel(&self.config.tools.ffprobe, clip, cancel).await?;
-        let pre_reframed_cover = pre_reframed_cover.filter(|&path| {
-            image::image_dimensions(path).is_ok_and(|dims| dims == (meta.width, meta.height))
-        });
-        let (cover, needs_focus) = if let Some(path) = pre_reframed_cover {
-            (path.to_owned(), false)
+        let (cover, needs_focus) = if image::image_dimensions(pre_reframed_cover)
+            .is_ok_and(|dims| dims == (meta.width, meta.height))
+        {
+            (pre_reframed_cover.to_owned(), false)
         } else {
             let cover = dir.path().join("cover.png");
             hook_thumbnail::cover_frame(
@@ -2108,9 +2123,9 @@ impl Pipeline {
         let faces = self.faces.clone();
         let fonts = self.config.font_dir.clone().unwrap_or_default();
         let text = text.to_owned();
-        let thumb2 = thumb.clone();
-        // The tempdir stays alive until the blocking task finishes.
-        let _dir = tokio::task::spawn_blocking(move || {
+        // Move the temporary directory into the blocking task so it lives through rendering.
+        let (thumb, _dir) = tokio::task::spawn_blocking(move || {
+            let thumb = dir.path().join("hook.png");
             let focus = if needs_focus {
                 faces.detect_cover_face_focus(&cover)
             } else {
@@ -2124,19 +2139,22 @@ impl Pipeline {
                 focus,
                 fonts,
                 template,
-                &thumb2,
+                &thumb,
             )?;
-            Ok::<_, anyhow::Error>(dir)
+            Ok::<_, anyhow::Error>((thumb, dir))
         })
         .await??;
+        check_cancel(cancel)?;
+        // Publish the complete PNG atomically, independent of the optional intro.
+        fs::rename(&thumb, &sidecar)?;
         let tmp = tempfile::Builder::new()
             .prefix(".intro-")
             .suffix(".mp4")
-            .tempfile_in(clip.parent().unwrap())?;
+            .tempfile_in(parent)?;
         hook_thumbnail::intro(
             &self.config.tools.ffmpeg,
             clip,
-            &thumb,
+            &sidecar,
             tmp.path(),
             meta,
             &self.config.video_encoder,
@@ -2587,13 +2605,23 @@ impl Pipeline {
             {
                 cached = Some(b);
             }
-            if let Some(cover) = cover_path {
-                let _ = self
-                    .add_hook(video, &window, &clip, Some(&cover), job.hook_template, cancel)
-                    .await;
-                let _ = fs::remove_file(cover);
-                check_cancel(cancel)?;
+            if let Err(e) = self
+                .add_hook(
+                    video,
+                    &window,
+                    &clip,
+                    cover_path.as_deref(),
+                    job.hook_template,
+                    cancel,
+                )
+                .await
+            {
+                log::warn!("hook intro dilewati karena error: {e:#}");
             }
+            if let Some(cover) = cover_path {
+                let _ = fs::remove_file(cover);
+            }
+            check_cancel(cancel)?;
             if let Some(outro) = &outro {
                 let _ = self.append_outro(&clip, outro, &clip, cancel).await;
                 check_cancel(cancel)?;
@@ -2718,6 +2746,116 @@ fn clean_frames(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_poster_survives_intro_failure_without_replacing_clip() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("clip-01.mp4");
+        let sidecar = dir.path().join("clip-01.mp4.hook.png");
+        let cover = dir.path().join("cover.png");
+        let ffprobe = dir.path().join("ffprobe");
+        fs::write(&clip, b"original clip").unwrap();
+        fs::write(&sidecar, b"stale poster").unwrap();
+        image::RgbImage::from_pixel(480, 270, image::Rgb([12, 90, 180]))
+            .save(&cover)
+            .unwrap();
+        fs::write(
+            &ffprobe,
+            r#"#!/bin/sh
+printf '%s\n' '{"streams":[{"codec_type":"video","width":480,"height":270,"duration":"2.0"}]}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&ffprobe, fs::Permissions::from_mode(0o755)).unwrap();
+        let pipeline = Pipeline::new(PipelineConfig::new(
+            ToolPaths {
+                ffmpeg: "/usr/bin/false".into(),
+                ffprobe,
+                ytdlp: PathBuf::new(),
+            },
+            dir.path(),
+        ));
+        let moment = Moment {
+            title: "Fallback title".into(),
+            hook_text: Some("  ".into()),
+            end: 2.,
+            ..Default::default()
+        };
+        let cancel = CancellationToken::new();
+        assert!(pipeline
+            .add_hook(
+                &clip,
+                &moment,
+                &clip,
+                Some(&cover),
+                HookTemplate::PaperCut,
+                &cancel
+            )
+            .await
+            .is_err());
+        assert_eq!(fs::read(&clip).unwrap(), b"original clip");
+        assert_eq!(
+            (480, 270),
+            image::open(&sidecar).unwrap().to_rgb8().dimensions()
+        );
+
+        // A retry whose reframed and source cover extraction both fail must not retain it.
+        fs::remove_file(&cover).unwrap();
+        assert!(pipeline
+            .add_hook(
+                &clip,
+                &moment,
+                &clip,
+                Some(&cover),
+                HookTemplate::PaperCut,
+                &cancel
+            )
+            .await
+            .is_err());
+        assert!(!sidecar.exists());
+    }
+
+    #[tokio::test]
+    async fn hook_poster_is_removed_when_disabled_or_missing_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("clip-01.mp4");
+        let sidecar = dir.path().join("clip-01.mp4.hook.png");
+        let cover = dir.path().join("cover.png");
+        let pipeline = Pipeline::new(PipelineConfig::new(
+            ToolPaths {
+                ffmpeg: PathBuf::new(),
+                ffprobe: PathBuf::new(),
+                ytdlp: PathBuf::new(),
+            },
+            dir.path(),
+        ));
+        let title_only = Moment {
+            title: "Disabled hook".into(),
+            ..Default::default()
+        };
+        for (moment, cover_path) in [
+            (&title_only, None),
+            (&Moment::default(), Some(cover.as_path())),
+        ] {
+            fs::write(&sidecar, b"stale poster").unwrap();
+            pipeline
+                .add_hook(
+                    &clip,
+                    moment,
+                    &clip,
+                    cover_path,
+                    HookTemplate::PaperCut,
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert!(!sidecar.exists());
+        }
+    }
+
     #[test]
     fn split_subtitles_default_to_the_seam_without_overriding_position() {
         let cues = [TranscriptCue {
