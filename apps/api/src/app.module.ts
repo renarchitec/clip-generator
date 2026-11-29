@@ -17,6 +17,7 @@ import { PublishModule } from './publish/publish.module';
 import { SocialModule } from './social/social.module';
 import { SystemModule } from './system/system.module';
 import { OutrosModule } from './outros/outros.module';
+import { TemplatesModule } from './templates/templates.module';
 import { WatermarksModule } from './watermarks/watermarks.module';
 
 @Module({
@@ -36,6 +37,7 @@ import { WatermarksModule } from './watermarks/watermarks.module';
     FramesModule,
     ClipsModule,
     BriefsModule,
+    TemplatesModule,
     SocialModule,
     PublishModule,
     SystemModule,

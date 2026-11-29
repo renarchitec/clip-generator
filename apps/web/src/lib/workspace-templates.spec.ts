@@ -1,0 +1,131 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import { DEFAULT_CAPTION_STYLE } from "./caption-style.ts"
+import {
+  areTemplateSettingsEqual,
+  buildTemplateSummaryChips,
+  resolveTemplateForWorkspace,
+  type WorkspaceTemplateSettings,
+} from "./workspace-templates.ts"
+
+const baseSettings: WorkspaceTemplateSettings = {
+  mode: "auto",
+  reviewFirst: true,
+  clipCount: 5,
+  targetDurationSec: 45,
+  maxSourceSec: 1800,
+  aspectRatio: "9:16",
+  reframe: "center_crop",
+  twoSpeakers: false,
+  facecam: true,
+  splitScreen: null,
+  captions: true,
+  captionStyle: { ...DEFAULT_CAPTION_STYLE },
+  captionLanguage: "id",
+  transcriptSource: "live_chat_stt",
+  hookBanner: true,
+  hookTemplate: "editorial",
+  normalizeAudio: true,
+  watermarks: [{ watermarkId: "wm-1", x: 0.5, y: 0.2, scale: 0.2, opacity: 0.85 }],
+  outroId: "outro-1",
+  customHashtags: ["gaming", "clips"],
+  description: "Cari momen clutch",
+}
+
+test("areTemplateSettingsEqual ignores benign normalization differences and detects real changes", () => {
+  const copy: WorkspaceTemplateSettings = {
+    ...baseSettings,
+    description: "  Cari momen clutch  ",
+    splitScreen: {
+      enabled: false,
+      ratio: "50:50",
+      swap: false,
+      primaryFit: "cover",
+      secondaryFit: "contain_blur",
+      secondaryVolume: 0,
+      matchMode: "auto",
+      clips: [],
+    },
+  }
+  assert.equal(areTemplateSettingsEqual(baseSettings, copy), true)
+
+  const changed: WorkspaceTemplateSettings = { ...baseSettings, targetDurationSec: 60 }
+  assert.equal(areTemplateSettingsEqual(baseSettings, changed), false)
+})
+
+test("resolveTemplateForWorkspace enforces demo limits and skips deleted assets gracefully", () => {
+  const result = resolveTemplateForWorkspace(
+    {
+      ...baseSettings,
+      reviewFirst: false,
+      clipCount: 8,
+      targetDurationSec: 120,
+      maxSourceSec: null,
+      watermarks: [
+        { watermarkId: "wm-1", x: 0.5, y: 0.5, scale: 0.2, opacity: 0.8 },
+        { watermarkId: "wm-missing", x: 0.2, y: 0.2, scale: 0.2, opacity: 0.8 },
+      ],
+      outroId: "outro-missing",
+    },
+    {
+      isDemo: true,
+      maxTargetDurationSec: 60,
+      maxCustomMinutes: 120,
+      watermarkIds: new Set(["wm-1"]),
+      outroIds: new Set(["outro-other"]),
+    },
+  )
+
+  assert.equal(result.settings.reviewFirst, true)
+  assert.equal(result.settings.clipCount, 3)
+  assert.equal(result.settings.targetDurationSec, 60)
+  assert.equal(result.settings.transcriptSource, "youtube")
+  assert.equal(result.maxSourceChoice, "7200")
+  assert.equal(result.skippedWatermarks, 1)
+  assert.equal(result.settings.watermarks.length, 1)
+  assert.equal(result.skippedOutro, true)
+  assert.equal(result.settings.outroId, null)
+})
+
+test("resolveTemplateForWorkspace handles custom scan minutes for non-preset durations", () => {
+  const result = resolveTemplateForWorkspace(
+    { ...baseSettings, maxSourceSec: 2700 },
+    { isDemo: false, maxTargetDurationSec: 180, maxCustomMinutes: 600 },
+  )
+  assert.equal(result.maxSourceChoice, "custom")
+  assert.equal(result.customMinutes, "45")
+})
+
+test("buildTemplateSummaryChips summarizes layout, mode, and active extras", () => {
+  const chips = buildTemplateSummaryChips(baseSettings, {
+    auto: "Auto",
+    manual: "Manual",
+    facecam: "Facecam",
+    twoSpeakers: "2 Speakers",
+    splitScreen: "Split",
+    captions: "Captions",
+    hook: "Hook",
+    watermark: "WM",
+    outro: "Outro",
+    brief: "Brief",
+    hashtags: "Hashtags",
+    reframe: {
+      center_crop: "Center",
+      face_tracking: "Active speaker",
+      blurred_fill: "Blurred",
+      black_bars: "Bars",
+    },
+  })
+
+  assert.deepEqual(chips, [
+    "9:16",
+    "Facecam",
+    "Auto · 45s",
+    "Captions",
+    "Hook",
+    "WM",
+    "Outro",
+    "#2",
+    "Brief",
+  ])
+})

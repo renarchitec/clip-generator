@@ -977,3 +977,55 @@ export interface AdminUsersResponse {
   page: number;
   limit: number;
 }
+
+export const WORKSPACE_TEMPLATE_NAME_MAX = 60;
+export const WORKSPACE_TEMPLATE_MAX_PER_USER = 30;
+
+export interface WorkspaceTemplateWatermarkChromaKey {
+  enabled: boolean;
+  color: string;
+  similarity: number;
+  blend: number;
+}
+
+export interface WorkspaceTemplateWatermark {
+  watermarkId: string;
+  x: number;
+  y: number;
+  scale: number;
+  opacity: number;
+  chromaKey?: WorkspaceTemplateWatermarkChromaKey | null;
+}
+
+export interface WorkspaceTemplateSettings {
+  mode: JobMode;
+  reviewFirst: boolean;
+  clipCount: number;
+  targetDurationSec: number;
+  maxSourceSec: number | null;
+  aspectRatio: AspectRatio;
+  reframe: ReframeMode;
+  twoSpeakers: boolean;
+  facecam: boolean;
+  splitScreen: SplitScreenConfig | null;
+  captions: boolean;
+  captionStyle: CaptionStyle | null;
+  captionLanguage: CaptionLanguage;
+  transcriptSource: TranscriptSource;
+  hookBanner: boolean;
+  hookTemplate: HookTemplate;
+  normalizeAudio: boolean;
+  watermarks: WorkspaceTemplateWatermark[];
+  outroId: string | null;
+  customHashtags: string[];
+  description: string;
+}
+
+export interface WorkspaceTemplateResponse {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  settings: WorkspaceTemplateSettings;
+  createdAt: string;
+  updatedAt: string;
+}

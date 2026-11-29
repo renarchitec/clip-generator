@@ -41,6 +41,8 @@ import { WatermarkMedia } from "@/components/watermark-media"
 import { ReviewPanel } from "@/components/review-panel"
 import { WatermarkOverlay } from "@/components/watermark-overlay"
 import { BriefHistoryMenu, briefHistoryKey } from "@/components/brief-history-menu"
+import { WorkspaceTemplatesMenu, useWorkspaceTemplates } from "@/components/workspace-templates"
+import { resolveTemplateForWorkspace, type WorkspaceTemplate, type WorkspaceTemplateSettings } from "@/lib/workspace-templates"
 import { OutroPreview, useOutroDefault, useOutroLibrary } from "@/components/outro-manager"
 import { formatOutroDuration } from "@/lib/outro"
 import {
@@ -483,6 +485,131 @@ function Dashboard() {
       onError: () => setWatermarkError(t.watermarkSaveFailed),
     })
   }
+  const workspaceTemplates = useWorkspaceTemplates()
+  const [activeTemplateId, setActiveTemplateId] = useState<string | null>(null)
+  const defaultTemplateApplied = useRef(false)
+  const currentTemplateSettings = useMemo<WorkspaceTemplateSettings>(() => {
+    const parsedMaxSource =
+      maxSourceChoice === "full"
+        ? null
+        : maxSourceChoice === "custom"
+          ? (/^\d+$/.test(formValues.customMinutes) ? Number(formValues.customMinutes) * 60 : null)
+          : Number(maxSourceChoice)
+    return {
+      mode,
+      reviewFirst,
+      clipCount: Number.isFinite(formValues.clipCount) ? formValues.clipCount : 3,
+      targetDurationSec: Number.isFinite(formValues.duration) ? formValues.duration : 45,
+      maxSourceSec: parsedMaxSource,
+      aspectRatio,
+      reframe,
+      twoSpeakers,
+      facecam,
+      splitScreen: aspectRatio === "9:16" && (splitScreen.enabled || splitScreen.clips.length > 0) ? splitScreen : null,
+      captions,
+      captionStyle: captions ? captionStyle : null,
+      captionLanguage,
+      transcriptSource,
+      hookBanner,
+      hookTemplate,
+      normalizeAudio,
+      watermarks: appliedWatermarkLayers.map(({ layer }) => stripLayerId(layer)),
+      outroId: chosenOutro?.id ?? null,
+      customHashtags: parsedCustomHashtags,
+      description,
+    }
+  }, [
+    mode,
+    reviewFirst,
+    formValues.clipCount,
+    formValues.duration,
+    formValues.customMinutes,
+    maxSourceChoice,
+    aspectRatio,
+    reframe,
+    twoSpeakers,
+    facecam,
+    splitScreen,
+    captions,
+    captionStyle,
+    captionLanguage,
+    transcriptSource,
+    hookBanner,
+    hookTemplate,
+    normalizeAudio,
+    appliedWatermarkLayers,
+    chosenOutro?.id,
+    parsedCustomHashtags,
+    description,
+  ])
+  const applyWorkspaceTemplate = (template: WorkspaceTemplate, opts?: { silent?: boolean }) => {
+    const watermarkIds = watermarks.isSuccess ? new Set(watermarks.data.map((item) => item.id)) : undefined
+    const outroIds = outros.isSuccess ? new Set(outros.data.map((item) => item.id)) : undefined
+    const resolved = resolveTemplateForWorkspace(template.settings, {
+      isDemo,
+      maxTargetDurationSec,
+      maxCustomMinutes,
+      watermarkIds,
+      outroIds,
+    })
+    const next = resolved.settings
+    setMode(next.mode)
+    setReviewFirst(next.reviewFirst)
+    if (!next.reviewFirst) {
+      setPreviewId(null)
+      setPreviewExpired(false)
+      initializedPreview.current = null
+      clearReviewDraft()
+    }
+    form.setFieldValue("clipCount", next.clipCount)
+    form.setFieldValue("duration", next.targetDurationSec)
+    setMaxSourceChoice(resolved.maxSourceChoice)
+    form.setFieldValue("customMinutes", resolved.customMinutes)
+    setAspectRatio(next.aspectRatio)
+    setReframe(next.reframe)
+    setTwoSpeakers(next.twoSpeakers)
+    setFacecam(next.facecam)
+    setSplit(resolved.splitScreen)
+    setCaptions(next.captions)
+    setCaptionStyle(next.captionStyle ? normalizeCaptionStyle(next.captionStyle) : { ...DEFAULT_CAPTION_STYLE })
+    setCaptionLanguage(next.captionLanguage)
+    setTranscriptSource(next.transcriptSource)
+    setHookBanner(next.hookBanner)
+    setHookTemplate(next.hookTemplate)
+    setNormalizeAudio(next.normalizeAudio)
+    watermarkPrefilled.current = true
+    const restoredLayers = next.watermarks.map((wm) => toWatermarkLayer(wm))
+    setWatermarkLayers(restoredLayers)
+    setSelectedLayerId(restoredLayers[0]?.layerId ?? null)
+    outroPrefilled.current = true
+    setOutroId(next.outroId)
+    setCustomHashtagsInput(formatCustomHashtagsInput(next.customHashtags))
+    setDescription(next.description)
+    setPreviousBrief(null)
+    setEnhanceError("")
+    setActiveTemplateId(template.id)
+    if (!opts?.silent) {
+      const skipped = resolved.skippedWatermarks + (resolved.skippedOutro ? 1 : 0)
+      if (skipped > 0) {
+        toast.success(
+          t.workspaceTemplateAppliedSkipped
+            .replace("{name}", template.name)
+            .replace("{skipped}", String(skipped)),
+        )
+      } else {
+        toast.success(t.workspaceTemplateApplied.replace("{name}", template.name))
+      }
+    }
+  }
+  useEffect(() => {
+    if (defaultTemplateApplied.current || from || draft) return
+    if (!workspaceTemplates.isSuccess) return
+    if (watermarks.isPending || outros.isPending) return
+    defaultTemplateApplied.current = true
+    const defaultTpl = workspaceTemplates.data.find((item) => item.isDefault)
+    if (!defaultTpl) return
+    applyWorkspaceTemplate(defaultTpl, { silent: true })
+  }, [workspaceTemplates.isSuccess, workspaceTemplates.data, watermarks.isPending, outros.isPending, from, draft])
   const jobs = useQuery({ queryKey: ["jobs"], queryFn: () => api<Job[]>("/jobs"), refetchInterval: 5000 })
   const selectedJob = useQuery({ queryKey: ["jobs", selectedJobId], queryFn: () => api<JobSnapshot>(`/jobs/${selectedJobId}`), enabled: !!selectedJobId, refetchInterval: (query) => query.state.data && ["done", "failed", "cancelled"].includes(query.state.data.status) ? false : 3000 })
   useEffect(() => {
@@ -996,7 +1123,7 @@ function Dashboard() {
           />
         </div>
       </section>
-      <aside className="relative min-h-0 min-w-0 overflow-hidden rounded-xl border border-border bg-card lg:col-start-2 lg:row-start-1 lg:flex lg:h-full lg:max-h-full lg:flex-col"><div className="shrink-0 border-b border-border px-4 py-3"><h3 className="font-display text-lg font-medium">{t.settings}</h3></div><div className="relative min-h-0 flex-1 overflow-y-auto px-4 py-4"><div className="relative space-y-4">
+      <aside className="relative min-h-0 min-w-0 overflow-hidden rounded-xl border border-border bg-card lg:col-start-2 lg:row-start-1 lg:flex lg:h-full lg:max-h-full lg:flex-col"><div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-3"><h3 className="font-display text-lg font-medium">{t.settings}</h3><WorkspaceTemplatesMenu currentSettings={currentTemplateSettings} activeTemplateId={activeTemplateId} onApply={(template) => applyWorkspaceTemplate(template)} onActiveTemplateChange={setActiveTemplateId} /></div><div className="relative min-h-0 flex-1 overflow-y-auto px-4 py-4"><div className="relative space-y-4">
           {aspectRatio==='9:16'&&<SplitScreenPanel selectImage={(side,id,name)=>setSplit(current=>setPanelImage(current,side,id,name))} targetDurationSec={formValues.duration} value={splitScreen} summaries={preview.data?.brollSummaries} onChange={next=>{if(next.enabled){setFacecam(false);setTwoSpeakers(false)}setSplit(next)}}/>}
           <Field><FieldLabel>{t.creationMode}</FieldLabel><div className="grid grid-cols-2 gap-1 rounded-md bg-secondary p-1" role="group" aria-label={t.creationMode}><button type="button" className={`inline-flex h-10 items-center justify-center rounded-sm text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring ${mode === "auto" ? "bg-accent text-accent-foreground" : "text-foreground hover:bg-background/60"}`} aria-pressed={mode === "auto"} onClick={() => setMode("auto")}>{t.autoMode}</button><button type="button" className={`inline-flex h-10 items-center justify-center rounded-sm text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring ${mode === "manual" ? "bg-accent text-accent-foreground" : "text-foreground hover:bg-background/60"}`} aria-pressed={mode === "manual"} onClick={() => setMode("manual")}>{t.manualMode}</button></div></Field>
           {mode === "auto" && <Field><FieldLabel htmlFor="source-duration-select">{t.videoDurationScan}</FieldLabel><Select value={maxSourceChoice} onValueChange={setMaxSourceChoice}><SelectTrigger id="source-duration-select" className="h-11 w-full rounded-md"><SelectValue /></SelectTrigger><SelectContent>{!isDemo && <SelectItem value="full">{t.fullVideo}</SelectItem>}<SelectItem value="600">{t.tenMinutes}</SelectItem><SelectItem value="1200">{t.twentyMinutes}</SelectItem><SelectItem value="1800">{t.thirtyMinutes}</SelectItem><SelectItem value="3600">{t.sixtyMinutes}</SelectItem><SelectItem value="5400">{t.ninetyMinutes}</SelectItem><SelectItem value="7200">{t.twoHours}</SelectItem><SelectItem value="custom">{t.customDuration}</SelectItem></SelectContent></Select><FieldDescription>{isDemo ? t.demoScanHint : t.scanDurationHint}</FieldDescription>{maxSourceChoice === "custom" && <Field className="mt-3"><FieldLabel htmlFor="custom-source-minutes">{t.customMinutesLabel}</FieldLabel><Input id="custom-source-minutes" type="number" min={1} max={maxCustomMinutes} step={1} inputMode="numeric" value={formValues.customMinutes} aria-invalid={!validCustomMinutes} onChange={(event) => form.setFieldValue("customMinutes", event.target.value)} required className="h-11 rounded-md tabular-nums" />{!validCustomMinutes && <FieldDescription className="text-destructive">{isDemo ? t.demoScanHint : t.customMinutesInvalid}</FieldDescription>}</Field>}</Field>}
