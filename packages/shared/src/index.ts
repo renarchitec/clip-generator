@@ -302,6 +302,7 @@ export interface SplitScreenSegment {
 }
 
 export interface SplitScreenConfig {
+  layout?: 'three_panel';
   enabled: boolean;
   ratio: SplitScreenRatio;
   swap: boolean;

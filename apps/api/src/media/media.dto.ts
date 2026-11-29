@@ -123,6 +123,10 @@ export class SplitScreenClipDto extends PrimaryMediaSourceDto {
 }
 
 export class SplitScreenDto {
+  @IsOptional()
+  @IsIn(['three_panel'])
+  layout?: 'three_panel';
+
   @IsBoolean()
   enabled: boolean;
 

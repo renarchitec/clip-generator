@@ -264,7 +264,11 @@ Semua endpoint berawalan `/api`. Sesi diautentikasi lewat cookie `clipper_sessio
 - **YuNet:** Worker Rust memakai deteksi wajah YuNet untuk mode berbasis wajah, termasuk `face_tracking`.
 - **ffmpeg:** Rendering video potret H.264 (`yuv420p`), audio AAC, dan pembakaran takarir ASS kata per kata.
 
-## 13. Glosarium
+## 13. Layout Tiga Panel
+
+Layout tiga panel adalah opsi tambahan pada mode potret 9:16: video utama berada di tengah, dengan gambar atas dan gambar bawah yang diunggah terpisah. Tiap panel gambar mengisi 25% tinggi kanvas dengan crop tengah, sementara video utama mengisi 50% di antaranya. Gradasi gelap memudar ke dalam pada tepi atas dan bawah video utama, terlihat sama di pratinjau dan video hasil ekspor. Audio yang dipakai hanya audio video utama; layout split screen lama tetap tidak berubah bila opsi ini tidak dipilih.
+
+## 14. Glosarium
 
 | Istilah | Arti |
 | --- | --- |

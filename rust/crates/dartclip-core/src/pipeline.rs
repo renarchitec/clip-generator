@@ -497,12 +497,19 @@ impl Pipeline {
         let portrait = options.aspect_ratio == AspectRatio::Portrait;
         let landscape = options.aspect_ratio == AspectRatio::Landscape;
         let split = options.split_screen.as_deref().filter(|_| portrait);
+        let panels = split.filter(|s| s.config.three_panel()).map(|s| {
+            [
+                &s.clips[&s.config.clips[0].id].path,
+                &s.clips[&s.config.clips[1].id].path,
+            ]
+        });
         let duration = if split.is_some() {
             moment.end - moment.start
         } else {
             (moment.end - moment.start).max(0.5)
         };
         let layout = split
+            .filter(|_| panels.is_none())
             .map(|split| split_screen::split_panel_dims(split.config.ratio, split.config.swap));
         let style = subtitles::with_split_seam(
             options.caption_style.as_ref(),
@@ -578,6 +585,7 @@ impl Pipeline {
                             segment.source_start_sec.unwrap_or(0.),
                             clip.is_image,
                         ),
+                        None,
                         &split.config,
                         None,
                         dest,
@@ -592,6 +600,19 @@ impl Pipeline {
                 }
             }
             broll = Some((path, vol));
+        }
+        if let (Some(dest), Some(paths), Some(split)) = (hook_cover, panels, split) {
+            split_screen::extract_split_cover_frame(
+                &self.config.tools.ffmpeg,
+                (&video, moment.start),
+                (paths[0], 0., true),
+                Some(paths[1]),
+                &split.config,
+                None,
+                dest,
+                cancel,
+            )
+            .await?;
         }
         let require_facecam = split.is_none() && portrait && options.facecam && !two;
         let faces = self.faces.clone();
@@ -630,7 +651,11 @@ impl Pipeline {
         })
         .await?;
         let reframe_graph = |subtitle| {
-            if let (Some(split), Some(layout)) = (split, layout) {
+            if panels.is_some() {
+                let (graph, base) =
+                    add_subtitles(split_screen::three_panel_graph(), "[stacked]", subtitle);
+                (graph, base, None)
+            } else if let (Some(split), Some(layout)) = (split, layout) {
                 let graph = vec![
                     "[0:v:0]setpts=PTS-STARTPTS,fps=30[src]".into(),
                     split_screen::fit_panel_filter(
@@ -743,6 +768,11 @@ impl Pipeline {
                     "-i",
                 ])
                 .arg(&video);
+            if let Some(paths) = panels {
+                for path in paths {
+                    cmd.args(["-loop", "1", "-framerate", "30", "-i"]).arg(path);
+                }
+            }
             if let Some((path, _)) = &broll {
                 cmd.arg("-i").arg(path);
             }
@@ -753,7 +783,13 @@ impl Pipeline {
                     &base,
                     w,
                     &layers,
-                    if broll.is_some() { 2 } else { 1 },
+                    if panels.is_some() {
+                        3
+                    } else if broll.is_some() {
+                        2
+                    } else {
+                        1
+                    },
                 )
             } else {
                 (graph.clone(), base.clone())
@@ -1004,6 +1040,11 @@ impl Pipeline {
         let Some(config) = config.filter(|c| c.is_active()) else {
             return Ok(None);
         };
+        if config.three_panel()
+            && (config.clips.len() != 2 || config.clips.iter().any(|c| !c.is_image()))
+        {
+            bail!("three-panel layout requires two images");
+        }
         let sources = split_screen::prepare_broll_sources(
             self,
             config,
@@ -1153,13 +1194,36 @@ impl Pipeline {
         fs::create_dir_all(&self.config.clips_dir)?;
         let root = self.config.clips_dir.canonicalize()?;
         let dest = destination_in(&root, &relative)?;
-        let (bytes, mime_type) = tokio::select! {
+        let (mut bytes, mut mime_type) = tokio::select! {
             biased;
             _ = cancel.cancelled() => bail!("job cancelled"),
             res = llm.generate_image(&request.prompt, request.aspect_ratio.as_deref()) => res?,
         };
-        let decoded = image::load_from_memory(&bytes)
-            .context("Gambar AI tidak dapat dibaca")?;
+        let decoded = image::load_from_memory(&bytes).context("Gambar AI tidak dapat dibaca")?;
+        let mut decoded = decoded;
+        if bytes.len() >= 2 * 1024 * 1024 {
+            loop {
+                bytes.clear();
+                if decoded.color().has_alpha() {
+                    decoded.write_to(
+                        &mut std::io::Cursor::new(&mut bytes),
+                        image::ImageFormat::Png,
+                    )?;
+                    mime_type = "image/png".into();
+                } else {
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 86)
+                        .encode_image(&decoded)?;
+                    mime_type = "image/jpeg".into();
+                }
+                if bytes.len() < 2 * 1024 * 1024 {
+                    break;
+                }
+                decoded = decoded.thumbnail(
+                    (decoded.width() * 3 / 4).max(1),
+                    (decoded.height() * 3 / 4).max(1),
+                );
+            }
+        }
         let width = decoded.width();
         let height = decoded.height();
         let ext = if mime_type == "image/png" {
@@ -1958,7 +2022,9 @@ impl Pipeline {
             // A frame payload has no storyboard; only the first B-roll source is needed.
             let mut frame_split = request.split_screen.clone();
             if let Some(config) = &mut frame_split {
-                config.clips.truncate(1);
+                if !config.three_panel() {
+                    config.clips.truncate(1);
+                }
             }
             if let Some(split) = self
                 .prepare_split(frame_split.as_ref(), dir.path(), false, cancel)
@@ -1972,7 +2038,7 @@ impl Pipeline {
                 let subtitle = if request.captions {
                     let style = subtitles::with_split_seam(
                         request.caption_style.as_ref(),
-                        Some(layout.seam_y_frac),
+                        (!split.config.three_panel()).then_some(layout.seam_y_frac),
                     );
                     let path = dir.path().join("caption.ass");
                     let cues = [TranscriptCue {
@@ -1997,6 +2063,10 @@ impl Pipeline {
                     &self.config.tools.ffmpeg,
                     (&source, seek),
                     (&first.path, 0., first.is_image),
+                    split
+                        .config
+                        .three_panel()
+                        .then(|| split.clips[&split.config.clips[1].id].path.as_path()),
                     &split.config,
                     subtitle.as_deref(),
                     tmp.path(),

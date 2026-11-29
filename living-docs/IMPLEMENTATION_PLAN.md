@@ -88,7 +88,7 @@ Database dikelola melalui Prisma ORM dengan PostgreSQL. Migrasi dijalankan secar
 
 - **`PrimaryMediaSource`**: `kind` (`url`, `upload`, `clip`), dengan `url`, `mediaId`, atau `clipId` sesuai jenis. API mengisi `filePath` relatif untuk sumber lokal, beserta label dan durasi. Untuk URL, `Job.url` tetap URL tervalidasi dan `primarySource` bernilai `null`; sumber lokal memakai `media://<id>` atau `clip://<id>` sebagai `Job.url`.
 - **`MediaAssetResponse`**: `{ id, name, mimeType, durationSec, width, height, sizeBytes, createdAt }`, tanpa path disk. `createdAt` dalam ISO.
-- **`SplitScreenConfig`**: `{ enabled, ratio, swap, primaryFit, secondaryFit, secondaryVolume, matchMode, clips }`. Rasio atas:bawah `50:50`, `40:60`, `60:40`; fit `cover` atau `contain_blur`; volume B-roll dinormalisasi ke `0..1` (default UI `0`); `matchMode` = `auto` atau `sequential`. Split aktif hanya untuk `9:16` tanpa Two Speakers atau Facecam (konflik → 400); nonaktif disimpan sebagai `null`.
+- **`SplitScreenConfig`**: `{ enabled, ratio, swap, primaryFit, secondaryFit, secondaryVolume, matchMode, clips }`. Rasio atas:bawah `50:50`, `40:60`, `60:40`; fit `cover` atau `contain_blur`; volume B-roll dinormalisasi ke `0..1` (default UI `0`); `matchMode` = `auto` atau `sequential`. Split aktif hanya untuk `9:16` tanpa Two Speakers atau Facecam (konflik → 400); nonaktif disimpan sebagai `null`. Opsional `layout: 'three_panel'` menuntut tepat dua gambar unggahan (atas, bawah) dan mengabaikan `ratio`/`swap`/`matchMode`.
 - **`SplitScreenClipSource`**: 1–10 entri dengan ID B-roll unik, sumber `url`/`upload`/`clip`, label, deskripsi opsional, dan trim `startSec`/`endSec` opsional. Jika keduanya diberikan, `endSec` harus lebih besar dari `startSec`. Untuk klip DartClip, deskripsi kosong dapat diisi dari transkrip atau caption klip.
 - **`SplitScreenSegment`**: `{ atStart, atEnd, clipId, sourceStartSec?, reason? }`, dengan waktu relatif terhadap awal hasil klip; `clipId` menunjuk ID B-roll, dan `sourceStartSec` adalah offset pada sumber B-roll setelah trim. Preview mengembalikan `candidates[].splitTimeline` bila Split Screen aktif; edit dikirim lewat `ranges[].splitTimeline` pada job manual.
 
@@ -328,6 +328,14 @@ Akses jaringan publik dilindungi menggunakan **Cloudflare Tunnel** yang mengarah
 
 ## Testing
 
-- **Worker Rust:** Unit test di `dartclip-core` mencakup normalisasi timeline, layout/fit panel, resolusi path lokal, dan penempatan takarir pada seam. Suite Python tetap tersedia di `worker/tests/`.
+- **Worker Rust:** Unit test di `dartclip-core` mencakup normalisasi timeline, layout/fit panel, resolusi path lokal, dan penempatan takarir pada seam, termasuk uji integrasi tiga panel yang memeriksa panel merah/biru, gradasi tepi video pada pratinjau dan ekspor, serta audio utama. Suite Python tetap tersedia di `worker/tests/`.
 - **API (Node):** Contract spec via `node --experimental-strip-types` untuk validasi DTO cancel, delete job, retry job (kepemilikan, status gate, salinan konfigurasi, jalur create yang sama), description, reframe, captions, aspect ratio (persistensi, normalisasi `twoSpeakers` ke `false` di luar 9:16, ukuran output worker), manual ranges/preservasi title-reason, batas pemindaian sumber `maxSourceSec`, pemulihan status job basi, preview momen, penghapusan klip, kriptografi scrypt, sanitasi caption/hashtag, AES-256-GCM token sosial, serta PKCE/URL OAuth (`apps/api/src/**/*.spec.ts`, dijalankan lewat `pnpm --filter api test`).
 - **Verifikasi CLI tanpa Redis:** `dartclip-worker --task job --payload-file <path>` memproses payload job langsung, dengan keluaran JSONL.
+
+## Render Layout Tiga Panel
+
+Kirim `splitScreen.layout = "three_panel"` bersama dua gambar unggahan milik pengguna di `clips`, berurutan atas lalu bawah; tanpa `layout`, perilaku split screen lama tidak berubah. Resolver API menolak layout ini bila klip bukan tepat dua gambar unggahan. Renderer Rust melewati timeline B-roll, menyusun panel 480/960/480 px pada kanvas 1080×1920 lewat filter `vstack`, dan memakai graf yang sama untuk frame pratinjau maupun ekspor sehingga gradasi tepi video konsisten. Gambar hasil generate berukuran ≥ 2 MiB dikodekan ulang (JPEG/PNG) dan diperkecil bertahap sebelum disimpan, sehingga tetap di bawah batas unggah watermark 2 MiB.
+
+## Aset Banner Siap Unggah
+
+Banner kanal 2560×1440 asli (sekitar 2,52 MB per berkas) berada di `~/Downloads/DartClip-Subchannels/<kanal>/`. Salinan siap unggah ada di `artifacts/upload-ready/*.webp` (comedy, gaming, podcast, sport; 30–33 KB per berkas, jauh di bawah batas 2 MiB) dan dibuat ulang dengan `cwebp -q 88 <asli>.png -o artifacts/upload-ready/<nama>.webp`. Bukti render tiga panel (pratinjau dan ekspor 1 detik) tersimpan di `artifacts/verification/`.

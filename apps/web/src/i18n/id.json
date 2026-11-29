@@ -1,4 +1,11 @@
 {
+  "layout": "Tata letak",
+  "twoPanels": "Dua panel",
+  "threePanels": "Tiga panel",
+  "topImage": "Gambar atas",
+  "bottomImage": "Gambar bawah",
+  "needPanelImages": "Pilih gambar atas dan bawah.",
+
   "url": "URL",
   "upload": "Unggahan",
   "clip": "Klip DartClip",

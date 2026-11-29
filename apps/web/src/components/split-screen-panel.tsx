@@ -1,3 +1,6 @@
+import { PanelImageInput } from './panel-image-input'
+import { panelImage, type PanelSide } from '@/lib/panel-images'
+import { defaultSplit } from '@/lib/split-screen'
 import { BrollTools } from "./broll-tools"
 import { SplitChoice } from "./split-choice"
 import { useState } from "react"
@@ -42,15 +45,19 @@ export function SplitScreenPanel({
   onChange,
   targetDurationSec,
   summaries,
+  selectImage,
 }: {
   value: SplitScreenConfig
   onChange: (v: SplitScreenConfig) => void
+  selectImage:(side:PanelSide,id:string,name:string)=>void
   targetDurationSec:number
   summaries?: Record<string, string> | null
 }) {
   const t = useSplitText(),
     [adding, setAdding] = useState(false),
     [source, setSource] = useState<PrimaryMediaSource & Pick<SplitScreenClipSource,"startSec"|"endSec">>({ kind: "url" })
+  const [legacy,setLegacy] = useState(defaultSplit)
+  const [three,setThree] = useState<SplitScreenConfig>({...defaultSplit, layout:"three_panel", secondaryFit:"cover"})
   const patch = (p: Partial<SplitScreenConfig>) => onChange({ ...v, ...p }),
     clips = v.clips
   const update = (id: string, p: Partial<SplitScreenClipSource>) =>
@@ -79,6 +86,12 @@ export function SplitScreenPanel({
       </label>
       {v.enabled && (
         <>
+          <Options title={t.layout} value={v.layout ?? 'legacy'} options={[["legacy",t.twoPanels],["three_panel",t.threePanels]]} change={next=>{
+            if(next === (v.layout ?? 'legacy')) return
+            if(next === 'three_panel') { setLegacy(v); onChange({...three,enabled:true}) }
+            else { setThree(v); onChange({...legacy,enabled:true}) }
+          }}/>
+          {v.layout === 'three_panel' ? <>{(['top','bottom'] as const).map(side=><PanelImageInput key={side} label={side==='top'?t.topImage:t.bottomImage} name={panelImage(v,side)?.label} select={(id,name)=>selectImage(side,id,name)}/>)}</> : <>
           <div className="flex items-center justify-between gap-1">
             <h4 className="text-sm font-medium">
               {t.broll} · {clips.length}/10
@@ -270,6 +283,7 @@ export function SplitScreenPanel({
               ))}
             </div>
           </div>
+          </>}
         </>
       )}
     </section>

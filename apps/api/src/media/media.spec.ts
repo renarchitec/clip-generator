@@ -187,6 +187,10 @@ test('image uploads validate file bytes, size and ownership; only split-screen a
   await assert.rejects(resolver.resolveVideoActionSource(userId, source), BadRequestException);
   await assert.rejects(resolver.resolveSplitScreen('not-owner', { ...split, clips: [source] }, opts), NotFoundException);
   const result = await resolver.resolveSplitScreen(userId, { ...split, clips: [source] }, opts);
+  const three = { ...split, layout: 'three_panel' as const, clips: [source, source] };
+  assert.equal((await resolver.resolveSplitScreen(userId, three, opts))?.layout, 'three_panel');
+  await assert.rejects(resolver.resolveSplitScreen(userId, { ...three, clips: [source] }, opts), BadRequestException);
+  await assert.rejects(resolver.resolveSplitScreen('not-owner', three, opts), NotFoundException);
   assert.equal(result?.clips[0].mediaType, 'image');
   assert.equal(result?.clips[0].startSec, undefined);
   assert.equal(result?.clips[0].momentPrompt, undefined);

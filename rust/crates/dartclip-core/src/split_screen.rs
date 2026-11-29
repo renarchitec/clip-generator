@@ -61,6 +61,17 @@ pub fn fit_panel_filter(
     }
 }
 
+/// The center video sets the time base. Darken its two 38px edge strips with
+/// a vertical gradient; unlike an overlay image this survives every encoder.
+pub(crate) fn three_panel_graph() -> Vec<String> {
+    let mut filters = Vec::new();
+    for (index, name, height) in [(0, "center", 960), (1, "top", 480), (2, "bottom", 480)] {
+        filters.push(format!("[{index}:v]setpts=PTS-STARTPTS,fps=30,scale=1080:{height}:force_original_aspect_ratio=increase,crop=1080:{height},setsar=1,format=yuv420p[{name}]"));
+    }
+    filters.push("color=black:s=1080x960:r=30[black];[center][black]blend=all_expr='A+(B-A)*0.65*max(0,1-min(Y,H-1-Y)/(H*0.04))':shortest=1[shaded];[top][shaded][bottom]vstack=inputs=3:shortest=1[stacked]".into());
+    filters
+}
+
 pub(crate) fn stack_panels(layout: SplitPanelLayout) -> String {
     let panels = if layout.primary_on_top {
         "[primary][secondary]"
@@ -554,6 +565,7 @@ pub async fn extract_split_cover_frame(
     ffmpeg: &Path,
     primary: (&Path, f64),
     secondary: (&Path, f64, bool),
+    bottom: Option<&Path>,
     config: &SplitScreenConfig,
     subtitle_filter: Option<&str>,
     out_path: &Path,
@@ -579,6 +591,9 @@ pub async fn extract_split_cover_frame(
         ),
         stack_panels(layout),
     ];
+    if bottom.is_some() {
+        graph = three_panel_graph();
+    }
     let mut label = "[stacked]";
     if let Some(filter) = subtitle_filter {
         graph.push(format!("[stacked]{filter}[subtitled]"));
@@ -588,10 +603,16 @@ pub async fn extract_split_cover_frame(
     cmd.args(["-ss", &format!("{:.6}", primary.1), "-i"])
         .arg(primary.0);
     if secondary.2 {
+        if bottom.is_some() {
+            cmd.args(["-loop", "1", "-framerate", "30"]);
+        }
         cmd.arg("-i").arg(secondary.0);
     } else {
         cmd.args(["-ss", &format!("{:.6}", secondary.1), "-i"])
             .arg(secondary.0);
+    }
+    if let Some(path) = bottom {
+        cmd.args(["-loop", "1", "-framerate", "30", "-i"]).arg(path);
     }
     tools::run(
         cmd.args([
@@ -677,6 +698,41 @@ mod tests {
         {
             std::os::unix::fs::symlink(outside.path(), root.path().join("link.mp4")).unwrap();
             assert!(resolve_local_media_path(root.path(), "link.mp4").is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn three_panel_frame_and_export_preserve_panels_gradients_and_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = ToolPaths { ffmpeg: "ffmpeg".into(), ffprobe: "ffprobe".into(), ytdlp: "unused".into() };
+        if std::process::Command::new(&tools.ffmpeg).arg("-version").output().is_err() { return; }
+        let cancel = CancellationToken::new();
+        let timeout = Duration::from_secs(60);
+        tools::run(tools::ffmpeg(&tools.ffmpeg).args(["-f","lavfi","-i","color=white:s=320x180:r=30","-f","lavfi","-i","sine=frequency=440","-t","1","-c:v","libx264","-c:a","aac"]).arg(dir.path().join("primary.mp4")), timeout, &cancel).await.unwrap();
+        for (name, color) in [("top.png", [255u8,0,0]), ("bottom.png", [0,0,255])] {
+            image::RgbImage::from_pixel(48,32,image::Rgb(color)).save(dir.path().join(name)).unwrap();
+        }
+        let mut payload = json!({"primarySource":{"kind":"upload","filePath":"primary.mp4"},"splitScreen":{"enabled":true,"layout":"three_panel","clips":[{"id":"a","kind":"upload","mediaType":"image","filePath":"top.png"},{"id":"b","kind":"upload","mediaType":"image","filePath":"bottom.png"}]},"atSec":0.2,"outPath":".frames/three.jpg","aspectRatio":"9:16","captions":false});
+        let pipeline = Pipeline::new(PipelineConfig::new(tools.clone(), dir.path()));
+        let frame: FrameRequest = serde_json::from_value(payload.clone()).unwrap();
+        let frame = dir.path().join(pipeline.run_frame(&frame,&cancel).await.unwrap().file);
+        payload["jobId"] = json!("three"); payload["mode"] = json!("manual"); payload["ranges"] = json!([{"start":0,"end":1}]);
+        let result = pipeline.run_job(&JobData::from_json(payload).unwrap(), &cancel, |_| std::future::ready(())).await.unwrap();
+        let video = dir.path().join("three").join(&result.clips[0].file);
+        let info = tools::probe_media(&tools.ffprobe, &video).await.unwrap();
+        assert!(info.has_audio && (info.duration-1.).abs() < 0.08);
+        let sample = dir.path().join("sample.png");
+        tools::run(tools::ffmpeg(&tools.ffmpeg).args(["-ss","0.5","-i"]).arg(&video).args(["-frames:v","1"]).arg(&sample),timeout,&cancel).await.unwrap();
+        for file in [&frame,&sample] {
+            let img=image::open(file).unwrap(); assert_eq!(img.dimensions(),(1080,1920));
+            let px=|y| img.get_pixel(540,y).0;
+            assert!(px(240)[0]>200 && px(240)[2]<40 && px(1680)[2]>200 && px(1680)[0]<40);
+            assert!(px(960)[0]>230 && px(482)[0]<px(500)[0] && px(500)[0]<px(520)[0]);
+            assert!(px(1437)[0]<px(1420)[0] && px(1420)[0]<px(1400)[0]);
+        }
+        if let Some(path) = std::env::var_os("THREE_PANEL_TEST_ARTIFACTS") {
+            let path=PathBuf::from(path); fs::create_dir_all(&path).unwrap();
+            fs::copy(frame,path.join("preview.jpg")).unwrap(); fs::copy(video,path.join("export.mp4")).unwrap();
         }
     }
 

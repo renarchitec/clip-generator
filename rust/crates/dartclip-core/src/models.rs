@@ -158,6 +158,7 @@ pub struct SplitScreenSegment {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SplitScreenConfig {
+    pub layout: Option<String>,
     pub enabled: bool,
     pub ratio: SplitScreenRatio,
     pub swap: bool,
@@ -173,8 +174,15 @@ impl SplitScreenConfig {
         self.enabled && !self.clips.is_empty()
     }
 
+    pub fn three_panel(&self) -> bool {
+        self.layout.as_deref() == Some("three_panel")
+    }
+
     pub fn auto_match(&self) -> bool {
-        self.is_active() && self.match_mode == SplitMatchMode::Auto && self.clips.len() >= 2
+        !self.three_panel()
+            && self.is_active()
+            && self.match_mode == SplitMatchMode::Auto
+            && self.clips.len() >= 2
     }
 }
 

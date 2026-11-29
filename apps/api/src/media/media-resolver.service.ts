@@ -65,10 +65,15 @@ export class MediaResolverService {
     }
     const ids = clips.map((clip, index) => clip.id?.trim() || `b${index + 1}`);
     if (new Set(ids).size !== ids.length) throw new BadRequestException('ID klip split screen harus unik.');
+    const resolved = await Promise.all(clips.map((clip, index) => this.resolveSecondary(userId, clip, ids[index])));
+    if (config.layout === 'three_panel' && (resolved.length !== 2 || resolved.some(c => c.kind !== 'upload' || c.mediaType !== 'image'))) {
+      throw new BadRequestException('Layout tiga panel membutuhkan dua gambar unggahan.');
+    }
     return {
+      ...(config.layout ? { layout: config.layout } : {}),
       enabled: true, ratio, swap, primaryFit, secondaryFit, matchMode,
       secondaryVolume: Math.max(0, Math.min(1, secondaryVolume)),
-      clips: await Promise.all(clips.map((clip, index) => this.resolveSecondary(userId, clip, ids[index]))),
+      clips: resolved,
     };
   }
 

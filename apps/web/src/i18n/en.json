@@ -1,4 +1,11 @@
 {
+  "layout": "Layout",
+  "twoPanels": "Two panels",
+  "threePanels": "Three panels",
+  "topImage": "Top image",
+  "bottomImage": "Bottom image",
+  "needPanelImages": "Choose a top and bottom image.",
+
   "url": "URL",
   "upload": "Upload",
   "clip": "DartClip clip",
