@@ -9,6 +9,7 @@ import {
   Plus,
   UserRound,
   Video,
+  X,
 } from "lucide-react"
 import { BrollImagePreview } from "@/components/broll-image-preview"
 import { BrollTools } from "@/components/broll-tools"
@@ -24,8 +25,8 @@ import {
 } from "@/components/ui/dropdown-menu"
 import {
   ResponsiveDialog,
+  ResponsiveDialogClose,
   ResponsiveDialogContent,
-  ResponsiveDialogHeader,
   ResponsiveDialogTitle,
 } from "@/components/ui/responsive-dialog"
 import { useT } from "@/lib/i18n"
@@ -610,13 +611,29 @@ export function WorkspaceLayoutPreview({
             if (!open) setEditingPanelSide(null)
           }}
         >
-          <ResponsiveDialogContent desktopClassName="sm:max-w-md">
-            <ResponsiveDialogHeader>
-              <ResponsiveDialogTitle>
-                {editingLabel} · {editingPct}%
-              </ResponsiveDialogTitle>
-            </ResponsiveDialogHeader>
-            <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4 sm:px-0 sm:pb-0">
+          <ResponsiveDialogContent
+            className="flex max-h-[90dvh] w-[calc(100%-2rem)] max-w-md flex-col gap-0 overflow-hidden p-0 sm:p-0"
+            mobileClassName="pb-0"
+          >
+            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border px-4 py-3 sm:px-5">
+              <div className="min-w-0 flex-1">
+                <ResponsiveDialogTitle className="truncate text-base font-semibold leading-snug">
+                  {editingLabel} · {editingPct}%
+                </ResponsiveDialogTitle>
+              </div>
+              <ResponsiveDialogClose asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  className="shrink-0"
+                  aria-label={st.close}
+                >
+                  <X aria-hidden="true" className="size-4" />
+                </Button>
+              </ResponsiveDialogClose>
+            </div>
+            <div className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-4 py-4 sm:px-5">
               {editingPanelSide && onSelectPanelImage && (
                 <PanelImageInput
                   key={editingPanelSide}
@@ -778,13 +795,29 @@ export function WorkspaceLayoutPreview({
         </div>
 
         <ResponsiveDialog open={brollDialogOpen} onOpenChange={setBrollDialogOpen}>
-          <ResponsiveDialogContent desktopClassName="sm:max-w-lg">
-            <ResponsiveDialogHeader>
-              <ResponsiveDialogTitle>
-                {st.broll} · {topIsBroll ? `${topPct}%` : `${bottomPct}%`}
-              </ResponsiveDialogTitle>
-            </ResponsiveDialogHeader>
-            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 pb-4 sm:px-0 sm:pb-0">
+          <ResponsiveDialogContent
+            className="flex max-h-[90dvh] w-[calc(100%-2rem)] max-w-lg flex-col gap-0 overflow-hidden p-0 sm:p-0"
+            mobileClassName="pb-0"
+          >
+            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border px-4 py-3 sm:px-5">
+              <div className="min-w-0 flex-1">
+                <ResponsiveDialogTitle className="truncate text-base font-semibold leading-snug">
+                  {st.broll} · {topIsBroll ? `${topPct}%` : `${bottomPct}%`}
+                </ResponsiveDialogTitle>
+              </div>
+              <ResponsiveDialogClose asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  className="shrink-0"
+                  aria-label={st.close}
+                >
+                  <X aria-hidden="true" className="size-4" />
+                </Button>
+              </ResponsiveDialogClose>
+            </div>
+            <div className="min-h-0 min-w-0 flex-1 space-y-3.5 overflow-x-hidden overflow-y-auto px-4 py-4 sm:px-5">
               {splitScreen.clips.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5">
                   {splitScreen.clips.map((clip, index) => (

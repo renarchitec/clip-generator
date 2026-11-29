@@ -160,7 +160,7 @@ export function MediaSourcePicker({
                     m.id ===
                     (value.kind === "upload" ? value.mediaId : value.clipId)
                   }
-                  className="min-w-0 flex-1 justify-start"
+                  className="min-w-0 flex-1 justify-start overflow-hidden"
                   onClick={() =>
                     onChange({
                       kind: value.kind,
@@ -180,8 +180,8 @@ export function MediaSourcePicker({
                       className="size-6 shrink-0 rounded object-cover"
                     />
                   )}
-                  <span className="truncate">{m.title}</span>
-                  <Badge variant="secondary">
+                  <span className="min-w-0 flex-1 truncate text-left">{m.title}</span>
+                  <Badge variant="secondary" className="shrink-0">
                     {m.image ? t.image : `${Math.round(m.seconds)}s`} {m.size}
                   </Badge>
                 </SplitChoice>
@@ -190,6 +190,7 @@ export function MediaSourcePicker({
                     type="button"
                     size="sm"
                     variant="ghost"
+                    className="shrink-0"
                     disabled={remove.isPending}
                     aria-label={`${t.delete}: ${m.title}`}
                     onClick={() => remove.mutate(m.id)}

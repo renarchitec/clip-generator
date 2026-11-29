@@ -28,7 +28,7 @@ export function SplitChoice({
         className,
       )}
     >
-      {selected && <Check aria-hidden="true" className="size-3.5" />}
+      {selected && <Check aria-hidden="true" className="size-3.5 shrink-0" />}
       {children}
     </Button>
   )

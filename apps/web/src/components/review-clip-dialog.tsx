@@ -1,4 +1,5 @@
 import { useState } from "react"
+import { X } from "lucide-react"
 import { BrollImagePreview } from "@/components/broll-image-preview"
 import { BrollTools } from "@/components/broll-tools"
 import { MediaSourcePicker, useSplitText } from "@/components/media-source-picker"
@@ -6,9 +7,9 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
   ResponsiveDialog,
+  ResponsiveDialogClose,
   ResponsiveDialogContent,
   ResponsiveDialogFooter,
-  ResponsiveDialogHeader,
   ResponsiveDialogTitle,
 } from "@/components/ui/responsive-dialog"
 import { isValidClipSource } from "@/lib/review-image"
@@ -37,12 +38,14 @@ function ReviewClipForm({
 }: Omit<Props, "open" | "onOpenChange" | "title"> & { onClose: () => void }) {
   const st = useSplitText()
   const [draft, setDraft] = useState<SplitScreenClipSource>(initialClip)
-  const [customLabel, setCustomLabel] = useState(isEditing && Boolean(initialClip.label.trim()))
+  const [customLabel, setCustomLabel] = useState(
+    isEditing && Boolean(initialClip.label.trim()),
+  )
   const valid = isValidClipSource(draft)
 
   return (
     <>
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 pb-4 sm:px-0 sm:pb-0">
+      <div className="min-h-0 min-w-0 flex-1 space-y-3.5 overflow-x-hidden overflow-y-auto px-4 py-4 sm:px-5">
         <MediaSourcePicker
           allowImages
           value={draft}
@@ -74,11 +77,11 @@ function ReviewClipForm({
           />
         )}
         {draft.mediaType !== "image" && (
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-2 gap-2.5">
             {(["startSec", "endSec"] as const).map((field) => (
               <label
                 key={field}
-                className="block space-y-1 text-xs font-medium text-muted-foreground"
+                className="block min-w-0 space-y-1 text-xs font-medium text-muted-foreground"
               >
                 <span>{field === "startSec" ? st.start : st.end}</span>
                 <Input
@@ -107,12 +110,12 @@ function ReviewClipForm({
             setDraft((prev) => ({
               ...prev,
               ...src,
-              label: src.label || prev.label || "",
+              label: customLabel ? prev.label : src.label || prev.label || "",
             }))
           }
         />
       </div>
-      <ResponsiveDialogFooter className="border-t border-border/60 px-4 pt-3 sm:border-t-0 sm:px-0 sm:pt-2">
+      <ResponsiveDialogFooter className="shrink-0 border-t border-border bg-card px-4 py-3 sm:px-5">
         {isEditing && onDelete && (
           <Button
             type="button"
@@ -159,14 +162,32 @@ export function ReviewClipDialog({
   onSave,
   onDelete,
 }: Props) {
+  const st = useSplitText()
+
   return (
     <ResponsiveDialog open={open} onOpenChange={onOpenChange}>
-      <ResponsiveDialogContent desktopClassName="sm:max-w-lg">
-        <ResponsiveDialogHeader>
-          <ResponsiveDialogTitle className="truncate pr-6">
-            {title}
-          </ResponsiveDialogTitle>
-        </ResponsiveDialogHeader>
+      <ResponsiveDialogContent
+        className="flex max-h-[90dvh] w-[calc(100%-2rem)] max-w-lg flex-col gap-0 overflow-hidden p-0 sm:p-0"
+        mobileClassName="pb-0"
+      >
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border px-4 py-3 sm:px-5">
+          <div className="min-w-0 flex-1">
+            <ResponsiveDialogTitle className="truncate text-base font-semibold leading-snug">
+              {title}
+            </ResponsiveDialogTitle>
+          </div>
+          <ResponsiveDialogClose asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              className="shrink-0"
+              aria-label={st.close}
+            >
+              <X aria-hidden="true" className="size-4" />
+            </Button>
+          </ResponsiveDialogClose>
+        </div>
         {open && (
           <ReviewClipForm
             key={`${initialClip.id}-${isEditing ? "edit" : "add"}`}
