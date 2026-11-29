@@ -1,10 +1,10 @@
 import { PanelImageInput } from './panel-image-input'
 import { panelImage, type PanelSide } from '@/lib/panel-images'
-import { defaultSplit } from '@/lib/split-screen'
+import { defaultSplit, splitScreenRatioTopFraction } from '@/lib/split-screen'
 import { BrollImagePreview } from "./broll-image-preview"
 import { BrollTools } from "./broll-tools"
 import { SplitChoice } from "./split-choice"
-import { useState } from "react"
+import { useState, type ReactNode } from "react"
 import { Button } from "./ui/button"
 import { Switch } from "./ui/switch"
 import { Slider } from "./ui/slider"
@@ -17,6 +17,58 @@ import {
   type SplitScreenConfig,
   type SplitScreenClipSource,
 } from "@/lib/split-screen"
+/** Tiny portrait preview of a layout, drawn in the choice's inherited text color. */
+function SplitLayoutDiagram({
+  variant,
+  topFraction = 0.5,
+}: {
+  variant: "legacy" | "three_panel"
+  topFraction?: number
+}) {
+  // Legacy seam follows the selected ratio; three-panel is fixed at 25/50/25.
+  const seam = Math.min(0.8, Math.max(0.2, topFraction)) * 100
+  return (
+    <span
+      aria-hidden="true"
+      className="relative block h-7 w-4 shrink-0 overflow-hidden rounded-[3px] border border-current/45 bg-current/5"
+    >
+      {variant === "legacy" ? (
+        <>
+          <span
+            className="absolute inset-x-0 top-0 bg-current/10"
+            style={{ height: `${seam}%` }}
+          />
+          <span
+            className="absolute inset-x-0 bottom-0 bg-current/25"
+            style={{ top: `${seam}%` }}
+          />
+          <span
+            className="absolute inset-x-0 h-px -translate-y-1/2 bg-current/75"
+            style={{ top: `${seam}%` }}
+          />
+        </>
+      ) : (
+        <>
+          <span className="absolute inset-x-0 top-0 h-1/4 bg-current/15" />
+          <span className="absolute inset-x-0 top-1/4 h-1/2 bg-current/30">
+            <span className="absolute inset-x-0 top-0 h-1/4 bg-gradient-to-b from-black/40 to-transparent" />
+            <span className="absolute inset-x-0 bottom-0 h-1/4 bg-gradient-to-t from-black/40 to-transparent" />
+            <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 border-y-[2px] border-l-[3px] border-y-transparent border-l-current opacity-70" />
+          </span>
+          <span className="absolute inset-x-0 bottom-0 h-1/4 bg-current/15" />
+          {["25%", "75%"].map((top) => (
+            <span
+              key={top}
+              className="absolute inset-x-0 h-px bg-current/70"
+              style={{ top }}
+            />
+          ))}
+        </>
+      )}
+    </span>
+  )
+}
+
 function Options<K extends string>({
   title,
   options,
@@ -24,7 +76,7 @@ function Options<K extends string>({
   change,
 }: {
   title: string
-  options: readonly (readonly [K, string])[]
+  options: readonly (readonly [K, ReactNode])[]
   value: K
   change: (v: K) => void
 }) {
@@ -87,11 +139,34 @@ export function SplitScreenPanel({
       </label>
       {v.enabled && (
         <>
-          <Options title={t.layout} value={v.layout ?? 'legacy'} options={[["legacy",t.twoPanels],["three_panel",t.threePanels]]} change={next=>{
-            if(next === (v.layout ?? 'legacy')) return
-            if(next === 'three_panel') { setLegacy(v); onChange({...three,enabled:true}) }
-            else { setThree(v); onChange({...legacy,enabled:true}) }
-          }}/>
+          <Options
+            title={t.layout}
+            value={v.layout ?? 'legacy'}
+            options={[
+              [
+                "legacy",
+                <>
+                  <SplitLayoutDiagram
+                    variant="legacy"
+                    topFraction={splitScreenRatioTopFraction(v.ratio)}
+                  />
+                  {t.twoPanels}
+                </>,
+              ],
+              [
+                "three_panel",
+                <>
+                  <SplitLayoutDiagram variant="three_panel" />
+                  {t.threePanels}
+                </>,
+              ],
+            ]}
+            change={(next) => {
+              if (next === (v.layout ?? 'legacy')) return
+              if (next === 'three_panel') { setLegacy(v); onChange({...three,enabled:true}) }
+              else { setThree(v); onChange({...legacy,enabled:true}) }
+            }}
+          />
           {v.layout === 'three_panel' ? <>{(['top','bottom'] as const).map(side=><PanelImageInput key={side} label={side==='top'?t.topImage:t.bottomImage} name={panelImage(v,side)?.label} select={(id,name)=>selectImage(side,id,name)}/>)}</> : <>
           <div className="flex items-center justify-between gap-1">
             <h4 className="text-sm font-medium">
