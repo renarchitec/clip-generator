@@ -46,7 +46,10 @@ pub fn build_sequential_timeline(
     if items.is_empty() || !clip_dur.is_finite() || clip_dur <= 0. {
         return vec![];
     }
-    let total: f64 = items.iter().map(|item| effective_broll_duration(item)).sum();
+    let total: f64 = items
+        .iter()
+        .map(|item| effective_broll_duration(item))
+        .sum();
     let equal = total > clip_dur;
     let mut segments = Vec::new();
     let mut start = 0.;
@@ -317,12 +320,12 @@ impl LlmConfig {
                 .map(|v| v.trim().to_owned())
                 .filter(|v| !v.is_empty())
         };
-        let image_base_url = env_nonempty("IMAGE_GEN_BASE_URL")
-            .unwrap_or_else(|| primary.base_url.clone());
-        let image_api_key = env_nonempty("IMAGE_GEN_API_KEY")
-            .unwrap_or_else(|| primary.api_key.clone());
-        let image_model = env_nonempty("IMAGE_GEN_MODEL")
-            .unwrap_or_else(|| "ag/gemini-4-hydrogen-low".into());
+        let image_base_url =
+            env_nonempty("IMAGE_GEN_BASE_URL").unwrap_or_else(|| primary.base_url.clone());
+        let image_api_key =
+            env_nonempty("IMAGE_GEN_API_KEY").unwrap_or_else(|| primary.api_key.clone());
+        let image_model =
+            env_nonempty("IMAGE_GEN_MODEL").unwrap_or_else(|| "ag/gemini-4-hydrogen-low".into());
         Self {
             primary,
             vision_model: env_nonempty("LLM_VISION_MODEL")
@@ -520,30 +523,79 @@ impl LlmClient {
             _ => "Balanced 1:1 composition, crisp visual detail, no watermarks.",
         };
         let full_prompt = format!("{clean_prompt}. {framing}");
-        let response = self
-            .http
-            .post(&endpoint)
-            .bearer_auth(key)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .json(&json!({
-                "model": model,
-                "prompt": full_prompt,
-                "n": 1
-            }))
-            .send()
-            .await
-            .map_err(|e| anyhow!("{}", e.without_url()))?;
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|e| anyhow!("{}", e.without_url()))?;
-        if !status.is_success() {
-            let preview = cut(body.trim(), 200);
-            bail!("Image generation HTTP {status}: {preview}");
-        }
-        let payload: Value =
-            serde_json::from_str(&body).map_err(|e| anyhow!("Respons gambar AI tidak valid: {e}"))?;
+        let mut current = model.to_owned();
+        let body = loop {
+            let response = self
+                .http
+                .post(&endpoint)
+                .bearer_auth(key)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .json(&json!({
+                    "model": current,
+                    "prompt": full_prompt,
+                    "n": 1
+                }))
+                .send()
+                .await
+                .map_err(|e| anyhow!("{}", e.without_url()))?;
+            let status = response.status();
+            let body = response
+                .text()
+                .await
+                .map_err(|e| anyhow!("{}", e.without_url()))?;
+            if status.is_success() {
+                break body;
+            }
+            if current == model && (status.as_u16() == 429 || status.is_server_error()) {
+                let configured = std::env::var("IMAGE_GEN_FALLBACK_MODELS").unwrap_or_default();
+                let mut alternatives: Vec<String> = configured
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if alternatives.is_empty() {
+                    let url = format!(
+                        "{}/models",
+                        endpoint.trim_end_matches("/images/generations")
+                    );
+                    if let Ok(res) = self.http.get(url).bearer_auth(key).send().await {
+                        if let Ok(list) = res.json::<Value>().await {
+                            for entry in list["data"].as_array().into_iter().flatten() {
+                                if let Some(id) = entry["id"].as_str() {
+                                    let name = id.to_ascii_lowercase();
+                                    if [
+                                        "gpt-image",
+                                        "imagen-",
+                                        "flux",
+                                        "gemini-4-hydrogen",
+                                        "image-generation",
+                                        "flash-image",
+                                        "pro-image",
+                                    ]
+                                    .iter()
+                                    .any(|tag| name.contains(tag))
+                                    {
+                                        alternatives.push(id.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(next) = alternatives.into_iter().find(|id| id != model) {
+                    eprintln!("Image model unavailable ({status}); trying {next}");
+                    current = next;
+                    continue;
+                }
+            }
+            {
+                let preview = cut(body.trim(), 200);
+                bail!("Image generation HTTP {status}: {preview}");
+            }
+        };
+        let payload: Value = serde_json::from_str(&body)
+            .map_err(|e| anyhow!("Respons gambar AI tidak valid: {e}"))?;
         let first_item = payload
             .pointer("/data/0")
             .ok_or_else(|| anyhow!("Respons gambar AI tidak berisi data gambar"))?;
