@@ -244,6 +244,10 @@ Semua endpoint berawalan `/api`. Sesi diautentikasi lewat cookie `clipper_sessio
 | `/api/clips/:id/publications` | GET | Riwayat publikasi klip, terbaru dulu | Sesi (hanya pemilik) |
 | `/api/publications/:id/retry` | POST | Mengulang publikasi `failed` | Sesi (hanya pemilik) |
 | `/api/system/llm-status` | GET | Memeriksa status kesiapan LLM worker dari Redis | Sesi |
+| `/api/feedback` | POST | Mengirim ulasan/masukan pengguna (`rating` 1–5, `category`, `comment` opsional maks. 1000 karakter, `jobId` opsional milik pengguna, `source`, `pagePath`); dibatasi 10/pengguna/24 jam | Sesi |
+| `/api/feedback/me` | GET | Mengambil hingga 20 masukan terakhir milik pengguna aktif | Sesi |
+| `/api/admin/feedback` | GET | Daftar masukan pengguna dengan filter (`search`, `category`, `rating`, `source`, pagination) beserta ringkasan rata-rata & distribusi rating | Admin |
+| `/api/admin/feedback/export.csv` | GET | Ekspor CSV seluruh masukan pengguna dengan sanitasi formula spreadsheet | Admin |
 
 ## 11. Kebutuhan Non-Fungsional
 
@@ -268,7 +272,15 @@ Semua endpoint berawalan `/api`. Sesi diautentikasi lewat cookie `clipper_sessio
 
 Layout tiga panel adalah opsi tambahan pada mode potret 9:16: video utama berada di tengah, dengan gambar atas dan gambar bawah yang diunggah terpisah. Tiap panel gambar mengisi 25% tinggi kanvas dengan crop tengah, sementara video utama mengisi 50% di antaranya. Gradasi gelap memudar ke dalam pada tepi atas dan bawah video utama, terlihat sama di pratinjau dan video hasil ekspor. Audio yang dipakai hanya audio video utama; layout split screen lama tetap tidak berubah bila opsi ini tidak dipilih.
 
-## 14. Glosarium
+## 14. Masukan & Ulasan Pengguna (Web Feedback)
+
+Untuk mengumpulkan ulasan langsung dari pengguna demo maupun anggota aktif:
+
+- **Akses Persisten:** Tombol **Feedback / Masukan** tersedia di sidebar desktop (bagian bawah), bilah atas (topbar desktop & mobile), dan footer ruang kerja; membuka `FeedbackDialog` responsif (dialog di desktop, bottom drawer di ponsel) dengan rating bintang 1–5, pilihan topik (`general`, `clip_quality`, `speed`, `feature_request`, `bug`), kolom catatan opsional (maks. 1.000 karakter), serta daftar 3 masukan terakhir pengguna.
+- **Form Inline Setelah Generate Video:** Pada panel Hasil di Workspace (`/`) dan halaman detail pekerjaan (`/jobs/$jobId`), setiap kali pekerjaan selesai (`done`) atau gagal (`failed`), kartu ulasan `PostGenerateFeedback` tampil langsung dengan field rating bintang, topik (default `clip_quality` untuk `done`, `bug` untuk `failed`), dan kolom catatan yang langsung bisa diisi tanpa klik tambahan. Jika pengguna sudah mengulas job tersebut, kartu otomatis diringkas menjadi konfirmasi beserta opsi kirim catatan tambahan.
+- **Dashboard Admin:** Halaman `/admin` menampilkan KPI total masukan & rata-rata rating, seksi **Masukan Pengguna** dengan distribusi rating 1–5, pencarian/filter (topik, rating, sumber, teks/job), tautan langsung ke job terkait, serta tombol **Ekspor CSV**.
+
+## 15. Glosarium
 
 | Istilah | Arti |
 | --- | --- |

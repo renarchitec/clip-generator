@@ -4,13 +4,24 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma, UserRole as PrismaUserRole } from '@prisma/client';
-import type {
-  AdminOverviewResponse,
-  AdminUserRow,
-  AdminUsersResponse,
-  UserRole,
+import {
+  FEEDBACK_CATEGORIES,
+  FEEDBACK_SOURCES,
+  type AdminFeedbackResponse,
+  type AdminFeedbackRow,
+  type AdminOverviewResponse,
+  type AdminUserRow,
+  type AdminUsersResponse,
+  type FeedbackCategory,
+  type FeedbackSource,
+  type UserRole,
 } from '@clipper/shared';
 import { DemoService } from '../demo/demo.service';
+import {
+  normalizeFeedbackCategory,
+  normalizeFeedbackSource,
+  summarizeFeedbackRatings,
+} from '../feedback/feedback-helpers';
 import { PrismaService } from '../prisma/prisma.service';
 import { escapeCsvCell } from './admin-helpers';
 
@@ -37,6 +48,7 @@ export class AdminService {
       dailyDemoCap,
       demoEvents,
       lockedEvents,
+      feedbackAgg,
     ] = await Promise.all([
       this.prisma.user.findMany({
         select: {
@@ -72,6 +84,10 @@ export class AdminService {
       this.prisma.userEvent.findMany({
         where: { event: 'locked_feature_clicked' },
         select: { meta: true },
+      }),
+      this.prisma.feedback.aggregate({
+        _count: { _all: true },
+        _avg: { rating: true },
       }),
     ]);
 
@@ -155,6 +171,11 @@ export class AdminService {
         totalJobs,
         totalClips,
         totalDownloads,
+        totalFeedback: feedbackAgg._count._all,
+        averageRating:
+          feedbackAgg._avg.rating !== null
+            ? Math.round(feedbackAgg._avg.rating * 100) / 100
+            : null,
       },
       dailyDemoCap,
       funnel: {
@@ -316,6 +337,167 @@ export class AdminService {
         row.usage.lockedClicks,
         row.lastSeenAt,
         row.createdAt,
+      ]
+        .map(escapeCsvCell)
+        .join(','),
+    );
+
+    return `${header}\n${lines.join('\n')}\n`;
+  }
+
+  async listFeedback(params: {
+    search?: string;
+    category?: string;
+    rating?: number;
+    source?: string;
+    page?: number;
+    limit?: number;
+  }): Promise<AdminFeedbackResponse> {
+    const page = Math.max(1, Math.trunc(params.page || 1));
+    const limit = Math.min(100, Math.max(1, Math.trunc(params.limit || 25)));
+    const where: Prisma.FeedbackWhereInput = {};
+
+    const search = params.search?.trim();
+    if (search) {
+      where.OR = [
+        { comment: { contains: search, mode: 'insensitive' } },
+        { jobId: { contains: search, mode: 'insensitive' } },
+        { user: { email: { contains: search, mode: 'insensitive' } } },
+        { user: { name: { contains: search, mode: 'insensitive' } } },
+      ];
+    }
+
+    if (
+      params.category &&
+      (FEEDBACK_CATEGORIES as readonly string[]).includes(params.category)
+    ) {
+      where.category = params.category as FeedbackCategory;
+    }
+
+    if (
+      params.source &&
+      (FEEDBACK_SOURCES as readonly string[]).includes(params.source)
+    ) {
+      where.source = params.source as FeedbackSource;
+    }
+
+    if (
+      typeof params.rating === 'number' &&
+      Number.isInteger(params.rating) &&
+      params.rating >= 1 &&
+      params.rating <= 5
+    ) {
+      where.rating = params.rating;
+    }
+
+    const [total, rows, ratingGroups] = await Promise.all([
+      this.prisma.feedback.count({ where }),
+      this.prisma.feedback.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        skip: (page - 1) * limit,
+        take: limit,
+        select: {
+          id: true,
+          rating: true,
+          category: true,
+          comment: true,
+          jobId: true,
+          source: true,
+          pagePath: true,
+          createdAt: true,
+          user: {
+            select: {
+              id: true,
+              email: true,
+              name: true,
+              role: true,
+              avatarUrl: true,
+            },
+          },
+        },
+      }),
+      this.prisma.feedback.groupBy({
+        by: ['rating'],
+        _count: { _all: true },
+      }),
+    ]);
+
+    const items: AdminFeedbackRow[] = rows.map((row) => ({
+      id: row.id,
+      rating: row.rating,
+      category: normalizeFeedbackCategory(row.category),
+      comment: row.comment,
+      jobId: row.jobId,
+      source: normalizeFeedbackSource(row.source),
+      pagePath: row.pagePath,
+      createdAt: row.createdAt.toISOString(),
+      user: {
+        id: row.user.id,
+        email: row.user.email,
+        name: row.user.name,
+        role: row.user.role,
+        avatarUrl: row.user.avatarUrl,
+      },
+    }));
+
+    const summary = summarizeFeedbackRatings(
+      ratingGroups.map((g) => ({ rating: g.rating, count: g._count._all })),
+    );
+
+    return { items, total, page, limit, summary };
+  }
+
+  async exportFeedbackCsv(): Promise<string> {
+    const rows = await this.prisma.feedback.findMany({
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true,
+        rating: true,
+        category: true,
+        comment: true,
+        jobId: true,
+        source: true,
+        pagePath: true,
+        createdAt: true,
+        user: {
+          select: {
+            id: true,
+            email: true,
+            name: true,
+            role: true,
+          },
+        },
+      },
+    });
+
+    const header = [
+      'id',
+      'createdAt',
+      'userEmail',
+      'userName',
+      'userRole',
+      'rating',
+      'category',
+      'source',
+      'jobId',
+      'pagePath',
+      'comment',
+    ].join(',');
+
+    const lines = rows.map((row) =>
+      [
+        row.id,
+        row.createdAt.toISOString(),
+        row.user.email,
+        row.user.name,
+        row.user.role,
+        row.rating,
+        normalizeFeedbackCategory(row.category),
+        normalizeFeedbackSource(row.source),
+        row.jobId,
+        row.pagePath,
+        row.comment,
       ]
         .map(escapeCsvCell)
         .join(','),

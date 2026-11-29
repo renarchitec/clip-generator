@@ -143,6 +143,52 @@ export type UserRole = "admin" | "member" | "demo"
 export type DemoContentType = "gaming" | "podcast" | "sport" | "comedy" | "education" | "other"
 export const DEMO_CONTENT_TYPES: readonly DemoContentType[] = ["gaming", "podcast", "sport", "comedy", "education", "other"]
 export type LockedDemoFeature = "publish" | "social" | "live_chat_stt" | "batch_schedule"
+export type FeedbackCategory = "general" | "clip_quality" | "speed" | "feature_request" | "bug"
+export const FEEDBACK_CATEGORIES: readonly FeedbackCategory[] = ["general", "clip_quality", "speed", "feature_request", "bug"]
+export type FeedbackSource = "menu" | "post_generate" | "job_details"
+export const FEEDBACK_SOURCES: readonly FeedbackSource[] = ["menu", "post_generate", "job_details"]
+export const FEEDBACK_COMMENT_MAX = 1000
+export interface CreateFeedbackRequest {
+  rating: number
+  category?: FeedbackCategory
+  comment?: string
+  jobId?: string
+  source?: FeedbackSource
+  pagePath?: string
+}
+export interface FeedbackItemResponse {
+  id: string
+  rating: number
+  category: FeedbackCategory
+  comment: string | null
+  jobId: string | null
+  source: FeedbackSource
+  pagePath: string | null
+  createdAt: string
+}
+export interface MyFeedbackResponse {
+  items: FeedbackItemResponse[]
+}
+export interface AdminFeedbackRow extends FeedbackItemResponse {
+  user: {
+    id: string
+    email: string
+    name: string | null
+    role: UserRole
+    avatarUrl: string | null
+  }
+}
+export interface AdminFeedbackResponse {
+  items: AdminFeedbackRow[]
+  total: number
+  page: number
+  limit: number
+  summary: {
+    total: number
+    averageRating: number | null
+    distribution: Record<1 | 2 | 3 | 4 | 5, number>
+  }
+}
 export type User = { id: string; email: string; name: string | null; role?: UserRole; authProvider?: string; avatarUrl?: string | null }
 export interface DemoQuotaSummary {
   clipsUsed: number
@@ -184,6 +230,8 @@ export interface AdminOverviewResponse {
     totalJobs: number
     totalClips: number
     totalDownloads: number
+    totalFeedback: number
+    averageRating: number | null
   }
   dailyDemoCap: { used: number; limit: number }
   funnel: {
@@ -296,6 +344,17 @@ export function refreshBulkPublicationMetrics(clipIds?: string[]) {
     method: "POST",
     body: JSON.stringify(clipIds ? { clipIds } : {}),
   })
+}
+
+export function submitFeedback(payload: CreateFeedbackRequest) {
+  return api<FeedbackItemResponse>("/feedback", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  })
+}
+
+export function listMyFeedback() {
+  return api<MyFeedbackResponse>("/feedback/me")
 }
 
 export function safeRedirectTarget(value: unknown): string | undefined {

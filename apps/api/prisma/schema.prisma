@@ -54,6 +54,7 @@ model User {
   mediaAssets    MediaAsset[]
   briefHistory   BriefHistory[]
   events         UserEvent[]
+  feedbacks      Feedback[]
 
   @@index([role])
   @@index([createdAt])
@@ -71,6 +72,25 @@ model UserEvent {
   @@index([userId, event])
   @@index([event, createdAt])
   @@map("user_events")
+}
+
+model Feedback {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  jobId     String?
+  job       Job?     @relation(fields: [jobId], references: [id], onDelete: SetNull)
+  rating    Int
+  category  String   @default("general")
+  comment   String?
+  source    String   @default("menu")
+  pagePath  String?
+  createdAt DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([jobId])
+  @@index([createdAt])
+  @@map("feedbacks")
 }
 
 model Session {
@@ -124,7 +144,8 @@ model Job {
   userId            String?
   user              User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
 
-  clips Clip[]
+  clips     Clip[]
+  feedbacks Feedback[]
 
   @@index([userId])
   @@map("jobs")

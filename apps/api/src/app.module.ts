@@ -8,6 +8,7 @@ import { AppConfigModule } from './config/app-config.module';
 import { validateEnv } from './config/env.validation';
 import { MediaModule } from './media/media.module';
 import { DemoModule } from './demo/demo.module';
+import { FeedbackModule } from './feedback/feedback.module';
 import { JobsModule } from './jobs/jobs.module';
 import { FramesModule } from './frames/frames.module';
 import { PreviewsModule } from './previews/previews.module';
@@ -26,6 +27,7 @@ import { WatermarksModule } from './watermarks/watermarks.module';
     DemoModule,
     AuthModule,
     AdminModule,
+    FeedbackModule,
     JobsModule,
     MediaModule,
     WatermarksModule,

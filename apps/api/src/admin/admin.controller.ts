@@ -66,4 +66,39 @@ export class AdminController {
   ) {
     return this.admin.updateUserRole(id, dto.role, actor.id);
   }
+
+  @Get('feedback')
+  feedback(
+    @Query('search') search?: string,
+    @Query('category') category?: string,
+    @Query('rating') rating?: string,
+    @Query('source') source?: string,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+  ) {
+    const parsedRating = rating ? Number.parseInt(rating, 10) : undefined;
+    return this.admin.listFeedback({
+      search,
+      category,
+      rating:
+        parsedRating !== undefined && !Number.isNaN(parsedRating)
+          ? parsedRating
+          : undefined,
+      source,
+      page: page ? Number.parseInt(page, 10) : 1,
+      limit: limit ? Number.parseInt(limit, 10) : 25,
+    });
+  }
+
+  @Get('feedback/export.csv')
+  async exportFeedbackCsv(@Res() res: Response): Promise<void> {
+    const csv = await this.admin.exportFeedbackCsv();
+    const date = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="dartclip-feedback-${date}.csv"`,
+    );
+    res.send(csv);
+  }
 }

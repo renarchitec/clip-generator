@@ -1,9 +1,10 @@
-import { createFileRoute, redirect } from "@tanstack/react-router"
+import { createFileRoute, Link, redirect } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { Download, LoaderCircle, Search, Shield } from "lucide-react"
+import { ArrowUpRight, Download, LoaderCircle, MessageSquare, Search, Shield, Star } from "lucide-react"
 import { useState } from "react"
 import { toast } from "sonner"
 import { WorkspaceShell } from "@/components/chrome"
+import { StarRatingDisplay } from "@/components/feedback"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -13,11 +14,17 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Skeleton } from "@/components/ui/skeleton"
 import {
   api,
+  FEEDBACK_CATEGORIES,
+  FEEDBACK_SOURCES,
+  type AdminFeedbackResponse,
+  type AdminFeedbackRow,
   type AdminOverviewResponse,
   type AdminUserRow,
   type AdminUsersResponse,
   type ApiError,
   type DemoContentType,
+  type FeedbackCategory,
+  type FeedbackSource,
   type User,
   type UserRole,
 } from "@/lib/api"
@@ -61,11 +68,38 @@ function AdminPage() {
   const [search, setSearch] = useState("")
   const [roleFilter, setRoleFilter] = useState<"all" | UserRole>("all")
   const [page, setPage] = useState(1)
+  const [feedbackSearch, setFeedbackSearch] = useState("")
+  const [feedbackCategory, setFeedbackCategory] = useState<"all" | FeedbackCategory>("all")
+  const [feedbackRating, setFeedbackRating] = useState<"all" | "1" | "2" | "3" | "4" | "5">("all")
+  const [feedbackSource, setFeedbackSource] = useState<"all" | FeedbackSource>("all")
+  const [feedbackPage, setFeedbackPage] = useState(1)
 
   const overview = useQuery({
     queryKey: ["admin", "overview"],
     queryFn: () => api<AdminOverviewResponse>("/admin/overview"),
     refetchInterval: 60_000,
+  })
+
+  const feedbackQuery = useQuery({
+    queryKey: [
+      "admin",
+      "feedback",
+      feedbackSearch.trim(),
+      feedbackCategory,
+      feedbackRating,
+      feedbackSource,
+      feedbackPage,
+    ],
+    queryFn: () => {
+      const qs = new URLSearchParams()
+      if (feedbackSearch.trim()) qs.set("search", feedbackSearch.trim())
+      if (feedbackCategory !== "all") qs.set("category", feedbackCategory)
+      if (feedbackRating !== "all") qs.set("rating", feedbackRating)
+      if (feedbackSource !== "all") qs.set("source", feedbackSource)
+      qs.set("page", String(feedbackPage))
+      qs.set("limit", String(PAGE_SIZE))
+      return api<AdminFeedbackResponse>(`/admin/feedback?${qs.toString()}`)
+    },
   })
 
   const usersQuery = useQuery({
@@ -99,6 +133,7 @@ function AdminPage() {
 
   const ov = overview.data
   const totalPages = usersQuery.data ? Math.max(1, Math.ceil(usersQuery.data.total / usersQuery.data.limit)) : 1
+  const totalFeedbackPages = feedbackQuery.data ? Math.max(1, Math.ceil(feedbackQuery.data.total / feedbackQuery.data.limit)) : 1
   const dailyPct = ov ? pct(ov.dailyDemoCap.used, ov.dailyDemoCap.limit) : 0
 
   const funnelRows = ov
@@ -119,6 +154,20 @@ function AdminPage() {
         { label: t.adminKpis.googleVsEmail, value: `${ov.kpis.googleSignups} / ${ov.kpis.emailSignups}`, sub: "Google / Email" },
         { label: t.adminKpis.totalJobs, value: String(ov.kpis.totalJobs), sub: `${ov.kpis.totalPreviews} previews` },
         { label: t.adminKpis.totalClips, value: String(ov.kpis.totalClips), sub: `${t.adminKpis.totalDownloads}: ${ov.kpis.totalDownloads}` },
+        {
+          label: t.adminKpis.totalFeedback,
+          value: String(ov.kpis.totalFeedback),
+          sub: ov.kpis.totalFeedback > 0
+            ? t.adminKpis.reviewsCount.replace("{count}", String(ov.kpis.totalFeedback))
+            : t.adminKpis.noRatingYet,
+        },
+        {
+          label: t.adminKpis.averageRating,
+          value: ov.kpis.averageRating !== null ? `${ov.kpis.averageRating.toFixed(1)} / 5` : "-",
+          sub: ov.kpis.totalFeedback > 0
+            ? t.adminKpis.reviewsCount.replace("{count}", String(ov.kpis.totalFeedback))
+            : t.adminKpis.noRatingYet,
+        },
       ]
     : []
 
@@ -146,8 +195,8 @@ function AdminPage() {
       </div>
 
       {overview.isPending ? (
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {Array.from({ length: 6 }).map((_, i) => (
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          {Array.from({ length: 8 }).map((_, i) => (
             <Skeleton key={i} className="h-24 rounded-xl" />
           ))}
         </div>
@@ -179,7 +228,7 @@ function AdminPage() {
             </CardContent>
           </Card>
 
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             {kpiItems.map((item) => (
               <Card key={item.label} className="rounded-xl border-border shadow-none">
                 <CardHeader className="pb-2">
@@ -240,6 +289,195 @@ function AdminPage() {
           </div>
         </div>
       ) : null}
+
+      <section aria-labelledby="admin-feedback-heading" className="mt-8 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <MessageSquare className="size-4 text-accent" aria-hidden="true" />
+            <h3 id="admin-feedback-heading" className="font-display text-xl font-medium tracking-[-.02em]">
+              {t.adminFeedbackTitle}
+            </h3>
+            {feedbackQuery.data && (
+              <Badge variant="secondary" className="font-mono text-xs tabular-nums">
+                {feedbackQuery.data.total}
+              </Badge>
+            )}
+          </div>
+          <Button asChild variant="outline" size="sm" className="min-h-10 gap-2 sm:min-h-9">
+            <a href="/api/admin/feedback/export.csv" download>
+              <Download className="size-3.5" aria-hidden="true" />
+              {t.adminFeedbackExportCsv}
+            </a>
+          </Button>
+        </div>
+
+        {feedbackQuery.data && feedbackQuery.data.summary.total > 0 && (
+          <div className="grid gap-3 rounded-xl border border-border bg-card p-4 sm:grid-cols-[auto_minmax(0,1fr)] sm:items-center sm:gap-6">
+            <div className="flex items-center gap-3">
+              <div className="font-display text-3xl font-semibold tabular-nums tracking-tight text-foreground">
+                {feedbackQuery.data.summary.averageRating?.toFixed(1) ?? "-"}
+              </div>
+              <div className="space-y-0.5">
+                <StarRatingDisplay rating={Math.round(feedbackQuery.data.summary.averageRating ?? 0)} />
+                <p className="text-xs tabular-nums text-muted-foreground">
+                  {t.adminKpis.reviewsCount.replace("{count}", String(feedbackQuery.data.summary.total))}
+                </p>
+              </div>
+            </div>
+            <div className="grid grid-cols-5 gap-2">
+              {([5, 4, 3, 2, 1] as const).map((star) => {
+                const count = feedbackQuery.data.summary.distribution[star]
+                const ratio = pct(count, feedbackQuery.data.summary.total)
+                return (
+                  <div key={star} className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                      <span className="inline-flex items-center gap-0.5 font-mono tabular-nums">
+                        {star}
+                        <Star className="size-3 fill-amber-400 text-amber-500" aria-hidden="true" />
+                      </span>
+                      <span className="font-mono tabular-nums">{count}</span>
+                    </div>
+                    <div className="h-1.5 overflow-hidden rounded-full bg-secondary">
+                      <div className="h-full rounded-full bg-accent" style={{ width: `${ratio}%` }} />
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative min-w-[200px] flex-1 sm:max-w-xs">
+            <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              type="search"
+              value={feedbackSearch}
+              onChange={(e) => { setFeedbackSearch(e.target.value); setFeedbackPage(1) }}
+              placeholder={t.adminSearchFeedback}
+              aria-label={t.adminSearchFeedback}
+              className="h-10 bg-card pl-9"
+            />
+          </div>
+          <Select
+            value={feedbackCategory}
+            onValueChange={(value) => { setFeedbackCategory(value as "all" | FeedbackCategory); setFeedbackPage(1) }}
+          >
+            <SelectTrigger aria-label={t.adminAllCategories} className="h-10 w-36 bg-card">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">{t.adminAllCategories}</SelectItem>
+              {FEEDBACK_CATEGORIES.map((cat) => (
+                <SelectItem key={cat} value={cat}>{t.feedbackCategories[cat]}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <Select
+            value={feedbackRating}
+            onValueChange={(value) => { setFeedbackRating(value as "all" | "1" | "2" | "3" | "4" | "5"); setFeedbackPage(1) }}
+          >
+            <SelectTrigger aria-label={t.adminAllRatings} className="h-10 w-32 bg-card">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">{t.adminAllRatings}</SelectItem>
+              {(["5", "4", "3", "2", "1"] as const).map((r) => (
+                <SelectItem key={r} value={r}>
+                  {t.adminFeedbackRatingOption.replace("{rating}", r)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <Select
+            value={feedbackSource}
+            onValueChange={(value) => { setFeedbackSource(value as "all" | FeedbackSource); setFeedbackPage(1) }}
+          >
+            <SelectTrigger aria-label={t.adminAllSources} className="h-10 w-40 bg-card">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">{t.adminAllSources}</SelectItem>
+              {FEEDBACK_SOURCES.map((src) => (
+                <SelectItem key={src} value={src}>{t.adminFeedbackSources[src]}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+
+        <div className="overflow-x-auto rounded-xl border border-border bg-card">
+          {feedbackQuery.isPending ? (
+            <div className="flex items-center gap-3 p-6 text-sm text-muted-foreground">
+              <LoaderCircle className="size-4 animate-spin text-accent" />
+              {t.loading}
+            </div>
+          ) : feedbackQuery.isError ? (
+            <div className="p-4">
+              <Alert variant="destructive">
+                <AlertDescription className="flex items-center justify-between gap-3">
+                  <span>{t.apiError}</span>
+                  <Button size="sm" variant="outline" onClick={() => void feedbackQuery.refetch()}>{t.retry}</Button>
+                </AlertDescription>
+              </Alert>
+            </div>
+          ) : !feedbackQuery.data?.items.length ? (
+            <p className="p-8 text-center text-sm text-muted-foreground">{t.adminNoFeedback}</p>
+          ) : (
+            <table className="w-full min-w-[780px] border-collapse text-left text-sm">
+              <thead>
+                <tr className="border-b border-border bg-muted/30 text-xs font-medium text-muted-foreground">
+                  <th className="px-4 py-3">{t.adminFeedbackColumns.user}</th>
+                  <th className="px-4 py-3">{t.adminFeedbackColumns.rating}</th>
+                  <th className="px-4 py-3">{t.adminFeedbackColumns.topic}</th>
+                  <th className="px-4 py-3">{t.adminFeedbackColumns.comment}</th>
+                  <th className="px-4 py-3">{t.adminFeedbackColumns.context}</th>
+                  <th className="px-4 py-3">{t.adminFeedbackColumns.submitted}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border">
+                {feedbackQuery.data.items.map((row) => (
+                  <AdminFeedbackTableRow
+                    key={row.id}
+                    row={row}
+                    language={language}
+                    categoryLabel={t.feedbackCategories[row.category]}
+                    sourceLabel={t.adminFeedbackSources[row.source]}
+                    openJobLabel={t.adminFeedbackOpenJob}
+                  />
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+
+        {feedbackQuery.data && totalFeedbackPages > 1 && (
+          <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+            <span className="tabular-nums">
+              {feedbackPage} / {totalFeedbackPages}
+            </span>
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={feedbackPage <= 1}
+                onClick={() => setFeedbackPage((p) => Math.max(1, p - 1))}
+              >
+                ←
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={feedbackPage >= totalFeedbackPages}
+                onClick={() => setFeedbackPage((p) => Math.min(totalFeedbackPages, p + 1))}
+              >
+                →
+              </Button>
+            </div>
+          </div>
+        )}
+      </section>
 
       <section aria-labelledby="admin-users-heading" className="mt-8 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -464,6 +702,82 @@ function AdminUserTableRow({
         {row.usage.jobs}J · {row.usage.clips}C · {row.usage.previews}P · {row.usage.downloads}DL
       </td>
       <td className="px-4 py-3 text-xs tabular-nums text-muted-foreground">
+        {formatDate(row.createdAt, language)}
+      </td>
+    </tr>
+  )
+}
+
+function AdminFeedbackTableRow({
+  row,
+  language,
+  categoryLabel,
+  sourceLabel,
+  openJobLabel,
+}: {
+  row: AdminFeedbackRow
+  language: string
+  categoryLabel: string
+  sourceLabel: string
+  openJobLabel: string
+}) {
+  return (
+    <tr className="align-top hover:bg-muted/20">
+      <td className="px-4 py-3">
+        <div className="flex items-center gap-2.5">
+          {row.user.avatarUrl ? (
+            <img src={row.user.avatarUrl} alt="" referrerPolicy="no-referrer" className="size-8 shrink-0 rounded-full object-cover ring-1 ring-border" />
+          ) : (
+            <span className="grid size-8 shrink-0 place-items-center rounded-full bg-accent/10 font-mono text-xs font-semibold text-accent">
+              {(row.user.name || row.user.email).slice(0, 2).toUpperCase()}
+            </span>
+          )}
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <p className="truncate font-medium text-foreground">{row.user.name || "-"}</p>
+              <Badge variant="outline" className="h-4 px-1 font-mono text-[10px] font-normal">
+                {row.user.role}
+              </Badge>
+            </div>
+            <p className="truncate text-xs text-muted-foreground">{row.user.email}</p>
+          </div>
+        </div>
+      </td>
+      <td className="px-4 py-3 whitespace-nowrap">
+        <div className="flex items-center gap-1.5">
+          <StarRatingDisplay rating={row.rating} />
+          <span className="font-mono text-xs tabular-nums text-muted-foreground">{row.rating}/5</span>
+        </div>
+      </td>
+      <td className="px-4 py-3 whitespace-nowrap">
+        <Badge variant="secondary" className="text-xs font-normal">{categoryLabel}</Badge>
+      </td>
+      <td className="max-w-[360px] px-4 py-3 text-xs leading-5 text-foreground">
+        {row.comment ? (
+          <p className="whitespace-pre-wrap break-words">{row.comment}</p>
+        ) : (
+          <span className="text-muted-foreground">-</span>
+        )}
+      </td>
+      <td className="px-4 py-3 text-xs text-muted-foreground">
+        <div className="flex flex-col items-start gap-1">
+          <Badge variant="outline" className="text-[11px] font-normal">{sourceLabel}</Badge>
+          {row.jobId && (
+            <Link
+              to="/jobs/$jobId"
+              params={{ jobId: row.jobId }}
+              className="inline-flex items-center gap-1 font-mono text-[11px] text-accent underline-offset-2 hover:underline"
+            >
+              {openJobLabel}
+              <ArrowUpRight className="size-3" aria-hidden="true" />
+            </Link>
+          )}
+          {row.pagePath && !row.jobId && (
+            <span className="font-mono text-[11px] text-muted-foreground/80">{row.pagePath}</span>
+          )}
+        </div>
+      </td>
+      <td className="px-4 py-3 whitespace-nowrap text-xs tabular-nums text-muted-foreground">
         {formatDate(row.createdAt, language)}
       </td>
     </tr>

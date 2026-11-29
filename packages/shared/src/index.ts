@@ -732,8 +732,76 @@ export const USER_EVENT_TYPES = [
   'clip_downloaded',
   'locked_feature_clicked',
   'desktop_cta_clicked',
+  'feedback_submitted',
 ] as const;
 export type UserEventType = (typeof USER_EVENT_TYPES)[number];
+
+export const FEEDBACK_CATEGORIES = [
+  'general',
+  'clip_quality',
+  'speed',
+  'feature_request',
+  'bug',
+] as const;
+export type FeedbackCategory = (typeof FEEDBACK_CATEGORIES)[number];
+
+export const FEEDBACK_SOURCES = [
+  'menu',
+  'post_generate',
+  'job_details',
+] as const;
+export type FeedbackSource = (typeof FEEDBACK_SOURCES)[number];
+
+export const FEEDBACK_RATING_MIN = 1;
+export const FEEDBACK_RATING_MAX = 5;
+export const FEEDBACK_COMMENT_MAX = 1000;
+export const FEEDBACK_DAILY_LIMIT = 10;
+
+export interface CreateFeedbackRequest {
+  rating: number;
+  category?: FeedbackCategory;
+  comment?: string;
+  jobId?: string;
+  source?: FeedbackSource;
+  pagePath?: string;
+}
+
+export interface FeedbackItemResponse {
+  id: string;
+  rating: number;
+  category: FeedbackCategory;
+  comment: string | null;
+  jobId: string | null;
+  source: FeedbackSource;
+  pagePath: string | null;
+  createdAt: string;
+}
+
+export interface MyFeedbackResponse {
+  items: FeedbackItemResponse[];
+}
+
+export interface AdminFeedbackRow extends FeedbackItemResponse {
+  user: {
+    id: string;
+    email: string;
+    name: string | null;
+    role: UserRole;
+    avatarUrl: string | null;
+  };
+}
+
+export interface AdminFeedbackResponse {
+  items: AdminFeedbackRow[];
+  total: number;
+  page: number;
+  limit: number;
+  summary: {
+    total: number;
+    averageRating: number | null;
+    distribution: Record<1 | 2 | 3 | 4 | 5, number>;
+  };
+}
 
 export const LOCKED_DEMO_FEATURES = [
   'publish',
@@ -799,6 +867,8 @@ export interface AdminOverviewResponse {
     totalJobs: number;
     totalClips: number;
     totalDownloads: number;
+    totalFeedback: number;
+    averageRating: number | null;
   };
   dailyDemoCap: {
     used: number;

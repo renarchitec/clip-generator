@@ -14,6 +14,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { api, isTranscriptSource, trackUserEvent, type Job, type JobSnapshot, type TranscriptSource, type User } from "@/lib/api"
 import { DEFAULT_CAPTION_STYLE, detectCaptionPreset, normalizeCaptionStyle } from "@/lib/caption-style"
 import { WorkspaceShell } from "@/components/chrome"
+import { PostGenerateFeedback } from "@/components/feedback"
 import { useT } from "@/lib/i18n"
 import { getCurrentUser } from "@/lib/auth"
 import { sourceLabel } from "@/lib/format"
@@ -473,6 +474,13 @@ function JobDetail() {
                 </>
               ) : (
                 <div className="grid min-h-28 place-items-center rounded-lg border border-dashed border-border text-sm text-muted-foreground">{t.generatedAppear}</div>
+              )}
+              {(snapshot.status === "done" || snapshot.status === "failed") && (
+                <PostGenerateFeedback
+                  jobId={snapshot.id}
+                  jobStatus={snapshot.status}
+                  source="job_details"
+                />
               )}
             </div>
           </section>
