@@ -1,17 +1,47 @@
-import {api} from "@/lib/api"
-import {useSplitText} from "./media-source-picker"
-import {BrollImagePreview} from "./broll-image-preview"
-import {discussionPrompt, reviewImageId, imageSegment} from "@/lib/review-image"
-import {useRef,useState} from 'react'
-import {SplitTimelineEditor} from './split-timeline-editor'
-import type {SplitScreenConfig,SplitScreenSegment} from '@/lib/split-screen'
-import { Flame, ListChecks, LoaderCircle } from "lucide-react"
+import { api, mediaFileUrl } from "@/lib/api"
+import { useSplitText } from "./media-source-picker"
+import { ReviewClipDialog } from "./review-clip-dialog"
+import {
+  appendClipToTimeline,
+  discussionPrompt,
+  imageSegment,
+  nextReviewClipId,
+  removeClipFromTimeline,
+  reviewImageId,
+} from "@/lib/review-image"
+import { useRef, useState } from "react"
+import { SplitTimelineEditor } from "./split-timeline-editor"
+import {
+  clipColor,
+  SPLIT_SCREEN_MAX_CLIPS,
+  type SplitScreenClipSource,
+  type SplitScreenConfig,
+  type SplitScreenSegment,
+} from "@/lib/split-screen"
+import { Flame, ListChecks, LoaderCircle, Plus, Sparkles, X } from "lucide-react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import type { JobPreview } from "@/lib/api"
 import type { useT } from "@/lib/i18n"
 
-type ReviewRange = { splitTimeline?:SplitScreenSegment[]; start: number; end: number; title?: string; reason?: string; hookText?: string }
+type ReviewRange = {
+  splitTimeline?: SplitScreenSegment[]
+  start: number
+  end: number
+  title?: string
+  reason?: string
+  hookText?: string
+}
+
+type ClipDialogState = {
+  target:
+    | { kind: "candidate"; index: number; duration: number }
+    | { kind: "cue"; cueKey: string; duration: number }
+  title: string
+  fallbackLabel: string
+  initialClip: SplitScreenClipSource
+  isEditing: boolean
+}
 
 function formatMomentTime(seconds: number) {
   const total = Math.max(0, Math.round(seconds))
@@ -19,8 +49,10 @@ function formatMomentTime(seconds: number) {
 }
 
 type ReviewPanelProps = {
-  splitScreen?:SplitScreenConfig
-  attachImage:(key:string, mediaId:string, label:string)=>void
+  splitScreen?: SplitScreenConfig
+  attachImage: (key: string, mediaId: string, label: string) => void
+  onUpsertClip?: (clip: SplitScreenClipSource) => void
+  onRemoveClip?: (clipId: string) => void
   preview?: JobPreview
   loading: boolean
   error: string
@@ -40,28 +72,207 @@ type ReviewPanelProps = {
   reviewRef: React.RefObject<HTMLDivElement | null>
 }
 
-export function ReviewPanel({ attachImage,splitScreen,preview, loading, error, t, maxSelectable, selectedCandidates, setSelectedCandidates, selectedCueStart, setSelectedCueStart, selectedCueEnd, setSelectedCueEnd, cueRanges, setCueRanges, createPending, renderSelected, retry, reviewRef }: ReviewPanelProps) {
-  const [edits,setEdits]=useState<Record<number,SplitScreenSegment[]>>({})
+export function ReviewPanel({
+  attachImage,
+  onUpsertClip,
+  onRemoveClip,
+  splitScreen,
+  preview,
+  loading,
+  error,
+  t,
+  maxSelectable,
+  selectedCandidates,
+  setSelectedCandidates,
+  selectedCueStart,
+  setSelectedCueStart,
+  selectedCueEnd,
+  setSelectedCueEnd,
+  cueRanges,
+  setCueRanges,
+  createPending,
+  renderSelected,
+  retry,
+  reviewRef,
+}: ReviewPanelProps) {
+  const [edits, setEdits] = useState<Record<number, SplitScreenSegment[]>>({})
+  const [cueEdits, setCueEdits] = useState<Record<string, SplitScreenSegment[]>>({})
+  const [clipDialog, setClipDialog] = useState<ClipDialogState | null>(null)
   const candidates = preview?.candidates ?? []
   const cues = preview?.cues ?? []
-  const st=useSplitText()
-  const lock=useRef(false)
-  const [pending,setPending]=useState<string|null>(null), [failed,setFailed]=useState<string|null>(null)
-  type Candidate=typeof candidates[number]
-  const keyFor=(c:Candidate)=>reviewImageId(preview!.id,c)
-  const attached=(c:Candidate)=>splitScreen?.clips.find(clip=>clip.id===keyFor(c))
-  const timeline=(c:Candidate,index:number)=>edits[index] ?? (attached(c)?imageSegment(keyFor(c),c):c.splitTimeline)
-  async function generate(c:Candidate,index:number,prompt:string){
-    if(lock.current || attached(c) || !splitScreen?.enabled || splitScreen.clips.length>=10) return
-    const key=keyFor(c)
-    lock.current=true; setPending(key); setFailed(null)
-    try {
-      const asset=await api<{id:string}>("/media/generate-image",{method:"POST",body:JSON.stringify({prompt,aspectRatio:"16:9"})})
-      attachImage(key,asset.id,c.title)
-      setEdits(prev=>{const next={...prev};delete next[index];return next})
-    } catch {setFailed(key)} finally {lock.current=false;setPending(null)}
+  const st = useSplitText()
+  const lock = useRef(false)
+  const [pending, setPending] = useState<string | null>(null)
+  const [failed, setFailed] = useState<string | null>(null)
+  type Candidate = (typeof candidates)[number]
+
+  const clipMap = new Map((splitScreen?.clips ?? []).map((clip) => [clip.id, clip]))
+  const filterExisting = (segments: SplitScreenSegment[] | undefined) =>
+    (segments ?? []).filter((seg) => clipMap.has(seg.clipId))
+
+  const keyFor = (c: Candidate) => reviewImageId(preview!.id, c)
+  const attached = (c: Candidate) => splitScreen?.clips.find((clip) => clip.id === keyFor(c))
+  const timeline = (c: Candidate, index: number): SplitScreenSegment[] => {
+    const raw =
+      edits[index] ?? (attached(c) ? imageSegment(keyFor(c), c) : c.splitTimeline)
+    return filterExisting(raw)
   }
+  const cueRangeKey = (range: { start: number; end: number }) =>
+    `${range.start}-${range.end}`
+  const cueTimeline = (range: { start: number; end: number }): SplitScreenSegment[] =>
+    filterExisting(cueEdits[cueRangeKey(range)])
+
+  const isReviewOwnedClip = (clipId: string) =>
+    clipId.startsWith("review-") || /^r\d+$/.test(clipId)
+
+  const maybePruneClip = (
+    clipId: string,
+    nextEdits: Record<number, SplitScreenSegment[]>,
+    nextCueEdits: Record<string, SplitScreenSegment[]>,
+  ) => {
+    if (!onRemoveClip || !isReviewOwnedClip(clipId)) return
+    const usedByCandidate = candidates.some((c, idx) => {
+      const segs =
+        nextEdits[idx] ?? (attached(c) ? imageSegment(keyFor(c), c) : c.splitTimeline) ?? []
+      return segs.some((s) => s.clipId === clipId)
+    })
+    const usedByCue = cueRanges.some((r) => {
+      const segs = nextCueEdits[cueRangeKey(r)] ?? []
+      return segs.some((s) => s.clipId === clipId)
+    })
+    if (!usedByCandidate && !usedByCue) {
+      onRemoveClip(clipId)
+    }
+  }
+
+  const removeClipFromMoment = (
+    target: ClipDialogState["target"],
+    clipId: string,
+  ) => {
+    if (target.kind === "candidate") {
+      const c = candidates[target.index]
+      if (!c) return
+      const nextSegs = removeClipFromTimeline(timeline(c, target.index), clipId)
+      const nextEdits = { ...edits, [target.index]: nextSegs }
+      setEdits(nextEdits)
+      maybePruneClip(clipId, nextEdits, cueEdits)
+    } else {
+      const nextSegs = removeClipFromTimeline(
+        filterExisting(cueEdits[target.cueKey]),
+        clipId,
+      )
+      const nextCueEdits = { ...cueEdits, [target.cueKey]: nextSegs }
+      setCueEdits(nextCueEdits)
+      maybePruneClip(clipId, edits, nextCueEdits)
+    }
+  }
+
+  const openAddClipDialog = (
+    target: ClipDialogState["target"],
+    title: string,
+    defaultLabel: string,
+  ) => {
+    if (!splitScreen?.enabled || splitScreen.clips.length >= SPLIT_SCREEN_MAX_CLIPS) return
+    setClipDialog({
+      target,
+      title,
+      fallbackLabel: defaultLabel.slice(0, 80),
+      initialClip: {
+        id: nextReviewClipId(splitScreen.clips),
+        kind: "upload",
+        label: "",
+      },
+      isEditing: false,
+    })
+  }
+
+  const openEditClipDialog = (
+    target: ClipDialogState["target"],
+    title: string,
+    clip: SplitScreenClipSource,
+  ) => {
+    setClipDialog({
+      target,
+      title,
+      fallbackLabel: clip.label || title,
+      initialClip: clip,
+      isEditing: true,
+    })
+  }
+
+  const handleSaveClip = (savedClip: SplitScreenClipSource) => {
+    if (!clipDialog || !onUpsertClip) return
+    onUpsertClip(savedClip)
+    const { target, isEditing } = clipDialog
+    if (!isEditing) {
+      if (target.kind === "candidate") {
+        const c = candidates[target.index]
+        if (c) {
+          const current = timeline(c, target.index)
+          setEdits((prev) => ({
+            ...prev,
+            [target.index]: appendClipToTimeline(current, savedClip.id, target.duration),
+          }))
+          if (
+            !selectedCandidates.includes(target.index) &&
+            selectedCount < maxSelectable
+          ) {
+            setSelectedCandidates((curr) =>
+              curr.includes(target.index) ? curr : [...curr, target.index],
+            )
+          }
+        }
+      } else {
+        const current = filterExisting(cueEdits[target.cueKey])
+        setCueEdits((prev) => ({
+          ...prev,
+          [target.cueKey]: appendClipToTimeline(current, savedClip.id, target.duration),
+        }))
+      }
+    }
+  }
+
+  async function generate(c: Candidate, index: number, prompt: string) {
+    if (
+      lock.current ||
+      attached(c) ||
+      !splitScreen?.enabled ||
+      splitScreen.clips.length >= SPLIT_SCREEN_MAX_CLIPS
+    ) {
+      return
+    }
+    const key = keyFor(c)
+    lock.current = true
+    setPending(key)
+    setFailed(null)
+    try {
+      const asset = await api<{ id: string }>("/media/generate-image", {
+        method: "POST",
+        body: JSON.stringify({ prompt, aspectRatio: "16:9" }),
+      })
+      attachImage(key, asset.id, c.title)
+      setEdits((prev) => {
+        const existing = prev[index] ?? filterExisting(c.splitTimeline)
+        return {
+          ...prev,
+          [index]: appendClipToTimeline(
+            existing,
+            key,
+            Math.max(0.1, c.end - c.start),
+          ),
+        }
+      })
+    } catch {
+      setFailed(key)
+    } finally {
+      lock.current = false
+      setPending(null)
+    }
+  }
+
   const selectedCount = selectedCandidates.length + cueRanges.length
+  const clipsFull = (splitScreen?.clips.length ?? 0) >= SPLIT_SCREEN_MAX_CLIPS
+
   const addCueRange = () => {
     if (selectedCueStart === null || selectedCueEnd === null || selectedCount >= maxSelectable) return
     const first = cues[selectedCueStart]
@@ -74,62 +285,476 @@ export function ReviewPanel({ attachImage,splitScreen,preview, loading, error, t
     setSelectedCueEnd(null)
   }
 
-  return <section ref={reviewRef} tabIndex={-1} aria-labelledby="review-heading" className="space-y-4 rounded-xl border border-border/80 bg-secondary/20 p-4 outline-none focus-visible:ring-2 focus-visible:ring-ring">
-    <div className="flex items-start gap-3"><span aria-hidden="true" className="grid size-9 shrink-0 place-items-center rounded-lg border border-accent/30 bg-accent/10 text-accent"><ListChecks className="size-4" /></span><div className="min-w-0 flex-1"><h2 id="review-heading" className="font-display text-lg font-medium leading-9">{t.reviewMoments}</h2>{!loading && !error && preview?.status !== "done" && <p className="-mt-1 text-sm leading-relaxed text-muted-foreground">{t.reviewMomentsHint}</p>}</div></div>
-    {loading && <div role="status" className="flex items-center gap-3 rounded-lg bg-card p-4 text-sm"><LoaderCircle className="size-4 shrink-0 animate-spin text-primary" /><span>{t.scanningMoments}</span></div>}
-    {error && <Alert variant="destructive"><AlertDescription className="flex flex-wrap items-center justify-between gap-2"><span className="min-w-0 break-words">{error}</span><Button type="button" size="sm" variant="ghost" className="shrink-0" onClick={retry}>{t.retry}</Button></AlertDescription></Alert>}
-    {preview?.status === "done" && <><div className="flex flex-wrap items-center justify-between gap-3"><p className="text-xs text-muted-foreground">{t.reviewReady}</p><Button type="button" size="sm" variant="outline" onClick={retry} disabled={loading || !!pending}>{t.reviewAgain}</Button></div>
-      <div><p className="mb-2 text-sm font-medium">{t.candidateMoments} ({candidates.length})</p><div className="space-y-2">{candidates.map((candidate, index) => {
-        const checked = selectedCandidates.includes(index)
-        const disabled = !checked && selectedCount >= maxSelectable
-        const score = typeof candidate.viralScore === "number" && Number.isFinite(candidate.viralScore)
-          ? Math.max(0, Math.min(100, Math.round(candidate.viralScore)))
-          : null
-        const scoreTone = score === null
-          ? ""
-          : score >= 80
-            ? "border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
-            : score >= 60
-              ? "border-amber-500/30 bg-amber-500/12 text-amber-700 dark:text-amber-300"
-              : "border-zinc-500/30 bg-zinc-500/12 text-zinc-700 dark:text-zinc-300"
-        const scoreTooltip = score !== null ? t.viralScoreTooltip.replace("{score}", String(score)) : undefined
-        const prompt=checked && splitScreen?.enabled ? discussionPrompt(candidate,cues):null
-        const image=attached(candidate)
-        return <div className="rounded-lg border" key={`${candidate.start}-${candidate.end}-${index}`}><label className={`flex gap-3 rounded-lg border border-border/80 bg-card p-3 transition-colors has-[:checked]:border-accent has-[:checked]:bg-accent/10 ${disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer hover:border-border"}`}>
-          <input type="checkbox" className="mt-1 size-4 shrink-0 accent-primary" checked={checked} disabled={disabled} onChange={(event) => setSelectedCandidates((current) => event.target.checked ? [...current, index] : current.filter((item) => item !== index))} aria-label={`${candidate.title}, ${formatMomentTime(candidate.start)}–${formatMomentTime(candidate.end)}`} />
-          <span className="min-w-0 flex-1">
-            <span className="flex flex-wrap items-center justify-between gap-2">
-              <span className="line-clamp-2 min-w-0 break-words text-sm font-medium sm:line-clamp-none">{candidate.title}</span>
-              <span className="inline-flex shrink-0 items-center gap-1.5">
-                {score !== null && (
-                  <span
-                    title={scoreTooltip}
-                    aria-label={scoreTooltip}
-                    className={`inline-flex h-5 items-center gap-0.5 rounded-full border px-1.5 font-mono text-[10px] font-semibold tabular-nums ${scoreTone}`}
-                  >
-                    <Flame aria-hidden="true" className="size-3 shrink-0" />
-                    <span>{score}/100</span>
-                  </span>
-                )}
-                <span className="text-xs tabular-nums text-muted-foreground">{formatMomentTime(candidate.start)}–{formatMomentTime(candidate.end)}</span>
-              </span>
-            </span>
-            <span className="mt-1 block break-words text-xs leading-relaxed text-muted-foreground">{candidate.reason}</span>
+  const renderMomentClipChips = (
+    segments: SplitScreenSegment[],
+    target: ClipDialogState["target"],
+    dialogTitle: string,
+  ) => {
+    const seen = new Set<string>()
+    const momentClips: SplitScreenClipSource[] = []
+    for (const seg of segments) {
+      if (seen.has(seg.clipId)) continue
+      const clip = clipMap.get(seg.clipId)
+      if (clip) {
+        seen.add(seg.clipId)
+        momentClips.push(clip)
+      }
+    }
+    if (!momentClips.length) return null
+    return momentClips.map((clip) => (
+      <span
+        key={clip.id}
+        data-testid={`moment-clip-chip-${clip.id}`}
+        className="inline-flex max-w-full items-center gap-1 rounded-md border border-border/80 bg-secondary/50 py-0.5 pl-1.5 pr-1 text-xs"
+      >
+        <button
+          type="button"
+          title={st.reviewEditClip}
+          onClick={() => openEditClipDialog(target, dialogTitle, clip)}
+          className="inline-flex min-w-0 items-center gap-1.5 text-left outline-none hover:text-foreground focus-visible:underline"
+        >
+          <span
+            aria-hidden="true"
+            className="size-2 shrink-0 rounded-full"
+            style={{ backgroundColor: clipColor(clip.id) }}
+          />
+          {clip.mediaType === "image" && clip.mediaId && (
+            <img
+              src={mediaFileUrl(clip.mediaId)}
+              alt=""
+              className="size-4 shrink-0 rounded-[2px] object-cover"
+            />
+          )}
+          <span className="max-w-[160px] truncate font-medium">
+            {clip.label || st.broll}
           </span>
-        </label>{checked && splitScreen?.enabled && <div className="flex flex-wrap items-center gap-2 px-3 py-2 text-xs">
-          {image ? <><BrollImagePreview mediaId={image.mediaId!} label={image.label || candidate.title} thumbnailClassName="h-9 w-16 object-cover"/>{st.clipImageAttached}</> : <><Button type="button" size="sm" variant="outline" disabled={!prompt || !!pending || splitScreen.clips.length>=10} onClick={()=>prompt && void generate(candidate,index,prompt)}>{pending===keyFor(candidate)?st.working:st.clipImageGenerate}</Button>
-          {!prompt && <span>{st.clipImageNoCues}</span>}{splitScreen.clips.length>=10 && <span>{st.clipImageFull}</span>}{failed===keyFor(candidate)&&<span role="alert">{st.failed}</span>}</>}
-        </div>}{splitScreen?.enabled&&<SplitTimelineEditor clips={splitScreen.clips} duration={candidate.end-candidate.start} value={timeline(candidate,index)??[]} original={candidate.splitTimeline} onChange={v=>setEdits(prev=>({...prev,[index]:v}))}/>}</div>
-      })}</div></div>
-      <div><p className="mb-2 text-sm font-medium">{t.transcript}</p><p className="mb-2 text-xs text-muted-foreground">{t.selectCueRange}</p><div role="group" aria-label={t.transcript} className="max-h-64 space-y-1 overflow-y-auto rounded-lg border border-border/80 bg-card p-2">{cues.map((cue, index) => {
-        const isStart = selectedCueStart === index
-        const isEnd = selectedCueEnd === index
-        return <Button key={`${cue.start}-${index}`} type="button" variant="ghost" aria-pressed={isStart || isEnd} onClick={() => { if (selectedCueStart === null || selectedCueEnd !== null) { setSelectedCueStart(index); setSelectedCueEnd(null) } else setSelectedCueEnd(index) }} className={`h-auto min-h-10 w-full shrink items-center justify-start gap-3 whitespace-normal rounded-md px-2 py-1.5 text-left text-sm font-normal sm:min-h-8 ${isStart || isEnd ? "bg-primary/10 ring-1 ring-primary" : ""}`}><span className="shrink-0 font-mono text-xs text-muted-foreground">{formatMomentTime(cue.start)}{isStart ? ` · ${t.startSec}` : isEnd ? ` · ${t.endSec}` : ""}</span><span className="min-w-0 break-words">{cue.text}</span></Button>
-      })}</div><div className="mt-3 flex flex-wrap items-center gap-2"><Button type="button" variant="outline" size="sm" disabled={selectedCueStart === null || selectedCueEnd === null || selectedCount >= maxSelectable || cues[selectedCueStart]?.start === cues[selectedCueEnd]?.end} onClick={addCueRange}>{t.addRange}</Button><span aria-live="polite" className="text-xs text-muted-foreground">{selectedCueStart === null ? t.chooseStartCue : selectedCueEnd === null ? t.chooseEndCue : `${t.selectedMoments}: ${formatMomentTime(cues[selectedCueStart]?.start ?? 0)}–${formatMomentTime(cues[selectedCueEnd]?.end ?? 0)}`}</span></div></div>
-      <div className="space-y-2"><p className="text-sm font-medium tabular-nums">{t.selectedMoments} ({selectedCount}/{maxSelectable})</p>
-        {selectedCount > maxSelectable && <p role="alert" className="text-xs text-destructive">{t.selectedMomentsOverLimit.replace("{max}", String(maxSelectable))}</p>}
-        {selectedCandidates.map((index) => { const candidate = candidates[index]; return candidate ? <div key={`candidate-${index}`} className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-card px-3 py-2 text-sm"><span className="min-w-0 flex-1"><span className="line-clamp-2 break-words sm:line-clamp-1">{candidate.title}</span><span className="block text-xs tabular-nums text-muted-foreground">{formatMomentTime(candidate.start)}–{formatMomentTime(candidate.end)}</span></span><Button type="button" variant="ghost" size="sm" className="min-h-10 shrink-0 sm:min-h-8" onClick={() => setSelectedCandidates((current) => current.filter((item) => item !== index))}>{t.removeRange}</Button></div> : null })}{cueRanges.map((range, index) => <div key={`cue-range-${index}`} className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-card px-3 py-2 text-sm"><span className="tabular-nums">{formatMomentTime(range.start)}–{formatMomentTime(range.end)}</span><Button type="button" variant="ghost" size="sm" className="min-h-10 shrink-0 sm:min-h-8" onClick={() => setCueRanges((current) => current.filter((_, item) => item !== index))}>{t.removeRange}</Button></div>)}</div>
-      <Button type="button" className="w-full rounded-md" disabled={!!pending || (splitScreen?.enabled && !splitScreen.clips.length) || selectedCount < 1 || selectedCount > maxSelectable || createPending} onClick={() => renderSelected([...selectedCandidates.flatMap((index) => candidates[index] ? [{ ...(splitScreen?.enabled?{splitTimeline:timeline(candidates[index],index)}:{}),start: candidates[index].start, end: candidates[index].end, title: candidates[index].title, reason: candidates[index].reason, ...(candidates[index].hookText ? { hookText: candidates[index].hookText } : {}) }] : []), ...cueRanges])}>{createPending && <LoaderCircle className="mr-2 size-4 animate-spin" />}{t.renderClips.replace("{count}", String(selectedCount))}</Button>
-    </>}
-  </section>
+        </button>
+        <button
+          type="button"
+          aria-label={st.reviewRemoveClip}
+          title={st.reviewRemoveClip}
+          onClick={() => removeClipFromMoment(target, clip.id)}
+          className="grid size-4 shrink-0 place-items-center rounded text-muted-foreground outline-none transition-colors hover:bg-destructive/15 hover:text-destructive focus-visible:ring-1 focus-visible:ring-accent"
+        >
+          <X aria-hidden="true" className="size-3" />
+        </button>
+      </span>
+    ))
+  }
+
+  return (
+    <section
+      ref={reviewRef}
+      tabIndex={-1}
+      aria-labelledby="review-heading"
+      className="space-y-4 rounded-xl border border-border/80 bg-secondary/20 p-4 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      <div className="flex items-start gap-3">
+        <span
+          aria-hidden="true"
+          className="grid size-9 shrink-0 place-items-center rounded-lg border border-accent/30 bg-accent/10 text-accent"
+        >
+          <ListChecks className="size-4" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <h2 id="review-heading" className="font-display text-lg font-medium leading-9">
+            {t.reviewMoments}
+          </h2>
+          {!loading && !error && preview?.status !== "done" && (
+            <p className="-mt-1 text-sm leading-relaxed text-muted-foreground">
+              {t.reviewMomentsHint}
+            </p>
+          )}
+        </div>
+      </div>
+      {loading && (
+        <div role="status" className="flex items-center gap-3 rounded-lg bg-card p-4 text-sm">
+          <LoaderCircle className="size-4 shrink-0 animate-spin text-primary" />
+          <span>{t.scanningMoments}</span>
+        </div>
+      )}
+      {error && (
+        <Alert variant="destructive">
+          <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+            <span className="min-w-0 break-words">{error}</span>
+            <Button type="button" size="sm" variant="ghost" className="shrink-0" onClick={retry}>
+              {t.retry}
+            </Button>
+          </AlertDescription>
+        </Alert>
+      )}
+      {preview?.status === "done" && (
+        <>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-xs text-muted-foreground">{t.reviewReady}</p>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={retry}
+              disabled={loading || !!pending}
+            >
+              {t.reviewAgain}
+            </Button>
+          </div>
+          <div>
+            <p className="mb-2 text-sm font-medium">
+              {t.candidateMoments} ({candidates.length})
+            </p>
+            <div className="space-y-2">
+              {candidates.map((candidate, index) => {
+                const checked = selectedCandidates.includes(index)
+                const disabled = !checked && selectedCount >= maxSelectable
+                const duration = Math.max(0.1, candidate.end - candidate.start)
+                const score =
+                  typeof candidate.viralScore === "number" && Number.isFinite(candidate.viralScore)
+                    ? Math.max(0, Math.min(100, Math.round(candidate.viralScore)))
+                    : null
+                const scoreTone =
+                  score === null
+                    ? ""
+                    : score >= 80
+                      ? "border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                      : score >= 60
+                        ? "border-amber-500/30 bg-amber-500/12 text-amber-700 dark:text-amber-300"
+                        : "border-zinc-500/30 bg-zinc-500/12 text-zinc-700 dark:text-zinc-300"
+                const scoreTooltip =
+                  score !== null ? t.viralScoreTooltip.replace("{score}", String(score)) : undefined
+                const prompt =
+                  checked && splitScreen?.enabled ? discussionPrompt(candidate, cues) : null
+                const image = attached(candidate)
+                const segments = timeline(candidate, index)
+                const target: ClipDialogState["target"] = {
+                  kind: "candidate",
+                  index,
+                  duration,
+                }
+                const dialogTitle = `${candidate.title} (${formatMomentTime(candidate.start)}–${formatMomentTime(candidate.end)})`
+
+                return (
+                  <div className="rounded-lg border" key={`${candidate.start}-${candidate.end}-${index}`}>
+                    <label
+                      className={`flex gap-3 rounded-lg border border-border/80 bg-card p-3 transition-colors has-[:checked]:border-accent has-[:checked]:bg-accent/10 ${disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer hover:border-border"}`}
+                    >
+                      <input
+                        type="checkbox"
+                        className="mt-1 size-4 shrink-0 accent-primary"
+                        checked={checked}
+                        disabled={disabled}
+                        onChange={(event) =>
+                          setSelectedCandidates((current) =>
+                            event.target.checked
+                              ? [...current, index]
+                              : current.filter((item) => item !== index),
+                          )
+                        }
+                        aria-label={`${candidate.title}, ${formatMomentTime(candidate.start)}–${formatMomentTime(candidate.end)}`}
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="line-clamp-2 min-w-0 break-words text-sm font-medium sm:line-clamp-none">
+                            {candidate.title}
+                          </span>
+                          <span className="inline-flex shrink-0 items-center gap-1.5">
+                            {score !== null && (
+                              <span
+                                title={scoreTooltip}
+                                aria-label={scoreTooltip}
+                                className={`inline-flex h-5 items-center gap-0.5 rounded-full border px-1.5 font-mono text-[10px] font-semibold tabular-nums ${scoreTone}`}
+                              >
+                                <Flame aria-hidden="true" className="size-3 shrink-0" />
+                                <span>{score}/100</span>
+                              </span>
+                            )}
+                            <span className="text-xs tabular-nums text-muted-foreground">
+                              {formatMomentTime(candidate.start)}–{formatMomentTime(candidate.end)}
+                            </span>
+                          </span>
+                        </span>
+                        <span className="mt-1 block break-words text-xs leading-relaxed text-muted-foreground">
+                          {candidate.reason}
+                        </span>
+                      </span>
+                    </label>
+                    {splitScreen?.enabled && (
+                      <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 bg-card/40 px-3 py-2 text-xs">
+                        {renderMomentClipChips(segments, target, dialogTitle)}
+                        {onUpsertClip && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            data-testid={`review-add-clip-${index}`}
+                            disabled={clipsFull}
+                            onClick={() => openAddClipDialog(target, dialogTitle, candidate.title)}
+                            className="h-7 gap-1 px-2 text-xs"
+                          >
+                            <Plus aria-hidden="true" className="size-3" />
+                            {st.reviewAddClip}
+                          </Button>
+                        )}
+                        {checked && !image && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={!prompt || !!pending || clipsFull}
+                            onClick={() => prompt && void generate(candidate, index, prompt)}
+                            className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                          >
+                            <Sparkles aria-hidden="true" className="size-3" />
+                            {pending === keyFor(candidate) ? st.working : st.clipImageGenerate}
+                          </Button>
+                        )}
+                        {checked && !image && !prompt && (
+                          <span className="text-muted-foreground">{st.clipImageNoCues}</span>
+                        )}
+                        {clipsFull && (
+                          <span className="text-muted-foreground">{st.clipImageFull}</span>
+                        )}
+                        {failed === keyFor(candidate) && (
+                          <span role="alert" className="text-destructive">
+                            {st.failed}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {splitScreen?.enabled && (
+                      <SplitTimelineEditor
+                        clips={splitScreen.clips}
+                        duration={duration}
+                        value={segments}
+                        original={candidate.splitTimeline}
+                        onChange={(v) => setEdits((prev) => ({ ...prev, [index]: v }))}
+                      />
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+          <div>
+            <p className="mb-2 text-sm font-medium">{t.transcript}</p>
+            <p className="mb-2 text-xs text-muted-foreground">{t.selectCueRange}</p>
+            <div
+              role="group"
+              aria-label={t.transcript}
+              className="max-h-64 space-y-1 overflow-y-auto rounded-lg border border-border/80 bg-card p-2"
+            >
+              {cues.map((cue, index) => {
+                const isStart = selectedCueStart === index
+                const isEnd = selectedCueEnd === index
+                return (
+                  <Button
+                    key={`${cue.start}-${index}`}
+                    type="button"
+                    variant="ghost"
+                    aria-pressed={isStart || isEnd}
+                    onClick={() => {
+                      if (selectedCueStart === null || selectedCueEnd !== null) {
+                        setSelectedCueStart(index)
+                        setSelectedCueEnd(null)
+                      } else {
+                        setSelectedCueEnd(index)
+                      }
+                    }}
+                    className={`h-auto min-h-10 w-full shrink items-center justify-start gap-3 whitespace-normal rounded-md px-2 py-1.5 text-left text-sm font-normal sm:min-h-8 ${isStart || isEnd ? "bg-primary/10 ring-1 ring-primary" : ""}`}
+                  >
+                    <span className="shrink-0 font-mono text-xs text-muted-foreground">
+                      {formatMomentTime(cue.start)}
+                      {isStart ? ` · ${t.startSec}` : isEnd ? ` · ${t.endSec}` : ""}
+                    </span>
+                    <span className="min-w-0 break-words">{cue.text}</span>
+                  </Button>
+                )
+              })}
+            </div>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={
+                  selectedCueStart === null ||
+                  selectedCueEnd === null ||
+                  selectedCount >= maxSelectable ||
+                  cues[selectedCueStart]?.start === cues[selectedCueEnd]?.end
+                }
+                onClick={addCueRange}
+              >
+                {t.addRange}
+              </Button>
+              <span aria-live="polite" className="text-xs text-muted-foreground">
+                {selectedCueStart === null
+                  ? t.chooseStartCue
+                  : selectedCueEnd === null
+                    ? t.chooseEndCue
+                    : `${t.selectedMoments}: ${formatMomentTime(cues[selectedCueStart]?.start ?? 0)}–${formatMomentTime(cues[selectedCueEnd]?.end ?? 0)}`}
+              </span>
+            </div>
+          </div>
+          <div className="space-y-2">
+            <p className="text-sm font-medium tabular-nums">
+              {t.selectedMoments} ({selectedCount}/{maxSelectable})
+            </p>
+            {selectedCount > maxSelectable && (
+              <p role="alert" className="text-xs text-destructive">
+                {t.selectedMomentsOverLimit.replace("{max}", String(maxSelectable))}
+              </p>
+            )}
+            {selectedCandidates.map((index) => {
+              const candidate = candidates[index]
+              return candidate ? (
+                <div
+                  key={`candidate-${index}`}
+                  className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-card px-3 py-2 text-sm"
+                >
+                  <span className="min-w-0 flex-1">
+                    <span className="line-clamp-2 break-words sm:line-clamp-1">
+                      {candidate.title}
+                    </span>
+                    <span className="block text-xs tabular-nums text-muted-foreground">
+                      {formatMomentTime(candidate.start)}–{formatMomentTime(candidate.end)}
+                    </span>
+                  </span>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="min-h-10 shrink-0 sm:min-h-8"
+                    onClick={() =>
+                      setSelectedCandidates((current) => current.filter((item) => item !== index))
+                    }
+                  >
+                    {t.removeRange}
+                  </Button>
+                </div>
+              ) : null
+            })}
+            {cueRanges.map((range, index) => {
+              const cueKey = cueRangeKey(range)
+              const duration = Math.max(0.1, range.end - range.start)
+              const segments = cueTimeline(range)
+              const target: ClipDialogState["target"] = {
+                kind: "cue",
+                cueKey,
+                duration,
+              }
+              const rangeLabel = `${formatMomentTime(range.start)}–${formatMomentTime(range.end)}`
+
+              return (
+                <div
+                  key={`cue-range-${cueKey}-${index}`}
+                  className="overflow-hidden rounded-lg border border-border/70 bg-card"
+                >
+                  <div className="flex items-center justify-between gap-3 px-3 py-2 text-sm">
+                    <span className="tabular-nums">{rangeLabel}</span>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="min-h-10 shrink-0 sm:min-h-8"
+                      onClick={() =>
+                        setCueRanges((current) => current.filter((_, item) => item !== index))
+                      }
+                    >
+                      {t.removeRange}
+                    </Button>
+                  </div>
+                  {splitScreen?.enabled && (
+                    <>
+                      <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 bg-card/40 px-3 py-2 text-xs">
+                        {renderMomentClipChips(segments, target, rangeLabel)}
+                        {onUpsertClip && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            data-testid={`review-cue-add-clip-${index}`}
+                            disabled={clipsFull}
+                            onClick={() => openAddClipDialog(target, rangeLabel, rangeLabel)}
+                            className="h-7 gap-1 px-2 text-xs"
+                          >
+                            <Plus aria-hidden="true" className="size-3" />
+                            {st.reviewAddClip}
+                          </Button>
+                        )}
+                      </div>
+                      <SplitTimelineEditor
+                        clips={splitScreen.clips}
+                        duration={duration}
+                        value={segments}
+                        onChange={(v) => setCueEdits((prev) => ({ ...prev, [cueKey]: v }))}
+                      />
+                    </>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+          <Button
+            type="button"
+            className="w-full rounded-md"
+            disabled={
+              !!pending ||
+              (splitScreen?.enabled && !splitScreen.clips.length) ||
+              selectedCount < 1 ||
+              selectedCount > maxSelectable ||
+              createPending
+            }
+            onClick={() =>
+              renderSelected([
+                ...selectedCandidates.flatMap((index) => {
+                  const candidate = candidates[index]
+                  if (!candidate) return []
+                  const tl = splitScreen?.enabled ? timeline(candidate, index) : []
+                  return [
+                    {
+                      ...(tl.length ? { splitTimeline: tl } : {}),
+                      start: candidate.start,
+                      end: candidate.end,
+                      title: candidate.title,
+                      reason: candidate.reason,
+                      ...(candidate.hookText ? { hookText: candidate.hookText } : {}),
+                    },
+                  ]
+                }),
+                ...cueRanges.map((range) => {
+                  const tl = splitScreen?.enabled ? cueTimeline(range) : []
+                  return {
+                    ...(tl.length ? { splitTimeline: tl } : {}),
+                    start: range.start,
+                    end: range.end,
+                  }
+                }),
+              ])
+            }
+          >
+            {createPending && <LoaderCircle className="mr-2 size-4 animate-spin" />}
+            {t.renderClips.replace("{count}", String(selectedCount))}
+          </Button>
+        </>
+      )}
+
+      {clipDialog && (
+        <ReviewClipDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setClipDialog(null)
+          }}
+          title={clipDialog.title}
+          fallbackLabel={clipDialog.fallbackLabel}
+          durationSec={clipDialog.target.duration}
+          initialClip={clipDialog.initialClip}
+          isEditing={clipDialog.isEditing}
+          onSave={handleSaveClip}
+          onDelete={
+            clipDialog.isEditing
+              ? () => removeClipFromMoment(clipDialog.target, clipDialog.initialClip.id)
+              : undefined
+          }
+        />
+      )}
+    </section>
+  )
 }

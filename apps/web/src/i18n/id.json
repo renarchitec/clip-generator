@@ -100,6 +100,12 @@
   "clipImageAttached": "Gambar klip terpasang",
   "clipImageNoCues": "Tidak ada transkrip untuk klip ini.",
   "clipImageFull": "Hapus satu B-roll untuk menambah gambar.",
+  "reviewAddClip": "Tambah klip B-roll",
+  "reviewAttachClip": "Pasang ke momen",
+  "reviewSaveClip": "Simpan klip",
+  "reviewEditClip": "Ubah klip",
+  "reviewRemoveClip": "Hapus klip dari momen",
+  "reviewCancel": "Batal",
   "previewImage": "Pratinjau gambar",
   "close": "Tutup"
 }

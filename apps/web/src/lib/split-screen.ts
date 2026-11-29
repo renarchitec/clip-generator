@@ -214,5 +214,5 @@ export function sourceVideo(s?: PrimaryMediaSource | null) {
 export function clipColor(id: string) {
   let hash = 0
   for (const c of id) hash = (hash * 31 + c.charCodeAt(0)) | 0
-  return `hsl(${Math.abs(hash) % 360} 55% 44%)`
+  return `hsl(${(Math.abs(hash) * 137) % 360} 55% 44%)`
 }

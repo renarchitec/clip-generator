@@ -100,6 +100,12 @@
   "clipImageAttached": "Clip image attached",
   "clipImageNoCues": "No transcript for this clip.",
   "clipImageFull": "Remove a B-roll item to make room.",
+  "reviewAddClip": "Add B-roll clip",
+  "reviewAttachClip": "Attach to moment",
+  "reviewSaveClip": "Save clip",
+  "reviewEditClip": "Edit clip",
+  "reviewRemoveClip": "Remove clip from moment",
+  "reviewCancel": "Cancel",
   "previewImage": "Preview image",
   "close": "Close"
 }
