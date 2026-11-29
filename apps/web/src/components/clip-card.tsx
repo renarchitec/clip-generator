@@ -1,4 +1,4 @@
-import { ArrowDownToLine, Check, ChevronDown, ChevronUp, CircleCheck, Clock, Copy, ExternalLink, Eye, Flame, Heart, Info, LoaderCircle, Lock, MessageCircle, MoreVertical, Play, RefreshCw, Send, Trash2, Volume2, VolumeX, X } from "lucide-react"
+import { ArrowDownToLine, Check, ChevronDown, ChevronUp, CircleCheck, Clock, Copy, ExternalLink, Eye, Film, Flame, Heart, Info, LoaderCircle, Lock, MessageCircle, MoreVertical, Play, RefreshCw, Send, Trash2, Volume2, VolumeX, X } from "lucide-react"
 import { Link } from "@tanstack/react-router"
 import { Children, createContext, isValidElement, useContext, useEffect, useRef, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
@@ -12,7 +12,7 @@ import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } fr
 import { Drawer, DrawerContent, DrawerDescription, DrawerHeader, DrawerTitle } from "@/components/ui/drawer"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useClipPoster } from '@/hooks/use-clip-poster'
-import { PreviewFrame, type Device, type Platform } from './preview-frame'
+import { PreviewFrame } from './preview-frame'
 import { useIsMobile } from "@/hooks/use-mobile"
 import { formatScheduledDateTime, sourceLabel } from "@/lib/format"
 import { formatCompactCount, formatExactCount, summarizeClipViews } from "@/lib/format-views"
@@ -344,9 +344,6 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
   const [currentTime, setCurrentTime] = useState(0)
   const [mediaDuration, setMediaDuration] = useState(0)
   const [bufferedTime, setBufferedTime] = useState(0)
-  const [captionExpanded, setCaptionExpanded] = useState(false)
-  const [platform, setPlatform] = useState<Platform>('TikTok')
-  const [device, setDevice] = useState<Device>('Mobile')
   const [detailsOpen, setDetailsOpen] = useState(false)
   const [copied, setCopied] = useState(false)
   const [publishClip, setPublishClip] = useState<ClipCardData | null>(null)
@@ -376,7 +373,6 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
   const showHookText = Boolean(hookText && hookText.toLowerCase() !== title.trim().toLowerCase())
   const tags = (activeClip?.hashtags ?? []).map((tag) => tag.trim().replace(/^#+/, "")).filter(Boolean)
   const hasCaption = Boolean(captionText || tags.length)
-  const canExpandCaption = captionText.length + tags.join(" ").length > 75 || captionText.includes("\n")
 
   const cachedPublications = useQuery({
     queryKey: publicationsKey(activeClip?.id ?? ""),
@@ -428,7 +424,6 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
     setCurrentTime(0)
     setBufferedTime(0)
     setMediaDuration(0)
-    setCaptionExpanded(false)
     setDetailsOpen(false)
     setCopied(false)
     setPlaying(true)
@@ -438,6 +433,10 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
       playWithFallback(video)
     }
   }, [open, activeClipId])
+
+  useEffect(() => {
+    if (!isMobile) setDetailsOpen(false)
+  }, [isMobile])
 
   useEffect(() => {
     if (videoRef.current) videoRef.current.muted = muted
@@ -565,189 +564,519 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
 
   if (!activeClip) return null
 
-  return <>
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="inset-0 left-0 top-0 h-dvh w-screen max-h-none max-w-none translate-x-0 translate-y-0 overflow-hidden rounded-none border-0 bg-black p-0 text-white shadow-2xl outline-none sm:inset-auto sm:left-1/2 sm:top-1/2 sm:h-auto sm:max-h-[calc(100dvh-1.5rem)] sm:w-auto sm:max-w-[calc(100vw-1.5rem)] sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-2xl sm:border sm:border-white/15 sm:p-0" onKeyDown={handleKeyDown}>
-        <PreviewFrame platform={platform} onPlatform={setPlatform} device={device} onDevice={setDevice}>
-          <div
-            role="button"
-            tabIndex={-1}
-            aria-label={playing ? t.pauseClip : t.playClip}
-            onClick={handleStageClick}
-            onTouchStart={handleTouchStart}
-            onTouchEnd={handleTouchEnd}
-            onTouchCancel={() => { touchStartY.current = null }}
-            className="absolute inset-0 z-0 cursor-pointer bg-black focus-visible:outline-none"
+  const hasMetaBadges = typeof activeClip.viralScore === "number"
+    || activeClip.job.aspectRatio !== "9:16"
+    || Boolean(activePublications?.some((item) => item.status === "published" || item.status === "scheduled" || isUploadingPublication(item.status)))
+
+  const stage = (
+    <>
+      {poster.url && (
+        <img
+          src={poster.url}
+          alt=""
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 hidden size-full scale-110 object-cover opacity-30 blur-3xl saturate-125 md:block"
+        />
+      )}
+      <div aria-hidden="true" className="pointer-events-none absolute inset-0 hidden bg-black/55 md:block" />
+
+      <div
+        role="button"
+        tabIndex={-1}
+        aria-label={playing ? t.pauseClip : t.playClip}
+        onClick={handleStageClick}
+        onTouchStart={handleTouchStart}
+        onTouchEnd={handleTouchEnd}
+        onTouchCancel={() => { touchStartY.current = null }}
+        className="relative z-10 flex size-full cursor-pointer items-center justify-center focus-visible:outline-none"
+      >
+        <video
+          key={activeClip.id}
+          ref={videoRef}
+          poster={poster.url}
+          src={`/api/clips/${activeClip.id}/stream`}
+          autoPlay
+          loop
+          playsInline
+          muted={muted}
+          preload="metadata"
+          onPlay={() => setPlaying(true)}
+          onPause={() => setPlaying(false)}
+          onLoadedMetadata={(event) => {
+            const video = event.currentTarget
+            if (Number.isFinite(video.duration)) setMediaDuration(video.duration)
+            playWithFallback(video)
+          }}
+          onTimeUpdate={(event) => setCurrentTime(event.currentTarget.currentTime)}
+          onProgress={(event) => syncBuffered(event.currentTarget)}
+          className="size-full object-contain"
+        />
+        {!playing && (
+          <span className="pointer-events-none absolute inset-0 grid place-items-center">
+            <span className="grid size-16 place-items-center rounded-full border border-white/20 bg-black/50 shadow-xl backdrop-blur-md">
+              <Play className="ml-1 size-7 fill-current" />
+            </span>
+          </span>
+        )}
+      </div>
+
+      {/* Desktop top-left close & position */}
+      <div className="pointer-events-none absolute left-4 top-4 z-30 hidden items-center gap-2.5 md:flex">
+        <DialogClose asChild>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            aria-label={t.closePlayer}
+            title={t.closePlayer}
+            className="pointer-events-auto size-10 rounded-full border border-white/15 bg-black/50 text-white backdrop-blur-md hover:bg-white/15 hover:text-white focus-visible:ring-white/70"
           >
-            <video
-              key={activeClip.id}
-              ref={videoRef}
-              poster={poster.url}
-              src={`/api/clips/${activeClip.id}/stream`}
-              autoPlay
-              loop
-              playsInline
-              muted={muted}
-              preload="metadata"
-              onPlay={() => setPlaying(true)}
-              onPause={() => setPlaying(false)}
-              onLoadedMetadata={(event) => {
-                const video = event.currentTarget
-                if (Number.isFinite(video.duration)) setMediaDuration(video.duration)
-                playWithFallback(video)
-              }}
-              onTimeUpdate={(event) => setCurrentTime(event.currentTarget.currentTime)}
-              onProgress={(event) => syncBuffered(event.currentTarget)}
-              className="size-full bg-black object-contain"
-            />
-            {!playing && <span className="pointer-events-none absolute inset-0 grid place-items-center"><span className="grid size-16 place-items-center rounded-full border border-white/20 bg-black/55 shadow-xl backdrop-blur-md"><Play className="ml-1 size-7 fill-current"/></span></span>}
-          </div>
+            <X className="size-4" />
+          </Button>
+        </DialogClose>
+        <span className="inline-flex h-9 items-center gap-2 rounded-full border border-white/12 bg-black/45 px-3 font-mono text-xs tabular-nums text-white/90 backdrop-blur-md">
+          <span>{shortDuration(fallbackDuration)}</span>
+          {canNavigate && position !== undefined && (
+            <>
+              <span aria-hidden="true" className="text-white/35">·</span>
+              <span className="text-white/75">{position} / {feed.length}</span>
+            </>
+          )}
+        </span>
+      </div>
 
-          <div className="pointer-events-none absolute inset-x-0 top-0 z-30 bg-gradient-to-b from-black/80 via-black/35 to-transparent pb-12 pl-3 pr-2 pt-[max(0.75rem,env(safe-area-inset-top))] sm:pt-3">
-            <div className="flex items-start justify-between gap-2">
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="inline-flex h-6 items-center rounded-full border border-white/15 bg-black/55 px-2 font-mono text-[10px] font-semibold tabular-nums text-white backdrop-blur-sm">{shortDuration(fallbackDuration)}</span>
-                  {canNavigate && position !== undefined && <Badge variant="outline" className="h-6 border-white/15 bg-black/55 px-2 font-mono text-[10px] tabular-nums text-white backdrop-blur-sm">{position} / {feed.length}</Badge>}
-                  <button type="button" onClick={() => setDetailsOpen(true)} aria-label={t.clipDetails} title={t.clipDetails} className="pointer-events-auto inline-flex min-h-8 items-center gap-1 rounded-full bg-black/65 px-2 text-xs text-white focus-visible:ring-2">
-                    <Eye aria-hidden="true" className="size-3.5"/>{viewsSummary.totalViews !== null ? formatCompactCount(viewsSummary.totalViews) : t.clipDetails}
-                  </button>
-                </div>
-              </div>
-              <div className="pointer-events-auto flex shrink-0 items-center gap-1.5 sm:gap-1">
-                <Button type="button" variant="ghost" size="icon-sm" onClick={toggleMute} aria-label={muted ? t.unmuteClip : t.muteClip} title={muted ? t.unmuteClip : t.muteClip} className="size-10 rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md hover:bg-black/75 hover:text-white focus-visible:ring-white/70 sm:size-9">{muted ? <VolumeX className="size-4"/> : <Volume2 className="size-4"/>}</Button>
-                <DialogClose asChild><Button type="button" variant="ghost" size="icon-sm" aria-label={t.closePlayer} title={t.closePlayer} className="size-10 rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md hover:bg-black/75 hover:text-white focus-visible:ring-white/70 sm:size-9"><X className="size-4"/></Button></DialogClose>
-              </div>
-            </div>
-          </div>
+      {/* Desktop right-center prev/next navigation */}
+      {canNavigate && (
+        <div className="absolute right-4 top-1/2 z-30 hidden -translate-y-1/2 flex-col gap-3 md:flex">
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            onClick={goPrevious}
+            disabled={activeIndex <= 0}
+            aria-label={t.previousClip}
+            title={t.previousClip}
+            className="size-10 rounded-full border border-white/15 bg-black/50 text-white backdrop-blur-md hover:bg-white/15 hover:text-white focus-visible:ring-white/70 disabled:opacity-25"
+          >
+            <ChevronUp className="size-5" />
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            onClick={goNext}
+            disabled={activeIndex >= feed.length - 1}
+            aria-label={t.nextClip}
+            title={t.nextClip}
+            className="size-10 rounded-full border border-white/15 bg-black/50 text-white backdrop-blur-md hover:bg-white/15 hover:text-white focus-visible:ring-white/70 disabled:opacity-25"
+          >
+            <ChevronDown className="size-5" />
+          </Button>
+        </div>
+      )}
 
-          {canNavigate && <div className="absolute left-2 top-1/2 z-40 flex -translate-y-1/2 flex-col gap-1.5">
-            <Button type="button" variant="ghost" size="icon-sm" onClick={goPrevious} disabled={activeIndex <= 0} aria-label={t.previousClip} title={t.previousClip} className="size-9 rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md hover:bg-black/75 hover:text-white focus-visible:ring-white/70 disabled:opacity-35"><ChevronUp className="size-4"/></Button>
-            <Button type="button" variant="ghost" size="icon-sm" onClick={goNext} disabled={activeIndex >= feed.length - 1} aria-label={t.nextClip} title={t.nextClip} className="size-9 rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md hover:bg-black/75 hover:text-white focus-visible:ring-white/70 disabled:opacity-35"><ChevronDown className="size-4"/></Button>
-          </div>}
+      {/* Desktop bottom-right mute toggle */}
+      <div className="absolute bottom-14 right-4 z-30 hidden md:flex">
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          onClick={toggleMute}
+          aria-label={muted ? t.unmuteClip : t.muteClip}
+          title={muted ? t.unmuteClip : t.muteClip}
+          className="size-10 rounded-full border border-white/15 bg-black/50 text-white backdrop-blur-md hover:bg-white/15 hover:text-white focus-visible:ring-white/70"
+        >
+          {muted ? <VolumeX className="size-4" /> : <Volume2 className="size-4" />}
+        </Button>
+      </div>
 
-          <div className="absolute bottom-[calc(4rem+env(safe-area-inset-bottom))] right-2 z-30 flex w-14 flex-col items-center gap-2 sm:bottom-16 sm:gap-3">
-            <button type="button" onClick={openPublish} aria-label={`${t.publish}: ${title}`} title={isDemo ? t.demoLockedBadge : t.publish} className="group/rail flex w-full flex-col items-center gap-1 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70">
-              <span className={`grid size-11 place-items-center rounded-full border shadow-lg backdrop-blur-md transition-transform group-hover/rail:scale-105 ${isDemo ? "border-white/15 bg-black/55 text-white/80" : "border-accent/50 bg-accent text-accent-foreground"}`}>{isDemo ? <Lock className="size-[18px]"/> : <Send className="size-[18px]"/>}</span>
-              <span className="line-clamp-1 max-w-full text-center text-[10px] font-medium leading-tight text-white/90 drop-shadow">{t.publish}</span>
-            </button>
-            <a href={`/api/clips/${activeClip.id}/download`} download aria-label={`${t.download}: ${title}`} title={t.download} className="flex w-full flex-col items-center gap-1 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70">
-              <span className="grid size-11 place-items-center rounded-full border border-white/15 bg-black/55 text-white shadow-lg backdrop-blur-md transition-transform hover:scale-105"><ArrowDownToLine className="size-[18px]"/></span>
-              <span className="line-clamp-1 max-w-full text-center text-[10px] font-medium leading-tight text-white/90 drop-shadow">{t.download}</span>
-            </a>
-            <button type="button" onClick={() => setDetailsOpen(true)} aria-label={t.clipDetails} title={t.clipDetails} className="flex w-full flex-col items-center gap-1 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 sm:hidden">
-              <span className="grid size-11 place-items-center rounded-full border border-white/15 bg-black/55 text-white shadow-lg backdrop-blur-md transition-transform active:scale-95"><Info className="size-[18px]"/></span>
-              <span className="line-clamp-1 max-w-full text-center text-[10px] font-medium leading-tight text-white/90 drop-shadow">{t.clipDetails}</span>
-            </button>
-            <button type="button" onClick={copyCaption} aria-label={t.tiktokCopyCaption} title={t.tiktokCopyCaption} className="hidden w-full flex-col items-center gap-1 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 sm:flex">
-              <span className="grid size-11 place-items-center rounded-full border border-white/15 bg-black/55 text-white shadow-lg backdrop-blur-md transition-transform hover:scale-105">{copied ? <Check className="size-[18px]"/> : <Copy className="size-[18px]"/>}</span>
-              <span className="line-clamp-1 max-w-full text-center text-[10px] font-medium leading-tight text-white/90 drop-shadow">{t.tiktokCopyCaption}</span>
-            </button>
-            <Link to="/jobs/$jobId" params={{ jobId: activeClip.job.id }} onClick={() => onOpenChange(false)} aria-label={`${t.openJob}: ${title}`} title={t.openJob} className="hidden w-full flex-col items-center gap-1 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 sm:flex">
-              <span className="grid size-11 place-items-center rounded-full border border-white/15 bg-black/55 text-white shadow-lg backdrop-blur-md transition-transform hover:scale-105"><ExternalLink className="size-[18px]"/></span>
-              <span className="line-clamp-1 max-w-full text-center text-[10px] font-medium leading-tight text-white/90 drop-shadow">{t.openJob}</span>
-            </Link>
-            <button type="button" onClick={openDelete} disabled={remove.isPending} aria-label={`${t.deleteClip}: ${title}`} title={t.deleteClip} className="group/rail flex w-full flex-col items-center gap-1 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-destructive/70 disabled:opacity-50">
-              <span className="grid size-11 place-items-center rounded-full border border-white/15 bg-black/55 text-white shadow-lg backdrop-blur-md transition-all group-hover/rail:border-destructive group-hover/rail:bg-destructive group-hover/rail:text-destructive-foreground">{remove.isPending ? <LoaderCircle className="size-[18px] animate-spin"/> : <Trash2 className="size-[18px]"/>}</span>
-              <span className="line-clamp-1 max-w-full text-center text-[10px] font-medium leading-tight text-white/90 drop-shadow">{t.deleteClip}</span>
-            </button>
-          </div>
-
-          <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/95 via-black/70 to-transparent pb-[calc(3.75rem+env(safe-area-inset-bottom))] pl-3 pr-20 pt-16 sm:pb-12">
-            <DialogDescription className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[10px] leading-4 text-white/75 sm:text-xs">
-              <span className="line-clamp-1 min-w-0">{metaLabel}</span>
-              {showTimeRange && <>
-                <span aria-hidden="true">·</span>
-                <span className="font-mono tabular-nums">{timeRange}</span>
-              </>}
-              {typeof activeClip.viralScore === "number" && <ViralScorePill score={activeClip.viralScore} />}
-              {activeClip.job.aspectRatio !== "9:16" && <Badge variant="outline" className="h-5 border-white/20 bg-black/50 px-1.5 text-[10px] text-white">{activeClip.job.aspectRatio}</Badge>}
-            </DialogDescription>
-            <DialogTitle className="mt-1 line-clamp-2 font-display text-sm font-semibold leading-snug text-white sm:text-base">
-              {isMobile ? (
-                <button
-                  type="button"
-                  onClick={(event) => {
-                    event.stopPropagation()
-                    setDetailsOpen(true)
-                  }}
-                  className="pointer-events-auto text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
-                >
-                  {title}
-                </button>
-              ) : (
-                title
+      {/* Mobile compact top bar */}
+      <div className="pointer-events-none absolute inset-x-0 top-0 z-30 bg-gradient-to-b from-black/75 via-black/30 to-transparent pb-10 pl-3 pr-2.5 pt-[max(0.75rem,env(safe-area-inset-top))] md:hidden">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="inline-flex h-7 items-center gap-1.5 rounded-full border border-white/15 bg-black/55 px-2.5 font-mono text-[11px] font-medium tabular-nums text-white backdrop-blur-md">
+              <span>{shortDuration(fallbackDuration)}</span>
+              {canNavigate && position !== undefined && (
+                <>
+                  <span aria-hidden="true" className="text-white/40">·</span>
+                  <span className="text-white/80">{position}/{feed.length}</span>
+                </>
               )}
-            </DialogTitle>
-            {showHookText && (
-              <p className="mt-1 inline-flex max-w-full items-center gap-1.5 rounded-md border border-white/15 bg-black/55 px-2 py-0.5 text-[11px] leading-4 text-white/90 backdrop-blur-sm">
-                <span className="shrink-0 font-mono text-[10px] font-semibold uppercase tracking-wide text-accent">{t.hookLabel}:</span>
-                <span className="line-clamp-1 min-w-0 italic">“{hookText}”</span>
-              </p>
+            </span>
+            {viewsSummary.hasPublished && (
+              <button
+                type="button"
+                onClick={() => setDetailsOpen(true)}
+                aria-label={t.clipDetails}
+                title={t.clipDetails}
+                className="pointer-events-auto inline-flex h-7 items-center gap-1 rounded-full border border-white/15 bg-black/55 px-2.5 font-mono text-[11px] font-medium tabular-nums text-white backdrop-blur-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+              >
+                <Eye aria-hidden="true" className="size-3.5" />
+                {viewsSummary.totalViews !== null ? formatCompactCount(viewsSummary.totalViews) : t.clipDetails}
+              </button>
             )}
-            {hasCaption && (
-              isMobile ? (
-                <button
-                  type="button"
-                  onClick={(event) => {
-                    event.stopPropagation()
-                    setDetailsOpen(true)
-                  }}
-                  className="pointer-events-auto mt-1.5 block w-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
-                >
-                  <p className="line-clamp-2 text-xs leading-5 text-white/90">
-                    {captionText}
-                    {captionText && tags.length > 0 ? " " : ""}
-                    {tags.map((tag) => <span key={tag} className="mr-1.5 font-semibold text-accent">#{tag}</span>)}
+          </div>
+          <div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              onClick={toggleMute}
+              aria-label={muted ? t.unmuteClip : t.muteClip}
+              title={muted ? t.unmuteClip : t.muteClip}
+              className="size-9 rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md hover:bg-black/75 hover:text-white focus-visible:ring-white/70"
+            >
+              {muted ? <VolumeX className="size-4" /> : <Volume2 className="size-4" />}
+            </Button>
+            <DialogClose asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                aria-label={t.closePlayer}
+                title={t.closePlayer}
+                className="size-9 rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md hover:bg-black/75 hover:text-white focus-visible:ring-white/70"
+              >
+                <X className="size-4" />
+              </Button>
+            </DialogClose>
+          </div>
+        </div>
+      </div>
+
+      {/* Mobile prev/next arrows */}
+      {canNavigate && (
+        <div className="absolute left-2 top-1/2 z-30 flex -translate-y-1/2 flex-col gap-1.5 md:hidden">
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            onClick={goPrevious}
+            disabled={activeIndex <= 0}
+            aria-label={t.previousClip}
+            title={t.previousClip}
+            className="size-8 rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md hover:bg-black/75 hover:text-white focus-visible:ring-white/70 disabled:opacity-35"
+          >
+            <ChevronUp className="size-4" />
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            onClick={goNext}
+            disabled={activeIndex >= feed.length - 1}
+            aria-label={t.nextClip}
+            title={t.nextClip}
+            className="size-8 rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md hover:bg-black/75 hover:text-white focus-visible:ring-white/70 disabled:opacity-35"
+          >
+            <ChevronDown className="size-4" />
+          </Button>
+        </div>
+      )}
+
+      {/* Mobile right action rail */}
+      <div className="absolute bottom-[calc(4.75rem+env(safe-area-inset-bottom))] right-2 z-30 flex w-14 flex-col items-center gap-2.5 md:hidden">
+        <button type="button" onClick={openPublish} aria-label={`${t.publish}: ${title}`} title={isDemo ? t.demoLockedBadge : t.publish} className="group/rail flex w-full flex-col items-center gap-1 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70">
+          <span className={`grid size-11 place-items-center rounded-full border shadow-lg backdrop-blur-md transition-transform active:scale-95 ${isDemo ? "border-white/15 bg-black/55 text-white/80" : "border-accent/50 bg-accent text-accent-foreground"}`}>{isDemo ? <Lock className="size-[18px]" /> : <Send className="size-[18px]" />}</span>
+          <span className="line-clamp-1 max-w-full text-center text-[10px] font-medium leading-tight text-white/90 drop-shadow">{t.publish}</span>
+        </button>
+        <a href={`/api/clips/${activeClip.id}/download`} download aria-label={`${t.download}: ${title}`} title={t.download} className="flex w-full flex-col items-center gap-1 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70">
+          <span className="grid size-11 place-items-center rounded-full border border-white/15 bg-black/55 text-white shadow-lg backdrop-blur-md transition-transform active:scale-95"><ArrowDownToLine className="size-[18px]" /></span>
+          <span className="line-clamp-1 max-w-full text-center text-[10px] font-medium leading-tight text-white/90 drop-shadow">{t.download}</span>
+        </a>
+        <button type="button" onClick={() => setDetailsOpen(true)} aria-label={t.clipDetails} title={t.clipDetails} className="flex w-full flex-col items-center gap-1 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70">
+          <span className="grid size-11 place-items-center rounded-full border border-white/15 bg-black/55 text-white shadow-lg backdrop-blur-md transition-transform active:scale-95"><Info className="size-[18px]" /></span>
+          <span className="line-clamp-1 max-w-full text-center text-[10px] font-medium leading-tight text-white/90 drop-shadow">{t.clipDetails}</span>
+        </button>
+        <button type="button" onClick={openDelete} disabled={remove.isPending} aria-label={`${t.deleteClip}: ${title}`} title={t.deleteClip} className="group/rail flex w-full flex-col items-center gap-1 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-destructive/70 disabled:opacity-50">
+          <span className="grid size-11 place-items-center rounded-full border border-white/15 bg-black/55 text-white shadow-lg backdrop-blur-md transition-all active:scale-95">{remove.isPending ? <LoaderCircle className="size-[18px] animate-spin" /> : <Trash2 className="size-[18px]" />}</span>
+          <span className="line-clamp-1 max-w-full text-center text-[10px] font-medium leading-tight text-white/90 drop-shadow">{t.deleteClip}</span>
+        </button>
+      </div>
+
+      {/* Mobile bottom caption overlay */}
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/95 via-black/65 to-transparent pb-[calc(4.25rem+env(safe-area-inset-bottom))] pl-3 pr-20 pt-16 md:hidden">
+        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[10px] leading-4 text-white/75">
+          <span className="line-clamp-1 min-w-0">{metaLabel}</span>
+          {showTimeRange && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono tabular-nums">{timeRange}</span>
+            </>
+          )}
+          {typeof activeClip.viralScore === "number" && <ViralScorePill score={activeClip.viralScore} />}
+          {activeClip.job.aspectRatio !== "9:16" && <Badge variant="outline" className="h-5 border-white/20 bg-black/50 px-1.5 text-[10px] text-white">{activeClip.job.aspectRatio}</Badge>}
+        </div>
+        <h2 className="mt-1 line-clamp-2 font-display text-sm font-semibold leading-snug text-white">
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation()
+              setDetailsOpen(true)
+            }}
+            className="pointer-events-auto text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+          >
+            {title}
+          </button>
+        </h2>
+        {showHookText && (
+          <p className="mt-1 inline-flex max-w-full items-center gap-1.5 rounded-md border border-white/15 bg-black/55 px-2 py-0.5 text-[11px] leading-4 text-white/90 backdrop-blur-sm">
+            <span className="shrink-0 font-mono text-[10px] font-semibold uppercase tracking-wide text-accent">{t.hookLabel}:</span>
+            <span className="line-clamp-1 min-w-0 italic">“{hookText}”</span>
+          </p>
+        )}
+        {hasCaption && (
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation()
+              setDetailsOpen(true)
+            }}
+            className="pointer-events-auto mt-1.5 block w-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+          >
+            <p className="line-clamp-2 text-xs leading-5 text-white/90">
+              {captionText}
+              {captionText && tags.length > 0 ? " " : ""}
+              {tags.map((tag) => <span key={tag} className="mr-1.5 font-semibold text-accent">#{tag}</span>)}
+            </p>
+          </button>
+        )}
+      </div>
+
+      {/* Shared bottom progress / seek bar */}
+      <div
+        onTouchStart={(event) => event.stopPropagation()}
+        onTouchEnd={(event) => event.stopPropagation()}
+        className="absolute inset-x-0 bottom-0 z-30 bg-gradient-to-t from-black/85 via-black/35 to-transparent pb-[max(0.75rem,env(safe-area-inset-bottom))] pl-3 pr-3 pt-4 md:px-5 md:pb-3.5 md:pt-8"
+      >
+        <div className="flex items-center gap-2.5">
+          <div className="relative flex h-8 min-w-0 flex-1 touch-none items-center py-2 md:h-6">
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 h-1.5 rounded-full md:h-1"
+              style={{ background: `linear-gradient(to right, var(--accent) 0%, var(--accent) ${playedPercent}%, rgba(255,255,255,.45) ${playedPercent}%, rgba(255,255,255,.45) ${trackFill}%, rgba(255,255,255,.22) ${trackFill}%, rgba(255,255,255,.22) 100%)` }}
+            />
+            <input
+              type="range"
+              min={0}
+              max={seekDuration}
+              step={0.1}
+              value={Math.min(currentTime, seekDuration)}
+              onChange={(event) => seek(Number(event.target.value))}
+              aria-label={t.seekVideo}
+              className="relative z-10 h-8 w-full cursor-pointer appearance-none bg-transparent outline-none focus-visible:ring-2 focus-visible:ring-white/70 md:h-6 [&::-moz-range-thumb]:size-4 [&::-moz-range-thumb]:appearance-none [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:border-0 [&::-moz-range-thumb]:bg-white [&::-moz-range-thumb]:shadow [&::-moz-range-track]:bg-transparent [&::-webkit-slider-runnable-track]:bg-transparent [&::-webkit-slider-thumb]:size-4 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-white [&::-webkit-slider-thumb]:shadow md:[&::-moz-range-thumb]:size-3 md:[&::-webkit-slider-thumb]:size-3"
+            />
+          </div>
+          <span className="shrink-0 font-mono text-[11px] tabular-nums text-white/85">{formatTimecode(currentTime)} / {formatTimecode(seekDuration)}</span>
+        </div>
+      </div>
+    </>
+  )
+
+  const desktopSidebar = (
+    <>
+      {/* Top creator / source header + Publish CTA (TikTok web style) */}
+      <div className="flex shrink-0 items-center justify-between gap-3 border-b border-white/10 px-5 py-4">
+        <div className="flex min-w-0 items-center gap-3">
+          <span className="grid size-10 shrink-0 place-items-center rounded-full border border-white/10 bg-white/[0.06] text-white/80">
+            <Film aria-hidden="true" className="size-4" />
+          </span>
+          <div className="min-w-0">
+            <p className="truncate text-sm font-semibold text-white">{metaLabel || t.clip}</p>
+            <p className="mt-0.5 flex items-center gap-1.5 font-mono text-xs tabular-nums text-white/50">
+              {showTimeRange && <span>{timeRange}</span>}
+              {showTimeRange && <span aria-hidden="true">·</span>}
+              <span>{shortDuration(fallbackDuration)}</span>
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={openPublish}
+          aria-label={`${t.publish}: ${title}`}
+          title={isDemo ? t.demoLockedBadge : t.publish}
+          className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-4 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 ${isDemo ? "border border-white/15 bg-white/[0.06] text-white/80 hover:bg-white/10" : "bg-accent text-accent-foreground hover:bg-accent/90"}`}
+        >
+          {isDemo ? <Lock aria-hidden="true" className="size-3.5" /> : <Send aria-hidden="true" className="size-3.5" />}
+          <span>{t.publish}</span>
+        </button>
+      </div>
+
+      {/* Scrollable clip details, quick actions & performance stats */}
+      <div className="min-h-0 flex-1 space-y-5 overflow-y-auto overscroll-contain px-5 py-4">
+        <div className="space-y-3 rounded-xl border border-white/[0.08] bg-white/[0.03] p-4">
+          <h2 className="font-display text-[15px] font-semibold leading-snug text-white">{title}</h2>
+
+          {hasMetaBadges && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {typeof activeClip.viralScore === "number" && <ViralScorePill score={activeClip.viralScore} />}
+              {activeClip.job.aspectRatio !== "9:16" && (
+                <Badge variant="outline" className="h-[22px] border-white/15 bg-white/[0.06] px-2 text-[10px] text-white/85">
+                  {activeClip.job.aspectRatio}
+                </Badge>
+              )}
+              <PublishBadge publications={activePublications} />
+            </div>
+          )}
+
+          {showHookText && (
+            <div className="rounded-lg border border-white/10 bg-black/35 px-3 py-2 text-xs">
+              <span className="font-mono text-[10px] font-semibold uppercase tracking-wide text-accent">{t.hookLabel}</span>
+              <p className="mt-0.5 italic leading-5 text-white/90">“{hookText}”</p>
+            </div>
+          )}
+
+          {hasCaption ? (
+            <div className="space-y-2 text-sm leading-relaxed text-white/85">
+              {captionText && <p className="whitespace-pre-line">{captionText}</p>}
+              {tags.length > 0 && (
+                <p className="flex flex-wrap gap-x-2 gap-y-1 text-xs">
+                  {tags.map((tag) => (
+                    <span key={tag} className="font-semibold text-accent">#{tag}</span>
+                  ))}
+                </p>
+              )}
+            </div>
+          ) : (
+            <p className="text-xs text-white/45">{t.noCaptionYet}</p>
+          )}
+        </div>
+
+        {/* Horizontal TikTok-style action strip */}
+        <div className="grid grid-cols-4 gap-2">
+          <a
+            href={`/api/clips/${activeClip.id}/download`}
+            download
+            aria-label={`${t.download}: ${title}`}
+            title={t.download}
+            className="group/action flex flex-col items-center gap-1.5 rounded-xl py-1.5 text-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+          >
+            <span className="grid size-10 place-items-center rounded-full border border-white/10 bg-white/[0.06] text-white/90 transition-colors group-hover/action:bg-white/[0.14]">
+              <ArrowDownToLine className="size-4" />
+            </span>
+            <span className="line-clamp-1 w-full text-[11px] font-medium text-white/65 transition-colors group-hover/action:text-white">{t.download}</span>
+          </a>
+
+          <button
+            type="button"
+            onClick={copyCaption}
+            aria-label={t.tiktokCopyCaption}
+            title={t.tiktokCopyCaption}
+            className="group/action flex flex-col items-center gap-1.5 rounded-xl py-1.5 text-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+          >
+            <span className="grid size-10 place-items-center rounded-full border border-white/10 bg-white/[0.06] text-white/90 transition-colors group-hover/action:bg-white/[0.14]">
+              {copied ? <Check className="size-4 text-accent" /> : <Copy className="size-4" />}
+            </span>
+            <span className="line-clamp-1 w-full text-[11px] font-medium text-white/65 transition-colors group-hover/action:text-white">{t.tiktokCopyCaption}</span>
+          </button>
+
+          <Link
+            to="/jobs/$jobId"
+            params={{ jobId: activeClip.job.id }}
+            onClick={() => onOpenChange(false)}
+            aria-label={`${t.openJob}: ${title}`}
+            title={t.openJob}
+            className="group/action flex flex-col items-center gap-1.5 rounded-xl py-1.5 text-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+          >
+            <span className="grid size-10 place-items-center rounded-full border border-white/10 bg-white/[0.06] text-white/90 transition-colors group-hover/action:bg-white/[0.14]">
+              <ExternalLink className="size-4" />
+            </span>
+            <span className="line-clamp-1 w-full text-[11px] font-medium text-white/65 transition-colors group-hover/action:text-white">{t.openJob}</span>
+          </Link>
+
+          <button
+            type="button"
+            onClick={openDelete}
+            disabled={remove.isPending}
+            aria-label={`${t.deleteClip}: ${title}`}
+            title={t.deleteClip}
+            className="group/action flex flex-col items-center gap-1.5 rounded-xl py-1.5 text-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-destructive/70 disabled:opacity-50"
+          >
+            <span className="grid size-10 place-items-center rounded-full border border-white/10 bg-white/[0.06] text-white/90 transition-colors group-hover/action:border-destructive group-hover/action:bg-destructive group-hover/action:text-destructive-foreground">
+              {remove.isPending ? <LoaderCircle className="size-4 animate-spin" /> : <Trash2 className="size-4" />}
+            </span>
+            <span className="line-clamp-1 w-full text-[11px] font-medium text-white/65 transition-colors group-hover/action:text-white">{t.deleteClip}</span>
+          </button>
+        </div>
+
+        {/* Performance & publication stats */}
+        {viewsSummary.hasPublished && (
+          <div className="space-y-3 border-t border-white/10 pt-4">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-white/45">{t.viewStats}</p>
+                {viewsSummary.totalViews !== null && (
+                  <p className="mt-1 flex items-center gap-1.5 font-mono text-sm font-semibold tabular-nums text-white">
+                    <Eye aria-hidden="true" className="size-4 text-white/55" />
+                    {formatExactCount(viewsSummary.totalViews, language)}
+                    <span className="font-sans text-xs font-normal text-white/50">{t.views}</span>
                   </p>
-                </button>
-              ) : (
-                <div className="pointer-events-auto mt-1.5">
-                  {captionExpanded ? (
-                    <div className="max-h-36 overflow-y-auto rounded-lg bg-black/60 p-2 text-xs leading-5 text-white/90 backdrop-blur-sm sm:text-sm">
-                      {captionText && <p className="whitespace-pre-line">{captionText}</p>}
-                      {tags.length > 0 && <p className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5">{tags.map((tag) => <span key={tag} className="font-semibold text-accent">#{tag}</span>)}</p>}
-                    </div>
-                  ) : (
-                    <p className="line-clamp-2 text-xs leading-5 text-white/90 sm:text-sm">
-                      {captionText}
-                      {captionText && tags.length > 0 ? " " : ""}
-                      {tags.map((tag) => <span key={tag} className="mr-1.5 font-semibold text-accent">#{tag}</span>)}
+                )}
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={refreshMetrics.isPending}
+                onClick={() => refreshMetrics.mutate(activeClip.id)}
+                className="h-8 gap-1.5 rounded-lg border border-white/10 bg-white/[0.05] px-2.5 text-xs text-white/85 hover:bg-white/[0.12] hover:text-white"
+              >
+                <RefreshCw aria-hidden="true" className={cn("size-3.5", refreshMetrics.isPending && "animate-spin")} />
+                {refreshMetrics.isPending ? t.refreshingStats : t.refreshStats}
+              </Button>
+            </div>
+
+            <div className="divide-y divide-white/[0.08] rounded-xl border border-white/[0.08] bg-white/[0.03] px-3.5">
+              {viewsSummary.byPlatform.map((entry) => (
+                <div key={entry.platform} className="space-y-1 py-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="flex items-center gap-2 font-medium text-white/90">
+                      <PlatformMark platform={entry.platform} className="size-4 shrink-0 [&_.fill-foreground]:fill-white" />
+                      {t.socialPlatforms[entry.platform]}
+                    </span>
+                    {entry.viewCount !== null ? (
+                      <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums text-white/60">
+                        <span className="inline-flex items-center gap-1 text-white">
+                          <Eye aria-hidden="true" className="size-3.5 text-white/50" />
+                          {formatExactCount(entry.viewCount, language)}
+                        </span>
+                        {entry.likeCount !== null && (
+                          <span className="inline-flex items-center gap-1">
+                            <Heart aria-hidden="true" className="size-3.5" />
+                            {formatExactCount(entry.likeCount, language)}
+                          </span>
+                        )}
+                        {entry.commentCount !== null && (
+                          <span className="inline-flex items-center gap-1">
+                            <MessageCircle aria-hidden="true" className="size-3.5" />
+                            {formatExactCount(entry.commentCount, language)}
+                          </span>
+                        )}
+                      </div>
+                    ) : (
+                      <span className="text-white/45">{t.statsPending}</span>
+                    )}
+                  </div>
+                  {entry.metricsError && (
+                    <p className="text-xs leading-5 text-white/50">
+                      {metricsErrorMessage(entry.metricsError, t)}
                     </p>
                   )}
-                  {canExpandCaption && <button type="button" onClick={() => setCaptionExpanded((value) => !value)} className="mt-1 text-[10px] font-semibold uppercase tracking-wide text-white/70 transition-colors hover:text-white sm:text-xs">{captionExpanded ? t.lessCaption : t.moreCaption}</button>}
                 </div>
-              )
-            )}
-          </div>
-
-          <div
-            onTouchStart={(event) => event.stopPropagation()}
-            onTouchEnd={(event) => event.stopPropagation()}
-            className="absolute inset-x-0 bottom-0 z-30 bg-gradient-to-t from-black/90 to-transparent pb-[max(0.75rem,env(safe-area-inset-bottom))] pl-3 pr-3 pt-4 sm:pb-2 sm:pt-6"
-          >
-            <div className="flex items-center gap-2">
-              <div className="relative flex h-8 min-w-0 flex-1 touch-none items-center py-2 sm:h-6">
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none absolute inset-x-0 h-1.5 rounded-full"
-                  style={{ background: `linear-gradient(to right, var(--accent) 0%, var(--accent) ${playedPercent}%, rgba(255,255,255,.45) ${playedPercent}%, rgba(255,255,255,.45) ${trackFill}%, rgba(255,255,255,.22) ${trackFill}%, rgba(255,255,255,.22) 100%)` }}
-                />
-                <input
-                  type="range"
-                  min={0}
-                  max={seekDuration}
-                  step={0.1}
-                  value={Math.min(currentTime, seekDuration)}
-                  onChange={(event) => seek(Number(event.target.value))}
-                  aria-label={t.seekVideo}
-                  className="relative z-10 h-8 w-full cursor-pointer appearance-none bg-transparent outline-none focus-visible:ring-2 focus-visible:ring-white/70 sm:h-6 [&::-moz-range-thumb]:size-4 [&::-moz-range-thumb]:appearance-none [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:border-0 [&::-moz-range-thumb]:bg-white [&::-moz-range-thumb]:shadow [&::-moz-range-track]:bg-transparent [&::-webkit-slider-runnable-track]:bg-transparent [&::-webkit-slider-thumb]:size-4 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-white [&::-webkit-slider-thumb]:shadow sm:[&::-moz-range-thumb]:size-3 sm:[&::-webkit-slider-thumb]:size-3"
-                />
-              </div>
-              <span className="shrink-0 font-mono text-[10px] tabular-nums text-white/85">{formatTimecode(currentTime)} / {formatTimecode(seekDuration)}</span>
+              ))}
             </div>
           </div>
-        </PreviewFrame>
+        )}
+      </div>
+    </>
+  )
+
+  return <>
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="inset-0 left-0 top-0 h-dvh w-screen max-h-none max-w-none translate-x-0 translate-y-0 overflow-hidden rounded-none border-0 bg-black p-0 text-white shadow-2xl outline-none md:inset-auto md:left-1/2 md:top-1/2 md:h-auto md:max-h-[calc(100dvh-1.5rem)] md:w-auto md:max-w-[calc(100vw-1.5rem)] md:-translate-x-1/2 md:-translate-y-1/2 md:rounded-2xl md:border md:border-white/12 md:p-0" onKeyDown={handleKeyDown}>
+        <DialogTitle className="sr-only">{title}</DialogTitle>
+        <DialogDescription className="sr-only">{metaLabel}{showTimeRange ? ` · ${timeRange}` : ""}</DialogDescription>
+        <PreviewFrame stage={stage} sidebar={desktopSidebar} />
       </DialogContent>
     </Dialog>
 
