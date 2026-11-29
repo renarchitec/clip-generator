@@ -2660,7 +2660,10 @@ impl Pipeline {
                 None
             };
             let active_cues = range_cues.as_deref().unwrap_or(&cues);
-            let file = format!("clip-{n:02}.mp4");
+            let file = match job.clip_file_prefix.as_deref() {
+                Some(prefix) if !prefix.is_empty() => format!("{prefix}clip-{n:02}.mp4"),
+                _ => format!("clip-{n:02}.mp4"),
+            };
             let clip = outdir.join(&file);
             let cover_path = job
                 .hook_banner

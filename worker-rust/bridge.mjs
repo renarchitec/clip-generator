@@ -204,7 +204,7 @@ async function runTask(task, job, cancelKey) {
 function processor(taskForJob) {
   return async (job) => {
     const task = taskForJob(job);
-    const cancelKey = task === 'job' ? `cancel:${job.data?.jobId ?? job.data?.job_id ?? job.id}` : null;
+    const cancelKey = task === 'job' ? `cancel:${job.id ?? job.data?.jobId ?? job.data?.job_id}` : null;
     try {
       return await runTask(task, job, cancelKey);
     } catch (error) {

@@ -753,6 +753,8 @@ pub struct JobData {
     pub hook_banner: bool,
     pub hook_template: HookTemplate,
     pub normalize_audio: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_file_prefix: Option<String>,
 }
 impl Default for JobData {
     fn default() -> Self {
@@ -781,6 +783,7 @@ impl Default for JobData {
             hook_banner: false,
             hook_template: HookTemplate::default(),
             normalize_audio: true,
+            clip_file_prefix: None,
         }
     }
 }
@@ -876,6 +879,16 @@ impl JobData {
             hook_banner: boolean(get(&["hookBanner", "hook_banner"]), false),
             hook_template: HookTemplate::from_value(get(&["hookTemplate", "hook_template"])),
             normalize_audio: boolean(get(&["normalizeAudio", "normalize_audio"]), true),
+            clip_file_prefix: get(&["clipFilePrefix", "clip_file_prefix"])
+                .as_str()
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 24
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                })
+                .map(str::to_owned),
         })
     }
 }

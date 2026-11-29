@@ -82,11 +82,13 @@ async def handle_job(job, token: str | None = None, redis_client: redis.Redis | 
     data = models.job_data_from_dict(job.data)
     log.info("job %s mulai (mode=%s)", data.job_id, data.mode)
 
+    cancel_target = getattr(job, "id", None) or data.job_id
+
     async def should_cancel() -> bool:
         if redis_client is None:
             return False
         try:
-            return bool(await redis_client.exists(models.CANCEL_KEY.format(data.job_id)))
+            return bool(await redis_client.exists(models.CANCEL_KEY.format(cancel_target)))
         except Exception as exc:
             log.warning("gagal cek sinyal pembatalan: %s", exc)
             return False
@@ -118,7 +120,7 @@ async def handle_job(job, token: str | None = None, redis_client: redis.Redis | 
     finally:
         if redis_client is not None:
             try:
-                await redis_client.delete(models.CANCEL_KEY.format(data.job_id))
+                await redis_client.delete(models.CANCEL_KEY.format(cancel_target))
             except Exception:
                 pass
         await write_llm_status(redis_client)

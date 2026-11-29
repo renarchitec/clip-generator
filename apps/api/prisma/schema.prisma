@@ -139,7 +139,9 @@ model Job {
   progress          Int       @default(0)
   message           String?
   error             String?
+  runSeq            Int       @default(1)
   createdAt         DateTime  @default(now())
+  queuedAt          DateTime  @default(now())
   startedAt         DateTime?
   finishedAt        DateTime?
   userId            String?

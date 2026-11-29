@@ -254,19 +254,29 @@ export class DemoService implements OnModuleDestroy {
       transcriptSource: TranscriptSource;
       targetDurationSec: number;
       ranges: readonly { start: number; end: number }[];
+      isEdit?: boolean;
+      editingJobIsActive?: boolean;
+      replacingClipsCount?: number;
     },
   ): Promise<void> {
     if (!isDemoRole(role)) return;
 
     const quota = await this.getQuota(userId);
+    const jobsUsed = input.isEdit ? Math.max(0, quota.jobsUsed - 1) : quota.jobsUsed;
+    const activeJobs = input.editingJobIsActive
+      ? Math.max(0, quota.activeJobs - 1)
+      : quota.activeJobs;
+    const clipsUsed = input.replacingClipsCount
+      ? Math.max(0, quota.clipsUsed - input.replacingClipsCount)
+      : quota.clipsUsed;
     const result = validateDemoJob({
       mode: input.mode,
       transcriptSource: input.transcriptSource,
       targetDurationSec: input.targetDurationSec,
       ranges: input.ranges,
-      jobsUsed: quota.jobsUsed,
-      activeJobs: quota.activeJobs,
-      clipsUsed: quota.clipsUsed,
+      jobsUsed,
+      activeJobs,
+      clipsUsed,
     });
 
     if (!result.ok) {

@@ -2,7 +2,7 @@ import { formatSplitProportions, sourceVideo } from '@/lib/split-screen'
 import { useSplitText } from '@/components/media-source-picker'
 import { createFileRoute, Link, redirect, useNavigate } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { ArrowLeft, AudioLines, CalendarClock, Captions, CircleAlert, LoaderCircle, Lock, PanelTop, Play, Radio, Sparkles, Subtitles, Trash2, Users, Video } from "lucide-react"
+import { ArrowLeft, AudioLines, CalendarClock, Captions, CheckCircle2, CircleAlert, LoaderCircle, Lock, PanelTop, Pencil, Play, Radio, Sparkles, Subtitles, Trash2, Users, Video } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog"
@@ -90,7 +90,22 @@ function JobDetail() {
       return query.state.data && ["done", "failed", "cancelled"].includes(query.state.data.status) ? false : 3000
     },
   })
-  const cancel = useMutation({ mutationFn: () => api(`/jobs/${jobId}/cancel`, { method: "POST" }), onSuccess: () => client.invalidateQueries({ queryKey }) })
+  const cancel = useMutation({
+    mutationFn: () => api<JobSnapshot>(`/jobs/${jobId}/cancel`, { method: "POST" }),
+    onSuccess: (updated) => {
+      client.setQueryData(queryKey, updated)
+      void client.invalidateQueries({ queryKey })
+      void client.invalidateQueries({ queryKey: ["jobs"] })
+      void client.invalidateQueries({ queryKey: ["clips", "recent"] })
+      const savedCount = updated.clips.filter((clip) => !clip.deletedAt).length
+      if (updated.status === "done") {
+        toast.success(t.jobFinishedEarly.replace("{count}", String(savedCount)))
+      } else {
+        toast.success(t.jobCancelled)
+      }
+    },
+    onError: () => toast.error(t.jobStopFailed),
+  })
   const retryJob = useMutation({
     mutationFn: () => api<JobSnapshot>(`/jobs/${jobId}/retry`, { method: "POST" }),
     onSuccess: (next) => {
@@ -389,23 +404,43 @@ function JobDetail() {
                   {snapshot.mode === "manual" ? t.manualSummary.replace("{count}", String(snapshot.ranges?.length ?? clipCount)) : t.autoSummary.replace("{count}", String(clipCount)).replace("{duration}", String(snapshot.targetDurationSec ?? ""))}
                 </p>
                 <div className="grid grid-cols-1 gap-2 min-[420px]:grid-cols-2">
+                  <Button variant="default" asChild className="h-11 min-w-0 rounded-md px-2">
+                    <Link to="/" search={{ edit: snapshot.id, job: snapshot.id }}>
+                      <Pencil aria-hidden="true" className="mr-2 size-4 shrink-0" />
+                      {t.editJob}
+                    </Link>
+                  </Button>
                   <Button variant="outline" asChild className="h-11 min-w-0 rounded-md px-2"><Link to="/" search={{ from: snapshot.id }}>{t.regenerate}</Link></Button>
-                  <AlertDialog open={deleteJobOpen} onOpenChange={setDeleteJobOpen}>
-                    <AlertDialogTrigger asChild><Button variant="outline" className="h-11 min-w-0 rounded-md px-2 text-destructive hover:text-destructive" aria-label={`${t.deleteJob}: ${snapshot.url}`}><Trash2 aria-hidden="true" className="mr-2 size-4 shrink-0" />{t.deleteJob}</Button></AlertDialogTrigger>
-                    <AlertDialogContent>
-                      <AlertDialogHeader><AlertDialogTitle>{t.deleteJob}?</AlertDialogTitle><AlertDialogDescription>{t.deleteJobWarning}</AlertDialogDescription></AlertDialogHeader>
-                      <AlertDialogFooter>
-                        <AlertDialogCancel disabled={deleteJob.isPending}>{t.cancel}</AlertDialogCancel>
-                        <AlertDialogAction className="bg-destructive text-destructive-foreground hover:bg-destructive/90" disabled={deleteJob.isPending} onClick={(event) => { event.preventDefault(); deleteJob.mutate() }}>
-                          {deleteJob.isPending && <LoaderCircle aria-hidden="true" className="mr-2 size-4 animate-spin" />}{t.deleteJob}
-                        </AlertDialogAction>
-                      </AlertDialogFooter>
-                    </AlertDialogContent>
-                  </AlertDialog>
                 </div>
-                {running && <Button variant="outline" className="h-11 w-full rounded-md" disabled={cancel.isPending} onClick={() => cancel.mutate()}>
-                  {cancel.isPending && <LoaderCircle aria-hidden="true" className="mr-2 size-4 animate-spin" />}{t.cancel}
-                </Button>}
+                {running && (
+                  <Button
+                    variant={activeClips.length > 0 ? "secondary" : "outline"}
+                    className="h-11 w-full rounded-md"
+                    disabled={cancel.isPending}
+                    onClick={() => cancel.mutate()}
+                  >
+                    {cancel.isPending ? (
+                      <LoaderCircle aria-hidden="true" className="mr-2 size-4 animate-spin" />
+                    ) : activeClips.length > 0 ? (
+                      <CheckCircle2 aria-hidden="true" className="mr-2 size-4 shrink-0" />
+                    ) : null}
+                    {activeClips.length > 0
+                      ? t.finishJobWithCount.replace("{count}", String(activeClips.length))
+                      : t.cancel}
+                  </Button>
+                )}
+                <AlertDialog open={deleteJobOpen} onOpenChange={setDeleteJobOpen}>
+                  <AlertDialogTrigger asChild><Button variant="outline" className="h-11 w-full min-w-0 rounded-md px-2 text-destructive hover:text-destructive" aria-label={`${t.deleteJob}: ${snapshot.url}`}><Trash2 aria-hidden="true" className="mr-2 size-4 shrink-0" />{t.deleteJob}</Button></AlertDialogTrigger>
+                  <AlertDialogContent>
+                    <AlertDialogHeader><AlertDialogTitle>{t.deleteJob}?</AlertDialogTitle><AlertDialogDescription>{t.deleteJobWarning}</AlertDialogDescription></AlertDialogHeader>
+                    <AlertDialogFooter>
+                      <AlertDialogCancel disabled={deleteJob.isPending}>{t.cancelAction}</AlertDialogCancel>
+                      <AlertDialogAction className="bg-destructive text-destructive-foreground hover:bg-destructive/90" disabled={deleteJob.isPending} onClick={(event) => { event.preventDefault(); deleteJob.mutate() }}>
+                        {deleteJob.isPending && <LoaderCircle aria-hidden="true" className="mr-2 size-4 animate-spin" />}{t.deleteJob}
+                      </AlertDialogAction>
+                    </AlertDialogFooter>
+                  </AlertDialogContent>
+                </AlertDialog>
               </div>
             </div>
           </aside>

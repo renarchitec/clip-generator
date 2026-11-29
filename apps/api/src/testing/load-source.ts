@@ -13,7 +13,12 @@ export function loadSource<T>(filename: string): T {
   modules.set(filename, exports);
   const require = createRequire(filename);
   const { outputText } = ts.transpileModule(readFileSync(filename, 'utf8'), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, experimentalDecorators: true, emitDecoratorMetadata: true },
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      esModuleInterop: true,
+      experimentalDecorators: true,
+      emitDecoratorMetadata: true,
+    },
   });
   const load = runInThisContext(`(function (exports, require) { ${outputText}\n})`, { filename });
   load(exports, (id: string) => id.startsWith('.')

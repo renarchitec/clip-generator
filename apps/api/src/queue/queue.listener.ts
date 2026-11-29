@@ -17,7 +17,12 @@ import { platformCaptionsJson, sanitizeClipSocialMetadata, sanitizeClipTranscrip
 import { JobEventsService } from './job-events.service';
 import type { StoredWatermarkValue } from '../watermarks/watermark-helpers';
 import type { StoredOutro } from '../outros/outro-helpers';
-import { QUEUE_EVENTS, QUEUE_NAME } from './queue.constants';
+import {
+  QUEUE_EVENTS,
+  QUEUE_NAME,
+  bullJobIdForRun,
+  parseDbJobId,
+} from './queue.constants';
 
 /** Interval pemeriksaan job basi (ms). */
 const RECOVERY_INTERVAL_MS = 60_000;
@@ -84,23 +89,34 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
     await this.queue.close();
   }
 
-  private async onProgress(jobId: string, data: unknown): Promise<void> {
-    if (await this.isCancelled(jobId)) return; // jangan hidupkan ulang job yang dibatalkan
+  private async onProgress(bullJobId: string, data: unknown): Promise<void> {
+    const active = await this.resolveActiveRun(bullJobId);
+    if (!active) return; // jangan hidupkan ulang job selesai/batal atau run lama
 
+    const { jobId, runSeq } = active;
     const progress = parseJobProgress(data);
     if (!progress) return;
 
     // Worker mengirim payload `clip` tepat setelah file klip selesai dirender.
     // Simpan lebih awal supaya snapshot SSE sudah memuat klip yang sedang jadi.
-    if (progress.clip) await this.saveProgressClip(jobId, progress.clip);
+    if (progress.clip) await this.saveProgressClip(jobId, bullJobId, progress.clip);
 
     await this.prisma.job.updateMany({
-      where: { id: jobId, startedAt: null },
+      where: {
+        id: jobId,
+        runSeq,
+        status: { in: [JobStatus.queued, JobStatus.running] },
+        startedAt: null,
+      },
       data: { startedAt: new Date() },
     });
 
-    await this.prisma.job.updateMany({
-      where: { id: jobId },
+    const updated = await this.prisma.job.updateMany({
+      where: {
+        id: jobId,
+        runSeq,
+        status: { in: [JobStatus.queued, JobStatus.running] },
+      },
       data: {
         status: JobStatus.running,
         stage: progress.stage,
@@ -109,24 +125,28 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
       },
     });
 
+    if (updated.count === 0) return;
+
     await this.emit(jobId);
   }
 
   private async onCompleted(
-    jobId: string,
+    bullJobId: string,
     returnvalue: unknown,
   ): Promise<void> {
-    if (await this.isCancelled(jobId)) return; // abaikan hasil worker setelah dibatalkan
+    const active = await this.resolveActiveRun(bullJobId);
+    if (!active) return; // abaikan hasil worker setelah selesai/batal atau dari run lama
 
+    const { jobId, runSeq } = active;
     let result = parseJobResult(returnvalue);
 
     if (!result) {
-      const job = await this.queue.getJob(jobId);
+      const job = await this.queue.getJob(bullJobId);
       result = parseJobResult(job?.returnvalue);
     }
 
     if (!result) {
-      await this.fail(jobId, 'Worker selesai tanpa hasil clip yang valid.');
+      await this.fail(jobId, 'Worker selesai tanpa hasil clip yang valid.', runSeq);
       return;
     }
 
@@ -150,15 +170,23 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
     // pertama hilang, dan klip bisa sudah dibuat lebih awal lewat progress.
     // Upsert per filePath: buat yang belum ada, perbarui metadata yang sudah
     // ada, dan jangan hidupkan ulang klip yang sudah dihapus pengguna.
-    const existing = await this.prisma.job.findUnique({
-      where: { id: jobId },
-      select: {
-        clips: { select: { id: true, filePath: true, deletedAt: true } },
-      },
-    });
-    if (!existing) return;
+    const transitioned = await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.job.findUnique({
+        where: { id: jobId },
+        select: {
+          status: true,
+          runSeq: true,
+          clips: { select: { id: true, filePath: true, deletedAt: true } },
+        },
+      });
+      if (
+        !existing ||
+        existing.runSeq !== runSeq ||
+        (existing.status !== JobStatus.queued && existing.status !== JobStatus.running)
+      ) {
+        return false;
+      }
 
-    await this.prisma.$transaction(async (tx) => {
       const byFilePath = new Map(
         existing.clips.map((clip) => [clip.filePath, clip]),
       );
@@ -191,8 +219,12 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
         });
       }
 
-      await tx.job.updateMany({
-        where: { id: jobId, status: { in: [JobStatus.queued, JobStatus.running] } },
+      const updated = await tx.job.updateMany({
+        where: {
+          id: jobId,
+          runSeq,
+          status: { in: [JobStatus.queued, JobStatus.running] },
+        },
         data: {
           status: JobStatus.done,
           stage: 'save',
@@ -202,7 +234,11 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
           finishedAt: new Date(),
         },
       });
+
+      return updated.count > 0;
     });
+
+    if (!transitioned) return;
 
     await this.emit(jobId);
     this.jobEvents.close(jobId);
@@ -214,7 +250,11 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
    * diduplikasi. Schema tidak punya unique constraint di (jobId, filePath), jadi
    * pemeriksaan keberadaan dilakukan di transaksi yang sama dengan insert.
    */
-  private async saveProgressClip(jobId: string, clip: ClipResult): Promise<void> {
+  private async saveProgressClip(
+    jobId: string,
+    bullJobId: string,
+    clip: ClipResult,
+  ): Promise<void> {
     const filePath = clipFilePath(jobId, clip.file);
     if (!filePath) return;
 
@@ -232,9 +272,15 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
     await this.prisma.$transaction(async (tx) => {
       const job = await tx.job.findUnique({
         where: { id: jobId },
-        select: { id: true },
+        select: { id: true, status: true, runSeq: true },
       });
-      if (!job) return; // job sudah dihapus
+      if (
+        !job ||
+        (job.status !== JobStatus.queued && job.status !== JobStatus.running) ||
+        bullJobIdForRun(jobId, job.runSeq) !== bullJobId
+      ) {
+        return; // job sudah dihapus, selesai/batal, atau sudah masuk run baru
+      }
 
       const found = await tx.clip.findFirst({
         where: { jobId, filePath },
@@ -246,9 +292,10 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
     });
   }
 
-  private async onFailed(jobId: string, failedReason: string): Promise<void> {
-    if (await this.isCancelled(jobId)) return; // worker berhenti karena pembatalan, bukan gagal
-    await this.fail(jobId, humanizeError(failedReason));
+  private async onFailed(bullJobId: string, failedReason: string): Promise<void> {
+    const active = await this.resolveActiveRun(bullJobId);
+    if (!active) return; // worker berhenti karena selesai/batal atau berasal dari run lama
+    await this.fail(active.jobId, humanizeError(failedReason), active.runSeq);
   }
 
   /**
@@ -259,20 +306,26 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
   private async recoverStaleJobs(): Promise<void> {
     const jobs = await this.prisma.job.findMany({
       where: { status: { in: [JobStatus.queued, JobStatus.running] } },
-      select: { id: true, createdAt: true },
+      select: { id: true, runSeq: true, createdAt: true, queuedAt: true },
     });
 
     for (const job of jobs) {
       try {
-        const bullJob = await this.queue.getJob(job.id);
+        const bullJobId = bullJobIdForRun(job.id, job.runSeq);
+        const bullJob = await this.queue.getJob(bullJobId);
 
         if (!bullJob) {
           // Job sudah hilang dari Redis; hanya gagalkan yang cukup tua agar
-          // job yang baru dibuat (race dengan queue.add) tidak ikut tersentuh.
-          if (Date.now() - job.createdAt.getTime() > STALE_JOB_MAX_AGE_MS) {
+          // job yang baru dibuat/diedit (race dengan queue.add) tidak ikut tersentuh.
+          const queuedMs = Math.max(
+            job.createdAt.getTime(),
+            job.queuedAt.getTime(),
+          );
+          if (Date.now() - queuedMs > STALE_JOB_MAX_AGE_MS) {
             await this.fail(
               job.id,
               'Job hilang dari antrean (worker/redis restart). Jalankan ulang.',
+              job.runSeq,
             );
           }
           continue;
@@ -280,10 +333,10 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
 
         const state = await bullJob.getState();
         if (state === 'completed') {
-          await this.onCompleted(job.id, bullJob.returnvalue);
+          await this.onCompleted(bullJobId, bullJob.returnvalue);
         } else if (state === 'failed') {
           await this.onFailed(
-            job.id,
+            bullJobId,
             bullJob.failedReason || 'Job gagal tanpa alasan yang dilaporkan.',
           );
         }
@@ -294,22 +347,41 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
   }
 
   /**
-   * Pembatalan diklaim lewat kolom status (updateMany bersyarat), jadi job yang
-   * sudah cancelled tidak pernah ditimpa progress/done/failed di belakang.
+   * Pastikan event BullMQ milik run aktif terbaru dari job yang masih
+   * queued/running. Event terlambat setelah job selesai (done), batal
+   * (cancelled), atau sudah diedit ke runSeq baru akan diabaikan.
    */
-  private async isCancelled(jobId: string): Promise<boolean> {
+  private async resolveActiveRun(
+    bullJobId: string,
+  ): Promise<{ jobId: string; runSeq: number } | null> {
+    const jobId = parseDbJobId(bullJobId);
     const job = await this.prisma.job.findUnique({
       where: { id: jobId },
-      select: { status: true },
+      select: { status: true, runSeq: true },
     });
-    return job?.status === JobStatus.cancelled;
+    if (!job) return null;
+    if (job.status !== JobStatus.queued && job.status !== JobStatus.running) {
+      return null;
+    }
+    if (bullJobIdForRun(jobId, job.runSeq) !== bullJobId) {
+      return null;
+    }
+    return { jobId, runSeq: job.runSeq };
   }
 
-  private async fail(jobId: string, message: string): Promise<void> {
+  private async fail(
+    jobId: string,
+    message: string,
+    runSeq?: number,
+  ): Promise<void> {
     const updated = await this.prisma.job.updateMany({
-      // Hanya job yang masih berjalan yang boleh digagalkan; job done/cancelled
-      // tidak disentuh walau event datang terlambat.
-      where: { id: jobId, status: { in: [JobStatus.queued, JobStatus.running] } },
+      // Hanya job yang masih berjalan di run yang sama yang boleh digagalkan;
+      // job done/cancelled atau run baru tidak disentuh walau event terlambat.
+      where: {
+        id: jobId,
+        ...(runSeq !== undefined ? { runSeq } : {}),
+        status: { in: [JobStatus.queued, JobStatus.running] },
+      },
       data: {
         status: JobStatus.failed,
         error: message,
@@ -317,7 +389,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
       },
     });
 
-    if (updated.count === 0) return; // sudah selesai/dibatalkan: biarkan statusnya
+    if (updated.count === 0) return; // sudah selesai/dibatalkan/diedit: biarkan statusnya
 
     await this.emit(jobId);
     this.jobEvents.close(jobId);

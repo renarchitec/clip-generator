@@ -6,6 +6,7 @@ import {
   HttpCode,
   MessageEvent,
   Param,
+  Patch,
   Post,
   Sse,
 } from '@nestjs/common';
@@ -14,6 +15,7 @@ import type { AuthUser } from '../auth/auth.types';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { JobEventsService } from '../queue/job-events.service';
 import { CreateJobDto } from './dto/create-job.dto';
+import { UpdateJobDto } from './dto/update-job.dto';
 import { JobsService } from './jobs.service';
 
 @Controller('jobs')
@@ -36,6 +38,16 @@ export class JobsController {
   @Get(':id')
   findOne(@Param('id') id: string, @CurrentUser() user: { id: string }) {
     return this.jobs.findOne(id, user.id);
+  }
+
+  /** Ubah konfigurasi job yang sudah ada dan jalankan ulang dengan Job ID yang sama. */
+  @Patch(':id')
+  update(
+    @Param('id') id: string,
+    @Body() dto: UpdateJobDto,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.jobs.update(id, dto, user.id, user.role);
   }
 
   /** Idempoten: job yang sudah selesai/gagal/dibatalkan dikembalikan apa adanya. */

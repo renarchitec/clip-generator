@@ -39,8 +39,9 @@ test('JobsService.remove: batalkan job queued/running lewat cancel key + BullMQ'
   );
 
   const body = service.slice(service.indexOf('async remove('));
-  assert.match(body, /cancelKey\(id\)/);
-  assert.match(body, /await this\.queue\.getJob\(id\)/);
+  assert.match(body, /bullJobIdForRun\(id, job\.runSeq\)/);
+  assert.match(body, /cancelKey\(bullId\)/);
+  assert.match(body, /await this\.queue\.getJob\(bullId\)/);
   assert.match(body, /state === 'waiting'/);
   assert.match(body, /await bullJob\.remove\(\)/);
   // Status terminal tidak perlu sinyal cancel.

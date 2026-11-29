@@ -25,6 +25,26 @@ export function cancelKey(jobId: string): string {
 }
 
 /**
+ * ID BullMQ per siklus eksekusi job. Run pertama memakai UUID job langsung agar
+ * kompatibel dengan job lama; run hasil edit memakai `<jobId>:r<runSeq>` agar
+ * tidak bertabrakan di Redis dengan run sebelumnya yang mungkin masih aktif.
+ */
+export function bullJobIdForRun(jobId: string, runSeq: number = 1): string {
+  return runSeq <= 1 ? jobId : `${jobId}:r${runSeq}`;
+}
+
+/** Ambil UUID job database dari BullMQ jobId (`<uuid>` atau `<uuid>:r<n>`). */
+export function parseDbJobId(bullJobId: string): string {
+  const sep = bullJobId.indexOf(':');
+  return sep === -1 ? bullJobId : bullJobId.slice(0, sep);
+}
+
+/** Awalan nama file klip untuk run ulang agar tidak menimpa klip lama yang dipertahankan. */
+export function clipFilePrefixForRun(runSeq: number = 1): string | undefined {
+  return runSeq <= 1 ? undefined : `r${runSeq}-`;
+}
+
+/**
  * Antrean publikasi ke platform sosial; diproses oleh API (PublishProcessor).
  * Harus sama dengan PUBLISH_QUEUE_NAME di packages/shared/src/index.ts.
  */

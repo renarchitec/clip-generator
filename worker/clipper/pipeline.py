@@ -1641,7 +1641,7 @@ async def render(
     total = len(moments)
     for index, moment in enumerate(moments, start=1):
         await _check_cancel(should_cancel)  # berhenti di antara clip, bukan di tengah ffmpeg
-        filename = f"clip-{index:02d}.mp4"
+        filename = f"{job.clip_file_prefix}clip-{index:02d}.mp4"
         clip = await asyncio.to_thread(
             _render_clip_sync, job, moment, subs, video, filename, outdir, 0.0
         )
@@ -1696,7 +1696,7 @@ async def render_manual(
 
     for index, moment in enumerate(moments, start=1):
         await _check_cancel(should_cancel)  # berhenti di antara klip
-        filename = f"clip-{index:02d}.mp4"
+        filename = f"{job.clip_file_prefix}clip-{index:02d}.mp4"
         section: Optional[str] = None
 
         if full_video is None:

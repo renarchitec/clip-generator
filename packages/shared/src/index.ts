@@ -20,6 +20,9 @@ export type JobStage = (typeof JOB_STAGES)[number];
 export type JobMode = 'auto' | 'manual';
 export type JobStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
 
+export const EXISTING_CLIPS_POLICIES = ['replace', 'keep'] as const;
+export type ExistingClipsPolicy = (typeof EXISTING_CLIPS_POLICIES)[number];
+
 export const REFRAME_MODES = ['center_crop', 'face_tracking', 'black_bars', 'blurred_fill'] as const;
 export type ReframeMode = (typeof REFRAME_MODES)[number];
 export const DEFAULT_REFRAME: ReframeMode = 'center_crop';
@@ -438,6 +441,8 @@ export interface JobData {
   params: JobParams;
   /** hanya dipakai mode manual */
   ranges: ManualRange[];
+  /** Awalan nama file klip untuk run ulang job yang sama (mis. "r2-"); kosong pada run pertama. */
+  clipFilePrefix?: string;
 }
 
 export interface JobProgress {

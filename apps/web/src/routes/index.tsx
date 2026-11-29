@@ -10,12 +10,13 @@ import {resolveWorkspaceLayout} from "@/lib/workspace-layout"
 import { createFileRoute, Link, redirect, useNavigate, useSearch } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useForm } from "@tanstack/react-form"
-import { ArrowDown, ArrowUp, ArrowUpRight, AudioLines, CalendarClock, Captions, ChevronDown, CircleAlert, Eye, EyeOff, Image as ImageIcon, LayoutPanelTop, ListChecks, LoaderCircle, Lock, PanelTop, Play, Plus, Radio, Scan, Sparkles, Subtitles, Users, Video, X } from "lucide-react"
+import { ArrowDown, ArrowUp, ArrowUpRight, AudioLines, CalendarClock, Captions, CheckCircle2, ChevronDown, CircleAlert, Eye, EyeOff, Image as ImageIcon, LayoutPanelTop, ListChecks, LoaderCircle, Lock, PanelTop, Pencil, Play, Plus, Radio, RefreshCw, Scan, Sparkles, Square, Subtitles, Users, Video, X } from "lucide-react"
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { toast } from "sonner"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -80,7 +81,7 @@ export const Route = createFileRoute("/")({
     if (!user) throw redirect({ to: "/login", search: { redirect: location.href } })
     return { user }
   },
-  validateSearch: (search: Record<string, unknown>): { from?: string; job?: string } => ({ ...(typeof search.from === "string" ? { from: search.from } : {}), ...(typeof search.job === "string" ? { job: search.job } : {}) }),
+  validateSearch: (search: Record<string, unknown>): { from?: string; edit?: string; job?: string } => ({ ...(typeof search.from === "string" ? { from: search.from } : {}), ...(typeof search.edit === "string" ? { edit: search.edit } : {}), ...(typeof search.job === "string" ? { job: search.job } : {}) }),
   component: Dashboard,
 })
 
@@ -216,7 +217,7 @@ function Dashboard() {
         return
       }
       const body: JobInput = { ...sourceSettings, url: value.url.trim(), mode, reframe, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { ranges: value.ranges.map(({ start, end, title, reason, hookText }) => ({ start: Number(start), end: Number(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText ? { hookText } : {}) })) }) }
-      create.mutate(body)
+      submitJobPayload(body)
     },
   })
   const formValues = useSyncExternalStore((onChange) => { const subscription = form.store.subscribe(onChange); return () => subscription.unsubscribe() }, () => form.state.values, () => form.state.values)
@@ -242,11 +243,27 @@ function Dashboard() {
   const suggestedFrameSec = firstReviewedStart ?? (mode === "manual" ? firstManualStart : null) ?? FRAME_DEFAULT_SEC
   const framePreview = useFramePreview({ ...sourceSettings, url: formValues.url, aspectRatio, reframe, twoSpeakers, facecam }, suggestedFrameSec)
   const initializedPreview = useRef<string | null>(draft?.previewId ?? null)
-  const { from, job: selectedJobId } = useSearch({ from: "/" })
-  const source = useQuery({ queryKey: ["jobs", from], queryFn: () => api<JobSnapshot>(`/jobs/${from}`), enabled: !!from })
+  const { from, edit: editJobId, job: selectedJobId } = useSearch({ from: "/" })
+  const prefillJobId = editJobId ?? from
+  const prefillKey = prefillJobId ? `${editJobId ? "edit" : "from"}:${prefillJobId}` : null
+  const prefilledKeyRef = useRef<string | null>(null)
+  const source = useQuery({ queryKey: ["jobs", prefillJobId], queryFn: () => api<JobSnapshot>(`/jobs/${prefillJobId}`), enabled: !!prefillJobId })
   useEffect(() => {
+    if (!prefillKey) {
+      prefilledKeyRef.current = null
+      return
+    }
     const job = source.data
-    if (!job) return
+    if (!job || job.id !== prefillJobId || prefilledKeyRef.current === prefillKey) return
+    prefilledKeyRef.current = prefillKey
+    if (editJobId) {
+      if (job.mode !== "manual" && !isDemo) {
+        setReviewFirst(false)
+      }
+      if (typeof window !== "undefined") {
+        window.scrollTo({ top: 0, behavior: "smooth" })
+      }
+    }
     setPrimary(job.primarySource??{kind:"url",url:job.url}); setSplit(job.splitScreen??defaultSplit); form.setFieldValue("url", job.url)
     setMode(job.mode === "manual" ? "manual" : "auto")
     setReframe(job.reframe)
@@ -292,7 +309,7 @@ function Dashboard() {
     outroPrefilled.current = true
     setOutroId(job.outro?.outroId ?? null)
     if (job.ranges?.length) form.setFieldValue("ranges", job.ranges.map(({ start, end, title, reason, hookText }) => ({ start: String(start), end: String(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText ? { hookText } : {}) })))
-  }, [source.data, form])
+  }, [prefillKey, prefillJobId, editJobId, isDemo, source.data, form])
   const outroDefaults = useOutroDefault()
   const outros = useOutroLibrary()
   const chosenOutro = outros.data?.find((item) => item.id === outroId)
@@ -602,14 +619,14 @@ function Dashboard() {
     }
   }
   useEffect(() => {
-    if (defaultTemplateApplied.current || from || draft) return
+    if (defaultTemplateApplied.current || from || editJobId || draft) return
     if (!workspaceTemplates.isSuccess) return
     if (watermarks.isPending || outros.isPending) return
     defaultTemplateApplied.current = true
     const defaultTpl = workspaceTemplates.data.find((item) => item.isDefault)
     if (!defaultTpl) return
     applyWorkspaceTemplate(defaultTpl, { silent: true })
-  }, [workspaceTemplates.isSuccess, workspaceTemplates.data, watermarks.isPending, outros.isPending, from, draft])
+  }, [workspaceTemplates.isSuccess, workspaceTemplates.data, watermarks.isPending, outros.isPending, from, editJobId, draft])
   const jobs = useQuery({ queryKey: ["jobs"], queryFn: () => api<Job[]>("/jobs"), refetchInterval: 5000 })
   const selectedJob = useQuery({ queryKey: ["jobs", selectedJobId], queryFn: () => api<JobSnapshot>(`/jobs/${selectedJobId}`), enabled: !!selectedJobId, refetchInterval: (query) => query.state.data && ["done", "failed", "cancelled"].includes(query.state.data.status) ? false : 3000 })
   useEffect(() => {
@@ -619,7 +636,7 @@ function Dashboard() {
     }
   }, [preview.error])
   useEffect(() => {
-    if (!reviewFirst) return
+    if (!reviewFirst || editJobId) return
     saveReviewDraft({ primarySource,splitScreen,
       url: formValues.url,
       mode,
@@ -669,6 +686,50 @@ function Dashboard() {
       setError(err.serverMessage || t.apiError)
     },
   })
+  const [pendingEditBody, setPendingEditBody] = useState<JobInput | null>(null)
+  const isEditing = !!editJobId
+  const editingJob = editJobId
+    ? (source.data?.id === editJobId ? source.data : (selectedJob.data?.id === editJobId ? selectedJob.data : undefined))
+    : undefined
+  const editingActiveClipsCount = useMemo(
+    () => editingJob?.clips.filter((clip) => !clip.deletedAt).length ?? 0,
+    [editingJob],
+  )
+  const updateJob = useMutation({
+    mutationFn: ({ id, body, existingClips }: { id: string; body: JobInput; existingClips: "replace" | "keep" }) =>
+      api<JobSnapshot>(`/jobs/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ ...body, existingClips }),
+      }),
+    onSuccess: (updated) => {
+      clearReviewDraft()
+      setPendingEditBody(null)
+      client.setQueryData(["jobs", updated.id], updated)
+      void client.invalidateQueries({ queryKey: ["jobs"] })
+      void client.invalidateQueries({ queryKey: ["jobs", updated.id] })
+      void client.invalidateQueries({ queryKey: ["clips", "recent"] })
+      void client.invalidateQueries({ queryKey: ["auth", "me"] })
+      void client.invalidateQueries({ queryKey: briefHistoryKey })
+      toast.success(t.jobUpdated)
+      void navigate({ to: "/", search: { job: updated.id } })
+    },
+    onError: (e: Error) => {
+      const err = e as Partial<ApiError>
+      setPendingEditBody(null)
+      setError(err.status === 401 ? t.error : (err.serverMessage || t.apiError))
+    },
+  })
+  const submitJobPayload = (body: JobInput) => {
+    if (editJobId) {
+      if (editingActiveClipsCount > 0) {
+        setPendingEditBody(body)
+        return
+      }
+      updateJob.mutate({ id: editJobId, body, existingClips: "replace" })
+      return
+    }
+    create.mutate(body)
+  }
   const create = useMutation({
     mutationFn: (body: JobInput) => api<Job>("/jobs", { method: "POST", body: JSON.stringify(body) }),
     onSuccess: (job) => {
@@ -703,7 +764,7 @@ function Dashboard() {
     }
     const invalidSource = sourceError(formValues.url); if (invalidSource) { setError(invalidSource); return }
     if (!Number.isInteger(formValues.duration) || formValues.duration < 15 || formValues.duration > maxTargetDurationSec) { setError(isDemo ? t.demoDurationHint : t.durationInvalid); return }
-    create.mutate({ ...sourceSettings, url: formValues.url.trim(), mode: "manual", ranges: selectedRanges, clipCount: selectedRanges.length, targetDurationSec: formValues.duration, reframe, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, watermark: watermarkRef.current, outro: outroRef.current, ...(description.trim() ? { description: description.trim() } : {}) })
+    submitJobPayload({ ...sourceSettings, url: formValues.url.trim(), mode: "manual", ranges: selectedRanges, clipCount: selectedRanges.length, targetDurationSec: formValues.duration, reframe, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, watermark: watermarkRef.current, outro: outroRef.current, ...(description.trim() ? { description: description.trim() } : {}) })
   }
   useEffect(() => {
     if (preview.data?.status === "done" && initializedPreview.current !== preview.data.id) {
@@ -723,13 +784,16 @@ function Dashboard() {
     })
   }
 
-  // Blocking rule: no new job while the selected job OR any of this user's jobs is queued/running,
-  // and never while a create/preview request is in flight. Selected-job data polls faster (3s), so prefer it for the hint.
+  // Blocking rule: no new job while another job is queued/running,
+  // and never while a create/update/preview request is in flight. When editing a running job,
+  // that job itself does not block saving (PATCH stops it and restarts under the same Job ID).
   const isActive = (job?: { status: Job["status"] } | null) => !!job && (job.status === "queued" || job.status === "running")
-  const blockingJob = isActive(selectedJob.data) ? selectedJob.data : activeJobs[0]
-  const submitting = create.isPending || createPreview.isPending
+  const otherActiveJobs = activeJobs.filter((job) => job.id !== editJobId)
+  const blockingJob = isActive(selectedJob.data) && selectedJob.data?.id !== editJobId ? selectedJob.data : otherActiveJobs[0]
+  const editLoading = isEditing && !editingJob
+  const submitting = create.isPending || updateJob.isPending || createPreview.isPending
   const needsBroll = missingPanel || splitScreen.enabled && !splitScreen.clips.length && !(reviewFirst && mode === "auto")
-  const locked = needsBroll || submitting || !!blockingJob
+  const locked = needsBroll || submitting || editLoading || !!blockingJob
   generationLocked.current = locked
   const blockingProgress = Math.max(0, Math.min(100, Math.round(blockingJob?.progress ?? 0)))
   const blockingHint = blockingJob ? blockingJob.status === "queued" ? t.jobQueuedHint : t.jobRunningHint.replace("{stage}", blockingJob.stage ? t.stages[blockingJob.stage] : t.status.running).replace("{progress}", String(blockingProgress)) : ""
@@ -766,6 +830,22 @@ function Dashboard() {
   }, [mode, formValues.ranges, previewId, preview.data?.candidates, selectedCandidates, t.hookPreviewSample])
   const effectiveHookPreviewText = hookPreviewText.trim() || derivedHookSample
   const retryJob = useMutation({ mutationFn: () => api<JobSnapshot>(`/jobs/${selectedJobId}/retry`, { method: "POST" }), onSuccess: (next) => { void client.invalidateQueries({ queryKey: ["jobs"] }); void navigate({ to: "/", search: (previous) => ({ ...previous, job: next.id }) }) } })
+  const stopResultJob = useMutation({
+    mutationFn: (id: string) => api<JobSnapshot>(`/jobs/${id}/cancel`, { method: "POST" }),
+    onSuccess: (updated) => {
+      client.setQueryData(["jobs", updated.id], updated)
+      void client.invalidateQueries({ queryKey: ["jobs", updated.id] })
+      void client.invalidateQueries({ queryKey: ["jobs"] })
+      void client.invalidateQueries({ queryKey: ["clips", "recent"] })
+      const savedCount = updated.clips.filter((clip) => !clip.deletedAt).length
+      if (updated.status === "done") {
+        toast.success(t.jobFinishedEarly.replace("{count}", String(savedCount)))
+      } else {
+        toast.success(t.jobCancelled)
+      }
+    },
+    onError: () => toast.error(t.jobStopFailed),
+  })
   const enhanceBrief = useMutation({
     mutationFn: (brief: string) => api<{ brief: string }>("/briefs/expand", { method: "POST", body: JSON.stringify({ brief }) }),
     onSuccess: (result) => { setPreviousBrief(description); setDescription(result.brief); setEnhanceError("") },
@@ -1123,7 +1203,7 @@ function Dashboard() {
           />
         </div>
       </section>
-      <aside className="relative min-h-0 min-w-0 overflow-hidden rounded-xl border border-border bg-card lg:col-start-2 lg:row-start-1 lg:flex lg:h-full lg:max-h-full lg:flex-col"><div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-3"><h3 className="font-display text-lg font-medium">{t.settings}</h3><WorkspaceTemplatesMenu currentSettings={currentTemplateSettings} activeTemplateId={activeTemplateId} onApply={(template) => applyWorkspaceTemplate(template)} onActiveTemplateChange={setActiveTemplateId} /></div><div className="relative min-h-0 flex-1 overflow-y-auto px-4 py-4"><div className="relative space-y-4">
+      <aside className="relative min-h-0 min-w-0 overflow-hidden rounded-xl border border-border bg-card lg:col-start-2 lg:row-start-1 lg:flex lg:h-full lg:max-h-full lg:flex-col"><div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-3"><h3 className="font-display text-lg font-medium">{t.settings}</h3><WorkspaceTemplatesMenu currentSettings={currentTemplateSettings} activeTemplateId={activeTemplateId} onApply={(template) => applyWorkspaceTemplate(template)} onActiveTemplateChange={setActiveTemplateId} /></div>{isEditing && <div role="status" className="shrink-0 border-b border-accent/30 bg-accent/10 px-4 py-2.5 text-xs"><div className="flex items-start justify-between gap-2"><div className="flex min-w-0 items-start gap-2"><Pencil aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-accent" /><div className="min-w-0"><p className="font-medium text-foreground">{t.editingJobBanner.replace("{id}", editJobId.slice(0, 8))}</p><p className="mt-0.5 leading-relaxed text-muted-foreground">{isActive(editingJob) ? t.editingJobActiveHint : t.editingJobHint}</p></div></div><Button type="button" variant="ghost" size="sm" className="h-7 shrink-0 px-2 text-xs" onClick={() => void navigate({ to: "/", search: selectedJobId ? { job: selectedJobId } : {} })}>{t.cancelEdit}</Button></div></div>}<div className="relative min-h-0 flex-1 overflow-y-auto px-4 py-4"><div className="relative space-y-4">
           {aspectRatio==='9:16'&&<SplitScreenPanel selectImage={(side,id,name)=>setSplit(current=>setPanelImage(current,side,id,name))} targetDurationSec={formValues.duration} value={splitScreen} summaries={preview.data?.brollSummaries} onChange={next=>{if(next.enabled){setFacecam(false);setTwoSpeakers(false)}setSplit(next)}}/>}
           <Field><FieldLabel>{t.creationMode}</FieldLabel><div className="grid grid-cols-2 gap-1 rounded-md bg-secondary p-1" role="group" aria-label={t.creationMode}><button type="button" className={`inline-flex h-10 items-center justify-center rounded-sm text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring ${mode === "auto" ? "bg-accent text-accent-foreground" : "text-foreground hover:bg-background/60"}`} aria-pressed={mode === "auto"} onClick={() => setMode("auto")}>{t.autoMode}</button><button type="button" className={`inline-flex h-10 items-center justify-center rounded-sm text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring ${mode === "manual" ? "bg-accent text-accent-foreground" : "text-foreground hover:bg-background/60"}`} aria-pressed={mode === "manual"} onClick={() => setMode("manual")}>{t.manualMode}</button></div></Field>
           {mode === "auto" && <Field><FieldLabel htmlFor="source-duration-select">{t.videoDurationScan}</FieldLabel><Select value={maxSourceChoice} onValueChange={setMaxSourceChoice}><SelectTrigger id="source-duration-select" className="h-11 w-full rounded-md"><SelectValue /></SelectTrigger><SelectContent>{!isDemo && <SelectItem value="full">{t.fullVideo}</SelectItem>}<SelectItem value="600">{t.tenMinutes}</SelectItem><SelectItem value="1200">{t.twentyMinutes}</SelectItem><SelectItem value="1800">{t.thirtyMinutes}</SelectItem><SelectItem value="3600">{t.sixtyMinutes}</SelectItem><SelectItem value="5400">{t.ninetyMinutes}</SelectItem><SelectItem value="7200">{t.twoHours}</SelectItem><SelectItem value="custom">{t.customDuration}</SelectItem></SelectContent></Select><FieldDescription>{isDemo ? t.demoScanHint : t.scanDurationHint}</FieldDescription>{maxSourceChoice === "custom" && <Field className="mt-3"><FieldLabel htmlFor="custom-source-minutes">{t.customMinutesLabel}</FieldLabel><Input id="custom-source-minutes" type="number" min={1} max={maxCustomMinutes} step={1} inputMode="numeric" value={formValues.customMinutes} aria-invalid={!validCustomMinutes} onChange={(event) => form.setFieldValue("customMinutes", event.target.value)} required className="h-11 rounded-md tabular-nums" />{!validCustomMinutes && <FieldDescription className="text-destructive">{isDemo ? t.demoScanHint : t.customMinutesInvalid}</FieldDescription>}</Field>}</Field>}
@@ -1663,10 +1743,10 @@ function Dashboard() {
 
           {mode === "manual" && <Field><FieldLabel htmlFor="target-duration-manual">{t.duration}</FieldLabel><div className="relative"><Input id="target-duration-manual" type="number" min={15} max={maxTargetDurationSec} step={1} required value={Number.isNaN(formValues.duration) ? "" : formValues.duration} onChange={(e) => form.setFieldValue("duration", e.target.value === "" ? Number.NaN : Number(e.target.value))} className="h-11 rounded-md pr-14 tabular-nums" /><span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">{t.seconds}</span></div>{isDemo && <FieldDescription>{t.demoDurationHint}</FieldDescription>}</Field>}
       </div></div>
-        <div className="shrink-0 border-t border-border bg-card/95 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur lg:sticky lg:bottom-0 lg:pb-3 supports-[backdrop-filter]:bg-card/80">{error && <Alert variant="destructive" className="mb-3"><AlertDescription>{error}</AlertDescription></Alert>}<div className="flex flex-col items-stretch gap-3"><div className="min-w-0"><p className="text-xs leading-5 text-muted-foreground">{mode === "auto" ? (reviewFirst ? t.reviewSummary.replace("{duration}", Number.isFinite(formValues.duration) ? String(formValues.duration) : "—").replace("{max}", String(REVIEW_MAX_SELECTABLE)) : t.autoSummary.replace("{count}", String(formValues.clipCount)).replace("{duration}", String(formValues.duration))) : t.manualSummary.replace("{count}", String(formValues.ranges.length))}</p>{mode === "auto" && <LlmStatus compact prominent jobStatus={jobs.data?.find((job) => ["done", "failed", "cancelled"].includes(job.status))?.status}/>}</div>{blockingJob && <div role="status" className="flex items-start gap-2 rounded-md border border-accent/30 bg-accent/10 px-3 py-2 text-xs leading-5 text-foreground"><LoaderCircle aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 animate-spin text-accent motion-reduce:animate-none"/><span className="min-w-0">{blockingHint}{blockingJob.id !== selectedJobId && <> <Link to="/" search={(previous) => ({ ...previous, job: blockingJob.id })} className="font-medium text-accent underline-offset-2 hover:underline">{t.viewProgress}</Link></>}</span></div>}{needsBroll && <p role="status" className="text-xs text-muted-foreground">{missingPanel ? st.needPanelImages : st.need}</p>}<Button type="submit" className="h-11 w-full shrink-0 rounded-md px-4" aria-busy={submitting} disabled={locked}>{submitting || blockingJob ? <LoaderCircle aria-hidden="true" className="mr-2 size-4 animate-spin motion-reduce:animate-none"/> : <ArrowUpRight className="mr-2 size-4"/>}{create.isPending || blockingJob ? t.generatingClips : reviewFirst && mode === "auto" ? t.startReview : mode === "auto" ? t.generateClips.replace("{count}", String(formValues.clipCount)) : t.generateManualClips.replace("{count}", String(formValues.ranges.length))}</Button></div></div>
+        <div className="shrink-0 border-t border-border bg-card/95 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur lg:sticky lg:bottom-0 lg:pb-3 supports-[backdrop-filter]:bg-card/80">{error && <Alert variant="destructive" className="mb-3"><AlertDescription>{error}</AlertDescription></Alert>}<div className="flex flex-col items-stretch gap-3"><div className="min-w-0"><p className="text-xs leading-5 text-muted-foreground">{mode === "auto" ? (reviewFirst ? t.reviewSummary.replace("{duration}", Number.isFinite(formValues.duration) ? String(formValues.duration) : "—").replace("{max}", String(REVIEW_MAX_SELECTABLE)) : t.autoSummary.replace("{count}", String(formValues.clipCount)).replace("{duration}", String(formValues.duration))) : t.manualSummary.replace("{count}", String(formValues.ranges.length))}</p>{mode === "auto" && <LlmStatus compact prominent jobStatus={jobs.data?.find((job) => ["done", "failed", "cancelled"].includes(job.status))?.status}/>}</div>{blockingJob && <div role="status" className="flex items-start gap-2 rounded-md border border-accent/30 bg-accent/10 px-3 py-2 text-xs leading-5 text-foreground"><LoaderCircle aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 animate-spin text-accent motion-reduce:animate-none"/><span className="min-w-0">{blockingHint}{blockingJob.id !== selectedJobId && <> <Link to="/" search={(previous) => ({ ...previous, job: blockingJob.id })} className="font-medium text-accent underline-offset-2 hover:underline">{t.viewProgress}</Link></>}</span></div>}{needsBroll && <p role="status" className="text-xs text-muted-foreground">{missingPanel ? st.needPanelImages : st.need}</p>}<Button type="submit" className="h-11 w-full shrink-0 rounded-md px-4" aria-busy={submitting} disabled={locked}>{submitting || blockingJob ? <LoaderCircle aria-hidden="true" className="mr-2 size-4 animate-spin motion-reduce:animate-none"/> : isEditing && !(reviewFirst && mode === "auto") ? <Pencil aria-hidden="true" className="mr-2 size-4"/> : <ArrowUpRight className="mr-2 size-4"/>}{updateJob.isPending ? t.savingJob : create.isPending || blockingJob ? t.generatingClips : reviewFirst && mode === "auto" ? t.startReview : isEditing ? t.saveAndRerun : mode === "auto" ? t.generateClips.replace("{count}", String(formValues.clipCount)) : t.generateManualClips.replace("{count}", String(formValues.ranges.length))}</Button></div></div>
       </aside>
     </form>
-    <section aria-labelledby="results-heading" className="mt-0 min-w-0 overflow-hidden rounded-xl border border-border bg-card lg:col-span-2 lg:row-start-2"><div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3"><div><h3 id="results-heading" className="font-display text-lg font-medium">{t.results}</h3></div>{resultJob && <div className="flex flex-wrap items-center gap-2">{resultActiveClips.length > 0 && <Button type="button" variant="outline" size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={() => { if (isDemo) { trackUserEvent("locked_feature_clicked", { feature: "batch_schedule", source: "studio_results" }); toast.info(t.demoPublishLocked); return } setBatchScheduleOpen(true) }}>{isDemo ? <Lock aria-hidden="true" className="size-3.5" /> : <CalendarClock aria-hidden="true" className="size-3.5" />}{t.scheduleBatch}</Button>}<Link to="/jobs/$jobId" params={{ jobId: resultJob.id }} className="inline-flex min-h-10 items-center gap-2 text-xs text-muted-foreground hover:text-foreground">{t.openFullJob}<ArrowUpRight className="size-4"/></Link></div>}</div><div className="space-y-4 p-4">
+    <section aria-labelledby="results-heading" className="mt-0 min-w-0 overflow-hidden rounded-xl border border-border bg-card lg:col-span-2 lg:row-start-2"><div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3"><div><h3 id="results-heading" className="font-display text-lg font-medium">{t.results}</h3></div>{resultJob && <div className="flex flex-wrap items-center gap-2">{isActive(resultJob) && <Button type="button" variant={resultActiveClips.length > 0 ? "secondary" : "outline"} size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" disabled={stopResultJob.isPending} onClick={() => stopResultJob.mutate(resultJob.id)}>{stopResultJob.isPending ? <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" /> : resultActiveClips.length > 0 ? <CheckCircle2 aria-hidden="true" className="size-3.5" /> : <Square aria-hidden="true" className="size-3.5" />}{resultActiveClips.length > 0 ? t.finishJobWithCount.replace("{count}", String(resultActiveClips.length)) : t.cancel}</Button>}<Button type="button" variant="outline" size="sm" asChild className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0"><Link to="/" search={{ edit: resultJob.id, job: resultJob.id }}><Pencil aria-hidden="true" className="size-3.5" />{t.editJob}</Link></Button><Button type="button" variant="outline" size="sm" asChild className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0"><Link to="/" search={{ from: resultJob.id }}><RefreshCw aria-hidden="true" className="size-3.5" />{t.regenerate}</Link></Button>{resultActiveClips.length > 0 && <Button type="button" variant="outline" size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={() => { if (isDemo) { trackUserEvent("locked_feature_clicked", { feature: "batch_schedule", source: "studio_results" }); toast.info(t.demoPublishLocked); return } setBatchScheduleOpen(true) }}>{isDemo ? <Lock aria-hidden="true" className="size-3.5" /> : <CalendarClock aria-hidden="true" className="size-3.5" />}{t.scheduleBatch}</Button>}<Link to="/jobs/$jobId" params={{ jobId: resultJob.id }} className="inline-flex min-h-10 items-center gap-2 text-xs text-muted-foreground hover:text-foreground">{t.openFullJob}<ArrowUpRight className="size-4"/></Link></div>}</div><div className="space-y-4 p-4">
       {reviewFirst && mode === "auto" && <ReviewPanel attachImage={(id,mediaId,label)=>setSplit(current=>attachReviewImage(current,id,mediaId,label))} onUpsertClip={(clip)=>setSplit(current=>upsertReviewClip(current,clip))} onRemoveClip={(clipId)=>setSplit(current=>removeReviewClip(current,clipId))} key={previewId} splitScreen={threePanel ? undefined : splitScreen} preview={preview.data} loading={createPreview.isPending || (!!previewId && preview.isPending) || preview.data?.status === "queued" || preview.data?.status === "running"} error={previewExpired ? t.previewExpired : createPreview.isError || preview.isError || preview.data?.status === "failed" ? preview.data?.error || t.previewFailed : ""} t={t} maxSelectable={maxSelectable} selectedCandidates={selectedCandidates} setSelectedCandidates={setSelectedCandidates} selectedCueStart={selectedCueStart} setSelectedCueStart={setSelectedCueStart} selectedCueEnd={selectedCueEnd} setSelectedCueEnd={setSelectedCueEnd} cueRanges={cueRanges} setCueRanges={setCueRanges} createPending={locked} renderSelected={renderSelected} retry={() => { setError(""); const invalidSource = sourceError(formValues.url); if (invalidSource) { setError(invalidSource); return } if (!Number.isInteger(formValues.duration) || formValues.duration < 15 || formValues.duration > maxTargetDurationSec) { setError(isDemo ? t.demoDurationHint : t.durationInvalid); return } if (!validCustomMinutes) { setError(isDemo ? t.demoScanHint : t.customMinutesInvalid); return } createPreview.mutate({ ...sourceSettings, splitScreen: splitScreen.enabled && splitScreen.clips.length ? splitScreen : null, url: formValues.url.trim(), clipCount: isDemo ? 3 : REVIEW_MAX_SELECTABLE, targetDurationSec: formValues.duration, maxSourceSec: selectedMaxSourceSec(), transcriptSource, ...(description.trim() ? { description: description.trim() } : {}) }) }} reviewRef={reviewRef} />}
       {selectedJobId && selectedJob.isPending ? <div role="status" className="flex items-center gap-3 py-5 text-sm text-muted-foreground"><LoaderCircle className="size-4 animate-spin text-primary"/>{t.loading}</div> : selectedJob.isError ? <Alert variant="destructive"><AlertDescription className="flex flex-wrap items-center justify-between gap-3"><span>{t.apiError}</span><Button variant="outline" onClick={() => selectedJob.refetch()}>{t.retry}</Button></AlertDescription></Alert> : resultJob ? resultJob.status === "failed" || resultJob.status === "cancelled" ? <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-destructive/25 bg-destructive/5 p-4"><div className="flex min-w-0 gap-3"><CircleAlert className="mt-0.5 size-5 shrink-0 text-destructive"/><div><p className="font-medium">{t.status[resultJob.status]}</p><p className="mt-1 break-words text-sm text-muted-foreground">{resultJob.error || t.jobFailedFallback}</p></div></div><Button className="min-h-11" disabled={retryJob.isPending} onClick={() => retryJob.mutate()}>{retryJob.isPending && <LoaderCircle className="mr-2 size-4 animate-spin"/>}{t.retryJobInline}</Button></div> : <JobAssembly job={resultJob} t={t} layout="carousel"/>
       : activeJobs.length || failedJobs.length ? <div className="grid gap-3 md:grid-cols-2">{[...activeJobs, ...failedJobs].map((job) => <Link key={job.id} to="/" search={(previous) => ({ ...previous, job: job.id })} className="min-w-0 rounded-lg border border-border p-3 transition-colors hover:bg-secondary/40"><div className="flex items-center justify-between gap-2"><span className="truncate text-sm font-medium">{job.primarySource?.label || sourceLabel(job.url)}</span><span className="text-xs text-muted-foreground">{job.status === "running" && job.stage ? t.stages[job.stage] : t.status[job.status]}</span></div><div className="mt-3 h-1 overflow-hidden rounded-full bg-secondary"><span className="block h-full bg-accent" style={{ width: `${Math.max(0, Math.min(100, job.progress))}%` }}/></div></Link>)}</div> : <div className="grid min-h-28 place-items-center rounded-lg border border-dashed border-border text-sm text-muted-foreground">{t.generatedAppear}</div>}
@@ -1687,5 +1767,67 @@ function Dashboard() {
         onOpenChange={setBatchScheduleOpen}
       />
     )}
+    <Dialog
+      open={pendingEditBody !== null}
+      onOpenChange={(open) => {
+        if (!open && !updateJob.isPending) setPendingEditBody(null)
+      }}
+    >
+      <DialogContent className="max-w-md">
+        <div className="space-y-1.5">
+          <DialogTitle>{t.editClipsDialogTitle}</DialogTitle>
+          <DialogDescription>
+            {t.editClipsDialogDesc.replace("{count}", String(editingActiveClipsCount))}
+          </DialogDescription>
+        </div>
+        <div className="flex flex-col gap-2.5">
+          <button
+            type="button"
+            disabled={updateJob.isPending}
+            onClick={() => {
+              if (!editJobId || !pendingEditBody) return
+              updateJob.mutate({ id: editJobId, body: pendingEditBody, existingClips: "replace" })
+            }}
+            className="flex w-full items-start gap-3 rounded-lg border border-border bg-secondary/40 p-3.5 text-left transition-colors hover:border-accent/60 hover:bg-accent/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+          >
+            <RefreshCw aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-accent" />
+            <span className="min-w-0 flex-1">
+              <span className="block text-sm font-medium text-foreground">{t.editClipsReplace}</span>
+              <span className="mt-0.5 block text-xs leading-relaxed text-muted-foreground">
+                {t.editClipsReplaceHint.replace("{count}", String(editingActiveClipsCount))}
+              </span>
+            </span>
+          </button>
+          <button
+            type="button"
+            disabled={updateJob.isPending}
+            onClick={() => {
+              if (!editJobId || !pendingEditBody) return
+              updateJob.mutate({ id: editJobId, body: pendingEditBody, existingClips: "keep" })
+            }}
+            className="flex w-full items-start gap-3 rounded-lg border border-border bg-card p-3.5 text-left transition-colors hover:border-accent/60 hover:bg-secondary/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+          >
+            <Plus aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-foreground" />
+            <span className="min-w-0 flex-1">
+              <span className="block text-sm font-medium text-foreground">{t.editClipsKeep}</span>
+              <span className="mt-0.5 block text-xs leading-relaxed text-muted-foreground">
+                {t.editClipsKeepHint.replace("{count}", String(editingActiveClipsCount))}
+              </span>
+            </span>
+          </button>
+        </div>
+        <div className="flex items-center justify-end gap-2 pt-1">
+          {updateJob.isPending && <LoaderCircle aria-hidden="true" className="size-4 animate-spin text-muted-foreground" />}
+          <Button
+            type="button"
+            variant="ghost"
+            disabled={updateJob.isPending}
+            onClick={() => setPendingEditBody(null)}
+          >
+            {t.cancelAction}
+          </Button>
+        </div>
+      </DialogContent>
+    </Dialog>
   </WorkspaceShell>
 }

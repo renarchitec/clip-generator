@@ -194,6 +194,7 @@ MAX_RANGE_HOOK_CHARS = 80
 # job_id dipakai sebagai nama folder di CLIPS_DIR. Batasi keras supaya nilai
 # dari antrean tidak bisa keluar dari CLIPS_DIR.
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+CLIP_PREFIX_RE = re.compile(r"^[A-Za-z0-9_-]{1,24}$")
 
 
 def _first(data: Mapping[str, Any], *keys: str, default: Any = None) -> Any:
@@ -466,6 +467,7 @@ class JobData:
     hook_banner: bool = False
     normalize_audio: bool = True
     transcript_source: TranscriptSource = DEFAULT_TRANSCRIPT_SOURCE
+    clip_file_prefix: str = ""
 
     def __post_init__(self) -> None:
         if self.watermarks:
@@ -598,6 +600,15 @@ def job_data_from_dict(data: Mapping[str, Any] | JobData) -> JobData:
         outro=Outro.from_dict(_first(data, "outro")),
         hook_banner=_to_bool(_first(data, "hookBanner", "hook_banner"), False),
         normalize_audio=_to_bool(_first(data, "normalizeAudio", "normalize_audio"), True),
+        clip_file_prefix=(
+            raw_prefix.strip()
+            if isinstance(
+                raw_prefix := _first(data, "clipFilePrefix", "clip_file_prefix"),
+                str,
+            )
+            and CLIP_PREFIX_RE.match(raw_prefix.strip())
+            else ""
+        ),
     )
 
 

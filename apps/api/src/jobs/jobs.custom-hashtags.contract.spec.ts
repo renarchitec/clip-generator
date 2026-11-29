@@ -63,8 +63,8 @@ test('CreateJobDto: customHashtags opsional dengan validator IsCustomHashtags', 
 test('service menormalisasi, menyimpan, mengantrekan, dan retry mempertahankan customHashtags', async () => {
   const service = await read('apps/api/src/jobs/jobs.service.ts');
   assert.match(service, /const customHashtags = normalizeCustomHashtags\(dto\.customHashtags\);/);
-  // Disimpan di Job dan dikirim di JobData.
-  assert.equal((service.match(/\n\s+customHashtags,\n/g) ?? []).length, 2);
+  // Disimpan di Job dan dikirim di JobData (create + update).
+  assert.equal((service.match(/\n\s+customHashtags,\n/g) ?? []).length, 4);
   assert.match(service, /dto\.customHashtags = old\.customHashtags;/);
   assert.match(service, /customHashtags: job\.customHashtags,/);
 
