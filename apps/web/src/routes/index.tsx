@@ -770,7 +770,7 @@ function Dashboard() {
           {frameError && <Alert variant="destructive" className="mt-2 px-2.5 py-1.5"><AlertDescription className="text-xs">{frameError}</AlertDescription></Alert>}
         </div>
         <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-muted p-4">
-          <div className={`relative w-full max-w-full overflow-hidden shadow-xl ${monitorAspectClass} ${embed && monitorView === "video" ? "bg-black" : "border border-border bg-[radial-gradient(ellipse_at_center,var(--monitor-empty-center),var(--monitor-empty-edge))]"}`}>
+          <div className={`relative overflow-hidden shadow-xl ${threePanel ? "aspect-[9/16] h-full max-h-full w-auto max-w-full" : `w-full max-w-full ${monitorAspectClass}`} ${embed && monitorView === "video" ? "bg-black" : "border border-border bg-[radial-gradient(ellipse_at_center,var(--monitor-empty-center),var(--monitor-empty-edge))]"}`}>
             {monitorView === "frame" && activeFrame ? <>
               <WatermarkOverlay
                 aspectRatio={aspectRatio}
