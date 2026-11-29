@@ -11,6 +11,8 @@ import { Button } from "@/components/ui/button"
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { Drawer, DrawerContent, DrawerDescription, DrawerHeader, DrawerTitle } from "@/components/ui/drawer"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { useClipPoster } from '@/hooks/use-clip-poster'
+import { PreviewFrame, type Device, type Platform } from './preview-frame'
 import { useIsMobile } from "@/hooks/use-mobile"
 import { formatScheduledDateTime, sourceLabel } from "@/lib/format"
 import { formatCompactCount, formatExactCount, summarizeClipViews } from "@/lib/format-views"
@@ -74,6 +76,7 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
   const { isDemo } = useWorkspaceUser()
   const isMobile = useIsMobile()
   const { language } = useLanguage()
+  const poster = useClipPoster(clip.id)
   const [playerOpen, setPlayerOpen] = useState(false)
   const [actionsOpen, setActionsOpen] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
@@ -107,7 +110,7 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
   const showHookText = Boolean(hookText && hookText.toLowerCase() !== title.trim().toLowerCase())
 
   return <article className={`clip-card group relative isolate min-w-0 overflow-hidden rounded-lg border border-border bg-card ${frame === "uniform" ? "aspect-[9/16]" : clipAspectClass(clip.job.aspectRatio)}`}>
-    <video src={`/api/clips/${clip.id}/stream`} preload="metadata" muted playsInline tabIndex={-1} aria-hidden="true" className="absolute inset-0 size-full bg-black object-contain"/>
+    <video poster={poster.url} src={poster.fallback ? `/api/clips/${clip.id}/stream` : undefined} preload="metadata" muted playsInline tabIndex={-1} aria-hidden="true" className="absolute inset-0 size-full bg-black object-contain"/>
     <button type="button" onClick={() => setPlayerOpen(true)} aria-label={`${t.playClip}: ${title}`} className="absolute inset-0 z-[1] grid size-full place-items-center text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
       <span className="clip-card-play grid size-11 place-items-center rounded-full border border-accent/60 bg-background/75 text-primary shadow-lg backdrop-blur-sm transition duration-150 group-hover:scale-105 group-hover:ring-4 group-hover:ring-accent/20"><Play className="ml-0.5 size-[18px] fill-current"/></span>
       <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black via-black/80 to-transparent px-3 pb-3 pt-16 text-left text-white"><span className="line-clamp-2 block min-h-10 text-xs font-semibold leading-5 sm:text-sm">{title}</span><span className="mt-1 line-clamp-2 block text-[10px] leading-4 text-white/80 sm:text-xs">{meta}</span></span>
@@ -342,6 +345,8 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
   const [mediaDuration, setMediaDuration] = useState(0)
   const [bufferedTime, setBufferedTime] = useState(0)
   const [captionExpanded, setCaptionExpanded] = useState(false)
+  const [platform, setPlatform] = useState<Platform>('TikTok')
+  const [device, setDevice] = useState<Device>('Mobile')
   const [detailsOpen, setDetailsOpen] = useState(false)
   const [copied, setCopied] = useState(false)
   const [publishClip, setPublishClip] = useState<ClipCardData | null>(null)
@@ -353,6 +358,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
   const activeIndex = feed.findIndex((item) => item.clip.id === activeClipId)
   const activeItem = activeIndex >= 0 ? feed[activeIndex] : null
   const activeClip = activeItem?.clip ?? clip
+  const poster = useClipPoster(open ? activeClip?.id : undefined)
   const activeMeta = activeItem?.meta ?? meta
   const fallbackDuration = activeClip ? Math.max(0, activeClip.endSec - activeClip.startSec) : 0
   const seekDuration = mediaDuration || fallbackDuration || 1
@@ -562,7 +568,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
   return <>
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="inset-0 left-0 top-0 h-dvh w-screen max-h-none max-w-none translate-x-0 translate-y-0 overflow-hidden rounded-none border-0 bg-black p-0 text-white shadow-2xl outline-none sm:inset-auto sm:left-1/2 sm:top-1/2 sm:h-auto sm:max-h-[calc(100dvh-1.5rem)] sm:w-auto sm:max-w-[calc(100vw-1.5rem)] sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-2xl sm:border sm:border-white/15 sm:p-0" onKeyDown={handleKeyDown}>
-        <div className="relative size-full overflow-hidden bg-black sm:aspect-[9/16] sm:h-[min(88dvh,764px,167vw)] sm:max-h-[min(88dvh,820px)] sm:w-auto sm:max-w-[min(94vw,430px)] sm:rounded-2xl">
+        <PreviewFrame platform={platform} onPlatform={setPlatform} device={device} onDevice={setDevice}>
           <div
             role="button"
             tabIndex={-1}
@@ -576,6 +582,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
             <video
               key={activeClip.id}
               ref={videoRef}
+              poster={poster.url}
               src={`/api/clips/${activeClip.id}/stream`}
               autoPlay
               loop
@@ -816,7 +823,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
               <span className="shrink-0 font-mono text-[10px] tabular-nums text-white/85">{formatTimecode(currentTime)} / {formatTimecode(seekDuration)}</span>
             </div>
           </div>
-        </div>
+        </PreviewFrame>
       </DialogContent>
     </Dialog>
 
