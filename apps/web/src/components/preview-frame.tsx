@@ -54,7 +54,7 @@ export function PreviewFrame({ platform, device, onPlatform, onDevice, children 
   const deviceButton = 'rounded-md px-2 py-1 text-[11px] font-medium text-white/55 transition-colors hover:text-white aria-pressed:bg-white/10 aria-pressed:text-white focus-visible:outline-white'
   const stage = <div data-preview-stage="video" className={`relative min-h-0 overflow-hidden bg-black ${desktop ? 'aspect-[9/16] h-full max-h-[720px] w-auto max-w-full rounded-lg shadow-[0_18px_60px_rgba(0,0,0,.65)] ring-1 ring-white/10' : 'h-full w-full'}`}>{children}</div>
 
-  return <div data-preview-platform={key} data-preview-device={device.toLowerCase()} className={`flex h-full max-h-dvh w-screen flex-col bg-neutral-950 text-white sm:h-[min(92dvh,870px)] sm:max-w-[94vw] ${desktop ? 'sm:w-[780px]' : 'sm:w-[420px]'}`}>
+  return <div data-preview-platform={key} data-preview-device={device.toLowerCase()} className={`flex h-full max-h-dvh w-screen flex-col bg-neutral-950 text-white sm:h-[min(92dvh,870px)] sm:max-w-[94vw] ${desktop ? 'sm:w-[980px]' : 'sm:w-[420px]'}`}>
     <header className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-white/10 px-3 py-2">
       <strong className="hidden font-display text-sm font-semibold tracking-tight min-[380px]:inline">Clip preview</strong>
       <div className="ml-auto flex items-center gap-3">
@@ -72,16 +72,15 @@ export function PreviewFrame({ platform, device, onPlatform, onDevice, children 
 
     {desktop ? (
       <div className="flex min-h-0 flex-1 overflow-hidden bg-[#08090b]">
+        <aside data-preview-info aria-hidden="true" className="hidden w-36 shrink-0 border-r border-white/10 bg-neutral-950 px-4 py-5 sm:block">
+          <div className="mb-7 flex items-center gap-2 font-semibold"><BrandLogo className="size-5" id="info-logo"/>{meta[platform].brand}</div>
+          {(platform === 'TikTok' ? ['For You', 'Explore', 'Following'] : platform === 'Instagram Reels' ? ['Home', 'Explore', 'Reels'] : ['Home', 'Shorts', 'Subscriptions']).map(item => <div key={item} className={`mb-1 rounded-lg px-3 py-2 text-sm ${['For You','Reels','Shorts'].includes(item) ? 'bg-white/10 font-semibold text-white' : 'text-white/55'}`}>{item}</div>)}
+        </aside>
         <div className="relative grid min-h-0 min-w-0 flex-1 place-items-center px-6 py-4">
           <div aria-hidden="true" className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_38%,rgba(255,255,255,.045),transparent_62%)]"/>
           {stage}
         </div>
-        <aside data-preview-info className="hidden w-[190px] shrink-0 flex-col border-l border-white/10 bg-[#0c0d10] px-4 py-5 sm:flex">
-          <div className="flex items-center gap-2"><BrandLogo className="size-5" id="info-logo"/><span className="text-sm font-semibold tracking-tight">{meta[platform].brand}</span></div>
-          <div className="mt-4 h-px bg-white/10"/>
-          <p className="mt-4 text-[11px] text-white/40">Player preview</p>
-          <p className="mt-1 text-xs font-medium text-white/80">9:16 vertical</p>
-        </aside>
+
       </div>
     ) : (
       <div className="relative flex min-h-0 flex-1 overflow-hidden bg-black">{stage}</div>

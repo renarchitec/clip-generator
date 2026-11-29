@@ -609,86 +609,10 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="inline-flex h-6 items-center rounded-full border border-white/15 bg-black/55 px-2 font-mono text-[10px] font-semibold tabular-nums text-white backdrop-blur-sm">{shortDuration(fallbackDuration)}</span>
                   {canNavigate && position !== undefined && <Badge variant="outline" className="h-6 border-white/15 bg-black/55 px-2 font-mono text-[10px] tabular-nums text-white backdrop-blur-sm">{position} / {feed.length}</Badge>}
-                  <PublishBadge publications={activePublications}/>
+                  <button type="button" onClick={() => setDetailsOpen(true)} aria-label={t.clipDetails} title={t.clipDetails} className="pointer-events-auto inline-flex min-h-8 items-center gap-1 rounded-full bg-black/65 px-2 text-xs text-white focus-visible:ring-2">
+                    <Eye aria-hidden="true" className="size-3.5"/>{viewsSummary.totalViews !== null ? formatCompactCount(viewsSummary.totalViews) : t.clipDetails}
+                  </button>
                 </div>
-                {viewsSummary.hasPublished && (
-                  <div
-                    onClick={(event) => event.stopPropagation()}
-                    className="pointer-events-auto mt-1.5 flex flex-wrap items-center gap-1.5"
-                  >
-                    {viewsSummary.totalViews !== null && viewsSummary.byPlatform.length > 1 && (
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (isMobile) setDetailsOpen(true)
-                            }}
-                            aria-label={`${t.totalViews}: ${formatExactCount(viewsSummary.totalViews, language)}`}
-                            className="inline-flex h-7 items-center gap-1 rounded-full border border-white/15 bg-black/55 px-2.5 font-mono text-[10px] font-semibold tabular-nums text-white backdrop-blur-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 sm:h-6 sm:px-2"
-                          >
-                            <Eye aria-hidden="true" className="size-3"/>
-                            {formatCompactCount(viewsSummary.totalViews)}
-                          </button>
-                        </TooltipTrigger>
-                        <TooltipContent side="bottom" align="start">
-                          <span>{t.totalViews}:</span>
-                          <span className="font-mono font-semibold tabular-nums">{formatExactCount(viewsSummary.totalViews, language)}</span>
-                        </TooltipContent>
-                      </Tooltip>
-                    )}
-                    {viewsSummary.byPlatform.map((entry) => (
-                      <Tooltip key={entry.platform}>
-                        <TooltipTrigger asChild>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (isMobile) setDetailsOpen(true)
-                            }}
-                            aria-label={`${t.socialPlatforms[entry.platform]} ${t.views}: ${entry.viewCount !== null ? formatExactCount(entry.viewCount, language) : t.statsPending}`}
-                            className="inline-flex h-7 items-center gap-1 rounded-full border border-white/15 bg-black/55 px-2.5 font-mono text-[10px] font-medium tabular-nums text-white/95 backdrop-blur-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 sm:h-6 sm:px-2"
-                          >
-                            <PlatformMark platform={entry.platform} className="size-3.5 shrink-0 [&_.fill-foreground]:fill-white"/>
-                            {entry.viewCount !== null ? <span>{formatCompactCount(entry.viewCount)}</span> : <span className="text-white/55">—</span>}
-                          </button>
-                        </TooltipTrigger>
-                        <TooltipContent side="bottom" align="start" className="flex-col items-start gap-1 p-2">
-                          <span className="font-medium">{t.socialPlatforms[entry.platform]}</span>
-                          {entry.viewCount !== null ? (
-                            <div className="flex flex-wrap items-center gap-2.5 font-mono text-[11px] tabular-nums opacity-90">
-                              <span className="inline-flex items-center gap-1"><Eye aria-hidden="true" className="size-3"/>{formatExactCount(entry.viewCount, language)}</span>
-                              {entry.likeCount !== null && <span className="inline-flex items-center gap-1"><Heart aria-hidden="true" className="size-3"/>{formatExactCount(entry.likeCount, language)}</span>}
-                              {entry.commentCount !== null && <span className="inline-flex items-center gap-1"><MessageCircle aria-hidden="true" className="size-3"/>{formatExactCount(entry.commentCount, language)}</span>}
-                            </div>
-                          ) : (
-                            <span className="text-[11px] opacity-80">{entry.metricsError ? metricsErrorMessage(entry.metricsError, t) : t.statsPending}</span>
-                          )}
-                        </TooltipContent>
-                      </Tooltip>
-                    ))}
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-xs"
-                          disabled={refreshMetrics.isPending}
-                          onClick={(event) => {
-                            event.stopPropagation()
-                            refreshMetrics.mutate(activeClip.id)
-                          }}
-                          aria-label={refreshMetrics.isPending ? t.refreshingStats : t.refreshStats}
-                          className="size-8 rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md hover:bg-black/75 hover:text-white focus-visible:ring-white/70 sm:size-6"
-                        >
-                          <RefreshCw aria-hidden="true" className={cn("size-3.5 sm:size-3", refreshMetrics.isPending && "animate-spin")}/>
-                        </Button>
-                      </TooltipTrigger>
-                      <TooltipContent side="bottom">
-                        {refreshMetrics.isPending ? t.refreshingStats : t.refreshStats}
-                      </TooltipContent>
-                    </Tooltip>
-                  </div>
-                )}
               </div>
               <div className="pointer-events-auto flex shrink-0 items-center gap-1.5 sm:gap-1">
                 <Button type="button" variant="ghost" size="icon-sm" onClick={toggleMute} aria-label={muted ? t.unmuteClip : t.muteClip} title={muted ? t.unmuteClip : t.muteClip} className="size-10 rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md hover:bg-black/75 hover:text-white focus-visible:ring-white/70 sm:size-9">{muted ? <VolumeX className="size-4"/> : <Volume2 className="size-4"/>}</Button>
