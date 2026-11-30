@@ -60,13 +60,9 @@ function AccountMenu({ user }: { user: User }) {
 export function Topbar({
   user,
   onOpenFeedback,
-  sidebarMinimized,
-  onToggleSidebar,
 }: {
   user?: User
   onOpenFeedback?: () => void
-  sidebarMinimized?: boolean
-  onToggleSidebar?: () => void
 }) {
   const t = useT()
   const pathname = useRouterState({ select: (state) => state.location.pathname })
@@ -80,31 +76,6 @@ export function Topbar({
       <div className="flex min-h-13 items-center justify-between gap-2 px-3 sm:px-4">
         <div className="flex min-w-0 items-center gap-2.5">
           <span className="md:hidden"><Brand/></span>
-          {onToggleSidebar && (
-            <>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-sm"
-                    data-testid="topbar-sidebar-toggle"
-                    onClick={onToggleSidebar}
-                    aria-label={sidebarMinimized ? t.expandSidebar : t.minimizeSidebar}
-                    aria-expanded={!sidebarMinimized}
-                    className="hidden size-8 shrink-0 rounded-xl text-sidebar-foreground/75 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground md:inline-flex"
-                  >
-                    {sidebarMinimized ? <PanelLeftOpen className="size-4" aria-hidden="true" /> : <PanelLeftClose className="size-4" aria-hidden="true" />}
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="bottom" sideOffset={8} className="flex items-center gap-2">
-                  <span>{sidebarMinimized ? t.expandSidebar : t.minimizeSidebar}</span>
-                  <kbd className="rounded bg-background/20 px-1 font-mono text-[10px]">⌘B</kbd>
-                </TooltipContent>
-              </Tooltip>
-              <span aria-hidden="true" className="hidden h-4 w-px bg-sidebar-border md:block" />
-            </>
-          )}
           <h1 className="hidden truncate font-display text-sm font-medium tracking-[-.01em] text-foreground md:block">{pageTitle}</h1>
         </div>
         <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
@@ -308,8 +279,6 @@ export function WorkspaceShell({ children, user }: { children: React.ReactNode; 
         <Topbar
           user={resolvedUser}
           onOpenFeedback={() => setFeedbackOpen(true)}
-          sidebarMinimized={sidebarMinimized}
-          onToggleSidebar={toggleSidebar}
         />
         {isDemo && (
           <div role="status" className="mx-3 mt-2 rounded-xl border border-accent/25 bg-accent/10 px-4 py-2 text-xs md:ml-0 md:mr-3">
