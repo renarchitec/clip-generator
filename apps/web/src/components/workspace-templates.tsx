@@ -115,6 +115,7 @@ export function WorkspaceTemplatesMenu({
       captions: t.burnCaptions,
       hook: t.workspaceTemplateChipHook,
       watermark: t.workspaceTemplateChipWatermark,
+      sourceWatermark: t.workspaceTemplateChipSourceWatermark,
       outro: t.outro,
       brief: t.workspaceTemplateChipBrief,
       hashtags: t.customHashtags,

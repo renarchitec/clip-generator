@@ -17,7 +17,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
-from . import live_chat, llm, stt
+from . import live_chat, llm, source_watermark as sw_mod, stt
 from . import reframe as reframe_mod
 from .hook_thumbnail import extract_cover_frame, prepend_hook_intro, render_hook_thumbnail
 from .models import (
@@ -31,6 +31,7 @@ from .models import (
     JobResult,
     ManualRange,
     Outro,
+    SourceWatermark,
     TranscriptSource,
     Watermark,
     WatermarkChromaKey,
@@ -1079,6 +1080,20 @@ def _with_watermarks(
     return chain, cur
 
 
+def _with_source_watermark(
+    graph: List[str], label: str, sw: SourceWatermark, input_idx: int
+) -> tuple[List[str], str]:
+    chain = list(graph)
+    out_label = "[srcwmout]"
+    chain.append(
+        f"{label}[{input_idx}:v]overlay="
+        f"x='max(0,min(main_w-overlay_w,main_w*{sw.x:.4f}-overlay_w/2))':"
+        f"y='max(0,min(main_h-overlay_h,main_h*{sw.y:.4f}-overlay_h/2))':"
+        f"shortest=1:format=auto{out_label}"
+    )
+    return chain, out_label
+
+
 def _resolve_media_path(clips_root: str, file_path: str, label: str) -> Optional[str]:
     """Path absolut `file_path` (relatif clips_root); None bila tidak aman/tidak ada.
 
@@ -1398,6 +1413,7 @@ def _render_one(
     run_timeout: Optional[float] = None,
     caption_style: Optional[CaptionStyle] = None,
     watermarks: Sequence[tuple[Watermark, str]] = (),
+    source_watermark: Optional[tuple[SourceWatermark, str]] = None,
     normalize_audio: bool = False,
     *,
     facecam_reuse_cache: bool = True,
@@ -1488,6 +1504,13 @@ def _render_one(
     wm_input: list[str] = []
     for wm, path in resolved_wms:
         wm_input.extend(_watermark_input_args(path, duration, wm))
+    resolved_src_wm: Optional[tuple[SourceWatermark, str]] = None
+    if source_watermark is not None:
+        sw, sw_path = source_watermark
+        if sw is not None and sw_path and os.path.isfile(sw_path):
+            wm_input.extend(["-loop", "1", "-framerate", "30", "-t", f"{duration:.3f}", "-i", sw_path])
+            resolved_src_wm = (sw, sw_path)
+    has_overlays = bool(resolved_wms or resolved_src_wm)
 
     # Graph dasar dibangun sekali; dipakai ulang bila render dengan watermark
     # gagal dan harus diulang tanpa watermark (file rusak tetap tak menggagalkan job).
@@ -1508,10 +1531,14 @@ def _render_one(
         base_graph, base_label = [f"[0:v]{vf}[base]"], "[base]"
 
     def command(use_watermark: bool) -> List[str]:
-        if use_watermark and resolved_wms:
+        if use_watermark and has_overlays:
             chain, label = _with_watermarks(
                 base_graph, base_label, width, height, [wm for wm, _ in resolved_wms]
             )
+            if resolved_src_wm is not None:
+                chain, label = _with_source_watermark(
+                    chain, label, resolved_src_wm[0], 1 + len(resolved_wms)
+                )
             return (
                 head + wm_input + [
                     "-filter_complex", ";".join(chain), "-map", label, "-map", "0:a:0?"
@@ -1531,7 +1558,7 @@ def _render_one(
         try:
             _run(command(True), timeout=run_timeout)
         except Exception as exc:
-            if not resolved_wms:
+            if not has_overlays:
                 raise
             log.warning("gagal membakar watermark (%s), render ulang tanpa watermark", exc)
             _run(command(False), timeout=run_timeout)
@@ -1583,21 +1610,52 @@ def _render_clip_sync(
     if job.caption_style is not None:
         extra["caption_style"] = job.caption_style
 
-    _render_one(
-        src_video,
-        render_moment,
-        subs,
-        outdir,
-        filename,
-        job.reframe,
-        job.captions,
-        job.two_speakers,
-        job.facecam,
-        offset,
-        job.aspect_ratio,
-        normalize_audio=job.normalize_audio,
-        **extra,
-    )
+    tmp_src_wm_path: Optional[str] = None
+    if job.source_watermark is not None:
+        sw = job.source_watermark
+        meta = None
+        if (
+            sw.format != "custom"
+            and not sw.resolved_text
+            and job.url.startswith(("http://", "https://"))
+        ):
+            meta = sw_mod.fetch_ytdlp_metadata(job.url, _yt_dlp_base())
+        label = sw_mod.resolve_display_text(sw, meta, job.url)
+        if label:
+            try:
+                out_w, out_h = OUTPUT_SIZES.get(str(job.aspect_ratio), OUTPUT_SIZES["9:16"])
+                fd, tmp_src_wm_path = tempfile.mkstemp(prefix="srcwm-", suffix=".png")
+                os.close(fd)
+                sw_mod.render_source_watermark_png(sw, label, out_w, out_h, tmp_src_wm_path)
+                extra["source_watermark"] = (sw, tmp_src_wm_path)
+            except Exception as exc:
+                log.warning("gagal merender source watermark PNG: %s", exc)
+                if tmp_src_wm_path and os.path.exists(tmp_src_wm_path):
+                    os.remove(tmp_src_wm_path)
+                tmp_src_wm_path = None
+
+    try:
+        _render_one(
+            src_video,
+            render_moment,
+            subs,
+            outdir,
+            filename,
+            job.reframe,
+            job.captions,
+            job.two_speakers,
+            job.facecam,
+            offset,
+            job.aspect_ratio,
+            normalize_audio=job.normalize_audio,
+            **extra,
+        )
+    finally:
+        if tmp_src_wm_path and os.path.exists(tmp_src_wm_path):
+            try:
+                os.remove(tmp_src_wm_path)
+            except OSError:
+                pass
     _apply_hook_intro_for_job(job, src_video, render_moment, outdir, filename)
     # Outro ditempel setelah intro; start/end klip tak berubah.
     _apply_outro_for_job(job, outdir, filename)

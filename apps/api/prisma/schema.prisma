@@ -132,6 +132,8 @@ model Job {
   ranges            Json?
   /// Snapshot watermark: { watermarkId, filePath, x, y, scale, opacity } | null
   watermark         Json?
+  /// Pengaturan + snapshot source watermark (credit channel/URL sumber) | null
+  sourceWatermark   Json?
   /// Snapshot outro: { outroId, filePath, durationSec } | null
   outro             Json?
   status            JobStatus @default(queued)

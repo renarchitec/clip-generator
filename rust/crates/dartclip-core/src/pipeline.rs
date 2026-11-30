@@ -2,6 +2,7 @@ use crate::{
     hook_thumbnail, live_chat,
     llm::{self, LlmClient},
     models::*,
+    source_watermark,
     split_screen::{self, PreparedBrollClip},
     stt::{self, SttConfig, Transcriber},
     subtitles,
@@ -141,6 +142,7 @@ pub struct RenderOptions {
     pub facecam: bool,
     pub caption_style: Option<CaptionStyle>,
     pub watermarks: Vec<(Watermark, PathBuf)>,
+    pub source_watermark: Option<(SourceWatermark, PathBuf)>,
     pub normalize_audio: bool,
     pub timeline_offset: f64,
     pub split_screen: Option<Arc<PreparedSplitScreen>>,
@@ -164,6 +166,7 @@ impl Default for RenderOptions {
             facecam: false,
             caption_style: None,
             watermarks: vec![],
+            source_watermark: None,
             normalize_audio: false,
             timeline_offset: 0.,
             split_screen: None,
@@ -346,6 +349,19 @@ pub fn with_watermarks(
         current = output;
     }
     (graph, current)
+}
+pub fn with_source_watermark(
+    mut graph: Vec<String>,
+    label: &str,
+    sw: &SourceWatermark,
+    input_idx: usize,
+) -> (Vec<String>, String) {
+    let output = "[srcwmout]".to_owned();
+    graph.push(format!(
+        "{label}[{input_idx}:v]overlay=x='max(0,min(main_w-overlay_w,main_w*{:.4}-overlay_w/2))':y='max(0,min(main_h-overlay_h,main_h*{:.4}-overlay_h/2))':shortest=1:format=auto{output}",
+        sw.x, sw.y
+    ));
+    (graph, output)
 }
 fn canonical_destination(path: &Path) -> Result<PathBuf> {
     let filename = path
@@ -767,6 +783,27 @@ impl Pipeline {
             wm_args.extend(self.watermark_input(wm, &path, duration, cancel).await?);
             layers.push(wm.clone());
         }
+        let src_wm = if let Some((sw, path)) = options.source_watermark.as_ref() {
+            let path = path.canonicalize().unwrap_or_else(|_| path.clone());
+            if path.is_file() {
+                wm_args.extend([
+                    std::ffi::OsString::from("-loop"),
+                    std::ffi::OsString::from("1"),
+                    std::ffi::OsString::from("-framerate"),
+                    std::ffi::OsString::from("30"),
+                    std::ffi::OsString::from("-t"),
+                    std::ffi::OsString::from(format!("{duration:.3}")),
+                    std::ffi::OsString::from("-i"),
+                    path.into_os_string(),
+                ]);
+                Some(sw.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let has_overlays = !layers.is_empty() || src_wm.is_some();
         let tmp = tempfile::Builder::new()
             .prefix(".clip-")
             .suffix(".mp4")
@@ -792,19 +829,19 @@ impl Pipeline {
             }
             let (mut chain, label) = if with_marks {
                 cmd.arg("-xerror").args(&wm_args);
-                with_watermarks(
-                    graph.clone(),
-                    &base,
-                    w,
-                    &layers,
-                    if panels.is_some() {
-                        3
-                    } else if broll.is_some() {
-                        2
-                    } else {
-                        1
-                    },
-                )
+                let first_wm_idx = if panels.is_some() {
+                    3
+                } else if broll.is_some() {
+                    2
+                } else {
+                    1
+                };
+                let (mut g, mut lbl) =
+                    with_watermarks(graph.clone(), &base, w, &layers, first_wm_idx);
+                if let Some(sw) = src_wm.as_ref() {
+                    (g, lbl) = with_source_watermark(g, &lbl, sw, first_wm_idx + layers.len());
+                }
+                (g, lbl)
             } else {
                 (graph.clone(), base.clone())
             };
@@ -854,13 +891,13 @@ impl Pipeline {
             cmd
         };
         let run = tools::run(
-            &mut build(!layers.is_empty()),
+            &mut build(has_overlays),
             self.config.render_timeout,
             cancel,
         )
         .await;
         if let Err(e) = run {
-            if layers.is_empty() || cancel.is_cancelled() {
+            if !has_overlays || cancel.is_cancelled() {
                 return Err(e);
             }
             tools::run(&mut build(false), self.config.render_timeout, cancel)
@@ -1878,6 +1915,53 @@ impl Pipeline {
         }
         Ok(path)
     }
+    async fn fetch_source_metadata(
+        &self,
+        url: &str,
+        cancel: &CancellationToken,
+    ) -> Option<serde_json::Value> {
+        let mut cmd = self.ytdlp();
+        cmd.args([
+            "--dump-single-json",
+            "--no-playlist",
+            "--skip-download",
+            "--no-warnings",
+            "--",
+            url,
+        ]);
+        let output = tools::run(&mut cmd, Duration::from_secs(15), cancel)
+            .await
+            .ok()?;
+        serde_json::from_slice(&output.stdout).ok()
+    }
+
+    async fn prepare_source_watermark(
+        &self,
+        job: &JobData,
+        work_dir: &Path,
+        cancel: &CancellationToken,
+    ) -> Option<(SourceWatermark, PathBuf)> {
+        let sw = job.source_watermark.as_ref()?;
+        let needs_meta = sw.format != SourceWatermarkFormat::Custom
+            && sw.resolved_text.is_none()
+            && (job.url.starts_with("http://") || job.url.starts_with("https://"));
+        let meta = if needs_meta {
+            self.fetch_source_metadata(&job.url, cancel).await
+        } else {
+            None
+        };
+        let label = source_watermark::resolve_display_text(sw, meta.as_ref(), &job.url)?;
+        let (out_w, out_h) = job.aspect_ratio.output_size();
+        let png_path = work_dir.join("source_watermark.png");
+        match source_watermark::render_source_watermark_png(sw, &label, out_w, out_h, &png_path) {
+            Ok(_) => Some((sw.clone(), png_path)),
+            Err(err) => {
+                eprintln!("warning: gagal merender source watermark PNG: {err}");
+                None
+            }
+        }
+    }
+
     async fn section(
         &self,
         url: &str,
@@ -2591,6 +2675,9 @@ impl Pipeline {
             } else {
                 None
             };
+        let prepared_source_wm = self
+            .prepare_source_watermark(job, dir.path(), cancel)
+            .await;
         let mut opts = RenderOptions {
             reframe: job.reframe,
             aspect_ratio: job.aspect_ratio,
@@ -2604,6 +2691,7 @@ impl Pipeline {
                 .take(WATERMARK_MAX_PER_JOB)
                 .filter_map(|w| Some((w.clone(), resolve_asset(&root, &w.file_path)?)))
                 .collect(),
+            source_watermark: prepared_source_wm,
             timeline_offset: 0.,
             split_screen: prepared_split,
             split_timeline: None,
@@ -3206,6 +3294,22 @@ esac
         ));
         assert!(graph[10].starts_with("[wmout3][wm4]overlay"));
         assert!(graph[10].contains("main_h*0.8000-overlay_h/2"));
+
+        let sw = SourceWatermark {
+            x: 0.5,
+            y: 0.16,
+            ..Default::default()
+        };
+        let (graph_with_src, src_label) = with_source_watermark(graph, &label, &sw, 1 + 5);
+        assert_eq!(src_label, "[srcwmout]");
+        assert!(graph_with_src
+            .last()
+            .unwrap()
+            .starts_with("[wmout][6:v]overlay="));
+        assert!(graph_with_src
+            .last()
+            .unwrap()
+            .contains("main_h*0.1600-overlay_h/2"));
     }
     #[test]
     fn paths_cannot_traverse_clips_root() {

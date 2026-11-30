@@ -129,3 +129,56 @@ test("buildTemplateSummaryChips summarizes layout, mode, and active extras", () 
     "Brief",
   ])
 })
+
+test("workspace templates strip sourceWatermark resolvedText and include source chip", () => {
+  const withResolved: WorkspaceTemplateSettings = {
+    ...baseSettings,
+    sourceWatermark: {
+      prefix: "Source:",
+      format: "channel_url",
+      text: null,
+      resolvedText: "youtube.com/@OldChannel",
+      x: 0.5,
+      y: 0.16,
+      fontSize: 28,
+      opacity: 0.85,
+      style: "pill_dark",
+    },
+  }
+  const withoutResolved: WorkspaceTemplateSettings = {
+    ...baseSettings,
+    sourceWatermark: {
+      prefix: "Source:",
+      format: "channel_url",
+      text: null,
+      x: 0.5,
+      y: 0.16,
+      fontSize: 28,
+      opacity: 0.85,
+      style: "pill_dark",
+    },
+  }
+  assert.equal(areTemplateSettingsEqual(withResolved, withoutResolved), true)
+
+  const chips = buildTemplateSummaryChips(withResolved, {
+    auto: "Auto",
+    manual: "Manual",
+    facecam: "Facecam",
+    twoSpeakers: "2 Speakers",
+    splitScreen: "Split",
+    captions: "Captions",
+    hook: "Hook",
+    watermark: "WM",
+    sourceWatermark: "Source",
+    outro: "Outro",
+    brief: "Brief",
+    hashtags: "Hashtags",
+    reframe: {
+      center_crop: "Center",
+      face_tracking: "Active speaker",
+      blurred_fill: "Blurred",
+      black_bars: "Bars",
+    },
+  })
+  assert.ok(chips.includes("Source"))
+})

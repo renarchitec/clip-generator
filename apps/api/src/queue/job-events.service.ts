@@ -2,7 +2,13 @@ import { Injectable } from '@nestjs/common';
 import type { StoredWatermarkValue } from '../watermarks/watermark-helpers';
 import type { StoredOutro } from '../outros/outro-helpers';
 import { Observable, Subject } from 'rxjs';
-import type { CaptionStyle, ClipPublicationSummary, PlatformCaptions, TranscriptSource } from '@clipper/shared';
+import type {
+  CaptionStyle,
+  ClipPublicationSummary,
+  PlatformCaptions,
+  SourceWatermarkConfig,
+  TranscriptSource,
+} from '@clipper/shared';
 
 export interface JobSnapshot {
   id: string;
@@ -32,6 +38,8 @@ export interface JobSnapshot {
   ranges?: unknown;
   /** Snapshot watermark job: satu objek, array layer, atau null. */
   watermark?: StoredWatermarkValue | null;
+  /** Konfigurasi source watermark (channel/URL sumber) job. */
+  sourceWatermark?: SourceWatermarkConfig | null;
   /** Snapshot outro job: { outroId, filePath, durationSec } | null */
   outro?: StoredOutro | null;
   status: string;

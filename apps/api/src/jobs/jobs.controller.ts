@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -8,6 +9,7 @@ import {
   Param,
   Patch,
   Post,
+  Query,
   Sse,
 } from '@nestjs/common';
 import { Observable, concat, map, of } from 'rxjs';
@@ -33,6 +35,15 @@ export class JobsController {
   @Get()
   findAll(@CurrentUser() user: { id: string }) {
     return this.jobs.findAll(user.id);
+  }
+
+  /** Deteksi info channel sumber (oEmbed allowlist + parser URL) untuk live preview source watermark. */
+  @Get('source-info')
+  sourceInfo(@Query('url') url?: string) {
+    if (!url || !/^https?:\/\//i.test(url.trim())) {
+      throw new BadRequestException('Parameter url wajib berupa URL http/https yang valid.');
+    }
+    return this.jobs.getSourceInfo(url);
   }
 
   @Get(':id')

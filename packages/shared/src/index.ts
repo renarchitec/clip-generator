@@ -186,6 +186,145 @@ export function normalizeHookTemplate(raw: unknown): HookTemplate {
   return DEFAULT_HOOK_TEMPLATE;
 }
 
+export const SOURCE_WATERMARK_STYLES = ['pill_dark', 'pill_light', 'text_shadow'] as const;
+export type SourceWatermarkStyle = (typeof SOURCE_WATERMARK_STYLES)[number];
+export const DEFAULT_SOURCE_WATERMARK_STYLE: SourceWatermarkStyle = 'pill_dark';
+
+export const SOURCE_WATERMARK_FORMATS = ['channel_url', 'channel_name', 'custom'] as const;
+export type SourceWatermarkFormat = (typeof SOURCE_WATERMARK_FORMATS)[number];
+export const DEFAULT_SOURCE_WATERMARK_FORMAT: SourceWatermarkFormat = 'channel_url';
+
+export const SOURCE_WATERMARK_PREFIX_MAX = 24;
+export const SOURCE_WATERMARK_TEXT_MAX = 120;
+export const SOURCE_WATERMARK_FONT_SIZE_MIN = 18;
+export const SOURCE_WATERMARK_FONT_SIZE_MAX = 56;
+export const DEFAULT_SOURCE_WATERMARK_FONT_SIZE = 28;
+export const SOURCE_WATERMARK_OPACITY_MIN = 0.2;
+export const SOURCE_WATERMARK_OPACITY_MAX = 1;
+export const DEFAULT_SOURCE_WATERMARK_OPACITY = 0.85;
+export const DEFAULT_SOURCE_WATERMARK_PREFIX = 'Source:';
+
+export interface SourceWatermarkConfig {
+  /** Label awalan opsional sebelum informasi sumber, mis. 'Source:', 'SC:', 'Credit:', atau ''. */
+  prefix: string;
+  /** Jenis informasi yang ditampilkan: 'channel_url' (default), 'channel_name', atau 'custom'. */
+  format: SourceWatermarkFormat;
+  /** Teks kustom saat format === 'custom'. */
+  text?: string | null;
+  /** Snapshot nilai sumber yang berhasil dideteksi dari URL job (tanpa prefix). */
+  resolvedText?: string | null;
+  /** Titik tengah horizontal (0..1 dari lebar frame output). */
+  x: number;
+  /** Titik tengah vertikal (0..1 dari tinggi frame output). */
+  y: number;
+  /** Ukuran font pada referensi sisi pendek 1080px (18..56, default 28). */
+  fontSize: number;
+  /** Opasitas overlay (0.2..1.0, default 0.85). */
+  opacity: number;
+  /** Gaya tampilan badge/teks sumber. */
+  style: SourceWatermarkStyle;
+}
+
+export const DEFAULT_SOURCE_WATERMARK: SourceWatermarkConfig = {
+  prefix: DEFAULT_SOURCE_WATERMARK_PREFIX,
+  format: DEFAULT_SOURCE_WATERMARK_FORMAT,
+  text: null,
+  x: 0.5,
+  y: 0.16,
+  fontSize: DEFAULT_SOURCE_WATERMARK_FONT_SIZE,
+  opacity: DEFAULT_SOURCE_WATERMARK_OPACITY,
+  style: DEFAULT_SOURCE_WATERMARK_STYLE,
+};
+
+export interface SourceChannelInfo {
+  channelName: string | null;
+  channelUrl: string | null;
+  displayUrl: string | null;
+  platform: string | null;
+  title: string | null;
+}
+
+function cleanSourceWatermarkText(raw: unknown, maxLen: number): string {
+  if (typeof raw !== 'string') return '';
+  // eslint-disable-next-line no-control-regex
+  return raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen).trim();
+}
+
+export function normalizeSourceWatermark(
+  raw: unknown,
+  options?: { stripResolved?: boolean },
+): SourceWatermarkConfig | null {
+  if (raw === null || raw === undefined || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const value = raw as Record<string, unknown>;
+  const format: SourceWatermarkFormat =
+    typeof value.format === 'string' && (SOURCE_WATERMARK_FORMATS as readonly string[]).includes(value.format)
+      ? (value.format as SourceWatermarkFormat)
+      : DEFAULT_SOURCE_WATERMARK_FORMAT;
+  const style: SourceWatermarkStyle =
+    typeof value.style === 'string' && (SOURCE_WATERMARK_STYLES as readonly string[]).includes(value.style)
+      ? (value.style as SourceWatermarkStyle)
+      : DEFAULT_SOURCE_WATERMARK_STYLE;
+  const prefix =
+    typeof value.prefix === 'string'
+      ? cleanSourceWatermarkText(value.prefix, SOURCE_WATERMARK_PREFIX_MAX)
+      : DEFAULT_SOURCE_WATERMARK_PREFIX;
+  const text = cleanSourceWatermarkText(value.text, SOURCE_WATERMARK_TEXT_MAX) || null;
+  const resolvedText = options?.stripResolved
+    ? null
+    : cleanSourceWatermarkText(value.resolvedText, SOURCE_WATERMARK_TEXT_MAX) || null;
+  const clampNum = (v: unknown, min: number, max: number, fallback: number) =>
+    typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
+  const round4 = (n: number) => Math.round(n * 10000) / 10000;
+  const x = round4(clampNum(value.x, 0, 1, DEFAULT_SOURCE_WATERMARK.x));
+  const y = round4(clampNum(value.y, 0, 1, DEFAULT_SOURCE_WATERMARK.y));
+  const fontSize = Math.round(
+    clampNum(
+      value.fontSize,
+      SOURCE_WATERMARK_FONT_SIZE_MIN,
+      SOURCE_WATERMARK_FONT_SIZE_MAX,
+      DEFAULT_SOURCE_WATERMARK_FONT_SIZE,
+    ),
+  );
+  const opacity =
+    Math.round(
+      clampNum(
+        value.opacity,
+        SOURCE_WATERMARK_OPACITY_MIN,
+        SOURCE_WATERMARK_OPACITY_MAX,
+        DEFAULT_SOURCE_WATERMARK_OPACITY,
+      ) * 100,
+    ) / 100;
+
+  return {
+    prefix,
+    format,
+    text: format === 'custom' ? text : null,
+    ...(resolvedText ? { resolvedText } : {}),
+    x,
+    y,
+    fontSize,
+    opacity,
+    style,
+  };
+}
+
+export function formatSourceWatermarkText(
+  config: Pick<SourceWatermarkConfig, 'prefix' | 'format' | 'text' | 'resolvedText'>,
+  fallbackValue?: string | null,
+): string {
+  const prefix = cleanSourceWatermarkText(config.prefix, SOURCE_WATERMARK_PREFIX_MAX);
+  const body =
+    config.format === 'custom'
+      ? cleanSourceWatermarkText(config.text, SOURCE_WATERMARK_TEXT_MAX)
+      : cleanSourceWatermarkText(config.resolvedText || fallbackValue, SOURCE_WATERMARK_TEXT_MAX);
+  if (!body) return '';
+  if (!prefix) return body;
+  if (body.toLowerCase().startsWith(prefix.toLowerCase())) return body;
+  return `${prefix} ${body}`;
+}
+
 export const MEDIA_SOURCE_KINDS = ['url', 'upload', 'clip'] as const;
 export type MediaSourceKind = (typeof MEDIA_SOURCE_KINDS)[number];
 
@@ -469,6 +608,7 @@ export interface JobData {
   /** hashtag kustom per job; bila diisi, worker tidak membuat hashtag otomatis */
   customHashtags?: string[];
   captionStyle?: CaptionStyle | null;
+  sourceWatermark?: SourceWatermarkConfig | null;
   /** preferensi konten dari pengguna untuk pemilihan momen; null bila kosong */
   description?: string | null;
   /**
@@ -1060,6 +1200,7 @@ export interface WorkspaceTemplateSettings {
   hookTemplate: HookTemplate;
   normalizeAudio: boolean;
   watermarks: WorkspaceTemplateWatermark[];
+  sourceWatermark?: SourceWatermarkConfig | null;
   outroId: string | null;
   customHashtags: string[];
   description: string;

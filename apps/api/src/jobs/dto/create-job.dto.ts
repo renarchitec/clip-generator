@@ -17,7 +17,16 @@ import {
   Min,
   ValidateNested,
 } from 'class-validator';
-import type { AspectRatio, CaptionLanguage, CaptionStyle, JobMode, ReframeMode, TranscriptSource } from '@clipper/shared';
+import type {
+  AspectRatio,
+  CaptionLanguage,
+  CaptionStyle,
+  JobMode,
+  ReframeMode,
+  SourceWatermarkFormat,
+  SourceWatermarkStyle,
+  TranscriptSource,
+} from '@clipper/shared';
 import {
   ASPECT_RATIOS,
   CAPTION_LANGUAGES,
@@ -29,8 +38,17 @@ import {
   MAX_SOURCE_SEC,
   MIN_SOURCE_SEC,
   REFRAME_MODES,
+  SOURCE_WATERMARK_FONT_SIZE_MAX,
+  SOURCE_WATERMARK_FONT_SIZE_MIN,
+  SOURCE_WATERMARK_FORMATS,
+  SOURCE_WATERMARK_OPACITY_MAX,
+  SOURCE_WATERMARK_OPACITY_MIN,
+  SOURCE_WATERMARK_PREFIX_MAX,
+  SOURCE_WATERMARK_STYLES,
+  SOURCE_WATERMARK_TEXT_MAX,
   TRANSCRIPT_SOURCES,
   normalizeCaptionStyle,
+  normalizeSourceWatermark,
 } from '@clipper/shared';
 import { parseWatermarkList } from '../../watermarks/watermark-helpers';
 
@@ -110,7 +128,37 @@ export class WatermarkSettingsDto {
   chromaKey?: WatermarkChromaKeyDto | null;
 }
 
-@ApiExtraModels(WatermarkSettingsDto, WatermarkChromaKeyDto)
+/** Pengaturan source watermark (kredit channel/URL sumber); prop didefinisikan untuk whitelist ValidationPipe. */
+export class SourceWatermarkDto {
+  @IsOptional()
+  prefix?: string;
+
+  @IsOptional()
+  format?: SourceWatermarkFormat;
+
+  @IsOptional()
+  text?: string | null;
+
+  @IsOptional()
+  resolvedText?: string | null;
+
+  @IsOptional()
+  x?: number;
+
+  @IsOptional()
+  y?: number;
+
+  @IsOptional()
+  fontSize?: number;
+
+  @IsOptional()
+  opacity?: number;
+
+  @IsOptional()
+  style?: SourceWatermarkStyle;
+}
+
+@ApiExtraModels(WatermarkSettingsDto, WatermarkChromaKeyDto, SourceWatermarkDto)
 export class CreateJobDto extends MediaSourcesDto {
 
   @IsIn(['auto', 'manual'])
@@ -211,6 +259,12 @@ export class CreateJobDto extends MediaSourcesDto {
   @ApiPropertyOptional({ type: Object, nullable: true, description: 'Single watermark settings object or array of up to 5 layers; null for none.' })
   watermark?: WatermarkSettingsDto | WatermarkSettingsDto[] | null;
 
+  /** Watermark kredit sumber channel/URL; null = tidak aktif. */
+  @IsOptional()
+  @IsSourceWatermark()
+  @ApiPropertyOptional({ type: SourceWatermarkDto, nullable: true, description: 'Source channel/URL watermark overlay settings; null for none.' })
+  sourceWatermark?: SourceWatermarkDto | null;
+
   /** Outro dari pustaka pengguna; null = tanpa outro. Divalidasi lewat zod di service. */
   @IsOptional()
   @IsOutroSettings()
@@ -265,6 +319,68 @@ export function IsWatermarkSettings(validationOptions?: ValidationOptions) {
   };
 }
 
+
+/** Izinkan null atau objek SourceWatermark yang valid. */
+export function IsSourceWatermark(validationOptions?: ValidationOptions) {
+  return function (object: object, propertyName: string): void {
+    registerDecorator({
+      name: 'isSourceWatermark',
+      target: object.constructor,
+      propertyName,
+      options: validationOptions,
+      validator: {
+        validate(value: unknown) {
+          if (value === null) return true;
+          if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+          const obj = value as Record<string, unknown>;
+          if (obj.prefix !== undefined && (typeof obj.prefix !== 'string' || obj.prefix.length > SOURCE_WATERMARK_PREFIX_MAX)) {
+            return false;
+          }
+          if (obj.format !== undefined && (typeof obj.format !== 'string' || !(SOURCE_WATERMARK_FORMATS as readonly string[]).includes(obj.format))) {
+            return false;
+          }
+          if (obj.text !== undefined && obj.text !== null && (typeof obj.text !== 'string' || obj.text.length > SOURCE_WATERMARK_TEXT_MAX)) {
+            return false;
+          }
+          if (obj.format === 'custom' && (typeof obj.text !== 'string' || !obj.text.trim())) {
+            return false;
+          }
+          if (obj.style !== undefined && (typeof obj.style !== 'string' || !(SOURCE_WATERMARK_STYLES as readonly string[]).includes(obj.style))) {
+            return false;
+          }
+          for (const coord of ['x', 'y'] as const) {
+            const v = obj[coord];
+            if (v !== undefined && (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1)) {
+              return false;
+            }
+          }
+          if (
+            obj.fontSize !== undefined &&
+            (typeof obj.fontSize !== 'number' ||
+              !Number.isFinite(obj.fontSize) ||
+              obj.fontSize < SOURCE_WATERMARK_FONT_SIZE_MIN ||
+              obj.fontSize > SOURCE_WATERMARK_FONT_SIZE_MAX)
+          ) {
+            return false;
+          }
+          if (
+            obj.opacity !== undefined &&
+            (typeof obj.opacity !== 'number' ||
+              !Number.isFinite(obj.opacity) ||
+              obj.opacity < SOURCE_WATERMARK_OPACITY_MIN ||
+              obj.opacity > SOURCE_WATERMARK_OPACITY_MAX)
+          ) {
+            return false;
+          }
+          return normalizeSourceWatermark(value) !== null;
+        },
+        defaultMessage() {
+          return 'sourceWatermark harus null atau objek pengaturan source watermark yang valid.';
+        },
+      },
+    });
+  };
+}
 
 /** Izinkan null atau objek CaptionStyle yang bisa dinormalisasi. */
 export function IsCaptionStyle(validationOptions?: ValidationOptions) {

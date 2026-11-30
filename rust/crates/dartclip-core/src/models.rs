@@ -230,6 +230,14 @@ pub const WATERMARK_CHROMA_SIMILARITY_MIN: f64 = 0.01;
 pub const WATERMARK_CHROMA_SIMILARITY_MAX: f64 = 0.5;
 pub const WATERMARK_CHROMA_BLEND_MIN: f64 = 0.0;
 pub const WATERMARK_CHROMA_BLEND_MAX: f64 = 0.5;
+pub const SOURCE_WATERMARK_PREFIX_MAX: usize = 24;
+pub const SOURCE_WATERMARK_TEXT_MAX: usize = 120;
+pub const SOURCE_WATERMARK_FONT_SIZE_MIN: u32 = 18;
+pub const SOURCE_WATERMARK_FONT_SIZE_MAX: u32 = 56;
+pub const DEFAULT_SOURCE_WATERMARK_FONT_SIZE: u32 = 28;
+pub const SOURCE_WATERMARK_OPACITY_MIN: f64 = 0.2;
+pub const SOURCE_WATERMARK_OPACITY_MAX: f64 = 1.0;
+pub const DEFAULT_SOURCE_WATERMARK_OPACITY: f64 = 0.85;
 pub const CLIP_TRANSCRIPT_MAX: usize = 2000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -656,6 +664,156 @@ impl Watermark {
     }
 }
 tolerant!(Watermark, Watermark::from_value);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceWatermarkFormat {
+    #[default]
+    ChannelUrl,
+    ChannelName,
+    Custom,
+}
+
+impl SourceWatermarkFormat {
+    pub fn from_value(v: &Value) -> Self {
+        match v
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "channel_name" => Self::ChannelName,
+            "custom" => Self::Custom,
+            _ => Self::ChannelUrl,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceWatermarkStyle {
+    #[default]
+    PillDark,
+    PillLight,
+    TextShadow,
+}
+
+impl SourceWatermarkStyle {
+    pub fn from_value(v: &Value) -> Self {
+        match v
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "pill_light" => Self::PillLight,
+            "text_shadow" => Self::TextShadow,
+            _ => Self::PillDark,
+        }
+    }
+}
+
+fn clean_inline_text(raw: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    let mut prev_ws = false;
+    for ch in raw.chars() {
+        let c = if ch.is_control() { ' ' } else { ch };
+        if c.is_whitespace() {
+            if !out.is_empty() && !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(c);
+            prev_ws = false;
+        }
+        if out.chars().count() >= max_len {
+            break;
+        }
+    }
+    out.trim().to_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceWatermark {
+    pub prefix: String,
+    pub format: SourceWatermarkFormat,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_text: Option<String>,
+    pub x: f64,
+    pub y: f64,
+    pub font_size: u32,
+    pub opacity: f64,
+    pub style: SourceWatermarkStyle,
+}
+
+impl Default for SourceWatermark {
+    fn default() -> Self {
+        Self {
+            prefix: "Source:".into(),
+            format: SourceWatermarkFormat::ChannelUrl,
+            text: None,
+            resolved_text: None,
+            x: 0.5,
+            y: 0.16,
+            font_size: DEFAULT_SOURCE_WATERMARK_FONT_SIZE,
+            opacity: DEFAULT_SOURCE_WATERMARK_OPACITY,
+            style: SourceWatermarkStyle::PillDark,
+        }
+    }
+}
+
+impl SourceWatermark {
+    pub fn from_value(v: &Value) -> Option<Self> {
+        v.as_object()?;
+        let d = Self::default();
+        let format = SourceWatermarkFormat::from_value(&v["format"]);
+        let style = SourceWatermarkStyle::from_value(&v["style"]);
+        let prefix = match v["prefix"].as_str() {
+            Some(s) => clean_inline_text(s, SOURCE_WATERMARK_PREFIX_MAX),
+            None => d.prefix,
+        };
+        let text = if format == SourceWatermarkFormat::Custom {
+            v["text"]
+                .as_str()
+                .map(|s| clean_inline_text(s, SOURCE_WATERMARK_TEXT_MAX))
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let resolved_text = first(v, &["resolvedText", "resolved_text"])
+            .as_str()
+            .map(|s| clean_inline_text(s, SOURCE_WATERMARK_TEXT_MAX))
+            .filter(|s| !s.is_empty());
+        let x = number(&v["x"]).unwrap_or(d.x).clamp(0., 1.);
+        let y = number(&v["y"]).unwrap_or(d.y).clamp(0., 1.);
+        let font_size = (number(first(v, &["fontSize", "font_size"]))
+            .unwrap_or(d.font_size as f64)
+            .round_ties_even() as u32)
+            .clamp(SOURCE_WATERMARK_FONT_SIZE_MIN, SOURCE_WATERMARK_FONT_SIZE_MAX);
+        let opacity = number(&v["opacity"])
+            .unwrap_or(d.opacity)
+            .clamp(SOURCE_WATERMARK_OPACITY_MIN, SOURCE_WATERMARK_OPACITY_MAX);
+        Some(Self {
+            prefix,
+            format,
+            text,
+            resolved_text,
+            x,
+            y,
+            font_size,
+            opacity,
+            style,
+        })
+    }
+}
+tolerant!(SourceWatermark, SourceWatermark::from_value);
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Outro {
@@ -818,6 +976,8 @@ pub struct JobData {
     pub caption_style: Option<CaptionStyle>,
     pub watermark: Option<Watermark>,
     pub watermarks: Vec<Watermark>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_watermark: Option<SourceWatermark>,
     pub outro: Option<Outro>,
     pub hook_banner: bool,
     pub hook_template: HookTemplate,
@@ -852,6 +1012,7 @@ impl Default for JobData {
             caption_style: None,
             watermark: None,
             watermarks: vec![],
+            source_watermark: None,
             outro: None,
             hook_banner: false,
             hook_template: HookTemplate::default(),
@@ -950,6 +1111,10 @@ impl JobData {
             caption_style: CaptionStyle::from_value(get(&["captionStyle", "caption_style"])),
             watermark: watermarks.first().cloned(),
             watermarks,
+            source_watermark: SourceWatermark::from_value(get(&[
+                "sourceWatermark",
+                "source_watermark",
+            ])),
             outro: Outro::from_value(&v["outro"]),
             hook_banner: boolean(get(&["hookBanner", "hook_banner"]), false),
             hook_template: HookTemplate::from_value(get(&["hookTemplate", "hook_template"])),

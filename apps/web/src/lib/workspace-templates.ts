@@ -1,6 +1,7 @@
 import type { AspectRatio, CaptionLanguage, MaxSourceSec, Reframe, TranscriptSource } from "./api.ts"
 import { DEFAULT_CAPTION_STYLE, normalizeCaptionStyle, type CaptionStyle } from "./caption-style.ts"
 import { parseHookTemplate, type HookTemplate } from "./hook-template.ts"
+import { normalizeSourceWatermark, type SourceWatermarkConfig } from "./source-watermark.ts"
 import { defaultSplit, formatSplitProportions, type SplitScreenConfig } from "./split-screen.ts"
 import { clampWatermark, type WatermarkSettings } from "./watermark.ts"
 
@@ -29,6 +30,7 @@ export interface WorkspaceTemplateSettings {
   hookTemplate: HookTemplate
   normalizeAudio: boolean
   watermarks: WatermarkSettings[]
+  sourceWatermark?: SourceWatermarkConfig | null
   outroId: string | null
   customHashtags: string[]
   description: string
@@ -106,6 +108,7 @@ export function canonicalizeTemplateSettings(settings: WorkspaceTemplateSettings
     hookTemplate: parseHookTemplate(settings.hookTemplate),
     normalizeAudio: Boolean(settings.normalizeAudio),
     watermarks: (settings.watermarks ?? []).map((wm) => clampWatermark(wm)),
+    sourceWatermark: normalizeSourceWatermark(settings.sourceWatermark, { stripResolved: true }),
     outroId: settings.outroId || null,
     customHashtags: [...(settings.customHashtags ?? [])],
     description: (settings.description ?? "").trim().slice(0, 500),
@@ -210,6 +213,7 @@ export interface TemplateSummaryLabels {
   captions: string
   hook: string
   watermark: string
+  sourceWatermark?: string
   outro: string
   brief: string
   hashtags: string
@@ -250,6 +254,9 @@ export function buildTemplateSummaryChips(
         ? `${settings.watermarks.length} ${labels.watermark}`
         : labels.watermark,
     )
+  }
+  if (settings.sourceWatermark && labels.sourceWatermark) {
+    chips.push(labels.sourceWatermark)
   }
   if (settings.outroId) chips.push(labels.outro)
   if (settings.customHashtags.length > 0) chips.push(`#${settings.customHashtags.length}`)

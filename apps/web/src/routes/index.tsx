@@ -24,7 +24,7 @@ import { Field, FieldDescription, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { api, CAPTION_LANGUAGES, CUSTOM_HASHTAGS_MAX, DEFAULT_TRANSCRIPT_SOURCE, formatCustomHashtagsInput, isCaptionLanguage, isTranscriptSource, parseCustomHashtags, trackUserEvent, TRANSCRIPT_SOURCES, type ApiError, type CaptionLanguage, type Job, type JobPreview, type JobSnapshot, type MeResponse, type TranscriptSource, type User } from "@/lib/api"
+import { api, CAPTION_LANGUAGES, CUSTOM_HASHTAGS_MAX, DEFAULT_TRANSCRIPT_SOURCE, fetchSourceInfo, formatCustomHashtagsInput, isCaptionLanguage, isTranscriptSource, parseCustomHashtags, trackUserEvent, TRANSCRIPT_SOURCES, type ApiError, type CaptionLanguage, type Job, type JobPreview, type JobSnapshot, type MeResponse, type TranscriptSource, type User } from "@/lib/api"
 import { DEFAULT_CAPTION_STYLE, detectCaptionPreset, normalizeCaptionStyle, type CaptionStyle } from "@/lib/caption-style"
 import { CaptionStyleEditor } from "@/components/caption-style-editor"
 import { WorkspaceShell } from "@/components/chrome"
@@ -85,6 +85,23 @@ import {
   type WatermarkSettings,
 } from "@/lib/watermark"
 import { formatFrameTime, FRAME_DEFAULT_SEC, useFramePreview, type FrameErrorKind } from "@/lib/frame-preview"
+import {
+  DEFAULT_SOURCE_WATERMARK,
+  normalizeSourceWatermark,
+  prepareSourceWatermarkPayload,
+  resolveSourceWatermarkPreviewText,
+  SOURCE_WATERMARK_FONT_SIZE_MAX,
+  SOURCE_WATERMARK_FONT_SIZE_MIN,
+  SOURCE_WATERMARK_FORMATS,
+  SOURCE_WATERMARK_OPACITY_MAX,
+  SOURCE_WATERMARK_OPACITY_MIN,
+  SOURCE_WATERMARK_PREFIX_MAX,
+  SOURCE_WATERMARK_STYLES,
+  SOURCE_WATERMARK_TEXT_MAX,
+  type SourceWatermarkConfig,
+  type SourceWatermarkFormat,
+  type SourceWatermarkStyle,
+} from "@/lib/source-watermark"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 
 export const Route = createFileRoute("/")({
@@ -99,7 +116,7 @@ export const Route = createFileRoute("/")({
 
 type ClipRange = { start: string; end: string; title?: string; reason?: string; hookText?: string; splitTimeline?: SplitScreenSegment[]; panelImages?: ThreePanelImages }
 type RangePayload = { start: number; end: number; title?: string; reason?: string; hookText?: string; splitTimeline?: SplitScreenSegment[]; panelImages?: ThreePanelImages }
-type JobInput = import("@/lib/api").SourceSettings & { url: string; mode: "auto" | "manual"; reframe: Job["reframe"]; captions: boolean; hookBanner: boolean; normalizeAudio: boolean; twoSpeakers: boolean; facecam: boolean; aspectRatio: Job["aspectRatio"]; captionLanguage: CaptionLanguage; transcriptSource: TranscriptSource; captionStyle?: CaptionStyle | null; customHashtags?: string[]; maxSourceSec?: number | null; clipCount?: number; targetDurationSec: number; description?: string; ranges?: RangePayload[]; watermark?: WatermarkDefaultValue; outro: { outroId: string } | null }
+type JobInput = import("@/lib/api").SourceSettings & { url: string; mode: "auto" | "manual"; reframe: Job["reframe"]; captions: boolean; hookBanner: boolean; normalizeAudio: boolean; twoSpeakers: boolean; facecam: boolean; aspectRatio: Job["aspectRatio"]; captionLanguage: CaptionLanguage; transcriptSource: TranscriptSource; captionStyle?: CaptionStyle | null; customHashtags?: string[]; maxSourceSec?: number | null; clipCount?: number; targetDurationSec: number; description?: string; ranges?: RangePayload[]; watermark?: WatermarkDefaultValue; sourceWatermark?: SourceWatermarkConfig | null; outro: { outroId: string } | null }
 
 const REVIEW_MAX_SELECTABLE = 10
 const SOURCE_PRESET_SECS = [600, 1200, 1800, 3600, 5400, 7200]
@@ -201,6 +218,7 @@ function Dashboard() {
   const [watermarkLayers, setWatermarkLayers] = useState<WatermarkLayer[]>([])
   const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null)
   const [watermarkError, setWatermarkError] = useState("")
+  const [sourceWatermark, setSourceWatermark] = useState<SourceWatermarkConfig | null>(() => normalizeSourceWatermark(draft?.sourceWatermark, { stripResolved: true }))
   const [outroId, setOutroId] = useState<string | null>(null)
   const [stageView, setStageView] = useState<"layout" | "source" | "frame">("layout")
   const [showSafeZone, setShowSafeZone] = useState(false)
@@ -221,6 +239,7 @@ function Dashboard() {
       if (mode === "auto" && !reviewFirst && (!Number.isInteger(value.clipCount) || value.clipCount < 1 || value.clipCount > 10)) return t.clipCountInvalid
       if (!Number.isInteger(value.duration) || value.duration < 15 || value.duration > maxTargetDurationSec) return isDemo ? t.demoDurationHint : t.durationInvalid
       if (mode === "auto" && maxSourceChoice === "custom" && (!/^\d+$/.test(value.customMinutes) || Number(value.customMinutes) < 1 || Number(value.customMinutes) > maxCustomMinutes)) return isDemo ? t.demoScanHint : t.customMinutesInvalid
+      if (sourceWatermark && sourceWatermark.format === "custom" && !sourceWatermark.text?.trim()) return t.sourceWatermarkCustomRequired
       if (mode === "manual") {
         const manualLimit = isDemo ? (demoRemainingClips ?? 3) : 10
         if (isDemo && manualLimit <= 0) return t.demoClipsExhausted
@@ -240,11 +259,46 @@ function Dashboard() {
         createPreview.mutate({ ...sourceSettings, splitScreen: threePanel ? null : (splitScreen.enabled && splitScreen.clips.length ? splitScreen : null), url: value.url.trim(), clipCount: isDemo ? 3 : REVIEW_MAX_SELECTABLE, targetDurationSec: value.duration, maxSourceSec: resolvedMaxSource, transcriptSource, ...(description.trim() ? { description: description.trim() } : {}) })
         return
       }
-      const body: JobInput = { ...sourceSettings, url: value.url.trim(), mode, reframe, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { ranges: value.ranges.map(({ start, end, title, reason, hookText, splitTimeline, panelImages }) => ({ start: Number(start), end: Number(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText ? { hookText } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })) }) }
+      const body: JobInput = { ...sourceSettings, url: value.url.trim(), mode, reframe, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, sourceWatermark: sourceWatermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { ranges: value.ranges.map(({ start, end, title, reason, hookText, splitTimeline, panelImages }) => ({ start: Number(start), end: Number(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText ? { hookText } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })) }) }
       submitJobPayload(body)
     },
   })
   const formValues = useSyncExternalStore((onChange) => { const subscription = form.store.subscribe(onChange); return () => subscription.unsubscribe() }, () => form.state.values, () => form.state.values)
+  const [debouncedSourceUrl, setDebouncedSourceUrl] = useState("")
+  const rawSourceUrl = primarySource.kind === "url" ? formValues.url.trim() : ""
+  useEffect(() => {
+    if (!rawSourceUrl || !/^https?:\/\//i.test(rawSourceUrl)) {
+      setDebouncedSourceUrl("")
+      return
+    }
+    const timer = window.setTimeout(() => setDebouncedSourceUrl(rawSourceUrl), 350)
+    return () => window.clearTimeout(timer)
+  }, [rawSourceUrl])
+  const sourceInfoQuery = useQuery({
+    queryKey: ["jobs", "source-info", debouncedSourceUrl],
+    queryFn: () => fetchSourceInfo(debouncedSourceUrl),
+    enabled: Boolean(sourceWatermark && sourceWatermark.format !== "custom" && debouncedSourceUrl),
+    staleTime: 5 * 60 * 1000,
+    retry: false,
+  })
+  const activeSourceInfo = debouncedSourceUrl && debouncedSourceUrl === rawSourceUrl ? sourceInfoQuery.data : undefined
+  const sourceWatermarkPreview = useMemo(() => {
+    if (!sourceWatermark) return { text: "", isPlaceholder: true }
+    return resolveSourceWatermarkPreviewText(sourceWatermark, activeSourceInfo, rawSourceUrl, {
+      channelUrl: t.sourceWatermarkPlaceholderUrl,
+      channelName: t.sourceWatermarkPlaceholderName,
+      custom: t.sourceWatermarkPlaceholderCustom,
+    })
+  }, [
+    sourceWatermark,
+    activeSourceInfo,
+    rawSourceUrl,
+    t.sourceWatermarkPlaceholderUrl,
+    t.sourceWatermarkPlaceholderName,
+    t.sourceWatermarkPlaceholderCustom,
+  ])
+  const sourceWatermarkRef = useRef<SourceWatermarkConfig | null>(null)
+  sourceWatermarkRef.current = prepareSourceWatermarkPayload(sourceWatermark, activeSourceInfo, rawSourceUrl)
   const baseMaxSelectable = mode === "auto" && reviewFirst
     ? REVIEW_MAX_SELECTABLE
     : Number.isInteger(formValues.clipCount)
@@ -346,6 +400,7 @@ function Dashboard() {
     )
     setWatermarkLayers(restoredWatermarks)
     setSelectedLayerId(restoredWatermarks[0]?.layerId ?? null)
+    setSourceWatermark(normalizeSourceWatermark(job.sourceWatermark, { stripResolved: true }))
     outroPrefilled.current = true
     setOutroId(job.outro?.outroId ?? null)
     if (job.ranges?.length) form.setFieldValue("ranges", job.ranges.map(({ start, end, title, reason, hookText, splitTimeline, panelImages }) => ({ start: String(start), end: String(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText ? { hookText } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })))
@@ -571,6 +626,7 @@ function Dashboard() {
       hookTemplate,
       normalizeAudio,
       watermarks: appliedWatermarkLayers.map(({ layer }) => stripLayerId(layer)),
+      sourceWatermark: normalizeSourceWatermark(sourceWatermark, { stripResolved: true }),
       outroId: chosenOutro?.id ?? null,
       customHashtags: parsedCustomHashtags,
       description,
@@ -595,6 +651,7 @@ function Dashboard() {
     hookTemplate,
     normalizeAudio,
     appliedWatermarkLayers,
+    sourceWatermark,
     chosenOutro?.id,
     parsedCustomHashtags,
     description,
@@ -641,6 +698,7 @@ function Dashboard() {
     const restoredLayers = next.watermarks.map((wm) => toWatermarkLayer(wm))
     setWatermarkLayers(restoredLayers)
     setSelectedLayerId(restoredLayers[0]?.layerId ?? null)
+    setSourceWatermark(normalizeSourceWatermark(next.sourceWatermark, { stripResolved: true }))
     outroPrefilled.current = true
     setOutroId(next.outroId)
     setCustomHashtagsInput(formatCustomHashtagsInput(next.customHashtags))
@@ -714,6 +772,7 @@ function Dashboard() {
       captionLanguage,
       transcriptSource,
       captionStyle,
+      sourceWatermark,
       customHashtags: customHashtagsInput,
       ranges: formValues.ranges,
       reviewFirst,
@@ -724,7 +783,7 @@ function Dashboard() {
       selectedCueStart,
       selectedCueEnd,
     })
-  }, [hookTemplate,primarySource,splitScreen,formValues.url, formValues.customMinutes, formValues.clipCount, formValues.duration, formValues.ranges, mode, reframe, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, maxSourceChoice, description, captionLanguage, transcriptSource, captionStyle, customHashtagsInput, reviewFirst, previewId, reviewJobId, selectedCandidates, cueRanges, selectedCueStart, selectedCueEnd])
+  }, [hookTemplate,primarySource,splitScreen,formValues.url, formValues.customMinutes, formValues.clipCount, formValues.duration, formValues.ranges, mode, reframe, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, maxSourceChoice, description, captionLanguage, transcriptSource, captionStyle, sourceWatermark, customHashtagsInput, reviewFirst, previewId, reviewJobId, selectedCandidates, cueRanges, selectedCueStart, selectedCueEnd])
   const hasTerminalJob = jobs.data?.some((job) => ["done", "failed", "cancelled"].includes(job.status)) ?? false
   const activeJobs = jobs.data?.filter((job) => ["queued", "running"].includes(job.status)) ?? []
   const failedJobs = jobs.data?.filter((job) => job.status === "failed").slice(0, 2) ?? []
@@ -827,6 +886,7 @@ function Dashboard() {
     captionStyle: captions ? captionStyle : null,
     customHashtags: parsedCustomHashtags,
     watermark: watermarkRef.current,
+    sourceWatermark: sourceWatermarkRef.current,
     outro: outroRef.current,
     ...(description.trim() ? { description: description.trim() } : {}),
   })
@@ -840,6 +900,9 @@ function Dashboard() {
       targetJobId: string | null
     }) => {
       const body = buildManualJobInput(ranges)
+      if (body.sourceWatermark?.format === "custom" && !body.sourceWatermark.text?.trim()) {
+        throw new Error(t.sourceWatermarkCustomRequired)
+      }
       if (targetJobId) {
         try {
           const updated = await api<JobSnapshot>(`/jobs/${targetJobId}`, {
@@ -1625,6 +1688,10 @@ function Dashboard() {
                   showHookPreview={showHookPreview && hookBanner}
                   hookTemplate={hookTemplate}
                   hookPreviewText={effectiveHookPreviewText}
+                  sourceWatermark={sourceWatermark}
+                  sourceWatermarkText={sourceWatermarkPreview.text}
+                  sourceWatermarkPlaceholder={sourceWatermarkPreview.isPlaceholder}
+                  onSourceWatermarkChange={setSourceWatermark}
                   background={
                     <WorkspaceLayoutPreview
                       layout={workspaceLayout}
@@ -2196,6 +2263,228 @@ function Dashboard() {
                </div>
              )}
              {watermarkError && <p role="alert" className="mt-2 text-xs text-destructive">{watermarkError}</p>}
+           </Field>
+           <Field className="relative rounded-lg border border-border/80 bg-secondary/20 p-3">
+             <div className="relative flex items-center justify-between gap-2">
+               <FieldLabel htmlFor="source-watermark-enabled">{t.sourceWatermark}</FieldLabel>
+               <Switch
+                 id="source-watermark-enabled"
+                 aria-label={t.sourceWatermark}
+                 checked={!!sourceWatermark}
+                 onCheckedChange={(checked) => setSourceWatermark(checked ? { ...DEFAULT_SOURCE_WATERMARK } : null)}
+               />
+             </div>
+             <FieldDescription>{t.sourceWatermarkHint}</FieldDescription>
+             {sourceWatermark && (
+               <div className="mt-3 space-y-3">
+                 <div className="rounded-md border border-border/70 bg-card/70 px-2.5 py-2">
+                   <div className="flex items-center justify-between gap-2">
+                     <span className="text-[11px] font-medium text-muted-foreground">{t.sourceWatermarkDetected}</span>
+                     {sourceInfoQuery.isFetching && sourceWatermark.format !== "custom" && (
+                       <LoaderCircle aria-hidden="true" className="size-3 animate-spin text-muted-foreground motion-reduce:animate-none" />
+                     )}
+                   </div>
+                   <p
+                     className={`mt-1 truncate font-mono text-xs ${
+                       sourceWatermarkPreview.isPlaceholder ? "italic text-muted-foreground" : "text-foreground"
+                     }`}
+                     title={sourceWatermarkPreview.text}
+                   >
+                     {sourceWatermarkPreview.text}
+                   </p>
+                   {sourceWatermark.format !== "custom" && sourceWatermarkPreview.isPlaceholder && (
+                     <p className="mt-1 text-[11px] leading-snug text-muted-foreground">
+                       {sourceInfoQuery.isFetching ? t.sourceWatermarkDetecting : t.sourceWatermarkDetectFallback}
+                     </p>
+                   )}
+                 </div>
+
+                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                   <div className="space-y-1.5">
+                     <FieldLabel htmlFor="source-watermark-format" className="text-xs font-normal text-muted-foreground">
+                       {t.sourceWatermarkFormat}
+                     </FieldLabel>
+                     <Select
+                       value={sourceWatermark.format}
+                       onValueChange={(value) => {
+                         if ((SOURCE_WATERMARK_FORMATS as readonly string[]).includes(value)) {
+                           setSourceWatermark((current) =>
+                             current ? { ...current, format: value as SourceWatermarkFormat } : current,
+                           )
+                         }
+                       }}
+                     >
+                       <SelectTrigger id="source-watermark-format" className="h-9 w-full rounded-md bg-background text-xs">
+                         <SelectValue />
+                       </SelectTrigger>
+                       <SelectContent>
+                         {SOURCE_WATERMARK_FORMATS.map((fmt) => (
+                           <SelectItem key={fmt} value={fmt}>
+                             {t.sourceWatermarkFormatOptions[fmt]}
+                           </SelectItem>
+                         ))}
+                       </SelectContent>
+                     </Select>
+                   </div>
+
+                   <div className="space-y-1.5">
+                     <FieldLabel htmlFor="source-watermark-prefix" className="text-xs font-normal text-muted-foreground">
+                       {t.sourceWatermarkPrefix}
+                     </FieldLabel>
+                     <Input
+                       id="source-watermark-prefix"
+                       type="text"
+                       maxLength={SOURCE_WATERMARK_PREFIX_MAX}
+                       placeholder={t.sourceWatermarkPrefixPlaceholder}
+                       value={sourceWatermark.prefix}
+                       onChange={(event) =>
+                         setSourceWatermark((current) =>
+                           current ? { ...current, prefix: event.target.value.slice(0, SOURCE_WATERMARK_PREFIX_MAX) } : current,
+                         )
+                       }
+                       className="h-9 rounded-md bg-background text-xs"
+                     />
+                   </div>
+                 </div>
+
+                 {sourceWatermark.format === "custom" && (
+                   <div className="space-y-1.5">
+                     <FieldLabel htmlFor="source-watermark-custom-text" className="text-xs font-normal text-muted-foreground">
+                       {t.sourceWatermarkCustomText}
+                     </FieldLabel>
+                     <Input
+                       id="source-watermark-custom-text"
+                       type="text"
+                       maxLength={SOURCE_WATERMARK_TEXT_MAX}
+                       placeholder={t.sourceWatermarkCustomPlaceholder}
+                       value={sourceWatermark.text ?? ""}
+                       aria-invalid={!sourceWatermark.text?.trim()}
+                       onChange={(event) =>
+                         setSourceWatermark((current) =>
+                           current ? { ...current, text: event.target.value.slice(0, SOURCE_WATERMARK_TEXT_MAX) } : current,
+                         )
+                       }
+                       className="h-9 rounded-md bg-background text-xs"
+                     />
+                     {!sourceWatermark.text?.trim() && (
+                       <p className="text-[11px] text-destructive">{t.sourceWatermarkCustomRequired}</p>
+                     )}
+                   </div>
+                 )}
+
+                 <div className="space-y-1.5">
+                   <FieldLabel className="text-xs font-normal text-muted-foreground">{t.sourceWatermarkStyle}</FieldLabel>
+                   <ToggleGroup
+                     type="single"
+                     value={sourceWatermark.style}
+                     onValueChange={(value) => {
+                       if ((SOURCE_WATERMARK_STYLES as readonly string[]).includes(value)) {
+                         setSourceWatermark((current) =>
+                           current ? { ...current, style: value as SourceWatermarkStyle } : current,
+                         )
+                       }
+                     }}
+                     className="grid w-full grid-cols-3 gap-1"
+                   >
+                     {SOURCE_WATERMARK_STYLES.map((styleOption) => (
+                       <ToggleGroupItem
+                         key={styleOption}
+                         value={styleOption}
+                         variant="outline"
+                         size="sm"
+                         className="h-8 min-w-0 px-2 text-xs data-[state=on]:border-accent data-[state=on]:bg-accent/15 data-[state=on]:text-foreground"
+                       >
+                         <span className="truncate">{t.sourceWatermarkStyleOptions[styleOption]}</span>
+                       </ToggleGroupItem>
+                     ))}
+                   </ToggleGroup>
+                 </div>
+
+                 <div className="space-y-2">
+                   <div className="flex items-center justify-between gap-2">
+                     <FieldLabel htmlFor="source-watermark-font-size" className="text-xs font-normal text-muted-foreground">
+                       {t.sourceWatermarkFontSize}
+                     </FieldLabel>
+                     <span className="font-mono text-xs tabular-nums text-foreground">{sourceWatermark.fontSize}px</span>
+                   </div>
+                   <input
+                     id="source-watermark-font-size"
+                     type="range"
+                     min={SOURCE_WATERMARK_FONT_SIZE_MIN}
+                     max={SOURCE_WATERMARK_FONT_SIZE_MAX}
+                     step={1}
+                     value={sourceWatermark.fontSize}
+                     onChange={(event) =>
+                       setSourceWatermark((current) =>
+                         current
+                           ? {
+                               ...current,
+                               fontSize: Math.round(
+                                 clamp(Number(event.target.value), SOURCE_WATERMARK_FONT_SIZE_MIN, SOURCE_WATERMARK_FONT_SIZE_MAX),
+                               ),
+                             }
+                           : current,
+                       )
+                     }
+                     className="h-8 w-full cursor-pointer accent-accent sm:h-5"
+                   />
+                 </div>
+
+                 <div className="space-y-2">
+                   <div className="flex items-center justify-between gap-2">
+                     <FieldLabel htmlFor="source-watermark-opacity" className="text-xs font-normal text-muted-foreground">
+                       {t.sourceWatermarkOpacity}
+                     </FieldLabel>
+                     <span className="font-mono text-xs tabular-nums text-foreground">
+                       {Math.round(sourceWatermark.opacity * 100)}%
+                     </span>
+                   </div>
+                   <input
+                     id="source-watermark-opacity"
+                     type="range"
+                     min={SOURCE_WATERMARK_OPACITY_MIN}
+                     max={SOURCE_WATERMARK_OPACITY_MAX}
+                     step={0.05}
+                     value={sourceWatermark.opacity}
+                     onChange={(event) =>
+                       setSourceWatermark((current) =>
+                         current
+                           ? {
+                               ...current,
+                               opacity: Math.round(
+                                 clamp(Number(event.target.value), SOURCE_WATERMARK_OPACITY_MIN, SOURCE_WATERMARK_OPACITY_MAX) * 100,
+                               ) / 100,
+                             }
+                           : current,
+                       )
+                     }
+                     className="h-8 w-full cursor-pointer accent-accent sm:h-5"
+                   />
+                 </div>
+
+                 <div className="flex items-center justify-between gap-2">
+                   <p className="text-xs leading-relaxed text-muted-foreground">{t.sourceWatermarkPositionHint}</p>
+                   {(Math.abs(sourceWatermark.x - DEFAULT_SOURCE_WATERMARK.x) > 0.005 ||
+                     Math.abs(sourceWatermark.y - DEFAULT_SOURCE_WATERMARK.y) > 0.005) && (
+                     <Button
+                       type="button"
+                       variant="ghost"
+                       size="sm"
+                       className="h-7 shrink-0 px-2 text-xs text-muted-foreground hover:text-foreground"
+                       onClick={() =>
+                         setSourceWatermark((current) =>
+                           current
+                             ? { ...current, x: DEFAULT_SOURCE_WATERMARK.x, y: DEFAULT_SOURCE_WATERMARK.y }
+                             : current,
+                         )
+                       }
+                     >
+                       {t.sourceWatermarkResetPosition}
+                     </Button>
+                   )}
+                 </div>
+               </div>
+             )}
            </Field>
            <Field className="relative rounded-lg border border-border/80 bg-secondary/20 p-3">
              <div className="relative flex items-center justify-between gap-2"><FieldLabel htmlFor="outro-enabled">{t.outro}</FieldLabel><Switch id="outro-enabled" aria-label={t.outro} checked={!!outroId} disabled={outros.isPending || !outros.data?.length} onCheckedChange={(checked) => { const saved = outroDefaults.data?.default?.outroId; setOutroId(checked ? (outros.data?.find((item) => item.id === saved)?.id ?? outros.data?.[0]?.id ?? null) : null) }}/></div>

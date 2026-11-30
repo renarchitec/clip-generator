@@ -2,6 +2,7 @@ import type { AspectRatio, CaptionLanguage, MaxSourceSec, Reframe, TranscriptSou
 import type { CaptionStyle } from "@/lib/caption-style"
 
 import {parseHookTemplate} from "./hook-template.ts"
+import {normalizeSourceWatermark, type SourceWatermarkConfig} from "./source-watermark.ts"
 export type ReviewDraft = import("./api").SourceSettings & {
   url: string
   mode: "auto" | "manual"
@@ -19,6 +20,7 @@ export type ReviewDraft = import("./api").SourceSettings & {
   captionLanguage?: CaptionLanguage
   transcriptSource?: TranscriptSource
   captionStyle?: CaptionStyle
+  sourceWatermark?: SourceWatermarkConfig | null
   customHashtags?: string
   ranges: { start: string; end: string; title?: string; reason?: string; hookText?: string; splitTimeline?: import("./split-screen").SplitScreenSegment[]; panelImages?: import("./split-screen").ThreePanelImages }[]
   reviewFirst: boolean
@@ -55,6 +57,7 @@ export function loadReviewDraft(): ReviewDraft | null {
       maxSourceSec: d.maxSourceSec === null || d.maxSourceSec === undefined ? null : Number.isInteger(d.maxSourceSec) && d.maxSourceSec >= 60 && d.maxSourceSec <= 36000 ? d.maxSourceSec : null,
       captionLanguage: d.captionLanguage === "id" || d.captionLanguage === "en" ? d.captionLanguage : "auto",
       transcriptSource: d.transcriptSource === "youtube" || d.transcriptSource === "auto" || d.transcriptSource === "live_chat_stt" ? d.transcriptSource : "youtube",
+      ...(d.sourceWatermark ? { sourceWatermark: normalizeSourceWatermark(d.sourceWatermark, { stripResolved: true }) } : {}),
       customHashtags: typeof d.customHashtags === "string" ? d.customHashtags.slice(0, 500) : "",
       reviewJobId: typeof d.reviewJobId === "string" && d.reviewJobId.trim() ? d.reviewJobId : null,
       selectedCandidates: Array.isArray(d.selectedCandidates) ? d.selectedCandidates.filter((i) => Number.isInteger(i)) : [],

@@ -21,6 +21,8 @@ import type {
   PrimaryMediaSource,
   SplitScreenConfig,
   ReframeMode,
+  SourceChannelInfo,
+  SourceWatermarkConfig,
   TranscriptSource,
   UserRole,
 } from '@clipper/shared';
@@ -31,6 +33,7 @@ import {
   DEFAULT_TRANSCRIPT_SOURCE,
   normalizeCaptionStyle,
   normalizeCustomHashtags,
+  normalizeSourceWatermark,
 } from '@clipper/shared';
 import { BriefHistoryService } from '../briefs/brief-history.service';
 import { hookThumbnailFilePath, resolveClipPath } from '../clips/clip-path';
@@ -51,6 +54,7 @@ import {
 } from '../queue/queue.constants';
 import { CreateJobDto } from './dto/create-job.dto';
 import { UpdateJobDto } from './dto/update-job.dto';
+import { fetchSourceChannelInfo, resolveSourceWatermarkForJob } from './source-info';
 import { normalizeDescription } from './validation';
 import { WatermarksService } from '../watermarks/watermarks.service';
 import { OutrosService } from '../outros/outros.service';
@@ -124,6 +128,11 @@ export class JobsService {
     // Cek kepemilikan dan simpan snapshot path dalam urutan layer.
     const storedWatermarks = await this.watermarks.resolveSettings(dto.watermark, userId);
     const persistedWatermark = serializeWatermarkValue(storedWatermarks);
+    const sourceWatermark = await resolveSourceWatermarkForJob(
+      dto.sourceWatermark,
+      url,
+      primarySource?.kind ?? 'url',
+    );
 
     const storedOutro = await this.outros.resolveSettings(dto.outro, userId);
 
@@ -152,6 +161,9 @@ export class JobsService {
         ranges: ranges as unknown as Prisma.InputJsonValue,
         watermark: persistedWatermark
           ? (persistedWatermark as unknown as Prisma.InputJsonValue)
+          : Prisma.DbNull,
+        sourceWatermark: sourceWatermark
+          ? (sourceWatermark as unknown as Prisma.InputJsonValue)
           : Prisma.DbNull,
         outro: storedOutro
           ? (storedOutro as unknown as Prisma.InputJsonValue)
@@ -214,6 +226,7 @@ export class JobsService {
       ranges,
       watermark,
       watermarks,
+      sourceWatermark,
       outro,
       hookBanner,
       hookTemplate: normalizeHookTemplate(dto.hookTemplate),
@@ -251,6 +264,10 @@ export class JobsService {
     }
 
     return job;
+  }
+
+  async getSourceInfo(url: string): Promise<SourceChannelInfo> {
+    return fetchSourceChannelInfo(url);
   }
 
   async findAll(userId: string) {
@@ -417,6 +434,11 @@ export class JobsService {
       userId,
     );
     const persistedWatermark = serializeWatermarkValue(storedWatermarks);
+    const sourceWatermark = await resolveSourceWatermarkForJob(
+      dto.sourceWatermark,
+      url,
+      primarySource?.kind ?? 'url',
+    );
     const storedOutro = await this.outros.resolveSettings(dto.outro, userId);
 
     const oldBullId = bullJobIdForRun(id, old.runSeq);
@@ -517,6 +539,9 @@ export class JobsService {
         watermark: persistedWatermark
           ? (persistedWatermark as unknown as Prisma.InputJsonValue)
           : Prisma.DbNull,
+        sourceWatermark: sourceWatermark
+          ? (sourceWatermark as unknown as Prisma.InputJsonValue)
+          : Prisma.DbNull,
         outro: storedOutro
           ? (storedOutro as unknown as Prisma.InputJsonValue)
           : Prisma.DbNull,
@@ -591,6 +616,7 @@ export class JobsService {
       ranges,
       watermark,
       watermarks,
+      sourceWatermark,
       outro,
       hookBanner,
       hookTemplate,
@@ -677,6 +703,10 @@ export class JobsService {
       watermarkId, x, y, scale, opacity,
       ...(chromaKey !== undefined ? { chromaKey } : {}),
     })));
+    const existingSourceWatermark: SourceWatermarkConfig | null = normalizeSourceWatermark(
+      old.sourceWatermark,
+    );
+    dto.sourceWatermark = existingSourceWatermark;
     dto.outro = (old.outro as StoredOutro | null) ?? null;
 
     return this.create(dto, userId, role);
@@ -793,6 +823,7 @@ function toSnapshot(job: JobWithClips | JobWithClipSummaries): JobSnapshot {
     maxSourceSec: job.maxSourceSec ?? null,
     ranges: job.ranges ?? null,
     watermark: (job.watermark as StoredWatermarkValue | null) ?? null,
+    sourceWatermark: normalizeSourceWatermark(job.sourceWatermark),
     outro: (job.outro as StoredOutro | null) ?? null,
     status: job.status,
     stage: job.stage,

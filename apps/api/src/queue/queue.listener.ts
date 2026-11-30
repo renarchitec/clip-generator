@@ -9,7 +9,12 @@ import { InjectQueue } from '@nestjs/bullmq';
 import { JobStatus, Prisma } from '@prisma/client';
 import { Queue, QueueEvents } from 'bullmq';
 import type { ClipResult, JobData, JobProgress, JobResult, TranscriptSource } from '@clipper/shared';
-import { DEFAULT_TRANSCRIPT_SOURCE, normalizeHookTemplate, normalizeCaptionStyle } from '@clipper/shared';
+import {
+  DEFAULT_TRANSCRIPT_SOURCE,
+  normalizeCaptionStyle,
+  normalizeHookTemplate,
+  normalizeSourceWatermark,
+} from '@clipper/shared';
 import { CLIP_PUBLICATION_SELECT } from '../clips/clip-publications';
 import { PrismaService } from '../prisma/prisma.service';
 import { latestPerAccount } from '../publish/publish-helpers';
@@ -447,6 +452,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
       maxSourceSec: job.maxSourceSec ?? null,
       ranges: job.ranges ?? null,
       watermark: (job.watermark as StoredWatermarkValue | null) ?? null,
+      sourceWatermark: normalizeSourceWatermark(job.sourceWatermark),
       outro: (job.outro as StoredOutro | null) ?? null,
       status: job.status,
       stage: job.stage,

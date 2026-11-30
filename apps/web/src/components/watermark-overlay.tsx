@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react"
 import { LoaderCircle } from "lucide-react"
 import { HookThumbnailOverlay } from "@/components/hook-thumbnail-overlay"
+import { SourceWatermarkOverlay } from "@/components/source-watermark-overlay"
 import { SubtitleOverlay } from "@/components/subtitle-overlay"
 import { WatermarkMedia } from "@/components/watermark-media"
 import type { AspectRatio } from "@/lib/api"
 import type { CaptionStyle } from "@/lib/caption-style"
 import { useT } from "@/lib/i18n"
+import type { SourceWatermarkConfig } from "@/lib/source-watermark"
 import {
   clamp,
   clampWatermark,
@@ -44,6 +46,10 @@ type Props = {
   showHookPreview?: boolean
   hookTemplate?: import("@/lib/hook-template").HookTemplate
   hookPreviewText?: string
+  sourceWatermark?: SourceWatermarkConfig | null
+  sourceWatermarkText?: string
+  sourceWatermarkPlaceholder?: boolean
+  onSourceWatermarkChange?: (next: SourceWatermarkConfig) => void
 }
 
 /**
@@ -67,6 +73,10 @@ export function WatermarkOverlay({
   showHookPreview = false,
   hookTemplate,
   hookPreviewText = "",
+  sourceWatermark = null,
+  sourceWatermarkText = "",
+  sourceWatermarkPlaceholder = false,
+  onSourceWatermarkChange,
 }: Props) {
   const t = useT()
   const frameRef = useRef<HTMLDivElement>(null)
@@ -79,6 +89,7 @@ export function WatermarkOverlay({
   const hasLayers = layers.length > 0
   const multiLayer = layers.length > 1
   const showSubtitle = Boolean(captions && captionStyle && onCaptionStyleChange)
+  const showSourceWatermark = Boolean(sourceWatermark && sourceWatermarkText && onSourceWatermarkChange)
   const safeZoneVisible = Boolean(showSafeZone && aspectRatio === "9:16")
   const ratio = frame ? frame.width / frame.height : null
 
@@ -209,7 +220,7 @@ export function WatermarkOverlay({
           : `absolute inset-0 z-10 grid place-items-center p-3 ${frame ? "bg-zinc-950" : "pointer-events-none"}`
       }
       style={embedded ? { containerType: "size" } : undefined}
-      aria-hidden={!embedded && !hasLayers && !frame && !showSubtitle && !safeZoneVisible && !showHookPreview}
+      aria-hidden={!embedded && !hasLayers && !frame && !showSubtitle && !showSourceWatermark && !safeZoneVisible && !showHookPreview}
     >
       <div
         ref={frameRef}
@@ -333,6 +344,16 @@ export function WatermarkOverlay({
             </button>
           )
         })}
+        {!showHookPreview && showSourceWatermark && sourceWatermark && onSourceWatermarkChange && frameWidthPx > 0 && frameHeightPx > 0 && (
+          <SourceWatermarkOverlay
+            config={sourceWatermark}
+            text={sourceWatermarkText}
+            isPlaceholder={sourceWatermarkPlaceholder}
+            frameWidthPx={frameWidthPx}
+            frameHeightPx={frameHeightPx}
+            onChange={onSourceWatermarkChange}
+          />
+        )}
         {!showHookPreview && showSubtitle && captionStyle && onCaptionStyleChange && frameHeightPx > 0 && (
           <SubtitleOverlay
             style={captionStyle}

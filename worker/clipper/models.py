@@ -354,6 +354,95 @@ class Watermark:
 
 OUTRO_MAX_PATH_CHARS = 512
 
+SOURCE_WATERMARK_FORMATS = ("channel_url", "channel_name", "custom")
+SOURCE_WATERMARK_STYLES = ("pill_dark", "pill_light", "text_shadow")
+SOURCE_WATERMARK_PREFIX_MAX = 24
+SOURCE_WATERMARK_TEXT_MAX = 120
+SOURCE_WATERMARK_FONT_SIZE_MIN = 18
+SOURCE_WATERMARK_FONT_SIZE_MAX = 56
+SOURCE_WATERMARK_OPACITY_MIN = 0.2
+SOURCE_WATERMARK_OPACITY_MAX = 1.0
+
+
+@dataclass
+class SourceWatermark:
+    """Badge teks sumber channel/URL yang di-render ke PNG dan di-overlay ke klip."""
+
+    prefix: str = "Source:"
+    format: str = "channel_url"
+    text: Optional[str] = None
+    resolved_text: Optional[str] = None
+    x: float = 0.5
+    y: float = 0.16
+    font_size: int = 28
+    opacity: float = 0.85
+    style: str = "pill_dark"
+
+    def to_dict(self) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "prefix": self.prefix,
+            "format": self.format,
+            "text": self.text if self.format == "custom" else None,
+            "x": self.x,
+            "y": self.y,
+            "fontSize": self.font_size,
+            "opacity": self.opacity,
+            "style": self.style,
+        }
+        if self.resolved_text:
+            payload["resolvedText"] = self.resolved_text
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: Any) -> Optional["SourceWatermark"]:
+        if not isinstance(data, MappingABC):
+            return None
+        fmt = str(data.get("format") or "channel_url").strip().lower()
+        if fmt not in SOURCE_WATERMARK_FORMATS:
+            fmt = "channel_url"
+        style = str(data.get("style") or "pill_dark").strip().lower()
+        if style not in SOURCE_WATERMARK_STYLES:
+            style = "pill_dark"
+        raw_prefix = data.get("prefix")
+        prefix = (
+            _to_text(raw_prefix, SOURCE_WATERMARK_PREFIX_MAX) or ""
+            if isinstance(raw_prefix, str)
+            else "Source:"
+        )
+        text = (
+            _to_text(data.get("text"), SOURCE_WATERMARK_TEXT_MAX)
+            if fmt == "custom"
+            else None
+        )
+        resolved = _to_text(
+            _first(data, "resolvedText", "resolved_text"),
+            SOURCE_WATERMARK_TEXT_MAX,
+        )
+        font_size = int(
+            round(
+                _clamp(
+                    _finite_float(_first(data, "fontSize", "font_size"), 28.0),
+                    float(SOURCE_WATERMARK_FONT_SIZE_MIN),
+                    float(SOURCE_WATERMARK_FONT_SIZE_MAX),
+                )
+            )
+        )
+        return cls(
+            prefix=prefix,
+            format=fmt,
+            text=text,
+            resolved_text=resolved,
+            x=_clamp(_finite_float(data.get("x"), 0.5), 0.0, 1.0),
+            y=_clamp(_finite_float(data.get("y"), 0.16), 0.0, 1.0),
+            font_size=font_size,
+            opacity=_clamp(
+                _finite_float(data.get("opacity"), 0.85),
+                SOURCE_WATERMARK_OPACITY_MIN,
+                SOURCE_WATERMARK_OPACITY_MAX,
+            ),
+            style=style,
+        )
+
 
 @dataclass
 class Outro:
@@ -465,6 +554,8 @@ class JobData:
     outro: Optional[Outro] = None
     # Watermark ditumpuk dari bawah ke atas sesuai urutan daftar.
     watermarks: List[Watermark] = field(default_factory=list)
+    # Source channel/URL watermark opsional.
+    source_watermark: Optional[SourceWatermark] = None
     hook_banner: bool = False
     normalize_audio: bool = True
     transcript_source: TranscriptSource = DEFAULT_TRANSCRIPT_SOURCE
@@ -485,6 +576,7 @@ class JobData:
             "captionStyle": self.caption_style.to_dict() if self.caption_style else None,
             "watermark": self.watermark.to_dict() if self.watermark else None,
             "watermarks": [w.to_dict() for w in self.watermarks],
+            "sourceWatermark": self.source_watermark.to_dict() if self.source_watermark else None,
             "outro": self.outro.to_dict() if self.outro else None,
             "jobId": self.job_id,
             "url": self.url,
@@ -616,6 +708,9 @@ def job_data_from_dict(data: Mapping[str, Any] | JobData) -> JobData:
         caption_style=CaptionStyle.from_dict(_first(data, "captionStyle", "caption_style")),
         watermark=watermarks[0] if watermarks else None,
         watermarks=watermarks,
+        source_watermark=SourceWatermark.from_dict(
+            _first(data, "sourceWatermark", "source_watermark")
+        ),
         outro=Outro.from_dict(_first(data, "outro")),
         hook_banner=_to_bool(_first(data, "hookBanner", "hook_banner"), False),
         normalize_audio=_to_bool(_first(data, "normalizeAudio", "normalize_audio"), True),

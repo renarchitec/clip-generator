@@ -15,6 +15,7 @@ import {
   normalizeCaptionStyle,
   normalizeCustomHashtags,
   normalizeHookTemplate,
+  normalizeSourceWatermark,
   REFRAME_MODES,
   SPLIT_MATCH_MODES,
   SPLIT_PANEL_FITS,
@@ -324,6 +325,7 @@ export function sanitizeTemplateSettings(raw: unknown): WorkspaceTemplateSetting
   const hookTemplate = normalizeHookTemplate(obj.hookTemplate);
   const normalizeAudio = typeof obj.normalizeAudio === 'boolean' ? obj.normalizeAudio : true;
   const watermarks = sanitizeTemplateWatermarks(obj.watermarks);
+  const sourceWatermark = normalizeSourceWatermark(obj.sourceWatermark, { stripResolved: true });
   const outroId =
     typeof obj.outroId === 'string' && obj.outroId.trim().length > 0
       ? obj.outroId.trim().slice(0, 64)
@@ -351,6 +353,7 @@ export function sanitizeTemplateSettings(raw: unknown): WorkspaceTemplateSetting
     hookTemplate,
     normalizeAudio,
     watermarks,
+    sourceWatermark,
     outroId,
     customHashtags,
     description,
