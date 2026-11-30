@@ -6,6 +6,7 @@ nama field dan nilai string di sini harus sama dengan versi TypeScript.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping as MappingABC
 from dataclasses import dataclass, field
@@ -468,6 +469,8 @@ class JobData:
     normalize_audio: bool = True
     transcript_source: TranscriptSource = DEFAULT_TRANSCRIPT_SOURCE
     clip_file_prefix: str = ""
+    manual_range_slots: List[int] = field(default_factory=list)
+    excluded_moments: List[tuple[float, float]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.watermarks:
@@ -491,6 +494,9 @@ class JobData:
             "twoSpeakers": self.two_speakers,
             "hookBanner": self.hook_banner,
             "normalizeAudio": self.normalize_audio,
+            **({"clipFilePrefix": self.clip_file_prefix} if self.clip_file_prefix else {}),
+            **({"manualRangeSlots": self.manual_range_slots} if self.manual_range_slots else {}),
+            **({"excludedMoments": [{"start": start, "end": end} for start, end in self.excluded_moments]} if self.excluded_moments else {}),
             "facecam": self.facecam,
             "aspectRatio": self.aspect_ratio,
             "captionLanguage": self.caption_language,
@@ -576,6 +582,19 @@ def job_data_from_dict(data: Mapping[str, Any] | JobData) -> JobData:
             if wm is not None:
                 watermarks = [wm]
 
+    slots = data.get("manualRangeSlots")
+    if not isinstance(slots, list) or len(slots) != len(ranges) or any(type(slot) is not int or slot < 1 for slot in slots):
+        slots = []
+    excluded = []
+    raw_excluded = data.get("excludedMoments")
+    if isinstance(raw_excluded, list):
+        for item in raw_excluded:
+            if isinstance(item, MappingABC):
+                start = _to_float(item.get("start"), -1)
+                end = _to_float(item.get("end"), -1)
+                if 0 <= start < end and math.isfinite(end):
+                    excluded.append((start, end))
+
     return JobData(
         job_id=job_id,
         url=url,
@@ -600,6 +619,8 @@ def job_data_from_dict(data: Mapping[str, Any] | JobData) -> JobData:
         outro=Outro.from_dict(_first(data, "outro")),
         hook_banner=_to_bool(_first(data, "hookBanner", "hook_banner"), False),
         normalize_audio=_to_bool(_first(data, "normalizeAudio", "normalize_audio"), True),
+        manual_range_slots=slots,
+        excluded_moments=excluded,
         clip_file_prefix=(
             raw_prefix.strip()
             if isinstance(

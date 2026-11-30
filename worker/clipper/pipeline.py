@@ -737,6 +737,7 @@ async def select(job: JobData, cues: Sequence[Cue], on_progress=None) -> List[ll
             job.params,
             os.environ,
             job.description,
+            **({"excluded": job.excluded_moments} if job.excluded_moments else {}),
         )
 
     if not moments:
@@ -1694,9 +1695,22 @@ async def render_manual(
     # Diisi setelah fallback: sumber video penuh untuk semua klip berikutnya.
     full_video: Optional[str] = None
 
+    # Select sorts valid ranges by start; keep each queue slot paired with its range.
+    slots = []
+    if len(job.manual_range_slots) == len(job.ranges):
+        slots = [
+            slot
+            for _, slot in sorted(
+                ((item, slot) for item, slot in zip(job.ranges, job.manual_range_slots)
+                 if item.end > item.start),
+                key=lambda pair: pair[0].start,
+            )
+        ]
+
     for index, moment in enumerate(moments, start=1):
         await _check_cancel(should_cancel)  # berhenti di antara klip
-        filename = f"{job.clip_file_prefix}clip-{index:02d}.mp4"
+        slot = slots[index - 1] if len(slots) == total else index
+        filename = f"{job.clip_file_prefix}clip-{slot:02d}.mp4"
         section: Optional[str] = None
 
         if full_video is None:

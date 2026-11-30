@@ -782,6 +782,17 @@ impl TranscriptSource {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SourceWindow {
+    pub start: f64,
+    pub end: f64,
+}
+impl SourceWindow {
+    pub fn overlaps(self, start: f64, end: f64) -> bool {
+        self.start < end && start < self.end
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobData {
@@ -813,6 +824,10 @@ pub struct JobData {
     pub normalize_audio: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clip_file_prefix: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub manual_range_slots: Vec<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub excluded_moments: Vec<SourceWindow>,
 }
 impl Default for JobData {
     fn default() -> Self {
@@ -842,6 +857,8 @@ impl Default for JobData {
             hook_template: HookTemplate::default(),
             normalize_audio: true,
             clip_file_prefix: None,
+            manual_range_slots: vec![],
+            excluded_moments: vec![],
         }
     }
 }
@@ -947,6 +964,15 @@ impl JobData {
                             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
                 })
                 .map(str::to_owned),
+            manual_range_slots: serde_json::from_value(v["manualRangeSlots"].clone())
+                .unwrap_or_default(),
+            excluded_moments: serde_json::from_value::<Vec<SourceWindow>>(
+                v["excludedMoments"].clone(),
+            )
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|window| window.start >= 0. && window.end > window.start)
+            .collect(),
         })
     }
 }

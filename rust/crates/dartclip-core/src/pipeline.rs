@@ -1914,12 +1914,13 @@ impl Pipeline {
         params: &JobParams,
         desc: Option<&str>,
         all: bool,
+        excluded: &[SourceWindow],
         cancel: &CancellationToken,
     ) -> Result<Vec<Moment>> {
         let client = self.llm.as_ref().ok_or_else(|| {
             anyhow!("LLM tidak dikonfigurasi: set LLM_BASE_URL, LLM_API_KEY, LLM_MODEL di worker.")
         })?;
-        tokio::select! {biased;_=cancel.cancelled()=>bail!("job cancelled"),r=client.select_moments(cues,params,desc,all)=>r}
+        tokio::select! {biased;_=cancel.cancelled()=>bail!("job cancelled"),r=client.select_moments_excluding(cues,params,desc,all,excluded)=>r}
     }
     pub async fn run_preview(
         &self,
@@ -1993,6 +1994,7 @@ impl Pipeline {
                 &request.params,
                 request.description.as_deref(),
                 true,
+                &[],
                 cancel,
             )
             .await?;
@@ -2350,13 +2352,14 @@ impl Pipeline {
         let mut valid_ranges: Vec<_> = job
             .ranges
             .iter()
-            .filter(|r| {
+            .enumerate()
+            .filter(|(_, r)| {
                 r.start >= 0.
                     && usable_duration(r.end - r.start)
                     && local_info.is_none_or(|info| r.start < info.duration)
             })
             .collect();
-        valid_ranges.sort_by(|a, b| a.start.total_cmp(&b.start));
+        valid_ranges.sort_by(|a, b| a.1.start.total_cmp(&b.1.start));
         if manual && valid_ranges.is_empty() {
             bail!("mode manual butuh minimal satu range");
         }
@@ -2434,7 +2437,7 @@ impl Pipeline {
         let needs_split_cues = split_config.is_some_and(SplitScreenConfig::auto_match)
             && valid_ranges
                 .iter()
-                .any(|range| range.split_timeline.as_ref().is_none_or(Vec::is_empty));
+                .any(|(_, range)| range.split_timeline.as_ref().is_none_or(Vec::is_empty));
         let manual_stt = if cues.is_empty()
             && manual
             && !local_job
@@ -2505,7 +2508,7 @@ impl Pipeline {
         let moments = if manual {
             valid_ranges
                 .iter()
-                .map(|r| Moment {
+                .map(|(_, r)| Moment {
                     start: if local_job {
                         r.start
                     } else {
@@ -2537,6 +2540,7 @@ impl Pipeline {
                 &job.params,
                 job.description.as_deref(),
                 false,
+                &job.excluded_moments,
                 cancel,
             )
             .await?
@@ -2572,23 +2576,21 @@ impl Pipeline {
                 cancel,
             )
             .await?;
-        let per_moment_panels = if let Some(split) = prepared_split
-            .as_deref()
-            .filter(|s| s.config.three_panel())
-        {
-            let mut resolved = Vec::with_capacity(moments.len());
-            for i in 0..moments.len() {
-                let overrides = if manual {
-                    valid_ranges[i].panel_images.as_ref()
-                } else {
-                    None
-                };
-                resolved.push(self.resolve_three_panel_images(split, overrides)?);
-            }
-            Some(resolved)
-        } else {
-            None
-        };
+        let per_moment_panels =
+            if let Some(split) = prepared_split.as_deref().filter(|s| s.config.three_panel()) {
+                let mut resolved = Vec::with_capacity(moments.len());
+                for i in 0..moments.len() {
+                    let overrides = if manual {
+                        valid_ranges[i].1.panel_images.as_ref()
+                    } else {
+                        None
+                    };
+                    resolved.push(self.resolve_three_panel_images(split, overrides)?);
+                }
+                Some(resolved)
+            } else {
+                None
+            };
         let mut opts = RenderOptions {
             reframe: job.reframe,
             aspect_ratio: job.aspect_ratio,
@@ -2661,7 +2663,7 @@ impl Pipeline {
             let offset = if section.is_some() { moment.start } else { 0. };
             opts.timeline_offset = offset;
             opts.split_timeline = if manual {
-                valid_ranges[i].split_timeline.clone()
+                valid_ranges[i].1.split_timeline.clone()
             } else {
                 None
             };
@@ -2749,9 +2751,17 @@ impl Pipeline {
                 None
             };
             let active_cues = range_cues.as_deref().unwrap_or(&cues);
+            let slot = if manual {
+                job.manual_range_slots
+                    .get(valid_ranges[i].0)
+                    .copied()
+                    .unwrap_or(n)
+            } else {
+                n
+            };
             let file = match job.clip_file_prefix.as_deref() {
-                Some(prefix) if !prefix.is_empty() => format!("{prefix}clip-{n:02}.mp4"),
-                _ => format!("clip-{n:02}.mp4"),
+                Some(prefix) if !prefix.is_empty() => format!("{prefix}clip-{slot:02}.mp4"),
+                _ => format!("clip-{slot:02}.mp4"),
             };
             let clip = outdir.join(&file);
             let cover_path = job
