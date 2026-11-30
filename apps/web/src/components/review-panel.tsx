@@ -114,6 +114,7 @@ type ReviewPanelProps = {
   onRemoveQueuedMoment?: (key: string) => void
   onClearQueue?: () => void
   canGenerateSingle?: boolean
+  singleDisabledReason?: string
   queuedCount?: number
   sessionClipsCount?: number
   sessionJobId?: string | null
@@ -153,6 +154,7 @@ export function ReviewPanel({
   onRemoveQueuedMoment,
   onClearQueue,
   canGenerateSingle = true,
+  singleDisabledReason,
   queuedCount = 0,
   sessionClipsCount = 0,
   sessionJobId = null,
@@ -779,16 +781,25 @@ export function ReviewPanel({
     range: ReviewRange,
     momentState: MomentState,
     testIdSuffix: string,
+    panelTarget?: PanelTarget,
   ) => {
     if (!renderMoment) return null
     const key = momentKey(range.start, range.end)
     const mediaReady = isMomentMediaReady(range.panelImages)
-    const actionDisabled = !canGenerateSingle || !!pending || anyPanelPending || !mediaReady
+    const momentPanelBusy = panelTarget
+      ? Boolean(
+          panelPending[panelSlotKey(panelTarget, "top")] ||
+            panelPending[panelSlotKey(panelTarget, "bottom")],
+        )
+      : anyPanelPending
+    const actionDisabled = !canGenerateSingle || !!pending || momentPanelBusy || !mediaReady
     const disabledTitle = !mediaReady
       ? isThreePanel
         ? st.needMomentPanelImages
         : st.need
-      : undefined
+      : !canGenerateSingle
+        ? singleDisabledReason
+        : undefined
 
     if (momentState.status === "generating") {
       return (
@@ -1147,7 +1158,7 @@ export function ReviewPanel({
                       </label>
                       {renderMoment && (
                         <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-border/50 bg-secondary/15 px-2.5 py-1.5">
-                          {renderMomentActions(candidateRange, momentState, `candidate-${index}`)}
+                          {renderMomentActions(candidateRange, momentState, `candidate-${index}`, { kind: "candidate", index })}
                         </div>
                       )}
                       {isTwoPanel && splitScreen && (
@@ -1341,7 +1352,7 @@ export function ReviewPanel({
                     <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-2 text-xs">
                       <span className="font-mono font-medium tabular-nums">{rangeLabel}</span>
                       <div className="flex flex-wrap items-center gap-1">
-                        {renderMoment && renderMomentActions(cuePayload, cueState, `cue-${index}`)}
+                        {renderMoment && renderMomentActions(cuePayload, cueState, `cue-${index}`, { kind: "cue", cueKey })}
                         <Button
                           type="button"
                           variant="ghost"

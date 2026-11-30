@@ -4,6 +4,7 @@ import { mkdtemp, rm, stat, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { Job as BullJob } from 'bullmq';
 import { validateSync } from 'class-validator';
 
 import {
@@ -37,18 +38,35 @@ const mediaResolver = new MediaResolverService(
 const url = 'https://www.youtube.com/watch?v=example';
 const userId = 'user-1';
 
-test('queue helpers: runSeq 1 uses raw jobId, runSeq >= 2 namespaces BullMQ ID and clip prefix', () => {
+test('queue helpers: runSeq 1 uses raw jobId, runSeq >= 2 namespaces BullMQ ID without colon and clip prefix', () => {
   assert.equal(bullJobIdForRun('job-abc', 1), 'job-abc');
-  assert.equal(bullJobIdForRun('job-abc', 2), 'job-abc:r2');
-  assert.equal(bullJobIdForRun('job-abc', 5), 'job-abc:r5');
+  assert.equal(bullJobIdForRun('job-abc', 2), 'job-abc_r2');
+  assert.equal(bullJobIdForRun('job-abc', 5), 'job-abc_r5');
+  // BullMQ rejects custom jobId containing ':'
+  assert.equal(bullJobIdForRun('job-abc', 2).includes(':'), false);
+  const validateOptions = (
+    BullJob.prototype as unknown as {
+      validateOptions: (this: { name: string; opts: { jobId?: string } }, d: { data: string }) => void;
+    }
+  ).validateOptions;
+  const run2Id = bullJobIdForRun('7232a878-e312-403e-ab57-2d022ce89fef', 2);
+  assert.doesNotThrow(() =>
+    validateOptions.call({ name: 'clip', opts: { jobId: run2Id } }, { data: '{}' }),
+  );
+  assert.throws(
+    () => validateOptions.call({ name: 'clip', opts: { jobId: '7232a878-e312-403e-ab57-2d022ce89fef:r2' } }, { data: '{}' }),
+    /Custom Id cannot contain :/,
+  );
 
   assert.equal(parseDbJobId('job-abc'), 'job-abc');
+  assert.equal(parseDbJobId('job-abc_r2'), 'job-abc');
+  assert.equal(parseDbJobId('job-abc_r12'), 'job-abc');
+  // Backward-compatible parsing for any legacy ':r<n>' identifiers
   assert.equal(parseDbJobId('job-abc:r2'), 'job-abc');
-  assert.equal(parseDbJobId('job-abc:r12'), 'job-abc');
 
   assert.equal(clipFilePrefixForRun(1), undefined);
   assert.equal(clipFilePrefixForRun(2), 'r2-');
-  assert.equal(cancelKey(bullJobIdForRun('job-abc', 2)), 'cancel:job-abc:r2');
+  assert.equal(cancelKey(bullJobIdForRun('job-abc', 2)), 'cancel:job-abc_r2');
 });
 
 test('UpdateJobDto validates existingClips and rejects unknown policy', () => {
@@ -87,7 +105,7 @@ test('JobsService.cancel transitions to done when >=1 active clip exists, cancel
       clips: [{ id: 'c1', filePath: 'job-1/r2-clip_01.mp4', deletedAt: null, publications: [] }],
       runSeq: 2,
       expectedStatus: 'done',
-      expectedCancelKey: 'cancel:job-1:r2',
+      expectedCancelKey: 'cancel:job-1_r2',
     },
   ]) {
     const cancelKeys: string[] = [];
@@ -271,8 +289,8 @@ test('JobsService.update edits same Job ID: bumps runSeq, supports replace vs ke
     assert.equal(keepRes.clips.length, 1);
     assert.deepEqual(deletedClipJobIds, []);
     assert.deepEqual(redisSet, ['cancel:job-1']);
-    assert.deepEqual(redisDel, ['cancel:job-1:r2']);
-    assert.equal(queuedCalls[0].opts.jobId, 'job-1:r2');
+    assert.deepEqual(redisDel, ['cancel:job-1_r2']);
+    assert.equal(queuedCalls[0].opts.jobId, 'job-1_r2');
     assert.equal(queuedCalls[0].data.clipFilePrefix, 'r2-');
     assert.equal((persistedUpdate as Record<string, unknown>).runSeq, 2);
     // File still exists on disk
@@ -296,8 +314,8 @@ test('JobsService.update edits same Job ID: bumps runSeq, supports replace vs ke
     assert.equal(replaceRes.status, 'queued');
     assert.equal(replaceRes.clips.length, 0);
     assert.deepEqual(deletedClipJobIds, ['job-1']);
-    assert.deepEqual(redisDel, ['cancel:job-1:r3']);
-    assert.equal(queuedCalls[0].opts.jobId, 'job-1:r3');
+    assert.deepEqual(redisDel, ['cancel:job-1_r3']);
+    assert.equal(queuedCalls[0].opts.jobId, 'job-1_r3');
     assert.equal(queuedCalls[0].data.clipFilePrefix, 'r3-');
     await assert.rejects(() => stat(oldClipFile));
   } finally {
@@ -387,7 +405,7 @@ test('QueueListener ignores stale runSeq and already-finished jobs, and maps edi
   assert.equal(createdClips.length, 0);
 
   // Active run 2 event -> accepted, clip saved under dbJobId ('job-1/r2-clip_01.mp4')
-  await listener.onProgress('job-1:r2', {
+  await listener.onProgress('job-1_r2', {
     stage: 'render',
     percent: 70,
     clip: { title: 'Fresh', start: 5, end: 20, file: 'r2-clip_01.mp4' },
@@ -400,8 +418,8 @@ test('QueueListener ignores stale runSeq and already-finished jobs, and maps edi
   // Already finished (done) job -> late events ignored
   updatedJobs.length = 0;
   dbJob = { ...dbJob, status: 'done' };
-  await listener.onProgress('job-1:r2', { stage: 'render', percent: 95 });
-  await listener.onFailed('job-1:r2', 'late failure');
+  await listener.onProgress('job-1_r2', { stage: 'render', percent: 95 });
+  await listener.onFailed('job-1_r2', 'late failure');
   assert.equal(updatedJobs.length, 0);
 });
 

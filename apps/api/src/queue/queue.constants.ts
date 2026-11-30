@@ -26,15 +26,18 @@ export function cancelKey(jobId: string): string {
 
 /**
  * ID BullMQ per siklus eksekusi job. Run pertama memakai UUID job langsung agar
- * kompatibel dengan job lama; run hasil edit memakai `<jobId>:r<runSeq>` agar
- * tidak bertabrakan di Redis dengan run sebelumnya yang mungkin masih aktif.
+ * kompatibel dengan job lama; run hasil edit memakai `<jobId>_r<runSeq>` agar
+ * tidak bertabrakan di Redis dengan run sebelumnya dan tetap valid di BullMQ
+ * (BullMQ menolak karakter `:` pada custom jobId).
  */
 export function bullJobIdForRun(jobId: string, runSeq: number = 1): string {
-  return runSeq <= 1 ? jobId : `${jobId}:r${runSeq}`;
+  return runSeq <= 1 ? jobId : `${jobId}_r${runSeq}`;
 }
 
-/** Ambil UUID job database dari BullMQ jobId (`<uuid>` atau `<uuid>:r<n>`). */
+/** Ambil UUID job database dari BullMQ jobId (`<uuid>` atau `<uuid>_r<n>`). */
 export function parseDbJobId(bullJobId: string): string {
+  const match = bullJobId.match(/^(.+?)(?:_r|:r)\d+$/);
+  if (match) return match[1];
   const sep = bullJobId.indexOf(':');
   return sep === -1 ? bullJobId : bullJobId.slice(0, sep);
 }

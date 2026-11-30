@@ -883,7 +883,9 @@ function Dashboard() {
       if (!variables.targetJobId) {
         setQueuedMoments([])
       }
-      setError(err.status === 401 ? t.error : (err.serverMessage || t.apiError))
+      const message = err.status === 401 ? t.error : (err.serverMessage || t.apiError)
+      setError(message)
+      toast.error(message)
     },
     onSettled: (_data, _error, variables) => {
       autoDispatchingRef.current = false
@@ -974,24 +976,28 @@ function Dashboard() {
     !createPreview.isPending &&
     !unrelatedActiveJob &&
     (!isDemo || (demoClipsAvailable ?? 0) > 0)
+  const reportMomentError = (message: string) => {
+    setError(message)
+    toast.error(message)
+  }
   const renderMoment = (range: RangePayload) => {
     if (isEditing || createPreview.isPending || unrelatedActiveJob) return
     setError("")
     if (isDemo && (demoClipsAvailable ?? 0) <= 0) {
-      setError(t.demoClipsExhausted)
+      reportMomentError(t.demoClipsExhausted)
       return
     }
     if (!Number.isFinite(range.start) || !Number.isFinite(range.end) || range.start < 0 || range.end <= range.start) {
-      setError(t.rangesInvalid)
+      reportMomentError(t.rangesInvalid)
       return
     }
     const invalidSource = sourceError(formValues.url, { ranges: [range] })
     if (invalidSource) {
-      setError(invalidSource)
+      reportMomentError(invalidSource)
       return
     }
     if (!Number.isInteger(formValues.duration) || formValues.duration < 15 || formValues.duration > maxTargetDurationSec) {
-      setError(isDemo ? t.demoDurationHint : t.durationInvalid)
+      reportMomentError(isDemo ? t.demoDurationHint : t.durationInvalid)
       return
     }
     const key = momentKey(range.start, range.end)
@@ -1046,6 +1052,15 @@ function Dashboard() {
   }
   const blockingProgress = Math.max(0, Math.min(100, Math.round(blockingJob?.progress ?? 0)))
   const blockingHint = blockingJob ? blockingJob.status === "queued" ? t.jobQueuedHint : t.jobRunningHint.replace("{stage}", blockingJob.stage ? t.stages[blockingJob.stage] : t.status.running).replace("{progress}", String(blockingProgress)) : ""
+  const singleDisabledReason = !canGenerateSingle
+    ? unrelatedActiveJob
+      ? blockingHint || t.jobQueuedHint
+      : isDemo && (demoClipsAvailable ?? 0) <= 0
+        ? t.demoClipsExhausted
+        : editJobId
+          ? t.editingJobBanner.replace("{id}", editJobId.slice(0, 8))
+          : undefined
+    : undefined
   const frameErrorMessages: Record<FrameErrorKind, string> = {
     busy: t.frameBusy,
     invalid: t.frameInvalid,
@@ -1257,6 +1272,7 @@ function Dashboard() {
             onRemoveQueuedMoment={(key) => setQueuedMoments((current) => removeQueuedMoment(current, key))}
             onClearQueue={() => setQueuedMoments([])}
             canGenerateSingle={canGenerateSingle}
+            singleDisabledReason={singleDisabledReason}
             queuedCount={queuedMoments.length}
             sessionClipsCount={reviewJobActiveClips.length}
             sessionJobId={reviewJobId}
