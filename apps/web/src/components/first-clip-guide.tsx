@@ -14,8 +14,15 @@ export function FirstClipGuide({ account }: { account: string }) {
   const trigger = useRef<HTMLButtonElement>(null)
   useEffect(() => {
     mounted.current = true
-    try { setOffer(!localStorage.getItem(key)) } catch { setOffer(true) }
-    return () => { mounted.current = false; active.current?.destroy() }
+    let dismissed = false
+    try { dismissed = Boolean(localStorage.getItem(key)) } catch { /* Storage is optional. */ }
+    setOffer(!dismissed)
+    const frame = requestAnimationFrame(() => {
+      if (!document.cookie.split('; ').includes(`first_clip_signup=${encodeURIComponent(account)}`)) return
+      document.cookie = 'first_clip_signup=; Path=/; Max-Age=0; SameSite=Lax'
+      if (!dismissed) void start()
+    })
+    return () => { cancelAnimationFrame(frame); mounted.current = false; active.current?.destroy() }
   }, [key])
 
   function remember(status: 'done' | 'skipped') {

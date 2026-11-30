@@ -162,7 +162,12 @@ export class AuthService {
       user.role === 'demo' && this.demo
         ? await this.demo.getQuota(user.id)
         : null;
+    this.markFirstWorkspaceVisit(res, user.id);
     return { user, demoQuota };
+  }
+
+  private markFirstWorkspaceVisit(res: Response, account: string) {
+    res.append('Set-Cookie', `first_clip_signup=${encodeURIComponent(account)}; Path=/; SameSite=Lax; Max-Age=86400${process.env.NODE_ENV === 'production' ? '; Secure' : ''}`);
   }
 
   async login(dto: LoginDto, res: Response) {
@@ -368,6 +373,7 @@ export class AuthService {
         utmCampaign: user.utmCampaign,
         contentType: user.contentType,
       });
+      this.markFirstWorkspaceVisit(res, user.id);
     }
 
     await this.issueSession(user.id, res);
