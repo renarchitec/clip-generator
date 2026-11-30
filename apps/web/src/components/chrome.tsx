@@ -1,7 +1,7 @@
 import { useId, useMemo, useState } from "react"
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { ArrowUpRight, Film, Globe, Library, ListVideo, LogOut, MessageSquare, PanelLeftClose, PanelLeftOpen, Settings, Shield } from "lucide-react"
+import { ArrowUpRight, Coffee, Film, Globe, Library, ListVideo, LogOut, MessageSquare, PanelLeftClose, PanelLeftOpen, Settings, Shield } from "lucide-react"
 import { api, trackUserEvent, type MeResponse, type User } from "@/lib/api"
 import { DESKTOP_DOWNLOAD_URL, WorkspaceUserContext } from "@/lib/demo-context"
 import { useLanguage, useT } from "@/lib/i18n"
@@ -79,6 +79,17 @@ export function Topbar({
           <h1 className="hidden truncate font-display text-sm font-medium tracking-[-.01em] text-foreground md:block">{pageTitle}</h1>
         </div>
         <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
+          <a
+            href="https://saweria.co/rizkyalfnsyh"
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label={t.supportClipLink}
+            title={t.supportClipLink}
+            className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-xl px-2 text-sidebar-foreground/75 transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:min-h-9 md:px-2.5"
+          >
+            <Coffee className="size-[17px] shrink-0" aria-hidden="true" />
+            <span className="hidden text-xs font-medium sm:inline">{t.supportClipLink}</span>
+          </a>
           {user && onOpenFeedback && (
             <button
               type="button"
