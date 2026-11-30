@@ -1,10 +1,12 @@
 import { useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react"
+import { SourcePlatformIcon } from "@/components/source-platform-icon"
 import { useT } from "@/lib/i18n"
-import type { SourceWatermarkConfig } from "@/lib/source-watermark"
+import type { SourceWatermarkConfig, SourceWatermarkPlatform } from "@/lib/source-watermark"
 
 type Props = {
   config: SourceWatermarkConfig
   text: string
+  platform?: SourceWatermarkPlatform | null
   isPlaceholder?: boolean
   frameWidthPx: number
   frameHeightPx: number
@@ -22,6 +24,7 @@ function clampFrac(value: number, min: number, max: number): number {
 export function SourceWatermarkOverlay({
   config,
   text,
+  platform = null,
   isPlaceholder = false,
   frameWidthPx,
   frameHeightPx,
@@ -39,8 +42,17 @@ export function SourceWatermarkOverlay({
   const scaleRatio = shortSide / 1080
   const fontPx = Math.max(7.5, config.fontSize * scaleRatio)
   const isPill = config.style !== "text_shadow"
+  const hasIcon = Boolean(platform)
   const padX = isPill ? Math.max(4, fontPx * 0.65) : Math.max(2, fontPx * 0.25)
+  const padLeft = isPill && hasIcon ? Math.max(3, padX * 0.78) : padX
   const padY = isPill ? Math.max(2, fontPx * 0.36) : Math.max(1.5, fontPx * 0.22)
+  const iconPx = Math.max(9, fontPx * 1.15)
+  const iconGap = Math.max(2.5, fontPx * 0.36)
+  const iconTone = config.style === "pill_light" ? "dark" : "light"
+  const iconShadow =
+    config.style === "text_shadow"
+      ? `drop-shadow(0 ${Math.max(1, fontPx * 0.08)}px ${Math.max(2, fontPx * 0.18)}px rgba(0, 0, 0, 0.85))`
+      : undefined
 
   const badgeStyle: CSSProperties =
     config.style === "pill_light"
@@ -49,7 +61,7 @@ export function SourceWatermarkOverlay({
           color: "#09090b",
           border: "1px solid rgba(9, 9, 11, 0.12)",
           borderRadius: 9999,
-          padding: `${padY}px ${padX}px`,
+          padding: `${padY}px ${padX}px ${padY}px ${padLeft}px`,
         }
       : config.style === "pill_dark"
         ? {
@@ -57,7 +69,7 @@ export function SourceWatermarkOverlay({
             color: "#ffffff",
             border: "1px solid rgba(255, 255, 255, 0.16)",
             borderRadius: 9999,
-            padding: `${padY}px ${padX}px`,
+            padding: `${padY}px ${padX}px ${padY}px ${padLeft}px`,
           }
         : {
             backgroundColor: "transparent",
@@ -169,17 +181,26 @@ export function SourceWatermarkOverlay({
         }}
       >
         <span
-          className={`block max-w-full truncate whitespace-nowrap font-bold leading-tight tracking-tight ${
+          className={`inline-flex max-w-full items-center whitespace-nowrap font-bold leading-tight tracking-tight ${
             isPlaceholder ? "italic" : ""
           }`}
           style={{
             ...badgeStyle,
+            gap: hasIcon ? `${iconGap}px` : undefined,
             fontFamily: '"Plus Jakarta Sans", sans-serif',
             fontSize: `${fontPx}px`,
             opacity: config.opacity,
           }}
         >
-          {text}
+          {platform && (
+            <SourcePlatformIcon
+              platform={platform}
+              tone={iconTone}
+              className="shrink-0"
+              style={{ width: `${iconPx}px`, height: `${iconPx}px`, filter: iconShadow }}
+            />
+          )}
+          <span className="min-w-0 truncate">{text}</span>
         </span>
       </button>
     </>

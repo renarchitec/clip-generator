@@ -7,7 +7,7 @@ import { WatermarkMedia } from "@/components/watermark-media"
 import type { AspectRatio } from "@/lib/api"
 import type { CaptionStyle } from "@/lib/caption-style"
 import { useT } from "@/lib/i18n"
-import type { SourceWatermarkConfig } from "@/lib/source-watermark"
+import type { SourceWatermarkConfig, SourceWatermarkPlatform } from "@/lib/source-watermark"
 import {
   clamp,
   clampWatermark,
@@ -48,6 +48,7 @@ type Props = {
   hookPreviewText?: string
   sourceWatermark?: SourceWatermarkConfig | null
   sourceWatermarkText?: string
+  sourceWatermarkPlatform?: SourceWatermarkPlatform | null
   sourceWatermarkPlaceholder?: boolean
   onSourceWatermarkChange?: (next: SourceWatermarkConfig) => void
 }
@@ -75,6 +76,7 @@ export function WatermarkOverlay({
   hookPreviewText = "",
   sourceWatermark = null,
   sourceWatermarkText = "",
+  sourceWatermarkPlatform = null,
   sourceWatermarkPlaceholder = false,
   onSourceWatermarkChange,
 }: Props) {
@@ -348,6 +350,7 @@ export function WatermarkOverlay({
           <SourceWatermarkOverlay
             config={sourceWatermark}
             text={sourceWatermarkText}
+            platform={sourceWatermarkPlatform}
             isPlaceholder={sourceWatermarkPlaceholder}
             frameWidthPx={frameWidthPx}
             frameHeightPx={frameHeightPx}

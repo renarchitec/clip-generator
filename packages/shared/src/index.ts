@@ -190,9 +190,24 @@ export const SOURCE_WATERMARK_STYLES = ['pill_dark', 'pill_light', 'text_shadow'
 export type SourceWatermarkStyle = (typeof SOURCE_WATERMARK_STYLES)[number];
 export const DEFAULT_SOURCE_WATERMARK_STYLE: SourceWatermarkStyle = 'pill_dark';
 
-export const SOURCE_WATERMARK_FORMATS = ['channel_url', 'channel_name', 'custom'] as const;
+export const SOURCE_WATERMARK_FORMATS = ['channel_name', 'channel_url', 'custom'] as const;
 export type SourceWatermarkFormat = (typeof SOURCE_WATERMARK_FORMATS)[number];
-export const DEFAULT_SOURCE_WATERMARK_FORMAT: SourceWatermarkFormat = 'channel_url';
+export const DEFAULT_SOURCE_WATERMARK_FORMAT: SourceWatermarkFormat = 'channel_name';
+
+export const SOURCE_WATERMARK_PLATFORMS = [
+  'youtube',
+  'tiktok',
+  'instagram',
+  'twitch',
+  'kick',
+  'x',
+  'facebook',
+] as const;
+export type SourceWatermarkPlatform = (typeof SOURCE_WATERMARK_PLATFORMS)[number];
+
+export const SOURCE_WATERMARK_ICONS = ['auto', 'none', ...SOURCE_WATERMARK_PLATFORMS] as const;
+export type SourceWatermarkIcon = (typeof SOURCE_WATERMARK_ICONS)[number];
+export const DEFAULT_SOURCE_WATERMARK_ICON: SourceWatermarkIcon = 'auto';
 
 export const SOURCE_WATERMARK_PREFIX_MAX = 24;
 export const SOURCE_WATERMARK_TEXT_MAX = 120;
@@ -202,17 +217,21 @@ export const DEFAULT_SOURCE_WATERMARK_FONT_SIZE = 28;
 export const SOURCE_WATERMARK_OPACITY_MIN = 0.2;
 export const SOURCE_WATERMARK_OPACITY_MAX = 1;
 export const DEFAULT_SOURCE_WATERMARK_OPACITY = 0.85;
-export const DEFAULT_SOURCE_WATERMARK_PREFIX = 'Source:';
+export const DEFAULT_SOURCE_WATERMARK_PREFIX = '';
 
 export interface SourceWatermarkConfig {
-  /** Label awalan opsional sebelum informasi sumber, mis. 'Source:', 'SC:', 'Credit:', atau ''. */
+  /** Label awalan opsional sebelum informasi sumber, mis. 'Source:', 'SC:', 'Credit:', atau '' (default). */
   prefix: string;
-  /** Jenis informasi yang ditampilkan: 'channel_url' (default), 'channel_name', atau 'custom'. */
+  /** Jenis informasi yang ditampilkan: 'channel_name' (default), 'channel_url', atau 'custom'. */
   format: SourceWatermarkFormat;
+  /** Ikon platform di depan nama sumber: 'auto' (deteksi dari URL), 'none', atau platform spesifik. */
+  icon?: SourceWatermarkIcon;
   /** Teks kustom saat format === 'custom'. */
   text?: string | null;
   /** Snapshot nilai sumber yang berhasil dideteksi dari URL job (tanpa prefix). */
   resolvedText?: string | null;
+  /** Snapshot platform yang berhasil dideteksi dari URL job (dipakai saat icon === 'auto'). */
+  resolvedPlatform?: SourceWatermarkPlatform | null;
   /** Titik tengah horizontal (0..1 dari lebar frame output). */
   x: number;
   /** Titik tengah vertikal (0..1 dari tinggi frame output). */
@@ -228,6 +247,7 @@ export interface SourceWatermarkConfig {
 export const DEFAULT_SOURCE_WATERMARK: SourceWatermarkConfig = {
   prefix: DEFAULT_SOURCE_WATERMARK_PREFIX,
   format: DEFAULT_SOURCE_WATERMARK_FORMAT,
+  icon: DEFAULT_SOURCE_WATERMARK_ICON,
   text: null,
   x: 0.5,
   y: 0.16,
@@ -242,6 +262,14 @@ export interface SourceChannelInfo {
   displayUrl: string | null;
   platform: string | null;
   title: string | null;
+}
+
+export function normalizeSourceWatermarkPlatform(raw: unknown): SourceWatermarkPlatform | null {
+  if (typeof raw !== 'string') return null;
+  const lowered = raw.trim().toLowerCase();
+  return (SOURCE_WATERMARK_PLATFORMS as readonly string[]).includes(lowered)
+    ? (lowered as SourceWatermarkPlatform)
+    : null;
 }
 
 function cleanSourceWatermarkText(raw: unknown, maxLen: number): string {
@@ -262,6 +290,10 @@ export function normalizeSourceWatermark(
     typeof value.format === 'string' && (SOURCE_WATERMARK_FORMATS as readonly string[]).includes(value.format)
       ? (value.format as SourceWatermarkFormat)
       : DEFAULT_SOURCE_WATERMARK_FORMAT;
+  const icon: SourceWatermarkIcon =
+    typeof value.icon === 'string' && (SOURCE_WATERMARK_ICONS as readonly string[]).includes(value.icon)
+      ? (value.icon as SourceWatermarkIcon)
+      : DEFAULT_SOURCE_WATERMARK_ICON;
   const style: SourceWatermarkStyle =
     typeof value.style === 'string' && (SOURCE_WATERMARK_STYLES as readonly string[]).includes(value.style)
       ? (value.style as SourceWatermarkStyle)
@@ -274,6 +306,9 @@ export function normalizeSourceWatermark(
   const resolvedText = options?.stripResolved
     ? null
     : cleanSourceWatermarkText(value.resolvedText, SOURCE_WATERMARK_TEXT_MAX) || null;
+  const resolvedPlatform = options?.stripResolved
+    ? null
+    : normalizeSourceWatermarkPlatform(value.resolvedPlatform);
   const clampNum = (v: unknown, min: number, max: number, fallback: number) =>
     typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
   const round4 = (n: number) => Math.round(n * 10000) / 10000;
@@ -300,8 +335,10 @@ export function normalizeSourceWatermark(
   return {
     prefix,
     format,
+    icon,
     text: format === 'custom' ? text : null,
     ...(resolvedText ? { resolvedText } : {}),
+    ...(resolvedPlatform ? { resolvedPlatform } : {}),
     x,
     y,
     fontSize,

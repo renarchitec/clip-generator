@@ -1,13 +1,136 @@
 use crate::models::{
-    SourceWatermark, SourceWatermarkFormat, SourceWatermarkStyle, SOURCE_WATERMARK_TEXT_MAX,
+    SourceWatermark, SourceWatermarkFormat, SourceWatermarkIcon, SourceWatermarkPlatform,
+    SourceWatermarkStyle, SOURCE_WATERMARK_TEXT_MAX,
 };
 use ab_glyph::{point, Font, FontRef, Glyph, PxScale, PxScaleFont, ScaleFont};
 use anyhow::{anyhow, Result};
-use image::{Rgba, RgbaImage};
+use image::{imageops::FilterType, Rgba, RgbaImage};
 use serde_json::Value;
 use std::path::Path;
 
 const FONT_JAKARTA: &[u8] = include_bytes!("../assets/PlusJakartaSans-Bold.ttf");
+const ICON_YOUTUBE: &[u8] = include_bytes!("../assets/icons/youtube.png");
+const ICON_TIKTOK_LIGHT: &[u8] = include_bytes!("../assets/icons/tiktok-light.png");
+const ICON_TIKTOK_DARK: &[u8] = include_bytes!("../assets/icons/tiktok-dark.png");
+const ICON_INSTAGRAM: &[u8] = include_bytes!("../assets/icons/instagram.png");
+const ICON_TWITCH: &[u8] = include_bytes!("../assets/icons/twitch.png");
+const ICON_KICK: &[u8] = include_bytes!("../assets/icons/kick.png");
+const ICON_X_LIGHT: &[u8] = include_bytes!("../assets/icons/x-light.png");
+const ICON_X_DARK: &[u8] = include_bytes!("../assets/icons/x-dark.png");
+const ICON_FACEBOOK: &[u8] = include_bytes!("../assets/icons/facebook.png");
+
+fn icon_png_bytes(platform: SourceWatermarkPlatform, style: SourceWatermarkStyle) -> &'static [u8] {
+    let dark_fg = style == SourceWatermarkStyle::PillLight;
+    match platform {
+        SourceWatermarkPlatform::Youtube => ICON_YOUTUBE,
+        SourceWatermarkPlatform::Tiktok => {
+            if dark_fg {
+                ICON_TIKTOK_DARK
+            } else {
+                ICON_TIKTOK_LIGHT
+            }
+        }
+        SourceWatermarkPlatform::Instagram => ICON_INSTAGRAM,
+        SourceWatermarkPlatform::Twitch => ICON_TWITCH,
+        SourceWatermarkPlatform::Kick => ICON_KICK,
+        SourceWatermarkPlatform::X => {
+            if dark_fg {
+                ICON_X_DARK
+            } else {
+                ICON_X_LIGHT
+            }
+        }
+        SourceWatermarkPlatform::Facebook => ICON_FACEBOOK,
+    }
+}
+
+/// Detect a supported platform purely from an HTTP(S) URL hostname.
+pub fn detect_platform_from_url(raw_url: &str) -> Option<SourceWatermarkPlatform> {
+    let trimmed = raw_url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let before_query = without_scheme
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(without_scheme);
+    let host_raw = before_query.split('/').next()?.trim().to_ascii_lowercase();
+    let host = host_raw
+        .strip_prefix("www.")
+        .or_else(|| host_raw.strip_prefix("m."))
+        .or_else(|| host_raw.strip_prefix("mobile."))
+        .unwrap_or(&host_raw);
+
+    if matches!(
+        host,
+        "youtube.com" | "youtu.be" | "music.youtube.com" | "youtube-nocookie.com"
+    ) {
+        Some(SourceWatermarkPlatform::Youtube)
+    } else if host == "tiktok.com" || host.ends_with(".tiktok.com") {
+        Some(SourceWatermarkPlatform::Tiktok)
+    } else if host == "instagram.com" {
+        Some(SourceWatermarkPlatform::Instagram)
+    } else if host == "twitch.tv" || host.ends_with(".twitch.tv") {
+        Some(SourceWatermarkPlatform::Twitch)
+    } else if host == "kick.com" {
+        Some(SourceWatermarkPlatform::Kick)
+    } else if host == "x.com" || host == "twitter.com" {
+        Some(SourceWatermarkPlatform::X)
+    } else if host == "facebook.com" || host == "fb.watch" {
+        Some(SourceWatermarkPlatform::Facebook)
+    } else {
+        None
+    }
+}
+
+/// Detect a supported platform from `yt-dlp --dump-single-json` metadata.
+pub fn detect_platform_from_ytdlp(meta: &Value) -> Option<SourceWatermarkPlatform> {
+    let extractor = meta["extractor_key"]
+        .as_str()
+        .or_else(|| meta["extractor"].as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if extractor.contains("youtube") {
+        return Some(SourceWatermarkPlatform::Youtube);
+    }
+    if extractor.contains("tiktok") {
+        return Some(SourceWatermarkPlatform::Tiktok);
+    }
+    if extractor.contains("instagram") {
+        return Some(SourceWatermarkPlatform::Instagram);
+    }
+    if extractor.contains("twitch") {
+        return Some(SourceWatermarkPlatform::Twitch);
+    }
+    if extractor.contains("kick") {
+        return Some(SourceWatermarkPlatform::Kick);
+    }
+    if extractor.contains("twitter") || extractor == "x" {
+        return Some(SourceWatermarkPlatform::X);
+    }
+    if extractor.contains("facebook") {
+        return Some(SourceWatermarkPlatform::Facebook);
+    }
+    ["uploader_url", "channel_url", "webpage_url"]
+        .into_iter()
+        .find_map(|k| meta[k].as_str().and_then(detect_platform_from_url))
+}
+
+/// Resolve the platform icon to paint alongside the source watermark label.
+pub fn resolve_platform(
+    sw: &SourceWatermark,
+    ytdlp_meta: Option<&Value>,
+    source_url: &str,
+) -> Option<SourceWatermarkPlatform> {
+    match sw.icon {
+        SourceWatermarkIcon::None => None,
+        SourceWatermarkIcon::Auto => sw
+            .resolved_platform
+            .or_else(|| ytdlp_meta.and_then(detect_platform_from_ytdlp))
+            .or_else(|| detect_platform_from_url(source_url)),
+        explicit => explicit.explicit_platform(),
+    }
+}
 
 fn clean_text(raw: &str, max_len: usize) -> Option<String> {
     let mut out = String::new();
@@ -381,10 +504,12 @@ fn rounded_rect_sdf(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32
     outside + inside - r
 }
 
-/// Render the source watermark badge into a transparent RGBA PNG with final opacity baked in.
+/// Render the source watermark badge (optional platform icon + text) into a transparent RGBA PNG
+/// with final opacity baked in.
 pub fn render_source_watermark_png(
     sw: &SourceWatermark,
     label: &str,
+    platform: Option<SourceWatermarkPlatform>,
     out_w: u32,
     out_h: u32,
     out_path: &Path,
@@ -399,21 +524,36 @@ pub fn render_source_watermark_png(
     let scale_ratio = (out_w.min(out_h) as f32 / 1080.0).max(0.25);
     let max_badge_w = (out_w as f32 * 0.90).max(120.0);
 
-    // Choose font pixel height; shrink gracefully if text is long so it stays on one line.
+    let icon_src = match platform {
+        Some(p) => Some(
+            image::load_from_memory_with_format(icon_png_bytes(p, sw.style), image::ImageFormat::Png)
+                .map_err(|e| anyhow!("invalid embedded platform icon: {e}"))?
+                .to_rgba8(),
+        ),
+        None => None,
+    };
+    let has_icon = icon_src.is_some();
+
+    // Choose font pixel height; shrink gracefully if icon + text is long so it stays on one line.
     let mut font_px = (sw.font_size as f32 * scale_ratio).max(12.0);
     let min_font_px = (16.0 * scale_ratio).max(11.0);
     let is_pill = sw.style != SourceWatermarkStyle::TextShadow;
 
-    let (fitted_text, scaled_font, pad_x, pad_y) = loop {
+    let (fitted_text, scaled_font, pad_left, pad_right, pad_y, icon_size, icon_gap) = loop {
         let sf = font_ref.as_scaled(PxScale::from(font_px));
         let pad_x = if is_pill { (font_px * 0.65).round() } else { (font_px * 0.25).round() };
+        let pad_left = if is_pill && has_icon { (pad_x * 0.78).round().max(4.0) } else { pad_x };
+        let pad_right = pad_x;
         let pad_y = if is_pill { (font_px * 0.36).round() } else { (font_px * 0.22).round() };
+        let icon_size = if has_icon { (font_px * 1.15).round().max(12.0) } else { 0.0 };
+        let icon_gap = if has_icon { (font_px * 0.36).round().max(4.0) } else { 0.0 };
+        let icon_span = icon_size + icon_gap;
         let (_, min_x, max_x, _, _) = layout_glyphs(&sf, label);
-        let total_w = (max_x - min_x) + pad_x * 2.0;
+        let total_w = icon_span + (max_x - min_x) + pad_left + pad_right;
         if total_w <= max_badge_w || font_px <= min_font_px {
-            let max_text_w = (max_badge_w - pad_x * 2.0).max(40.0);
+            let max_text_w = (max_badge_w - pad_left - pad_right - icon_span).max(40.0);
             let final_text = truncate_to_fit(&sf, label, max_text_w);
-            break (final_text, sf, pad_x, pad_y);
+            break (final_text, sf, pad_left, pad_right, pad_y, icon_size, icon_gap);
         }
         font_px = (font_px * 0.90).max(min_font_px);
     };
@@ -421,10 +561,13 @@ pub fn render_source_watermark_png(
     let (glyphs, min_x, max_x, min_y, max_y) = layout_glyphs(&scaled_font, &fitted_text);
     let text_w = (max_x - min_x).max(1.0);
     let text_h = (max_y - min_y).max(font_px * 0.75);
+    let icon_span = icon_size + icon_gap;
+    let content_w = icon_span + text_w;
+    let content_h = text_h.max(icon_size);
 
     let shadow_margin = if is_pill { 2.0 } else { (font_px * 0.18).ceil().max(4.0) };
-    let mut img_w = (text_w + pad_x * 2.0 + shadow_margin * 2.0).ceil() as u32;
-    let mut img_h = (text_h + pad_y * 2.0 + shadow_margin * 2.0).ceil() as u32;
+    let mut img_w = (content_w + pad_left + pad_right + shadow_margin * 2.0).ceil() as u32;
+    let mut img_h = (content_h + pad_y * 2.0 + shadow_margin * 2.0).ceil() as u32;
     if img_w % 2 == 1 {
         img_w += 1;
     }
@@ -463,13 +606,50 @@ pub fn render_source_watermark_png(
         }
     }
 
-    let origin_x = (img_w as f32 - text_w) / 2.0 - min_x;
+    let extra_w = (img_w as f32 - (content_w + pad_left + pad_right)).max(0.0);
+    let content_x0 = pad_left + extra_w / 2.0;
+    let origin_x = content_x0 + icon_span - min_x;
     let origin_y = (img_h as f32 - text_h) / 2.0 - min_y;
 
-    // Draw shadow first for TextShadow style
+    let resized_icon = icon_src.map(|src| {
+        let dim = (icon_size.round() as u32).max(12);
+        image::imageops::resize(&src, dim, dim, FilterType::Lanczos3)
+    });
+    let icon_x0 = content_x0.round() as i32;
+    let icon_y0 = ((img_h as f32 - icon_size) / 2.0).round() as i32;
+
+    // Draw shadow first for TextShadow style (both icon and text)
     if sw.style == SourceWatermarkStyle::TextShadow {
         let shadow_off = (font_px * 0.07).clamp(1.5, 4.0);
         let halo_r = (font_px * 0.06).round().clamp(1.0, 3.0) as i32;
+
+        if let Some(icon_img) = resized_icon.as_ref() {
+            let off_i = shadow_off.round() as i32;
+            for (ix, iy, ipx) in icon_img.enumerate_pixels() {
+                let cov = ipx[3] as f32 / 255.0;
+                if cov <= 0.02 {
+                    continue;
+                }
+                let base_x = icon_x0 + ix as i32 + off_i;
+                let base_y = icon_y0 + iy as i32 + off_i;
+                for oy in -halo_r..=halo_r {
+                    for ox in -halo_r..=halo_r {
+                        let dist = ((ox * ox + oy * oy) as f32).sqrt();
+                        if dist > halo_r as f32 + 0.5 {
+                            continue;
+                        }
+                        let sx = base_x + ox;
+                        let sy = base_y + oy;
+                        if sx >= 0 && sy >= 0 && (sx as u32) < img_w && (sy as u32) < img_h {
+                            let falloff = 1.0 - (dist / (halo_r as f32 + 1.0));
+                            let a = cov * falloff * 0.35;
+                            blend_over(img.get_pixel_mut(sx as u32, sy as u32), [0, 0, 0], a);
+                        }
+                    }
+                }
+            }
+        }
+
         for g in &glyphs {
             if let Some(outline) = scaled_font.outline_glyph(g.clone()) {
                 let b = outline.px_bounds();
@@ -497,6 +677,24 @@ pub fn render_source_watermark_png(
                         }
                     }
                 });
+            }
+        }
+    }
+
+    // Draw platform icon on the left
+    if let Some(icon_img) = resized_icon.as_ref() {
+        for (ix, iy, ipx) in icon_img.enumerate_pixels() {
+            if ipx[3] == 0 {
+                continue;
+            }
+            let px = icon_x0 + ix as i32;
+            let py = icon_y0 + iy as i32;
+            if px >= 0 && py >= 0 && (px as u32) < img_w && (py as u32) < img_h {
+                blend_over(
+                    img.get_pixel_mut(px as u32, py as u32),
+                    [ipx[0], ipx[1], ipx[2]],
+                    ipx[3] as f32 / 255.0,
+                );
             }
         }
     }
@@ -562,6 +760,18 @@ mod tests {
             parse_url_fallback("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
             (None, None)
         );
+        assert_eq!(
+            detect_platform_from_url("https://youtu.be/dQw4w9WgXcQ"),
+            Some(SourceWatermarkPlatform::Youtube)
+        );
+        assert_eq!(
+            detect_platform_from_url("https://vm.tiktok.com/ZM8xyz/"),
+            Some(SourceWatermarkPlatform::Tiktok)
+        );
+        assert_eq!(
+            detect_platform_from_url("https://kick.com/xqc"),
+            Some(SourceWatermarkPlatform::Kick)
+        );
     }
 
     #[test]
@@ -571,31 +781,47 @@ mod tests {
             "uploader_url": "https://www.youtube.com/@veritasium",
             "extractor_key": "Youtube"
         });
+        // Default format is ChannelName with empty prefix and Auto icon
         let sw = SourceWatermark::default();
         assert_eq!(
             resolve_display_text(&sw, Some(&meta), "https://youtu.be/abc").as_deref(),
+            Some("Veritasium")
+        );
+        assert_eq!(
+            resolve_platform(&sw, Some(&meta), "https://youtu.be/abc"),
+            Some(SourceWatermarkPlatform::Youtube)
+        );
+
+        let url_sw = SourceWatermark {
+            format: SourceWatermarkFormat::ChannelUrl,
+            prefix: "Source:".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_display_text(&url_sw, Some(&meta), "https://youtu.be/abc").as_deref(),
             Some("Source: youtube.com/@veritasium")
         );
 
-        let name_sw = SourceWatermark {
-            format: SourceWatermarkFormat::ChannelName,
-            prefix: "Credit:".into(),
+        let no_icon_sw = SourceWatermark {
+            icon: SourceWatermarkIcon::None,
             ..Default::default()
         };
-        assert_eq!(
-            resolve_display_text(&name_sw, Some(&meta), "https://youtu.be/abc").as_deref(),
-            Some("Credit: Veritasium")
-        );
+        assert_eq!(resolve_platform(&no_icon_sw, Some(&meta), "https://youtu.be/abc"), None);
 
-        let custom_sw = SourceWatermark {
+        let explicit_sw = SourceWatermark {
             format: SourceWatermarkFormat::Custom,
+            icon: SourceWatermarkIcon::Twitch,
             prefix: "".into(),
-            text: Some("dartclip.app".into()),
+            text: Some("shroud".into()),
             ..Default::default()
         };
         assert_eq!(
-            resolve_display_text(&custom_sw, None, "media://upload").as_deref(),
-            Some("dartclip.app")
+            resolve_display_text(&explicit_sw, None, "media://upload").as_deref(),
+            Some("shroud")
+        );
+        assert_eq!(
+            resolve_platform(&explicit_sw, None, "media://upload"),
+            Some(SourceWatermarkPlatform::Twitch)
         );
 
         // Upload without custom text or resolved text yields None
@@ -606,8 +832,18 @@ mod tests {
     }
 
     #[test]
-    fn renders_all_styles_as_valid_rgba_pngs_with_even_dimensions() {
+    fn renders_all_styles_and_platforms_as_valid_rgba_pngs_with_even_dimensions() {
         let dir = tempfile::tempdir().unwrap();
+        let platforms = [
+            None,
+            Some(SourceWatermarkPlatform::Youtube),
+            Some(SourceWatermarkPlatform::Tiktok),
+            Some(SourceWatermarkPlatform::Instagram),
+            Some(SourceWatermarkPlatform::Twitch),
+            Some(SourceWatermarkPlatform::Kick),
+            Some(SourceWatermarkPlatform::X),
+            Some(SourceWatermarkPlatform::Facebook),
+        ];
         for (i, style) in [
             SourceWatermarkStyle::PillDark,
             SourceWatermarkStyle::PillLight,
@@ -616,27 +852,30 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let sw = SourceWatermark {
-                style,
-                opacity: 0.85,
-                font_size: 28,
-                ..Default::default()
-            };
-            let out = dir.path().join(format!("sw_{i}.png"));
-            let (w, h) = render_source_watermark_png(
-                &sw,
-                "Source: youtube.com/@DartClipOfficialChannel",
-                1080,
-                1920,
-                &out,
-            )
-            .unwrap();
-            assert_eq!(w % 2, 0);
-            assert_eq!(h % 2, 0);
-            assert!(w <= 974);
-            let loaded = image::open(&out).unwrap().to_rgba8();
-            assert_eq!(loaded.dimensions(), (w, h));
-            assert!(loaded.pixels().any(|p| p[3] > 50));
+            for (j, platform) in platforms.iter().copied().enumerate() {
+                let sw = SourceWatermark {
+                    style,
+                    opacity: 0.85,
+                    font_size: 28,
+                    ..Default::default()
+                };
+                let out = dir.path().join(format!("sw_{i}_{j}.png"));
+                let (w, h) = render_source_watermark_png(
+                    &sw,
+                    "DartClip Official Channel",
+                    platform,
+                    1080,
+                    1920,
+                    &out,
+                )
+                .unwrap();
+                assert_eq!(w % 2, 0);
+                assert_eq!(h % 2, 0);
+                assert!(w <= 974);
+                let loaded = image::open(&out).unwrap().to_rgba8();
+                assert_eq!(loaded.dimensions(), (w, h));
+                assert!(loaded.pixels().any(|p| p[3] > 50));
+            }
         }
     }
 }

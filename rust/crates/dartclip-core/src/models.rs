@@ -669,8 +669,8 @@ tolerant!(Watermark, Watermark::from_value);
 #[serde(rename_all = "snake_case")]
 pub enum SourceWatermarkFormat {
     #[default]
-    ChannelUrl,
     ChannelName,
+    ChannelUrl,
     Custom,
 }
 
@@ -683,9 +683,90 @@ impl SourceWatermarkFormat {
             .to_ascii_lowercase()
             .as_str()
         {
-            "channel_name" => Self::ChannelName,
+            "channel_url" => Self::ChannelUrl,
             "custom" => Self::Custom,
-            _ => Self::ChannelUrl,
+            _ => Self::ChannelName,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceWatermarkPlatform {
+    Youtube,
+    Tiktok,
+    Instagram,
+    Twitch,
+    Kick,
+    X,
+    Facebook,
+}
+
+impl SourceWatermarkPlatform {
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "youtube" => Some(Self::Youtube),
+            "tiktok" => Some(Self::Tiktok),
+            "instagram" => Some(Self::Instagram),
+            "twitch" => Some(Self::Twitch),
+            "kick" => Some(Self::Kick),
+            "x" | "twitter" => Some(Self::X),
+            "facebook" => Some(Self::Facebook),
+            _ => None,
+        }
+    }
+
+    pub fn from_value(v: &Value) -> Option<Self> {
+        v.as_str().and_then(Self::from_str_opt)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceWatermarkIcon {
+    #[default]
+    Auto,
+    None,
+    Youtube,
+    Tiktok,
+    Instagram,
+    Twitch,
+    Kick,
+    X,
+    Facebook,
+}
+
+impl SourceWatermarkIcon {
+    pub fn from_value(v: &Value) -> Self {
+        match v
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "none" => Self::None,
+            "youtube" => Self::Youtube,
+            "tiktok" => Self::Tiktok,
+            "instagram" => Self::Instagram,
+            "twitch" => Self::Twitch,
+            "kick" => Self::Kick,
+            "x" | "twitter" => Self::X,
+            "facebook" => Self::Facebook,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn explicit_platform(self) -> Option<SourceWatermarkPlatform> {
+        match self {
+            Self::Auto | Self::None => None,
+            Self::Youtube => Some(SourceWatermarkPlatform::Youtube),
+            Self::Tiktok => Some(SourceWatermarkPlatform::Tiktok),
+            Self::Instagram => Some(SourceWatermarkPlatform::Instagram),
+            Self::Twitch => Some(SourceWatermarkPlatform::Twitch),
+            Self::Kick => Some(SourceWatermarkPlatform::Kick),
+            Self::X => Some(SourceWatermarkPlatform::X),
+            Self::Facebook => Some(SourceWatermarkPlatform::Facebook),
         }
     }
 }
@@ -741,10 +822,13 @@ fn clean_inline_text(raw: &str, max_len: usize) -> String {
 pub struct SourceWatermark {
     pub prefix: String,
     pub format: SourceWatermarkFormat,
+    pub icon: SourceWatermarkIcon,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_platform: Option<SourceWatermarkPlatform>,
     pub x: f64,
     pub y: f64,
     pub font_size: u32,
@@ -755,10 +839,12 @@ pub struct SourceWatermark {
 impl Default for SourceWatermark {
     fn default() -> Self {
         Self {
-            prefix: "Source:".into(),
-            format: SourceWatermarkFormat::ChannelUrl,
+            prefix: String::new(),
+            format: SourceWatermarkFormat::ChannelName,
+            icon: SourceWatermarkIcon::Auto,
             text: None,
             resolved_text: None,
+            resolved_platform: None,
             x: 0.5,
             y: 0.16,
             font_size: DEFAULT_SOURCE_WATERMARK_FONT_SIZE,
@@ -773,6 +859,7 @@ impl SourceWatermark {
         v.as_object()?;
         let d = Self::default();
         let format = SourceWatermarkFormat::from_value(&v["format"]);
+        let icon = SourceWatermarkIcon::from_value(&v["icon"]);
         let style = SourceWatermarkStyle::from_value(&v["style"]);
         let prefix = match v["prefix"].as_str() {
             Some(s) => clean_inline_text(s, SOURCE_WATERMARK_PREFIX_MAX),
@@ -790,6 +877,10 @@ impl SourceWatermark {
             .as_str()
             .map(|s| clean_inline_text(s, SOURCE_WATERMARK_TEXT_MAX))
             .filter(|s| !s.is_empty());
+        let resolved_platform = SourceWatermarkPlatform::from_value(first(
+            v,
+            &["resolvedPlatform", "resolved_platform"],
+        ));
         let x = number(&v["x"]).unwrap_or(d.x).clamp(0., 1.);
         let y = number(&v["y"]).unwrap_or(d.y).clamp(0., 1.);
         let font_size = (number(first(v, &["fontSize", "font_size"]))
@@ -802,8 +893,10 @@ impl SourceWatermark {
         Some(Self {
             prefix,
             format,
+            icon,
             text,
             resolved_text,
+            resolved_platform,
             x,
             y,
             font_size,

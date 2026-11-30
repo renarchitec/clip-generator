@@ -4,6 +4,7 @@
  */
 import {
   normalizeSourceWatermark,
+  normalizeSourceWatermarkPlatform,
   type SourceChannelInfo,
   type SourceWatermarkConfig,
 } from '@clipper/shared';
@@ -321,11 +322,17 @@ export async function resolveSourceWatermarkForJob(
   const normalized = normalizeSourceWatermark(raw, { stripResolved: true });
   if (!normalized) return null;
 
+  const hasHttpUrl = primarySourceKind === 'url' && /^https?:\/\//i.test(url.trim());
+
   if (normalized.format === 'custom') {
+    if (hasHttpUrl && normalized.icon === 'auto') {
+      const detectedPlatform = normalizeSourceWatermarkPlatform(parseSourceInfoFromUrl(url).platform);
+      return detectedPlatform ? { ...normalized, resolvedPlatform: detectedPlatform } : normalized;
+    }
     return normalized;
   }
 
-  if (primarySourceKind !== 'url' || !/^https?:\/\//i.test(url.trim())) {
+  if (!hasHttpUrl) {
     return normalized;
   }
 
@@ -334,6 +341,11 @@ export async function resolveSourceWatermarkForJob(
     normalized.format === 'channel_name'
       ? info.channelName ?? info.displayUrl
       : info.displayUrl ?? info.channelName;
+  const resolvedPlatform = normalizeSourceWatermarkPlatform(info.platform);
 
-  return resolvedValue ? { ...normalized, resolvedText: resolvedValue } : normalized;
+  return {
+    ...normalized,
+    ...(resolvedValue ? { resolvedText: resolvedValue } : {}),
+    ...(resolvedPlatform ? { resolvedPlatform } : {}),
+  };
 }

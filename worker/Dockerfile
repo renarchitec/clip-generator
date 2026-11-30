@@ -65,6 +65,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 # Kode milik root, read-only untuk user runtime.
 COPY worker/clipper/ /app/clipper/
+COPY worker/icons/ /app/icons/
 
 # Bind mount host /srv/storage/clips -> /data/clips (CLIPS_DIR).
 USER clipper:clipper

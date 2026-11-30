@@ -24,6 +24,8 @@ import type {
   JobMode,
   ReframeMode,
   SourceWatermarkFormat,
+  SourceWatermarkIcon,
+  SourceWatermarkPlatform,
   SourceWatermarkStyle,
   TranscriptSource,
 } from '@clipper/shared';
@@ -41,8 +43,10 @@ import {
   SOURCE_WATERMARK_FONT_SIZE_MAX,
   SOURCE_WATERMARK_FONT_SIZE_MIN,
   SOURCE_WATERMARK_FORMATS,
+  SOURCE_WATERMARK_ICONS,
   SOURCE_WATERMARK_OPACITY_MAX,
   SOURCE_WATERMARK_OPACITY_MIN,
+  SOURCE_WATERMARK_PLATFORMS,
   SOURCE_WATERMARK_PREFIX_MAX,
   SOURCE_WATERMARK_STYLES,
   SOURCE_WATERMARK_TEXT_MAX,
@@ -137,10 +141,16 @@ export class SourceWatermarkDto {
   format?: SourceWatermarkFormat;
 
   @IsOptional()
+  icon?: SourceWatermarkIcon;
+
+  @IsOptional()
   text?: string | null;
 
   @IsOptional()
   resolvedText?: string | null;
+
+  @IsOptional()
+  resolvedPlatform?: SourceWatermarkPlatform | null;
 
   @IsOptional()
   x?: number;
@@ -337,6 +347,17 @@ export function IsSourceWatermark(validationOptions?: ValidationOptions) {
             return false;
           }
           if (obj.format !== undefined && (typeof obj.format !== 'string' || !(SOURCE_WATERMARK_FORMATS as readonly string[]).includes(obj.format))) {
+            return false;
+          }
+          if (obj.icon !== undefined && (typeof obj.icon !== 'string' || !(SOURCE_WATERMARK_ICONS as readonly string[]).includes(obj.icon))) {
+            return false;
+          }
+          if (
+            obj.resolvedPlatform !== undefined &&
+            obj.resolvedPlatform !== null &&
+            (typeof obj.resolvedPlatform !== 'string' ||
+              !(SOURCE_WATERMARK_PLATFORMS as readonly string[]).includes(obj.resolvedPlatform))
+          ) {
             return false;
           }
           if (obj.text !== undefined && obj.text !== null && (typeof obj.text !== 'string' || obj.text.length > SOURCE_WATERMARK_TEXT_MAX)) {

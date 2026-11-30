@@ -354,7 +354,9 @@ class Watermark:
 
 OUTRO_MAX_PATH_CHARS = 512
 
-SOURCE_WATERMARK_FORMATS = ("channel_url", "channel_name", "custom")
+SOURCE_WATERMARK_FORMATS = ("channel_name", "channel_url", "custom")
+SOURCE_WATERMARK_PLATFORMS = ("youtube", "tiktok", "instagram", "twitch", "kick", "x", "facebook")
+SOURCE_WATERMARK_ICONS = ("auto", "none", *SOURCE_WATERMARK_PLATFORMS)
 SOURCE_WATERMARK_STYLES = ("pill_dark", "pill_light", "text_shadow")
 SOURCE_WATERMARK_PREFIX_MAX = 24
 SOURCE_WATERMARK_TEXT_MAX = 120
@@ -366,12 +368,14 @@ SOURCE_WATERMARK_OPACITY_MAX = 1.0
 
 @dataclass
 class SourceWatermark:
-    """Badge teks sumber channel/URL yang di-render ke PNG dan di-overlay ke klip."""
+    """Badge teks sumber channel/URL (+ ikon platform) yang di-render ke PNG dan di-overlay ke klip."""
 
-    prefix: str = "Source:"
-    format: str = "channel_url"
+    prefix: str = ""
+    format: str = "channel_name"
+    icon: str = "auto"
     text: Optional[str] = None
     resolved_text: Optional[str] = None
+    resolved_platform: Optional[str] = None
     x: float = 0.5
     y: float = 0.16
     font_size: int = 28
@@ -382,6 +386,7 @@ class SourceWatermark:
         payload: Dict[str, Any] = {
             "prefix": self.prefix,
             "format": self.format,
+            "icon": self.icon,
             "text": self.text if self.format == "custom" else None,
             "x": self.x,
             "y": self.y,
@@ -391,15 +396,20 @@ class SourceWatermark:
         }
         if self.resolved_text:
             payload["resolvedText"] = self.resolved_text
+        if self.resolved_platform:
+            payload["resolvedPlatform"] = self.resolved_platform
         return payload
 
     @classmethod
     def from_dict(cls, data: Any) -> Optional["SourceWatermark"]:
         if not isinstance(data, MappingABC):
             return None
-        fmt = str(data.get("format") or "channel_url").strip().lower()
+        fmt = str(data.get("format") or "channel_name").strip().lower()
         if fmt not in SOURCE_WATERMARK_FORMATS:
-            fmt = "channel_url"
+            fmt = "channel_name"
+        icon = str(data.get("icon") or "auto").strip().lower()
+        if icon not in SOURCE_WATERMARK_ICONS:
+            icon = "auto"
         style = str(data.get("style") or "pill_dark").strip().lower()
         if style not in SOURCE_WATERMARK_STYLES:
             style = "pill_dark"
@@ -407,7 +417,7 @@ class SourceWatermark:
         prefix = (
             _to_text(raw_prefix, SOURCE_WATERMARK_PREFIX_MAX) or ""
             if isinstance(raw_prefix, str)
-            else "Source:"
+            else ""
         )
         text = (
             _to_text(data.get("text"), SOURCE_WATERMARK_TEXT_MAX)
@@ -418,6 +428,12 @@ class SourceWatermark:
             _first(data, "resolvedText", "resolved_text"),
             SOURCE_WATERMARK_TEXT_MAX,
         )
+        raw_plat = _first(data, "resolvedPlatform", "resolved_platform")
+        resolved_platform: Optional[str] = None
+        if isinstance(raw_plat, str):
+            p = raw_plat.strip().lower()
+            if p in SOURCE_WATERMARK_PLATFORMS:
+                resolved_platform = p
         font_size = int(
             round(
                 _clamp(
@@ -430,8 +446,10 @@ class SourceWatermark:
         return cls(
             prefix=prefix,
             format=fmt,
+            icon=icon,
             text=text,
             resolved_text=resolved,
+            resolved_platform=resolved_platform,
             x=_clamp(_finite_float(data.get("x"), 0.5), 0.0, 1.0),
             y=_clamp(_finite_float(data.get("y"), 0.16), 0.0, 1.0),
             font_size=font_size,

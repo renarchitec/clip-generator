@@ -7,16 +7,19 @@ import {
   normalizeSourceWatermark,
   parseSourceUrlFallback,
   prepareSourceWatermarkPayload,
+  resolveSourceWatermarkPlatform,
   resolveSourceWatermarkPreviewText,
 } from "./source-watermark.ts"
 
-test("normalizeSourceWatermark clamps bounds and strips resolvedText when requested", () => {
+test("normalizeSourceWatermark clamps bounds and strips resolvedText/resolvedPlatform when requested", () => {
   const normalized = normalizeSourceWatermark(
     {
       prefix: "  Credit:  ",
       format: "channel_url",
+      icon: "tiktok",
       text: "ignored for non-custom",
       resolvedText: "youtube.com/@MrBeast",
+      resolvedPlatform: "youtube",
       x: 1.5,
       y: -0.2,
       fontSize: 99,
@@ -29,6 +32,7 @@ test("normalizeSourceWatermark clamps bounds and strips resolvedText when reques
   assert.deepEqual(normalized, {
     prefix: "Credit:",
     format: "channel_url",
+    icon: "tiktok",
     text: null,
     x: 1,
     y: 0,
@@ -36,6 +40,11 @@ test("normalizeSourceWatermark clamps bounds and strips resolvedText when reques
     opacity: 0.2,
     style: "pill_light",
   })
+
+  // Defaults to channel_name + auto icon + empty prefix
+  assert.equal(DEFAULT_SOURCE_WATERMARK.format, "channel_name")
+  assert.equal(DEFAULT_SOURCE_WATERMARK.icon, "auto")
+  assert.equal(DEFAULT_SOURCE_WATERMARK.prefix, "")
 })
 
 test("formatCleanChannelUrl strips scheme, www, and trailing slash", () => {
@@ -69,7 +78,7 @@ test("resolveSourceWatermarkPreviewText prioritizes API info, then URL fallback,
   const placeholder = {
     channelUrl: "youtube.com/@channel",
     channelName: "Channel Name",
-    custom: "youtube.com/@yourchannel",
+    custom: "Your Channel",
   }
 
   const fromApi = resolveSourceWatermarkPreviewText(
@@ -84,7 +93,7 @@ test("resolveSourceWatermarkPreviewText prioritizes API info, then URL fallback,
     "https://www.youtube.com/watch?v=abc",
     placeholder,
   )
-  assert.deepEqual(fromApi, { text: "Source: youtube.com/@Fireship", isPlaceholder: false })
+  assert.deepEqual(fromApi, { text: "Fireship", isPlaceholder: false, platform: "youtube" })
 
   const fromFallback = resolveSourceWatermarkPreviewText(
     DEFAULT_SOURCE_WATERMARK,
@@ -92,7 +101,7 @@ test("resolveSourceWatermarkPreviewText prioritizes API info, then URL fallback,
     "https://www.tiktok.com/@creator/video/99",
     placeholder,
   )
-  assert.deepEqual(fromFallback, { text: "Source: tiktok.com/@creator", isPlaceholder: false })
+  assert.deepEqual(fromFallback, { text: "@creator", isPlaceholder: false, platform: "tiktok" })
 
   const fromPlaceholder = resolveSourceWatermarkPreviewText(
     DEFAULT_SOURCE_WATERMARK,
@@ -100,18 +109,28 @@ test("resolveSourceWatermarkPreviewText prioritizes API info, then URL fallback,
     "https://www.youtube.com/watch?v=abc",
     placeholder,
   )
-  assert.deepEqual(fromPlaceholder, { text: "Source: youtube.com/@channel", isPlaceholder: true })
+  assert.deepEqual(fromPlaceholder, { text: "Channel Name", isPlaceholder: true, platform: "youtube" })
+
+  const noIcon = resolveSourceWatermarkPreviewText(
+    { ...DEFAULT_SOURCE_WATERMARK, icon: "none" },
+    undefined,
+    "https://www.youtube.com/watch?v=abc",
+    placeholder,
+  )
+  assert.deepEqual(noIcon, { text: "Channel Name", isPlaceholder: true, platform: null })
 
   const custom = resolveSourceWatermarkPreviewText(
-    { ...DEFAULT_SOURCE_WATERMARK, format: "custom", prefix: "SC:", text: "yt.be/custom" },
+    { ...DEFAULT_SOURCE_WATERMARK, format: "custom", icon: "twitch", prefix: "SC:", text: "shroud" },
     undefined,
     "",
     placeholder,
   )
-  assert.deepEqual(custom, { text: "SC: yt.be/custom", isPlaceholder: false })
+  assert.deepEqual(custom, { text: "SC: shroud", isPlaceholder: false, platform: "twitch" })
+
+  assert.equal(resolveSourceWatermarkPlatform({ icon: "auto" }, undefined, "https://kick.com/xqc"), "kick")
 })
 
-test("prepareSourceWatermarkPayload attaches resolvedText when available and omits it otherwise", () => {
+test("prepareSourceWatermarkPayload attaches resolvedText and resolvedPlatform when available", () => {
   const withInfo = prepareSourceWatermarkPayload(
     DEFAULT_SOURCE_WATERMARK,
     {
@@ -123,7 +142,8 @@ test("prepareSourceWatermarkPayload attaches resolvedText when available and omi
     },
     "https://www.youtube.com/watch?v=123",
   )
-  assert.equal(withInfo?.resolvedText, "youtube.com/@MrBeast")
+  assert.equal(withInfo?.resolvedText, "MrBeast")
+  assert.equal(withInfo?.resolvedPlatform, "youtube")
 
   const withoutInfo = prepareSourceWatermarkPayload(
     DEFAULT_SOURCE_WATERMARK,
@@ -131,6 +151,14 @@ test("prepareSourceWatermarkPayload attaches resolvedText when available and omi
     "https://www.youtube.com/watch?v=123",
   )
   assert.equal(withoutInfo?.resolvedText, undefined)
+  assert.equal(withoutInfo?.resolvedPlatform, "youtube")
+
+  const withNoneIcon = prepareSourceWatermarkPayload(
+    { ...DEFAULT_SOURCE_WATERMARK, icon: "none" },
+    undefined,
+    "https://www.youtube.com/watch?v=123",
+  )
+  assert.equal(withNoneIcon?.resolvedPlatform, undefined)
 
   assert.equal(
     formatSourceWatermarkText({ prefix: "Source:", format: "channel_url", resolvedText: "youtube.com/@MrBeast" }),

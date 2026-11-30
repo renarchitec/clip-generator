@@ -43,7 +43,9 @@ test('shared normalizeSourceWatermark and formatSourceWatermarkText handle defau
   const cfg = normalizeSourceWatermark({
     prefix: '  Source:  ',
     format: 'channel_url',
+    icon: 'youtube',
     resolvedText: 'youtube.com/@MrBeast',
+    resolvedPlatform: 'youtube',
     x: 2,
     y: -1,
     fontSize: 99,
@@ -53,8 +55,10 @@ test('shared normalizeSourceWatermark and formatSourceWatermarkText handle defau
   assert.deepEqual(cfg, {
     prefix: 'Source:',
     format: 'channel_url',
+    icon: 'youtube',
     text: null,
     resolvedText: 'youtube.com/@MrBeast',
+    resolvedPlatform: 'youtube',
     x: 1,
     y: 0,
     fontSize: 56,
@@ -65,6 +69,12 @@ test('shared normalizeSourceWatermark and formatSourceWatermarkText handle defau
 
   const stripped = normalizeSourceWatermark(cfg, { stripResolved: true });
   assert.equal(stripped?.resolvedText, undefined);
+  assert.equal(stripped?.resolvedPlatform, undefined);
+
+  // Defaults to channel_name + auto icon + empty prefix
+  assert.equal(DEFAULT_SOURCE_WATERMARK.format, 'channel_name');
+  assert.equal(DEFAULT_SOURCE_WATERMARK.icon, 'auto');
+  assert.equal(DEFAULT_SOURCE_WATERMARK.prefix, '');
 });
 
 test('CreateJobDto validates sourceWatermark and rejects invalid payloads', () => {
@@ -74,8 +84,8 @@ test('CreateJobDto validates sourceWatermark and rejects invalid payloads', () =
     undefined,
     null,
     { ...DEFAULT_SOURCE_WATERMARK },
-    { format: 'channel_name', prefix: 'Credit:', x: 0.2, y: 0.8, fontSize: 32, opacity: 0.9, style: 'text_shadow' },
-    { format: 'custom', prefix: '', text: 'youtube.com/@mychannel', x: 0.5, y: 0.16, fontSize: 24, opacity: 0.85, style: 'pill_dark' },
+    { format: 'channel_name', icon: 'youtube', prefix: 'Credit:', x: 0.2, y: 0.8, fontSize: 32, opacity: 0.9, style: 'text_shadow' },
+    { format: 'custom', icon: 'none', prefix: '', text: 'Fireship', x: 0.5, y: 0.16, fontSize: 24, opacity: 0.85, style: 'pill_dark' },
   ]) {
     const dto = Object.assign(new CreateJobDto(), base, sw === undefined ? {} : { sourceWatermark: sw });
     assert.deepEqual(validateSync(dto, { whitelist: true }), []);
@@ -83,6 +93,8 @@ test('CreateJobDto validates sourceWatermark and rejects invalid payloads', () =
 
   for (const bad of [
     { format: 'invalid_format' },
+    { format: 'channel_name', icon: 'myspace' },
+    { format: 'channel_name', resolvedPlatform: 'myspace' },
     { format: 'custom', text: '   ' },
     { format: 'channel_url', fontSize: 5 },
     { format: 'channel_url', fontSize: 200 },
@@ -157,25 +169,37 @@ test('resolveSourceWatermarkForJob resolves channel info, strips spoofed resolve
   }) as typeof fetch;
 
   const resolved = await resolveSourceWatermarkForJob(
-    { ...DEFAULT_SOURCE_WATERMARK, resolvedText: 'spoofed.example/evil' },
+    { ...DEFAULT_SOURCE_WATERMARK, resolvedText: 'spoofed.example/evil', resolvedPlatform: 'tiktok' },
     'https://www.youtube.com/watch?v=abcdefghijk',
     'url',
     okFetch,
   );
   assert.equal(fetchCount, 1);
-  assert.equal(resolved?.resolvedText, 'youtube.com/@veritasium');
+  assert.equal(resolved?.resolvedText, 'Veritasium');
+  assert.equal(resolved?.resolvedPlatform, 'youtube');
 
-  // Upload primary source skips fetch and strips resolvedText
+  const resolvedUrlFmt = await resolveSourceWatermarkForJob(
+    { ...DEFAULT_SOURCE_WATERMARK, format: 'channel_url' },
+    'https://www.youtube.com/watch?v=abcdefghijk',
+    'url',
+    okFetch,
+  );
+  assert.equal(resolvedUrlFmt?.resolvedText, 'youtube.com/@veritasium');
+  assert.equal(resolvedUrlFmt?.resolvedPlatform, 'youtube');
+
+  // Upload primary source skips fetch and strips resolvedText + resolvedPlatform
   const uploadResult = await resolveSourceWatermarkForJob(
-    { ...DEFAULT_SOURCE_WATERMARK, resolvedText: 'spoofed' },
+    { ...DEFAULT_SOURCE_WATERMARK, resolvedText: 'spoofed', resolvedPlatform: 'youtube' },
     'media://upload-1',
     'upload',
     okFetch,
   );
   assert.equal(fetchCount, 1);
   assert.equal(uploadResult?.resolvedText, undefined);
+  assert.equal(uploadResult?.resolvedPlatform, undefined);
 
-  // Failing oEmbed leaves resolvedText absent so worker falls back to yt-dlp metadata
+  // Failing oEmbed leaves resolvedText absent so worker falls back to yt-dlp metadata,
+  // while still capturing platform from the URL host
   clearSourceInfoCache();
   const failFetch = (async () => new Response(null, { status: 500 })) as typeof fetch;
   const unresolved = await resolveSourceWatermarkForJob(
@@ -185,25 +209,30 @@ test('resolveSourceWatermarkForJob resolves channel info, strips spoofed resolve
     failFetch,
   );
   assert.equal(unresolved?.resolvedText, undefined);
+  assert.equal(unresolved?.resolvedPlatform, 'youtube');
 });
 
-test('sanitizeTemplateSettings strips resolvedText from template sourceWatermark', () => {
+test('sanitizeTemplateSettings strips resolvedText and resolvedPlatform from template sourceWatermark', () => {
   const settings = sanitizeTemplateSettings({
     sourceWatermark: {
       ...DEFAULT_SOURCE_WATERMARK,
       prefix: 'Credit:',
-      format: 'channel_url',
-      resolvedText: 'youtube.com/@oldchannel',
+      format: 'channel_name',
+      icon: 'auto',
+      resolvedText: 'OldChannel',
+      resolvedPlatform: 'youtube',
       style: 'text_shadow',
     },
   });
   assert.deepEqual(settings.sourceWatermark, {
     ...DEFAULT_SOURCE_WATERMARK,
     prefix: 'Credit:',
-    format: 'channel_url',
+    format: 'channel_name',
+    icon: 'auto',
     style: 'text_shadow',
   });
   assert.equal('resolvedText' in (settings.sourceWatermark ?? {}), false);
+  assert.equal('resolvedPlatform' in (settings.sourceWatermark ?? {}), false);
 });
 
 test('JobsService persists, queues, retries, and emits sourceWatermark', async () => {
@@ -212,7 +241,8 @@ test('JobsService persists, queues, retries, and emits sourceWatermark', async (
   const customSw = {
     ...DEFAULT_SOURCE_WATERMARK,
     format: 'custom' as const,
-    text: 'youtube.com/@dartclip',
+    icon: 'youtube' as const,
+    text: 'DartClip Official',
   };
   const oldJob = {
     id: 'job-sw-1',

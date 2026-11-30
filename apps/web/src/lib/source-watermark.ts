@@ -2,9 +2,24 @@ export const SOURCE_WATERMARK_STYLES = ["pill_dark", "pill_light", "text_shadow"
 export type SourceWatermarkStyle = (typeof SOURCE_WATERMARK_STYLES)[number]
 export const DEFAULT_SOURCE_WATERMARK_STYLE: SourceWatermarkStyle = "pill_dark"
 
-export const SOURCE_WATERMARK_FORMATS = ["channel_url", "channel_name", "custom"] as const
+export const SOURCE_WATERMARK_FORMATS = ["channel_name", "channel_url", "custom"] as const
 export type SourceWatermarkFormat = (typeof SOURCE_WATERMARK_FORMATS)[number]
-export const DEFAULT_SOURCE_WATERMARK_FORMAT: SourceWatermarkFormat = "channel_url"
+export const DEFAULT_SOURCE_WATERMARK_FORMAT: SourceWatermarkFormat = "channel_name"
+
+export const SOURCE_WATERMARK_PLATFORMS = [
+  "youtube",
+  "tiktok",
+  "instagram",
+  "twitch",
+  "kick",
+  "x",
+  "facebook",
+] as const
+export type SourceWatermarkPlatform = (typeof SOURCE_WATERMARK_PLATFORMS)[number]
+
+export const SOURCE_WATERMARK_ICONS = ["auto", "none", ...SOURCE_WATERMARK_PLATFORMS] as const
+export type SourceWatermarkIcon = (typeof SOURCE_WATERMARK_ICONS)[number]
+export const DEFAULT_SOURCE_WATERMARK_ICON: SourceWatermarkIcon = "auto"
 
 export const SOURCE_WATERMARK_PREFIX_MAX = 24
 export const SOURCE_WATERMARK_TEXT_MAX = 120
@@ -14,13 +29,15 @@ export const DEFAULT_SOURCE_WATERMARK_FONT_SIZE = 28
 export const SOURCE_WATERMARK_OPACITY_MIN = 0.2
 export const SOURCE_WATERMARK_OPACITY_MAX = 1
 export const DEFAULT_SOURCE_WATERMARK_OPACITY = 0.85
-export const DEFAULT_SOURCE_WATERMARK_PREFIX = "Source:"
+export const DEFAULT_SOURCE_WATERMARK_PREFIX = ""
 
 export interface SourceWatermarkConfig {
   prefix: string
   format: SourceWatermarkFormat
+  icon?: SourceWatermarkIcon
   text?: string | null
   resolvedText?: string | null
+  resolvedPlatform?: SourceWatermarkPlatform | null
   x: number
   y: number
   fontSize: number
@@ -31,6 +48,7 @@ export interface SourceWatermarkConfig {
 export const DEFAULT_SOURCE_WATERMARK: SourceWatermarkConfig = {
   prefix: DEFAULT_SOURCE_WATERMARK_PREFIX,
   format: DEFAULT_SOURCE_WATERMARK_FORMAT,
+  icon: DEFAULT_SOURCE_WATERMARK_ICON,
   text: null,
   x: 0.5,
   y: 0.16,
@@ -45,6 +63,14 @@ export interface SourceChannelInfo {
   displayUrl: string | null
   platform: string | null
   title: string | null
+}
+
+export function normalizeSourceWatermarkPlatform(raw: unknown): SourceWatermarkPlatform | null {
+  if (typeof raw !== "string") return null
+  const lowered = raw.trim().toLowerCase()
+  return (SOURCE_WATERMARK_PLATFORMS as readonly string[]).includes(lowered)
+    ? (lowered as SourceWatermarkPlatform)
+    : null
 }
 
 function cleanText(raw: unknown, maxLen: number): string {
@@ -73,6 +99,10 @@ export function normalizeSourceWatermark(
     typeof value.format === "string" && (SOURCE_WATERMARK_FORMATS as readonly string[]).includes(value.format)
       ? (value.format as SourceWatermarkFormat)
       : DEFAULT_SOURCE_WATERMARK_FORMAT
+  const icon: SourceWatermarkIcon =
+    typeof value.icon === "string" && (SOURCE_WATERMARK_ICONS as readonly string[]).includes(value.icon)
+      ? (value.icon as SourceWatermarkIcon)
+      : DEFAULT_SOURCE_WATERMARK_ICON
   const style: SourceWatermarkStyle =
     typeof value.style === "string" && (SOURCE_WATERMARK_STYLES as readonly string[]).includes(value.style)
       ? (value.style as SourceWatermarkStyle)
@@ -85,12 +115,17 @@ export function normalizeSourceWatermark(
   const resolvedText = options?.stripResolved
     ? null
     : cleanText(value.resolvedText, SOURCE_WATERMARK_TEXT_MAX) || null
+  const resolvedPlatform = options?.stripResolved
+    ? null
+    : normalizeSourceWatermarkPlatform(value.resolvedPlatform)
 
   return {
     prefix,
     format,
+    icon,
     text: format === "custom" ? text : null,
     ...(resolvedText ? { resolvedText } : {}),
+    ...(resolvedPlatform ? { resolvedPlatform } : {}),
     x: round4(clampNum(value.x, 0, 1, DEFAULT_SOURCE_WATERMARK.x)),
     y: round4(clampNum(value.y, 0, 1, DEFAULT_SOURCE_WATERMARK.y)),
     fontSize: Math.round(
@@ -303,12 +338,30 @@ export function resolveSourceWatermarkBody(
   return format === "channel_name" ? channelName ?? displayUrl : displayUrl ?? channelName
 }
 
+export function resolveSourceWatermarkPlatform(
+  config: Pick<SourceWatermarkConfig, "icon" | "resolvedPlatform">,
+  info?: SourceChannelInfo | null,
+  sourceUrl?: string,
+): SourceWatermarkPlatform | null {
+  const icon = config.icon ?? DEFAULT_SOURCE_WATERMARK_ICON
+  if (icon === "none") return null
+  if (icon !== "auto") return icon
+  const fromConfig = normalizeSourceWatermarkPlatform(config.resolvedPlatform)
+  if (fromConfig) return fromConfig
+  const fromInfo = normalizeSourceWatermarkPlatform(info?.platform)
+  if (fromInfo) return fromInfo
+  if (sourceUrl) {
+    return normalizeSourceWatermarkPlatform(parseSourceUrlFallback(sourceUrl).platform)
+  }
+  return null
+}
+
 export function resolveSourceWatermarkPreviewText(
   config: SourceWatermarkConfig,
   info: SourceChannelInfo | null | undefined,
   sourceUrl: string,
   placeholder: { channelUrl: string; channelName: string; custom: string },
-): { text: string; isPlaceholder: boolean } {
+): { text: string; isPlaceholder: boolean; platform: SourceWatermarkPlatform | null } {
   const prefix = cleanText(config.prefix, SOURCE_WATERMARK_PREFIX_MAX)
   const combine = (body: string) => {
     const cleaned = cleanText(body, SOURCE_WATERMARK_TEXT_MAX)
@@ -318,18 +371,27 @@ export function resolveSourceWatermarkPreviewText(
     return `${prefix} ${cleaned}`
   }
 
+  const detectedPlatform = resolveSourceWatermarkPlatform(config, info, sourceUrl)
+  const previewPlatform = (isPlaceholder: boolean): SourceWatermarkPlatform | null => {
+    if (detectedPlatform) return detectedPlatform
+    if (isPlaceholder && (config.icon ?? DEFAULT_SOURCE_WATERMARK_ICON) === "auto") {
+      return "youtube"
+    }
+    return null
+  }
+
   if (config.format === "custom") {
     const customBody = cleanText(config.text, SOURCE_WATERMARK_TEXT_MAX)
-    if (customBody) return { text: combine(customBody), isPlaceholder: false }
-    return { text: combine(placeholder.custom), isPlaceholder: true }
+    if (customBody) return { text: combine(customBody), isPlaceholder: false, platform: detectedPlatform }
+    return { text: combine(placeholder.custom), isPlaceholder: true, platform: previewPlatform(true) }
   }
 
   const detected = resolveSourceWatermarkBody(config.format, info, sourceUrl)
   if (detected) {
-    return { text: combine(detected), isPlaceholder: false }
+    return { text: combine(detected), isPlaceholder: false, platform: detectedPlatform }
   }
   const fallbackLabel = config.format === "channel_name" ? placeholder.channelName : placeholder.channelUrl
-  return { text: combine(fallbackLabel), isPlaceholder: true }
+  return { text: combine(fallbackLabel), isPlaceholder: true, platform: previewPlatform(true) }
 }
 
 export function prepareSourceWatermarkPayload(
@@ -340,9 +402,17 @@ export function prepareSourceWatermarkPayload(
   if (!config) return null
   const normalized = normalizeSourceWatermark(config, { stripResolved: true })
   if (!normalized) return null
+  const detectedPlatform =
+    normalized.icon === "auto"
+      ? resolveSourceWatermarkPlatform({ icon: "auto" }, info, sourceUrl)
+      : null
   if (normalized.format === "custom") {
-    return normalized
+    return detectedPlatform ? { ...normalized, resolvedPlatform: detectedPlatform } : normalized
   }
   const resolved = resolveSourceWatermarkBody(normalized.format, info, sourceUrl)
-  return resolved ? { ...normalized, resolvedText: resolved } : normalized
+  return {
+    ...normalized,
+    ...(resolved ? { resolvedText: resolved } : {}),
+    ...(detectedPlatform ? { resolvedPlatform: detectedPlatform } : {}),
+  }
 }

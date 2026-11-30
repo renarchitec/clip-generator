@@ -87,12 +87,14 @@ import {
 import { formatFrameTime, FRAME_DEFAULT_SEC, useFramePreview, type FrameErrorKind } from "@/lib/frame-preview"
 import {
   DEFAULT_SOURCE_WATERMARK,
+  DEFAULT_SOURCE_WATERMARK_ICON,
   normalizeSourceWatermark,
   prepareSourceWatermarkPayload,
   resolveSourceWatermarkPreviewText,
   SOURCE_WATERMARK_FONT_SIZE_MAX,
   SOURCE_WATERMARK_FONT_SIZE_MIN,
   SOURCE_WATERMARK_FORMATS,
+  SOURCE_WATERMARK_ICONS,
   SOURCE_WATERMARK_OPACITY_MAX,
   SOURCE_WATERMARK_OPACITY_MIN,
   SOURCE_WATERMARK_PREFIX_MAX,
@@ -100,8 +102,11 @@ import {
   SOURCE_WATERMARK_TEXT_MAX,
   type SourceWatermarkConfig,
   type SourceWatermarkFormat,
+  type SourceWatermarkIcon,
+  type SourceWatermarkPlatform,
   type SourceWatermarkStyle,
 } from "@/lib/source-watermark"
+import { SourcePlatformIcon } from "@/components/source-platform-icon"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 
 export const Route = createFileRoute("/")({
@@ -283,7 +288,7 @@ function Dashboard() {
   })
   const activeSourceInfo = debouncedSourceUrl && debouncedSourceUrl === rawSourceUrl ? sourceInfoQuery.data : undefined
   const sourceWatermarkPreview = useMemo(() => {
-    if (!sourceWatermark) return { text: "", isPlaceholder: true }
+    if (!sourceWatermark) return { text: "", isPlaceholder: true, platform: null as SourceWatermarkPlatform | null }
     return resolveSourceWatermarkPreviewText(sourceWatermark, activeSourceInfo, rawSourceUrl, {
       channelUrl: t.sourceWatermarkPlaceholderUrl,
       channelName: t.sourceWatermarkPlaceholderName,
@@ -1690,6 +1695,7 @@ function Dashboard() {
                   hookPreviewText={effectiveHookPreviewText}
                   sourceWatermark={sourceWatermark}
                   sourceWatermarkText={sourceWatermarkPreview.text}
+                  sourceWatermarkPlatform={sourceWatermarkPreview.platform}
                   sourceWatermarkPlaceholder={sourceWatermarkPreview.isPlaceholder}
                   onSourceWatermarkChange={setSourceWatermark}
                   background={
@@ -2284,14 +2290,23 @@ function Dashboard() {
                        <LoaderCircle aria-hidden="true" className="size-3 animate-spin text-muted-foreground motion-reduce:animate-none" />
                      )}
                    </div>
-                   <p
-                     className={`mt-1 truncate font-mono text-xs ${
-                       sourceWatermarkPreview.isPlaceholder ? "italic text-muted-foreground" : "text-foreground"
-                     }`}
-                     title={sourceWatermarkPreview.text}
-                   >
-                     {sourceWatermarkPreview.text}
-                   </p>
+                   <div className="mt-1 flex items-center gap-1.5">
+                     {sourceWatermarkPreview.platform && (
+                       <SourcePlatformIcon
+                         platform={sourceWatermarkPreview.platform}
+                         tone="auto"
+                         className="size-4 shrink-0"
+                       />
+                     )}
+                     <p
+                       className={`min-w-0 truncate font-mono text-xs ${
+                         sourceWatermarkPreview.isPlaceholder ? "italic text-muted-foreground" : "text-foreground"
+                       }`}
+                       title={sourceWatermarkPreview.text}
+                     >
+                       {sourceWatermarkPreview.text}
+                     </p>
+                   </div>
                    {sourceWatermark.format !== "custom" && sourceWatermarkPreview.isPlaceholder && (
                      <p className="mt-1 text-[11px] leading-snug text-muted-foreground">
                        {sourceInfoQuery.isFetching ? t.sourceWatermarkDetecting : t.sourceWatermarkDetectFallback}
@@ -2328,22 +2343,35 @@ function Dashboard() {
                    </div>
 
                    <div className="space-y-1.5">
-                     <FieldLabel htmlFor="source-watermark-prefix" className="text-xs font-normal text-muted-foreground">
-                       {t.sourceWatermarkPrefix}
+                     <FieldLabel htmlFor="source-watermark-icon" className="text-xs font-normal text-muted-foreground">
+                       {t.sourceWatermarkIcon}
                      </FieldLabel>
-                     <Input
-                       id="source-watermark-prefix"
-                       type="text"
-                       maxLength={SOURCE_WATERMARK_PREFIX_MAX}
-                       placeholder={t.sourceWatermarkPrefixPlaceholder}
-                       value={sourceWatermark.prefix}
-                       onChange={(event) =>
-                         setSourceWatermark((current) =>
-                           current ? { ...current, prefix: event.target.value.slice(0, SOURCE_WATERMARK_PREFIX_MAX) } : current,
-                         )
-                       }
-                       className="h-9 rounded-md bg-background text-xs"
-                     />
+                     <Select
+                       value={sourceWatermark.icon ?? DEFAULT_SOURCE_WATERMARK_ICON}
+                       onValueChange={(value) => {
+                         if ((SOURCE_WATERMARK_ICONS as readonly string[]).includes(value)) {
+                           setSourceWatermark((current) =>
+                             current ? { ...current, icon: value as SourceWatermarkIcon } : current,
+                           )
+                         }
+                       }}
+                     >
+                       <SelectTrigger id="source-watermark-icon" className="h-9 w-full rounded-md bg-background text-xs">
+                         <SelectValue />
+                       </SelectTrigger>
+                       <SelectContent>
+                         {SOURCE_WATERMARK_ICONS.map((iconOpt) => (
+                           <SelectItem key={iconOpt} value={iconOpt}>
+                             <span className="inline-flex items-center gap-1.5">
+                               {iconOpt !== "auto" && iconOpt !== "none" && (
+                                 <SourcePlatformIcon platform={iconOpt} tone="auto" className="size-3.5 shrink-0" />
+                               )}
+                               <span>{t.sourceWatermarkIconOptions[iconOpt]}</span>
+                             </span>
+                           </SelectItem>
+                         ))}
+                       </SelectContent>
+                     </Select>
                    </div>
                  </div>
 
@@ -2371,6 +2399,25 @@ function Dashboard() {
                      )}
                    </div>
                  )}
+
+                 <div className="space-y-1.5">
+                   <FieldLabel htmlFor="source-watermark-prefix" className="text-xs font-normal text-muted-foreground">
+                     {t.sourceWatermarkPrefix}
+                   </FieldLabel>
+                   <Input
+                     id="source-watermark-prefix"
+                     type="text"
+                     maxLength={SOURCE_WATERMARK_PREFIX_MAX}
+                     placeholder={t.sourceWatermarkPrefixPlaceholder}
+                     value={sourceWatermark.prefix}
+                     onChange={(event) =>
+                       setSourceWatermark((current) =>
+                         current ? { ...current, prefix: event.target.value.slice(0, SOURCE_WATERMARK_PREFIX_MAX) } : current,
+                       )
+                     }
+                     className="h-9 rounded-md bg-background text-xs"
+                   />
+                 </div>
 
                  <div className="space-y-1.5">
                    <FieldLabel className="text-xs font-normal text-muted-foreground">{t.sourceWatermarkStyle}</FieldLabel>

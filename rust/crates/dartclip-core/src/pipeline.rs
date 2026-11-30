@@ -1951,9 +1951,12 @@ impl Pipeline {
             None
         };
         let label = source_watermark::resolve_display_text(sw, meta.as_ref(), &job.url)?;
+        let platform = source_watermark::resolve_platform(sw, meta.as_ref(), &job.url);
         let (out_w, out_h) = job.aspect_ratio.output_size();
         let png_path = work_dir.join("source_watermark.png");
-        match source_watermark::render_source_watermark_png(sw, &label, out_w, out_h, &png_path) {
+        match source_watermark::render_source_watermark_png(
+            sw, &label, platform, out_w, out_h, &png_path,
+        ) {
             Ok(_) => Some((sw.clone(), png_path)),
             Err(err) => {
                 eprintln!("warning: gagal merender source watermark PNG: {err}");

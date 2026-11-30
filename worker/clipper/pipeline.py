@@ -1621,12 +1621,13 @@ def _render_clip_sync(
         ):
             meta = sw_mod.fetch_ytdlp_metadata(job.url, _yt_dlp_base())
         label = sw_mod.resolve_display_text(sw, meta, job.url)
+        platform = sw_mod.resolve_platform(sw, meta, job.url)
         if label:
             try:
                 out_w, out_h = OUTPUT_SIZES.get(str(job.aspect_ratio), OUTPUT_SIZES["9:16"])
                 fd, tmp_src_wm_path = tempfile.mkstemp(prefix="srcwm-", suffix=".png")
                 os.close(fd)
-                sw_mod.render_source_watermark_png(sw, label, out_w, out_h, tmp_src_wm_path)
+                sw_mod.render_source_watermark_png(sw, label, out_w, out_h, tmp_src_wm_path, platform=platform)
                 extra["source_watermark"] = (sw, tmp_src_wm_path)
             except Exception as exc:
                 log.warning("gagal merender source watermark PNG: %s", exc)

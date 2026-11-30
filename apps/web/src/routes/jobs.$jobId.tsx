@@ -27,7 +27,8 @@ import { useWatermarkLibrary } from "@/components/watermark-manager"
 import { WatermarkMedia } from "@/components/watermark-media"
 import { useOutroLibrary } from "@/components/outro-manager"
 import { formatOutroDuration } from "@/lib/outro"
-import { formatSourceWatermarkText, normalizeSourceWatermark, parseSourceUrlFallback } from "@/lib/source-watermark"
+import { SourcePlatformIcon } from "@/components/source-platform-icon"
+import { formatSourceWatermarkText, normalizeSourceWatermark, parseSourceUrlFallback, resolveSourceWatermarkPlatform } from "@/lib/source-watermark"
 import { isVideoWatermark, normalizeJobWatermarks } from "@/lib/watermark"
 
 export const Route = createFileRoute("/jobs/$jobId")({
@@ -384,10 +385,14 @@ function JobDetail() {
                   const urlFallback = parseSourceUrlFallback(snapshot.url)
                   const fallbackBody = sw.format === "channel_name" ? (urlFallback.channelName ?? urlFallback.displayUrl) : (urlFallback.displayUrl ?? urlFallback.channelName)
                   const previewLabel = formatSourceWatermarkText(sw, fallbackBody) || t.sourceWatermarkDetectFallback
+                  const platform = resolveSourceWatermarkPlatform(sw, undefined, snapshot.url)
                   return <Field>
                     <FieldTitle>{t.sourceWatermark}</FieldTitle>
                     <div className="mt-2 space-y-1.5 rounded-md border border-border bg-muted/40 p-3">
-                      <p className="truncate font-mono text-xs font-medium text-foreground" title={previewLabel}>{previewLabel}</p>
+                      <div className="flex items-center gap-1.5">
+                        {platform && <SourcePlatformIcon platform={platform} tone="auto" className="size-4 shrink-0" />}
+                        <p className="min-w-0 truncate font-mono text-xs font-medium text-foreground" title={previewLabel}>{previewLabel}</p>
+                      </div>
                       <div className="flex flex-wrap items-center gap-1.5">
                         <Badge variant="secondary" className="h-4 px-1.5 text-[10px]">{t.sourceWatermarkFormatOptions[sw.format]}</Badge>
                         <Badge variant="outline" className="h-4 px-1.5 text-[10px]">{t.sourceWatermarkStyleOptions[sw.style]}</Badge>

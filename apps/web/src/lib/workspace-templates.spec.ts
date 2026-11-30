@@ -130,14 +130,16 @@ test("buildTemplateSummaryChips summarizes layout, mode, and active extras", () 
   ])
 })
 
-test("workspace templates strip sourceWatermark resolvedText and include source chip", () => {
+test("workspace templates strip sourceWatermark resolvedText/resolvedPlatform and include source chip", () => {
   const withResolved: WorkspaceTemplateSettings = {
     ...baseSettings,
     sourceWatermark: {
-      prefix: "Source:",
-      format: "channel_url",
+      prefix: "",
+      format: "channel_name",
+      icon: "auto",
       text: null,
-      resolvedText: "youtube.com/@OldChannel",
+      resolvedText: "OldChannel",
+      resolvedPlatform: "youtube",
       x: 0.5,
       y: 0.16,
       fontSize: 28,
@@ -148,8 +150,9 @@ test("workspace templates strip sourceWatermark resolvedText and include source 
   const withoutResolved: WorkspaceTemplateSettings = {
     ...baseSettings,
     sourceWatermark: {
-      prefix: "Source:",
-      format: "channel_url",
+      prefix: "",
+      format: "channel_name",
+      icon: "auto",
       text: null,
       x: 0.5,
       y: 0.16,
