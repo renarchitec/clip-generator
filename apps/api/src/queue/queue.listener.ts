@@ -21,6 +21,7 @@ import {
   QUEUE_EVENTS,
   QUEUE_NAME,
   bullJobIdForRun,
+  computePendingClipsCount,
   parseDbJobId,
 } from './queue.constants';
 
@@ -406,6 +407,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
             title: true,
             startSec: true,
             endSec: true,
+            filePath: true,
             caption: true,
             hashtags: true,
             platformCaptions: true,
@@ -451,7 +453,8 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
       progress: job.progress,
       message: job.message,
       error: job.error,
-      clips: job.clips.map(({ publications, ...clip }) => ({
+      pendingClipsCount: computePendingClipsCount(job),
+      clips: job.clips.map(({ publications, filePath: _filePath, ...clip }) => ({
         ...clip,
         platformCaptions: sanitizePlatformCaptions(clip.platformCaptions),
         publications: latestPerAccount(publications),

@@ -44,6 +44,41 @@ export function clipFilePrefixForRun(runSeq: number = 1): string | undefined {
   return runSeq <= 1 ? undefined : `r${runSeq}-`;
 }
 
+/** Cek apakah filePath klip berasal dari siklus eksekusi `runSeq` tertentu. */
+export function clipBelongsToRun(
+  filePath: string | null | undefined,
+  runSeq: number = 1,
+): boolean {
+  if (!filePath) return runSeq <= 1;
+  const base = filePath.split('/').pop() ?? filePath;
+  const prefix = clipFilePrefixForRun(runSeq);
+  if (!prefix) {
+    return !/^r\d+-/.test(base);
+  }
+  return base.startsWith(prefix);
+}
+
+/** Hitung sisa klip yang masih diproses pada run aktif saat ini. */
+export function computePendingClipsCount(job: {
+  status: string;
+  mode: string;
+  runSeq?: number;
+  clipCount?: number;
+  ranges?: unknown;
+  clips: ReadonlyArray<{ filePath?: string | null }>;
+}): number {
+  if (job.status !== 'queued' && job.status !== 'running') return 0;
+  const expected =
+    job.mode === 'manual' && Array.isArray(job.ranges) && job.ranges.length > 0
+      ? job.ranges.length
+      : (job.clipCount ?? 3);
+  const runSeq = job.runSeq ?? 1;
+  const producedInRun = job.clips.filter((clip) =>
+    clipBelongsToRun(clip.filePath, runSeq),
+  ).length;
+  return Math.max(0, expected - producedInRun);
+}
+
 /**
  * Antrean publikasi ke platform sosial; diproses oleh API (PublishProcessor).
  * Harus sama dengan PUBLISH_QUEUE_NAME di packages/shared/src/index.ts.

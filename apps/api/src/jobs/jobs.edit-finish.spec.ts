@@ -9,7 +9,9 @@ import { validateSync } from 'class-validator';
 import {
   bullJobIdForRun,
   cancelKey,
+  clipBelongsToRun,
   clipFilePrefixForRun,
+  computePendingClipsCount,
   parseDbJobId,
 } from '../queue/queue.constants.ts';
 import { loadSource } from '../testing/load-source.ts';
@@ -401,4 +403,78 @@ test('QueueListener ignores stale runSeq and already-finished jobs, and maps edi
   await listener.onProgress('job-1:r2', { stage: 'render', percent: 95 });
   await listener.onFailed('job-1:r2', 'late failure');
   assert.equal(updatedJobs.length, 0);
+});
+
+test('pendingClipsCount counts only clips belonging to current runSeq', () => {
+  assert.equal(clipBelongsToRun('job-1/clip_01.mp4', 1), true);
+  assert.equal(clipBelongsToRun('job-1/r2-clip_01.mp4', 1), false);
+  assert.equal(clipBelongsToRun('job-1/clip_01.mp4', 2), false);
+  assert.equal(clipBelongsToRun('job-1/r2-clip_01.mp4', 2), true);
+  assert.equal(clipBelongsToRun('job-1/r3-clip_01.mp4', 2), false);
+
+  // Run 1 queued with 1 manual range and no clips -> 1 pending
+  assert.equal(
+    computePendingClipsCount({
+      status: 'queued',
+      mode: 'manual',
+      runSeq: 1,
+      clipCount: 1,
+      ranges: [{ start: 10, end: 40 }],
+      clips: [],
+    }),
+    1,
+  );
+
+  // Run 2 appending 1 clip while run 1 clip is kept -> still 1 pending until r2- clip arrives
+  assert.equal(
+    computePendingClipsCount({
+      status: 'running',
+      mode: 'manual',
+      runSeq: 2,
+      clipCount: 1,
+      ranges: [{ start: 60, end: 90 }],
+      clips: [{ filePath: 'job-1/clip_01.mp4' }],
+    }),
+    1,
+  );
+
+  // Once r2- clip is saved during run 2 -> 0 pending
+  assert.equal(
+    computePendingClipsCount({
+      status: 'running',
+      mode: 'manual',
+      runSeq: 2,
+      clipCount: 1,
+      ranges: [{ start: 60, end: 90 }],
+      clips: [
+        { filePath: 'job-1/clip_01.mp4' },
+        { filePath: 'job-1/r2-clip_01.mp4' },
+      ],
+    }),
+    0,
+  );
+
+  // Terminal statuses always report 0 pending
+  assert.equal(
+    computePendingClipsCount({
+      status: 'done',
+      mode: 'manual',
+      runSeq: 2,
+      clipCount: 2,
+      ranges: [{ start: 10, end: 40 }, { start: 60, end: 90 }],
+      clips: [],
+    }),
+    0,
+  );
+  assert.equal(
+    computePendingClipsCount({
+      status: 'failed',
+      mode: 'manual',
+      runSeq: 2,
+      clipCount: 1,
+      ranges: [{ start: 60, end: 90 }],
+      clips: [{ filePath: 'job-1/clip_01.mp4' }],
+    }),
+    0,
+  );
 });

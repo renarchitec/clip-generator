@@ -46,6 +46,7 @@ import {
   bullJobIdForRun,
   cancelKey,
   clipFilePrefixForRun,
+  computePendingClipsCount,
   QUEUE_NAME,
 } from '../queue/queue.constants';
 import { CreateJobDto } from './dto/create-job.dto';
@@ -757,6 +758,7 @@ type JobWithClipPublications = Prisma.JobGetPayload<{
 function withPublicationSummaries(job: JobWithClipPublications) {
   return {
     ...job,
+    pendingClipsCount: computePendingClipsCount(job),
     clips: job.clips.map(({ publications, ...clip }) => ({
       ...clip,
       publications: latestPerAccount(publications),
@@ -797,6 +799,7 @@ function toSnapshot(job: JobWithClips | JobWithClipSummaries): JobSnapshot {
     progress: job.progress,
     message: job.message,
     error: job.error,
+    pendingClipsCount: computePendingClipsCount(job),
     clips: job.clips.map((clip) => ({
       id: clip.id,
       title: clip.title,

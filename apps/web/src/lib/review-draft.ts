@@ -23,6 +23,7 @@ export type ReviewDraft = import("./api").SourceSettings & {
   ranges: { start: string; end: string; title?: string; reason?: string; hookText?: string; splitTimeline?: import("./split-screen").SplitScreenSegment[]; panelImages?: import("./split-screen").ThreePanelImages }[]
   reviewFirst: boolean
   previewId: string | null
+  reviewJobId?: string | null
   selectedCandidates: number[]
   cueRanges: { start: number; end: number }[]
   selectedCueStart: number | null
@@ -55,6 +56,7 @@ export function loadReviewDraft(): ReviewDraft | null {
       captionLanguage: d.captionLanguage === "id" || d.captionLanguage === "en" ? d.captionLanguage : "auto",
       transcriptSource: d.transcriptSource === "youtube" || d.transcriptSource === "auto" || d.transcriptSource === "live_chat_stt" ? d.transcriptSource : "youtube",
       customHashtags: typeof d.customHashtags === "string" ? d.customHashtags.slice(0, 500) : "",
+      reviewJobId: typeof d.reviewJobId === "string" && d.reviewJobId.trim() ? d.reviewJobId : null,
       selectedCandidates: Array.isArray(d.selectedCandidates) ? d.selectedCandidates.filter((i) => Number.isInteger(i)) : [],
     }
   } catch {

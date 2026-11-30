@@ -32,7 +32,20 @@ import {
   type SplitScreenSegment,
   type ThreePanelImages,
 } from "@/lib/split-screen"
-import { Flame, ImageIcon, ListChecks, LoaderCircle, Plus, RotateCcw, Sparkles, X } from "lucide-react"
+import {
+  Check,
+  CircleAlert,
+  Clock,
+  Film,
+  Flame,
+  ImageIcon,
+  ListChecks,
+  LoaderCircle,
+  Plus,
+  RotateCcw,
+  Sparkles,
+  X,
+} from "lucide-react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -41,18 +54,11 @@ import {
   ResponsiveDialogContent,
   ResponsiveDialogTitle,
 } from "@/components/ui/responsive-dialog"
+import { momentKey, type MomentState, type ReviewMomentRange } from "@/lib/review-moments"
 import type { JobPreview } from "@/lib/api"
 import type { useT } from "@/lib/i18n"
 
-type ReviewRange = {
-  splitTimeline?: SplitScreenSegment[]
-  panelImages?: ThreePanelImages
-  start: number
-  end: number
-  title?: string
-  reason?: string
-  hookText?: string
-}
+type ReviewRange = ReviewMomentRange
 
 type ClipDialogState = {
   target:
@@ -99,6 +105,16 @@ type ReviewPanelProps = {
   setCueRanges: React.Dispatch<React.SetStateAction<{ start: number; end: number }[]>>
   createPending: boolean
   renderSelected: (ranges: ReviewRange[]) => void
+  renderMoment?: (range: ReviewRange) => void
+  getMomentState?: (moment: { start: number; end: number }) => MomentState
+  onRemoveQueuedMoment?: (key: string) => void
+  onClearQueue?: () => void
+  canGenerateSingle?: boolean
+  queuedCount?: number
+  sessionClipsCount?: number
+  sessionJobId?: string | null
+  sessionJobActive?: boolean
+  onViewResults?: () => void
   retry: () => void
   reviewRef: React.RefObject<HTMLDivElement | null>
   hasSource?: boolean
@@ -128,6 +144,16 @@ export function ReviewPanel({
   setCueRanges,
   createPending,
   renderSelected,
+  renderMoment,
+  getMomentState,
+  onRemoveQueuedMoment,
+  onClearQueue,
+  canGenerateSingle = true,
+  queuedCount = 0,
+  sessionClipsCount = 0,
+  sessionJobId = null,
+  sessionJobActive = false,
+  onViewResults,
   retry,
   reviewRef,
   hasSource = false,
@@ -679,6 +705,177 @@ export function ReviewPanel({
     ))
   }
 
+  const buildCandidateRange = (candidate: Candidate, index: number): ReviewRange => {
+    const tl = isTwoPanel ? timeline(candidate, index) : []
+    const panels = isThreePanel ? candidatePanels[index] : undefined
+    return {
+      ...(tl.length ? { splitTimeline: tl } : {}),
+      ...(panels && (panels.top || panels.bottom) ? { panelImages: panels } : {}),
+      start: candidate.start,
+      end: candidate.end,
+      title: candidate.title,
+      reason: candidate.reason,
+      ...(candidate.hookText ? { hookText: candidate.hookText } : {}),
+    }
+  }
+
+  const buildCueRange = (range: { start: number; end: number }): ReviewRange => {
+    const tl = isTwoPanel ? cueTimeline(range) : []
+    const panels = isThreePanel ? cuePanels[cueRangeKey(range)] : undefined
+    return {
+      ...(tl.length ? { splitTimeline: tl } : {}),
+      ...(panels && (panels.top || panels.bottom) ? { panelImages: panels } : {}),
+      start: range.start,
+      end: range.end,
+    }
+  }
+
+  const isMomentMediaReady = (panelImages?: ThreePanelImages) => {
+    if (isTwoPanel && !splitScreen?.clips.length) return false
+    if (
+      isThreePanel &&
+      splitScreen &&
+      !hasCompleteThreePanelImages(splitScreen, [{ panelImages }])
+    ) {
+      return false
+    }
+    return true
+  }
+
+  const renderMomentActions = (
+    range: ReviewRange,
+    momentState: MomentState,
+    testIdSuffix: string,
+  ) => {
+    if (!renderMoment) return null
+    const key = momentKey(range.start, range.end)
+    const mediaReady = isMomentMediaReady(range.panelImages)
+    const actionDisabled = !canGenerateSingle || !!pending || anyPanelPending || !mediaReady
+    const disabledTitle = !mediaReady
+      ? isThreePanel
+        ? st.needMomentPanelImages
+        : st.need
+      : undefined
+
+    if (momentState.status === "generating") {
+      return (
+        <Badge
+          variant="secondary"
+          data-testid={`moment-status-${testIdSuffix}`}
+          className="h-7 gap-1.5 border border-accent/40 bg-accent/15 px-2.5 text-xs font-medium text-foreground"
+        >
+          <LoaderCircle aria-hidden="true" className="size-3 animate-spin text-accent motion-reduce:animate-none" />
+          {t.momentGenerating}
+        </Badge>
+      )
+    }
+
+    if (momentState.status === "queued") {
+      return (
+        <div className="inline-flex items-center gap-1">
+          <Badge
+            variant="secondary"
+            data-testid={`moment-status-${testIdSuffix}`}
+            className="h-7 gap-1 px-2 text-xs font-medium tabular-nums"
+          >
+            <Clock aria-hidden="true" className="size-3 text-muted-foreground" />
+            {momentState.queuePosition
+              ? `${t.momentQueued} #${momentState.queuePosition}`
+              : t.momentQueued}
+          </Badge>
+          {onRemoveQueuedMoment && (
+            <Button
+              type="button"
+              size="icon-xs"
+              variant="ghost"
+              data-testid={`moment-dequeue-${testIdSuffix}`}
+              aria-label={t.removeFromQueue}
+              title={t.removeFromQueue}
+              onClick={() => onRemoveQueuedMoment(key)}
+              className="size-7 text-muted-foreground hover:text-destructive"
+            >
+              <X aria-hidden="true" className="size-3.5" />
+            </Button>
+          )}
+        </div>
+      )
+    }
+
+    if (momentState.status === "generated") {
+      return (
+        <div className="inline-flex flex-wrap items-center gap-1.5">
+          <Badge
+            variant="outline"
+            data-testid={`moment-status-${testIdSuffix}`}
+            className="h-7 gap-1 border-emerald-500/35 bg-emerald-500/10 px-2 text-xs font-medium text-emerald-700 dark:text-emerald-300"
+          >
+            <Check aria-hidden="true" className="size-3" />
+            {t.momentGenerated}
+          </Badge>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            data-testid={`moment-generate-${testIdSuffix}`}
+            disabled={actionDisabled}
+            title={disabledTitle}
+            onClick={() => renderMoment(range)}
+            className="h-8 gap-1 px-2.5 text-xs sm:h-7"
+          >
+            <RotateCcw aria-hidden="true" className="size-3" />
+            {t.regenerateMoment}
+          </Button>
+        </div>
+      )
+    }
+
+    if (momentState.status === "failed") {
+      return (
+        <div className="inline-flex flex-wrap items-center gap-1.5">
+          <Badge
+            variant="outline"
+            data-testid={`moment-status-${testIdSuffix}`}
+            className="h-7 gap-1 border-destructive/40 bg-destructive/10 px-2 text-xs font-medium text-destructive"
+          >
+            <CircleAlert aria-hidden="true" className="size-3" />
+            {t.momentFailed}
+          </Badge>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            data-testid={`moment-generate-${testIdSuffix}`}
+            disabled={actionDisabled}
+            title={disabledTitle}
+            onClick={() => renderMoment(range)}
+            className="h-8 gap-1 px-2.5 text-xs sm:h-7"
+          >
+            <RotateCcw aria-hidden="true" className="size-3" />
+            {t.retryMoment}
+          </Button>
+        </div>
+      )
+    }
+
+    return (
+      <Button
+        type="button"
+        size="sm"
+        variant="secondary"
+        data-testid={`moment-generate-${testIdSuffix}`}
+        disabled={actionDisabled}
+        title={disabledTitle}
+        onClick={() => renderMoment(range)}
+        className="h-8 gap-1.5 px-2.5 text-xs sm:h-7"
+      >
+        <Film aria-hidden="true" className="size-3" />
+        {t.generateClip}
+      </Button>
+    )
+  }
+
+  const showSessionBar = sessionClipsCount > 0 || queuedCount > 0 || sessionJobActive
+
   return (
     <div
       ref={reviewRef}
@@ -761,11 +958,64 @@ export function ReviewPanel({
                 variant="outline"
                 className="h-7 shrink-0 px-2.5 text-xs"
                 onClick={retry}
-                disabled={loading || !!pending || anyPanelPending}
+                disabled={loading || !!pending || anyPanelPending || sessionJobActive || queuedCount > 0}
               >
                 {t.reviewAgain}
               </Button>
             </div>
+            {showSessionBar && (
+              <div
+                role="status"
+                data-testid="review-session-bar"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-secondary/25 px-2.5 py-2 text-xs"
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {sessionJobActive ? (
+                    <LoaderCircle
+                      aria-hidden="true"
+                      className="size-3.5 shrink-0 animate-spin text-accent motion-reduce:animate-none"
+                    />
+                  ) : (
+                    <Check
+                      aria-hidden="true"
+                      className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400"
+                    />
+                  )}
+                  <span className="font-medium text-foreground tabular-nums">
+                    {t.reviewSessionClipsReady.replace("{count}", String(sessionClipsCount))}
+                  </span>
+                  {queuedCount > 0 && (
+                    <Badge variant="secondary" className="h-5 px-1.5 text-[11px] tabular-nums">
+                      {t.reviewSessionQueuedCount.replace("{count}", String(queuedCount))}
+                    </Badge>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-1">
+                  {queuedCount > 0 && onClearQueue && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={onClearQueue}
+                      className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+                    >
+                      {t.clearQueue}
+                    </Button>
+                  )}
+                  {sessionJobId && onViewResults && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={onViewResults}
+                      className="h-7 px-2 text-xs"
+                    >
+                      {t.viewResults}
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
             <div>
               <div className="mb-2 flex items-center justify-between gap-2">
                 <p className="text-xs font-medium text-muted-foreground">
@@ -794,8 +1044,7 @@ export function ReviewPanel({
                           : "border-zinc-500/30 bg-zinc-500/12 text-zinc-700 dark:text-zinc-300"
                   const scoreTooltip =
                     score !== null ? t.viralScoreTooltip.replace("{score}", String(score)) : undefined
-                  const prompt =
-                    checked && isTwoPanel ? discussionPrompt(candidate, cues) : null
+                  const prompt = isTwoPanel ? discussionPrompt(candidate, cues) : null
                   const image = isTwoPanel ? attached(candidate) : undefined
                   const segments = isTwoPanel ? timeline(candidate, index) : []
                   const target: ClipDialogState["target"] = {
@@ -804,9 +1053,22 @@ export function ReviewPanel({
                     duration,
                   }
                   const dialogTitle = `${candidate.title} (${formatMomentTime(candidate.start)}–${formatMomentTime(candidate.end)})`
+                  const candidateRange = buildCandidateRange(candidate, index)
+                  const momentState: MomentState = getMomentState
+                    ? getMomentState(candidate)
+                    : { status: "idle" }
 
                   return (
-                    <div className="overflow-hidden rounded-lg border border-border/80 bg-card" key={`${candidate.start}-${candidate.end}-${index}`}>
+                    <div
+                      className={`overflow-hidden rounded-lg border transition-colors ${
+                        checked
+                          ? "border-accent bg-accent/10"
+                          : momentState.status === "generating"
+                            ? "border-accent/60 bg-card"
+                            : "border-border/80 bg-card hover:border-border"
+                      }`}
+                      key={`${candidate.start}-${candidate.end}-${index}`}
+                    >
                       <label
                         className={`flex gap-2.5 p-2.5 transition-colors has-[:checked]:bg-accent/10 ${disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer hover:bg-secondary/35"}`}
                       >
@@ -850,6 +1112,11 @@ export function ReviewPanel({
                           </span>
                         </span>
                       </label>
+                      {renderMoment && (
+                        <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-border/50 bg-secondary/15 px-2.5 py-1.5">
+                          {renderMomentActions(candidateRange, momentState, `candidate-${index}`)}
+                        </div>
+                      )}
                       {isTwoPanel && splitScreen && (
                         <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 bg-card/40 px-3 py-2 text-xs">
                           {renderMomentClipChips(segments, target, dialogTitle)}
@@ -867,7 +1134,7 @@ export function ReviewPanel({
                               {st.reviewAddClip}
                             </Button>
                           )}
-                          {checked && !image && (
+                          {!image && (
                             <Button
                               type="button"
                               size="sm"
@@ -880,7 +1147,7 @@ export function ReviewPanel({
                               {pending === keyFor(candidate) ? st.working : st.clipImageGenerate}
                             </Button>
                           )}
-                          {checked && !image && !prompt && (
+                          {!image && !prompt && (
                             <span className="text-muted-foreground">{st.clipImageNoCues}</span>
                           )}
                           {clipsFull && (
@@ -1030,27 +1297,32 @@ export function ReviewPanel({
                   duration,
                 }
                 const rangeLabel = `${formatMomentTime(range.start)}–${formatMomentTime(range.end)}`
+                const cuePayload = buildCueRange(range)
+                const cueState: MomentState = getMomentState ? getMomentState(range) : { status: "idle" }
 
                 return (
                   <div
                     key={`cue-range-${cueKey}-${index}`}
                     className="overflow-hidden rounded-lg border border-border/70 bg-card"
                   >
-                    <div className="flex items-center justify-between gap-2 px-2.5 py-2 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-2 text-xs">
                       <span className="font-mono font-medium tabular-nums">{rangeLabel}</span>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-xs"
-                        aria-label={t.removeRange}
-                        title={t.removeRange}
-                        className="size-7 shrink-0 text-muted-foreground hover:text-destructive"
-                        onClick={() =>
-                          setCueRanges((current) => current.filter((_, item) => item !== index))
-                        }
-                      >
-                        <X aria-hidden="true" className="size-3.5" />
-                      </Button>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {renderMoment && renderMomentActions(cuePayload, cueState, `cue-${index}`)}
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label={t.removeRange}
+                          title={t.removeRange}
+                          className="size-7 shrink-0 text-muted-foreground hover:text-destructive"
+                          onClick={() =>
+                            setCueRanges((current) => current.filter((_, item) => item !== index))
+                          }
+                        >
+                          <X aria-hidden="true" className="size-3.5" />
+                        </Button>
+                      </div>
                     </div>
                     {isTwoPanel && splitScreen && (
                       <>
@@ -1117,31 +1389,9 @@ export function ReviewPanel({
               renderSelected([
                 ...selectedCandidates.flatMap((index) => {
                   const candidate = candidates[index]
-                  if (!candidate) return []
-                  const tl = isTwoPanel ? timeline(candidate, index) : []
-                  const panels = isThreePanel ? candidatePanels[index] : undefined
-                  return [
-                    {
-                      ...(tl.length ? { splitTimeline: tl } : {}),
-                      ...(panels && (panels.top || panels.bottom) ? { panelImages: panels } : {}),
-                      start: candidate.start,
-                      end: candidate.end,
-                      title: candidate.title,
-                      reason: candidate.reason,
-                      ...(candidate.hookText ? { hookText: candidate.hookText } : {}),
-                    },
-                  ]
+                  return candidate ? [buildCandidateRange(candidate, index)] : []
                 }),
-                ...cueRanges.map((range) => {
-                  const tl = isTwoPanel ? cueTimeline(range) : []
-                  const panels = isThreePanel ? cuePanels[cueRangeKey(range)] : undefined
-                  return {
-                    ...(tl.length ? { splitTimeline: tl } : {}),
-                    ...(panels && (panels.top || panels.bottom) ? { panelImages: panels } : {}),
-                    start: range.start,
-                    end: range.end,
-                  }
-                }),
+                ...cueRanges.map((range) => buildCueRange(range)),
               ])
             }
           >

@@ -1,0 +1,134 @@
+import assert from "node:assert/strict"
+import {
+  activeRunMomentKeys,
+  effectiveDemoClipsRemaining,
+  enqueueMoment,
+  failedRunMomentKeys,
+  findMatchingClip,
+  momentKey,
+  removeQueuedMoment,
+  resolveMomentState,
+} from "./review-moments.ts"
+
+// 1. Stable moment keys with 0.1s rounding
+assert.equal(momentKey(12.04, 58.06), "12-58.1")
+assert.equal(momentKey(12, 58.1), "12-58.1")
+
+// 2. Clip matching within tolerance, ignoring soft-deleted, preferring latest on tie
+const clips = [
+  { id: "c-deleted", startSec: 12, endSec: 58, deletedAt: "2026-11-30T00:00:00Z" },
+  { id: "c-old", startSec: 12.2, endSec: 57.9, deletedAt: null },
+  { id: "c-new", startSec: 12.2, endSec: 57.9, deletedAt: null },
+  { id: "c-far", startSec: 15, endSec: 65, deletedAt: null },
+]
+assert.equal(findMatchingClip({ start: 12, end: 58 }, clips)?.id, "c-new")
+assert.equal(findMatchingClip({ start: 100, end: 140 }, clips), undefined)
+
+// 3. Queue enqueue (dedupe + update in place) and remove
+const q1 = enqueueMoment([], { key: "10-40", range: { start: 10, end: 40, title: "A" } })
+const q2 = enqueueMoment(q1, { key: "50-90", range: { start: 50, end: 90, title: "B" } })
+const q3 = enqueueMoment(q2, { key: "10-40", range: { start: 10, end: 40, title: "A2" } })
+assert.equal(q3.length, 2)
+assert.equal(q3[0].range.title, "A2")
+assert.equal(q3[1].key, "50-90")
+const q4 = removeQueuedMoment(q3, "10-40")
+assert.deepEqual(
+  q4.map((item) => item.key),
+  ["50-90"],
+)
+
+// 4. Active and failed run moment keys
+const activeKeys = activeRunMomentKeys({
+  status: "running",
+  mode: "manual",
+  ranges: [{ start: 10, end: 40 }],
+})
+assert.equal(activeKeys.has("10-40"), true)
+assert.equal(activeRunMomentKeys({ status: "done", mode: "manual", ranges: [{ start: 10, end: 40 }] }).size, 0)
+
+const failedKeys = failedRunMomentKeys({
+  status: "failed",
+  mode: "manual",
+  ranges: [{ start: 50, end: 90 }],
+})
+assert.equal(failedKeys.has("50-90"), true)
+assert.equal(failedRunMomentKeys({ status: "done", mode: "manual", ranges: [{ start: 50, end: 90 }] }).size, 0)
+
+// 5. Status precedence: generating > queued > failed > generated > idle
+assert.equal(
+  resolveMomentState({
+    moment: { start: 12, end: 58 },
+    clips,
+    activeJobKeys: new Set(["12-58"]),
+    failedJobKeys: new Set(["12-58"]),
+    submittingKeys: new Set(),
+    queuedKeys: ["12-58"],
+  }).status,
+  "generating",
+)
+
+const queuedState = resolveMomentState({
+  moment: { start: 12, end: 58 },
+  clips,
+  activeJobKeys: new Set(),
+  failedJobKeys: new Set(),
+  submittingKeys: new Set(),
+  queuedKeys: ["5-20", "12-58"],
+})
+assert.equal(queuedState.status, "queued")
+assert.equal(queuedState.queuePosition, 2)
+
+const failedRegenerateState = resolveMomentState({
+  moment: { start: 12, end: 58 },
+  clips,
+  activeJobKeys: new Set(),
+  failedJobKeys: new Set(["12-58"]),
+  submittingKeys: new Set(),
+  queuedKeys: [],
+})
+assert.equal(failedRegenerateState.status, "failed")
+assert.equal(failedRegenerateState.clip?.id, "c-new")
+
+const generatedState = resolveMomentState({
+  moment: { start: 12, end: 58 },
+  clips,
+  activeJobKeys: new Set(),
+  failedJobKeys: new Set(),
+  submittingKeys: new Set(),
+  queuedKeys: [],
+})
+assert.equal(generatedState.status, "generated")
+assert.equal(generatedState.clip?.id, "c-new")
+
+assert.equal(
+  resolveMomentState({
+    moment: { start: 200, end: 240 },
+    clips,
+    activeJobKeys: new Set(),
+    failedJobKeys: new Set(),
+    submittingKeys: new Set(),
+    queuedKeys: [],
+  }).status,
+  "idle",
+)
+
+// 6. Demo quota accounting with active run + client queue
+assert.equal(effectiveDemoClipsRemaining(null, null, 2), null)
+assert.equal(
+  effectiveDemoClipsRemaining(
+    2,
+    { status: "running", mode: "manual", pendingClipsCount: 1, clips: [{ deletedAt: null }] },
+    1,
+  ),
+  0,
+)
+assert.equal(
+  effectiveDemoClipsRemaining(
+    3,
+    { status: "done", mode: "manual", pendingClipsCount: 0, clips: [] },
+    1,
+  ),
+  2,
+)
+
+console.log("review-moments self-check passed")

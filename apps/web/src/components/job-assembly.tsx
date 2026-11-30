@@ -22,7 +22,9 @@ export function JobAssembly({ job, t, layout = "grid" }: { job: JobSnapshot; t: 
   const progress = Math.max(0, Math.min(100, job.progress ?? 0))
   const clips = job.clips.filter((clip) => !clip.deletedAt)
   const expected = job.mode === "manual" && job.ranges?.length ? job.ranges.length : (job.clipCount ?? 3)
-  const remaining = Math.max(0, expected - clips.length)
+  const remaining = typeof job.pendingClipsCount === "number"
+    ? Math.max(0, job.pendingClipsCount)
+    : Math.max(0, expected - clips.length)
 
   return <div className="space-y-5">
     {running && <div className="rounded-lg border border-border bg-secondary/20 p-4">

@@ -39,6 +39,7 @@ export interface JobSnapshot {
   progress: number;
   message: string | null;
   error: string | null;
+  pendingClipsCount?: number;
   clips: ClipSnapshot[];
 }
 

@@ -36,10 +36,22 @@ import { LlmStatus } from "@/components/llm-status"
 import { sourceLabel } from "@/lib/format"
 import { getVideoEmbed } from "@/lib/embed"
 import { JobAssembly } from "@/components/job-assembly"
+import { ClipCard } from "@/components/clip-card"
+import { ClipCardCarousel } from "@/components/clip-card-carousel"
 import { BatchScheduleDialog } from "@/components/batch-schedule-dialog"
 import { useSaveWatermarkDefault, useWatermarkDefault, WatermarkManager, watermarkKey } from "@/components/watermark-manager"
 import { WatermarkMedia } from "@/components/watermark-media"
 import { ReviewPanel } from "@/components/review-panel"
+import {
+  activeRunMomentKeys,
+  effectiveDemoClipsRemaining,
+  enqueueMoment,
+  failedRunMomentKeys,
+  momentKey,
+  removeQueuedMoment,
+  resolveMomentState,
+  type QueuedMoment,
+} from "@/lib/review-moments"
 import { WatermarkOverlay } from "@/components/watermark-overlay"
 import { BriefHistoryMenu, briefHistoryKey } from "@/components/brief-history-menu"
 import { WorkspaceTemplatesMenu, useWorkspaceTemplates } from "@/components/workspace-templates"
@@ -91,6 +103,11 @@ type JobInput = import("@/lib/api").SourceSettings & { url: string; mode: "auto"
 
 const REVIEW_MAX_SELECTABLE = 10
 const SOURCE_PRESET_SECS = [600, 1200, 1800, 3600, 5400, 7200]
+
+function formatClipTimecode(seconds: number) {
+  const safe = Math.max(0, Math.floor(seconds))
+  return `${String(Math.floor(safe / 60)).padStart(2, "0")}:${String(safe % 60).padStart(2, "0")}`
+}
 
 const transcriptSourceIcons: Record<TranscriptSource, typeof Subtitles> = {
   youtube: Subtitles,
@@ -160,6 +177,11 @@ function Dashboard() {
   const [reviewFirstState, setReviewFirst] = useState(draft?.reviewFirst ?? true)
   const reviewFirst = isDemo ? true : reviewFirstState
   const [previewId, setPreviewId] = useState<string | null>(draft?.previewId ?? null)
+  const [reviewJobId, setReviewJobId] = useState<string | null>(draft?.reviewJobId ?? null)
+  const [queuedMoments, setQueuedMoments] = useState<QueuedMoment<RangePayload>[]>([])
+  const [submittingMomentKeys, setSubmittingMomentKeys] = useState<string[]>([])
+  const autoDispatchingRef = useRef(false)
+  const resultsJobRef = useRef<HTMLDivElement>(null)
   const [previewExpired, setPreviewExpired] = useState(false)
   const [selectedCandidates, setSelectedCandidates] = useState<number[]>(draft?.selectedCandidates ?? [])
   const [selectedCueStart, setSelectedCueStart] = useState<number | null>(draft?.selectedCueStart ?? null)
@@ -226,7 +248,23 @@ function Dashboard() {
     : Number.isInteger(formValues.clipCount)
       ? Math.max(1, Math.min(10, formValues.clipCount))
       : 3
-  const maxSelectable = isDemo ? Math.min(baseMaxSelectable, demoRemainingClips ?? 3) : baseMaxSelectable
+  const reviewJob = useQuery({
+    queryKey: ["jobs", reviewJobId],
+    queryFn: () => api<JobSnapshot>(`/jobs/${reviewJobId}`),
+    enabled: !!reviewJobId,
+    refetchInterval: (query) => query.state.data && ["done", "failed", "cancelled"].includes(query.state.data.status) ? false : 3000,
+    retry: (failureCount, err) => {
+      if ((err as Error & { status?: number }).status === 404) return false
+      return failureCount < 3
+    },
+  })
+  const reviewJobData = reviewJob.data?.id === reviewJobId ? reviewJob.data : undefined
+  const reviewJobActiveClips = useMemo(
+    () => reviewJobData?.clips.filter((clip) => !clip.deletedAt) ?? [],
+    [reviewJobData],
+  )
+  const demoClipsAvailable = effectiveDemoClipsRemaining(demoRemainingClips, reviewJobData, queuedMoments.length)
+  const maxSelectable = isDemo ? Math.min(baseMaxSelectable, demoClipsAvailable ?? 3) : baseMaxSelectable
   const reviewRef = useRef<HTMLDivElement>(null)
   const preview = useQuery({
     queryKey: ["previews", previewId],
@@ -574,6 +612,9 @@ function Dashboard() {
     setReviewFirst(next.reviewFirst)
     if (!next.reviewFirst) {
       setPreviewId(null)
+      setReviewJobId(null)
+      setQueuedMoments([])
+      setSubmittingMomentKeys([])
       setPreviewExpired(false)
       initializedPreview.current = null
       clearReviewDraft()
@@ -633,8 +674,25 @@ function Dashboard() {
     if (preview.error && (preview.error as Error & { status?: number }).status === 404) {
       setPreviewExpired(true)
       setPreviewId(null)
+      setReviewJobId(null)
+      setQueuedMoments([])
+      setSubmittingMomentKeys([])
     }
   }, [preview.error])
+  useEffect(() => {
+    if (reviewJob.error && (reviewJob.error as Error & { status?: number }).status === 404) {
+      setReviewJobId(null)
+      setQueuedMoments([])
+    }
+  }, [reviewJob.error])
+  useEffect(() => {
+    if (reviewJobData?.status === "cancelled") {
+      setQueuedMoments((current) => (current.length ? [] : current))
+    }
+    if (isDemo && reviewJobData?.status === "done") {
+      void client.invalidateQueries({ queryKey: ["auth", "me"] })
+    }
+  }, [reviewJobData?.status, isDemo, client])
   useEffect(() => {
     if (!reviewFirst || editJobId) return
     saveReviewDraft({ primarySource,splitScreen,
@@ -658,12 +716,13 @@ function Dashboard() {
       ranges: formValues.ranges,
       reviewFirst,
       previewId,
+      reviewJobId,
       selectedCandidates,
       cueRanges,
       selectedCueStart,
       selectedCueEnd,
     })
-  }, [hookTemplate,primarySource,splitScreen,formValues.url, formValues.customMinutes, formValues.clipCount, formValues.duration, formValues.ranges, mode, reframe, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, maxSourceChoice, description, captionLanguage, transcriptSource, captionStyle, customHashtagsInput, reviewFirst, previewId, selectedCandidates, cueRanges, selectedCueStart, selectedCueEnd])
+  }, [hookTemplate,primarySource,splitScreen,formValues.url, formValues.customMinutes, formValues.clipCount, formValues.duration, formValues.ranges, mode, reframe, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, maxSourceChoice, description, captionLanguage, transcriptSource, captionStyle, customHashtagsInput, reviewFirst, previewId, reviewJobId, selectedCandidates, cueRanges, selectedCueStart, selectedCueEnd])
   const hasTerminalJob = jobs.data?.some((job) => ["done", "failed", "cancelled"].includes(job.status)) ?? false
   const activeJobs = jobs.data?.filter((job) => ["queued", "running"].includes(job.status)) ?? []
   const failedJobs = jobs.data?.filter((job) => job.status === "failed").slice(0, 2) ?? []
@@ -672,6 +731,9 @@ function Dashboard() {
     mutationFn: (body: import("@/lib/api").SourceSettings & { url: string; description?: string; clipCount?: number; targetDurationSec?: number; maxSourceSec?: number | null; transcriptSource?: TranscriptSource }) => api<{ id: string }>("/previews", { method: "POST", body: JSON.stringify(body) }),
     onSuccess: ({ id }) => {
       setPreviewExpired(false)
+      setReviewJobId(null)
+      setQueuedMoments([])
+      setSubmittingMomentKeys([])
       setSelectedCandidates([])
       setCueRanges([])
       setSelectedCueStart(null)
@@ -744,6 +806,91 @@ function Dashboard() {
       setError(err.status === 401 ? t.error : (err.serverMessage || t.apiError))
     },
   })
+  const buildManualJobInput = (ranges: RangePayload[]): JobInput => ({
+    ...sourceSettings,
+    url: formValues.url.trim(),
+    mode: "manual",
+    ranges,
+    clipCount: ranges.length,
+    targetDurationSec: formValues.duration,
+    reframe,
+    captions,
+    hookBanner,
+    normalizeAudio,
+    twoSpeakers,
+    facecam,
+    aspectRatio,
+    captionLanguage,
+    transcriptSource,
+    captionStyle: captions ? captionStyle : null,
+    customHashtags: parsedCustomHashtags,
+    watermark: watermarkRef.current,
+    outro: outroRef.current,
+    ...(description.trim() ? { description: description.trim() } : {}),
+  })
+  const appendOrCreateReviewJob = useMutation({
+    mutationFn: async ({
+      ranges,
+      targetJobId,
+    }: {
+      ranges: RangePayload[]
+      keys: string[]
+      targetJobId: string | null
+    }) => {
+      const body = buildManualJobInput(ranges)
+      if (targetJobId) {
+        try {
+          const updated = await api<JobSnapshot>(`/jobs/${targetJobId}`, {
+            method: "PATCH",
+            body: JSON.stringify({ ...body, existingClips: "keep" }),
+          })
+          return { job: updated, appended: true as const }
+        } catch (e) {
+          const err = e as Partial<ApiError>
+          if (err.status !== 404) throw e
+        }
+      }
+      const created = await api<Job>("/jobs", {
+        method: "POST",
+        body: JSON.stringify(body),
+      })
+      return { job: created, appended: false as const }
+    },
+    onMutate: ({ keys }) => {
+      setSubmittingMomentKeys((current) => Array.from(new Set([...current, ...keys])))
+    },
+    onSuccess: ({ job, appended }) => {
+      setReviewJobId(job.id)
+      if (appended) {
+        client.setQueryData(["jobs", job.id], job)
+      }
+      void client.invalidateQueries({ queryKey: ["jobs"] })
+      void client.invalidateQueries({ queryKey: ["jobs", job.id] })
+      void client.invalidateQueries({ queryKey: ["clips", "recent"] })
+      void client.invalidateQueries({ queryKey: ["auth", "me"] })
+      void client.invalidateQueries({ queryKey: briefHistoryKey })
+      if (appended) {
+        toast.success(t.momentAppendedToast)
+      }
+      void navigate({
+        to: "/",
+        search: (previous) => ({ ...previous, job: job.id }),
+        resetScroll: false,
+      })
+    },
+    onError: (e: Error, variables) => {
+      const err = e as Partial<ApiError>
+      if (!variables.targetJobId) {
+        setQueuedMoments([])
+      }
+      setError(err.status === 401 ? t.error : (err.serverMessage || t.apiError))
+    },
+    onSettled: (_data, _error, variables) => {
+      autoDispatchingRef.current = false
+      const keySet = new Set(variables.keys)
+      setSubmittingMomentKeys((current) => current.filter((key) => !keySet.has(key)))
+    },
+  })
   const updateRange = (index: number, field: keyof ClipRange, value: string) => form.setFieldValue("ranges", formValues.ranges.map((item, i) => i === index ? { ...item, [field]: value } : item))
   const changeAspectRatio = (value: string) => {
     const next = value as Job["aspectRatio"]
@@ -754,6 +901,7 @@ function Dashboard() {
   const validCustomMinutes = maxSourceChoice !== "custom" || (/^\d+$/.test(formValues.customMinutes) && Number(formValues.customMinutes) >= 1 && Number(formValues.customMinutes) <= maxCustomMinutes)
   const renderSelected = (selectedRanges: RangePayload[]) => {
     if (generationLocked.current) return
+    setError("")
     if (isDemo && maxSelectable <= 0) {
       setError(t.demoClipsExhausted)
       return
@@ -764,7 +912,15 @@ function Dashboard() {
     }
     const invalidSource = sourceError(formValues.url, { ranges: selectedRanges }); if (invalidSource) { setError(invalidSource); return }
     if (!Number.isInteger(formValues.duration) || formValues.duration < 15 || formValues.duration > maxTargetDurationSec) { setError(isDemo ? t.demoDurationHint : t.durationInvalid); return }
-    submitJobPayload({ ...sourceSettings, url: formValues.url.trim(), mode: "manual", ranges: selectedRanges, clipCount: selectedRanges.length, targetDurationSec: formValues.duration, reframe, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, watermark: watermarkRef.current, outro: outroRef.current, ...(description.trim() ? { description: description.trim() } : {}) })
+    if (editJobId) {
+      submitJobPayload(buildManualJobInput(selectedRanges))
+      return
+    }
+    appendOrCreateReviewJob.mutate({
+      ranges: selectedRanges,
+      keys: selectedRanges.map((range) => momentKey(range.start, range.end)),
+      targetJobId: reviewJobId,
+    })
   }
   useEffect(() => {
     if (preview.data?.status === "done" && initializedPreview.current !== preview.data.id) {
@@ -790,12 +946,104 @@ function Dashboard() {
   const isActive = (job?: { status: Job["status"] } | null) => !!job && (job.status === "queued" || job.status === "running")
   const otherActiveJobs = activeJobs.filter((job) => job.id !== editJobId)
   const blockingJob = isActive(selectedJob.data) && selectedJob.data?.id !== editJobId ? selectedJob.data : otherActiveJobs[0]
+  const reviewJobIsActive = isActive(reviewJobData) || (!!reviewJobId && activeJobs.some((job) => job.id === reviewJobId))
+  const unrelatedActiveJob =
+    activeJobs.find((job) => job.id !== reviewJobId) ??
+    (isActive(selectedJob.data) && selectedJob.data?.id !== reviewJobId ? selectedJob.data : undefined)
   const editLoading = isEditing && !editingJob
-  const submitting = create.isPending || updateJob.isPending || createPreview.isPending
+  const submitting = create.isPending || updateJob.isPending || createPreview.isPending || appendOrCreateReviewJob.isPending
   const missingPanel = threePanel && (mode === "auto" ? !reviewFirst && missingGlobalPanel : !hasCompleteThreePanelImages(splitScreen, formValues.ranges))
   const needsBroll = missingPanel || (splitScreen.enabled && !threePanel && !splitScreen.clips.length && !(reviewFirst && mode === "auto"))
   const locked = needsBroll || submitting || editLoading || !!blockingJob
   generationLocked.current = locked
+  const activeJobMomentKeys = useMemo(() => activeRunMomentKeys(reviewJobData), [reviewJobData])
+  const failedJobMomentKeys = useMemo(() => failedRunMomentKeys(reviewJobData), [reviewJobData])
+  const submittingMomentKeySet = useMemo(() => new Set(submittingMomentKeys), [submittingMomentKeys])
+  const queuedMomentKeys = useMemo(() => queuedMoments.map((item) => item.key), [queuedMoments])
+  const getMomentState = (moment: { start: number; end: number }) =>
+    resolveMomentState({
+      moment,
+      clips: reviewJobActiveClips,
+      activeJobKeys: activeJobMomentKeys,
+      failedJobKeys: failedJobMomentKeys,
+      submittingKeys: submittingMomentKeySet,
+      queuedKeys: queuedMomentKeys,
+    })
+  const canGenerateSingle =
+    !isEditing &&
+    !createPreview.isPending &&
+    !unrelatedActiveJob &&
+    (!isDemo || (demoClipsAvailable ?? 0) > 0)
+  const renderMoment = (range: RangePayload) => {
+    if (isEditing || createPreview.isPending || unrelatedActiveJob) return
+    setError("")
+    if (isDemo && (demoClipsAvailable ?? 0) <= 0) {
+      setError(t.demoClipsExhausted)
+      return
+    }
+    if (!Number.isFinite(range.start) || !Number.isFinite(range.end) || range.start < 0 || range.end <= range.start) {
+      setError(t.rangesInvalid)
+      return
+    }
+    const invalidSource = sourceError(formValues.url, { ranges: [range] })
+    if (invalidSource) {
+      setError(invalidSource)
+      return
+    }
+    if (!Number.isInteger(formValues.duration) || formValues.duration < 15 || formValues.duration > maxTargetDurationSec) {
+      setError(isDemo ? t.demoDurationHint : t.durationInvalid)
+      return
+    }
+    const key = momentKey(range.start, range.end)
+    if (submittingMomentKeySet.has(key) || activeJobMomentKeys.has(key)) return
+
+    if (reviewJobIsActive || appendOrCreateReviewJob.isPending) {
+      const existingIndex = queuedMoments.findIndex((item) => item.key === key)
+      const position = existingIndex === -1 ? queuedMoments.length + 1 : existingIndex + 1
+      setQueuedMoments((current) => enqueueMoment(current, { key, range }))
+      toast.info(t.momentQueuedToast.replace("{position}", String(position)))
+      return
+    }
+
+    appendOrCreateReviewJob.mutate({
+      ranges: [range],
+      keys: [key],
+      targetJobId: reviewJobId,
+    })
+  }
+  useEffect(() => {
+    if (
+      !reviewJobId ||
+      !reviewJobData ||
+      reviewJobData.status !== "done" ||
+      queuedMoments.length === 0 ||
+      appendOrCreateReviewJob.isPending ||
+      autoDispatchingRef.current ||
+      unrelatedActiveJob ||
+      isEditing
+    ) {
+      return
+    }
+    const [next, ...rest] = queuedMoments
+    if (!next) return
+    autoDispatchingRef.current = true
+    setQueuedMoments(rest)
+    appendOrCreateReviewJob.mutate({
+      ranges: [next.range],
+      keys: [next.key],
+      targetJobId: reviewJobId,
+    })
+  }, [reviewJobId, reviewJobData, queuedMoments, appendOrCreateReviewJob.isPending, appendOrCreateReviewJob.mutate, unrelatedActiveJob, isEditing])
+  const handleViewResults = () => {
+    if (reviewJobId && selectedJobId !== reviewJobId) {
+      void navigate({
+        to: "/",
+        search: (previous) => ({ ...previous, job: reviewJobId }),
+        resetScroll: false,
+      })
+    }
+    resultsJobRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" })
+  }
   const blockingProgress = Math.max(0, Math.min(100, Math.round(blockingJob?.progress ?? 0)))
   const blockingHint = blockingJob ? blockingJob.status === "queued" ? t.jobQueuedHint : t.jobRunningHint.replace("{stage}", blockingJob.stage ? t.stages[blockingJob.stage] : t.status.running).replace("{progress}", String(blockingProgress)) : ""
   const frameErrorMessages: Record<FrameErrorKind, string> = {
@@ -838,6 +1086,9 @@ function Dashboard() {
   const stopResultJob = useMutation({
     mutationFn: (id: string) => api<JobSnapshot>(`/jobs/${id}/cancel`, { method: "POST" }),
     onSuccess: (updated) => {
+      if (updated.id === reviewJobId) {
+        setQueuedMoments([])
+      }
       client.setQueryData(["jobs", updated.id], updated)
       void client.invalidateQueries({ queryKey: ["jobs", updated.id] })
       void client.invalidateQueries({ queryKey: ["jobs"] })
@@ -1001,6 +1252,16 @@ function Dashboard() {
             setCueRanges={setCueRanges}
             createPending={locked}
             renderSelected={renderSelected}
+            renderMoment={renderMoment}
+            getMomentState={getMomentState}
+            onRemoveQueuedMoment={(key) => setQueuedMoments((current) => removeQueuedMoment(current, key))}
+            onClearQueue={() => setQueuedMoments([])}
+            canGenerateSingle={canGenerateSingle}
+            queuedCount={queuedMoments.length}
+            sessionClipsCount={reviewJobActiveClips.length}
+            sessionJobId={reviewJobId}
+            sessionJobActive={reviewJobIsActive || appendOrCreateReviewJob.isPending}
+            onViewResults={handleViewResults}
             retry={startReviewScan}
             reviewRef={reviewRef}
             hasSource={hasSource}
@@ -1566,6 +1827,9 @@ function Dashboard() {
                           setReviewFirst(checked)
                           if (!checked) {
                             setPreviewId(null)
+                            setReviewJobId(null)
+                            setQueuedMoments([])
+                            setSubmittingMomentKeys([])
                             setPreviewExpired(false)
                             initializedPreview.current = null
                             clearReviewDraft()
@@ -1968,8 +2232,10 @@ function Dashboard() {
       </aside>
     </form>
     <section aria-labelledby="results-heading" className="order-4 mt-0 min-w-0 overflow-hidden rounded-xl border border-border bg-card shadow-sm lg:order-none lg:col-span-3 lg:row-start-2"><div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3"><div><h3 id="results-heading" className="font-display text-lg font-medium">{t.results}</h3></div>{resultJob && <div className="flex flex-wrap items-center gap-2">{isActive(resultJob) && <Button type="button" variant={resultActiveClips.length > 0 ? "secondary" : "outline"} size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" disabled={stopResultJob.isPending} onClick={() => stopResultJob.mutate(resultJob.id)}>{stopResultJob.isPending ? <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" /> : resultActiveClips.length > 0 ? <CheckCircle2 aria-hidden="true" className="size-3.5" /> : <Square aria-hidden="true" className="size-3.5" />}{resultActiveClips.length > 0 ? t.finishJobWithCount.replace("{count}", String(resultActiveClips.length)) : t.cancel}</Button>}<Button type="button" variant="outline" size="sm" asChild className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0"><Link to="/" search={{ edit: resultJob.id, job: resultJob.id }}><Pencil aria-hidden="true" className="size-3.5" />{t.editJob}</Link></Button><Button type="button" variant="outline" size="sm" asChild className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0"><Link to="/" search={{ from: resultJob.id }}><RefreshCw aria-hidden="true" className="size-3.5" />{t.regenerate}</Link></Button>{resultActiveClips.length > 0 && <Button type="button" variant="outline" size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={() => { if (isDemo) { trackUserEvent("locked_feature_clicked", { feature: "batch_schedule", source: "studio_results" }); toast.info(t.demoPublishLocked); return } setBatchScheduleOpen(true) }}>{isDemo ? <Lock aria-hidden="true" className="size-3.5" /> : <CalendarClock aria-hidden="true" className="size-3.5" />}{t.scheduleBatch}</Button>}<Link to="/jobs/$jobId" params={{ jobId: resultJob.id }} className="inline-flex min-h-10 items-center gap-2 text-xs text-muted-foreground hover:text-foreground">{t.openFullJob}<ArrowUpRight className="size-4"/></Link></div>}</div><div className="space-y-4 p-4">
-      {selectedJobId && selectedJob.isPending ? <div role="status" className="flex items-center gap-3 py-5 text-sm text-muted-foreground"><LoaderCircle className="size-4 animate-spin text-primary"/>{t.loading}</div> : selectedJob.isError ? <Alert variant="destructive"><AlertDescription className="flex flex-wrap items-center justify-between gap-3"><span>{t.apiError}</span><Button variant="outline" onClick={() => selectedJob.refetch()}>{t.retry}</Button></AlertDescription></Alert> : resultJob ? resultJob.status === "failed" || resultJob.status === "cancelled" ? <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-destructive/25 bg-destructive/5 p-4"><div className="flex min-w-0 gap-3"><CircleAlert className="mt-0.5 size-5 shrink-0 text-destructive"/><div><p className="font-medium">{t.status[resultJob.status]}</p><p className="mt-1 break-words text-sm text-muted-foreground">{resultJob.error || t.jobFailedFallback}</p></div></div><Button className="min-h-11" disabled={retryJob.isPending} onClick={() => retryJob.mutate()}>{retryJob.isPending && <LoaderCircle className="mr-2 size-4 animate-spin"/>}{t.retryJobInline}</Button></div> : <JobAssembly job={resultJob} t={t} layout="carousel"/>
+      <div ref={resultsJobRef}>
+      {selectedJobId && selectedJob.isPending ? <div role="status" className="flex items-center gap-3 py-5 text-sm text-muted-foreground"><LoaderCircle className="size-4 animate-spin text-primary"/>{t.loading}</div> : selectedJob.isError ? <Alert variant="destructive"><AlertDescription className="flex flex-wrap items-center justify-between gap-3"><span>{t.apiError}</span><Button variant="outline" onClick={() => selectedJob.refetch()}>{t.retry}</Button></AlertDescription></Alert> : resultJob ? resultJob.status === "failed" || resultJob.status === "cancelled" ? <div className="space-y-4"><div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-destructive/25 bg-destructive/5 p-4"><div className="flex min-w-0 gap-3"><CircleAlert className="mt-0.5 size-5 shrink-0 text-destructive"/><div><p className="font-medium">{t.status[resultJob.status]}</p><p className="mt-1 break-words text-sm text-muted-foreground">{resultJob.error || t.jobFailedFallback}</p></div></div><Button className="min-h-11" disabled={retryJob.isPending} onClick={() => retryJob.mutate()}>{retryJob.isPending && <LoaderCircle className="mr-2 size-4 animate-spin"/>}{t.retryJobInline}</Button></div>{resultActiveClips.length > 0 && <ClipCardCarousel aspectRatio={resultJob.aspectRatio} aria-label={t.readyClips}>{resultActiveClips.map((clip, index) => <ClipCard key={clip.id} clip={{ ...clip, job: { id: resultJob.id, url: resultJob.url, aspectRatio: resultJob.aspectRatio } }} index={index} meta={`${formatClipTimecode(clip.startSec)}–${formatClipTimecode(clip.endSec)}`}/>)}</ClipCardCarousel>}</div> : <JobAssembly job={resultJob} t={t} layout="carousel"/>
       : activeJobs.length || failedJobs.length ? <div className="grid gap-3 md:grid-cols-2">{[...activeJobs, ...failedJobs].map((job) => <Link key={job.id} to="/" search={(previous) => ({ ...previous, job: job.id })} className="min-w-0 rounded-lg border border-border p-3 transition-colors hover:bg-secondary/40"><div className="flex items-center justify-between gap-2"><span className="truncate text-sm font-medium">{job.primarySource?.label || sourceLabel(job.url)}</span><span className="text-xs text-muted-foreground">{job.status === "running" && job.stage ? t.stages[job.stage] : t.status[job.status]}</span></div><div className="mt-3 h-1 overflow-hidden rounded-full bg-secondary"><span className="block h-full bg-accent" style={{ width: `${Math.max(0, Math.min(100, job.progress))}%` }}/></div></Link>)}</div> : <div className="grid min-h-28 place-items-center rounded-lg border border-dashed border-border text-sm text-muted-foreground">{t.generatedAppear}</div>}
+      </div>
       {resultJob && (resultJob.status === "done" || resultJob.status === "failed") && (
         <PostGenerateFeedback
           jobId={resultJob.id}
