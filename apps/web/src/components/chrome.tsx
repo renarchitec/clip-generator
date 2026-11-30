@@ -312,7 +312,7 @@ export function WorkspaceShell({ children, user }: { children: React.ReactNode; 
             </div>
           </div>
         )}
-        <main id="main-content" className={`mx-auto w-full flex-1 pb-[max(1rem,env(safe-area-inset-bottom))] sm:pb-[max(1.5rem,env(safe-area-inset-bottom))] ${editorWorkspace ? "max-w-none px-3 pt-2 md:pl-0 md:pr-3" : "max-w-[1600px] px-3 pt-3 sm:px-4 md:pl-2 md:pr-5 lg:px-5"}`}>
+        <main id="main-content" className={`mx-auto w-full flex-1 pb-[max(1rem,env(safe-area-inset-bottom))] sm:pb-[max(1.5rem,env(safe-area-inset-bottom))] ${editorWorkspace ? "max-w-none px-3 pt-2 md:pl-0 md:pr-3" : "px-3 pt-3 sm:px-4 md:px-4"}`}>
           <a href="#main-content" className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-md focus:bg-card focus:px-4 focus:py-3 focus:text-foreground focus:ring-2 focus:ring-ring">{t.skipToContent}</a>
           {children}
           <footer className="mt-8 flex flex-col items-center justify-between gap-2 border-t border-border pt-5 text-xs text-muted-foreground sm:flex-row">

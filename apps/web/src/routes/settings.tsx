@@ -48,7 +48,7 @@ function SettingsPage() {
   }, [search.connected, search.social_error, navigate, t])
 
   return <WorkspaceShell user={user}>
-    <div className="mx-auto w-full max-w-3xl">
+    <div className="w-full max-w-3xl">
       <header className="mb-8 border-b border-border pb-6">
         <h2 className="font-display text-3xl font-medium tracking-[-.045em]">{t.settings}</h2>
         <p className="mt-2 text-sm text-muted-foreground">{t.settingsIntro}</p>
