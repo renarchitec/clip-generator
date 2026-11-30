@@ -4,7 +4,15 @@ import {
   SPLIT_SCREEN_MAX_CLIPS, SPLIT_SCREEN_RATIOS, SPLIT_THREE_PANEL_MAX_SIDE_PCT, SPLIT_THREE_PANEL_MIN_CENTER_PCT,
   SPLIT_THREE_PANEL_MIN_SIDE_PCT, SPLIT_TWO_PANEL_MAX_PCT, SPLIT_TWO_PANEL_MIN_PCT,
 } from '@clipper/shared';
-import type { AspectRatio, PrimaryMediaSource, SplitScreenClipSource, SplitScreenConfig } from '@clipper/shared';
+import type {
+  AspectRatio,
+  ManualRange,
+  PrimaryMediaSource,
+  SplitScreenClipSource,
+  SplitScreenConfig,
+  ThreePanelImageSource,
+  ThreePanelImages,
+} from '@clipper/shared';
 import { assertAllowedUrl } from '../jobs/validation';
 import { PrismaService } from '../prisma/prisma.service';
 import type { MediaActionSourceDto, SplitScreenDto, SplitScreenClipDto } from './media.dto';
@@ -52,7 +60,7 @@ export class MediaResolverService {
   async resolveSplitScreen(
     userId: string,
     config: SplitScreenDto | null | undefined,
-    opts: { aspectRatio: AspectRatio; twoSpeakers?: boolean; facecam?: boolean },
+    opts: { aspectRatio: AspectRatio; twoSpeakers?: boolean; facecam?: boolean; allowPartialThreePanel?: boolean },
   ): Promise<SplitScreenConfig | null> {
     if (!config?.enabled) return null;
     if (opts.aspectRatio !== '9:16' || opts.twoSpeakers || opts.facecam) {
@@ -65,7 +73,8 @@ export class MediaResolverService {
       throw new BadRequestException('Pengaturan split screen tidak valid.');
     }
     const proportions: Pick<SplitScreenConfig, 'topPct' | 'bottomPct'> = {};
-    if (config.layout === 'three_panel') {
+    const isThreePanel = config.layout === 'three_panel';
+    if (isThreePanel) {
       if ((topPct !== undefined && (!Number.isInteger(topPct) || topPct < SPLIT_THREE_PANEL_MIN_SIDE_PCT || topPct > SPLIT_THREE_PANEL_MAX_SIDE_PCT)) ||
           (bottomPct !== undefined && (!Number.isInteger(bottomPct) || bottomPct < SPLIT_THREE_PANEL_MIN_SIDE_PCT || bottomPct > SPLIT_THREE_PANEL_MAX_SIDE_PCT))) {
         throw new BadRequestException('Porsi panel atas dan bawah harus antara 10% dan 60%.');
@@ -83,14 +92,28 @@ export class MediaResolverService {
       }
       proportions.topPct = topPct;
     }
-    if (!Array.isArray(clips) || clips.length < 1 || clips.length > SPLIT_SCREEN_MAX_CLIPS) {
-      throw new BadRequestException(`Split screen butuh 1–${SPLIT_SCREEN_MAX_CLIPS} klip.`);
+    const minClips = isThreePanel && opts.allowPartialThreePanel ? 0 : 1;
+    const maxClips = isThreePanel ? 2 : SPLIT_SCREEN_MAX_CLIPS;
+    if (!Array.isArray(clips) || clips.length < minClips || clips.length > maxClips) {
+      throw new BadRequestException(
+        isThreePanel
+          ? 'Layout tiga panel membutuhkan dua gambar unggahan.'
+          : `Split screen butuh 1–${SPLIT_SCREEN_MAX_CLIPS} klip.`,
+      );
     }
     const ids = clips.map((clip, index) => clip.id?.trim() || `b${index + 1}`);
     if (new Set(ids).size !== ids.length) throw new BadRequestException('ID klip split screen harus unik.');
     const resolved = await Promise.all(clips.map((clip, index) => this.resolveSecondary(userId, clip, ids[index])));
-    if (config.layout === 'three_panel' && (resolved.length !== 2 || resolved.some(c => c.kind !== 'upload' || c.mediaType !== 'image'))) {
-      throw new BadRequestException('Layout tiga panel membutuhkan dua gambar unggahan.');
+    if (isThreePanel) {
+      if (resolved.some((c) => c.kind !== 'upload' || c.mediaType !== 'image')) {
+        throw new BadRequestException('Layout tiga panel membutuhkan dua gambar unggahan.');
+      }
+      if (!opts.allowPartialThreePanel && resolved.length !== 2) {
+        throw new BadRequestException('Layout tiga panel membutuhkan dua gambar unggahan.');
+      }
+      if (opts.allowPartialThreePanel && resolved.length === 1 && !['panel-top', 'panel-bottom'].includes(resolved[0].id)) {
+        throw new BadRequestException('ID panel tiga gambar harus panel-top atau panel-bottom.');
+      }
     }
     return {
       ...(config.layout ? { layout: config.layout } : {}),
@@ -99,6 +122,58 @@ export class MediaResolverService {
       secondaryVolume: Math.max(0, Math.min(1, secondaryVolume)),
       clips: resolved,
     };
+  }
+
+  async resolveThreePanelRanges(
+    userId: string,
+    ranges: ManualRange[],
+    splitScreen: SplitScreenConfig | null,
+  ): Promise<ManualRange[]> {
+    if (!splitScreen?.enabled || splitScreen.layout !== 'three_panel') {
+      return ranges.map(({ panelImages: _ignored, ...rest }) => rest);
+    }
+    const globalTop = threePanelDefault(splitScreen, 'top');
+    const globalBottom = threePanelDefault(splitScreen, 'bottom');
+    const assetCache = new Map<string, Promise<Awaited<ReturnType<MediaService['findOwned']>>>>();
+    const resolveImage = async (source: ThreePanelImageSource): Promise<ThreePanelImageSource> => {
+      if (source.kind !== 'upload') {
+        throw new BadRequestException('Gambar panel tiga layar harus berupa gambar unggahan.');
+      }
+      const mediaId = requiredId(source.mediaId);
+      let pending = assetCache.get(mediaId);
+      if (!pending) {
+        pending = this.media.findOwned(mediaId, userId);
+        assetCache.set(mediaId, pending);
+      }
+      const asset = await pending;
+      if (!isImageMime(asset.mimeType)) {
+        throw new BadRequestException('Gambar panel tiga layar harus berupa gambar unggahan.');
+      }
+      return {
+        kind: 'upload',
+        mediaType: 'image',
+        mediaId: asset.id,
+        filePath: asset.filePath,
+        label: source.label?.trim() || asset.name,
+      };
+    };
+
+    return Promise.all(
+      ranges.map(async (range) => {
+        const top = range.panelImages?.top ? await resolveImage(range.panelImages.top) : undefined;
+        const bottom = range.panelImages?.bottom ? await resolveImage(range.panelImages.bottom) : undefined;
+        if (!(top ?? globalTop) || !(bottom ?? globalBottom)) {
+          throw new BadRequestException('Setiap momen pada layout tiga panel membutuhkan gambar atas dan bawah.');
+        }
+        const { panelImages: _old, ...rest } = range;
+        if (!top && !bottom) return rest;
+        const panelImages: ThreePanelImages = {
+          ...(top ? { top } : {}),
+          ...(bottom ? { bottom } : {}),
+        };
+        return { ...rest, panelImages };
+      }),
+    );
   }
 
   private async resolveSecondary(userId: string, source: SplitScreenClipDto, id: string): Promise<SplitScreenClipSource> {
@@ -137,6 +212,17 @@ export class MediaResolverService {
     if (!clip) throw new NotFoundException(`Klip ${id} tidak ditemukan.`);
     return clip;
   }
+}
+
+function threePanelDefault(
+  split: SplitScreenConfig,
+  side: 'top' | 'bottom',
+): SplitScreenClipSource | undefined {
+  if (split.clips.length === 2) {
+    const byId = split.clips.find((clip) => clip.id === `panel-${side}`);
+    return byId ?? split.clips[side === 'top' ? 0 : 1];
+  }
+  return split.clips.find((clip) => clip.id === `panel-${side}`);
 }
 
 function requiredId(id: string | undefined): string {

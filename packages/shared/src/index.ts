@@ -388,6 +388,20 @@ export function formatSplitProportions(
   return `${topPct}:${bottomPct}`;
 }
 
+export interface ThreePanelImageSource {
+  kind: 'upload';
+  mediaType: 'image';
+  mediaId: string;
+  /** Path relatif terhadap CLIPS_DIR (diisi API sebelum masuk worker). */
+  filePath?: string;
+  label?: string;
+}
+
+export interface ThreePanelImages {
+  top?: ThreePanelImageSource;
+  bottom?: ThreePanelImageSource;
+}
+
 export interface ManualRange {
   /** detik */
   start: number;
@@ -399,6 +413,8 @@ export interface ManualRange {
   reason?: string;
   hookText?: string;
   splitTimeline?: SplitScreenSegment[];
+  /** Override gambar panel atas/bawah per momen untuk layout three_panel. */
+  panelImages?: ThreePanelImages;
 }
 
 export interface JobParams {

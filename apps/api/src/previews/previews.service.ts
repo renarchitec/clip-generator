@@ -44,7 +44,7 @@ export class PreviewsService {
     const aspectRatio = dto.aspectRatio ?? DEFAULT_ASPECT;
     const { url, primarySource } = await this.mediaResolver.resolvePrimarySource(userId, dto.url, dto.primarySource);
     const splitScreen = await this.mediaResolver.resolveSplitScreen(userId, dto.splitScreen, {
-      aspectRatio, twoSpeakers: dto.twoSpeakers, facecam: dto.facecam,
+      aspectRatio, twoSpeakers: dto.twoSpeakers, facecam: dto.facecam, allowPartialThreePanel: true,
     });
     const data: PreviewJobData = {
       url,

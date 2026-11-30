@@ -145,6 +145,7 @@ pub struct RenderOptions {
     pub timeline_offset: f64,
     pub split_screen: Option<Arc<PreparedSplitScreen>>,
     pub split_timeline: Option<Vec<SplitScreenSegment>>,
+    pub panel_images: Option<[PathBuf; 2]>,
 }
 
 #[derive(Debug)]
@@ -167,6 +168,7 @@ impl Default for RenderOptions {
             timeline_offset: 0.,
             split_screen: None,
             split_timeline: None,
+            panel_images: None,
         }
     }
 }
@@ -497,12 +499,19 @@ impl Pipeline {
         let portrait = options.aspect_ratio == AspectRatio::Portrait;
         let landscape = options.aspect_ratio == AspectRatio::Landscape;
         let split = options.split_screen.as_deref().filter(|_| portrait);
-        let panels = split.filter(|s| s.config.three_panel()).map(|s| {
-            [
-                &s.clips[&s.config.clips[0].id].path,
-                &s.clips[&s.config.clips[1].id].path,
-            ]
+        let panels = split.filter(|s| s.config.three_panel()).and_then(|s| {
+            if let Some([top, bottom]) = options.panel_images.as_ref() {
+                return Some([top.as_path(), bottom.as_path()]);
+            }
+            let (top_id, bottom_id) = s.config.three_panel_default_ids();
+            Some([
+                s.clips.get(top_id?)?.path.as_path(),
+                s.clips.get(bottom_id?)?.path.as_path(),
+            ])
         });
+        if split.is_some_and(|s| s.config.three_panel()) && panels.is_none() {
+            bail!("three-panel layout requires two images");
+        }
         let duration = if split.is_some() {
             moment.end - moment.start
         } else {
@@ -1040,15 +1049,19 @@ impl Pipeline {
         config: Option<&SplitScreenConfig>,
         dir: &Path,
         vision: bool,
+        require_full_three_panel: bool,
         cancel: &CancellationToken,
     ) -> Result<Option<Arc<PreparedSplitScreen>>> {
         let Some(config) = config.filter(|c| c.is_active()) else {
             return Ok(None);
         };
-        if config.three_panel()
-            && (config.clips.len() != 2 || config.clips.iter().any(|c| !c.is_image()))
-        {
-            bail!("three-panel layout requires two images");
+        if config.three_panel() {
+            if config.clips.len() > 2 || config.clips.iter().any(|c| !c.is_image()) {
+                bail!("three-panel layout requires two images");
+            }
+            if require_full_three_panel && config.clips.len() != 2 {
+                bail!("three-panel layout requires two images");
+            }
         }
         let sources = split_screen::prepare_broll_sources(
             self,
@@ -1069,6 +1082,46 @@ impl Pipeline {
             catalog,
             clips,
         })))
+    }
+
+    fn resolve_three_panel_images(
+        &self,
+        split: &PreparedSplitScreen,
+        overrides: Option<&ThreePanelImages>,
+    ) -> Result<[PathBuf; 2]> {
+        let (default_top_id, default_bottom_id) = split.config.three_panel_default_ids();
+        let resolve_side = |override_src: Option<&ThreePanelImageSource>,
+                            default_id: Option<&str>,
+                            side: &str|
+         -> Result<PathBuf> {
+            if let Some(src) = override_src {
+                let rel = src
+                    .file_path
+                    .as_deref()
+                    .with_context(|| format!("missing three-panel {side} image path"))?;
+                let path = split_screen::resolve_local_media_path(&self.config.clips_dir, rel)?;
+                image::image_dimensions(&path)
+                    .with_context(|| format!("invalid three-panel {side} image file"))?;
+                return Ok(path);
+            }
+            if let Some(id) = default_id {
+                if let Some(clip) = split.clips.get(id) {
+                    return Ok(clip.path.clone());
+                }
+            }
+            bail!("three-panel layout requires {side} image");
+        };
+        let top = resolve_side(
+            overrides.and_then(|o| o.top.as_ref()),
+            default_top_id,
+            "top",
+        )?;
+        let bottom = resolve_side(
+            overrides.and_then(|o| o.bottom.as_ref()),
+            default_bottom_id,
+            "bottom",
+        )?;
+        Ok([top, bottom])
     }
 
     async fn split_timeline(
@@ -1943,8 +1996,12 @@ impl Pipeline {
                 cancel,
             )
             .await?;
+        let preview_split = request
+            .split_screen
+            .as_ref()
+            .filter(|config| !config.three_panel());
         let split = self
-            .prepare_split(request.split_screen.as_ref(), dir.path(), true, cancel)
+            .prepare_split(preview_split, dir.path(), true, true, cancel)
             .await?;
         let broll_summaries = split.as_ref().map(|split| {
             split
@@ -2032,13 +2089,27 @@ impl Pipeline {
                 }
             }
             if let Some(split) = self
-                .prepare_split(frame_split.as_ref(), dir.path(), false, cancel)
+                .prepare_split(frame_split.as_ref(), dir.path(), false, true, cancel)
                 .await?
             {
-                let first = split
-                    .clips
-                    .get(&split.catalog[0].id)
-                    .context("missing B-roll source")?;
+                let (top_panel, bottom_panel) = if split.config.three_panel() {
+                    let [top, bottom] = self.resolve_three_panel_images(&split, None)?;
+                    (top, Some(bottom))
+                } else {
+                    let first = split
+                        .clips
+                        .get(&split.catalog[0].id)
+                        .context("missing B-roll source")?;
+                    (first.path.clone(), None)
+                };
+                let first_is_image = if split.config.three_panel() {
+                    true
+                } else {
+                    split
+                        .clips
+                        .get(&split.catalog[0].id)
+                        .is_some_and(|c| c.is_image)
+                };
                 let layout = split_screen::split_panel_dims_for(&split.config);
                 let subtitle = if request.captions {
                     let style = subtitles::with_split_seam(
@@ -2067,11 +2138,8 @@ impl Pipeline {
                 split_screen::extract_split_cover_frame(
                     &self.config.tools.ffmpeg,
                     (&source, seek),
-                    (&first.path, 0., first.is_image),
-                    split
-                        .config
-                        .three_panel()
-                        .then(|| split.clips[&split.config.clips[1].id].path.as_path()),
+                    (&top_panel, 0., first_is_image),
+                    bottom_panel.as_deref(),
                     &split.config,
                     subtitle.as_deref(),
                     tmp.path(),
@@ -2495,6 +2563,32 @@ impl Pipeline {
         } else {
             &job.watermarks
         };
+        let prepared_split = self
+            .prepare_split(
+                split_config,
+                dir.path(),
+                !manual || needs_split_cues,
+                !manual,
+                cancel,
+            )
+            .await?;
+        let per_moment_panels = if let Some(split) = prepared_split
+            .as_deref()
+            .filter(|s| s.config.three_panel())
+        {
+            let mut resolved = Vec::with_capacity(moments.len());
+            for i in 0..moments.len() {
+                let overrides = if manual {
+                    valid_ranges[i].panel_images.as_ref()
+                } else {
+                    None
+                };
+                resolved.push(self.resolve_three_panel_images(split, overrides)?);
+            }
+            Some(resolved)
+        } else {
+            None
+        };
         let mut opts = RenderOptions {
             reframe: job.reframe,
             aspect_ratio: job.aspect_ratio,
@@ -2509,15 +2603,9 @@ impl Pipeline {
                 .filter_map(|w| Some((w.clone(), resolve_asset(&root, &w.file_path)?)))
                 .collect(),
             timeline_offset: 0.,
-            split_screen: self
-                .prepare_split(
-                    split_config,
-                    dir.path(),
-                    !manual || needs_split_cues,
-                    cancel,
-                )
-                .await?,
+            split_screen: prepared_split,
             split_timeline: None,
+            panel_images: None,
         };
         let outro = job
             .outro
@@ -2577,6 +2665,7 @@ impl Pipeline {
             } else {
                 None
             };
+            opts.panel_images = per_moment_panels.as_ref().map(|panels| panels[i].clone());
             let match_needs_cues =
                 needs_split_cues && opts.split_timeline.as_ref().is_none_or(Vec::is_empty);
             let window = Moment {

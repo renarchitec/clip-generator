@@ -20,7 +20,7 @@ export type ReviewDraft = import("./api").SourceSettings & {
   transcriptSource?: TranscriptSource
   captionStyle?: CaptionStyle
   customHashtags?: string
-  ranges: { start: string; end: string; title?: string; reason?: string; hookText?: string }[]
+  ranges: { start: string; end: string; title?: string; reason?: string; hookText?: string; splitTimeline?: import("./split-screen").SplitScreenSegment[]; panelImages?: import("./split-screen").ThreePanelImages }[]
   reviewFirst: boolean
   previewId: string | null
   selectedCandidates: number[]

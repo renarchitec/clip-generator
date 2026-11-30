@@ -72,6 +72,19 @@ export interface SplitScreenSegment {
   reason?: string
 }
 
+export interface ThreePanelImageSource {
+  kind: "upload"
+  mediaType: "image"
+  mediaId: string
+  filePath?: string
+  label?: string
+}
+
+export interface ThreePanelImages {
+  top?: ThreePanelImageSource
+  bottom?: ThreePanelImageSource
+}
+
 export interface SplitScreenConfig {
   layout?: "three_panel"
   enabled: boolean

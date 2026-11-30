@@ -11,7 +11,7 @@ import { Button } from "@/components/ui/button"
 import { Field, FieldDescription, FieldTitle } from "@/components/ui/field"
 import { toast } from "sonner"
 import { Skeleton } from "@/components/ui/skeleton"
-import { api, isTranscriptSource, trackUserEvent, type Job, type JobSnapshot, type TranscriptSource, type User } from "@/lib/api"
+import { api, isTranscriptSource, mediaFileUrl, trackUserEvent, type Job, type JobSnapshot, type TranscriptSource, type User } from "@/lib/api"
 import { DEFAULT_CAPTION_STYLE, detectCaptionPreset, normalizeCaptionStyle } from "@/lib/caption-style"
 import { WorkspaceShell } from "@/components/chrome"
 import { PostGenerateFeedback } from "@/components/feedback"
@@ -393,7 +393,7 @@ function JobDetail() {
                 {snapshot.mode === "manual" && !!snapshot.ranges?.length && <Field>
                   <FieldTitle>{t.manualRanges}</FieldTitle>
                   <ul className="mt-2 space-y-2">
-                    {snapshot.ranges.map((range, index) => <li key={`${range.start}-${range.end}-${index}`} className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-card px-3 py-2 text-sm"><span className="font-mono tabular-nums">{formatTime(range.start)}–{formatTime(range.end)}</span><Badge variant="secondary" className="rounded-full font-normal">{index + 1}</Badge></li>)}
+                    {snapshot.ranges.map((range, index) => <li key={`${range.start}-${range.end}-${index}`} className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-card px-3 py-2 text-sm"><span className="min-w-0 flex-1"><span className="font-mono tabular-nums">{formatTime(range.start)}–{formatTime(range.end)}</span>{(range.panelImages?.top || range.panelImages?.bottom) && <span className="mt-1 flex items-center gap-1.5">{([["top", range.panelImages.top], ["bottom", range.panelImages.bottom]] as const).map(([side, img]) => img?.mediaId ? <img key={side} src={mediaFileUrl(img.mediaId)} alt={img.label || (side === "top" ? st.topImage : st.bottomImage)} title={`${side === "top" ? st.topImage : st.bottomImage}: ${img.label || st.image}`} className="size-6 rounded border border-border/70 object-cover" /> : null)}</span>}</span><Badge variant="secondary" className="rounded-full font-normal">{index + 1}</Badge></li>)}
                   </ul>
                 </Field>}
               </div>

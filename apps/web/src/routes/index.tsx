@@ -1,8 +1,8 @@
-import {setPanelImage} from "@/lib/panel-images"
+import {hasCompleteThreePanelImages, setPanelImage} from "@/lib/panel-images"
 import {attachReviewImage, removeReviewClip, upsertReviewClip} from "@/lib/review-image"
 import {hookTemplates, parseHookTemplate} from "@/lib/hook-template"
 import {SplitChoice} from "@/components/split-choice"
-import {defaultSplit,resolveThreePanelPcts,resolveTwoPanelPcts,sourceVideo,type PrimaryMediaSource} from '@/lib/split-screen'
+import {defaultSplit,resolveThreePanelPcts,resolveTwoPanelPcts,sourceVideo,type PrimaryMediaSource,type SplitScreenSegment,type ThreePanelImages} from '@/lib/split-screen'
 import {SplitScreenPanel} from '@/components/split-screen-panel'
 import {MediaSourcePicker,useSplitText} from '@/components/media-source-picker'
 import {OutputLayoutMenu,WorkspaceLayoutPreview,useWorkspaceLayoutLabel,type WorkspaceLayoutChoice} from "@/components/workspace-layout-preview"
@@ -85,8 +85,8 @@ export const Route = createFileRoute("/")({
   component: Dashboard,
 })
 
-type ClipRange = { start: string; end: string; title?: string; reason?: string; hookText?: string }
-type RangePayload = { start: number; end: number; title?: string; reason?: string; hookText?: string }
+type ClipRange = { start: string; end: string; title?: string; reason?: string; hookText?: string; splitTimeline?: SplitScreenSegment[]; panelImages?: ThreePanelImages }
+type RangePayload = { start: number; end: number; title?: string; reason?: string; hookText?: string; splitTimeline?: SplitScreenSegment[]; panelImages?: ThreePanelImages }
 type JobInput = import("@/lib/api").SourceSettings & { url: string; mode: "auto" | "manual"; reframe: Job["reframe"]; captions: boolean; hookBanner: boolean; normalizeAudio: boolean; twoSpeakers: boolean; facecam: boolean; aspectRatio: Job["aspectRatio"]; captionLanguage: CaptionLanguage; transcriptSource: TranscriptSource; captionStyle?: CaptionStyle | null; customHashtags?: string[]; maxSourceSec?: number | null; clipCount?: number; targetDurationSec: number; description?: string; ranges?: RangePayload[]; watermark?: WatermarkDefaultValue; outro: { outroId: string } | null }
 
 const REVIEW_MAX_SELECTABLE = 10
@@ -125,13 +125,14 @@ function Dashboard() {
   const [primarySource,setPrimary]=useState<PrimaryMediaSource>(draft?.primarySource??{kind:'url',url:draft?.url??''})
   const [splitScreen,setSplit]=useState(draft?.splitScreen??defaultSplit)
   const threePanel = splitScreen.enabled && splitScreen.layout === 'three_panel'
-  const missingPanel = threePanel && splitScreen.clips.length !== 2
+  const missingGlobalPanel = threePanel && !hasCompleteThreePanelImages(splitScreen)
   const sourceSettings = { hookTemplate,
     primarySource: primarySource.kind === "url" ? null : primarySource,
-    splitScreen: splitScreen.enabled && !missingPanel ? splitScreen : null,
+    splitScreen: splitScreen.enabled ? splitScreen : null,
   }
-  function sourceError(url: string) {
-    if (missingPanel) return st.needPanelImages
+  function sourceError(url: string, opts?: { requireGlobalPanels?: boolean; ranges?: ReadonlyArray<{ panelImages?: ThreePanelImages }> }) {
+    if (opts?.requireGlobalPanels && missingGlobalPanel) return st.needPanelImages
+    if (opts?.ranges && threePanel && !hasCompleteThreePanelImages(splitScreen, opts.ranges)) return st.needPanelImages
     if (primarySource.kind === "upload") return primarySource.mediaId ? undefined : st.select
     if (primarySource.kind === "clip") return primarySource.clipId ? undefined : st.select
     if (!url.trim()) return t.urlRequired
@@ -192,7 +193,7 @@ function Dashboard() {
   const form = useForm({
     defaultValues: { url: draft?.url ?? "", clipCount: isDemo ? Math.min(3, draft?.clipCount ?? 3) : (draft?.clipCount ?? 3), duration: initialDuration, customMinutes: initialCustomMinutes, ranges: draft?.ranges ?? [{ start: "", end: "" }] },
     validators: { onSubmit: ({ value }) => {
-      const invalidSource = sourceError(value.url)
+      const invalidSource = sourceError(value.url, mode === "auto" ? { requireGlobalPanels: !reviewFirst } : { ranges: value.ranges })
       if (invalidSource) return invalidSource
       if (mode === "auto" && !reviewFirst && (!Number.isInteger(value.clipCount) || value.clipCount < 1 || value.clipCount > 10)) return t.clipCountInvalid
       if (!Number.isInteger(value.duration) || value.duration < 15 || value.duration > maxTargetDurationSec) return isDemo ? t.demoDurationHint : t.durationInvalid
@@ -213,10 +214,10 @@ function Dashboard() {
           ? Math.min(maxCustomMinutes, Number(value.customMinutes)) * 60
           : Number(maxSourceChoice)
       if (mode === "auto" && reviewFirst) {
-        createPreview.mutate({ ...sourceSettings, splitScreen: splitScreen.enabled && splitScreen.clips.length ? splitScreen : null, url: value.url.trim(), clipCount: isDemo ? 3 : REVIEW_MAX_SELECTABLE, targetDurationSec: value.duration, maxSourceSec: resolvedMaxSource, transcriptSource, ...(description.trim() ? { description: description.trim() } : {}) })
+        createPreview.mutate({ ...sourceSettings, splitScreen: threePanel ? null : (splitScreen.enabled && splitScreen.clips.length ? splitScreen : null), url: value.url.trim(), clipCount: isDemo ? 3 : REVIEW_MAX_SELECTABLE, targetDurationSec: value.duration, maxSourceSec: resolvedMaxSource, transcriptSource, ...(description.trim() ? { description: description.trim() } : {}) })
         return
       }
-      const body: JobInput = { ...sourceSettings, url: value.url.trim(), mode, reframe, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { ranges: value.ranges.map(({ start, end, title, reason, hookText }) => ({ start: Number(start), end: Number(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText ? { hookText } : {}) })) }) }
+      const body: JobInput = { ...sourceSettings, url: value.url.trim(), mode, reframe, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { ranges: value.ranges.map(({ start, end, title, reason, hookText, splitTimeline, panelImages }) => ({ start: Number(start), end: Number(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText ? { hookText } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })) }) }
       submitJobPayload(body)
     },
   })
@@ -241,7 +242,7 @@ function Dashboard() {
   const firstReviewedStart = (preview.data?.candidates ?? []).reduce<number | null>((first, candidate) => first === null ? candidate.start : Math.min(first, candidate.start), null)
   const firstManualStart = formValues.ranges.map(({ start }) => Number(start)).find((start) => Number.isFinite(start) && start >= 0)
   const suggestedFrameSec = firstReviewedStart ?? (mode === "manual" ? firstManualStart : null) ?? FRAME_DEFAULT_SEC
-  const framePreview = useFramePreview({ ...sourceSettings, url: formValues.url, aspectRatio, reframe, twoSpeakers, facecam }, suggestedFrameSec)
+  const framePreview = useFramePreview({ ...sourceSettings, splitScreen: splitScreen.enabled && !missingGlobalPanel ? splitScreen : null, url: formValues.url, aspectRatio, reframe, twoSpeakers, facecam }, suggestedFrameSec)
   const initializedPreview = useRef<string | null>(draft?.previewId ?? null)
   const { from, edit: editJobId, job: selectedJobId } = useSearch({ from: "/" })
   const prefillJobId = editJobId ?? from
@@ -308,7 +309,7 @@ function Dashboard() {
     setSelectedLayerId(restoredWatermarks[0]?.layerId ?? null)
     outroPrefilled.current = true
     setOutroId(job.outro?.outroId ?? null)
-    if (job.ranges?.length) form.setFieldValue("ranges", job.ranges.map(({ start, end, title, reason, hookText }) => ({ start: String(start), end: String(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText ? { hookText } : {}) })))
+    if (job.ranges?.length) form.setFieldValue("ranges", job.ranges.map(({ start, end, title, reason, hookText, splitTimeline, panelImages }) => ({ start: String(start), end: String(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText ? { hookText } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })))
   }, [prefillKey, prefillJobId, editJobId, isDemo, source.data, form])
   const outroDefaults = useOutroDefault()
   const outros = useOutroLibrary()
@@ -744,7 +745,7 @@ function Dashboard() {
       setError(err.status === 401 ? t.error : (err.serverMessage || t.apiError))
     },
   })
-  const updateRange = (index: number, field: keyof ClipRange, value: string) => form.setFieldValue("ranges", formValues.ranges.map((item, i) => i === index ? { start: item.start, end: item.end, [field]: value } : item))
+  const updateRange = (index: number, field: keyof ClipRange, value: string) => form.setFieldValue("ranges", formValues.ranges.map((item, i) => i === index ? { ...item, [field]: value } : item))
   const changeAspectRatio = (value: string) => {
     const next = value as Job["aspectRatio"]
     setAspectRatio(next)
@@ -762,7 +763,7 @@ function Dashboard() {
       setError(selectedRanges.length > maxSelectable ? t.selectedMomentsOverLimit.replace("{max}", String(maxSelectable)) : t.rangesInvalid)
       return
     }
-    const invalidSource = sourceError(formValues.url); if (invalidSource) { setError(invalidSource); return }
+    const invalidSource = sourceError(formValues.url, { ranges: selectedRanges }); if (invalidSource) { setError(invalidSource); return }
     if (!Number.isInteger(formValues.duration) || formValues.duration < 15 || formValues.duration > maxTargetDurationSec) { setError(isDemo ? t.demoDurationHint : t.durationInvalid); return }
     submitJobPayload({ ...sourceSettings, url: formValues.url.trim(), mode: "manual", ranges: selectedRanges, clipCount: selectedRanges.length, targetDurationSec: formValues.duration, reframe, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, watermark: watermarkRef.current, outro: outroRef.current, ...(description.trim() ? { description: description.trim() } : {}) })
   }
@@ -792,7 +793,8 @@ function Dashboard() {
   const blockingJob = isActive(selectedJob.data) && selectedJob.data?.id !== editJobId ? selectedJob.data : otherActiveJobs[0]
   const editLoading = isEditing && !editingJob
   const submitting = create.isPending || updateJob.isPending || createPreview.isPending
-  const needsBroll = missingPanel || splitScreen.enabled && !splitScreen.clips.length && !(reviewFirst && mode === "auto")
+  const missingPanel = threePanel && (mode === "auto" ? !reviewFirst && missingGlobalPanel : !hasCompleteThreePanelImages(splitScreen, formValues.ranges))
+  const needsBroll = missingPanel || (splitScreen.enabled && !threePanel && !splitScreen.clips.length && !(reviewFirst && mode === "auto"))
   const locked = needsBroll || submitting || editLoading || !!blockingJob
   generationLocked.current = locked
   const blockingProgress = Math.max(0, Math.min(100, Math.round(blockingJob?.progress ?? 0)))
@@ -1747,7 +1749,7 @@ function Dashboard() {
       </aside>
     </form>
     <section aria-labelledby="results-heading" className="mt-0 min-w-0 overflow-hidden rounded-xl border border-border bg-card lg:col-span-2 lg:row-start-2"><div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3"><div><h3 id="results-heading" className="font-display text-lg font-medium">{t.results}</h3></div>{resultJob && <div className="flex flex-wrap items-center gap-2">{isActive(resultJob) && <Button type="button" variant={resultActiveClips.length > 0 ? "secondary" : "outline"} size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" disabled={stopResultJob.isPending} onClick={() => stopResultJob.mutate(resultJob.id)}>{stopResultJob.isPending ? <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" /> : resultActiveClips.length > 0 ? <CheckCircle2 aria-hidden="true" className="size-3.5" /> : <Square aria-hidden="true" className="size-3.5" />}{resultActiveClips.length > 0 ? t.finishJobWithCount.replace("{count}", String(resultActiveClips.length)) : t.cancel}</Button>}<Button type="button" variant="outline" size="sm" asChild className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0"><Link to="/" search={{ edit: resultJob.id, job: resultJob.id }}><Pencil aria-hidden="true" className="size-3.5" />{t.editJob}</Link></Button><Button type="button" variant="outline" size="sm" asChild className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0"><Link to="/" search={{ from: resultJob.id }}><RefreshCw aria-hidden="true" className="size-3.5" />{t.regenerate}</Link></Button>{resultActiveClips.length > 0 && <Button type="button" variant="outline" size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={() => { if (isDemo) { trackUserEvent("locked_feature_clicked", { feature: "batch_schedule", source: "studio_results" }); toast.info(t.demoPublishLocked); return } setBatchScheduleOpen(true) }}>{isDemo ? <Lock aria-hidden="true" className="size-3.5" /> : <CalendarClock aria-hidden="true" className="size-3.5" />}{t.scheduleBatch}</Button>}<Link to="/jobs/$jobId" params={{ jobId: resultJob.id }} className="inline-flex min-h-10 items-center gap-2 text-xs text-muted-foreground hover:text-foreground">{t.openFullJob}<ArrowUpRight className="size-4"/></Link></div>}</div><div className="space-y-4 p-4">
-      {reviewFirst && mode === "auto" && <ReviewPanel attachImage={(id,mediaId,label)=>setSplit(current=>attachReviewImage(current,id,mediaId,label))} onUpsertClip={(clip)=>setSplit(current=>upsertReviewClip(current,clip))} onRemoveClip={(clipId)=>setSplit(current=>removeReviewClip(current,clipId))} key={previewId} splitScreen={threePanel ? undefined : splitScreen} preview={preview.data} loading={createPreview.isPending || (!!previewId && preview.isPending) || preview.data?.status === "queued" || preview.data?.status === "running"} error={previewExpired ? t.previewExpired : createPreview.isError || preview.isError || preview.data?.status === "failed" ? preview.data?.error || t.previewFailed : ""} t={t} maxSelectable={maxSelectable} selectedCandidates={selectedCandidates} setSelectedCandidates={setSelectedCandidates} selectedCueStart={selectedCueStart} setSelectedCueStart={setSelectedCueStart} selectedCueEnd={selectedCueEnd} setSelectedCueEnd={setSelectedCueEnd} cueRanges={cueRanges} setCueRanges={setCueRanges} createPending={locked} renderSelected={renderSelected} retry={() => { setError(""); const invalidSource = sourceError(formValues.url); if (invalidSource) { setError(invalidSource); return } if (!Number.isInteger(formValues.duration) || formValues.duration < 15 || formValues.duration > maxTargetDurationSec) { setError(isDemo ? t.demoDurationHint : t.durationInvalid); return } if (!validCustomMinutes) { setError(isDemo ? t.demoScanHint : t.customMinutesInvalid); return } createPreview.mutate({ ...sourceSettings, splitScreen: splitScreen.enabled && splitScreen.clips.length ? splitScreen : null, url: formValues.url.trim(), clipCount: isDemo ? 3 : REVIEW_MAX_SELECTABLE, targetDurationSec: formValues.duration, maxSourceSec: selectedMaxSourceSec(), transcriptSource, ...(description.trim() ? { description: description.trim() } : {}) }) }} reviewRef={reviewRef} />}
+      {reviewFirst && mode === "auto" && <ReviewPanel attachImage={(id,mediaId,label)=>setSplit(current=>attachReviewImage(current,id,mediaId,label))} onUpsertClip={(clip)=>setSplit(current=>upsertReviewClip(current,clip))} onRemoveClip={(clipId)=>setSplit(current=>removeReviewClip(current,clipId))} key={previewId} splitScreen={splitScreen} preview={preview.data} loading={createPreview.isPending || (!!previewId && preview.isPending) || preview.data?.status === "queued" || preview.data?.status === "running"} error={previewExpired ? t.previewExpired : createPreview.isError || preview.isError || preview.data?.status === "failed" ? preview.data?.error || t.previewFailed : ""} t={t} maxSelectable={maxSelectable} selectedCandidates={selectedCandidates} setSelectedCandidates={setSelectedCandidates} selectedCueStart={selectedCueStart} setSelectedCueStart={setSelectedCueStart} selectedCueEnd={selectedCueEnd} setSelectedCueEnd={setSelectedCueEnd} cueRanges={cueRanges} setCueRanges={setCueRanges} createPending={locked} renderSelected={renderSelected} retry={() => { setError(""); const invalidSource = sourceError(formValues.url); if (invalidSource) { setError(invalidSource); return } if (!Number.isInteger(formValues.duration) || formValues.duration < 15 || formValues.duration > maxTargetDurationSec) { setError(isDemo ? t.demoDurationHint : t.durationInvalid); return } if (!validCustomMinutes) { setError(isDemo ? t.demoScanHint : t.customMinutesInvalid); return } createPreview.mutate({ ...sourceSettings, splitScreen: threePanel ? null : (splitScreen.enabled && splitScreen.clips.length ? splitScreen : null), url: formValues.url.trim(), clipCount: isDemo ? 3 : REVIEW_MAX_SELECTABLE, targetDurationSec: formValues.duration, maxSourceSec: selectedMaxSourceSec(), transcriptSource, ...(description.trim() ? { description: description.trim() } : {}) }) }} reviewRef={reviewRef} />}
       {selectedJobId && selectedJob.isPending ? <div role="status" className="flex items-center gap-3 py-5 text-sm text-muted-foreground"><LoaderCircle className="size-4 animate-spin text-primary"/>{t.loading}</div> : selectedJob.isError ? <Alert variant="destructive"><AlertDescription className="flex flex-wrap items-center justify-between gap-3"><span>{t.apiError}</span><Button variant="outline" onClick={() => selectedJob.refetch()}>{t.retry}</Button></AlertDescription></Alert> : resultJob ? resultJob.status === "failed" || resultJob.status === "cancelled" ? <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-destructive/25 bg-destructive/5 p-4"><div className="flex min-w-0 gap-3"><CircleAlert className="mt-0.5 size-5 shrink-0 text-destructive"/><div><p className="font-medium">{t.status[resultJob.status]}</p><p className="mt-1 break-words text-sm text-muted-foreground">{resultJob.error || t.jobFailedFallback}</p></div></div><Button className="min-h-11" disabled={retryJob.isPending} onClick={() => retryJob.mutate()}>{retryJob.isPending && <LoaderCircle className="mr-2 size-4 animate-spin"/>}{t.retryJobInline}</Button></div> : <JobAssembly job={resultJob} t={t} layout="carousel"/>
       : activeJobs.length || failedJobs.length ? <div className="grid gap-3 md:grid-cols-2">{[...activeJobs, ...failedJobs].map((job) => <Link key={job.id} to="/" search={(previous) => ({ ...previous, job: job.id })} className="min-w-0 rounded-lg border border-border p-3 transition-colors hover:bg-secondary/40"><div className="flex items-center justify-between gap-2"><span className="truncate text-sm font-medium">{job.primarySource?.label || sourceLabel(job.url)}</span><span className="text-xs text-muted-foreground">{job.status === "running" && job.stage ? t.stages[job.stage] : t.status[job.status]}</span></div><div className="mt-3 h-1 overflow-hidden rounded-full bg-secondary"><span className="block h-full bg-accent" style={{ width: `${Math.max(0, Math.min(100, job.progress))}%` }}/></div></Link>)}</div> : <div className="grid min-h-28 place-items-center rounded-lg border border-dashed border-border text-sm text-muted-foreground">{t.generatedAppear}</div>}
       {resultJob && (resultJob.status === "done" || resultJob.status === "failed") && (

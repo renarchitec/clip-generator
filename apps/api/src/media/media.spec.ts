@@ -384,3 +384,149 @@ test('split-screen custom proportions validate bounds for two-panel and three-pa
     BadRequestException,
   );
 });
+
+test('three-panel supports per-moment panelImages overrides, fallback to globals, and strict ownership/image checks', async () => {
+  const videoAsset = { id: 'vid1', userId, name: 'Main.mp4', mimeType: 'video/mp4', filePath: 'media/owner/vid1.mp4', durationSec: 40 };
+  const imgTop1 = { id: 'img-top-1', userId, name: 'Top 1.png', mimeType: 'image/png', filePath: 'media/owner/top1.png', durationSec: 0 };
+  const imgBot1 = { id: 'img-bot-1', userId, name: 'Bot 1.png', mimeType: 'image/png', filePath: 'media/owner/bot1.png', durationSec: 0 };
+  const imgTop2 = { id: 'img-top-2', userId, name: 'Top 2.jpg', mimeType: 'image/jpeg', filePath: 'media/owner/top2.jpg', durationSec: 0 };
+  const imgGlobalBot = { id: 'img-g-bot', userId, name: 'Global Bot.png', mimeType: 'image/png', filePath: 'media/owner/gbot.png', durationSec: 0 };
+  const assets = [videoAsset, imgTop1, imgBot1, imgTop2, imgGlobalBot];
+  const persisted: Record<string, unknown>[] = [];
+  const queued: Record<string, unknown>[] = [];
+  const prisma = {
+    mediaAsset: {
+      findFirst: async ({ where }: { where: { id: string; userId: string } }) =>
+        where.userId !== userId ? null : assets.find((a) => a.id === where.id) ?? null,
+    },
+    clip: { findFirst: async () => null },
+    job: {
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        persisted.push(data);
+        return { id: 'job-three' };
+      },
+      findUnique: async () => ({ ...persisted[0], status: 'failed', clips: [] }),
+    },
+  };
+  const media = new MediaService(...[prisma, {}] as unknown as ConstructorParameters<typeof MediaService>);
+  const resolver = new MediaResolverService(...[prisma, media] as unknown as ConstructorParameters<typeof MediaResolverService>);
+
+  const partialBase = { ...split, layout: 'three_panel' as const, clips: [] };
+  // Strict mode (auto/frame) still requires 2 images
+  await assert.rejects(resolver.resolveSplitScreen(userId, partialBase, opts), BadRequestException);
+  // Partial mode allows 0 clips or 1 clip with panel-top/panel-bottom ID
+  const emptyResolved = await resolver.resolveSplitScreen(userId, partialBase, { ...opts, allowPartialThreePanel: true });
+  assert.deepEqual(emptyResolved?.clips, []);
+  const oneBot = await resolver.resolveSplitScreen(
+    userId,
+    { ...partialBase, clips: [{ id: 'panel-bottom', kind: 'upload', mediaType: 'image', mediaId: 'img-g-bot' }] },
+    { ...opts, allowPartialThreePanel: true },
+  );
+  assert.equal(oneBot?.clips.length, 1);
+  await assert.rejects(
+    resolver.resolveSplitScreen(
+      userId,
+      { ...partialBase, clips: [{ id: 'custom-id', kind: 'upload', mediaType: 'image', mediaId: 'img-g-bot' }] },
+      { ...opts, allowPartialThreePanel: true },
+    ),
+    BadRequestException,
+  );
+
+  // resolveThreePanelRanges validates effective top + bottom, ownership, image mime, and strips untrusted filePath
+  const resolvedRanges = await resolver.resolveThreePanelRanges(
+    userId,
+    [
+      {
+        start: 0, end: 5,
+        panelImages: {
+          top: { kind: 'upload', mediaType: 'image', mediaId: 'img-top-1', filePath: '/evil.png', label: ' Custom Top ' },
+          bottom: { kind: 'upload', mediaType: 'image', mediaId: 'img-bot-1' },
+        },
+      },
+      {
+        start: 10, end: 15,
+        panelImages: { top: { kind: 'upload', mediaType: 'image', mediaId: 'img-top-2' } },
+      },
+    ],
+    oneBot,
+  );
+  assert.deepEqual(resolvedRanges, [
+    {
+      start: 0, end: 5,
+      panelImages: {
+        top: { kind: 'upload', mediaType: 'image', mediaId: 'img-top-1', filePath: 'media/owner/top1.png', label: 'Custom Top' },
+        bottom: { kind: 'upload', mediaType: 'image', mediaId: 'img-bot-1', filePath: 'media/owner/bot1.png', label: 'Bot 1.png' },
+      },
+    },
+    {
+      start: 10, end: 15,
+      panelImages: {
+        top: { kind: 'upload', mediaType: 'image', mediaId: 'img-top-2', filePath: 'media/owner/top2.jpg', label: 'Top 2.jpg' },
+      },
+    },
+  ]);
+
+  // Reject missing bottom when no global bottom exists
+  await assert.rejects(
+    resolver.resolveThreePanelRanges(
+      userId,
+      [{ start: 0, end: 5, panelImages: { top: { kind: 'upload', mediaType: 'image', mediaId: 'img-top-1' } } }],
+      emptyResolved,
+    ),
+    BadRequestException,
+  );
+  // Reject video asset as panel image
+  await assert.rejects(
+    resolver.resolveThreePanelRanges(
+      userId,
+      [{ start: 0, end: 5, panelImages: { top: { kind: 'upload', mediaType: 'image', mediaId: 'vid1' }, bottom: { kind: 'upload', mediaType: 'image', mediaId: 'img-bot-1' } } }],
+      emptyResolved,
+    ),
+    BadRequestException,
+  );
+  // Reject non-owned asset
+  await assert.rejects(
+    resolver.resolveThreePanelRanges(
+      'other-user',
+      [{ start: 0, end: 5, panelImages: { top: { kind: 'upload', mediaType: 'image', mediaId: 'img-top-1' }, bottom: { kind: 'upload', mediaType: 'image', mediaId: 'img-bot-1' } } }],
+      emptyResolved,
+    ),
+    NotFoundException,
+  );
+
+  // Full DTO + JobsService create & retry flow with 0 global clips and per-moment panelImages
+  const queue = { add: async (_: string, data: Record<string, unknown>) => { queued.push(data); } };
+  const jobs = new JobsService(...[prisma, {}, {}, { resolveSettings: async () => [] }, { resolveSettings: async () => null }, {}, queue, resolver] as unknown as ConstructorParameters<typeof JobsService>);
+  const dto = await pipe.transform(
+    {
+      mode: 'manual',
+      primarySource: { kind: 'upload', mediaId: 'vid1' },
+      splitScreen: { ...partialBase, topPct: 20, bottomPct: 25 },
+      ranges: [
+        {
+          start: 1, end: 8,
+          panelImages: {
+            top: { kind: 'upload', mediaType: 'image', mediaId: 'img-top-1', filePath: '/injected.png' },
+            bottom: { kind: 'upload', mediaType: 'image', mediaId: 'img-bot-1' },
+          },
+        },
+      ],
+    },
+    { type: 'body', metatype: CreateJobDto },
+  );
+  assert.equal((dto.ranges?.[0]?.panelImages?.top as Record<string, unknown> | undefined)?.filePath, undefined);
+  await jobs.create(dto, userId);
+  await jobs.retry('job-three', userId);
+  for (const data of [...persisted, ...queued]) {
+    const r = (data.ranges as Array<{ panelImages?: { top?: { filePath?: string }; bottom?: { filePath?: string } } }>)[0];
+    assert.equal(r.panelImages?.top?.filePath, 'media/owner/top1.png');
+    assert.equal(r.panelImages?.bottom?.filePath, 'media/owner/bot1.png');
+  }
+
+  // Previews allow partial three-panel config
+  let previewData: Record<string, unknown> = {};
+  const previewQueue = { add: async (_: string, data: Record<string, unknown>) => { previewData = data; } };
+  const previews = new PreviewsService(...[previewQueue, resolver] as unknown as ConstructorParameters<typeof PreviewsService>);
+  await previews.create(Object.assign(new CreatePreviewDto(), { primarySource: { kind: 'upload', mediaId: 'vid1' }, splitScreen: partialBase }), userId);
+  assert.deepEqual((previewData.splitScreen as { clips: unknown[] }).clips, []);
+});

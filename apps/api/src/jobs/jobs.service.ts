@@ -86,7 +86,7 @@ export class JobsService {
   ) {}
 
   async create(dto: CreateJobDto, userId: string, role?: UserRole) {
-    const ranges = normalizeRanges(dto);
+    const rawRanges = normalizeRanges(dto);
     const transcriptSource = dto.transcriptSource ?? DEFAULT_TRANSCRIPT_SOURCE;
 
     if (this.demo) {
@@ -94,7 +94,7 @@ export class JobsService {
         mode: dto.mode,
         transcriptSource,
         targetDurationSec: dto.targetDurationSec,
-        ranges,
+        ranges: rawRanges,
       });
     }
 
@@ -108,8 +108,9 @@ export class JobsService {
     const aspectRatio = dto.aspectRatio ?? DEFAULT_ASPECT;
     const { url, primarySource } = await this.mediaResolver.resolvePrimarySource(userId, dto.url, dto.primarySource);
     const splitScreen = await this.mediaResolver.resolveSplitScreen(userId, dto.splitScreen, {
-      aspectRatio, twoSpeakers: dto.twoSpeakers, facecam: dto.facecam,
+      aspectRatio, twoSpeakers: dto.twoSpeakers, facecam: dto.facecam, allowPartialThreePanel: dto.mode === 'manual',
     });
+    const ranges = await this.mediaResolver.resolveThreePanelRanges(userId, rawRanges, splitScreen);
     const captionLanguage = dto.captionLanguage ?? DEFAULT_CAPTION_LANGUAGE;
     const customHashtags = normalizeCustomHashtags(dto.customHashtags);
     // twoSpeakers hanya berlaku untuk 9:16; dinormalisasi false untuk 1:1/16:9.
@@ -359,7 +360,7 @@ export class JobsService {
   async update(id: string, dto: UpdateJobDto, userId: string, role?: UserRole) {
     const old = await this.findOne(id, userId);
     const existingClips = dto.existingClips ?? 'replace';
-    const ranges = normalizeRanges(dto);
+    const rawRanges = normalizeRanges(dto);
     const transcriptSource = dto.transcriptSource ?? DEFAULT_TRANSCRIPT_SOURCE;
     const isOldActive =
       old.status === JobStatus.queued || old.status === JobStatus.running;
@@ -371,7 +372,7 @@ export class JobsService {
         mode: dto.mode,
         transcriptSource,
         targetDurationSec: dto.targetDurationSec,
-        ranges,
+        ranges: rawRanges,
         isEdit: true,
         editingJobIsActive: isOldActive,
         replacingClipsCount,
@@ -399,8 +400,10 @@ export class JobsService {
         aspectRatio,
         twoSpeakers: dto.twoSpeakers,
         facecam: dto.facecam,
+        allowPartialThreePanel: dto.mode === 'manual',
       },
     );
+    const ranges = await this.mediaResolver.resolveThreePanelRanges(userId, rawRanges, splitScreen);
     const captionLanguage = dto.captionLanguage ?? DEFAULT_CAPTION_LANGUAGE;
     const customHashtags = normalizeCustomHashtags(dto.customHashtags);
     const twoSpeakers =
@@ -854,8 +857,33 @@ function normalizeRanges(dto: CreateJobDto): ManualRange[] {
         ...(reason != null ? { reason } : {}),
       }));
     }
+    if (range.panelImages) {
+      const top = sanitizePanelImageSource(range.panelImages.top);
+      const bottom = sanitizePanelImageSource(range.panelImages.bottom);
+      if (top || bottom) {
+        normalized.panelImages = {
+          ...(top ? { top } : {}),
+          ...(bottom ? { bottom } : {}),
+        };
+      }
+    }
     return normalized;
   });
+}
+
+function sanitizePanelImageSource(
+  raw: { mediaId?: string; label?: string } | null | undefined,
+) {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const mediaId = typeof raw.mediaId === 'string' ? raw.mediaId.trim() : '';
+  if (!mediaId) return undefined;
+  const label = sanitizeMomentText(raw.label, 200);
+  return {
+    kind: 'upload' as const,
+    mediaType: 'image' as const,
+    mediaId,
+    ...(label ? { label } : {}),
+  };
 }
 
 /** trim + batas panjang; kosong -> undefined agar field opsional tidak ikut terkirim. */

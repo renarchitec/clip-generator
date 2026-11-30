@@ -107,5 +107,12 @@
   "reviewRemoveClip": "Hapus klip dari momen",
   "reviewCancel": "Batal",
   "previewImage": "Pratinjau gambar",
-  "close": "Tutup"
+  "close": "Tutup",
+  "generateBothPanels": "Buat keduanya",
+  "generatePanelAi": "Buat AI",
+  "defaultPanelBadge": "Default",
+  "resetPanelOverride": "Kembali ke default",
+  "clearPanelImage": "Hapus gambar",
+  "needMomentPanelImages": "Pilih atau buat gambar atas dan bawah untuk setiap momen yang dipilih.",
+  "momentPanelsHint": "Setiap momen bisa pakai gambar atas & bawah sendiri, atau ikuti gambar default."
 }

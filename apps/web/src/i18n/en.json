@@ -107,5 +107,12 @@
   "reviewRemoveClip": "Remove clip from moment",
   "reviewCancel": "Cancel",
   "previewImage": "Preview image",
-  "close": "Close"
+  "close": "Close",
+  "generateBothPanels": "Generate both",
+  "generatePanelAi": "AI generate",
+  "defaultPanelBadge": "Default",
+  "resetPanelOverride": "Reset to default",
+  "clearPanelImage": "Clear image",
+  "needMomentPanelImages": "Choose or generate top and bottom images for every selected moment.",
+  "momentPanelsHint": "Each moment can use its own top & bottom images, or fall back to the default images."
 }

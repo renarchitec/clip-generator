@@ -1,5 +1,5 @@
 import { HOOK_TEMPLATES, type HookTemplate } from '@clipper/shared';
-import { MediaSourcesDto, SplitScreenSegmentDto } from '../../media/media.dto';
+import { MediaSourcesDto, SplitScreenSegmentDto, ThreePanelImagesDto } from '../../media/media.dto';
 import { registerDecorator, ValidationArguments, ValidationOptions } from 'class-validator';
 import { Type } from 'class-transformer';
 import { ApiExtraModels, ApiPropertyOptional } from '@nestjs/swagger';
@@ -66,6 +66,12 @@ export class ManualRangeDto {
   @ValidateNested({ each: true })
   @Type(() => SplitScreenSegmentDto)
   splitTimeline?: SplitScreenSegmentDto[];
+
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => ThreePanelImagesDto)
+  panelImages?: ThreePanelImagesDto;
 }
 
 /** Pengaturan chroma key (greenscreen) untuk video watermark. */

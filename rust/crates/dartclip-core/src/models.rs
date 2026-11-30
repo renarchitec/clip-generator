@@ -175,11 +175,41 @@ pub struct SplitScreenConfig {
 
 impl SplitScreenConfig {
     pub fn is_active(&self) -> bool {
-        self.enabled && !self.clips.is_empty()
+        self.enabled && (self.three_panel() || !self.clips.is_empty())
     }
 
     pub fn three_panel(&self) -> bool {
         self.layout.as_deref() == Some("three_panel")
+    }
+
+    pub fn three_panel_default_ids(&self) -> (Option<&str>, Option<&str>) {
+        if !self.three_panel() {
+            return (None, None);
+        }
+        if self.clips.len() == 2 {
+            let top = self
+                .clips
+                .iter()
+                .find(|c| c.id == "panel-top")
+                .unwrap_or(&self.clips[0]);
+            let bottom = self
+                .clips
+                .iter()
+                .find(|c| c.id == "panel-bottom")
+                .unwrap_or(&self.clips[1]);
+            return (Some(top.id.as_str()), Some(bottom.id.as_str()));
+        }
+        let top = self
+            .clips
+            .iter()
+            .find(|c| c.id == "panel-top")
+            .map(|c| c.id.as_str());
+        let bottom = self
+            .clips
+            .iter()
+            .find(|c| c.id == "panel-bottom")
+            .map(|c| c.id.as_str());
+        (top, bottom)
     }
 
     pub fn auto_match(&self) -> bool {
@@ -641,6 +671,28 @@ impl Outro {
     }
 }
 tolerant!(Outro, Outro::from_value);
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ThreePanelImageSource {
+    pub kind: MediaSourceKind,
+    pub media_type: MediaType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ThreePanelImages {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top: Option<ThreePanelImageSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bottom: Option<ThreePanelImageSource>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManualRange {
@@ -654,6 +706,8 @@ pub struct ManualRange {
     pub hook_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub split_timeline: Option<Vec<SplitScreenSegment>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub panel_images: Option<ThreePanelImages>,
 }
 impl ManualRange {
     fn from_value(v: &Value) -> Option<Self> {
@@ -666,6 +720,10 @@ impl ManualRange {
             hook_text: text(first(v, &["hookText", "hook_text"]), 80).map(|s| s.trim_end().into()),
             split_timeline: serde_json::from_value(
                 first(v, &["splitTimeline", "split_timeline"]).clone(),
+            )
+            .ok(),
+            panel_images: serde_json::from_value(
+                first(v, &["panelImages", "panel_images"]).clone(),
             )
             .ok(),
         })

@@ -1,6 +1,6 @@
 import { Transform, Type } from 'class-transformer';
 import {
-  ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsNotEmpty, IsNumber, IsObject,
+  ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsNotEmpty, IsNumber, IsObject,
   IsOptional, IsString, IsUrl, Max, MaxLength, Min, ValidateIf, ValidateNested,
 } from 'class-validator';
 import {
@@ -172,12 +172,46 @@ export class SplitScreenDto {
 
   @ValidateIf((config: SplitScreenDto) => config.enabled)
   @IsArray()
-  @ArrayMinSize(1)
   @ArrayMaxSize(SPLIT_SCREEN_MAX_CLIPS)
   @IsObject({ each: true })
   @ValidateNested({ each: true })
   @Type(() => SplitScreenClipDto)
   clips: SplitScreenClipDto[];
+}
+
+export class ThreePanelImageSourceDto {
+  @IsIn(['upload'])
+  kind: 'upload';
+
+  @IsOptional()
+  @IsIn(['image'])
+  mediaType?: 'image';
+
+  @Transform(trim)
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(128)
+  mediaId: string;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(200)
+  label?: string;
+}
+
+export class ThreePanelImagesDto {
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => ThreePanelImageSourceDto)
+  top?: ThreePanelImageSourceDto;
+
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => ThreePanelImageSourceDto)
+  bottom?: ThreePanelImageSourceDto;
 }
 
 export class MediaSourcesDto {

@@ -1069,4 +1069,142 @@ mod tests {
         // y=700 would be top under 50:50; now under 30:70 (seam=576) it must be bottom blue!
         assert!(px2(700)[2] > 200 && px2(700)[0] < 40, "bottom blue at y=700: {:?}", px2(700));
     }
+
+    #[tokio::test]
+    async fn three_panel_per_moment_overrides_and_partial_globals_render_distinct_panels() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = ToolPaths {
+            ffmpeg: "ffmpeg".into(),
+            ffprobe: "ffprobe".into(),
+            ytdlp: "unused".into(),
+        };
+        if std::process::Command::new(&tools.ffmpeg)
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let cancel = CancellationToken::new();
+        let timeout = Duration::from_secs(60);
+        tools::run(
+            tools::ffmpeg(&tools.ffmpeg)
+                .args([
+                    "-f", "lavfi", "-i", "color=white:s=320x180:r=30",
+                    "-f", "lavfi", "-i", "sine=frequency=440",
+                    "-t", "2.4", "-c:v", "libx264", "-c:a", "aac",
+                ])
+                .arg(dir.path().join("primary.mp4")),
+            timeout,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        for (name, color) in [
+            ("red.png", [255u8, 0, 0]),
+            ("green.png", [0, 255, 0]),
+            ("blue.png", [0, 0, 255]),
+            ("yellow.png", [255, 255, 0]),
+        ] {
+            image::RgbImage::from_pixel(48, 32, image::Rgb(color))
+                .save(dir.path().join(name))
+                .unwrap();
+        }
+        let pipeline = Pipeline::new(PipelineConfig::new(tools.clone(), dir.path()));
+
+        // Partial global (only panel-bottom = blue) + 2 ranges:
+        // Range 1 overrides top=red & bottom=green. Range 2 overrides top=yellow & falls back to bottom=blue.
+        let payload = json!({
+            "jobId": "three-per-moment",
+            "mode": "manual",
+            "aspectRatio": "9:16",
+            "captions": false,
+            "primarySource": {"kind": "upload", "filePath": "primary.mp4"},
+            "splitScreen": {
+                "enabled": true,
+                "layout": "three_panel",
+                "clips": [
+                    {"id": "panel-bottom", "kind": "upload", "mediaType": "image", "filePath": "blue.png", "label": "Blue"}
+                ]
+            },
+            "ranges": [
+                {
+                    "start": 0.0,
+                    "end": 1.0,
+                    "panelImages": {
+                        "top": {"kind": "upload", "mediaType": "image", "filePath": "red.png"},
+                        "bottom": {"kind": "upload", "mediaType": "image", "filePath": "green.png"}
+                    }
+                },
+                {
+                    "start": 1.1,
+                    "end": 2.1,
+                    "panelImages": {
+                        "top": {"kind": "upload", "mediaType": "image", "filePath": "yellow.png"}
+                    }
+                }
+            ]
+        });
+        let job = JobData::from_json(payload).unwrap();
+        let result = pipeline
+            .run_job(&job, &cancel, |_| std::future::ready(()))
+            .await
+            .unwrap();
+        assert_eq!(result.clips.len(), 2);
+
+        let sample_px = |clip_file: &str, sample_name: &str| {
+            let tools = tools.clone();
+            let dir_path = dir.path().to_path_buf();
+            let clip_file = clip_file.to_owned();
+            let sample_name = sample_name.to_owned();
+            let cancel = cancel.clone();
+            async move {
+                let video = dir_path.join("three-per-moment").join(&clip_file);
+                let sample = dir_path.join(sample_name);
+                tools::run(
+                    tools::ffmpeg(&tools.ffmpeg)
+                        .args(["-ss", "0.4", "-i"])
+                        .arg(&video)
+                        .args(["-frames:v", "1", "-update", "1"])
+                        .arg(&sample),
+                    timeout,
+                    &cancel,
+                )
+                .await
+                .unwrap();
+                let img = image::open(sample).unwrap();
+                (img.get_pixel(540, 240).0, img.get_pixel(540, 1680).0)
+            }
+        };
+
+        let (c1_top, c1_bot) = sample_px(&result.clips[0].file, "s1.png").await;
+        assert!(c1_top[0] > 200 && c1_top[1] < 40 && c1_top[2] < 40, "clip1 top red: {c1_top:?}");
+        assert!(c1_bot[1] > 200 && c1_bot[0] < 40 && c1_bot[2] < 40, "clip1 bot green: {c1_bot:?}");
+
+        let (c2_top, c2_bot) = sample_px(&result.clips[1].file, "s2.png").await;
+        assert!(c2_top[0] > 200 && c2_top[1] > 200 && c2_top[2] < 40, "clip2 top yellow: {c2_top:?}");
+        assert!(c2_bot[2] > 200 && c2_bot[0] < 40 && c2_bot[1] < 40, "clip2 bot blue: {c2_bot:?}");
+
+        // Zero global clips + missing bottom on range must fail fast
+        let missing = JobData::from_json(json!({
+            "jobId": "three-missing",
+            "mode": "manual",
+            "aspectRatio": "9:16",
+            "captions": false,
+            "primarySource": {"kind": "upload", "filePath": "primary.mp4"},
+            "splitScreen": {"enabled": true, "layout": "three_panel", "clips": []},
+            "ranges": [{
+                "start": 0.0,
+                "end": 1.0,
+                "panelImages": {
+                    "top": {"kind": "upload", "mediaType": "image", "filePath": "red.png"}
+                }
+            }]
+        }))
+        .unwrap();
+        assert!(pipeline
+            .run_job(&missing, &cancel, |_| std::future::ready(()))
+            .await
+            .is_err());
+    }
 }

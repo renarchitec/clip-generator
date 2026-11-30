@@ -1,6 +1,15 @@
 import { api, mediaFileUrl } from "@/lib/api"
 import { useSplitText } from "./media-source-picker"
+import { PanelImageInput } from "./panel-image-input"
 import { ReviewClipDialog } from "./review-clip-dialog"
+import {
+  createPanelImageSource,
+  effectivePanelImage,
+  hasCompleteThreePanelImages,
+  panelImage,
+  threePanelDiscussionPrompt,
+  type PanelSide,
+} from "@/lib/panel-images"
 import {
   appendClipToTimeline,
   discussionPrompt,
@@ -10,22 +19,33 @@ import {
   reviewImageId,
 } from "@/lib/review-image"
 import { useRef, useState } from "react"
+import { useQueryClient } from "@tanstack/react-query"
 import { SplitTimelineEditor } from "./split-timeline-editor"
 import {
   clipColor,
+  panelImageAspectRatio,
+  resolveThreePanelPcts,
   SPLIT_SCREEN_MAX_CLIPS,
+  type MediaAssetResponse,
   type SplitScreenClipSource,
   type SplitScreenConfig,
   type SplitScreenSegment,
+  type ThreePanelImages,
 } from "@/lib/split-screen"
-import { Flame, ListChecks, LoaderCircle, Plus, Sparkles, X } from "lucide-react"
+import { Flame, ImageIcon, ListChecks, LoaderCircle, Plus, RotateCcw, Sparkles, X } from "lucide-react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
+import {
+  ResponsiveDialog,
+  ResponsiveDialogContent,
+  ResponsiveDialogTitle,
+} from "@/components/ui/responsive-dialog"
 import type { JobPreview } from "@/lib/api"
 import type { useT } from "@/lib/i18n"
 
 type ReviewRange = {
   splitTimeline?: SplitScreenSegment[]
+  panelImages?: ThreePanelImages
   start: number
   end: number
   title?: string
@@ -41,6 +61,16 @@ type ClipDialogState = {
   fallbackLabel: string
   initialClip: SplitScreenClipSource
   isEditing: boolean
+}
+
+type PanelTarget =
+  | { kind: "candidate"; index: number }
+  | { kind: "cue"; cueKey: string }
+
+type PanelPickerState = {
+  target: PanelTarget
+  side: PanelSide
+  title: string
 }
 
 function formatMomentTime(seconds: number) {
@@ -97,14 +127,25 @@ export function ReviewPanel({
 }: ReviewPanelProps) {
   const [edits, setEdits] = useState<Record<number, SplitScreenSegment[]>>({})
   const [cueEdits, setCueEdits] = useState<Record<string, SplitScreenSegment[]>>({})
+  const [candidatePanels, setCandidatePanels] = useState<Record<number, ThreePanelImages>>({})
+  const [cuePanels, setCuePanels] = useState<Record<string, ThreePanelImages>>({})
+  const [panelPending, setPanelPending] = useState<Record<string, boolean>>({})
+  const [panelErrors, setPanelErrors] = useState<Record<string, string>>({})
+  const [panelPicker, setPanelPicker] = useState<PanelPickerState | null>(null)
   const [clipDialog, setClipDialog] = useState<ClipDialogState | null>(null)
+  const queryClient = useQueryClient()
   const candidates = preview?.candidates ?? []
   const cues = preview?.cues ?? []
   const st = useSplitText()
   const lock = useRef(false)
+  const panelLocks = useRef<Set<string>>(new Set())
   const [pending, setPending] = useState<string | null>(null)
   const [failed, setFailed] = useState<string | null>(null)
   type Candidate = (typeof candidates)[number]
+
+  const isThreePanel = Boolean(splitScreen?.enabled && splitScreen.layout === "three_panel")
+  const isTwoPanel = Boolean(splitScreen?.enabled && splitScreen.layout !== "three_panel")
+  const threePcts = splitScreen ? resolveThreePanelPcts(splitScreen) : { topPct: 25, middlePct: 50, bottomPct: 25 }
 
   const clipMap = new Map((splitScreen?.clips ?? []).map((clip) => [clip.id, clip]))
   const filterExisting = (segments: SplitScreenSegment[] | undefined) =>
@@ -273,6 +314,291 @@ export function ReviewPanel({
   const selectedCount = selectedCandidates.length + cueRanges.length
   const clipsFull = (splitScreen?.clips.length ?? 0) >= SPLIT_SCREEN_MAX_CLIPS
 
+  const panelSlotKey = (target: PanelTarget, side: PanelSide) =>
+    target.kind === "candidate" ? `cand-${target.index}-${side}` : `cue-${target.cueKey}-${side}`
+
+  const getMomentPanels = (target: PanelTarget): ThreePanelImages | undefined =>
+    target.kind === "candidate" ? candidatePanels[target.index] : cuePanels[target.cueKey]
+
+  const setMomentPanelImage = (
+    target: PanelTarget,
+    side: PanelSide,
+    mediaId: string,
+    label?: string,
+  ) => {
+    const source = createPanelImageSource(mediaId, label)
+    if (target.kind === "candidate") {
+      setCandidatePanels((prev) => ({
+        ...prev,
+        [target.index]: { ...prev[target.index], [side]: source },
+      }))
+      setSelectedCandidates((curr) =>
+        curr.includes(target.index) || curr.length + cueRanges.length >= maxSelectable
+          ? curr
+          : [...curr, target.index],
+      )
+    } else {
+      setCuePanels((prev) => ({
+        ...prev,
+        [target.cueKey]: { ...prev[target.cueKey], [side]: source },
+      }))
+    }
+    const slotKey = panelSlotKey(target, side)
+    setPanelErrors((prev) => {
+      if (!prev[slotKey]) return prev
+      const next = { ...prev }
+      delete next[slotKey]
+      return next
+    })
+  }
+
+  const clearMomentPanelImage = (target: PanelTarget, side: PanelSide) => {
+    const prune = <K extends string | number>(prev: Record<K, ThreePanelImages>, key: K) => {
+      const current = prev[key]
+      if (!current || !current[side]) return prev
+      const nextEntry: ThreePanelImages = { ...current }
+      delete nextEntry[side]
+      const next = { ...prev }
+      if (!nextEntry.top && !nextEntry.bottom) {
+        delete next[key]
+      } else {
+        next[key] = nextEntry
+      }
+      return next
+    }
+    if (target.kind === "candidate") {
+      setCandidatePanels((prev) => prune(prev, target.index))
+    } else {
+      setCuePanels((prev) => prune(prev, target.cueKey))
+    }
+  }
+
+  async function generateMomentPanel(
+    target: PanelTarget,
+    moment: { start: number; end: number; title?: string; reason?: string },
+    side: PanelSide,
+  ) {
+    if (!isThreePanel || !splitScreen) return
+    const prompt = threePanelDiscussionPrompt(moment, cues, side)
+    if (!prompt) return
+    const slotKey = panelSlotKey(target, side)
+    if (panelLocks.current.has(slotKey)) return
+    panelLocks.current.add(slotKey)
+    setPanelPending((prev) => ({ ...prev, [slotKey]: true }))
+    setPanelErrors((prev) => {
+      if (!prev[slotKey]) return prev
+      const next = { ...prev }
+      delete next[slotKey]
+      return next
+    })
+    try {
+      const pct = side === "top" ? threePcts.topPct : threePcts.bottomPct
+      const asset = await api<MediaAssetResponse>("/media/generate-image", {
+        method: "POST",
+        body: JSON.stringify({
+          prompt,
+          aspectRatio: panelImageAspectRatio(pct),
+        }),
+      })
+      void queryClient.invalidateQueries({ queryKey: ["media"] })
+      setMomentPanelImage(
+        target,
+        side,
+        asset.id,
+        asset.name || moment.title || (side === "top" ? st.topImage : st.bottomImage),
+      )
+    } catch (err) {
+      const message = err instanceof Error && err.message ? err.message : st.failed
+      setPanelErrors((prev) => ({ ...prev, [slotKey]: message }))
+    } finally {
+      panelLocks.current.delete(slotKey)
+      setPanelPending((prev) => {
+        const next = { ...prev }
+        delete next[slotKey]
+        return next
+      })
+    }
+  }
+
+  const generateBothMomentPanels = (
+    target: PanelTarget,
+    moment: { start: number; end: number; title?: string; reason?: string },
+  ) => {
+    void Promise.allSettled([
+      generateMomentPanel(target, moment, "top"),
+      generateMomentPanel(target, moment, "bottom"),
+    ])
+  }
+
+  const anyPanelPending = Object.values(panelPending).some(Boolean)
+  const selectedThreePanelEntries = [
+    ...selectedCandidates.flatMap((index) =>
+      candidates[index] ? [{ panelImages: candidatePanels[index] }] : [],
+    ),
+    ...cueRanges.map((range) => ({ panelImages: cuePanels[cueRangeKey(range)] })),
+  ]
+  const threePanelReady =
+    !isThreePanel ||
+    !splitScreen ||
+    hasCompleteThreePanelImages(splitScreen, selectedThreePanelEntries)
+
+  const renderThreePanelControls = (
+    target: PanelTarget,
+    moment: { start: number; end: number; title?: string; reason?: string },
+    dialogTitle: string,
+    isSelected: boolean,
+  ) => {
+    if (!isThreePanel || !splitScreen) return null
+    const overrides = getMomentPanels(target)
+    const hasPrompt = Boolean(threePanelDiscussionPrompt(moment, cues, "top"))
+    const topKey = panelSlotKey(target, "top")
+    const bottomKey = panelSlotKey(target, "bottom")
+    const anySlotBusy = Boolean(panelPending[topKey] || panelPending[bottomKey])
+    const testPrefix = target.kind === "candidate" ? `cand-${target.index}` : `cue-${target.cueKey}`
+
+    return (
+      <div className="space-y-2 border-t border-border/60 bg-card/40 px-3 py-2.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="font-medium text-muted-foreground">
+            {st.threePanels} · {threePcts.topPct}/{threePcts.middlePct}/{threePcts.bottomPct}
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {!hasPrompt && (
+              <span className="text-[11px] text-muted-foreground">{st.clipImageNoCues}</span>
+            )}
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              data-testid={`three-panel-gen-both-${testPrefix}`}
+              disabled={!hasPrompt || anySlotBusy}
+              onClick={() => generateBothMomentPanels(target, moment)}
+              className="h-7 gap-1 px-2 text-xs"
+            >
+              {anySlotBusy ? (
+                <LoaderCircle aria-hidden="true" className="size-3 animate-spin" />
+              ) : (
+                <Sparkles aria-hidden="true" className="size-3" />
+              )}
+              {anySlotBusy ? st.working : st.generateBothPanels}
+            </Button>
+          </div>
+        </div>
+        <div className="grid gap-2 sm:grid-cols-2">
+          {(["top", "bottom"] as const).map((side) => {
+            const slotKey = panelSlotKey(target, side)
+            const busy = Boolean(panelPending[slotKey])
+            const errMsg = panelErrors[slotKey]
+            const effective = effectivePanelImage(splitScreen, side, overrides)
+            const hasGlobalDefault = Boolean(panelImage(splitScreen, side)?.mediaId)
+            const pct = side === "top" ? threePcts.topPct : threePcts.bottomPct
+            const missingRequired = isSelected && !effective
+
+            return (
+              <div
+                key={side}
+                data-testid={`three-panel-slot-${testPrefix}-${side}`}
+                className={`min-w-0 space-y-1.5 rounded-md border p-2 ${
+                  missingRequired
+                    ? "border-amber-500/50 bg-amber-500/5"
+                    : "border-border/70 bg-background/70"
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <div className="relative grid size-9 shrink-0 place-items-center overflow-hidden rounded border border-border/80 bg-secondary/40">
+                    {effective ? (
+                      <img
+                        src={mediaFileUrl(effective.mediaId)}
+                        alt={effective.label || (side === "top" ? st.topImage : st.bottomImage)}
+                        className="size-full object-cover"
+                      />
+                    ) : (
+                      <ImageIcon aria-hidden="true" className="size-3.5 text-muted-foreground" />
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate font-medium text-foreground">
+                        {side === "top" ? st.topImage : st.bottomImage}
+                      </span>
+                      <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground">
+                        {pct}%
+                      </span>
+                      {effective && !effective.isOverride && (
+                        <span className="shrink-0 rounded bg-secondary px-1 py-0.5 text-[10px] text-muted-foreground">
+                          {st.defaultPanelBadge}
+                        </span>
+                      )}
+                    </div>
+                    <p className="truncate text-[11px] text-muted-foreground">
+                      {busy
+                        ? st.working
+                        : effective
+                          ? effective.label || st.image
+                          : st.noImageSelected}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    data-testid={`three-panel-gen-${testPrefix}-${side}`}
+                    disabled={!hasPrompt || busy}
+                    onClick={() => void generateMomentPanel(target, moment, side)}
+                    className="h-7 flex-1 gap-1 px-2 text-[11px]"
+                  >
+                    {busy ? (
+                      <LoaderCircle aria-hidden="true" className="size-3 animate-spin" />
+                    ) : (
+                      <Sparkles aria-hidden="true" className="size-3" />
+                    )}
+                    <span className="truncate">{busy ? st.working : st.generatePanelAi}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid={`three-panel-pick-${testPrefix}-${side}`}
+                    disabled={busy}
+                    onClick={() => setPanelPicker({ target, side, title: dialogTitle })}
+                    className="h-7 px-2 text-[11px]"
+                  >
+                    {effective ? st.changeImage : st.chooseImage}
+                  </Button>
+                  {effective?.isOverride && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      disabled={busy}
+                      title={hasGlobalDefault ? st.resetPanelOverride : st.clearPanelImage}
+                      aria-label={hasGlobalDefault ? st.resetPanelOverride : st.clearPanelImage}
+                      onClick={() => clearMomentPanelImage(target, side)}
+                      className="size-7 shrink-0 p-0 text-muted-foreground hover:text-destructive"
+                    >
+                      {hasGlobalDefault ? (
+                        <RotateCcw aria-hidden="true" className="size-3" />
+                      ) : (
+                        <X aria-hidden="true" className="size-3" />
+                      )}
+                    </Button>
+                  )}
+                </div>
+                {errMsg && (
+                  <p role="alert" className="text-[11px] text-destructive">
+                    {errMsg}
+                  </p>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      </div>
+    )
+  }
+
   const addCueRange = () => {
     if (selectedCueStart === null || selectedCueEnd === null || selectedCount >= maxSelectable) return
     const first = cues[selectedCueStart]
@@ -386,13 +712,18 @@ export function ReviewPanel({
       {preview?.status === "done" && (
         <>
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <p className="text-xs text-muted-foreground">{t.reviewReady}</p>
+            <div className="min-w-0">
+              <p className="text-xs text-muted-foreground">{t.reviewReady}</p>
+              {isThreePanel && (
+                <p className="mt-0.5 text-xs text-muted-foreground">{st.momentPanelsHint}</p>
+              )}
+            </div>
             <Button
               type="button"
               size="sm"
               variant="outline"
               onClick={retry}
-              disabled={loading || !!pending}
+              disabled={loading || !!pending || anyPanelPending}
             >
               {t.reviewAgain}
             </Button>
@@ -421,9 +752,9 @@ export function ReviewPanel({
                 const scoreTooltip =
                   score !== null ? t.viralScoreTooltip.replace("{score}", String(score)) : undefined
                 const prompt =
-                  checked && splitScreen?.enabled ? discussionPrompt(candidate, cues) : null
-                const image = attached(candidate)
-                const segments = timeline(candidate, index)
+                  checked && isTwoPanel ? discussionPrompt(candidate, cues) : null
+                const image = isTwoPanel ? attached(candidate) : undefined
+                const segments = isTwoPanel ? timeline(candidate, index) : []
                 const target: ClipDialogState["target"] = {
                   kind: "candidate",
                   index,
@@ -476,7 +807,7 @@ export function ReviewPanel({
                         </span>
                       </span>
                     </label>
-                    {splitScreen?.enabled && (
+                    {isTwoPanel && splitScreen && (
                       <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 bg-card/40 px-3 py-2 text-xs">
                         {renderMomentClipChips(segments, target, dialogTitle)}
                         {onUpsertClip && (
@@ -519,7 +850,7 @@ export function ReviewPanel({
                         )}
                       </div>
                     )}
-                    {splitScreen?.enabled && (
+                    {isTwoPanel && splitScreen && (
                       <SplitTimelineEditor
                         clips={splitScreen.clips}
                         duration={duration}
@@ -528,6 +859,13 @@ export function ReviewPanel({
                         onChange={(v) => setEdits((prev) => ({ ...prev, [index]: v }))}
                       />
                     )}
+                    {isThreePanel &&
+                      renderThreePanelControls(
+                        { kind: "candidate", index },
+                        candidate,
+                        dialogTitle,
+                        checked,
+                      )}
                   </div>
                 )
               })}
@@ -661,7 +999,7 @@ export function ReviewPanel({
                       {t.removeRange}
                     </Button>
                   </div>
-                  {splitScreen?.enabled && (
+                  {isTwoPanel && splitScreen && (
                     <>
                       <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 bg-card/40 px-3 py-2 text-xs">
                         {renderMomentClipChips(segments, target, rangeLabel)}
@@ -688,16 +1026,30 @@ export function ReviewPanel({
                       />
                     </>
                   )}
+                  {isThreePanel &&
+                    renderThreePanelControls(
+                      { kind: "cue", cueKey },
+                      range,
+                      rangeLabel,
+                      true,
+                    )}
                 </div>
               )
             })}
           </div>
+          {isThreePanel && selectedCount > 0 && !threePanelReady && (
+            <p role="status" className="text-xs text-amber-700 dark:text-amber-300">
+              {st.needMomentPanelImages}
+            </p>
+          )}
           <Button
             type="button"
             className="w-full rounded-md"
             disabled={
               !!pending ||
-              (splitScreen?.enabled && !splitScreen.clips.length) ||
+              anyPanelPending ||
+              (isTwoPanel && !splitScreen?.clips.length) ||
+              (isThreePanel && selectedCount > 0 && !threePanelReady) ||
               selectedCount < 1 ||
               selectedCount > maxSelectable ||
               createPending
@@ -707,10 +1059,12 @@ export function ReviewPanel({
                 ...selectedCandidates.flatMap((index) => {
                   const candidate = candidates[index]
                   if (!candidate) return []
-                  const tl = splitScreen?.enabled ? timeline(candidate, index) : []
+                  const tl = isTwoPanel ? timeline(candidate, index) : []
+                  const panels = isThreePanel ? candidatePanels[index] : undefined
                   return [
                     {
                       ...(tl.length ? { splitTimeline: tl } : {}),
+                      ...(panels && (panels.top || panels.bottom) ? { panelImages: panels } : {}),
                       start: candidate.start,
                       end: candidate.end,
                       title: candidate.title,
@@ -720,9 +1074,11 @@ export function ReviewPanel({
                   ]
                 }),
                 ...cueRanges.map((range) => {
-                  const tl = splitScreen?.enabled ? cueTimeline(range) : []
+                  const tl = isTwoPanel ? cueTimeline(range) : []
+                  const panels = isThreePanel ? cuePanels[cueRangeKey(range)] : undefined
                   return {
                     ...(tl.length ? { splitTimeline: tl } : {}),
+                    ...(panels && (panels.top || panels.bottom) ? { panelImages: panels } : {}),
                     start: range.start,
                     end: range.end,
                   }
@@ -735,6 +1091,41 @@ export function ReviewPanel({
           </Button>
         </>
       )}
+
+      {panelPicker && splitScreen && (() => {
+        const current = effectivePanelImage(
+          splitScreen,
+          panelPicker.side,
+          getMomentPanels(panelPicker.target),
+        )
+        const pct = panelPicker.side === "top" ? threePcts.topPct : threePcts.bottomPct
+        const sideLabel = panelPicker.side === "top" ? st.topImage : st.bottomImage
+        return (
+          <ResponsiveDialog
+            open
+            onOpenChange={(open) => {
+              if (!open) setPanelPicker(null)
+            }}
+          >
+            <ResponsiveDialogContent className="max-w-md space-y-3">
+              <ResponsiveDialogTitle className="text-base">
+                {sideLabel} · {panelPicker.title}
+              </ResponsiveDialogTitle>
+              <PanelImageInput
+                label={sideLabel}
+                pct={pct}
+                name={current?.label}
+                mediaId={current?.mediaId}
+                defaultMode="existing"
+                select={(id, name) => {
+                  setMomentPanelImage(panelPicker.target, panelPicker.side, id, name)
+                  setPanelPicker(null)
+                }}
+              />
+            </ResponsiveDialogContent>
+          </ResponsiveDialog>
+        )
+      })()}
 
       {clipDialog && (
         <ReviewClipDialog
