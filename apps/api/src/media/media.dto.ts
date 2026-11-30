@@ -8,10 +8,15 @@ import {
   SPLIT_SCREEN_MAX_CLIPS, SPLIT_SCREEN_RATIOS, SPLIT_THREE_PANEL_MAX_SIDE_PCT, SPLIT_THREE_PANEL_MIN_SIDE_PCT,
   SPLIT_TWO_PANEL_MAX_PCT,
 } from '@clipper/shared';
-import type { GenerateImageJobData, MediaSourceKind, MediaType, SplitMatchMode, SplitPanelFit, SplitScreenRatio, SplitScreenSegment } from '@clipper/shared';
+import type {
+  GenerateImageJobData, MediaSourceKind, MediaType, SplitMatchMode, SplitPanelFit, SplitScreenRatio,
+  SplitScreenSegment, WebImageOrientation, WebImageSearchSource,
+} from '@clipper/shared';
 
 const trim = ({ value }: { value: unknown }) => typeof value === 'string' ? value.trim() : value;
 const imageAspectRatios = ['1:1', '16:9', '4:3'] as const;
+const webImageOrientations = ['landscape', 'portrait', 'any'] as const;
+const webImageSources = ['auto', 'web', 'wikimedia'] as const;
 const promptMaxLength = 2000;
 
 export class MediaActionSourceDto {
@@ -71,6 +76,47 @@ export class GenerateMediaImageDto {
   @IsOptional()
   @IsIn(imageAspectRatios)
   aspectRatio?: GenerateImageJobData['aspectRatio'];
+}
+
+export class SearchWebImagesDto {
+  @Transform(trim)
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(200)
+  query: string;
+
+  @IsOptional()
+  @IsIn(webImageOrientations)
+  orientation?: WebImageOrientation;
+
+  @IsOptional()
+  @IsIn(webImageSources)
+  source?: WebImageSearchSource;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(20)
+  limit?: number;
+}
+
+export class ImportWebImageDto {
+  @Transform(trim)
+  @IsUrl({ protocols: ['http', 'https'], require_protocol: true })
+  @MaxLength(2048)
+  url: string;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsUrl({ protocols: ['http', 'https'], require_protocol: true })
+  @MaxLength(2048)
+  fallbackUrl?: string;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(120)
+  name?: string;
 }
 
 export class PrimaryMediaSourceDto {

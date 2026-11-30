@@ -273,6 +273,29 @@ export interface GenerateImageJobResult {
   sizeBytes: number;
 }
 
+export type WebImageProvider = 'searxng' | 'serper' | 'wikimedia';
+export type WebImageOrientation = 'landscape' | 'portrait' | 'any';
+export type WebImageSearchSource = 'auto' | 'web' | 'wikimedia';
+
+export interface WebImageResult {
+  id: string;
+  title: string;
+  imageUrl: string;
+  thumbnailUrl: string;
+  sourceUrl?: string;
+  sourceDomain?: string;
+  width?: number;
+  height?: number;
+  provider: WebImageProvider;
+}
+
+export interface WebImageSearchResponse {
+  query: string;
+  provider: WebImageProvider;
+  providersUsed: WebImageProvider[];
+  results: WebImageResult[];
+}
+
 export interface FindMomentJobData {
   kind: MediaSourceKind;
   url?: string;

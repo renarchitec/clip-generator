@@ -125,3 +125,23 @@ export function threePanelDiscussionPrompt(
     ? `${angle} Discussion: ${excerpt}\nContext: ${contextParts.join('. ')}`
     : `${angle} Discussion: ${excerpt}`
 }
+
+export function momentSearchQuery(
+  moment: { start: number; end: number; title?: string },
+  cues: ReadonlyArray<{ start: number; end: number; text: string }> = [],
+): string {
+  const clean = (s: string) =>
+    s
+      .replace(/[^\p{L}\p{N}\s'-]+/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+  const title = moment.title ? clean(moment.title) : ''
+  if (title) return title.slice(0, 80)
+  const text = cues
+    .filter((c) => c.start < moment.end && c.end > moment.start)
+    .map((c) => clean(c.text))
+    .filter(Boolean)
+    .join(' ')
+  if (!text) return ''
+  return text.split(/\s+/).slice(0, 10).join(' ').slice(0, 80)
+}

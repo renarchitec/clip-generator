@@ -6,6 +6,7 @@ import {
   createPanelImageSource,
   effectivePanelImage,
   hasCompleteThreePanelImages,
+  momentSearchQuery,
   panelImage,
   threePanelDiscussionPrompt,
   type PanelSide,
@@ -38,6 +39,7 @@ import {
   Clock,
   Film,
   Flame,
+  Globe,
   ImageIcon,
   ListChecks,
   LoaderCircle,
@@ -78,6 +80,8 @@ type PanelPickerState = {
   target: PanelTarget
   side: PanelSide
   title: string
+  defaultMode: "existing" | "web" | "generate"
+  initialQuery?: string
 }
 
 function formatMomentTime(seconds: number) {
@@ -488,6 +492,7 @@ export function ReviewPanel({
     if (!isThreePanel || !splitScreen) return null
     const overrides = getMomentPanels(target)
     const hasPrompt = Boolean(threePanelDiscussionPrompt(moment, cues, "top"))
+    const suggestedQuery = momentSearchQuery(moment, cues)
     const topKey = panelSlotKey(target, "top")
     const bottomKey = panelSlotKey(target, "bottom")
     const anySlotBusy = Boolean(panelPending[topKey] || panelPending[bottomKey])
@@ -597,9 +602,37 @@ export function ReviewPanel({
                     type="button"
                     size="sm"
                     variant="outline"
+                    data-testid={`three-panel-web-${testPrefix}-${side}`}
+                    disabled={busy}
+                    onClick={() =>
+                      setPanelPicker({
+                        target,
+                        side,
+                        title: dialogTitle,
+                        defaultMode: "web",
+                        initialQuery: suggestedQuery,
+                      })
+                    }
+                    className="h-7 gap-1 px-2 text-[11px]"
+                  >
+                    <Globe aria-hidden="true" className="size-3" />
+                    <span>{st.webImage}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
                     data-testid={`three-panel-pick-${testPrefix}-${side}`}
                     disabled={busy}
-                    onClick={() => setPanelPicker({ target, side, title: dialogTitle })}
+                    onClick={() =>
+                      setPanelPicker({
+                        target,
+                        side,
+                        title: dialogTitle,
+                        defaultMode: "existing",
+                        initialQuery: suggestedQuery,
+                      })
+                    }
                     className="h-7 px-2 text-[11px]"
                   >
                     {effective ? st.changeImage : st.chooseImage}
@@ -1416,16 +1449,18 @@ export function ReviewPanel({
               if (!open) setPanelPicker(null)
             }}
           >
-            <ResponsiveDialogContent className="max-w-md space-y-3">
+            <ResponsiveDialogContent className="max-w-lg space-y-3">
               <ResponsiveDialogTitle className="text-base">
                 {sideLabel} · {panelPicker.title}
               </ResponsiveDialogTitle>
               <PanelImageInput
+                key={`${panelPicker.target.kind}-${panelPicker.target.kind === "candidate" ? panelPicker.target.index : panelPicker.target.cueKey}-${panelPicker.side}-${panelPicker.defaultMode}`}
                 label={sideLabel}
                 pct={pct}
                 name={current?.label}
                 mediaId={current?.mediaId}
-                defaultMode="existing"
+                defaultMode={panelPicker.defaultMode}
+                initialQuery={panelPicker.initialQuery}
                 select={(id, name) => {
                   setMomentPanelImage(panelPicker.target, panelPicker.side, id, name)
                   setPanelPicker(null)

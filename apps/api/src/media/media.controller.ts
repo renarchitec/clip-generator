@@ -3,13 +3,31 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { MediaActionsService } from './media-actions.service';
-import { CaptureMediaFrameDto, FindMediaMomentDto, GenerateMediaImageDto } from './media.dto';
+import {
+  CaptureMediaFrameDto, FindMediaMomentDto, GenerateMediaImageDto, ImportWebImageDto, SearchWebImagesDto,
+} from './media.dto';
 import type { UploadedMedia } from './media-helpers';
 import { MediaService } from './media.service';
+import { WebImageService } from './web-image.service';
 
 @Controller('media')
 export class MediaController {
-  constructor(private readonly media: MediaService, private readonly actions: MediaActionsService) {}
+  constructor(
+    private readonly media: MediaService,
+    private readonly actions: MediaActionsService,
+    private readonly webImages: WebImageService,
+  ) {}
+
+  @Post('search-images')
+  @HttpCode(200)
+  searchImages(@Body() body: SearchWebImagesDto) {
+    return this.webImages.search(body);
+  }
+
+  @Post('import-image')
+  importImage(@Body() body: ImportWebImageDto, @CurrentUser() user: { id: string }) {
+    return this.webImages.importFromUrl(body, user.id);
+  }
 
   @Post('capture-frame')
   captureFrame(@Body() body: CaptureMediaFrameDto, @CurrentUser() user: { id: string }) {

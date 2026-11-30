@@ -1,11 +1,12 @@
 import { useId, useRef, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { Check, ImageIcon, Images, LoaderCircle, Sparkles, Upload } from "lucide-react"
+import { Check, Globe, ImageIcon, Images, LoaderCircle, Sparkles, Upload } from "lucide-react"
 import { api, listMedia, mediaFileUrl, uploadMedia } from "@/lib/api"
 import { panelImageAspectRatio, type MediaAssetResponse } from "@/lib/split-screen"
 import { Button } from "./ui/button"
 import { Input } from "./ui/input"
 import { useSplitText } from "./media-source-picker"
+import { WebImageSearchPanel } from "./web-image-search-panel"
 
 export function PanelImageInput({
   label,
@@ -13,13 +14,15 @@ export function PanelImageInput({
   name,
   mediaId,
   defaultMode = null,
+  initialQuery,
   select,
 }: {
   label: string
   pct?: number
   name?: string
   mediaId?: string
-  defaultMode?: "existing" | "generate" | null
+  defaultMode?: "existing" | "generate" | "web" | null
+  initialQuery?: string
   select: (id: string, name: string) => void
 }) {
   const t = useSplitText()
@@ -27,7 +30,7 @@ export function PanelImageInput({
   const inputId = useId()
   const promptId = useId()
   const inputRef = useRef<HTMLInputElement>(null)
-  const [mode, setMode] = useState<"existing" | "generate" | null>(defaultMode)
+  const [mode, setMode] = useState<"existing" | "generate" | "web" | null>(defaultMode)
   const [prompt, setPrompt] = useState("")
 
   const upload = useMutation({
@@ -127,7 +130,7 @@ export function PanelImageInput({
         }}
       />
 
-      <div className="grid grid-cols-3 gap-1.5">
+      <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
         <Button
           type="button"
           variant="outline"
@@ -159,6 +162,19 @@ export function PanelImageInput({
 
         <Button
           type="button"
+          variant={mode === "web" ? "secondary" : "outline"}
+          size="sm"
+          aria-pressed={mode === "web"}
+          disabled={busy}
+          onClick={() => setMode(mode === "web" ? null : "web")}
+          className={`h-8 min-w-0 gap-1 px-2 text-xs ${mode === "web" ? "border-accent/60 bg-accent/15 text-foreground" : ""}`}
+        >
+          <Globe aria-hidden="true" className="size-3.5 shrink-0" />
+          <span className="truncate">{t.webImage}</span>
+        </Button>
+
+        <Button
+          type="button"
           variant={mode === "generate" ? "secondary" : "outline"}
           size="sm"
           aria-pressed={mode === "generate"}
@@ -177,6 +193,18 @@ export function PanelImageInput({
           <span className="truncate">{t.generateShort}</span>
         </Button>
       </div>
+
+      {mode === "web" && (
+        <WebImageSearchPanel
+          initialQuery={initialQuery}
+          orientation="landscape"
+          onSelect={(asset) => {
+            upload.reset()
+            select(asset.id, asset.name)
+            setMode(null)
+          }}
+        />
+      )}
 
       {mode === "existing" && (
         <div className="space-y-1.5 border-t border-border/70 pt-2">

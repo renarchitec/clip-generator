@@ -115,5 +115,16 @@
   "resetPanelOverride": "Kembali ke default",
   "clearPanelImage": "Hapus gambar",
   "needMomentPanelImages": "Pilih atau buat gambar atas dan bawah untuk setiap momen yang dipilih.",
-  "momentPanelsHint": "Setiap momen bisa pakai gambar atas & bawah sendiri, atau ikuti gambar default."
+  "momentPanelsHint": "Setiap momen bisa pakai gambar atas & bawah sendiri, atau ikuti gambar default.",
+  "webImage": "Web",
+  "searchWebImage": "Cari web",
+  "webSearchPlaceholder": "mis. gol Arsenal vs Chelsea, stadion…",
+  "webSearchAction": "Cari",
+  "webSearchSourceAll": "Web",
+  "webSearchSourceWikimedia": "Wikimedia (CC)",
+  "webSearchEmpty": "Gambar tidak ditemukan. Coba kata kunci lebih singkat atau nama klub/pemain.",
+  "webSearchHint": "Pilih foto yang bersih dari hasil, atau tempel URL gambar langsung.",
+  "webImageUrlPlaceholder": "Atau tempel URL gambar langsung (https://…)",
+  "importImageUrl": "Pakai URL",
+  "importingImage": "Mengunduh…"
 }

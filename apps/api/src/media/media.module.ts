@@ -15,6 +15,7 @@ import { ensureMediaDirectory } from './media-helpers';
 import { MediaController } from './media.controller';
 import { MediaResolverService } from './media-resolver.service';
 import { MediaService } from './media.service';
+import { WebImageService } from './web-image.service';
 
 // Resolve Multer from the Nest adapter that owns the dependency (pnpm strict resolution).
 const multer: {
@@ -40,7 +41,7 @@ const multer: {
     }),
   })],
   controllers: [MediaController],
-  providers: [MediaService, MediaResolverService, MediaActionsService, {
+  providers: [MediaService, MediaResolverService, MediaActionsService, WebImageService, {
     provide: MEDIA_QUEUE_EVENTS,
     inject: [AppConfig],
     useFactory: (config: AppConfig) => new QueueEvents(CAPTION_QUEUE_NAME, {

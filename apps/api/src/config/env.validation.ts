@@ -18,6 +18,8 @@ const envSchema = z.object({
   INSTAGRAM_CLIENT_ID: z.string().optional(),
   INSTAGRAM_CLIENT_SECRET: z.string().optional(),
   INSTAGRAM_CONFIG_ID: z.string().optional(),
+  SEARXNG_BASE_URL: z.string().optional(),
+  SERPER_API_KEY: z.string().optional(),
   ALLOW_REGISTRATION: z
     .enum(['true', 'false'])
     .optional()

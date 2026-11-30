@@ -1,4 +1,14 @@
-import { MEDIA_UPLOAD_MAX_BYTES, type MediaAssetResponse, type PrimaryMediaSource, type SplitScreenConfig, type SplitScreenSegment, type ThreePanelImages } from "./split-screen"
+import {
+  MEDIA_UPLOAD_MAX_BYTES,
+  type MediaAssetResponse,
+  type PrimaryMediaSource,
+  type SplitScreenConfig,
+  type SplitScreenSegment,
+  type ThreePanelImages,
+  type WebImageOrientation,
+  type WebImageSearchResponse,
+  type WebImageSearchSource,
+} from "./split-screen"
 export type SourceSettings = { hookTemplate?: import("./hook-template").HookTemplate; primarySource?: PrimaryMediaSource | null; splitScreen?: SplitScreenConfig | null }
 import type { CaptionStyle } from "@/lib/caption-style"
 import type { JobWatermarkValue, WatermarkChromaKey } from "@/lib/watermark"
@@ -367,6 +377,25 @@ export type PreviewResponse = JobPreview
 export const listMedia = () => api<MediaAssetResponse[]>("/media")
 export const deleteMedia = (id:string) => api<void>(`/media/${encodeURIComponent(id)}`, {method:"DELETE"})
 export const mediaFileUrl = (id:string) => `/api/media/${encodeURIComponent(id)}/file`
+export const searchWebImages = (payload: {
+  query: string
+  orientation?: WebImageOrientation
+  source?: WebImageSearchSource
+  limit?: number
+}) =>
+  api<WebImageSearchResponse>("/media/search-images", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  })
+export const importWebImage = (payload: {
+  url: string
+  fallbackUrl?: string
+  name?: string
+}) =>
+  api<MediaAssetResponse>("/media/import-image", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  })
 export async function uploadMedia(file:File,onProgress?:(pct:number)=>void):Promise<MediaAssetResponse> {
   if(file.size>MEDIA_UPLOAD_MAX_BYTES) throw new Error("100 MB")
   const body=new FormData(); body.append("file",file)

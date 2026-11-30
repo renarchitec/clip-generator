@@ -4,6 +4,7 @@ import {
   createPanelImageSource,
   effectivePanelImage,
   hasCompleteThreePanelImages,
+  momentSearchQuery,
   panelImage,
   setPanelImage,
   threePanelDiscussionPrompt,
@@ -89,3 +90,14 @@ assert.equal(
   threePanelDiscussionPrompt({ start: 50, end: 60 }, cues, 'top'),
   null,
 )
+
+// momentSearchQuery derives a concise search query from title or overlapping cues
+assert.equal(
+  momentSearchQuery({ start: 10, end: 22, title: '🔥 Arsenal vs Chelsea 3-2!!' }, cues),
+  'Arsenal vs Chelsea 3-2',
+)
+assert.equal(
+  momentSearchQuery({ start: 10, end: 22 }, cues),
+  'Arsenal counter-attack down the right wing Saka curls the shot',
+)
+assert.equal(momentSearchQuery({ start: 50, end: 60 }, cues), '')

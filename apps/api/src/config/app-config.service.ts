@@ -25,6 +25,8 @@ export class AppConfig {
   readonly instagramClientId: string | undefined;
   readonly instagramClientSecret: string | undefined;
   readonly instagramConfigId: string | undefined;
+  readonly searxngBaseUrl: string | undefined;
+  readonly serperApiKey: string | undefined;
 
   constructor(config: ConfigService) {
     this.databaseUrl = config.getOrThrow<string>('DATABASE_URL');
@@ -65,6 +67,15 @@ export class AppConfig {
       config.get<string>('INSTAGRAM_CLIENT_SECRET') || undefined;
     this.instagramConfigId =
       config.get<string>('INSTAGRAM_CONFIG_ID') || undefined;
+    const rawSearx = config.get<string>('SEARXNG_BASE_URL')?.trim();
+    if (!rawSearx) {
+      this.searxngBaseUrl = 'http://clipper-searxng:8080';
+    } else if (/^(disabled|none|off|false)$/i.test(rawSearx)) {
+      this.searxngBaseUrl = undefined;
+    } else {
+      this.searxngBaseUrl = rawSearx.replace(/\/+$/, '');
+    }
+    this.serperApiKey = config.get<string>('SERPER_API_KEY')?.trim() || undefined;
   }
 
   get googleAuthConfigured(): boolean {
