@@ -8,6 +8,7 @@ import { HeadContent, Scripts } from "@tanstack/react-router"
 import { Toaster } from "@/components/ui/sonner"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { I18nProvider, useT, type Language } from "@/lib/i18n"
+import { SIDEBAR_COOKIE_KEY, SidebarProvider } from "@/lib/sidebar"
 import { ThemeProvider } from "@/lib/theme"
 import appCss from "../styles.css?url"
 
@@ -18,10 +19,12 @@ const getPreferences = createServerFn({ method: "GET" }).handler(() => {
   const read = (key: string) => cookie.match(new RegExp(`(?:^|;\\s*)${key}=([^;]+)`))?.[1]
   const language = read("clipper_language") === "id" ? "id" : "en"
   const theme = ["light", "dark", "system"].includes(read("clipper_theme") ?? "") ? read("clipper_theme")! : "system"
+  const sidebarCookie = read(SIDEBAR_COOKIE_KEY)
+  const sidebarMinimized = sidebarCookie === "1" ? true : sidebarCookie === "0" ? false : null
   const websiteId = process.env.UMAMI_WEBSITE_ID?.trim() || ""
   const scriptUrl = process.env.UMAMI_SCRIPT_URL?.trim() || DEFAULT_UMAMI_SCRIPT_URL
   const umami = websiteId ? { websiteId, scriptUrl } : null
-  return { language, theme, umami }
+  return { language, theme, sidebarMinimized, umami }
 })
 
 export const Route = createRootRoute({
@@ -47,5 +50,5 @@ function RootComponent() {
   const preferences = Route.useRouteContext()
   const [queryClient] = useState(() => new QueryClient({ defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } } }))
   useRouterState({ select: (state) => state.location.pathname })
-  return <QueryClientProvider client={queryClient}><I18nProvider initialLanguage={preferences.language as Language}><ThemeProvider initialTheme={preferences.theme as "light" | "dark" | "system"}><TooltipProvider><Outlet /><Toaster richColors position="top-right" mobileOffset={{ top: "max(12px, env(safe-area-inset-top))" }} /></TooltipProvider></ThemeProvider></I18nProvider></QueryClientProvider>
+  return <QueryClientProvider client={queryClient}><I18nProvider initialLanguage={preferences.language as Language}><ThemeProvider initialTheme={preferences.theme as "light" | "dark" | "system"}><SidebarProvider initialMinimized={preferences.sidebarMinimized}><TooltipProvider><Outlet /><Toaster richColors position="top-right" mobileOffset={{ top: "max(12px, env(safe-area-inset-top))" }} /></TooltipProvider></SidebarProvider></ThemeProvider></I18nProvider></QueryClientProvider>
 }

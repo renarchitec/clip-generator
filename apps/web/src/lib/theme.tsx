@@ -33,7 +33,7 @@ export function ThemeSelect() {
   if (!context) throw new Error("ThemeSelect must be used within ThemeProvider")
   const Icon = context.theme === "light" ? Sun : context.theme === "dark" ? Moon : Monitor
   return <DropdownMenu>
-    <DropdownMenuTrigger aria-label={t.theme} title={t.theme} className="inline-flex size-10 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><Icon className="size-[18px]" aria-hidden="true"/><span className="sr-only">{t.theme}</span></DropdownMenuTrigger>
+    <DropdownMenuTrigger aria-label={t.theme} title={t.theme} className="inline-flex size-10 items-center justify-center rounded-xl md:size-9 text-sidebar-foreground/75 transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><Icon className="size-[17px]" aria-hidden="true"/><span className="sr-only">{t.theme}</span></DropdownMenuTrigger>
     <DropdownMenuContent align="end" className="min-w-36">
       <DropdownMenuLabel>{t.theme}</DropdownMenuLabel><DropdownMenuSeparator/>
       <DropdownMenuItem onSelect={() => context.setTheme("light")}><Sun className="size-4"/>{t.light}{context.theme === "light" && <span className="ml-auto text-primary">✓</span>}</DropdownMenuItem>

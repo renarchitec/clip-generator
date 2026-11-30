@@ -1208,7 +1208,7 @@ function Dashboard() {
   return <WorkspaceShell user={user}>
     <div
       data-testid="workspace-three-panel"
-      className="grid min-w-0 grid-cols-1 items-start gap-3 lg:grid-cols-[minmax(250px,300px)_minmax(280px,1fr)_minmax(280px,330px)] lg:grid-rows-[minmax(580px,calc(100vh-116px))_auto] xl:gap-4 xl:grid-cols-[minmax(280px,330px)_minmax(340px,1fr)_minmax(310px,360px)] 2xl:grid-cols-[minmax(310px,370px)_minmax(400px,1fr)_minmax(340px,390px)]"
+      className="grid min-w-0 grid-cols-1 items-start gap-3 lg:grid-cols-[minmax(250px,300px)_minmax(280px,1fr)_minmax(280px,330px)] lg:grid-rows-[minmax(580px,calc(100vh-92px))_auto] xl:gap-3.5 xl:grid-cols-[minmax(280px,330px)_minmax(340px,1fr)_minmax(310px,360px)] 2xl:grid-cols-[minmax(310px,370px)_minmax(400px,1fr)_minmax(340px,390px)]"
     >
     <form noValidate onSubmit={submit} className="contents">
       <section
