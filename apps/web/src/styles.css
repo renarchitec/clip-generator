@@ -260,3 +260,8 @@
 [data-hook-style="comic_pop"] .hook-rule {display:block!important;background:#ec4899;box-shadow:.08em .1em black!important}
 [data-hook-style="comic_pop"] .hook-headline span {color:#fde047!important;text-shadow:.08em .1em #000!important}
 [data-hook-style="comic_pop"] .hook-headline span:nth-child(even) {color:#38bdf8!important}
+
+.driver-popover.first-clip-popover { background: var(--card); color: var(--foreground); border: 1px solid var(--border); font-family: inherit; }
+.first-clip-popover .driver-popover-title { font-family: var(--font-display), sans-serif; }
+.first-clip-popover .driver-popover-footer button { background: var(--secondary); color: var(--foreground); border-color: var(--border); text-shadow: none; min-height: 2.5rem; }
+.first-clip-popover .driver-popover-footer button:focus-visible { outline: 2px solid var(--foreground); }

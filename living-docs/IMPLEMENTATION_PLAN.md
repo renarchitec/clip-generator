@@ -1,5 +1,9 @@
 # Rencana implementasi & Arsitektur Sistem
 
+## First clip guide
+
+The shared workspace loads Driver.js and its CSS only when the guide opens. Steps resolve rendered controls at launch without submitting the form. The versioned dismissal key in browser storage includes the signed-in account ID; it does not sync between devices.
+
 ## Ringkasan arsitektur
 
 Platform dibangun dalam monorepo yang memisahkan aplikasi API, web front-end, paket tipe bersama, dan worker pemrosesan video di latar belakang.

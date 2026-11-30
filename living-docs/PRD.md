@@ -1,5 +1,9 @@
 # PRD — Clipper (Generator Klip Vertikal)
 
+## First clip guide
+
+The workspace offers an optional first-clip guide in English and Indonesian. Skipping or finishing hides the invitation for that account on this device; First clip guide remains available for replay.
+
 **Status:** aktif · **Versi:** 2.0 · **Terakhir diperbarui:** 28 November 2026
 **Dokumen terkait:** `IMPLEMENTATION_PLAN.md` (arsitektur, skema database, API contract, deployment)
 
