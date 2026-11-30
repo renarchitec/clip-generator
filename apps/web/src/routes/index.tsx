@@ -2262,6 +2262,7 @@ function Dashboard() {
           source="post_generate"
         />
       )}
+      {resultJob?.status === "done" && resultActiveClips.length > 0 && <p className="text-sm text-muted-foreground">{t.supportClipNote} <a href="https://saweria.co/rizkyalfnsyh" target="_blank" rel="noopener noreferrer" className="underline underline-offset-4 hover:text-foreground">{t.supportClipLink}</a></p>}
       </div></section>
     </div>
     {resultJob && resultActiveClips.length > 0 && (
