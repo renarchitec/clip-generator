@@ -247,5 +247,10 @@ test('web demo CTA, self-hosted option, system requirements, and FAQ copy are co
     const faqText = copy.faq.items.map((item) => `${item.question} ${item.answer}`).join(' ').toLowerCase()
     assert.match(faqText, /self-host/, `${locale}: FAQ mentions self-hosting`)
     assert.match(faqText, /demo/, `${locale}: FAQ mentions web demo limits`)
+    assert.match(faqText, /clone/, `${locale}: FAQ mentions cloning repo for desktop/self-hosted`)
+    const highlightsText = copy.webDemo.highlights.join(' ').toLowerCase()
+    assert.match(highlightsText, /media sosial|social/, `${locale}: webDemo highlights mention social account limit`)
+    assert.match(faqText, /media sosial|social/, `${locale}: FAQ mentions social account limit`)
+    assert.ok(copy.faq.items.length >= 9, `${locale}: FAQ includes dedicated demo limits and repo availability items`)
   }
 })
