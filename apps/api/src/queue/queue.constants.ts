@@ -32,6 +32,14 @@ export function cancelKey(jobId: string): string {
   return `cancel:${jobId}`;
 }
 
+/** BullMQ memakai klien ioredis: `SET key value EX ttl`, bukan opsi `{ EX }` node-redis. */
+export async function setCancelFlag(client: unknown, jobId: string, ttlSec = 3600): Promise<void> {
+  const redis = client as {
+    set: (key: string, value: string, ...rest: unknown[]) => Promise<unknown>;
+  };
+  await redis.set(cancelKey(jobId), '1', 'EX', ttlSec);
+}
+
 /**
  * ID BullMQ per siklus eksekusi job. Run pertama memakai UUID job langsung agar
  * kompatibel dengan job lama; run hasil edit memakai `<jobId>_r<runSeq>` agar

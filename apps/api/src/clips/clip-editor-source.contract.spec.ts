@@ -8,7 +8,12 @@ import { NotFoundException } from '@nestjs/common';
 import { loadSource } from '../testing/load-source.ts';
 
 const resolve = createRequire(import.meta.url).resolve;
-const { ClipEditorSourceService, sourceFingerprint } = loadSource<typeof import('./clip-editor-source.service')>(
+const {
+  ClipEditorSourceService,
+  editorSourceStreamPath,
+  prepStateKey,
+  sourceFingerprint,
+} = loadSource<typeof import('./clip-editor-source.service')>(
   resolve('./clip-editor-source.service.ts'),
 );
 
@@ -69,7 +74,8 @@ test('fingerprint cache reuses prepared section without re-queueing', async (t) 
   ] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
 
   const ready = await service.resolveForGet('clip-1', 'owner', 'https://youtube.test/v', 1, 9);
-  assert.equal(ready.sourceUrl, '/clips/clip-1/editor/source');
+  const fp = sourceFingerprint('https://youtube.test/v', 1, 9);
+  assert.equal(ready.sourceUrl, editorSourceStreamPath('clip-1', fp));
   assert.equal(ready.sourcePrep?.status, 'ready');
   assert.equal(stub.calls.length, 0);
 });
@@ -148,10 +154,12 @@ test('stream requires owner-scoped ready preparation', async (t) => {
     stub.events,
   ] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
 
+  const fp = sourceFingerprint('https://youtube.test/v', 1, 9);
   const states = (service as unknown as { states: Map<string, unknown> }).states;
-  states.set('clip-1', {
+  states.set(prepStateKey('clip-1', fp), {
     clipId: 'clip-1',
     userId: 'owner',
+    fingerprint: fp,
     rangeKey: '1:9',
     status: 'ready',
     filePath: 'missing/source.mp4',
@@ -167,9 +175,39 @@ test('stream requires owner-scoped ready preparation', async (t) => {
     on: () => undefined,
   };
   await assert.rejects(
-    service.stream('clip-1', 'other', undefined, res as never),
+    service.stream('clip-1', fp, 'other', undefined, res as never),
     (error) => error instanceof NotFoundException,
   );
+  await assert.rejects(
+    service.stream('clip-1', 'not-a-valid-fingerprint', 'owner', undefined, res as never),
+    (error) => error instanceof NotFoundException,
+  );
+});
+
+test('parallel trim ranges expose different fingerprinted stream URLs', async (t) => {
+  const clipsDir = await mkdtemp(join(tmpdir(), 'editor-source-'));
+  t.after(async () => {
+    const { rm } = await import('node:fs/promises');
+    await rm(clipsDir, { recursive: true, force: true });
+  });
+  const url = 'https://youtube.test/v';
+  for (const [start, end] of [[1, 9], [5, 12]] as const) {
+    const fp = sourceFingerprint(url, start, end);
+    const rel = `.editor-source/cache/${fp}/source.mp4`;
+    await mkdir(join(clipsDir, '.editor-source', 'cache', fp), { recursive: true });
+    await writeFile(join(clipsDir, rel), 'mp4-bytes');
+  }
+  const stub = stubQueue();
+  const service = new ClipEditorSourceService(...[
+    { clipsDir },
+    stub.queue,
+    stub.events,
+  ] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
+  const a = await service.resolveForGet('clip-1', 'owner', url, 1, 9);
+  const b = await service.resolveForGet('clip-1', 'owner', url, 5, 12);
+  assert.notEqual(a.sourceUrl, b.sourceUrl);
+  assert.match(a.sourceUrl ?? '', /\/editor\/source\/[a-f0-9]{32}$/);
+  assert.match(b.sourceUrl ?? '', /\/editor\/source\/[a-f0-9]{32}$/);
 });
 
 test('editor source worker results must use even dimensions <= 720p', () => {

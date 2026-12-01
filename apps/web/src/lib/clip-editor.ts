@@ -70,6 +70,62 @@ export function editorRangeKey(start: number, end: number) {
 export function needsOriginalSourceClip(clip: EditorClip) {
   return (clip.primarySource?.kind ?? "url") === "url"
 }
+
+export function editorSourceQueryPath(
+  clipId: string,
+  start: number,
+  end: number,
+) {
+  const params = new URLSearchParams({
+    sourceStart: String(start),
+    sourceEnd: String(end),
+  })
+  return `/clips/${encodeURIComponent(clipId)}/editor?${params}`
+}
+
+export function sourcePrepMatchesTrim(
+  sourcePrep: EditorSourcePrep | null | undefined,
+  trimStart: number,
+  trimEnd: number,
+) {
+  if (!sourcePrep) return true
+  return sourcePrep.rangeKey === editorRangeKey(trimStart, trimEnd)
+}
+
+export function originalPreviewReady(input: {
+  sourceUrl?: string | null
+  sourcePrep?: EditorSourcePrep | null
+  trimStart: number
+  trimEnd: number
+}) {
+  return (
+    Boolean(input.sourceUrl) &&
+    sourcePrepMatchesTrim(input.sourcePrep, input.trimStart, input.trimEnd) &&
+    input.sourcePrep?.status !== "failed" &&
+    input.sourcePrep?.status !== "unavailable"
+  )
+}
+
+export function cropSourceReadyForSave(input: {
+  layout: Layout | null
+  sourceUrl?: string | null
+  sourcePrep?: EditorSourcePrep | null
+  trimStart: number
+  trimEnd: number
+}) {
+  if (!input.layout) return true
+  return originalPreviewReady(input)
+}
+
+export function sourcePreviewBlocked(input: {
+  layout: Layout | null
+  sourceUrl?: string | null
+  sourcePrep?: EditorSourcePrep | null
+  trimStart: number
+  trimEnd: number
+}) {
+  return Boolean(input.layout) && !originalPreviewReady(input)
+}
 export const defaultLayout: Layout = {
   facecam: { x: 0, y: 0, w: 0.5, h: 0.5 },
   content: { x: 0, y: 0, w: 1, h: 1 },

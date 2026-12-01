@@ -179,6 +179,39 @@ function httpStatus(status: number) {
   return (error: unknown) => (error as { getStatus?: () => number }).getStatus?.() === status;
 }
 
+test('GET accepts optional sourceStart/sourceEnd for prep without changing persisted settings', async (t) => {
+  const f = await fixture(t);
+  f.original.job.primarySource = { kind: 'url', mediaId: '', filePath: '' } as typeof f.original.job.primarySource;
+  const editorSource = (f.service as unknown as {
+    editorSource: {
+      resolveForGet: (
+        id: string,
+        user: string,
+        url: string,
+        start: number,
+        end: number,
+      ) => Promise<unknown>;
+    };
+  }).editorSource;
+  const prior = editorSource.resolveForGet.bind(editorSource);
+  const captured: { start: number; end: number }[] = [];
+  editorSource.resolveForGet = async (_id, _user, _url, start, end) => {
+    captured.push({ start, end });
+    return {
+      sourceUrl: '/clips/source-clip/editor/source/test-fingerprint-range',
+      sourceTimelineOffset: start,
+      sourcePrep: { status: 'ready', rangeKey: `${start}:${end}` },
+    };
+  };
+  const editor = await f.service.get('source-clip', 'owner', { start: 11.5, end: 18 });
+  assert.deepEqual(captured[0], { start: 11.5, end: 18 });
+  assert.equal(editor.settings.start, 10);
+  assert.equal(editor.settings.end, 20);
+  assert.equal(editor.sourceTimelineOffset, 11.5);
+  assert.equal(editor.sourcePrep?.rangeKey, '11.5:18');
+  editorSource.resolveForGet = prior;
+});
+
 test('GET scopes to owner and infers public editor defaults from the source job', async (t) => {
   const { service } = await fixture(t);
   await assert.rejects(service.get('source-clip', 'other-user'), httpStatus(404));

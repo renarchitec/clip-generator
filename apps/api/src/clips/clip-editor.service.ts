@@ -95,20 +95,25 @@ export class ClipEditorService {
     };
   }
 
-  async get(id: string, userId: string): Promise<ClipEditorResponse> {
+  async get(
+    id: string,
+    userId: string,
+    sourceRange?: { start: number; end: number },
+  ): Promise<ClipEditorResponse> {
     const clip = await this.findOwned(id, userId);
     const { source, settings } = snapshot(clip);
     const directSourceUrl = await this.browserSourceUrl(source, userId);
     const needsOriginal = needsPreparedOriginalSource(source);
+    const prepRange = resolveSourcePrepRange(settings, sourceRange);
     const prepared = !directSourceUrl && needsOriginal
-      ? await this.editorSource.resolveForGet(id, userId, source.url, settings.start, settings.end)
+      ? await this.editorSource.resolveForGet(id, userId, source.url, prepRange.start, prepRange.end)
       : null;
     const sourceUrl = directSourceUrl ?? prepared?.sourceUrl ?? null;
     const sourceTimelineOffset = directSourceUrl
       ? 0
       : prepared?.sourceTimelineOffset;
     const sourcePrep = directSourceUrl ? null : prepared?.sourcePrep ?? (needsOriginal
-      ? { status: 'unavailable' as const, rangeKey: formatEditorRangeKey(settings.start, settings.end) }
+      ? { status: 'unavailable' as const, rangeKey: formatEditorRangeKey(prepRange.start, prepRange.end) }
       : null);
     return {
       clip: { id: clip.id, jobId: clip.jobId, title: clip.title, startSec: clip.startSec, endSec: clip.endSec, ...source },
@@ -620,4 +625,16 @@ function formatEditorRangeKey(startSec: number, endSec: number): string {
   const start = Math.round(startSec * 1000) / 1000;
   const end = Math.round(endSec * 1000) / 1000;
   return `${start}:${end}`;
+}
+
+function resolveSourcePrepRange(
+  settings: ClipEditorSettings,
+  sourceRange?: { start: number; end: number },
+): { start: number; end: number } {
+  if (!sourceRange) return { start: settings.start, end: settings.end };
+  const { start, end } = sourceRange;
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) {
+    throw new BadRequestException('Rentang pratinjau sumber tidak valid.');
+  }
+  return { start, end };
 }

@@ -1,7 +1,8 @@
 use dartclip_core::{
     hook_thumbnail::{extract_cover_frame, prepend_hook_intro, render_hook_thumbnail},
     models::{
-        AspectRatio, CaptionStyle, JobData, Moment, ReframeMode, Watermark, WatermarkChromaKey,
+        AspectRatio, CaptionStyle, EditorSourceRequest, JobData, Moment, ReframeMode, Watermark,
+        WatermarkChromaKey,
     },
     pipeline::{CancellationToken, Pipeline, PipelineConfig, RenderOptions},
     subtitles::parse_vtt,
@@ -13,6 +14,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
 };
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 fn execute(cmd: &mut Command) -> Output {
     let out = cmd
@@ -105,6 +108,43 @@ fn frame(tools: &ToolPaths, video: &Path, at: &str) -> RgbImage {
     );
     image::load_from_memory(&out.stdout).unwrap().to_rgb8()
 }
+#[cfg(unix)]
+fn ytdlp_fixture_cp(dir: &Path, source: &Path) -> PathBuf {
+    let ytdlp = dir.join("yt-dlp");
+    std::fs::write(
+        &ytdlp,
+        format!(
+            r#"#!/bin/sh
+ffmpeg=""
+section=""
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --ffmpeg-location) ffmpeg="$2"; shift 2;;
+    --download-sections) section="$2"; shift 2;;
+    -o) out="$2"; shift 2;;
+    *) shift;;
+  esac
+done
+[ -n "$ffmpeg" ] || ffmpeg=ffmpeg
+dest="${{out%.*}}.mp4"
+src="{}"
+if [ -n "$section" ]; then
+  start=$(printf '%s' "$section" | sed -E 's/^\*([0-9.]+)-.*/\1/')
+  end=$(printf '%s' "$section" | sed -E 's/^\*[0-9.]+-([0-9.]+).*/\1/')
+  "$ffmpeg" -y -ss "$start" -to "$end" -i "$src" -c:v libx264 -pix_fmt yuv420p -an "$dest"
+else
+  cp "$src" "$dest"
+fi
+"#,
+            source.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ytdlp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ytdlp
+}
+
 fn assert_rgb(img: &RgbImage, x: u32, y: u32, want: [u8; 3]) {
     let Rgb(actual) = *img.get_pixel(x, y);
     assert!(
@@ -195,6 +235,104 @@ async fn center_crop_renders_wide_to_portrait_and_portrait_to_square() {
         assert_rgb(&img, 0, 0, [255, 0, 0]);
         assert_rgb(&img, w - 1, h - 1, [255, 0, 0]);
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn editor_source_preview_matches_trimmed_manual_facecam_render() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let mut t = tools(p).await;
+    let source = p.join("original.mp4");
+    let fixture = "color=c=blue:s=320x180:r=10:d=2,drawbox=x=16:y=18:w=96:h=72:c=red:t=fill:enable='gte(t,0.5)',drawbox=x=176:y=72:w=112:h=90:c=lime:t=fill:enable='gte(t,0.5)'";
+    execute(
+        ffmpeg(&t.ffmpeg)
+            .args(["-f", "lavfi", "-i", fixture, "-c:v", "libx264"])
+            .arg(&source),
+    );
+
+    t.ytdlp = ytdlp_fixture_cp(p, &source);
+    let preview_rel = "editor-preview/source.mp4";
+    std::fs::create_dir_all(p.join("editor-preview")).unwrap();
+    let config = PipelineConfig::new(t.clone(), p);
+    let pipe = Pipeline::new(config);
+    let cancel = CancellationToken::new();
+    let editor_result = pipe
+        .run_editor_source(
+            &EditorSourceRequest {
+                url: "https://example.test/original.mp4".into(),
+                start_sec: 0.5,
+                end_sec: 1.5,
+                out_path: preview_rel.into(),
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        (editor_result.duration_sec - 1.0).abs() < 0.12,
+        "duration {}",
+        editor_result.duration_sec
+    );
+    assert!(editor_result.width <= 1280 && editor_result.height <= 720);
+    let preview_abs = p.join(preview_rel);
+    let golden = p.join("editor-preview/golden.mp4");
+    execute(
+        ffmpeg(&t.ffmpeg)
+            .args([
+                "-ss",
+                "0.5",
+                "-to",
+                "1.5",
+                "-i",
+            ])
+            .arg(&source)
+            .args([
+                "-vf",
+                "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p,setsar=1",
+                "-c:v",
+                "libx264",
+                "-an",
+            ])
+            .arg(&golden),
+    );
+    let img_editor = frame(&t, &preview_abs, "0.35");
+    let img_golden = frame(&t, &golden, "0.35");
+    assert_eq!(img_editor.dimensions(), img_golden.dimensions());
+    for y in [20, img_editor.height() / 3, img_editor.height() * 2 / 3] {
+        for x in [20, img_editor.width() / 2, img_editor.width() - 21] {
+            let a = *img_editor.get_pixel(x, y);
+            let b = *img_golden.get_pixel(x, y);
+            assert!(
+                a.0.iter().zip(b.0).all(|(l, r)| l.abs_diff(r) <= 32),
+                "editor preview drift at ({x},{y}): {:?} vs {:?}",
+                a,
+                b
+            );
+        }
+    }
+
+    let layout = serde_json::json!({
+        "facecam": {"x": 0.05, "y": 0.1, "w": 0.3, "h": 0.4},
+        "content": {"x": 0.55, "y": 0.4, "w": 0.35, "h": 0.5},
+        "ratio": 0.3,
+        "swap": false,
+    });
+    let full_job = serde_json::json!({
+        "jobId": "full-parity",
+        "primarySource": { "kind": "upload", "filePath": "original.mp4" },
+        "mode": "manual",
+        "captions": false,
+        "ranges": [{"start": 0.5, "end": 1.5, "title": "Title"}],
+        "facecamLayout": layout,
+    });
+    let job = JobData::from_json(full_job).unwrap();
+    let full_render = pipe.run_job(&job, &cancel, |_| async {}).await.unwrap();
+    let full_out = p.join(&job.job_id).join(&full_render.clips[0].file);
+    let img_full = frame(&t, &full_out, "0.35");
+    assert_rgb(&img_full, 100, 566, [255, 0, 0]);
+    assert_rgb(&img_full, 100, 586, [0, 255, 0]);
 }
 
 #[tokio::test]

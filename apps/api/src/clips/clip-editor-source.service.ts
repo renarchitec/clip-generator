@@ -19,7 +19,7 @@ import { chmod, copyFile, readdir, rm, stat } from 'node:fs/promises';
 import * as path from 'node:path';
 import type { Response } from 'express';
 import { AppConfig } from '../config/app-config.service';
-import { CAPTION_QUEUE_NAME } from '../queue/queue.constants';
+import { CAPTION_QUEUE_NAME, setCancelFlag } from '../queue/queue.constants';
 import { parseRange } from './clips.service';
 import { resolveClipPath } from './clip-path';
 import { CAPTION_QUEUE_EVENTS } from './clip-captions.service';
@@ -34,10 +34,15 @@ const STATE_TTL_MS = 60 * 60 * 1000;
 const STATE_CAP = 200;
 const MAX_CONCURRENT = 2;
 const WORKER_WAIT_MS = 8 * 60 * 1000;
+const JOB_SETTLE_MS = 2 * 60 * 1000;
+const JOB_SETTLE_POLL_MS = 500;
+const JOB_SETTLE_STATES = new Set(['completed', 'failed']);
+const FINGERPRINT_RE = /^[a-f0-9]{32}$/;
 
 type PrepState = {
   clipId: string;
   userId: string;
+  fingerprint: string;
   rangeKey: string;
   status: ClipEditorSourcePrep['status'];
   error?: string;
@@ -81,23 +86,25 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
     const rangeKey = formatRangeKey(startSec, endSec);
     const fingerprint = sourceFingerprint(url, startSec, endSec);
     const cached = await this.readCachedFile(fingerprint);
+    const stateKey = prepStateKey(clipId, fingerprint);
     if (cached) {
-      this.states.set(clipId, {
+      this.states.set(stateKey, {
         clipId,
         userId,
+        fingerprint,
         rangeKey,
         status: 'ready',
         filePath: cached,
         updatedAt: Date.now(),
       });
-      return this.ready(clipId, rangeKey, startSec);
+      return this.ready(clipId, rangeKey, startSec, fingerprint);
     }
 
-    const current = this.states.get(clipId);
+    const current = this.states.get(stateKey);
     if (current?.userId === userId && current.rangeKey === rangeKey && current.status === 'ready') {
       const verified = current.filePath && await this.verifyCacheFile(current.filePath);
-      if (verified) return this.ready(clipId, rangeKey, startSec);
-      this.states.delete(clipId);
+      if (verified) return this.ready(clipId, rangeKey, startSec, fingerprint);
+      this.states.delete(stateKey);
     }
     if (current?.userId === userId && current.rangeKey === rangeKey && current.status === 'preparing') {
       return { sourceUrl: null, sourceTimelineOffset: startSec, sourcePrep: { status: 'preparing', rangeKey } };
@@ -116,17 +123,23 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
 
   async stream(
     clipId: string,
+    fingerprint: string,
     userId: string,
     rangeHeader: string | undefined,
     res: Response,
   ): Promise<void> {
-    const state = this.states.get(clipId);
-    if (!state || state.userId !== userId || state.status !== 'ready' || !state.filePath) {
+    if (!FINGERPRINT_RE.test(fingerprint)) {
+      throw new NotFoundException('Video sumber editor tidak tersedia.');
+    }
+    const stateKey = prepStateKey(clipId, fingerprint);
+    const state = this.states.get(stateKey);
+    if (!state || state.userId !== userId || state.fingerprint !== fingerprint
+      || state.status !== 'ready' || !state.filePath) {
       throw new NotFoundException('Video sumber editor tidak tersedia.');
     }
     const verified = await this.verifyCacheFile(state.filePath);
     if (!verified) {
-      this.states.delete(clipId);
+      this.states.delete(stateKey);
       throw new NotFoundException('Video sumber editor tidak tersedia.');
     }
     const absolute = verified;
@@ -169,11 +182,13 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
   ): Promise<ClipEditorSourcePrep> {
     const rangeKey = formatRangeKey(startSec, endSec);
     const fingerprint = sourceFingerprint(url, startSec, endSec);
+    const stateKey = prepStateKey(clipId, fingerprint);
     const cached = await this.readCachedFile(fingerprint);
     if (cached) {
-      this.states.set(clipId, {
+      this.states.set(stateKey, {
         clipId,
         userId,
+        fingerprint,
         rangeKey,
         status: 'ready',
         filePath: cached,
@@ -181,7 +196,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
       });
       return { status: 'ready', rangeKey };
     }
-    const current = this.states.get(clipId);
+    const current = this.states.get(stateKey);
     if (current?.status === 'preparing' && current.rangeKey === rangeKey) {
       return { status: 'preparing', rangeKey };
     }
@@ -197,9 +212,9 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
     return { absolute: directory, outPath };
   }
 
-  private ready(clipId: string, rangeKey: string, startSec: number): ResolveResult {
+  private ready(clipId: string, rangeKey: string, startSec: number, fingerprint: string): ResolveResult {
     return {
-      sourceUrl: `/clips/${encodeURIComponent(clipId)}/editor/source`,
+      sourceUrl: editorSourceStreamPath(clipId, fingerprint),
       sourceTimelineOffset: startSec,
       sourcePrep: { status: 'ready', rangeKey },
     };
@@ -216,11 +231,13 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
     retry = false,
   ) {
     this.pruneStates();
+    const stateKey = prepStateKey(clipId, fingerprint);
     const existingFlight = this.flights.get(fingerprint);
     if (existingFlight) {
-      this.states.set(clipId, {
+      this.states.set(stateKey, {
         clipId,
         userId,
+        fingerprint,
         rangeKey,
         status: 'preparing',
         updatedAt: Date.now(),
@@ -229,13 +246,14 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
       return;
     }
 
-    const current = this.states.get(clipId);
+    const current = this.states.get(stateKey);
     if (!retry && current?.status === 'preparing' && current.rangeKey === rangeKey) return;
 
     if (this.active >= MAX_CONCURRENT) {
-      this.states.set(clipId, {
+      this.states.set(stateKey, {
         clipId,
         userId,
+        fingerprint,
         rangeKey,
         status: 'failed',
         error: 'Terlalu banyak unduhan sumber. Coba lagi sebentar.',
@@ -248,9 +266,10 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
     const generation = Date.now();
     const promise = this.runPrepare(fingerprint, runId, generation, url, startSec, endSec);
     this.flights.set(fingerprint, { promise, runId, generation });
-    this.states.set(clipId, {
+    this.states.set(stateKey, {
       clipId,
       userId,
+      fingerprint,
       rangeKey,
       status: 'preparing',
       updatedAt: Date.now(),
@@ -270,12 +289,14 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
     promise: Promise<FlightResult>,
   ) {
     const result = await promise.catch(() => ({ ok: false } as FlightResult));
-    const latest = this.states.get(clipId);
+    const stateKey = prepStateKey(clipId, fingerprint);
+    const latest = this.states.get(stateKey);
     if (!latest || latest.userId !== userId) return;
     if (result.ok) {
-      this.states.set(clipId, {
+      this.states.set(stateKey, {
         clipId,
         userId,
+        fingerprint,
         rangeKey,
         status: 'ready',
         filePath: result.filePath,
@@ -286,9 +307,10 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
     if (await this.readCachedFile(fingerprint)) {
       const cached = await this.readCachedFile(fingerprint);
       if (cached) {
-        this.states.set(clipId, {
+        this.states.set(stateKey, {
           clipId,
           userId,
+          fingerprint,
           rangeKey,
           status: 'ready',
           filePath: cached,
@@ -298,7 +320,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
       }
     }
     if (latest.status === 'preparing' && latest.rangeKey === rangeKey) {
-      this.states.set(clipId, {
+      this.states.set(stateKey, {
         ...latest,
         status: 'failed',
         error: 'Video sumber asli tidak dapat disiapkan. Coba lagi.',
@@ -340,9 +362,9 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
         removeOnComplete: { age: 3600 },
         removeOnFail: { age: 3600 },
       });
-      const result = asEditorSourceResult(await job.waitUntilFinished(this.events, WORKER_WAIT_MS));
-      if (!result || result.file !== stagedRelative) {
-        throw new ServiceUnavailableException('editor_source_invalid');
+      const result = await this.waitEditorSourceResult(job, stagedRelative);
+      if (!result) {
+        throw new ServiceUnavailableException('editor_source_timeout');
       }
       if (!validEditorDimensions(result.width, result.height)) {
         throw new ServiceUnavailableException('editor_source_invalid_dimensions');
@@ -382,6 +404,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
       }
       return { ok: false };
     } finally {
+      if (job) await this.waitJobSettled(job);
       this.active = Math.max(0, this.active - 1);
       if (stagingDir) {
         await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
@@ -460,12 +483,53 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
 
   private pruneStates() {
     const now = Date.now();
-    for (const [clipId, state] of this.states) {
-      if (state.status !== 'preparing' && now - state.updatedAt > STATE_TTL_MS) this.states.delete(clipId);
+    for (const [key, state] of this.states) {
+      if (state.status !== 'preparing' && now - state.updatedAt > STATE_TTL_MS) this.states.delete(key);
     }
-    for (const [clipId, state] of this.states) {
+    for (const [key, state] of this.states) {
       if (this.states.size < STATE_CAP) break;
-      if (state.status !== 'preparing') this.states.delete(clipId);
+      if (state.status !== 'preparing') this.states.delete(key);
+    }
+  }
+
+  private async waitEditorSourceResult(
+    job: Job<EditorSourceJobData>,
+    stagedRelative: string,
+  ): Promise<EditorSourceJobResult | null> {
+    try {
+      const value = await job.waitUntilFinished(this.events, WORKER_WAIT_MS);
+      const result = asEditorSourceResult(value);
+      if (!result || result.file !== stagedRelative) return null;
+      return result;
+    } catch (error) {
+      this.logger.warn(`Editor source job ${job.id ?? '?'} timeout: ${String(error)}`);
+      const jobId = job.id;
+      if (jobId) {
+        await this.queue.client
+          .then((client) => setCancelFlag(client, jobId, 3600))
+          .catch((error) => {
+            this.logger.warn(`Gagal set cancel ${jobId}: ${String(error)}`);
+          });
+      }
+      return null;
+    }
+  }
+
+  private async waitJobSettled(job: Job<EditorSourceJobData>): Promise<void> {
+    const deadline = Date.now() + JOB_SETTLE_MS;
+    while (Date.now() < deadline) {
+      const state = await job.getState().catch((error) => {
+        this.logger.warn(`getState ${job.id ?? '?'} gagal: ${String(error)}`);
+        return null;
+      });
+      if (state && JOB_SETTLE_STATES.has(state)) return;
+      await new Promise((resolve) => setTimeout(resolve, JOB_SETTLE_POLL_MS));
+    }
+    const late = await job.getState().catch(() => null);
+    if (late && !JOB_SETTLE_STATES.has(late)) {
+      this.logger.warn(
+        `Editor source job ${job.id ?? '?'} masih ${late} setelah ${JOB_SETTLE_MS}ms; slot unduhan dilepas.`,
+      );
     }
   }
 
@@ -490,6 +554,14 @@ function formatRangeKey(startSec: number, endSec: number): string {
   const start = Math.round(startSec * 1000) / 1000;
   const end = Math.round(endSec * 1000) / 1000;
   return `${start}:${end}`;
+}
+
+export function prepStateKey(clipId: string, fingerprint: string): string {
+  return `${clipId}:${fingerprint}`;
+}
+
+export function editorSourceStreamPath(clipId: string, fingerprint: string): string {
+  return `/clips/${encodeURIComponent(clipId)}/editor/source/${encodeURIComponent(fingerprint)}`;
 }
 
 export function sourceFingerprint(url: string, startSec: number, endSec: number): string {

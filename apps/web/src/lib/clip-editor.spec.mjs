@@ -23,7 +23,12 @@ import {
   ACTIVE_RENDERS_BUSY_MS,
   ACTIVE_RENDERS_IDLE_MS,
   editorRangeKey,
+  editorSourceQueryPath,
   needsOriginalSourceClip,
+  originalPreviewReady,
+  cropSourceReadyForSave,
+  sourcePreviewBlocked,
+  sourcePrepMatchesTrim,
 } from './clip-editor.ts'
 
 test('trim accepts absolute source seconds and rejects empty, reversed and unbounded ranges', () => {
@@ -112,4 +117,38 @@ test('editor source helpers distinguish URL jobs and stable trim keys', () => {
   assert.equal(needsOriginalSourceClip({ primarySource: { kind: 'url' } }), true)
   assert.equal(needsOriginalSourceClip({ primarySource: { kind: 'upload', mediaId: 'm' } }), false)
   assert.equal(needsOriginalSourceClip({}), true)
+})
+
+test('trim-scoped editor source query path and preview readiness follow current trim', () => {
+  assert.equal(
+    editorSourceQueryPath('clip/id', 12.5, 40),
+    '/clips/clip%2Fid/editor?sourceStart=12.5&sourceEnd=40',
+  )
+  assert.equal(sourcePrepMatchesTrim({ status: 'ready', rangeKey: '12:40' }, 12, 40), true)
+  assert.equal(sourcePrepMatchesTrim({ status: 'ready', rangeKey: '10:20' }, 12, 40), false)
+  const ready = { sourceUrl: '/clips/x/editor/source', sourcePrep: { status: 'ready', rangeKey: '1:2' }, trimStart: 1, trimEnd: 2 }
+  assert.equal(originalPreviewReady(ready), true)
+  assert.equal(cropSourceReadyForSave({ layout: null, ...ready }), true)
+  assert.equal(cropSourceReadyForSave({ layout: defaultLayout, ...ready }), true)
+  assert.equal(
+    cropSourceReadyForSave({
+      layout: defaultLayout,
+      sourceUrl: null,
+      sourcePrep: { status: 'preparing', rangeKey: '1:2' },
+      trimStart: 1,
+      trimEnd: 2,
+    }),
+    false,
+  )
+  assert.equal(sourcePreviewBlocked({ layout: defaultLayout, ...ready }), false)
+  assert.equal(
+    sourcePreviewBlocked({
+      layout: defaultLayout,
+      sourceUrl: null,
+      sourcePrep: { status: 'unavailable', rangeKey: '1:2' },
+      trimStart: 1,
+      trimEnd: 2,
+    }),
+    true,
+  )
 })

@@ -65,7 +65,12 @@ import {
   cropMax,
   defaultLayout,
   editorRangeKey,
+  cropSourceReadyForSave,
+  editorSourceQueryPath,
   needsOriginalSourceClip,
+  originalPreviewReady,
+  sourcePreviewBlocked as isSourcePreviewBlocked,
+  sourcePrepMatchesTrim,
   prepareEditorSaveSettings,
   renderPollInterval,
   renderStatusPath,
@@ -511,50 +516,72 @@ function Editor({ data }: { data: EditorData }) {
   ])
 
   const needsOriginalSource = needsOriginalSourceClip(clip)
-  const sourcePrep = data.sourcePrep
+  const trimValid = validTrim(s.start, s.end)
   const trimRangeKey = useMemo(
     () => editorRangeKey(s.start, s.end),
     [s.start, s.end],
   )
-  const sourcePrepMatchesTrim =
-    !data.sourcePrep || data.sourcePrep.rangeKey === trimRangeKey
-  const originalPreviewReady =
-    Boolean(data.sourceUrl) &&
-    sourcePrepMatchesTrim &&
-    data.sourcePrep?.status !== "failed" &&
-    data.sourcePrep?.status !== "unavailable"
-  const blockRenderedFallback = Boolean(layout) && !originalPreviewReady
-  const sourceVideoSrc = originalPreviewReady
-    ? apiUrl(data.sourceUrl!)
+  const sourceRangeQuery = useQuery({
+    queryKey: ["clip-editor-source", clip.id, trimRangeKey],
+    queryFn: () =>
+      api<EditorData>(editorSourceQueryPath(clip.id, s.start, s.end)),
+    enabled: needsOriginalSource && Boolean(layout) && trimValid,
+    refetchInterval: (state) =>
+      state.state.data?.sourcePrep?.status === "preparing" ? 2000 : false,
+  })
+  const sourceFields =
+    needsOriginalSource && layout && sourceRangeQuery.data
+      ? sourceRangeQuery.data
+      : data
+  const sourcePrep = sourceFields.sourcePrep
+  const previewReady = originalPreviewReady({
+    sourceUrl: sourceFields.sourceUrl,
+    sourcePrep,
+    trimStart: s.start,
+    trimEnd: s.end,
+  })
+  const prepMatchesTrim = sourcePrepMatchesTrim(sourcePrep, s.start, s.end)
+  const blockRenderedFallback = Boolean(layout) && !previewReady
+  const sourceVideoSrc = previewReady
+    ? apiUrl(sourceFields.sourceUrl!)
     : blockRenderedFallback
       ? undefined
-      : apiUrl(data.sourceUrl || `/clips/${clip.id}/stream`)
+      : apiUrl(sourceFields.sourceUrl || `/clips/${clip.id}/stream`)
   const offset =
-    data.sourceTimelineOffset ?? (data.sourceUrl ? 0 : clip.startSec)
+    sourceFields.sourceTimelineOffset ??
+    (sourceFields.sourceUrl ? 0 : clip.startSec)
   const sourcePrepMutation = useMutation({
     mutationFn: () =>
       api<{ status: string; rangeKey: string; error?: string }>(
         `/clips/${encodeURIComponent(clip.id)}/editor/source/retry`,
-        { method: "POST" },
+        {
+          method: "POST",
+          body: JSON.stringify({ start: s.start, end: s.end }),
+        },
       ),
     onSuccess: () => {
-      void client.invalidateQueries({ queryKey: ["clip-editor", clip.id] })
+      void client.invalidateQueries({
+        queryKey: ["clip-editor-source", clip.id],
+      })
     },
   })
 
   useEffect(() => {
-    if (!needsOriginalSource || !layout) return
-    if (sourcePrepMatchesTrim && data.sourceUrl) return
+    if (!needsOriginalSource || !layout || !trimValid) return
+    if (prepMatchesTrim && sourceFields.sourceUrl) return
     const timer = setTimeout(() => {
-      void client.invalidateQueries({ queryKey: ["clip-editor", clip.id] })
+      void client.invalidateQueries({
+        queryKey: ["clip-editor-source", clip.id],
+      })
     }, 400)
     return () => clearTimeout(timer)
   }, [
     trimRangeKey,
     needsOriginalSource,
     layout,
-    sourcePrepMatchesTrim,
-    data.sourceUrl,
+    trimValid,
+    prepMatchesTrim,
+    sourceFields.sourceUrl,
     clip.id,
     client,
   ])
@@ -633,14 +660,19 @@ function Editor({ data }: { data: EditorData }) {
     return () => window.removeEventListener("keydown", onKeyDown)
   }, [rendering, confirmOverwrite, togglePlay, patch, cursor, stepPlayhead])
 
-  const valid = validTrim(s.start, s.end)
+  const valid = trimValid
   const sourceWatermarkValid =
     !s.sourceWatermark ||
     s.sourceWatermark.format !== "custom" ||
     Boolean(s.sourceWatermark.text?.trim())
-  const cropSourceReadyForSave =
-    !layout || !needsOriginalSource || originalPreviewReady
-  const canSave = valid && sourceWatermarkValid && cropSourceReadyForSave
+  const saveCropReady = cropSourceReadyForSave({
+    layout,
+    sourceUrl: sourceFields.sourceUrl,
+    sourcePrep,
+    trimStart: s.start,
+    trimEnd: s.end,
+  })
+  const canSave = valid && sourceWatermarkValid && saveCropReady
   const dirty = settingsDiffer(initialSettings, s)
   const hookCharCount = (s.hookText ?? "").length
   const outputAspectRatio: AspectRatio = layout
@@ -756,14 +788,13 @@ function Editor({ data }: { data: EditorData }) {
       ? "object-contain"
       : "object-cover"
 
-  const sourcePreviewBlocked =
-    (blockRenderedFallback &&
-      (!originalPreviewReady ||
-        sourcePrep?.status === "preparing" ||
-        sourcePrep?.status === "failed")) ||
-    (needsOriginalSource &&
-      Boolean(layout) &&
-      sourcePrep?.status === "unavailable")
+  const sourcePreviewBlocked = isSourcePreviewBlocked({
+    layout,
+    sourceUrl: sourceFields.sourceUrl,
+    sourcePrep,
+    trimStart: s.start,
+    trimEnd: s.end,
+  })
 
   return (
     <div className="flex min-w-0 flex-col gap-3 pb-20 lg:h-[calc(100dvh-86px)] lg:min-h-[600px] lg:pb-0">
