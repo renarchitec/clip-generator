@@ -41,9 +41,9 @@ export function LlmStatus({ jobStatus, compact = false, prominent = false }: { j
   const data = query.data
   const state: StatusState = query.isError && !data ? "unavailable" : !data ? "unavailable" : !data.workerOnline ? "offline" : !data.configured ? "unconfigured" : data.lastCall?.ok === false ? "failed" : data.lastCall?.ok ? "ready" : "untested"
   // Older backends, including the desktop local API, may omit STT status.
-  const sttStatus = data?.sttConfigured === true
+  const sttStatus = isDesktopBuild() && data?.sttConfigured === true
     ? `${t.sttConfigured}${data.sttModel ? ` · ${data.sttModel}` : ""}`
-    : data?.sttConfigured === false ? t.sttNotConfigured : null
+    : isDesktopBuild() && data?.sttConfigured === false ? t.sttNotConfigured : null
   const withSttStatus = (label: string) => sttStatus ? `${label} · ${sttStatus}` : label
   const labels: Record<StatusState, string> = {
     offline: t.llmWorkerOffline,

@@ -198,14 +198,25 @@ fn insert_asset(
     };
     let relative = format!("media/{}.{}", asset.id, ext);
     let destination = directory.join(format!("{}.{}", asset.id, ext));
+    {
+        let db = state.db();
+        let count: i64 = db.query_row("SELECT count(*) FROM media_assets", [], |row| row.get(0))?;
+        if count >= MEDIA_MAX {
+            return Err(ApiError::bad("The media library is limited to 50 items"));
+        }
+    }
+    if let Err(error) = std::fs::copy(source, &destination) {
+        let _ = std::fs::remove_file(&destination);
+        return Err(error.into());
+    }
+    let mut asset = asset;
+    asset.path = relative;
     let db = state.db();
     let count: i64 = db.query_row("SELECT count(*) FROM media_assets", [], |row| row.get(0))?;
     if count >= MEDIA_MAX {
+        let _ = std::fs::remove_file(&destination);
         return Err(ApiError::bad("The media library is limited to 50 items"));
     }
-    std::fs::copy(source, &destination)?;
-    let mut asset = asset;
-    asset.path = relative;
     if let Err(error) = db.execute(
         "INSERT INTO media_assets (id,name,file_path,mime_type,duration_sec,width,height,size_bytes,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
         params![asset.id, asset.name, asset.path, asset.mime, asset.duration, asset.width, asset.height, asset.size, asset.created],
@@ -381,20 +392,30 @@ fn action_source(db: &Connection, raw: &Value) -> ApiResult<(MediaSourceKind, St
     }
 }
 
-fn action_output(state: &AppState, extension: &str) -> ApiResult<(PathBuf, String, PathBuf)> {
-    let request_id = id();
-    let directory = state
-        .0
-        .config
-        .clips_dir
-        .join(".tmp-media")
-        .join(&request_id);
-    std::fs::create_dir_all(&directory)?;
+fn action_output(
+    state: &AppState,
+    extension: &str,
+) -> ApiResult<(tempfile::TempDir, String, PathBuf)> {
+    let parent = state.0.config.clips_dir.join(".tmp-media");
+    std::fs::create_dir_all(&parent)?;
+    if parent.canonicalize()? != parent {
+        return Err(ApiError::bad("Invalid temporary media directory"));
+    }
+    let directory = tempfile::Builder::new()
+        .prefix("action-")
+        .tempdir_in(&parent)?;
+    let request_id = directory
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| ApiError::bad("Invalid temporary media directory"))?
+        .to_owned();
     let filename = format!("output.{extension}");
+    let output = directory.path().join(&filename);
     Ok((
-        directory.clone(),
+        directory,
         format!(".tmp-media/{request_id}/{filename}"),
-        directory.join(filename),
+        output,
     ))
 }
 
@@ -405,8 +426,8 @@ async fn generate_image(
     let Json(raw) = body.map_err(ApiError::bad)?;
     let prompt = body_text(&raw, "prompt", 2000)?.to_owned();
     let aspect_ratio = valid_aspect(&raw)?;
-    let (directory, out_path, output) = action_output(&state, "tmp")?;
-    let result = async {
+    let (_directory, out_path, output) = action_output(&state, "tmp")?;
+    async {
         let (pipeline, llm) = state.pipeline().await?;
         if let Some(llm) = &llm {
             state.settings().tracker = Some(llm.client.status_tracker());
@@ -440,9 +461,7 @@ async fn generate_image(
         )?;
         Ok((StatusCode::CREATED, Json(asset.view())))
     }
-    .await;
-    let _ = std::fs::remove_dir_all(directory);
-    result
+    .await
 }
 
 async fn capture_frame(
@@ -460,8 +479,8 @@ async fn capture_frame(
             "Timestamp must be inside the source duration",
         ));
     }
-    let (directory, out_path, output) = action_output(&state, "jpg")?;
-    let result = async {
+    let (_directory, out_path, output) = action_output(&state, "jpg")?;
+    async {
         let (pipeline, _) = state.pipeline().await?;
         let captured = pipeline
             .run_capture_frame(
@@ -488,9 +507,7 @@ async fn capture_frame(
         )?;
         Ok((StatusCode::CREATED, Json(asset.view())))
     }
-    .await;
-    let _ = std::fs::remove_dir_all(directory);
-    result
+    .await
 }
 
 async fn find_moment(

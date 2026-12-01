@@ -114,7 +114,7 @@ Database dikelola melalui Prisma ORM dengan PostgreSQL. Migrasi dijalankan secar
 
 ### Runtime desktop Tauri dan API lokal
 
-`apps/desktop-tauri` memulai `dartclip-local-api` pada alamat loopback acak lalu memberikan base URL ke build `apps/web` melalui bridge desktop. Helper `apiUrl()` menjadi satu-satunya pembentuk URL HTTP dari UI bersama: pada web nilainya tetap `/api/...`, sedangkan pada desktop nilainya diarahkan ke server loopback. URL stream, download, thumbnail, media, frame, SSE, cover, watermark, outro, dan editor semuanya melewati helper ini.
+`apps/desktop-tauri` memulai `dartclip-local-api` pada alamat loopback acak lalu memberikan base URL ke build `apps/web` melalui bridge desktop. Helper `apiUrl()` menjadi satu-satunya pembentuk URL HTTP dari UI bersama: pada web nilainya tetap `/api/...`, sedangkan pada desktop nilainya diarahkan ke server loopback. URL stream, download, thumbnail, media, frame, SSE, cover, watermark, outro, dan editor semuanya melewati helper ini. Perintah native untuk membuka folder atau menampilkan file mengkanonisasi path dan menolaknya bila target berada di luar direktori data DartClip.
 
 SQLite desktop dibuat dari `schema.sql`; `db::open` memeriksa `PRAGMA table_info(jobs)` dan menambahkan kolom `transcript_source`, `primary_source_json`, `split_screen_json`, `source_watermark_json`, `hook_template`, dan `run_seq` bila belum ada. Tabel `media_assets` dan `workspace_templates` dibuat dengan `CREATE TABLE IF NOT EXISTS`. `run_seq` lama dinormalisasi ke 1. Job `queued`/`running` yang tersisa setelah aplikasi tertutup ditandai gagal saat startup.
 
@@ -122,15 +122,15 @@ Rute desktop yang setara dengan pemakaian UI bersama:
 
 | Area | Rute lokal |
 | --- | --- |
-| Media | `GET/POST /api/media`, `GET /api/media/:id/file` (Range), `DELETE /api/media/:id`, serta `search-images`, `import-image`, `capture-frame`, `generate-image`, `find-moment` |
+| Media | `GET/POST /api/media`, `GET /api/media/:id/file` (Range), `DELETE /api/media/:id`, serta `import-image`, `capture-frame`, `generate-image`, `find-moment`; `search-images` parsial (hanya Wikimedia) |
 | Template | `GET/POST /api/templates`, `PATCH/DELETE /api/templates/:id`; referensi aset yang hilang dipangkas dan path dari klien dibuang |
 | Job | create/list/detail/SSE/cancel/retry/delete, `PATCH /api/jobs/:id`, dan `GET /api/jobs/source-info` |
 | Preview/frame | sumber upload/clip di-resolve ulang dari SQLite sebelum diteruskan ke `dartclip-core` |
 | Klip | stream/download/delete/caption dan thumbnail hook PNG dari path `<clip>.hook.png` |
 
-Media desktop disimpan relatif terhadap clips root dan tidak pernah menerima `filePath` dari klien. Upload menerima video MP4/MOV/WebM sampai 100 MiB/60 menit atau gambar PNG/JPEG/WebP sampai 15 MiB, maksimal 50 aset. Capture frame, generate image, find moment, preview, dan render memakai metode pipeline `dartclip-core` yang sama dengan worker. Pencarian gambar desktop memakai Wikimedia; generate image memakai provider LLM yang sudah tersedia di Desktop Settings, sehingga tidak ada kredensial search tambahan.
+Media desktop disimpan relatif terhadap clips root dan tidak pernah menerima `filePath` dari klien. Upload menerima video MP4/MOV/WebM sampai 100 MiB/60 menit atau gambar PNG/JPEG/WebP sampai 15 MiB, maksimal 50 aset; salinan file besar dilakukan tanpa menahan mutex SQLite dan limit diperiksa ulang sebelum insert. Capture frame, generate image, find moment, preview, dan render memakai metode pipeline `dartclip-core` yang sama dengan worker, sementara output sementara generate/capture dijaga `TempDir` agar ikut dibersihkan saat request dibatalkan. Pencarian gambar desktop baru mendukung Wikimedia, bukan provider web lengkap pada cloud; generate image memakai provider LLM yang sudah tersedia di Desktop Settings, sehingga tidak ada kredensial search tambahan.
 
-Token pembatalan job lokal diberi namespace `(jobId, runSeq)`. PATCH menaikkan `runSeq`, membatalkan token run lama, dan mengabaikan progress terlambat melalui kondisi SQL `WHERE run_seq=?`. Stop setelah sedikitnya satu klip selesai menutup job sebagai `done` dan mempertahankan klip tersebut; tanpa klip status menjadi `cancelled`. Retry hanya menerima job `failed`/`cancelled` dan membuat ID baru tanpa menyentuh run aktif.
+Token pembatalan job lokal diberi namespace `(jobId, runSeq)`. PATCH menaikkan `runSeq`, membatalkan token run lama, dan mengabaikan progress terlambat melalui kondisi SQL `WHERE run_seq=?`. Stop setelah sedikitnya satu klip selesai menutup job sebagai `done` dan mempertahankan klip tersebut; tanpa klip status menjadi `cancelled`. Retry hanya menerima job `failed`/`cancelled`, melakukan resolusi ulang watermark/outro dari ID, dan membuat ID baru tanpa menyentuh run aktif.
 
 Fitur cloud-only dijaga oleh mode desktop: Umami dan event funnel, feedback, CTA unduh desktop, `/admin`, Google sign-in, Saweria, akun sosial, publish, dan batch scheduling tidak dirender atau dipanggil dari desktop. Perilaku web cloud tidak berubah.
 

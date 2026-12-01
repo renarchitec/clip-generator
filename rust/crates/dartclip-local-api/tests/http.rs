@@ -758,6 +758,16 @@ async fn job_creation_sse_cancellation_retry_and_delete() {
         StatusCode::NO_CONTENT,
     )
     .await;
+    response(
+        api.delete(&format!("/watermarks/{}", logo["id"].as_str().unwrap())),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let missing_asset = response(api.post(&format!("{path}/retry")), StatusCode::BAD_REQUEST).await;
+    assert_eq!(
+        missing_asset.json::<Value>().await.unwrap()["message"],
+        "The saved watermark is no longer available"
+    );
     response(api.delete(&path), StatusCode::NO_CONTENT).await;
     response(api.get(&path), StatusCode::NOT_FOUND).await;
     assert_eq!(ok(api.get("/jobs")).await, json!([]));

@@ -15,7 +15,7 @@ Clipper adalah alat internal untuk mengubah satu video panjang (podcast, wawanca
 
 Di Workspace (`/`), pengguna memilih sumber utama dari URL, pustaka unggahan lokal, atau klip DartClip miliknya. Momen dipilih secara **otomatis** (AI berdasarkan transkrip dan brief opsional) atau **manual** (rentang dari pengguna). Mode Split Screen menambahkan panel B-roll. Pemrosesan media, AI, dan encoding berjalan di worker server; hasil dapat diunduh dari browser.
 
-Produk ini tersedia sebagai web multi-pengguna yang di-deploy di VPS dan aplikasi desktop Tauri. Desktop menjalankan UI yang sama terhadap API loopback Rust dan SQLite lokal; fitur yang membutuhkan akun cloud (auth eksternal, admin, feedback, analitik, donasi, dan publikasi sosial) tidak ditampilkan.
+Produk ini tersedia sebagai web multi-pengguna yang di-deploy di VPS dan aplikasi desktop Tauri. Desktop menjalankan UI yang sama terhadap API loopback Rust dan SQLite lokal; fitur yang membutuhkan akun cloud (auth eksternal, admin, feedback, analitik, donasi, dan publikasi sosial) tidak ditampilkan. Aksi native untuk membuka folder atau menampilkan file hanya menerima path yang sudah dikonfirmasi berada di dalam direktori data DartClip.
 
 ## 2. Masalah
 
@@ -238,7 +238,7 @@ Semua endpoint berawalan `/api`. Sesi diautentikasi lewat cookie `clipper_sessio
 | `/api/media` | GET / POST | Daftar unggahan milik pengguna / unggah satu file multipart (`file`, `name` opsional) | Sesi |
 | `/api/media/:id/file` | GET | Putar file unggahan (HTTP byte-range) | Sesi (hanya pemilik) |
 | `/api/media/:id` | DELETE | Hapus unggahan (204) | Sesi (hanya pemilik) |
-| `/api/media/search-images` | POST | Mencari gambar web; desktop memakai Wikimedia tanpa kredensial tambahan | Sesi |
+| `/api/media/search-images` | POST | Mencari gambar web; dukungan desktop parsial dan hanya memakai Wikimedia tanpa kredensial tambahan | Sesi |
 | `/api/media/import-image` | POST | Mengimpor gambar HTTP(S) publik ke pustaka media | Sesi |
 | `/api/media/capture-frame` | POST | Mengambil frame sumber URL/unggahan/klip dan menyimpannya sebagai media gambar | Sesi |
 | `/api/media/generate-image` | POST | Membuat gambar lewat provider LLM yang dikonfigurasi dan menyimpannya sebagai media | Sesi |
