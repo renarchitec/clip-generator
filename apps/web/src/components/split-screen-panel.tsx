@@ -1,17 +1,25 @@
 import { PanelImageInput } from './panel-image-input'
 import { panelImage, type PanelSide } from '@/lib/panel-images'
 import {
+  applyThreePanelFrame,
   applyThreePanelPcts,
   applyTwoPanelTopPct,
   defaultSplit,
+  isDefaultThreePanelFrame,
   resolveThreePanelFits,
+  resolveThreePanelFrames,
   resolveThreePanelPcts,
   resolveTwoPanelPcts,
+  SPLIT_PANEL_PAN_LIMIT,
+  SPLIT_PANEL_ZOOM_MAX,
+  SPLIT_PANEL_ZOOM_MIN,
   SPLIT_THREE_PANEL_MAX_SIDE_PCT,
   SPLIT_THREE_PANEL_MIN_SIDE_PCT,
   SPLIT_TWO_PANEL_MAX_PCT,
   SPLIT_TWO_PANEL_MIN_PCT,
+  type ThreePanelFrame,
 } from '@/lib/split-screen'
+import { RotateCcw } from "lucide-react"
 import { BrollImagePreview } from "./broll-image-preview"
 import { BrollTools } from "./broll-tools"
 import { SplitChoice } from "./split-choice"
@@ -117,6 +125,67 @@ function Options<K extends string>({
     </fieldset>
   )
 }
+function BannerFrameControls({
+  value,
+  side,
+  title,
+  onChange,
+}: {
+  value: SplitScreenConfig
+  side: "top" | "bottom"
+  title: string
+  onChange: (v: SplitScreenConfig) => void
+}) {
+  const t = useSplitText()
+  const frame = resolveThreePanelFrames(value)[side]
+  const set = (p: Partial<ThreePanelFrame>) => onChange(applyThreePanelFrame(value, side, p))
+  const signed = (n: number) => (n > 0 ? `+${n}` : `${n}`)
+  const rows = [
+    ["zoom", t.bannerZoom, SPLIT_PANEL_ZOOM_MIN, SPLIT_PANEL_ZOOM_MAX, 0.05, `${frame.zoom.toFixed(2)}×`],
+    ["panX", t.bannerPanX, -SPLIT_PANEL_PAN_LIMIT, SPLIT_PANEL_PAN_LIMIT, 1, signed(frame.panX)],
+    ["panY", t.bannerPanY, -SPLIT_PANEL_PAN_LIMIT, SPLIT_PANEL_PAN_LIMIT, 1, signed(frame.panY)],
+  ] as const
+  return (
+    <fieldset
+      data-testid={`banner-frame-${side}`}
+      className="space-y-2 rounded-lg border border-border bg-secondary/25 p-2.5"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <legend className="text-xs font-medium text-foreground">{t.bannerFrame}</legend>
+        <Button
+          type="button"
+          size="xs"
+          variant="ghost"
+          className="h-6 gap-1 px-1.5 text-[11px]"
+          title={t.resetBannerFrame}
+          aria-label={`${title}: ${t.resetBannerFrame}`}
+          disabled={isDefaultThreePanelFrame(frame)}
+          onClick={() => set({ zoom: 1, panX: 0, panY: 0 })}
+        >
+          <RotateCcw aria-hidden="true" className="size-3" />
+          {t.resetFrameShort}
+        </Button>
+      </div>
+      {rows.map(([key, label, min, max, step, readout]) => (
+        <div key={key} className="space-y-1.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="text-muted-foreground">{label}</span>
+            <span className="font-mono text-[11px] tabular-nums">{readout}</span>
+          </div>
+          <Slider
+            aria-label={`${title}: ${label}`}
+            min={min}
+            max={max}
+            step={step}
+            value={[frame[key]]}
+            onValueChange={([n]) => set({ [key]: n })}
+          />
+        </div>
+      ))}
+    </fieldset>
+  )
+}
+
 export function SplitScreenPanel({
   value: v,
   onChange,
@@ -285,21 +354,23 @@ export function SplitScreenPanel({
               </fieldset>
               {(
                 [
-                  ["topFit", t.topImage, threeFits.topFit],
-                  ["primaryFit", t.mainVideo, threeFits.centerFit],
-                  ["bottomFit", t.bottomImage, threeFits.bottomFit],
+                  ["topFit", t.topImage, threeFits.topFit, "top"],
+                  ["primaryFit", t.mainVideo, threeFits.centerFit, null],
+                  ["bottomFit", t.bottomImage, threeFits.bottomFit, "bottom"],
                 ] as const
-              ).map(([k, title, fitValue]) => (
-                <Options
-                  key={k}
-                  title={title}
-                  value={fitValue}
-                  options={[
-                    ["cover", t.cover],
-                    ["contain_blur", t.contain_blur],
-                  ]}
-                  change={(fit) => patch({ [k]: fit })}
-                />
+              ).map(([k, title, fitValue, side]) => (
+                <div key={k} className="space-y-2">
+                  <Options
+                    title={title}
+                    value={fitValue}
+                    options={[
+                      ["cover", t.cover],
+                      ["contain_blur", t.contain_blur],
+                    ]}
+                    change={(fit) => patch({ [k]: fit })}
+                  />
+                  {side && <BannerFrameControls value={v} side={side} title={title} onChange={onChange} />}
+                </div>
               ))}
             </div>
           ) : <>

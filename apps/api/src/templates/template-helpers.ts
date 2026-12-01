@@ -19,6 +19,9 @@ import {
   REFRAME_MODES,
   SPLIT_MATCH_MODES,
   SPLIT_PANEL_FITS,
+  SPLIT_PANEL_PAN_LIMIT,
+  SPLIT_PANEL_ZOOM_MAX,
+  SPLIT_PANEL_ZOOM_MIN,
   SPLIT_SCREEN_MAX_CLIPS,
   SPLIT_SCREEN_RATIOS,
   SPLIT_THREE_PANEL_MAX_SIDE_PCT,
@@ -57,6 +60,8 @@ const CHROMA_BLEND_MAX = 0.5;
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 const HTTP_URL_RE = /^https?:\/\//i;
 const BRIEF_MAX_LENGTH = 500;
+
+const PANEL_FRAME_KEYS = ['topZoom', 'topPanX', 'topPanY', 'bottomZoom', 'bottomPanX', 'bottomPanY'] as const;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -241,6 +246,7 @@ export function sanitizeTemplateSplitScreen(
   let bottomPct: number | undefined;
   let topFit: SplitPanelFit | undefined;
   let bottomFit: SplitPanelFit | undefined;
+  const frames: Partial<Record<(typeof PANEL_FRAME_KEYS)[number], number>> = {};
   if (layout === 'three_panel') {
     const maxSum = 100 - SPLIT_THREE_PANEL_MIN_CENTER_PCT;
     if (typeof obj.topPct === 'number' && Number.isFinite(obj.topPct)) {
@@ -258,6 +264,13 @@ export function sanitizeTemplateSplitScreen(
     if (typeof obj.bottomFit === 'string' && (SPLIT_PANEL_FITS as readonly string[]).includes(obj.bottomFit)) {
       bottomFit = obj.bottomFit as SplitPanelFit;
     }
+    for (const key of PANEL_FRAME_KEYS) {
+      const raw = obj[key];
+      if (typeof raw !== 'number' || !Number.isFinite(raw)) continue;
+      frames[key] = key.endsWith('Zoom')
+        ? clamp(Math.round(raw * 100) / 100, SPLIT_PANEL_ZOOM_MIN, SPLIT_PANEL_ZOOM_MAX)
+        : clamp(Math.round(raw), -SPLIT_PANEL_PAN_LIMIT, SPLIT_PANEL_PAN_LIMIT);
+    }
   } else if (typeof obj.topPct === 'number' && Number.isFinite(obj.topPct)) {
     topPct = clamp(Math.round(obj.topPct), SPLIT_TWO_PANEL_MIN_PCT, SPLIT_TWO_PANEL_MAX_PCT);
   }
@@ -273,6 +286,7 @@ export function sanitizeTemplateSplitScreen(
     secondaryFit,
     ...(topFit ? { topFit } : {}),
     ...(bottomFit ? { bottomFit } : {}),
+    ...frames,
     secondaryVolume,
     matchMode,
     clips,

@@ -130,6 +130,24 @@ test('sanitizeTemplateSettings preserves three-panel topFit and bottomFit and ig
   assert.equal(invalid.splitScreen?.bottomFit, undefined);
 });
 
+test('sanitizeTemplateSettings keeps three-panel banner zoom/pan clamped and drops it for two panels', () => {
+  const frames = { topZoom: 1.456, topPanX: -40.4, topPanY: 250, bottomZoom: 0.5, bottomPanX: 'left', bottomPanY: 12 };
+  const three = sanitizeTemplateSettings({
+    aspectRatio: '9:16',
+    splitScreen: { enabled: true, layout: 'three_panel', clips: [], ...frames },
+  });
+  assert.equal(three.splitScreen?.topZoom, 1.46);
+  assert.equal(three.splitScreen?.topPanX, -40);
+  assert.equal(three.splitScreen?.topPanY, 100);
+  assert.equal(three.splitScreen?.bottomZoom, 1);
+  assert.equal(three.splitScreen?.bottomPanX, undefined);
+  assert.equal(three.splitScreen?.bottomPanY, 12);
+
+  const two = sanitizeTemplateSettings({ aspectRatio: '9:16', splitScreen: { enabled: true, clips: [], ...frames } });
+  assert.equal(two.splitScreen?.topZoom, undefined);
+  assert.equal(two.splitScreen?.bottomPanY, undefined);
+});
+
 test('sanitizeTemplateSettings disables portrait-only options for 16:9', () => {
   const settings = sanitizeTemplateSettings({
     aspectRatio: '16:9',

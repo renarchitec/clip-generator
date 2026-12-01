@@ -64,6 +64,9 @@ export const DEFAULT_THREE_PANEL_TOP_PCT = 25
 export const DEFAULT_THREE_PANEL_BOTTOM_PCT = 25
 
 export const SPLIT_PANEL_FITS = ["cover", "contain_blur"] as const
+export const SPLIT_PANEL_ZOOM_MIN = 1
+export const SPLIT_PANEL_ZOOM_MAX = 3
+export const SPLIT_PANEL_PAN_LIMIT = 100
 export type SplitPanelFit = (typeof SPLIT_PANEL_FITS)[number]
 
 export const SPLIT_MATCH_MODES = ["auto", "sequential"] as const
@@ -119,6 +122,13 @@ export interface SplitScreenConfig {
   secondaryFit: SplitPanelFit
   topFit?: SplitPanelFit
   bottomFit?: SplitPanelFit
+  /** Zoom 1..3 and pan -100..100 per banner (three-panel only). */
+  topZoom?: number
+  topPanX?: number
+  topPanY?: number
+  bottomZoom?: number
+  bottomPanX?: number
+  bottomPanY?: number
   /** 0..1 (0 = mute default) */
   secondaryVolume: number
   matchMode: SplitMatchMode
@@ -174,6 +184,75 @@ export function resolveThreePanelPcts(
     topPct = Math.min(topPct, maxSum - bottomPct)
   }
   return { topPct, middlePct: 100 - topPct - bottomPct, bottomPct }
+}
+
+export interface ThreePanelFrame {
+  zoom: number
+  panX: number
+  panY: number
+}
+
+const clampNum = (value: number | undefined, min: number, max: number, fallback: number) =>
+  typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback
+
+export function resolveThreePanelFrames(
+  config: Pick<SplitScreenConfig, "topZoom" | "topPanX" | "topPanY" | "bottomZoom" | "bottomPanX" | "bottomPanY">,
+): { top: ThreePanelFrame; bottom: ThreePanelFrame } {
+  const frame = (zoom?: number, panX?: number, panY?: number): ThreePanelFrame => ({
+    zoom: clampNum(zoom, SPLIT_PANEL_ZOOM_MIN, SPLIT_PANEL_ZOOM_MAX, 1),
+    panX: clampNum(panX, -SPLIT_PANEL_PAN_LIMIT, SPLIT_PANEL_PAN_LIMIT, 0),
+    panY: clampNum(panY, -SPLIT_PANEL_PAN_LIMIT, SPLIT_PANEL_PAN_LIMIT, 0),
+  })
+  return {
+    top: frame(config.topZoom, config.topPanX, config.topPanY),
+    bottom: frame(config.bottomZoom, config.bottomPanX, config.bottomPanY),
+  }
+}
+
+export function isDefaultThreePanelFrame(frame: ThreePanelFrame): boolean {
+  return frame.zoom === 1 && frame.panX === 0 && frame.panY === 0
+}
+
+/** Default values are written as `undefined` so untouched configs keep their old shape. */
+export function applyThreePanelFrame(
+  config: SplitScreenConfig,
+  side: "top" | "bottom",
+  patch: Partial<ThreePanelFrame>,
+): SplitScreenConfig {
+  const next = { ...resolveThreePanelFrames(config)[side], ...patch }
+  const zoom = Math.round(clampNum(next.zoom, SPLIT_PANEL_ZOOM_MIN, SPLIT_PANEL_ZOOM_MAX, 1) * 100) / 100
+  const panX = Math.round(clampNum(next.panX, -SPLIT_PANEL_PAN_LIMIT, SPLIT_PANEL_PAN_LIMIT, 0))
+  const panY = Math.round(clampNum(next.panY, -SPLIT_PANEL_PAN_LIMIT, SPLIT_PANEL_PAN_LIMIT, 0))
+  return {
+    ...config,
+    [`${side}Zoom`]: zoom === 1 ? undefined : zoom,
+    [`${side}PanX`]: panX === 0 ? undefined : panX,
+    [`${side}PanY`]: panY === 0 ? undefined : panY,
+  }
+}
+
+/** Width / height of a three-panel banner in the 1080x1920 render. */
+export function threePanelBannerAspect(pct: number): number {
+  return 1080 / (Math.round((1920 * pct) / 200) * 2)
+}
+
+/**
+ * Image box in percent of the banner, matching the worker's ffmpeg graph: fit
+ * (fill = cover, fit = contain), scale by zoom around the center, then shift by
+ * pan/100 times half the gap between image and banner on each axis.
+ */
+export function bannerImageRect(
+  imageAspect: number,
+  bannerAspect: number,
+  fit: SplitPanelFit,
+  frame: ThreePanelFrame,
+): { left: number; top: number; width: number; height: number } {
+  const wide = imageAspect > bannerAspect
+  const heightBound = fit === "cover" ? wide : !wide
+  const width = (heightBound ? imageAspect / bannerAspect : 1) * frame.zoom * 100
+  const height = (heightBound ? 1 : bannerAspect / imageAspect) * frame.zoom * 100
+  const offset = (size: number, pan: number) => (100 - size) / 2 + ((pan / 100) * Math.abs(100 - size)) / 2
+  return { left: offset(width, frame.panX), top: offset(height, frame.panY), width, height }
 }
 
 export function resolveThreePanelFits(

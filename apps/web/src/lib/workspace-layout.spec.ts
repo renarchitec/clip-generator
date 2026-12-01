@@ -1,5 +1,13 @@
 import assert from "node:assert/strict"
-import { applyThreePanelPcts, applyTwoPanelTopPct, defaultSplit } from "./split-screen.ts"
+import {
+  applyThreePanelFrame,
+  applyThreePanelPcts,
+  applyTwoPanelTopPct,
+  bannerImageRect,
+  defaultSplit,
+  resolveThreePanelFrames,
+  threePanelBannerAspect,
+} from "./split-screen.ts"
 import { FACECAM_TOP_FRACTION, resolveWorkspaceLayout } from "./workspace-layout.ts"
 
 const base = {
@@ -141,3 +149,32 @@ assert.deepEqual(
   }),
   { kind: "landscape", aspectRatio: "16:9" },
 )
+
+// Banner zoom/pan: defaults leave the config untouched; values clamp and round.
+const threeBase = { ...defaultSplit, enabled: true, layout: "three_panel" as const }
+assert.deepEqual(resolveThreePanelFrames(threeBase), {
+  top: { zoom: 1, panX: 0, panY: 0 },
+  bottom: { zoom: 1, panX: 0, panY: 0 },
+})
+const framed = applyThreePanelFrame(threeBase, "top", { zoom: 5, panX: -140.4, panY: 12.6 })
+assert.equal(framed.topZoom, 3)
+assert.equal(framed.topPanX, -100)
+assert.equal(framed.topPanY, 13)
+assert.equal(framed.bottomZoom, undefined)
+const reset = applyThreePanelFrame(framed, "top", { zoom: 1, panX: 0, panY: 0 })
+assert.equal(JSON.stringify(reset), JSON.stringify(threeBase))
+
+// Banner image rect mirrors the worker graph (1080x480 banner at 25%).
+assert.equal(threePanelBannerAspect(25), 1080 / 480)
+const bannerAspect = threePanelBannerAspect(25)
+assert.deepEqual(bannerImageRect(2, bannerAspect, "cover", { zoom: 2, panX: 100, panY: 0 }), {
+  left: 0,
+  top: -62.5,
+  width: 200,
+  height: 225,
+})
+assert.deepEqual(bannerImageRect(2, bannerAspect, "cover", { zoom: 2, panX: -100, panY: 0 }).left, -100)
+const contain = bannerImageRect(1, bannerAspect, "contain_blur", { zoom: 1, panX: -100, panY: 0 })
+assert.equal(contain.left, 0)
+assert.equal(contain.top, 0)
+assert.equal(contain.height, 100)
