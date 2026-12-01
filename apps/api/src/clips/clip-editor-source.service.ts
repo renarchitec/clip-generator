@@ -35,6 +35,7 @@ const STATE_CAP = 200;
 const MAX_CONCURRENT = 2;
 const WORKER_WAIT_MS = 8 * 60 * 1000;
 const JOB_SETTLE_MS = 2 * 60 * 1000;
+const JOB_ORPHAN_WATCH_MS = 2 * 60 * 1000;
 const JOB_SETTLE_POLL_MS = 500;
 const JOB_SETTLE_STATES = new Set(['completed', 'failed']);
 const FINGERPRINT_RE = /^[a-f0-9]{32}$/;
@@ -404,8 +405,8 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
       }
       return { ok: false };
     } finally {
-      if (job) await this.waitJobSettled(job);
-      this.active = Math.max(0, this.active - 1);
+      if (job) await this.releaseDownloadSlot(job);
+      else this.active = Math.max(0, this.active - 1);
       if (stagingDir) {
         await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
       }
@@ -515,22 +516,39 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
     }
   }
 
-  private async waitJobSettled(job: Job<EditorSourceJobData>): Promise<void> {
-    const deadline = Date.now() + JOB_SETTLE_MS;
+  private async releaseDownloadSlot(job: Job<EditorSourceJobData>): Promise<void> {
+    let settled = await this.pollJobTerminal(job, JOB_SETTLE_MS);
+    if (!settled) {
+      this.logger.warn(`Editor source job ${job.id ?? '?'} belum terminal setelah ${JOB_SETTLE_MS}ms; memperpanjang pemantauan slot.`);
+      settled = await this.pollJobTerminal(job, JOB_ORPHAN_WATCH_MS);
+    }
+    if (!settled) {
+      const late = await job.getState().catch(() => null);
+      this.logger.error(
+        `Editor source job ${job.id ?? '?'} masih ${late ?? 'unknown'} setelah batas pemantauan; paksa pembatalan dan lepas slot.`,
+      );
+      const jobId = job.id;
+      if (jobId) {
+        await this.queue.client
+          .then((client) => setCancelFlag(client, jobId, 3600))
+          .catch((error) => this.logger.warn(`Gagal set ulang cancel ${jobId}: ${String(error)}`));
+      }
+    }
+    this.active = Math.max(0, this.active - 1);
+  }
+
+  private async pollJobTerminal(job: Job<EditorSourceJobData>, windowMs: number): Promise<boolean> {
+    const deadline = Date.now() + windowMs;
     while (Date.now() < deadline) {
       const state = await job.getState().catch((error) => {
         this.logger.warn(`getState ${job.id ?? '?'} gagal: ${String(error)}`);
         return null;
       });
-      if (state && JOB_SETTLE_STATES.has(state)) return;
+      if (state && JOB_SETTLE_STATES.has(state)) return true;
       await new Promise((resolve) => setTimeout(resolve, JOB_SETTLE_POLL_MS));
     }
     const late = await job.getState().catch(() => null);
-    if (late && !JOB_SETTLE_STATES.has(late)) {
-      this.logger.warn(
-        `Editor source job ${job.id ?? '?'} masih ${late} setelah ${JOB_SETTLE_MS}ms; slot unduhan dilepas.`,
-      );
-    }
+    return Boolean(late && JOB_SETTLE_STATES.has(late));
   }
 
   private send(absolutePath: string, res: Response, start?: number, end?: number): void {

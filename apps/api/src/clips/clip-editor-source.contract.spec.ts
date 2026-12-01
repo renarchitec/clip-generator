@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { Writable } from 'node:stream';
 import { NotFoundException } from '@nestjs/common';
 import { loadSource } from '../testing/load-source.ts';
 
@@ -208,6 +209,95 @@ test('parallel trim ranges expose different fingerprinted stream URLs', async (t
   assert.notEqual(a.sourceUrl, b.sourceUrl);
   assert.match(a.sourceUrl ?? '', /\/editor\/source\/[a-f0-9]{32}$/);
   assert.match(b.sourceUrl ?? '', /\/editor\/source\/[a-f0-9]{32}$/);
+});
+
+test('staged worker file promotes to owner-readable cache after prepare', async (t) => {
+  const clipsDir = await mkdtemp(join(tmpdir(), 'editor-source-'));
+  t.after(async () => {
+    const { rm } = await import('node:fs/promises');
+    await rm(clipsDir, { recursive: true, force: true });
+  });
+  const url = 'https://youtube.test/v';
+  const start = 3;
+  const end = 8;
+  const fp = sourceFingerprint(url, start, end);
+  const stub = stubQueue(async (data) => {
+    const staged = join(clipsDir, data.outPath);
+    await mkdir(join(staged, '..'), { recursive: true });
+    await writeFile(staged, Buffer.alloc(512, 0x42));
+    return {
+      file: data.outPath,
+      durationSec: 5,
+      width: 640,
+      height: 360,
+    };
+  });
+  const service = new ClipEditorSourceService(...[
+    { clipsDir },
+    stub.queue,
+    stub.events,
+  ] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
+  void service.resolveForGet('clip-promo', 'owner', url, start, end);
+  await new Promise((done) => setTimeout(done, 200));
+  const ready = await service.resolveForGet('clip-promo', 'owner', url, start, end);
+  assert.equal(ready.sourcePrep?.status, 'ready');
+  const cachePath = join(clipsDir, '.editor-source', 'cache', fp, 'source.mp4');
+  const { access, constants } = await import('node:fs/promises');
+  await access(cachePath, constants.R_OK);
+  const cacheStat = await import('node:fs/promises').then((m) => m.stat(cachePath));
+  assert.ok(cacheStat.size >= 512);
+  const mode = cacheStat.mode & 0o777;
+  assert.equal(mode & 0o004, 0o004, 'cache harus world-readable untuk API stream');
+});
+
+test('owner byte-range request returns 206 partial content', async (t) => {
+  const clipsDir = await mkdtemp(join(tmpdir(), 'editor-source-'));
+  t.after(async () => {
+    const { rm } = await import('node:fs/promises');
+    await rm(clipsDir, { recursive: true, force: true });
+  });
+  const fp = sourceFingerprint('https://youtube.test/v', 1, 9);
+  const rel = `.editor-source/cache/${fp}/source.mp4`;
+  await mkdir(join(clipsDir, '.editor-source', 'cache', fp), { recursive: true });
+  await writeFile(join(clipsDir, rel), Buffer.alloc(400, 0xab));
+  const stub = stubQueue();
+  const service = new ClipEditorSourceService(...[
+    { clipsDir },
+    stub.queue,
+    stub.events,
+  ] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
+  const states = (service as unknown as { states: Map<string, unknown> }).states;
+  states.set(prepStateKey('clip-1', fp), {
+    clipId: 'clip-1',
+    userId: 'owner',
+    fingerprint: fp,
+    rangeKey: '1:9',
+    status: 'ready',
+    filePath: rel,
+    updatedAt: Date.now(),
+  });
+  let statusCode = 200;
+  const headers: Record<string, string | number> = {};
+  const res = Object.assign(
+    new Writable({
+      write(_chunk, _encoding, callback) {
+        callback();
+      },
+    }),
+    {
+      setHeader: (key: string, value: string | number) => {
+        headers[key] = value;
+      },
+      status: (code: number) => {
+        statusCode = code;
+        return res;
+      },
+      headersSent: false,
+    },
+  );
+  await service.stream('clip-1', fp, 'owner', 'bytes=0-99', res as never);
+  assert.equal(statusCode, 206);
+  assert.equal(headers['Content-Range'], 'bytes 0-99/400');
 });
 
 test('editor source worker results must use even dimensions <= 720p', () => {

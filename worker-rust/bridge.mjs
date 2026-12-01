@@ -163,7 +163,11 @@ async function runTask(task, job, cancelKey) {
       checking = false;
     }
   }, 1_000);
-  const timeout = task === 'frame' && setTimeout(() => stop('frame_render_failed'), 120_000);
+  const timeout = task === 'frame'
+    ? setTimeout(() => stop('frame_render_failed'), 120_000)
+    : task === 'editor-source'
+      ? setTimeout(() => stop('editor_source_timeout'), 9 * 60 * 1000)
+      : undefined;
   try {
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
     let lastProgress = '';
