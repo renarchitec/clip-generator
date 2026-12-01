@@ -167,6 +167,23 @@ test('GET previews owned source clips but not remote, missing, inaccessible, or 
 
 test('validates absolute trim, normalized crops, mode and asset reference shape', () => {
   assert.deepEqual(parseClipEditorRequest({ ...request(), settings: { ...request().settings, facecamLayout } }).settings.facecamLayout, facecamLayout);
+  const overlays = parseClipEditorRequest({
+    ...request(),
+    settings: {
+      ...request().settings,
+      watermark: [
+        { watermarkId: 'wm-1', x: 0.25, y: 0.35, scale: 0.22, opacity: 0.85 },
+        { watermarkId: 'wm-2', x: 0.8, y: 0.15, scale: 0.18, opacity: 1, chromaKey: { enabled: true, color: '#00ff00', similarity: 0.2, blend: 0.08 } },
+      ],
+      sourceWatermark: { prefix: 'Source:', format: 'channel_name', icon: 'auto', text: null, x: 0.42, y: 0.88, fontSize: 28, opacity: 0.9, style: 'pill_dark' },
+      captionStyle: { position: 'bottom', positionY: 0.72 },
+      outro: { outroId: 'out-1' },
+    },
+  });
+  assert.equal(Array.isArray(overlays.settings.watermark) ? overlays.settings.watermark.length : 0, 2);
+  assert.equal(overlays.settings.captionStyle?.positionY, 0.72);
+  assert.equal(overlays.settings.sourceWatermark?.x, 0.42);
+  assert.deepEqual(overlays.settings.outro, { outroId: 'out-1' });
   for (const body of [
     { ...request(), mode: 'replace' },
     { ...request(), settings: { start: 22, end: 12 } },

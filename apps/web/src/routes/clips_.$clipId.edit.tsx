@@ -1,7 +1,7 @@
 import { createFileRoute, Link, redirect } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useForm, useStore } from "@tanstack/react-form"
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   ArrowLeft,
   ArrowUpDown,
@@ -9,8 +9,10 @@ import {
   CopyPlus,
   Crop,
   LoaderCircle,
+  PanelTop,
   RotateCcw,
   Save,
+  Scan,
   Sparkles,
   Stamp,
   Volume2,
@@ -19,6 +21,7 @@ import {
 import { toast } from "sonner"
 import { WorkspaceShell } from "@/components/chrome"
 import { CaptionStyleEditor } from "@/components/caption-style-editor"
+import { EditorBrandPanel } from "@/components/editor-brand-panel"
 import {
   EditorCropPreview,
   EditorSourceCropOverlay,
@@ -27,6 +30,11 @@ import {
   EditorTimeline,
   type InspectorTab,
 } from "@/components/editor-timeline"
+import { useWatermarkLibrary } from "@/components/watermark-manager"
+import {
+  WatermarkOverlay,
+  type WatermarkOverlayLayer,
+} from "@/components/watermark-overlay"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import {
   AlertDialog,
@@ -40,25 +48,20 @@ import {
 } from "@/components/ui/alert-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
 import { Separator } from "@/components/ui/separator"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Slider } from "@/components/ui/slider"
 import { Switch } from "@/components/ui/switch"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { DEFAULT_CAPTION_STYLE } from "@/lib/caption-style"
 import { getCurrentUser } from "@/lib/auth"
-import { api, type ApiError } from "@/lib/api"
+import { api, fetchSourceInfo, type ApiError, type AspectRatio } from "@/lib/api"
 import {
   CROP_PRESETS,
   conflictRenderId,
   cropMax,
   defaultLayout,
+  prepareEditorSaveSettings,
   renderPollInterval,
   renderStatusPath,
   settingsDiffer,
@@ -70,9 +73,26 @@ import {
 } from "@/lib/clip-editor"
 import { hookTemplates, parseHookTemplate } from "@/lib/hook-template"
 import { useT } from "@/lib/i18n"
-import { DEFAULT_SOURCE_WATERMARK } from "@/lib/source-watermark"
+import {
+  normalizeSourceWatermark,
+  prepareSourceWatermarkPayload,
+  resolveSourceWatermarkPreviewText,
+  type SourceChannelInfo,
+  type SourceWatermarkPlatform,
+} from "@/lib/source-watermark"
 import { cn } from "@/lib/utils"
-import { normalizeJobWatermarks, type Watermark } from "@/lib/watermark"
+import {
+  WATERMARK_MAX_PER_JOB,
+  defaultWatermarkSettings,
+  isVideoWatermark,
+  normalizeWatermarkSettingsList,
+  serializeWatermarkList,
+  stripLayerId,
+  toWatermarkLayer,
+  type Watermark,
+  type WatermarkLayer,
+  type WatermarkSettings,
+} from "@/lib/watermark"
 import type { Outro } from "@/lib/outro"
 
 export const Route = createFileRoute("/clips_/$clipId/edit")({
@@ -86,7 +106,6 @@ export const Route = createFileRoute("/clips_/$clipId/edit")({
 })
 
 const endpoint = (id: string) => `/clips/${encodeURIComponent(id)}/editor`
-const NONE_VALUE = "__none__"
 
 function EditorPage() {
   const { clipId } = Route.useParams()
@@ -143,7 +162,19 @@ type MonitorView = "split" | "source" | "output"
 function Editor({ data }: { data: EditorData }) {
   const { clip } = data
   const t = useT()
-  const form = useForm({ defaultValues: { settings: data.settings } })
+  const initialSourceWatermark = useMemo(
+    () => normalizeSourceWatermark(data.settings.sourceWatermark),
+    [data.settings.sourceWatermark],
+  )
+  const initialSettings = useMemo<Settings>(
+    () => ({
+      ...data.settings,
+      sourceWatermark: initialSourceWatermark,
+    }),
+    [data.settings, initialSourceWatermark],
+  )
+
+  const form = useForm({ defaultValues: { settings: initialSettings } })
   const s = useStore(form.store, (state) => state.values.settings)
   const patch = useCallback(
     (changes: Partial<Settings>) =>
@@ -154,6 +185,8 @@ function Editor({ data }: { data: EditorData }) {
   const layout = s.facecamLayout
   const video = useRef<HTMLVideoElement>(null)
   const [cursor, setCursor] = useState(s.start)
+  const cursorRef = useRef(cursor)
+  cursorRef.current = cursor
   const [duration, setDuration] = useState(0)
   const [playing, setPlaying] = useState(false)
   const [muted, setMuted] = useState(false)
@@ -162,19 +195,229 @@ function Editor({ data }: { data: EditorData }) {
   const [activeCropPanel, setActiveCropPanel] = useState<"facecam" | "content">(
     "facecam",
   )
+  const [showSafeZone, setShowSafeZone] = useState(false)
+  const [showHookPreview, setShowHookPreview] = useState(false)
   const [confirmOverwrite, setConfirmOverwrite] = useState(false)
+
+  const [watermarkLayers, setWatermarkLayers] = useState<WatermarkLayer[]>(() =>
+    normalizeWatermarkSettingsList(data.settings.watermark).map((layer) =>
+      toWatermarkLayer(layer),
+    ),
+  )
+  const watermarkLayersRef = useRef(watermarkLayers)
+  watermarkLayersRef.current = watermarkLayers
+  const [selectedLayerId, setSelectedLayerId] = useState<string | null>(
+    () => watermarkLayers[0]?.layerId ?? null,
+  )
+
+  const commitWatermarkLayers = useCallback(
+    (next: WatermarkLayer[], nextSelectedId?: string | null) => {
+      watermarkLayersRef.current = next
+      setWatermarkLayers(next)
+      patch({ watermark: serializeWatermarkList(next) })
+      if (nextSelectedId !== undefined) {
+        setSelectedLayerId(nextSelectedId)
+      } else {
+        setSelectedLayerId((sel) =>
+          sel && next.some((layer) => layer.layerId === sel)
+            ? sel
+            : (next[0]?.layerId ?? null),
+        )
+      }
+    },
+    [patch],
+  )
 
   const navigate = Route.useNavigate()
   const client = useQueryClient()
 
-  const marks = useQuery({
-    queryKey: ["editor-watermarks"],
-    queryFn: () => api<Watermark[]>("/watermarks"),
-  })
+  const marks = useWatermarkLibrary()
   const outros = useQuery({
     queryKey: ["editor-outros"],
     queryFn: () => api<Outro[]>("/outros"),
   })
+
+  const watermarkList = useMemo(() => marks.data ?? [], [marks.data])
+  const watermarkMap = useMemo(
+    () => new Map(watermarkList.map((w) => [w.id, w])),
+    [watermarkList],
+  )
+
+  const rawSourceUrl =
+    clip.url && /^https?:\/\//i.test(clip.url.trim()) ? clip.url.trim() : ""
+  const sourceInfoQuery = useQuery({
+    queryKey: ["jobs", "source-info", rawSourceUrl],
+    queryFn: () => fetchSourceInfo(rawSourceUrl),
+    enabled: Boolean(
+      s.sourceWatermark &&
+        s.sourceWatermark.format !== "custom" &&
+        rawSourceUrl,
+    ),
+    staleTime: 5 * 60 * 1000,
+    retry: false,
+  })
+
+  const effectiveSourceInfo = useMemo<SourceChannelInfo | undefined>(() => {
+    if (sourceInfoQuery.data) return sourceInfoQuery.data
+    const sw = s.sourceWatermark
+    if (!sw?.resolvedText) return undefined
+    return {
+      channelName: sw.resolvedText,
+      channelUrl: null,
+      displayUrl: sw.resolvedText,
+      platform: sw.resolvedPlatform ?? null,
+      title: null,
+    }
+  }, [sourceInfoQuery.data, s.sourceWatermark])
+
+  const sourceWatermarkPreview = useMemo(() => {
+    if (!s.sourceWatermark) {
+      return {
+        text: "",
+        isPlaceholder: true,
+        platform: null as SourceWatermarkPlatform | null,
+      }
+    }
+    return resolveSourceWatermarkPreviewText(
+      s.sourceWatermark,
+      effectiveSourceInfo,
+      rawSourceUrl,
+      {
+        channelUrl: t.sourceWatermarkPlaceholderUrl,
+        channelName: t.sourceWatermarkPlaceholderName,
+        custom: t.sourceWatermarkPlaceholderCustom,
+      },
+    )
+  }, [
+    s.sourceWatermark,
+    effectiveSourceInfo,
+    rawSourceUrl,
+    t.sourceWatermarkPlaceholderUrl,
+    t.sourceWatermarkPlaceholderName,
+    t.sourceWatermarkPlaceholderCustom,
+  ])
+
+  const preparedSourceWatermark = useMemo(
+    () =>
+      prepareSourceWatermarkPayload(
+        s.sourceWatermark ?? null,
+        effectiveSourceInfo,
+        rawSourceUrl,
+      ),
+    [s.sourceWatermark, effectiveSourceInfo, rawSourceUrl],
+  )
+
+  const overlayLayers = useMemo<WatermarkOverlayLayer[]>(
+    () =>
+      watermarkLayers.flatMap((layer) => {
+        const watermark = watermarkMap.get(layer.watermarkId)
+        return watermark ? [{ layer, watermark }] : []
+      }),
+    [watermarkLayers, watermarkMap],
+  )
+
+  const handleToggleWatermark = useCallback(
+    (enabled: boolean) => {
+      if (!enabled) {
+        commitWatermarkLayers([], null)
+        return
+      }
+      const firstAsset = watermarkList[0]
+      if (!firstAsset) return
+      const created = toWatermarkLayer(defaultWatermarkSettings(firstAsset.id, 0))
+      commitWatermarkLayers([created], created.layerId)
+    },
+    [commitWatermarkLayers, watermarkList],
+  )
+
+  const handleAddWatermarkLayer = useCallback(() => {
+    const firstAsset = watermarkList[0]
+    const current = watermarkLayersRef.current
+    if (!firstAsset || current.length >= WATERMARK_MAX_PER_JOB) return
+    const created = toWatermarkLayer(
+      defaultWatermarkSettings(firstAsset.id, current.length),
+    )
+    commitWatermarkLayers([...current, created], created.layerId)
+  }, [commitWatermarkLayers, watermarkList])
+
+  const handleUpdateWatermarkLayer = useCallback(
+    (
+      layerId: string,
+      updater: (layer: WatermarkLayer) => WatermarkSettings,
+    ) => {
+      const next = watermarkLayersRef.current.map((layer) =>
+        layer.layerId === layerId
+          ? { ...updater(layer), layerId: layer.layerId }
+          : layer,
+      )
+      commitWatermarkLayers(next)
+    },
+    [commitWatermarkLayers],
+  )
+
+  const handleMoveWatermarkLayer = useCallback(
+    (layerId: string, direction: -1 | 1) => {
+      const current = watermarkLayersRef.current
+      const idx = current.findIndex((layer) => layer.layerId === layerId)
+      const target = idx + direction
+      if (idx < 0 || target < 0 || target >= current.length) return
+      const next = [...current]
+      const [moved] = next.splice(idx, 1)
+      next.splice(target, 0, moved)
+      commitWatermarkLayers(next)
+    },
+    [commitWatermarkLayers],
+  )
+
+  const handleRemoveWatermarkLayer = useCallback(
+    (layerId: string) => {
+      const next = watermarkLayersRef.current.filter(
+        (layer) => layer.layerId !== layerId,
+      )
+      commitWatermarkLayers(next)
+    },
+    [commitWatermarkLayers],
+  )
+
+  const handleSelectWatermarkAsset = useCallback(
+    (watermark: Watermark) => {
+      if (!watermark.id) return
+      const current = watermarkLayersRef.current
+      if (current.length === 0) {
+        const created = toWatermarkLayer(
+          defaultWatermarkSettings(watermark.id, 0),
+        )
+        commitWatermarkLayers([created], created.layerId)
+        return
+      }
+      const targetId =
+        selectedLayerId && current.some((l) => l.layerId === selectedLayerId)
+          ? selectedLayerId
+          : current[0].layerId
+      const next = current.map((layer) =>
+        layer.layerId === targetId
+          ? {
+              ...stripLayerId(layer),
+              watermarkId: watermark.id,
+              ...(isVideoWatermark(watermark) ? {} : { chromaKey: undefined }),
+              layerId: layer.layerId,
+            }
+          : layer,
+      )
+      commitWatermarkLayers(next, targetId)
+    },
+    [commitWatermarkLayers, selectedLayerId],
+  )
+
+  const handleDeleteWatermarkAsset = useCallback(
+    (deletedId: string) => {
+      const next = watermarkLayersRef.current.filter(
+        (layer) => layer.watermarkId !== deletedId,
+      )
+      commitWatermarkLayers(next)
+    },
+    [commitWatermarkLayers],
+  )
 
   const activeRenderId = data.activeRender?.renderId
   const [render, setRender] = useState<{ id: string } | null>(
@@ -189,7 +432,10 @@ function Editor({ data }: { data: EditorData }) {
     mutationFn: (mode: "new" | "overwrite") =>
       api<{ renderId: string; status: "rendering" }>(endpoint(clip.id), {
         method: "POST",
-        body: JSON.stringify({ mode, settings: s }),
+        body: JSON.stringify({
+          mode,
+          settings: prepareEditorSaveSettings(s, preparedSourceWatermark),
+        }),
       }),
     onMutate: () => setRender(null),
     onSuccess: ({ renderId }) => setRender({ id: renderId }),
@@ -275,7 +521,7 @@ function Editor({ data }: { data: EditorData }) {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (rendering || confirmOverwrite) return
+      if (event.defaultPrevented || rendering || confirmOverwrite) return
       const target = event.target as HTMLElement | null
       if (
         target &&
@@ -288,6 +534,13 @@ function Editor({ data }: { data: EditorData }) {
       }
       if (event.metaKey || event.ctrlKey || event.altKey) return
       if (event.code === "Space") {
+        if (
+          target?.closest(
+            "button, a, [role='button'], [role='tab'], [role='switch'], [role='slider']",
+          )
+        ) {
+          return
+        }
         event.preventDefault()
         togglePlay()
       } else if (event.key === "i" || event.key === "I") {
@@ -309,10 +562,24 @@ function Editor({ data }: { data: EditorData }) {
   }, [rendering, confirmOverwrite, togglePlay, patch, cursor, stepPlayhead])
 
   const valid = validTrim(s.start, s.end)
-  const dirty = settingsDiffer(data.settings, s)
-  const selectedWatermarkId =
-    normalizeJobWatermarks(s.watermark)[0]?.watermarkId ?? ""
+  const sourceWatermarkValid =
+    !s.sourceWatermark ||
+    s.sourceWatermark.format !== "custom" ||
+    Boolean(s.sourceWatermark.text?.trim())
+  const canSave = valid && sourceWatermarkValid
+  const dirty = settingsDiffer(initialSettings, s)
   const hookCharCount = (s.hookText ?? "").length
+  const outputAspectRatio: AspectRatio = layout
+    ? "9:16"
+    : (s.aspectRatio ?? "9:16")
+
+  const timelineSettings = useMemo<Settings>(() => {
+    if (!s.outro || s.outro.durationSec != null) return s
+    const match = outros.data?.find((a) => a.id === s.outro?.outroId)
+    return match
+      ? { ...s, outro: { ...s.outro, durationSec: match.durationSec } }
+      : s
+  }, [s, outros.data])
 
   const effectiveMonitorView: MonitorView = layout ? monitorView : "source"
   const showSourceMonitor =
@@ -363,14 +630,57 @@ function Editor({ data }: { data: EditorData }) {
       id: "brand",
       label: t.clipEditorTabBrand,
       icon: Stamp,
-      active: Boolean(selectedWatermarkId || s.sourceWatermark || s.outro),
+      active: Boolean(
+        watermarkLayers.length > 0 || s.sourceWatermark || s.outro,
+      ),
     },
   ]
 
   const resetAll = () => {
-    form.setFieldValue("settings", data.settings)
-    seek(data.settings.start)
+    form.setFieldValue("settings", initialSettings)
+    const restored = normalizeWatermarkSettingsList(
+      initialSettings.watermark,
+    ).map((layer) => toWatermarkLayer(layer))
+    watermarkLayersRef.current = restored
+    setWatermarkLayers(restored)
+    setSelectedLayerId(restored[0]?.layerId ?? null)
+    seek(initialSettings.start)
   }
+
+  const overlayProps = {
+    embedded: true,
+    aspectRatio: outputAspectRatio,
+    layers: overlayLayers,
+    selectedLayerId,
+    onSelectLayer: (layerId: string) => {
+      setSelectedLayerId(layerId)
+    },
+    onChangeLayer: (layerId: string, next: WatermarkSettings) => {
+      handleUpdateWatermarkLayer(layerId, () => next)
+    },
+    captions: s.captions,
+    captionStyle: s.captionStyle ?? DEFAULT_CAPTION_STYLE,
+    twoSpeakers: Boolean(s.twoSpeakers),
+    onCaptionStyleChange: (captionStyle: NonNullable<Settings["captionStyle"]>) =>
+      patch({ captionStyle }),
+    showSafeZone: showSafeZone && outputAspectRatio === "9:16",
+    showHookPreview: showHookPreview && Boolean(s.hookBanner),
+    hookTemplate: parseHookTemplate(s.hookTemplate),
+    hookPreviewText: s.hookText?.trim() || clip.title || t.hookPreviewSample,
+    sourceWatermark: s.sourceWatermark ?? null,
+    sourceWatermarkText: sourceWatermarkPreview.text,
+    sourceWatermarkPlatform: sourceWatermarkPreview.platform,
+    sourceWatermarkPlaceholder: sourceWatermarkPreview.isPlaceholder,
+    onSourceWatermarkChange: (next: NonNullable<Settings["sourceWatermark"]>) =>
+      patch({ sourceWatermark: next }),
+  }
+
+  const videoFitClass =
+    !data.sourceUrl ||
+    s.reframe === "black_bars" ||
+    outputAspectRatio === "16:9"
+      ? "object-contain"
+      : "object-cover"
 
   return (
     <div className="flex min-w-0 flex-col gap-3 pb-20 lg:h-[calc(100dvh-86px)] lg:min-h-[600px] lg:pb-0">
@@ -440,7 +750,7 @@ function Editor({ data }: { data: EditorData }) {
               type="button"
               variant="outline"
               size="sm"
-              disabled={!valid || rendering}
+              disabled={!canSave || rendering}
               onClick={() => mutation.mutate("new")}
               className="h-8 gap-1.5 text-xs"
             >
@@ -450,7 +760,7 @@ function Editor({ data }: { data: EditorData }) {
             <Button
               type="button"
               size="sm"
-              disabled={!valid || rendering}
+              disabled={!canSave || rendering}
               onClick={() => setConfirmOverwrite(true)}
               className="h-8 gap-1.5 text-xs"
             >
@@ -535,8 +845,8 @@ function Editor({ data }: { data: EditorData }) {
             className="flex min-h-[260px] flex-1 flex-col overflow-hidden rounded-xl border border-border bg-card lg:min-h-0"
           >
             {/* Monitor Bar */}
-            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-1.5">
-              <div className="flex items-center gap-2">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-1.5">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="font-mono text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
                   {t.sourceMonitor}
                 </span>
@@ -571,83 +881,183 @@ function Editor({ data }: { data: EditorData }) {
                 )}
               </div>
 
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                onClick={() => {
-                  const media = video.current
-                  if (!media) return
-                  media.muted = !media.muted
-                  setMuted(media.muted)
-                }}
-                aria-label={muted ? t.unmuteClip : t.muteClip}
-                className="size-7 text-muted-foreground hover:text-foreground"
-              >
-                {muted ? (
-                  <VolumeX className="size-3.5" aria-hidden="true" />
-                ) : (
-                  <Volume2 className="size-3.5" aria-hidden="true" />
+              <div className="flex items-center gap-1.5">
+                {s.hookBanner && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        type="button"
+                        variant={showHookPreview ? "secondary" : "outline"}
+                        size="sm"
+                        aria-pressed={showHookPreview}
+                        onClick={() => setShowHookPreview((v) => !v)}
+                        className={cn(
+                          "h-7 gap-1 px-2 text-[11px]",
+                          showHookPreview &&
+                            "border-amber-400/50 bg-amber-500/12 text-amber-700 hover:bg-amber-500/18 dark:text-amber-300",
+                        )}
+                      >
+                        <PanelTop className="size-3" aria-hidden="true" />
+                        <span className="hidden sm:inline">
+                          {t.hookPreviewButton}
+                        </span>
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom">
+                      {t.hookPreviewTooltip}
+                    </TooltipContent>
+                  </Tooltip>
                 )}
-              </Button>
+
+                {outputAspectRatio === "9:16" && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        type="button"
+                        variant={showSafeZone ? "secondary" : "outline"}
+                        size="sm"
+                        aria-pressed={showSafeZone}
+                        onClick={() => setShowSafeZone((v) => !v)}
+                        className={cn(
+                          "h-7 gap-1 px-2 text-[11px]",
+                          showSafeZone &&
+                            "border-rose-400/50 bg-rose-500/12 text-rose-600 hover:bg-rose-500/18 dark:text-rose-300",
+                        )}
+                      >
+                        <Scan className="size-3" aria-hidden="true" />
+                        <span className="hidden sm:inline">{t.safeZone}</span>
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom">
+                      {t.safeZoneTooltip}
+                    </TooltipContent>
+                  </Tooltip>
+                )}
+
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  onClick={() => {
+                    const media = video.current
+                    if (!media) return
+                    media.muted = !media.muted
+                    setMuted(media.muted)
+                  }}
+                  aria-label={muted ? t.unmuteClip : t.muteClip}
+                  className="size-7 text-muted-foreground hover:text-foreground"
+                >
+                  {muted ? (
+                    <VolumeX className="size-3.5" aria-hidden="true" />
+                  ) : (
+                    <Volume2 className="size-3.5" aria-hidden="true" />
+                  )}
+                </Button>
+              </div>
             </div>
 
             {/* Matte Studio Monitor Well */}
-            <div className="relative flex min-h-[230px] flex-1 items-center justify-center gap-3 overflow-hidden bg-zinc-950 p-3 sm:min-h-[300px] lg:min-h-0">
-              {/* Source Video + Interactive Crop Overlay */}
-              <div
-                className={cn(
-                  "relative flex h-full max-h-[42svh] items-center justify-center lg:max-h-full",
-                  showSourceMonitor ? "min-w-0 flex-1" : "sr-only",
-                )}
-              >
-                <video
-                  ref={video}
-                  src={data.sourceUrl || `/api/clips/${clip.id}/stream`}
-                  playsInline
-                  preload="metadata"
-                  onClick={togglePlay}
-                  className="h-full max-h-full w-full cursor-pointer rounded-md bg-black object-contain"
-                  onLoadedMetadata={(e) => {
-                    setDuration(e.currentTarget.duration)
-                    seek(s.start)
-                  }}
-                  onPlay={() => setPlaying(true)}
-                  onPause={() => setPlaying(false)}
-                  onEnded={() => setPlaying(false)}
-                  onTimeUpdate={(e) =>
-                    setCursor(offset + e.currentTarget.currentTime)
-                  }
-                />
-                {layout && showSourceMonitor && (
-                  <EditorSourceCropOverlay
-                    video={video}
-                    layout={layout}
-                    disabled={rendering}
-                    activePanel={activeCropPanel}
-                    onSelectPanel={(panel) => {
-                      setActiveCropPanel(panel)
-                      setTab("framing")
-                    }}
-                    onChange={(next) => patch({ facecamLayout: next })}
-                  />
-                )}
-              </div>
+            <div className="relative flex h-[360px] items-stretch justify-center gap-3 overflow-hidden bg-zinc-950 p-3 sm:h-[420px] lg:h-auto lg:min-h-0 lg:flex-1">
+              {layout ? (
+                <>
+                  {/* Source Video + Interactive Crop Overlay */}
+                  <div
+                    className={cn(
+                      "relative flex h-full items-center justify-center",
+                      showSourceMonitor ? "min-w-0 flex-1" : "sr-only",
+                    )}
+                  >
+                    <video
+                      ref={video}
+                      src={data.sourceUrl || `/api/clips/${clip.id}/stream`}
+                      playsInline
+                      preload="metadata"
+                      onClick={togglePlay}
+                      className="h-full max-h-full w-full cursor-pointer rounded-md bg-black object-contain"
+                      onLoadedMetadata={(e) => {
+                        setDuration(e.currentTarget.duration)
+                        seek(cursorRef.current)
+                      }}
+                      onPlay={() => setPlaying(true)}
+                      onPause={() => setPlaying(false)}
+                      onEnded={() => setPlaying(false)}
+                      onTimeUpdate={(e) =>
+                        setCursor(offset + e.currentTarget.currentTime)
+                      }
+                    />
+                    {showSourceMonitor && (
+                      <EditorSourceCropOverlay
+                        video={video}
+                        layout={layout}
+                        disabled={rendering}
+                        activePanel={activeCropPanel}
+                        onSelectPanel={(panel) => {
+                          setActiveCropPanel(panel)
+                          setTab("framing")
+                        }}
+                        onChange={(next) => patch({ facecamLayout: next })}
+                      />
+                    )}
+                  </div>
 
-              {/* Live 9:16 Output Preview */}
-              {showOutputMonitor && layout && (
+                  {/* Live 9:16 Output Preview + Draggable Watermarks / Source / Subtitle */}
+                  {showOutputMonitor && (
+                    <div
+                      className={cn(
+                        "flex h-full shrink-0 items-center justify-center",
+                        effectiveMonitorView === "split"
+                          ? "w-[156px] sm:w-[196px] lg:w-[220px] xl:w-[248px]"
+                          : "min-w-0 flex-1",
+                        rendering && "pointer-events-none",
+                      )}
+                    >
+                      <WatermarkOverlay
+                        {...overlayProps}
+                        background={
+                          <EditorCropPreview
+                            video={video}
+                            layout={layout}
+                            onClick={togglePlay}
+                            className="absolute inset-0 size-full rounded-none ring-0"
+                          />
+                        }
+                      />
+                    </div>
+                  )}
+                </>
+              ) : (
+                /* Standard Output Monitor + Draggable Watermarks / Source / Subtitle */
                 <div
                   className={cn(
-                    "flex h-full shrink-0 items-center justify-center",
-                    effectiveMonitorView === "split"
-                      ? "max-h-[42svh] w-[140px] sm:w-[175px] lg:max-h-full lg:w-[205px]"
-                      : "max-h-[42svh] w-[200px] sm:w-[230px] lg:max-h-full lg:w-[250px]",
+                    "relative flex h-full min-w-0 flex-1 items-center justify-center",
+                    rendering && "pointer-events-none",
                   )}
                 >
-                  <EditorCropPreview
-                    video={video}
-                    layout={layout}
-                    className="max-h-full w-full"
+                  <WatermarkOverlay
+                    {...overlayProps}
+                    background={
+                      <video
+                        ref={video}
+                        src={data.sourceUrl || `/api/clips/${clip.id}/stream`}
+                        playsInline
+                        preload="metadata"
+                        onClick={togglePlay}
+                        className={cn(
+                          "absolute inset-0 size-full cursor-pointer bg-black",
+                          videoFitClass,
+                        )}
+                        onLoadedMetadata={(e) => {
+                          setDuration(e.currentTarget.duration)
+                          seek(cursorRef.current)
+                        }}
+                        onPlay={() => setPlaying(true)}
+                        onPause={() => setPlaying(false)}
+                        onEnded={() => setPlaying(false)}
+                        onTimeUpdate={(e) =>
+                          setCursor(offset + e.currentTarget.currentTime)
+                        }
+                      />
+                    }
                   />
                 </div>
               )}
@@ -656,7 +1066,7 @@ function Editor({ data }: { data: EditorData }) {
 
           {/* Bottom Multi-Track Timeline */}
           <EditorTimeline
-            settings={s}
+            settings={timelineSettings}
             offset={offset}
             duration={duration}
             cursor={cursor}
@@ -921,9 +1331,10 @@ function Editor({ data }: { data: EditorData }) {
                     <Switch
                       id="editor-show-hook"
                       checked={Boolean(s.hookBanner)}
-                      onCheckedChange={(checked) =>
+                      onCheckedChange={(checked) => {
                         patch({ hookBanner: checked })
-                      }
+                        if (!checked) setShowHookPreview(false)
+                      }}
                     />
                   </div>
 
@@ -1006,6 +1417,7 @@ function Editor({ data }: { data: EditorData }) {
                   {s.captions && (
                     <CaptionStyleEditor
                       value={s.captionStyle ?? DEFAULT_CAPTION_STYLE}
+                      twoSpeakers={Boolean(s.twoSpeakers)}
                       onChange={(captionStyle) => patch({ captionStyle })}
                     />
                   )}
@@ -1014,122 +1426,30 @@ function Editor({ data }: { data: EditorData }) {
             )}
 
             {tab === "brand" && (
-              <div className="space-y-4">
-                {(marks.error || outros.error) && (
-                  <Alert variant="destructive" className="py-2">
-                    <CircleAlert className="size-4" aria-hidden="true" />
-                    <AlertDescription>{t.clipEditorAssetsError}</AlertDescription>
-                  </Alert>
-                )}
-
-                {/* Watermark Select */}
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="editor-watermark-select"
-                    className="block text-xs font-medium text-foreground"
-                  >
-                    {t.clipEditorWatermarkLabel}
-                  </label>
-                  <Select
-                    value={selectedWatermarkId || NONE_VALUE}
-                    onValueChange={(value) =>
-                      patch({
-                        watermark:
-                          value !== NONE_VALUE
-                            ? {
-                                watermarkId: value,
-                                x: 0.05,
-                                y: 0.05,
-                                scale: 0.2,
-                                opacity: 1,
-                                filePath: null,
-                              }
-                            : null,
-                      })
-                    }
-                  >
-                    <SelectTrigger id="editor-watermark-select" className="w-full">
-                      <SelectValue placeholder={t.clipEditorNone} />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value={NONE_VALUE}>
-                        {t.clipEditorNone}
-                      </SelectItem>
-                      {marks.data?.map((m) => (
-                        <SelectItem key={m.id} value={m.id}>
-                          {m.name}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                {/* Source Watermark */}
-                <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-background/60 p-3">
-                  <label
-                    htmlFor="editor-source-watermark"
-                    className="text-sm font-medium text-foreground"
-                  >
-                    {t.clipEditorSourceWatermarkLabel}
-                  </label>
-                  <Switch
-                    id="editor-source-watermark"
-                    checked={Boolean(s.sourceWatermark)}
-                    onCheckedChange={(checked) =>
-                      patch({
-                        sourceWatermark: checked
-                          ? DEFAULT_SOURCE_WATERMARK
-                          : null,
-                      })
-                    }
-                  />
-                </div>
-
-                <Separator />
-
-                {/* Outro Select */}
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="editor-outro-select"
-                    className="block text-xs font-medium text-foreground"
-                  >
-                    {t.clipEditorOutroLabel}
-                  </label>
-                  <Select
-                    value={s.outro?.outroId || NONE_VALUE}
-                    onValueChange={(value) => {
-                      if (value === NONE_VALUE) {
-                        patch({ outro: null })
-                        return
-                      }
-                      const asset = outros.data?.find((a) => a.id === value)
-                      patch({
-                        outro: asset
-                          ? {
-                              outroId: asset.id,
-                              durationSec: asset.durationSec,
-                              filePath: null,
-                            }
-                          : null,
-                      })
-                    }}
-                  >
-                    <SelectTrigger id="editor-outro-select" className="w-full">
-                      <SelectValue placeholder={t.clipEditorNone} />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value={NONE_VALUE}>
-                        {t.clipEditorNone}
-                      </SelectItem>
-                      {outros.data?.map((a) => (
-                        <SelectItem key={a.id} value={a.id}>
-                          {a.name} ({a.durationSec.toFixed(1)}s)
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-              </div>
+              <EditorBrandPanel
+                watermarks={watermarkList}
+                watermarksError={Boolean(marks.error)}
+                watermarkLayers={watermarkLayers}
+                selectedLayerId={selectedLayerId}
+                onSelectLayer={setSelectedLayerId}
+                onToggleWatermark={handleToggleWatermark}
+                onAddLayer={handleAddWatermarkLayer}
+                onSelectWatermarkAsset={handleSelectWatermarkAsset}
+                onDeleteWatermarkAsset={handleDeleteWatermarkAsset}
+                onUpdateLayer={handleUpdateWatermarkLayer}
+                onMoveLayer={handleMoveWatermarkLayer}
+                onRemoveLayer={handleRemoveWatermarkLayer}
+                sourceWatermark={s.sourceWatermark ?? null}
+                sourceWatermarkPreview={sourceWatermarkPreview}
+                sourceInfoFetching={sourceInfoQuery.isFetching}
+                onChangeSourceWatermark={(sourceWatermark) =>
+                  patch({ sourceWatermark })
+                }
+                outros={outros.data ?? []}
+                outrosError={Boolean(outros.error)}
+                outro={s.outro ?? null}
+                onChangeOutro={(outro) => patch({ outro })}
+              />
             )}
           </fieldset>
         </aside>
@@ -1140,7 +1460,7 @@ function Editor({ data }: { data: EditorData }) {
         <Button
           type="button"
           variant="outline"
-          disabled={!valid || rendering}
+          disabled={!canSave || rendering}
           onClick={() => mutation.mutate("new")}
           className="min-h-11 flex-1 gap-1.5 text-xs"
         >
@@ -1149,7 +1469,7 @@ function Editor({ data }: { data: EditorData }) {
         </Button>
         <Button
           type="button"
-          disabled={!valid || rendering}
+          disabled={!canSave || rendering}
           onClick={() => setConfirmOverwrite(true)}
           className="min-h-11 flex-1 gap-1.5 text-xs"
         >

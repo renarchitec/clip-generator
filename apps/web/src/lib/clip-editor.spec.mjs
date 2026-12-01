@@ -10,6 +10,9 @@ import {
   formatEditorTimecode,
   timelinePercent,
   timeFromPercent,
+  sanitizeEditorWatermarks,
+  sanitizeEditorOutro,
+  prepareEditorSaveSettings,
   settingsDiffer,
   renderPollInterval,
   renderStatusPath,
@@ -69,8 +72,35 @@ test('crop move and corner resize stay clamped inside normalized frame bounds', 
   assert.deepEqual(resized, { x: 0, y: 0.55, w: 0.6, h: 0.05 })
   assert.deepEqual(clampCrop({ x: 0.9, y: 0.9, w: 0.4, h: 0.4 }), { x: 0.6, y: 0.6, w: 0.4, h: 0.4 })
 })
-test('settingsDiffer detects edits accurately', () => {
-  const base = { start: 1, end: 10, hookText: 'A', hookBanner: true, hookTemplate: 'editorial', captions: true, captionStyle: null, watermark: null, sourceWatermark: null, outro: null, facecam: false, facecamLayout: null }
-  assert.equal(settingsDiffer(base, { ...base }), false)
+test('settingsDiffer detects edits accurately and ignores transient filePath/durationSec fields', () => {
+  const base = { start: 1, end: 10, hookText: 'A', hookBanner: true, hookTemplate: 'editorial', captions: true, captionStyle: null, watermark: { watermarkId: 'wm-1', x: 0.85, y: 0.12, scale: 0.2, opacity: 1 }, sourceWatermark: null, outro: { outroId: 'out-1' }, facecam: false, facecamLayout: null }
+  assert.equal(settingsDiffer(base, { ...base, watermark: { ...base.watermark, filePath: null, layerId: 'layer-1' }, outro: { outroId: 'out-1', durationSec: 2.5, filePath: null } }), false)
   assert.equal(settingsDiffer(base, { ...base, end: 11 }), true)
+  assert.equal(settingsDiffer(base, { ...base, watermark: { ...base.watermark, x: 0.42, y: 0.65 } }), true)
+})
+test('prepareEditorSaveSettings strips filePath/layerId/durationSec and preserves multi-layer watermarks', () => {
+  const prepared = prepareEditorSaveSettings({
+    start: 2,
+    end: 18,
+    hookText: 'Hook',
+    hookBanner: true,
+    hookTemplate: 'editorial',
+    captions: true,
+    captionStyle: { positionY: 0.72 },
+    watermark: [
+      { watermarkId: 'wm-1', x: 0.25, y: 0.35, scale: 0.28, opacity: 0.85, filePath: 'secret.png', mimeType: 'image/png', layerId: 'l1' },
+      { watermarkId: 'wm-2', x: 0.8, y: 0.15, scale: 0.18, opacity: 1, chromaKey: { enabled: true, color: '#00ff00', similarity: 0.2, blend: 0.1 }, filePath: 'secret.mp4', layerId: 'l2' },
+    ],
+    sourceWatermark: { prefix: 'Source:', format: 'channel_name', icon: 'auto', text: null, x: 0.5, y: 0.88, fontSize: 28, opacity: 0.9, style: 'pill_dark' },
+    outro: { outroId: 'out-1', durationSec: 3.2, filePath: 'outro.mp4' },
+    facecam: false,
+    facecamLayout: null,
+  })
+  assert.deepEqual(prepared.watermark, [
+    { watermarkId: 'wm-1', x: 0.25, y: 0.35, scale: 0.28, opacity: 0.85 },
+    { watermarkId: 'wm-2', x: 0.8, y: 0.15, scale: 0.18, opacity: 1, chromaKey: { enabled: true, color: '#00FF00', similarity: 0.2, blend: 0.1 } },
+  ])
+  assert.deepEqual(prepared.outro, { outroId: 'out-1' })
+  assert.equal(sanitizeEditorWatermarks([]), null)
+  assert.equal(sanitizeEditorOutro(null), null)
 })

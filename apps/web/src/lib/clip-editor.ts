@@ -1,4 +1,12 @@
-import type { Clip, JobSnapshot } from "./api"
+import type { AspectRatio, Clip, JobSnapshot } from "./api"
+import type { SourceWatermarkConfig } from "./source-watermark"
+import type {
+  JobWatermarkValue,
+  WatermarkChromaKey,
+  WatermarkDefaultValue,
+  WatermarkSettings,
+} from "./watermark"
+
 export type Crop = { x: number; y: number; w: number; h: number }
 export type Layout = {
   facecam: Crop
@@ -6,25 +14,38 @@ export type Layout = {
   ratio: number
   swap: boolean
 }
+export type EditorOutroSetting = {
+  outroId: string
+  durationSec?: number
+  filePath?: string | null
+}
 export type Settings = Pick<
   JobSnapshot,
   | "hookTemplate"
   | "hookBanner"
   | "captions"
   | "captionStyle"
-  | "watermark"
   | "sourceWatermark"
-  | "outro"
   | "facecam"
 > & {
   start: number
   end: number
   hookText: string | null
   facecamLayout: Layout | null
+  watermark?: JobWatermarkValue | WatermarkDefaultValue
+  outro: EditorOutroSetting | null
+  aspectRatio?: AspectRatio
+  twoSpeakers?: boolean
+  reframe?: JobSnapshot["reframe"]
+}
+export type EditorClip = Clip & {
+  jobId?: string
+  url?: string
+  primarySource?: JobSnapshot["primarySource"]
 }
 export type ActiveRender = { renderId: string; status: "rendering" }
 export type EditorData = {
-  clip: Clip
+  clip: EditorClip
   settings: Settings
   sourceUrl?: string
   activeRender?: ActiveRender | null
@@ -167,8 +188,124 @@ export function timeFromPercent(
   return Math.round((min + clamp01(percent / 100, 0, 1) * span) * 10) / 10
 }
 
+const WM_MAX_LAYERS = 5
+const WM_SCALE_MIN = 0.03
+const WM_SCALE_MAX = 1
+const WM_OPACITY_MIN = 0.1
+const WM_OPACITY_MAX = 1
+const WM_SIM_MIN = 0.01
+const WM_SIM_MAX = 0.5
+const WM_BLEND_MIN = 0
+const WM_BLEND_MAX = 0.5
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/
+const round4 = (n: number) => Math.round(n * 10000) / 10000
+const round3 = (n: number) => Math.round(n * 1000) / 1000
+
+function sanitizeChromaKey(raw: unknown): WatermarkChromaKey | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined
+  const ck = raw as Partial<WatermarkChromaKey>
+  if (!ck.enabled) return undefined
+  const color =
+    typeof ck.color === "string" && HEX_COLOR_RE.test(ck.color.trim())
+      ? ck.color.trim().toUpperCase()
+      : "#00FF00"
+  const similarity = round3(
+    clamp01(
+      typeof ck.similarity === "number" && Number.isFinite(ck.similarity)
+        ? ck.similarity
+        : 0.18,
+      WM_SIM_MIN,
+      WM_SIM_MAX,
+    ),
+  )
+  const blend = round3(
+    clamp01(
+      typeof ck.blend === "number" && Number.isFinite(ck.blend)
+        ? ck.blend
+        : 0.08,
+      WM_BLEND_MIN,
+      WM_BLEND_MAX,
+    ),
+  )
+  return { enabled: true, color, similarity, blend }
+}
+
+/** Strips transient fields (filePath, mimeType, layerId) and clamps coordinates for API save contracts. */
+export function sanitizeEditorWatermarks(
+  raw: Settings["watermark"],
+): WatermarkDefaultValue {
+  if (!raw) return null
+  const list = Array.isArray(raw) ? raw : [raw]
+  const clean: WatermarkSettings[] = []
+  for (const item of list) {
+    if (clean.length >= WM_MAX_LAYERS) break
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue
+    const id = typeof item.watermarkId === "string" ? item.watermarkId.trim() : ""
+    if (!id) continue
+    const x = round4(
+      clamp01(typeof item.x === "number" && Number.isFinite(item.x) ? item.x : 0.85, 0, 1),
+    )
+    const y = round4(
+      clamp01(typeof item.y === "number" && Number.isFinite(item.y) ? item.y : 0.12, 0, 1),
+    )
+    const scale = round4(
+      clamp01(
+        typeof item.scale === "number" && Number.isFinite(item.scale) ? item.scale : 0.2,
+        WM_SCALE_MIN,
+        WM_SCALE_MAX,
+      ),
+    )
+    const opacity = round3(
+      clamp01(
+        typeof item.opacity === "number" && Number.isFinite(item.opacity) ? item.opacity : 1,
+        WM_OPACITY_MIN,
+        WM_OPACITY_MAX,
+      ),
+    )
+    const chromaKey = sanitizeChromaKey(item.chromaKey)
+    clean.push({
+      watermarkId: id,
+      x,
+      y,
+      scale,
+      opacity,
+      ...(chromaKey ? { chromaKey } : {}),
+    })
+  }
+  if (clean.length === 0) return null
+  return clean.length === 1 ? clean[0] : clean
+}
+
+/** Keeps only `{ outroId }` for both cloud API (.strict()) and desktop local API (no filePath). */
+export function sanitizeEditorOutro(
+  outro: Settings["outro"],
+): { outroId: string } | null {
+  const id = typeof outro?.outroId === "string" ? outro.outroId.trim() : ""
+  return id ? { outroId: id } : null
+}
+
+/** Builds the strict payload expected by POST /api/clips/:id/editor on both cloud and desktop APIs. */
+export function prepareEditorSaveSettings(
+  settings: Settings,
+  sourceWatermarkOverride?: SourceWatermarkConfig | null,
+): Record<string, unknown> {
+  const sourceWatermark =
+    sourceWatermarkOverride !== undefined
+      ? sourceWatermarkOverride
+      : settings.sourceWatermark ?? null
+  return {
+    ...settings,
+    watermark: sanitizeEditorWatermarks(settings.watermark),
+    sourceWatermark,
+    outro: sanitizeEditorOutro(settings.outro),
+  }
+}
+
 export function settingsDiffer(initial: Settings, current: Settings): boolean {
-  return JSON.stringify(initial) !== JSON.stringify(current)
+  return (
+    JSON.stringify(prepareEditorSaveSettings(initial)) !==
+    JSON.stringify(prepareEditorSaveSettings(current))
+  )
 }
 
 export type RenderStatus = {

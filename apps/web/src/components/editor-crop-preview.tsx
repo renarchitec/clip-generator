@@ -22,10 +22,12 @@ export function EditorCropPreview({
   video,
   layout,
   className,
+  onClick,
 }: {
   video: RefObject<HTMLVideoElement | null>
   layout: Layout
   className?: string
+  onClick?: () => void
 }) {
   const canvas = useRef<HTMLCanvasElement>(null)
 
@@ -108,8 +110,9 @@ export function EditorCropPreview({
         ref={canvas}
         width={270}
         height={480}
+        onClick={onClick}
         aria-label="9:16 stacked output preview"
-        className="h-full w-full object-contain"
+        className={cn("h-full w-full object-contain", onClick && "cursor-pointer")}
       />
       <div
         aria-hidden="true"

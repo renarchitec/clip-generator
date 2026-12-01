@@ -23,7 +23,7 @@ import {
 } from "@/lib/clip-editor"
 import { useT } from "@/lib/i18n"
 import { cn } from "@/lib/utils"
-import { normalizeJobWatermarks } from "@/lib/watermark"
+import { normalizeWatermarkSettingsList } from "@/lib/watermark"
 
 export type InspectorTab = "framing" | "text" | "brand"
 
@@ -80,7 +80,8 @@ export function EditorTimeline({
   const playheadPct = timelinePercent(cursor, minTime, maxTime)
 
   const outroSec = settings.outro?.durationSec ?? 0
-  const hasWatermark = normalizeJobWatermarks(settings.watermark).length > 0
+  const watermarkCount = normalizeWatermarkSettingsList(settings.watermark).length
+  const hasWatermark = watermarkCount > 0
   const hasSourceWatermark = Boolean(settings.sourceWatermark)
 
   const timeFromClientX = (clientX: number) => {
