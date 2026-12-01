@@ -1302,7 +1302,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
       </DrawerContent>
     </Drawer>
 
-    {publishClip && <PublishDialog clip={publishClip} open={Boolean(publishClip)} onOpenChange={(value) => { if (!value) setPublishClip(null) }}/>}
+    {publishEnabled && publishClip && <PublishDialog clip={publishClip} open={Boolean(publishClip)} onOpenChange={(value) => { if (!value) setPublishClip(null) }}/>}
 
     <AlertDialog open={deleteOpen} onOpenChange={(value) => { if (!remove.isPending) setDeleteOpen(value) }}>
       <AlertDialogContent>

@@ -6,6 +6,7 @@ import { Brand, Preferences } from "@/components/chrome"
 import { buildGoogleAuthHref, GoogleAuthSection } from "@/components/google-auth-button"
 import { LegalFooterLinks } from "@/components/legal-page"
 import { api, safeRedirectTarget, type ApiError, type AuthConfigResponse } from "@/lib/api"
+import { isDesktopBuild } from "@/lib/desktop"
 import { useT } from "@/lib/i18n"
 import { getCurrentUser } from "@/lib/auth"
 
@@ -51,7 +52,7 @@ function LoginPage() {
         emailLabel={t.email}
         passwordLabel={t.password}
         submitLabel={t.logIn}
-        topSlot={config.data?.googleAuthEnabled ? <GoogleAuthSection href={buildGoogleAuthHref({ redirect: safeRedirect })} /> : undefined}
+        topSlot={!isDesktopBuild() && config.data?.googleAuthEnabled ? <GoogleAuthSection href={buildGoogleAuthHref({ redirect: safeRedirect })} /> : undefined}
         error={mutation.isError ? error : googleErrorText}
         pending={mutation.isPending}
         onSubmit={(values) => { setError(""); mutation.mutate(values) }}

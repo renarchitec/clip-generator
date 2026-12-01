@@ -85,7 +85,7 @@ export function Topbar({
           <h1 className="hidden truncate font-display text-sm font-medium tracking-[-.01em] text-foreground md:block">{pageTitle}</h1>
         </div>
         <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
-          <a
+          {!desktop && <a
             href="https://saweria.co/rizkyalfnsyh"
             target="_blank"
             rel="noopener noreferrer"
@@ -95,7 +95,7 @@ export function Topbar({
           >
             <Coffee className="size-[17px] shrink-0" aria-hidden="true" />
             <span className="hidden text-xs font-medium sm:inline">{t.supportClipLink}</span>
-          </a>
+          </a>}
           {user && onOpenFeedback && (
             <button
               type="button"
@@ -300,7 +300,7 @@ export function WorkspaceShell({ children, user }: { children: React.ReactNode; 
           user={resolvedUser}
           onOpenFeedback={desktop ? undefined : () => setFeedbackOpen(true)}
         />
-        {isDemo && (
+        {!desktop && isDemo && (
           <div role="status" className="mx-3 mt-2 rounded-xl border border-accent/25 bg-accent/10 px-4 py-2 text-xs md:ml-0 md:mr-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2 text-foreground">

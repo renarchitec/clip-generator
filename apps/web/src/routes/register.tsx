@@ -22,6 +22,7 @@ import {
 } from "@/lib/api"
 import { useT } from "@/lib/i18n"
 import { getCurrentUser } from "@/lib/auth"
+import { isDesktopBuild } from "@/lib/desktop"
 
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
@@ -143,7 +144,7 @@ function RegisterPage() {
                   </div>
                 </div>
 
-                {config.data?.googleAuthEnabled && <GoogleAuthSection href={googleHref} />}
+                {!isDesktopBuild() && config.data?.googleAuthEnabled && <GoogleAuthSection href={googleHref} />}
 
                 <form noValidate onSubmit={(e) => { e.preventDefault(); setError(""); void form.handleSubmit() }}>
                   <FieldGroup>

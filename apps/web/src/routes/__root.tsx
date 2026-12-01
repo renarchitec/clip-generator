@@ -18,7 +18,7 @@ export const Route = createRootRoute({
   head: ({ match }) => ({
     meta: [{ charSet: "utf-8" }, { name: "viewport", content: "width=device-width, initial-scale=1, viewport-fit=cover" }, { name: "theme-color", content: "#09090b" }, { title: "DartClip — Make the moments worth sharing." }, { name: "description", content: "A calmer way to turn long videos into short clips." }],
     links: [{ rel: "icon", href: "/favicon.ico?v=3", sizes: "any" }, { rel: "icon", href: "/favicon.svg?v=3", type: "image/svg+xml" }, { rel: "apple-touch-icon", href: "/apple-touch-icon.png?v=3" }, { rel: "manifest", href: "/manifest.json" }, { rel: "stylesheet", href: appCss }],
-    scripts: match.context.umami
+    scripts: !isDesktopBuild() && match.context.umami
       ? [{ defer: true, src: match.context.umami.scriptUrl, "data-website-id": match.context.umami.websiteId }]
       : [],
   }),
