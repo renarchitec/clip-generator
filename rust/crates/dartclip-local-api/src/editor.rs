@@ -150,7 +150,13 @@ impl RenderGuard {
             .editor_renders
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        store.finish(&self.clip_id, &self.render_id, status, output_clip_id, error);
+        store.finish(
+            &self.clip_id,
+            &self.render_id,
+            status,
+            output_clip_id,
+            error,
+        );
         self.settled = true;
     }
 }
@@ -346,7 +352,10 @@ async fn view(
     Param(id): Param<String>,
     Query(query): Query<SourceRangeQuery>,
 ) -> ApiResult<Json<Value>> {
-    let range_query = editor_source::parse_range_query(query.source_start.as_deref(), query.source_end.as_deref())?;
+    let range_query = editor_source::parse_range_query(
+        query.source_start.as_deref(),
+        query.source_end.as_deref(),
+    )?;
     let (ctx, local_path) = {
         let db = state.db();
         let ctx = load(&db, &id)?;
@@ -403,20 +412,12 @@ async fn source_fingerprint(
     Param((id, fingerprint)): Param<(String, String)>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let rel = state
-        .0
-        .editor_source
-        .read()
-        .await
-        .stream_relative(&state.0.config.clips_dir, &id, &fingerprint)?;
-    media::serve(
+    let rel = state.0.editor_source.read().await.stream_relative(
         &state.0.config.clips_dir,
-        &rel,
-        "video/mp4",
-        &headers,
-        None,
-    )
-    .await
+        &id,
+        &fingerprint,
+    )?;
+    media::serve(&state.0.config.clips_dir, &rel, "video/mp4", &headers, None).await
 }
 
 async fn retry_source(
@@ -445,9 +446,7 @@ async fn retry_source(
         }),
     )
     .await?;
-    if editor.0.get("sourceUrl").is_some_and(|u| !u.is_null())
-        && prep["status"] == "ready"
-    {
+    if editor.0.get("sourceUrl").is_some_and(|u| !u.is_null()) && prep["status"] == "ready" {
         return Ok((StatusCode::OK, Json(prep)));
     }
     Ok((StatusCode::ACCEPTED, Json(prep)))
@@ -656,7 +655,16 @@ async fn save(
             render_id: bg_render_id.clone(),
             settled: false,
         };
-        match execute_render(&bg_state, &bg_original, overwrite, ctx, settings, job, staging).await
+        match execute_render(
+            &bg_state,
+            &bg_original,
+            overwrite,
+            ctx,
+            settings,
+            job,
+            staging,
+        )
+        .await
         {
             Ok(clip_id) => guard.settle("done", Some(clip_id), None),
             Err(ApiError(_, message)) => {
@@ -707,11 +715,7 @@ async fn execute_render(
             "Clip changed while rendering".into(),
         ));
     }
-    let clip_id = if overwrite {
-        original.to_owned()
-    } else {
-        id()
-    };
+    let clip_id = if overwrite { original.to_owned() } else { id() };
     let job_id = ctx.clip["jobId"].as_str().unwrap();
     let parent = media::checked_path(root, &ctx.path)?
         .parent()
@@ -749,7 +753,8 @@ async fn execute_render(
     let staged_poster = dartclip_core::hook_thumbnail::poster_path(&file);
     let dest_poster = dartclip_core::hook_thumbnail::poster_path(&dest);
     std::fs::rename(&file, &dest)?;
-    let moved_poster = staged_poster.is_file() && std::fs::rename(&staged_poster, &dest_poster).is_ok();
+    let moved_poster =
+        staged_poster.is_file() && std::fs::rename(&staged_poster, &dest_poster).is_ok();
     if let Err(e) = tx.commit() {
         let _ = std::fs::remove_file(&dest);
         if moved_poster {

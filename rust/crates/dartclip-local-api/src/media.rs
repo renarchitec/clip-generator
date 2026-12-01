@@ -171,7 +171,9 @@ async fn recent(
         .clamp(1, 24);
     let db = state.db();
     let mut stmt = db.prepare("SELECT c.*, j.url AS job_url,j.aspect_ratio FROM clips c JOIN jobs j ON j.id=c.job_id WHERE j.status='done' ORDER BY c.created_at DESC,c.rowid DESC LIMIT ?")?;
-    let rows = stmt.query_map([limit], map_list_clip)?.collect::<rusqlite::Result<_>>()?;
+    let rows = stmt
+        .query_map([limit], map_list_clip)?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(Json(rows))
 }
 
