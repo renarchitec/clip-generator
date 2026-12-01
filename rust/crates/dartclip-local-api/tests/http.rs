@@ -1310,3 +1310,109 @@ async fn clips_list_supports_pagination_clamping_and_search() {
 
     api.stop();
 }
+
+async fn poll_editor_source_prep(
+    api: &Server,
+    clip_id: &str,
+    start: f64,
+    end: f64,
+    status: &str,
+) -> Value {
+    for _ in 0..100 {
+        let view = ok(
+            api.get(&format!(
+                "/clips/{clip_id}/editor?sourceStart={start}&sourceEnd={end}"
+            )),
+        )
+        .await;
+        if view["sourcePrep"]["status"] == status {
+            return view;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("editor source prep did not reach {status}");
+}
+
+fn seed_editor_source_cache(root: &Path, url: &str, start: f64, end: f64, body: &[u8]) -> String {
+    let fp = dartclip_local_api::editor_source::source_fingerprint(url, start, end);
+    let dir = root
+        .join(".editor-source")
+        .join("cache")
+        .join(&fp);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("source.mp4"), body).unwrap();
+    fp
+}
+
+#[tokio::test]
+async fn editor_source_failed_retry_serves_cached_range_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    fake_tools(dir.path());
+    let api = Server::new(&dir).await;
+    let root = dir.path().join("clips");
+    let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+    db.execute(
+        "INSERT INTO jobs (id,url,status,created_at,updated_at) VALUES ('job','bad://invalid','done','2026-01-01','2026-01-01')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,created_at) VALUES ('clip','job','Src',0,10,'clip.mp4','2026-01-01')",
+        [],
+    )
+    .unwrap();
+
+    let failed = poll_editor_source_prep(&api, "clip", 1.0, 5.0, "failed").await;
+    assert!(failed["sourcePrep"]["error"].as_str().is_some());
+
+    let fixture = b"\x00\x00\x00\x14ftypisom\x00\x00\x00\x00isomfixture";
+    seed_editor_source_cache(&root, "bad://invalid", 1.0, 5.0, fixture);
+    let retry = ok(
+        api.post("/clips/clip/editor/source/retry")
+            .json(&json!({"start":1,"end":5})),
+    )
+    .await;
+    assert_eq!(retry["status"], "ready");
+
+    let ready = ok(api.get("/clips/clip/editor?sourceStart=1&sourceEnd=5")).await;
+    let stream = ready["sourceUrl"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("/api")
+        .unwrap();
+    response(
+        api.get(stream).header("range", "bytes=0-7"),
+        StatusCode::PARTIAL_CONTENT,
+    )
+    .await;
+    api.stop();
+}
+
+#[tokio::test]
+async fn editor_source_reprimes_after_cache_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    fake_tools(dir.path());
+    let api = Server::new(&dir).await;
+    let root = dir.path().join("clips");
+    let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+    db.execute(
+        "INSERT INTO jobs (id,url,status,created_at,updated_at) VALUES ('job','https://youtube.com/watch?v=local','done','2026-01-01','2026-01-01')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,created_at) VALUES ('clip','job','Src',0,10,'clip.mp4','2026-01-01')",
+        [],
+    )
+    .unwrap();
+    let url = "https://youtube.com/watch?v=local";
+    let fixture = b"\x00\x00\x00\x14ftypisom\x00\x00\x00\x00isomfixture";
+    let fp = seed_editor_source_cache(&root, url, 0.0, 5.0, fixture);
+    let ready = ok(api.get("/clips/clip/editor?sourceStart=0&sourceEnd=5")).await;
+    assert_eq!(ready["sourcePrep"]["status"], "ready");
+
+    std::fs::remove_dir_all(root.join(".editor-source/cache").join(&fp)).unwrap();
+    let reprime = ok(api.get("/clips/clip/editor?sourceStart=0&sourceEnd=5")).await;
+    assert_eq!(reprime["sourcePrep"]["status"], "preparing");
+    api.stop();
+}
