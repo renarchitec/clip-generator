@@ -231,28 +231,42 @@ export function applyThreePanelFrame(
   }
 }
 
-/** Width / height of a three-panel banner in the 1080x1920 render. */
-export function threePanelBannerAspect(pct: number): number {
-  return 1080 / (Math.round((1920 * pct) / 200) * 2)
+const roundEven = (px: number) => Math.round(px / 2) * 2
+
+/** Pixel size of a three-panel banner in the 1080x1920 render. */
+export function threePanelBannerSize(pct: number): { width: number; height: number } {
+  return { width: 1080, height: roundEven((1920 * pct) / 100) }
 }
 
 /**
- * Image box in percent of the banner, matching the worker's ffmpeg graph: fit
- * (fill = cover, fit = contain), scale by zoom around the center, then shift by
- * pan/100 times half the gap between image and banner on each axis.
+ * Image box in percent of the banner, computed in render pixels exactly like
+ * the worker's ffmpeg graph: scale to the even-rounded zoomed box with
+ * force_original_aspect_ratio (increase for fill, decrease for fit), then
+ * offset by pan/100 times half the gap, truncated to whole pixels.
  */
 export function bannerImageRect(
-  imageAspect: number,
-  bannerAspect: number,
+  imageWidth: number,
+  imageHeight: number,
+  banner: { width: number; height: number },
   fit: SplitPanelFit,
   frame: ThreePanelFrame,
 ): { left: number; top: number; width: number; height: number } {
-  const wide = imageAspect > bannerAspect
-  const heightBound = fit === "cover" ? wide : !wide
-  const width = (heightBound ? imageAspect / bannerAspect : 1) * frame.zoom * 100
-  const height = (heightBound ? 1 : bannerAspect / imageAspect) * frame.zoom * 100
-  const offset = (size: number, pan: number) => (100 - size) / 2 + ((pan / 100) * Math.abs(100 - size)) / 2
-  return { left: offset(width, frame.panX), top: offset(height, frame.panY), width, height }
+  const { width: bw, height: bh } = banner
+  const sw = roundEven(bw * frame.zoom)
+  const sh = roundEven(bh * frame.zoom)
+  const pick = fit === "cover" ? Math.max : Math.min
+  const w = pick(sw, Math.round((sh * imageWidth) / imageHeight))
+  const h = pick(sh, Math.round((sw * imageHeight) / imageWidth))
+  const offset = (box: number, size: number, pan: number) =>
+    fit === "cover"
+      ? 0 - Math.trunc((size - box) * ((100 - pan) / 200))
+      : Math.trunc((box - size) / 2 + (pan / 200) * Math.abs(box - size))
+  return {
+    left: (offset(bw, w, frame.panX) / bw) * 100,
+    top: (offset(bh, h, frame.panY) / bh) * 100,
+    width: (w / bw) * 100,
+    height: (h / bh) * 100,
+  }
 }
 
 export function resolveThreePanelFits(

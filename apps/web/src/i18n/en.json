@@ -32,6 +32,7 @@
   "resetFrameShort": "Reset",
   "dragBannerHint": "Drag to move, click to change",
   "bannerKeysHint": "Arrow keys move the image, plus and minus zoom, 0 resets.",
+  "moveBannerImage": "Move image",
   "editBroll": "Edit B-roll",
   "chooseBroll": "Choose B-roll",
   "switchLayout": "Switch layout",
