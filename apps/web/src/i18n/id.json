@@ -81,6 +81,8 @@
   "swap": "Tukar atas dan bawah",
   "cover": "Penuhi (pangkas)",
   "contain_blur": "Muat utuh + buram",
+  "fitShortFill": "Isi",
+  "fitShortBlur": "Fit",
   "volume": "Audio B-roll",
   "mute": "Bisukan",
   "need": "Tambahkan klip B-roll untuk melanjutkan.",

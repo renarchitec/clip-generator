@@ -649,7 +649,7 @@ export function WorkspaceLayoutPreview({
             hint={interactive ? (frameEditable ? st.dragBannerHint : st.changeImage) : undefined}
           />
           <span
-            className={`pointer-events-none absolute left-1.5 z-[3] rounded bg-black/65 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200 ${
+            className={`pointer-events-none absolute left-1.5 z-[3] max-w-[42%] truncate rounded bg-black/65 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200 pointer-coarse:max-w-[38%] pointer-coarse:text-[8px] ${
               side === "top" ? "top-1.5" : "bottom-1.5"
             }`}
           >
@@ -684,13 +684,28 @@ export function WorkspaceLayoutPreview({
         </>
       )
 
-      const fitBadgePos = side === "top" ? "top-1.5 right-1.5" : "bottom-1.5 right-1.5"
+      const fitBadgePos = side === "top" ? "top-1.5" : "bottom-1.5"
+      const fitShort = fit === "contain_blur" ? st.fitShortBlur : st.fitShortFill
       const chipBase =
         "size-4 place-items-center rounded-full text-zinc-200 outline-none transition-colors hover:bg-white/15 hover:text-white focus-visible:ring-1 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent pointer-coarse:size-8"
       const chipButton = `grid ${chipBase}`
       const chipBadge = "size-[18px] border border-white/20 bg-black/60 shadow-xs backdrop-blur-[2px] pointer-coarse:size-8"
       const touchAdjusting = touchAdjustSide === side
+      const resetFrame = () => setFrame({ zoom: 1, panX: 0, panY: 0 })
+      const showReset = frameEditable && !isDefaultThreePanelFrame(frame)
       const zoomStep = (delta: number) => setFrame({ zoom: frame.zoom + delta })
+      const resetChip = showReset ? (
+        <button
+          type="button"
+          data-testid={`three-panel-frame-reset-${side}`}
+          title={st.resetBannerFrame}
+          aria-label={`${label}: ${st.resetBannerFrame}`}
+          onClick={resetFrame}
+          className={`${chipButton} ${chipBadge} pointer-coarse:hidden`}
+        >
+          <RotateCcw aria-hidden="true" className="size-2.5" />
+        </button>
+      ) : null
       const frameControl = frameEditable ? (
         <>
           <button
@@ -700,23 +715,12 @@ export function WorkspaceLayoutPreview({
             aria-label={`${label}: ${st.moveBannerImage}`}
             aria-pressed={touchAdjusting}
             onClick={() => setTouchAdjustSide(touchAdjusting ? null : side)}
-            className={`hidden pointer-coarse:grid ${chipBase} ${chipBadge} aria-pressed:border-accent aria-pressed:bg-accent aria-pressed:text-accent-foreground`}
+            className={`hidden pointer-coarse:grid ${chipBase} ${chipBadge} shrink-0 aria-pressed:border-accent aria-pressed:bg-accent aria-pressed:text-accent-foreground`}
           >
             <Move aria-hidden="true" className="size-2.5 pointer-coarse:size-3.5" />
           </button>
-          {!isDefaultThreePanelFrame(frame) && (
-            <button
-              type="button"
-              data-testid={`three-panel-frame-reset-${side}`}
-              title={st.resetBannerFrame}
-              aria-label={`${label}: ${st.resetBannerFrame}`}
-              onClick={() => setFrame({ zoom: 1, panX: 0, panY: 0 })}
-              className={`${chipButton} ${chipBadge}`}
-            >
-              <RotateCcw aria-hidden="true" className="size-2.5 pointer-coarse:size-3.5" />
-            </button>
-          )}
-          <div className="flex items-center rounded-full border border-white/20 bg-black/60 p-px shadow-xs backdrop-blur-[2px]">
+          {resetChip}
+          <div className="flex shrink-0 items-center rounded-full border border-white/20 bg-black/60 p-px shadow-xs backdrop-blur-[2px]">
             <button
               type="button"
               data-testid={`three-panel-zoom-out-${side}`}
@@ -731,7 +735,7 @@ export function WorkspaceLayoutPreview({
             <span
               data-testid={`three-panel-zoom-${side}`}
               aria-live="polite"
-              className="min-w-7 text-center font-mono text-[9px] tabular-nums text-zinc-200 pointer-coarse:text-[11px]"
+              className="min-w-7 text-center font-mono text-[9px] tabular-nums text-zinc-200 pointer-coarse:min-w-8 pointer-coarse:text-[10px]"
             >
               {frame.zoom.toFixed(1)}×
             </span>
@@ -746,6 +750,18 @@ export function WorkspaceLayoutPreview({
             >
               <Plus aria-hidden="true" className="size-2.5 pointer-coarse:size-3.5" />
             </button>
+            {showReset ? (
+              <button
+                type="button"
+                data-testid={`three-panel-frame-reset-coarse-${side}`}
+                title={st.resetBannerFrame}
+                aria-label={`${label}: ${st.resetBannerFrame}`}
+                onClick={resetFrame}
+                className={`${chipButton} hidden border-l border-white/15 pointer-coarse:grid`}
+              >
+                <RotateCcw aria-hidden="true" className="size-2.5 pointer-coarse:size-3.5" />
+              </button>
+            ) : null}
           </div>
         </>
       ) : null
@@ -756,9 +772,10 @@ export function WorkspaceLayoutPreview({
           title={st.togglePanelFit}
           aria-label={`${label}: ${fitLabel}. ${st.togglePanelFit}`}
           onClick={() => toggleThreeFit(fitKey)}
-          className="rounded-full border border-white/20 bg-black/60 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200 shadow-xs backdrop-blur-[2px] outline-none transition-colors hover:border-accent/80 hover:bg-black/80 hover:text-white focus-visible:ring-1 focus-visible:ring-accent"
+          className="shrink-0 rounded-full border border-white/20 bg-black/60 px-1.5 py-0.5 font-mono text-[9px] leading-none whitespace-nowrap text-zinc-200 shadow-xs backdrop-blur-[2px] outline-none transition-colors hover:border-accent/80 hover:bg-black/80 hover:text-white focus-visible:ring-1 focus-visible:ring-accent pointer-coarse:grid pointer-coarse:size-8 pointer-coarse:place-items-center pointer-coarse:p-0 pointer-coarse:text-[10px] pointer-coarse:font-semibold"
         >
-          {fitLabel}
+          <span className="pointer-coarse:hidden">{fitLabel}</span>
+          <span className="hidden pointer-coarse:inline">{fitShort}</span>
         </button>
       ) : (
         <span className="pointer-events-none rounded bg-black/65 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200">
@@ -806,7 +823,9 @@ export function WorkspaceLayoutPreview({
           ) : (
             content
           )}
-          <div className={`absolute ${fitBadgePos} z-[4] flex items-center gap-1`}>
+          <div
+            className={`absolute ${fitBadgePos} right-1.5 z-[4] flex max-w-[calc(100%-0.75rem)] flex-wrap items-center justify-end gap-1 pointer-coarse:left-[4.75rem] pointer-coarse:max-w-none pointer-coarse:gap-0.5`}
+          >
             {frameControl}
             {fitControl}
           </div>
