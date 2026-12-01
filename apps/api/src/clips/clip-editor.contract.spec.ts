@@ -109,7 +109,10 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
       return { ...settings, filePath: 'resolved/outro.mp4', durationSec: 2 };
     } },
     { assertJobAllowed: async () => undefined },
-    { client: Promise.resolve({ set: async (key: string, value: string) => redis.set(key, value) }),
+    { client: Promise.resolve({
+      set: async (key: string, value: string) => redis.set(key, value),
+      get: async (key: string) => redis.get(key) ?? null,
+    }),
       add: async (_name: string, data: typeof jobs[number], options: { jobId: string }) => {
       jobs.push(data);
       assert.equal(data.jobId, options.jobId);
@@ -244,7 +247,7 @@ test('overwrite waits for successful staged output and commits only the target c
   assert.equal(job.hookText, 'New hook');
   assert.deepEqual(job.facecamLayout, facecamLayout);
   assert.equal(job.primarySource?.filePath, 'resolved/source.mp4');
-  assert.equal(typeof job.renderDeadlineMs, 'number');
+  assert.equal(job.renderBudgetMs, 10 * 60 * 1000);
   assert.equal(job.watermarks[0].filePath, 'resolved/wm.png');
   assert.equal(job.outro.filePath, 'resolved/outro.mp4');
   assert.equal(f.original.job.runSeq, 3);

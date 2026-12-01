@@ -2551,6 +2551,7 @@ impl Pipeline {
         Fut: Future<Output = ()>,
     {
         check_cancel(cancel)?;
+        let render_deadline_ms = job.render_deadline_at_pickup();
         let local = self.local_primary(job.primary_source.as_ref(), &job.url)?;
         let local_info = if let Some(path) = &local {
             Some(tools::probe_media_cancel(&self.config.tools.ffprobe, path, cancel).await?)
@@ -2884,9 +2885,9 @@ impl Pipeline {
                 let attempt_timeout = manual_section_attempt_timeout(
                     (moment.start, moment.end),
                     timeout,
-                    job.render_deadline_ms,
+                    render_deadline_ms,
                 );
-                section = self
+                match self
                     .section(
                         &job.url,
                         dir.path(),
@@ -2897,27 +2898,42 @@ impl Pipeline {
                         cancel,
                     )
                     .await
-                    .ok();
-                if section.is_none() {
-                    check_cancel(cancel)?;
-                    if let Some(remaining) = remaining_budget(job.render_deadline_ms) {
-                        let full_timeout = timeout.min(remaining);
-                        if full_timeout < timeout {
-                            let secs = full_timeout.as_secs();
-                            bail!("{EDITOR_SECTION_TIMEOUT_ERROR} Sisa waktu render: {secs}s.");
+                {
+                    Ok(path) => section = Some(path),
+                    Err(e) => {
+                        check_cancel(cancel)?;
+                        let msg = e.to_string();
+                        if let Some(remaining) = remaining_budget(render_deadline_ms) {
+                            let full_timeout = timeout.min(remaining);
+                            if full_timeout < timeout {
+                                let secs = remaining.as_secs();
+                                if msg.contains("timed out after") {
+                                    bail!(
+                                        "{EDITOR_SECTION_TIMEOUT_ERROR} Sisa waktu render: {secs}s. {msg}"
+                                    );
+                                }
+                                return Err(e);
+                            }
                         }
-                    }
-                    on_progress(stage(
-                        "download",
-                        percent,
-                        "section gagal, mengunduh video penuh".into(),
-                        None,
-                    ))
-                    .await;
-                    full = Some(
-                        self.download_source(&job.url, dir.path(), "source", None, timeout, cancel)
+                        on_progress(stage(
+                            "download",
+                            percent,
+                            "section gagal, mengunduh video penuh".into(),
+                            None,
+                        ))
+                        .await;
+                        full = Some(
+                            self.download_source(
+                                &job.url,
+                                dir.path(),
+                                "source",
+                                None,
+                                timeout,
+                                cancel,
+                            )
                             .await?,
-                    );
+                        );
+                    }
                 }
             }
             let video = section

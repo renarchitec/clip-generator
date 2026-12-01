@@ -782,10 +782,12 @@ export interface JobData {
   maxSourceSec?: number | null;
   params: JobParams;
   /**
-   * Optional absolute deadline (Unix epoch ms) from the API caller.
-   * Editor renders use it so worker fallback decisions stay within API wait budget.
+   * Optional absolute deadline (Unix epoch ms); legacy editor payloads only.
+   * Prefer `renderBudgetMs`, which the worker turns into a deadline at job pickup.
    */
   renderDeadlineMs?: number;
+  /** Editor render work budget (ms); clock starts when the worker picks the job up. */
+  renderBudgetMs?: number;
   /** hanya dipakai mode manual */
   ranges: ManualRange[];
   /** Awalan nama file klip untuk run ulang job yang sama (mis. "r2-"); kosong pada run pertama. */

@@ -173,15 +173,13 @@ export class ClipEditorService {
       if (terminal) return this.getRenderStatus(id, userId, renderId);
       throw new ConflictException('Render sudah memasuki tahap akhir dan tidak bisa dibatalkan.');
     }
-    render.cancelled = true;
-    render.updatedAt = Date.now();
     await this.queue.client
       .then((client) => client.set(cancelKey(renderId), '1', { EX: 3600 }))
       .catch(() => {
-        render.cancelled = false;
-        render.updatedAt = Date.now();
         throw new ServiceUnavailableException('Tidak dapat membatalkan render sekarang. Coba lagi.');
       });
+    render.cancelled = true;
+    render.updatedAt = Date.now();
     await this.queue.getJob(renderId).then(async (job) => {
       if (!job) return;
       const state = await job.getState().catch(() => 'unknown');
@@ -370,7 +368,7 @@ export class ClipEditorService {
       sourceWatermark, watermarks: layers, watermark: layers[0] ?? null,
       outro: outro && { filePath: outro.filePath, durationSec: outro.durationSec },
       params: { clipCount: 1, targetDurationSec: Math.max(1, Math.ceil(length)) }, ranges,
-      renderDeadlineMs: Date.now() + WAIT_MS,
+      renderBudgetMs: WAIT_MS,
     };
 
     return { data, settings, url, primarySource, splitScreen, ranges, sourceWatermark };
@@ -380,19 +378,19 @@ export class ClipEditorService {
     render: Job<EditorJob, JobResult>, renderId: string, clip: EditorClip, userId: string, mode: 'overwrite' | 'new',
     { settings, url, primarySource, splitScreen, ranges, sourceWatermark }: Awaited<ReturnType<ClipEditorService['prepare']>>,
   ): Promise<string> {
-    const ensureNotCancelled = () => {
-      if (this.renders.get(renderId)?.cancelled) throw new Error('render cancelled');
+    const ensureNotCancelled = async () => {
+      if (await this.renderCancelRequested(renderId)) throw new Error('render cancelled');
     };
     let keepOutput = false;
     let stopped = false;
     try {
       const results = await this.waitForRender(render);
       stopped = true;
-      ensureNotCancelled();
+      await ensureNotCancelled();
       const rendered = results?.clips?.length === 1 ? results.clips[0] : null;
       if (!rendered) throw new BadGatewayException('Worker tidak mengembalikan satu klip.');
       const filePath = await this.verifyOutput(renderId, rendered);
-      ensureNotCancelled();
+      await ensureNotCancelled();
       const persisted: EditorSnapshot = {
         source: { url, primarySource: publicSource(primarySource) },
         settings: { ...settings, start: rendered.start, end: rendered.end, sourceWatermark, splitScreen: publicSplit(splitScreen) },
@@ -405,7 +403,7 @@ export class ClipEditorService {
         state.committing = true;
         state.updatedAt = Date.now();
       }
-      ensureNotCancelled();
+      await ensureNotCancelled();
       const clipId = await this.commit(clip, userId, mode, filePath, rendered, persisted);
       if (!clipId) {
         keepOutput = false;
@@ -434,20 +432,29 @@ export class ClipEditorService {
     }
   }
 
+  private async renderCancelRequested(renderId: string): Promise<boolean> {
+    const client = await this.queue.client.catch(() => null);
+    if (client) {
+      const flag = await client.get(cancelKey(renderId)).catch(() => null);
+      if (flag === '1') return true;
+    }
+    return this.renders.get(renderId)?.cancelled === true;
+  }
+
   private async waitForRender(job: Job<EditorJob, JobResult>): Promise<JobResult> {
     const queuedAt = Date.now();
     const renderId = job.data.jobId;
-    const ensureNotCancelled = () => {
-      if (this.renders.get(renderId)?.cancelled) throw new RenderCancelled('render cancelled');
+    const ensureNotCancelled = async () => {
+      if (await this.renderCancelRequested(renderId)) throw new RenderCancelled('render cancelled');
     };
     try {
       const queueDeadline = queuedAt + QUEUE_WAIT_MS;
       while (QUEUED_STATES.has(await job.getState().catch(() => 'unknown'))) {
-        ensureNotCancelled();
+        await ensureNotCancelled();
         if (Date.now() >= queueDeadline) throw new QueueWaitTimeout();
         await new Promise((done) => setTimeout(done, QUEUE_POLL_MS));
       }
-      ensureNotCancelled();
+      await ensureNotCancelled();
       const startedAt = Date.now();
       this.logger.log(`Render ${job.id} mulai setelah antre ${Math.round((startedAt - queuedAt) / 1000)}s.`);
       const result = await job.waitUntilFinished(this.events, WAIT_MS);
