@@ -490,6 +490,7 @@ def validate_moments(
     params: JobParams,
     *,
     all_moments: bool = False,
+    excluded: Sequence[tuple[float, float]] = (),
 ) -> List[Moment]:
     """Saring jawaban LLM: angka valid, end > start, dalam batas, durasi wajar."""
     if not cues:
@@ -512,6 +513,9 @@ def validate_moments(
         original_start, original_end = start, end
         start, end = _fit_duration(start, end, target, total)
         if end <= start or end - start < MIN_CLIP_SECONDS:
+            continue
+
+        if any(_overlap(round(start, 2), round(end, 2), lo, hi) > 0 for lo, hi in excluded):
             continue
 
         title = str(item.get("title") or "").strip()
@@ -1358,6 +1362,7 @@ def select_moments(
     description: Optional[str] = None,
     *,
     all_moments: bool = False,
+    excluded: Sequence[tuple[float, float]] = (),
 ) -> List[Moment]:
     """Pindai bagian transkrip, lalu gabungkan kandidat sebelum refinement dan snap."""
     env = env if env is not None else os.environ
@@ -1378,10 +1383,14 @@ def select_moments(
     moments: List[Moment] = []
 
     def prompt_for(chunk: _ScanChunk, index: int) -> str:
-        return _build_prompt(
+        prompt = _build_prompt(
             cues, params, description=description, all_moments=all_moments,
             chunk=chunk, chunk_index=index, total_chunks=total_chunks,
         )
+        if excluded:
+            windows = ", ".join(f"{lo:.2f}–{hi:.2f}" for lo, hi in excluded)
+            prompt = f"Lewati rentang yang sudah dirender (detik): {windows}. Jangan pilih momen yang tumpang tindih.\n\n{prompt}"
+        return prompt
 
     def complete(prompt: str, temperature: float) -> str:
         return _complete(base_url, api_key, model, prompt, temperature, has_brief=has_brief)
@@ -1403,7 +1412,7 @@ def select_moments(
                 continue
             moments = validate_moments(
                 [item for item in items if chunk.contains_moment(item)],
-                cues, params, all_moments=all_moments,
+                cues, params, all_moments=all_moments or bool(excluded), excluded=excluded,
             )
             if moments:
                 break
@@ -1431,7 +1440,7 @@ def select_moments(
                 merged.extend(items)
                 if failure:
                     error = failure
-        moments = validate_moments(merged, cues, params, all_moments=all_moments)
+        moments = validate_moments(merged, cues, params, all_moments=all_moments or bool(excluded), excluded=excluded)
 
     if not moments:
         _record_call(False, error)
@@ -1439,5 +1448,16 @@ def select_moments(
     if _refine_enabled(env):
         moments = _refine_moments(base_url, api_key, model, cues, moments, params, description)
     moments = _snap_moments(cues, moments, params)
+    if excluded:
+        filtered: List[Moment] = []
+        for moment in moments:
+            if any(_overlap(moment.start, moment.end, lo, hi) > 0 for lo, hi in excluded):
+                continue
+            if any(_overlap(moment.start, moment.end, other.start, other.end) > 0 for other in filtered):
+                continue
+            filtered.append(moment)
+            if not all_moments and len(filtered) >= max(1, int(params.clip_count or DEFAULT_CLIP_COUNT)):
+                break
+        moments = filtered
     _record_call(True)
     return moments

@@ -2,12 +2,15 @@ use crate::{
     hook_thumbnail, live_chat,
     llm::{self, LlmClient},
     models::*,
+    source_watermark,
+    split_screen::{self, PreparedBrollClip},
     stt::{self, SttConfig, Transcriber},
     subtitles,
     tools::{self, ToolPaths},
 };
 use anyhow::{anyhow, bail, Context, Result};
 use std::{
+    collections::HashMap,
     fs,
     future::Future,
     path::{Component, Path, PathBuf},
@@ -137,10 +140,23 @@ pub struct RenderOptions {
     pub captions: bool,
     pub two_speakers: bool,
     pub facecam: bool,
+    pub facecam_layout: Option<FacecamLayout>,
     pub caption_style: Option<CaptionStyle>,
     pub watermarks: Vec<(Watermark, PathBuf)>,
+    pub source_watermark: Option<(SourceWatermark, PathBuf)>,
     pub normalize_audio: bool,
     pub timeline_offset: f64,
+    pub split_screen: Option<Arc<PreparedSplitScreen>>,
+    pub split_timeline: Option<Vec<SplitScreenSegment>>,
+    pub panel_images: Option<[PathBuf; 2]>,
+    pub exact_range: bool,
+}
+
+#[derive(Debug)]
+pub struct PreparedSplitScreen {
+    config: SplitScreenConfig,
+    catalog: Vec<llm::BrollCatalogItem>,
+    clips: HashMap<String, PreparedBrollClip>,
 }
 impl Default for RenderOptions {
     fn default() -> Self {
@@ -150,10 +166,16 @@ impl Default for RenderOptions {
             captions: true,
             two_speakers: false,
             facecam: false,
+            facecam_layout: None,
             caption_style: None,
             watermarks: vec![],
+            source_watermark: None,
             normalize_audio: false,
             timeline_offset: 0.,
+            split_screen: None,
+            split_timeline: None,
+            panel_images: None,
+            exact_range: false,
         }
     }
 }
@@ -255,6 +277,35 @@ pub fn facecam_graph(
 ) -> (Vec<String>, String) {
     add_subtitles(vec!["[0:v]setpts=PTS-STARTPTS,split=2[fc0][fc1]".into(),format!("[fc0]crop={w}:{h}:{x}:{y},scale=1080:840,setsar=1[top]"),"[fc1]crop=w='min(ih*1080/1080,in_w)':h=ih:x='(in_w-out_w)/2':y=0,scale=1080:1080,setsar=1[bot]".into(),"[top][bot]vstack=inputs=2[v]".into()],"[v]",subtitle_filter)
 }
+fn manual_facecam_graph(
+    layout: FacecamLayout,
+    width: u32,
+    height: u32,
+    subtitle_filter: Option<&str>,
+) -> (Vec<String>, String) {
+    // Keep both heights even for 4:2:0 encoding, without changing the output size.
+    let face_h = ((height as f64 * layout.ratio / 2.).round() as u32 * 2).clamp(2, height - 2);
+    let panel = |label, out, crop: NormalizedCrop, h| {
+        let NormalizedCrop { x, y, w, h: crop_h } = crop;
+        format!("[{label}]crop=w='max(1,round((({x}+{w})*iw))-round({x}*iw))':h='max(1,round((({y}+{crop_h})*ih))-round({y}*ih))':x='round({x}*iw)':y='round({y}*ih)':exact=1,scale={width}:{h}:force_original_aspect_ratio=increase,crop={width}:{h},setsar=1[{out}]")
+    };
+    let order = if layout.swap {
+        "[body][face]"
+    } else {
+        "[face][body]"
+    };
+    add_subtitles(
+        vec![
+            "[0:v:0]setpts=PTS-STARTPTS,split=2[face_src][body_src]".into(),
+            panel("face_src", "face", layout.facecam, face_h),
+            panel("body_src", "body", layout.content, height - face_h),
+            format!("{order}vstack=inputs=2[reframed]"),
+        ],
+        "[reframed]",
+        subtitle_filter,
+    )
+}
+
 pub fn chroma_key_filters(ck: &WatermarkChromaKey) -> Vec<String> {
     let hex = ck.color.trim_start_matches('#');
     let rgb = if hex.len() == 6 {
@@ -310,11 +361,12 @@ pub fn with_watermarks(
     label: &str,
     width: u32,
     watermarks: &[Watermark],
+    first_wm_input_idx: usize,
 ) -> (Vec<String>, String) {
     let count = watermarks.len().min(WATERMARK_MAX_PER_JOB);
     let mut current = label.to_owned();
     for (i, wm) in watermarks.iter().take(count).enumerate() {
-        let input = format!("[{}:v]", i + 1);
+        let input = format!("[{}:v]", i + first_wm_input_idx);
         let wm_label = if count == 1 {
             "[wm]".into()
         } else {
@@ -330,6 +382,19 @@ pub fn with_watermarks(
         current = output;
     }
     (graph, current)
+}
+pub fn with_source_watermark(
+    mut graph: Vec<String>,
+    label: &str,
+    sw: &SourceWatermark,
+    input_idx: usize,
+) -> (Vec<String>, String) {
+    let output = "[srcwmout]".to_owned();
+    graph.push(format!(
+        "{label}[{input_idx}:v]overlay=x='max(0,min(main_w-overlay_w,main_w*{:.4}-overlay_w/2))':y='max(0,min(main_h-overlay_h,main_h*{:.4}-overlay_h/2))':shortest=1:format=auto{output}",
+        sw.x, sw.y
+    ));
+    (graph, output)
 }
 fn canonical_destination(path: &Path) -> Result<PathBuf> {
     let filename = path
@@ -480,11 +545,43 @@ impl Pipeline {
         let video = video.canonicalize()?;
         let out = canonical_destination(out)?;
         let work = self.workdir("render-")?;
-        let duration = (moment.end - moment.start).max(0.5);
         let (w, h) = options.aspect_ratio.output_size();
         let portrait = options.aspect_ratio == AspectRatio::Portrait;
         let landscape = options.aspect_ratio == AspectRatio::Landscape;
-        let two = portrait && options.two_speakers;
+        let facecam_layout = options.facecam_layout;
+        if facecam_layout.is_some_and(|layout| !layout.is_valid()) {
+            bail!("invalid normalized facecamLayout");
+        }
+        let split = options
+            .split_screen
+            .as_deref()
+            .filter(|_| portrait && facecam_layout.is_none());
+        let panels = split.filter(|s| s.config.three_panel()).and_then(|s| {
+            if let Some([top, bottom]) = options.panel_images.as_ref() {
+                return Some([top.as_path(), bottom.as_path()]);
+            }
+            let (top_id, bottom_id) = s.config.three_panel_default_ids();
+            Some([
+                s.clips.get(top_id?)?.path.as_path(),
+                s.clips.get(bottom_id?)?.path.as_path(),
+            ])
+        });
+        if split.is_some_and(|s| s.config.three_panel()) && panels.is_none() {
+            bail!("three-panel layout requires two images");
+        }
+        let duration = if split.is_some() || options.exact_range {
+            moment.end - moment.start
+        } else {
+            (moment.end - moment.start).max(0.5)
+        };
+        let layout = split
+            .filter(|_| panels.is_none())
+            .map(|split| split_screen::split_panel_dims_for(&split.config));
+        let style = subtitles::with_split_seam(
+            options.caption_style.as_ref(),
+            layout.map(|l| l.seam_y_frac),
+        );
+        let two = facecam_layout.is_none() && split.is_none() && portrait && options.two_speakers;
         let abs_start = moment.start + options.timeline_offset;
         let abs_end = moment.end + options.timeline_offset;
         let clip_cues = if options.captions {
@@ -495,7 +592,7 @@ impl Pipeline {
         let subtitle = if !clip_cues.is_empty() {
             fs::write(
                 work.path().join("caption.ass"),
-                subtitles::ass_text(&clip_cues, w, h, two, options.caption_style.as_ref()),
+                subtitles::ass_text(&clip_cues, w, h, two, style.as_ref()),
             )?;
             let fonts = self
                 .config
@@ -512,11 +609,84 @@ impl Pipeline {
         } else {
             None
         };
-        let require_facecam = portrait && options.facecam && !two;
+        let mut broll = None;
+        if let (Some(split), Some(layout)) = (split, layout) {
+            let segments = self
+                .split_timeline(
+                    split,
+                    (abs_start, abs_start + duration),
+                    cues,
+                    options.split_timeline.as_deref(),
+                    cancel,
+                )
+                .await?;
+            let path = work.path().join("broll_track.mp4");
+            let vol = split.config.secondary_volume.clamp(0., 1.);
+            split_screen::render_broll_track(
+                &segments,
+                &split.clips,
+                layout.secondary_w,
+                layout.secondary_h,
+                split.config.secondary_fit,
+                duration,
+                vol > 0.001,
+                &path,
+                &self.config.tools,
+                &self.config.video_encoder,
+                self.config.render_timeout,
+                cancel,
+            )
+            .await?;
+            if let Some(dest) = hook_cover {
+                if let Some(first) = segments
+                    .first()
+                    .and_then(|s| split.clips.get(&s.clip_id).map(|clip| (s, clip)))
+                {
+                    let (segment, clip) = first;
+                    if split_screen::extract_split_cover_frame(
+                        &self.config.tools.ffmpeg,
+                        (&video, moment.start),
+                        (
+                            &clip.path,
+                            segment.source_start_sec.unwrap_or(0.),
+                            clip.is_image,
+                        ),
+                        None,
+                        &split.config,
+                        None,
+                        dest,
+                        cancel,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        let _ = fs::remove_file(dest);
+                    }
+                    check_cancel(cancel)?;
+                }
+            }
+            broll = Some((path, vol));
+        }
+        if let (Some(dest), Some(paths), Some(split)) = (hook_cover, panels, split) {
+            split_screen::extract_split_cover_frame(
+                &self.config.tools.ffmpeg,
+                (&video, moment.start),
+                (paths[0], 0., true),
+                Some(paths[1]),
+                &split.config,
+                None,
+                dest,
+                cancel,
+            )
+            .await?;
+        }
+        let require_facecam =
+            facecam_layout.is_none() && split.is_none() && portrait && options.facecam && !two;
         let faces = self.faces.clone();
         let src = video.clone();
         let (start, end) = (moment.start, moment.end);
         let reframe = options.reframe;
+        let split_inactive = split.is_none();
         let (facebox, centers, segments) = tokio::task::spawn_blocking(move || {
             let facebox = if require_facecam {
                 faces
@@ -532,9 +702,11 @@ impl Pipeline {
             } else {
                 None
             };
-            let segments = if !two
+            let segments = if facecam_layout.is_none()
+                && !two
                 && facebox.is_none()
                 && !landscape
+                && split_inactive
                 && reframe == ReframeMode::FaceTracking
             {
                 faces
@@ -547,7 +719,37 @@ impl Pipeline {
         })
         .await?;
         let reframe_graph = |subtitle| {
-            if two {
+            if let Some(layout) = facecam_layout {
+                let (graph, base) = manual_facecam_graph(layout, w, h, subtitle);
+                (graph, base, None)
+            } else if let Some(split) = split.filter(|_| panels.is_some()) {
+                let (top_h, center_h, bottom_h) =
+                    split_screen::three_panel_dims(split.config.top_pct, split.config.bottom_pct);
+                let (top_fit, center_fit, bottom_fit) = split.config.three_panel_fits();
+                let (graph, base) = add_subtitles(
+                    split_screen::three_panel_graph(
+                        top_h, center_h, bottom_h, top_fit, center_fit, bottom_fit,
+                    ),
+                    "[stacked]",
+                    subtitle,
+                );
+                (graph, base, None)
+            } else if let (Some(split), Some(layout)) = (split, layout) {
+                let graph = vec![
+                    "[0:v:0]setpts=PTS-STARTPTS,fps=30[src]".into(),
+                    split_screen::fit_panel_filter(
+                        "[src]",
+                        layout.primary_w,
+                        layout.primary_h,
+                        split.config.primary_fit,
+                        "[primary]",
+                    ),
+                    "[1:v:0]setpts=PTS-STARTPTS[secondary]".into(),
+                    split_screen::stack_panels(layout),
+                ];
+                let (graph, base) = add_subtitles(graph, "[stacked]", subtitle);
+                (graph, base, None)
+            } else if two {
                 let (left, right) = centers.unwrap_or((0.25, 0.75));
                 let (graph, base) = two_speaker_graph(left, right, subtitle);
                 (graph, base, None)
@@ -568,7 +770,7 @@ impl Pipeline {
                 (vec![format!("[0:v]{vf}[base]")], "[base]".into(), Some(vf))
             }
         };
-        if let Some(dest) = hook_cover {
+        if let Some(dest) = hook_cover.filter(|_| split.is_none()) {
             let (graph, base, simple) = reframe_graph(None);
             let complex = graph.join(";");
             let filter_args = match simple.as_deref() {
@@ -594,29 +796,35 @@ impl Pipeline {
             check_cancel(cancel)?;
         }
         let (graph, base, simple) = reframe_graph(subtitle.as_deref());
-        let loudnorm = if options.normalize_audio {
-            !tools::run(
-                Command::new(&self.config.tools.ffprobe)
-                    .args([
-                        "-v",
-                        "error",
-                        "-select_streams",
-                        "a:0",
-                        "-show_entries",
-                        "stream=index",
-                        "-of",
-                        "csv=p=0",
-                    ])
-                    .arg(&video),
-                Duration::from_secs(20),
-                cancel,
-            )
-            .await?
-            .stdout
-            .is_empty()
-        } else {
-            false
-        };
+        let has_audio =
+            if options.normalize_audio || broll.as_ref().is_some_and(|(_, vol)| *vol > 0.001) {
+                !tools::run(
+                    Command::new(&self.config.tools.ffprobe)
+                        .args([
+                            "-v",
+                            "error",
+                            "-select_streams",
+                            "a:0",
+                            "-show_entries",
+                            "stream=index",
+                            "-of",
+                            "csv=p=0",
+                        ])
+                        .arg(&video),
+                    Duration::from_secs(20),
+                    cancel,
+                )
+                .await?
+                .stdout
+                .is_empty()
+            } else {
+                false
+            };
+        let loudnorm = options.normalize_audio && has_audio;
+        let mix_vol = broll
+            .as_ref()
+            .map(|(_, vol)| *vol)
+            .filter(|vol| has_audio && *vol > 0.001);
         let mut layers = Vec::new();
         let mut wm_args = Vec::new();
         for (wm, path) in options.watermarks.iter().take(WATERMARK_MAX_PER_JOB) {
@@ -624,6 +832,27 @@ impl Pipeline {
             wm_args.extend(self.watermark_input(wm, &path, duration, cancel).await?);
             layers.push(wm.clone());
         }
+        let src_wm = if let Some((sw, path)) = options.source_watermark.as_ref() {
+            let path = path.canonicalize().unwrap_or_else(|_| path.clone());
+            if path.is_file() {
+                wm_args.extend([
+                    std::ffi::OsString::from("-loop"),
+                    std::ffi::OsString::from("1"),
+                    std::ffi::OsString::from("-framerate"),
+                    std::ffi::OsString::from("30"),
+                    std::ffi::OsString::from("-t"),
+                    std::ffi::OsString::from(format!("{duration:.3}")),
+                    std::ffi::OsString::from("-i"),
+                    path.into_os_string(),
+                ]);
+                Some(sw.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let has_overlays = !layers.is_empty() || src_wm.is_some();
         let tmp = tempfile::Builder::new()
             .prefix(".clip-")
             .suffix(".mp4")
@@ -639,17 +868,53 @@ impl Pipeline {
                     "-i",
                 ])
                 .arg(&video);
-            if with_marks {
-                cmd.arg("-xerror");
-                let (chain, label) = with_watermarks(graph.clone(), &base, w, &layers);
-                cmd.args(&wm_args)
-                    .args(["-filter_complex", &chain.join(";"), "-map", &label]);
-            } else if let Some(vf) = &simple {
+            if let Some(paths) = panels {
+                for path in paths {
+                    cmd.args(["-loop", "1", "-framerate", "30", "-i"]).arg(path);
+                }
+            }
+            if let Some((path, _)) = &broll {
+                cmd.arg("-i").arg(path);
+            }
+            let (mut chain, label) = if with_marks {
+                cmd.arg("-xerror").args(&wm_args);
+                let first_wm_idx = if panels.is_some() {
+                    3
+                } else if broll.is_some() {
+                    2
+                } else {
+                    1
+                };
+                let (mut g, mut lbl) =
+                    with_watermarks(graph.clone(), &base, w, &layers, first_wm_idx);
+                if let Some(sw) = src_wm.as_ref() {
+                    (g, lbl) = with_source_watermark(g, &lbl, sw, first_wm_idx + layers.len());
+                }
+                (g, lbl)
+            } else {
+                (graph.clone(), base.clone())
+            };
+            if let Some(vol) = mix_vol {
+                let norm = if loudnorm {
+                    ",loudnorm=I=-14:TP=-1.5:LRA=11,aresample=44100,aformat=channel_layouts=stereo"
+                } else {
+                    ""
+                };
+                chain.push(format!("[0:a:0]aformat=sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS,volume=1.0[a0];[1:a:0]aformat=sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS,volume={vol:.6}[a1];[a0][a1]amix=inputs=2:duration=first:dropout_transition=0:normalize=0{norm}[mixed]"));
+            }
+            if let Some(vf) = simple.as_ref().filter(|_| !with_marks) {
                 cmd.args(["-vf", vf, "-map", "0:v:0"]);
             } else {
-                cmd.args(["-filter_complex", &graph.join(";"), "-map", &base]);
+                cmd.args(["-filter_complex", &chain.join(";"), "-map", &label]);
             }
-            cmd.args(["-map", "0:a:0?"]);
+            cmd.args([
+                "-map",
+                if mix_vol.is_some() {
+                    "[mixed]"
+                } else {
+                    "0:a:0?"
+                },
+            ]);
             tools::video_encoder(&mut cmd, &self.config.video_encoder, "23");
             cmd.args([
                 "-c:a",
@@ -657,7 +922,7 @@ impl Pipeline {
                 "-b:a",
                 if loudnorm { "160k" } else { "128k" },
             ]);
-            if loudnorm {
+            if loudnorm && mix_vol.is_none() {
                 cmd.args(["-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-ar", "44100"]);
             }
             // Also bound the output: some image demuxers loop forever on a corrupt
@@ -674,14 +939,9 @@ impl Pipeline {
             .arg(tmp.path());
             cmd
         };
-        let run = tools::run(
-            &mut build(!layers.is_empty()),
-            self.config.render_timeout,
-            cancel,
-        )
-        .await;
+        let run = tools::run(&mut build(has_overlays), self.config.render_timeout, cancel).await;
         if let Err(e) = run {
-            if layers.is_empty() || cancel.is_cancelled() {
+            if !has_overlays || cancel.is_cancelled() {
                 return Err(e);
             }
             tools::run(&mut build(false), self.config.render_timeout, cancel)
@@ -765,8 +1025,8 @@ impl Pipeline {
 const NO_LIVE_CHAT_LONG_VIDEO_ERROR: &str = "Live chat dan heatmap YouTube tidak tersedia. Transkripsi audio penuh dibatasi 20 menit; batasi durasi sumber atau pilih rentang secara manual.";
 const NO_STT_CUES_ERROR: &str = "Transkripsi audio tidak menemukan dialog yang bisa digunakan.";
 const NO_SUBTITLE_ERROR: &str = "Subtitle YouTube tidak tersedia untuk video ini.";
-const SECTION_FORMAT:&str="bv*[ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[ext=mp4][protocol^=http]+ba[ext=mp4][protocol^=http]/b[ext=mp4][protocol^=http]";
-const FULL_FORMAT: &str = "bv*[ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=mp4]/b[ext=mp4]/b";
+const SECTION_FORMAT: &str = "bv*[height<=1080][vcodec^=avc1][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[height<=1080][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[ext=mp4][protocol^=http]+ba[ext=mp4][protocol^=http]/b[ext=mp4][protocol^=http]";
+const FULL_FORMAT: &str = "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=mp4]/b[ext=mp4]/b";
 fn read_files(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<_> = fs::read_dir(dir)
         .into_iter()
@@ -822,6 +1082,551 @@ fn validate_url(url: &str) -> Result<()> {
 }
 
 impl Pipeline {
+    fn local_primary(
+        &self,
+        source: Option<&PrimaryMediaSource>,
+        url: &str,
+    ) -> Result<Option<PathBuf>> {
+        match source.filter(|s| s.kind != MediaSourceKind::Url) {
+            Some(source) => split_screen::resolve_local_media_path(
+                &self.config.clips_dir,
+                source
+                    .file_path
+                    .as_deref()
+                    .context("missing local primary file path")?,
+            )
+            .map(Some),
+            None => {
+                validate_url(url)?;
+                Ok(None)
+            }
+        }
+    }
+
+    async fn local_cues(
+        &self,
+        path: &Path,
+        info: tools::MediaInfo,
+        bounds: Option<(f64, f64)>,
+        language: &str,
+        dir: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<TranscriptCue>> {
+        if !info.has_audio {
+            return Ok(vec![]);
+        }
+        let (start, end) = bounds.unwrap_or((0., info.duration));
+        let end = end.min(info.duration);
+        if end <= start {
+            return Ok(vec![]);
+        }
+        self.transcriber()?
+            .media(path, Some((start, end)), start, language, dir, cancel)
+            .await
+    }
+
+    async fn prepare_split(
+        &self,
+        config: Option<&SplitScreenConfig>,
+        dir: &Path,
+        vision: bool,
+        require_full_three_panel: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Arc<PreparedSplitScreen>>> {
+        let Some(config) = config.filter(|c| c.is_active()) else {
+            return Ok(None);
+        };
+        if config.three_panel() {
+            if config.clips.len() > 2 || config.clips.iter().any(|c| !c.is_image()) {
+                bail!("three-panel layout requires two images");
+            }
+            if require_full_three_panel && config.clips.len() != 2 {
+                bail!("three-panel layout requires two images");
+            }
+        }
+        let sources = split_screen::prepare_broll_sources(
+            self,
+            config,
+            dir,
+            vision && config.auto_match(),
+            self.llm.as_ref(),
+            cancel,
+        )
+        .await?;
+        let catalog = sources.iter().map(llm::BrollCatalogItem::from).collect();
+        let clips = sources
+            .into_iter()
+            .map(|clip| (clip.id.clone(), clip))
+            .collect();
+        Ok(Some(Arc::new(PreparedSplitScreen {
+            config: config.clone(),
+            catalog,
+            clips,
+        })))
+    }
+
+    fn resolve_three_panel_images(
+        &self,
+        split: &PreparedSplitScreen,
+        overrides: Option<&ThreePanelImages>,
+    ) -> Result<[PathBuf; 2]> {
+        let (default_top_id, default_bottom_id) = split.config.three_panel_default_ids();
+        let resolve_side = |override_src: Option<&ThreePanelImageSource>,
+                            default_id: Option<&str>,
+                            side: &str|
+         -> Result<PathBuf> {
+            if let Some(src) = override_src {
+                let rel = src
+                    .file_path
+                    .as_deref()
+                    .with_context(|| format!("missing three-panel {side} image path"))?;
+                let path = split_screen::resolve_local_media_path(&self.config.clips_dir, rel)?;
+                image::image_dimensions(&path)
+                    .with_context(|| format!("invalid three-panel {side} image file"))?;
+                return Ok(path);
+            }
+            if let Some(id) = default_id {
+                if let Some(clip) = split.clips.get(id) {
+                    return Ok(clip.path.clone());
+                }
+            }
+            bail!("three-panel layout requires {side} image");
+        };
+        let top = resolve_side(
+            overrides.and_then(|o| o.top.as_ref()),
+            default_top_id,
+            "top",
+        )?;
+        let bottom = resolve_side(
+            overrides.and_then(|o| o.bottom.as_ref()),
+            default_bottom_id,
+            "bottom",
+        )?;
+        Ok([top, bottom])
+    }
+
+    async fn split_timeline(
+        &self,
+        split: &PreparedSplitScreen,
+        (start, end): (f64, f64),
+        cues: &[TranscriptCue],
+        manual: Option<&[SplitScreenSegment]>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<SplitScreenSegment>> {
+        if let Some(segments) = manual.filter(|s| !s.is_empty()) {
+            return Ok(llm::normalize_split_timeline(
+                segments.to_vec(),
+                end - start,
+                &split.catalog,
+            ));
+        }
+        if let Some(llm) = self
+            .llm
+            .as_ref()
+            .filter(|_| split.config.auto_match() && !cues.is_empty())
+        {
+            let result = tokio::select! { biased; _ = cancel.cancelled() => bail!("job cancelled"), result = llm.plan_split_screen_timeline(start, end, cues, &split.catalog) => result };
+            if let Some(timeline) = result.filter(|s| !s.is_empty()) {
+                return Ok(timeline);
+            }
+        }
+        Ok(llm::build_sequential_timeline(end - start, &split.catalog))
+    }
+
+    pub(crate) async fn download_broll(
+        &self,
+        url: &str,
+        dir: &Path,
+        prefix: &str,
+        start: Option<f64>,
+        end: Option<f64>,
+        cancel: &CancellationToken,
+    ) -> Result<(PathBuf, bool)> {
+        validate_url(url)?;
+        if start.is_some() || end.is_some() {
+            let start = start.unwrap_or(0.);
+            let end = match end {
+                Some(end) => end,
+                None => self
+                    .video_metadata(url, cancel)
+                    .await
+                    .ok()
+                    .and_then(|meta| number(&meta["duration"]))
+                    .unwrap_or(f64::INFINITY),
+            };
+            if end <= start {
+                bail!("invalid B-roll download range");
+            }
+            if end.is_finite() {
+                if let Ok(path) = self
+                    .section(
+                        url,
+                        dir,
+                        prefix,
+                        (start, end),
+                        Duration::from_secs(600),
+                        cancel,
+                    )
+                    .await
+                {
+                    return Ok((path, true));
+                }
+            }
+        }
+        check_cancel(cancel)?;
+        self.download_source(url, dir, prefix, None, Duration::from_secs(900), cancel)
+            .await
+            .map(|path| (path, false))
+    }
+
+    pub(crate) async fn download_broll_image(
+        &self,
+        url: &str,
+        dir: &Path,
+        prefix: &str,
+        cancel: &CancellationToken,
+    ) -> Result<PathBuf> {
+        validate_url(url)?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()?;
+        let resp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("job cancelled"),
+            r = client.get(url).send() => r.map_err(|e| anyhow!("{}", e.without_url()))?,
+        };
+        if !resp.status().is_success() {
+            bail!("Gagal mengunduh gambar B-roll (HTTP {})", resp.status());
+        }
+        let bytes = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("job cancelled"),
+            b = resp.bytes() => b.map_err(|e| anyhow!("{}", e.without_url()))?,
+        };
+        if bytes.is_empty() || bytes.len() > 15 * 1024 * 1024 {
+            bail!("Ukuran gambar B-roll tidak valid (maksimal 15 MB)");
+        }
+        let ext = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+            "png"
+        } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            "webp"
+        } else {
+            "jpg"
+        };
+        let path = dir.join(format!("{prefix}.{ext}"));
+        fs::write(&path, &bytes)?;
+        Ok(path)
+    }
+
+    pub async fn run_generate_image(
+        &self,
+        request: &GenerateImageRequest,
+        cancel: &CancellationToken,
+    ) -> Result<GenerateImageResult> {
+        check_cancel(cancel)?;
+        let llm = self
+            .llm
+            .as_ref()
+            .ok_or_else(|| anyhow!("LLM belum dikonfigurasi"))?;
+        let normalized = request.out_path.replace('\\', "/");
+        let relative = relative_output(&normalized)?;
+        fs::create_dir_all(&self.config.clips_dir)?;
+        let root = self.config.clips_dir.canonicalize()?;
+        let dest = destination_in(&root, &relative)?;
+        let (mut bytes, mut mime_type) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("job cancelled"),
+            res = llm.generate_image(&request.prompt, request.aspect_ratio.as_deref()) => res?,
+        };
+        let decoded = image::load_from_memory(&bytes).context("Gambar AI tidak dapat dibaca")?;
+        let mut decoded = decoded;
+        if bytes.len() >= 2 * 1024 * 1024 {
+            loop {
+                bytes.clear();
+                if decoded.color().has_alpha() {
+                    decoded.write_to(
+                        &mut std::io::Cursor::new(&mut bytes),
+                        image::ImageFormat::Png,
+                    )?;
+                    mime_type = "image/png".into();
+                } else {
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 86)
+                        .encode_image(&decoded)?;
+                    mime_type = "image/jpeg".into();
+                }
+                if bytes.len() < 2 * 1024 * 1024 {
+                    break;
+                }
+                decoded = decoded.thumbnail(
+                    (decoded.width() * 3 / 4).max(1),
+                    (decoded.height() * 3 / 4).max(1),
+                );
+            }
+        }
+        let width = decoded.width();
+        let height = decoded.height();
+        let ext = if mime_type == "image/png" {
+            ".png"
+        } else if mime_type == "image/webp" {
+            ".webp"
+        } else {
+            ".jpg"
+        };
+        let tmp = tempfile::Builder::new()
+            .suffix(ext)
+            .tempfile_in(dest.parent().unwrap())?;
+        fs::write(tmp.path(), &bytes)?;
+        let size_bytes = bytes.len() as u64;
+        tmp.persist(&dest)?;
+        Ok(GenerateImageResult {
+            file: relative.to_string_lossy().replace('\\', "/"),
+            mime_type,
+            width,
+            height,
+            size_bytes,
+        })
+    }
+
+    pub async fn run_capture_frame(
+        &self,
+        request: &CaptureFrameRequest,
+        cancel: &CancellationToken,
+    ) -> Result<CaptureFrameResult> {
+        check_cancel(cancel)?;
+        if !request.at_sec.is_finite() || request.at_sec < 0. {
+            bail!("Timestamp frame tidak valid");
+        }
+        let normalized = request.out_path.replace('\\', "/");
+        let relative = relative_output(&normalized)?;
+        fs::create_dir_all(&self.config.clips_dir)?;
+        let root = self.config.clips_dir.canonicalize()?;
+        let dest = destination_in(&root, &relative)?;
+        let dir = self.workdir("capture-")?;
+        let (source, offset) = if request.kind == MediaSourceKind::Url {
+            let url = request
+                .url
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| anyhow!("URL video wajib diisi"))?;
+            let off = (request.at_sec - 1.).max(0.);
+            let path = match self
+                .section(
+                    url,
+                    dir.path(),
+                    "capture-src",
+                    (off, request.at_sec + 3.),
+                    Duration::from_secs(120),
+                    cancel,
+                )
+                .await
+            {
+                Ok(p) => (p, off),
+                Err(_) => {
+                    let p = self
+                        .download_source(
+                            url,
+                            dir.path(),
+                            "capture-src",
+                            None,
+                            Duration::from_secs(300),
+                            cancel,
+                        )
+                        .await?;
+                    (p, 0.)
+                }
+            };
+            path
+        } else {
+            let rel = request
+                .file_path
+                .as_deref()
+                .ok_or_else(|| anyhow!("filePath lokal wajib diisi"))?;
+            (
+                split_screen::resolve_local_media_path(&self.config.clips_dir, rel)?,
+                0.,
+            )
+        };
+        let info = tools::probe_media_cancel(&self.config.tools.ffprobe, &source, cancel).await?;
+        let seek = (request.at_sec - offset)
+            .max(0.)
+            .min((info.duration - 1. / info.fps.max(1.)).max(0.));
+        let is_png = dest
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+        let tmp = tempfile::Builder::new()
+            .suffix(if is_png { ".png" } else { ".jpg" })
+            .tempfile_in(dest.parent().unwrap())?;
+        let mut cmd = tools::ffmpeg(&self.config.tools.ffmpeg);
+        cmd.args(["-ss", &format!("{seek:.6}"), "-i"])
+            .arg(&source)
+            .args(["-map", "0:v:0", "-frames:v", "1", "-update", "1"]);
+        if !is_png {
+            cmd.args(["-q:v", "2"]);
+        }
+        tools::run(cmd.arg(tmp.path()), Duration::from_secs(30), cancel).await?;
+        let meta = fs::metadata(tmp.path())?;
+        if meta.len() == 0 {
+            bail!("Gagal mengekstrak frame dari video");
+        }
+        let (width, height) =
+            image::image_dimensions(tmp.path()).context("Frame hasil ekstrak tidak valid")?;
+        let size_bytes = meta.len();
+        tmp.persist(&dest)?;
+        Ok(CaptureFrameResult {
+            file: relative.to_string_lossy().replace('\\', "/"),
+            mime_type: if is_png {
+                "image/png".into()
+            } else {
+                "image/jpeg".into()
+            },
+            width,
+            height,
+            size_bytes,
+        })
+    }
+
+    pub async fn run_find_moment(
+        &self,
+        request: &FindMomentRequest,
+        cancel: &CancellationToken,
+    ) -> Result<FindMomentResult> {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+        check_cancel(cancel)?;
+        let llm = self
+            .llm
+            .as_ref()
+            .ok_or_else(|| anyhow!("LLM belum dikonfigurasi"))?;
+        let prompt = request.prompt.trim();
+        if prompt.is_empty() {
+            bail!("Prompt pencarian momen wajib diisi");
+        }
+        let target = request
+            .target_duration_sec
+            .filter(|v| v.is_finite() && *v >= 2.)
+            .unwrap_or(15.0);
+        let dir = self.workdir("find-moment-")?;
+        let local_path = if request.kind == MediaSourceKind::Url {
+            let url = request
+                .url
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| anyhow!("URL video wajib diisi"))?;
+            validate_url(url)?;
+            // Fast path: try YouTube/platform subtitles first without downloading the video.
+            let meta_dur = self
+                .video_metadata(url, cancel)
+                .await
+                .ok()
+                .and_then(|m| number(&m["duration"]));
+            if let Ok(cues) = self.fetch_cues(url, dir.path(), cancel).await {
+                if !cues.is_empty() {
+                    let total = meta_dur
+                        .filter(|d| *d > 0.)
+                        .or_else(|| cues.last().map(|c| c.end))
+                        .unwrap_or(0.);
+                    if total > 0. {
+                        let res = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => bail!("job cancelled"),
+                            r = llm.find_moment_from_transcript(&cues, prompt, target, total) => r,
+                        };
+                        if let Ok(found) = res {
+                            return Ok(found);
+                        }
+                    }
+                }
+            }
+            check_cancel(cancel)?;
+            self.download_source(
+                url,
+                dir.path(),
+                "moment-src",
+                None,
+                Duration::from_secs(600),
+                cancel,
+            )
+            .await?
+        } else {
+            let rel = request
+                .file_path
+                .as_deref()
+                .ok_or_else(|| anyhow!("filePath lokal wajib diisi"))?;
+            split_screen::resolve_local_media_path(&self.config.clips_dir, rel)?
+        };
+        let info =
+            tools::probe_media_cancel(&self.config.tools.ffprobe, &local_path, cancel).await?;
+        if !info.duration.is_finite() || info.duration <= 0. {
+            bail!("Durasi video tidak valid");
+        }
+        // Try local audio transcription first if available.
+        if info.has_audio && self.transcriber().is_ok() {
+            if let Ok(cues) = self
+                .local_cues(
+                    &local_path,
+                    info,
+                    Some((0., info.duration.min(1800.))),
+                    "auto",
+                    dir.path(),
+                    cancel,
+                )
+                .await
+            {
+                if !cues.is_empty() {
+                    let res = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => bail!("job cancelled"),
+                        r = llm.find_moment_from_transcript(&cues, prompt, target, info.duration) => r,
+                    };
+                    if let Ok(found) = res {
+                        return Ok(found);
+                    }
+                }
+            }
+        }
+        check_cancel(cancel)?;
+        // Fallback: sample visual frames across the video and ask the vision model.
+        let sample_count = if info.duration < 10. { 5 } else { 10 };
+        let mut frames = Vec::with_capacity(sample_count);
+        for i in 0..sample_count {
+            check_cancel(cancel)?;
+            let frac = (i as f64 + 0.5) / sample_count as f64;
+            let ts = (info.duration * frac).clamp(0., (info.duration - 0.1).max(0.));
+            if let Ok(out) = tools::run(
+                tools::ffmpeg(&self.config.tools.ffmpeg)
+                    .args(["-ss", &format!("{ts:.3}"), "-i"])
+                    .arg(&local_path)
+                    .args([
+                        "-map",
+                        "0:v:0",
+                        "-vf",
+                        "scale='min(512,iw)':-2",
+                        "-frames:v",
+                        "1",
+                        "-c:v",
+                        "mjpeg",
+                        "-q:v",
+                        "5",
+                        "-f",
+                        "image2pipe",
+                        "pipe:1",
+                    ]),
+                Duration::from_secs(20),
+                cancel,
+            )
+            .await
+            {
+                if !out.stdout.is_empty() {
+                    frames.push((ts, BASE64.encode(&out.stdout)));
+                }
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("job cancelled"),
+            r = llm.find_moment_from_frames(&frames, prompt, target, info.duration) => r,
+        }
+    }
+
     fn ytdlp(&self) -> Command {
         let mut cmd = Command::new(&self.config.tools.ytdlp);
         cmd.arg("--ffmpeg-location").arg(&self.config.tools.ffmpeg);
@@ -1105,10 +1910,31 @@ impl Pipeline {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<PathBuf> {
+        self.download_source_inner(url, dir, prefix, section, false, timeout, cancel)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_source_inner(
+        &self,
+        url: &str,
+        dir: &Path,
+        prefix: &str,
+        section: Option<(f64, f64)>,
+        force_keyframes: bool,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<PathBuf> {
         let mut cmd = self.ytdlp();
         cmd.args([
             "-f",
-            if section.is_some() {
+            if prefix.starts_with("broll_") {
+                if section.is_some() {
+                    "bv*[height<=1080][vcodec^=avc1][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[height<=1080][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/b[height<=1080][ext=mp4][protocol^=http]"
+                } else {
+                    "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b[height<=1080]"
+                }
+            } else if section.is_some() {
                 SECTION_FORMAT
             } else {
                 FULL_FORMAT
@@ -1124,11 +1950,14 @@ impl Pipeline {
             "10M",
         ]);
         if let Some((s, e)) = section {
-            cmd.args([
-                "--download-sections",
-                &format!("*{s:.3}-{e:.3}"),
-                "--force-keyframes-at-cuts",
-            ]);
+            cmd.args(["--download-sections", &format!("*{s:.3}-{e:.3}")]);
+            if force_keyframes {
+                cmd.args([
+                    "--force-keyframes-at-cuts",
+                    "--downloader-args",
+                    "ffmpeg_o:-preset veryfast",
+                ]);
+            }
         }
         cmd.arg("-o")
             .arg(dir.join(format!("{prefix}.%(ext)s")))
@@ -1149,6 +1978,56 @@ impl Pipeline {
         }
         Ok(path)
     }
+    async fn fetch_source_metadata(
+        &self,
+        url: &str,
+        cancel: &CancellationToken,
+    ) -> Option<serde_json::Value> {
+        let mut cmd = self.ytdlp();
+        cmd.args([
+            "--dump-single-json",
+            "--no-playlist",
+            "--skip-download",
+            "--no-warnings",
+            "--",
+            url,
+        ]);
+        let output = tools::run(&mut cmd, Duration::from_secs(15), cancel)
+            .await
+            .ok()?;
+        serde_json::from_slice(&output.stdout).ok()
+    }
+
+    async fn prepare_source_watermark(
+        &self,
+        job: &JobData,
+        work_dir: &Path,
+        cancel: &CancellationToken,
+    ) -> Option<(SourceWatermark, PathBuf)> {
+        let sw = job.source_watermark.as_ref()?;
+        let needs_meta = sw.format != SourceWatermarkFormat::Custom
+            && sw.resolved_text.is_none()
+            && (job.url.starts_with("http://") || job.url.starts_with("https://"));
+        let meta = if needs_meta {
+            self.fetch_source_metadata(&job.url, cancel).await
+        } else {
+            None
+        };
+        let label = source_watermark::resolve_display_text(sw, meta.as_ref(), &job.url)?;
+        let platform = source_watermark::resolve_platform(sw, meta.as_ref(), &job.url);
+        let (out_w, out_h) = job.aspect_ratio.output_size();
+        let png_path = work_dir.join("source_watermark.png");
+        match source_watermark::render_source_watermark_png(
+            sw, &label, platform, out_w, out_h, &png_path,
+        ) {
+            Ok(_) => Some((sw.clone(), png_path)),
+            Err(err) => {
+                eprintln!("warning: gagal merender source watermark PNG: {err}");
+                None
+            }
+        }
+    }
+
     async fn section(
         &self,
         url: &str,
@@ -1158,9 +2037,21 @@ impl Pipeline {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<PathBuf> {
-        for attempt in [1, 2] {
+        // Stream-copy sections first: --force-keyframes-at-cuts re-encodes the entire clip on CPU
+        // before render_clip encodes it again. Fall back to forced keyframes only if A/V starts desynced.
+        let mut force_keyframes = false;
+        let mut retried_403 = false;
+        loop {
             let result = self
-                .download_source(url, dir, prefix, Some(window), timeout, cancel)
+                .download_source_inner(
+                    url,
+                    dir,
+                    prefix,
+                    Some(window),
+                    force_keyframes,
+                    timeout,
+                    cancel,
+                )
                 .await;
             match result {
                 Ok(p) => return Ok(p),
@@ -1171,13 +2062,19 @@ impl Pipeline {
                     {
                         let _ = fs::remove_file(file);
                     }
-                    if attempt != 1 || !e.to_string().contains("403") {
-                        return Err(e);
+                    let msg = e.to_string();
+                    if !force_keyframes && msg.contains("section A/V tidak sinkron") {
+                        force_keyframes = true;
+                        continue;
                     }
+                    if !retried_403 && msg.contains("403") {
+                        retried_403 = true;
+                        continue;
+                    }
+                    return Err(e);
                 }
             }
         }
-        unreachable!()
     }
     async fn select(
         &self,
@@ -1185,12 +2082,13 @@ impl Pipeline {
         params: &JobParams,
         desc: Option<&str>,
         all: bool,
+        excluded: &[SourceWindow],
         cancel: &CancellationToken,
     ) -> Result<Vec<Moment>> {
         let client = self.llm.as_ref().ok_or_else(|| {
             anyhow!("LLM tidak dikonfigurasi: set LLM_BASE_URL, LLM_API_KEY, LLM_MODEL di worker.")
         })?;
-        tokio::select! {biased;_=cancel.cancelled()=>bail!("job cancelled"),r=client.select_moments(cues,params,desc,all)=>r}
+        tokio::select! {biased;_=cancel.cancelled()=>bail!("job cancelled"),r=client.select_moments_excluding(cues,params,desc,all,excluded)=>r}
     }
     pub async fn run_preview(
         &self,
@@ -1210,11 +2108,26 @@ impl Pipeline {
         F: FnMut(JobProgress) -> Fut,
         Fut: Future<Output = ()>,
     {
-        validate_url(&request.url)?;
+        let local = self.local_primary(request.primary_source.as_ref(), &request.url)?;
         let dir = self.workdir("preview-")?;
-        let mut cues = self
-            .optional_cues(request.transcript_source, &request.url, dir.path(), cancel)
-            .await?;
+        let mut cues = if let Some(path) = &local {
+            let info = tools::probe_media_cancel(&self.config.tools.ffprobe, path, cancel).await?;
+            self.local_cues(
+                path,
+                info,
+                request.max_source_sec.map(|limit| (0., f64::from(limit))),
+                &request.caption_language,
+                dir.path(),
+                cancel,
+            )
+            .await?
+        } else {
+            self.optional_cues(request.transcript_source, &request.url, dir.path(), cancel)
+                .await?
+        };
+        if local.is_some() && cues.is_empty() {
+            bail!(NO_STT_CUES_ERROR);
+        }
         if cues.is_empty() {
             cues = self
                 .auto_stt(
@@ -1233,7 +2146,11 @@ impl Pipeline {
             progress(JobProgress {
                 stage: "transcribe".into(),
                 percent: 100.,
-                message: format!("{} cue dari subtitle", cues.len()),
+                message: format!(
+                    "{} cue dari {}",
+                    cues.len(),
+                    if local.is_some() { "audio" } else { "subtitle" }
+                ),
                 clip: None,
             })
             .await;
@@ -1245,9 +2162,39 @@ impl Pipeline {
                 &request.params,
                 request.description.as_deref(),
                 true,
+                &[],
                 cancel,
             )
             .await?;
+        let preview_split = request
+            .split_screen
+            .as_ref()
+            .filter(|config| !config.three_panel());
+        let split = self
+            .prepare_split(preview_split, dir.path(), true, true, cancel)
+            .await?;
+        let broll_summaries = split.as_ref().map(|split| {
+            split
+                .catalog
+                .iter()
+                .filter_map(|clip| Some((clip.id.clone(), clip.description.clone()?)))
+                .collect()
+        });
+        let mut planned = Vec::with_capacity(candidates.len());
+        for moment in candidates {
+            let split_timeline = if let Some(split) = &split {
+                Some(
+                    self.split_timeline(split, (moment.start, moment.end), &cues, None, cancel)
+                        .await?,
+                )
+            } else {
+                None
+            };
+            planned.push(PreviewCandidate {
+                moment,
+                split_timeline,
+            });
+        }
         let cues = cues
             .into_iter()
             .map(|c| TranscriptCue {
@@ -1257,14 +2204,18 @@ impl Pipeline {
                 ..c
             })
             .collect();
-        Ok(PreviewResult { candidates, cues })
+        Ok(PreviewResult {
+            candidates: planned,
+            cues,
+            broll_summaries,
+        })
     }
     pub async fn run_frame(
         &self,
         request: &FrameRequest,
         cancel: &CancellationToken,
     ) -> Result<FrameResult> {
-        validate_url(&request.url)?;
+        let local = self.local_primary(request.primary_source.as_ref(), &request.url)?;
         if !request.at_sec.is_finite() || request.at_sec < 0. {
             bail!("invalid_frame_payload");
         }
@@ -1275,9 +2226,16 @@ impl Pipeline {
         let dest = destination_in(&root, &relative)?;
         clean_frames(&root.join(".frames"));
         let dir = self.workdir("frame-")?;
-        let offset = (request.at_sec - 1.).max(0.);
-        let source = self
-            .section(
+        let (width, height) = request.aspect_ratio.output_size();
+        let offset = if local.is_some() {
+            0.
+        } else {
+            (request.at_sec - 1.).max(0.)
+        };
+        let source = if let Some(path) = local {
+            path
+        } else {
+            self.section(
                 &request.url,
                 dir.path(),
                 "frame-source",
@@ -1285,7 +2243,92 @@ impl Pipeline {
                 Duration::from_secs(100),
                 cancel,
             )
-            .await?;
+            .await?
+        };
+        let tmp = tempfile::Builder::new()
+            .suffix(".jpg")
+            .tempfile_in(dest.parent().unwrap())?;
+        let info = tools::probe_media_cancel(&self.config.tools.ffprobe, &source, cancel).await?;
+        let seek = (request.at_sec - offset).min((info.duration - 1. / info.fps).max(0.));
+        if request.aspect_ratio == AspectRatio::Portrait {
+            // A frame payload has no storyboard; only the first B-roll source is needed.
+            let mut frame_split = request.split_screen.clone();
+            if let Some(config) = &mut frame_split {
+                if !config.three_panel() {
+                    config.clips.truncate(1);
+                }
+            }
+            if let Some(split) = self
+                .prepare_split(frame_split.as_ref(), dir.path(), false, true, cancel)
+                .await?
+            {
+                let (top_panel, bottom_panel) = if split.config.three_panel() {
+                    let [top, bottom] = self.resolve_three_panel_images(&split, None)?;
+                    (top, Some(bottom))
+                } else {
+                    let first = split
+                        .clips
+                        .get(&split.catalog[0].id)
+                        .context("missing B-roll source")?;
+                    (first.path.clone(), None)
+                };
+                let first_is_image = if split.config.three_panel() {
+                    true
+                } else {
+                    split
+                        .clips
+                        .get(&split.catalog[0].id)
+                        .is_some_and(|c| c.is_image)
+                };
+                let layout = split_screen::split_panel_dims_for(&split.config);
+                let subtitle = if request.captions {
+                    let style = subtitles::with_split_seam(
+                        request.caption_style.as_ref(),
+                        (!split.config.three_panel()).then_some(layout.seam_y_frac),
+                    );
+                    let path = dir.path().join("caption.ass");
+                    let cues = [TranscriptCue {
+                        start: 0.,
+                        end: 2.,
+                        text: request.caption_sample.clone(),
+                        words: vec![],
+                    }];
+                    fs::write(
+                        &path,
+                        subtitles::ass_text(&cues, width, height, false, style.as_ref()),
+                    )?;
+                    let mut filter = format!("subtitles={}", escape_filter_option(&path));
+                    if let Some(fonts) = &self.config.font_dir {
+                        filter.push_str(&format!(":fontsdir={}", escape_filter_option(fonts)));
+                    }
+                    Some(filter)
+                } else {
+                    None
+                };
+                split_screen::extract_split_cover_frame(
+                    &self.config.tools.ffmpeg,
+                    (&source, seek),
+                    (&top_panel, 0., first_is_image),
+                    bottom_panel.as_deref(),
+                    &split.config,
+                    subtitle.as_deref(),
+                    tmp.path(),
+                    cancel,
+                )
+                .await?;
+                if fs::metadata(tmp.path())?.len() == 0 {
+                    bail!("frame_render_failed");
+                }
+                tmp.persist(dest)?;
+                return Ok(FrameResult {
+                    file: relative.to_string_lossy().replace('\\', "/"),
+                    width,
+                    height,
+                    at_sec: request.at_sec,
+                });
+            }
+        }
+        let start = (seek - 1.).max(0.);
         let opts = RenderOptions {
             reframe: request.reframe,
             two_speakers: request.two_speakers,
@@ -1298,8 +2341,8 @@ impl Pipeline {
         };
         let cues = if request.captions {
             vec![TranscriptCue {
-                start: offset,
-                end: offset + 2.,
+                start: offset + start,
+                end: offset + start + 2.,
                 text: request.caption_sample.clone(),
                 words: vec![],
             }]
@@ -1307,20 +2350,17 @@ impl Pipeline {
             vec![]
         };
         let moment = Moment {
-            start: 0.,
-            end: 2.,
+            start,
+            end: (start + 2.).min(info.duration),
             title: "frame".into(),
             ..Default::default()
         };
         let rendered = dir.path().join("render.mp4");
         self.render_one(&source, &moment, &cues, &rendered, &opts, cancel)
             .await?;
-        let tmp = tempfile::Builder::new()
-            .suffix(".jpg")
-            .tempfile_in(dest.parent().unwrap())?;
         tools::run(
             tools::ffmpeg(&self.config.tools.ffmpeg)
-                .args(["-ss", "1.000", "-i"])
+                .args(["-ss", &format!("{:.6}", seek - start), "-i"])
                 .arg(&rendered)
                 .args(["-frames:v", "1", "-q:v", "3"])
                 .arg(tmp.path()),
@@ -1332,7 +2372,6 @@ impl Pipeline {
             bail!("frame_render_failed");
         }
         tmp.persist(dest)?;
-        let (width, height) = request.aspect_ratio.output_size();
         Ok(FrameResult {
             file: relative.to_string_lossy().replace('\\', "/"),
             width,
@@ -1346,8 +2385,23 @@ impl Pipeline {
         moment: &Moment,
         clip: &Path,
         pre_reframed_cover: Option<&Path>,
+        template: HookTemplate,
         cancel: &CancellationToken,
     ) -> Result<()> {
+        let mut sidecar = clip.as_os_str().to_os_string();
+        sidecar.push(".hook.png");
+        let sidecar = PathBuf::from(sidecar);
+        // Retries can replace a clip without generating a new hook poster.
+        match fs::remove_file(&sidecar) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        // A requested cover path also indicates that the job has hooks enabled.
+        // The file itself may be missing if reframed cover extraction failed.
+        let Some(pre_reframed_cover) = pre_reframed_cover else {
+            return Ok(());
+        };
         let Some(text) = moment
             .hook_text
             .as_deref()
@@ -1357,14 +2411,15 @@ impl Pipeline {
         else {
             return Ok(());
         };
-        let dir = self.workdir("hook-")?;
-        let thumb = dir.path().join("hook.png");
+        let parent = clip.parent().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix(".hook-")
+            .tempdir_in(parent)?;
         let meta = tools::probe_media_cancel(&self.config.tools.ffprobe, clip, cancel).await?;
-        let pre_reframed_cover = pre_reframed_cover.filter(|&path| {
-            image::image_dimensions(path).is_ok_and(|dims| dims == (meta.width, meta.height))
-        });
-        let (cover, needs_focus) = if let Some(path) = pre_reframed_cover {
-            (path.to_owned(), false)
+        let (cover, needs_focus) = if image::image_dimensions(pre_reframed_cover)
+            .is_ok_and(|dims| dims == (meta.width, meta.height))
+        {
+            (pre_reframed_cover.to_owned(), false)
         } else {
             let cover = dir.path().join("cover.png");
             hook_thumbnail::cover_frame(
@@ -1381,34 +2436,38 @@ impl Pipeline {
         let faces = self.faces.clone();
         let fonts = self.config.font_dir.clone().unwrap_or_default();
         let text = text.to_owned();
-        let thumb2 = thumb.clone();
-        // The tempdir stays alive until the blocking task finishes.
-        let _dir = tokio::task::spawn_blocking(move || {
+        // Move the temporary directory into the blocking task so it lives through rendering.
+        let (thumb, _dir) = tokio::task::spawn_blocking(move || {
+            let thumb = dir.path().join("hook.png");
             let focus = if needs_focus {
                 faces.detect_cover_face_focus(&cover)
             } else {
                 None
             };
-            hook_thumbnail::render_hook_thumbnail(
+            hook_thumbnail::render_hook_thumbnail_with_template(
                 &cover,
                 &text,
                 meta.width,
                 meta.height,
                 focus,
                 fonts,
-                &thumb2,
+                template,
+                &thumb,
             )?;
-            Ok::<_, anyhow::Error>(dir)
+            Ok::<_, anyhow::Error>((thumb, dir))
         })
         .await??;
+        check_cancel(cancel)?;
+        // Publish the complete PNG atomically, independent of the optional intro.
+        fs::rename(&thumb, &sidecar)?;
         let tmp = tempfile::Builder::new()
             .prefix(".intro-")
             .suffix(".mp4")
-            .tempfile_in(clip.parent().unwrap())?;
+            .tempfile_in(parent)?;
         hook_thumbnail::intro(
             &self.config.tools.ffmpeg,
             clip,
-            &thumb,
+            &sidecar,
             tmp.path(),
             meta,
             &self.config.video_encoder,
@@ -1429,7 +2488,17 @@ impl Pipeline {
         Fut: Future<Output = ()>,
     {
         check_cancel(cancel)?;
-        validate_url(&job.url)?;
+        let local = self.local_primary(job.primary_source.as_ref(), &job.url)?;
+        let local_info = if let Some(path) = &local {
+            Some(tools::probe_media_cancel(&self.config.tools.ffprobe, path, cancel).await?)
+        } else {
+            None
+        };
+        let split_config = job.split_screen.as_ref().filter(|config| {
+            job.facecam_layout.is_none()
+                && job.aspect_ratio == AspectRatio::Portrait
+                && config.is_active()
+        });
         if job.job_id.is_empty()
             || job.job_id.len() > 64
             || !job
@@ -1449,12 +2518,18 @@ impl Pipeline {
             bail!("Ruang disk tinggal {free:.1} GB, minimal {minimum:.0} GB. Hapus clip lama lalu jalankan ulang job.");
         }
         let manual = job.mode == JobMode::Manual;
+        let exact_range = job.hook_text_override.is_some() || job.facecam_layout.is_some();
         let mut valid_ranges: Vec<_> = job
             .ranges
             .iter()
-            .filter(|r| r.start >= 0. && usable_duration(r.end - r.start))
+            .enumerate()
+            .filter(|(_, r)| {
+                r.start >= 0.
+                    && usable_duration(r.end - r.start)
+                    && local_info.is_none_or(|info| r.start < info.duration)
+            })
             .collect();
-        valid_ranges.sort_by(|a, b| a.start.total_cmp(&b.start));
+        valid_ranges.sort_by(|a, b| a.1.start.total_cmp(&b.1.start));
         if manual && valid_ranges.is_empty() {
             bail!("mode manual butuh minimal satu range");
         }
@@ -1467,11 +2542,19 @@ impl Pipeline {
         let dir = self.workdir("clip-")?;
         let limit = (!manual).then_some(job.max_source_sec).flatten();
         let timeout = Duration::from_secs(1800);
-        let mut full = None;
-        if job.transcript_source == TranscriptSource::LiveChatStt {
+        let local_job = local.is_some();
+        let mut full = local;
+        let needs_transcript = !manual
+            || job.hook_text_override.is_none()
+            || job.captions
+            || split_config.is_some_and(SplitScreenConfig::auto_match);
+        if !local_job && needs_transcript && job.transcript_source == TranscriptSource::LiveChatStt
+        {
             self.transcriber()?;
         }
-        let message = if manual {
+        let message = if local_job {
+            "menyiapkan file video lokal".into()
+        } else if manual {
             format!("mengunduh subtitle untuk {} rentang", valid_ranges.len())
         } else if let Some(n) = limit {
             format!("mengunduh 0-{n} detik")
@@ -1479,7 +2562,7 @@ impl Pipeline {
             "mengunduh video".into()
         };
         on_progress(stage("download", 0., message, None)).await;
-        if !manual {
+        if !manual && !local_job {
             if let Some(limit) = limit {
                 full = self
                     .section(
@@ -1500,9 +2583,19 @@ impl Pipeline {
                 );
             }
         }
-        let mut cues = self
-            .optional_cues(job.transcript_source, &job.url, dir.path(), cancel)
-            .await?;
+        let mut cues = if local_job || !needs_transcript {
+            vec![]
+        } else if manual && !job.captions && split_config.is_some() {
+            if split_config.is_some_and(SplitScreenConfig::auto_match) {
+                self.optional_cues(TranscriptSource::Auto, &job.url, dir.path(), cancel)
+                    .await?
+            } else {
+                vec![]
+            }
+        } else {
+            self.optional_cues(job.transcript_source, &job.url, dir.path(), cancel)
+                .await?
+        };
         on_progress(stage(
             "download",
             100.,
@@ -1516,12 +2609,52 @@ impl Pipeline {
         ))
         .await;
         check_cancel(cancel)?;
-        let manual_stt = if cues.is_empty() && manual {
-            Some(self.transcriber()?)
-        } else {
-            None
-        };
-        if cues.is_empty() && !manual {
+        let needs_split_cues = split_config.is_some_and(SplitScreenConfig::auto_match)
+            && valid_ranges
+                .iter()
+                .any(|(_, range)| range.split_timeline.as_ref().is_none_or(Vec::is_empty));
+        let requires_manual_stt =
+            job.captions || (split_config.is_none() && job.hook_text_override.is_none());
+        let manual_stt =
+            if cues.is_empty() && manual && !local_job && (requires_manual_stt || needs_split_cues)
+            {
+                if requires_manual_stt {
+                    Some(self.transcriber()?)
+                } else {
+                    self.transcriber().ok()
+                }
+            } else {
+                None
+            };
+        if let Some(info) = local_info.filter(|_| !manual) {
+            on_progress(stage(
+                "transcribe",
+                0.,
+                "mentranskrip video lokal...".into(),
+                None,
+            ))
+            .await;
+            cues = self
+                .local_cues(
+                    full.as_ref().context("missing primary source")?,
+                    info,
+                    limit.map(|limit| (0., f64::from(limit))),
+                    &job.caption_language,
+                    dir.path(),
+                    cancel,
+                )
+                .await?;
+            if cues.is_empty() {
+                bail!(NO_STT_CUES_ERROR);
+            }
+            on_progress(stage(
+                "transcribe",
+                100.,
+                format!("{} cue dari audio", cues.len()),
+                None,
+            ))
+            .await;
+        } else if cues.is_empty() && !manual {
             cues = self
                 .auto_stt(
                     job.transcript_source,
@@ -1549,10 +2682,20 @@ impl Pipeline {
         on_progress(stage("select", 0., "memilih momen".into(), None)).await;
         let moments = if manual {
             valid_ranges
-                .into_iter()
-                .map(|r| Moment {
-                    start: llm::round_time(r.start),
-                    end: llm::round_time(r.end),
+                .iter()
+                .map(|(_, r)| Moment {
+                    start: if local_job || exact_range {
+                        r.start
+                    } else {
+                        llm::round_time(r.start)
+                    },
+                    end: if let Some(info) = local_info {
+                        r.end.min(info.duration)
+                    } else if exact_range {
+                        r.end
+                    } else {
+                        llm::round_time(r.end)
+                    },
                     title: r
                         .title
                         .as_deref()
@@ -1567,7 +2710,10 @@ impl Pipeline {
                         .filter(|s| !s.is_empty())
                         .map(|s| cut(s, 200))
                         .unwrap_or_else(|| "manual".into()),
-                    hook_text: r.hook_text.clone(),
+                    hook_text: job
+                        .hook_text_override
+                        .clone()
+                        .or_else(|| r.hook_text.clone()),
                     viral_score: None,
                 })
                 .collect()
@@ -1577,6 +2723,7 @@ impl Pipeline {
                 &job.params,
                 job.description.as_deref(),
                 false,
+                &job.excluded_moments,
                 cancel,
             )
             .await?
@@ -1603,12 +2750,38 @@ impl Pipeline {
         } else {
             &job.watermarks
         };
+        let prepared_split = self
+            .prepare_split(
+                split_config,
+                dir.path(),
+                !manual || needs_split_cues,
+                !manual,
+                cancel,
+            )
+            .await?;
+        let per_moment_panels =
+            if let Some(split) = prepared_split.as_deref().filter(|s| s.config.three_panel()) {
+                let mut resolved = Vec::with_capacity(moments.len());
+                for i in 0..moments.len() {
+                    let overrides = if manual {
+                        valid_ranges[i].1.panel_images.as_ref()
+                    } else {
+                        None
+                    };
+                    resolved.push(self.resolve_three_panel_images(split, overrides)?);
+                }
+                Some(resolved)
+            } else {
+                None
+            };
+        let prepared_source_wm = self.prepare_source_watermark(job, dir.path(), cancel).await;
         let mut opts = RenderOptions {
             reframe: job.reframe,
             aspect_ratio: job.aspect_ratio,
             captions: job.captions,
             two_speakers: job.two_speakers,
             facecam: job.facecam,
+            facecam_layout: job.facecam_layout,
             caption_style: job.caption_style.clone(),
             normalize_audio: job.normalize_audio,
             watermarks: watermarks
@@ -1616,7 +2789,12 @@ impl Pipeline {
                 .take(WATERMARK_MAX_PER_JOB)
                 .filter_map(|w| Some((w.clone(), resolve_asset(&root, &w.file_path)?)))
                 .collect(),
+            source_watermark: prepared_source_wm,
             timeline_offset: 0.,
+            split_screen: prepared_split,
+            split_timeline: None,
+            panel_images: None,
+            exact_range,
         };
         let outro = job
             .outro
@@ -1671,12 +2849,58 @@ impl Pipeline {
                 .ok_or_else(|| anyhow!("sumber video tidak tersedia untuk render"))?;
             let offset = if section.is_some() { moment.start } else { 0. };
             opts.timeline_offset = offset;
+            opts.split_timeline = if manual {
+                valid_ranges[i].1.split_timeline.clone()
+            } else {
+                None
+            };
+            opts.panel_images = per_moment_panels.as_ref().map(|panels| panels[i].clone());
+            let match_needs_cues =
+                needs_split_cues && opts.split_timeline.as_ref().is_none_or(Vec::is_empty);
             let window = Moment {
                 start: moment.start - offset,
                 end: moment.end - offset,
                 ..moment.clone()
             };
-            let range_cues = if let Some(stt) = &manual_stt {
+            let range_cues = if let Some(info) =
+                local_info.filter(|_| manual && (job.captions || match_needs_cues))
+            {
+                on_progress(stage(
+                    "transcribe",
+                    0.,
+                    format!("mentranskrip clip {n}/{total}..."),
+                    None,
+                ))
+                .await;
+                let speech = self
+                    .local_cues(
+                        video,
+                        info,
+                        Some((moment.start, moment.end)),
+                        &job.caption_language,
+                        dir.path(),
+                        cancel,
+                    )
+                    .await;
+                check_cancel(cancel)?;
+                let speech = if job.captions {
+                    speech?
+                } else {
+                    speech.unwrap_or_default()
+                };
+                cues.extend(speech.iter().cloned());
+                on_progress(stage(
+                    "transcribe",
+                    100.,
+                    format!("{} cue dari audio", speech.len()),
+                    None,
+                ))
+                .await;
+                Some(speech)
+            } else if let Some(stt) = manual_stt
+                .as_ref()
+                .filter(|_| requires_manual_stt || match_needs_cues)
+            {
                 on_progress(stage(
                     "transcribe",
                     0.,
@@ -1694,7 +2918,13 @@ impl Pipeline {
                         dir.path(),
                         cancel,
                     )
-                    .await?;
+                    .await;
+                check_cancel(cancel)?;
+                let speech = if job.captions || split_config.is_none() {
+                    speech?
+                } else {
+                    speech.unwrap_or_default()
+                };
                 cues.extend(speech.iter().cloned());
                 on_progress(stage(
                     "transcribe",
@@ -1708,11 +2938,25 @@ impl Pipeline {
                 None
             };
             let active_cues = range_cues.as_deref().unwrap_or(&cues);
-            let file = format!("clip-{n:02}.mp4");
+            let slot = if manual {
+                job.manual_range_slots
+                    .get(valid_ranges[i].0)
+                    .copied()
+                    .unwrap_or(n)
+            } else {
+                n
+            };
+            let file = match job.clip_file_prefix.as_deref() {
+                Some(prefix) if !prefix.is_empty() => format!("{prefix}clip-{slot:02}.mp4"),
+                _ => format!("clip-{slot:02}.mp4"),
+            };
             let clip = outdir.join(&file);
-            let cover_path = job
-                .hook_banner
-                .then(|| dir.path().join(format!("cover-{n:02}.png")));
+            let cover_path = (job.hook_banner
+                && job
+                    .hook_text_override
+                    .as_deref()
+                    .is_none_or(|text| !text.trim().is_empty()))
+            .then(|| dir.path().join(format!("cover-{n:02}.png")));
             if let Some(b) = self
                 .render_window(
                     video,
@@ -1728,13 +2972,23 @@ impl Pipeline {
             {
                 cached = Some(b);
             }
-            if let Some(cover) = cover_path {
-                let _ = self
-                    .add_hook(video, &window, &clip, Some(&cover), cancel)
-                    .await;
-                let _ = fs::remove_file(cover);
-                check_cancel(cancel)?;
+            if let Err(e) = self
+                .add_hook(
+                    video,
+                    &window,
+                    &clip,
+                    cover_path.as_deref(),
+                    job.hook_template,
+                    cancel,
+                )
+                .await
+            {
+                log::warn!("hook intro dilewati karena error: {e:#}");
             }
+            if let Some(cover) = cover_path {
+                let _ = fs::remove_file(cover);
+            }
+            check_cancel(cancel)?;
             if let Some(outro) = &outro {
                 let _ = self.append_outro(&clip, outro, &clip, cancel).await;
                 check_cancel(cancel)?;
@@ -1870,6 +3124,153 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn hook_poster_survives_intro_failure_without_replacing_clip() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("clip-01.mp4");
+        let sidecar = dir.path().join("clip-01.mp4.hook.png");
+        let cover = dir.path().join("cover.png");
+        let ffprobe = dir.path().join("ffprobe");
+        fs::write(&clip, b"original clip").unwrap();
+        fs::write(&sidecar, b"stale poster").unwrap();
+        image::RgbImage::from_pixel(480, 270, image::Rgb([12, 90, 180]))
+            .save(&cover)
+            .unwrap();
+        fs::write(
+            &ffprobe,
+            r#"#!/bin/sh
+printf '%s\n' '{"streams":[{"codec_type":"video","width":480,"height":270,"duration":"2.0"}]}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&ffprobe, fs::Permissions::from_mode(0o755)).unwrap();
+        let pipeline = Pipeline::new(PipelineConfig::new(
+            ToolPaths {
+                ffmpeg: "/usr/bin/false".into(),
+                ffprobe,
+                ytdlp: PathBuf::new(),
+            },
+            dir.path(),
+        ));
+        let moment = Moment {
+            title: "Fallback title".into(),
+            hook_text: Some("  ".into()),
+            end: 2.,
+            ..Default::default()
+        };
+        let cancel = CancellationToken::new();
+        assert!(pipeline
+            .add_hook(
+                &clip,
+                &moment,
+                &clip,
+                Some(&cover),
+                HookTemplate::PaperCut,
+                &cancel
+            )
+            .await
+            .is_err());
+        assert_eq!(fs::read(&clip).unwrap(), b"original clip");
+        assert_eq!(
+            (480, 270),
+            image::open(&sidecar).unwrap().to_rgb8().dimensions()
+        );
+
+        // A retry whose reframed and source cover extraction both fail must not retain it.
+        fs::remove_file(&cover).unwrap();
+        assert!(pipeline
+            .add_hook(
+                &clip,
+                &moment,
+                &clip,
+                Some(&cover),
+                HookTemplate::PaperCut,
+                &cancel
+            )
+            .await
+            .is_err());
+        assert!(!sidecar.exists());
+    }
+
+    #[tokio::test]
+    async fn hook_poster_is_removed_when_disabled_or_missing_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("clip-01.mp4");
+        let sidecar = dir.path().join("clip-01.mp4.hook.png");
+        let cover = dir.path().join("cover.png");
+        let pipeline = Pipeline::new(PipelineConfig::new(
+            ToolPaths {
+                ffmpeg: PathBuf::new(),
+                ffprobe: PathBuf::new(),
+                ytdlp: PathBuf::new(),
+            },
+            dir.path(),
+        ));
+        let title_only = Moment {
+            title: "Disabled hook".into(),
+            ..Default::default()
+        };
+        for (moment, cover_path) in [
+            (&title_only, None),
+            (&Moment::default(), Some(cover.as_path())),
+        ] {
+            fs::write(&sidecar, b"stale poster").unwrap();
+            pipeline
+                .add_hook(
+                    &clip,
+                    moment,
+                    &clip,
+                    cover_path,
+                    HookTemplate::PaperCut,
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert!(!sidecar.exists());
+        }
+    }
+
+    #[test]
+    fn split_subtitles_default_to_the_seam_without_overriding_position() {
+        let cues = [TranscriptCue {
+            start: 0.,
+            end: 2.,
+            text: "example".into(),
+            words: vec![],
+        }];
+        let style = subtitles::with_split_seam(None, Some(0.4));
+        assert!(
+            subtitles::ass_text(&cues, 1080, 1920, false, style.as_ref())
+                .contains(r"\an5\pos(540,768)")
+        );
+        let explicit = CaptionStyle {
+            position_y: Some(0.7),
+            ..Default::default()
+        };
+        let style = subtitles::with_split_seam(Some(&explicit), Some(0.4));
+        assert!(
+            subtitles::ass_text(&cues, 1080, 1920, false, style.as_ref())
+                .contains(r"\an5\pos(540,1344)")
+        );
+    }
+
+    #[test]
+    fn split_watermarks_start_after_both_video_inputs() {
+        let (chain, output) = with_watermarks(
+            vec![],
+            "[stacked]",
+            1080,
+            &[Watermark::default(), Watermark::default()],
+            2,
+        );
+        assert!(chain[0].starts_with("[2:v]"));
+        assert!(chain[2].starts_with("[3:v]"));
+        assert_eq!(output, "[wmout]");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn preview_routes_sources_and_rejects_missing_stt_config() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -1988,8 +3389,13 @@ esac
             y: 0.8,
             ..Default::default()
         };
-        let (graph, label) =
-            with_watermarks(vec!["[0:v]null[base]".into()], "[base]", 1080, &vec![wm; 6]);
+        let (graph, label) = with_watermarks(
+            vec!["[0:v]null[base]".into()],
+            "[base]",
+            1080,
+            &vec![wm; 6],
+            1,
+        );
         assert_eq!(label, "[wmout]");
         assert_eq!(graph.len(), 11);
         assert!(graph[1].contains("[1:v]setpts=PTS-STARTPTS,chromakey=color=0x00FF00"));
@@ -1998,6 +3404,22 @@ esac
         ));
         assert!(graph[10].starts_with("[wmout3][wm4]overlay"));
         assert!(graph[10].contains("main_h*0.8000-overlay_h/2"));
+
+        let sw = SourceWatermark {
+            x: 0.5,
+            y: 0.16,
+            ..Default::default()
+        };
+        let (graph_with_src, src_label) = with_source_watermark(graph, &label, &sw, 1 + 5);
+        assert_eq!(src_label, "[srcwmout]");
+        assert!(graph_with_src
+            .last()
+            .unwrap()
+            .starts_with("[wmout][6:v]overlay="));
+        assert!(graph_with_src
+            .last()
+            .unwrap()
+            .contains("main_h*0.1600-overlay_h/2"));
     }
     #[test]
     fn paths_cannot_traverse_clips_root() {
@@ -2007,5 +3429,81 @@ esac
         );
         assert!(relative_output("../still.jpg").is_err());
         assert!(relative_output("C:/still.jpg").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn section_uses_stream_copy_first_and_retries_with_keyframes_on_av_desync() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("ytdlp.log");
+        let ytdlp = dir.path().join("yt-dlp");
+        let ffprobe = dir.path().join("ffprobe");
+        fs::write(
+            &ytdlp,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> "{}"
+out=''
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = '-o' ]; then out="$2"; shift; fi
+  shift
+done
+printf 'mp4' > "${{out%.*}}.mp4"
+"#,
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &ffprobe,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+  *v:0*stream=start_time*)
+    if grep -q -- '--force-keyframes-at-cuts' "{}"; then echo '0.000'; else echo '0.450'; fi
+    ;;
+  *a:0*stream=start_time*) echo '0.000';;
+  *) printf '%s\n' '{{"streams":[{{"codec_type":"video","width":1920,"height":1080,"r_frame_rate":"60/1","duration":"10.0"}},{{"codec_type":"audio","duration":"10.0"}}]}}';;
+esac
+"#,
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&ytdlp, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&ffprobe, fs::Permissions::from_mode(0o755)).unwrap();
+        let pipeline = Pipeline::new(PipelineConfig::new(
+            ToolPaths {
+                ytdlp,
+                ffprobe,
+                ffmpeg: "unused".into(),
+            },
+            dir.path(),
+        ));
+        let path = pipeline
+            .section(
+                "https://example.test/vod",
+                dir.path(),
+                "section-01",
+                (100., 110.),
+                Duration::from_secs(30),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(path.is_file());
+        let calls: Vec<String> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].contains("height<=1080"));
+        assert!(calls[0].contains("vcodec^=avc1"));
+        assert!(!calls[0].contains("--force-keyframes-at-cuts"));
+        assert!(calls[1].contains("--force-keyframes-at-cuts"));
+        assert!(calls[1].contains("ffmpeg_o:-preset veryfast"));
     }
 }

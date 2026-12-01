@@ -11,6 +11,8 @@ import {
   Res,
 } from '@nestjs/common';
 import type { Response } from 'express';
+import type { ClipEditorActiveRendersResponse, UserRole } from '@clipper/shared';
+import { ClipEditorService } from './clip-editor.service';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { ClipCaptionsService } from './clip-captions.service';
 import { ClipsService } from './clips.service';
@@ -21,6 +23,7 @@ export class ClipsController {
   constructor(
     private readonly clips: ClipsService,
     private readonly captions: ClipCaptionsService,
+    private readonly editor: ClipEditorService,
   ) {}
 
   /** Harus di atas rute :id agar tidak tertangkap sebagai id clip. */
@@ -33,6 +36,28 @@ export class ClipsController {
     return this.clips.recent(user.id, Number.isFinite(parsed) ? parsed : 8);
   }
 
+  /** Klip milik pengguna yang sedang dirender editor. Harus di atas rute :id. */
+  @Get('editor/renders/active')
+  activeEditorRenders(@CurrentUser() user: { id: string }): ClipEditorActiveRendersResponse {
+    return { clipIds: this.editor.activeClipIds(user.id) };
+  }
+
+  @Get(':id/editor')
+  getEditor(@Param('id') id: string, @CurrentUser() user: { id: string }) {
+    return this.editor.get(id, user.id);
+  }
+
+  @Post(':id/editor')
+  @HttpCode(202)
+  saveEditor(@Param('id') id: string, @Body() body: unknown, @CurrentUser() user: { id: string; role: UserRole }) {
+    return this.editor.save(id, user.id, user.role, body);
+  }
+
+  @Get(':id/editor/renders/:renderId')
+  editorRender(@Param('id') id: string, @Param('renderId') renderId: string, @CurrentUser() user: { id: string }) {
+    return this.editor.getRenderStatus(id, user.id, renderId);
+  }
+
   @Get(':id/stream')
   stream(
     @Param('id') id: string,
@@ -41,6 +66,15 @@ export class ClipsController {
     @CurrentUser() user: { id: string },
   ) {
     return this.clips.stream(id, range, res, user.id);
+  }
+
+  @Get(':id/thumbnail')
+  thumbnail(
+    @Param('id') id: string,
+    @Res() res: Response,
+    @CurrentUser() user: { id: string },
+  ) {
+    return this.clips.thumbnail(id, res, user.id);
   }
 
   @Get(':id/download')

@@ -40,7 +40,7 @@ fn joined_path(root: &Path, path: &Path) -> ApiResult<PathBuf> {
     Ok(joined)
 }
 
-fn checked_path(root: &Path, path: impl AsRef<Path>) -> ApiResult<PathBuf> {
+pub(crate) fn checked_path(root: &Path, path: impl AsRef<Path>) -> ApiResult<PathBuf> {
     let resolved = joined_path(root, path.as_ref())?.canonicalize()?;
     if !resolved.starts_with(root) || !resolved.is_file() {
         return Err(ApiError::missing());

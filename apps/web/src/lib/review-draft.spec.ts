@@ -29,6 +29,7 @@ const sample: ReviewDraft = {
   ranges: [{ start: "", end: "" }],
   reviewFirst: true,
   previewId: "prev-123",
+  reviewJobId: "job-456",
   selectedCandidates: [0, 2],
   cueRanges: [{ start: 10, end: 20 }],
   selectedCueStart: 1,

@@ -1,6 +1,7 @@
 //! Loopback HTTP API for the embedded DartClip desktop application.
 mod assets;
 mod db;
+mod editor;
 mod jobs;
 mod media;
 mod settings;
@@ -76,6 +77,7 @@ struct Inner {
     settings: Mutex<settings::Store>,
     previews: RwLock<HashMap<String, tasks::Task>>,
     frames: RwLock<HashMap<String, tasks::Task>>,
+    editor_renders: RwLock<editor::RenderStore>,
     job_cancel_tokens: RwLock<HashMap<String, CancellationToken>>,
     job_events_tx: RwLock<HashMap<String, broadcast::Sender<Value>>>,
     queue: mpsc::UnboundedSender<JobData>,
@@ -101,6 +103,7 @@ impl AppState {
             settings: Mutex::new(settings),
             previews: Default::default(),
             frames: Default::default(),
+            editor_renders: Default::default(),
             job_cancel_tokens: Default::default(),
             job_events_tx: Default::default(),
             queue,
@@ -208,7 +211,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/system/embed/youtube/{id}", get(youtube_embed))
         .route("/api/social/providers", get(empty))
         .route("/api/social/accounts", get(empty))
-        .merge(jobs::routes()).merge(media::routes()).merge(tasks::routes()).merge(assets::routes())
+        .merge(jobs::routes()).merge(media::routes())
+        .merge(editor::routes()).merge(tasks::routes()).merge(assets::routes())
         .with_state(state)
         .layer(middleware::from_fn(check_origin))
         .layer(CorsLayer::very_permissive().allow_origin(AllowOrigin::predicate(|origin, _| allowed_origin(origin)))

@@ -1,5 +1,6 @@
 import shutil
 import subprocess
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -93,6 +94,63 @@ def test_prepend_hook_intro_preserves_original_on_error(tmp_path, monkeypatch):
     assert hook.prepend_hook_intro(str(clip), "cover.png") is False
     assert clip.read_bytes() == b"original"
     assert not temp.exists()
+
+
+def test_hook_preview_is_retained_for_clip_thumbnail(tmp_path, monkeypatch):
+    job = pipeline.JobData(
+        job_id="job-hook-preview", url="https://youtube.com/watch?v=dummy",
+        mode="auto", hook_banner=True,
+    )
+    moment = pipeline.llm.Moment(start=1, end=5, title="Hook", hook_text="Lihat ini")
+    clip = tmp_path / "clip-01.mp4"
+    clip.write_bytes(b"clip")
+    preview = clip.with_name(clip.name + ".hook.png")
+    monkeypatch.setattr(pipeline, "extract_cover_frame", lambda *args: np.zeros((8, 8, 3), dtype=np.uint8))
+
+    def render_preview(frame, text, width, height, path):
+        assert text == "Lihat ini"
+        assert not preview.exists()
+        Path(path).write_bytes(b"png")
+
+    def skip_intro(clip_path, image_path):
+        assert clip_path == str(clip)
+        assert image_path == str(preview)
+        assert preview.read_bytes() == b"png"
+        return False
+
+    monkeypatch.setattr(pipeline, "render_hook_thumbnail", render_preview)
+    monkeypatch.setattr(pipeline, "prepend_hook_intro", skip_intro)
+    pipeline._apply_hook_intro_for_job(job, "source.mp4", moment, str(tmp_path), clip.name)
+
+    assert preview.read_bytes() == b"png"
+    assert clip.read_bytes() == b"clip"
+    assert set(tmp_path.iterdir()) == {clip, preview}
+
+
+@pytest.mark.parametrize("hook_banner,title", [(False, "Hook"), (True, ""), (True, "Title fallback")])
+def test_unavailable_hook_preview_leaves_only_the_video(tmp_path, monkeypatch, hook_banner, title):
+    job = pipeline.JobData(
+        job_id="job-hook-preview", url="https://youtube.com/watch?v=dummy",
+        mode="auto", hook_banner=hook_banner,
+    )
+    moment = pipeline.llm.Moment(start=1, end=5, title=title, hook_text="  ")
+    clip = tmp_path / "clip-01.mp4"
+    clip.write_bytes(b"clip")
+    clip.with_name(clip.name + ".hook.png").write_bytes(b"stale")
+    monkeypatch.setattr(pipeline, "extract_cover_frame", lambda *args: None)
+    renders = []
+
+    def fail_render(frame, text, width, height, path):
+        renders.append(text)
+        Path(path).write_bytes(b"partial")
+        raise RuntimeError("render failed")
+
+    monkeypatch.setattr(pipeline, "render_hook_thumbnail", fail_render)
+    pipeline._apply_hook_intro_for_job(job, "source.mp4", moment, str(tmp_path), clip.name)
+
+    assert renders == ([title] if hook_banner and title else [])
+    assert list(tmp_path.iterdir()) == [clip]
+    assert clip.read_bytes() == b"clip"
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="FFmpeg is required")

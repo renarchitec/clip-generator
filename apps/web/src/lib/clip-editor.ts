@@ -1,0 +1,350 @@
+import type { AspectRatio, Clip, JobSnapshot } from "./api"
+import type { SourceWatermarkConfig } from "./source-watermark"
+import type {
+  JobWatermarkValue,
+  WatermarkChromaKey,
+  WatermarkDefaultValue,
+  WatermarkSettings,
+} from "./watermark"
+
+export type Crop = { x: number; y: number; w: number; h: number }
+export type Layout = {
+  facecam: Crop
+  content: Crop
+  ratio: number
+  swap: boolean
+}
+export type EditorOutroSetting = {
+  outroId: string
+  durationSec?: number
+  filePath?: string | null
+}
+export type Settings = Pick<
+  JobSnapshot,
+  | "hookTemplate"
+  | "hookBanner"
+  | "captions"
+  | "captionStyle"
+  | "sourceWatermark"
+  | "facecam"
+> & {
+  start: number
+  end: number
+  hookText: string | null
+  facecamLayout: Layout | null
+  watermark?: JobWatermarkValue | WatermarkDefaultValue
+  outro: EditorOutroSetting | null
+  aspectRatio?: AspectRatio
+  twoSpeakers?: boolean
+  reframe?: JobSnapshot["reframe"]
+}
+export type EditorClip = Clip & {
+  jobId?: string
+  url?: string
+  primarySource?: JobSnapshot["primarySource"]
+}
+export type ActiveRender = { renderId: string; status: "rendering" }
+export type EditorData = {
+  clip: EditorClip
+  settings: Settings
+  sourceUrl?: string
+  activeRender?: ActiveRender | null
+}
+export const defaultLayout: Layout = {
+  facecam: { x: 0, y: 0, w: 0.5, h: 0.5 },
+  content: { x: 0, y: 0, w: 1, h: 1 },
+  ratio: 0.35,
+  swap: false,
+}
+
+export type CropPresetId =
+  | "topLeft"
+  | "topRight"
+  | "bottomLeft"
+  | "bottomRight"
+  | "full"
+
+export const CROP_PRESETS: Record<CropPresetId, Layout> = {
+  topLeft: {
+    facecam: { x: 0, y: 0, w: 0.38, h: 0.42 },
+    content: { x: 0, y: 0, w: 1, h: 1 },
+    ratio: 0.35,
+    swap: false,
+  },
+  topRight: {
+    facecam: { x: 0.62, y: 0, w: 0.38, h: 0.42 },
+    content: { x: 0, y: 0, w: 1, h: 1 },
+    ratio: 0.35,
+    swap: false,
+  },
+  bottomLeft: {
+    facecam: { x: 0, y: 0.58, w: 0.38, h: 0.42 },
+    content: { x: 0, y: 0, w: 1, h: 1 },
+    ratio: 0.35,
+    swap: false,
+  },
+  bottomRight: {
+    facecam: { x: 0.62, y: 0.58, w: 0.38, h: 0.42 },
+    content: { x: 0, y: 0, w: 1, h: 1 },
+    ratio: 0.35,
+    swap: false,
+  },
+  full: defaultLayout,
+}
+
+const MIN_CROP_SIZE = 0.05
+const round2 = (n: number) => Math.round(n * 100) / 100
+const clamp01 = (n: number, min = 0, max = 1) =>
+  Math.min(max, Math.max(min, n))
+
+export function cropMax(rect: Crop, key: keyof Crop) {
+  return 1 - rect[({ x: "w", y: "h", w: "x", h: "y" } as const)[key]]
+}
+
+export function clampCrop(rect: Crop): Crop {
+  const w = round2(clamp01(rect.w, MIN_CROP_SIZE, 1))
+  const h = round2(clamp01(rect.h, MIN_CROP_SIZE, 1))
+  const x = round2(clamp01(rect.x, 0, Math.max(0, 1 - w)))
+  const y = round2(clamp01(rect.y, 0, Math.max(0, 1 - h)))
+  return { x, y, w, h }
+}
+
+export function moveCrop(rect: Crop, dx: number, dy: number): Crop {
+  return {
+    ...rect,
+    x: round2(clamp01(rect.x + dx, 0, Math.max(0, 1 - rect.w))),
+    y: round2(clamp01(rect.y + dy, 0, Math.max(0, 1 - rect.h))),
+  }
+}
+
+export type CropCorner = "nw" | "ne" | "sw" | "se"
+
+export function resizeCrop(
+  rect: Crop,
+  corner: CropCorner,
+  dx: number,
+  dy: number,
+): Crop {
+  let left = rect.x
+  let top = rect.y
+  let right = rect.x + rect.w
+  let bottom = rect.y + rect.h
+
+  if (corner === "nw" || corner === "sw") {
+    left = clamp01(left + dx, 0, right - MIN_CROP_SIZE)
+  } else {
+    right = clamp01(right + dx, left + MIN_CROP_SIZE, 1)
+  }
+
+  if (corner === "nw" || corner === "ne") {
+    top = clamp01(top + dy, 0, bottom - MIN_CROP_SIZE)
+  } else {
+    bottom = clamp01(bottom + dy, top + MIN_CROP_SIZE, 1)
+  }
+
+  return clampCrop({
+    x: left,
+    y: top,
+    w: right - left,
+    h: bottom - top,
+  })
+}
+
+export function validTrim(start: number, end: number) {
+  return (
+    Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end > start
+  )
+}
+
+/** Format seconds into broadcast timecode `MM:SS.d` (or `HH:MM:SS.d` when >= 1 hour). */
+export function formatEditorTimecode(seconds: number): string {
+  const safe = Number.isFinite(seconds) ? Math.max(0, seconds) : 0
+  const totalTenths = Math.round(safe * 10)
+  const tenths = totalTenths % 10
+  const totalSecs = Math.floor(totalTenths / 10)
+  const hrs = Math.floor(totalSecs / 3600)
+  const mins = Math.floor((totalSecs % 3600) / 60)
+  const secs = totalSecs % 60
+  const mm = String(mins).padStart(2, "0")
+  const ss = String(secs).padStart(2, "0")
+  return hrs > 0
+    ? `${String(hrs).padStart(2, "0")}:${mm}:${ss}.${tenths}`
+    : `${mm}:${ss}.${tenths}`
+}
+
+export function timelinePercent(time: number, min: number, max: number): number {
+  const span = max - min
+  if (!Number.isFinite(span) || span <= 0) return 0
+  return clamp01((time - min) / span, 0, 1) * 100
+}
+
+export function timeFromPercent(
+  percent: number,
+  min: number,
+  max: number,
+): number {
+  const span = max - min
+  if (!Number.isFinite(span) || span <= 0) return min
+  return Math.round((min + clamp01(percent / 100, 0, 1) * span) * 10) / 10
+}
+
+const WM_MAX_LAYERS = 5
+const WM_SCALE_MIN = 0.03
+const WM_SCALE_MAX = 1
+const WM_OPACITY_MIN = 0.1
+const WM_OPACITY_MAX = 1
+const WM_SIM_MIN = 0.01
+const WM_SIM_MAX = 0.5
+const WM_BLEND_MIN = 0
+const WM_BLEND_MAX = 0.5
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/
+const round4 = (n: number) => Math.round(n * 10000) / 10000
+const round3 = (n: number) => Math.round(n * 1000) / 1000
+
+function sanitizeChromaKey(raw: unknown): WatermarkChromaKey | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined
+  const ck = raw as Partial<WatermarkChromaKey>
+  if (!ck.enabled) return undefined
+  const color =
+    typeof ck.color === "string" && HEX_COLOR_RE.test(ck.color.trim())
+      ? ck.color.trim().toUpperCase()
+      : "#00FF00"
+  const similarity = round3(
+    clamp01(
+      typeof ck.similarity === "number" && Number.isFinite(ck.similarity)
+        ? ck.similarity
+        : 0.18,
+      WM_SIM_MIN,
+      WM_SIM_MAX,
+    ),
+  )
+  const blend = round3(
+    clamp01(
+      typeof ck.blend === "number" && Number.isFinite(ck.blend)
+        ? ck.blend
+        : 0.08,
+      WM_BLEND_MIN,
+      WM_BLEND_MAX,
+    ),
+  )
+  return { enabled: true, color, similarity, blend }
+}
+
+/** Strips transient fields (filePath, mimeType, layerId) and clamps coordinates for API save contracts. */
+export function sanitizeEditorWatermarks(
+  raw: Settings["watermark"],
+): WatermarkDefaultValue {
+  if (!raw) return null
+  const list = Array.isArray(raw) ? raw : [raw]
+  const clean: WatermarkSettings[] = []
+  for (const item of list) {
+    if (clean.length >= WM_MAX_LAYERS) break
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue
+    const id = typeof item.watermarkId === "string" ? item.watermarkId.trim() : ""
+    if (!id) continue
+    const x = round4(
+      clamp01(typeof item.x === "number" && Number.isFinite(item.x) ? item.x : 0.85, 0, 1),
+    )
+    const y = round4(
+      clamp01(typeof item.y === "number" && Number.isFinite(item.y) ? item.y : 0.12, 0, 1),
+    )
+    const scale = round4(
+      clamp01(
+        typeof item.scale === "number" && Number.isFinite(item.scale) ? item.scale : 0.2,
+        WM_SCALE_MIN,
+        WM_SCALE_MAX,
+      ),
+    )
+    const opacity = round3(
+      clamp01(
+        typeof item.opacity === "number" && Number.isFinite(item.opacity) ? item.opacity : 1,
+        WM_OPACITY_MIN,
+        WM_OPACITY_MAX,
+      ),
+    )
+    const chromaKey = sanitizeChromaKey(item.chromaKey)
+    clean.push({
+      watermarkId: id,
+      x,
+      y,
+      scale,
+      opacity,
+      ...(chromaKey ? { chromaKey } : {}),
+    })
+  }
+  if (clean.length === 0) return null
+  return clean.length === 1 ? clean[0] : clean
+}
+
+/** Keeps only `{ outroId }` for both cloud API (.strict()) and desktop local API (no filePath). */
+export function sanitizeEditorOutro(
+  outro: Settings["outro"],
+): { outroId: string } | null {
+  const id = typeof outro?.outroId === "string" ? outro.outroId.trim() : ""
+  return id ? { outroId: id } : null
+}
+
+/** Builds the strict payload expected by POST /api/clips/:id/editor on both cloud and desktop APIs. */
+export function prepareEditorSaveSettings(
+  settings: Settings,
+  sourceWatermarkOverride?: SourceWatermarkConfig | null,
+): Record<string, unknown> {
+  const sourceWatermark =
+    sourceWatermarkOverride !== undefined
+      ? sourceWatermarkOverride
+      : settings.sourceWatermark ?? null
+  return {
+    ...settings,
+    watermark: sanitizeEditorWatermarks(settings.watermark),
+    sourceWatermark,
+    outro: sanitizeEditorOutro(settings.outro),
+  }
+}
+
+export function settingsDiffer(initial: Settings, current: Settings): boolean {
+  return (
+    JSON.stringify(prepareEditorSaveSettings(initial)) !==
+    JSON.stringify(prepareEditorSaveSettings(current))
+  )
+}
+
+export type RenderStatus = {
+  status: "rendering" | "done" | "failed"
+  clipId?: string
+  error?: string
+}
+export const RENDER_POLL_MS = 2000
+export const renderStatusPath = (clipId: string, renderId: string) =>
+  `/clips/${encodeURIComponent(clipId)}/editor/renders/${encodeURIComponent(renderId)}`
+/** Poll while the render runs; stop on a terminal status or when the server no longer knows the render (404). */
+export function renderPollInterval(
+  status: RenderStatus | undefined,
+  errorStatus?: number,
+) {
+  if (errorStatus === 404) return false
+  return status && status.status !== "rendering" ? false : RENDER_POLL_MS
+}
+/** The render a rejected save should attach to: a 409 whose body carries `renderId`. */
+export function conflictRenderId(error: unknown): string | undefined {
+  const { status, body } = (error ?? {}) as { status?: unknown; body?: unknown }
+  const id = (body as { renderId?: unknown } | null | undefined)?.renderId
+  return status === 409 && typeof id === "string" && id ? id : undefined
+}
+
+/** Source clips the signed-in user is re-rendering in the editor (GET /clips/editor/renders/active). */
+export type ActiveEditorRenders = { clipIds: string[] }
+export const ACTIVE_RENDERS_PATH = "/clips/editor/renders/active"
+export const ACTIVE_RENDERS_BUSY_MS = 3000
+export const ACTIVE_RENDERS_IDLE_MS = 15000
+/** Poll fast only while something renders; otherwise stay cheap (the query also refetches on window focus). */
+export function activeRendersInterval(data: ActiveEditorRenders | undefined) {
+  return data?.clipIds.length ? ACTIVE_RENDERS_BUSY_MS : ACTIVE_RENDERS_IDLE_MS
+}
+/** Clips that were rendering in the previous answer and are gone from the next one (finished or failed). */
+export function finishedRenderIds(
+  previous: ActiveEditorRenders | undefined,
+  next: ActiveEditorRenders,
+) {
+  const now = new Set(next.clipIds)
+  return (previous?.clipIds ?? []).filter((id) => !now.has(id))
+}

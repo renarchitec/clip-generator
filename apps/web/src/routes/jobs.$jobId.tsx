@@ -1,8 +1,10 @@
 import { useRuntime } from "@/lib/use-runtime"
-import { apiUrl } from "@/lib/desktop"
+import { apiUrl, isDesktopBuild } from "@/lib/desktop"
+import { formatSplitProportions, resolveThreePanelFits, sourceVideo } from '@/lib/split-screen'
+import { useSplitText } from '@/components/media-source-picker'
 import { createFileRoute, Link, redirect, useNavigate } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { ArrowLeft, AudioLines, CalendarClock, Captions, CircleAlert, LoaderCircle, PanelTop, Play, Radio, Sparkles, Subtitles, Trash2, Users, Video } from "lucide-react"
+import { ArrowLeft, AudioLines, CalendarClock, Captions, CheckCircle2, CircleAlert, LoaderCircle, Lock, PanelTop, Pencil, Play, Radio, Sparkles, Square, Subtitles, Trash2, Users, Video } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog"
@@ -11,9 +13,10 @@ import { Button } from "@/components/ui/button"
 import { Field, FieldDescription, FieldTitle } from "@/components/ui/field"
 import { toast } from "sonner"
 import { Skeleton } from "@/components/ui/skeleton"
-import { api, isTranscriptSource, type Job, type JobSnapshot, type TranscriptSource, type User } from "@/lib/api"
+import { api, isTranscriptSource, mediaFileUrl, trackUserEvent, type Job, type JobSnapshot, type TranscriptSource, type User } from "@/lib/api"
 import { DEFAULT_CAPTION_STYLE, detectCaptionPreset, normalizeCaptionStyle } from "@/lib/caption-style"
 import { WorkspaceShell } from "@/components/chrome"
+import { PostGenerateFeedback } from "@/components/feedback"
 import { useT } from "@/lib/i18n"
 import { getCurrentUser } from "@/lib/auth"
 import { sourceLabel } from "@/lib/format"
@@ -26,6 +29,8 @@ import { useWatermarkLibrary } from "@/components/watermark-manager"
 import { WatermarkMedia } from "@/components/watermark-media"
 import { useOutroLibrary } from "@/components/outro-manager"
 import { formatOutroDuration } from "@/lib/outro"
+import { SourcePlatformIcon } from "@/components/source-platform-icon"
+import { formatSourceWatermarkText, normalizeSourceWatermark, parseSourceUrlFallback, resolveSourceWatermarkPlatform } from "@/lib/source-watermark"
 import { isVideoWatermark, normalizeJobWatermarks } from "@/lib/watermark"
 
 export const Route = createFileRoute("/jobs/$jobId")({
@@ -90,7 +95,22 @@ function JobDetail() {
       return query.state.data && ["done", "failed", "cancelled"].includes(query.state.data.status) ? false : 3000
     },
   })
-  const cancel = useMutation({ mutationFn: () => api(`/jobs/${jobId}/cancel`, { method: "POST" }), onSuccess: () => client.invalidateQueries({ queryKey }) })
+  const cancel = useMutation({
+    mutationFn: () => api<JobSnapshot>(`/jobs/${jobId}/cancel`, { method: "POST" }),
+    onSuccess: (updated) => {
+      client.setQueryData(queryKey, updated)
+      void client.invalidateQueries({ queryKey })
+      void client.invalidateQueries({ queryKey: ["jobs"] })
+      void client.invalidateQueries({ queryKey: ["clips", "recent"] })
+      const savedCount = updated.clips.filter((clip) => !clip.deletedAt).length
+      if (updated.status === "done") {
+        toast.success(t.jobFinishedEarly.replace("{count}", String(savedCount)))
+      } else {
+        toast.success(t.jobCancelled)
+      }
+    },
+    onError: () => toast.error(t.jobStopFailed),
+  })
   const retryJob = useMutation({
     mutationFn: () => api<JobSnapshot>(`/jobs/${jobId}/retry`, { method: "POST" }),
     onSuccess: (next) => {
@@ -102,6 +122,15 @@ function JobDetail() {
   })
   const [deleteJobOpen, setDeleteJobOpen] = useState(false)
   const [batchScheduleOpen, setBatchScheduleOpen] = useState(false)
+  const isDemo = user.role === "demo"
+  const openBatchSchedule = () => {
+    if (isDemo) {
+      trackUserEvent("locked_feature_clicked", { feature: "batch_schedule", source: "job_detail" })
+      toast.info(t.demoPublishLocked)
+      return
+    }
+    setBatchScheduleOpen(true)
+  }
   const deleteJob = useMutation({
     mutationFn: () => api<void>(`/jobs/${jobId}`, { method: "DELETE" }),
     onSuccess: () => {
@@ -134,6 +163,10 @@ function JobDetail() {
   }, [jobId, terminal, client, queryKey])
 
   const snapshot = job.data
+  const st=useSplitText()
+  const mediaSrc=sourceVideo(snapshot?.primarySource)
+  const sourceName=snapshot?.primarySource?.label || (snapshot?.primarySource && snapshot.primarySource.kind!=="url" ?st[snapshot.primarySource.kind]:undefined)
+  const split=snapshot?.splitScreen
   const embed = snapshot ? getVideoEmbed(snapshot.url) : null
   const activeClips = useMemo(() => snapshot?.clips.filter((clip) => !clip.deletedAt) ?? [], [snapshot])
   const batchClips = useMemo(
@@ -177,10 +210,10 @@ function JobDetail() {
       ) : snapshot ? (
         <div className="grid min-w-0 grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(360px,400px)] lg:grid-rows-[minmax(560px,calc(100vh-120px))_auto]">
           <section className="flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-sm lg:col-start-1 lg:row-start-1 lg:h-full" aria-label={t.sourceMonitor}>
-            <div className="flex min-h-11 items-center border-b border-border px-4 text-sm text-muted-foreground"><span className="min-w-0 truncate">{sourceLabel(snapshot.url)}</span></div>
+            <div className="flex min-h-11 items-center border-b border-border px-4 text-sm text-muted-foreground"><span className="min-w-0 truncate">{sourceName??sourceLabel(snapshot.url)}</span></div>
             <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-muted p-4">
               <div className={`relative aspect-video w-full max-w-full overflow-hidden shadow-xl ${embed ? "bg-black" : "border border-border bg-[radial-gradient(ellipse_at_center,var(--monitor-empty-center),var(--monitor-empty-edge))]"}`}>
-                {embed ? <iframe key={embed.src} src={embed.src} title={embed.title} allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen referrerPolicy="strict-origin-when-cross-origin" className="absolute inset-0 size-full border-0" /> : <div className="absolute inset-0 grid place-items-center"><div className="max-w-xs px-5 text-center"><span className="mx-auto mb-4 grid size-14 place-items-center rounded-2xl border border-border bg-card text-primary shadow-sm"><Play aria-hidden="true" className="ml-1 size-5" /></span><p className="font-display text-lg text-foreground">{sourceLabel(snapshot.url)}</p><p className="mt-1 text-sm leading-relaxed text-muted-foreground">{t.sourceUrl}</p></div></div>}
+                {mediaSrc?<video src={mediaSrc} controls playsInline className="absolute inset-0 size-full object-contain"/>:embed ? <iframe key={embed.src} src={embed.src} title={embed.title} allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen referrerPolicy="strict-origin-when-cross-origin" className="absolute inset-0 size-full border-0" /> : <div className="absolute inset-0 grid place-items-center"><div className="max-w-xs px-5 text-center"><span className="mx-auto mb-4 grid size-14 place-items-center rounded-2xl border border-border bg-card text-primary shadow-sm"><Play aria-hidden="true" className="ml-1 size-5" /></span><p className="font-display text-lg text-foreground">{sourceName??sourceLabel(snapshot.url)}</p><p className="mt-1 text-sm leading-relaxed text-muted-foreground">{t.sourceUrl}</p></div></div>}
               </div>
             </div>
             <div className="shrink-0 border-t border-border bg-card p-4">
@@ -188,9 +221,10 @@ function JobDetail() {
                 <FieldTitle className="text-sm font-medium text-foreground">{t.sourceUrl}</FieldTitle>
                 <div className="mt-2 flex min-h-14 items-start gap-2 rounded-md border border-border bg-muted/40 px-3 py-4 text-sm text-muted-foreground">
                   <Play aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
-                  <span className="min-w-0 break-all">{snapshot.url}</span>
+                  <span className="min-w-0 break-all">{sourceName??snapshot.url}</span>
                 </div>
               </Field>
+              {split?.enabled&&<section className="mt-3 space-y-1 text-sm"><h3 className="font-medium">{st.split} · {split.layout === 'three_panel' ? `${st.threePanels} · ${formatSplitProportions(split)}` : formatSplitProportions(split)}</h3>{split.layout === 'three_panel' ? (() => { const fits = resolveThreePanelFits(split); return <p>{st.topImage}: {st[fits.topFit]} · {st.mainVideo}: {st[fits.centerFit]} · {st.bottomImage}: {st[fits.bottomFit]}</p> })() : <><p>{st.top}: {split.swap?st.broll:st.pundit} · {st.bottom}: {split.swap?st.pundit:st.broll}</p><p>{st[split.matchMode]} · {st.volume}: {Math.round(split.secondaryVolume*100)}%</p></>}<ol className="list-decimal pl-5">{split.clips.map(c=><li key={c.id}>{c.label||t.sourceUrl} · {st[c.kind]}</li>)}</ol></section>}
             </div>
           </section>
 
@@ -254,7 +288,7 @@ function JobDetail() {
                       ...(snapshot.twoSpeakers ? [{ key: "two-speakers", icon: Users, label: t.twoSpeakers, hint: t.twoSpeakersHint }] : []),
                       ...(snapshot.facecam ? [{ key: "facecam", icon: Video, label: t.facecam, hint: t.facecamHint }] : []),
                       ...(snapshot.captions ? [{ key: "burn-captions", icon: Captions, label: t.burnCaptions, hint: t.burnCaptionsHint }] : []),
-                      ...(snapshot.hookBanner ? [{ key: "hook-banner", icon: PanelTop, label: t.hookBannerSummary, hint: t.hookBannerHint }] : []),
+                      ...(snapshot.hookBanner ? [{ key: "hook-banner", icon: PanelTop, label: `${t.hookBannerSummary} · ${st[snapshot.hookTemplate ?? "editorial"]}`, hint: t.hookBannerHint }] : []),
                       ...(snapshot.normalizeAudio ? [{ key: "normalize-audio", icon: AudioLines, label: t.normalizeAudioSummary, hint: t.normalizeAudioHint }] : []),
                     ].map(({ key, icon: Icon, label, hint }) => (
                       <div key={key} className="flex min-h-12 items-center gap-3 py-2.5">
@@ -348,6 +382,31 @@ function JobDetail() {
                   </Field>
                 })()}
 
+                {(() => {
+                  const sw = normalizeSourceWatermark(snapshot.sourceWatermark)
+                  if (!sw) return null
+                  const urlFallback = parseSourceUrlFallback(snapshot.url)
+                  const fallbackBody = sw.format === "channel_name" ? (urlFallback.channelName ?? urlFallback.displayUrl) : (urlFallback.displayUrl ?? urlFallback.channelName)
+                  const previewLabel = formatSourceWatermarkText(sw, fallbackBody) || t.sourceWatermarkDetectFallback
+                  const platform = resolveSourceWatermarkPlatform(sw, undefined, snapshot.url)
+                  return <Field>
+                    <FieldTitle>{t.sourceWatermark}</FieldTitle>
+                    <div className="mt-2 space-y-1.5 rounded-md border border-border bg-muted/40 p-3">
+                      <div className="flex items-center gap-1.5">
+                        {platform && <SourcePlatformIcon platform={platform} tone="auto" className="size-4 shrink-0" />}
+                        <p className="min-w-0 truncate font-mono text-xs font-medium text-foreground" title={previewLabel}>{previewLabel}</p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge variant="secondary" className="h-4 px-1.5 text-[10px]">{t.sourceWatermarkFormatOptions[sw.format]}</Badge>
+                        <Badge variant="outline" className="h-4 px-1.5 text-[10px]">{t.sourceWatermarkStyleOptions[sw.style]}</Badge>
+                      </div>
+                      <p className="font-mono text-xs tabular-nums text-muted-foreground">
+                        {t.watermarkPosition}: {Math.round(sw.x * 100)}%, {Math.round(sw.y * 100)}% · {sw.fontSize}px · {Math.round(sw.opacity * 100)}%
+                      </p>
+                    </div>
+                  </Field>
+                })()}
+
                  {snapshot.outro && <Field>
                    <FieldTitle>{t.outro}</FieldTitle>
                    <div className="mt-2 flex min-h-11 items-center gap-3 rounded-md border border-border bg-muted/40 px-3 text-sm text-foreground">
@@ -364,7 +423,7 @@ function JobDetail() {
                 {snapshot.mode === "manual" && !!snapshot.ranges?.length && <Field>
                   <FieldTitle>{t.manualRanges}</FieldTitle>
                   <ul className="mt-2 space-y-2">
-                    {snapshot.ranges.map((range, index) => <li key={`${range.start}-${range.end}-${index}`} className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-card px-3 py-2 text-sm"><span className="font-mono tabular-nums">{formatTime(range.start)}–{formatTime(range.end)}</span><Badge variant="secondary" className="rounded-full font-normal">{index + 1}</Badge></li>)}
+                    {snapshot.ranges.map((range, index) => <li key={`${range.start}-${range.end}-${index}`} className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-card px-3 py-2 text-sm"><span className="min-w-0 flex-1"><span className="font-mono tabular-nums">{formatTime(range.start)}–{formatTime(range.end)}</span>{(range.panelImages?.top || range.panelImages?.bottom) && <span className="mt-1 flex items-center gap-1.5">{([["top", range.panelImages.top], ["bottom", range.panelImages.bottom]] as const).map(([side, img]) => img?.mediaId ? <img key={side} src={mediaFileUrl(img.mediaId)} alt={img.label || (side === "top" ? st.topImage : st.bottomImage)} title={`${side === "top" ? st.topImage : st.bottomImage}: ${img.label || st.image}`} className="size-6 rounded border border-border/70 object-cover" /> : null)}</span>}</span><Badge variant="secondary" className="rounded-full font-normal">{index + 1}</Badge></li>)}
                   </ul>
                 </Field>}
               </div>
@@ -375,23 +434,53 @@ function JobDetail() {
                   {snapshot.mode === "manual" ? t.manualSummary.replace("{count}", String(snapshot.ranges?.length ?? clipCount)) : t.autoSummary.replace("{count}", String(clipCount)).replace("{duration}", String(snapshot.targetDurationSec ?? ""))}
                 </p>
                 <div className="grid grid-cols-1 gap-2 min-[420px]:grid-cols-2">
+                  <Button variant="default" asChild className="h-11 min-w-0 rounded-md px-2">
+                    <Link to="/" search={{ edit: snapshot.id, job: snapshot.id }}>
+                      <Pencil aria-hidden="true" className="mr-2 size-4 shrink-0" />
+                      {t.editJob}
+                    </Link>
+                  </Button>
                   <Button variant="outline" asChild className="h-11 min-w-0 rounded-md px-2"><Link to="/" search={{ from: snapshot.id }}>{t.regenerate}</Link></Button>
-                  <AlertDialog open={deleteJobOpen} onOpenChange={setDeleteJobOpen}>
-                    <AlertDialogTrigger asChild><Button variant="outline" className="h-11 min-w-0 rounded-md px-2 text-destructive hover:text-destructive" aria-label={`${t.deleteJob}: ${snapshot.url}`}><Trash2 aria-hidden="true" className="mr-2 size-4 shrink-0" />{t.deleteJob}</Button></AlertDialogTrigger>
-                    <AlertDialogContent>
-                      <AlertDialogHeader><AlertDialogTitle>{t.deleteJob}?</AlertDialogTitle><AlertDialogDescription>{t.deleteJobWarning}</AlertDialogDescription></AlertDialogHeader>
-                      <AlertDialogFooter>
-                        <AlertDialogCancel disabled={deleteJob.isPending}>{t.cancel}</AlertDialogCancel>
-                        <AlertDialogAction className="bg-destructive text-destructive-foreground hover:bg-destructive/90" disabled={deleteJob.isPending} onClick={(event) => { event.preventDefault(); deleteJob.mutate() }}>
-                          {deleteJob.isPending && <LoaderCircle aria-hidden="true" className="mr-2 size-4 animate-spin" />}{t.deleteJob}
-                        </AlertDialogAction>
-                      </AlertDialogFooter>
-                    </AlertDialogContent>
-                  </AlertDialog>
                 </div>
-                {running && <Button variant="outline" className="h-11 w-full rounded-md" disabled={cancel.isPending} onClick={() => cancel.mutate()}>
-                  {cancel.isPending && <LoaderCircle aria-hidden="true" className="mr-2 size-4 animate-spin" />}{t.cancel}
-                </Button>}
+                {running && (
+                  <Button
+                    type="button"
+                    variant={activeClips.length > 0 ? "secondary" : "outline"}
+                    data-testid="job-detail-cancel"
+                    className={
+                      activeClips.length > 0
+                        ? "h-11 w-full rounded-md"
+                        : "h-11 w-full rounded-md border-destructive/35 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                    }
+                    disabled={cancel.isPending}
+                    onClick={() => cancel.mutate()}
+                  >
+                    {cancel.isPending ? (
+                      <LoaderCircle aria-hidden="true" className="mr-2 size-4 animate-spin" />
+                    ) : activeClips.length > 0 ? (
+                      <CheckCircle2 aria-hidden="true" className="mr-2 size-4 shrink-0" />
+                    ) : (
+                      <Square aria-hidden="true" className="mr-2 size-4 shrink-0" />
+                    )}
+                    {cancel.isPending
+                      ? t.cancelling
+                      : activeClips.length > 0
+                        ? t.finishJobWithCount.replace("{count}", String(activeClips.length))
+                        : t.cancelGenerate}
+                  </Button>
+                )}
+                <AlertDialog open={deleteJobOpen} onOpenChange={setDeleteJobOpen}>
+                  <AlertDialogTrigger asChild><Button variant="outline" className="h-11 w-full min-w-0 rounded-md px-2 text-destructive hover:text-destructive" aria-label={`${t.deleteJob}: ${snapshot.url}`}><Trash2 aria-hidden="true" className="mr-2 size-4 shrink-0" />{t.deleteJob}</Button></AlertDialogTrigger>
+                  <AlertDialogContent>
+                    <AlertDialogHeader><AlertDialogTitle>{t.deleteJob}?</AlertDialogTitle><AlertDialogDescription>{t.deleteJobWarning}</AlertDialogDescription></AlertDialogHeader>
+                    <AlertDialogFooter>
+                      <AlertDialogCancel disabled={deleteJob.isPending}>{t.cancelAction}</AlertDialogCancel>
+                      <AlertDialogAction className="bg-destructive text-destructive-foreground hover:bg-destructive/90" disabled={deleteJob.isPending} onClick={(event) => { event.preventDefault(); deleteJob.mutate() }}>
+                        {deleteJob.isPending && <LoaderCircle aria-hidden="true" className="mr-2 size-4 animate-spin" />}{t.deleteJob}
+                      </AlertDialogAction>
+                    </AlertDialogFooter>
+                  </AlertDialogContent>
+                </AlertDialog>
               </div>
             </div>
           </aside>
@@ -426,8 +515,8 @@ function JobDetail() {
                     <>
                       <div className="mb-1 flex flex-wrap items-center justify-between gap-3">
                         <p className="font-medium">{activeClips.length} {t.clipsReady}</p>
-                        {publishEnabled && <Button type="button" variant="outline" size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={() => setBatchScheduleOpen(true)}>
-                          <CalendarClock aria-hidden="true" className="size-3.5" />
+                        {publishEnabled && <Button type="button" variant="outline" size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={openBatchSchedule}>
+                          {isDemo ? <Lock aria-hidden="true" className="size-3.5" /> : <CalendarClock aria-hidden="true" className="size-3.5" />}
                           {t.scheduleBatch}
                         </Button>}
                       </div>
@@ -447,8 +536,8 @@ function JobDetail() {
                       <p className="mt-1 text-sm text-muted-foreground" aria-live="polite">{t.complete}</p>
                     </div>
                     <div className="flex flex-wrap items-center gap-3">
-                      {publishEnabled && <Button type="button" variant="outline" size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={() => setBatchScheduleOpen(true)}>
-                        <CalendarClock aria-hidden="true" className="size-3.5" />
+                      {publishEnabled && <Button type="button" variant="outline" size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={openBatchSchedule}>
+                        {isDemo ? <Lock aria-hidden="true" className="size-3.5" /> : <CalendarClock aria-hidden="true" className="size-3.5" />}
                         {t.scheduleBatch}
                       </Button>}
                       <span className="font-mono text-sm tabular-nums text-muted-foreground">100%</span>
@@ -460,6 +549,13 @@ function JobDetail() {
                 </>
               ) : (
                 <div className="grid min-h-28 place-items-center rounded-lg border border-dashed border-border text-sm text-muted-foreground">{t.generatedAppear}</div>
+              )}
+              {!isDesktopBuild() && (snapshot.status === "done" || snapshot.status === "failed") && (
+                <PostGenerateFeedback
+                  jobId={snapshot.id}
+                  jobStatus={snapshot.status}
+                  source="job_details"
+                />
               )}
             </div>
           </section>

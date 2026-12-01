@@ -1,5 +1,18 @@
-import { apiUrl } from "@/lib/desktop"
+import { apiUrl, isDesktopBuild } from "@/lib/desktop"
+import {
+  MEDIA_UPLOAD_MAX_BYTES,
+  type MediaAssetResponse,
+  type PrimaryMediaSource,
+  type SplitScreenConfig,
+  type SplitScreenSegment,
+  type ThreePanelImages,
+  type WebImageOrientation,
+  type WebImageSearchResponse,
+  type WebImageSearchSource,
+} from "./split-screen"
+export type SourceSettings = { hookTemplate?: import("./hook-template").HookTemplate; primarySource?: PrimaryMediaSource | null; splitScreen?: SplitScreenConfig | null }
 import type { CaptionStyle } from "@/lib/caption-style"
+import type { SourceChannelInfo, SourceWatermarkConfig } from "@/lib/source-watermark"
 import type { JobWatermarkValue, WatermarkChromaKey } from "@/lib/watermark"
 
 export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled"
@@ -48,8 +61,8 @@ export function formatCustomHashtagsInput(tags: string[] | null | undefined): st
   return parsed.map((tag) => `#${tag}`).join(" ")
 }
 
-export type JobPreview = { id: string; url: string; transcriptSource?: TranscriptSource; status: "queued" | "running" | "done" | "failed"; error: string | null; candidates: { start: number; end: number; title: string; reason: string; viralScore?: number | null; hookText?: string | null }[] | null; cues: { start: number; end: number; text: string }[] | null }
-export type Job = { id: string; url: string; mode: string; reframe: Reframe; captions: boolean; hookBanner?: boolean; normalizeAudio?: boolean; twoSpeakers: boolean; facecam: boolean; aspectRatio: AspectRatio; maxSourceSec: MaxSourceSec; clipCount: number; targetDurationSec: number; description: string | null; captionLanguage?: CaptionLanguage; transcriptSource?: TranscriptSource; captionStyle?: CaptionStyle | null; customHashtags?: string[]; watermark?: JobWatermarkValue; status: JobStatus; stage: "download" | "transcribe" | "select" | "render" | "save" | null; progress: number; message: string | null; error: string | null; createdAt: string; startedAt: string | null; finishedAt: string | null; clipsCount: number }
+export type JobPreview = SourceSettings & { id: string; url: string; transcriptSource?: TranscriptSource; status: "queued" | "running" | "done" | "failed"; error: string | null; brollSummaries?: Record<string,string> | null; candidates: { splitTimeline?: SplitScreenSegment[]; start: number; end: number; title: string; reason: string; viralScore?: number | null; hookText?: string | null }[] | null; cues: { start: number; end: number; text: string }[] | null }
+export type Job = SourceSettings & { id: string; url: string; mode: string; reframe: Reframe; captions: boolean; hookBanner?: boolean; normalizeAudio?: boolean; twoSpeakers: boolean; facecam: boolean; aspectRatio: AspectRatio; maxSourceSec: MaxSourceSec; clipCount: number; targetDurationSec: number; description: string | null; captionLanguage?: CaptionLanguage; transcriptSource?: TranscriptSource; captionStyle?: CaptionStyle | null; customHashtags?: string[]; watermark?: JobWatermarkValue; sourceWatermark?: SourceWatermarkConfig | null; status: JobStatus; stage: "download" | "transcribe" | "select" | "render" | "save" | null; progress: number; message: string | null; error: string | null; createdAt: string; startedAt: string | null; finishedAt: string | null; clipsCount: number }
 export type PublishMode = "direct" | "inbox"
 export type PublicationStatus = "scheduled" | "queued" | "uploading" | "processing" | "published" | "failed" | "cancelled"
 export const UPLOADING_PUBLICATION_STATUSES: readonly PublicationStatus[] = ["queued", "uploading", "processing"]
@@ -137,21 +150,192 @@ export interface BulkRefreshMetricsResponse {
 }
 export type Clip = { id: string; title: string; startSec: number; endSec: number; downloadedAt: string | null; deletedAt: string | null; caption?: string | null; hashtags?: string[]; platformCaptions?: PlatformCaptions | null; viralScore?: number | null; hookText?: string | null; publications?: ClipPublicationSummary[] }
 export type RecentClip = { id: string; title: string; startSec: number; endSec: number; createdAt: string; caption?: string | null; hashtags?: string[]; platformCaptions?: PlatformCaptions | null; viralScore?: number | null; hookText?: string | null; publications?: ClipPublicationSummary[]; job: { id: string; url: string; aspectRatio: AspectRatio } }
-export type JobSnapshot = { id: string; url: string; mode: string; reframe: Reframe; captions: boolean; hookBanner?: boolean; normalizeAudio?: boolean; twoSpeakers: boolean; facecam: boolean; aspectRatio: AspectRatio; maxSourceSec: MaxSourceSec; clipCount?: number; targetDurationSec?: number; ranges?: { start: number; end: number; title?: string; reason?: string; hookText?: string }[] | null; description: string | null; captionLanguage?: CaptionLanguage; transcriptSource?: TranscriptSource; captionStyle?: CaptionStyle | null; customHashtags?: string[]; watermark?: JobWatermarkValue; outro?: JobOutro | null; status: JobStatus; stage: Job["stage"]; progress: number; message: string | null; error: string | null; clips: Clip[] }
-export type User = { id: string; email: string; name: string | null }
+export type JobSnapshot = SourceSettings & { id: string; url: string; mode: string; reframe: Reframe; captions: boolean; hookBanner?: boolean; normalizeAudio?: boolean; twoSpeakers: boolean; facecam: boolean; aspectRatio: AspectRatio; maxSourceSec: MaxSourceSec; clipCount?: number; targetDurationSec?: number; ranges?: { start: number; end: number; title?: string; reason?: string; hookText?: string; splitTimeline?: SplitScreenSegment[]; panelImages?: ThreePanelImages }[] | null; description: string | null; captionLanguage?: CaptionLanguage; transcriptSource?: TranscriptSource; captionStyle?: CaptionStyle | null; customHashtags?: string[]; watermark?: JobWatermarkValue; sourceWatermark?: SourceWatermarkConfig | null; outro?: JobOutro | null; status: JobStatus; stage: Job["stage"]; progress: number; message: string | null; error: string | null; pendingClipsCount?: number; clips: Clip[] }
+export type UserRole = "admin" | "member" | "demo"
+export type DemoContentType = "gaming" | "podcast" | "sport" | "comedy" | "education" | "other"
+export const DEMO_CONTENT_TYPES: readonly DemoContentType[] = ["gaming", "podcast", "sport", "comedy", "education", "other"]
+export type LockedDemoFeature = "publish" | "social" | "live_chat_stt" | "batch_schedule"
+export type FeedbackCategory = "general" | "clip_quality" | "speed" | "feature_request" | "bug"
+export const FEEDBACK_CATEGORIES: readonly FeedbackCategory[] = ["general", "clip_quality", "speed", "feature_request", "bug"]
+export type FeedbackSource = "menu" | "post_generate" | "job_details"
+export const FEEDBACK_SOURCES: readonly FeedbackSource[] = ["menu", "post_generate", "job_details"]
+export const FEEDBACK_COMMENT_MAX = 1000
+export interface CreateFeedbackRequest {
+  rating: number
+  category?: FeedbackCategory
+  comment?: string
+  jobId?: string
+  source?: FeedbackSource
+  pagePath?: string
+}
+export interface FeedbackItemResponse {
+  id: string
+  rating: number
+  category: FeedbackCategory
+  comment: string | null
+  jobId: string | null
+  source: FeedbackSource
+  pagePath: string | null
+  createdAt: string
+}
+export interface MyFeedbackResponse {
+  items: FeedbackItemResponse[]
+}
+export interface AdminFeedbackRow extends FeedbackItemResponse {
+  user: {
+    id: string
+    email: string
+    name: string | null
+    role: UserRole
+    avatarUrl: string | null
+  }
+}
+export interface AdminFeedbackResponse {
+  items: AdminFeedbackRow[]
+  total: number
+  page: number
+  limit: number
+  summary: {
+    total: number
+    averageRating: number | null
+    distribution: Record<1 | 2 | 3 | 4 | 5, number>
+  }
+}
+export type User = { id: string; email: string; name: string | null; role?: UserRole; authProvider?: string; avatarUrl?: string | null }
+export interface DemoQuotaSummary {
+  clipsUsed: number
+  clipsLimit: number
+  jobsUsed: number
+  jobsLimit: number
+  activeJobs: number
+  maxActiveJobs: number
+  previewsUsed: number
+  previewsLimit: number
+  maxSourceSec: number
+  maxTargetDurationSec: number
+  maxWatermarks: number
+  maxOutros: number
+  allowedTranscriptSources: readonly TranscriptSource[]
+  lockedFeatures: readonly ("publish" | "social" | "live_chat_stt")[]
+}
+export interface MeResponse {
+  user: User
+  demoQuota: DemoQuotaSummary | null
+}
+export interface AuthConfigResponse {
+  registrationOpen: boolean
+  googleAuthEnabled: boolean
+  defaultRole: "demo" | "member"
+}
+export interface AdminOverviewResponse {
+  kpis: {
+    totalUsers: number
+    demoUsers: number
+    memberUsers: number
+    adminUsers: number
+    signupsToday: number
+    signupsLast7d: number
+    googleSignups: number
+    emailSignups: number
+    activeDemoUsers7d: number
+    totalPreviews: number
+    totalJobs: number
+    totalClips: number
+    totalDownloads: number
+    totalFeedback: number
+    averageRating: number | null
+  }
+  dailyDemoCap: { used: number; limit: number }
+  funnel: {
+    registered: number
+    previewed: number
+    generatedJob: number
+    downloadedClip: number
+    clickedLockedFeature: number
+  }
+  sources: { source: string; count: number }[]
+  contentTypes: { contentType: string; count: number }[]
+  lockedFeatures: { feature: string; count: number }[]
+}
+export interface AdminUserRow {
+  id: string
+  email: string
+  name: string | null
+  role: UserRole
+  authProvider: string
+  avatarUrl: string | null
+  signupSource: string | null
+  utmSource: string | null
+  utmCampaign: string | null
+  contentType: string | null
+  lastSeenAt: string | null
+  createdAt: string
+  usage: {
+    jobs: number
+    clips: number
+    previews: number
+    downloads: number
+    lockedClicks: number
+  }
+}
+export interface AdminUsersResponse {
+  items: AdminUserRow[]
+  total: number
+  page: number
+  limit: number
+}
 
 export type JobOutro = { outroId: string; filePath: string | null; durationSec: number }
 export type JobWatermark = { watermarkId: string; x: number; y: number; scale: number; opacity: number; filePath: string | null; mimeType?: string; chromaKey?: WatermarkChromaKey | null }
 
+export type ApiError = Error & { status: number; serverMessage?: string; body?: unknown }
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(apiUrl(path), { ...init, headers: { "content-type": "application/json", ...init?.headers } })
   if (!response.ok) {
-    const error = new Error(response.statusText || "Request failed") as Error & { status: number }
+    let serverMessage: string | undefined
+    let body: unknown
+    try {
+      const payload = (await response.json()) as { message?: string | string[] }
+      body = payload
+      if (typeof payload?.message === "string" && payload.message.trim()) {
+        serverMessage = payload.message.trim()
+      } else if (Array.isArray(payload?.message) && payload.message.length > 0) {
+        serverMessage = payload.message.join(". ")
+      }
+    } catch {
+      // Non-JSON error body
+    }
+    const error = new Error(serverMessage || response.statusText || "Request failed") as ApiError
     error.status = response.status
+    error.serverMessage = serverMessage
+    error.body = body
     throw error
   }
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
+}
+
+export function trackUserEvent(
+  event: "locked_feature_clicked" | "desktop_cta_clicked",
+  opts?: { feature?: LockedDemoFeature; source?: string },
+): void {
+  if (isDesktopBuild()) return
+  if (typeof window !== "undefined") {
+    const umami = (window as Window & { umami?: { track?: (name: string, data?: Record<string, unknown>) => void } }).umami
+    try {
+      umami?.track?.(event, opts)
+    } catch {
+      // Ignore analytics errors
+    }
+  }
+  void fetch(apiUrl("/events"), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ event, ...opts }),
+    credentials: "same-origin",
+    keepalive: true,
+  }).catch(() => undefined)
 }
 
 export async function uploadClipCover(clipId: string, blob: Blob): Promise<ClipCoverUploadResponse> {
@@ -178,8 +362,54 @@ export function refreshBulkPublicationMetrics(clipIds?: string[]) {
   })
 }
 
+export function submitFeedback(payload: CreateFeedbackRequest) {
+  return api<FeedbackItemResponse>("/feedback", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  })
+}
+
+export function listMyFeedback() {
+  return api<MyFeedbackResponse>("/feedback/me")
+}
+
 export function safeRedirectTarget(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined
   if (!value.startsWith("/") || value.startsWith("//") || value.startsWith("/\\")) return undefined
   return value
+}
+
+export type PreviewResponse = JobPreview
+export const fetchSourceInfo = (url: string) =>
+  api<SourceChannelInfo>(`/jobs/source-info?url=${encodeURIComponent(url)}`)
+export const listMedia = () => api<MediaAssetResponse[]>("/media")
+export const deleteMedia = (id:string) => api<void>(`/media/${encodeURIComponent(id)}`, {method:"DELETE"})
+export const mediaFileUrl = (id:string) => apiUrl(`/media/${encodeURIComponent(id)}/file`)
+export const searchWebImages = (payload: {
+  query: string
+  orientation?: WebImageOrientation
+  source?: WebImageSearchSource
+  limit?: number
+}) =>
+  api<WebImageSearchResponse>("/media/search-images", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  })
+export const importWebImage = (payload: {
+  url: string
+  fallbackUrl?: string
+  name?: string
+}) =>
+  api<MediaAssetResponse>("/media/import-image", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  })
+export async function uploadMedia(file:File,onProgress?:(pct:number)=>void):Promise<MediaAssetResponse> {
+  if(file.size>MEDIA_UPLOAD_MAX_BYTES) throw new Error("100 MB")
+  const body=new FormData(); body.append("file",file)
+  return new Promise((resolve,reject)=>{
+    const xhr=new XMLHttpRequest(); xhr.open("POST", apiUrl("/media")); xhr.responseType="json"
+    xhr.upload.onprogress=e=>{if(e.lengthComputable) onProgress?.(Math.round(e.loaded/e.total*100))}
+    xhr.onerror=()=>reject(new Error("Upload failed")); xhr.onload=()=>xhr.status>=200&&xhr.status<300&&xhr.response?.id?resolve(xhr.response):reject(new Error(xhr.response?.error || xhr.statusText)); xhr.send(body)
+  })
 }

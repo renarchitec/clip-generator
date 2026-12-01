@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInThisContext } from 'node:vm';
@@ -54,6 +55,12 @@ const publishService = load<typeof import('./publish.service')>('publish.service
   '../clips/clip-path': clipPath,
   '../queue/clip-social': clipSocial,
   '../queue/queue.constants': queueConstants,
+});
+const { ClipsService } = load<typeof import('../clips/clips.service')>('../clips/clips.service', {
+  './clip-path': clipPath,
+  './clip-publications': {},
+  '../publish/publish-helpers': helpers,
+  '../queue/clip-social': clipSocial,
 });
 const { PublishProcessor } = load<typeof import('./publish.processor')>('publish.processor', {
   './publish-helpers': helpers,
@@ -242,6 +249,71 @@ test('publish scopes the cover file to the clip and maps cover options per platf
   await assert.rejects(service.publish('clip', { ...dto, coverId: badId }, 'owner'), { status: 400 });
   await assert.rejects(service.publish('clip', { ...dto, coverId: `../clip/${cover.coverId}` }, 'owner'), { status: 400 });
   assert.equal(created.length, 5);
+});
+
+test('clip thumbnails stream the PNG only for the owner, and return 404 when absent', async (t) => {
+  const root = await tempClips(t);
+  const filePath = 'job/clip-01.mp4';
+  await mkdir(join(root, 'job'), { recursive: true });
+  await writeFile(join(root, `${filePath}.hook.png`), png);
+  const service = new ClipsService({
+    clip: { findFirst: async ({ where }) => {
+      assert.equal(where.id, 'clip');
+      assert.equal(where.deletedAt, null);
+      return where.job.userId === 'owner' ? { filePath } : null;
+    } },
+  } as unknown as ConstructorParameters<typeof ClipsService>[0], { clipsDir: root } as ConstructorParameters<typeof ClipsService>[1]);
+  const headers = new Map();
+  const stream = new PassThrough();
+  const response = Object.assign(stream, { setHeader: (name: string, value: unknown) => headers.set(name, value) });
+  const res = response as unknown as Parameters<ClipsService['thumbnail']>[1];
+
+  await assert.rejects(service.thumbnail('clip', res, 'other'), { status: 404 });
+  await service.thumbnail('clip', res, 'owner');
+  assert.equal(headers.get('Content-Type'), 'image/png');
+  assert.equal(headers.get('Content-Length'), png.length);
+  assert.deepEqual(Buffer.concat(await stream.toArray()), png);
+
+  await rm(join(root, `${filePath}.hook.png`));
+  await assert.rejects(service.thumbnail('clip', res, 'owner'), { status: 404 });
+});
+
+test('YouTube uses the rendered hook preview when no cover was selected and falls back when absent', async (t) => {
+  const root = await tempClips(t);
+  const filePath = 'job/clip-01.mp4';
+  await mkdir(join(root, 'job'), { recursive: true });
+  await writeFile(join(root, `${filePath}.hook.png`), png);
+  const created: any[] = [];
+  const publication = {
+    findFirst: async () => null,
+    create: async ({ data }) => {
+      const row = { ...data, id: `pub-${created.length}`, createdAt: new Date(), updatedAt: new Date() };
+      created.push(row);
+      return row;
+    },
+    findMany: async ({ where }) => created.filter(({ id }) => where.id.in.includes(id)),
+  };
+  const service = makeService(root, {
+    clip: { findFirst: async () => ({ id: 'clip', filePath, deletedAt: null }) },
+    socialAccount: { findMany: async () => [{ id: 'yt', platform: 'youtube' }] },
+    publication,
+    $transaction: async (fn: (tx: object) => Promise<unknown>) => fn({ publication }),
+  }, { getJob: async () => null, add: async () => undefined });
+  const target = { accountId: 'yt', title: 'video', caption: '', privacy: 'private' } as const;
+
+  await service.publish('clip', { targets: [target] }, 'owner');
+  assert.deepEqual(created[0].options, { coverFilePath: `${filePath}.hook.png` });
+
+  await service.publish('clip', { coverTimestampMs: 1200, targets: [target] }, 'owner');
+  assert.deepEqual(created[1].options, { coverTimestampMs: 1200 });
+
+  await writeFile(join(root, `${filePath}.hook.png`), Buffer.alloc(helpers.MAX_COVER_IMAGE_BYTES + 1));
+  await service.publish('clip', { targets: [target] }, 'owner');
+  assert.equal(created[2].options, undefined);
+
+  await rm(join(root, `${filePath}.hook.png`));
+  await service.publish('clip', { targets: [target] }, 'owner');
+  assert.equal(created[3].options, undefined);
 });
 
 function makeProcessor(

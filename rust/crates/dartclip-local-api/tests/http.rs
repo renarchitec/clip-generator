@@ -74,6 +74,22 @@ async fn ok(req: RequestBuilder) -> Value {
 async fn created(req: RequestBuilder) -> Value {
     data(req, StatusCode::CREATED).await
 }
+async fn accepted(req: RequestBuilder) -> Value {
+    data(req, StatusCode::ACCEPTED).await
+}
+async fn poll_editor_render(api: &Server, clip_id: &str, render_id: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = ok(api.get(&format!("/clips/{clip_id}/editor/renders/{render_id}"))).await;
+            if status["status"].as_str() != Some("rendering") {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
 
 #[tokio::test]
 async fn auth_runtime_tool_status_and_cors() {
@@ -675,6 +691,45 @@ printf 'finished clip bytes' > "$last"
     );
     let path = dir.path().join("clips").join(id).join("clip-01.mp4");
     assert!(path.is_file());
+    let editor = format!("/clips/{clip}/editor");
+    let initial = ok(api.get(&editor)).await;
+    assert_eq!(initial["activeRender"], Value::Null);
+    assert_eq!(ok(api.get("/clips/editor/renders/active")).await, json!({"clipIds": []}));
+    response(
+        api.get(&format!("/clips/{clip}/editor/renders/missing-render")),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let mut settings = initial["settings"].clone();
+    settings["start"] = json!(1.0);
+    settings["hookText"] = json!("Edited hook");
+    let copy_started = accepted(
+        api.post(&editor)
+            .json(&json!({"settings":settings,"mode":"new"})),
+    )
+    .await;
+    assert_eq!(copy_started["status"], "rendering");
+    let copy_render_id = copy_started["renderId"].as_str().unwrap();
+    let copy = poll_editor_render(&api, &clip, copy_render_id).await;
+    assert_eq!(copy["status"], "done");
+    let copy_id = copy["clipId"].as_str().unwrap();
+    assert_ne!(copy_id, clip);
+    assert_eq!(ok(api.get(&editor)).await, initial);
+    assert_eq!(
+        ok(api.get(&format!("/clips/{copy_id}/editor"))).await["settings"],
+        settings
+    );
+    let save_started = accepted(
+        api.post(&editor)
+            .json(&json!({"settings":settings,"mode":"overwrite"})),
+    )
+    .await;
+    assert_eq!(save_started["status"], "rendering");
+    let saved = poll_editor_render(&api, &clip, save_started["renderId"].as_str().unwrap()).await;
+    assert_eq!(saved["status"], "done");
+    assert_eq!(saved["clipId"], clip);
+    assert_eq!(ok(api.get(&editor)).await["settings"], settings);
+    assert!(!path.exists());
 
     let frame = created(api.post("/frames").json(&json!({"url":SOURCE,"atSec":15,"aspectRatio":"9:16","reframe":"black_bars","captions":false}))).await;
     let frame_id = frame["id"].as_str().unwrap();
@@ -737,6 +792,67 @@ printf 'finished clip bytes' > "$last"
     assert_eq!(
         ok(api.get("/outros/default")).await,
         json!({"default":null})
+    );
+    std::fs::write(bin.join("ffmpeg"), "#!/bin/sh\nsleep 0.4\nexit 1\n").unwrap();
+    let previous = ok(api.get(&editor)).await;
+    let failed_started = accepted(
+        api.post(&editor)
+            .json(&json!({"mode":"overwrite","settings":{"start":2,"end":5}})),
+    )
+    .await;
+    let failed_render_id = failed_started["renderId"].as_str().unwrap();
+    // While rendering, activeRender, active clip list, and 409 conflict should all expose the active render.
+    let while_busy = ok(api.get(&editor)).await;
+    assert_eq!(
+        while_busy["activeRender"],
+        json!({"renderId": failed_render_id, "status": "rendering"})
+    );
+    assert_eq!(
+        ok(api.get("/clips/editor/renders/active")).await,
+        json!({"clipIds": [clip]})
+    );
+    let conflict = data(
+        api.post(&editor)
+            .json(&json!({"mode":"overwrite","settings":{"start":2,"end":5}})),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(conflict["renderId"], failed_render_id);
+    let failed_result = poll_editor_render(&api, &clip, failed_render_id).await;
+    assert_eq!(failed_result["status"], "failed");
+    assert!(failed_result["error"].as_str().is_some_and(|e| !e.is_empty()));
+    assert_eq!(ok(api.get("/clips/editor/renders/active")).await, json!({"clipIds": []}));
+    assert_eq!(ok(api.get(&editor)).await, previous);
+    assert_eq!(
+        response(api.get(&format!("/clips/{clip}/stream")), StatusCode::OK)
+            .await
+            .text()
+            .await
+            .unwrap(),
+        "finished clip bytes"
+    );
+    let root = dir.path().join("clips");
+    std::fs::create_dir_all(root.join("media")).unwrap();
+    std::fs::write(root.join("media/fixture.webm"), b"source bytes").unwrap();
+    let conn = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+    conn.execute("UPDATE editor_jobs SET snapshot=json_set(snapshot,'$.primarySource',json(?1)) WHERE job_id=?2",rusqlite::params![json!({"kind":"upload","mediaId":"source","filePath":"media/fixture.webm"}).to_string(),id]).unwrap();
+    let local = ok(api.get(&editor)).await;
+    assert!(local["clip"]["primarySource"].get("filePath").is_none());
+    let source = local["sourceUrl"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("/api")
+        .unwrap();
+    assert_eq!(
+        response(
+            api.get(source).header("range", "bytes=0-5"),
+            StatusCode::PARTIAL_CONTENT
+        )
+        .await
+        .text()
+        .await
+        .unwrap(),
+        "source"
     );
     response(api.delete(&format!("/jobs/{id}")), StatusCode::NO_CONTENT).await;
     assert!(!path.exists());

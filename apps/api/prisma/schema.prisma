@@ -20,12 +20,29 @@ enum JobStatus {
   cancelled
 }
 
+enum UserRole {
+  admin
+  member
+  demo
+}
+
 model User {
-  id               String   @id @default(uuid())
-  email            String   @unique
+  id               String    @id @default(uuid())
+  email            String    @unique
   name             String?
-  passwordHash     String
-  createdAt        DateTime @default(now())
+  passwordHash     String?
+  role             UserRole  @default(demo)
+  googleId         String?   @unique
+  authProvider     String    @default("email")
+  avatarUrl        String?
+  signupSource     String?
+  utmSource        String?
+  utmCampaign      String?
+  contentType      String?
+  lastSeenAt       DateTime?
+  /// Permanent receipt for the first saved demo clip; empty string = legacy evidence without a clip row.
+  demoClipFilePath String?
+  createdAt        DateTime  @default(now())
   /// Pengaturan watermark default: { watermarkId, x, y, scale, opacity } | null
   watermarkDefault Json?
   /// Outro default: { outroId } | null
@@ -36,9 +53,47 @@ model User {
   socialAccounts SocialAccount[]
   watermarks     Watermark[]
   outros         Outro[]
-  briefHistory   BriefHistory[]
+  mediaAssets    MediaAsset[]
+  briefHistory       BriefHistory[]
+  workspaceTemplates WorkspaceTemplate[]
+  events             UserEvent[]
+  feedbacks          Feedback[]
 
+  @@index([role])
+  @@index([createdAt])
   @@map("users")
+}
+
+model UserEvent {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  event     String
+  meta      Json?
+  createdAt DateTime @default(now())
+
+  @@index([userId, event])
+  @@index([event, createdAt])
+  @@map("user_events")
+}
+
+model Feedback {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  jobId     String?
+  job       Job?     @relation(fields: [jobId], references: [id], onDelete: SetNull)
+  rating    Int
+  category  String   @default("general")
+  comment   String?
+  source    String   @default("menu")
+  pagePath  String?
+  createdAt DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([jobId])
+  @@index([createdAt])
+  @@map("feedbacks")
 }
 
 model Session {
@@ -56,11 +111,14 @@ model Session {
 model Job {
   id                String    @id @default(uuid())
   url               String
+  primarySource     Json?
+  splitScreen       Json?
   description       String?
   mode              JobMode
   reframe           String    @default("center_crop")
   captions          Boolean   @default(true)
   hookBanner        Boolean   @default(false)
+  hookTemplate      String    @default("editorial")
   normalizeAudio    Boolean   @default(true)
   twoSpeakers       Boolean   @default(false)
   facecam           Boolean   @default(false)
@@ -76,6 +134,8 @@ model Job {
   ranges            Json?
   /// Snapshot watermark: { watermarkId, filePath, x, y, scale, opacity } | null
   watermark         Json?
+  /// Pengaturan + snapshot source watermark (credit channel/URL sumber) | null
+  sourceWatermark   Json?
   /// Snapshot outro: { outroId, filePath, durationSec } | null
   outro             Json?
   status            JobStatus @default(queued)
@@ -83,13 +143,16 @@ model Job {
   progress          Int       @default(0)
   message           String?
   error             String?
+  runSeq            Int       @default(1)
   createdAt         DateTime  @default(now())
+  queuedAt          DateTime  @default(now())
   startedAt         DateTime?
   finishedAt        DateTime?
   userId            String?
   user              User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
 
-  clips Clip[]
+  clips     Clip[]
+  feedbacks Feedback[]
 
   @@index([userId])
   @@map("jobs")
@@ -130,6 +193,24 @@ model Outro {
   @@map("outros")
 }
 
+model MediaAsset {
+  id          String   @id @default(uuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name        String
+  /// relatif terhadap CLIPS_DIR, mis. media/<userId>/<id>.mp4
+  filePath    String
+  mimeType    String
+  durationSec Float
+  width       Int
+  height      Int
+  sizeBytes   Int
+  createdAt   DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@map("media_assets")
+}
+
 model BriefHistory {
   id         String   @id @default(uuid())
   userId     String
@@ -161,6 +242,9 @@ model Clip {
   transcript   String?
   viralScore   Int?
   hookText     String?
+  /// Clip-specific render settings and original source reference; null inherits the parent job.
+  editorSettings Json?
+  editorRevision Int   @default(0)
   createdAt    DateTime  @default(now())
 
   publications Publication[]
@@ -244,4 +328,18 @@ model Publication {
   @@index([status])
   @@index([scheduledAt])
   @@map("publications")
+}
+
+model WorkspaceTemplate {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name      String
+  isDefault Boolean  @default(false)
+  settings  Json
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId, updatedAt])
+  @@map("workspace_templates")
 }

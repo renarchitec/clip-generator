@@ -1,11 +1,13 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react"
+import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react"
 import { LoaderCircle } from "lucide-react"
 import { HookThumbnailOverlay } from "@/components/hook-thumbnail-overlay"
+import { SourceWatermarkOverlay } from "@/components/source-watermark-overlay"
 import { SubtitleOverlay } from "@/components/subtitle-overlay"
 import { WatermarkMedia } from "@/components/watermark-media"
 import type { AspectRatio } from "@/lib/api"
 import type { CaptionStyle } from "@/lib/caption-style"
 import { useT } from "@/lib/i18n"
+import type { SourceWatermarkConfig, SourceWatermarkPlatform } from "@/lib/source-watermark"
 import {
   clamp,
   clampWatermark,
@@ -32,13 +34,23 @@ type Props = {
   onChangeLayer: (layerId: string, next: WatermarkSettings) => void
   /** When set, the real rendered frame replaces the dashed guide and overlays are dragged on top of it. */
   frame?: OverlayFrame | undefined
+  /** Optional schematic background rendered inside the output frame when no rendered frame is active. */
+  background?: ReactNode
+  /** Renders as a standalone aspect-fitted canvas inside a dedicated Output Preview stage instead of floating over another video. */
+  embedded?: boolean
   captions?: boolean
   captionStyle?: CaptionStyle
   twoSpeakers?: boolean
   onCaptionStyleChange?: (next: CaptionStyle) => void
   showSafeZone?: boolean
   showHookPreview?: boolean
+  hookTemplate?: import("@/lib/hook-template").HookTemplate
   hookPreviewText?: string
+  sourceWatermark?: SourceWatermarkConfig | null
+  sourceWatermarkText?: string
+  sourceWatermarkPlatform?: SourceWatermarkPlatform | null
+  sourceWatermarkPlaceholder?: boolean
+  onSourceWatermarkChange?: (next: SourceWatermarkConfig) => void
 }
 
 /**
@@ -52,13 +64,21 @@ export function WatermarkOverlay({
   onSelectLayer,
   onChangeLayer,
   frame,
+  background,
+  embedded = false,
   captions = false,
   captionStyle,
   twoSpeakers = false,
   onCaptionStyleChange,
   showSafeZone = false,
   showHookPreview = false,
+  hookTemplate,
   hookPreviewText = "",
+  sourceWatermark = null,
+  sourceWatermarkText = "",
+  sourceWatermarkPlatform = null,
+  sourceWatermarkPlaceholder = false,
+  onSourceWatermarkChange,
 }: Props) {
   const t = useT()
   const frameRef = useRef<HTMLDivElement>(null)
@@ -71,6 +91,7 @@ export function WatermarkOverlay({
   const hasLayers = layers.length > 0
   const multiLayer = layers.length > 1
   const showSubtitle = Boolean(captions && captionStyle && onCaptionStyleChange)
+  const showSourceWatermark = Boolean(sourceWatermark && sourceWatermarkText && onSourceWatermarkChange)
   const safeZoneVisible = Boolean(showSafeZone && aspectRatio === "9:16")
   const ratio = frame ? frame.width / frame.height : null
 
@@ -172,30 +193,56 @@ export function WatermarkOverlay({
     moveLayerCenter(item, item.layer.x + move[0], item.layer.y + move[1])
   }
 
-  // Fit inside the monitor: wide frames are limited by width, everything else by height.
+  const [aspectW, aspectH] = frame
+    ? [frame.width, frame.height]
+    : aspectRatio === "9:16"
+      ? [9, 16]
+      : aspectRatio === "1:1"
+        ? [1, 1]
+        : [16, 9]
+
+  // Fit inside the monitor: embedded stage uses exact container-query min() math so the frame never stretches or clips.
   const wide = ratio !== null ? ratio > 16 / 9 : aspectRatio === "16:9"
-  const frameStyle = {
-    aspectRatio: ratio !== null ? `${frame?.width} / ${frame?.height}` : aspectRatio.replace(":", " / "),
-    height: wide ? "auto" : "100%",
-    width: wide ? "100%" : "auto",
-  }
+  const frameStyle = embedded
+    ? {
+        width: `min(100cqw, calc(100cqh * ${aspectW} / ${aspectH}))`,
+        height: `min(100cqh, calc(100cqw * ${aspectH} / ${aspectW}))`,
+      }
+    : {
+        aspectRatio: ratio !== null ? `${frame?.width} / ${frame?.height}` : aspectRatio.replace(":", " / "),
+        height: wide ? "auto" : "100%",
+        width: wide ? "100%" : "auto",
+      }
 
   return (
     <div
-      className={`absolute inset-0 z-10 grid place-items-center p-3 ${frame ? "bg-zinc-950" : "pointer-events-none"}`}
-      aria-hidden={!hasLayers && !frame && !showSubtitle && !safeZoneVisible && !showHookPreview}
+      className={
+        embedded
+          ? "relative grid size-full place-items-center"
+          : `absolute inset-0 z-10 grid place-items-center p-3 ${frame ? "bg-zinc-950" : "pointer-events-none"}`
+      }
+      style={embedded ? { containerType: "size" } : undefined}
+      aria-hidden={!embedded && !hasLayers && !frame && !showSubtitle && !showSourceWatermark && !safeZoneVisible && !showHookPreview}
     >
       <div
         ref={frameRef}
         data-testid={frame ? "watermark-frame-image" : "watermark-frame-guide"}
-        className={`relative max-h-full max-w-full overflow-hidden rounded-sm ${frame ? "shadow-2xl ring-1 ring-white/15" : "border border-dashed border-accent/60 shadow-[0_0_0_9999px_rgba(0,0,0,.16)]"}`}
+        className={`relative max-h-full max-w-full overflow-hidden ${
+          embedded
+            ? "rounded-lg bg-zinc-950 shadow-lg ring-1 ring-white/15"
+            : `rounded-sm ${frame ? "shadow-2xl ring-1 ring-white/15" : "border border-dashed border-accent/60 shadow-[0_0_0_9999px_rgba(0,0,0,.16)]"}`
+        }`}
         style={frameStyle}
       >
-        {frame && <img src={frame.imageUrl} alt={frame.alt} draggable={false} onError={frame.onImageError} className="absolute inset-0 size-full select-none object-fill" />}
+        {frame ? (
+          <img src={frame.imageUrl} alt={frame.alt} draggable={false} onError={frame.onImageError} className="absolute inset-0 size-full select-none object-fill" />
+        ) : background ? (
+          background
+        ) : null}
         {showHookPreview && (
           <HookThumbnailOverlay
             aspectRatio={aspectRatio}
-            text={hookPreviewText}
+            template={hookTemplate} text={hookPreviewText}
             frameWidthPx={frameWidthPx}
             frameHeightPx={frameHeightPx}
             hasFrame={Boolean(frame)}
@@ -214,14 +261,16 @@ export function WatermarkOverlay({
             {/* Bottom caption & navigation bar */}
             <div className="absolute inset-x-0 bottom-0 h-[22%] border-t border-dashed border-rose-400/50 bg-rose-500/18" />
             {/* Safe rectangle indicator badge */}
-            <span className="absolute left-1.5 top-[14.5%] rounded-sm border border-emerald-400/40 bg-black/60 px-1.5 py-0.5 font-mono text-[9px] font-semibold tracking-wider text-emerald-200 backdrop-blur-[2px]">
+            <span className="absolute left-1.5 top-[14.5%] rounded-sm border border-zinc-300/35 bg-black/65 px-1.5 py-0.5 font-mono text-[9px] font-semibold tracking-wider text-zinc-100 backdrop-blur-[2px]">
               {t.safeZoneBadge}
             </span>
           </div>
         )}
-        <span className="pointer-events-none absolute left-1.5 top-1.5 z-20 rounded-sm bg-black/50 px-1.5 py-0.5 font-mono text-[10px] text-white">
-          {frame ? frame.caption : aspectRatio}
-        </span>
+        {(!embedded || frame) && (
+          <span className="pointer-events-none absolute left-1.5 top-1.5 z-20 rounded-sm bg-black/60 px-1.5 py-0.5 font-mono text-[10px] text-white">
+            {frame ? frame.caption : aspectRatio}
+          </span>
+        )}
         {frame?.busy && (
           <div role="status" className="absolute inset-0 z-30 grid place-items-center bg-black/40">
             <LoaderCircle aria-hidden="true" className="size-6 animate-spin text-white motion-reduce:animate-none" />
@@ -297,6 +346,17 @@ export function WatermarkOverlay({
             </button>
           )
         })}
+        {!showHookPreview && showSourceWatermark && sourceWatermark && onSourceWatermarkChange && frameWidthPx > 0 && frameHeightPx > 0 && (
+          <SourceWatermarkOverlay
+            config={sourceWatermark}
+            text={sourceWatermarkText}
+            platform={sourceWatermarkPlatform}
+            isPlaceholder={sourceWatermarkPlaceholder}
+            frameWidthPx={frameWidthPx}
+            frameHeightPx={frameHeightPx}
+            onChange={onSourceWatermarkChange}
+          />
+        )}
         {!showHookPreview && showSubtitle && captionStyle && onCaptionStyleChange && frameHeightPx > 0 && (
           <SubtitleOverlay
             style={captionStyle}

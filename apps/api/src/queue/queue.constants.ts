@@ -7,6 +7,14 @@ export const QUEUE_EVENTS = 'QUEUE_EVENTS';
  */
 export const QUEUE_NAME = 'clip-jobs';
 
+export function isClipEditorRenderId(id: string): boolean {
+  return /^clip-editor-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id);
+}
+
+export function abandonedEditorRenderKey(id: string): string {
+  return `clip-editor-abandoned:${id}`;
+}
+
 /**
  * Antrean terpisah untuk pratinjau momen. Harus sama dengan PREVIEW_QUEUE_NAME
  * di packages/shared/src/index.ts dan worker/clipper/models.py.
@@ -22,6 +30,64 @@ export const FRAME_QUEUE_NAME = 'clip-frames';
  */
 export function cancelKey(jobId: string): string {
   return `cancel:${jobId}`;
+}
+
+/**
+ * ID BullMQ per siklus eksekusi job. Run pertama memakai UUID job langsung agar
+ * kompatibel dengan job lama; run hasil edit memakai `<jobId>_r<runSeq>` agar
+ * tidak bertabrakan di Redis dengan run sebelumnya dan tetap valid di BullMQ
+ * (BullMQ menolak karakter `:` pada custom jobId).
+ */
+export function bullJobIdForRun(jobId: string, runSeq: number = 1): string {
+  return runSeq <= 1 ? jobId : `${jobId}_r${runSeq}`;
+}
+
+/** Ambil UUID job database dari BullMQ jobId (`<uuid>` atau `<uuid>_r<n>`). */
+export function parseDbJobId(bullJobId: string): string {
+  const match = bullJobId.match(/^(.+?)(?:_r|:r)\d+$/);
+  if (match) return match[1];
+  const sep = bullJobId.indexOf(':');
+  return sep === -1 ? bullJobId : bullJobId.slice(0, sep);
+}
+
+/** Awalan nama file klip untuk run ulang agar tidak menimpa klip lama yang dipertahankan. */
+export function clipFilePrefixForRun(runSeq: number = 1): string | undefined {
+  return runSeq <= 1 ? undefined : `r${runSeq}-`;
+}
+
+/** Cek apakah filePath klip berasal dari siklus eksekusi `runSeq` tertentu. */
+export function clipBelongsToRun(
+  filePath: string | null | undefined,
+  runSeq: number = 1,
+): boolean {
+  if (!filePath) return runSeq <= 1;
+  const base = filePath.split('/').pop() ?? filePath;
+  const prefix = clipFilePrefixForRun(runSeq);
+  if (!prefix) {
+    return !/^r\d+-/.test(base);
+  }
+  return base.startsWith(prefix);
+}
+
+/** Hitung sisa klip yang masih diproses pada run aktif saat ini. */
+export function computePendingClipsCount(job: {
+  status: string;
+  mode: string;
+  runSeq?: number;
+  clipCount?: number;
+  ranges?: unknown;
+  clips: ReadonlyArray<{ filePath?: string | null }>;
+}): number {
+  if (job.status !== 'queued' && job.status !== 'running') return 0;
+  const expected =
+    job.mode === 'manual' && Array.isArray(job.ranges) && job.ranges.length > 0
+      ? job.ranges.length
+      : (job.clipCount ?? 3);
+  const runSeq = job.runSeq ?? 1;
+  const producedInRun = job.clips.filter((clip) =>
+    clipBelongsToRun(clip.filePath, runSeq),
+  ).length;
+  return Math.max(0, expected - producedInRun);
 }
 
 /**

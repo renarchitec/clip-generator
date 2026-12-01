@@ -1,0 +1,409 @@
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { NotFoundException } from '@nestjs/common';
+import type { JobData } from '@clipper/shared';
+import { loadSource } from '../testing/load-source.ts';
+
+const resolve = createRequire(import.meta.url).resolve;
+const { ClipEditorService } = loadSource<typeof import('./clip-editor.service')>(resolve('./clip-editor.service.ts'));
+const { parseClipEditorRequest } = loadSource<typeof import('./clip-editor-settings')>(resolve('./clip-editor-settings.ts'));
+const { QueueListener } = loadSource<typeof import('../queue/queue.listener')>(resolve('../queue/queue.listener.ts'));
+const request = (mode: 'new' | 'overwrite' = 'overwrite') => ({ mode, settings: { start: 12, end: 22, hookText: 'New hook' } });
+const result = { clips: [{ file: 'clip-01.mp4', start: 12, end: 22, title: 'Title' }] };
+const rect = { x: 0, y: 0, w: 0.5, h: 0.5 };
+const facecamLayout = { facecam: rect, content: { ...rect, x: 0.5 }, ratio: 0.35, swap: true };
+
+async function fixture(t: { after(fn: () => Promise<void>): void }) {
+  const clipsDir = await mkdtemp(join(tmpdir(), 'editor-contract-'));
+  t.after(() => rm(clipsDir, { recursive: true, force: true }));
+  const originalPath = 'parent/clip-01.mp4';
+  await mkdir(join(clipsDir, 'parent'));
+  await mkdir(join(clipsDir, 'resolved'));
+  await writeFile(join(clipsDir, originalPath), 'before');
+  await writeFile(join(clipsDir, 'resolved/source.mp4'), 'source');
+  const original = {
+    id: 'source-clip', jobId: 'parent', title: 'Title', startSec: 10, endSec: 20,
+    filePath: originalPath, deletedAt: null, editorRevision: 0, editorSettings: null as unknown,
+    viralScore: 87, hookText: 'Old hook',
+    job: {
+      id: 'parent', url: 'media://original', status: 'done', runSeq: 3, userId: 'owner',
+      primarySource: { kind: 'upload', mediaId: 'original', filePath: 'stored/source.mp4' },
+      watermark: { watermarkId: 'wm', filePath: 'stored/wm.png', x: 0.5, y: 0.5, scale: 0.2, opacity: 1 },
+      outro: { outroId: 'outro', filePath: 'stored/outro.mp4' }, captionStyle: null, sourceWatermark: null,
+      splitScreen: null, reframe: 'center_crop', captions: true, normalizeAudio: true,
+      hookBanner: true, twoSpeakers: false, facecam: true, aspectRatio: '9:16', customHashtags: [],
+    },
+  };
+  const jobs: (JobData & { watermarks: { filePath: string }[]; outro: { filePath: string } })[] = [];
+  const copies: typeof original[] = [];
+  let beforeRenderReturns = async (_id: string): Promise<unknown> => result;
+  let state = 'completed';
+  let writes = 0;
+  const redis = new Map<string, string>();
+  let sourcePath = 'resolved/source.mp4';
+  let sourceOwned = true;
+  const prisma = {
+    clip: {
+      findFirst: async ({ where }: { where: { id: string; deletedAt: null; job: { userId: string } } }) => {
+        assert.equal(where.deletedAt, null);
+        const found = [original, ...copies].find((clip) => clip.id === where.id && clip.job.userId === where.job.userId);
+        return found && !found.deletedAt ? structuredClone(found) : null;
+      },
+      updateMany: async ({ where, data }: { where: typeof original; data: { editorRevision: number | { increment: number } } }) => {
+        if (where.editorRevision !== original.editorRevision || where.filePath !== original.filePath || where.job.runSeq !== original.job.runSeq) return { count: 0 };
+        writes++;
+        Object.assign(original, data, {
+          editorRevision: typeof data.editorRevision === 'number' ? data.editorRevision : original.editorRevision + data.editorRevision.increment,
+        });
+        return { count: 1 };
+      },
+      create: async ({ data }: { data: typeof original }) => {
+        const copy = { ...original, ...data, id: 'copy-clip' };
+        copies.push(copy);
+        return { id: copy.id };
+      },
+    },
+    $transaction: async (run: (tx: { clip: unknown }) => unknown) => run(prisma),
+  };
+  const service = new ClipEditorService(...([
+    prisma, { clipsDir },
+    {
+      resolvePrimarySource: async (userId: string, url: string, reference: typeof original.job.primarySource) => {
+        assert.equal(userId, 'owner');
+        if (!sourceOwned) throw new NotFoundException();
+        assert.ok(!('filePath' in reference));
+        return { url, primarySource: { ...reference, filePath: sourcePath, durationSec: 60 } };
+      },
+      resolveSplitScreen: async () => null,
+      resolveThreePanelRanges: async (_user: string, ranges: unknown) => ranges,
+    },
+    { resolveSettings: async (settings: { watermarkId: string }, owner: string) => {
+      assert.equal(owner, 'owner');
+      assert.equal(settings.watermarkId, 'wm');
+      assert.ok(!('filePath' in settings));
+      return [{ ...settings, filePath: 'resolved/wm.png' }];
+    } },
+    { resolveSettings: async (settings: { outroId: string }, owner: string) => {
+      assert.equal(owner, 'owner');
+      assert.deepEqual(settings, { outroId: 'outro' });
+      return { ...settings, filePath: 'resolved/outro.mp4', durationSec: 2 };
+    } },
+    { assertJobAllowed: async () => undefined },
+    { client: Promise.resolve({ set: async (key: string, value: string) => redis.set(key, value) }),
+      add: async (_name: string, data: typeof jobs[number], options: { jobId: string }) => {
+      jobs.push(data);
+      assert.equal(data.jobId, options.jobId);
+      return {
+        id: data.jobId, data, getState: async () => state,
+        waitUntilFinished: async () => {
+          await mkdir(join(clipsDir, data.jobId));
+          await writeFile(join(clipsDir, data.jobId, 'clip-01.mp4'), 'after');
+          return beforeRenderReturns(data.jobId);
+        },
+      };
+    } }, {},
+  ] as unknown as ConstructorParameters<typeof ClipEditorService>));
+  return {
+    service, original, jobs, copies, clipsDir, originalPath, redis,
+    setSourcePath: (path: string) => { sourcePath = path; },
+    removeSourceAccess: () => { sourceOwned = false; },
+    setResult: (fn: typeof beforeRenderReturns) => { beforeRenderReturns = fn; },
+    fail: (nextState = 'failed') => { state = nextState; beforeRenderReturns = async () => { throw new Error('worker error'); }; },
+    writes: () => writes,
+  };
+}
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+/** POST then poll the status endpoint until the background render settles. */
+async function saveAndWait(f: Fixture, body: unknown = request(), id = 'source-clip') {
+  const accepted = await f.service.save(id, 'owner', undefined, body);
+  assert.equal(accepted.status, 'rendering');
+  assert.match(accepted.renderId, /^clip-editor-/);
+  for (let i = 0; i < 200; i++) {
+    const status = await f.service.getRenderStatus(id, 'owner', accepted.renderId);
+    if (status.status !== 'rendering') return status;
+    await new Promise((done) => setTimeout(done, 5));
+  }
+  throw new Error('render did not settle');
+}
+
+function httpStatus(status: number) {
+  return (error: unknown) => (error as { getStatus?: () => number }).getStatus?.() === status;
+}
+
+test('GET scopes to owner and infers public editor defaults from the source job', async (t) => {
+  const { service } = await fixture(t);
+  await assert.rejects(service.get('source-clip', 'other-user'), httpStatus(404));
+  await assert.rejects(service.save('source-clip', 'other-user', undefined, request()), httpStatus(404));
+  const editor = await service.get('source-clip', 'owner');
+  assert.equal(editor.sourceUrl, '/api/media/original/file');
+  assert.equal(editor.settings.start, 10);
+  assert.equal(editor.settings.end, 20);
+  assert.equal(editor.settings.hookText, 'Old hook');
+  assert.equal(editor.settings.facecamLayout, null);
+  assert.ok(!JSON.stringify(editor).includes('filePath'));
+});
+
+test('GET previews owned source clips but not remote, missing, inaccessible, or unsupported local sources', async (t) => {
+  const f = await fixture(t);
+  const get = () => f.service.get('source-clip', 'owner');
+  f.original.job.primarySource = { kind: 'url', mediaId: '', filePath: '' };
+  assert.equal((await get()).sourceUrl, null);
+  f.original.job.primarySource = { kind: 'clip', clipId: 'owned-source', filePath: 'stored/source.mp4' } as unknown as typeof f.original.job.primarySource;
+  assert.equal((await get()).sourceUrl, '/api/clips/owned-source/stream');
+  f.setSourcePath('resolved/missing.mp4');
+  assert.equal((await get()).sourceUrl, null);
+  await writeFile(join(f.clipsDir, 'resolved/source.mov'), 'legacy QuickTime');
+  f.setSourcePath('resolved/source.mov');
+  assert.equal((await get()).sourceUrl, null);
+  f.setSourcePath('resolved/source.mp4');
+  f.removeSourceAccess();
+  assert.equal((await get()).sourceUrl, null);
+});
+
+test('validates absolute trim, normalized crops, mode and asset reference shape', () => {
+  assert.deepEqual(parseClipEditorRequest({ ...request(), settings: { ...request().settings, facecamLayout } }).settings.facecamLayout, facecamLayout);
+  const overlays = parseClipEditorRequest({
+    ...request(),
+    settings: {
+      ...request().settings,
+      watermark: [
+        { watermarkId: 'wm-1', x: 0.25, y: 0.35, scale: 0.22, opacity: 0.85 },
+        { watermarkId: 'wm-2', x: 0.8, y: 0.15, scale: 0.18, opacity: 1, chromaKey: { enabled: true, color: '#00ff00', similarity: 0.2, blend: 0.08 } },
+      ],
+      sourceWatermark: { prefix: 'Source:', format: 'channel_name', icon: 'auto', text: null, x: 0.42, y: 0.88, fontSize: 28, opacity: 0.9, style: 'pill_dark' },
+      captionStyle: { position: 'bottom', positionY: 0.72 },
+      outro: { outroId: 'out-1' },
+    },
+  });
+  assert.equal(Array.isArray(overlays.settings.watermark) ? overlays.settings.watermark.length : 0, 2);
+  assert.equal(overlays.settings.captionStyle?.positionY, 0.72);
+  assert.equal(overlays.settings.sourceWatermark?.x, 0.42);
+  assert.deepEqual(overlays.settings.outro, { outroId: 'out-1' });
+  for (const body of [
+    { ...request(), mode: 'replace' },
+    { ...request(), settings: { start: 22, end: 12 } },
+    { ...request(), settings: { start: 0, end: Infinity } },
+    { ...request(), settings: { ...request().settings, facecamLayout: { ...facecamLayout, facecam: { ...rect, x: 0.8 } } } },
+    { ...request(), settings: { ...request().settings, facecamLayout: { ...facecamLayout, ratio: 1 } } },
+    { ...request(), settings: { ...request().settings, outro: { outroId: 'outro', filePath: 'fake' } } },
+    { ...request(), settings: { ...request().settings, watermark: { watermarkId: 'wm', x: 0.5, y: 0.5, scale: 0.2, opacity: 1, filePath: 'fake' } } },
+    { ...request(), settings: { ...request().settings, splitScreen: { enabled: true, ratio: '50:50', swap: false, primaryFit: 'cover', secondaryFit: 'cover', secondaryVolume: 0, matchMode: 'sequential', clips: [{ kind: 'upload', mediaId: 'm', filePath: 'fake' }] } } },
+  ]) assert.throws(() => parseClipEditorRequest(body), httpStatus(400));
+});
+
+test('overwrite waits for successful staged output and commits only the target clip', async (t) => {
+  const f = await fixture(t);
+  f.setResult(async () => {
+    assert.equal(f.writes(), 0);
+    assert.equal(await readFile(join(f.clipsDir, f.originalPath), 'utf8'), 'before');
+    return result;
+  });
+  const body = { ...request(), settings: { ...request().settings, facecamLayout } };
+  assert.deepEqual(await saveAndWait(f, body), { status: 'done', clipId: 'source-clip' });
+  const [job] = f.jobs;
+  assert.match(job.jobId, /^clip-editor-/);
+  assert.equal(job.mode, 'manual');
+  assert.deepEqual(job.ranges.map(({ start, end }) => [start, end]), [[12, 22]]);
+  assert.equal(job.hookText, 'New hook');
+  assert.deepEqual(job.facecamLayout, facecamLayout);
+  assert.equal(job.primarySource?.filePath, 'resolved/source.mp4');
+  assert.equal(job.watermarks[0].filePath, 'resolved/wm.png');
+  assert.equal(job.outro.filePath, 'resolved/outro.mp4');
+  assert.equal(f.original.job.runSeq, 3);
+  assert.equal(f.original.editorRevision, 1);
+  assert.equal(await readFile(join(f.clipsDir, f.original.filePath), 'utf8'), 'after');
+  assert.ok(!JSON.stringify(f.original.editorSettings).includes('filePath'));
+  assert.deepEqual((await f.service.get('source-clip', 'owner')).settings.facecamLayout, facecamLayout);
+});
+
+test('new mode saves a sibling, retaining the original row and file', async (t) => {
+  const f = await fixture(t);
+  assert.deepEqual(await saveAndWait(f, request('new')), { status: 'done', clipId: 'copy-clip' });
+  assert.equal(f.original.editorRevision, 0);
+  assert.equal(f.original.startSec, 10);
+  assert.equal(f.copies[0].jobId, f.original.jobId);
+  assert.equal((await f.service.get('copy-clip', 'owner')).settings.start, 12);
+  assert.equal(await readFile(join(f.clipsDir, f.originalPath), 'utf8'), 'before');
+});
+
+test('worker failure or invalid output never replaces existing clip', async (t) => {
+  const f = await fixture(t);
+  f.fail();
+  assert.equal((await saveAndWait(f)).status, 'failed');
+  f.setResult(async () => ({ clips: [{ ...result.clips[0], file: '../parent/clip-01.mp4' }] }));
+  const invalid = await saveAndWait(f);
+  assert.equal(invalid.status, 'failed');
+  assert.ok(invalid.error);
+  assert.equal(f.writes(), 0);
+  assert.equal(await readFile(join(f.clipsDir, f.originalPath), 'utf8'), 'before');
+  for (const job of f.jobs) await assert.rejects(stat(join(f.clipsDir, job.jobId)), { code: 'ENOENT' });
+});
+
+test('a second save for the same clip is rejected while one renders, and allowed afterwards', async (t) => {
+  const f = await fixture(t);
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  f.setResult(async () => {
+    await gate;
+    return result;
+  });
+  const first = await f.service.save('source-clip', 'owner', undefined, request());
+  await assert.rejects(f.service.save('source-clip', 'owner', undefined, request()), httpStatus(409));
+  assert.deepEqual(await f.service.getRenderStatus('source-clip', 'owner', first.renderId), { status: 'rendering' });
+  assert.equal(f.jobs.length, 1);
+  release();
+  for (let i = 0; i < 200 && (await f.service.getRenderStatus('source-clip', 'owner', first.renderId)).status === 'rendering'; i++) {
+    await new Promise((done) => setTimeout(done, 5));
+  }
+  assert.deepEqual(await f.service.getRenderStatus('source-clip', 'owner', first.renderId), { status: 'done', clipId: 'source-clip' });
+  assert.equal(f.writes(), 1);
+  assert.equal(await readFile(join(f.clipsDir, f.original.filePath), 'utf8'), 'after');
+  f.setResult(async () => result);
+  assert.equal((await saveAndWait(f)).status, 'done');
+});
+
+test('a save that fails validation or queueing releases the clip for the next attempt', async (t) => {
+  const f = await fixture(t);
+  await assert.rejects(f.service.save('source-clip', 'owner', undefined, { ...request(), mode: 'replace' }), httpStatus(400));
+  f.removeSourceAccess();
+  await assert.rejects(f.service.save('source-clip', 'owner', undefined, request()), httpStatus(404));
+  await assert.rejects(f.service.save('source-clip', 'owner', undefined, request()), httpStatus(404));
+  assert.equal(f.jobs.length, 0);
+});
+
+test('render status is owner and clip scoped; unknown ids are 404', async (t) => {
+  const f = await fixture(t);
+  const { renderId } = await f.service.save('source-clip', 'owner', undefined, request());
+  await assert.rejects(f.service.getRenderStatus('source-clip', 'other-user', renderId), httpStatus(404));
+  await assert.rejects(f.service.getRenderStatus('other-clip', 'owner', renderId), httpStatus(404));
+  await assert.rejects(f.service.getRenderStatus('source-clip', 'owner', 'clip-editor-unknown'), httpStatus(404));
+  for (let i = 0; i < 200 && (await f.service.getRenderStatus('source-clip', 'owner', renderId)).status === 'rendering'; i++) {
+    await new Promise((done) => setTimeout(done, 5));
+  }
+});
+
+test('a timeout keeps the original and leaves cleanup to the terminal worker event', async (t) => {
+  const f = await fixture(t);
+  f.fail('active');
+  const timedOut = await saveAndWait(f);
+  assert.equal(timedOut.status, 'failed');
+  assert.match(timedOut.error ?? '', /belum selesai/);
+  assert.equal(f.writes(), 0);
+  assert.equal(await readFile(join(f.clipsDir, f.originalPath), 'utf8'), 'before');
+  const [{ jobId }] = f.jobs;
+  assert.equal(f.redis.get(`cancel:${jobId}`), '1');
+  assert.equal((await stat(join(f.clipsDir, jobId))).isDirectory(), true);
+  const listener = new QueueListener(...([
+    {}, { client: Promise.resolve({ get: async (key: string) => f.redis.get(key), del: async (key: string) => f.redis.delete(key) }) },
+    {}, {}, { clipsDir: f.clipsDir },
+  ] as unknown as ConstructorParameters<typeof QueueListener>));
+  await (listener as unknown as { onCompleted(id: string, data: unknown): Promise<void> }).onCompleted(jobId, result);
+  await assert.rejects(stat(join(f.clipsDir, jobId)), { code: 'ENOENT' });
+});
+
+test('editor queue events cannot mutate the parent job or expose partial output', async () => {
+  const listener = new QueueListener(...([
+    {}, { client: Promise.resolve({ get: async () => null }) },
+    { job: { findUnique: () => assert.fail('must not consult jobs for an editor render') } },
+    {}, {},
+  ] as unknown as ConstructorParameters<typeof QueueListener>));
+  const isolated = listener as unknown as {
+    onProgress(id: string, data: unknown): Promise<void>;
+    onCompleted(id: string, data: unknown): Promise<void>;
+    onFailed(id: string, data: string): Promise<void>;
+  };
+  const editorId = 'clip-editor-11111111-1111-4111-8111-111111111111';
+  await isolated.onProgress(editorId, {});
+  await isolated.onCompleted(editorId, result);
+  await isolated.onFailed(editorId, 'failed');
+});
+
+test('GET reports the active render only while rendering, owner and clip scoped', async (t) => {
+  const f = await fixture(t);
+  assert.equal((await f.service.get('source-clip', 'owner')).activeRender, null);
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  f.setResult(async () => { await gate; return result; });
+  const { renderId } = await f.service.save('source-clip', 'owner', undefined, request());
+  assert.deepEqual((await f.service.get('source-clip', 'owner')).activeRender, { renderId, status: 'rendering' });
+  assert.equal((await f.service.get('source-clip', 'other-user').catch(() => 'denied')), 'denied');
+  release();
+  for (let i = 0; i < 200 && (await f.service.getRenderStatus('source-clip', 'owner', renderId)).status === 'rendering'; i++) {
+    await new Promise((done) => setTimeout(done, 5));
+  }
+  assert.equal((await f.service.get('source-clip', 'owner')).activeRender, null);
+});
+
+test('active renders list only the owner source clips and empties after finish', async (t) => {
+  const f = await fixture(t);
+  assert.deepEqual(f.service.activeClipIds('owner'), []);
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  f.setResult(async () => { await gate; return result; });
+  const { renderId } = await f.service.save('source-clip', 'owner', undefined, request());
+  assert.deepEqual(f.service.activeClipIds('owner'), ['source-clip']);
+  assert.deepEqual(f.service.activeClipIds('other-user'), []);
+  release();
+  for (let i = 0; i < 200 && (await f.service.getRenderStatus('source-clip', 'owner', renderId)).status === 'rendering'; i++) {
+    await new Promise((done) => setTimeout(done, 5));
+  }
+  assert.deepEqual(f.service.activeClipIds('owner'), []);
+});
+
+test('the active renders route is declared before the :id routes', async () => {
+  const source = await readFile(resolve('./clips.controller.ts'), 'utf8');
+  const active = source.indexOf("@Get('editor/renders/active')");
+  assert.ok(active > 0);
+  assert.ok(active < source.indexOf("@Get(':id/editor')"));
+});
+
+test('the 409 for a clip being rendered carries the renderId', async (t) => {
+  const f = await fixture(t);
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  f.setResult(async () => { await gate; return result; });
+  const first = await f.service.save('source-clip', 'owner', undefined, request());
+  const error = await f.service.save('source-clip', 'owner', undefined, request()).then(() => null, (e: unknown) => e) as
+    { getStatus(): number; getResponse(): { statusCode: number; message: string; renderId: string } };
+  assert.equal(error.getStatus(), 409);
+  assert.deepEqual(
+    { ...error.getResponse() },
+    { statusCode: 409, message: 'Klip ini sedang dirender. Tunggu sampai selesai.', error: 'Conflict', renderId: first.renderId },
+  );
+  release();
+  for (let i = 0; i < 200 && (await f.service.getRenderStatus('source-clip', 'owner', first.renderId)).status === 'rendering'; i++) {
+    await new Promise((done) => setTimeout(done, 5));
+  }
+});
+
+test('the save lock is released after a failed render and after a wait timeout', async (t) => {
+  const f = await fixture(t);
+  f.fail();
+  assert.equal((await saveAndWait(f)).status, 'failed');
+  assert.equal((await f.service.get('source-clip', 'owner')).activeRender, null);
+  f.fail('active');
+  assert.equal((await saveAndWait(f)).status, 'failed');
+  f.setResult(async () => result);
+  assert.equal((await saveAndWait(f)).status, 'done');
+});
+
+test('a stuck finish promise cannot hold the save lock past the wait limit plus margin', async (t) => {
+  const f = await fixture(t);
+  f.setResult(() => new Promise(() => undefined));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { renderId } = await f.service.save('source-clip', 'owner', undefined, request());
+  await assert.rejects(f.service.save('source-clip', 'owner', undefined, request()), httpStatus(409));
+  t.mock.timers.tick(30 * 60 * 1000 + 29 * 1000);
+  await assert.rejects(f.service.save('source-clip', 'owner', undefined, request()), httpStatus(409));
+  t.mock.timers.tick(2 * 1000);
+  const status = await f.service.getRenderStatus('source-clip', 'owner', renderId);
+  assert.equal(status.status, 'failed');
+  assert.equal((await f.service.get('source-clip', 'owner')).activeRender, null);
+  f.setResult(async () => result);
+  assert.equal((await f.service.save('source-clip', 'owner', undefined, request())).status, 'rendering');
+});

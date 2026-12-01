@@ -42,8 +42,8 @@ test('CreateJobDto: captionLanguage opsional, IsIn CAPTION_LANGUAGES, default au
 test('service menyimpan, mengantrekan, dan retry mempertahankan captionLanguage', async () => {
   const service = await read('apps/api/src/jobs/jobs.service.ts');
   assert.match(service, /const captionLanguage = dto\.captionLanguage \?\? DEFAULT_CAPTION_LANGUAGE;/);
-  // Disimpan di Job dan dikirim di JobData.
-  assert.equal((service.match(/\n\s+captionLanguage,\n/g) ?? []).length, 2);
+  // Disimpan di Job dan dikirim di JobData (create + update).
+  assert.equal((service.match(/\n\s+captionLanguage,\n/g) ?? []).length, 4);
   assert.match(service, /dto\.captionLanguage = old\.captionLanguage as CaptionLanguage;/);
   assert.match(service, /captionLanguage: job\.captionLanguage,/);
 

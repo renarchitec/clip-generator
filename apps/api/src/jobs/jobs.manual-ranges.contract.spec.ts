@@ -45,7 +45,7 @@ test('worker pipeline preserves title and reason with timestamp fallback', async
 
 test('web review panel sends candidate title and reason while passing cue ranges through', async () => {
   const panel = await readFile(join(root, 'apps/web/src/components/review-panel.tsx'), 'utf8');
-  assert.match(panel, /title:\s*candidates\[index\]\.title/);
-  assert.match(panel, /reason:\s*candidates\[index\]\.reason/);
-  assert.match(panel, /renderSelected\(\[.*\.\.\.cueRanges\]\)/);
+  assert.match(panel, /title:\s*candidate\.title/);
+  assert.match(panel, /reason:\s*candidate\.reason/);
+  assert.match(panel, /cueRanges\.map\(\(range\)\s*=>\s*buildCueRange\(range\)\)/);
 });

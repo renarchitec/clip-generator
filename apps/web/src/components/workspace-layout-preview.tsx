@@ -1,0 +1,1139 @@
+import { useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react"
+import {
+  ArrowUpDown,
+  Check,
+  ChevronDown,
+  GripHorizontal,
+  ImageIcon,
+  ImagePlus,
+  Plus,
+  UserRound,
+  Video,
+  X,
+} from "lucide-react"
+import { BrollImagePreview } from "@/components/broll-image-preview"
+import { apiUrl } from "@/lib/desktop"
+import { BrollTools } from "@/components/broll-tools"
+import { MediaSourcePicker, useSplitText } from "@/components/media-source-picker"
+import { PanelImageInput } from "@/components/panel-image-input"
+import { Button } from "@/components/ui/button"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import {
+  ResponsiveDialog,
+  ResponsiveDialogClose,
+  ResponsiveDialogContent,
+  ResponsiveDialogTitle,
+} from "@/components/ui/responsive-dialog"
+import { useT } from "@/lib/i18n"
+import { panelImage, type PanelSide } from "@/lib/panel-images"
+import {
+  applyThreePanelPcts,
+  applyTwoPanelTopPct,
+  resolveThreePanelFits,
+  SPLIT_SCREEN_MAX_CLIPS,
+  SPLIT_THREE_PANEL_MAX_SIDE_PCT,
+  SPLIT_THREE_PANEL_MIN_SIDE_PCT,
+  SPLIT_TWO_PANEL_MAX_PCT,
+  SPLIT_TWO_PANEL_MIN_PCT,
+  type SplitPanelFit,
+  type SplitScreenClipSource,
+  type SplitScreenConfig,
+} from "@/lib/split-screen"
+import type {
+  WorkspaceAspectRatio,
+  WorkspaceLayoutSpec,
+  WorkspaceReframe,
+} from "@/lib/workspace-layout"
+
+export type WorkspaceLayoutChoice =
+  | { kind: "reframe"; reframe: WorkspaceReframe }
+  | { kind: "two_speakers" }
+  | { kind: "facecam" }
+  | { kind: "two_panel" }
+  | { kind: "three_panel" }
+  | { kind: "aspect"; aspectRatio: WorkspaceAspectRatio }
+
+type Props = {
+  layout: WorkspaceLayoutSpec
+  splitScreen: SplitScreenConfig
+  targetDurationSec?: number
+  onChangeSplitScreen?: (next: SplitScreenConfig) => void
+  onSelectPanelImage?: (side: PanelSide, mediaId: string, label: string) => void
+  onSelectLayout?: (choice: WorkspaceLayoutChoice) => void
+  onFocusSource?: () => void
+}
+
+export function useWorkspaceLayoutLabel(layout: WorkspaceLayoutSpec): string {
+  const t = useT()
+  const st = useSplitText()
+
+  switch (layout.kind) {
+    case "three_panel":
+      return `${layout.aspectRatio} · ${st.threePanels} · ${layout.proportionLabel ?? "25/50/25"}`
+    case "two_panel":
+      return `${layout.aspectRatio} · ${st.twoPanels} · ${layout.proportionLabel ?? layout.ratio ?? "50:50"}`
+    case "two_speakers":
+      return `${layout.aspectRatio} · ${t.twoSpeakers}`
+    case "facecam":
+      return `${layout.aspectRatio} · ${t.facecam}`
+    case "center_crop":
+      return `${layout.aspectRatio} · ${t.centerCrop}`
+    case "face_tracking":
+      return `${layout.aspectRatio} · ${t.faceTracking}`
+    case "blurred_fill":
+      return `${layout.aspectRatio} · ${t.blurredFill}`
+    case "black_bars":
+      return `${layout.aspectRatio} · ${t.blackBars}`
+    case "landscape":
+      return `${layout.aspectRatio} · ${st.landscape}`
+  }
+}
+
+export function OutputLayoutMenu({
+  layout,
+  onSelectLayout,
+  children,
+  align = "end",
+}: {
+  layout: WorkspaceLayoutSpec
+  onSelectLayout: (choice: WorkspaceLayoutChoice) => void
+  children: ReactNode
+  align?: "start" | "center" | "end"
+}) {
+  const t = useT()
+  const st = useSplitText()
+
+  const item = (label: string, active: boolean, choice: WorkspaceLayoutChoice, key: string) => (
+    <DropdownMenuItem
+      key={key}
+      onSelect={() => onSelectLayout(choice)}
+      className="flex items-center justify-between gap-3 text-xs"
+    >
+      <span>{label}</span>
+      {active && <Check aria-hidden="true" className="size-3.5 text-accent" />}
+    </DropdownMenuItem>
+  )
+
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>{children}</DropdownMenuTrigger>
+      <DropdownMenuContent align={align} className="w-48">
+        {layout.aspectRatio === "9:16" ? (
+          <>
+            {item(t.centerCrop, layout.kind === "center_crop", { kind: "reframe", reframe: "center_crop" }, "center_crop")}
+            {item(t.faceTracking, layout.kind === "face_tracking", { kind: "reframe", reframe: "face_tracking" }, "face_tracking")}
+            {item(t.blurredFill, layout.kind === "blurred_fill", { kind: "reframe", reframe: "blurred_fill" }, "blurred_fill")}
+            {item(t.blackBars, layout.kind === "black_bars", { kind: "reframe", reframe: "black_bars" }, "black_bars")}
+            <DropdownMenuSeparator />
+            {item(t.twoSpeakers, layout.kind === "two_speakers", { kind: "two_speakers" }, "two_speakers")}
+            {item(t.facecam, layout.kind === "facecam", { kind: "facecam" }, "facecam")}
+            <DropdownMenuSeparator />
+            {item(st.twoPanels, layout.kind === "two_panel", { kind: "two_panel" }, "two_panel")}
+            {item(st.threePanels, layout.kind === "three_panel", { kind: "three_panel" }, "three_panel")}
+          </>
+        ) : layout.aspectRatio === "1:1" ? (
+          <>
+            {item(t.centerCrop, layout.kind === "center_crop", { kind: "reframe", reframe: "center_crop" }, "center_crop")}
+            {item(t.blurredFill, layout.kind === "blurred_fill", { kind: "reframe", reframe: "blurred_fill" }, "blurred_fill")}
+            {item(t.blackBars, layout.kind === "black_bars", { kind: "reframe", reframe: "black_bars" }, "black_bars")}
+          </>
+        ) : (
+          <>
+            {item("9:16", false, { kind: "aspect", aspectRatio: "9:16" }, "9:16")}
+            {item("1:1", false, { kind: "aspect", aspectRatio: "1:1" }, "1:1")}
+            {item(`16:9 · ${st.landscape}`, true, { kind: "aspect", aspectRatio: "16:9" }, "16:9")}
+          </>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+}
+
+function CornerBrackets({ className = "inset-2.5" }: { className?: string }) {
+  return (
+    <div aria-hidden="true" className={`pointer-events-none absolute ${className}`}>
+      <span className="absolute left-0 top-0 h-2.5 w-2.5 border-l border-t border-white/35" />
+      <span className="absolute right-0 top-0 h-2.5 w-2.5 border-r border-t border-white/35" />
+      <span className="absolute bottom-0 left-0 h-2.5 w-2.5 border-b border-l border-white/35" />
+      <span className="absolute bottom-0 right-0 h-2.5 w-2.5 border-b border-r border-white/35" />
+    </div>
+  )
+}
+
+function SplitSeamHandle({
+  containerRef,
+  topStylePct,
+  valuePct,
+  minPct,
+  maxPct,
+  direction,
+  readout,
+  ariaLabel,
+  testId,
+  snapTo,
+  onChangePct,
+}: {
+  containerRef: React.RefObject<HTMLDivElement | null>
+  topStylePct: number
+  valuePct: number
+  minPct: number
+  maxPct: number
+  direction: "top" | "bottom"
+  readout: string
+  ariaLabel: string
+  testId: string
+  snapTo?: number
+  onChangePct: (nextPct: number) => void
+}) {
+  const dragPointerId = useRef<number | null>(null)
+  const [dragging, setDragging] = useState(false)
+
+  const commitFromClientY = (clientY: number) => {
+    const el = containerRef.current
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    if (rect.height <= 0) return
+    const rawFromTop = ((clientY - rect.top) / rect.height) * 100
+    let pct = direction === "top" ? rawFromTop : 100 - rawFromTop
+    if (snapTo !== undefined && Math.abs(pct - snapTo) <= 1.5) {
+      pct = snapTo
+    }
+    onChangePct(Math.min(maxPct, Math.max(minPct, Math.round(pct))))
+  }
+
+  const handlePointerDown = (event: PointerEvent<HTMLButtonElement>) => {
+    event.preventDefault()
+    event.stopPropagation()
+    dragPointerId.current = event.pointerId
+    event.currentTarget.setPointerCapture(event.pointerId)
+    setDragging(true)
+    commitFromClientY(event.clientY)
+  }
+
+  const handlePointerMove = (event: PointerEvent<HTMLButtonElement>) => {
+    if (dragPointerId.current !== event.pointerId) return
+    commitFromClientY(event.clientY)
+  }
+
+  const handlePointerEnd = (event: PointerEvent<HTMLButtonElement>) => {
+    if (dragPointerId.current !== event.pointerId) return
+    dragPointerId.current = null
+    setDragging(false)
+  }
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return
+    event.preventDefault()
+    const step = event.shiftKey ? 5 : 1
+    const moveUp = event.key === "ArrowUp"
+    const delta = direction === "top" ? (moveUp ? -step : step) : moveUp ? step : -step
+    onChangePct(Math.min(maxPct, Math.max(minPct, valuePct + delta)))
+  }
+
+  return (
+    <button
+      type="button"
+      role="slider"
+      data-testid={testId}
+      aria-orientation="vertical"
+      aria-label={ariaLabel}
+      aria-valuemin={minPct}
+      aria-valuemax={maxPct}
+      aria-valuenow={valuePct}
+      aria-valuetext={readout}
+      title={ariaLabel}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerEnd}
+      onPointerCancel={handlePointerEnd}
+      onKeyDown={handleKeyDown}
+      style={{ top: `${topStylePct}%` }}
+      className="group/seam pointer-events-auto absolute inset-x-0 z-[8] flex h-5 -translate-y-1/2 cursor-row-resize touch-none items-center outline-none"
+    >
+      <span
+        aria-hidden="true"
+        className={`h-px w-full transition-colors ${
+          dragging
+            ? "h-[2px] bg-accent shadow-[0_0_8px_rgba(255,255,255,0.4)]"
+            : "bg-white/40 group-hover/seam:h-[2px] group-hover/seam:bg-accent group-focus-visible/seam:h-[2px] group-focus-visible/seam:bg-accent"
+        }`}
+      />
+      <span
+        aria-hidden="true"
+        className={`pointer-events-none absolute right-1.5 flex items-center gap-1 rounded-full border px-1.5 py-0.5 font-mono text-[9px] leading-none tabular-nums shadow-sm backdrop-blur-[2px] transition-all ${
+          dragging
+            ? "border-accent bg-accent text-accent-foreground"
+            : "border-white/25 bg-zinc-900/85 text-zinc-200 group-hover/seam:border-accent group-hover/seam:bg-zinc-900 group-hover/seam:text-white group-focus-visible/seam:border-accent group-focus-visible/seam:ring-1 group-focus-visible/seam:ring-accent"
+        }`}
+      >
+        <GripHorizontal className="size-2.5 shrink-0" />
+        <span className={dragging ? "inline" : "hidden group-hover/seam:inline group-focus-visible/seam:inline"}>
+          {readout}
+        </span>
+      </span>
+    </button>
+  )
+}
+
+function TwoPanelSlot({
+  title,
+  meta,
+  fit,
+  emphasize = false,
+  imageMediaId,
+  imageAlt,
+  fitTestId,
+  onToggleFit,
+  onTitleClick,
+  brollAction,
+}: {
+  title: string
+  meta?: string
+  fit?: SplitPanelFit
+  emphasize?: boolean
+  imageMediaId?: string
+  imageAlt?: string
+  fitTestId?: string
+  onToggleFit?: () => void
+  onTitleClick?: () => void
+  brollAction?: { label: string; onClick: () => void }
+}) {
+  const st = useSplitText()
+  const fitLabel = fit === "contain_blur" ? st.contain_blur : st.cover
+
+  return (
+    <div
+      className={`relative flex size-full flex-col items-center justify-center overflow-hidden px-2.5 text-center ${
+        emphasize
+          ? "bg-[linear-gradient(160deg,#27272a_0%,#18181b_100%)]"
+          : "bg-[linear-gradient(160deg,#1c1c21_0%,#111114_100%)]"
+      }`}
+    >
+      {imageMediaId && (
+        <>
+          {fit === "contain_blur" ? (
+            <>
+              <img
+                src={apiUrl(`/media/${encodeURIComponent(imageMediaId)}/file`)}
+                alt=""
+                aria-hidden="true"
+                className="absolute inset-0 size-full scale-110 object-cover opacity-45 blur-md"
+              />
+              <img
+                src={apiUrl(`/media/${encodeURIComponent(imageMediaId)}/file`)}
+                alt={imageAlt || title}
+                className="absolute inset-2 m-auto max-h-[calc(100%-1rem)] max-w-[calc(100%-1rem)] rounded-[3px] object-contain shadow-sm"
+              />
+            </>
+          ) : (
+            <img
+              src={apiUrl(`/media/${encodeURIComponent(imageMediaId)}/file`)}
+              alt={imageAlt || title}
+              className="absolute inset-0 size-full object-cover opacity-75"
+            />
+          )}
+          <div aria-hidden="true" className="absolute inset-0 bg-black/35" />
+        </>
+      )}
+
+      {!imageMediaId && fit === "contain_blur" && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-3 top-1/2 h-[54%] -translate-y-1/2 rounded-[4px] border border-white/15 bg-white/[0.06]"
+        />
+      )}
+
+      <div className="relative z-[3] flex flex-col items-center gap-1">
+        {onTitleClick ? (
+          <button
+            type="button"
+            onClick={onTitleClick}
+            className="rounded px-1.5 py-0.5 text-[11px] font-semibold tracking-[-0.01em] text-zinc-100 drop-shadow-[0_1px_2px_rgba(0,0,0,0.8)] outline-none transition-colors hover:bg-white/10 focus-visible:ring-1 focus-visible:ring-accent"
+          >
+            {title}
+          </button>
+        ) : (
+          <span className="text-[11px] font-semibold tracking-[-0.01em] text-zinc-100 drop-shadow-[0_1px_2px_rgba(0,0,0,0.8)]">
+            {title}
+          </span>
+        )}
+        {onToggleFit ? (
+          <button
+            type="button"
+            data-testid={fitTestId}
+            title={st.togglePanelFit}
+            aria-label={`${title}: ${fitLabel}. ${st.togglePanelFit}`}
+            onClick={onToggleFit}
+            className="rounded-full border border-white/20 bg-black/45 px-2 py-0.5 font-mono text-[9px] text-zinc-200 shadow-xs backdrop-blur-[2px] outline-none transition-colors hover:border-accent/80 hover:bg-black/70 hover:text-white focus-visible:ring-1 focus-visible:ring-accent"
+          >
+            {meta ? `${meta} · ${fitLabel}` : fitLabel}
+          </button>
+        ) : (
+          <span className="font-mono text-[9px] text-zinc-300/90 drop-shadow-[0_1px_2px_rgba(0,0,0,0.8)]">
+            {meta ? `${meta} · ${fitLabel}` : fitLabel}
+          </span>
+        )}
+        {brollAction && (
+          <button
+            type="button"
+            data-testid="split-broll-edit"
+            onClick={brollAction.onClick}
+            className="mt-0.5 inline-flex items-center gap-1 rounded-full border border-white/25 bg-black/55 px-2 py-0.5 text-[10px] font-medium text-zinc-100 shadow-xs backdrop-blur-[2px] outline-none transition-colors hover:border-accent hover:bg-black/75 focus-visible:ring-1 focus-visible:ring-accent"
+          >
+            <ImagePlus aria-hidden="true" className="size-2.5" />
+            <span>{brollAction.label}</span>
+          </button>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function ModeSwitcherChip({
+  layout,
+  label,
+  onSelectLayout,
+  className = "",
+}: {
+  layout: WorkspaceLayoutSpec
+  label: string
+  onSelectLayout?: (choice: WorkspaceLayoutChoice) => void
+  className?: string
+}) {
+  const st = useSplitText()
+  if (!onSelectLayout) {
+    return <span className={`font-mono text-[9px] text-zinc-400 ${className}`}>{label}</span>
+  }
+  return (
+    <OutputLayoutMenu layout={layout} onSelectLayout={onSelectLayout} align="center">
+      <button
+        type="button"
+        data-testid="preview-mode-chip"
+        aria-label={`${label}. ${st.switchLayout}`}
+        className={`relative z-[4] inline-flex items-center gap-1 rounded-full border border-white/20 bg-black/50 px-2 py-0.5 font-mono text-[9px] text-zinc-200 backdrop-blur-[2px] outline-none transition-colors hover:border-accent/80 hover:bg-black/70 hover:text-white focus-visible:ring-1 focus-visible:ring-accent ${className}`}
+      >
+        <span>{label}</span>
+        <ChevronDown aria-hidden="true" className="size-2.5 opacity-80" />
+      </button>
+    </OutputLayoutMenu>
+  )
+}
+
+export function WorkspaceLayoutPreview({
+  layout,
+  splitScreen,
+  targetDurationSec = 45,
+  onChangeSplitScreen,
+  onSelectPanelImage,
+  onSelectLayout,
+  onFocusSource,
+}: Props) {
+  const t = useT()
+  const st = useSplitText()
+  const containerRef = useRef<HTMLDivElement>(null)
+  const [editingPanelSide, setEditingPanelSide] = useState<PanelSide | null>(null)
+  const [brollDialogOpen, setBrollDialogOpen] = useState(false)
+  const [activeClipIndex, setActiveClipIndex] = useState(0)
+
+  if (layout.kind === "three_panel") {
+    const topImage = panelImage(splitScreen, "top")
+    const bottomImage = panelImage(splitScreen, "bottom")
+    const topPct = layout.topPct ?? 25
+    const bottomPct = layout.bottomPct ?? 25
+    const middlePct = layout.middlePct ?? Math.max(20, 100 - topPct - bottomPct)
+    const { topFit, centerFit, bottomFit } = resolveThreePanelFits(splitScreen)
+    const readout = `${topPct}/${middlePct}/${bottomPct}`
+    const editingImage = editingPanelSide ? panelImage(splitScreen, editingPanelSide) : undefined
+    const editingPct = editingPanelSide === "top" ? topPct : bottomPct
+    const editingLabel = editingPanelSide === "top" ? st.topImage : st.bottomImage
+    const fitLabelOf = (fit: SplitPanelFit) => (fit === "contain_blur" ? st.contain_blur : st.cover)
+
+    const toggleThreeFit = (which: "topFit" | "primaryFit" | "bottomFit") => {
+      if (!onChangeSplitScreen) return
+      const currentFit =
+        which === "topFit" ? topFit : which === "bottomFit" ? bottomFit : centerFit
+      const nextFit: SplitPanelFit = currentFit === "cover" ? "contain_blur" : "cover"
+      onChangeSplitScreen({ ...splitScreen, [which]: nextFit })
+    }
+
+    const renderImageSlot = (
+      side: PanelSide,
+      image: ReturnType<typeof panelImage>,
+      label: string,
+      pct: number,
+      fit: SplitPanelFit,
+    ) => {
+      const compact = pct <= 16
+      const interactive = Boolean(onSelectPanelImage)
+      const fitKey = side === "top" ? "topFit" : "bottomFit"
+      const fitLabel = fitLabelOf(fit)
+      const content = image?.mediaId ? (
+        <>
+          {fit === "contain_blur" ? (
+            <>
+              <img
+                src={apiUrl(`/media/${encodeURIComponent(image.mediaId)}/file`)}
+                alt=""
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 size-full scale-110 object-cover opacity-55 blur-md"
+              />
+              <img
+                src={apiUrl(`/media/${encodeURIComponent(image.mediaId)}/file`)}
+                alt={image.label || label}
+                className="pointer-events-none relative z-[1] max-h-full max-w-full object-contain"
+              />
+            </>
+          ) : (
+            <img
+              src={apiUrl(`/media/${encodeURIComponent(image.mediaId)}/file`)}
+              alt={image.label || label}
+              className="pointer-events-none size-full object-cover"
+            />
+          )}
+          {interactive && (
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 z-[2] flex items-center justify-center bg-black/0 transition-colors group-hover/slot:bg-black/35 group-focus-visible/slot:bg-black/35"
+            >
+              <span className="inline-flex items-center gap-1 rounded-full border border-white/30 bg-black/75 px-2 py-0.5 text-[10px] font-medium text-white opacity-0 shadow-sm backdrop-blur-[2px] transition-opacity group-hover/slot:opacity-100 group-focus-visible/slot:opacity-100">
+                <ImagePlus className="size-2.5" />
+                {st.changeImage}
+              </span>
+            </span>
+          )}
+          <span
+            className={`pointer-events-none absolute left-1.5 z-[3] rounded bg-black/65 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200 ${
+              side === "top" ? "top-1.5" : "bottom-1.5"
+            }`}
+          >
+            {label} · {pct}%
+          </span>
+        </>
+      ) : (
+        <>
+          {fit === "contain_blur" && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-3 top-1/2 h-[54%] -translate-y-1/2 rounded-[4px] border border-white/15 bg-white/[0.06]"
+            />
+          )}
+          <div
+            className={`relative z-[2] flex items-center px-2 text-center ${
+              compact ? "flex-row gap-1.5" : "flex-col gap-0.5"
+            }`}
+          >
+            <ImageIcon
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-zinc-400 transition-colors group-hover/slot:text-accent"
+            />
+            <span className="text-[10px] font-medium text-zinc-300 group-hover/slot:text-white">
+              {label}
+            </span>
+            <span className="font-mono text-[9px] text-zinc-400">
+              {pct}%
+              {interactive && !compact ? ` · ${st.chooseImage}` : ""}
+            </span>
+          </div>
+        </>
+      )
+
+      const fitBadgePos = side === "top" ? "top-1.5 right-1.5" : "bottom-1.5 right-1.5"
+      const fitControl = onChangeSplitScreen ? (
+        <button
+          type="button"
+          data-testid={`three-panel-fit-${side}`}
+          title={st.togglePanelFit}
+          aria-label={`${label}: ${fitLabel}. ${st.togglePanelFit}`}
+          onClick={() => toggleThreeFit(fitKey)}
+          className={`absolute ${fitBadgePos} z-[4] rounded-full border border-white/20 bg-black/60 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200 shadow-xs backdrop-blur-[2px] outline-none transition-colors hover:border-accent/80 hover:bg-black/80 hover:text-white focus-visible:ring-1 focus-visible:ring-accent`}
+        >
+          {fitLabel}
+        </button>
+      ) : (
+        <span
+          className={`pointer-events-none absolute ${fitBadgePos} z-[4] rounded bg-black/65 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200`}
+        >
+          {fitLabel}
+        </span>
+      )
+
+      const slotClass = `group/slot relative z-[2] flex w-full items-center justify-center overflow-hidden bg-zinc-900/95 outline-none transition-shadow ${
+        side === "top" ? "border-b border-white/15" : "border-t border-white/15"
+      } ${
+        interactive
+          ? "hover:ring-1 hover:ring-inset hover:ring-accent/80 focus-within:ring-2 focus-within:ring-inset focus-within:ring-accent"
+          : ""
+      }`
+
+      return (
+        <div style={{ height: `${pct}%` }} className={slotClass}>
+          {interactive ? (
+            <button
+              type="button"
+              data-testid={`three-panel-slot-${side}`}
+              aria-label={`${label} (${pct}%) — ${image?.mediaId ? st.changeImage : st.chooseImage}`}
+              onClick={() => setEditingPanelSide(side)}
+              className="relative flex size-full cursor-pointer items-center justify-center overflow-hidden outline-none"
+            >
+              {content}
+            </button>
+          ) : (
+            content
+          )}
+          {fitControl}
+        </div>
+      )
+    }
+
+    const centerFitLabel = fitLabelOf(centerFit)
+
+    return (
+      <>
+        <div
+          ref={containerRef}
+          data-testid="workspace-layout-preview"
+          data-layout-kind="three_panel"
+          className="absolute inset-0 flex flex-col bg-zinc-950 select-none"
+        >
+          {renderImageSlot("top", topImage, st.topImage, topPct, topFit)}
+          <div
+            style={{ height: `${middlePct}%` }}
+            className="relative flex w-full flex-col items-center justify-start overflow-hidden bg-[linear-gradient(160deg,#27272a_0%,#141418_100%)] px-3 pt-3.5 text-center"
+          >
+            {centerFit === "contain_blur" && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-3 top-1/2 h-[54%] -translate-y-1/2 rounded-[4px] border border-white/15 bg-white/[0.06]"
+              />
+            )}
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 top-0 h-5 bg-gradient-to-b from-black/60 to-transparent"
+            />
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 bottom-0 h-5 bg-gradient-to-t from-black/60 to-transparent"
+            />
+            <CornerBrackets className="inset-3 opacity-60" />
+            {onFocusSource ? (
+              <button
+                type="button"
+                onClick={onFocusSource}
+                className="relative z-[3] rounded px-1.5 py-0.5 text-[11px] font-semibold text-zinc-100 outline-none transition-colors hover:bg-white/10 focus-visible:ring-1 focus-visible:ring-accent"
+              >
+                {st.mainVideo}
+              </button>
+            ) : (
+              <span className="relative z-[3] text-[11px] font-semibold text-zinc-100">{st.mainVideo}</span>
+            )}
+            {onChangeSplitScreen ? (
+              <button
+                type="button"
+                data-testid="three-panel-fit-center"
+                title={st.togglePanelFit}
+                aria-label={`${st.mainVideo}: ${centerFitLabel}. ${st.togglePanelFit}`}
+                onClick={() => toggleThreeFit("primaryFit")}
+                className="relative z-[3] mt-1 rounded-full border border-white/20 bg-black/45 px-2 py-0.5 font-mono text-[9px] text-zinc-200 shadow-xs backdrop-blur-[2px] outline-none transition-colors hover:border-accent/80 hover:bg-black/70 hover:text-white focus-visible:ring-1 focus-visible:ring-accent"
+              >
+                {middlePct}% · {centerFitLabel}
+              </button>
+            ) : (
+              <span className="relative z-[3] mt-0.5 font-mono text-[9px] text-zinc-400">
+                {middlePct}% · {centerFitLabel}
+              </span>
+            )}
+          </div>
+          {renderImageSlot("bottom", bottomImage, st.bottomImage, bottomPct, bottomFit)}
+
+          {onChangeSplitScreen && (
+            <>
+              <SplitSeamHandle
+                containerRef={containerRef}
+                topStylePct={topPct}
+                valuePct={topPct}
+                minPct={SPLIT_THREE_PANEL_MIN_SIDE_PCT}
+                maxPct={SPLIT_THREE_PANEL_MAX_SIDE_PCT}
+                direction="top"
+                readout={readout}
+                ariaLabel={st.dragTopSeam}
+                testId="three-panel-seam-top"
+                onChangePct={(nextTop) =>
+                  onChangeSplitScreen(applyThreePanelPcts(splitScreen, nextTop, bottomPct, "top"))
+                }
+              />
+              <SplitSeamHandle
+                containerRef={containerRef}
+                topStylePct={topPct + middlePct}
+                valuePct={bottomPct}
+                minPct={SPLIT_THREE_PANEL_MIN_SIDE_PCT}
+                maxPct={SPLIT_THREE_PANEL_MAX_SIDE_PCT}
+                direction="bottom"
+                readout={readout}
+                ariaLabel={st.dragBottomSeam}
+                testId="three-panel-seam-bottom"
+                onChangePct={(nextBottom) =>
+                  onChangeSplitScreen(applyThreePanelPcts(splitScreen, topPct, nextBottom, "bottom"))
+                }
+              />
+            </>
+          )}
+        </div>
+
+        <ResponsiveDialog
+          open={editingPanelSide !== null}
+          onOpenChange={(open) => {
+            if (!open) setEditingPanelSide(null)
+          }}
+        >
+          <ResponsiveDialogContent
+            className="flex max-h-[90dvh] w-[calc(100%-2rem)] max-w-md flex-col gap-0 overflow-hidden p-0 sm:p-0"
+            mobileClassName="pb-0"
+          >
+            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border px-4 py-3 sm:px-5">
+              <div className="min-w-0 flex-1">
+                <ResponsiveDialogTitle className="truncate text-base font-semibold leading-snug">
+                  {editingLabel} · {editingPct}%
+                </ResponsiveDialogTitle>
+              </div>
+              <ResponsiveDialogClose asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  className="shrink-0"
+                  aria-label={st.close}
+                >
+                  <X aria-hidden="true" className="size-4" />
+                </Button>
+              </ResponsiveDialogClose>
+            </div>
+            <div className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-4 py-4 sm:px-5">
+              {editingPanelSide && onSelectPanelImage && (
+                <PanelImageInput
+                  key={editingPanelSide}
+                  label={editingLabel}
+                  pct={editingPct}
+                  name={editingImage?.label}
+                  mediaId={editingImage?.mediaId}
+                  defaultMode="existing"
+                  select={(id, name) => {
+                    onSelectPanelImage(editingPanelSide, id, name)
+                    setEditingPanelSide(null)
+                  }}
+                />
+              )}
+            </div>
+          </ResponsiveDialogContent>
+        </ResponsiveDialog>
+      </>
+    )
+  }
+
+  if (layout.kind === "two_panel") {
+    const topPct = layout.topPct ?? Math.round((layout.topFraction ?? 0.5) * 100)
+    const bottomPct = layout.bottomPct ?? 100 - topPct
+    const firstBrollImage = splitScreen.clips.find(
+      (clip) => clip.mediaType === "image" && clip.mediaId,
+    )
+    const brollMeta = (pct: number) =>
+      splitScreen.clips.length > 0 ? `${pct}% · ${splitScreen.clips.length}` : `${pct}%`
+    const topIsBroll = Boolean(layout.swap)
+    const safeClipIndex = Math.min(activeClipIndex, Math.max(0, splitScreen.clips.length - 1))
+    const activeClip: SplitScreenClipSource | undefined = splitScreen.clips[safeClipIndex]
+    const draftClip: SplitScreenClipSource = activeClip ?? {
+      id: "b1",
+      kind: "upload",
+      label: "",
+    }
+
+    const toggleFit = (which: "primaryFit" | "secondaryFit") => {
+      if (!onChangeSplitScreen) return
+      const nextFit: SplitPanelFit = splitScreen[which] === "cover" ? "contain_blur" : "cover"
+      onChangeSplitScreen({ ...splitScreen, [which]: nextFit })
+    }
+
+    const upsertBrollClip = (patch: Partial<SplitScreenClipSource>) => {
+      if (!onChangeSplitScreen) return
+      if (splitScreen.clips.length === 0) {
+        onChangeSplitScreen({
+          ...splitScreen,
+          clips: [{ ...draftClip, ...patch }],
+        })
+        setActiveClipIndex(0)
+        return
+      }
+      onChangeSplitScreen({
+        ...splitScreen,
+        clips: splitScreen.clips.map((c, idx) => (idx === safeClipIndex ? { ...c, ...patch } : c)),
+      })
+    }
+
+    const addBrollClip = () => {
+      if (!onChangeSplitScreen || splitScreen.clips.length >= SPLIT_SCREEN_MAX_CLIPS) return
+      const id = `b${Math.max(0, ...splitScreen.clips.map((c) => Number(c.id.slice(1)) || 0)) + 1}`
+      onChangeSplitScreen({
+        ...splitScreen,
+        clips: [...splitScreen.clips, { id, kind: "upload", label: "" }],
+      })
+      setActiveClipIndex(splitScreen.clips.length)
+    }
+
+    const brollAction = onChangeSplitScreen
+      ? {
+          label: splitScreen.clips.length > 0 ? st.editBroll : st.chooseBroll,
+          onClick: () => setBrollDialogOpen(true),
+        }
+      : undefined
+
+    return (
+      <>
+        <div
+          ref={containerRef}
+          data-testid="workspace-layout-preview"
+          data-layout-kind="two_panel"
+          className="absolute inset-0 flex flex-col bg-zinc-950 select-none"
+        >
+          <div className="relative w-full" style={{ height: `${topPct}%` }}>
+            <TwoPanelSlot
+              title={topIsBroll ? st.broll : st.mainVideo}
+              meta={topIsBroll ? brollMeta(topPct) : `${topPct}%`}
+              fit={topIsBroll ? layout.secondaryFit : layout.primaryFit}
+              emphasize={!topIsBroll}
+              imageMediaId={topIsBroll ? firstBrollImage?.mediaId : undefined}
+              imageAlt={topIsBroll ? firstBrollImage?.label : undefined}
+              fitTestId={topIsBroll ? "split-fit-secondary" : "split-fit-primary"}
+              onToggleFit={
+                onChangeSplitScreen
+                  ? () => toggleFit(topIsBroll ? "secondaryFit" : "primaryFit")
+                  : undefined
+              }
+              onTitleClick={!topIsBroll ? onFocusSource : undefined}
+              brollAction={topIsBroll ? brollAction : undefined}
+            />
+          </div>
+          <div className="relative w-full flex-1" style={{ height: `${bottomPct}%` }}>
+            <TwoPanelSlot
+              title={topIsBroll ? st.mainVideo : st.broll}
+              meta={topIsBroll ? `${bottomPct}%` : brollMeta(bottomPct)}
+              fit={topIsBroll ? layout.primaryFit : layout.secondaryFit}
+              emphasize={topIsBroll}
+              imageMediaId={!topIsBroll ? firstBrollImage?.mediaId : undefined}
+              imageAlt={!topIsBroll ? firstBrollImage?.label : undefined}
+              fitTestId={topIsBroll ? "split-fit-primary" : "split-fit-secondary"}
+              onToggleFit={
+                onChangeSplitScreen
+                  ? () => toggleFit(topIsBroll ? "primaryFit" : "secondaryFit")
+                  : undefined
+              }
+              onTitleClick={topIsBroll ? onFocusSource : undefined}
+              brollAction={!topIsBroll ? brollAction : undefined}
+            />
+          </div>
+
+          {onChangeSplitScreen ? (
+            <>
+              <SplitSeamHandle
+                containerRef={containerRef}
+                topStylePct={topPct}
+                valuePct={topPct}
+                minPct={SPLIT_TWO_PANEL_MIN_PCT}
+                maxPct={SPLIT_TWO_PANEL_MAX_PCT}
+                direction="top"
+                readout={`${topPct}:${bottomPct}`}
+                ariaLabel={st.dragSplitSeam}
+                testId="split-seam-handle"
+                snapTo={50}
+                onChangePct={(nextTop) =>
+                  onChangeSplitScreen(applyTwoPanelTopPct(splitScreen, nextTop))
+                }
+              />
+              <button
+                type="button"
+                data-testid="split-swap-button"
+                title={st.swap}
+                aria-label={st.swap}
+                style={{ top: `${topPct}%` }}
+                onClick={() => onChangeSplitScreen({ ...splitScreen, swap: !splitScreen.swap })}
+                className="pointer-events-auto absolute left-1.5 z-[9] grid size-5 -translate-y-1/2 place-items-center rounded-full border border-white/25 bg-zinc-900/90 text-zinc-200 shadow-sm backdrop-blur-[2px] outline-none transition-colors hover:border-accent hover:text-accent focus-visible:ring-1 focus-visible:ring-accent"
+              >
+                <ArrowUpDown aria-hidden="true" className="size-2.5" />
+              </button>
+            </>
+          ) : (
+            <div
+              aria-hidden="true"
+              style={{ top: `${topPct}%` }}
+              className="pointer-events-none absolute inset-x-0 h-px -translate-y-1/2 bg-white/35"
+            />
+          )}
+        </div>
+
+        <ResponsiveDialog open={brollDialogOpen} onOpenChange={setBrollDialogOpen}>
+          <ResponsiveDialogContent
+            className="flex max-h-[90dvh] w-[calc(100%-2rem)] max-w-lg flex-col gap-0 overflow-hidden p-0 sm:p-0"
+            mobileClassName="pb-0"
+          >
+            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border px-4 py-3 sm:px-5">
+              <div className="min-w-0 flex-1">
+                <ResponsiveDialogTitle className="truncate text-base font-semibold leading-snug">
+                  {st.broll} · {topIsBroll ? `${topPct}%` : `${bottomPct}%`}
+                </ResponsiveDialogTitle>
+              </div>
+              <ResponsiveDialogClose asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  className="shrink-0"
+                  aria-label={st.close}
+                >
+                  <X aria-hidden="true" className="size-4" />
+                </Button>
+              </ResponsiveDialogClose>
+            </div>
+            <div className="min-h-0 min-w-0 flex-1 space-y-3.5 overflow-x-hidden overflow-y-auto px-4 py-4 sm:px-5">
+              {splitScreen.clips.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {splitScreen.clips.map((clip, index) => (
+                    <Button
+                      key={clip.id}
+                      type="button"
+                      size="sm"
+                      variant={index === safeClipIndex ? "secondary" : "outline"}
+                      className="h-7 px-2.5 text-xs"
+                      onClick={() => setActiveClipIndex(index)}
+                    >
+                      #{index + 1} {clip.label ? `· ${clip.label.slice(0, 14)}` : ""}
+                    </Button>
+                  ))}
+                  {splitScreen.clips.length < SPLIT_SCREEN_MAX_CLIPS && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 gap-1 px-2 text-xs"
+                      onClick={addBrollClip}
+                    >
+                      <Plus aria-hidden="true" className="size-3" />
+                      {st.add}
+                    </Button>
+                  )}
+                </div>
+              )}
+              <MediaSourcePicker
+                allowImages
+                value={draftClip}
+                onChange={(src) =>
+                  upsertBrollClip({
+                    ...src,
+                    label: draftClip.label || src.label || "",
+                  })
+                }
+              />
+              {draftClip.mediaType === "image" && draftClip.mediaId && (
+                <BrollImagePreview
+                  mediaId={draftClip.mediaId}
+                  label={draftClip.label || st.image}
+                  thumbnailClassName="h-20 max-w-full object-contain"
+                />
+              )}
+              <BrollTools
+                source={draftClip}
+                duration={targetDurationSec}
+                select={(src) =>
+                  upsertBrollClip({
+                    ...src,
+                    label: src.label || draftClip.label || "",
+                  })
+                }
+              />
+            </div>
+          </ResponsiveDialogContent>
+        </ResponsiveDialog>
+      </>
+    )
+  }
+
+  if (layout.kind === "two_speakers") {
+    return (
+      <div
+        data-testid="workspace-layout-preview"
+        data-layout-kind="two_speakers"
+        className="absolute inset-0 flex flex-col bg-zinc-950 select-none"
+      >
+        {[
+          { label: st.speakerTop, tone: "bg-[linear-gradient(160deg,#25252b_0%,#141418_100%)]" },
+          { label: st.speakerBottom, tone: "bg-[linear-gradient(160deg,#1e1e24_0%,#111115_100%)]" },
+        ].map((panel, index) => (
+          <div
+            key={panel.label}
+            className={`relative flex h-1/2 w-full flex-col items-center justify-center gap-1.5 ${panel.tone} ${
+              index === 0 ? "border-b border-white/25" : ""
+            }`}
+          >
+            <CornerBrackets className="inset-3 opacity-55" />
+            <span className="grid size-8 place-items-center rounded-full border border-white/15 bg-white/[0.06] text-zinc-300">
+              <UserRound aria-hidden="true" className="size-4" />
+            </span>
+            <span className="text-[11px] font-semibold text-zinc-100">{panel.label}</span>
+          </div>
+        ))}
+        {onSelectLayout && (
+          <div className="absolute right-2 top-2 z-[4]">
+            <ModeSwitcherChip layout={layout} label={t.twoSpeakers} onSelectLayout={onSelectLayout} />
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  if (layout.kind === "facecam") {
+    const topPct = (layout.topFraction ?? 0.4375) * 100
+    return (
+      <div
+        data-testid="workspace-layout-preview"
+        data-layout-kind="facecam"
+        className="absolute inset-0 flex flex-col bg-zinc-950 select-none"
+      >
+        <div
+          className="relative flex w-full flex-col items-center justify-center gap-1.5 border-b border-white/25 bg-[linear-gradient(160deg,#26262c_0%,#16161b_100%)]"
+          style={{ height: `${topPct}%` }}
+        >
+          <CornerBrackets className="inset-x-6 inset-y-4 opacity-70" />
+          <span className="grid size-8 place-items-center rounded-full border border-white/15 bg-white/[0.06] text-zinc-200">
+            <Video aria-hidden="true" className="size-3.5" />
+          </span>
+          <span className="text-[11px] font-semibold text-zinc-100">{st.facecamPanel}</span>
+        </div>
+        <div className="relative flex flex-1 flex-col items-center justify-center bg-[linear-gradient(160deg,#1a1a20_0%,#101014_100%)] px-3 text-center">
+          <CornerBrackets className="inset-3 opacity-40" />
+          <span className="text-xs font-semibold text-zinc-100">{st.gameplayPanel}</span>
+          <span className="mt-0.5 font-mono text-[9px] text-zinc-400">1:1</span>
+        </div>
+        {onSelectLayout && (
+          <div className="absolute right-2 top-2 z-[4]">
+            <ModeSwitcherChip layout={layout} label={t.facecam} onSelectLayout={onSelectLayout} />
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  if (layout.kind === "blurred_fill" || layout.kind === "black_bars") {
+    const isBlur = layout.kind === "blurred_fill"
+    const bandHeight = layout.videoBandHeightPct ?? 31.64
+    return (
+      <div
+        data-testid="workspace-layout-preview"
+        data-layout-kind={layout.kind}
+        className={`absolute inset-0 flex items-center justify-center overflow-hidden select-none ${
+          isBlur
+            ? "bg-[radial-gradient(ellipse_at_50%_20%,#3f3f46_0%,#18181b_55%,#09090b_100%)]"
+            : "bg-black"
+        }`}
+      >
+        {isBlur && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 bg-[linear-gradient(180deg,rgba(255,255,255,0.08)_0%,rgba(255,255,255,0.02)_26%,rgba(0,0,0,0.18)_50%,rgba(255,255,255,0.02)_74%,rgba(255,255,255,0.07)_100%)] backdrop-blur-xs"
+          />
+        )}
+        <div className="absolute top-[9%] z-[4]">
+          <ModeSwitcherChip
+            layout={layout}
+            label={isBlur ? t.blurredFill : t.blackBars}
+            onSelectLayout={onSelectLayout}
+          />
+        </div>
+        <div
+          className="relative z-[1] flex w-full flex-col items-center justify-center border-y border-white/25 bg-[linear-gradient(155deg,#27272a_0%,#16161a_100%)] px-2 text-center shadow-md"
+          style={{ height: `${bandHeight}%` }}
+        >
+          {onFocusSource ? (
+            <button
+              type="button"
+              onClick={onFocusSource}
+              className="rounded px-1.5 py-0.5 text-[11px] font-semibold text-zinc-100 outline-none transition-colors hover:bg-white/10 focus-visible:ring-1 focus-visible:ring-accent"
+            >
+              {st.mainVideo}
+            </button>
+          ) : (
+            <span className="text-[11px] font-semibold text-zinc-100">{st.mainVideo}</span>
+          )}
+          <span className="font-mono text-[9px] text-zinc-400">16:9</span>
+        </div>
+      </div>
+    )
+  }
+
+  if (layout.kind === "face_tracking") {
+    return (
+      <div
+        data-testid="workspace-layout-preview"
+        data-layout-kind="face_tracking"
+        className="absolute inset-0 flex flex-col items-center justify-center bg-[linear-gradient(160deg,#25252b_0%,#121216_100%)] px-3 text-center select-none"
+      >
+        <div
+          aria-hidden="true"
+          className="pointer-events-none relative mb-2 grid size-16 place-items-center rounded-lg border border-dashed border-white/35 bg-white/[0.04]"
+        >
+          <CornerBrackets className="-inset-1" />
+          <UserRound className="size-6 text-zinc-300" />
+        </div>
+        <span className="text-xs font-semibold text-zinc-100">{st.mainVideo}</span>
+        <div className="mt-1.5">
+          <ModeSwitcherChip layout={layout} label={t.faceTracking} onSelectLayout={onSelectLayout} />
+        </div>
+      </div>
+    )
+  }
+
+  if (layout.kind === "landscape") {
+    return (
+      <div
+        data-testid="workspace-layout-preview"
+        data-layout-kind="landscape"
+        className="absolute inset-0 flex flex-col items-center justify-center bg-[linear-gradient(160deg,#25252b_0%,#121216_100%)] px-4 text-center select-none"
+      >
+        <CornerBrackets className="inset-3 opacity-60" />
+        <span className="text-xs font-semibold text-zinc-100">{st.mainVideo}</span>
+        <div className="mt-1.5">
+          <ModeSwitcherChip
+            layout={layout}
+            label={`16:9 · ${st.landscape}`}
+            onSelectLayout={onSelectLayout}
+          />
+        </div>
+      </div>
+    )
+  }
+
+  // center_crop (9:16 or 1:1)
+  return (
+    <div
+      data-testid="workspace-layout-preview"
+      data-layout-kind="center_crop"
+      className="absolute inset-0 flex flex-col items-center justify-center bg-[linear-gradient(160deg,#26262c_0%,#131317_100%)] px-3 text-center select-none"
+    >
+      <CornerBrackets className="inset-3 opacity-65" />
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-y-4 left-1.5 border-l border-dashed border-white/20"
+      />
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-y-4 right-1.5 border-r border-dashed border-white/20"
+      />
+      <span className="text-xs font-semibold text-zinc-100">{st.mainVideo}</span>
+      <div className="mt-1.5">
+        <ModeSwitcherChip layout={layout} label={t.centerCrop} onSelectLayout={onSelectLayout} />
+      </div>
+    </div>
+  )
+}

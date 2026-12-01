@@ -1,7 +1,9 @@
 import type { AspectRatio, CaptionLanguage, MaxSourceSec, Reframe, TranscriptSource } from "@/lib/api"
 import type { CaptionStyle } from "@/lib/caption-style"
 
-export type ReviewDraft = {
+import {parseHookTemplate} from "./hook-template.ts"
+import {normalizeSourceWatermark, type SourceWatermarkConfig} from "./source-watermark.ts"
+export type ReviewDraft = import("./api").SourceSettings & {
   url: string
   mode: "auto" | "manual"
   reframe: Reframe
@@ -18,10 +20,12 @@ export type ReviewDraft = {
   captionLanguage?: CaptionLanguage
   transcriptSource?: TranscriptSource
   captionStyle?: CaptionStyle
+  sourceWatermark?: SourceWatermarkConfig | null
   customHashtags?: string
-  ranges: { start: string; end: string; title?: string; reason?: string; hookText?: string }[]
+  ranges: { start: string; end: string; title?: string; reason?: string; hookText?: string; splitTimeline?: import("./split-screen").SplitScreenSegment[]; panelImages?: import("./split-screen").ThreePanelImages }[]
   reviewFirst: boolean
   previewId: string | null
+  reviewJobId?: string | null
   selectedCandidates: number[]
   cueRanges: { start: number; end: number }[]
   selectedCueStart: number | null
@@ -44,6 +48,7 @@ export function loadReviewDraft(): ReviewDraft | null {
     if (!["center_crop", "face_tracking", "blurred_fill", "black_bars"].includes(d.reframe)) return null
     return {
       ...d,
+      ...(d.hookTemplate ? {hookTemplate:parseHookTemplate(d.hookTemplate)} : {}),
       ...(typeof d.hookBanner === "boolean" ? { hookBanner: d.hookBanner } : {}),
       ...(typeof d.normalizeAudio === "boolean" ? { normalizeAudio: d.normalizeAudio } : {}),
       twoSpeakers: typeof d.twoSpeakers === "boolean" ? d.twoSpeakers : false,
@@ -52,7 +57,9 @@ export function loadReviewDraft(): ReviewDraft | null {
       maxSourceSec: d.maxSourceSec === null || d.maxSourceSec === undefined ? null : Number.isInteger(d.maxSourceSec) && d.maxSourceSec >= 60 && d.maxSourceSec <= 36000 ? d.maxSourceSec : null,
       captionLanguage: d.captionLanguage === "id" || d.captionLanguage === "en" ? d.captionLanguage : "auto",
       transcriptSource: d.transcriptSource === "youtube" || d.transcriptSource === "auto" || d.transcriptSource === "live_chat_stt" ? d.transcriptSource : "youtube",
+      ...(d.sourceWatermark ? { sourceWatermark: normalizeSourceWatermark(d.sourceWatermark, { stripResolved: true }) } : {}),
       customHashtags: typeof d.customHashtags === "string" ? d.customHashtags.slice(0, 500) : "",
+      reviewJobId: typeof d.reviewJobId === "string" && d.reviewJobId.trim() ? d.reviewJobId : null,
       selectedCandidates: Array.isArray(d.selectedCandidates) ? d.selectedCandidates.filter((i) => Number.isInteger(i)) : [],
     }
   } catch {

@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -6,13 +7,17 @@ import {
   HttpCode,
   MessageEvent,
   Param,
+  Patch,
   Post,
+  Query,
   Sse,
 } from '@nestjs/common';
 import { Observable, concat, map, of } from 'rxjs';
+import type { AuthUser } from '../auth/auth.types';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { JobEventsService } from '../queue/job-events.service';
 import { CreateJobDto } from './dto/create-job.dto';
+import { UpdateJobDto } from './dto/update-job.dto';
 import { JobsService } from './jobs.service';
 
 @Controller('jobs')
@@ -23,8 +28,8 @@ export class JobsController {
   ) {}
 
   @Post()
-  create(@Body() dto: CreateJobDto, @CurrentUser() user: { id: string }) {
-    return this.jobs.create(dto, user.id);
+  create(@Body() dto: CreateJobDto, @CurrentUser() user: AuthUser) {
+    return this.jobs.create(dto, user.id, user.role);
   }
 
   @Get()
@@ -32,21 +37,40 @@ export class JobsController {
     return this.jobs.findAll(user.id);
   }
 
+  /** Deteksi info channel sumber (oEmbed allowlist + parser URL) untuk live preview source watermark. */
+  @Get('source-info')
+  sourceInfo(@Query('url') url?: string) {
+    if (!url || !/^https?:\/\//i.test(url.trim())) {
+      throw new BadRequestException('Parameter url wajib berupa URL http/https yang valid.');
+    }
+    return this.jobs.getSourceInfo(url);
+  }
+
   @Get(':id')
   findOne(@Param('id') id: string, @CurrentUser() user: { id: string }) {
     return this.jobs.findOne(id, user.id);
   }
 
+  /** Ubah konfigurasi job yang sudah ada dan jalankan ulang dengan Job ID yang sama. */
+  @Patch(':id')
+  update(
+    @Param('id') id: string,
+    @Body() dto: UpdateJobDto,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.jobs.update(id, dto, user.id, user.role);
+  }
+
   /** Idempoten: job yang sudah selesai/gagal/dibatalkan dikembalikan apa adanya. */
   @Post(':id/cancel')
-  cancel(@Param('id') id: string, @CurrentUser() user: { id: string }) {
-    return this.jobs.cancel(id, user.id);
+  cancel(@Param('id') id: string, @CurrentUser() user: AuthUser) {
+    return this.jobs.cancel(id, user.id, user.role);
   }
 
   /** Buat job baru dari konfigurasi job lama; hanya job failed/cancelled. */
   @Post(':id/retry')
-  retry(@Param('id') id: string, @CurrentUser() user: { id: string }) {
-    return this.jobs.retry(id, user.id);
+  retry(@Param('id') id: string, @CurrentUser() user: AuthUser) {
+    return this.jobs.retry(id, user.id, user.role);
   }
 
   @Delete(':id')

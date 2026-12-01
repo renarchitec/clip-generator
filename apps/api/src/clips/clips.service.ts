@@ -1,14 +1,15 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { createReadStream } from 'node:fs';
 import { rm, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import type { Response } from 'express';
 import { JobStatus, type Clip } from '@prisma/client';
 import { AppConfig } from '../config/app-config.service';
+import { DemoService } from '../demo/demo.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { latestPerAccount } from '../publish/publish-helpers';
 import { sanitizePlatformCaptions } from '../queue/clip-social';
-import { resolveClipPath } from './clip-path';
+import { findHookThumbnail, hookThumbnailFilePath, resolveClipPath } from './clip-path';
 import { CLIP_PUBLICATION_SELECT } from './clip-publications';
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -30,6 +31,7 @@ export class ClipsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: AppConfig,
+    @Optional() private readonly demo?: DemoService,
   ) {}
 
   /**
@@ -52,13 +54,18 @@ export class ClipsService {
         platformCaptions: true,
         viralScore: true,
         hookText: true,
+        editorSettings: true,
         createdAt: true,
         job: { select: { id: true, url: true, aspectRatio: true } },
         publications: CLIP_PUBLICATION_SELECT,
       },
     });
-    return clips.map(({ publications, ...clip }) => ({
+    return clips.map(({ publications, editorSettings, ...clip }) => ({
       ...clip,
+      job: {
+        ...clip.job,
+        aspectRatio: (editorSettings as { settings?: { aspectRatio?: string } } | null)?.settings?.aspectRatio ?? clip.job.aspectRatio,
+      },
       platformCaptions: sanitizePlatformCaptions(clip.platformCaptions),
       publications: latestPerAccount(publications),
     }));
@@ -73,6 +80,7 @@ export class ClipsService {
     const { absolutePath, size, mimeType } = await this.resolve(id, userId);
 
     res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'private, no-cache');
     res.setHeader('Content-Type', mimeType);
 
     if (!rangeHeader) {
@@ -102,6 +110,20 @@ export class ClipsService {
     this.send(absolutePath, res, range.start, range.end);
   }
 
+  async thumbnail(id: string, res: Response, userId: string): Promise<void> {
+    const clip = await this.prisma.clip.findFirst({
+      where: { id, deletedAt: null, job: { userId } },
+      select: { filePath: true },
+    });
+    const thumbnail = clip && await findHookThumbnail(this.config.clipsDir, clip.filePath);
+    if (!thumbnail) throw new NotFoundException(`Thumbnail clip ${id} tidak tersedia.`);
+
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Content-Length', thumbnail.size);
+    res.setHeader('Cache-Control', 'private, no-cache');
+    this.send(thumbnail.absolutePath, res);
+  }
+
   async download(id: string, res: Response, userId: string): Promise<void> {
     const { clip, absolutePath, size, mimeType } = await this.resolve(
       id,
@@ -114,6 +136,8 @@ export class ClipsService {
         data: { downloadedAt: new Date() },
       });
     }
+
+    await this.demo?.recordEvent(userId, 'clip_downloaded', { clipId: id });
 
     const filename = buildFilename(clip);
 
@@ -139,6 +163,8 @@ export class ClipsService {
     }
 
     await this.prisma.clip.deleteMany({ where: { id, job: { userId } } });
+    const thumbnail = resolveClipPath(this.config.clipsDir, hookThumbnailFilePath(clip.filePath));
+    if (thumbnail) await unlink(thumbnail).catch(() => undefined);
     await rm(path.join(this.config.clipsDir, 'covers', clip.id), { recursive: true, force: true }).catch(() => undefined);
   }
 

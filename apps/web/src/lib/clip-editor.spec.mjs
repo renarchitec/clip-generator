@@ -1,0 +1,106 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  cropMax,
+  clampCrop,
+  moveCrop,
+  resizeCrop,
+  validTrim,
+  defaultLayout,
+  formatEditorTimecode,
+  timelinePercent,
+  timeFromPercent,
+  sanitizeEditorWatermarks,
+  sanitizeEditorOutro,
+  prepareEditorSaveSettings,
+  settingsDiffer,
+  renderPollInterval,
+  renderStatusPath,
+  RENDER_POLL_MS,
+  conflictRenderId,
+  activeRendersInterval,
+  finishedRenderIds,
+  ACTIVE_RENDERS_BUSY_MS,
+  ACTIVE_RENDERS_IDLE_MS,
+} from './clip-editor.ts'
+
+test('trim accepts absolute source seconds and rejects empty, reversed and unbounded ranges', () => {
+  assert.equal(validTrim(102.2, 140), true)
+  for (const [start, end] of [[-1, 10], [2, 2], [6, 5], [NaN, 4], [1, Infinity]]) assert.equal(validTrim(start, end), false)
+})
+test('crop sliders keep both panels within the source frame', () => {
+  const rect = {x:0.25,y:0.5,w:0.25,h:0.25}
+  assert.deepEqual(['x','y','w','h'].map(k=>cropMax(rect,k)),[0.75,0.75,0.75,0.5])
+  assert.equal(cropMax(defaultLayout.content, 'x'), 0)
+})
+test('render status polling stops on terminal or unknown renders', () => {
+  assert.equal(renderPollInterval(undefined), RENDER_POLL_MS)
+  assert.equal(renderPollInterval({ status: 'rendering' }), RENDER_POLL_MS)
+  assert.equal(renderPollInterval({ status: 'done', clipId: 'a' }), false)
+  assert.equal(renderPollInterval({ status: 'failed', error: 'x' }), false)
+  assert.equal(renderPollInterval(undefined, 404), false)
+  assert.equal(renderPollInterval(undefined, 500), RENDER_POLL_MS)
+  assert.equal(renderStatusPath('a/b', 'c d'), '/clips/a%2Fb/editor/renders/c%20d')
+})
+test('a 409 save attaches to the render id it carries', () => {
+  assert.equal(conflictRenderId({ status: 409, body: { statusCode: 409, renderId: 'clip-editor-1' } }), 'clip-editor-1')
+  assert.equal(conflictRenderId({ status: 409, body: { statusCode: 409 } }), undefined)
+  assert.equal(conflictRenderId({ status: 500, body: { renderId: 'x' } }), undefined)
+  assert.equal(conflictRenderId(new Error('x')), undefined)
+  assert.equal(conflictRenderId(null), undefined)
+})
+test('active render polling is fast only while something renders and reports finished clips', () => {
+  assert.equal(activeRendersInterval(undefined), ACTIVE_RENDERS_IDLE_MS)
+  assert.equal(activeRendersInterval({ clipIds: [] }), ACTIVE_RENDERS_IDLE_MS)
+  assert.equal(activeRendersInterval({ clipIds: ['a'] }), ACTIVE_RENDERS_BUSY_MS)
+  assert.deepEqual(finishedRenderIds({ clipIds: ['a', 'b'] }, { clipIds: ['b'] }), ['a'])
+  assert.deepEqual(finishedRenderIds(undefined, { clipIds: ['a'] }), [])
+})
+test('timecode formatter and timeline conversion handle seconds and hours cleanly', () => {
+  assert.equal(formatEditorTimecode(0), '00:00.0')
+  assert.equal(formatEditorTimecode(65.34), '01:05.3')
+  assert.equal(formatEditorTimecode(3661.8), '01:01:01.8')
+  assert.equal(formatEditorTimecode(-4), '00:00.0')
+  assert.equal(timelinePercent(25, 10, 60), 30)
+  assert.equal(timeFromPercent(30, 10, 60), 25)
+  assert.equal(timelinePercent(5, 10, 10), 0)
+})
+test('crop move and corner resize stay clamped inside normalized frame bounds', () => {
+  const moved = moveCrop({ x: 0.7, y: 0.6, w: 0.3, h: 0.3 }, 0.5, -1)
+  assert.deepEqual(moved, { x: 0.7, y: 0, w: 0.3, h: 0.3 })
+  const resized = resizeCrop({ x: 0.2, y: 0.2, w: 0.4, h: 0.4 }, 'nw', -0.5, 0.38)
+  assert.deepEqual(resized, { x: 0, y: 0.55, w: 0.6, h: 0.05 })
+  assert.deepEqual(clampCrop({ x: 0.9, y: 0.9, w: 0.4, h: 0.4 }), { x: 0.6, y: 0.6, w: 0.4, h: 0.4 })
+})
+test('settingsDiffer detects edits accurately and ignores transient filePath/durationSec fields', () => {
+  const base = { start: 1, end: 10, hookText: 'A', hookBanner: true, hookTemplate: 'editorial', captions: true, captionStyle: null, watermark: { watermarkId: 'wm-1', x: 0.85, y: 0.12, scale: 0.2, opacity: 1 }, sourceWatermark: null, outro: { outroId: 'out-1' }, facecam: false, facecamLayout: null }
+  assert.equal(settingsDiffer(base, { ...base, watermark: { ...base.watermark, filePath: null, layerId: 'layer-1' }, outro: { outroId: 'out-1', durationSec: 2.5, filePath: null } }), false)
+  assert.equal(settingsDiffer(base, { ...base, end: 11 }), true)
+  assert.equal(settingsDiffer(base, { ...base, watermark: { ...base.watermark, x: 0.42, y: 0.65 } }), true)
+})
+test('prepareEditorSaveSettings strips filePath/layerId/durationSec and preserves multi-layer watermarks', () => {
+  const prepared = prepareEditorSaveSettings({
+    start: 2,
+    end: 18,
+    hookText: 'Hook',
+    hookBanner: true,
+    hookTemplate: 'editorial',
+    captions: true,
+    captionStyle: { positionY: 0.72 },
+    watermark: [
+      { watermarkId: 'wm-1', x: 0.25, y: 0.35, scale: 0.28, opacity: 0.85, filePath: 'secret.png', mimeType: 'image/png', layerId: 'l1' },
+      { watermarkId: 'wm-2', x: 0.8, y: 0.15, scale: 0.18, opacity: 1, chromaKey: { enabled: true, color: '#00ff00', similarity: 0.2, blend: 0.1 }, filePath: 'secret.mp4', layerId: 'l2' },
+    ],
+    sourceWatermark: { prefix: 'Source:', format: 'channel_name', icon: 'auto', text: null, x: 0.5, y: 0.88, fontSize: 28, opacity: 0.9, style: 'pill_dark' },
+    outro: { outroId: 'out-1', durationSec: 3.2, filePath: 'outro.mp4' },
+    facecam: false,
+    facecamLayout: null,
+  })
+  assert.deepEqual(prepared.watermark, [
+    { watermarkId: 'wm-1', x: 0.25, y: 0.35, scale: 0.28, opacity: 0.85 },
+    { watermarkId: 'wm-2', x: 0.8, y: 0.15, scale: 0.18, opacity: 1, chromaKey: { enabled: true, color: '#00FF00', similarity: 0.2, blend: 0.1 } },
+  ])
+  assert.deepEqual(prepared.outro, { outroId: 'out-1' })
+  assert.equal(sanitizeEditorWatermarks([]), null)
+  assert.equal(sanitizeEditorOutro(null), null)
+})

@@ -20,6 +20,9 @@ export type JobStage = (typeof JOB_STAGES)[number];
 export type JobMode = 'auto' | 'manual';
 export type JobStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
 
+export const EXISTING_CLIPS_POLICIES = ['replace', 'keep'] as const;
+export type ExistingClipsPolicy = (typeof EXISTING_CLIPS_POLICIES)[number];
+
 export const REFRAME_MODES = ['center_crop', 'face_tracking', 'black_bars', 'blurred_fill'] as const;
 export type ReframeMode = (typeof REFRAME_MODES)[number];
 export const DEFAULT_REFRAME: ReframeMode = 'center_crop';
@@ -162,6 +165,456 @@ export function normalizeCaptionStyle(raw: unknown): CaptionStyle | null {
   return result;
 }
 
+export const HOOK_TEMPLATES = [
+  'editorial',
+  'bold_box',
+  'paper_cut',
+  'neon_pulse',
+  'breaking',
+  'comic_pop',
+] as const;
+export type HookTemplate = (typeof HOOK_TEMPLATES)[number];
+export const DEFAULT_HOOK_TEMPLATE: HookTemplate = 'editorial';
+
+export function normalizeHookTemplate(raw: unknown): HookTemplate {
+  if (typeof raw === 'string') {
+    const normalized = raw.trim().toLowerCase();
+    if ((HOOK_TEMPLATES as readonly string[]).includes(normalized)) {
+      return normalized as HookTemplate;
+    }
+  }
+  return DEFAULT_HOOK_TEMPLATE;
+}
+
+export const SOURCE_WATERMARK_STYLES = ['pill_dark', 'pill_light', 'text_shadow'] as const;
+export type SourceWatermarkStyle = (typeof SOURCE_WATERMARK_STYLES)[number];
+export const DEFAULT_SOURCE_WATERMARK_STYLE: SourceWatermarkStyle = 'pill_dark';
+
+export const SOURCE_WATERMARK_FORMATS = ['channel_name', 'channel_url', 'custom'] as const;
+export type SourceWatermarkFormat = (typeof SOURCE_WATERMARK_FORMATS)[number];
+export const DEFAULT_SOURCE_WATERMARK_FORMAT: SourceWatermarkFormat = 'channel_name';
+
+export const SOURCE_WATERMARK_PLATFORMS = [
+  'youtube',
+  'tiktok',
+  'instagram',
+  'twitch',
+  'kick',
+  'x',
+  'facebook',
+] as const;
+export type SourceWatermarkPlatform = (typeof SOURCE_WATERMARK_PLATFORMS)[number];
+
+export const SOURCE_WATERMARK_ICONS = ['auto', 'none', ...SOURCE_WATERMARK_PLATFORMS] as const;
+export type SourceWatermarkIcon = (typeof SOURCE_WATERMARK_ICONS)[number];
+export const DEFAULT_SOURCE_WATERMARK_ICON: SourceWatermarkIcon = 'auto';
+
+export const SOURCE_WATERMARK_PREFIX_MAX = 24;
+export const SOURCE_WATERMARK_TEXT_MAX = 120;
+export const SOURCE_WATERMARK_FONT_SIZE_MIN = 18;
+export const SOURCE_WATERMARK_FONT_SIZE_MAX = 56;
+export const DEFAULT_SOURCE_WATERMARK_FONT_SIZE = 28;
+export const SOURCE_WATERMARK_OPACITY_MIN = 0.2;
+export const SOURCE_WATERMARK_OPACITY_MAX = 1;
+export const DEFAULT_SOURCE_WATERMARK_OPACITY = 0.85;
+export const DEFAULT_SOURCE_WATERMARK_PREFIX = '';
+
+export interface SourceWatermarkConfig {
+  /** Label awalan opsional sebelum informasi sumber, mis. 'Source:', 'SC:', 'Credit:', atau '' (default). */
+  prefix: string;
+  /** Jenis informasi yang ditampilkan: 'channel_name' (default), 'channel_url', atau 'custom'. */
+  format: SourceWatermarkFormat;
+  /** Ikon platform di depan nama sumber: 'auto' (deteksi dari URL), 'none', atau platform spesifik. */
+  icon?: SourceWatermarkIcon;
+  /** Teks kustom saat format === 'custom'. */
+  text?: string | null;
+  /** Snapshot nilai sumber yang berhasil dideteksi dari URL job (tanpa prefix). */
+  resolvedText?: string | null;
+  /** Snapshot platform yang berhasil dideteksi dari URL job (dipakai saat icon === 'auto'). */
+  resolvedPlatform?: SourceWatermarkPlatform | null;
+  /** Titik tengah horizontal (0..1 dari lebar frame output). */
+  x: number;
+  /** Titik tengah vertikal (0..1 dari tinggi frame output). */
+  y: number;
+  /** Ukuran font pada referensi sisi pendek 1080px (18..56, default 28). */
+  fontSize: number;
+  /** Opasitas overlay (0.2..1.0, default 0.85). */
+  opacity: number;
+  /** Gaya tampilan badge/teks sumber. */
+  style: SourceWatermarkStyle;
+}
+
+export const DEFAULT_SOURCE_WATERMARK: SourceWatermarkConfig = {
+  prefix: DEFAULT_SOURCE_WATERMARK_PREFIX,
+  format: DEFAULT_SOURCE_WATERMARK_FORMAT,
+  icon: DEFAULT_SOURCE_WATERMARK_ICON,
+  text: null,
+  x: 0.5,
+  y: 0.16,
+  fontSize: DEFAULT_SOURCE_WATERMARK_FONT_SIZE,
+  opacity: DEFAULT_SOURCE_WATERMARK_OPACITY,
+  style: DEFAULT_SOURCE_WATERMARK_STYLE,
+};
+
+export interface SourceChannelInfo {
+  channelName: string | null;
+  channelUrl: string | null;
+  displayUrl: string | null;
+  platform: string | null;
+  title: string | null;
+}
+
+export function normalizeSourceWatermarkPlatform(raw: unknown): SourceWatermarkPlatform | null {
+  if (typeof raw !== 'string') return null;
+  const lowered = raw.trim().toLowerCase();
+  return (SOURCE_WATERMARK_PLATFORMS as readonly string[]).includes(lowered)
+    ? (lowered as SourceWatermarkPlatform)
+    : null;
+}
+
+function cleanSourceWatermarkText(raw: unknown, maxLen: number): string {
+  if (typeof raw !== 'string') return '';
+  // eslint-disable-next-line no-control-regex
+  return raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen).trim();
+}
+
+export function normalizeSourceWatermark(
+  raw: unknown,
+  options?: { stripResolved?: boolean },
+): SourceWatermarkConfig | null {
+  if (raw === null || raw === undefined || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const value = raw as Record<string, unknown>;
+  const format: SourceWatermarkFormat =
+    typeof value.format === 'string' && (SOURCE_WATERMARK_FORMATS as readonly string[]).includes(value.format)
+      ? (value.format as SourceWatermarkFormat)
+      : DEFAULT_SOURCE_WATERMARK_FORMAT;
+  const icon: SourceWatermarkIcon =
+    typeof value.icon === 'string' && (SOURCE_WATERMARK_ICONS as readonly string[]).includes(value.icon)
+      ? (value.icon as SourceWatermarkIcon)
+      : DEFAULT_SOURCE_WATERMARK_ICON;
+  const style: SourceWatermarkStyle =
+    typeof value.style === 'string' && (SOURCE_WATERMARK_STYLES as readonly string[]).includes(value.style)
+      ? (value.style as SourceWatermarkStyle)
+      : DEFAULT_SOURCE_WATERMARK_STYLE;
+  const prefix =
+    typeof value.prefix === 'string'
+      ? cleanSourceWatermarkText(value.prefix, SOURCE_WATERMARK_PREFIX_MAX)
+      : DEFAULT_SOURCE_WATERMARK_PREFIX;
+  const text = cleanSourceWatermarkText(value.text, SOURCE_WATERMARK_TEXT_MAX) || null;
+  const resolvedText = options?.stripResolved
+    ? null
+    : cleanSourceWatermarkText(value.resolvedText, SOURCE_WATERMARK_TEXT_MAX) || null;
+  const resolvedPlatform = options?.stripResolved
+    ? null
+    : normalizeSourceWatermarkPlatform(value.resolvedPlatform);
+  const clampNum = (v: unknown, min: number, max: number, fallback: number) =>
+    typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
+  const round4 = (n: number) => Math.round(n * 10000) / 10000;
+  const x = round4(clampNum(value.x, 0, 1, DEFAULT_SOURCE_WATERMARK.x));
+  const y = round4(clampNum(value.y, 0, 1, DEFAULT_SOURCE_WATERMARK.y));
+  const fontSize = Math.round(
+    clampNum(
+      value.fontSize,
+      SOURCE_WATERMARK_FONT_SIZE_MIN,
+      SOURCE_WATERMARK_FONT_SIZE_MAX,
+      DEFAULT_SOURCE_WATERMARK_FONT_SIZE,
+    ),
+  );
+  const opacity =
+    Math.round(
+      clampNum(
+        value.opacity,
+        SOURCE_WATERMARK_OPACITY_MIN,
+        SOURCE_WATERMARK_OPACITY_MAX,
+        DEFAULT_SOURCE_WATERMARK_OPACITY,
+      ) * 100,
+    ) / 100;
+
+  return {
+    prefix,
+    format,
+    icon,
+    text: format === 'custom' ? text : null,
+    ...(resolvedText ? { resolvedText } : {}),
+    ...(resolvedPlatform ? { resolvedPlatform } : {}),
+    x,
+    y,
+    fontSize,
+    opacity,
+    style,
+  };
+}
+
+export function formatSourceWatermarkText(
+  config: Pick<SourceWatermarkConfig, 'prefix' | 'format' | 'text' | 'resolvedText'>,
+  fallbackValue?: string | null,
+): string {
+  const prefix = cleanSourceWatermarkText(config.prefix, SOURCE_WATERMARK_PREFIX_MAX);
+  const body =
+    config.format === 'custom'
+      ? cleanSourceWatermarkText(config.text, SOURCE_WATERMARK_TEXT_MAX)
+      : cleanSourceWatermarkText(config.resolvedText || fallbackValue, SOURCE_WATERMARK_TEXT_MAX);
+  if (!body) return '';
+  if (!prefix) return body;
+  if (body.toLowerCase().startsWith(prefix.toLowerCase())) return body;
+  return `${prefix} ${body}`;
+}
+
+export const MEDIA_SOURCE_KINDS = ['url', 'upload', 'clip'] as const;
+export type MediaSourceKind = (typeof MEDIA_SOURCE_KINDS)[number];
+
+export const MEDIA_TYPES = ['video', 'image'] as const;
+export type MediaType = (typeof MEDIA_TYPES)[number];
+
+export const MEDIA_UPLOAD_MAX_BYTES = 100 * 1024 * 1024;
+export const MEDIA_IMAGE_MAX_BYTES = 15 * 1024 * 1024;
+export const MEDIA_UPLOAD_MAX_DURATION_SEC = 60 * 60;
+export const MEDIA_MAX_PER_USER = 50;
+
+export interface MediaAssetResponse {
+  id: string;
+  name: string;
+  mimeType: string;
+  mediaType?: MediaType;
+  durationSec: number;
+  width: number;
+  height: number;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+export interface PrimaryMediaSource {
+  kind: MediaSourceKind;
+  url?: string;
+  mediaId?: string;
+  clipId?: string;
+  /** Path relatif terhadap CLIPS_DIR (diisi API sebelum masuk worker). */
+  filePath?: string;
+  label?: string;
+  durationSec?: number | null;
+}
+
+export const SPLIT_SCREEN_RATIOS = ['50:50', '40:60', '60:40'] as const;
+export type SplitScreenRatio = (typeof SPLIT_SCREEN_RATIOS)[number];
+export const DEFAULT_SPLIT_SCREEN_RATIO: SplitScreenRatio = '50:50';
+
+export const SPLIT_TWO_PANEL_MIN_PCT = 20;
+export const SPLIT_TWO_PANEL_MAX_PCT = 80;
+export const SPLIT_THREE_PANEL_MIN_SIDE_PCT = 10;
+export const SPLIT_THREE_PANEL_MAX_SIDE_PCT = 60;
+export const SPLIT_THREE_PANEL_MIN_CENTER_PCT = 20;
+export const DEFAULT_THREE_PANEL_TOP_PCT = 25;
+export const DEFAULT_THREE_PANEL_BOTTOM_PCT = 25;
+
+export const SPLIT_PANEL_FITS = ['cover', 'contain_blur'] as const;
+export type SplitPanelFit = (typeof SPLIT_PANEL_FITS)[number];
+
+export const SPLIT_MATCH_MODES = ['auto', 'sequential'] as const;
+export type SplitMatchMode = (typeof SPLIT_MATCH_MODES)[number];
+export const DEFAULT_SPLIT_MATCH_MODE: SplitMatchMode = 'auto';
+
+export const SPLIT_SCREEN_MAX_CLIPS = 10;
+
+export interface SplitScreenClipSource {
+  id: string;
+  kind: MediaSourceKind;
+  /** 'video' (default) atau 'image' untuk gambar di panel split screen. */
+  mediaType?: MediaType;
+  url?: string;
+  mediaId?: string;
+  clipId?: string;
+  filePath?: string;
+  label: string;
+  description?: string | null;
+  /** Prompt opsional untuk memilih momen spesifik dari video B-roll lewat AI. */
+  momentPrompt?: string | null;
+  startSec?: number | null;
+  endSec?: number | null;
+  durationSec?: number | null;
+}
+
+export interface GenerateImageJobData {
+  prompt: string;
+  aspectRatio?: '1:1' | '16:9' | '4:3';
+  outPath: string;
+}
+
+export interface GenerateImageJobResult {
+  file: string;
+  mimeType: string;
+  width: number;
+  height: number;
+  sizeBytes: number;
+}
+
+export type WebImageProvider = 'searxng' | 'serper' | 'wikimedia';
+export type WebImageOrientation = 'landscape' | 'portrait' | 'any';
+export type WebImageSearchSource = 'auto' | 'web' | 'wikimedia';
+
+export interface WebImageResult {
+  id: string;
+  title: string;
+  imageUrl: string;
+  thumbnailUrl: string;
+  sourceUrl?: string;
+  sourceDomain?: string;
+  width?: number;
+  height?: number;
+  provider: WebImageProvider;
+}
+
+export interface WebImageSearchResponse {
+  query: string;
+  provider: WebImageProvider;
+  providersUsed: WebImageProvider[];
+  results: WebImageResult[];
+}
+
+export interface FindMomentJobData {
+  kind: MediaSourceKind;
+  url?: string;
+  filePath?: string;
+  prompt: string;
+  targetDurationSec?: number;
+}
+
+export interface FindMomentJobResult {
+  startSec: number;
+  endSec: number;
+  reason?: string;
+  durationSec?: number;
+}
+
+export interface CaptureFrameJobData {
+  kind: MediaSourceKind;
+  url?: string;
+  filePath?: string;
+  atSec: number;
+  outPath: string;
+}
+
+export interface CaptureFrameJobResult {
+  file: string;
+  mimeType: string;
+  width: number;
+  height: number;
+  sizeBytes: number;
+}
+
+export interface SplitScreenSegment {
+  atStart: number;
+  atEnd: number;
+  clipId: string;
+  sourceStartSec?: number;
+  reason?: string;
+}
+
+export interface SplitScreenConfig {
+  layout?: 'three_panel';
+  enabled: boolean;
+  ratio: SplitScreenRatio;
+  /** Porsi tinggi panel atas (%). Dua panel: 20..80, tiga panel: 10..60. */
+  topPct?: number;
+  /** Porsi tinggi panel bawah (%) khusus tiga panel (10..60, topPct + bottomPct <= 80). */
+  bottomPct?: number;
+  swap: boolean;
+  primaryFit: SplitPanelFit;
+  secondaryFit: SplitPanelFit;
+  /** Mode isi panel atas khusus tiga panel (default 'cover'). */
+  topFit?: SplitPanelFit;
+  /** Mode isi panel bawah khusus tiga panel (default 'cover'). */
+  bottomFit?: SplitPanelFit;
+  /** 0..1 (0 = mute default) */
+  secondaryVolume: number;
+  matchMode: SplitMatchMode;
+  clips: SplitScreenClipSource[];
+}
+
+export function splitScreenRatioTopFraction(ratio: SplitScreenRatio): number {
+  switch (ratio) {
+    case '50:50': return 0.5;
+    case '40:60': return 0.4;
+    case '60:40': return 0.6;
+  }
+}
+
+export function resolveTwoPanelPcts(
+  config: Pick<SplitScreenConfig, 'ratio' | 'topPct'>,
+): { topPct: number; bottomPct: number } {
+  const raw =
+    typeof config.topPct === 'number' && Number.isFinite(config.topPct)
+      ? Math.round(config.topPct)
+      : Math.round(splitScreenRatioTopFraction(config.ratio) * 100);
+  const topPct = Math.min(SPLIT_TWO_PANEL_MAX_PCT, Math.max(SPLIT_TWO_PANEL_MIN_PCT, raw));
+  return { topPct, bottomPct: 100 - topPct };
+}
+
+export function resolveThreePanelPcts(
+  config: Pick<SplitScreenConfig, 'topPct' | 'bottomPct'>,
+): { topPct: number; middlePct: number; bottomPct: number } {
+  const maxSum = 100 - SPLIT_THREE_PANEL_MIN_CENTER_PCT;
+  let topPct = Math.min(
+    SPLIT_THREE_PANEL_MAX_SIDE_PCT,
+    Math.max(
+      SPLIT_THREE_PANEL_MIN_SIDE_PCT,
+      typeof config.topPct === 'number' && Number.isFinite(config.topPct)
+        ? Math.round(config.topPct)
+        : DEFAULT_THREE_PANEL_TOP_PCT,
+    ),
+  );
+  let bottomPct = Math.min(
+    SPLIT_THREE_PANEL_MAX_SIDE_PCT,
+    Math.max(
+      SPLIT_THREE_PANEL_MIN_SIDE_PCT,
+      typeof config.bottomPct === 'number' && Number.isFinite(config.bottomPct)
+        ? Math.round(config.bottomPct)
+        : DEFAULT_THREE_PANEL_BOTTOM_PCT,
+    ),
+  );
+  if (topPct + bottomPct > maxSum) {
+    bottomPct = Math.max(SPLIT_THREE_PANEL_MIN_SIDE_PCT, maxSum - topPct);
+    topPct = Math.min(topPct, maxSum - bottomPct);
+  }
+  return { topPct, middlePct: 100 - topPct - bottomPct, bottomPct };
+}
+
+export function resolveThreePanelFits(
+  config: Pick<SplitScreenConfig, 'primaryFit' | 'topFit' | 'bottomFit'>,
+): { topFit: SplitPanelFit; centerFit: SplitPanelFit; bottomFit: SplitPanelFit } {
+  return {
+    topFit: config.topFit ?? 'cover',
+    centerFit: config.primaryFit ?? 'cover',
+    bottomFit: config.bottomFit ?? 'cover',
+  };
+}
+
+export function formatSplitProportions(
+  config: Pick<SplitScreenConfig, 'layout' | 'ratio' | 'topPct' | 'bottomPct'>,
+): string {
+  if (config.layout === 'three_panel') {
+    const { topPct, middlePct, bottomPct } = resolveThreePanelPcts(config);
+    return `${topPct}/${middlePct}/${bottomPct}`;
+  }
+  const { topPct, bottomPct } = resolveTwoPanelPcts(config);
+  return `${topPct}:${bottomPct}`;
+}
+
+export interface ThreePanelImageSource {
+  kind: 'upload';
+  mediaType: 'image';
+  mediaId: string;
+  /** Path relatif terhadap CLIPS_DIR (diisi API sebelum masuk worker). */
+  filePath?: string;
+  label?: string;
+}
+
+export interface ThreePanelImages {
+  top?: ThreePanelImageSource;
+  bottom?: ThreePanelImageSource;
+}
+
 export interface ManualRange {
   /** detik */
   start: number;
@@ -172,6 +625,100 @@ export interface ManualRange {
   /** alasan momen hasil tinjauan LLM; opsional */
   reason?: string;
   hookText?: string;
+  splitTimeline?: SplitScreenSegment[];
+  /** Override gambar panel atas/bawah per momen untuk layout three_panel. */
+  panelImages?: ThreePanelImages;
+}
+
+export interface NormalizedCropRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface FacecamLayout {
+  facecam: NormalizedCropRect;
+  content: NormalizedCropRect;
+  /** Fraction of the output height occupied by the top panel. */
+  ratio: number;
+  swap: boolean;
+}
+
+export type ClipEditorSplitScreen = Omit<SplitScreenConfig, 'clips'> & {
+  clips: Omit<SplitScreenClipSource, 'filePath'>[];
+};
+
+export interface ClipEditorSettings {
+  /** Absolute seconds relative to the original primary source, not the rendered clip. */
+  start: number;
+  end: number;
+  reframe: ReframeMode;
+  captions: boolean;
+  hookBanner: boolean;
+  hookTemplate: HookTemplate;
+  hookText: string | null;
+  normalizeAudio: boolean;
+  twoSpeakers: boolean;
+  facecam: boolean;
+  facecamLayout: FacecamLayout | null;
+  aspectRatio: AspectRatio;
+  captionLanguage: CaptionLanguage;
+  transcriptSource: TranscriptSource;
+  customHashtags: string[];
+  captionStyle: CaptionStyle | null;
+  watermark: WorkspaceTemplateWatermark | WorkspaceTemplateWatermark[] | null;
+  sourceWatermark: SourceWatermarkConfig | null;
+  outro: { outroId: string } | null;
+  splitScreen: ClipEditorSplitScreen | null;
+}
+
+export interface ClipEditorResponse {
+  clip: {
+    id: string;
+    jobId: string;
+    title: string;
+    startSec: number;
+    endSec: number;
+    url: string;
+    primarySource: Omit<PrimaryMediaSource, 'filePath'> | null;
+  };
+  settings: ClipEditorSettings;
+  /** Authenticated same-origin URL for an available MP4, M4V, or WebM source. Null when no supported source file is available. */
+  sourceUrl: string | null;
+  /** Render in progress for this clip (owner-scoped, in-memory); null when none. */
+  activeRender: { renderId: string; status: 'rendering' } | null;
+}
+
+export interface SaveClipEditorRequest {
+  settings: Partial<ClipEditorSettings> & Pick<ClipEditorSettings, 'start' | 'end'>;
+  mode: 'overwrite' | 'new';
+}
+
+/** Returned (HTTP 202) once the render is queued; the result is delivered through the status endpoint. */
+export interface SaveClipEditorResponse {
+  renderId: string;
+  status: 'rendering';
+}
+
+export interface ClipEditorRenderStatus {
+  status: 'rendering' | 'done' | 'failed';
+  /** Resulting clip id (the source clip for overwrite, the new copy for mode 'new'). Present when done. */
+  clipId?: string;
+  /** Present when failed. */
+  error?: string;
+}
+
+/** Source clips of the current user that the editor is re-rendering right now. */
+export interface ClipEditorActiveRendersResponse {
+  clipIds: string[];
+}
+
+/** 409 body when saving a clip that is already rendering; renderId is present once the render is registered. */
+export interface ClipEditorConflictResponse {
+  statusCode: 409;
+  message: string;
+  renderId?: string;
 }
 
 export interface JobParams {
@@ -182,16 +729,23 @@ export interface JobParams {
 export interface JobData {
   jobId: string;
   url: string;
+  primarySource?: PrimaryMediaSource | null;
+  splitScreen?: SplitScreenConfig | null;
   mode: JobMode;
   reframe: ReframeMode;
   /** apakah subtitle dibakar ke clip; default true */
   captions: boolean;
   hookBanner: boolean;
+  hookTemplate?: HookTemplate;
+  /** Single-range editor override; empty text explicitly suppresses a hook. */
+  hookText?: string;
   normalizeAudio: boolean;
   /** tata letak dua pembicara (panel atas/bawah 1080x960 vstack); default false; hanya berlaku untuk 9:16 */
   twoSpeakers: boolean;
   /** tata letak streamer (facecam di atas, gameplay di bawah); default false; hanya 9:16 dan eksklusif dengan twoSpeakers */
   facecam: boolean;
+  /** Optional explicit crops; absent/null keeps worker facecam auto-detection. */
+  facecamLayout?: FacecamLayout | null;
   /** rasio output klip; default 9:16; 16:9 mengabaikan reframe */
   aspectRatio: AspectRatio;
   /** bahasa caption sosial; default 'auto' (worker memakai 'auto' bila absent) */
@@ -200,6 +754,7 @@ export interface JobData {
   /** hashtag kustom per job; bila diisi, worker tidak membuat hashtag otomatis */
   customHashtags?: string[];
   captionStyle?: CaptionStyle | null;
+  sourceWatermark?: SourceWatermarkConfig | null;
   /** preferensi konten dari pengguna untuk pemilihan momen; null bila kosong */
   description?: string | null;
   /**
@@ -211,6 +766,8 @@ export interface JobData {
   params: JobParams;
   /** hanya dipakai mode manual */
   ranges: ManualRange[];
+  /** Awalan nama file klip untuk run ulang job yang sama (mis. "r2-"); kosong pada run pertama. */
+  clipFilePrefix?: string;
 }
 
 export interface JobProgress {
@@ -288,6 +845,7 @@ export interface PreviewCandidate {
   end: number;
   title: string;
   reason: string;
+  splitTimeline?: SplitScreenSegment[];
 }
 
 export interface PreviewCue {
@@ -300,6 +858,8 @@ export type PreviewStatus = 'queued' | 'running' | 'done' | 'failed';
 
 export interface PreviewJobData {
   url: string;
+  primarySource?: PrimaryMediaSource | null;
+  splitScreen?: SplitScreenConfig | null;
   transcriptSource?: TranscriptSource;
   userId: string;
   description?: string | null;
@@ -312,10 +872,13 @@ export interface PreviewJobData {
 export interface PreviewJobResult {
   candidates: PreviewCandidate[];
   cues: PreviewCue[];
+  brollSummaries?: Record<string, string>;
 }
 
 export interface FrameJobData {
   url: string;
+  primarySource?: PrimaryMediaSource | null;
+  splitScreen?: SplitScreenConfig | null;
   atSec: number;
   aspectRatio: AspectRatio;
   reframe: ReframeMode;
@@ -335,11 +898,14 @@ export type FrameStatus = 'queued' | 'running' | 'done' | 'failed';
 export interface PreviewResponse {
   id: string;
   url: string;
+  primarySource?: PrimaryMediaSource | null;
+  splitScreen?: SplitScreenConfig | null;
   transcriptSource?: TranscriptSource;
   status: PreviewStatus;
   error: string | null;
   candidates: PreviewCandidate[] | null;
   cues: PreviewCue[] | null;
+  brollSummaries?: Record<string, string> | null;
 }
 
 export const SOCIAL_PLATFORMS = ['youtube', 'instagram', 'tiktok'] as const;
@@ -538,3 +1104,259 @@ export interface BulkRefreshMetricsResponse {
 export type PublishJobData =
   | { publicationId: string; kind: 'upload' | 'check'; checks?: number }
   | { kind: 'sync-metrics' };
+
+export const USER_ROLES = ['admin', 'member', 'demo'] as const;
+export type UserRole = (typeof USER_ROLES)[number];
+
+export const DEMO_CONTENT_TYPES = [
+  'gaming',
+  'podcast',
+  'sport',
+  'comedy',
+  'education',
+  'other',
+] as const;
+export type DemoContentType = (typeof DEMO_CONTENT_TYPES)[number];
+
+export const USER_EVENT_TYPES = [
+  'registered',
+  'preview_created',
+  'job_created',
+  'clip_downloaded',
+  'locked_feature_clicked',
+  'desktop_cta_clicked',
+  'feedback_submitted',
+] as const;
+export type UserEventType = (typeof USER_EVENT_TYPES)[number];
+
+export const FEEDBACK_CATEGORIES = [
+  'general',
+  'clip_quality',
+  'speed',
+  'feature_request',
+  'bug',
+] as const;
+export type FeedbackCategory = (typeof FEEDBACK_CATEGORIES)[number];
+
+export const FEEDBACK_SOURCES = [
+  'menu',
+  'post_generate',
+  'job_details',
+] as const;
+export type FeedbackSource = (typeof FEEDBACK_SOURCES)[number];
+
+export const FEEDBACK_RATING_MIN = 1;
+export const FEEDBACK_RATING_MAX = 5;
+export const FEEDBACK_COMMENT_MAX = 1000;
+export const FEEDBACK_DAILY_LIMIT = 10;
+
+export interface CreateFeedbackRequest {
+  rating: number;
+  category?: FeedbackCategory;
+  comment?: string;
+  jobId?: string;
+  source?: FeedbackSource;
+  pagePath?: string;
+}
+
+export interface FeedbackItemResponse {
+  id: string;
+  rating: number;
+  category: FeedbackCategory;
+  comment: string | null;
+  jobId: string | null;
+  source: FeedbackSource;
+  pagePath: string | null;
+  createdAt: string;
+}
+
+export interface MyFeedbackResponse {
+  items: FeedbackItemResponse[];
+}
+
+export interface AdminFeedbackRow extends FeedbackItemResponse {
+  user: {
+    id: string;
+    email: string;
+    name: string | null;
+    role: UserRole;
+    avatarUrl: string | null;
+  };
+}
+
+export interface AdminFeedbackResponse {
+  items: AdminFeedbackRow[];
+  total: number;
+  page: number;
+  limit: number;
+  summary: {
+    total: number;
+    averageRating: number | null;
+    distribution: Record<1 | 2 | 3 | 4 | 5, number>;
+  };
+}
+
+export const LOCKED_DEMO_FEATURES = [
+  'publish',
+  'social',
+  'live_chat_stt',
+  'batch_schedule',
+] as const;
+export type LockedDemoFeature = (typeof LOCKED_DEMO_FEATURES)[number];
+
+/** Batasan terpusat untuk akun demo di platform web. */
+export const DEMO_LIMITS = {
+  maxClipsTotal: 1,
+  maxJobsTotal: 2,
+  maxActiveJobs: 1,
+  maxClipsPerJob: 3,
+  maxTargetDurationSec: 60,
+  /** Toleransi durasi satu rentang manual pada mode demo (detik). */
+  maxRangeDurationSec: 75,
+  /** Maksimal durasi video sumber yang dipindai pada mode demo (120 menit). */
+  maxSourceSec: 7200,
+  maxPreviewsTotal: 3,
+  maxWatermarks: 2,
+  maxOutros: 1,
+  allowedTranscriptSources: ['youtube'] as readonly TranscriptSource[],
+  lockedFeatures: ['publish', 'social', 'live_chat_stt'] as readonly ('publish' | 'social' | 'live_chat_stt')[],
+} as const;
+
+export interface DemoQuotaSummary {
+  clipsUsed: number;
+  clipsLimit: number;
+  jobsUsed: number;
+  jobsLimit: number;
+  activeJobs: number;
+  maxActiveJobs: number;
+  previewsUsed: number;
+  previewsLimit: number;
+  maxSourceSec: number;
+  maxTargetDurationSec: number;
+  maxWatermarks: number;
+  maxOutros: number;
+  allowedTranscriptSources: readonly TranscriptSource[];
+  lockedFeatures: readonly ('publish' | 'social' | 'live_chat_stt')[];
+}
+
+export interface AuthConfigResponse {
+  registrationOpen: boolean;
+  googleAuthEnabled: boolean;
+  defaultRole: Exclude<UserRole, 'admin'>;
+}
+
+export interface AdminOverviewResponse {
+  kpis: {
+    totalUsers: number;
+    demoUsers: number;
+    memberUsers: number;
+    adminUsers: number;
+    signupsToday: number;
+    signupsLast7d: number;
+    googleSignups: number;
+    emailSignups: number;
+    activeDemoUsers7d: number;
+    totalPreviews: number;
+    totalJobs: number;
+    totalClips: number;
+    totalDownloads: number;
+    totalFeedback: number;
+    averageRating: number | null;
+  };
+  dailyDemoCap: {
+    used: number;
+    limit: number;
+  };
+  funnel: {
+    registered: number;
+    previewed: number;
+    generatedJob: number;
+    downloadedClip: number;
+    clickedLockedFeature: number;
+  };
+  sources: { source: string; count: number }[];
+  contentTypes: { contentType: string; count: number }[];
+  lockedFeatures: { feature: string; count: number }[];
+}
+
+export interface AdminUserRow {
+  id: string;
+  email: string;
+  name: string | null;
+  role: UserRole;
+  authProvider: string;
+  avatarUrl: string | null;
+  signupSource: string | null;
+  utmSource: string | null;
+  utmCampaign: string | null;
+  contentType: string | null;
+  lastSeenAt: string | null;
+  createdAt: string;
+  usage: {
+    jobs: number;
+    clips: number;
+    previews: number;
+    downloads: number;
+    lockedClicks: number;
+  };
+}
+
+export interface AdminUsersResponse {
+  items: AdminUserRow[];
+  total: number;
+  page: number;
+  limit: number;
+}
+
+export const WORKSPACE_TEMPLATE_NAME_MAX = 60;
+export const WORKSPACE_TEMPLATE_MAX_PER_USER = 30;
+
+export interface WorkspaceTemplateWatermarkChromaKey {
+  enabled: boolean;
+  color: string;
+  similarity: number;
+  blend: number;
+}
+
+export interface WorkspaceTemplateWatermark {
+  watermarkId: string;
+  x: number;
+  y: number;
+  scale: number;
+  opacity: number;
+  chromaKey?: WorkspaceTemplateWatermarkChromaKey | null;
+}
+
+export interface WorkspaceTemplateSettings {
+  mode: JobMode;
+  reviewFirst: boolean;
+  clipCount: number;
+  targetDurationSec: number;
+  maxSourceSec: number | null;
+  aspectRatio: AspectRatio;
+  reframe: ReframeMode;
+  twoSpeakers: boolean;
+  facecam: boolean;
+  splitScreen: SplitScreenConfig | null;
+  captions: boolean;
+  captionStyle: CaptionStyle | null;
+  captionLanguage: CaptionLanguage;
+  transcriptSource: TranscriptSource;
+  hookBanner: boolean;
+  hookTemplate: HookTemplate;
+  normalizeAudio: boolean;
+  watermarks: WorkspaceTemplateWatermark[];
+  sourceWatermark?: SourceWatermarkConfig | null;
+  outroId: string | null;
+  customHashtags: string[];
+  description: string;
+}
+
+export interface WorkspaceTemplateResponse {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  settings: WorkspaceTemplateSettings;
+  createdAt: string;
+  updatedAt: string;
+}

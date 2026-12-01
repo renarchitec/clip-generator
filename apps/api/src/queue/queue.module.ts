@@ -32,6 +32,6 @@ import { redisConnection } from './redis';
         }),
     },
   ],
-  exports: [JobEventsService, BullModule],
+  exports: [JobEventsService, BullModule, QUEUE_EVENTS],
 })
 export class QueueModule {}

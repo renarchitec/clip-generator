@@ -1,9 +1,11 @@
+import { normalizeHookTemplate } from '@clipper/shared';
 import {
   BadRequestException,
   Injectable,
   InternalServerErrorException,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
 import { JobStatus, Prisma } from '@prisma/client';
@@ -16,8 +18,13 @@ import type {
   CaptionStyle,
   JobData,
   ManualRange,
+  PrimaryMediaSource,
+  SplitScreenConfig,
   ReframeMode,
+  SourceChannelInfo,
+  SourceWatermarkConfig,
   TranscriptSource,
+  UserRole,
 } from '@clipper/shared';
 import {
   DEFAULT_ASPECT,
@@ -26,18 +33,30 @@ import {
   DEFAULT_TRANSCRIPT_SOURCE,
   normalizeCaptionStyle,
   normalizeCustomHashtags,
+  normalizeSourceWatermark,
 } from '@clipper/shared';
 import { BriefHistoryService } from '../briefs/brief-history.service';
-import { resolveClipPath } from '../clips/clip-path';
+import { hookThumbnailFilePath, resolveClipPath } from '../clips/clip-path';
 import { CLIP_PUBLICATION_SELECT } from '../clips/clip-publications';
+import { lockDemoAccount } from '../demo/demo-clip-quota';
+import { DemoService } from '../demo/demo.service';
 import { latestPerAccount } from '../publish/publish-helpers';
 import { AppConfig } from '../config/app-config.service';
+import { MediaResolverService } from '../media/media-resolver.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { sanitizePlatformCaptions } from '../queue/clip-social';
 import { JobEventsService, JobSnapshot } from '../queue/job-events.service';
-import { cancelKey, QUEUE_NAME } from '../queue/queue.constants';
+import {
+  bullJobIdForRun,
+  cancelKey,
+  clipFilePrefixForRun,
+  computePendingClipsCount,
+  QUEUE_NAME,
+} from '../queue/queue.constants';
 import { CreateJobDto } from './dto/create-job.dto';
-import { assertAllowedUrl, normalizeDescription } from './validation';
+import { UpdateJobDto } from './dto/update-job.dto';
+import { fetchSourceChannelInfo, resolveSourceWatermarkForJob } from './source-info';
+import { normalizeDescription } from './validation';
 import { WatermarksService } from '../watermarks/watermarks.service';
 import { OutrosService } from '../outros/outros.service';
 import type { OutroJobPayload, StoredOutro } from '../outros/outro-helpers';
@@ -68,11 +87,23 @@ export class JobsService {
     private readonly outros: OutrosService,
     private readonly briefHistory: BriefHistoryService,
     @InjectQueue(QUEUE_NAME) private readonly queue: Queue<JobData>,
+    private readonly mediaResolver: MediaResolverService,
+    @Optional() private readonly demo?: DemoService,
   ) {}
 
-  async create(dto: CreateJobDto, userId: string) {
-    const url = assertAllowedUrl(dto.url);
-    const ranges = normalizeRanges(dto);
+  async create(dto: CreateJobDto, userId: string, role?: UserRole) {
+    const rawRanges = normalizeRanges(dto);
+    const transcriptSource = dto.transcriptSource ?? DEFAULT_TRANSCRIPT_SOURCE;
+    const renderClipCount = role === 'demo' ? rawRanges.length : dto.clipCount;
+
+    const demoInput = {
+      mode: dto.mode,
+      transcriptSource,
+      targetDurationSec: dto.targetDurationSec,
+      ranges: rawRanges,
+    };
+    await this.demo?.assertJobAllowed(userId, role, demoInput);
+
     const description =
       dto.mode === 'auto' ? normalizeDescription(dto.description) : null;
     const reframe = dto.reframe ?? DEFAULT_REFRAME;
@@ -81,8 +112,12 @@ export class JobsService {
     const normalizeAudio = dto.normalizeAudio ?? true;
     const captionStyle = captions ? normalizeCaptionStyle(dto.captionStyle) : null;
     const aspectRatio = dto.aspectRatio ?? DEFAULT_ASPECT;
+    const { url, primarySource } = await this.mediaResolver.resolvePrimarySource(userId, dto.url, dto.primarySource);
+    const splitScreen = await this.mediaResolver.resolveSplitScreen(userId, dto.splitScreen, {
+      aspectRatio, twoSpeakers: dto.twoSpeakers, facecam: dto.facecam, allowPartialThreePanel: dto.mode === 'manual',
+    });
+    const ranges = await this.mediaResolver.resolveThreePanelRanges(userId, rawRanges, splitScreen);
     const captionLanguage = dto.captionLanguage ?? DEFAULT_CAPTION_LANGUAGE;
-    const transcriptSource = dto.transcriptSource ?? DEFAULT_TRANSCRIPT_SOURCE;
     const customHashtags = normalizeCustomHashtags(dto.customHashtags);
     // twoSpeakers hanya berlaku untuk 9:16; dinormalisasi false untuk 1:1/16:9.
     const twoSpeakers = aspectRatio === '9:16' ? (dto.twoSpeakers ?? false) : false;
@@ -94,23 +129,31 @@ export class JobsService {
     // Cek kepemilikan dan simpan snapshot path dalam urutan layer.
     const storedWatermarks = await this.watermarks.resolveSettings(dto.watermark, userId);
     const persistedWatermark = serializeWatermarkValue(storedWatermarks);
+    const sourceWatermark = await resolveSourceWatermarkForJob(
+      dto.sourceWatermark,
+      url,
+      primarySource?.kind ?? 'url',
+    );
 
     const storedOutro = await this.outros.resolveSettings(dto.outro, userId);
 
-    const job = await this.prisma.job.create({
+    const save = (db: Prisma.TransactionClient) => db.job.create({
       data: {
         url,
+        primarySource: primarySource ? (primarySource as unknown as Prisma.InputJsonValue) : Prisma.DbNull,
+        splitScreen: splitScreen ? (splitScreen as unknown as Prisma.InputJsonValue) : Prisma.DbNull,
         description,
         mode: dto.mode,
         reframe,
         captions,
         twoSpeakers,
         aspectRatio,
-        clipCount: dto.clipCount,
+        clipCount: renderClipCount,
         targetDurationSec: dto.targetDurationSec,
         maxSourceSec,
         facecam,
         hookBanner,
+      hookTemplate: normalizeHookTemplate(dto.hookTemplate),
         normalizeAudio,
         captionLanguage,
         transcriptSource,
@@ -120,12 +163,19 @@ export class JobsService {
         watermark: persistedWatermark
           ? (persistedWatermark as unknown as Prisma.InputJsonValue)
           : Prisma.DbNull,
+        sourceWatermark: sourceWatermark
+          ? (sourceWatermark as unknown as Prisma.InputJsonValue)
+          : Prisma.DbNull,
         outro: storedOutro
           ? (storedOutro as unknown as Prisma.InputJsonValue)
           : Prisma.DbNull,
         userId,
       },
     });
+
+    const job = await (this.demo
+      ? this.demo.persistRenderJob(userId, role, demoInput, save)
+      : save(this.prisma));
 
     // Riwayat brief bersifat best-effort: gagal menyimpan tidak boleh menggagalkan job.
     if (description) {
@@ -160,6 +210,8 @@ export class JobsService {
     const data: QueuedJobData = {
       jobId: job.id,
       url,
+      primarySource,
+      splitScreen,
       mode: dto.mode,
       reframe,
       captions,
@@ -173,14 +225,16 @@ export class JobsService {
       captionStyle,
       maxSourceSec,
       params: {
-        clipCount: dto.clipCount,
+        clipCount: renderClipCount,
         targetDurationSec: dto.targetDurationSec,
       },
       ranges,
       watermark,
       watermarks,
+      sourceWatermark,
       outro,
       hookBanner,
+      hookTemplate: normalizeHookTemplate(dto.hookTemplate),
       normalizeAudio,
     };
 
@@ -192,20 +246,42 @@ export class JobsService {
         removeOnFail: false,
       });
     } catch (error) {
-      await this.prisma.job.update({
-        where: { id: job.id },
-        data: {
-          status: 'failed',
-          error: 'Gagal memasukkan job ke antrean.',
-          finishedAt: new Date(),
-        },
-      });
+      await this.markEnqueueFailure(job.id, job.runSeq, role);
       throw new InternalServerErrorException(
         `Gagal memasukkan job ke antrean: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
 
+    await this.demo?.recordEvent(userId, 'job_created', {
+      jobId: job.id,
+      mode: dto.mode,
+      clipCount: dto.mode === 'manual' ? ranges.length : dto.clipCount,
+    });
+    if (role === 'demo') {
+      await this.demo?.recordDemoJobCreated();
+    }
+
     return job;
+  }
+
+  private async markEnqueueFailure(id: string, runSeq: number, role: UserRole | undefined): Promise<void> {
+    const data = {
+      status: JobStatus.failed,
+      error: 'Gagal memasukkan job ke antrean.',
+      finishedAt: new Date(),
+    };
+    if (role === 'demo') {
+      await this.prisma.job.updateMany({
+        where: { id, runSeq, status: { in: [JobStatus.queued, JobStatus.running] } },
+        data,
+      });
+    } else {
+      await this.prisma.job.update({ where: { id }, data });
+    }
+  }
+
+  async getSourceInfo(url: string): Promise<SourceChannelInfo> {
+    return fetchSourceChannelInfo(url);
   }
 
   async findAll(userId: string) {
@@ -236,7 +312,7 @@ export class JobsService {
     return withPublicationSummaries(job);
   }
 
-  async cancel(id: string, userId: string) {
+  async cancel(id: string, userId: string, role?: UserRole) {
     const job = await this.findOne(id, userId);
 
     if (
@@ -247,17 +323,19 @@ export class JobsService {
       return job;
     }
 
+    const activeBullId = bullJobIdForRun(id, job.runSeq);
+
     // Set sinyal pembatalan di Redis agar worker memeriksa dan berhenti aman.
     try {
       const client = await this.queue.client;
-      await client.set(cancelKey(id), '1', { EX: 86400 });
+      await client.set(cancelKey(activeBullId), '1', { EX: 86400 });
     } catch {
       // Redis error tidak boleh menggagalkan pembatalan di DB
     }
 
     // Cabut dari antrean BullMQ bila belum jalan.
     try {
-      const bullJob = await this.queue.getJob(id);
+      const bullJob = await this.queue.getJob(activeBullId);
       if (bullJob) {
         const state = await bullJob.getState();
         if (state === 'waiting' || state === 'delayed' || state === 'prioritized') {
@@ -268,12 +346,177 @@ export class JobsService {
       // Abaikan bila job sudah selesai/tidak ada di BullMQ
     }
 
-    const updated = await this.prisma.job.update({
+    // Jika sudah ada minimal satu klip aktif yang selesai dirender, selesaikan
+    // job (done) alih-alih cancelled agar klip tersebut tetap masuk hasil selesai.
+    const saveCancellation = async (db: Prisma.TransactionClient) => {
+      const activeClipsCount = await db.clip.count({ where: { jobId: id, deletedAt: null } });
+      const finishInstead = activeClipsCount > 0;
+      return db.job.update({
+        where: { id },
+        data: finishInstead
+          ? {
+              status: JobStatus.done,
+              stage: 'save',
+              progress: 100,
+              message: null,
+              error: null,
+              finishedAt: new Date(),
+            }
+          : {
+              status: JobStatus.cancelled,
+              message: 'Dibatalkan oleh pengguna.',
+              finishedAt: new Date(),
+            },
+        include: {
+          clips: {
+            orderBy: { createdAt: 'asc' },
+            include: { publications: CLIP_PUBLICATION_SELECT },
+          },
+        },
+      });
+    };
+    const updated = role === 'demo'
+      ? await this.prisma.$transaction(async (tx) => {
+          await lockDemoAccount(tx, userId);
+          const current = await tx.job.findUnique({
+            where: { id, userId },
+            include: { clips: { orderBy: { createdAt: 'asc' }, include: { publications: CLIP_PUBLICATION_SELECT } } },
+          });
+          if (!current) throw new NotFoundException(`Job ${id} tidak ditemukan.`);
+          if (current.runSeq !== job.runSeq || (current.status !== JobStatus.queued && current.status !== JobStatus.running)) {
+            return current;
+          }
+          return saveCancellation(tx);
+        })
+      : await saveCancellation(this.prisma);
+
+    const result = withPublicationSummaries(updated);
+    if (result.runSeq !== job.runSeq) return result;
+    this.jobEvents.publish(toSnapshot(result));
+    this.jobEvents.close(id);
+
+    return result;
+  }
+
+  /**
+   * Edit konfigurasi job yang sudah ada dan jalankan ulang memakai Job ID yang sama.
+   * Bila job masih queued/running, run lama dihentikan dulu lewat cancelKey per-run.
+   * Klip lama dapat dihapus & dirender ulang ('replace', default) atau dipertahankan ('keep').
+   */
+  async update(id: string, dto: UpdateJobDto, userId: string, role?: UserRole) {
+    const old = await this.findOne(id, userId);
+    const existingClips = dto.existingClips ?? 'replace';
+    const rawRanges = normalizeRanges(dto);
+    const transcriptSource = dto.transcriptSource ?? DEFAULT_TRANSCRIPT_SOURCE;
+    const renderClipCount = role === 'demo' ? rawRanges.length : dto.clipCount;
+    const isOldActive =
+      old.status === JobStatus.queued || old.status === JobStatus.running;
+    const demoInput = {
+      mode: dto.mode,
+      transcriptSource,
+      targetDurationSec: dto.targetDurationSec,
+      ranges: rawRanges,
+      editing: { jobId: id, runSeq: old.runSeq },
+    };
+    await this.demo?.assertJobAllowed(userId, role, demoInput);
+
+    const description =
+      dto.mode === 'auto' ? normalizeDescription(dto.description) : null;
+    const reframe = dto.reframe ?? DEFAULT_REFRAME;
+    const captions = dto.captions ?? true;
+    const hookBanner = Boolean(dto.hookBanner ?? false);
+    const hookTemplate = normalizeHookTemplate(dto.hookTemplate);
+    const normalizeAudio = dto.normalizeAudio ?? true;
+    const captionStyle = captions ? normalizeCaptionStyle(dto.captionStyle) : null;
+    const aspectRatio = dto.aspectRatio ?? DEFAULT_ASPECT;
+    const { url, primarySource } = await this.mediaResolver.resolvePrimarySource(
+      userId,
+      dto.url,
+      dto.primarySource,
+    );
+    const splitScreen = await this.mediaResolver.resolveSplitScreen(
+      userId,
+      dto.splitScreen,
+      {
+        aspectRatio,
+        twoSpeakers: dto.twoSpeakers,
+        facecam: dto.facecam,
+        allowPartialThreePanel: dto.mode === 'manual',
+      },
+    );
+    const ranges = await this.mediaResolver.resolveThreePanelRanges(userId, rawRanges, splitScreen);
+    const captionLanguage = dto.captionLanguage ?? DEFAULT_CAPTION_LANGUAGE;
+    const customHashtags = normalizeCustomHashtags(dto.customHashtags);
+    const twoSpeakers =
+      aspectRatio === '9:16' ? (dto.twoSpeakers ?? false) : false;
+    const facecam =
+      aspectRatio === '9:16' && !twoSpeakers ? (dto.facecam ?? false) : false;
+    const maxSourceSec = dto.mode === 'auto' ? (dto.maxSourceSec ?? null) : null;
+    const storedWatermarks = await this.watermarks.resolveSettings(
+      dto.watermark,
+      userId,
+    );
+    const persistedWatermark = serializeWatermarkValue(storedWatermarks);
+    const sourceWatermark = await resolveSourceWatermarkForJob(
+      dto.sourceWatermark,
+      url,
+      primarySource?.kind ?? 'url',
+    );
+    const storedOutro = await this.outros.resolveSettings(dto.outro, userId);
+
+    const oldBullId = bullJobIdForRun(id, old.runSeq);
+    const nextRunSeq = old.runSeq + 1;
+    const newBullId = bullJobIdForRun(id, nextRunSeq);
+    const clipFilePrefix = clipFilePrefixForRun(nextRunSeq);
+
+    const save = (db: Prisma.TransactionClient) => db.job.update({
       where: { id },
       data: {
-        status: JobStatus.cancelled,
-        message: 'Dibatalkan oleh pengguna.',
-        finishedAt: new Date(),
+        url,
+        primarySource: primarySource
+          ? (primarySource as unknown as Prisma.InputJsonValue)
+          : Prisma.DbNull,
+        splitScreen: splitScreen
+          ? (splitScreen as unknown as Prisma.InputJsonValue)
+          : Prisma.DbNull,
+        description,
+        mode: dto.mode,
+        reframe,
+        captions,
+        twoSpeakers,
+        aspectRatio,
+        clipCount: renderClipCount,
+        targetDurationSec: dto.targetDurationSec,
+        maxSourceSec,
+        facecam,
+        hookBanner,
+        hookTemplate,
+        normalizeAudio,
+        captionLanguage,
+        transcriptSource,
+        customHashtags,
+        captionStyle: captionStyle
+          ? (captionStyle as unknown as Prisma.InputJsonValue)
+          : Prisma.DbNull,
+        ranges: ranges as unknown as Prisma.InputJsonValue,
+        watermark: persistedWatermark
+          ? (persistedWatermark as unknown as Prisma.InputJsonValue)
+          : Prisma.DbNull,
+        sourceWatermark: sourceWatermark
+          ? (sourceWatermark as unknown as Prisma.InputJsonValue)
+          : Prisma.DbNull,
+        outro: storedOutro
+          ? (storedOutro as unknown as Prisma.InputJsonValue)
+          : Prisma.DbNull,
+        runSeq: nextRunSeq,
+        status: JobStatus.queued,
+        stage: null,
+        progress: 0,
+        message: null,
+        error: null,
+        queuedAt: new Date(),
+        startedAt: null,
+        finishedAt: null,
       },
       include: {
         clips: {
@@ -283,10 +526,157 @@ export class JobsService {
       },
     });
 
+    // Demo admission must commit before cancelling an old run or deleting any files.
+    const demoUpdated = this.demo && role === 'demo'
+      ? await this.demo.persistRenderJob(userId, role, demoInput, save)
+      : null;
+
+    // Hentikan run sebelumnya bila masih aktif/antre sebelum memasukkan run baru.
+    if (isOldActive) {
+      try {
+        const client = await this.queue.client;
+        await client.set(cancelKey(oldBullId), '1', { EX: 86400 });
+      } catch {
+        // Redis error tidak boleh memblokir pembaruan job
+      }
+      try {
+        const bullJob = await this.queue.getJob(oldBullId);
+        if (bullJob) {
+          const state = await bullJob.getState();
+          if (state === 'waiting' || state === 'delayed' || state === 'prioritized') {
+            await bullJob.remove();
+          }
+        }
+      } catch {
+        // Abaikan bila job sudah tidak ada di BullMQ
+      }
+    } else {
+      try {
+        const bullJob = await this.queue.getJob(oldBullId);
+        if (bullJob) {
+          const state = await bullJob.getState();
+          if (state === 'completed' || state === 'failed') {
+            await bullJob.remove();
+          }
+        }
+      } catch {
+        // Pembersihan best-effort
+      }
+    }
+
+    if (existingClips === 'replace' && old.clips.length > 0) {
+      for (const clip of old.clips) {
+        const target = resolveClipPath(this.config.clipsDir, clip.filePath);
+        if (target) {
+          try {
+            await unlink(target);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          }
+          const thumbnail = resolveClipPath(
+            this.config.clipsDir,
+            hookThumbnailFilePath(clip.filePath),
+          );
+          if (thumbnail) await unlink(thumbnail).catch(() => undefined);
+        }
+      }
+
+      await this.prisma.clip.deleteMany({ where: { jobId: id } });
+
+      for (const clip of old.clips) {
+        await rm(join(this.config.clipsDir, 'covers', clip.id), {
+          recursive: true,
+          force: true,
+        }).catch(() => undefined);
+      }
+    }
+
+    const updated = demoUpdated ?? await save(this.prisma);
+
+    if (description) {
+      try {
+        await this.briefHistory.record(userId, description);
+      } catch (error) {
+        this.logger.warn(
+          `Gagal menyimpan riwayat brief: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+
+    const toPayload = (wm: StoredWatermark): WatermarkJobPayload => ({
+      filePath: wm.filePath,
+      ...(wm.mimeType ? { mimeType: wm.mimeType } : {}),
+      x: wm.x,
+      y: wm.y,
+      scale: wm.scale,
+      opacity: wm.opacity,
+      ...(wm.chromaKey ? { chromaKey: wm.chromaKey } : {}),
+    });
+    const watermarks = storedWatermarks.map(toPayload);
+    const watermark = watermarks[0] ?? null;
+
+    const outro: OutroJobPayload | null = storedOutro
+      ? {
+          filePath: storedOutro.filePath,
+          durationSec: storedOutro.durationSec,
+        }
+      : null;
+
+    const data: QueuedJobData = {
+      jobId: updated.id,
+      url,
+      primarySource,
+      splitScreen,
+      mode: dto.mode,
+      reframe,
+      captions,
+      twoSpeakers,
+      facecam,
+      aspectRatio,
+      description,
+      captionLanguage,
+      transcriptSource,
+      customHashtags,
+      captionStyle,
+      maxSourceSec,
+      params: {
+        clipCount: renderClipCount,
+        targetDurationSec: dto.targetDurationSec,
+      },
+      ranges,
+      watermark,
+      watermarks,
+      sourceWatermark,
+      outro,
+      hookBanner,
+      hookTemplate,
+      normalizeAudio,
+      ...(clipFilePrefix ? { clipFilePrefix } : {}),
+    };
+
+    try {
+      const client = await this.queue.client;
+      await client.del(cancelKey(newBullId));
+    } catch {
+      // Best-effort clear cancel key untuk run baru
+    }
+
+    try {
+      await this.queue.add('clip', data, {
+        jobId: newBullId,
+        attempts: 1,
+        removeOnComplete: false,
+        removeOnFail: false,
+      });
+    } catch (error) {
+      await this.markEnqueueFailure(updated.id, updated.runSeq, role);
+      throw new InternalServerErrorException(
+        `Gagal memasukkan job ke antrean: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
     const result = withPublicationSummaries(updated);
     this.jobEvents.publish(toSnapshot(result));
-    this.jobEvents.close(id);
-
     return result;
   }
 
@@ -295,7 +685,7 @@ export class JobsService {
    * create yang sama: validasi, normalisasi, dan payload antrean tidak diduplikasi.
    * Job lama tidak diubah.
    */
-  async retry(id: string, userId: string) {
+  async retry(id: string, userId: string, role?: UserRole) {
     const old = await this.findOne(id, userId);
 
     if (
@@ -309,12 +699,15 @@ export class JobsService {
 
     const dto = new CreateJobDto();
     dto.url = old.url;
+    dto.primarySource = (old.primarySource as unknown as PrimaryMediaSource | null) ?? null;
+    dto.splitScreen = (old.splitScreen as unknown as SplitScreenConfig | null) ?? null;
     dto.mode = old.mode;
     dto.clipCount = old.clipCount;
     dto.targetDurationSec = old.targetDurationSec;
     dto.reframe = old.reframe as ReframeMode;
     dto.captions = old.captions;
     dto.hookBanner = old.hookBanner;
+    dto.hookTemplate = normalizeHookTemplate(old.hookTemplate);
     dto.normalizeAudio = old.normalizeAudio;
     dto.twoSpeakers = old.twoSpeakers;
     dto.facecam = old.facecam;
@@ -333,9 +726,13 @@ export class JobsService {
       watermarkId, x, y, scale, opacity,
       ...(chromaKey !== undefined ? { chromaKey } : {}),
     })));
+    const existingSourceWatermark: SourceWatermarkConfig | null = normalizeSourceWatermark(
+      old.sourceWatermark,
+    );
+    dto.sourceWatermark = existingSourceWatermark;
     dto.outro = (old.outro as StoredOutro | null) ?? null;
 
-    return this.create(dto, userId);
+    return this.create(dto, userId, role);
   }
 
   async snapshot(id: string, userId: string): Promise<JobSnapshot> {
@@ -359,15 +756,16 @@ export class JobsService {
       job.status !== JobStatus.failed &&
       job.status !== JobStatus.cancelled
     ) {
+      const bullId = bullJobIdForRun(id, job.runSeq);
       try {
         const client = await this.queue.client;
-        await client.set(cancelKey(id), '1', { EX: 86400 });
+        await client.set(cancelKey(bullId), '1', { EX: 86400 });
       } catch {
         // Redis error tidak boleh menggagalkan penghapusan
       }
 
       try {
-        const bullJob = await this.queue.getJob(id);
+        const bullJob = await this.queue.getJob(bullId);
         if (bullJob) {
           const state = await bullJob.getState();
           if (state === 'waiting' || state === 'delayed' || state === 'prioritized') {
@@ -387,6 +785,8 @@ export class JobsService {
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
         }
+        const thumbnail = resolveClipPath(this.config.clipsDir, hookThumbnailFilePath(clip.filePath));
+        if (thumbnail) await unlink(thumbnail).catch(() => undefined);
       }
     }
 
@@ -411,7 +811,8 @@ type JobWithClipPublications = Prisma.JobGetPayload<{
 function withPublicationSummaries(job: JobWithClipPublications) {
   return {
     ...job,
-    clips: job.clips.map(({ publications, ...clip }) => ({
+    pendingClipsCount: computePendingClipsCount(job),
+    clips: job.clips.map(({ publications, editorSettings: _editorSettings, editorRevision: _editorRevision, ...clip }) => ({
       ...clip,
       publications: latestPerAccount(publications),
     })),
@@ -424,11 +825,14 @@ function toSnapshot(job: JobWithClips | JobWithClipSummaries): JobSnapshot {
   return {
     id: job.id,
     url: job.url,
+    primarySource: job.primarySource ?? null,
+    splitScreen: job.splitScreen ?? null,
     description: job.description ?? null,
     mode: job.mode,
     reframe: job.reframe,
     captions: job.captions,
     hookBanner: job.hookBanner,
+      hookTemplate: normalizeHookTemplate(job.hookTemplate),
     normalizeAudio: job.normalizeAudio,
     twoSpeakers: job.twoSpeakers,
     facecam: job.facecam,
@@ -442,12 +846,14 @@ function toSnapshot(job: JobWithClips | JobWithClipSummaries): JobSnapshot {
     maxSourceSec: job.maxSourceSec ?? null,
     ranges: job.ranges ?? null,
     watermark: (job.watermark as StoredWatermarkValue | null) ?? null,
+    sourceWatermark: normalizeSourceWatermark(job.sourceWatermark),
     outro: (job.outro as StoredOutro | null) ?? null,
     status: job.status,
     stage: job.stage,
     progress: job.progress,
     message: job.message,
     error: job.error,
+    pendingClipsCount: computePendingClipsCount(job),
     clips: job.clips.map((clip) => ({
       id: clip.id,
       title: clip.title,
@@ -498,8 +904,43 @@ function normalizeRanges(dto: CreateJobDto): ManualRange[] {
     if (title) normalized.title = title;
     if (reason) normalized.reason = reason;
     if (hookText) normalized.hookText = hookText;
+    if (range.splitTimeline) {
+      if (range.splitTimeline.some((segment) => segment.atEnd <= segment.atStart)) {
+        throw new BadRequestException('atEnd pada timeline split screen harus lebih besar dari atStart.');
+      }
+      normalized.splitTimeline = range.splitTimeline.map(({ atStart, atEnd, clipId, sourceStartSec, reason }) => ({
+        atStart, atEnd, clipId,
+        ...(sourceStartSec != null ? { sourceStartSec } : {}),
+        ...(reason != null ? { reason } : {}),
+      }));
+    }
+    if (range.panelImages) {
+      const top = sanitizePanelImageSource(range.panelImages.top);
+      const bottom = sanitizePanelImageSource(range.panelImages.bottom);
+      if (top || bottom) {
+        normalized.panelImages = {
+          ...(top ? { top } : {}),
+          ...(bottom ? { bottom } : {}),
+        };
+      }
+    }
     return normalized;
   });
+}
+
+function sanitizePanelImageSource(
+  raw: { mediaId?: string; label?: string } | null | undefined,
+) {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const mediaId = typeof raw.mediaId === 'string' ? raw.mediaId.trim() : '';
+  if (!mediaId) return undefined;
+  const label = sanitizeMomentText(raw.label, 200);
+  return {
+    kind: 'upload' as const,
+    mediaType: 'image' as const,
+    mediaId,
+    ...(label ? { label } : {}),
+  };
 }
 
 /** trim + batas panjang; kosong -> undefined agar field opsional tidak ikut terkirim. */

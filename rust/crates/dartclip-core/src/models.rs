@@ -1,7 +1,234 @@
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MediaSourceKind {
+    #[default]
+    Url,
+    Upload,
+    Clip,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MediaType {
+    #[default]
+    Video,
+    Image,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookTemplate {
+    #[default]
+    Editorial,
+    BoldBox,
+    PaperCut,
+    NeonPulse,
+    Breaking,
+    ComicPop,
+}
+
+impl HookTemplate {
+    pub fn from_value(value: &Value) -> Self {
+        match value
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "bold_box" => Self::BoldBox,
+            "paper_cut" => Self::PaperCut,
+            "neon_pulse" => Self::NeonPulse,
+            "breaking" => Self::Breaking,
+            "comic_pop" => Self::ComicPop,
+            _ => Self::Editorial,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PrimaryMediaSource {
+    pub kind: MediaSourceKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_sec: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SplitScreenRatio {
+    #[default]
+    #[serde(rename = "50:50")]
+    FiftyFifty,
+    #[serde(rename = "40:60")]
+    FortySixty,
+    #[serde(rename = "60:40")]
+    SixtyForty,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SplitPanelFit {
+    #[default]
+    Cover,
+    #[serde(rename = "contain_blur")]
+    ContainBlur,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SplitMatchMode {
+    #[default]
+    Auto,
+    Sequential,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SplitScreenClipSource {
+    pub id: String,
+    pub kind: MediaSourceKind,
+    pub media_type: MediaType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moment_prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_sec: Option<f64>,
+}
+
+impl SplitScreenClipSource {
+    pub fn is_image(&self) -> bool {
+        if self.media_type == MediaType::Image {
+            return true;
+        }
+        self.file_path.as_deref().is_some_and(is_image_filename)
+    }
+}
+
+pub fn is_image_filename(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SplitScreenSegment {
+    pub at_start: f64,
+    pub at_end: f64,
+    pub clip_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_start_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SplitScreenConfig {
+    pub layout: Option<String>,
+    pub enabled: bool,
+    pub ratio: SplitScreenRatio,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_pct: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bottom_pct: Option<u8>,
+    pub swap: bool,
+    pub primary_fit: SplitPanelFit,
+    pub secondary_fit: SplitPanelFit,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_fit: Option<SplitPanelFit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bottom_fit: Option<SplitPanelFit>,
+    pub secondary_volume: f64,
+    pub match_mode: SplitMatchMode,
+    pub clips: Vec<SplitScreenClipSource>,
+}
+
+impl SplitScreenConfig {
+    pub fn is_active(&self) -> bool {
+        self.enabled && (self.three_panel() || !self.clips.is_empty())
+    }
+
+    pub fn three_panel(&self) -> bool {
+        self.layout.as_deref() == Some("three_panel")
+    }
+
+    pub fn three_panel_fits(&self) -> (SplitPanelFit, SplitPanelFit, SplitPanelFit) {
+        (
+            self.top_fit.unwrap_or(SplitPanelFit::Cover),
+            self.primary_fit,
+            self.bottom_fit.unwrap_or(SplitPanelFit::Cover),
+        )
+    }
+
+    pub fn three_panel_default_ids(&self) -> (Option<&str>, Option<&str>) {
+        if !self.three_panel() {
+            return (None, None);
+        }
+        if self.clips.len() == 2 {
+            let top = self
+                .clips
+                .iter()
+                .find(|c| c.id == "panel-top")
+                .unwrap_or(&self.clips[0]);
+            let bottom = self
+                .clips
+                .iter()
+                .find(|c| c.id == "panel-bottom")
+                .unwrap_or(&self.clips[1]);
+            return (Some(top.id.as_str()), Some(bottom.id.as_str()));
+        }
+        let top = self
+            .clips
+            .iter()
+            .find(|c| c.id == "panel-top")
+            .map(|c| c.id.as_str());
+        let bottom = self
+            .clips
+            .iter()
+            .find(|c| c.id == "panel-bottom")
+            .map(|c| c.id.as_str());
+        (top, bottom)
+    }
+
+    pub fn auto_match(&self) -> bool {
+        !self.three_panel()
+            && self.is_active()
+            && self.match_mode == SplitMatchMode::Auto
+            && self.clips.len() >= 2
+    }
+}
 
 pub const WATERMARK_MAX_PER_JOB: usize = 5;
 pub const CUSTOM_HASHTAGS_MAX: usize = 15;
@@ -13,6 +240,14 @@ pub const WATERMARK_CHROMA_SIMILARITY_MIN: f64 = 0.01;
 pub const WATERMARK_CHROMA_SIMILARITY_MAX: f64 = 0.5;
 pub const WATERMARK_CHROMA_BLEND_MIN: f64 = 0.0;
 pub const WATERMARK_CHROMA_BLEND_MAX: f64 = 0.5;
+pub const SOURCE_WATERMARK_PREFIX_MAX: usize = 24;
+pub const SOURCE_WATERMARK_TEXT_MAX: usize = 120;
+pub const SOURCE_WATERMARK_FONT_SIZE_MIN: u32 = 18;
+pub const SOURCE_WATERMARK_FONT_SIZE_MAX: u32 = 56;
+pub const DEFAULT_SOURCE_WATERMARK_FONT_SIZE: u32 = 28;
+pub const SOURCE_WATERMARK_OPACITY_MIN: f64 = 0.2;
+pub const SOURCE_WATERMARK_OPACITY_MAX: f64 = 1.0;
+pub const DEFAULT_SOURCE_WATERMARK_OPACITY: f64 = 0.85;
 pub const CLIP_TRANSCRIPT_MAX: usize = 2000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -57,6 +292,30 @@ pub(crate) fn first<'a>(v: &'a Value, keys: &[&str]) -> &'a Value {
         .find(|v| !v.is_null())
         .unwrap_or(&Value::Null)
 }
+fn primary_source(v: &Value) -> Option<PrimaryMediaSource> {
+    serde_json::from_value(first(v, &["primarySource", "primary_source"]).clone()).ok()
+}
+
+fn payload_url(v: &Value, http_only: bool) -> Option<String> {
+    let primary = primary_source(v);
+    if primary
+        .as_ref()
+        .is_some_and(|s| s.kind != MediaSourceKind::Url)
+    {
+        return Some(v["url"].as_str().unwrap_or_default().to_owned());
+    }
+    primary
+        .as_ref()
+        .and_then(|s| s.url.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| v["url"].as_str())
+        .filter(|s| {
+            !s.trim().is_empty()
+                && (!http_only || s.starts_with("http://") || s.starts_with("https://"))
+        })
+        .map(str::to_owned)
+}
+
 pub(crate) fn number(v: &Value) -> Option<f64> {
     match v {
         Value::Bool(b) => Some(u8::from(*b).into()),
@@ -415,6 +674,252 @@ impl Watermark {
     }
 }
 tolerant!(Watermark, Watermark::from_value);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceWatermarkFormat {
+    #[default]
+    ChannelName,
+    ChannelUrl,
+    Custom,
+}
+
+impl SourceWatermarkFormat {
+    pub fn from_value(v: &Value) -> Self {
+        match v
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "channel_url" => Self::ChannelUrl,
+            "custom" => Self::Custom,
+            _ => Self::ChannelName,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceWatermarkPlatform {
+    Youtube,
+    Tiktok,
+    Instagram,
+    Twitch,
+    Kick,
+    X,
+    Facebook,
+}
+
+impl SourceWatermarkPlatform {
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "youtube" => Some(Self::Youtube),
+            "tiktok" => Some(Self::Tiktok),
+            "instagram" => Some(Self::Instagram),
+            "twitch" => Some(Self::Twitch),
+            "kick" => Some(Self::Kick),
+            "x" | "twitter" => Some(Self::X),
+            "facebook" => Some(Self::Facebook),
+            _ => None,
+        }
+    }
+
+    pub fn from_value(v: &Value) -> Option<Self> {
+        v.as_str().and_then(Self::from_str_opt)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceWatermarkIcon {
+    #[default]
+    Auto,
+    None,
+    Youtube,
+    Tiktok,
+    Instagram,
+    Twitch,
+    Kick,
+    X,
+    Facebook,
+}
+
+impl SourceWatermarkIcon {
+    pub fn from_value(v: &Value) -> Self {
+        match v
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "none" => Self::None,
+            "youtube" => Self::Youtube,
+            "tiktok" => Self::Tiktok,
+            "instagram" => Self::Instagram,
+            "twitch" => Self::Twitch,
+            "kick" => Self::Kick,
+            "x" | "twitter" => Self::X,
+            "facebook" => Self::Facebook,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn explicit_platform(self) -> Option<SourceWatermarkPlatform> {
+        match self {
+            Self::Auto | Self::None => None,
+            Self::Youtube => Some(SourceWatermarkPlatform::Youtube),
+            Self::Tiktok => Some(SourceWatermarkPlatform::Tiktok),
+            Self::Instagram => Some(SourceWatermarkPlatform::Instagram),
+            Self::Twitch => Some(SourceWatermarkPlatform::Twitch),
+            Self::Kick => Some(SourceWatermarkPlatform::Kick),
+            Self::X => Some(SourceWatermarkPlatform::X),
+            Self::Facebook => Some(SourceWatermarkPlatform::Facebook),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceWatermarkStyle {
+    #[default]
+    PillDark,
+    PillLight,
+    TextShadow,
+}
+
+impl SourceWatermarkStyle {
+    pub fn from_value(v: &Value) -> Self {
+        match v
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "pill_light" => Self::PillLight,
+            "text_shadow" => Self::TextShadow,
+            _ => Self::PillDark,
+        }
+    }
+}
+
+fn clean_inline_text(raw: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    let mut prev_ws = false;
+    for ch in raw.chars() {
+        let c = if ch.is_control() { ' ' } else { ch };
+        if c.is_whitespace() {
+            if !out.is_empty() && !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(c);
+            prev_ws = false;
+        }
+        if out.chars().count() >= max_len {
+            break;
+        }
+    }
+    out.trim().to_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceWatermark {
+    pub prefix: String,
+    pub format: SourceWatermarkFormat,
+    pub icon: SourceWatermarkIcon,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_platform: Option<SourceWatermarkPlatform>,
+    pub x: f64,
+    pub y: f64,
+    pub font_size: u32,
+    pub opacity: f64,
+    pub style: SourceWatermarkStyle,
+}
+
+impl Default for SourceWatermark {
+    fn default() -> Self {
+        Self {
+            prefix: String::new(),
+            format: SourceWatermarkFormat::ChannelName,
+            icon: SourceWatermarkIcon::Auto,
+            text: None,
+            resolved_text: None,
+            resolved_platform: None,
+            x: 0.5,
+            y: 0.16,
+            font_size: DEFAULT_SOURCE_WATERMARK_FONT_SIZE,
+            opacity: DEFAULT_SOURCE_WATERMARK_OPACITY,
+            style: SourceWatermarkStyle::PillDark,
+        }
+    }
+}
+
+impl SourceWatermark {
+    pub fn from_value(v: &Value) -> Option<Self> {
+        v.as_object()?;
+        let d = Self::default();
+        let format = SourceWatermarkFormat::from_value(&v["format"]);
+        let icon = SourceWatermarkIcon::from_value(&v["icon"]);
+        let style = SourceWatermarkStyle::from_value(&v["style"]);
+        let prefix = match v["prefix"].as_str() {
+            Some(s) => clean_inline_text(s, SOURCE_WATERMARK_PREFIX_MAX),
+            None => d.prefix,
+        };
+        let text = if format == SourceWatermarkFormat::Custom {
+            v["text"]
+                .as_str()
+                .map(|s| clean_inline_text(s, SOURCE_WATERMARK_TEXT_MAX))
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let resolved_text = first(v, &["resolvedText", "resolved_text"])
+            .as_str()
+            .map(|s| clean_inline_text(s, SOURCE_WATERMARK_TEXT_MAX))
+            .filter(|s| !s.is_empty());
+        let resolved_platform = SourceWatermarkPlatform::from_value(first(
+            v,
+            &["resolvedPlatform", "resolved_platform"],
+        ));
+        let x = number(&v["x"]).unwrap_or(d.x).clamp(0., 1.);
+        let y = number(&v["y"]).unwrap_or(d.y).clamp(0., 1.);
+        let font_size = (number(first(v, &["fontSize", "font_size"]))
+            .unwrap_or(d.font_size as f64)
+            .round_ties_even() as u32)
+            .clamp(
+                SOURCE_WATERMARK_FONT_SIZE_MIN,
+                SOURCE_WATERMARK_FONT_SIZE_MAX,
+            );
+        let opacity = number(&v["opacity"])
+            .unwrap_or(d.opacity)
+            .clamp(SOURCE_WATERMARK_OPACITY_MIN, SOURCE_WATERMARK_OPACITY_MAX);
+        Some(Self {
+            prefix,
+            format,
+            icon,
+            text,
+            resolved_text,
+            resolved_platform,
+            x,
+            y,
+            font_size,
+            opacity,
+            style,
+        })
+    }
+}
+tolerant!(SourceWatermark, SourceWatermark::from_value);
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Outro {
@@ -430,6 +935,28 @@ impl Outro {
     }
 }
 tolerant!(Outro, Outro::from_value);
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ThreePanelImageSource {
+    pub kind: MediaSourceKind,
+    pub media_type: MediaType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ThreePanelImages {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top: Option<ThreePanelImageSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bottom: Option<ThreePanelImageSource>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManualRange {
@@ -441,6 +968,10 @@ pub struct ManualRange {
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hook_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split_timeline: Option<Vec<SplitScreenSegment>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub panel_images: Option<ThreePanelImages>,
 }
 impl ManualRange {
     fn from_value(v: &Value) -> Option<Self> {
@@ -451,10 +982,54 @@ impl ManualRange {
             title: text(&v["title"], 70),
             reason: text(&v["reason"], 200),
             hook_text: text(first(v, &["hookText", "hook_text"]), 80).map(|s| s.trim_end().into()),
+            split_timeline: serde_json::from_value(
+                first(v, &["splitTimeline", "split_timeline"]).clone(),
+            )
+            .ok(),
+            panel_images: serde_json::from_value(
+                first(v, &["panelImages", "panel_images"]).clone(),
+            )
+            .ok(),
         })
     }
 }
 tolerant!(ManualRange, ManualRange::from_value);
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NormalizedCrop {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl NormalizedCrop {
+    fn is_valid(self) -> bool {
+        [self.x, self.y, self.w, self.h]
+            .into_iter()
+            .all(|v| (0.0..=1.0).contains(&v))
+            && self.w > 0.
+            && self.h > 0.
+            && self.x + self.w <= 1. + 1e-9
+            && self.y + self.h <= 1. + 1e-9
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FacecamLayout {
+    pub facecam: NormalizedCrop,
+    pub content: NormalizedCrop,
+    pub ratio: f64,
+    #[serde(default)]
+    pub swap: bool,
+}
+
+impl FacecamLayout {
+    pub fn is_valid(self) -> bool {
+        self.facecam.is_valid() && self.content.is_valid() && self.ratio > 0. && self.ratio < 1.
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobParams {
@@ -507,11 +1082,26 @@ impl TranscriptSource {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SourceWindow {
+    pub start: f64,
+    pub end: f64,
+}
+impl SourceWindow {
+    pub fn overlaps(self, start: f64, end: f64) -> bool {
+        self.start < end && start < self.end
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobData {
     pub job_id: String,
     pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_source: Option<PrimaryMediaSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split_screen: Option<SplitScreenConfig>,
     pub mode: JobMode,
     pub reframe: ReframeMode,
     pub captions: bool,
@@ -528,15 +1118,31 @@ pub struct JobData {
     pub caption_style: Option<CaptionStyle>,
     pub watermark: Option<Watermark>,
     pub watermarks: Vec<Watermark>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_watermark: Option<SourceWatermark>,
     pub outro: Option<Outro>,
     pub hook_banner: bool,
+    pub hook_template: HookTemplate,
+    /// Explicit manual hook text; an empty string suppresses title fallback.
+    #[serde(rename = "hookText", skip_serializing_if = "Option::is_none")]
+    pub hook_text_override: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub facecam_layout: Option<FacecamLayout>,
     pub normalize_audio: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_file_prefix: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub manual_range_slots: Vec<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub excluded_moments: Vec<SourceWindow>,
 }
 impl Default for JobData {
     fn default() -> Self {
         Self {
             job_id: String::new(),
             url: String::new(),
+            primary_source: None,
+            split_screen: None,
             mode: JobMode::Auto,
             reframe: ReframeMode::default(),
             captions: true,
@@ -553,9 +1159,16 @@ impl Default for JobData {
             caption_style: None,
             watermark: None,
             watermarks: vec![],
+            source_watermark: None,
             outro: None,
             hook_banner: false,
+            hook_template: HookTemplate::default(),
+            hook_text_override: None,
+            facecam_layout: None,
             normalize_audio: true,
+            clip_file_prefix: None,
+            manual_range_slots: vec![],
+            excluded_moments: vec![],
         }
     }
 }
@@ -611,9 +1224,44 @@ impl JobData {
                 watermarks.extend(Watermark::from_value(&v["watermark"]));
             }
         }
+        let hook_text = get(&["hookText", "hook_text"]);
+        let hook_text_override = if hook_text.is_null() {
+            None
+        } else {
+            Some(
+                cut(
+                    hook_text
+                        .as_str()
+                        .context("hookText must be a string")?
+                        .trim(),
+                    80,
+                )
+                .trim_end()
+                .to_owned(),
+            )
+        };
+        let facecam_layout: Option<FacecamLayout> =
+            serde_json::from_value(get(&["facecamLayout", "facecam_layout"]).clone())
+                .context("invalid facecamLayout")?;
+        let ranges: Vec<_> = v["ranges"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(ManualRange::from_value)
+            .collect();
+        if (hook_text_override.is_some() || facecam_layout.is_some())
+            && (mode != JobMode::Manual || ranges.len() != 1)
+        {
+            bail!("hookText and facecamLayout require a single manual range");
+        }
+        if facecam_layout.is_some_and(|layout| !layout.is_valid()) {
+            bail!("invalid normalized facecamLayout");
+        }
         Ok(Self {
             job_id: required(&["jobId", "job_id"])?,
-            url: required(&["url"])?,
+            url: payload_url(&v, false).ok_or_else(|| anyhow!("url wajib diisi"))?,
+            primary_source: primary_source(&v),
+            split_screen: serde_json::from_value(get(&["splitScreen", "split_screen"]).clone())?,
             mode,
             reframe,
             captions: boolean(&v["captions"], true),
@@ -636,18 +1284,39 @@ impl JobData {
             max_source_sec: max_source(get(&["maxSourceSec", "max_source_sec"])),
             description: text(&v["description"], 500),
             params: JobParams::from_value(&v["params"]),
-            ranges: v["ranges"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(ManualRange::from_value)
-                .collect(),
+            ranges,
             caption_style: CaptionStyle::from_value(get(&["captionStyle", "caption_style"])),
             watermark: watermarks.first().cloned(),
             watermarks,
+            source_watermark: SourceWatermark::from_value(get(&[
+                "sourceWatermark",
+                "source_watermark",
+            ])),
             outro: Outro::from_value(&v["outro"]),
             hook_banner: boolean(get(&["hookBanner", "hook_banner"]), false),
+            hook_template: HookTemplate::from_value(get(&["hookTemplate", "hook_template"])),
+            hook_text_override,
+            facecam_layout,
             normalize_audio: boolean(get(&["normalizeAudio", "normalize_audio"]), true),
+            clip_file_prefix: get(&["clipFilePrefix", "clip_file_prefix"])
+                .as_str()
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 24
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                })
+                .map(str::to_owned),
+            manual_range_slots: serde_json::from_value(v["manualRangeSlots"].clone())
+                .unwrap_or_default(),
+            excluded_moments: serde_json::from_value::<Vec<SourceWindow>>(
+                v["excludedMoments"].clone(),
+            )
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|window| window.start >= 0. && window.end > window.start)
+            .collect(),
         })
     }
 }
@@ -747,6 +1416,10 @@ pub struct JobResult {
 #[serde(rename_all = "camelCase")]
 pub struct FrameRequest {
     pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_source: Option<PrimaryMediaSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split_screen: Option<SplitScreenConfig>,
     pub at_sec: f64,
     pub out_path: String,
     pub aspect_ratio: AspectRatio,
@@ -767,10 +1440,7 @@ fn truthy(v: &Value) -> bool {
 tolerant!(FrameRequest, |v: &Value| {
     let get = |keys: &[&str]| first(v, keys);
     let at_sec = number(get(&["atSec", "at_sec"])).filter(|n| *n >= 0.)?;
-    let url = v["url"]
-        .as_str()
-        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))?
-        .into();
+    let url = payload_url(v, true)?;
     let out_path = get(&["outPath", "out_path"])
         .as_str()
         .filter(|s| !s.is_empty())?
@@ -779,6 +1449,8 @@ tolerant!(FrameRequest, |v: &Value| {
         serde_json::from_value(get(&["aspectRatio", "aspect_ratio"]).clone()).ok()?;
     Some(Self {
         url,
+        primary_source: primary_source(v),
+        split_screen: serde_json::from_value(get(&["splitScreen", "split_screen"]).clone()).ok()?,
         at_sec,
         out_path,
         aspect_ratio,
@@ -808,6 +1480,10 @@ pub struct FrameResult {
 #[serde(rename_all = "camelCase")]
 pub struct PreviewRequest {
     pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_source: Option<PrimaryMediaSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split_screen: Option<SplitScreenConfig>,
     #[serde(flatten)]
     pub params: JobParams,
     pub description: Option<String>,
@@ -816,7 +1492,10 @@ pub struct PreviewRequest {
     pub caption_language: String,
 }
 tolerant!(PreviewRequest, |v: &Value| Some(Self {
-    url: v["url"].as_str().filter(|s| !s.trim().is_empty())?.into(),
+    url: payload_url(v, false)?,
+    primary_source: primary_source(v),
+    split_screen: serde_json::from_value(first(v, &["splitScreen", "split_screen"]).clone())
+        .ok()?,
     params: JobParams::from_value(v),
     description: text(&v["description"], 500),
     max_source_sec: max_source(first(v, &["maxSourceSec", "max_source_sec"])),
@@ -827,10 +1506,26 @@ tolerant!(PreviewRequest, |v: &Value| Some(Self {
     caption_language: to_caption_language(first(v, &["captionLanguage", "caption_language"])),
 }));
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PreviewResult {
-    pub candidates: Vec<Moment>,
+    pub candidates: Vec<PreviewCandidate>,
     pub cues: Vec<TranscriptCue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broll_summaries: Option<HashMap<String, String>>,
 }
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PreviewCandidate {
+    #[serde(flatten)]
+    pub moment: Moment,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split_timeline: Option<Vec<SplitScreenSegment>>,
+}
+
+pub type PreviewJobData = PreviewRequest;
+pub type FrameJobData = FrameRequest;
+pub type PreviewJobResult = PreviewResult;
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptionRequest {
@@ -870,10 +1565,99 @@ pub struct CaptionResult {
     pub platform_captions: Option<PlatformCaptions>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerateImageRequest {
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<String>,
+    pub out_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerateImageResult {
+    pub file: String,
+    pub mime_type: String,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindMomentRequest {
+    #[serde(default)]
+    pub kind: MediaSourceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_duration_sec: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindMomentResult {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_sec: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureFrameRequest {
+    #[serde(default)]
+    pub kind: MediaSourceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    pub at_sec: f64,
+    pub out_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureFrameResult {
+    pub file: String,
+    pub mime_type: String,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn split_screen_payloads_match_shared_wire_contract() {
+        let raw = json!({"jobId":"j","primarySource":{"kind":"upload","mediaId":"m","filePath":"media/example.mp4","durationSec":null},"splitScreen":{"enabled":true,"ratio":"40:60","swap":true,"primaryFit":"contain_blur","clips":[{"id":"b1","kind":"clip","clipId":"c1","label":"Crowd","description":null}]},"atSec":1,"outPath":".frames/test.jpg","aspectRatio":"9:16","ranges":[{"start":0,"end":4,"splitTimeline":[{"atStart":0,"atEnd":4,"clipId":"b1"}]}]});
+        let job = JobData::from_json(raw.clone()).unwrap();
+        let preview: PreviewJobData = serde_json::from_value(raw.clone()).unwrap();
+        let frame: FrameJobData = serde_json::from_value(raw).unwrap();
+        assert_eq!(preview.primary_source, job.primary_source);
+        assert_eq!(frame.split_screen, job.split_screen);
+        let wire = serde_json::to_value(job).unwrap();
+        assert_eq!(wire["primarySource"]["filePath"], "media/example.mp4");
+        assert_eq!(wire["splitScreen"]["ratio"], "40:60");
+        assert_eq!(wire["splitScreen"]["primaryFit"], "contain_blur");
+        assert_eq!(wire["splitScreen"]["matchMode"], "auto");
+        assert_eq!(wire["ranges"][0]["splitTimeline"][0]["clipId"], "b1");
+        let result = json!({"candidates":[{"start":0.,"end":4.,"title":"example","reason":"example","splitTimeline":[{"atStart":0.,"atEnd":4.,"clipId":"b1"}]}],"cues":[],"brollSummaries":{"b1":"The crowd cheers."}});
+        let decoded: PreviewJobResult = serde_json::from_value(result.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), result);
+        let old: PreviewJobResult =
+            serde_json::from_value(json!({"candidates":[],"cues":[]})).unwrap();
+        assert!(old.broll_summaries.is_none());
+    }
+
     #[test]
     fn job_tolerates_aliases_and_canonicalizes_watermarks() {
         let j:JobData=serde_json::from_value(json!({"job_id":"test","url":"local","mode":" MANUAL ","reframe":"black_bars","aspectRatio":"unknown","normalize_audio":"off","twoSpeakers":"no","params":{"clip_count":"0","targetDurationSec":0},"max_source_sec":"60.9","watermark":[null,{"file_path":" Test.MOV ","x":2,"opacity":"nan","chroma_key":{"similarity":0,"blend":4}}],"customHashtags":" #Bola, BOla #a-b café"})).unwrap();
@@ -891,6 +1675,33 @@ mod tests {
         assert_eq!(wm.chroma_key.as_ref().unwrap().similarity, 0.01);
         assert_eq!(wm.chroma_key.as_ref().unwrap().blend, 0.5);
     }
+    #[test]
+    fn editor_fields_require_single_manual_range_and_valid_layout() {
+        let mut raw = json!({
+            "jobId": "edit", "url": "https://example.com", "mode": "manual",
+            "ranges": [{"start": 1, "end": 2}], "hookText": "  ",
+            "facecamLayout": {
+                "facecam": {"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.6},
+                "content": {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0},
+                "ratio": 0.4, "swap": true,
+            },
+        });
+        let job = JobData::from_json(raw.clone()).unwrap();
+        assert_eq!(job.hook_text_override.as_deref(), Some(""));
+        assert_eq!(
+            serde_json::to_value(job).unwrap()["facecamLayout"],
+            raw["facecamLayout"]
+        );
+        raw["mode"] = json!("auto");
+        assert!(JobData::from_json(raw.clone()).is_err());
+        raw["mode"] = json!("manual");
+        raw["facecamLayout"]["facecam"]["x"] = json!(0.8);
+        assert!(JobData::from_json(raw.clone()).is_err());
+        raw["facecamLayout"] = Value::Null;
+        raw["ranges"] = json!([{"start": 1, "end": 2}, {"start": 3, "end": 4}]);
+        assert!(JobData::from_json(raw).is_err());
+    }
+
     #[test]
     fn job_reframe_defaults_to_center_crop_and_accepts_all_modes() {
         let mut raw = json!({"jobId":"test","url":"local"});
@@ -954,6 +1765,7 @@ mod tests {
 #[cfg(test)]
 mod transcript_source_tests {
     use super::*;
+    use serde_json::json;
     #[test]
     fn payloads_accept_both_keys_default_and_serialize_camel_case() {
         for (key, value, expected) in [
@@ -990,6 +1802,43 @@ mod transcript_source_tests {
         assert_eq!(
             serde_json::to_value(TranscriptSource::LiveChatStt).unwrap(),
             "live_chat_stt"
+        );
+    }
+
+    #[test]
+    fn hook_template_and_image_broll_payloads_round_trip() {
+        let raw = json!({
+            "jobId": "h1",
+            "url": "https://example.com",
+            "hookBanner": true,
+            "hookTemplate": "neon_pulse",
+            "splitScreen": {
+                "enabled": true,
+                "clips": [
+                    {"id": "img1", "kind": "upload", "mediaType": "image", "filePath": "media/photo.png", "label": "Diagram"},
+                    {"id": "vid1", "kind": "url", "url": "https://example.com/v", "label": "Demo", "momentPrompt": "goal celebration"}
+                ]
+            }
+        });
+        let job = JobData::from_json(raw).unwrap();
+        assert_eq!(job.hook_template, HookTemplate::NeonPulse);
+        let split = job.split_screen.as_ref().unwrap();
+        assert!(split.clips[0].is_image());
+        assert!(!split.clips[1].is_image());
+        assert_eq!(
+            split.clips[1].moment_prompt.as_deref(),
+            Some("goal celebration")
+        );
+        let wire = serde_json::to_value(&job).unwrap();
+        assert_eq!(wire["hookTemplate"], "neon_pulse");
+        assert_eq!(wire["splitScreen"]["clips"][0]["mediaType"], "image");
+        assert_eq!(
+            wire["splitScreen"]["clips"][1]["momentPrompt"],
+            "goal celebration"
+        );
+        assert_eq!(
+            HookTemplate::from_value(&json!("unknown")),
+            HookTemplate::Editorial
         );
     }
 }

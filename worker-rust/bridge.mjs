@@ -106,6 +106,9 @@ async function runTask(task, job, cancelKey) {
   if (await isCancelled()) throw new Error('job dibatalkan');
   if (shutdown.signal.aborted) throw new Error('worker_shutdown');
 
+  const startedAt = Date.now();
+  const queuedSec = job.timestamp ? Math.round((startedAt - job.timestamp) / 1000) : '?';
+  console.log(`worker: ${task} ${job.id} mulai (antre ${queuedSec}s)`);
   const payload = JSON.stringify(job.data ?? {});
   // A separate process group lets us reap orphan tool processes after cancellation.
   const group = process.platform !== 'win32';
@@ -163,6 +166,7 @@ async function runTask(task, job, cancelKey) {
   const timeout = task === 'frame' && setTimeout(() => stop('frame_render_failed'), 120_000);
   try {
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    let lastProgress = '';
     for await (const line of lines) {
       let event;
       try {
@@ -173,6 +177,13 @@ async function runTask(task, job, cancelKey) {
       }
       recordStatus(event?.llmStatus);
       if (event?.type === 'progress') {
+        const stage = event.data?.stage ?? '';
+        const message = event.data?.message ?? '';
+        const label = `${stage}: ${message}`;
+        if (label !== lastProgress) {
+          lastProgress = label;
+          console.log(`worker: ${task} ${job.id} [${Math.round((Date.now() - startedAt) / 1000)}s] ${label}`);
+        }
         try {
           await job.updateProgress(event.data);
         } catch (error) {
@@ -194,6 +205,7 @@ async function runTask(task, job, cancelKey) {
     }
     return result;
   } finally {
+    console.log(`worker: ${task} ${job.id} berhenti setelah ${Math.round((Date.now() - startedAt) / 1000)}s${stopReason ? ` (${stopReason})` : ''}`);
     clearInterval(poller);
     clearTimeout(timeout);
     if (!closed) stop('dartclip_worker_failed');
@@ -204,7 +216,7 @@ async function runTask(task, job, cancelKey) {
 function processor(taskForJob) {
   return async (job) => {
     const task = taskForJob(job);
-    const cancelKey = task === 'job' ? `cancel:${job.data?.jobId ?? job.data?.job_id ?? job.id}` : null;
+    const cancelKey = task === 'job' ? `cancel:${job.id ?? job.data?.jobId ?? job.data?.job_id}` : null;
     try {
       return await runTask(task, job, cancelKey);
     } catch (error) {
@@ -244,7 +256,13 @@ try {
       for (const [queue, concurrency, task] of [
         ['clip-jobs', 1, () => 'job'],
         ['previews', 2, () => 'preview'],
-        ['captions', 2, (job) => job.name === 'brief' ? 'brief' : 'caption'],
+        ['captions', 2, (job) => {
+          if (job.name === 'brief') return 'brief';
+          if (job.name === 'generate-image') return 'generate-image';
+          if (job.name === 'find-moment') return 'find-moment';
+          if (job.name === 'capture-frame') return 'capture-frame';
+          return 'caption';
+        }],
         ['clip-frames', frameConcurrency, () => 'frame'],
       ]) {
         const worker = new Worker(queue, processor(task), { connection: queueRedis, concurrency });

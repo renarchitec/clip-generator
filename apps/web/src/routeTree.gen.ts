@@ -10,6 +10,7 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as AdminRouteImport } from './routes/admin'
 import { Route as ClipsRouteImport } from './routes/clips'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as PrivacyRouteImport } from './routes/privacy'
@@ -19,10 +20,16 @@ import { Route as TermsRouteImport } from './routes/terms'
 import { Route as ApiSplatRouteImport } from './routes/api.$'
 import { Route as JobsIndexRouteImport } from './routes/jobs.index'
 import { Route as JobsJobIdRouteImport } from './routes/jobs.$jobId'
+import { Route as ClipsClipIdEditRouteImport } from './routes/clips_.$clipId.edit'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AdminRoute = AdminRouteImport.update({
+  id: '/admin',
+  path: '/admin',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ClipsRoute = ClipsRouteImport.update({
@@ -70,9 +77,15 @@ const JobsJobIdRoute = JobsJobIdRouteImport.update({
   path: '/jobs/$jobId',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ClipsClipIdEditRoute = ClipsClipIdEditRouteImport.update({
+  id: '/clips_/$clipId/edit',
+  path: '/clips/$clipId/edit',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/admin': typeof AdminRoute
   '/clips': typeof ClipsRoute
   '/login': typeof LoginRoute
   '/privacy': typeof PrivacyRoute
@@ -82,9 +95,11 @@ export interface FileRoutesByFullPath {
   '/api/$': typeof ApiSplatRoute
   '/jobs/$jobId': typeof JobsJobIdRoute
   '/jobs/': typeof JobsIndexRoute
+  '/clips/$clipId/edit': typeof ClipsClipIdEditRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/admin': typeof AdminRoute
   '/clips': typeof ClipsRoute
   '/login': typeof LoginRoute
   '/privacy': typeof PrivacyRoute
@@ -94,10 +109,12 @@ export interface FileRoutesByTo {
   '/api/$': typeof ApiSplatRoute
   '/jobs/$jobId': typeof JobsJobIdRoute
   '/jobs': typeof JobsIndexRoute
+  '/clips/$clipId/edit': typeof ClipsClipIdEditRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/admin': typeof AdminRoute
   '/clips': typeof ClipsRoute
   '/login': typeof LoginRoute
   '/privacy': typeof PrivacyRoute
@@ -107,11 +124,13 @@ export interface FileRoutesById {
   '/api/$': typeof ApiSplatRoute
   '/jobs/$jobId': typeof JobsJobIdRoute
   '/jobs/': typeof JobsIndexRoute
+  '/clips_/$clipId/edit': typeof ClipsClipIdEditRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
     | '/'
+    | '/admin'
     | '/clips'
     | '/login'
     | '/privacy'
@@ -121,9 +140,11 @@ export interface FileRouteTypes {
     | '/api/$'
     | '/jobs/$jobId'
     | '/jobs/'
+    | '/clips/$clipId/edit'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
+    | '/admin'
     | '/clips'
     | '/login'
     | '/privacy'
@@ -133,9 +154,11 @@ export interface FileRouteTypes {
     | '/api/$'
     | '/jobs/$jobId'
     | '/jobs'
+    | '/clips/$clipId/edit'
   id:
     | '__root__'
     | '/'
+    | '/admin'
     | '/clips'
     | '/login'
     | '/privacy'
@@ -145,10 +168,12 @@ export interface FileRouteTypes {
     | '/api/$'
     | '/jobs/$jobId'
     | '/jobs/'
+    | '/clips_/$clipId/edit'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  AdminRoute: typeof AdminRoute
   ClipsRoute: typeof ClipsRoute
   LoginRoute: typeof LoginRoute
   PrivacyRoute: typeof PrivacyRoute
@@ -158,6 +183,7 @@ export interface RootRouteChildren {
   ApiSplatRoute: typeof ApiSplatRoute
   JobsJobIdRoute: typeof JobsJobIdRoute
   JobsIndexRoute: typeof JobsIndexRoute
+  ClipsClipIdEditRoute: typeof ClipsClipIdEditRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -167,6 +193,13 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof IndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/admin': {
+      id: '/admin'
+      path: '/admin'
+      fullPath: '/admin'
+      preLoaderRoute: typeof AdminRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/clips': {
@@ -232,11 +265,19 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof JobsJobIdRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/clips_/$clipId/edit': {
+      id: '/clips_/$clipId/edit'
+      path: '/clips/$clipId/edit'
+      fullPath: '/clips/$clipId/edit'
+      preLoaderRoute: typeof ClipsClipIdEditRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  AdminRoute: AdminRoute,
   ClipsRoute: ClipsRoute,
   LoginRoute: LoginRoute,
   PrivacyRoute: PrivacyRoute,
@@ -246,6 +287,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiSplatRoute: ApiSplatRoute,
   JobsJobIdRoute: JobsJobIdRoute,
   JobsIndexRoute: JobsIndexRoute,
+  ClipsClipIdEditRoute: ClipsClipIdEditRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

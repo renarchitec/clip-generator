@@ -1,0 +1,456 @@
+import {
+  BadGatewayException, BadRequestException, ConflictException, ForbiddenException, GatewayTimeoutException,
+  HttpException, Inject, Injectable, Logger, NotFoundException, ServiceUnavailableException,
+} from '@nestjs/common';
+import { InjectQueue } from '@nestjs/bullmq';
+import { JobStatus, Prisma } from '@prisma/client';
+import type { Job, Queue, QueueEvents } from 'bullmq';
+import { randomUUID } from 'node:crypto';
+import { lstat, rm, unlink } from 'node:fs/promises';
+import { extname } from 'node:path';
+import {
+  ASPECT_RATIOS, CAPTION_LANGUAGES, DEFAULT_ASPECT, DEFAULT_CAPTION_LANGUAGE, DEFAULT_REFRAME,
+  DEFAULT_TRANSCRIPT_SOURCE, REFRAME_MODES, TRANSCRIPT_SOURCES, normalizeCaptionStyle,
+  normalizeHookTemplate, normalizeSourceWatermark,
+} from '@clipper/shared';
+import type {
+  ClipEditorRenderStatus, ClipEditorResponse, ClipEditorSettings, ClipResult, JobData, JobResult, ManualRange,
+  PrimaryMediaSource, SaveClipEditorRequest, SaveClipEditorResponse, SplitScreenConfig, ThreePanelImageSource, UserRole,
+} from '@clipper/shared';
+import { AppConfig } from '../config/app-config.service';
+import { DemoService } from '../demo/demo.service';
+import { resolveSourceWatermarkForJob } from '../jobs/source-info';
+import { resolveExistingMediaFile } from '../media/media-helpers';
+import { MediaResolverService } from '../media/media-resolver.service';
+import { OutrosService } from '../outros/outros.service';
+import { PrismaService } from '../prisma/prisma.service';
+import { platformCaptionsJson, sanitizeClipSocialMetadata, sanitizeClipTranscript, sanitizePlatformCaptions } from '../queue/clip-social';
+import { QUEUE_EVENTS, QUEUE_NAME, abandonedEditorRenderKey, cancelKey, isClipEditorRenderId } from '../queue/queue.constants';
+import { normalizeStoredWatermarks, serializeWatermarkValue, type WatermarkJobPayload } from '../watermarks/watermark-helpers';
+import { WatermarksService } from '../watermarks/watermarks.service';
+import { parseClipEditorRequest } from './clip-editor-settings';
+import { hookThumbnailFilePath, resolveClipPath } from './clip-path';
+
+/** Render budget, counted from the moment the worker picks the job up. */
+const WAIT_MS = 10 * 60 * 1000;
+/** Max time a render may sit in the queue before it starts. */
+const QUEUE_WAIT_MS = 20 * 60 * 1000;
+const QUEUE_POLL_MS = 2000;
+const QUEUED_STATES = new Set(['waiting', 'prioritized', 'delayed', 'waiting-children']);
+/** A save lock never outlives the queue wait plus the render wait plus this margin, even if the finish promise never settles. */
+const LOCK_MARGIN_MS = 30 * 1000;
+const RENDER_STATE_TTL_MS = 60 * 60 * 1000;
+const RENDER_STATE_CAP = 500;
+const GENERIC_FAILURE = 'Render klip gagal. Klip asli tidak berubah.';
+class QueueWaitTimeout extends Error {}
+type RenderState = ClipEditorRenderStatus & { userId: string; sourceClipId: string; updatedAt: number };
+type EditorClip = Prisma.ClipGetPayload<{ include: { job: true } }>;
+type EditorSource = Pick<ClipEditorResponse['clip'], 'url' | 'primarySource'>;
+type EditorSnapshot = { settings: ClipEditorSettings; source: EditorSource; range: Pick<ManualRange, 'panelImages' | 'splitTimeline'> };
+type EditorJob = JobData & { watermarks: WatermarkJobPayload[]; watermark: WatermarkJobPayload | null; outro: { filePath: string; durationSec: number } | null };
+
+@Injectable()
+export class ClipEditorService {
+  private readonly logger = new Logger(ClipEditorService.name);
+  /** In-memory render state; lost on API restart (the status endpoint then answers 404). */
+  private readonly renders = new Map<string, RenderState>();
+  /** Source clips with a save in flight, so double submits cannot race. Each lock carries a safety timer. */
+  private readonly savingClips = new Map<string, { timer: ReturnType<typeof setTimeout> }>();
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly config: AppConfig,
+    private readonly media: MediaResolverService,
+    private readonly watermarks: WatermarksService,
+    private readonly outros: OutrosService,
+    private readonly demo: DemoService,
+    @InjectQueue(QUEUE_NAME) private readonly queue: Queue<EditorJob, JobResult>,
+    @Inject(QUEUE_EVENTS) private readonly events: QueueEvents,
+  ) {}
+
+  async get(id: string, userId: string): Promise<ClipEditorResponse> {
+    const clip = await this.findOwned(id, userId);
+    const { source, settings } = snapshot(clip);
+    return {
+      clip: { id: clip.id, jobId: clip.jobId, title: clip.title, startSec: clip.startSec, endSec: clip.endSec, ...source },
+      settings,
+      sourceUrl: await this.browserSourceUrl(source, userId),
+      activeRender: this.activeRender(id, userId),
+    };
+  }
+
+  private activeRender(id: string, userId: string): ClipEditorResponse['activeRender'] {
+    // Array.from: the test loader transpiles to ES5, where for-of over a Map is a silent no-op.
+    const active = Array.from(this.renders).find(([, render]) =>
+      render.status === 'rendering' && render.userId === userId && render.sourceClipId === id);
+    return active ? { renderId: active[0], status: 'rendering' } : null;
+  }
+
+  /** Source clip ids the user is re-rendering right now (status 'rendering' only). */
+  activeClipIds(userId: string): string[] {
+    const ids = new Set<string>();
+    Array.from(this.renders.values()).forEach((render) => {
+      if (render.status === 'rendering' && render.userId === userId) ids.add(render.sourceClipId);
+    });
+    return Array.from(ids);
+  }
+
+  /** Reserves the save lock; the safety timer frees it (and fails a stuck render) if the render never settles. */
+  private lock(id: string): () => void {
+    const entry = {
+      timer: setTimeout(() => {
+        if (this.savingClips.get(id) !== entry) return;
+        this.logger.warn(`Kunci simpan klip ${id} dilepas oleh timer pengaman.`);
+        Array.from(this.renders).forEach(([renderId, render]) => {
+          if (render.sourceClipId === id && render.status === 'rendering') {
+            this.setRender(renderId, { status: 'failed', error: 'Render klip belum selesai. Klip asli tidak berubah.' });
+          }
+        });
+        this.savingClips.delete(id);
+      }, QUEUE_WAIT_MS + WAIT_MS + LOCK_MARGIN_MS),
+    };
+    entry.timer.unref?.();
+    this.savingClips.set(id, entry);
+    return () => {
+      clearTimeout(entry.timer);
+      if (this.savingClips.get(id) === entry) this.savingClips.delete(id);
+    };
+  }
+
+  private async browserSourceUrl(source: EditorSource, userId: string): Promise<string | null> {
+    const primary = source.primarySource;
+    if (!primary || primary.kind === 'url') return null;
+    const route = primary.kind === 'upload' && primary.mediaId ? `/api/media/${encodeURIComponent(primary.mediaId)}/file`
+      : primary.kind === 'clip' && primary.clipId ? `/api/clips/${encodeURIComponent(primary.clipId)}/stream` : null;
+    if (!route) return null;
+    try {
+      const { primarySource } = await this.media.resolvePrimarySource(userId, source.url, primary);
+      const filePath = primarySource?.filePath;
+      if (!filePath || !['.mp4', '.m4v', '.webm'].includes(extname(filePath).toLowerCase())) return null;
+      const existing = await resolveExistingMediaFile(this.config.clipsDir, filePath);
+      return existing && (await lstat(existing)).size > 0 ? route : null;
+    } catch (error) {
+      if (error instanceof NotFoundException || error instanceof BadRequestException ||
+          (error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
+  }
+
+  async getRenderStatus(id: string, userId: string, renderId: string): Promise<ClipEditorRenderStatus> {
+    this.pruneRenders();
+    const render = this.renders.get(renderId);
+    if (!render || render.userId !== userId || render.sourceClipId !== id) throw new NotFoundException('Status render tidak ditemukan.');
+    const { status, clipId, error } = render;
+    return { status, ...(clipId ? { clipId } : {}), ...(error ? { error } : {}) };
+  }
+
+  /** Validates and enqueues the render, then finishes it in the background. Responds as soon as the job is queued. */
+  async save(id: string, userId: string, role: UserRole | undefined, body: unknown): Promise<SaveClipEditorResponse> {
+    const clip = await this.findOwned(id, userId);
+    const { settings: changes, mode } = parseClipEditorRequest(body);
+    if (clip.job.status !== JobStatus.done) throw new ConflictException('Tunggu job selesai sebelum menyimpan edit.');
+    // Reserve synchronously (no await since findOwned) so concurrent saves for the same clip are rejected.
+    if (this.savingClips.has(id)) {
+      const active = this.activeRender(id, userId);
+      throw new ConflictException({
+        statusCode: 409, message: 'Klip ini sedang dirender. Tunggu sampai selesai.', error: 'Conflict',
+        ...(active ? { renderId: active.renderId } : {}),
+      });
+    }
+    const release = this.lock(id);
+    let started = false;
+    try {
+      const prepared = await this.prepare(clip, id, userId, role, changes, mode);
+      const render = await this.enqueue(prepared.data);
+      const renderId = prepared.data.jobId;
+      this.pruneRenders();
+      this.renders.set(renderId, { status: 'rendering', userId, sourceClipId: id, updatedAt: Date.now() });
+      started = true;
+      void this.finish(render, renderId, clip, userId, mode, prepared)
+        .then((clipId) => this.setRender(renderId, { status: 'done', clipId }))
+        .catch((error: unknown) => {
+          this.logger.warn(`Render ${renderId} gagal: ${String(error)}`);
+          this.setRender(renderId, { status: 'failed', error: error instanceof HttpException ? error.message : GENERIC_FAILURE });
+        })
+        .catch((error: unknown) => this.logger.error(`Render ${renderId}: ${String(error)}`))
+        .finally(release);
+      return { renderId, status: 'rendering' };
+    } finally {
+      if (!started) release();
+    }
+  }
+
+  private setRender(renderId: string, next: Pick<RenderState, 'status' | 'clipId' | 'error'>) {
+    const current = this.renders.get(renderId);
+    if (current) this.renders.set(renderId, { ...current, ...next, updatedAt: Date.now() });
+  }
+
+  private pruneRenders() {
+    const now = Date.now();
+    for (const [renderId, render] of this.renders) {
+      if (render.status !== 'rendering' && now - render.updatedAt > RENDER_STATE_TTL_MS) this.renders.delete(renderId);
+    }
+    for (const [renderId, render] of this.renders) {
+      if (this.renders.size < RENDER_STATE_CAP) break;
+      if (render.status !== 'rendering') this.renders.delete(renderId);
+    }
+  }
+
+  private async prepare(
+    clip: EditorClip, id: string, userId: string, role: UserRole | undefined,
+    changes: SaveClipEditorRequest['settings'], mode: 'overwrite' | 'new',
+  ) {
+    const current = snapshot(clip);
+    const settings = { ...current.settings, ...changes };
+    if (settings.aspectRatio !== '9:16') {
+      settings.twoSpeakers = false;
+      settings.facecam = false;
+    }
+    if (settings.twoSpeakers) settings.facecam = false;
+    if (!settings.facecam) settings.facecamLayout = null;
+    if (!settings.splitScreen?.enabled) settings.splitScreen = null;
+    if (!settings.captions) settings.captionStyle = null;
+    settings.hookText = settings.hookText?.trim() || null;
+    const length = settings.end - settings.start;
+    if (role === 'demo') throw new ForbiddenException('Editor klip tidak tersedia di mode demo. Unduh aplikasi desktop atau self-host untuk akses tanpa batas.');
+
+    const { url, primarySource } = await this.media.resolvePrimarySource(userId, current.source.url, current.source.primarySource);
+    if (primarySource?.durationSec != null && settings.end > primarySource.durationSec + 0.001) {
+      throw new BadRequestException('Rentang klip melebihi durasi sumber.');
+    }
+    if (settings.splitScreen && (settings.aspectRatio !== '9:16' || settings.facecam || settings.twoSpeakers)) {
+      // Changing the main layout through the editor implicitly turns off the previous split layout.
+      if (changes.splitScreen?.enabled) throw new BadRequestException('Split screen tidak cocok dengan tata letak yang dipilih.');
+      settings.splitScreen = null;
+    }
+    const splitScreen = await this.media.resolveSplitScreen(userId, settings.splitScreen, {
+      aspectRatio: settings.aspectRatio, facecam: settings.facecam, twoSpeakers: settings.twoSpeakers, allowPartialThreePanel: true,
+    });
+    if (primarySource?.clipId === id || splitScreen?.clips.some((source) => source.clipId === id)) {
+      throw new BadRequestException('Klip tidak dapat menggunakan hasil render sendiri sebagai sumber.');
+    }
+    const preserved = current.range;
+    const sameTrim = current.settings.start === settings.start && current.settings.end === settings.end;
+    const [ranges, watermarks, outro, sourceWatermark] = await Promise.all([
+      this.media.resolveThreePanelRanges(userId, [{
+        start: settings.start, end: settings.end, title: Array.from(clip.title).slice(0, 70).join(''),
+        ...(settings.hookText ? { hookText: settings.hookText } : {}),
+        ...(splitScreen?.layout === 'three_panel' && preserved.panelImages ? { panelImages: preserved.panelImages } : {}),
+        ...(splitScreen && sameTrim && preserved.splitTimeline ? { splitTimeline: preserved.splitTimeline } : {}),
+      }], splitScreen),
+      this.watermarks.resolveSettings(settings.watermark, userId),
+      this.outros.resolveSettings(settings.outro, userId),
+      resolveSourceWatermarkForJob(settings.sourceWatermark, url, primarySource?.kind ?? 'url'),
+    ]);
+    const renderId = `clip-editor-${randomUUID()}`;
+    const layers = watermarks.map(({ watermarkId: _id, ...layer }) => layer);
+    const data: EditorJob = {
+      jobId: renderId, url, primarySource, splitScreen, mode: 'manual',
+      reframe: settings.reframe, captions: settings.captions, captionStyle: settings.captionStyle,
+      hookBanner: settings.hookBanner, hookTemplate: settings.hookTemplate, hookText: settings.hookText ?? '',
+      normalizeAudio: settings.normalizeAudio,
+      twoSpeakers: settings.twoSpeakers, facecam: settings.facecam, facecamLayout: settings.facecamLayout,
+      aspectRatio: settings.aspectRatio, captionLanguage: settings.captionLanguage,
+      transcriptSource: settings.transcriptSource, customHashtags: settings.customHashtags,
+      sourceWatermark, watermarks: layers, watermark: layers[0] ?? null,
+      outro: outro && { filePath: outro.filePath, durationSec: outro.durationSec },
+      params: { clipCount: 1, targetDurationSec: Math.max(1, Math.ceil(length)) }, ranges,
+    };
+
+    return { data, settings, url, primarySource, splitScreen, ranges, sourceWatermark };
+  }
+
+  private async finish(
+    render: Job<EditorJob, JobResult>, renderId: string, clip: EditorClip, userId: string, mode: 'overwrite' | 'new',
+    { settings, url, primarySource, splitScreen, ranges, sourceWatermark }: Awaited<ReturnType<ClipEditorService['prepare']>>,
+  ): Promise<string> {
+    let keepOutput = false;
+    let stopped = false;
+    try {
+      const results = await this.waitForRender(render);
+      stopped = true;
+      const rendered = results?.clips?.length === 1 ? results.clips[0] : null;
+      if (!rendered) throw new BadGatewayException('Worker tidak mengembalikan satu klip.');
+      const filePath = await this.verifyOutput(renderId, rendered);
+      const persisted: EditorSnapshot = {
+        source: { url, primarySource: publicSource(primarySource) },
+        settings: { ...settings, start: rendered.start, end: rendered.end, sourceWatermark, splitScreen: publicSplit(splitScreen) },
+        range: publicRange(ranges[0]),
+      };
+      // Never delete a candidate whose database commit outcome is unknown (e.g. connection lost at commit).
+      keepOutput = true;
+      const clipId = await this.commit(clip, userId, mode, filePath, rendered, persisted);
+      if (!clipId) {
+        keepOutput = false;
+        throw new ConflictException('Klip atau job berubah selama render. Muat ulang editor dan coba lagi.');
+      }
+      if (mode === 'overwrite') await this.removePreviousFiles(clip.filePath);
+      return clipId;
+    } finally {
+      if (!keepOutput && stopped) await this.removeRenderDir(renderId);
+    }
+  }
+
+  private async findOwned(id: string, userId: string): Promise<EditorClip> {
+    const clip = await this.prisma.clip.findFirst({ where: { id, deletedAt: null, job: { userId } }, include: { job: true } });
+    if (!clip) throw new NotFoundException(`Clip ${id} tidak ditemukan.`);
+    return clip;
+  }
+
+  private async enqueue(data: EditorJob) {
+    try {
+      // lifo: an interactive editor render jumps ahead of waiting pipeline jobs instead of queuing behind them.
+      return await this.queue.add('clip', data, { jobId: data.jobId, attempts: 1, lifo: true, removeOnComplete: { age: 3600 }, removeOnFail: { age: 3600 } });
+    } catch (error) {
+      this.logger.warn(`Cannot queue ${data.jobId}: ${String(error)}`);
+      throw new ServiceUnavailableException('Tidak dapat memasukkan edit ke antrean.');
+    }
+  }
+
+  private async waitForRender(job: Job<EditorJob, JobResult>): Promise<JobResult> {
+    const queuedAt = Date.now();
+    try {
+      const queueDeadline = queuedAt + QUEUE_WAIT_MS;
+      while (QUEUED_STATES.has(await job.getState().catch(() => 'unknown'))) {
+        if (Date.now() >= queueDeadline) throw new QueueWaitTimeout();
+        await new Promise((done) => setTimeout(done, QUEUE_POLL_MS));
+      }
+      const startedAt = Date.now();
+      this.logger.log(`Render ${job.id} mulai setelah antre ${Math.round((startedAt - queuedAt) / 1000)}s.`);
+      const result = await job.waitUntilFinished(this.events, WAIT_MS);
+      this.logger.log(`Render ${job.id} selesai dalam ${Math.round((Date.now() - startedAt) / 1000)}s.`);
+      return result;
+    } catch (error) {
+      const queueTimeout = error instanceof QueueWaitTimeout;
+      this.logger.warn(`Render ${job.id} ${queueTimeout ? 'tidak kunjung mulai' : 'gagal/timeout'} setelah ${Math.round((Date.now() - queuedAt) / 1000)}s: ${String(error)}`);
+      const renderId = job.data.jobId;
+      const state = await job.getState().catch(() => 'unknown');
+      if (state === 'completed') {
+        const completed = await this.queue.getJob(renderId).catch(() => undefined);
+        if (completed?.returnvalue) return completed.returnvalue;
+      }
+      if (state === 'completed' || state === 'failed') {
+        await this.removeRenderDir(renderId);
+        throw new BadGatewayException('Render klip gagal. Klip asli tidak berubah.');
+      }
+      // Let the queue listener clean late terminal output. Do not delete files while ffmpeg is writing.
+      await this.queue.client.then(async (client) => {
+        await client.set(abandonedEditorRenderKey(renderId), '1', { EX: 86400 });
+        await client.set(cancelKey(renderId), '1', { EX: 3600 });
+      }).catch(() => undefined);
+      const latest = await job.getState().catch(() => 'unknown');
+      if (latest === 'completed' || latest === 'failed') await this.removeRenderDir(renderId);
+      throw new GatewayTimeoutException(queueTimeout
+        ? 'Antrean render sedang penuh. Klip asli tidak berubah, coba lagi nanti.'
+        : 'Render klip belum selesai. Klip asli tidak berubah.');
+    }
+  }
+
+  private async verifyOutput(renderId: string, clip: ClipResult): Promise<string> {
+    if (typeof clip.file !== 'string' || !/^[a-zA-Z0-9_-]+\.mp4$/.test(clip.file) ||
+        !Number.isFinite(clip.start) || !Number.isFinite(clip.end) || clip.start < 0 || clip.end <= clip.start) {
+      throw new BadGatewayException('Worker tidak mengembalikan hasil klip yang valid.');
+    }
+    const filePath = `${renderId}/${clip.file}`;
+    const absolute = resolveClipPath(this.config.clipsDir, filePath);
+    const stats = absolute ? await lstat(absolute).catch(() => null) : null;
+    if (!stats?.isFile() || stats.size === 0) throw new BadGatewayException('File hasil render klip tidak tersedia.');
+    return filePath;
+  }
+
+  private async commit(
+    clip: EditorClip, userId: string, mode: 'overwrite' | 'new', filePath: string,
+    rendered: ClipResult, persisted: EditorSnapshot,
+  ): Promise<string | null> {
+    const data = {
+      filePath, title: clip.title, startSec: rendered.start, endSec: rendered.end,
+      ...sanitizeClipSocialMetadata(rendered),
+      platformCaptions: platformCaptionsJson(sanitizePlatformCaptions(rendered.platformCaptions)) ?? Prisma.DbNull,
+      transcript: sanitizeClipTranscript(rendered.transcript),
+      viralScore: clip.viralScore, hookText: persisted.settings.hookText,
+      editorSettings: persisted as unknown as Prisma.InputJsonValue,
+    };
+    // All writes compare-and-set the source clip revision + job run observed before rendering.
+    // Copy takes a row lock without changing the source revision; it never changes its content.
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.clip.updateMany({
+        where: { id: clip.id, deletedAt: null, editorRevision: clip.editorRevision, filePath: clip.filePath,
+          job: { userId, runSeq: clip.job.runSeq, status: JobStatus.done } },
+        data: mode === 'overwrite' ? { ...data, downloadedAt: null, editorRevision: { increment: 1 } }
+          : { editorRevision: clip.editorRevision },
+      });
+      if (!updated.count) return null;
+      if (mode === 'overwrite') return clip.id;
+      const copy = await tx.clip.create({ data: { ...data, jobId: clip.jobId }, select: { id: true } });
+      return copy.id;
+    });
+  }
+
+  private async removePreviousFiles(filePath: string) {
+    const parent = filePath.split('/')[0];
+    if (isClipEditorRenderId(parent)) return this.removeRenderDir(parent);
+    for (const target of [filePath, hookThumbnailFilePath(filePath)]) {
+      const path = resolveClipPath(this.config.clipsDir, target);
+      if (path) await unlink(path).catch(() => undefined);
+    }
+  }
+
+  private async removeRenderDir(renderId: string) {
+    const path = resolveClipPath(this.config.clipsDir, renderId);
+    if (path && isClipEditorRenderId(renderId)) await rm(path, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+function snapshot(clip: EditorClip): EditorSnapshot {
+  if (clip.editorSettings) return clip.editorSettings as unknown as EditorSnapshot;
+  const job = clip.job;
+  const primarySource = publicSource(job.primarySource as unknown as PrimaryMediaSource | null);
+  const ranges = Array.isArray(job.ranges) ? job.ranges as unknown as ManualRange[] : [];
+  const originalRange = ranges.find((range) => Math.abs(range.start - clip.startSec) < 0.01 &&
+    (Math.abs(range.end - clip.endSec) < 0.01 || range.title === clip.title))
+    ?? (ranges.length === 1 && job.mode === 'manual' ? ranges[0] : undefined);
+  const watermarks = normalizeStoredWatermarks(job.watermark).map(({ filePath: _path, mimeType: _mime, ...settings }) => settings);
+  const outro = job.outro as { outroId?: string } | null;
+  return {
+    source: { url: job.url, primarySource },
+    settings: {
+      start: clip.startSec, end: clip.endSec, reframe: known(REFRAME_MODES, job.reframe, DEFAULT_REFRAME),
+      captions: job.captions, hookBanner: job.hookBanner, hookTemplate: normalizeHookTemplate(job.hookTemplate),
+      hookText: clip.hookText, normalizeAudio: job.normalizeAudio, twoSpeakers: job.twoSpeakers,
+      facecam: job.facecam, facecamLayout: null, aspectRatio: known(ASPECT_RATIOS, job.aspectRatio, DEFAULT_ASPECT),
+      captionLanguage: known(CAPTION_LANGUAGES, job.captionLanguage, DEFAULT_CAPTION_LANGUAGE),
+      transcriptSource: known(TRANSCRIPT_SOURCES, job.transcriptSource, DEFAULT_TRANSCRIPT_SOURCE),
+      customHashtags: job.customHashtags, captionStyle: normalizeCaptionStyle(job.captionStyle),
+      watermark: serializeWatermarkValue(watermarks), sourceWatermark: normalizeSourceWatermark(job.sourceWatermark),
+      outro: outro?.outroId ? { outroId: outro.outroId } : null,
+      splitScreen: publicSplit(job.splitScreen as unknown as SplitScreenConfig | null),
+    },
+    range: publicRange(originalRange),
+  };
+}
+
+function publicSource(source: PrimaryMediaSource | null): EditorSource['primarySource'] {
+  if (!source) return null;
+  const { filePath: _path, ...reference } = source;
+  return reference;
+}
+
+function publicSplit(split: SplitScreenConfig | null): ClipEditorSettings['splitScreen'] {
+  return split && { ...split, clips: split.clips.map(({ filePath: _path, ...reference }) => reference) };
+}
+
+function publicRange(input?: ManualRange): EditorSnapshot['range'] {
+  const panelImages = input?.panelImages;
+  const strip = ({ filePath: _path, ...image }: ThreePanelImageSource) => image;
+  return {
+    ...(input?.splitTimeline ? { splitTimeline: input.splitTimeline } : {}),
+    ...(panelImages ? { panelImages: {
+      ...(panelImages.top ? { top: strip(panelImages.top) } : {}),
+      ...(panelImages.bottom ? { bottom: strip(panelImages.bottom) } : {}),
+    } } : {}),
+  };
+}
+
+function known<T extends string>(options: readonly T[], value: string, fallback: T): T {
+  return options.includes(value as T) ? value as T : fallback;
+}

@@ -29,18 +29,23 @@ test('recovery mencari job queued/running lalu menyesuaikan dengan state BullMQ'
     listener,
     /where: \{ status: \{ in: \[JobStatus\.queued, JobStatus\.running\] \} \}/,
   );
-  assert.match(listener, /const bullJob = await this\.queue\.getJob\(job\.id\);/);
+  assert.match(listener, /const bullJobId = bullJobIdForRun\(job\.id, job\.runSeq\);/);
+  assert.match(listener, /const bullJob = await this\.queue\.getJob\(bullJobId\);/);
   assert.match(listener, /state === 'completed'/);
-  assert.match(listener, /await this\.onCompleted\(job\.id, bullJob\.returnvalue\);/);
+  assert.match(listener, /await this\.onCompleted\(bullJobId, bullJob\.returnvalue\);/);
   assert.match(listener, /state === 'failed'/);
-  assert.match(listener, /await this\.onFailed\(\s*\n\s*job\.id,\s*\n\s*bullJob\.failedReason \|\| 'Job gagal tanpa alasan yang dilaporkan\.',\s*\n\s*\);/);
+  assert.match(listener, /await this\.onFailed\(\s*\n\s*bullJobId,\s*\n\s*bullJob\.failedReason \|\| 'Job gagal tanpa alasan yang dilaporkan\.',\s*\n\s*\);/);
 });
 
 test('job yang hilang dari antrean dan lebih tua dari 1 jam ditandai gagal', async () => {
   const listener = await read('apps/api/src/queue/queue.listener.ts');
   assert.match(
     listener,
-    /Date\.now\(\) - job\.createdAt\.getTime\(\) > STALE_JOB_MAX_AGE_MS/,
+    /const queuedMs = Math\.max\(\s*\n\s*job\.createdAt\.getTime\(\),\s*\n\s*job\.queuedAt\.getTime\(\),\s*\n\s*\);/,
+  );
+  assert.match(
+    listener,
+    /Date\.now\(\) - queuedMs > STALE_JOB_MAX_AGE_MS/,
   );
   assert.match(
     listener,
@@ -71,23 +76,23 @@ test('onCompleted upsert per filePath: tidak duplikat, tanpa membangkitkan clip 
   assert.match(completed, /caption: clip\.caption,/);
   assert.match(completed, /hashtags: clip\.hashtags,/);
   assert.match(completed, /transcript: clip\.transcript,/);
-  // Update bersyarat: job done/failed/cancelled tidak ditimpa.
+  // Update bersyarat: job done/failed/cancelled atau runSeq lama tidak ditimpa.
   assert.match(
     completed,
-    /where: \{ id: jobId, status: \{ in: \[JobStatus\.queued, JobStatus\.running\] \} \}/,
+    /where: \{\s*\n\s*id: jobId,\s*\n\s*runSeq,\s*\n\s*status: \{ in: \[JobStatus\.queued, JobStatus\.running\] \},\s*\n\s*\}/,
   );
 });
 
-test('progress clip disimpan sebelum emit, dan job batal tetap diabaikan', async () => {
+test('progress clip disimpan sebelum emit, dan job batal/selesai tetap diabaikan', async () => {
   const listener = await read('apps/api/src/queue/queue.listener.ts');
   const progress = listener.slice(
     listener.indexOf('private async onProgress'),
     listener.indexOf('private async onCompleted'),
   );
-  assert.match(listener, /if \(await this\.isCancelled\(jobId\)\) return;/);
-  assert.match(progress, /if \(progress\.clip\) await this\.saveProgressClip\(jobId, progress\.clip\);/);
+  assert.match(listener, /const active = await this\.resolveActiveRun\(bullJobId\);/);
+  assert.match(progress, /if \(progress\.clip\) await this\.saveProgressClip\(jobId, bullJobId, progress\.clip, demoUserId\);/);
   assert.ok(
-    progress.indexOf('saveProgressClip(jobId, progress.clip)') <
+    progress.indexOf('saveProgressClip(jobId, bullJobId, progress.clip, demoUserId)') <
       progress.indexOf('await this.emit(jobId)'),
   );
 });
@@ -105,13 +110,14 @@ test('clip progress diverifikasi seperti hasil job, path diamankan, dan idempote
   assert.match(listener, /sanitizeClipTranscript\(clip\.transcript\)/);
 });
 
-test('fail hanya mengubah job yang masih queued/running (cancelled tidak disentuh)', async () => {
+test('fail hanya mengubah job yang masih queued/running (cancelled/done tidak disentuh)', async () => {
   const listener = await read('apps/api/src/queue/queue.listener.ts');
   const failBody = listener.slice(listener.indexOf('private async fail'));
   assert.match(
     failBody,
-    /where: \{ id: jobId, status: \{ in: \[JobStatus\.queued, JobStatus\.running\] \} \}/,
+    /status: \{ in: \[JobStatus\.queued, JobStatus\.running\] \}/,
   );
+  assert.match(failBody, /id: jobId,/);
 });
 
 test('kedua spec masuk skrip test api', async () => {

@@ -83,3 +83,12 @@ CREATE TABLE IF NOT EXISTS kv_settings (
   key TEXT PRIMARY KEY,
   value_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS editor_jobs (
+  job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+  snapshot TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS editor_clips (
+  clip_id TEXT PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,
+  settings TEXT NOT NULL
+);

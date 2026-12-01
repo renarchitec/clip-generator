@@ -1,12 +1,24 @@
 import { useRuntime } from "@/lib/use-runtime"
+import { isDesktopBuild } from "@/lib/desktop"
+import {hasCompleteThreePanelImages, setPanelImage} from "@/lib/panel-images"
+import {attachReviewImage, removeReviewClip, upsertReviewClip} from "@/lib/review-image"
+import {hookTemplates, parseHookTemplate} from "@/lib/hook-template"
+import {SplitChoice} from "@/components/split-choice"
+import {defaultSplit,resolveThreePanelPcts,resolveTwoPanelPcts,sourceVideo,type PrimaryMediaSource,type SplitScreenSegment,type ThreePanelImages} from '@/lib/split-screen'
+import {SplitScreenPanel} from '@/components/split-screen-panel'
+import {MediaSourcePicker,useSplitText} from '@/components/media-source-picker'
+import {OutputLayoutMenu,WorkspaceLayoutPreview,useWorkspaceLayoutLabel,type WorkspaceLayoutChoice} from "@/components/workspace-layout-preview"
+import {resolveWorkspaceLayout} from "@/lib/workspace-layout"
 import { createFileRoute, Link, redirect, useNavigate, useSearch } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useForm } from "@tanstack/react-form"
-import { ArrowDown, ArrowUp, ArrowUpRight, AudioLines, CalendarClock, Captions, CircleAlert, Image as ImageIcon, ListChecks, LoaderCircle, PanelTop, Play, Plus, Radio, Scan, Sparkles, Subtitles, Users, Video, X } from "lucide-react"
+import { ArrowDown, ArrowUp, ArrowUpRight, AudioLines, CalendarClock, Captions, CheckCircle2, ChevronDown, CircleAlert, Image as ImageIcon, LayoutPanelTop, ListChecks, LoaderCircle, Lock, PanelTop, Pencil, Play, Plus, Radio, RefreshCw, Scan, Sparkles, Square, Subtitles, Users, Video, X } from "lucide-react"
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { toast } from "sonner"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -14,10 +26,11 @@ import { Field, FieldDescription, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { api, CAPTION_LANGUAGES, CUSTOM_HASHTAGS_MAX, DEFAULT_TRANSCRIPT_SOURCE, formatCustomHashtagsInput, isCaptionLanguage, isTranscriptSource, parseCustomHashtags, TRANSCRIPT_SOURCES, type CaptionLanguage, type Job, type JobPreview, type JobSnapshot, type TranscriptSource, type User } from "@/lib/api"
+import { api, CAPTION_LANGUAGES, CUSTOM_HASHTAGS_MAX, DEFAULT_TRANSCRIPT_SOURCE, fetchSourceInfo, formatCustomHashtagsInput, isCaptionLanguage, isTranscriptSource, parseCustomHashtags, trackUserEvent, TRANSCRIPT_SOURCES, type ApiError, type CaptionLanguage, type Job, type JobPreview, type JobSnapshot, type MeResponse, type TranscriptSource, type User } from "@/lib/api"
 import { DEFAULT_CAPTION_STYLE, detectCaptionPreset, normalizeCaptionStyle, type CaptionStyle } from "@/lib/caption-style"
 import { CaptionStyleEditor } from "@/components/caption-style-editor"
 import { WorkspaceShell } from "@/components/chrome"
+import { PostGenerateFeedback } from "@/components/feedback"
 import { useT } from "@/lib/i18n"
 import { getCurrentUser } from "@/lib/auth"
 import { clearReviewDraft, loadReviewDraft, saveReviewDraft } from "@/lib/review-draft"
@@ -26,12 +39,26 @@ import { LlmStatus } from "@/components/llm-status"
 import { sourceLabel } from "@/lib/format"
 import { getVideoEmbed } from "@/lib/embed"
 import { JobAssembly } from "@/components/job-assembly"
+import { ClipCard } from "@/components/clip-card"
+import { ClipCardCarousel } from "@/components/clip-card-carousel"
 import { BatchScheduleDialog } from "@/components/batch-schedule-dialog"
 import { useSaveWatermarkDefault, useWatermarkDefault, WatermarkManager, watermarkKey } from "@/components/watermark-manager"
 import { WatermarkMedia } from "@/components/watermark-media"
 import { ReviewPanel } from "@/components/review-panel"
+import {
+  activeRunMomentKeys,
+  effectiveDemoClipsRemaining,
+  enqueueMoment,
+  failedRunMomentKeys,
+  momentKey,
+  removeQueuedMoment,
+  resolveMomentState,
+  type QueuedMoment,
+} from "@/lib/review-moments"
 import { WatermarkOverlay } from "@/components/watermark-overlay"
 import { BriefHistoryMenu, briefHistoryKey } from "@/components/brief-history-menu"
+import { WorkspaceTemplatesMenu, useWorkspaceTemplates } from "@/components/workspace-templates"
+import { resolveTemplateForWorkspace, type WorkspaceTemplate, type WorkspaceTemplateSettings } from "@/lib/workspace-templates"
 import { OutroPreview, useOutroDefault, useOutroLibrary } from "@/components/outro-manager"
 import { formatOutroDuration } from "@/lib/outro"
 import {
@@ -61,6 +88,28 @@ import {
   type WatermarkSettings,
 } from "@/lib/watermark"
 import { formatFrameTime, FRAME_DEFAULT_SEC, useFramePreview, type FrameErrorKind } from "@/lib/frame-preview"
+import {
+  DEFAULT_SOURCE_WATERMARK,
+  DEFAULT_SOURCE_WATERMARK_ICON,
+  normalizeSourceWatermark,
+  prepareSourceWatermarkPayload,
+  resolveSourceWatermarkPreviewText,
+  SOURCE_WATERMARK_FONT_SIZE_MAX,
+  SOURCE_WATERMARK_FONT_SIZE_MIN,
+  SOURCE_WATERMARK_FORMATS,
+  SOURCE_WATERMARK_ICONS,
+  SOURCE_WATERMARK_OPACITY_MAX,
+  SOURCE_WATERMARK_OPACITY_MIN,
+  SOURCE_WATERMARK_PREFIX_MAX,
+  SOURCE_WATERMARK_STYLES,
+  SOURCE_WATERMARK_TEXT_MAX,
+  type SourceWatermarkConfig,
+  type SourceWatermarkFormat,
+  type SourceWatermarkIcon,
+  type SourceWatermarkPlatform,
+  type SourceWatermarkStyle,
+} from "@/lib/source-watermark"
+import { SourcePlatformIcon } from "@/components/source-platform-icon"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 
 export const Route = createFileRoute("/")({
@@ -69,15 +118,21 @@ export const Route = createFileRoute("/")({
     if (!user) throw redirect({ to: "/login", search: { redirect: location.href } })
     return { user }
   },
-  validateSearch: (search: Record<string, unknown>): { from?: string; job?: string } => ({ ...(typeof search.from === "string" ? { from: search.from } : {}), ...(typeof search.job === "string" ? { job: search.job } : {}) }),
+  validateSearch: (search: Record<string, unknown>): { from?: string; edit?: string; job?: string } => ({ ...(typeof search.from === "string" ? { from: search.from } : {}), ...(typeof search.edit === "string" ? { edit: search.edit } : {}), ...(typeof search.job === "string" ? { job: search.job } : {}) }),
   component: Dashboard,
 })
 
-type ClipRange = { start: string; end: string; title?: string; reason?: string; hookText?: string }
-type RangePayload = { start: number; end: number; title?: string; reason?: string; hookText?: string }
-type JobInput = { url: string; mode: "auto" | "manual"; reframe: Job["reframe"]; captions: boolean; hookBanner: boolean; normalizeAudio: boolean; twoSpeakers: boolean; facecam: boolean; aspectRatio: Job["aspectRatio"]; captionLanguage: CaptionLanguage; transcriptSource: TranscriptSource; captionStyle?: CaptionStyle | null; customHashtags?: string[]; maxSourceSec?: number | null; clipCount?: number; targetDurationSec: number; description?: string; ranges?: RangePayload[]; watermark?: WatermarkDefaultValue; outro: { outroId: string } | null }
+type ClipRange = { start: string; end: string; title?: string; reason?: string; hookText?: string; splitTimeline?: SplitScreenSegment[]; panelImages?: ThreePanelImages }
+type RangePayload = { start: number; end: number; title?: string; reason?: string; hookText?: string; splitTimeline?: SplitScreenSegment[]; panelImages?: ThreePanelImages }
+type JobInput = import("@/lib/api").SourceSettings & { url: string; mode: "auto" | "manual"; reframe: Job["reframe"]; captions: boolean; hookBanner: boolean; normalizeAudio: boolean; twoSpeakers: boolean; facecam: boolean; aspectRatio: Job["aspectRatio"]; captionLanguage: CaptionLanguage; transcriptSource: TranscriptSource; captionStyle?: CaptionStyle | null; customHashtags?: string[]; maxSourceSec?: number | null; clipCount?: number; targetDurationSec: number; description?: string; ranges?: RangePayload[]; watermark?: WatermarkDefaultValue; sourceWatermark?: SourceWatermarkConfig | null; outro: { outroId: string } | null }
 
 const REVIEW_MAX_SELECTABLE = 10
+const SOURCE_PRESET_SECS = [600, 1200, 1800, 3600, 5400, 7200]
+
+function formatClipTimecode(seconds: number) {
+  const safe = Math.max(0, Math.floor(seconds))
+  return `${String(Math.floor(safe / 60)).padStart(2, "0")}:${String(safe % 60).padStart(2, "0")}`
+}
 
 const transcriptSourceIcons: Record<TranscriptSource, typeof Subtitles> = {
   youtube: Subtitles,
@@ -85,24 +140,76 @@ const transcriptSourceIcons: Record<TranscriptSource, typeof Subtitles> = {
   live_chat_stt: Radio,
 }
 
+import { FirstClipGuide } from '@/components/first-clip-guide'
+
 function Dashboard() {
   const { user } = Route.useRouteContext() as { user: User }
+  const isDemo = user.role === "demo"
+  const maxTargetDurationSec = isDemo ? 60 : 180
+  const maxCustomMinutes = isDemo ? 120 : 600
   const t = useT()
   const { publishEnabled } = useRuntime()
   const client = useQueryClient()
   const navigate = useNavigate()
+  const demoMe = useQuery({
+    queryKey: ["auth", "me"],
+    queryFn: () => api<MeResponse>("/auth/me"),
+    staleTime: 30_000,
+    enabled: isDemo,
+  })
+  const demoQuota = demoMe.data?.demoQuota ?? null
+  const demoRemainingClips = isDemo ? Math.max(0, (demoQuota?.clipsLimit ?? 3) - (demoQuota?.clipsUsed ?? 0)) : null
   const [draft] = useState(loadReviewDraft)
   const [mode, setMode] = useState<"auto" | "manual">(draft?.mode ?? "auto")
   const [reframe, setReframe] = useState<Job["reframe"]>(draft?.reframe ?? "center_crop")
   const [captions, setCaptions] = useState(draft?.captions ?? true)
+  const [hookTemplate,setHookTemplate] = useState(parseHookTemplate(draft?.hookTemplate))
   const [hookBanner, setHookBanner] = useState(draft?.hookBanner ?? true)
   const [normalizeAudio, setNormalizeAudio] = useState(draft?.normalizeAudio ?? true)
+  const st=useSplitText()
+  const [primarySource,setPrimary]=useState<PrimaryMediaSource>(draft?.primarySource??{kind:'url',url:draft?.url??''})
+  const [splitScreen,setSplit]=useState(draft?.splitScreen??defaultSplit)
+  const threePanel = splitScreen.enabled && splitScreen.layout === 'three_panel'
+  const missingGlobalPanel = threePanel && !hasCompleteThreePanelImages(splitScreen)
+  const sourceSettings = { hookTemplate,
+    primarySource: primarySource.kind === "url" ? null : primarySource,
+    splitScreen: splitScreen.enabled ? splitScreen : null,
+  }
+  function sourceError(url: string, opts?: { requireGlobalPanels?: boolean; ranges?: ReadonlyArray<{ panelImages?: ThreePanelImages }> }) {
+    if (opts?.requireGlobalPanels && missingGlobalPanel) return st.needPanelImages
+    if (opts?.ranges && threePanel && !hasCompleteThreePanelImages(splitScreen, opts.ranges)) return st.needPanelImages
+    if (primarySource.kind === "upload") return primarySource.mediaId ? undefined : st.select
+    if (primarySource.kind === "clip") return primarySource.clipId ? undefined : st.select
+    if (!url.trim()) return t.urlRequired
+    if (!/^https?:\/\//i.test(url.trim())) return t.urlInvalid
+  }
+  const videoSrc=sourceVideo(primarySource)
+  const seam = (() => {
+    if (threePanel) {
+      const { topPct, middlePct } = resolveThreePanelPcts(splitScreen)
+      return (topPct + middlePct / 2) / 100
+    }
+    return resolveTwoPanelPcts(splitScreen).topPct / 100
+  })()
   const [twoSpeakers, setTwoSpeakers] = useState(draft?.twoSpeakers ?? false)
   const [facecam, setFacecam] = useState(draft?.facecam ?? false)
   const [aspectRatio, setAspectRatio] = useState<Job["aspectRatio"]>(draft?.aspectRatio ?? "9:16")
-  const [maxSourceChoice, setMaxSourceChoice] = useState(draft?.maxSourceSec === null || draft?.maxSourceSec === undefined ? "full" : [600, 1200, 1800, 3600, 5400].includes(draft.maxSourceSec) ? String(draft.maxSourceSec) : "custom")
-  const [reviewFirst, setReviewFirst] = useState(draft?.reviewFirst ?? true)
+  const [maxSourceChoice, setMaxSourceChoice] = useState(() => {
+    const raw = draft?.maxSourceSec
+    if (isDemo) {
+      if (raw === null || raw === undefined || raw > 7200) return "7200"
+      return SOURCE_PRESET_SECS.includes(raw) ? String(raw) : "custom"
+    }
+    return raw === null || raw === undefined ? "full" : SOURCE_PRESET_SECS.includes(raw) ? String(raw) : "custom"
+  })
+  const [reviewFirstState, setReviewFirst] = useState(draft?.reviewFirst ?? true)
+  const reviewFirst = isDemo ? true : reviewFirstState
   const [previewId, setPreviewId] = useState<string | null>(draft?.previewId ?? null)
+  const [reviewJobId, setReviewJobId] = useState<string | null>(draft?.reviewJobId ?? null)
+  const [queuedMoments, setQueuedMoments] = useState<QueuedMoment<RangePayload>[]>([])
+  const [submittingMomentKeys, setSubmittingMomentKeys] = useState<string[]>([])
+  const autoDispatchingRef = useRef(false)
+  const resultsJobRef = useRef<HTMLDivElement>(null)
   const [previewExpired, setPreviewExpired] = useState(false)
   const [selectedCandidates, setSelectedCandidates] = useState<number[]>(draft?.selectedCandidates ?? [])
   const [selectedCueStart, setSelectedCueStart] = useState<number | null>(draft?.selectedCueStart ?? null)
@@ -112,49 +219,117 @@ function Dashboard() {
   const [previousBrief, setPreviousBrief] = useState<string | null>(null)
   const [enhanceError, setEnhanceError] = useState("")
   const [captionLanguage, setCaptionLanguage] = useState<CaptionLanguage>(draft?.captionLanguage ?? "auto")
-  const [transcriptSource, setTranscriptSource] = useState<TranscriptSource>(draft?.transcriptSource ?? DEFAULT_TRANSCRIPT_SOURCE)
+  const [transcriptSourceState, setTranscriptSource] = useState<TranscriptSource>(isDemo ? "youtube" : (draft?.transcriptSource ?? DEFAULT_TRANSCRIPT_SOURCE))
+  const transcriptSource: TranscriptSource = isDemo ? "youtube" : transcriptSourceState
   const [captionStyle, setCaptionStyle] = useState<CaptionStyle>(() => normalizeCaptionStyle(draft?.captionStyle))
   const [customHashtagsInput, setCustomHashtagsInput] = useState(() => draft?.customHashtags ?? "")
   const parsedCustomHashtags = parseCustomHashtags(customHashtagsInput)
   const [watermarkLayers, setWatermarkLayers] = useState<WatermarkLayer[]>([])
   const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null)
   const [watermarkError, setWatermarkError] = useState("")
+  const [sourceWatermark, setSourceWatermark] = useState<SourceWatermarkConfig | null>(() => normalizeSourceWatermark(draft?.sourceWatermark, { stripResolved: true }))
   const [outroId, setOutroId] = useState<string | null>(null)
-  const [monitorView, setMonitorView] = useState<"video" | "frame">("video")
+  const [stageView, setStageView] = useState<"layout" | "source" | "frame">("layout")
   const [showSafeZone, setShowSafeZone] = useState(false)
   const [showHookPreview, setShowHookPreview] = useState(false)
   const [hookPreviewText, setHookPreviewText] = useState("")
   const [error, setError] = useState("")
   /** True while a new job must not be started (see `blockingJob` below). Read inside submit handlers. */
   const generationLocked = useRef(false)
+  const initialDuration = isDemo ? Math.min(60, Math.max(15, draft?.duration ?? 45)) : (draft?.duration ?? 45)
+  const initialCustomMinutes = draft?.maxSourceSec && !SOURCE_PRESET_SECS.includes(draft.maxSourceSec)
+    ? String(Math.min(maxCustomMinutes, Math.max(1, Math.round(draft.maxSourceSec / 60))))
+    : "10"
   const form = useForm({
-    defaultValues: { url: draft?.url ?? "", clipCount: draft?.clipCount ?? 3, duration: draft?.duration ?? 45, customMinutes: draft?.maxSourceSec && ![600, 1200, 1800, 3600, 5400].includes(draft.maxSourceSec) ? String(draft.maxSourceSec / 60) : "10", ranges: draft?.ranges ?? [{ start: "", end: "" }] },
+    defaultValues: { url: draft?.url ?? "", clipCount: isDemo ? Math.min(3, draft?.clipCount ?? 3) : (draft?.clipCount ?? 3), duration: initialDuration, customMinutes: initialCustomMinutes, ranges: draft?.ranges ?? [{ start: "", end: "" }] },
     validators: { onSubmit: ({ value }) => {
-      if (!value.url.trim()) return t.urlRequired
-      if (!/^https?:\/\//i.test(value.url.trim())) return t.urlInvalid
+      const invalidSource = sourceError(value.url, mode === "auto" ? { requireGlobalPanels: !reviewFirst } : { ranges: value.ranges })
+      if (invalidSource) return invalidSource
       if (mode === "auto" && !reviewFirst && (!Number.isInteger(value.clipCount) || value.clipCount < 1 || value.clipCount > 10)) return t.clipCountInvalid
-      if (!Number.isInteger(value.duration) || value.duration < 15 || value.duration > 180) return t.durationInvalid
-      if (mode === "auto" && maxSourceChoice === "custom" && (!/^\d+$/.test(value.customMinutes) || Number(value.customMinutes) < 1 || Number(value.customMinutes) > 600)) return t.customMinutesInvalid
-      if (mode === "manual" && (!value.ranges.length || value.ranges.length > 10 || value.ranges.some(({ start, end }) => !start.trim() || !end.trim() || !Number.isFinite(Number(start)) || !Number.isFinite(Number(end)) || Number(start) < 0 || Number(end) <= Number(start)))) return t.rangesInvalid
+      if (!Number.isInteger(value.duration) || value.duration < 15 || value.duration > maxTargetDurationSec) return isDemo ? t.demoDurationHint : t.durationInvalid
+      if (mode === "auto" && maxSourceChoice === "custom" && (!/^\d+$/.test(value.customMinutes) || Number(value.customMinutes) < 1 || Number(value.customMinutes) > maxCustomMinutes)) return isDemo ? t.demoScanHint : t.customMinutesInvalid
+      if (sourceWatermark && sourceWatermark.format === "custom" && !sourceWatermark.text?.trim()) return t.sourceWatermarkCustomRequired
+      if (mode === "manual") {
+        const manualLimit = isDemo ? (demoRemainingClips ?? 3) : 10
+        if (isDemo && manualLimit <= 0) return t.demoClipsExhausted
+        if (!value.ranges.length || value.ranges.length > manualLimit || value.ranges.some(({ start, end }) => !start.trim() || !end.trim() || !Number.isFinite(Number(start)) || !Number.isFinite(Number(end)) || Number(start) < 0 || Number(end) <= Number(start))) return t.rangesInvalid
+      }
       return undefined
     } },
     onSubmit: ({ value }) => {
       if (generationLocked.current) return
       setError("")
+      const resolvedMaxSource = maxSourceChoice === "full"
+        ? (isDemo ? 7200 : null)
+        : maxSourceChoice === "custom"
+          ? Math.min(maxCustomMinutes, Number(value.customMinutes)) * 60
+          : Number(maxSourceChoice)
       if (mode === "auto" && reviewFirst) {
-        createPreview.mutate({ url: value.url.trim(), clipCount: REVIEW_MAX_SELECTABLE, targetDurationSec: value.duration, maxSourceSec: maxSourceChoice === "full" ? null : maxSourceChoice === "custom" ? Number(value.customMinutes) * 60 : Number(maxSourceChoice), transcriptSource, ...(description.trim() ? { description: description.trim() } : {}) })
+        createPreview.mutate({ ...sourceSettings, splitScreen: threePanel ? null : (splitScreen.enabled && splitScreen.clips.length ? splitScreen : null), url: value.url.trim(), clipCount: isDemo ? 3 : REVIEW_MAX_SELECTABLE, targetDurationSec: value.duration, maxSourceSec: resolvedMaxSource, transcriptSource, ...(description.trim() ? { description: description.trim() } : {}) })
         return
       }
-      const body: JobInput = { url: value.url.trim(), mode, reframe, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { ranges: value.ranges.map(({ start, end, title, reason, hookText }) => ({ start: Number(start), end: Number(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText ? { hookText } : {}) })) }) }
-      create.mutate(body)
+      const body: JobInput = { ...sourceSettings, url: value.url.trim(), mode, reframe, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, sourceWatermark: sourceWatermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { ranges: value.ranges.map(({ start, end, title, reason, hookText, splitTimeline, panelImages }) => ({ start: Number(start), end: Number(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText ? { hookText } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })) }) }
+      submitJobPayload(body)
     },
   })
   const formValues = useSyncExternalStore((onChange) => { const subscription = form.store.subscribe(onChange); return () => subscription.unsubscribe() }, () => form.state.values, () => form.state.values)
-  const maxSelectable = mode === "auto" && reviewFirst
+  const [debouncedSourceUrl, setDebouncedSourceUrl] = useState("")
+  const rawSourceUrl = primarySource.kind === "url" ? formValues.url.trim() : ""
+  useEffect(() => {
+    if (!rawSourceUrl || !/^https?:\/\//i.test(rawSourceUrl)) {
+      setDebouncedSourceUrl("")
+      return
+    }
+    const timer = window.setTimeout(() => setDebouncedSourceUrl(rawSourceUrl), 350)
+    return () => window.clearTimeout(timer)
+  }, [rawSourceUrl])
+  const sourceInfoQuery = useQuery({
+    queryKey: ["jobs", "source-info", debouncedSourceUrl],
+    queryFn: () => fetchSourceInfo(debouncedSourceUrl),
+    enabled: Boolean(sourceWatermark && sourceWatermark.format !== "custom" && debouncedSourceUrl),
+    staleTime: 5 * 60 * 1000,
+    retry: false,
+  })
+  const activeSourceInfo = debouncedSourceUrl && debouncedSourceUrl === rawSourceUrl ? sourceInfoQuery.data : undefined
+  const sourceWatermarkPreview = useMemo(() => {
+    if (!sourceWatermark) return { text: "", isPlaceholder: true, platform: null as SourceWatermarkPlatform | null }
+    return resolveSourceWatermarkPreviewText(sourceWatermark, activeSourceInfo, rawSourceUrl, {
+      channelUrl: t.sourceWatermarkPlaceholderUrl,
+      channelName: t.sourceWatermarkPlaceholderName,
+      custom: t.sourceWatermarkPlaceholderCustom,
+    })
+  }, [
+    sourceWatermark,
+    activeSourceInfo,
+    rawSourceUrl,
+    t.sourceWatermarkPlaceholderUrl,
+    t.sourceWatermarkPlaceholderName,
+    t.sourceWatermarkPlaceholderCustom,
+  ])
+  const sourceWatermarkRef = useRef<SourceWatermarkConfig | null>(null)
+  sourceWatermarkRef.current = prepareSourceWatermarkPayload(sourceWatermark, activeSourceInfo, rawSourceUrl)
+  const baseMaxSelectable = mode === "auto" && reviewFirst
     ? REVIEW_MAX_SELECTABLE
     : Number.isInteger(formValues.clipCount)
       ? Math.max(1, Math.min(10, formValues.clipCount))
       : 3
+  const reviewJob = useQuery({
+    queryKey: ["jobs", reviewJobId],
+    queryFn: () => api<JobSnapshot>(`/jobs/${reviewJobId}`),
+    enabled: !!reviewJobId,
+    refetchInterval: (query) => query.state.data && ["done", "failed", "cancelled"].includes(query.state.data.status) ? false : 3000,
+    retry: (failureCount, err) => {
+      if ((err as Error & { status?: number }).status === 404) return false
+      return failureCount < 3
+    },
+  })
+  const reviewJobData = reviewJob.data?.id === reviewJobId ? reviewJob.data : undefined
+  const reviewJobActiveClips = useMemo(
+    () => reviewJobData?.clips.filter((clip) => !clip.deletedAt) ?? [],
+    [reviewJobData],
+  )
+  const demoClipsAvailable = effectiveDemoClipsRemaining(demoRemainingClips, reviewJobData, queuedMoments.length)
+  const maxSelectable = isDemo ? Math.min(baseMaxSelectable, demoClipsAvailable ?? 3) : baseMaxSelectable
   const reviewRef = useRef<HTMLDivElement>(null)
   const preview = useQuery({
     queryKey: ["previews", previewId],
@@ -169,33 +344,56 @@ function Dashboard() {
   const firstReviewedStart = (preview.data?.candidates ?? []).reduce<number | null>((first, candidate) => first === null ? candidate.start : Math.min(first, candidate.start), null)
   const firstManualStart = formValues.ranges.map(({ start }) => Number(start)).find((start) => Number.isFinite(start) && start >= 0)
   const suggestedFrameSec = firstReviewedStart ?? (mode === "manual" ? firstManualStart : null) ?? FRAME_DEFAULT_SEC
-  const framePreview = useFramePreview({ url: formValues.url, aspectRatio, reframe, twoSpeakers, facecam }, suggestedFrameSec)
+  const framePreview = useFramePreview({ ...sourceSettings, splitScreen: splitScreen.enabled && !missingGlobalPanel ? splitScreen : null, url: formValues.url, aspectRatio, reframe, twoSpeakers, facecam }, suggestedFrameSec)
   const initializedPreview = useRef<string | null>(draft?.previewId ?? null)
-  const { from, job: selectedJobId } = useSearch({ from: "/" })
-  const source = useQuery({ queryKey: ["jobs", from], queryFn: () => api<JobSnapshot>(`/jobs/${from}`), enabled: !!from })
+  const { from, edit: editJobId, job: selectedJobId } = useSearch({ from: "/" })
+  const prefillJobId = editJobId ?? from
+  const prefillKey = prefillJobId ? `${editJobId ? "edit" : "from"}:${prefillJobId}` : null
+  const prefilledKeyRef = useRef<string | null>(null)
+  const source = useQuery({ queryKey: ["jobs", prefillJobId], queryFn: () => api<JobSnapshot>(`/jobs/${prefillJobId}`), enabled: !!prefillJobId })
   useEffect(() => {
+    if (!prefillKey) {
+      prefilledKeyRef.current = null
+      return
+    }
     const job = source.data
-    if (!job) return
-    form.setFieldValue("url", job.url)
+    if (!job || job.id !== prefillJobId || prefilledKeyRef.current === prefillKey) return
+    prefilledKeyRef.current = prefillKey
+    if (editJobId) {
+      if (job.mode !== "manual" && !isDemo) {
+        setReviewFirst(false)
+      }
+      if (typeof window !== "undefined") {
+        window.scrollTo({ top: 0, behavior: "smooth" })
+      }
+    }
+    setPrimary(job.primarySource??{kind:"url",url:job.url}); setSplit(job.splitScreen??defaultSplit); form.setFieldValue("url", job.url)
     setMode(job.mode === "manual" ? "manual" : "auto")
     setReframe(job.reframe)
     setAspectRatio(job.aspectRatio ?? "9:16")
     const sourceLimit = job.maxSourceSec ?? null
-    setMaxSourceChoice(sourceLimit === null ? "full" : [600, 1200, 1800, 3600, 5400].includes(sourceLimit) ? String(sourceLimit) : "custom")
-    form.setFieldValue("customMinutes", sourceLimit !== null && ![600, 1200, 1800, 3600, 5400].includes(sourceLimit) ? String(sourceLimit / 60) : "10")
+    if (isDemo) {
+      const clamped = sourceLimit === null || sourceLimit > 7200 ? 7200 : sourceLimit
+      setMaxSourceChoice(SOURCE_PRESET_SECS.includes(clamped) ? String(clamped) : "custom")
+      form.setFieldValue("customMinutes", !SOURCE_PRESET_SECS.includes(clamped) ? String(Math.min(120, Math.max(1, Math.round(clamped / 60)))) : "10")
+    } else {
+      setMaxSourceChoice(sourceLimit === null ? "full" : SOURCE_PRESET_SECS.includes(sourceLimit) ? String(sourceLimit) : "custom")
+      form.setFieldValue("customMinutes", sourceLimit !== null && !SOURCE_PRESET_SECS.includes(sourceLimit) ? String(sourceLimit / 60) : "10")
+    }
     setCaptions(job.captions)
+    setHookTemplate(parseHookTemplate(job.hookTemplate))
     setHookBanner(Boolean(job.hookBanner))
     setNormalizeAudio(job.normalizeAudio ?? true)
     setTwoSpeakers(job.aspectRatio === "9:16" && (job.twoSpeakers ?? false))
     setFacecam(job.aspectRatio === "9:16" && (job.facecam ?? false))
-    if (job.clipCount) form.setFieldValue("clipCount", job.clipCount)
-    if (job.targetDurationSec) form.setFieldValue("duration", job.targetDurationSec)
+    if (job.clipCount) form.setFieldValue("clipCount", isDemo ? Math.min(3, job.clipCount) : job.clipCount)
+    if (job.targetDurationSec) form.setFieldValue("duration", isDemo ? Math.min(60, Math.max(15, job.targetDurationSec)) : job.targetDurationSec)
     else form.setFieldValue("duration", 45)
     setDescription(job.description ?? "")
     setPreviousBrief(null)
     setEnhanceError("")
     setCaptionLanguage(isCaptionLanguage(job.captionLanguage) ? job.captionLanguage : "auto")
-    setTranscriptSource(isTranscriptSource(job.transcriptSource) ? job.transcriptSource : DEFAULT_TRANSCRIPT_SOURCE)
+    setTranscriptSource(isDemo ? "youtube" : (isTranscriptSource(job.transcriptSource) ? job.transcriptSource : DEFAULT_TRANSCRIPT_SOURCE))
     setCaptionStyle(job.captionStyle ? normalizeCaptionStyle(job.captionStyle) : { ...DEFAULT_CAPTION_STYLE })
     setCustomHashtagsInput(formatCustomHashtagsInput(job.customHashtags))
     watermarkPrefilled.current = true
@@ -211,10 +409,11 @@ function Dashboard() {
     )
     setWatermarkLayers(restoredWatermarks)
     setSelectedLayerId(restoredWatermarks[0]?.layerId ?? null)
+    setSourceWatermark(normalizeSourceWatermark(job.sourceWatermark, { stripResolved: true }))
     outroPrefilled.current = true
     setOutroId(job.outro?.outroId ?? null)
-    if (job.ranges?.length) form.setFieldValue("ranges", job.ranges.map(({ start, end, title, reason, hookText }) => ({ start: String(start), end: String(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText ? { hookText } : {}) })))
-  }, [source.data, form])
+    if (job.ranges?.length) form.setFieldValue("ranges", job.ranges.map(({ start, end, title, reason, hookText, splitTimeline, panelImages }) => ({ start: String(start), end: String(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText ? { hookText } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })))
+  }, [prefillKey, prefillJobId, editJobId, isDemo, source.data, form])
   const outroDefaults = useOutroDefault()
   const outros = useOutroLibrary()
   const chosenOutro = outros.data?.find((item) => item.id === outroId)
@@ -407,22 +606,170 @@ function Dashboard() {
       onError: () => setWatermarkError(t.watermarkSaveFailed),
     })
   }
+  const workspaceTemplates = useWorkspaceTemplates()
+  const [activeTemplateId, setActiveTemplateId] = useState<string | null>(null)
+  const defaultTemplateApplied = useRef(false)
+  const currentTemplateSettings = useMemo<WorkspaceTemplateSettings>(() => {
+    const parsedMaxSource =
+      maxSourceChoice === "full"
+        ? null
+        : maxSourceChoice === "custom"
+          ? (/^\d+$/.test(formValues.customMinutes) ? Number(formValues.customMinutes) * 60 : null)
+          : Number(maxSourceChoice)
+    return {
+      mode,
+      reviewFirst,
+      clipCount: Number.isFinite(formValues.clipCount) ? formValues.clipCount : 3,
+      targetDurationSec: Number.isFinite(formValues.duration) ? formValues.duration : 45,
+      maxSourceSec: parsedMaxSource,
+      aspectRatio,
+      reframe,
+      twoSpeakers,
+      facecam,
+      splitScreen: aspectRatio === "9:16" && (splitScreen.enabled || splitScreen.clips.length > 0) ? splitScreen : null,
+      captions,
+      captionStyle: captions ? captionStyle : null,
+      captionLanguage,
+      transcriptSource,
+      hookBanner,
+      hookTemplate,
+      normalizeAudio,
+      watermarks: appliedWatermarkLayers.map(({ layer }) => stripLayerId(layer)),
+      sourceWatermark: normalizeSourceWatermark(sourceWatermark, { stripResolved: true }),
+      outroId: chosenOutro?.id ?? null,
+      customHashtags: parsedCustomHashtags,
+      description,
+    }
+  }, [
+    mode,
+    reviewFirst,
+    formValues.clipCount,
+    formValues.duration,
+    formValues.customMinutes,
+    maxSourceChoice,
+    aspectRatio,
+    reframe,
+    twoSpeakers,
+    facecam,
+    splitScreen,
+    captions,
+    captionStyle,
+    captionLanguage,
+    transcriptSource,
+    hookBanner,
+    hookTemplate,
+    normalizeAudio,
+    appliedWatermarkLayers,
+    sourceWatermark,
+    chosenOutro?.id,
+    parsedCustomHashtags,
+    description,
+  ])
+  const applyWorkspaceTemplate = (template: WorkspaceTemplate, opts?: { silent?: boolean }) => {
+    const watermarkIds = watermarks.isSuccess ? new Set(watermarks.data.map((item) => item.id)) : undefined
+    const outroIds = outros.isSuccess ? new Set(outros.data.map((item) => item.id)) : undefined
+    const resolved = resolveTemplateForWorkspace(template.settings, {
+      isDemo,
+      maxTargetDurationSec,
+      maxCustomMinutes,
+      watermarkIds,
+      outroIds,
+    })
+    const next = resolved.settings
+    setMode(next.mode)
+    setReviewFirst(next.reviewFirst)
+    if (!next.reviewFirst) {
+      setPreviewId(null)
+      setReviewJobId(null)
+      setQueuedMoments([])
+      setSubmittingMomentKeys([])
+      setPreviewExpired(false)
+      initializedPreview.current = null
+      clearReviewDraft()
+    }
+    form.setFieldValue("clipCount", next.clipCount)
+    form.setFieldValue("duration", next.targetDurationSec)
+    setMaxSourceChoice(resolved.maxSourceChoice)
+    form.setFieldValue("customMinutes", resolved.customMinutes)
+    setAspectRatio(next.aspectRatio)
+    setReframe(next.reframe)
+    setTwoSpeakers(next.twoSpeakers)
+    setFacecam(next.facecam)
+    setSplit(resolved.splitScreen)
+    setCaptions(next.captions)
+    setCaptionStyle(next.captionStyle ? normalizeCaptionStyle(next.captionStyle) : { ...DEFAULT_CAPTION_STYLE })
+    setCaptionLanguage(next.captionLanguage)
+    setTranscriptSource(next.transcriptSource)
+    setHookBanner(next.hookBanner)
+    setHookTemplate(next.hookTemplate)
+    setNormalizeAudio(next.normalizeAudio)
+    watermarkPrefilled.current = true
+    const restoredLayers = next.watermarks.map((wm) => toWatermarkLayer(wm))
+    setWatermarkLayers(restoredLayers)
+    setSelectedLayerId(restoredLayers[0]?.layerId ?? null)
+    setSourceWatermark(normalizeSourceWatermark(next.sourceWatermark, { stripResolved: true }))
+    outroPrefilled.current = true
+    setOutroId(next.outroId)
+    setCustomHashtagsInput(formatCustomHashtagsInput(next.customHashtags))
+    setDescription(next.description)
+    setPreviousBrief(null)
+    setEnhanceError("")
+    setActiveTemplateId(template.id)
+    if (!opts?.silent) {
+      const skipped = resolved.skippedWatermarks + (resolved.skippedOutro ? 1 : 0)
+      if (skipped > 0) {
+        toast.success(
+          t.workspaceTemplateAppliedSkipped
+            .replace("{name}", template.name)
+            .replace("{skipped}", String(skipped)),
+        )
+      } else {
+        toast.success(t.workspaceTemplateApplied.replace("{name}", template.name))
+      }
+    }
+  }
+  useEffect(() => {
+    if (defaultTemplateApplied.current || from || editJobId || draft) return
+    if (!workspaceTemplates.isSuccess) return
+    if (watermarks.isPending || outros.isPending) return
+    defaultTemplateApplied.current = true
+    const defaultTpl = workspaceTemplates.data.find((item) => item.isDefault)
+    if (!defaultTpl) return
+    applyWorkspaceTemplate(defaultTpl, { silent: true })
+  }, [workspaceTemplates.isSuccess, workspaceTemplates.data, watermarks.isPending, outros.isPending, from, editJobId, draft])
   const jobs = useQuery({ queryKey: ["jobs"], queryFn: () => api<Job[]>("/jobs"), refetchInterval: 5000 })
   const selectedJob = useQuery({ queryKey: ["jobs", selectedJobId], queryFn: () => api<JobSnapshot>(`/jobs/${selectedJobId}`), enabled: !!selectedJobId, refetchInterval: (query) => query.state.data && ["done", "failed", "cancelled"].includes(query.state.data.status) ? false : 3000 })
   useEffect(() => {
     if (preview.error && (preview.error as Error & { status?: number }).status === 404) {
       setPreviewExpired(true)
       setPreviewId(null)
+      setReviewJobId(null)
+      setQueuedMoments([])
+      setSubmittingMomentKeys([])
     }
   }, [preview.error])
   useEffect(() => {
-    if (!reviewFirst) return
-    saveReviewDraft({
+    if (reviewJob.error && (reviewJob.error as Error & { status?: number }).status === 404) {
+      setReviewJobId(null)
+      setQueuedMoments([])
+    }
+  }, [reviewJob.error])
+  useEffect(() => {
+    if (reviewJobData?.status === "cancelled") {
+      setQueuedMoments((current) => (current.length ? [] : current))
+    }
+    if (isDemo && reviewJobData?.status === "done") {
+      void client.invalidateQueries({ queryKey: ["auth", "me"] })
+    }
+  }, [reviewJobData?.status, isDemo, client])
+  useEffect(() => {
+    if (!reviewFirst || editJobId) return
+    saveReviewDraft({ primarySource,splitScreen,
       url: formValues.url,
       mode,
       reframe,
       captions,
-      hookBanner,
+      hookBanner, hookTemplate,
       normalizeAudio,
       twoSpeakers,
       facecam,
@@ -434,52 +781,222 @@ function Dashboard() {
       captionLanguage,
       transcriptSource,
       captionStyle,
+      sourceWatermark,
       customHashtags: customHashtagsInput,
       ranges: formValues.ranges,
       reviewFirst,
       previewId,
+      reviewJobId,
       selectedCandidates,
       cueRanges,
       selectedCueStart,
       selectedCueEnd,
     })
-  }, [formValues.url, formValues.customMinutes, formValues.clipCount, formValues.duration, formValues.ranges, mode, reframe, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, maxSourceChoice, description, captionLanguage, transcriptSource, captionStyle, customHashtagsInput, reviewFirst, previewId, selectedCandidates, cueRanges, selectedCueStart, selectedCueEnd])
+  }, [hookTemplate,primarySource,splitScreen,formValues.url, formValues.customMinutes, formValues.clipCount, formValues.duration, formValues.ranges, mode, reframe, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, maxSourceChoice, description, captionLanguage, transcriptSource, captionStyle, sourceWatermark, customHashtagsInput, reviewFirst, previewId, reviewJobId, selectedCandidates, cueRanges, selectedCueStart, selectedCueEnd])
   const hasTerminalJob = jobs.data?.some((job) => ["done", "failed", "cancelled"].includes(job.status)) ?? false
   const activeJobs = jobs.data?.filter((job) => ["queued", "running"].includes(job.status)) ?? []
   const failedJobs = jobs.data?.filter((job) => job.status === "failed").slice(0, 2) ?? []
   useEffect(() => { if (hasTerminalJob) { void client.invalidateQueries({ queryKey: ["system", "llm-status"] }); void client.invalidateQueries({ queryKey: ["clips", "recent"] }) } }, [hasTerminalJob, client])
   const createPreview = useMutation({
-    mutationFn: (body: { url: string; description?: string; clipCount?: number; targetDurationSec?: number; maxSourceSec?: number | null; transcriptSource?: TranscriptSource }) => api<{ id: string }>("/previews", { method: "POST", body: JSON.stringify(body) }),
-    onSuccess: ({ id }) => { setPreviewExpired(false); setSelectedCandidates([]); setCueRanges([]); setSelectedCueStart(null); setSelectedCueEnd(null); initializedPreview.current = null; setPreviewId(id) },
-    onError: () => { setPreviewId(null); setError(t.apiError) },
+    mutationFn: (body: import("@/lib/api").SourceSettings & { url: string; description?: string; clipCount?: number; targetDurationSec?: number; maxSourceSec?: number | null; transcriptSource?: TranscriptSource }) => api<{ id: string }>("/previews", { method: "POST", body: JSON.stringify(body) }),
+    onSuccess: ({ id }) => {
+      setPreviewExpired(false)
+      setReviewJobId(null)
+      setQueuedMoments([])
+      setSubmittingMomentKeys([])
+      setSelectedCandidates([])
+      setCueRanges([])
+      setSelectedCueStart(null)
+      setSelectedCueEnd(null)
+      initializedPreview.current = null
+      setPreviewId(id)
+      void client.invalidateQueries({ queryKey: ["auth", "me"] })
+    },
+    onError: (e: Error) => {
+      const err = e as Partial<ApiError>
+      setPreviewId(null)
+      setError(err.serverMessage || t.apiError)
+    },
   })
+  const [pendingEditBody, setPendingEditBody] = useState<JobInput | null>(null)
+  const isEditing = !!editJobId
+  const editingJob = editJobId
+    ? (source.data?.id === editJobId ? source.data : (selectedJob.data?.id === editJobId ? selectedJob.data : undefined))
+    : undefined
+  const editingActiveClipsCount = useMemo(
+    () => editingJob?.clips.filter((clip) => !clip.deletedAt).length ?? 0,
+    [editingJob],
+  )
+  const updateJob = useMutation({
+    mutationFn: ({ id, body, existingClips }: { id: string; body: JobInput; existingClips: "replace" | "keep" }) =>
+      api<JobSnapshot>(`/jobs/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ ...body, existingClips }),
+      }),
+    onSuccess: (updated) => {
+      clearReviewDraft()
+      setPendingEditBody(null)
+      client.setQueryData(["jobs", updated.id], updated)
+      void client.invalidateQueries({ queryKey: ["jobs"] })
+      void client.invalidateQueries({ queryKey: ["jobs", updated.id] })
+      void client.invalidateQueries({ queryKey: ["clips", "recent"] })
+      void client.invalidateQueries({ queryKey: ["auth", "me"] })
+      void client.invalidateQueries({ queryKey: briefHistoryKey })
+      toast.success(t.jobUpdated)
+      void navigate({ to: "/", search: { job: updated.id } })
+    },
+    onError: (e: Error) => {
+      const err = e as Partial<ApiError>
+      setPendingEditBody(null)
+      setError(err.status === 401 ? t.error : (err.serverMessage || t.apiError))
+    },
+  })
+  const submitJobPayload = (body: JobInput) => {
+    if (editJobId) {
+      if (editingActiveClipsCount > 0) {
+        setPendingEditBody(body)
+        return
+      }
+      updateJob.mutate({ id: editJobId, body, existingClips: "replace" })
+      return
+    }
+    create.mutate(body)
+  }
   const create = useMutation({
     mutationFn: (body: JobInput) => api<Job>("/jobs", { method: "POST", body: JSON.stringify(body) }),
     onSuccess: (job) => {
       clearReviewDraft()
       void client.invalidateQueries({ queryKey: ["jobs"] })
+      void client.invalidateQueries({ queryKey: ["auth", "me"] })
       void client.invalidateQueries({ queryKey: briefHistoryKey })
       void navigate({ to: "/", search: (previous) => ({ ...previous, job: job.id }) })
     },
-    onError: (e: Error) => setError((e as Error & { status?: number }).status === 401 ? t.error : t.apiError),
+    onError: (e: Error) => {
+      const err = e as Partial<ApiError>
+      setError(err.status === 401 ? t.error : (err.serverMessage || t.apiError))
+    },
   })
-  const updateRange = (index: number, field: keyof ClipRange, value: string) => form.setFieldValue("ranges", formValues.ranges.map((item, i) => i === index ? { start: item.start, end: item.end, [field]: value } : item))
+  const buildManualJobInput = (ranges: RangePayload[]): JobInput => ({
+    ...sourceSettings,
+    url: formValues.url.trim(),
+    mode: "manual",
+    ranges,
+    clipCount: ranges.length,
+    targetDurationSec: formValues.duration,
+    reframe,
+    captions,
+    hookBanner,
+    normalizeAudio,
+    twoSpeakers,
+    facecam,
+    aspectRatio,
+    captionLanguage,
+    transcriptSource,
+    captionStyle: captions ? captionStyle : null,
+    customHashtags: parsedCustomHashtags,
+    watermark: watermarkRef.current,
+    sourceWatermark: sourceWatermarkRef.current,
+    outro: outroRef.current,
+    ...(description.trim() ? { description: description.trim() } : {}),
+  })
+  const appendOrCreateReviewJob = useMutation({
+    mutationFn: async ({
+      ranges,
+      targetJobId,
+    }: {
+      ranges: RangePayload[]
+      keys: string[]
+      targetJobId: string | null
+    }) => {
+      const body = buildManualJobInput(ranges)
+      if (body.sourceWatermark?.format === "custom" && !body.sourceWatermark.text?.trim()) {
+        throw new Error(t.sourceWatermarkCustomRequired)
+      }
+      if (targetJobId) {
+        try {
+          const updated = await api<JobSnapshot>(`/jobs/${targetJobId}`, {
+            method: "PATCH",
+            body: JSON.stringify({ ...body, existingClips: "keep" }),
+          })
+          return { job: updated, appended: true as const }
+        } catch (e) {
+          const err = e as Partial<ApiError>
+          if (err.status !== 404) throw e
+        }
+      }
+      const created = await api<Job>("/jobs", {
+        method: "POST",
+        body: JSON.stringify(body),
+      })
+      return { job: created, appended: false as const }
+    },
+    onMutate: ({ keys }) => {
+      setSubmittingMomentKeys((current) => Array.from(new Set([...current, ...keys])))
+    },
+    onSuccess: ({ job, appended }) => {
+      setReviewJobId(job.id)
+      if (appended) {
+        client.setQueryData(["jobs", job.id], job)
+      }
+      void client.invalidateQueries({ queryKey: ["jobs"] })
+      void client.invalidateQueries({ queryKey: ["jobs", job.id] })
+      void client.invalidateQueries({ queryKey: ["clips", "recent"] })
+      void client.invalidateQueries({ queryKey: ["auth", "me"] })
+      void client.invalidateQueries({ queryKey: briefHistoryKey })
+      if (appended) {
+        toast.success(t.momentAppendedToast)
+      }
+      void navigate({
+        to: "/",
+        search: (previous) => ({ ...previous, job: job.id }),
+        resetScroll: false,
+      })
+    },
+    onError: (e: Error, variables) => {
+      const err = e as Partial<ApiError>
+      if (!variables.targetJobId) {
+        setQueuedMoments([])
+      }
+      const message = err.status === 401 ? t.error : (err.serverMessage || t.apiError)
+      setError(message)
+      toast.error(message)
+    },
+    onSettled: (_data, _error, variables) => {
+      autoDispatchingRef.current = false
+      const keySet = new Set(variables.keys)
+      setSubmittingMomentKeys((current) => current.filter((key) => !keySet.has(key)))
+    },
+  })
+  const updateRange = (index: number, field: keyof ClipRange, value: string) => form.setFieldValue("ranges", formValues.ranges.map((item, i) => i === index ? { ...item, [field]: value } : item))
   const changeAspectRatio = (value: string) => {
     const next = value as Job["aspectRatio"]
     setAspectRatio(next)
-    if (next !== "9:16") { setTwoSpeakers(false); setFacecam(false) }
+    if (next !== "9:16") { setSplit(v=>({...v,enabled:false})); setTwoSpeakers(false); setFacecam(false) }
   }
-  const selectedMaxSourceSec = () => maxSourceChoice === "full" ? null : maxSourceChoice === "custom" ? Number(formValues.customMinutes) * 60 : Number(maxSourceChoice)
-  const validCustomMinutes = maxSourceChoice !== "custom" || (/^\d+$/.test(formValues.customMinutes) && Number(formValues.customMinutes) >= 1 && Number(formValues.customMinutes) <= 600)
+  const selectedMaxSourceSec = () => maxSourceChoice === "full" ? (isDemo ? 7200 : null) : maxSourceChoice === "custom" ? Math.min(maxCustomMinutes, Number(formValues.customMinutes)) * 60 : Number(maxSourceChoice)
+  const validCustomMinutes = maxSourceChoice !== "custom" || (/^\d+$/.test(formValues.customMinutes) && Number(formValues.customMinutes) >= 1 && Number(formValues.customMinutes) <= maxCustomMinutes)
   const renderSelected = (selectedRanges: RangePayload[]) => {
     if (generationLocked.current) return
+    setError("")
+    if (isDemo && maxSelectable <= 0) {
+      setError(t.demoClipsExhausted)
+      return
+    }
     if (!selectedRanges.length || selectedRanges.length > maxSelectable || selectedRanges.some(({ start, end }) => !Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start)) {
       setError(selectedRanges.length > maxSelectable ? t.selectedMomentsOverLimit.replace("{max}", String(maxSelectable)) : t.rangesInvalid)
       return
     }
-    if (!formValues.url.trim()) { setError(t.urlRequired); return }
-    if (!Number.isInteger(formValues.duration) || formValues.duration < 15 || formValues.duration > 180) { setError(t.durationInvalid); return }
-    create.mutate({ url: formValues.url.trim(), mode: "manual", ranges: selectedRanges, clipCount: selectedRanges.length, targetDurationSec: formValues.duration, reframe, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, watermark: watermarkRef.current, outro: outroRef.current, ...(description.trim() ? { description: description.trim() } : {}) })
+    const invalidSource = sourceError(formValues.url, { ranges: selectedRanges }); if (invalidSource) { setError(invalidSource); return }
+    if (!Number.isInteger(formValues.duration) || formValues.duration < 15 || formValues.duration > maxTargetDurationSec) { setError(isDemo ? t.demoDurationHint : t.durationInvalid); return }
+    if (editJobId) {
+      submitJobPayload(buildManualJobInput(selectedRanges))
+      return
+    }
+    appendOrCreateReviewJob.mutate({
+      ranges: selectedRanges,
+      keys: selectedRanges.map((range) => momentKey(range.start, range.end)),
+      targetJobId: reviewJobId,
+    })
   }
   useEffect(() => {
     if (preview.data?.status === "done" && initializedPreview.current !== preview.data.id) {
@@ -499,15 +1016,125 @@ function Dashboard() {
     })
   }
 
-  // Blocking rule: no new job while the selected job OR any of this user's jobs is queued/running,
-  // and never while a create/preview request is in flight. Selected-job data polls faster (3s), so prefer it for the hint.
+  // Blocking rule: no new job while another job is queued/running,
+  // and never while a create/update/preview request is in flight. When editing a running job,
+  // that job itself does not block saving (PATCH stops it and restarts under the same Job ID).
   const isActive = (job?: { status: Job["status"] } | null) => !!job && (job.status === "queued" || job.status === "running")
-  const blockingJob = isActive(selectedJob.data) ? selectedJob.data : activeJobs[0]
-  const submitting = create.isPending || createPreview.isPending
-  const locked = submitting || !!blockingJob
+  const otherActiveJobs = activeJobs.filter((job) => job.id !== editJobId)
+  const blockingJob = isActive(selectedJob.data) && selectedJob.data?.id !== editJobId ? selectedJob.data : otherActiveJobs[0]
+  const reviewJobIsActive = isActive(reviewJobData) || (!!reviewJobId && activeJobs.some((job) => job.id === reviewJobId))
+  const unrelatedActiveJob =
+    activeJobs.find((job) => job.id !== reviewJobId) ??
+    (isActive(selectedJob.data) && selectedJob.data?.id !== reviewJobId ? selectedJob.data : undefined)
+  const editLoading = isEditing && !editingJob
+  const submitting = create.isPending || updateJob.isPending || createPreview.isPending || appendOrCreateReviewJob.isPending
+  const missingPanel = threePanel && (mode === "auto" ? !reviewFirst && missingGlobalPanel : !hasCompleteThreePanelImages(splitScreen, formValues.ranges))
+  const needsBroll = missingPanel || (splitScreen.enabled && !threePanel && !splitScreen.clips.length && !(reviewFirst && mode === "auto"))
+  const locked = needsBroll || submitting || editLoading || !!blockingJob
   generationLocked.current = locked
+  const activeJobMomentKeys = useMemo(() => activeRunMomentKeys(reviewJobData), [reviewJobData])
+  const failedJobMomentKeys = useMemo(() => failedRunMomentKeys(reviewJobData), [reviewJobData])
+  const submittingMomentKeySet = useMemo(() => new Set(submittingMomentKeys), [submittingMomentKeys])
+  const queuedMomentKeys = useMemo(() => queuedMoments.map((item) => item.key), [queuedMoments])
+  const getMomentState = (moment: { start: number; end: number }) =>
+    resolveMomentState({
+      moment,
+      clips: reviewJobActiveClips,
+      activeJobKeys: activeJobMomentKeys,
+      failedJobKeys: failedJobMomentKeys,
+      submittingKeys: submittingMomentKeySet,
+      queuedKeys: queuedMomentKeys,
+    })
+  const canGenerateSingle =
+    !isEditing &&
+    !createPreview.isPending &&
+    !unrelatedActiveJob &&
+    (!isDemo || (demoClipsAvailable ?? 0) > 0)
+  const reportMomentError = (message: string) => {
+    setError(message)
+    toast.error(message)
+  }
+  const renderMoment = (range: RangePayload) => {
+    if (isEditing || createPreview.isPending || unrelatedActiveJob) return
+    setError("")
+    if (isDemo && (demoClipsAvailable ?? 0) <= 0) {
+      reportMomentError(t.demoClipsExhausted)
+      return
+    }
+    if (!Number.isFinite(range.start) || !Number.isFinite(range.end) || range.start < 0 || range.end <= range.start) {
+      reportMomentError(t.rangesInvalid)
+      return
+    }
+    const invalidSource = sourceError(formValues.url, { ranges: [range] })
+    if (invalidSource) {
+      reportMomentError(invalidSource)
+      return
+    }
+    if (!Number.isInteger(formValues.duration) || formValues.duration < 15 || formValues.duration > maxTargetDurationSec) {
+      reportMomentError(isDemo ? t.demoDurationHint : t.durationInvalid)
+      return
+    }
+    const key = momentKey(range.start, range.end)
+    if (submittingMomentKeySet.has(key) || activeJobMomentKeys.has(key)) return
+
+    if (reviewJobIsActive || appendOrCreateReviewJob.isPending) {
+      const existingIndex = queuedMoments.findIndex((item) => item.key === key)
+      const position = existingIndex === -1 ? queuedMoments.length + 1 : existingIndex + 1
+      setQueuedMoments((current) => enqueueMoment(current, { key, range }))
+      toast.info(t.momentQueuedToast.replace("{position}", String(position)))
+      return
+    }
+
+    appendOrCreateReviewJob.mutate({
+      ranges: [range],
+      keys: [key],
+      targetJobId: reviewJobId,
+    })
+  }
+  useEffect(() => {
+    if (
+      !reviewJobId ||
+      !reviewJobData ||
+      reviewJobData.status !== "done" ||
+      queuedMoments.length === 0 ||
+      appendOrCreateReviewJob.isPending ||
+      autoDispatchingRef.current ||
+      unrelatedActiveJob ||
+      isEditing
+    ) {
+      return
+    }
+    const [next, ...rest] = queuedMoments
+    if (!next) return
+    autoDispatchingRef.current = true
+    setQueuedMoments(rest)
+    appendOrCreateReviewJob.mutate({
+      ranges: [next.range],
+      keys: [next.key],
+      targetJobId: reviewJobId,
+    })
+  }, [reviewJobId, reviewJobData, queuedMoments, appendOrCreateReviewJob.isPending, appendOrCreateReviewJob.mutate, unrelatedActiveJob, isEditing])
+  const handleViewResults = () => {
+    if (reviewJobId && selectedJobId !== reviewJobId) {
+      void navigate({
+        to: "/",
+        search: (previous) => ({ ...previous, job: reviewJobId }),
+        resetScroll: false,
+      })
+    }
+    resultsJobRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" })
+  }
   const blockingProgress = Math.max(0, Math.min(100, Math.round(blockingJob?.progress ?? 0)))
   const blockingHint = blockingJob ? blockingJob.status === "queued" ? t.jobQueuedHint : t.jobRunningHint.replace("{stage}", blockingJob.stage ? t.stages[blockingJob.stage] : t.status.running).replace("{progress}", String(blockingProgress)) : ""
+  const singleDisabledReason = !canGenerateSingle
+    ? unrelatedActiveJob
+      ? blockingHint || t.jobQueuedHint
+      : isDemo && (demoClipsAvailable ?? 0) <= 0
+        ? t.demoClipsExhausted
+        : editJobId
+          ? t.editingJobBanner.replace("{id}", editJobId.slice(0, 8))
+          : undefined
+    : undefined
   const frameErrorMessages: Record<FrameErrorKind, string> = {
     busy: t.frameBusy,
     invalid: t.frameInvalid,
@@ -519,7 +1146,11 @@ function Dashboard() {
   const activeFrame = framePreview.frame
   const embed = getVideoEmbed(formValues.url)
   useEffect(() => {
-    setMonitorView(activeFrame ? "frame" : "video")
+    if (activeFrame) {
+      setStageView("frame")
+    } else {
+      setStageView((current) => (current === "frame" ? "layout" : current))
+    }
   }, [activeFrame?.id ?? null])
   useEffect(() => {
     if (!hookBanner) setShowHookPreview(false)
@@ -541,6 +1172,31 @@ function Dashboard() {
   }, [mode, formValues.ranges, previewId, preview.data?.candidates, selectedCandidates, t.hookPreviewSample])
   const effectiveHookPreviewText = hookPreviewText.trim() || derivedHookSample
   const retryJob = useMutation({ mutationFn: () => api<JobSnapshot>(`/jobs/${selectedJobId}/retry`, { method: "POST" }), onSuccess: (next) => { void client.invalidateQueries({ queryKey: ["jobs"] }); void navigate({ to: "/", search: (previous) => ({ ...previous, job: next.id }) }) } })
+  const stopResultJob = useMutation({
+    mutationFn: (id: string) => api<JobSnapshot>(`/jobs/${id}/cancel`, { method: "POST" }),
+    onSuccess: (updated) => {
+      if (updated.id === reviewJobId) {
+        setQueuedMoments([])
+      }
+      client.setQueryData(["jobs", updated.id], updated)
+      void client.invalidateQueries({ queryKey: ["jobs", updated.id] })
+      void client.invalidateQueries({ queryKey: ["jobs"] })
+      void client.invalidateQueries({ queryKey: ["clips", "recent"] })
+      const savedCount = updated.clips.filter((clip) => !clip.deletedAt).length
+      if (updated.status === "done") {
+        toast.success(t.jobFinishedEarly.replace("{count}", String(savedCount)))
+      } else {
+        toast.success(t.jobCancelled)
+      }
+    },
+    onError: () => toast.error(t.jobStopFailed),
+  })
+  const cancellingJobId = stopResultJob.isPending ? stopResultJob.variables : null
+  const blockingActiveClipsCount = blockingJob
+    ? "clips" in blockingJob
+      ? blockingJob.clips.filter((clip) => !clip.deletedAt).length
+      : blockingJob.clipsCount
+    : 0
   const enhanceBrief = useMutation({
     mutationFn: (brief: string) => api<{ brief: string }>("/briefs/expand", { method: "POST", body: JSON.stringify({ brief }) }),
     onSuccess: (result) => { setPreviousBrief(description); setDescription(result.brief); setEnhanceError("") },
@@ -559,68 +1215,362 @@ function Dashboard() {
     { key: "black" as const, hex: "#000000" },
     { key: "white" as const, hex: "#FFFFFF" },
   ]
-  const editingPreview = (monitorView === "frame" && activeFrame) || appliedWatermarkLayers.length > 0
-  const monitorAspectClass = !editingPreview || aspectRatio === "16:9"
-    ? "aspect-video"
-    : aspectRatio === "9:16"
-      ? "aspect-[4/5] min-h-[340px] sm:aspect-video sm:min-h-0"
-      : "aspect-square sm:aspect-video"
+  const sourcePickerRef = useRef<HTMLDivElement>(null)
+  const focusSourcePicker = () => {
+    const el = sourcePickerRef.current
+    if (!el) return
+    el.scrollIntoView({ behavior: "smooth", block: "nearest" })
+    el.querySelector<HTMLElement>("input, button")?.focus()
+  }
+  const selectWorkspaceLayout = (choice: WorkspaceLayoutChoice) => {
+    switch (choice.kind) {
+      case "aspect":
+        changeAspectRatio(choice.aspectRatio)
+        return
+      case "reframe":
+        setSplit((v) => (v.enabled ? { ...v, enabled: false } : v))
+        setTwoSpeakers(false)
+        setFacecam(false)
+        setReframe(choice.reframe)
+        return
+      case "two_speakers":
+        setSplit((v) => (v.enabled ? { ...v, enabled: false } : v))
+        setFacecam(false)
+        setTwoSpeakers(true)
+        return
+      case "facecam":
+        setSplit((v) => (v.enabled ? { ...v, enabled: false } : v))
+        setTwoSpeakers(false)
+        setFacecam(true)
+        return
+      case "two_panel":
+        setTwoSpeakers(false)
+        setFacecam(false)
+        setSplit((v) =>
+          v.layout === "three_panel"
+            ? { ...defaultSplit, enabled: true }
+            : { ...v, enabled: true, layout: undefined },
+        )
+        return
+      case "three_panel":
+        setTwoSpeakers(false)
+        setFacecam(false)
+        setSplit((v) =>
+          v.layout === "three_panel"
+            ? { ...v, enabled: true }
+            : {
+                ...defaultSplit,
+                enabled: true,
+                layout: "three_panel",
+                primaryFit: "cover",
+                secondaryFit: "cover",
+                topFit: "cover",
+                bottomFit: "cover",
+              },
+        )
+        return
+    }
+  }
+  const workspaceLayout = useMemo(
+    () => resolveWorkspaceLayout({ aspectRatio, reframe, twoSpeakers, facecam, splitScreen }),
+    [aspectRatio, reframe, twoSpeakers, facecam, splitScreen],
+  )
+  const workspaceLayoutLabel = useWorkspaceLayoutLabel(workspaceLayout)
+  const hasSource =
+    primarySource.kind === "url"
+      ? Boolean(formValues.url.trim())
+      : primarySource.kind === "upload"
+        ? Boolean(primarySource.mediaId)
+        : Boolean(primarySource.clipId)
+  const startReviewScan = () => {
+    if (generationLocked.current) return
+    setError("")
+    const invalidSource = sourceError(formValues.url)
+    if (invalidSource) { setError(invalidSource); return }
+    if (!Number.isInteger(formValues.duration) || formValues.duration < 15 || formValues.duration > maxTargetDurationSec) { setError(isDemo ? t.demoDurationHint : t.durationInvalid); return }
+    if (!validCustomMinutes) { setError(isDemo ? t.demoScanHint : t.customMinutesInvalid); return }
+    createPreview.mutate({
+      ...sourceSettings,
+      splitScreen: threePanel ? null : (splitScreen.enabled && splitScreen.clips.length ? splitScreen : null),
+      url: formValues.url.trim(),
+      clipCount: isDemo ? 3 : REVIEW_MAX_SELECTABLE,
+      targetDurationSec: formValues.duration,
+      maxSourceSec: selectedMaxSourceSec(),
+      transcriptSource,
+      ...(description.trim() ? { description: description.trim() } : {}),
+    })
+  }
+  const outputWellHeightClass =
+    aspectRatio === "9:16"
+      ? "h-[380px] shrink-0 sm:h-[420px] lg:h-auto lg:min-h-0 lg:flex-1"
+      : aspectRatio === "1:1"
+        ? "h-[300px] shrink-0 sm:h-[340px] lg:h-auto lg:min-h-0 lg:flex-1"
+        : "h-[240px] shrink-0 sm:h-[280px] lg:h-auto lg:min-h-0 lg:flex-1"
+  const reviewSelectedTotal = selectedCandidates.length + cueRanges.length
 
   return <WorkspaceShell user={user}>
     <DesktopToolsBanner />
-    <div className="grid min-w-0 grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(360px,400px)] lg:grid-rows-[minmax(560px,calc(100vh-120px))_auto]">
+    <FirstClipGuide key={user.id} account={user.id} />
+    <div
+      data-testid="workspace-three-panel"
+      className="grid min-w-0 grid-cols-1 items-start gap-3 lg:grid-cols-[minmax(250px,300px)_minmax(280px,1fr)_minmax(280px,330px)] lg:grid-rows-[minmax(580px,calc(100vh-92px))_auto] xl:gap-3.5 xl:grid-cols-[minmax(280px,330px)_minmax(340px,1fr)_minmax(310px,360px)] 2xl:grid-cols-[minmax(310px,370px)_minmax(400px,1fr)_minmax(340px,390px)]"
+    >
     <form noValidate onSubmit={submit} className="contents">
-      <section className="flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-sm lg:col-start-1 lg:row-start-1 lg:h-full" aria-label={t.sourceMonitor}>
-        <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-border px-4 py-1.5 text-sm text-muted-foreground sm:py-0">
-          <span className="min-w-0 flex-[1_1_100%] truncate sm:flex-[1_1_8rem]">{formValues.url.trim() ? sourceLabel(formValues.url.trim()) : t.noSource}</span>
-          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5 sm:gap-2">
-            {hookBanner && (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    variant={showHookPreview ? "secondary" : "outline"}
-                    size="sm"
-                    aria-pressed={showHookPreview}
-                    onClick={() => setShowHookPreview((value) => !value)}
-                    className={`min-h-9 gap-1.5 px-2 text-xs sm:min-h-8 sm:px-2.5 ${showHookPreview ? "border-amber-400/50 bg-amber-500/12 text-amber-700 hover:bg-amber-500/18 dark:text-amber-300" : ""}`}
-                  >
-                    <PanelTop aria-hidden="true" className="hidden size-3.5 sm:block" />
-                    {t.hookPreviewButton}
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="bottom">{t.hookPreviewTooltip}</TooltipContent>
-              </Tooltip>
-            )}
-            {aspectRatio === "9:16" && (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    variant={showSafeZone ? "secondary" : "outline"}
-                    size="sm"
-                    aria-pressed={showSafeZone}
-                    onClick={() => setShowSafeZone((value) => !value)}
-                    className={`min-h-9 gap-1.5 px-2 text-xs sm:min-h-8 sm:px-2.5 ${showSafeZone ? "border-rose-400/50 bg-rose-500/12 text-rose-600 hover:bg-rose-500/18 dark:text-rose-300" : ""}`}
-                  >
-                    <Scan aria-hidden="true" className="hidden size-3.5 sm:block" />
-                    {t.safeZone}
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="bottom">{t.safeZoneTooltip}</TooltipContent>
-              </Tooltip>
-            )}
-            {activeFrame && <ToggleGroup type="single" aria-label={t.frameViewLabel} size="sm" value={monitorView} onValueChange={(value) => { if (value) setMonitorView(value as "video" | "frame") }} className="shrink-0 gap-0.5 rounded-md border border-border bg-secondary/40 p-0.5 sm:gap-2">
-              <ToggleGroupItem value="video" className="min-h-9 gap-1.5 px-2 text-xs sm:min-h-8 sm:px-2.5 data-[state=on]:bg-card data-[state=on]:text-foreground data-[state=on]:shadow-xs"><Play aria-hidden="true" className="hidden size-3.5 sm:block"/>{t.frameViewVideo}</ToggleGroupItem>
-              <ToggleGroupItem value="frame" className="min-h-9 gap-1.5 px-2 text-xs sm:min-h-8 sm:px-2.5 data-[state=on]:bg-card data-[state=on]:text-foreground data-[state=on]:shadow-xs"><ImageIcon aria-hidden="true" className="hidden size-3.5 sm:block"/>{t.frameViewFrame}</ToggleGroupItem>
-            </ToggleGroup>}
-          </div>
+      <section
+        data-testid="panel-review-moments"
+        aria-labelledby="review-heading"
+        className="order-2 relative flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-sm lg:order-none lg:col-start-1 lg:row-start-1 lg:h-full"
+      >
+        <div className="flex min-h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-2">
+          <h2 id="review-heading" className="truncate font-display text-base font-medium">
+            {mode === "manual" ? t.manualMomentsPanel : t.reviewMomentsPanel}
+          </h2>
+          {mode === "manual" ? (
+            <Badge variant="secondary" className="shrink-0 rounded-full font-mono text-[10px] font-normal tabular-nums">
+              {formValues.ranges.length}/10
+            </Badge>
+          ) : reviewFirst && preview.data?.status === "done" ? (
+            <Badge variant="secondary" className="shrink-0 rounded-full font-mono text-[10px] font-normal tabular-nums">
+              {reviewSelectedTotal}/{maxSelectable}
+            </Badge>
+          ) : null}
         </div>
-        <div className="shrink-0 border-b border-border bg-secondary/20 px-4 py-2">
+        {mode === "auto" && reviewFirst ? (
+          <ReviewPanel
+            attachImage={(id, mediaId, label) => setSplit((current) => attachReviewImage(current, id, mediaId, label))}
+            onUpsertClip={(clip) => setSplit((current) => upsertReviewClip(current, clip))}
+            onRemoveClip={(clipId) => setSplit((current) => removeReviewClip(current, clipId))}
+            key={previewId}
+            splitScreen={splitScreen}
+            preview={preview.data}
+            loading={createPreview.isPending || (!!previewId && preview.isPending) || preview.data?.status === "queued" || preview.data?.status === "running"}
+            error={previewExpired ? t.previewExpired : createPreview.isError || preview.isError || preview.data?.status === "failed" ? preview.data?.error || t.previewFailed : ""}
+            t={t}
+            maxSelectable={maxSelectable}
+            selectedCandidates={selectedCandidates}
+            setSelectedCandidates={setSelectedCandidates}
+            selectedCueStart={selectedCueStart}
+            setSelectedCueStart={setSelectedCueStart}
+            selectedCueEnd={selectedCueEnd}
+            setSelectedCueEnd={setSelectedCueEnd}
+            cueRanges={cueRanges}
+            setCueRanges={setCueRanges}
+            createPending={locked}
+            renderSelected={renderSelected}
+            renderMoment={renderMoment}
+            getMomentState={getMomentState}
+            onRemoveQueuedMoment={(key) => setQueuedMoments((current) => removeQueuedMoment(current, key))}
+            onClearQueue={() => setQueuedMoments([])}
+            canGenerateSingle={canGenerateSingle}
+            singleDisabledReason={singleDisabledReason}
+            queuedCount={queuedMoments.length}
+            sessionClipsCount={reviewJobActiveClips.length}
+            sessionJobId={reviewJobId}
+            sessionJobActive={reviewJobIsActive || appendOrCreateReviewJob.isPending}
+            onCancelSessionJob={reviewJobId ? () => stopResultJob.mutate(reviewJobId) : undefined}
+            cancelSessionPending={!!reviewJobId && cancellingJobId === reviewJobId}
+            onViewResults={handleViewResults}
+            retry={startReviewScan}
+            reviewRef={reviewRef}
+            hasSource={hasSource}
+            onStartReview={startReviewScan}
+            onFocusSource={focusSourcePicker}
+            startReviewPending={createPreview.isPending}
+            startReviewDisabled={locked}
+          />
+        ) : mode === "auto" ? (
+          <div className="relative flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-4 py-8 text-center">
+            <span
+              aria-hidden="true"
+              className="mb-3 grid size-10 place-items-center rounded-xl border border-border bg-secondary/50 text-muted-foreground"
+            >
+              <Sparkles className="size-5" />
+            </span>
+            <p className="text-sm font-medium text-foreground">{t.autoDirectTitle}</p>
+            <p className="mt-1.5 max-w-[260px] text-xs leading-relaxed text-muted-foreground">
+              {t.autoDirectHint}
+            </p>
+            {!isDemo && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                data-testid="enable-review-first-btn"
+                className="mt-4 gap-1.5"
+                onClick={() => setReviewFirst(true)}
+              >
+                <ListChecks aria-hidden="true" className="size-3.5" />
+                {t.enableReviewFirst}
+              </Button>
+            )}
+          </div>
+        ) : (
+          <>
+            <div className="relative min-h-0 flex-1 space-y-3 overflow-y-auto px-3.5 py-3.5">
+              <p className="text-xs leading-relaxed text-muted-foreground">{t.rangeHint}</p>
+              <div className="space-y-2">
+                {formValues.ranges.map((_, index) => (
+                  <div
+                    key={index}
+                    className="grid grid-cols-[auto_minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-2 rounded-lg border border-border/70 bg-secondary/20 p-2.5"
+                  >
+                    <span className="pb-2.5 font-mono text-xs font-medium tabular-nums text-muted-foreground">
+                      {String(index + 1).padStart(2, "0")}
+                    </span>
+                    <Field>
+                      <FieldLabel htmlFor={`range-start-${index}`} className="text-xs">
+                        {t.startSec}
+                      </FieldLabel>
+                      <Input
+                        id={`range-start-${index}`}
+                        type="number"
+                        min="0"
+                        step="any"
+                        required
+                        aria-label={`${t.startSec} ${index + 1}`}
+                        placeholder="0"
+                        value={formValues.ranges[index]?.start ?? ""}
+                        onChange={(e) => updateRange(index, "start", e.target.value)}
+                        className="h-9 rounded-md bg-background tabular-nums"
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor={`range-end-${index}`} className="text-xs">
+                        {t.endSec}
+                      </FieldLabel>
+                      <Input
+                        id={`range-end-${index}`}
+                        type="number"
+                        min="0"
+                        step="any"
+                        required
+                        aria-label={`${t.endSec} ${index + 1}`}
+                        placeholder="30"
+                        value={formValues.ranges[index]?.end ?? ""}
+                        onChange={(e) => updateRange(index, "end", e.target.value)}
+                        className="h-9 rounded-md bg-background tabular-nums"
+                      />
+                    </Field>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label={`${t.removeRange} ${index + 1}`}
+                      disabled={formValues.ranges.length === 1}
+                      onClick={() => form.setFieldValue("ranges", formValues.ranges.filter((_, i) => i !== index))}
+                      className="mb-0.5 text-muted-foreground hover:text-destructive"
+                    >
+                      <X className="size-4" />
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            </div>
+            <div className="shrink-0 border-t border-border bg-card/95 px-3.5 py-3 backdrop-blur supports-[backdrop-filter]:bg-card/80">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={formValues.ranges.length >= 10}
+                onClick={() => form.setFieldValue("ranges", [...formValues.ranges, { start: "", end: "" }])}
+                className="h-9 w-full gap-1.5 rounded-md"
+              >
+                <Plus className="size-4" />
+                {t.addRange}
+              </Button>
+            </div>
+          </>
+        )}
+      </section>
+      <section
+        data-testid="panel-preview-layout"
+        className="order-1 flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-sm lg:order-none lg:col-start-2 lg:row-start-1 lg:h-full"
+        aria-label={t.sourceMonitor}
+      >
+        <div className="flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3.5 py-2 text-sm text-muted-foreground">
+          <ToggleGroup
+            type="single"
+            data-testid="workspace-stage-switcher"
+            aria-label={st.stageViewLabel}
+            size="sm"
+            value={stageView}
+            onValueChange={(value) => {
+              if (value) setStageView(value as "layout" | "source" | "frame")
+            }}
+            className="shrink-0 gap-0.5 rounded-lg border border-border bg-secondary/50 p-0.5 dark:bg-background/70"
+          >
+            <ToggleGroupItem
+              value="layout"
+              data-testid="stage-switch-layout"
+              className="min-h-8 gap-1.5 px-2.5 text-xs data-[state=on]:bg-card data-[state=on]:text-foreground data-[state=on]:shadow-xs dark:data-[state=on]:bg-secondary"
+            >
+              <LayoutPanelTop aria-hidden="true" className="size-3.5" />
+              {st.layoutView}
+            </ToggleGroupItem>
+            <ToggleGroupItem
+              value="source"
+              data-testid="stage-switch-source"
+              className="min-h-8 gap-1.5 px-2.5 text-xs data-[state=on]:bg-card data-[state=on]:text-foreground data-[state=on]:shadow-xs dark:data-[state=on]:bg-secondary"
+            >
+              <Play aria-hidden="true" className="size-3.5" />
+              {st.sourceVideo}
+            </ToggleGroupItem>
+            {activeFrame && (
+              <ToggleGroupItem
+                value="frame"
+                data-testid="stage-switch-frame"
+                className="min-h-8 gap-1.5 px-2.5 text-xs data-[state=on]:bg-card data-[state=on]:text-foreground data-[state=on]:shadow-xs dark:data-[state=on]:bg-secondary"
+              >
+                <ImageIcon aria-hidden="true" className="size-3.5" />
+                {t.frameViewFrame}
+              </ToggleGroupItem>
+            )}
+          </ToggleGroup>
+          {stageView !== "source" && (hookBanner || aspectRatio === "9:16") && (
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
+              {hookBanner && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      type="button"
+                      variant={showHookPreview ? "secondary" : "outline"}
+                      size="sm"
+                      aria-pressed={showHookPreview}
+                      onClick={() => setShowHookPreview((value) => !value)}
+                      className={`min-h-8 gap-1.5 px-2 text-xs sm:px-2.5 ${showHookPreview ? "border-amber-400/50 bg-amber-500/12 text-amber-700 hover:bg-amber-500/18 dark:text-amber-300" : ""}`}
+                    >
+                      <PanelTop aria-hidden="true" className="hidden size-3.5 sm:block" />
+                      {t.hookPreviewButton}
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">{t.hookPreviewTooltip}</TooltipContent>
+                </Tooltip>
+              )}
+              {aspectRatio === "9:16" && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      type="button"
+                      variant={showSafeZone ? "secondary" : "outline"}
+                      size="sm"
+                      aria-pressed={showSafeZone}
+                      onClick={() => setShowSafeZone((value) => !value)}
+                      className={`min-h-8 gap-1.5 px-2 text-xs sm:px-2.5 ${showSafeZone ? "border-rose-400/50 bg-rose-500/12 text-rose-600 hover:bg-rose-500/18 dark:text-rose-300" : ""}`}
+                    >
+                      <Scan aria-hidden="true" className="hidden size-3.5 sm:block" />
+                      {t.safeZone}
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">{t.safeZoneTooltip}</TooltipContent>
+                </Tooltip>
+              )}
+            </div>
+          )}
+        </div>
+        <div className="shrink-0 border-b border-border bg-secondary/20 px-3.5 py-2">
           <div className="flex flex-wrap items-center gap-2">
-            <label htmlFor="frame-time" className="flex shrink-0 items-center gap-1.5 text-xs font-medium text-foreground">
-              <ImageIcon aria-hidden="true" className="size-3.5 text-muted-foreground"/>
-              <span>{t.framePreview}</span>
+            <label htmlFor="frame-time" className="flex shrink-0 items-center gap-1.5 text-xs font-medium text-muted-foreground">
+              <span>{t.frameTime}</span>
             </label>
             <Input
               id="frame-time"
@@ -631,7 +1581,7 @@ function Dashboard() {
               aria-invalid={framePreview.parsedSec === null}
               value={framePreview.timeText}
               onChange={(event) => framePreview.setTimeText(event.target.value)}
-              className="h-8 min-h-9 sm:min-h-8 w-24 shrink-0 rounded-md bg-background font-mono text-xs tabular-nums"
+              className="h-8 min-h-9 sm:min-h-8 w-20 shrink-0 rounded-md bg-background font-mono text-xs tabular-nums"
             />
             <Button
               type="button"
@@ -664,7 +1614,7 @@ function Dashboard() {
               ) : !framePreview.hasUrl ? (
                 <span className="truncate text-[11px] text-muted-foreground">{t.frameNeedUrl}</span>
               ) : !framePreview.running ? (
-                <span className="hidden truncate text-[11px] text-muted-foreground xl:inline">{t.framePreviewHint}</span>
+                <span className="hidden truncate text-[11px] text-muted-foreground 2xl:inline">{t.framePreviewHint}</span>
               ) : null}
             </div>
           </div>
@@ -683,84 +1633,230 @@ function Dashboard() {
           )}
           {frameError && <Alert variant="destructive" className="mt-2 px-2.5 py-1.5"><AlertDescription className="text-xs">{frameError}</AlertDescription></Alert>}
         </div>
-        <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-muted p-4">
-          <div className={`relative w-full max-w-full overflow-hidden shadow-xl ${monitorAspectClass} ${embed && monitorView === "video" ? "bg-black" : "border border-border bg-[radial-gradient(ellipse_at_center,var(--monitor-empty-center),var(--monitor-empty-edge))]"}`}>
-            {monitorView === "frame" && activeFrame ? <>
-              <WatermarkOverlay
-                aspectRatio={aspectRatio}
-                layers={appliedWatermarkLayers}
-                selectedLayerId={activeSelectedLayer?.layerId ?? null}
-                onSelectLayer={setSelectedLayerId}
-                onChangeLayer={(layerId, next) => updateWatermarkLayer(layerId, () => next)}
-                captions={captions}
-                captionStyle={captionStyle}
-                twoSpeakers={twoSpeakers}
-                onCaptionStyleChange={setCaptionStyle}
-                showSafeZone={showSafeZone && aspectRatio === "9:16"}
-                showHookPreview={showHookPreview && hookBanner}
-                hookPreviewText={effectiveHookPreviewText}
-                frame={{ imageUrl: activeFrame.imageUrl, width: activeFrame.width, height: activeFrame.height, alt: t.frameImageAlt.replace("{time}", formatFrameTime(activeFrame.atSec)), caption: `${activeFrame.width}×${activeFrame.height} · ${formatFrameTime(activeFrame.atSec)}`, busy: framePreview.running, onImageError: () => framePreview.markImageBroken(activeFrame.id) }}
-              />
-            </> : <>
-              {embed ? <iframe key={embed.src} src={embed.src} title={embed.title} allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen referrerPolicy="strict-origin-when-cross-origin" className="absolute inset-0 size-full border-0"/> : <div className="absolute inset-0 grid place-items-center"><div className="max-w-xs px-5 text-center"><span className="mx-auto mb-4 grid size-14 place-items-center rounded-2xl border border-border bg-card text-primary shadow-sm"><Play className="ml-1 size-5"/></span><p className="font-display text-lg text-foreground">{t.sourceStatement}</p><p className="mt-1 text-sm leading-relaxed text-muted-foreground">{t.pasteToPreview}</p></div></div>}
-              {(appliedWatermarkLayers.length > 0 || (captions && embed) || (showSafeZone && aspectRatio === "9:16") || (showHookPreview && hookBanner)) && (
+        <div className="relative flex min-h-0 flex-1 flex-col bg-muted/50 dark:bg-zinc-950/50">
+          {stageView === "source" ? (
+            <div data-testid="source-video-pane" className="flex min-h-0 flex-1 flex-col">
+              <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-card/40 px-3.5">
+                <span className="min-w-0 truncate text-xs font-medium text-muted-foreground">
+                  {primarySource.label || (formValues.url.trim() ? sourceLabel(formValues.url.trim()) : t.noSource)}
+                </span>
+                <Badge variant="secondary" className="h-5 shrink-0 rounded-sm px-1.5 font-mono text-[10px] font-normal">
+                  {st[primarySource.kind]}
+                </Badge>
+              </div>
+              <div className="flex min-h-[260px] flex-1 items-center justify-center p-4 lg:min-h-0">
+                <div className={`relative aspect-video w-full max-w-[760px] overflow-hidden rounded-lg shadow-md ${videoSrc || embed ? "border border-border/80 bg-black" : "border border-border bg-[radial-gradient(ellipse_at_center,var(--monitor-empty-center),var(--monitor-empty-edge))]"}`}>
+                  {videoSrc ? (
+                    <video className="absolute inset-0 size-full object-contain" src={videoSrc} controls playsInline />
+                  ) : embed ? (
+                    <iframe
+                      key={embed.src}
+                      src={embed.src}
+                      title={embed.title}
+                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                      allowFullScreen
+                      referrerPolicy="strict-origin-when-cross-origin"
+                      className="absolute inset-0 size-full border-0"
+                    />
+                  ) : (
+                    <div className="absolute inset-0 grid place-items-center">
+                      <div className="max-w-xs px-5 text-center">
+                        <span className="mx-auto mb-3 grid size-12 place-items-center rounded-xl border border-border bg-card text-primary shadow-xs">
+                          <Play aria-hidden="true" className="ml-0.5 size-5" />
+                        </span>
+                        <p className="font-display text-base font-medium text-foreground">{t.sourceStatement}</p>
+                        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{t.pasteToPreview}</p>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div data-testid="output-preview-pane" className="flex min-h-0 flex-1 flex-col">
+              <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-card/40 px-3.5">
+                <span className="min-w-0 truncate text-xs font-medium text-muted-foreground">
+                  {primarySource.label || (formValues.url.trim() ? sourceLabel(formValues.url.trim()) : st.outputPreview)}
+                </span>
+                {stageView === "frame" && activeFrame ? (
+                  <Badge variant="secondary" className="h-5 min-w-0 max-w-full shrink-0 rounded-sm px-1.5 font-mono text-[10px] font-medium tabular-nums">
+                    <span className="truncate">{`${t.frameViewFrame} · ${formatFrameTime(activeFrame.atSec)}`}</span>
+                  </Badge>
+                ) : (
+                  <OutputLayoutMenu layout={workspaceLayout} onSelectLayout={selectWorkspaceLayout}>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="xs"
+                      data-testid="output-layout-trigger"
+                      aria-label={`${workspaceLayoutLabel}. ${st.switchLayout}`}
+                      className="h-5 min-w-0 max-w-full shrink-0 gap-1 rounded-sm px-1.5 font-mono text-[10px] font-medium tabular-nums"
+                    >
+                      <span className="truncate">{workspaceLayoutLabel}</span>
+                      <ChevronDown aria-hidden="true" className="size-2.5 shrink-0 opacity-70" />
+                    </Button>
+                  </OutputLayoutMenu>
+                )}
+              </div>
+              <div className={`flex items-center justify-center p-4 ${outputWellHeightClass}`}>
                 <WatermarkOverlay
+                  embedded
                   aspectRatio={aspectRatio}
                   layers={appliedWatermarkLayers}
                   selectedLayerId={activeSelectedLayer?.layerId ?? null}
                   onSelectLayer={setSelectedLayerId}
                   onChangeLayer={(layerId, next) => updateWatermarkLayer(layerId, () => next)}
                   captions={captions}
-                  captionStyle={captionStyle}
+                  captionStyle={splitScreen.enabled && captionStyle.positionY == null ? { ...captionStyle, positionY: seam } : captionStyle}
                   twoSpeakers={twoSpeakers}
                   onCaptionStyleChange={setCaptionStyle}
                   showSafeZone={showSafeZone && aspectRatio === "9:16"}
                   showHookPreview={showHookPreview && hookBanner}
+                  hookTemplate={hookTemplate}
                   hookPreviewText={effectiveHookPreviewText}
+                  sourceWatermark={sourceWatermark}
+                  sourceWatermarkText={sourceWatermarkPreview.text}
+                  sourceWatermarkPlatform={sourceWatermarkPreview.platform}
+                  sourceWatermarkPlaceholder={sourceWatermarkPreview.isPlaceholder}
+                  onSourceWatermarkChange={setSourceWatermark}
+                  background={
+                    <WorkspaceLayoutPreview
+                      layout={workspaceLayout}
+                      splitScreen={splitScreen}
+                      targetDurationSec={formValues.duration}
+                      onChangeSplitScreen={(next) => {
+                        if (next.enabled) {
+                          setFacecam(false)
+                          setTwoSpeakers(false)
+                        }
+                        setSplit(next)
+                      }}
+                      onSelectPanelImage={(side, id, name) =>
+                        setSplit((current) => setPanelImage(current, side, id, name))
+                      }
+                      onSelectLayout={selectWorkspaceLayout}
+                      onFocusSource={focusSourcePicker}
+                    />
+                  }
+                  frame={
+                    stageView === "frame" && activeFrame
+                      ? {
+                          imageUrl: activeFrame.imageUrl,
+                          width: activeFrame.width,
+                          height: activeFrame.height,
+                          alt: t.frameImageAlt.replace("{time}", formatFrameTime(activeFrame.atSec)),
+                          caption: `${activeFrame.width}×${activeFrame.height} · ${formatFrameTime(activeFrame.atSec)}`,
+                          busy: framePreview.running,
+                          onImageError: () => framePreview.markImageBroken(activeFrame.id),
+                        }
+                      : undefined
+                  }
                 />
-              )}
-            </>}
-          </div>
+              </div>
+            </div>
+          )}
         </div>
-        <div className="shrink-0 border-t border-border bg-card p-4"><Field><FieldLabel htmlFor="source-url" className="text-sm font-medium text-foreground">{t.sourceUrl}</FieldLabel><div className="relative mt-2"><Play className="absolute left-3.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"/><form.Field name="url" validators={{ onChange: ({ value }) => value.trim() ? undefined : t.urlRequired }}>{(field) => <><Input id="source-url" name="url" type="url" inputMode="url" autoComplete="url" placeholder={t.sourcePlaceholder} value={field.state.value} aria-invalid={field.state.meta.isTouched && !field.state.meta.isValid} onBlur={field.handleBlur} onChange={(e) => field.handleChange(e.target.value)} required className="h-14 rounded-md pl-10 text-base" />{field.state.meta.isTouched && field.state.meta.errors.length > 0 && <FieldDescription className="text-destructive">{field.state.meta.errors[0]}</FieldDescription>}</>}</form.Field></div><FieldDescription className="mt-2 text-muted-foreground">{t.sourceHint}</FieldDescription></Field></div>
+        <div data-guide-source ref={sourcePickerRef} className="max-h-52 shrink-0 overflow-y-auto border-t border-border bg-card px-3.5 py-3">
+          <MediaSourcePicker
+            header={<h3 className="text-xs font-medium text-muted-foreground">{st.source}</h3>}
+            value={primarySource.kind === "url" ? { kind: "url", url: formValues.url } : primarySource}
+            onChange={(src) => {
+              setPrimary(src)
+              form.setFieldValue("url", src.kind === "url" ? src.url ?? "" : src.mediaId ? "media://" + src.mediaId : src.clipId ? "clip://" + src.clipId : "")
+            }}
+          />
+        </div>
       </section>
-      <aside className="relative min-h-0 min-w-0 overflow-hidden rounded-xl border border-border bg-card lg:col-start-2 lg:row-start-1 lg:flex lg:h-full lg:max-h-full lg:flex-col"><div className="shrink-0 border-b border-border px-4 py-3"><h3 className="font-display text-lg font-medium">{t.settings}</h3></div><div className="relative min-h-0 flex-1 overflow-y-auto px-4 py-4"><div className="relative space-y-4">
-          <Field><FieldLabel>{t.creationMode}</FieldLabel><div className="grid grid-cols-2 gap-1 rounded-md bg-secondary p-1" role="group" aria-label={t.creationMode}><button type="button" className={`inline-flex h-10 items-center justify-center rounded-sm text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring ${mode === "auto" ? "bg-accent text-accent-foreground" : "text-foreground hover:bg-background/60"}`} aria-pressed={mode === "auto"} onClick={() => setMode("auto")}>{t.autoMode}</button><button type="button" className={`inline-flex h-10 items-center justify-center rounded-sm text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring ${mode === "manual" ? "bg-accent text-accent-foreground" : "text-foreground hover:bg-background/60"}`} aria-pressed={mode === "manual"} onClick={() => setMode("manual")}>{t.manualMode}</button></div></Field>
-          {mode === "auto" && <Field><FieldLabel htmlFor="source-duration-select">{t.videoDurationScan}</FieldLabel><Select value={maxSourceChoice} onValueChange={setMaxSourceChoice}><SelectTrigger id="source-duration-select" className="h-11 w-full rounded-md"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="full">{t.fullVideo}</SelectItem><SelectItem value="600">{t.tenMinutes}</SelectItem><SelectItem value="1200">{t.twentyMinutes}</SelectItem><SelectItem value="1800">{t.thirtyMinutes}</SelectItem><SelectItem value="3600">{t.sixtyMinutes}</SelectItem><SelectItem value="5400">{t.ninetyMinutes}</SelectItem><SelectItem value="custom">{t.customDuration}</SelectItem></SelectContent></Select><FieldDescription>{t.scanDurationHint}</FieldDescription>{maxSourceChoice === "custom" && <Field className="mt-3"><FieldLabel htmlFor="custom-source-minutes">{t.customMinutesLabel}</FieldLabel><Input id="custom-source-minutes" type="number" min={1} max={600} step={1} inputMode="numeric" value={formValues.customMinutes} aria-invalid={!validCustomMinutes} onChange={(event) => form.setFieldValue("customMinutes", event.target.value)} required className="h-11 rounded-md tabular-nums" />{!validCustomMinutes && <FieldDescription className="text-destructive">{t.customMinutesInvalid}</FieldDescription>}</Field>}</Field>}
+      <aside
+        data-testid="panel-tools-settings"
+        className="order-3 relative min-h-0 min-w-0 overflow-hidden rounded-xl border border-border bg-card shadow-sm lg:order-none lg:col-start-3 lg:row-start-1 lg:flex lg:h-full lg:max-h-full lg:flex-col"
+      >
+        <div className="flex min-h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-2">
+          <h2 className="truncate font-display text-base font-medium">{t.toolsAndSettings}</h2>
+          <WorkspaceTemplatesMenu currentSettings={currentTemplateSettings} activeTemplateId={activeTemplateId} onApply={(template) => applyWorkspaceTemplate(template)} onActiveTemplateChange={setActiveTemplateId} />
+        </div>
+        {isEditing && <div role="status" className="shrink-0 border-b border-accent/30 bg-accent/10 px-4 py-2.5 text-xs"><div className="flex items-start justify-between gap-2"><div className="flex min-w-0 items-start gap-2"><Pencil aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-accent" /><div className="min-w-0"><p className="font-medium text-foreground">{t.editingJobBanner.replace("{id}", editJobId.slice(0, 8))}</p><p className="mt-0.5 leading-relaxed text-muted-foreground">{isActive(editingJob) ? t.editingJobActiveHint : t.editingJobHint}</p></div></div><Button type="button" variant="ghost" size="sm" className="h-7 shrink-0 px-2 text-xs" onClick={() => void navigate({ to: "/", search: selectedJobId ? { job: selectedJobId } : {} })}>{t.cancelEdit}</Button></div></div>}
+        <div className="relative min-h-0 flex-1 overflow-y-auto px-4 py-4"><div className="relative space-y-4">
+          {aspectRatio==='9:16'&&<SplitScreenPanel selectImage={(side,id,name)=>setSplit(current=>setPanelImage(current,side,id,name))} targetDurationSec={formValues.duration} value={splitScreen} summaries={preview.data?.brollSummaries} onChange={next=>{if(next.enabled){setFacecam(false);setTwoSpeakers(false)}setSplit(next)}}/>}
+          <Field>
+            <FieldLabel>{t.creationMode}</FieldLabel>
+            <ToggleGroup
+              type="single"
+              aria-label={t.creationMode}
+              value={mode}
+              onValueChange={(value) => {
+                if (value) setMode(value as "auto" | "manual")
+              }}
+              className="grid w-full grid-cols-2 gap-1 rounded-md bg-secondary p-1"
+            >
+              <ToggleGroupItem
+                value="auto"
+                className="h-9 rounded-sm text-sm font-medium text-foreground hover:bg-background/60 data-[state=on]:bg-accent data-[state=on]:text-accent-foreground"
+              >
+                {t.autoMode}
+              </ToggleGroupItem>
+              <ToggleGroupItem
+                value="manual"
+                className="h-9 rounded-sm text-sm font-medium text-foreground hover:bg-background/60 data-[state=on]:bg-accent data-[state=on]:text-accent-foreground"
+              >
+                {t.manualMode}
+              </ToggleGroupItem>
+            </ToggleGroup>
+          </Field>
+          {mode === "auto" && <Field><FieldLabel htmlFor="source-duration-select">{t.videoDurationScan}</FieldLabel><Select value={maxSourceChoice} onValueChange={setMaxSourceChoice}><SelectTrigger id="source-duration-select" className="h-11 w-full rounded-md"><SelectValue /></SelectTrigger><SelectContent>{!isDemo && <SelectItem value="full">{t.fullVideo}</SelectItem>}<SelectItem value="600">{t.tenMinutes}</SelectItem><SelectItem value="1200">{t.twentyMinutes}</SelectItem><SelectItem value="1800">{t.thirtyMinutes}</SelectItem><SelectItem value="3600">{t.sixtyMinutes}</SelectItem><SelectItem value="5400">{t.ninetyMinutes}</SelectItem><SelectItem value="7200">{t.twoHours}</SelectItem><SelectItem value="custom">{t.customDuration}</SelectItem></SelectContent></Select><FieldDescription>{isDemo ? t.demoScanHint : t.scanDurationHint}</FieldDescription>{maxSourceChoice === "custom" && <Field className="mt-3"><FieldLabel htmlFor="custom-source-minutes">{t.customMinutesLabel}</FieldLabel><Input id="custom-source-minutes" type="number" min={1} max={maxCustomMinutes} step={1} inputMode="numeric" value={formValues.customMinutes} aria-invalid={!validCustomMinutes} onChange={(event) => form.setFieldValue("customMinutes", event.target.value)} required className="h-11 rounded-md tabular-nums" />{!validCustomMinutes && <FieldDescription className="text-destructive">{isDemo ? t.demoScanHint : t.customMinutesInvalid}</FieldDescription>}</Field>}</Field>}
           <Field>
             <FieldLabel id="transcript-source-label">{t.transcriptSource}</FieldLabel>
             <RadioGroup
               aria-labelledby="transcript-source-label"
               aria-describedby="transcript-source-hint"
               value={transcriptSource}
-              onValueChange={(value) => { if (isTranscriptSource(value)) setTranscriptSource(value) }}
+              onValueChange={(value) => {
+                if (!isTranscriptSource(value)) return
+                if (isDemo && value !== "youtube") {
+                  trackUserEvent("locked_feature_clicked", { feature: "live_chat_stt", source: `transcript_${value}` })
+                  toast.info(t.demoSttLocked)
+                  return
+                }
+                setTranscriptSource(value)
+              }}
               className="grid grid-cols-1 gap-1.5 rounded-lg bg-secondary p-1 sm:grid-cols-3"
             >
               {TRANSCRIPT_SOURCES.map((value) => {
                 const Icon = transcriptSourceIcons[value]
+                const lockedOption = isDemo && value !== "youtube"
                 return (
                   <label
                     key={value}
                     htmlFor={`transcript-source-${value}`}
-                    className="group relative flex min-w-0 cursor-pointer items-center gap-2 rounded-md border border-transparent px-2 py-2 transition-colors sm:flex-col sm:justify-center sm:gap-0.5 sm:px-1.5 sm:text-center has-[:checked]:border-accent/50 has-[:checked]:bg-accent/15 has-[:checked]:shadow-sm has-[[data-state=checked]]:border-accent/50 has-[[data-state=checked]]:bg-accent/15 has-[[data-state=checked]]:shadow-sm has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring hover:bg-card/60"
+                    onClick={lockedOption ? (event) => {
+                      event.preventDefault()
+                      trackUserEvent("locked_feature_clicked", { feature: "live_chat_stt", source: `transcript_${value}` })
+                      toast.info(t.demoSttLocked)
+                    } : undefined}
+                    className={`group relative flex min-w-0 items-center gap-2 rounded-md border border-transparent px-2 py-2 transition-colors sm:flex-col sm:justify-center sm:gap-0.5 sm:px-1.5 sm:text-center has-[:checked]:border-accent/50 has-[:checked]:bg-accent/15 has-[:checked]:shadow-sm has-[[data-state=checked]]:border-accent/50 has-[[data-state=checked]]:bg-accent/15 has-[[data-state=checked]]:shadow-sm has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring ${lockedOption ? "cursor-not-allowed opacity-55 hover:bg-card/40" : "cursor-pointer hover:bg-card/60"}`}
                   >
                     <RadioGroupItem
                       id={`transcript-source-${value}`}
                       value={value}
+                      disabled={lockedOption}
                       aria-label={t.transcriptSourceOptions[value]}
                       className="sr-only"
                     />
-                    <Icon
-                      aria-hidden="true"
-                      className="mb-0.5 size-4 shrink-0 text-muted-foreground transition-colors group-has-[:checked]:text-accent group-has-[[data-state=checked]]:text-accent"
-                    />
+                    {lockedOption ? (
+                      <Lock aria-hidden="true" className="mb-0.5 size-4 shrink-0 text-muted-foreground" />
+                    ) : (
+                      <Icon
+                        aria-hidden="true"
+                        className="mb-0.5 size-4 shrink-0 text-muted-foreground transition-colors group-has-[:checked]:text-accent group-has-[[data-state=checked]]:text-accent"
+                      />
+                    )}
                     <span className="min-w-0 space-y-0.5">
                       <span className="block text-xs font-medium leading-tight text-foreground">
                         <span className="sm:hidden">{t.transcriptSourceOptions[value]}</span>
                         <span className="hidden sm:inline">{t.transcriptSourceShort[value]}</span>
                       </span>
                       <span className="block text-[10px] leading-tight text-muted-foreground group-has-[:checked]:text-foreground/80 group-has-[[data-state=checked]]:text-foreground/80">
-                        {t.transcriptSourceSub[value]}
+                        {lockedOption ? t.demoLockedBadge : t.transcriptSourceSub[value]}
                       </span>
                     </span>
                   </label>
@@ -770,12 +1866,12 @@ function Dashboard() {
             <FieldDescription id="transcript-source-hint" aria-live="polite" className="text-xs leading-relaxed">
               <span className="font-medium text-foreground">{t.transcriptSourceOptions[transcriptSource]}</span>
               {" — "}
-              {t.transcriptSourceHints[transcriptSource]}
+              {isDemo ? t.demoSttLocked : t.transcriptSourceHints[transcriptSource]}
             </FieldDescription>
           </Field>
            <Field><FieldLabel id="aspect-ratio-label">{t.outputFormat}</FieldLabel><RadioGroup aria-labelledby="aspect-ratio-label" value={aspectRatio} onValueChange={changeAspectRatio} className="grid grid-cols-3 gap-1.5 rounded-lg bg-secondary p-1">{([{ value: "9:16", shape: "h-5 w-3" }, { value: "1:1", shape: "size-4" }, { value: "16:9", shape: "w-6 h-3.5" }] as const).map(({ value, shape }) => <label key={value} htmlFor={`aspect-${value}`} className="group relative flex min-w-0 cursor-pointer flex-col items-center justify-center gap-1.5 rounded-md border border-transparent px-1 py-2.5 !transition-none has-[:checked]:border-accent/50 has-[:checked]:bg-accent/15 has-[:checked]:shadow-sm hover:bg-card/60"><RadioGroupItem id={`aspect-${value}`} value={value} className="sr-only"/><span aria-hidden="true" className={`block ${shape} rounded-[3px] border-2 border-muted-foreground group-has-[:checked]:border-accent`}/><span className="font-mono text-xs font-semibold tabular-nums text-foreground">{value}</span></label>)}</RadioGroup><p className="mt-2 truncate text-xs text-muted-foreground">{{ "9:16": t.aspectPortrait, "1:1": t.aspectSquare, "16:9": t.aspectLandscape }[aspectRatio]}</p></Field>
-           <Field className={twoSpeakers || facecam || aspectRatio === "16:9" ? "opacity-50" : undefined}>
-               <FieldLabel id="reframe-label">{t.portraitReframe}</FieldLabel><RadioGroup disabled={twoSpeakers || facecam || aspectRatio === "16:9"} aria-labelledby="reframe-label" value={reframe} onValueChange={(value) => { if (!twoSpeakers && !facecam && aspectRatio !== "16:9") setReframe(value as Job["reframe"]) }} className="mt-2 grid min-w-0 gap-1.5">{([{ value: "center_crop", label: t.centerCrop, hint: t.centerCropHint }, { value: "blurred_fill", label: t.blurredFill, hint: t.blurredFillHint }, { value: "black_bars", label: t.blackBars, hint: t.blackBarsHint }, { value: "face_tracking", label: t.faceTracking, hint: t.faceTrackingHint }] as const).map((option) => <label key={option.value} htmlFor={`reframe-${option.value}`} className="flex min-w-0 cursor-pointer items-start gap-2 rounded-md px-2 py-2 transition-colors has-[:checked]:bg-accent/15 has-[:checked]:ring-1 has-[:checked]:ring-accent/40 hover:bg-secondary/50"><RadioGroupItem id={`reframe-${option.value}`} value={option.value} className="mt-0.5 shrink-0"/><span className="min-w-0"><span className="block text-sm font-medium leading-5 text-foreground">{option.label}</span><span className="block whitespace-normal text-xs leading-4 text-muted-foreground">{option.hint}</span></span></label>)}</RadioGroup>{twoSpeakers || facecam ? <FieldDescription>{t.reframeIgnored}</FieldDescription> : aspectRatio === "16:9" ? <FieldDescription>{t.reframeUnavailable}</FieldDescription> : null}</Field>
+           <Field className={twoSpeakers || facecam || splitScreen.enabled || aspectRatio === "16:9" ? "opacity-50" : undefined}>
+               <FieldLabel id="reframe-label">{t.portraitReframe}</FieldLabel><RadioGroup disabled={twoSpeakers || facecam || splitScreen.enabled || aspectRatio === "16:9"} aria-labelledby="reframe-label" value={reframe} onValueChange={(value) => { if (!twoSpeakers && !facecam && !splitScreen.enabled && aspectRatio !== "16:9") setReframe(value as Job["reframe"]) }} className="mt-2 grid min-w-0 gap-1.5">{([{ value: "center_crop", label: t.centerCrop, hint: t.centerCropHint }, { value: "blurred_fill", label: t.blurredFill, hint: t.blurredFillHint }, { value: "black_bars", label: t.blackBars, hint: t.blackBarsHint }, { value: "face_tracking", label: t.faceTracking, hint: t.faceTrackingHint }] as const).map((option) => <label key={option.value} htmlFor={`reframe-${option.value}`} className="flex min-w-0 cursor-pointer items-start gap-2 rounded-md px-2 py-2 transition-colors has-[:checked]:bg-accent/15 has-[:checked]:ring-1 has-[:checked]:ring-accent/40 hover:bg-secondary/50"><RadioGroupItem id={`reframe-${option.value}`} value={option.value} className="mt-0.5 shrink-0"/><span className="min-w-0"><span className="block text-sm font-medium leading-5 text-foreground">{option.label}</span><span className="block whitespace-normal text-xs leading-4 text-muted-foreground">{option.hint}</span></span></label>)}</RadioGroup>{twoSpeakers || facecam ? <FieldDescription>{t.reframeIgnored}</FieldDescription> : aspectRatio === "16:9" ? <FieldDescription>{t.reframeUnavailable}</FieldDescription> : null}</Field>
             <Field>
               <FieldLabel>{t.processingOptions}</FieldLabel>
               <div className="divide-y divide-border border-y border-border">
@@ -789,7 +1885,7 @@ function Dashboard() {
                     unavailable: aspectRatio !== "9:16",
                     onChange: (checked: boolean) => {
                       setTwoSpeakers(checked)
-                      if (checked) setFacecam(false)
+                      if (checked) {setSplit(v=>({...v,enabled:false}));setFacecam(false)}
                     },
                   },
                   {
@@ -800,7 +1896,7 @@ function Dashboard() {
                     checked: facecam,
                     unavailable: aspectRatio !== "9:16",
                     onChange: (checked: boolean) => {
-                      setFacecam(checked)
+                      if(checked)setSplit(v=>({...v,enabled:false}));setFacecam(checked)
                       if (checked) setTwoSpeakers(false)
                     },
                   },
@@ -836,13 +1932,17 @@ function Dashboard() {
                         key: "review-first",
                         icon: ListChecks,
                         label: t.reviewMoments,
-                        hint: t.reviewMomentsHint,
+                        hint: isDemo ? t.demoReviewRequired : t.reviewMomentsHint,
                         checked: reviewFirst,
-                        unavailable: false,
+                        unavailable: isDemo,
                         onChange: (checked: boolean) => {
+                          if (isDemo) return
                           setReviewFirst(checked)
                           if (!checked) {
                             setPreviewId(null)
+                            setReviewJobId(null)
+                            setQueuedMoments([])
+                            setSubmittingMomentKeys([])
                             setPreviewExpired(false)
                             initializedPreview.current = null
                             clearReviewDraft()
@@ -870,7 +1970,8 @@ function Dashboard() {
                       />
                     </label>
                     {key === "hook-banner" && hookBanner && (
-                      <div className="relative mb-3 space-y-1.5 rounded-lg border border-border/70 bg-secondary/30 p-2.5">
+                      <div className="relative mb-3 space-y-2 rounded-lg border border-border/70 bg-secondary/30 p-2.5">
+                        <fieldset><legend className="mb-1 text-xs font-medium">{st.hookStyle}</legend><div className="grid grid-cols-2 gap-1 sm:grid-cols-3">{hookTemplates.map(key => <SplitChoice key={key} selected={key===hookTemplate} onClick={()=>{setHookTemplate(key);setShowHookPreview(true)}}>{st[key]}</SplitChoice>)}</div></fieldset>
                         <div className="flex items-center justify-between gap-2">
                           <label htmlFor="hook-preview-text" className="text-[11px] font-medium text-foreground">
                             {t.hookPreviewInputLabel}
@@ -1190,8 +2291,271 @@ function Dashboard() {
              )}
              {watermarkError && <p role="alert" className="mt-2 text-xs text-destructive">{watermarkError}</p>}
            </Field>
-           <Field className="rounded-lg border border-border/80 bg-secondary/20 p-3">
-             <div className="flex items-center justify-between gap-2"><FieldLabel htmlFor="outro-enabled">{t.outro}</FieldLabel><Switch id="outro-enabled" aria-label={t.outro} checked={!!outroId} disabled={outros.isPending || !outros.data?.length} onCheckedChange={(checked) => { const saved = outroDefaults.data?.default?.outroId; setOutroId(checked ? (outros.data?.find((item) => item.id === saved)?.id ?? outros.data?.[0]?.id ?? null) : null) }}/></div>
+           <Field className="relative rounded-lg border border-border/80 bg-secondary/20 p-3">
+             <div className="relative flex items-center justify-between gap-2">
+               <FieldLabel htmlFor="source-watermark-enabled">{t.sourceWatermark}</FieldLabel>
+               <Switch
+                 id="source-watermark-enabled"
+                 aria-label={t.sourceWatermark}
+                 checked={!!sourceWatermark}
+                 onCheckedChange={(checked) => setSourceWatermark(checked ? { ...DEFAULT_SOURCE_WATERMARK } : null)}
+               />
+             </div>
+             <FieldDescription>{t.sourceWatermarkHint}</FieldDescription>
+             {sourceWatermark && (
+               <div className="mt-3 space-y-3">
+                 <div className="rounded-md border border-border/70 bg-card/70 px-2.5 py-2">
+                   <div className="flex items-center justify-between gap-2">
+                     <span className="text-[11px] font-medium text-muted-foreground">{t.sourceWatermarkDetected}</span>
+                     {sourceInfoQuery.isFetching && sourceWatermark.format !== "custom" && (
+                       <LoaderCircle aria-hidden="true" className="size-3 animate-spin text-muted-foreground motion-reduce:animate-none" />
+                     )}
+                   </div>
+                   <div className="mt-1 flex items-center gap-1.5">
+                     {sourceWatermarkPreview.platform && (
+                       <SourcePlatformIcon
+                         platform={sourceWatermarkPreview.platform}
+                         tone="auto"
+                         className="size-4 shrink-0"
+                       />
+                     )}
+                     <p
+                       className={`min-w-0 truncate font-mono text-xs ${
+                         sourceWatermarkPreview.isPlaceholder ? "italic text-muted-foreground" : "text-foreground"
+                       }`}
+                       title={sourceWatermarkPreview.text}
+                     >
+                       {sourceWatermarkPreview.text}
+                     </p>
+                   </div>
+                   {sourceWatermark.format !== "custom" && sourceWatermarkPreview.isPlaceholder && (
+                     <p className="mt-1 text-[11px] leading-snug text-muted-foreground">
+                       {sourceInfoQuery.isFetching ? t.sourceWatermarkDetecting : t.sourceWatermarkDetectFallback}
+                     </p>
+                   )}
+                 </div>
+
+                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                   <div className="space-y-1.5">
+                     <FieldLabel htmlFor="source-watermark-format" className="text-xs font-normal text-muted-foreground">
+                       {t.sourceWatermarkFormat}
+                     </FieldLabel>
+                     <Select
+                       value={sourceWatermark.format}
+                       onValueChange={(value) => {
+                         if ((SOURCE_WATERMARK_FORMATS as readonly string[]).includes(value)) {
+                           setSourceWatermark((current) =>
+                             current ? { ...current, format: value as SourceWatermarkFormat } : current,
+                           )
+                         }
+                       }}
+                     >
+                       <SelectTrigger id="source-watermark-format" className="h-9 w-full rounded-md bg-background text-xs">
+                         <SelectValue />
+                       </SelectTrigger>
+                       <SelectContent>
+                         {SOURCE_WATERMARK_FORMATS.map((fmt) => (
+                           <SelectItem key={fmt} value={fmt}>
+                             {t.sourceWatermarkFormatOptions[fmt]}
+                           </SelectItem>
+                         ))}
+                       </SelectContent>
+                     </Select>
+                   </div>
+
+                   <div className="space-y-1.5">
+                     <FieldLabel htmlFor="source-watermark-icon" className="text-xs font-normal text-muted-foreground">
+                       {t.sourceWatermarkIcon}
+                     </FieldLabel>
+                     <Select
+                       value={sourceWatermark.icon ?? DEFAULT_SOURCE_WATERMARK_ICON}
+                       onValueChange={(value) => {
+                         if ((SOURCE_WATERMARK_ICONS as readonly string[]).includes(value)) {
+                           setSourceWatermark((current) =>
+                             current ? { ...current, icon: value as SourceWatermarkIcon } : current,
+                           )
+                         }
+                       }}
+                     >
+                       <SelectTrigger id="source-watermark-icon" className="h-9 w-full rounded-md bg-background text-xs">
+                         <SelectValue />
+                       </SelectTrigger>
+                       <SelectContent>
+                         {SOURCE_WATERMARK_ICONS.map((iconOpt) => (
+                           <SelectItem key={iconOpt} value={iconOpt}>
+                             <span className="inline-flex items-center gap-1.5">
+                               {iconOpt !== "auto" && iconOpt !== "none" && (
+                                 <SourcePlatformIcon platform={iconOpt} tone="auto" className="size-3.5 shrink-0" />
+                               )}
+                               <span>{t.sourceWatermarkIconOptions[iconOpt]}</span>
+                             </span>
+                           </SelectItem>
+                         ))}
+                       </SelectContent>
+                     </Select>
+                   </div>
+                 </div>
+
+                 {sourceWatermark.format === "custom" && (
+                   <div className="space-y-1.5">
+                     <FieldLabel htmlFor="source-watermark-custom-text" className="text-xs font-normal text-muted-foreground">
+                       {t.sourceWatermarkCustomText}
+                     </FieldLabel>
+                     <Input
+                       id="source-watermark-custom-text"
+                       type="text"
+                       maxLength={SOURCE_WATERMARK_TEXT_MAX}
+                       placeholder={t.sourceWatermarkCustomPlaceholder}
+                       value={sourceWatermark.text ?? ""}
+                       aria-invalid={!sourceWatermark.text?.trim()}
+                       onChange={(event) =>
+                         setSourceWatermark((current) =>
+                           current ? { ...current, text: event.target.value.slice(0, SOURCE_WATERMARK_TEXT_MAX) } : current,
+                         )
+                       }
+                       className="h-9 rounded-md bg-background text-xs"
+                     />
+                     {!sourceWatermark.text?.trim() && (
+                       <p className="text-[11px] text-destructive">{t.sourceWatermarkCustomRequired}</p>
+                     )}
+                   </div>
+                 )}
+
+                 <div className="space-y-1.5">
+                   <FieldLabel htmlFor="source-watermark-prefix" className="text-xs font-normal text-muted-foreground">
+                     {t.sourceWatermarkPrefix}
+                   </FieldLabel>
+                   <Input
+                     id="source-watermark-prefix"
+                     type="text"
+                     maxLength={SOURCE_WATERMARK_PREFIX_MAX}
+                     placeholder={t.sourceWatermarkPrefixPlaceholder}
+                     value={sourceWatermark.prefix}
+                     onChange={(event) =>
+                       setSourceWatermark((current) =>
+                         current ? { ...current, prefix: event.target.value.slice(0, SOURCE_WATERMARK_PREFIX_MAX) } : current,
+                       )
+                     }
+                     className="h-9 rounded-md bg-background text-xs"
+                   />
+                 </div>
+
+                 <div className="space-y-1.5">
+                   <FieldLabel className="text-xs font-normal text-muted-foreground">{t.sourceWatermarkStyle}</FieldLabel>
+                   <ToggleGroup
+                     type="single"
+                     value={sourceWatermark.style}
+                     onValueChange={(value) => {
+                       if ((SOURCE_WATERMARK_STYLES as readonly string[]).includes(value)) {
+                         setSourceWatermark((current) =>
+                           current ? { ...current, style: value as SourceWatermarkStyle } : current,
+                         )
+                       }
+                     }}
+                     className="grid w-full grid-cols-3 gap-1"
+                   >
+                     {SOURCE_WATERMARK_STYLES.map((styleOption) => (
+                       <ToggleGroupItem
+                         key={styleOption}
+                         value={styleOption}
+                         variant="outline"
+                         size="sm"
+                         className="h-8 min-w-0 px-2 text-xs data-[state=on]:border-accent data-[state=on]:bg-accent/15 data-[state=on]:text-foreground"
+                       >
+                         <span className="truncate">{t.sourceWatermarkStyleOptions[styleOption]}</span>
+                       </ToggleGroupItem>
+                     ))}
+                   </ToggleGroup>
+                 </div>
+
+                 <div className="space-y-2">
+                   <div className="flex items-center justify-between gap-2">
+                     <FieldLabel htmlFor="source-watermark-font-size" className="text-xs font-normal text-muted-foreground">
+                       {t.sourceWatermarkFontSize}
+                     </FieldLabel>
+                     <span className="font-mono text-xs tabular-nums text-foreground">{sourceWatermark.fontSize}px</span>
+                   </div>
+                   <input
+                     id="source-watermark-font-size"
+                     type="range"
+                     min={SOURCE_WATERMARK_FONT_SIZE_MIN}
+                     max={SOURCE_WATERMARK_FONT_SIZE_MAX}
+                     step={1}
+                     value={sourceWatermark.fontSize}
+                     onChange={(event) =>
+                       setSourceWatermark((current) =>
+                         current
+                           ? {
+                               ...current,
+                               fontSize: Math.round(
+                                 clamp(Number(event.target.value), SOURCE_WATERMARK_FONT_SIZE_MIN, SOURCE_WATERMARK_FONT_SIZE_MAX),
+                               ),
+                             }
+                           : current,
+                       )
+                     }
+                     className="h-8 w-full cursor-pointer accent-accent sm:h-5"
+                   />
+                 </div>
+
+                 <div className="space-y-2">
+                   <div className="flex items-center justify-between gap-2">
+                     <FieldLabel htmlFor="source-watermark-opacity" className="text-xs font-normal text-muted-foreground">
+                       {t.sourceWatermarkOpacity}
+                     </FieldLabel>
+                     <span className="font-mono text-xs tabular-nums text-foreground">
+                       {Math.round(sourceWatermark.opacity * 100)}%
+                     </span>
+                   </div>
+                   <input
+                     id="source-watermark-opacity"
+                     type="range"
+                     min={SOURCE_WATERMARK_OPACITY_MIN}
+                     max={SOURCE_WATERMARK_OPACITY_MAX}
+                     step={0.05}
+                     value={sourceWatermark.opacity}
+                     onChange={(event) =>
+                       setSourceWatermark((current) =>
+                         current
+                           ? {
+                               ...current,
+                               opacity: Math.round(
+                                 clamp(Number(event.target.value), SOURCE_WATERMARK_OPACITY_MIN, SOURCE_WATERMARK_OPACITY_MAX) * 100,
+                               ) / 100,
+                             }
+                           : current,
+                       )
+                     }
+                     className="h-8 w-full cursor-pointer accent-accent sm:h-5"
+                   />
+                 </div>
+
+                 <div className="flex items-center justify-between gap-2">
+                   <p className="text-xs leading-relaxed text-muted-foreground">{t.sourceWatermarkPositionHint}</p>
+                   {(Math.abs(sourceWatermark.x - DEFAULT_SOURCE_WATERMARK.x) > 0.005 ||
+                     Math.abs(sourceWatermark.y - DEFAULT_SOURCE_WATERMARK.y) > 0.005) && (
+                     <Button
+                       type="button"
+                       variant="ghost"
+                       size="sm"
+                       className="h-7 shrink-0 px-2 text-xs text-muted-foreground hover:text-foreground"
+                       onClick={() =>
+                         setSourceWatermark((current) =>
+                           current
+                             ? { ...current, x: DEFAULT_SOURCE_WATERMARK.x, y: DEFAULT_SOURCE_WATERMARK.y }
+                             : current,
+                         )
+                       }
+                     >
+                       {t.sourceWatermarkResetPosition}
+                     </Button>
+                   )}
+                 </div>
+               </div>
+             )}
+           </Field>
+           <Field className="relative rounded-lg border border-border/80 bg-secondary/20 p-3">
+             <div className="relative flex items-center justify-between gap-2"><FieldLabel htmlFor="outro-enabled">{t.outro}</FieldLabel><Switch id="outro-enabled" aria-label={t.outro} checked={!!outroId} disabled={outros.isPending || !outros.data?.length} onCheckedChange={(checked) => { const saved = outroDefaults.data?.default?.outroId; setOutroId(checked ? (outros.data?.find((item) => item.id === saved)?.id ?? outros.data?.[0]?.id ?? null) : null) }}/></div>
              <FieldDescription>{t.outroEnableHint}</FieldDescription>
              {outros.isSuccess && outros.data.length === 0 && <p className="mt-2 text-xs text-muted-foreground">{t.outroEmpty} <Link to="/settings" search={{}} className="font-medium text-accent underline-offset-2 hover:underline">{t.outroLibraryLink}</Link></p>}
              {outros.isError && <p role="alert" className="mt-2 text-xs text-destructive">{t.outroLibraryFailed}</p>}
@@ -1238,17 +2602,24 @@ function Dashboard() {
              )}
              <FieldDescription id="custom-hashtags-hint">{parsedCustomHashtags.length > 0 ? t.customHashtagsActiveHint.replace("{count}", String(parsedCustomHashtags.length)) : t.customHashtagsHint}</FieldDescription>
            </Field>
-           {mode === "auto" ? <div className="grid gap-4 sm:grid-cols-2">{!reviewFirst && <Field><FieldLabel htmlFor="clip-count">{t.clipCount}</FieldLabel><Input id="clip-count" type="number" min={1} max={10} step={1} required value={Number.isNaN(formValues.clipCount) ? "" : formValues.clipCount} onChange={(e) => form.setFieldValue("clipCount", e.target.value === "" ? Number.NaN : Number(e.target.value))} className="h-11 rounded-md tabular-nums" /></Field>}<Field className={reviewFirst ? "sm:col-span-2" : undefined}><FieldLabel htmlFor="target-duration">{t.duration}</FieldLabel><div className="relative"><Input id="target-duration" type="number" min={15} max={180} step={1} required value={Number.isNaN(formValues.duration) ? "" : formValues.duration} onChange={(e) => form.setFieldValue("duration", e.target.value === "" ? Number.NaN : Number(e.target.value))} className="h-11 rounded-md pr-14 tabular-nums" /><span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">{t.seconds}</span></div></Field><Field className="sm:col-span-2"><div className="flex flex-wrap items-center justify-between gap-2"><FieldLabel htmlFor="clip-description">{t.description}</FieldLabel><div className="flex flex-wrap items-center gap-1.5 sm:gap-2"><span className="text-xs tabular-nums text-muted-foreground">{description.length}/500</span><BriefHistoryMenu brief={description} disabled={locked} onPick={(text) => { setDescription(text.slice(0, 500)); setPreviousBrief(null); setEnhanceError("") }}/><Button type="button" variant="outline" size="sm" className="min-h-9 gap-1 rounded-md px-2 text-xs sm:min-h-7" aria-label={t.enhanceBrief} disabled={description.trim().length < 2 || enhanceBrief.isPending || locked} onClick={() => { setEnhanceError(""); setPreviousBrief(null); enhanceBrief.mutate(description.trim()) }}>{enhanceBrief.isPending ? <LoaderCircle aria-hidden="true" className="size-3 animate-spin motion-reduce:animate-none" /> : <Sparkles aria-hidden="true" className="size-3" />}{enhanceBrief.isPending ? t.enhancingBrief : t.enhanceBrief}</Button></div></div><textarea id="clip-description" maxLength={500} rows={3} value={description} onChange={(e) => { setDescription(e.target.value); setPreviousBrief(null); setEnhanceError("") }} readOnly={enhanceBrief.isPending} placeholder={t.descriptionHint} className="w-full resize-y rounded-md border border-input bg-background px-3 py-2.5 text-sm outline-none transition read-only:opacity-70 focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50" />{previousBrief !== null && <div className="mt-1 flex justify-end"><Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground" onClick={() => { setDescription(previousBrief); setPreviousBrief(null) }}>{t.undoEnhance}</Button></div>}{enhanceError && <FieldDescription role="alert" className="text-destructive">{enhanceError}</FieldDescription>}</Field></div> : <div className="space-y-3 rounded-lg border border-border/80 bg-secondary/25 p-4"><div className="flex flex-wrap items-center justify-between gap-2"><div><p className="text-sm font-medium">{t.manualRanges}</p><p className="mt-1 text-xs text-muted-foreground">{t.rangeHint}</p></div><Badge variant="secondary" className="rounded-full font-normal">{formValues.ranges.length}/10</Badge></div><div className="space-y-2">{formValues.ranges.map((_, index) => <div key={index} className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-end gap-2 rounded-lg border border-border/70 bg-card p-3 sm:grid-cols-[auto_minmax(0,1fr)_minmax(0,1fr)_auto]"><span className="pb-3 text-xs font-medium tabular-nums text-muted-foreground">{String(index + 1).padStart(2, "0")}</span><Field className="col-start-2 sm:col-start-auto"><FieldLabel htmlFor={`range-start-${index}`}>{t.startSec}</FieldLabel><Input id={`range-start-${index}`} type="number" min="0" step="any" required aria-label={`${t.startSec} ${index + 1}`} placeholder="0" value={formValues.ranges[index]?.start ?? ""} onChange={(e) => updateRange(index, "start", e.target.value)} className="h-10 rounded-lg" /></Field><Field className="col-start-2 sm:col-start-auto"><FieldLabel htmlFor={`range-end-${index}`}>{t.endSec}</FieldLabel><Input id={`range-end-${index}`} type="number" min="0" step="any" required aria-label={`${t.endSec} ${index + 1}`} placeholder="30" value={formValues.ranges[index]?.end ?? ""} onChange={(e) => updateRange(index, "end", e.target.value)} className="h-10 rounded-lg" /></Field><Button type="button" variant="ghost" size="icon" aria-label={`${t.removeRange} ${index + 1}`} disabled={formValues.ranges.length === 1} onClick={() => form.setFieldValue("ranges", formValues.ranges.filter((_, i) => i !== index))} className="mb-0.5 text-muted-foreground hover:text-destructive col-start-3 row-span-2 row-start-1 sm:col-start-auto sm:row-span-1 sm:row-start-auto"><X className="size-4" /></Button></div>)}</div><Button type="button" variant="outline" size="sm" disabled={formValues.ranges.length >= 10} onClick={() => form.setFieldValue("ranges", [...formValues.ranges, { start: "", end: "" }])} className="rounded-lg"><Plus className="size-4" />{t.addRange}</Button></div>}
-
-          {mode === "manual" && <Field><FieldLabel htmlFor="target-duration-manual">{t.duration}</FieldLabel><div className="relative"><Input id="target-duration-manual" type="number" min={15} max={180} step={1} required value={Number.isNaN(formValues.duration) ? "" : formValues.duration} onChange={(e) => form.setFieldValue("duration", e.target.value === "" ? Number.NaN : Number(e.target.value))} className="h-11 rounded-md pr-14 tabular-nums" /><span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">{t.seconds}</span></div></Field>}
+           {mode === "auto" ? <div className="grid gap-4 sm:grid-cols-2">{!reviewFirst && <Field><FieldLabel htmlFor="clip-count">{t.clipCount}</FieldLabel><Input id="clip-count" type="number" min={1} max={10} step={1} required value={Number.isNaN(formValues.clipCount) ? "" : formValues.clipCount} onChange={(e) => form.setFieldValue("clipCount", e.target.value === "" ? Number.NaN : Number(e.target.value))} className="h-11 rounded-md tabular-nums" /></Field>}<Field className={reviewFirst ? "sm:col-span-2" : undefined}><FieldLabel htmlFor="target-duration">{t.duration}</FieldLabel><div className="relative"><Input id="target-duration" type="number" min={15} max={maxTargetDurationSec} step={1} required value={Number.isNaN(formValues.duration) ? "" : formValues.duration} onChange={(e) => form.setFieldValue("duration", e.target.value === "" ? Number.NaN : Number(e.target.value))} className="h-11 rounded-md pr-14 tabular-nums" /><span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">{t.seconds}</span></div>{isDemo && <FieldDescription>{t.demoDurationHint}</FieldDescription>}</Field><Field className="sm:col-span-2"><div className="flex flex-wrap items-center justify-between gap-2"><FieldLabel htmlFor="clip-description">{t.description}</FieldLabel><div className="flex flex-wrap items-center gap-1.5 sm:gap-2"><span className="text-xs tabular-nums text-muted-foreground">{description.length}/500</span><BriefHistoryMenu brief={description} disabled={locked} onPick={(text) => { setDescription(text.slice(0, 500)); setPreviousBrief(null); setEnhanceError("") }}/><Button type="button" variant="outline" size="sm" className="min-h-9 gap-1 rounded-md px-2 text-xs sm:min-h-7" aria-label={t.enhanceBrief} disabled={description.trim().length < 2 || enhanceBrief.isPending || locked} onClick={() => { setEnhanceError(""); setPreviousBrief(null); enhanceBrief.mutate(description.trim()) }}>{enhanceBrief.isPending ? <LoaderCircle aria-hidden="true" className="size-3 animate-spin motion-reduce:animate-none" /> : <Sparkles aria-hidden="true" className="size-3" />}{enhanceBrief.isPending ? t.enhancingBrief : t.enhanceBrief}</Button></div></div><textarea id="clip-description" maxLength={500} rows={3} value={description} onChange={(e) => { setDescription(e.target.value); setPreviousBrief(null); setEnhanceError("") }} readOnly={enhanceBrief.isPending} placeholder={t.descriptionHint} className="w-full resize-y rounded-md border border-input bg-background px-3 py-2.5 text-sm outline-none transition read-only:opacity-70 focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50" />{previousBrief !== null && <div className="mt-1 flex justify-end"><Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground" onClick={() => { setDescription(previousBrief); setPreviousBrief(null) }}>{t.undoEnhance}</Button></div>}{enhanceError && <FieldDescription role="alert" className="text-destructive">{enhanceError}</FieldDescription>}</Field></div> : <Field><FieldLabel htmlFor="target-duration-manual">{t.duration}</FieldLabel><div className="relative"><Input id="target-duration-manual" type="number" min={15} max={maxTargetDurationSec} step={1} required value={Number.isNaN(formValues.duration) ? "" : formValues.duration} onChange={(e) => form.setFieldValue("duration", e.target.value === "" ? Number.NaN : Number(e.target.value))} className="h-11 rounded-md pr-14 tabular-nums" /><span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">{t.seconds}</span></div>{isDemo && <FieldDescription>{t.demoDurationHint}</FieldDescription>}</Field>}
       </div></div>
-        <div className="shrink-0 border-t border-border bg-card/95 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur lg:sticky lg:bottom-0 lg:pb-3 supports-[backdrop-filter]:bg-card/80">{error && <Alert variant="destructive" className="mb-3"><AlertDescription>{error}</AlertDescription></Alert>}<div className="flex flex-col items-stretch gap-3"><div className="min-w-0"><p className="text-xs leading-5 text-muted-foreground">{mode === "auto" ? (reviewFirst ? t.reviewSummary.replace("{duration}", Number.isFinite(formValues.duration) ? String(formValues.duration) : "—").replace("{max}", String(REVIEW_MAX_SELECTABLE)) : t.autoSummary.replace("{count}", String(formValues.clipCount)).replace("{duration}", String(formValues.duration))) : t.manualSummary.replace("{count}", String(formValues.ranges.length))}</p>{mode === "auto" && <LlmStatus compact prominent jobStatus={jobs.data?.find((job) => ["done", "failed", "cancelled"].includes(job.status))?.status}/>}</div>{blockingJob && <div role="status" className="flex items-start gap-2 rounded-md border border-accent/30 bg-accent/10 px-3 py-2 text-xs leading-5 text-foreground"><LoaderCircle aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 animate-spin text-accent motion-reduce:animate-none"/><span className="min-w-0">{blockingHint}{blockingJob.id !== selectedJobId && <> <Link to="/" search={(previous) => ({ ...previous, job: blockingJob.id })} className="font-medium text-accent underline-offset-2 hover:underline">{t.viewProgress}</Link></>}</span></div>}<Button type="submit" className="h-11 w-full shrink-0 rounded-md px-4" aria-busy={locked} disabled={locked}>{locked ? <LoaderCircle aria-hidden="true" className="mr-2 size-4 animate-spin motion-reduce:animate-none"/> : <ArrowUpRight className="mr-2 size-4"/>}{create.isPending || blockingJob ? t.generatingClips : reviewFirst && mode === "auto" ? t.startReview : mode === "auto" ? t.generateClips.replace("{count}", String(formValues.clipCount)) : t.generateManualClips.replace("{count}", String(formValues.ranges.length))}</Button></div></div>
+        <div className="shrink-0 border-t border-border bg-card/95 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur lg:sticky lg:bottom-0 lg:pb-3 supports-[backdrop-filter]:bg-card/80">{error && <Alert variant="destructive" className="mb-3"><AlertDescription>{error}</AlertDescription></Alert>}<div className="flex flex-col items-stretch gap-3"><div className="min-w-0"><p className="text-xs leading-5 text-muted-foreground">{mode === "auto" ? (reviewFirst ? t.reviewSummary.replace("{duration}", Number.isFinite(formValues.duration) ? String(formValues.duration) : "—").replace("{max}", String(REVIEW_MAX_SELECTABLE)) : t.autoSummary.replace("{count}", String(formValues.clipCount)).replace("{duration}", String(formValues.duration))) : t.manualSummary.replace("{count}", String(formValues.ranges.length))}</p>{mode === "auto" && <LlmStatus compact prominent jobStatus={jobs.data?.find((job) => ["done", "failed", "cancelled"].includes(job.status))?.status}/>}</div>{blockingJob && <div role="status" className="flex items-start gap-2 rounded-md border border-accent/30 bg-accent/10 px-3 py-2 text-xs leading-5 text-foreground"><LoaderCircle aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 animate-spin text-accent motion-reduce:animate-none"/><span className="min-w-0">{blockingHint}{blockingJob.id !== selectedJobId && <> <Link to="/" search={(previous) => ({ ...previous, job: blockingJob.id })} className="font-medium text-accent underline-offset-2 hover:underline">{t.viewProgress}</Link></>}</span></div>}{needsBroll && <p role="status" className="text-xs text-muted-foreground">{missingPanel ? st.needPanelImages : st.need}</p>}<Button data-guide-submit type="submit" className="h-11 w-full shrink-0 rounded-md px-4" aria-busy={submitting} disabled={locked}>{submitting || blockingJob ? <LoaderCircle aria-hidden="true" className="mr-2 size-4 animate-spin motion-reduce:animate-none"/> : isEditing && !(reviewFirst && mode === "auto") ? <Pencil aria-hidden="true" className="mr-2 size-4"/> : <ArrowUpRight className="mr-2 size-4"/>}{updateJob.isPending ? t.savingJob : create.isPending || blockingJob ? t.generatingClips : reviewFirst && mode === "auto" ? t.startReview : isEditing ? t.saveAndRerun : mode === "auto" ? t.generateClips.replace("{count}", String(formValues.clipCount)) : t.generateManualClips.replace("{count}", String(formValues.ranges.length))}</Button>{blockingJob && <Button type="button" variant={blockingActiveClipsCount > 0 ? "secondary" : "outline"} data-testid="settings-footer-cancel" className={blockingActiveClipsCount > 0 ? "h-11 w-full shrink-0 gap-2 rounded-md px-4" : "h-11 w-full shrink-0 gap-2 rounded-md border-destructive/35 px-4 text-destructive hover:bg-destructive/10 hover:text-destructive"} disabled={stopResultJob.isPending} onClick={() => stopResultJob.mutate(blockingJob.id)}>{cancellingJobId === blockingJob.id ? <LoaderCircle aria-hidden="true" className="size-4 animate-spin"/> : blockingActiveClipsCount > 0 ? <CheckCircle2 aria-hidden="true" className="size-4 shrink-0"/> : <Square aria-hidden="true" className="size-4 shrink-0"/>}{cancellingJobId === blockingJob.id ? t.cancelling : blockingActiveClipsCount > 0 ? t.finishJobWithCount.replace("{count}", String(blockingActiveClipsCount)) : t.cancelGenerate}</Button>}</div></div>
       </aside>
     </form>
-    <section aria-labelledby="results-heading" className="mt-0 min-w-0 overflow-hidden rounded-xl border border-border bg-card lg:col-span-2 lg:row-start-2"><div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3"><div><h3 id="results-heading" className="font-display text-lg font-medium">{t.results}</h3></div>{resultJob && <div className="flex flex-wrap items-center gap-2">{publishEnabled && resultActiveClips.length > 0 && <Button type="button" variant="outline" size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={() => setBatchScheduleOpen(true)}><CalendarClock aria-hidden="true" className="size-3.5" />{t.scheduleBatch}</Button>}<Link to="/jobs/$jobId" params={{ jobId: resultJob.id }} className="inline-flex min-h-10 items-center gap-2 text-xs text-muted-foreground hover:text-foreground">{t.openFullJob}<ArrowUpRight className="size-4"/></Link></div>}</div><div className="space-y-4 p-4">
-      {reviewFirst && mode === "auto" && <ReviewPanel preview={preview.data} loading={createPreview.isPending || (!!previewId && preview.isPending) || preview.data?.status === "queued" || preview.data?.status === "running"} error={previewExpired ? t.previewExpired : createPreview.isError || preview.isError || preview.data?.status === "failed" ? preview.data?.error || t.previewFailed : ""} t={t} maxSelectable={maxSelectable} selectedCandidates={selectedCandidates} setSelectedCandidates={setSelectedCandidates} selectedCueStart={selectedCueStart} setSelectedCueStart={setSelectedCueStart} selectedCueEnd={selectedCueEnd} setSelectedCueEnd={setSelectedCueEnd} cueRanges={cueRanges} setCueRanges={setCueRanges} createPending={locked} renderSelected={renderSelected} retry={() => { setError(""); if (!formValues.url.trim()) { setError(t.urlRequired); return } if (!/^https?:\/\//i.test(formValues.url.trim())) { setError(t.urlInvalid); return } if (!Number.isInteger(formValues.duration) || formValues.duration < 15 || formValues.duration > 180) { setError(t.durationInvalid); return } if (!validCustomMinutes) { setError(t.customMinutesInvalid); return } createPreview.mutate({ url: formValues.url.trim(), clipCount: REVIEW_MAX_SELECTABLE, targetDurationSec: formValues.duration, maxSourceSec: selectedMaxSourceSec(), transcriptSource, ...(description.trim() ? { description: description.trim() } : {}) }) }} reviewRef={reviewRef} />}
-      {selectedJobId && selectedJob.isPending ? <div role="status" className="flex items-center gap-3 py-5 text-sm text-muted-foreground"><LoaderCircle className="size-4 animate-spin text-primary"/>{t.loading}</div> : selectedJob.isError ? <Alert variant="destructive"><AlertDescription className="flex flex-wrap items-center justify-between gap-3"><span>{t.apiError}</span><Button variant="outline" onClick={() => selectedJob.refetch()}>{t.retry}</Button></AlertDescription></Alert> : resultJob ? resultJob.status === "failed" || resultJob.status === "cancelled" ? <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-destructive/25 bg-destructive/5 p-4"><div className="flex min-w-0 gap-3"><CircleAlert className="mt-0.5 size-5 shrink-0 text-destructive"/><div><p className="font-medium">{t.status[resultJob.status]}</p><p className="mt-1 break-words text-sm text-muted-foreground">{resultJob.error || t.jobFailedFallback}</p></div></div><Button className="min-h-11" disabled={retryJob.isPending} onClick={() => retryJob.mutate()}>{retryJob.isPending && <LoaderCircle className="mr-2 size-4 animate-spin"/>}{t.retryJobInline}</Button></div> : <JobAssembly job={resultJob} t={t} layout="carousel"/>
-      : activeJobs.length || failedJobs.length ? <div className="grid gap-3 md:grid-cols-2">{[...activeJobs, ...failedJobs].map((job) => <Link key={job.id} to="/" search={(previous) => ({ ...previous, job: job.id })} className="min-w-0 rounded-lg border border-border p-3 transition-colors hover:bg-secondary/40"><div className="flex items-center justify-between gap-2"><span className="truncate text-sm font-medium">{sourceLabel(job.url)}</span><span className="text-xs text-muted-foreground">{job.status === "running" && job.stage ? t.stages[job.stage] : t.status[job.status]}</span></div><div className="mt-3 h-1 overflow-hidden rounded-full bg-secondary"><span className="block h-full bg-accent" style={{ width: `${Math.max(0, Math.min(100, job.progress))}%` }}/></div></Link>)}</div> : <div className="grid min-h-28 place-items-center rounded-lg border border-dashed border-border text-sm text-muted-foreground">{t.generatedAppear}</div>}
+    <section aria-labelledby="results-heading" className="order-4 mt-0 min-w-0 overflow-hidden rounded-xl border border-border bg-card shadow-sm lg:order-none lg:col-span-3 lg:row-start-2"><div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3"><div><h3 id="results-heading" className="font-display text-lg font-medium">{t.results}</h3></div>{resultJob && <div className="flex flex-wrap items-center gap-2">{isActive(resultJob) && <Button type="button" variant={resultActiveClips.length > 0 ? "secondary" : "outline"} size="sm" data-testid="results-header-cancel" className={resultActiveClips.length > 0 ? "min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" : "min-h-9 gap-1.5 border-destructive/35 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive sm:h-8 sm:min-h-0"} disabled={stopResultJob.isPending} onClick={() => stopResultJob.mutate(resultJob.id)}>{cancellingJobId === resultJob.id ? <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" /> : resultActiveClips.length > 0 ? <CheckCircle2 aria-hidden="true" className="size-3.5" /> : <Square aria-hidden="true" className="size-3.5" />}{cancellingJobId === resultJob.id ? t.cancelling : resultActiveClips.length > 0 ? t.finishJobWithCount.replace("{count}", String(resultActiveClips.length)) : t.cancelGenerate}</Button>}<Button type="button" variant="outline" size="sm" asChild className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0"><Link to="/" search={{ edit: resultJob.id, job: resultJob.id }}><Pencil aria-hidden="true" className="size-3.5" />{t.editJob}</Link></Button><Button type="button" variant="outline" size="sm" asChild className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0"><Link to="/" search={{ from: resultJob.id }}><RefreshCw aria-hidden="true" className="size-3.5" />{t.regenerate}</Link></Button>{publishEnabled && resultActiveClips.length > 0 && <Button type="button" variant="outline" size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={() => { if (isDemo) { trackUserEvent("locked_feature_clicked", { feature: "batch_schedule", source: "studio_results" }); toast.info(t.demoPublishLocked); return } setBatchScheduleOpen(true) }}>{isDemo ? <Lock aria-hidden="true" className="size-3.5" /> : <CalendarClock aria-hidden="true" className="size-3.5" />}{t.scheduleBatch}</Button>}<Link to="/jobs/$jobId" params={{ jobId: resultJob.id }} className="inline-flex min-h-10 items-center gap-2 text-xs text-muted-foreground hover:text-foreground">{t.openFullJob}<ArrowUpRight className="size-4"/></Link></div>}</div><div className="space-y-4 p-4">
+      <div ref={resultsJobRef}>
+      {selectedJobId && selectedJob.isPending ? <div role="status" className="flex items-center gap-3 py-5 text-sm text-muted-foreground"><LoaderCircle className="size-4 animate-spin text-primary"/>{t.loading}</div> : selectedJob.isError ? <Alert variant="destructive"><AlertDescription className="flex flex-wrap items-center justify-between gap-3"><span>{t.apiError}</span><Button variant="outline" onClick={() => selectedJob.refetch()}>{t.retry}</Button></AlertDescription></Alert> : resultJob ? resultJob.status === "failed" || resultJob.status === "cancelled" ? <div className="space-y-4"><div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-destructive/25 bg-destructive/5 p-4"><div className="flex min-w-0 gap-3"><CircleAlert className="mt-0.5 size-5 shrink-0 text-destructive"/><div><p className="font-medium">{t.status[resultJob.status]}</p><p className="mt-1 break-words text-sm text-muted-foreground">{resultJob.error || (resultJob.status === "cancelled" ? t.jobCancelledFallback : t.jobFailedFallback)}</p></div></div><Button className="min-h-11" disabled={retryJob.isPending} onClick={() => retryJob.mutate()}>{retryJob.isPending && <LoaderCircle className="mr-2 size-4 animate-spin"/>}{t.retryJobInline}</Button></div>{resultActiveClips.length > 0 && <ClipCardCarousel aspectRatio={resultJob.aspectRatio} aria-label={t.readyClips}>{resultActiveClips.map((clip, index) => <ClipCard key={clip.id} clip={{ ...clip, job: { id: resultJob.id, url: resultJob.url, aspectRatio: resultJob.aspectRatio } }} index={index} meta={`${formatClipTimecode(clip.startSec)}–${formatClipTimecode(clip.endSec)}`}/>)}</ClipCardCarousel>}</div> : <JobAssembly job={resultJob} t={t} layout="carousel"/>
+      : activeJobs.length || failedJobs.length ? <div className="grid gap-3 md:grid-cols-2">{[...activeJobs, ...failedJobs].map((job) => { const jobActive = isActive(job); const stopping = cancellingJobId === job.id; return <div key={job.id} className="flex min-w-0 flex-col gap-2.5 rounded-lg border border-border p-3 transition-colors hover:bg-secondary/30"><Link to="/" search={(previous) => ({ ...previous, job: job.id })} className="block min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><div className="flex items-center justify-between gap-2"><span className="truncate text-sm font-medium">{job.primarySource?.label || sourceLabel(job.url)}</span><span className="shrink-0 text-xs text-muted-foreground">{job.status === "running" && job.stage ? t.stages[job.stage] : t.status[job.status]}</span></div><div className="mt-3 h-1 overflow-hidden rounded-full bg-secondary"><span className="block h-full bg-accent" style={{ width: `${Math.max(0, Math.min(100, job.progress))}%` }}/></div></Link>{jobActive && <div className="flex justify-end"><Button type="button" size="sm" variant={job.clipsCount > 0 ? "secondary" : "outline"} data-testid={`active-job-cancel-${job.id}`} disabled={stopResultJob.isPending} onClick={() => stopResultJob.mutate(job.id)} className={job.clipsCount > 0 ? "h-8 gap-1.5 text-xs" : "h-8 gap-1.5 border-destructive/35 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"}>{stopping ? <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" /> : job.clipsCount > 0 ? <CheckCircle2 aria-hidden="true" className="size-3.5" /> : <Square aria-hidden="true" className="size-3.5" />}{stopping ? t.cancelling : job.clipsCount > 0 ? t.finishJobWithCount.replace("{count}", String(job.clipsCount)) : t.cancelGenerate}</Button></div>}</div> })}</div> : <div className="grid min-h-28 place-items-center rounded-lg border border-dashed border-border text-sm text-muted-foreground">{t.generatedAppear}</div>}
+      </div>
+      {!isDesktopBuild() && resultJob && (resultJob.status === "done" || resultJob.status === "failed") && (
+        <PostGenerateFeedback
+          jobId={resultJob.id}
+          jobStatus={resultJob.status}
+          source="post_generate"
+        />
+      )}
+      {resultJob?.status === "done" && resultActiveClips.length > 0 && <p className="text-sm text-muted-foreground">{t.supportClipNote} <a href="https://saweria.co/rizkyalfnsyh" target="_blank" rel="noopener noreferrer" className="underline underline-offset-4 hover:text-foreground">{t.supportClipLink}</a></p>}
       </div></section>
     </div>
     {publishEnabled && resultJob && resultActiveClips.length > 0 && (
@@ -1259,5 +2630,67 @@ function Dashboard() {
         onOpenChange={setBatchScheduleOpen}
       />
     )}
+    <Dialog
+      open={pendingEditBody !== null}
+      onOpenChange={(open) => {
+        if (!open && !updateJob.isPending) setPendingEditBody(null)
+      }}
+    >
+      <DialogContent className="max-w-md">
+        <div className="space-y-1.5">
+          <DialogTitle>{t.editClipsDialogTitle}</DialogTitle>
+          <DialogDescription>
+            {t.editClipsDialogDesc.replace("{count}", String(editingActiveClipsCount))}
+          </DialogDescription>
+        </div>
+        <div className="flex flex-col gap-2.5">
+          <button
+            type="button"
+            disabled={updateJob.isPending}
+            onClick={() => {
+              if (!editJobId || !pendingEditBody) return
+              updateJob.mutate({ id: editJobId, body: pendingEditBody, existingClips: "replace" })
+            }}
+            className="flex w-full items-start gap-3 rounded-lg border border-border bg-secondary/40 p-3.5 text-left transition-colors hover:border-accent/60 hover:bg-accent/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+          >
+            <RefreshCw aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-accent" />
+            <span className="min-w-0 flex-1">
+              <span className="block text-sm font-medium text-foreground">{t.editClipsReplace}</span>
+              <span className="mt-0.5 block text-xs leading-relaxed text-muted-foreground">
+                {t.editClipsReplaceHint.replace("{count}", String(editingActiveClipsCount))}
+              </span>
+            </span>
+          </button>
+          <button
+            type="button"
+            disabled={updateJob.isPending}
+            onClick={() => {
+              if (!editJobId || !pendingEditBody) return
+              updateJob.mutate({ id: editJobId, body: pendingEditBody, existingClips: "keep" })
+            }}
+            className="flex w-full items-start gap-3 rounded-lg border border-border bg-card p-3.5 text-left transition-colors hover:border-accent/60 hover:bg-secondary/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+          >
+            <Plus aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-foreground" />
+            <span className="min-w-0 flex-1">
+              <span className="block text-sm font-medium text-foreground">{t.editClipsKeep}</span>
+              <span className="mt-0.5 block text-xs leading-relaxed text-muted-foreground">
+                {t.editClipsKeepHint.replace("{count}", String(editingActiveClipsCount))}
+              </span>
+            </span>
+          </button>
+        </div>
+        <div className="flex items-center justify-end gap-2 pt-1">
+          {updateJob.isPending && <LoaderCircle aria-hidden="true" className="size-4 animate-spin text-muted-foreground" />}
+          <Button
+            type="button"
+            variant="ghost"
+            disabled={updateJob.isPending}
+            onClick={() => setPendingEditBody(null)}
+          >
+            {t.cancelAction}
+          </Button>
+        </div>
+      </DialogContent>
+    </Dialog>
   </WorkspaceShell>
 }

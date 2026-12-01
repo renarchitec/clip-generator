@@ -1,0 +1,1343 @@
+use crate::{
+    llm::{BrollCatalogItem, LlmClient},
+    models::{
+        MediaSourceKind, SplitPanelFit, SplitScreenConfig, SplitScreenRatio, SplitScreenSegment,
+    },
+    pipeline::Pipeline,
+    tools::{self, ToolPaths},
+};
+use anyhow::{anyhow, bail, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Component, Path, PathBuf},
+    time::Duration,
+};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SplitPanelLayout {
+    pub primary_w: u32,
+    pub primary_h: u32,
+    pub secondary_w: u32,
+    pub secondary_h: u32,
+    pub primary_on_top: bool,
+    pub seam_y_frac: f64,
+}
+
+fn round_even(px: f64) -> u32 {
+    ((px / 2.0).round() as u32) * 2
+}
+
+pub fn split_panel_dims(ratio: SplitScreenRatio, swap: bool) -> SplitPanelLayout {
+    split_panel_dims_with_pct(ratio, None, swap)
+}
+
+pub fn split_panel_dims_with_pct(
+    ratio: SplitScreenRatio,
+    top_pct: Option<u8>,
+    swap: bool,
+) -> SplitPanelLayout {
+    let pct = top_pct.map(|p| p.clamp(20, 80)).unwrap_or(match ratio {
+        SplitScreenRatio::FiftyFifty => 50,
+        SplitScreenRatio::FortySixty => 40,
+        SplitScreenRatio::SixtyForty => 60,
+    });
+    let top = round_even(1920.0 * f64::from(pct) / 100.0);
+    let bottom = 1920 - top;
+    SplitPanelLayout {
+        primary_w: 1080,
+        primary_h: if swap { bottom } else { top },
+        secondary_w: 1080,
+        secondary_h: if swap { top } else { bottom },
+        primary_on_top: !swap,
+        seam_y_frac: f64::from(top) / 1920.,
+    }
+}
+
+pub fn split_panel_dims_for(config: &SplitScreenConfig) -> SplitPanelLayout {
+    split_panel_dims_with_pct(config.ratio, config.top_pct, config.swap)
+}
+
+pub fn three_panel_dims(top_pct: Option<u8>, bottom_pct: Option<u8>) -> (u32, u32, u32) {
+    let mut top_p = top_pct.unwrap_or(25).clamp(10, 60);
+    let mut bottom_p = bottom_pct.unwrap_or(25).clamp(10, 60);
+    if top_p + bottom_p > 80 {
+        bottom_p = (80 - top_p).max(10);
+        top_p = top_p.min(80 - bottom_p);
+    }
+    let top_h = round_even(1920.0 * f64::from(top_p) / 100.0);
+    let bottom_h = round_even(1920.0 * f64::from(bottom_p) / 100.0);
+    let center_h = 1920 - top_h - bottom_h;
+    (top_h, center_h, bottom_h)
+}
+
+pub fn fit_panel_filter(
+    input_label: &str,
+    w: u32,
+    h: u32,
+    fit: SplitPanelFit,
+    out_label: &str,
+) -> String {
+    let cover = format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}");
+    match fit {
+        SplitPanelFit::Cover => format!("{input_label}{cover},setsar=1{out_label}"),
+        SplitPanelFit::ContainBlur => {
+            let id = out_label.trim_matches(['[', ']']);
+            format!("{input_label}split=2[{id}_bg][{id}_fg];[{id}_bg]{cover},gblur=sigma=24[{id}_blur];[{id}_fg]scale={w}:{h}:force_original_aspect_ratio=decrease[{id}_sharp];[{id}_blur][{id}_sharp]overlay=(W-w)/2:(H-h)/2,setsar=1{out_label}")
+        }
+    }
+}
+
+/// The center video sets the time base. Darken its top and bottom 4% edge strips
+/// with a vertical gradient; unlike an overlay image this survives every encoder.
+pub(crate) fn three_panel_graph(
+    top_h: u32,
+    center_h: u32,
+    bottom_h: u32,
+    top_fit: SplitPanelFit,
+    center_fit: SplitPanelFit,
+    bottom_fit: SplitPanelFit,
+) -> Vec<String> {
+    let mut filters = Vec::new();
+    for (index, name, height, fit) in [
+        (0, "center", center_h, center_fit),
+        (1, "top", top_h, top_fit),
+        (2, "bottom", bottom_h, bottom_fit),
+    ] {
+        let src = format!("[{name}_src]");
+        let fitted = format!("[{name}_fit]");
+        filters.push(format!("[{index}:v]setpts=PTS-STARTPTS,fps=30{src}"));
+        filters.push(fit_panel_filter(&src, 1080, height, fit, &fitted));
+        filters.push(format!("{fitted}format=yuv420p[{name}]"));
+    }
+    filters.push(format!("color=black:s=1080x{center_h}:r=30[black];[center][black]blend=all_expr='A+(B-A)*0.65*max(0,1-min(Y,H-1-Y)/(H*0.04))':shortest=1[shaded];[top][shaded][bottom]vstack=inputs=3:shortest=1[stacked]"));
+    filters
+}
+
+pub(crate) fn stack_panels(layout: SplitPanelLayout) -> String {
+    let panels = if layout.primary_on_top {
+        "[primary][secondary]"
+    } else {
+        "[secondary][primary]"
+    };
+    format!("{panels}vstack=inputs=2:shortest=1[stacked]")
+}
+
+pub fn resolve_local_media_path(clips_dir: &Path, rel_path: &str) -> Result<PathBuf> {
+    let normalized = rel_path.replace('\\', "/");
+    let rel = Path::new(&normalized);
+    if normalized.is_empty()
+        || normalized.contains(':')
+        || rel
+            .components()
+            .any(|c| !matches!(c, Component::CurDir | Component::Normal(_)))
+    {
+        bail!("invalid local media path");
+    }
+    let root = clips_dir.canonicalize().context("resolving CLIPS_DIR")?;
+    let path = root
+        .join(rel)
+        .canonicalize()
+        .context("local media file not found")?;
+    if !path.starts_with(&root) || !path.is_file() {
+        bail!("invalid local media path");
+    }
+    Ok(path)
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedBrollClip {
+    pub id: String,
+    pub label: String,
+    pub description: Option<String>,
+    pub path: PathBuf,
+    pub duration_sec: f64,
+    pub is_image: bool,
+}
+
+impl From<&PreparedBrollClip> for BrollCatalogItem {
+    fn from(clip: &PreparedBrollClip) -> Self {
+        Self {
+            id: clip.id.clone(),
+            label: clip.label.clone(),
+            description: clip.description.clone(),
+            duration_sec: clip.duration_sec,
+            is_image: clip.is_image,
+        }
+    }
+}
+
+pub fn needs_visual_summary(label: &str) -> bool {
+    let label = label.trim();
+    if label.starts_with("https://") || label.starts_with("http://") {
+        return true;
+    }
+    let stem = label
+        .rsplit_once('.')
+        .filter(|(_, ext)| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v" | "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp"
+            )
+        })
+        .map_or(label, |(s, _)| s);
+    let normalized = stem.to_ascii_lowercase();
+    let tokens: Vec<_> = normalized
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty()
+        || tokens
+            .iter()
+            .all(|token| token.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return true;
+    }
+    const GENERIC: &[&str] = &[
+        "b",
+        "broll",
+        "roll",
+        "clip",
+        "video",
+        "upload",
+        "media",
+        "stock",
+        "footage",
+        "untitled",
+        "img",
+        "image",
+        "photo",
+        "picture",
+        "frame",
+        "capture",
+        "screenshot",
+        "generated",
+        "vid",
+        "mov",
+        "dsc",
+        "pxl",
+        "dji",
+        "screen",
+        "recording",
+        "mp4",
+        "jpg",
+        "jpeg",
+        "png",
+        "webp",
+        "final",
+        "edit",
+        "trim",
+        "copy",
+    ];
+    let generic = |token: &str| {
+        GENERIC.contains(&token)
+            || token.bytes().any(|c| c.is_ascii_digit())
+            || (token.len() >= 8
+                && !token.chars().any(|c| c.is_whitespace())
+                && token.chars().all(|c| c.is_ascii_alphanumeric())
+                && !token.chars().any(|c| "aeiou".contains(c)))
+    };
+    tokens.iter().all(|token| generic(token))
+}
+
+async fn summarize(
+    clip: &PreparedBrollClip,
+    tools: &ToolPaths,
+    llm: &LlmClient,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    let mut frames = Vec::new();
+    if clip.is_image {
+        if let Ok(out) = tools::run(
+            tools::ffmpeg(&tools.ffmpeg)
+                .arg("-i")
+                .arg(&clip.path)
+                .args([
+                    "-vf",
+                    "scale='min(512,iw)':-2",
+                    "-frames:v",
+                    "1",
+                    "-c:v",
+                    "mjpeg",
+                    "-q:v",
+                    "4",
+                    "-f",
+                    "image2pipe",
+                    "pipe:1",
+                ]),
+            Duration::from_secs(20),
+            cancel,
+        )
+        .await
+        {
+            if !out.stdout.is_empty() {
+                frames.push(STANDARD.encode(out.stdout));
+            }
+        }
+    } else {
+        for fraction in [0.2, 0.5, 0.8] {
+            if let Ok(out) = tools::run(
+                tools::ffmpeg(&tools.ffmpeg)
+                    .args(["-ss", &format!("{:.6}", clip.duration_sec * fraction), "-i"])
+                    .arg(&clip.path)
+                    .args([
+                        "-map",
+                        "0:v:0",
+                        "-vf",
+                        "scale='min(512,iw)':-2",
+                        "-frames:v",
+                        "1",
+                        "-c:v",
+                        "mjpeg",
+                        "-q:v",
+                        "4",
+                        "-f",
+                        "image2pipe",
+                        "pipe:1",
+                    ]),
+                Duration::from_secs(20),
+                cancel,
+            )
+            .await
+            {
+                if !out.stdout.is_empty() {
+                    frames.push(STANDARD.encode(out.stdout));
+                }
+            }
+        }
+    }
+    tokio::select! { biased; _ = cancel.cancelled() => None, result = llm.describe_broll_frames(&clip.label, &frames) => result }
+}
+
+pub async fn prepare_broll_sources(
+    pipeline: &Pipeline,
+    config: &SplitScreenConfig,
+    work_dir: &Path,
+    run_vision: bool,
+    llm: Option<&LlmClient>,
+    cancel: &CancellationToken,
+) -> Result<Vec<PreparedBrollClip>> {
+    let tools = &pipeline.config.tools;
+    let mut prepared = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    for (i, source) in config.clips.iter().enumerate() {
+        if source.id.is_empty() || !ids.insert(&source.id) {
+            bail!("missing or duplicate B-roll clip ID");
+        }
+        let is_image = source.is_image();
+        if is_image {
+            let path = if source.kind == MediaSourceKind::Url {
+                let url = source.url.as_deref().context("missing B-roll image URL")?;
+                pipeline
+                    .download_broll_image(url, work_dir, &format!("broll_img_{i}"), cancel)
+                    .await?
+            } else {
+                resolve_local_media_path(
+                    &pipeline.config.clips_dir,
+                    source
+                        .file_path
+                        .as_deref()
+                        .context("missing local B-roll image path")?,
+                )?
+            };
+            image::image_dimensions(&path).context("invalid B-roll image file")?;
+            prepared.push(PreparedBrollClip {
+                id: source.id.clone(),
+                label: source.label.clone(),
+                description: source
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                path,
+                duration_sec: 0.,
+                is_image: true,
+            });
+            continue;
+        }
+        let mut start_opt = source.start_sec.filter(|v| v.is_finite());
+        let mut end = source.end_sec.filter(|v| v.is_finite());
+        if start_opt.is_none() && end.is_none() {
+            if let Some(prompt) = source
+                .moment_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if llm.is_some() {
+                    let req = crate::models::FindMomentRequest {
+                        kind: source.kind,
+                        url: source.url.clone(),
+                        file_path: source.file_path.clone(),
+                        prompt: prompt.to_owned(),
+                        target_duration_sec: None,
+                    };
+                    if let Ok(found) = pipeline.run_find_moment(&req, cancel).await {
+                        start_opt = Some(found.start_sec);
+                        end = Some(found.end_sec);
+                    }
+                }
+            }
+        }
+        let start = start_opt.unwrap_or(0.).max(0.);
+        let (mut path, downloaded_section) = if source.kind == MediaSourceKind::Url {
+            let url = source.url.as_deref().context("missing B-roll URL")?;
+            let prefix = format!("broll_{i}");
+            pipeline
+                .download_broll(
+                    url,
+                    work_dir,
+                    &prefix,
+                    start_opt.map(|_| start),
+                    end,
+                    cancel,
+                )
+                .await?
+        } else {
+            (
+                resolve_local_media_path(
+                    &pipeline.config.clips_dir,
+                    source
+                        .file_path
+                        .as_deref()
+                        .context("missing local B-roll file path")?,
+                )?,
+                false,
+            )
+        };
+        let info = tools::probe_media_cancel(&tools.ffprobe, &path, cancel).await?;
+        let mut duration_sec = info.duration;
+        if !downloaded_section && (start_opt.is_some() || end.is_some()) {
+            let end = end.unwrap_or(info.duration).min(info.duration);
+            if end <= start {
+                bail!("invalid trim for B-roll {}", source.id);
+            }
+            if start > 0. || end < info.duration {
+                let trimmed = work_dir.join(format!("broll_trim_{i}.mp4"));
+                let mut cmd = tools::ffmpeg(&tools.ffmpeg);
+                cmd.args(["-ss", &format!("{start:.6}"), "-i"])
+                    .arg(&path)
+                    .args([
+                        "-t",
+                        &format!("{:.6}", end - start),
+                        "-map",
+                        "0:v:0",
+                        "-map",
+                        "0:a:0?",
+                        "-c:a",
+                        "aac",
+                    ]);
+                tools::video_encoder(&mut cmd, &pipeline.config.video_encoder, "23");
+                tools::run(cmd.arg(&trimmed), pipeline.config.render_timeout, cancel).await?;
+                duration_sec = tools::probe_media_cancel(&tools.ffprobe, &trimmed, cancel)
+                    .await?
+                    .duration;
+                path = trimmed;
+            }
+        }
+        prepared.push(PreparedBrollClip {
+            id: source.id.clone(),
+            label: source.label.clone(),
+            description: source
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            path,
+            duration_sec,
+            is_image: false,
+        });
+    }
+    if let Some(llm) = llm.filter(|_| run_vision) {
+        let mut pending = prepared
+            .iter()
+            .cloned()
+            .enumerate()
+            .filter(|(_, clip)| clip.description.is_none() && needs_visual_summary(&clip.label))
+            .collect::<Vec<_>>()
+            .into_iter();
+        let mut tasks = JoinSet::new();
+        let spawn = |tasks: &mut JoinSet<_>, (i, clip): (usize, PreparedBrollClip)| {
+            let (tools, llm, cancel) = (tools.clone(), llm.clone(), cancel.clone());
+            tasks.spawn(async move { (i, summarize(&clip, &tools, &llm, &cancel).await) });
+        };
+        for item in pending.by_ref().take(3) {
+            spawn(&mut tasks, item);
+        }
+        while let Some(result) = tasks.join_next().await {
+            if let Ok((i, description)) = result {
+                prepared[i].description = description;
+            }
+            if !cancel.is_cancelled() {
+                if let Some(item) = pending.next() {
+                    spawn(&mut tasks, item);
+                }
+            }
+        }
+    }
+    if cancel.is_cancelled() {
+        bail!("job cancelled");
+    }
+    Ok(prepared)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn render_broll_track(
+    segments: &[SplitScreenSegment],
+    prepared_map: &HashMap<String, PreparedBrollClip>,
+    w: u32,
+    h: u32,
+    fit: SplitPanelFit,
+    clip_dur: f64,
+    need_audio: bool,
+    out_path: &Path,
+    tools: &ToolPaths,
+    encoder: &str,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    if segments.is_empty() || !clip_dur.is_finite() || clip_dur <= 0. {
+        bail!("invalid B-roll timeline");
+    }
+    let piece_dir = tempfile::tempdir_in(out_path.parent().context("no B-roll output directory")?)?;
+    let mut list = String::from("ffconcat version 1.0\n");
+    let mut prev_frame = 0;
+    let total_frames = (clip_dur * 30.).ceil() as u64;
+    for (i, segment) in segments.iter().enumerate() {
+        let end_frame = if i + 1 == segments.len() {
+            total_frames
+        } else {
+            (segment.at_end * 30.).round() as u64
+        }
+        .min(total_frames);
+        if end_frame <= prev_frame {
+            continue;
+        }
+        let frames = end_frame - prev_frame;
+        prev_frame = end_frame;
+        let duration = frames as f64 / 30.;
+        let clip = prepared_map
+            .get(&segment.clip_id)
+            .ok_or_else(|| anyhow!("unknown B-roll clip {}", segment.clip_id))?;
+        let mut cmd = tools::ffmpeg(&tools.ffmpeg);
+        let mut graph = fit_panel_filter("[0:v:0]", w, h, fit, "[fit]");
+        if clip.is_image {
+            cmd.args(["-loop", "1", "-framerate", "30", "-i"])
+                .arg(&clip.path);
+            graph.push_str(&format!(
+                ";[fit]fps=30,trim=end_frame={frames},setpts=PTS-STARTPTS[v]"
+            ));
+            if need_audio {
+                tools::silence(&mut cmd, duration);
+                graph.push(';');
+                graph.push_str(&tools::audio_filter("1:a:0", "a", duration, ""));
+            }
+        } else {
+            let start = segment
+                .source_start_sec
+                .unwrap_or(0.)
+                .clamp(0., (clip.duration_sec - 0.5).max(0.));
+            let meta = if need_audio {
+                Some(tools::probe_media_cancel(&tools.ffprobe, &clip.path, cancel).await?)
+            } else {
+                None
+            };
+            if duration > clip.duration_sec - start + 0.000_001 {
+                cmd.args(["-stream_loop", "-1"]);
+            }
+            cmd.args(["-ss", &format!("{start:.6}"), "-i"])
+                .arg(&clip.path);
+            graph.push_str(&format!(";[fit]fps=30,tpad=stop_mode=clone:stop_duration={duration:.6},trim=end_frame={frames},setpts=PTS-STARTPTS[v]"));
+            if let Some(meta) = meta {
+                let audio = if meta.has_audio {
+                    "0:a:0"
+                } else {
+                    tools::silence(&mut cmd, duration);
+                    "1:a:0"
+                };
+                graph.push(';');
+                graph.push_str(&tools::audio_filter(audio, "a", duration, ""));
+            }
+        }
+        cmd.args(["-filter_complex", &graph, "-map", "[v]"]);
+        tools::video_encoder(&mut cmd, encoder, "23");
+        if need_audio {
+            cmd.args([
+                "-map",
+                "[a]",
+                "-c:a",
+                "pcm_s16le",
+                "-ac",
+                "2",
+                "-ar",
+                "44100",
+            ]);
+        }
+        let piece = format!("piece-{i}.mov");
+        tools::run(
+            cmd.args(["-t", &format!("{duration:.6}")])
+                .arg(piece_dir.path().join(&piece)),
+            timeout,
+            cancel,
+        )
+        .await?;
+        list.push_str(&format!("file {piece}\nduration {duration:.6}\n"));
+    }
+    let list_path = piece_dir.path().join("pieces.ffconcat");
+    fs::write(&list_path, list)?;
+    let mut cmd = tools::ffmpeg(&tools.ffmpeg);
+    cmd.args(["-f", "concat", "-i"])
+        .arg(list_path)
+        .args(["-map", "0:v:0", "-c:v", "copy"]);
+    if need_audio {
+        cmd.args(["-map", "0:a:0", "-c:a", "aac", "-ac", "2", "-ar", "44100"]);
+    }
+    tools::run(
+        cmd.args(["-t", &format!("{clip_dur:.6}")]).arg(out_path),
+        timeout,
+        cancel,
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn extract_split_cover_frame(
+    ffmpeg: &Path,
+    primary: (&Path, f64),
+    secondary: (&Path, f64, bool),
+    bottom: Option<&Path>,
+    config: &SplitScreenConfig,
+    subtitle_filter: Option<&str>,
+    out_path: &Path,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let layout = split_panel_dims_for(config);
+    let mut graph = vec![
+        "[0:v:0]setpts=PTS-STARTPTS[pcover]".to_owned(),
+        "[1:v:0]setpts=PTS-STARTPTS[scover]".to_owned(),
+        fit_panel_filter(
+            "[pcover]",
+            layout.primary_w,
+            layout.primary_h,
+            config.primary_fit,
+            "[primary]",
+        ),
+        fit_panel_filter(
+            "[scover]",
+            layout.secondary_w,
+            layout.secondary_h,
+            config.secondary_fit,
+            "[secondary]",
+        ),
+        stack_panels(layout),
+    ];
+    if bottom.is_some() {
+        let (top_h, center_h, bottom_h) = three_panel_dims(config.top_pct, config.bottom_pct);
+        let (top_fit, center_fit, bottom_fit) = config.three_panel_fits();
+        graph = three_panel_graph(top_h, center_h, bottom_h, top_fit, center_fit, bottom_fit);
+    }
+    let mut label = "[stacked]";
+    if let Some(filter) = subtitle_filter {
+        graph.push(format!("[stacked]{filter}[subtitled]"));
+        label = "[subtitled]";
+    }
+    let mut cmd = tools::ffmpeg(ffmpeg);
+    cmd.args(["-ss", &format!("{:.6}", primary.1), "-i"])
+        .arg(primary.0);
+    if secondary.2 {
+        if bottom.is_some() {
+            cmd.args(["-loop", "1", "-framerate", "30"]);
+        }
+        cmd.arg("-i").arg(secondary.0);
+    } else {
+        cmd.args(["-ss", &format!("{:.6}", secondary.1), "-i"])
+            .arg(secondary.0);
+    }
+    if let Some(path) = bottom {
+        cmd.args(["-loop", "1", "-framerate", "30", "-i"]).arg(path);
+    }
+    tools::run(
+        cmd.args([
+            "-filter_complex",
+            &graph.join(";"),
+            "-map",
+            label,
+            "-frames:v",
+            "1",
+            "-update",
+            "1",
+        ])
+        .arg(out_path),
+        Duration::from_secs(30),
+        cancel,
+    )
+    .await?;
+    if fs::metadata(out_path)?.len() == 0 {
+        bail!("empty split-screen frame");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        models::{FrameRequest, JobData},
+        pipeline::PipelineConfig,
+    };
+    use image::GenericImageView;
+    use serde_json::json;
+
+    #[test]
+    fn ratios_keep_the_same_seam_when_swapped() {
+        for (ratio, top, seam) in [
+            (SplitScreenRatio::FiftyFifty, 960, 0.5),
+            (SplitScreenRatio::FortySixty, 768, 0.4),
+            (SplitScreenRatio::SixtyForty, 1152, 0.6),
+        ] {
+            for swap in [false, true] {
+                let dims = split_panel_dims(ratio, swap);
+                assert_eq!((dims.primary_w, dims.secondary_w), (1080, 1080));
+                let heights = if swap {
+                    (dims.secondary_h, dims.primary_h)
+                } else {
+                    (dims.primary_h, dims.secondary_h)
+                };
+                assert_eq!(heights, (top, 1920 - top));
+                assert_eq!(dims.primary_on_top, !swap);
+                assert_eq!(dims.seam_y_frac, seam);
+            }
+        }
+    }
+
+    #[test]
+    fn both_panel_filters_produce_labeled_outputs() {
+        assert_eq!(
+            fit_panel_filter("[in]", 1080, 960, SplitPanelFit::Cover, "[out]"),
+            "[in]scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960,setsar=1[out]"
+        );
+        let graph = fit_panel_filter("[in]", 1080, 960, SplitPanelFit::ContainBlur, "[out]");
+        assert!(graph.contains("gblur=sigma=24[out_blur]"));
+        assert!(graph.contains("force_original_aspect_ratio=decrease[out_sharp]"));
+        assert!(graph.ends_with("overlay=(W-w)/2:(H-h)/2,setsar=1[out]"));
+    }
+
+    #[test]
+    fn selects_generic_media_labels_and_rejects_unsafe_paths() {
+        assert!(needs_visual_summary("VID_20260101.mp4"));
+        assert!(needs_visual_summary("B-roll 2"));
+        assert!(needs_visual_summary("https://example.com/watch?v=20"));
+        assert!(needs_visual_summary(""));
+        assert!(!needs_visual_summary("Crowd cheers after the goal.mp4"));
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        fs::write(root.path().join("clip.mp4"), b"clip").unwrap();
+        assert!(resolve_local_media_path(root.path(), "clip.mp4").is_ok());
+        for path in ["../clip.mp4", "..\\clip.mp4", "C:\\clip.mp4", "/clip.mp4"] {
+            assert!(resolve_local_media_path(root.path(), path).is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.path(), root.path().join("link.mp4")).unwrap();
+            assert!(resolve_local_media_path(root.path(), "link.mp4").is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn three_panel_frame_and_export_preserve_panels_gradients_and_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = ToolPaths { ffmpeg: "ffmpeg".into(), ffprobe: "ffprobe".into(), ytdlp: "unused".into() };
+        if std::process::Command::new(&tools.ffmpeg).arg("-version").output().is_err() { return; }
+        let cancel = CancellationToken::new();
+        let timeout = Duration::from_secs(60);
+        tools::run(tools::ffmpeg(&tools.ffmpeg).args(["-f","lavfi","-i","color=white:s=320x180:r=30","-f","lavfi","-i","sine=frequency=440","-t","1","-c:v","libx264","-c:a","aac"]).arg(dir.path().join("primary.mp4")), timeout, &cancel).await.unwrap();
+        for (name, color) in [("top.png", [255u8,0,0]), ("bottom.png", [0,0,255])] {
+            image::RgbImage::from_pixel(48,32,image::Rgb(color)).save(dir.path().join(name)).unwrap();
+        }
+        let mut payload = json!({"primarySource":{"kind":"upload","filePath":"primary.mp4"},"splitScreen":{"enabled":true,"layout":"three_panel","clips":[{"id":"a","kind":"upload","mediaType":"image","filePath":"top.png"},{"id":"b","kind":"upload","mediaType":"image","filePath":"bottom.png"}]},"atSec":0.2,"outPath":".frames/three.jpg","aspectRatio":"9:16","captions":false});
+        let pipeline = Pipeline::new(PipelineConfig::new(tools.clone(), dir.path()));
+        let frame: FrameRequest = serde_json::from_value(payload.clone()).unwrap();
+        let frame = dir.path().join(pipeline.run_frame(&frame,&cancel).await.unwrap().file);
+        payload["jobId"] = json!("three"); payload["mode"] = json!("manual"); payload["ranges"] = json!([{"start":0,"end":1}]);
+        let result = pipeline.run_job(&JobData::from_json(payload).unwrap(), &cancel, |_| std::future::ready(())).await.unwrap();
+        let video = dir.path().join("three").join(&result.clips[0].file);
+        let info = tools::probe_media(&tools.ffprobe, &video).await.unwrap();
+        assert!(info.has_audio && (info.duration-1.).abs() < 0.08);
+        let sample = dir.path().join("sample.png");
+        tools::run(tools::ffmpeg(&tools.ffmpeg).args(["-ss","0.5","-i"]).arg(&video).args(["-frames:v","1"]).arg(&sample),timeout,&cancel).await.unwrap();
+        for file in [&frame,&sample] {
+            let img=image::open(file).unwrap(); assert_eq!(img.dimensions(),(1080,1920));
+            let px=|y| img.get_pixel(540,y).0;
+            assert!(px(240)[0]>200 && px(240)[2]<40 && px(1680)[2]>200 && px(1680)[0]<40);
+            assert!(px(960)[0]>230 && px(482)[0]<px(500)[0] && px(500)[0]<px(520)[0]);
+            assert!(px(1437)[0]<px(1420)[0] && px(1420)[0]<px(1400)[0]);
+        }
+        if let Some(path) = std::env::var_os("THREE_PANEL_TEST_ARTIFACTS") {
+            let path=PathBuf::from(path); fs::create_dir_all(&path).unwrap();
+            fs::copy(frame,path.join("preview.jpg")).unwrap(); fs::copy(video,path.join("export.mp4")).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn synthetic_local_job_and_frame_render_split_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = ToolPaths {
+            ffmpeg: "ffmpeg".into(),
+            ffprobe: "ffprobe".into(),
+            ytdlp: "should-not-be-called".into(),
+        };
+        if [&tools.ffmpeg, &tools.ffprobe].into_iter().any(|program| {
+            !std::process::Command::new(program)
+                .arg("-version")
+                .output()
+                .is_ok_and(|out| out.status.success())
+        }) {
+            return;
+        }
+        let cancel = CancellationToken::new();
+        let timeout = Duration::from_secs(60);
+        for (filename, color, duration, audio) in [
+            ("primary.mp4", "red", "3.2", true),
+            ("blue.mp4", "blue", "0.4", false),
+            ("green.mp4", "lime", "0.4", true),
+        ] {
+            let mut cmd = tools::ffmpeg(&tools.ffmpeg);
+            cmd.args([
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={color}:s=160x90:r=30"),
+            ]);
+            if audio {
+                cmd.args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=44100",
+                    "-c:a",
+                    "aac",
+                ]);
+            }
+            tools::video_encoder(&mut cmd, "libx264", "23");
+            tools::run(
+                cmd.args(["-t", duration]).arg(dir.path().join(filename)),
+                timeout,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        }
+        let mut payload = json!({"primarySource":{"kind":"upload","filePath":"primary.mp4"},"splitScreen":{"enabled":true,"ratio":"40:60","swap":true,"primaryFit":"contain_blur","secondaryVolume":0.5,"matchMode":"sequential","clips":[{"id":"b","kind":"upload","filePath":"blue.mp4"},{"id":"g","kind":"clip","filePath":"green.mp4"}]},"atSec":1.25,"outPath":".frames/split.jpg","aspectRatio":"9:16","captions":false});
+        let pipeline = Pipeline::new(PipelineConfig::new(tools.clone(), dir.path()));
+        let frame: FrameRequest = serde_json::from_value(payload.clone()).unwrap();
+        let result = pipeline.run_frame(&frame, &cancel).await.unwrap();
+        let assert_colors = |image: &image::DynamicImage, green: bool| {
+            assert_eq!(image.dimensions(), (1080, 1920));
+            let top = image.get_pixel(540, 740).0;
+            let bottom = image.get_pixel(540, 794).0;
+            assert!(
+                if green {
+                    top[1] > 145 && top[0] < 50 && top[2] < 50
+                } else {
+                    top[2] > 145 && top[0] < 50 && top[1] < 50
+                },
+                "top={top:?}"
+            );
+            assert!(
+                bottom[0] > 145 && bottom[1] < 50 && bottom[2] < 50,
+                "bottom={bottom:?}"
+            );
+        };
+        assert_colors(&image::open(dir.path().join(result.file)).unwrap(), false);
+
+        payload["jobId"] = json!("split-test");
+        payload["mode"] = json!("manual");
+        payload["ranges"] = json!([{"start":0.,"end":3.2,"splitTimeline":[{"atStart":0.,"atEnd":1.6,"clipId":"b"},{"atStart":1.6,"atEnd":3.2,"clipId":"g"}]}]);
+        payload["normalizeAudio"] = json!(true);
+        payload["hookBanner"] = json!(true);
+        payload["outro"] = json!({"filePath":"green.mp4"});
+        let job = JobData::from_json(payload).unwrap();
+        let result = pipeline
+            .run_job(&job, &cancel, |_| std::future::ready(()))
+            .await
+            .unwrap();
+        let path = dir.path().join("split-test").join(&result.clips[0].file);
+        let info = tools::probe_media(&tools.ffprobe, &path).await.unwrap();
+        assert_eq!((info.width, info.height, info.fps), (1080, 1920, 30.));
+        assert!(
+            (info.duration - (3.2 + 0.4 + crate::hook_thumbnail::HOOK_INTRO_DURATION_SEC)).abs()
+                < 0.07
+        );
+        assert!(info.has_audio);
+        for (seek, green) in [("0.2", false), ("1.4", false), ("3.4", true)] {
+            let screenshot = dir.path().join("sample.png");
+            tools::run(
+                tools::ffmpeg(&tools.ffmpeg)
+                    .args(["-ss", seek, "-i"])
+                    .arg(&path)
+                    .args(["-frames:v", "1", "-update", "1"])
+                    .arg(&screenshot),
+                timeout,
+                &cancel,
+            )
+            .await
+            .unwrap();
+            assert_colors(&image::open(&screenshot).unwrap(), green);
+        }
+    }
+
+    #[tokio::test]
+    async fn synthetic_mixed_image_and_video_split_screen_renders() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = ToolPaths {
+            ffmpeg: "ffmpeg".into(),
+            ffprobe: "ffprobe".into(),
+            ytdlp: "should-not-be-called".into(),
+        };
+        if [&tools.ffmpeg, &tools.ffprobe].into_iter().any(|program| {
+            !std::process::Command::new(program)
+                .arg("-version")
+                .output()
+                .is_ok_and(|out| out.status.success())
+        }) {
+            return;
+        }
+        let cancel = CancellationToken::new();
+        let timeout = Duration::from_secs(60);
+        let mut cmd = tools::ffmpeg(&tools.ffmpeg);
+        cmd.args([
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=160x90:r=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100",
+            "-c:a",
+            "aac",
+        ]);
+        tools::video_encoder(&mut cmd, "libx264", "23");
+        tools::run(
+            cmd.args(["-t", "3.0"]).arg(dir.path().join("primary.mp4")),
+            timeout,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        // Create a solid blue PNG image as secondary split-screen asset.
+        let blue_img = image::RgbImage::from_pixel(320, 180, image::Rgb([10, 40, 230]));
+        blue_img.save(dir.path().join("photo.png")).unwrap();
+
+        let payload = json!({
+            "jobId": "split-img-test",
+            "primarySource": {"kind": "upload", "filePath": "primary.mp4"},
+            "splitScreen": {
+                "enabled": true,
+                "ratio": "50:50",
+                "swap": false,
+                "primaryFit": "cover",
+                "secondaryFit": "cover",
+                "secondaryVolume": 0.5,
+                "matchMode": "sequential",
+                "clips": [
+                    {"id": "img1", "kind": "upload", "mediaType": "image", "filePath": "photo.png", "label": "Blue photo"}
+                ]
+            },
+            "mode": "manual",
+            "aspectRatio": "9:16",
+            "captions": false,
+            "ranges": [{"start": 0., "end": 3.0}],
+            "atSec": 0.5,
+            "outPath": ".frames/split-img.jpg"
+        });
+        let pipeline = Pipeline::new(PipelineConfig::new(tools.clone(), dir.path()));
+        let frame: FrameRequest = serde_json::from_value(payload.clone()).unwrap();
+        let f_res = pipeline.run_frame(&frame, &cancel).await.unwrap();
+        let f_img = image::open(dir.path().join(f_res.file)).unwrap();
+        assert_eq!(f_img.dimensions(), (1080, 1920));
+        let top = f_img.get_pixel(540, 400).0;
+        let bot = f_img.get_pixel(540, 1400).0;
+        assert!(top[0] > 145 && top[2] < 50, "top={top:?}");
+        assert!(bot[2] > 145 && bot[0] < 50, "bot={bot:?}");
+
+        let job = JobData::from_json(payload).unwrap();
+        let result = pipeline
+            .run_job(&job, &cancel, |_| std::future::ready(()))
+            .await
+            .unwrap();
+        let clip_path = dir.path().join("split-img-test").join(&result.clips[0].file);
+        let info = tools::probe_media(&tools.ffprobe, &clip_path).await.unwrap();
+        assert_eq!((info.width, info.height), (1080, 1920));
+        assert!((info.duration - 3.0).abs() < 0.1);
+        assert!(info.has_audio);
+    }
+
+    #[test]
+    fn custom_two_and_three_panel_dims_stay_even_and_clamped() {
+        for pct in 20..=80 {
+            let dims = split_panel_dims_with_pct(SplitScreenRatio::FiftyFifty, Some(pct), false);
+            assert_eq!(dims.primary_h % 2, 0);
+            assert_eq!(dims.secondary_h % 2, 0);
+            assert_eq!(dims.primary_h + dims.secondary_h, 1920);
+        }
+        let d35 = split_panel_dims_with_pct(SplitScreenRatio::FiftyFifty, Some(35), false);
+        assert_eq!((d35.primary_h, d35.secondary_h), (672, 1248));
+        assert!((d35.seam_y_frac - 0.35).abs() < 1e-6);
+
+        let clamped_low = split_panel_dims_with_pct(SplitScreenRatio::FiftyFifty, Some(5), false);
+        assert_eq!((clamped_low.primary_h, clamped_low.secondary_h), (384, 1536));
+
+        assert_eq!(three_panel_dims(None, None), (480, 960, 480));
+        assert_eq!(three_panel_dims(Some(15), Some(35)), (288, 960, 672));
+        assert_eq!(three_panel_dims(Some(20), Some(20)), (384, 1152, 384));
+
+        // Clamps when top + bottom would leave < 20% center
+        let (t, c, b) = three_panel_dims(Some(50), Some(50));
+        assert_eq!(t % 2, 0);
+        assert_eq!(c % 2, 0);
+        assert_eq!(b % 2, 0);
+        assert_eq!(t + c + b, 1920);
+        assert!(c >= 384);
+    }
+
+    #[tokio::test]
+    async fn custom_three_panel_and_two_panel_proportions_render_exact_regions() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = ToolPaths { ffmpeg: "ffmpeg".into(), ffprobe: "ffprobe".into(), ytdlp: "unused".into() };
+        if std::process::Command::new(&tools.ffmpeg).arg("-version").output().is_err() { return; }
+        let cancel = CancellationToken::new();
+        let timeout = Duration::from_secs(60);
+        tools::run(
+            tools::ffmpeg(&tools.ffmpeg)
+                .args(["-f", "lavfi", "-i", "color=white:s=320x180:r=30", "-f", "lavfi", "-i", "sine=frequency=440", "-t", "1", "-c:v", "libx264", "-c:a", "aac"])
+                .arg(dir.path().join("primary.mp4")),
+            timeout,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        for (name, color) in [("top.png", [255u8, 0, 0]), ("bottom.png", [0, 0, 255])] {
+            image::RgbImage::from_pixel(48, 32, image::Rgb(color)).save(dir.path().join(name)).unwrap();
+        }
+        let pipeline = Pipeline::new(PipelineConfig::new(tools.clone(), dir.path()));
+
+        // Three-panel 15 / 50 / 35 => top: 0..288 (red), center: 288..1248 (white), bottom: 1248..1920 (blue)
+        let three_payload = json!({
+            "primarySource": {"kind": "upload", "filePath": "primary.mp4"},
+            "splitScreen": {
+                "enabled": true,
+                "layout": "three_panel",
+                "topPct": 15,
+                "bottomPct": 35,
+                "clips": [
+                    {"id": "a", "kind": "upload", "mediaType": "image", "filePath": "top.png"},
+                    {"id": "b", "kind": "upload", "mediaType": "image", "filePath": "bottom.png"}
+                ]
+            },
+            "atSec": 0.2,
+            "outPath": ".frames/three-custom.jpg",
+            "aspectRatio": "9:16",
+            "captions": false
+        });
+        let frame: FrameRequest = serde_json::from_value(three_payload).unwrap();
+        let res = pipeline.run_frame(&frame, &cancel).await.unwrap();
+        let img = image::open(dir.path().join(res.file)).unwrap();
+        assert_eq!(img.dimensions(), (1080, 1920));
+        let px = |y| img.get_pixel(540, y).0;
+        assert!(px(140)[0] > 200 && px(140)[2] < 40, "top red: {:?}", px(140));
+        // y=400 would have been red under old fixed 25% (480px); now it must be center white!
+        assert!(px(400)[0] > 200 && px(400)[1] > 200 && px(400)[2] > 200, "center white at y=400: {:?}", px(400));
+        // y=1350 would have been center white under old fixed 25% (1440px); now it must be bottom blue!
+        assert!(px(1350)[2] > 200 && px(1350)[0] < 40, "bottom blue at y=1350: {:?}", px(1350));
+
+        // Two-panel 30:70 => top: 0..576 (white primary), bottom: 576..1920 (blue image)
+        let two_payload = json!({
+            "primarySource": {"kind": "upload", "filePath": "primary.mp4"},
+            "splitScreen": {
+                "enabled": true,
+                "ratio": "50:50",
+                "topPct": 30,
+                "swap": false,
+                "primaryFit": "cover",
+                "secondaryFit": "cover",
+                "secondaryVolume": 0.0,
+                "matchMode": "sequential",
+                "clips": [
+                    {"id": "b1", "kind": "upload", "mediaType": "image", "filePath": "bottom.png"}
+                ]
+            },
+            "atSec": 0.2,
+            "outPath": ".frames/two-custom.jpg",
+            "aspectRatio": "9:16",
+            "captions": false
+        });
+        let frame2: FrameRequest = serde_json::from_value(two_payload).unwrap();
+        let res2 = pipeline.run_frame(&frame2, &cancel).await.unwrap();
+        let img2 = image::open(dir.path().join(res2.file)).unwrap();
+        let px2 = |y| img2.get_pixel(540, y).0;
+        assert!(px2(300)[0] > 200 && px2(300)[1] > 200 && px2(300)[2] > 200, "top white: {:?}", px2(300));
+        // y=700 would be top under 50:50; now under 30:70 (seam=576) it must be bottom blue!
+        assert!(px2(700)[2] > 200 && px2(700)[0] < 40, "bottom blue at y=700: {:?}", px2(700));
+    }
+
+    #[tokio::test]
+    async fn three_panel_supports_independent_fit_modes_for_all_three_panels() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = ToolPaths {
+            ffmpeg: "ffmpeg".into(),
+            ffprobe: "ffprobe".into(),
+            ytdlp: "unused".into(),
+        };
+        if std::process::Command::new(&tools.ffmpeg)
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let cancel = CancellationToken::new();
+        let timeout = Duration::from_secs(60);
+
+        // Wide primary video (320x100): red center band (h=40) with blue top/bottom bars (30px each)
+        // Actually simpler: solid green 320x100 video surrounded by black in contain_blur? No, contain_blur blurs the video itself!
+        // Use a 2-color horizontal split: top/bottom edges blue, center bright red — OR portrait 100x320 image with left/right red and center green:
+        // For top & bottom (panel is 1080x480 = wide 2.25:1):
+        // Create a tall portrait image (100x200) whose left/right halves are pure red & center is pure green? No, portrait image placed in wide panel:
+        // - under Cover (fill/crop): top/bottom of image are cropped off; full 1080 width is filled by the image's middle rows!
+        //   So if top/bottom 40px of the portrait image are bright red and the middle 120px are pure green:
+        //   - Cover: the entire 1080x480 panel is pure green (red cropped away).
+        //   - ContainBlur: the entire 100x200 image is shrunk to 240x480 in the center (x=420..660), so top/bottom of the center column (x=540, y near top edge of panel) shows the red strips!
+        // For center video (panel is 1080x960 = 1.125:1):
+        // Create a very wide video (320x80 = 4:1) whose left & right 80px are pure red and middle 160px are pure green:
+        // - Cover: cropped horizontally to ~90x80 (middle only) => pure green everywhere.
+        // - ContainBlur: shrunk to 1080x270 centered vertically (y=480+345..480+615), so x=50 at y=960 (mid-center) shows pure red!
+        let mut portrait = image::RgbImage::from_pixel(100, 200, image::Rgb([0, 255, 0]));
+        for y in 0..45 {
+            for x in 0..100 {
+                portrait.put_pixel(x, y, image::Rgb([255, 0, 0]));
+                portrait.put_pixel(x, 199 - y, image::Rgb([255, 0, 0]));
+            }
+        }
+        portrait.save(dir.path().join("top.png")).unwrap();
+        portrait.save(dir.path().join("bottom.png")).unwrap();
+
+        let mut wide = image::RgbImage::from_pixel(320, 80, image::Rgb([0, 255, 0]));
+        for y in 0..80 {
+            for x in 0..80 {
+                wide.put_pixel(x, y, image::Rgb([255, 0, 0]));
+                wide.put_pixel(319 - x, y, image::Rgb([255, 0, 0]));
+            }
+        }
+        wide.save(dir.path().join("wide.png")).unwrap();
+        tools::run(
+            tools::ffmpeg(&tools.ffmpeg)
+                .args(["-loop", "1", "-framerate", "30", "-i"])
+                .arg(dir.path().join("wide.png"))
+                .args(["-f", "lavfi", "-i", "sine=frequency=440", "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+                .arg(dir.path().join("primary.mp4")),
+            timeout,
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+        let pipeline = Pipeline::new(PipelineConfig::new(tools.clone(), dir.path()));
+        let make_frame = |name: &str, top_fit: &str, primary_fit: &str, bottom_fit: &str| {
+            serde_json::from_value::<FrameRequest>(json!({
+                "primarySource": {"kind": "upload", "filePath": "primary.mp4"},
+                "splitScreen": {
+                    "enabled": true,
+                    "layout": "three_panel",
+                    "primaryFit": primary_fit,
+                    "topFit": top_fit,
+                    "bottomFit": bottom_fit,
+                    "clips": [
+                        {"id": "panel-top", "kind": "upload", "mediaType": "image", "filePath": "top.png"},
+                        {"id": "panel-bottom", "kind": "upload", "mediaType": "image", "filePath": "bottom.png"}
+                    ]
+                },
+                "atSec": 0.2,
+                "outPath": format!(".frames/{name}.jpg"),
+                "aspectRatio": "9:16",
+                "captions": false
+            }))
+            .unwrap()
+        };
+
+        // Case 1: top=contain_blur, center=cover, bottom=cover
+        let res1 = pipeline
+            .run_frame(&make_frame("fit-top-only", "contain_blur", "cover", "cover"), &cancel)
+            .await
+            .unwrap();
+        let img1 = image::open(dir.path().join(res1.file)).unwrap();
+        // Top panel (0..480) in contain_blur keeps top red strip at x=540, y=30
+        let top_px1 = img1.get_pixel(540, 30).0;
+        assert!(top_px1[0] > 180 && top_px1[1] < 80, "top contain_blur should keep red edge: {:?}", top_px1);
+        // Center panel (480..1440) in cover crops wide red sides away => x=50, y=960 is green
+        let center_px1 = img1.get_pixel(50, 960).0;
+        assert!(center_px1[1] > 180 && center_px1[0] < 80, "center cover should crop red sides: {:?}", center_px1);
+        // Bottom panel (1440..1920) in cover crops portrait red top/bottom away => x=540, y=1470 is green
+        let bottom_px1 = img1.get_pixel(540, 1470).0;
+        assert!(bottom_px1[1] > 180 && bottom_px1[0] < 80, "bottom cover should crop red edge: {:?}", bottom_px1);
+
+        // Case 2: top=cover, center=contain_blur, bottom=contain_blur
+        let res2 = pipeline
+            .run_frame(&make_frame("fit-center-bottom", "cover", "contain_blur", "contain_blur"), &cancel)
+            .await
+            .unwrap();
+        let img2 = image::open(dir.path().join(res2.file)).unwrap();
+        // Top panel in cover crops red edge away => green
+        let top_px2 = img2.get_pixel(540, 30).0;
+        assert!(top_px2[1] > 180 && top_px2[0] < 80, "top cover should crop red edge: {:?}", top_px2);
+        // Center panel in contain_blur preserves wide red left side => x=50, y=960 is red
+        let center_px2 = img2.get_pixel(50, 960).0;
+        assert!(center_px2[0] > 180 && center_px2[1] < 80, "center contain_blur should keep red side: {:?}", center_px2);
+        // Bottom panel in contain_blur keeps portrait red top strip => x=540, y=1470 is red
+        let bottom_px2 = img2.get_pixel(540, 1470).0;
+        assert!(bottom_px2[0] > 180 && bottom_px2[1] < 80, "bottom contain_blur should keep red edge: {:?}", bottom_px2);
+    }
+
+    #[tokio::test]
+    async fn three_panel_per_moment_overrides_and_partial_globals_render_distinct_panels() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = ToolPaths {
+            ffmpeg: "ffmpeg".into(),
+            ffprobe: "ffprobe".into(),
+            ytdlp: "unused".into(),
+        };
+        if std::process::Command::new(&tools.ffmpeg)
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let cancel = CancellationToken::new();
+        let timeout = Duration::from_secs(60);
+        tools::run(
+            tools::ffmpeg(&tools.ffmpeg)
+                .args([
+                    "-f", "lavfi", "-i", "color=white:s=320x180:r=30",
+                    "-f", "lavfi", "-i", "sine=frequency=440",
+                    "-t", "2.4", "-c:v", "libx264", "-c:a", "aac",
+                ])
+                .arg(dir.path().join("primary.mp4")),
+            timeout,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        for (name, color) in [
+            ("red.png", [255u8, 0, 0]),
+            ("green.png", [0, 255, 0]),
+            ("blue.png", [0, 0, 255]),
+            ("yellow.png", [255, 255, 0]),
+        ] {
+            image::RgbImage::from_pixel(48, 32, image::Rgb(color))
+                .save(dir.path().join(name))
+                .unwrap();
+        }
+        let pipeline = Pipeline::new(PipelineConfig::new(tools.clone(), dir.path()));
+
+        // Partial global (only panel-bottom = blue) + 2 ranges:
+        // Range 1 overrides top=red & bottom=green. Range 2 overrides top=yellow & falls back to bottom=blue.
+        let payload = json!({
+            "jobId": "three-per-moment",
+            "mode": "manual",
+            "aspectRatio": "9:16",
+            "captions": false,
+            "primarySource": {"kind": "upload", "filePath": "primary.mp4"},
+            "splitScreen": {
+                "enabled": true,
+                "layout": "three_panel",
+                "clips": [
+                    {"id": "panel-bottom", "kind": "upload", "mediaType": "image", "filePath": "blue.png", "label": "Blue"}
+                ]
+            },
+            "ranges": [
+                {
+                    "start": 0.0,
+                    "end": 1.0,
+                    "panelImages": {
+                        "top": {"kind": "upload", "mediaType": "image", "filePath": "red.png"},
+                        "bottom": {"kind": "upload", "mediaType": "image", "filePath": "green.png"}
+                    }
+                },
+                {
+                    "start": 1.1,
+                    "end": 2.1,
+                    "panelImages": {
+                        "top": {"kind": "upload", "mediaType": "image", "filePath": "yellow.png"}
+                    }
+                }
+            ]
+        });
+        let job = JobData::from_json(payload).unwrap();
+        let result = pipeline
+            .run_job(&job, &cancel, |_| std::future::ready(()))
+            .await
+            .unwrap();
+        assert_eq!(result.clips.len(), 2);
+
+        let sample_px = |clip_file: &str, sample_name: &str| {
+            let tools = tools.clone();
+            let dir_path = dir.path().to_path_buf();
+            let clip_file = clip_file.to_owned();
+            let sample_name = sample_name.to_owned();
+            let cancel = cancel.clone();
+            async move {
+                let video = dir_path.join("three-per-moment").join(&clip_file);
+                let sample = dir_path.join(sample_name);
+                tools::run(
+                    tools::ffmpeg(&tools.ffmpeg)
+                        .args(["-ss", "0.4", "-i"])
+                        .arg(&video)
+                        .args(["-frames:v", "1", "-update", "1"])
+                        .arg(&sample),
+                    timeout,
+                    &cancel,
+                )
+                .await
+                .unwrap();
+                let img = image::open(sample).unwrap();
+                (img.get_pixel(540, 240).0, img.get_pixel(540, 1680).0)
+            }
+        };
+
+        let (c1_top, c1_bot) = sample_px(&result.clips[0].file, "s1.png").await;
+        assert!(c1_top[0] > 200 && c1_top[1] < 40 && c1_top[2] < 40, "clip1 top red: {c1_top:?}");
+        assert!(c1_bot[1] > 200 && c1_bot[0] < 40 && c1_bot[2] < 40, "clip1 bot green: {c1_bot:?}");
+
+        let (c2_top, c2_bot) = sample_px(&result.clips[1].file, "s2.png").await;
+        assert!(c2_top[0] > 200 && c2_top[1] > 200 && c2_top[2] < 40, "clip2 top yellow: {c2_top:?}");
+        assert!(c2_bot[2] > 200 && c2_bot[0] < 40 && c2_bot[1] < 40, "clip2 bot blue: {c2_bot:?}");
+
+        // Zero global clips + missing bottom on range must fail fast
+        let missing = JobData::from_json(json!({
+            "jobId": "three-missing",
+            "mode": "manual",
+            "aspectRatio": "9:16",
+            "captions": false,
+            "primarySource": {"kind": "upload", "filePath": "primary.mp4"},
+            "splitScreen": {"enabled": true, "layout": "three_panel", "clips": []},
+            "ranges": [{
+                "start": 0.0,
+                "end": 1.0,
+                "panelImages": {
+                    "top": {"kind": "upload", "mediaType": "image", "filePath": "red.png"}
+                }
+            }]
+        }))
+        .unwrap();
+        assert!(pipeline
+            .run_job(&missing, &cancel, |_| std::future::ready(()))
+            .await
+            .is_err());
+    }
+}
