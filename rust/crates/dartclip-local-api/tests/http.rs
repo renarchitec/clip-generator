@@ -1037,3 +1037,64 @@ async fn clip_range_download_local_path_and_deletion() {
     response(api.get(stream), StatusCode::NOT_FOUND).await;
     api.stop();
 }
+
+#[tokio::test]
+async fn clips_list_supports_pagination_clamping_and_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Server::new(&dir).await;
+    {
+        let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+        db.execute("INSERT INTO jobs (id,url,status,created_at,updated_at) VALUES ('job-1','https://youtube.com/watch?v=alpha','done','2026-01-01','2026-01-01')", []).unwrap();
+        db.execute("INSERT INTO jobs (id,url,status,created_at,updated_at) VALUES ('job-2','https://youtube.com/watch?v=beta','done','2026-01-02','2026-01-02')", []).unwrap();
+        db.execute("INSERT INTO jobs (id,url,status,created_at,updated_at) VALUES ('job-3','https://youtube.com/watch?v=pending','running','2026-01-03','2026-01-03')", []).unwrap();
+        for i in 1..=5 {
+            let job_id = if i <= 3 { "job-1" } else { "job-2" };
+            let title = if i == 2 { "Clutch Ace" } else { "Clip Moment" };
+            db.execute(
+                "INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,created_at) VALUES (?1,?2,?3,0,10,?4,?5)",
+                rusqlite::params![
+                    format!("clip-{i}"),
+                    job_id,
+                    format!("{title} {i}"),
+                    format!("clip-{i}.mp4"),
+                    format!("2026-01-0{i}T00:00:00Z"),
+                ],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,created_at) VALUES ('clip-running','job-3','Ignored',0,10,'clip-r.mp4','2026-01-09T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let p1 = ok(api.get("/clips?page=1&limit=2")).await;
+    assert_eq!(p1["total"], 5);
+    assert_eq!(p1["page"], 1);
+    assert_eq!(p1["limit"], 2);
+    assert_eq!(p1["totalPages"], 3);
+    assert_eq!(p1["items"].as_array().unwrap().len(), 2);
+    assert_eq!(p1["items"][0]["id"], "clip-5");
+    assert_eq!(p1["items"][1]["id"], "clip-4");
+
+    let p2 = ok(api.get("/clips?page=2&limit=2")).await;
+    assert_eq!(p2["page"], 2);
+    assert_eq!(p2["items"][0]["id"], "clip-3");
+    assert_eq!(p2["items"][1]["id"], "clip-2");
+
+    let clamped = ok(api.get("/clips?page=99&limit=2")).await;
+    assert_eq!(clamped["page"], 3);
+    assert_eq!(clamped["items"].as_array().unwrap().len(), 1);
+    assert_eq!(clamped["items"][0]["id"], "clip-1");
+
+    let searched_title = ok(api.get("/clips?search=clutch")).await;
+    assert_eq!(searched_title["total"], 1);
+    assert_eq!(searched_title["items"][0]["id"], "clip-2");
+
+    let searched_url = ok(api.get("/clips?search=beta")).await;
+    assert_eq!(searched_url["total"], 2);
+    assert_eq!(searched_url["items"][0]["id"], "clip-5");
+
+    api.stop();
+}

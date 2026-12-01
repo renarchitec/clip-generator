@@ -26,6 +26,22 @@ export class ClipsController {
     private readonly editor: ClipEditorService,
   ) {}
 
+  @Get()
+  list(
+    @Query('page') page: string | undefined,
+    @Query('limit') limit: string | undefined,
+    @Query('search') search: string | undefined,
+    @CurrentUser() user: { id: string },
+  ) {
+    const parsedPage = Number.parseInt(page ?? '', 10);
+    const parsedLimit = Number.parseInt(limit ?? '', 10);
+    return this.clips.list(user.id, {
+      page: Number.isFinite(parsedPage) ? parsedPage : 1,
+      limit: Number.isFinite(parsedLimit) ? parsedLimit : 24,
+      search,
+    });
+  }
+
   /** Harus di atas rute :id agar tidak tertangkap sebagai id clip. */
   @Get('recent')
   recent(

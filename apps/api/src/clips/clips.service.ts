@@ -3,7 +3,7 @@ import { createReadStream } from 'node:fs';
 import { rm, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import type { Response } from 'express';
-import { JobStatus, type Clip } from '@prisma/client';
+import { JobStatus, type Clip, type Prisma } from '@prisma/client';
 import { AppConfig } from '../config/app-config.service';
 import { DemoService } from '../demo/demo.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -26,6 +26,36 @@ interface ResolvedClip {
   mimeType: string;
 }
 
+const CLIP_LIST_SELECT = {
+  id: true,
+  title: true,
+  startSec: true,
+  endSec: true,
+  caption: true,
+  hashtags: true,
+  platformCaptions: true,
+  viralScore: true,
+  hookText: true,
+  editorSettings: true,
+  createdAt: true,
+  job: { select: { id: true, url: true, aspectRatio: true } },
+  publications: CLIP_PUBLICATION_SELECT,
+} as const;
+
+type ClipListRow = Prisma.ClipGetPayload<{ select: typeof CLIP_LIST_SELECT }>;
+
+function serializeClipListItem({ publications, editorSettings, ...clip }: ClipListRow) {
+  return {
+    ...clip,
+    job: {
+      ...clip.job,
+      aspectRatio: (editorSettings as { settings?: { aspectRatio?: string } } | null)?.settings?.aspectRatio ?? clip.job.aspectRatio,
+    },
+    platformCaptions: sanitizePlatformCaptions(clip.platformCaptions),
+    publications: latestPerAccount(publications),
+  };
+}
+
 @Injectable()
 export class ClipsService {
   constructor(
@@ -33,6 +63,56 @@ export class ClipsService {
     private readonly config: AppConfig,
     @Optional() private readonly demo?: DemoService,
   ) {}
+
+  /**
+   * Daftar klip siap milik user dengan pagination & pencarian (judul / URL sumber).
+   * Limit di-clamp 1..48 (default 24); page di-clamp 1..totalPages.
+   */
+  async list(
+    userId: string,
+    params: { page?: number; limit?: number; search?: string } = {},
+  ) {
+    const requestedPage = Math.max(1, Math.trunc(params.page || 1));
+    const limit = Math.min(Math.max(Math.trunc(params.limit || 24), 1), 48);
+    const search = params.search?.trim() || '';
+
+    const where: Prisma.ClipWhereInput = {
+      deletedAt: null,
+      job: { userId, status: JobStatus.done },
+      ...(search
+        ? {
+            OR: [
+              { title: { contains: search, mode: 'insensitive' } },
+              { job: { url: { contains: search, mode: 'insensitive' } } },
+            ],
+          }
+        : {}),
+    };
+
+    const total = await this.prisma.clip.count({ where });
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const page = Math.min(requestedPage, totalPages);
+
+    if (total === 0) {
+      return { items: [], total: 0, page: 1, limit, totalPages: 1 };
+    }
+
+    const clips = await this.prisma.clip.findMany({
+      where,
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      skip: (page - 1) * limit,
+      take: limit,
+      select: CLIP_LIST_SELECT,
+    });
+
+    return {
+      items: clips.map(serializeClipListItem),
+      total,
+      page,
+      limit,
+      totalPages,
+    };
+  }
 
   /**
    * Klip siap terbaru milik user lintas job (job status done) untuk grid beranda.
@@ -44,31 +124,9 @@ export class ClipsService {
       where: { deletedAt: null, job: { userId, status: JobStatus.done } },
       orderBy: { createdAt: 'desc' },
       take,
-      select: {
-        id: true,
-        title: true,
-        startSec: true,
-        endSec: true,
-        caption: true,
-        hashtags: true,
-        platformCaptions: true,
-        viralScore: true,
-        hookText: true,
-        editorSettings: true,
-        createdAt: true,
-        job: { select: { id: true, url: true, aspectRatio: true } },
-        publications: CLIP_PUBLICATION_SELECT,
-      },
+      select: CLIP_LIST_SELECT,
     });
-    return clips.map(({ publications, editorSettings, ...clip }) => ({
-      ...clip,
-      job: {
-        ...clip.job,
-        aspectRatio: (editorSettings as { settings?: { aspectRatio?: string } } | null)?.settings?.aspectRatio ?? clip.job.aspectRatio,
-      },
-      platformCaptions: sanitizePlatformCaptions(clip.platformCaptions),
-      publications: latestPerAccount(publications),
-    }));
+    return clips.map(serializeClipListItem);
   }
 
   async stream(
