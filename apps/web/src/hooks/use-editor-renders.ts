@@ -1,4 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useNavigate } from '@tanstack/react-router'
+import { useRef } from 'react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { useT } from '@/lib/i18n'
@@ -9,28 +11,36 @@ import {
 
 const EMPTY: string[] = []
 const NOTIFIED_KEY = 'clipper:editor-render-notified'
+const NOTIFIED_TTL_MS = 24 * 60 * 60 * 1000
+const NOTIFIED_MAX = 200
+const memoryNotified = new Set<string>()
 
-/** True the first time a render outcome is seen in this tab session, so it is announced once. */
+/** True only once across open tabs while the notification cache entry is still fresh. */
 function markNotified(renderId: string): boolean {
+  const now = Date.now()
   try {
-    const seen: string[] = JSON.parse(sessionStorage.getItem(NOTIFIED_KEY) ?? '[]')
-    if (seen.includes(renderId)) return false
-    sessionStorage.setItem(NOTIFIED_KEY, JSON.stringify([...seen, renderId].slice(-50)))
+    const raw = JSON.parse(localStorage.getItem(NOTIFIED_KEY) ?? '{}') as Record<string, number>
+    const entries = Object.entries(raw)
+      .filter(([, at]) => typeof at === 'number' && Number.isFinite(at) && now - at < NOTIFIED_TTL_MS)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, NOTIFIED_MAX)
+    const seen = Object.fromEntries(entries)
+    if (seen[renderId]) return false
+    seen[renderId] = now
+    localStorage.setItem(NOTIFIED_KEY, JSON.stringify(seen))
   } catch {
-    // Storage unavailable: the toast id still dedupes while the page stays open.
+    if (memoryNotified.has(renderId)) return false
+    memoryNotified.add(renderId)
   }
   return true
-}
-
-function openClipEditor(clipId: string) {
-  if (typeof window === 'undefined') return
-  window.location.assign(`/clips/${encodeURIComponent(clipId)}/edit`)
 }
 
 function useEditorRenders({ poll = false }: { poll?: boolean } = {}): ActiveEditorRenders | undefined {
   const { user, isDemo } = useWorkspaceUser()
   const client = useQueryClient()
+  const navigate = useNavigate()
   const t = useT()
+  const firstPollDone = useRef(false)
   const key = ['clips', 'editor-renders', user?.id] as const
   const { data } = useQuery({
     queryKey: key,
@@ -43,17 +53,25 @@ function useEditorRenders({ poll = false }: { poll?: boolean } = {}): ActiveEdit
       const previous = client.getQueryData<ActiveEditorRenders>(key)
       const next = await api<ActiveEditorRenders>(ACTIVE_RENDERS_PATH)
       const finished = finishedRenderIds(previous, next)
-      for (const render of next.finished ?? []) {
-        if (!markNotified(render.renderId)) continue
-        if (render.status === 'done') {
-          toast.success(t.clipEditorSavedToast, {
-            id: render.renderId,
-            action: { label: t.clipEditorOpenResult, onClick: () => openClipEditor(render.clipId) },
-          })
-        } else {
-          toast.error(render.error ?? t.clipEditorRenderFailed, { id: render.renderId, duration: 10000 })
+      if (!firstPollDone.current) {
+        firstPollDone.current = true
+        for (const render of next.finished ?? []) markNotified(render.renderId)
+      } else {
+        for (const render of next.finished ?? []) {
+          if (!markNotified(render.renderId)) continue
+          if (render.status === 'done') {
+            toast.success(t.clipEditorSavedToast, {
+              id: render.renderId,
+              action: {
+                label: t.clipEditorOpenResult,
+                onClick: () => void navigate({ to: '/clips/$clipId/edit', params: { clipId: render.clipId } }),
+              },
+            })
+          } else {
+            toast.error(render.error ?? t.clipEditorRenderFailed, { id: render.renderId, duration: 10000 })
+          }
+          finished.push(render.clipId)
         }
-        finished.push(render.clipId)
       }
       if (finished.length) {
         void client.invalidateQueries({ queryKey: ['jobs'] })

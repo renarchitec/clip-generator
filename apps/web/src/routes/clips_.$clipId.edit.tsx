@@ -242,6 +242,20 @@ function Editor({ data }: { data: EditorData }) {
     queryKey: ["editor-outros"],
     queryFn: () => api<Outro[]>("/outros"),
   })
+  const runtimeQuery = useQuery({
+    queryKey: ["system", "runtime"],
+    queryFn: async () => {
+      try {
+        return await api<{ isDesktop?: boolean }>("/system/runtime")
+      } catch (error) {
+        if ((error as ApiError).status === 404) return { isDesktop: false }
+        throw error
+      }
+    },
+    retry: false,
+    staleTime: 60_000,
+  })
+  const canCancelRender = runtimeQuery.isSuccess && runtimeQuery.data.isDesktop !== true
 
   const watermarkList = useMemo(() => marks.data ?? [], [marks.data])
   const watermarkMap = useMemo(
@@ -814,7 +828,7 @@ function Editor({ data }: { data: EditorData }) {
               </span>
             )}
           </span>
-          {render && (
+          {render && canCancelRender && (
             <Button
               type="button"
               variant="outline"
