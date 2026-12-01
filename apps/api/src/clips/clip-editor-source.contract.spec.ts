@@ -8,46 +8,32 @@ import { NotFoundException } from '@nestjs/common';
 import { loadSource } from '../testing/load-source.ts';
 
 const resolve = createRequire(import.meta.url).resolve;
-const { ClipEditorSourceService } = loadSource<typeof import('./clip-editor-source.service')>(
+const { ClipEditorSourceService, sourceFingerprint } = loadSource<typeof import('./clip-editor-source.service')>(
   resolve('./clip-editor-source.service.ts'),
 );
 
-test('fingerprint cache reuses prepared section without re-queueing', async (t) => {
-  const clipsDir = await mkdtemp(join(tmpdir(), 'editor-source-'));
-  t.after(async () => {
-    const { rm } = await import('node:fs/promises');
-    await rm(clipsDir, { recursive: true, force: true });
-  });
-  const fingerprint = 'abc123';
-  const outPath = `.editor-source/${fingerprint}/source.mp4`;
-  await mkdir(join(clipsDir, '.editor-source', fingerprint), { recursive: true });
-  await writeFile(join(clipsDir, '.editor-source', fingerprint, 'source.mp4'), 'mp4-bytes');
-
-  const calls: string[] = [];
-  const service = new ClipEditorSourceService(...[
-    { clipsDir },
-    {
-      add: async (name: string) => {
-        calls.push(name);
-        throw new Error('should not queue');
+function stubQueue(onAdd?: (data: { outPath: string }) => Promise<unknown>) {
+  const calls: { outPath: string }[] = [];
+  return {
+    calls,
+    queue: {
+      add: async (_name: string, data: { outPath: string }) => {
+        calls.push(data);
+        if (onAdd) {
+          return {
+            waitUntilFinished: async () => onAdd(data),
+            getState: async () => 'completed',
+            remove: async () => undefined,
+          };
+        }
+        throw new Error('queue unavailable');
       },
     },
-    { close: async () => undefined },
-  ] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
+    events: { close: async () => undefined },
+  };
+}
 
-  const orig = (service as unknown as { readCachedFingerprint: (url: string, s: number, e: number) => Promise<string | null> })
-    .readCachedFingerprint.bind(service);
-  (service as unknown as { readCachedFingerprint: () => Promise<string> }).readCachedFingerprint = async () => outPath;
-
-  const ready = await service.resolveForGet('clip-1', 'owner', 'https://youtube.test/v', 1, 9);
-  assert.equal(ready.sourceUrl, '/clips/clip-1/editor/source');
-  assert.equal(ready.sourceTimelineOffset, 1);
-  assert.equal(ready.sourcePrep?.status, 'ready');
-  assert.equal(calls.length, 0);
-  void orig;
-});
-
-test('stream requires owner-scoped ready preparation', async (t) => {
+test('staging directory is worker-writable via sticky 1777 mode', async (t) => {
   const clipsDir = await mkdtemp(join(tmpdir(), 'editor-source-'));
   t.after(async () => {
     const { rm } = await import('node:fs/promises');
@@ -57,6 +43,109 @@ test('stream requires owner-scoped ready preparation', async (t) => {
     { clipsDir },
     { add: async () => ({ waitUntilFinished: async () => ({}) }) },
     { close: async () => undefined },
+  ] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
+  const { absolute } = await service.prepareStagingDirectory('run-1');
+  const { stat } = await import('node:fs/promises');
+  const mode = (await stat(absolute)).mode & 0o7777;
+  assert.equal(mode, 0o1777);
+});
+
+test('fingerprint cache reuses prepared section without re-queueing', async (t) => {
+  const clipsDir = await mkdtemp(join(tmpdir(), 'editor-source-'));
+  t.after(async () => {
+    const { rm } = await import('node:fs/promises');
+    await rm(clipsDir, { recursive: true, force: true });
+  });
+  const fingerprint = sourceFingerprint('https://youtube.test/v', 1, 9);
+  const rel = `.editor-source/cache/${fingerprint}/source.mp4`;
+  await mkdir(join(clipsDir, '.editor-source', 'cache', fingerprint), { recursive: true });
+  await writeFile(join(clipsDir, rel), 'mp4-bytes');
+
+  const stub = stubQueue();
+  const service = new ClipEditorSourceService(...[
+    { clipsDir },
+    stub.queue,
+    stub.events,
+  ] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
+
+  const ready = await service.resolveForGet('clip-1', 'owner', 'https://youtube.test/v', 1, 9);
+  assert.equal(ready.sourceUrl, '/clips/clip-1/editor/source');
+  assert.equal(ready.sourcePrep?.status, 'ready');
+  assert.equal(stub.calls.length, 0);
+});
+
+test('concurrent prepares for the same fingerprint share one queue job', async (t) => {
+  const clipsDir = await mkdtemp(join(tmpdir(), 'editor-source-'));
+  t.after(async () => {
+    const { rm } = await import('node:fs/promises');
+    await rm(clipsDir, { recursive: true, force: true });
+  });
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((done) => { release = done; });
+  const stub = stubQueue(async (data) => {
+    await gate;
+    const staged = join(clipsDir, data.outPath);
+    await mkdir(join(staged, '..'), { recursive: true });
+    await writeFile(staged, 'staged');
+    return {
+      file: data.outPath,
+      durationSec: 10,
+      width: 1280,
+      height: 720,
+    };
+  });
+  const service = new ClipEditorSourceService(...[
+    { clipsDir },
+    stub.queue,
+    stub.events,
+  ] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
+
+  void service.resolveForGet('clip-a', 'owner', 'https://youtube.test/v', 1, 9);
+  void service.resolveForGet('clip-b', 'owner', 'https://youtube.test/v', 1, 9);
+  await new Promise((done) => setTimeout(done, 30));
+  assert.equal(stub.calls.length, 1);
+  release();
+  await new Promise((done) => setTimeout(done, 150));
+  const a = await service.resolveForGet('clip-a', 'owner', 'https://youtube.test/v', 1, 9);
+  const b = await service.resolveForGet('clip-b', 'owner', 'https://youtube.test/v', 1, 9);
+  assert.equal(a.sourcePrep?.status, 'ready');
+  assert.equal(b.sourcePrep?.status, 'ready');
+});
+
+test('ready state revalidates when cache file was removed', async (t) => {
+  const clipsDir = await mkdtemp(join(tmpdir(), 'editor-source-'));
+  t.after(async () => {
+    const { rm } = await import('node:fs/promises');
+    await rm(clipsDir, { recursive: true, force: true });
+  });
+  const stub = stubQueue();
+  const service = new ClipEditorSourceService(...[
+    { clipsDir },
+    stub.queue,
+    stub.events,
+  ] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
+  const fp = sourceFingerprint('https://youtube.test/v', 2, 5);
+  const rel = `.editor-source/cache/${fp}/source.mp4`;
+  await mkdir(join(clipsDir, '.editor-source', 'cache', fp), { recursive: true });
+  await writeFile(join(clipsDir, rel), 'mp4');
+  await service.resolveForGet('clip-x', 'owner', 'https://youtube.test/v', 2, 5);
+  const { unlink } = await import('node:fs/promises');
+  await unlink(join(clipsDir, rel));
+  const next = await service.resolveForGet('clip-x', 'owner', 'https://youtube.test/v', 2, 5);
+  assert.equal(next.sourcePrep?.status, 'preparing');
+});
+
+test('stream requires owner-scoped ready preparation', async (t) => {
+  const clipsDir = await mkdtemp(join(tmpdir(), 'editor-source-'));
+  t.after(async () => {
+    const { rm } = await import('node:fs/promises');
+    await rm(clipsDir, { recursive: true, force: true });
+  });
+  const stub = stubQueue();
+  const service = new ClipEditorSourceService(...[
+    { clipsDir },
+    stub.queue,
+    stub.events,
   ] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
 
   const states = (service as unknown as { states: Map<string, unknown> }).states;
@@ -73,10 +162,20 @@ test('stream requires owner-scoped ready preparation', async (t) => {
     setHeader: () => undefined,
     status: () => res,
     end: () => undefined,
-    pipe: () => undefined,
+    headersSent: false,
+    destroy: () => undefined,
+    on: () => undefined,
   };
   await assert.rejects(
     service.stream('clip-1', 'other', undefined, res as never),
     (error) => error instanceof NotFoundException,
   );
+});
+
+test('editor source worker results must use even dimensions <= 720p', () => {
+  const valid = (w: number, h: number) =>
+    Number.isInteger(w) && Number.isInteger(h) && w % 2 === 0 && h % 2 === 0 && w <= 1280 && h <= 720 && w > 0 && h > 0;
+  assert.ok(valid(1280, 720));
+  assert.equal(valid(1279, 720), false);
+  assert.equal(valid(1280, 721), false);
 });

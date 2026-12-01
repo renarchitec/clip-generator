@@ -33,3 +33,13 @@ test("facecam crop on landscape source samples the normalized facecam rectangle"
   assert.ok(Math.abs(cx - expectCx) < 0.03)
   assert.ok(Math.abs(cy - expectCy) < 0.03)
 })
+
+test("crop preview declares mediaSrc for async video mount", async () => {
+  const { readFile } = await import("node:fs/promises")
+  const { fileURLToPath } = await import("node:url")
+  const { dirname, join } = await import("node:path")
+  const here = dirname(fileURLToPath(import.meta.url))
+  const source = await readFile(join(here, "editor-crop-preview.tsx"), "utf8")
+  assert.match(source, /mediaSrc\?: string/)
+  assert.match(source, /\[video, layout, mediaSrc\]/)
+})

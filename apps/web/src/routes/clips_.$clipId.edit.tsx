@@ -512,11 +512,23 @@ function Editor({ data }: { data: EditorData }) {
 
   const needsOriginalSource = needsOriginalSourceClip(clip)
   const sourcePrep = data.sourcePrep
-  const sourceVideoSrc = data.sourceUrl
-    ? apiUrl(data.sourceUrl)
-    : needsOriginalSource && layout
+  const trimRangeKey = useMemo(
+    () => editorRangeKey(s.start, s.end),
+    [s.start, s.end],
+  )
+  const sourcePrepMatchesTrim =
+    !data.sourcePrep || data.sourcePrep.rangeKey === trimRangeKey
+  const originalPreviewReady =
+    Boolean(data.sourceUrl) &&
+    sourcePrepMatchesTrim &&
+    data.sourcePrep?.status !== "failed" &&
+    data.sourcePrep?.status !== "unavailable"
+  const blockRenderedFallback = Boolean(layout) && !originalPreviewReady
+  const sourceVideoSrc = originalPreviewReady
+    ? apiUrl(data.sourceUrl!)
+    : blockRenderedFallback
       ? undefined
-      : apiUrl(`/clips/${clip.id}/stream`)
+      : apiUrl(data.sourceUrl || `/clips/${clip.id}/stream`)
   const offset =
     data.sourceTimelineOffset ?? (data.sourceUrl ? 0 : clip.startSec)
   const sourcePrepMutation = useMutation({
@@ -530,30 +542,21 @@ function Editor({ data }: { data: EditorData }) {
     },
   })
 
-  const trimRangeKey = useMemo(
-    () => editorRangeKey(s.start, s.end),
-    [s.start, s.end],
-  )
-  const sourceRangeRef = useRef(data.sourcePrep?.rangeKey)
   useEffect(() => {
-    const prev = sourceRangeRef.current
-    sourceRangeRef.current = trimRangeKey
-    if (
-      !needsOriginalSource ||
-      !s.facecamLayout ||
-      !prev ||
-      prev === trimRangeKey
-    ) {
-      return
-    }
-    patch({ facecamLayout: null })
-    toast.info(t.clipEditorSourceStale)
+    if (!needsOriginalSource || !layout) return
+    if (sourcePrepMatchesTrim && data.sourceUrl) return
+    const timer = setTimeout(() => {
+      void client.invalidateQueries({ queryKey: ["clip-editor", clip.id] })
+    }, 400)
+    return () => clearTimeout(timer)
   }, [
-    needsOriginalSource,
     trimRangeKey,
-    s.facecamLayout,
-    patch,
-    t.clipEditorSourceStale,
+    needsOriginalSource,
+    layout,
+    sourcePrepMatchesTrim,
+    data.sourceUrl,
+    clip.id,
+    client,
   ])
   const seek = useCallback(
     (absolute: number) => {
@@ -635,7 +638,9 @@ function Editor({ data }: { data: EditorData }) {
     !s.sourceWatermark ||
     s.sourceWatermark.format !== "custom" ||
     Boolean(s.sourceWatermark.text?.trim())
-  const canSave = valid && sourceWatermarkValid
+  const cropSourceReadyForSave =
+    !layout || !needsOriginalSource || originalPreviewReady
+  const canSave = valid && sourceWatermarkValid && cropSourceReadyForSave
   const dirty = settingsDiffer(initialSettings, s)
   const hookCharCount = (s.hookText ?? "").length
   const outputAspectRatio: AspectRatio = layout
@@ -752,11 +757,12 @@ function Editor({ data }: { data: EditorData }) {
       : "object-cover"
 
   const sourcePreviewBlocked =
-    needsOriginalSource &&
-  Boolean(layout) &&
-    !data.sourceUrl &&
-    (sourcePrep?.status === "preparing" ||
-      sourcePrep?.status === "failed" ||
+    (blockRenderedFallback &&
+      (!originalPreviewReady ||
+        sourcePrep?.status === "preparing" ||
+        sourcePrep?.status === "failed")) ||
+    (needsOriginalSource &&
+      Boolean(layout) &&
       sourcePrep?.status === "unavailable")
 
   return (
@@ -1130,6 +1136,7 @@ function Editor({ data }: { data: EditorData }) {
                     {showSourceMonitor && sourceVideoSrc && (
                       <EditorSourceCropOverlay
                         video={video}
+                        mediaSrc={sourceVideoSrc}
                         layout={layout}
                         disabled={rendering || sourcePreviewBlocked}
                         activePanel={activeCropPanel}
@@ -1158,6 +1165,7 @@ function Editor({ data }: { data: EditorData }) {
                         background={
                           <EditorCropPreview
                             video={video}
+                            mediaSrc={sourceVideoSrc}
                             layout={layout}
                             onClick={togglePlay}
                             className="absolute inset-0 size-full rounded-none ring-0"

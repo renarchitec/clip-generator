@@ -489,3 +489,4 @@ async fn broken_watermark_falls_back_and_silent_outro_concats() {
     assert!(after.has_audio);
     assert!((after.duration - before.duration - 0.6).abs() < 0.15);
 }
+

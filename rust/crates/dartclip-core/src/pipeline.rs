@@ -1454,7 +1454,7 @@ impl Pipeline {
         cmd.arg("-i").arg(&source);
         cmd.args([
             "-vf",
-            "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,format=yuv420p,setsar=1",
+            "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p,setsar=1",
             "-map",
             "0:v:0",
             "-map",
@@ -1477,6 +1477,11 @@ impl Pipeline {
         let info = tools::probe_media_cancel(&self.config.tools.ffprobe, tmp.path(), cancel).await?;
         if info.duration <= 0. {
             bail!("Video sumber kosong");
+        }
+        if info.width == 0 || info.height == 0 || info.width % 2 != 0 || info.height % 2 != 0
+            || info.width > 1280 || info.height > 720
+        {
+            bail!("Output editor sumber tidak valid untuk browser");
         }
         tmp.persist(&dest)?;
         Ok(EditorSourceResult {
