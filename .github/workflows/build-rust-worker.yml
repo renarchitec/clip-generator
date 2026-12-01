@@ -81,3 +81,33 @@ jobs:
           [[ "$amd64" =~ ^sha256:[0-9a-f]{64}$ && "$arm64" =~ ^sha256:[0-9a-f]{64}$ ]]
           docker buildx imagetools create -t "${image}:latest" -t "${image}:${GITHUB_SHA}" \
             "${image}@${amd64}" "${image}@${arm64}"
+
+  deploy:
+    needs: merge
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy-clipper-worker
+      cancel-in-progress: false
+    env:
+      DOKPLOY_URL: https://dokploy.rencraft.site
+      DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
+      APPLICATION_ID: hMdYmztOJGA-tSAsInOL1
+    steps:
+      - name: Point clipper-worker at this commit and deploy
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/dartclip-worker-rust:${GITHUB_SHA}"
+          if [ -z "$DOKPLOY_API_KEY" ]; then
+            echo "::warning::DOKPLOY_API_KEY is not set; skipping deploy of $image"
+            exit 0
+          fi
+          api() {
+            curl -fsS --retry 3 --retry-all-errors -X POST "$DOKPLOY_URL/api/$1" \
+              -H "x-api-key: $DOKPLOY_API_KEY" -H 'content-type: application/json' -d "$2"
+          }
+          # Only the image tag changes; env, mounts and registry settings stay as configured in Dokploy.
+          api application.saveDockerProvider \
+            "{\"applicationId\":\"$APPLICATION_ID\",\"dockerImage\":\"$image\",\"username\":null,\"password\":null,\"registryUrl\":null}"
+          api application.deploy \
+            "{\"applicationId\":\"$APPLICATION_ID\",\"title\":\"Rust worker ${GITHUB_SHA::7}\",\"description\":\"GitHub Actions run ${GITHUB_RUN_ID}\"}"
+          echo "Deploy requested for $image"
