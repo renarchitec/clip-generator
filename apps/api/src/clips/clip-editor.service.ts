@@ -1,5 +1,5 @@
 import {
-  BadGatewayException, BadRequestException, ConflictException, GatewayTimeoutException,
+  BadGatewayException, BadRequestException, ConflictException, ForbiddenException, GatewayTimeoutException,
   Inject, Injectable, Logger, NotFoundException, ServiceUnavailableException,
 } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
@@ -97,10 +97,7 @@ export class ClipEditorService {
     if (!settings.captions) settings.captionStyle = null;
     settings.hookText = settings.hookText?.trim() || null;
     const length = settings.end - settings.start;
-    await this.demo.assertJobAllowed(userId, role, {
-      mode: 'manual', transcriptSource: settings.transcriptSource, targetDurationSec: Math.ceil(length),
-      ranges: [settings], isEdit: true, replacingClipsCount: mode === 'overwrite' ? 1 : 0,
-    });
+    if (role === 'demo') throw new ForbiddenException('Editor klip tidak tersedia di mode demo. Unduh aplikasi desktop atau self-host untuk akses tanpa batas.');
 
     const { url, primarySource } = await this.media.resolvePrimarySource(userId, current.source.url, current.source.primarySource);
     if (primarySource?.durationSec != null && settings.end > primarySource.durationSec + 0.001) {
@@ -146,7 +143,6 @@ export class ClipEditorService {
     };
 
     const render = await this.enqueue(data);
-    if (role === 'demo') void this.demo.recordDemoJobCreated();
     let keepOutput = false;
     let stopped = false;
     try {
