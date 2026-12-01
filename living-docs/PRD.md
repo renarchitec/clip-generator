@@ -301,4 +301,4 @@ Untuk mengumpulkan ulasan langsung dari pengguna demo maupun anggota aktif:
 
 ## Workspace editor klip
 
-Dari kartu klip, editor menyediakan trim awal/akhir, crop facecam dan konten, rasio panel dan tukar posisi. Perubahan hook, gaya caption, watermark dan outro terlihat pada hasil render, bukan sebagai overlay langsung. Simpan mengganti klip; simpan sebagai klip baru mempertahankan versi asal.
+Dari kartu klip, editor menyediakan trim awal/akhir, crop facecam dan konten, rasio panel dan tukar posisi. Perubahan hook, gaya caption, watermark dan outro terlihat pada hasil render, bukan sebagai overlay langsung. Simpan mengganti klip; simpan sebagai klip baru mempertahankan versi asal. Render berjalan di latar belakang: editor menampilkan status "Rendering" dan memeriksa hasilnya tiap beberapa detik, pengguna boleh meninggalkan halaman tanpa membatalkan render, dan klip asli tidak berubah bila render gagal. Satu klip hanya bisa dirender satu kali pada satu waktu. Bila status render hilang (mis. server restart), pengguna diarahkan memeriksa daftar klip.

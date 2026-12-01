@@ -37,3 +37,20 @@ export function validTrim(start: number, end: number) {
     Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end > start
   )
 }
+
+export type RenderStatus = {
+  status: "rendering" | "done" | "failed"
+  clipId?: string
+  error?: string
+}
+export const RENDER_POLL_MS = 2000
+export const renderStatusPath = (clipId: string, renderId: string) =>
+  `/clips/${encodeURIComponent(clipId)}/editor/renders/${encodeURIComponent(renderId)}`
+/** Poll while the render runs; stop on a terminal status or when the server no longer knows the render (404). */
+export function renderPollInterval(
+  status: RenderStatus | undefined,
+  errorStatus?: number,
+) {
+  if (errorStatus === 404) return false
+  return status && status.status !== "rendering" ? false : RENDER_POLL_MS
+}

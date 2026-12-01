@@ -117,6 +117,20 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
   };
 }
 
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+/** POST then poll the status endpoint until the background render settles. */
+async function saveAndWait(f: Fixture, body: unknown = request(), id = 'source-clip') {
+  const accepted = await f.service.save(id, 'owner', undefined, body);
+  assert.equal(accepted.status, 'rendering');
+  assert.match(accepted.renderId, /^clip-editor-/);
+  for (let i = 0; i < 200; i++) {
+    const status = await f.service.getRenderStatus(id, 'owner', accepted.renderId);
+    if (status.status !== 'rendering') return status;
+    await new Promise((done) => setTimeout(done, 5));
+  }
+  throw new Error('render did not settle');
+}
+
 function httpStatus(status: number) {
   return (error: unknown) => (error as { getStatus?: () => number }).getStatus?.() === status;
 }
@@ -173,7 +187,7 @@ test('overwrite waits for successful staged output and commits only the target c
     return result;
   });
   const body = { ...request(), settings: { ...request().settings, facecamLayout } };
-  assert.deepEqual(await f.service.save('source-clip', 'owner', undefined, body), { clipId: 'source-clip' });
+  assert.deepEqual(await saveAndWait(f, body), { status: 'done', clipId: 'source-clip' });
   const [job] = f.jobs;
   assert.match(job.jobId, /^clip-editor-/);
   assert.equal(job.mode, 'manual');
@@ -192,7 +206,7 @@ test('overwrite waits for successful staged output and commits only the target c
 
 test('new mode saves a sibling, retaining the original row and file', async (t) => {
   const f = await fixture(t);
-  assert.deepEqual(await f.service.save('source-clip', 'owner', undefined, request('new')), { clipId: 'copy-clip' });
+  assert.deepEqual(await saveAndWait(f, request('new')), { status: 'done', clipId: 'copy-clip' });
   assert.equal(f.original.editorRevision, 0);
   assert.equal(f.original.startSec, 10);
   assert.equal(f.copies[0].jobId, f.original.jobId);
@@ -203,39 +217,65 @@ test('new mode saves a sibling, retaining the original row and file', async (t) 
 test('worker failure or invalid output never replaces existing clip', async (t) => {
   const f = await fixture(t);
   f.fail();
-  await assert.rejects(f.service.save('source-clip', 'owner', undefined, request()), httpStatus(502));
+  assert.equal((await saveAndWait(f)).status, 'failed');
   f.setResult(async () => ({ clips: [{ ...result.clips[0], file: '../parent/clip-01.mp4' }] }));
-  await assert.rejects(f.service.save('source-clip', 'owner', undefined, request()), httpStatus(502));
+  const invalid = await saveAndWait(f);
+  assert.equal(invalid.status, 'failed');
+  assert.ok(invalid.error);
   assert.equal(f.writes(), 0);
   assert.equal(await readFile(join(f.clipsDir, f.originalPath), 'utf8'), 'before');
   for (const job of f.jobs) await assert.rejects(stat(join(f.clipsDir, job.jobId)), { code: 'ENOENT' });
 });
 
-test('concurrent overwrite permits exactly one commit; the loser cannot delete the winner’s output', async (t) => {
+test('a second save for the same clip is rejected while one renders, and allowed afterwards', async (t) => {
   const f = await fixture(t);
-  let entered = 0;
   let release: () => void = () => undefined;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   f.setResult(async () => {
-    if (++entered === 2) release();
     await gate;
     return result;
   });
-  const results = await Promise.allSettled([1, 2].map(() => f.service.save('source-clip', 'owner', undefined, request())));
-  assert.deepEqual(results.map((r) => r.status).sort(), ['fulfilled', 'rejected']);
-  const loser = results.find((r) => r.status === 'rejected');
-  assert.ok(loser && httpStatus(409)(loser.reason));
-  assert.equal(new Set(f.jobs.map((job) => job.jobId)).size, 2);
+  const first = await f.service.save('source-clip', 'owner', undefined, request());
+  await assert.rejects(f.service.save('source-clip', 'owner', undefined, request()), httpStatus(409));
+  assert.deepEqual(await f.service.getRenderStatus('source-clip', 'owner', first.renderId), { status: 'rendering' });
+  assert.equal(f.jobs.length, 1);
+  release();
+  for (let i = 0; i < 200 && (await f.service.getRenderStatus('source-clip', 'owner', first.renderId)).status === 'rendering'; i++) {
+    await new Promise((done) => setTimeout(done, 5));
+  }
+  assert.deepEqual(await f.service.getRenderStatus('source-clip', 'owner', first.renderId), { status: 'done', clipId: 'source-clip' });
   assert.equal(f.writes(), 1);
-  const winner = f.original.filePath.split('/')[0];
   assert.equal(await readFile(join(f.clipsDir, f.original.filePath), 'utf8'), 'after');
-  await assert.rejects(stat(join(f.clipsDir, f.jobs.find((job) => job.jobId !== winner)!.jobId)), { code: 'ENOENT' });
+  f.setResult(async () => result);
+  assert.equal((await saveAndWait(f)).status, 'done');
+});
+
+test('a save that fails validation or queueing releases the clip for the next attempt', async (t) => {
+  const f = await fixture(t);
+  await assert.rejects(f.service.save('source-clip', 'owner', undefined, { ...request(), mode: 'replace' }), httpStatus(400));
+  f.removeSourceAccess();
+  await assert.rejects(f.service.save('source-clip', 'owner', undefined, request()), httpStatus(404));
+  await assert.rejects(f.service.save('source-clip', 'owner', undefined, request()), httpStatus(404));
+  assert.equal(f.jobs.length, 0);
+});
+
+test('render status is owner and clip scoped; unknown ids are 404', async (t) => {
+  const f = await fixture(t);
+  const { renderId } = await f.service.save('source-clip', 'owner', undefined, request());
+  await assert.rejects(f.service.getRenderStatus('source-clip', 'other-user', renderId), httpStatus(404));
+  await assert.rejects(f.service.getRenderStatus('other-clip', 'owner', renderId), httpStatus(404));
+  await assert.rejects(f.service.getRenderStatus('source-clip', 'owner', 'clip-editor-unknown'), httpStatus(404));
+  for (let i = 0; i < 200 && (await f.service.getRenderStatus('source-clip', 'owner', renderId)).status === 'rendering'; i++) {
+    await new Promise((done) => setTimeout(done, 5));
+  }
 });
 
 test('a timeout keeps the original and leaves cleanup to the terminal worker event', async (t) => {
   const f = await fixture(t);
   f.fail('active');
-  await assert.rejects(f.service.save('source-clip', 'owner', undefined, request()), httpStatus(504));
+  const timedOut = await saveAndWait(f);
+  assert.equal(timedOut.status, 'failed');
+  assert.match(timedOut.error ?? '', /belum selesai/);
   assert.equal(f.writes(), 0);
   assert.equal(await readFile(join(f.clipsDir, f.originalPath), 'utf8'), 'before');
   const [{ jobId }] = f.jobs;

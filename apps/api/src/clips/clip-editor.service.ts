@@ -1,6 +1,6 @@
 import {
   BadGatewayException, BadRequestException, ConflictException, ForbiddenException, GatewayTimeoutException,
-  Inject, Injectable, Logger, NotFoundException, ServiceUnavailableException,
+  HttpException, Inject, Injectable, Logger, NotFoundException, ServiceUnavailableException,
 } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
 import { JobStatus, Prisma } from '@prisma/client';
@@ -14,8 +14,8 @@ import {
   normalizeHookTemplate, normalizeSourceWatermark,
 } from '@clipper/shared';
 import type {
-  ClipEditorResponse, ClipEditorSettings, ClipResult, JobData, JobResult, ManualRange,
-  PrimaryMediaSource, SaveClipEditorResponse, SplitScreenConfig, ThreePanelImageSource, UserRole,
+  ClipEditorRenderStatus, ClipEditorResponse, ClipEditorSettings, ClipResult, JobData, JobResult, ManualRange,
+  PrimaryMediaSource, SaveClipEditorRequest, SaveClipEditorResponse, SplitScreenConfig, ThreePanelImageSource, UserRole,
 } from '@clipper/shared';
 import { AppConfig } from '../config/app-config.service';
 import { DemoService } from '../demo/demo.service';
@@ -32,6 +32,10 @@ import { parseClipEditorRequest } from './clip-editor-settings';
 import { hookThumbnailFilePath, resolveClipPath } from './clip-path';
 
 const WAIT_MS = 10 * 60 * 1000;
+const RENDER_STATE_TTL_MS = 60 * 60 * 1000;
+const RENDER_STATE_CAP = 500;
+const GENERIC_FAILURE = 'Render klip gagal. Klip asli tidak berubah.';
+type RenderState = ClipEditorRenderStatus & { userId: string; sourceClipId: string; updatedAt: number };
 type EditorClip = Prisma.ClipGetPayload<{ include: { job: true } }>;
 type EditorSource = Pick<ClipEditorResponse['clip'], 'url' | 'primarySource'>;
 type EditorSnapshot = { settings: ClipEditorSettings; source: EditorSource; range: Pick<ManualRange, 'panelImages' | 'splitTimeline'> };
@@ -40,6 +44,10 @@ type EditorJob = JobData & { watermarks: WatermarkJobPayload[]; watermark: Water
 @Injectable()
 export class ClipEditorService {
   private readonly logger = new Logger(ClipEditorService.name);
+  /** In-memory render state; lost on API restart (the status endpoint then answers 404). */
+  private readonly renders = new Map<string, RenderState>();
+  /** Source clips with a save in flight, so double submits cannot race. */
+  private readonly savingClips = new Set<string>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -81,10 +89,64 @@ export class ClipEditorService {
     }
   }
 
+  async getRenderStatus(id: string, userId: string, renderId: string): Promise<ClipEditorRenderStatus> {
+    this.pruneRenders();
+    const render = this.renders.get(renderId);
+    if (!render || render.userId !== userId || render.sourceClipId !== id) throw new NotFoundException('Status render tidak ditemukan.');
+    const { status, clipId, error } = render;
+    return { status, ...(clipId ? { clipId } : {}), ...(error ? { error } : {}) };
+  }
+
+  /** Validates and enqueues the render, then finishes it in the background. Responds as soon as the job is queued. */
   async save(id: string, userId: string, role: UserRole | undefined, body: unknown): Promise<SaveClipEditorResponse> {
     const clip = await this.findOwned(id, userId);
     const { settings: changes, mode } = parseClipEditorRequest(body);
     if (clip.job.status !== JobStatus.done) throw new ConflictException('Tunggu job selesai sebelum menyimpan edit.');
+    // Reserve synchronously (no await since findOwned) so concurrent saves for the same clip are rejected.
+    if (this.savingClips.has(id)) throw new ConflictException('Klip ini sedang dirender. Tunggu sampai selesai.');
+    this.savingClips.add(id);
+    let started = false;
+    try {
+      const prepared = await this.prepare(clip, id, userId, role, changes, mode);
+      const render = await this.enqueue(prepared.data);
+      const renderId = prepared.data.jobId;
+      this.pruneRenders();
+      this.renders.set(renderId, { status: 'rendering', userId, sourceClipId: id, updatedAt: Date.now() });
+      started = true;
+      void this.finish(render, renderId, clip, userId, mode, prepared)
+        .then((clipId) => this.setRender(renderId, { status: 'done', clipId }))
+        .catch((error: unknown) => {
+          this.logger.warn(`Render ${renderId} gagal: ${String(error)}`);
+          this.setRender(renderId, { status: 'failed', error: error instanceof HttpException ? error.message : GENERIC_FAILURE });
+        })
+        .catch((error: unknown) => this.logger.error(`Render ${renderId}: ${String(error)}`))
+        .finally(() => { this.savingClips.delete(id); });
+      return { renderId, status: 'rendering' };
+    } finally {
+      if (!started) this.savingClips.delete(id);
+    }
+  }
+
+  private setRender(renderId: string, next: Pick<RenderState, 'status' | 'clipId' | 'error'>) {
+    const current = this.renders.get(renderId);
+    if (current) this.renders.set(renderId, { ...current, ...next, updatedAt: Date.now() });
+  }
+
+  private pruneRenders() {
+    const now = Date.now();
+    for (const [renderId, render] of this.renders) {
+      if (render.status !== 'rendering' && now - render.updatedAt > RENDER_STATE_TTL_MS) this.renders.delete(renderId);
+    }
+    for (const [renderId, render] of this.renders) {
+      if (this.renders.size < RENDER_STATE_CAP) break;
+      if (render.status !== 'rendering') this.renders.delete(renderId);
+    }
+  }
+
+  private async prepare(
+    clip: EditorClip, id: string, userId: string, role: UserRole | undefined,
+    changes: SaveClipEditorRequest['settings'], mode: 'overwrite' | 'new',
+  ) {
     const current = snapshot(clip);
     const settings = { ...current.settings, ...changes };
     if (settings.aspectRatio !== '9:16') {
@@ -142,7 +204,13 @@ export class ClipEditorService {
       params: { clipCount: 1, targetDurationSec: Math.max(1, Math.ceil(length)) }, ranges,
     };
 
-    const render = await this.enqueue(data);
+    return { data, settings, url, primarySource, splitScreen, ranges, sourceWatermark };
+  }
+
+  private async finish(
+    render: Job<EditorJob, JobResult>, renderId: string, clip: EditorClip, userId: string, mode: 'overwrite' | 'new',
+    { settings, url, primarySource, splitScreen, ranges, sourceWatermark }: Awaited<ReturnType<ClipEditorService['prepare']>>,
+  ): Promise<string> {
     let keepOutput = false;
     let stopped = false;
     try {
@@ -164,7 +232,7 @@ export class ClipEditorService {
         throw new ConflictException('Klip atau job berubah selama render. Muat ulang editor dan coba lagi.');
       }
       if (mode === 'overwrite') await this.removePreviousFiles(clip.filePath);
-      return { clipId };
+      return clipId;
     } finally {
       if (!keepOutput && stopped) await this.removeRenderDir(renderId);
     }

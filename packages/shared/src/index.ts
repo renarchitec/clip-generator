@@ -693,8 +693,18 @@ export interface SaveClipEditorRequest {
   mode: 'overwrite' | 'new';
 }
 
+/** Returned (HTTP 202) once the render is queued; the result is delivered through the status endpoint. */
 export interface SaveClipEditorResponse {
-  clipId: string;
+  renderId: string;
+  status: 'rendering';
+}
+
+export interface ClipEditorRenderStatus {
+  status: 'rendering' | 'done' | 'failed';
+  /** Resulting clip id (the source clip for overwrite, the new copy for mode 'new'). Present when done. */
+  clipId?: string;
+  /** Present when failed. */
+  error?: string;
 }
 
 export interface JobParams {

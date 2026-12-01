@@ -1,7 +1,7 @@
 import { createFileRoute, Link, redirect } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useForm, useStore } from "@tanstack/react-form"
-import { useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 import { WorkspaceShell } from "@/components/chrome"
 import { Button } from "@/components/ui/button"
@@ -9,12 +9,15 @@ import { EditorCropPreview } from '@/components/editor-crop-preview'
 import { CaptionStyleEditor } from "@/components/caption-style-editor"
 import { DEFAULT_CAPTION_STYLE } from "@/lib/caption-style"
 import { getCurrentUser } from "@/lib/auth"
-import { api } from "@/lib/api"
+import { api, type ApiError } from "@/lib/api"
 import {
   cropMax,
   defaultLayout,
+  renderPollInterval,
+  renderStatusPath,
   validTrim,
   type EditorData,
+  type RenderStatus,
   type Settings,
 } from "@/lib/clip-editor"
 import { hookTemplates, parseHookTemplate } from "@/lib/hook-template"
@@ -80,20 +83,44 @@ function Editor({ data }: { data: EditorData }) {
     queryKey: ["editor-outros"],
     queryFn: () => api<Outro[]>("/outros"),
   })
+  const [render, setRender] = useState<{
+    id: string
+    mode: "new" | "overwrite"
+  } | null>(null)
   const mutation = useMutation({
     mutationFn: (mode: "new" | "overwrite") =>
-      api<{ clipId: string }>(endpoint(clip.id), {
+      api<{ renderId: string; status: "rendering" }>(endpoint(clip.id), {
         method: "POST",
         body: JSON.stringify({ mode, settings: s }),
-      }),
-    onSuccess: async ({ clipId }) => {
-      await client.invalidateQueries()
-      toast.success("Clip saved")
-      if (clipId !== clip.id)
-        await navigate({ to: "/clips/$clipId/edit", params: { clipId } })
-      else await navigate({ to: "/clips" })
-    },
+      }).then((accepted) => ({ ...accepted, mode })),
+    onSuccess: ({ renderId, mode }) => setRender({ id: renderId, mode }),
   })
+  const status = useQuery({
+    queryKey: ["clip-editor", clip.id, "render", render?.id],
+    queryFn: () => api<RenderStatus>(renderStatusPath(clip.id, render!.id)),
+    enabled: !!render,
+    retry: false,
+    refetchInterval: (query) =>
+      renderPollInterval(
+        query.state.data,
+        (query.state.error as ApiError | null)?.status,
+      ),
+  })
+  const renderState = status.data?.status
+  const statusLost = (status.error as ApiError | null)?.status === 404
+  const rendering =
+    mutation.isPending || (!!render && !statusLost && (!renderState || renderState === "rendering"))
+  useEffect(() => {
+    if (!render || (renderState !== "done" && !statusLost)) return
+    // Invalidate every cached clip query (incl. posters) so an overwrite shows the new render.
+    void client.invalidateQueries()
+    if (statusLost) return
+    toast.success("Clip saved")
+    const clipId = status.data?.clipId
+    if (render.mode === "new" && clipId && clipId !== clip.id)
+      void navigate({ to: "/clips/$clipId/edit", params: { clipId } })
+    else void navigate({ to: "/clips" })
+  }, [render, renderState, statusLost, status.data?.clipId, clip.id, client, navigate])
   const offset = data.sourceUrl ? 0 : clip.startSec
   const seek = (absolute: number) => {
     if (video.current)
@@ -106,7 +133,7 @@ function Editor({ data }: { data: EditorData }) {
       <h1 className="text-3xl font-semibold tracking-tight">Edit clip</h1>
       <p className="break-words text-muted-foreground">{clip.title}</p>
       <fieldset
-        disabled={mutation.isPending}
+        disabled={rendering}
         className="grid min-w-0 items-start gap-8 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]"
       >
         <div className="min-w-0 space-y-4 lg:sticky lg:top-4">
@@ -409,8 +436,27 @@ function Editor({ data }: { data: EditorData }) {
               Overwrite clip
             </Button>
           </div>
-          {mutation.isPending && <p role="status">Rendering clip…</p>}
+          {rendering && (
+            <p role="status">
+              Rendering clip… You can leave this page; the render keeps going.
+            </p>
+          )}
           {mutation.error && <p role="alert">{mutation.error.message}</p>}
+          {renderState === "failed" && (
+            <p role="alert">{status.data?.error ?? "Render failed."}</p>
+          )}
+          {statusLost && (
+            <p role="alert">
+              Render status was lost. Check the{" "}
+              <Link to="/clips" className="underline">
+                clips list
+              </Link>
+              .
+            </p>
+          )}
+          {render && status.error && !statusLost && (
+            <p role="alert">Could not check render status. Retrying…</p>
+          )}
         </div>
       </fieldset>
     </>

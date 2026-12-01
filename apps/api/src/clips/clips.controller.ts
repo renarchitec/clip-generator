@@ -42,9 +42,14 @@ export class ClipsController {
   }
 
   @Post(':id/editor')
-  @HttpCode(200)
+  @HttpCode(202)
   saveEditor(@Param('id') id: string, @Body() body: unknown, @CurrentUser() user: { id: string; role: UserRole }) {
     return this.editor.save(id, user.id, user.role, body);
+  }
+
+  @Get(':id/editor/renders/:renderId')
+  editorRender(@Param('id') id: string, @Param('renderId') renderId: string, @CurrentUser() user: { id: string }) {
+    return this.editor.getRenderStatus(id, user.id, renderId);
   }
 
   @Get(':id/stream')

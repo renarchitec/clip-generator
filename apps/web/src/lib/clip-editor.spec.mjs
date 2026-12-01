@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { cropMax, validTrim, defaultLayout } from './clip-editor.ts'
+import { cropMax, validTrim, defaultLayout, renderPollInterval, renderStatusPath, RENDER_POLL_MS } from './clip-editor.ts'
 
 test('trim accepts absolute source seconds and rejects empty, reversed and unbounded ranges', () => {
   assert.equal(validTrim(102.2, 140), true)
@@ -10,4 +10,13 @@ test('crop sliders keep both panels within the source frame', () => {
   const rect = {x:0.25,y:0.5,w:0.25,h:0.25}
   assert.deepEqual(['x','y','w','h'].map(k=>cropMax(rect,k)),[0.75,0.75,0.75,0.5])
   assert.equal(cropMax(defaultLayout.content, 'x'), 0)
+})
+test('render status polling stops on terminal or unknown renders', () => {
+  assert.equal(renderPollInterval(undefined), RENDER_POLL_MS)
+  assert.equal(renderPollInterval({ status: 'rendering' }), RENDER_POLL_MS)
+  assert.equal(renderPollInterval({ status: 'done', clipId: 'a' }), false)
+  assert.equal(renderPollInterval({ status: 'failed', error: 'x' }), false)
+  assert.equal(renderPollInterval(undefined, 404), false)
+  assert.equal(renderPollInterval(undefined, 500), RENDER_POLL_MS)
+  assert.equal(renderStatusPath('a/b', 'c d'), '/clips/a%2Fb/editor/renders/c%20d')
 })
