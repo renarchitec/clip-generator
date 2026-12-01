@@ -278,7 +278,7 @@ Layout tiga panel adalah opsi tambahan pada mode potret 9:16: video utama berada
 
 Di atas mode isi tersebut, tiap banner punya kontrol zoom (1–3×) serta posisi horizontal dan vertikal, terpisah untuk banner atas dan bawah:
 
-- **Pratinjau:** seret gambar banner untuk menggeser, Ctrl/⌘ + scroll atau pinch trackpad untuk zoom, tombol −/+ pada chip banner, dan tombol reset yang muncul saat zoom/posisi tidak default. Klik tanpa seret tetap membuka pemilih gambar. Saat banner fokus, tombol panah menggeser (Shift untuk langkah besar), plus/minus mengubah zoom, dan 0 mereset.
+- **Pratinjau:** seret gambar banner untuk menggeser (desktop/mouse; di layar sentuh aktifkan tombol **Geser gambar** pada banner lalu seret — geseran tanpa mode itu tidak menangkap scroll halaman), Ctrl/⌘ + scroll atau pinch trackpad untuk zoom hanya saat kursor berada di atas banner (scroll biasa tetap menggulir halaman), tombol −/+ pada chip banner, dan tombol reset yang muncul saat zoom/posisi tidak default. Klik tanpa seret tetap membuka pemilih gambar. Saat banner fokus, tombol panah menggeser (Shift untuk langkah besar), plus/minus mengubah zoom, dan 0 mereset.
 - **Panel pengaturan:** slider Zoom, Horizontal, dan Vertikal per banner, plus tombol Reset.
 - **Perilaku:** pada Fill, geseran dibatasi pada bagian gambar yang terpotong sehingga tidak pernah muncul area kosong (pada zoom 1 hanya sumbu yang terpotong yang bisa digeser). Pada Fit + blur, gambar tajam bergeser dan membesar di atas latar blur yang tetap.
 - **Default:** zoom 1 dan posisi tengah, sehingga job dan template lama dirender persis seperti sebelumnya. Nilai ini ikut tersimpan di template ruang kerja.

@@ -7,6 +7,7 @@ import {
   ImageIcon,
   ImagePlus,
   Minus,
+  Move,
   Plus,
   RotateCcw,
   UserRound,
@@ -51,7 +52,7 @@ import {
   type SplitPanelFit,
   type SplitScreenClipSource,
   type SplitScreenConfig,
-  threePanelBannerAspect,
+  threePanelBannerSize,
   type ThreePanelFrame,
 } from "@/lib/split-screen"
 import type {
@@ -297,7 +298,8 @@ function BannerImageLayer({
   alt,
   fit,
   frame,
-  bannerAspect,
+  banner,
+  touchAdjust = false,
   onFrameChange,
   hint,
 }: {
@@ -305,17 +307,18 @@ function BannerImageLayer({
   alt: string
   fit: SplitPanelFit
   frame: ThreePanelFrame
-  bannerAspect: number
+  banner: { width: number; height: number }
+  touchAdjust?: boolean
   onFrameChange?: (patch: Partial<ThreePanelFrame>) => void
   hint?: string
 }) {
   const surfaceRef = useRef<HTMLDivElement>(null)
   const drag = useRef<{ id: number; x: number; y: number; panX: number; panY: number; moved: boolean } | null>(null)
   const suppressClick = useRef(false)
-  const [imageAspect, setImageAspect] = useState<number | null>(null)
+  const [imageSize, setImageSize] = useState<{ width: number; height: number } | null>(null)
   const [dragging, setDragging] = useState(false)
   const src = `/api/media/${encodeURIComponent(mediaId)}/file`
-  const rect = imageAspect ? bannerImageRect(imageAspect, bannerAspect, fit, frame) : null
+  const rect = imageSize ? bannerImageRect(imageSize.width, imageSize.height, banner, fit, frame) : null
 
   const editable = Boolean(onFrameChange)
   const zoomRef = useRef(frame.zoom)
@@ -337,6 +340,8 @@ function BannerImageLayer({
 
   const handlePointerDown = (event: PointerEvent<HTMLDivElement>) => {
     if (!onFrameChange || event.button !== 0) return
+    // Touch scrolls the page unless the banner is in move mode (which also sets touch-action: none).
+    if (event.pointerType === "touch" && !touchAdjust) return
     drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, panX: frame.panX, panY: frame.panY, moved: false }
   }
 
@@ -388,7 +393,7 @@ function BannerImageLayer({
         draggable={false}
         onLoad={(event) => {
           const { naturalWidth, naturalHeight } = event.currentTarget
-          if (naturalWidth > 0 && naturalHeight > 0) setImageAspect(naturalWidth / naturalHeight)
+          if (naturalWidth > 0 && naturalHeight > 0) setImageSize({ width: naturalWidth, height: naturalHeight })
         }}
         style={placed}
         className={
@@ -409,12 +414,12 @@ function BannerImageLayer({
           onPointerUp={handlePointerEnd}
           onPointerCancel={handlePointerEnd}
           onClick={(event) => {
-            if (!suppressClick.current) return
+            if (!suppressClick.current && !touchAdjust) return
             suppressClick.current = false
             event.preventDefault()
             event.stopPropagation()
           }}
-          className={`absolute inset-0 z-[2] touch-none ${dragging ? "cursor-grabbing" : "cursor-grab"}`}
+          className={`absolute inset-0 z-[2] ${touchAdjust ? "touch-none ring-2 ring-inset ring-accent" : ""} ${dragging ? "cursor-grabbing" : "cursor-grab"}`}
         />
       )}
       {hint && !dragging && (
@@ -589,6 +594,7 @@ export function WorkspaceLayoutPreview({
   const st = useSplitText()
   const containerRef = useRef<HTMLDivElement>(null)
   const [editingPanelSide, setEditingPanelSide] = useState<PanelSide | null>(null)
+  const [touchAdjustSide, setTouchAdjustSide] = useState<PanelSide | null>(null)
   const [brollDialogOpen, setBrollDialogOpen] = useState(false)
   const [activeClipIndex, setActiveClipIndex] = useState(0)
 
@@ -637,7 +643,8 @@ export function WorkspaceLayoutPreview({
             alt={image.label || label}
             fit={fit}
             frame={frame}
-            bannerAspect={threePanelBannerAspect(pct)}
+            banner={threePanelBannerSize(pct)}
+            touchAdjust={frameEditable && touchAdjustSide === side}
             onFrameChange={frameEditable ? setFrame : undefined}
             hint={interactive ? (frameEditable ? st.dragBannerHint : st.changeImage) : undefined}
           />
@@ -678,11 +685,25 @@ export function WorkspaceLayoutPreview({
       )
 
       const fitBadgePos = side === "top" ? "top-1.5 right-1.5" : "bottom-1.5 right-1.5"
-      const chipButton =
-        "grid size-4 place-items-center rounded-full text-zinc-200 outline-none transition-colors hover:bg-white/15 hover:text-white focus-visible:ring-1 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
+      const chipBase =
+        "size-4 place-items-center rounded-full text-zinc-200 outline-none transition-colors hover:bg-white/15 hover:text-white focus-visible:ring-1 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent pointer-coarse:size-8"
+      const chipButton = `grid ${chipBase}`
+      const chipBadge = "size-[18px] border border-white/20 bg-black/60 shadow-xs backdrop-blur-[2px] pointer-coarse:size-8"
+      const touchAdjusting = touchAdjustSide === side
       const zoomStep = (delta: number) => setFrame({ zoom: frame.zoom + delta })
       const frameControl = frameEditable ? (
         <>
+          <button
+            type="button"
+            data-testid={`three-panel-move-${side}`}
+            title={st.moveBannerImage}
+            aria-label={`${label}: ${st.moveBannerImage}`}
+            aria-pressed={touchAdjusting}
+            onClick={() => setTouchAdjustSide(touchAdjusting ? null : side)}
+            className={`hidden pointer-coarse:grid ${chipBase} ${chipBadge} aria-pressed:border-accent aria-pressed:bg-accent aria-pressed:text-accent-foreground`}
+          >
+            <Move aria-hidden="true" className="size-2.5 pointer-coarse:size-3.5" />
+          </button>
           {!isDefaultThreePanelFrame(frame) && (
             <button
               type="button"
@@ -690,9 +711,9 @@ export function WorkspaceLayoutPreview({
               title={st.resetBannerFrame}
               aria-label={`${label}: ${st.resetBannerFrame}`}
               onClick={() => setFrame({ zoom: 1, panX: 0, panY: 0 })}
-              className={`${chipButton} size-[18px] border border-white/20 bg-black/60 shadow-xs backdrop-blur-[2px]`}
+              className={`${chipButton} ${chipBadge}`}
             >
-              <RotateCcw aria-hidden="true" className="size-2.5" />
+              <RotateCcw aria-hidden="true" className="size-2.5 pointer-coarse:size-3.5" />
             </button>
           )}
           <div className="flex items-center rounded-full border border-white/20 bg-black/60 p-px shadow-xs backdrop-blur-[2px]">
@@ -705,12 +726,12 @@ export function WorkspaceLayoutPreview({
               onClick={() => zoomStep(-0.1)}
               className={chipButton}
             >
-              <Minus aria-hidden="true" className="size-2.5" />
+              <Minus aria-hidden="true" className="size-2.5 pointer-coarse:size-3.5" />
             </button>
             <span
               data-testid={`three-panel-zoom-${side}`}
               aria-live="polite"
-              className="min-w-7 text-center font-mono text-[9px] tabular-nums text-zinc-200"
+              className="min-w-7 text-center font-mono text-[9px] tabular-nums text-zinc-200 pointer-coarse:text-[11px]"
             >
               {frame.zoom.toFixed(1)}×
             </span>
@@ -723,7 +744,7 @@ export function WorkspaceLayoutPreview({
               onClick={() => zoomStep(0.1)}
               className={chipButton}
             >
-              <Plus aria-hidden="true" className="size-2.5" />
+              <Plus aria-hidden="true" className="size-2.5 pointer-coarse:size-3.5" />
             </button>
           </div>
         </>

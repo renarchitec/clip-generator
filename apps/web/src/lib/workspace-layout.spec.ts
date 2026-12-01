@@ -6,7 +6,7 @@ import {
   bannerImageRect,
   defaultSplit,
   resolveThreePanelFrames,
-  threePanelBannerAspect,
+  threePanelBannerSize,
 } from "./split-screen.ts"
 import { FACECAM_TOP_FRACTION, resolveWorkspaceLayout } from "./workspace-layout.ts"
 
@@ -165,16 +165,21 @@ const reset = applyThreePanelFrame(framed, "top", { zoom: 1, panX: 0, panY: 0 })
 assert.equal(JSON.stringify(reset), JSON.stringify(threeBase))
 
 // Banner image rect mirrors the worker graph (1080x480 banner at 25%).
-assert.equal(threePanelBannerAspect(25), 1080 / 480)
-const bannerAspect = threePanelBannerAspect(25)
-assert.deepEqual(bannerImageRect(2, bannerAspect, "cover", { zoom: 2, panX: 100, panY: 0 }), {
+const banner = threePanelBannerSize(25)
+assert.deepEqual(banner, { width: 1080, height: 480 })
+assert.deepStrictEqual(bannerImageRect(2000, 1000, banner, "cover", { zoom: 2, panX: 100, panY: 0 }), {
   left: 0,
   top: -62.5,
   width: 200,
   height: 225,
 })
-assert.deepEqual(bannerImageRect(2, bannerAspect, "cover", { zoom: 2, panX: -100, panY: 0 }).left, -100)
-const contain = bannerImageRect(1, bannerAspect, "contain_blur", { zoom: 1, panX: -100, panY: 0 })
+assert.equal(bannerImageRect(2000, 1000, banner, "cover", { zoom: 2, panX: -100, panY: 0 }).left, -100)
+const contain = bannerImageRect(1000, 1000, banner, "contain_blur", { zoom: 1, panX: -100, panY: 0 })
 assert.equal(contain.left, 0)
 assert.equal(contain.top, 0)
 assert.equal(contain.height, 100)
+// Whole render pixels: even-rounded scale box, ffmpeg aspect rounding, truncated offsets.
+const toPx = (r: { left: number; top: number; width: number; height: number }) =>
+  [r.left * 10.8, r.top * 4.8, r.width * 10.8, r.height * 4.8].map(Math.round)
+assert.deepEqual(toPx(bannerImageRect(1600, 900, banner, "cover", { zoom: 1.37, panX: 33, panY: -41 })), [-134, -248, 1480, 833])
+assert.deepEqual(toPx(bannerImageRect(900, 900, banner, "contain_blur", { zoom: 1.43, panX: -70, panY: 15 })), [59, -87, 686, 686])
