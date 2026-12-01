@@ -47,7 +47,7 @@ clipper/
 │  └─ web/                    # TanStack Start + Vite
 │     ├─ Dockerfile
 │     └─ src/
-│        ├─ routes/           # login, register, dashboard (/), job index (/jobs/), job detail (/jobs/$jobId), clips (/clips), settings (/settings: akun sosial terhubung), reverse proxy (/api/$)
+│        ├─ routes/           # login, register, dashboard (/), job index (/jobs/), job detail (/jobs/$jobId), clips (/clips), settings (/settings: akun sosial terhubung, pustaka watermark, outro, dan gambar media via `components/media-library-manager.tsx`), reverse proxy (/api/$)
 │        ├─ components/       # UI components (shadcn/ui), login-form, llm-status, chrome
 │        └─ lib/              # auth helper, i18n (EN/ID), theme (dark/light/system), api client, formatting helpers
 │  └─ desktop-tauri/          # Shell Tauri 2, bridge native, bundling, updater
