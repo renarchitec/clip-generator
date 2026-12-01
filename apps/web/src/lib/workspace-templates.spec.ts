@@ -74,6 +74,20 @@ test("areTemplateSettingsEqual ignores benign normalization differences and dete
     splitScreen: { ...threeA.splitScreen!, bottomFit: "contain_blur" },
   }
   assert.equal(areTemplateSettingsEqual(threeA, threeB), false)
+
+  const framed: WorkspaceTemplateSettings = {
+    ...threeA,
+    splitScreen: { ...threeA.splitScreen!, topZoom: 1.5, topPanX: -40, bottomPanY: 25 },
+  }
+  assert.equal(areTemplateSettingsEqual(threeA, framed), false)
+  assert.equal(
+    areTemplateSettingsEqual(threeA, { ...threeA, splitScreen: { ...threeA.splitScreen!, topZoom: 1, bottomPanX: 0 } }),
+    true,
+  )
+  const applied = resolveTemplateForWorkspace(framed, { isDemo: false, maxTargetDurationSec: 180, maxCustomMinutes: 600 })
+  assert.equal(applied.splitScreen.topZoom, 1.5)
+  assert.equal(applied.splitScreen.topPanX, -40)
+  assert.equal(applied.splitScreen.bottomPanY, 25)
 })
 
 test("resolveTemplateForWorkspace enforces demo limits and skips deleted assets gracefully", () => {

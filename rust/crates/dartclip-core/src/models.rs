@@ -156,6 +156,38 @@ pub struct SplitScreenSegment {
     pub reason: Option<String>,
 }
 
+/// Zoom (1..3) and pan (-1..1 of the overflow on each axis) of a banner image
+/// on top of its fit mode. Positive pan moves the image right / down.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PanelFrame {
+    pub zoom: f64,
+    pub pan_x: f64,
+    pub pan_y: f64,
+}
+
+impl Default for PanelFrame {
+    fn default() -> Self {
+        Self { zoom: 1., pan_x: 0., pan_y: 0. }
+    }
+}
+
+impl PanelFrame {
+    pub fn new(zoom: Option<f64>, pan_x: Option<f64>, pan_y: Option<f64>) -> Self {
+        let clamp = |v: Option<f64>, min: f64, max: f64, fallback: f64| {
+            v.filter(|v| v.is_finite()).map_or(fallback, |v| v.clamp(min, max))
+        };
+        Self {
+            zoom: clamp(zoom, 1., 3., 1.),
+            pan_x: clamp(pan_x, -100., 100., 0.) / 100.,
+            pan_y: clamp(pan_y, -100., 100., 0.) / 100.,
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SplitScreenConfig {
@@ -173,6 +205,18 @@ pub struct SplitScreenConfig {
     pub top_fit: Option<SplitPanelFit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bottom_fit: Option<SplitPanelFit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_zoom: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_pan_x: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_pan_y: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bottom_zoom: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bottom_pan_x: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bottom_pan_y: Option<f64>,
     pub secondary_volume: f64,
     pub match_mode: SplitMatchMode,
     pub clips: Vec<SplitScreenClipSource>,
@@ -192,6 +236,13 @@ impl SplitScreenConfig {
             self.top_fit.unwrap_or(SplitPanelFit::Cover),
             self.primary_fit,
             self.bottom_fit.unwrap_or(SplitPanelFit::Cover),
+        )
+    }
+
+    pub fn three_panel_frames(&self) -> (PanelFrame, PanelFrame) {
+        (
+            PanelFrame::new(self.top_zoom, self.top_pan_x, self.top_pan_y),
+            PanelFrame::new(self.bottom_zoom, self.bottom_pan_x, self.bottom_pan_y),
         )
     }
 

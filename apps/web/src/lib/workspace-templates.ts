@@ -2,7 +2,7 @@ import type { AspectRatio, CaptionLanguage, MaxSourceSec, Reframe, TranscriptSou
 import { DEFAULT_CAPTION_STYLE, normalizeCaptionStyle, type CaptionStyle } from "./caption-style.ts"
 import { parseHookTemplate, type HookTemplate } from "./hook-template.ts"
 import { normalizeSourceWatermark, type SourceWatermarkConfig } from "./source-watermark.ts"
-import { defaultSplit, formatSplitProportions, type SplitScreenConfig } from "./split-screen.ts"
+import { defaultSplit, formatSplitProportions, resolveThreePanelFrames, type SplitScreenConfig } from "./split-screen.ts"
 import { clampWatermark, type WatermarkSettings } from "./watermark.ts"
 
 export const WORKSPACE_TEMPLATE_NAME_MAX = 60
@@ -45,6 +45,18 @@ export interface WorkspaceTemplate {
   updatedAt: string
 }
 
+function threePanelFrameFields(split: SplitScreenConfig): Partial<SplitScreenConfig> {
+  const { top, bottom } = resolveThreePanelFrames(split)
+  const fields: Partial<SplitScreenConfig> = {}
+  if (top.zoom !== 1) fields.topZoom = Math.round(top.zoom * 100) / 100
+  if (top.panX !== 0) fields.topPanX = Math.round(top.panX)
+  if (top.panY !== 0) fields.topPanY = Math.round(top.panY)
+  if (bottom.zoom !== 1) fields.bottomZoom = Math.round(bottom.zoom * 100) / 100
+  if (bottom.panX !== 0) fields.bottomPanX = Math.round(bottom.panX)
+  if (bottom.panY !== 0) fields.bottomPanY = Math.round(bottom.panY)
+  return fields
+}
+
 function stableNormalizeSplit(split: SplitScreenConfig | null | undefined): SplitScreenConfig | null {
   if (!split) return null
   if (!split.enabled && (!split.clips || split.clips.length === 0)) return null
@@ -59,6 +71,7 @@ function stableNormalizeSplit(split: SplitScreenConfig | null | undefined): Spli
     secondaryFit: split.secondaryFit,
     ...(split.layout === "three_panel" && split.topFit ? { topFit: split.topFit } : {}),
     ...(split.layout === "three_panel" && split.bottomFit ? { bottomFit: split.bottomFit } : {}),
+    ...(split.layout === "three_panel" ? threePanelFrameFields(split) : {}),
     secondaryVolume: Math.round((split.secondaryVolume ?? 0) * 100) / 100,
     matchMode: split.matchMode,
     clips: (split.clips ?? []).map((clip) => ({
