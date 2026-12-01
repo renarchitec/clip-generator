@@ -44,6 +44,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
   let state = 'completed';
   let writes = 0;
   const redis = new Map<string, string>();
+  let progressListener: ((event: { jobId: string; data: unknown }) => void) | undefined;
   let sourcePath = 'resolved/source.mp4';
   let sourceOwned = true;
   const prisma = {
@@ -105,13 +106,16 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
           return beforeRenderReturns(data.jobId);
         },
       };
-    } }, {},
+    } }, { on: (event: string, listener: (event: { jobId: string; data: unknown }) => void) => {
+      if (event === 'progress') progressListener = listener;
+    } },
   ] as unknown as ConstructorParameters<typeof ClipEditorService>));
   return {
     service, original, jobs, copies, clipsDir, originalPath, redis,
     setSourcePath: (path: string) => { sourcePath = path; },
     removeSourceAccess: () => { sourceOwned = false; },
     setResult: (fn: typeof beforeRenderReturns) => { beforeRenderReturns = fn; },
+    emitProgress: (jobId: string, data: unknown) => progressListener?.({ jobId, data }),
     fail: (nextState = 'failed') => { state = nextState; beforeRenderReturns = async () => { throw new Error('worker error'); }; },
     writes: () => writes,
   };
@@ -353,6 +357,50 @@ test('active renders list only the owner source clips and empties after finish',
     await new Promise((done) => setTimeout(done, 5));
   }
   assert.deepEqual(f.service.activeClipIds('owner'), []);
+});
+
+test('render status and active list include worker progress with elapsed seconds', async (t) => {
+  const f = await fixture(t);
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  f.setResult(async () => { await gate; return result; });
+  const { renderId } = await f.service.save('source-clip', 'owner', undefined, request());
+  f.emitProgress(renderId, { stage: 'download', percent: 33.6, message: 'mengunduh clip 1/1' });
+  const status = await f.service.getRenderStatus('source-clip', 'owner', renderId);
+  assert.equal(status.status, 'rendering');
+  assert.equal(status.progress?.stage, 'download');
+  assert.equal(status.progress?.percent, 34);
+  assert.equal(status.progress?.message, 'mengunduh clip 1/1');
+  assert.equal(typeof status.progress?.elapsedSec, 'number');
+  const [active] = f.service.activeRenders('owner');
+  assert.equal(active?.renderId, renderId);
+  assert.equal(active?.clipId, 'source-clip');
+  assert.equal(active?.progress?.stage, 'download');
+  release();
+  for (let i = 0; i < 200 && (await f.service.getRenderStatus('source-clip', 'owner', renderId)).status === 'rendering'; i++) {
+    await new Promise((done) => setTimeout(done, 5));
+  }
+});
+
+test('cancel render sets the worker cancel key and blocks later commit', async (t) => {
+  const f = await fixture(t);
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  f.setResult(async () => { await gate; return result; });
+  const { renderId } = await f.service.save('source-clip', 'owner', undefined, request());
+  const cancelled = await f.service.cancelRender('source-clip', 'owner', renderId);
+  assert.equal(cancelled.status, 'failed');
+  assert.equal(cancelled.error, 'Render dibatalkan.');
+  assert.equal(f.redis.get(`cancel:${renderId}`), '1');
+  release();
+  for (let i = 0; i < 200; i++) {
+    if ((await f.service.get('source-clip', 'owner')).activeRender === null) break;
+    await new Promise((done) => setTimeout(done, 5));
+  }
+  const settled = await f.service.getRenderStatus('source-clip', 'owner', renderId);
+  assert.equal(settled.status, 'failed');
+  assert.equal(f.writes(), 0);
+  assert.equal(await readFile(join(f.clipsDir, f.originalPath), 'utf8'), 'before');
 });
 
 test('the active renders route is declared before the :id routes', async () => {

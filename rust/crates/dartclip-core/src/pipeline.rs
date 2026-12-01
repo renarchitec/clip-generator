@@ -1947,6 +1947,12 @@ impl Pipeline {
             "8",
             "--http-chunk-size",
             "10M",
+            "--socket-timeout",
+            "30",
+            "--retries",
+            "5",
+            "--fragment-retries",
+            "5",
         ]);
         if let Some((s, e)) = section {
             cmd.args(["--download-sections", &format!("*{s:.3}-{e:.3}")]);
@@ -2040,6 +2046,11 @@ impl Pipeline {
         // before render_clip encodes it again. Fall back to forced keyframes only if A/V starts desynced.
         let mut force_keyframes = false;
         let mut retried_403 = false;
+        let mut retried_stall = false;
+        // A stalled yt-dlp must not eat the whole render budget: section attempts are capped to 90-240s.
+        let attempt_timeout = timeout.min(Duration::from_secs_f64(
+            ((window.1 - window.0).max(0.) * 2.).clamp(90., 240.),
+        ));
         loop {
             let result = self
                 .download_source_inner(
@@ -2048,7 +2059,7 @@ impl Pipeline {
                     prefix,
                     Some(window),
                     force_keyframes,
-                    timeout,
+                    attempt_timeout,
                     cancel,
                 )
                 .await;
@@ -2068,6 +2079,10 @@ impl Pipeline {
                     }
                     if !retried_403 && msg.contains("403") {
                         retried_403 = true;
+                        continue;
+                    }
+                    if !retried_stall && msg.contains("timed out after") {
+                        retried_stall = true;
                         continue;
                     }
                     return Err(e);
@@ -3496,5 +3511,80 @@ esac
         assert!(!calls[0].contains("--force-keyframes-at-cuts"));
         assert!(calls[1].contains("--force-keyframes-at-cuts"));
         assert!(calls[1].contains("ffmpeg_o:-preset veryfast"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn section_retries_once_after_timeout_instead_of_hanging() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("ytdlp.log");
+        let attempts = dir.path().join("attempts.txt");
+        let ytdlp = dir.path().join("yt-dlp");
+        let ffprobe = dir.path().join("ffprobe");
+        fs::write(
+            &ytdlp,
+            format!(
+                r#"#!/bin/sh
+count=0
+if [ -f "{}" ]; then count=$(cat "{}"); fi
+count=$((count + 1))
+echo "$count" > "{}"
+printf '%s\n' "$*" >> "{}"
+if [ "$count" -eq 1 ]; then sleep 2; fi
+out=''
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = '-o' ]; then out="$2"; shift; fi
+  shift
+done
+printf 'mp4' > "${{out%.*}}.mp4"
+"#,
+                attempts.display(),
+                attempts.display(),
+                attempts.display(),
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &ffprobe,
+            r#"#!/bin/sh
+case "$*" in
+  *v:0*stream=start_time*) echo '0.000';;
+  *a:0*stream=start_time*) echo '0.000';;
+  *) printf '%s\n' '{"streams":[{"codec_type":"video","width":1920,"height":1080,"r_frame_rate":"60/1","duration":"10.0"},{"codec_type":"audio","duration":"10.0"}]}';;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&ytdlp, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&ffprobe, fs::Permissions::from_mode(0o755)).unwrap();
+        let pipeline = Pipeline::new(PipelineConfig::new(
+            ToolPaths {
+                ytdlp,
+                ffprobe,
+                ffmpeg: "unused".into(),
+            },
+            dir.path(),
+        ));
+        let path = pipeline
+            .section(
+                "https://example.test/vod",
+                dir.path(),
+                "section-01",
+                (10., 20.),
+                Duration::from_secs(1),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(path.is_file());
+        let calls: Vec<String> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(calls.len(), 2);
     }
 }
