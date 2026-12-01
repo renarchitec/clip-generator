@@ -19,6 +19,8 @@ import {
   normalizeSourceWatermark,
 } from '@clipper/shared';
 import { CLIP_PUBLICATION_SELECT } from '../clips/clip-publications';
+import { demoClipReceipt, lockDemoAccount } from '../demo/demo-clip-quota';
+import { DEMO_CLIP_QUOTA_EXHAUSTED } from '../demo/demo-policy';
 import { PrismaService } from '../prisma/prisma.service';
 import { latestPerAccount } from '../publish/publish-helpers';
 import { platformCaptionsJson, sanitizeClipSocialMetadata, sanitizeClipTranscript, sanitizePlatformCaptions } from './clip-social';
@@ -30,6 +32,7 @@ import {
   QUEUE_NAME,
   abandonedEditorRenderKey,
   bullJobIdForRun,
+  clipBelongsToRun,
   computePendingClipsCount,
   isClipEditorRenderId,
   parseDbJobId,
@@ -106,13 +109,13 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
     const active = await this.resolveActiveRun(bullJobId);
     if (!active) return; // jangan hidupkan ulang job selesai/batal atau run lama
 
-    const { jobId, runSeq } = active;
+    const { jobId, runSeq, demoUserId } = active;
     const progress = parseJobProgress(data);
     if (!progress) return;
 
     // Worker mengirim payload `clip` tepat setelah file klip selesai dirender.
     // Simpan lebih awal supaya snapshot SSE sudah memuat klip yang sedang jadi.
-    if (progress.clip) await this.saveProgressClip(jobId, bullJobId, progress.clip);
+    if (progress.clip) await this.saveProgressClip(jobId, bullJobId, progress.clip, demoUserId);
 
     await this.prisma.job.updateMany({
       where: {
@@ -180,11 +183,17 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
       }];
     });
 
+    if (active.demoUserId && clips.length === 0) {
+      await this.fail(jobId, 'Worker selesai tanpa hasil clip yang valid.', runSeq);
+      return;
+    }
+
     // Idempoten: recovery bisa memanggil ini ulang setelah event `completed`
     // pertama hilang, dan klip bisa sudah dibuat lebih awal lewat progress.
     // Upsert per filePath: buat yang belum ada, perbarui metadata yang sudah
     // ada, dan jangan hidupkan ulang klip yang sudah dihapus pengguna.
     const transitioned = await this.prisma.$transaction(async (tx) => {
+      if (active.demoUserId) await lockDemoAccount(tx, active.demoUserId);
       const existing = await tx.job.findUnique({
         where: { id: jobId },
         select: {
@@ -204,8 +213,39 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
       const byFilePath = new Map(
         existing.clips.map((clip) => [clip.filePath, clip]),
       );
+      const receipt = active.demoUserId ? await demoClipReceipt(tx, active.demoUserId) : null;
+      // When progress already saved a clip, completion may update it but must
+      // not recreate it after hard deletion or insert a different result.
+      const accepted = !active.demoUserId ? clips : receipt === null
+        ? clips.slice(0, 1)
+        : clips.filter((clip) => clip.filePath === receipt && byFilePath.has(clip.filePath));
+      const exhausted = receipt !== null && (
+        !receipt.startsWith(`${jobId}/`) || !clipBelongsToRun(receipt, runSeq)
+      );
 
-      for (const clip of clips) {
+      // Claim the active run before writing its clips: cancel/fail/delete can
+      // race this handler. The transition and the clip receipt commit together.
+      const updated = await tx.job.updateMany({
+        where: {
+          id: jobId,
+          runSeq,
+          status: { in: [JobStatus.queued, JobStatus.running] },
+        },
+        data: exhausted
+          ? { status: JobStatus.failed, error: DEMO_CLIP_QUOTA_EXHAUSTED, finishedAt: new Date() }
+          : {
+              status: JobStatus.done,
+              stage: 'save',
+              progress: 100,
+              message: null,
+              error: null,
+              finishedAt: new Date(),
+            },
+      });
+      if (!updated.count) return false;
+      if (exhausted) return true;
+
+      for (const clip of accepted) {
         const found = byFilePath.get(clip.filePath);
 
         if (!found) {
@@ -233,23 +273,13 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
         });
       }
 
-      const updated = await tx.job.updateMany({
-        where: {
-          id: jobId,
-          runSeq,
-          status: { in: [JobStatus.queued, JobStatus.running] },
-        },
-        data: {
-          status: JobStatus.done,
-          stage: 'save',
-          progress: 100,
-          message: null,
-          error: null,
-          finishedAt: new Date(),
-        },
-      });
-
-      return updated.count > 0;
+      if (active.demoUserId && receipt === null) {
+        await tx.user.update({
+          where: { id: active.demoUserId },
+          data: { demoClipFilePath: accepted[0].filePath },
+        });
+      }
+      return true;
     });
 
     if (!transitioned) return;
@@ -268,6 +298,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
     jobId: string,
     bullJobId: string,
     clip: ClipResult,
+    demoUserId: string | null,
   ): Promise<void> {
     const filePath = clipFilePath(jobId, clip.file);
     if (!filePath) return;
@@ -284,6 +315,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
     };
 
     await this.prisma.$transaction(async (tx) => {
+      if (demoUserId) await lockDemoAccount(tx, demoUserId);
       const job = await tx.job.findUnique({
         where: { id: jobId },
         select: { id: true, status: true, runSeq: true },
@@ -294,6 +326,17 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
         bullJobIdForRun(jobId, job.runSeq) !== bullJobId
       ) {
         return; // job sudah dihapus, selesai/batal, atau sudah masuk run baru
+      }
+
+      if (demoUserId) {
+        if (await demoClipReceipt(tx, demoUserId) !== null) return;
+        // Lock the active run against concurrent terminal transitions.
+        const active = await tx.job.updateMany({
+          where: { id: jobId, runSeq: job.runSeq, status: { in: [JobStatus.queued, JobStatus.running] } },
+          data: { status: JobStatus.running },
+        });
+        if (!active.count) return;
+        await tx.user.update({ where: { id: demoUserId }, data: { demoClipFilePath: filePath } });
       }
 
       const found = await tx.clip.findFirst({
@@ -376,11 +419,11 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
    */
   private async resolveActiveRun(
     bullJobId: string,
-  ): Promise<{ jobId: string; runSeq: number } | null> {
+  ): Promise<{ jobId: string; runSeq: number; demoUserId: string | null } | null> {
     const jobId = parseDbJobId(bullJobId);
     const job = await this.prisma.job.findUnique({
       where: { id: jobId },
-      select: { status: true, runSeq: true },
+      select: { status: true, runSeq: true, user: { select: { id: true, role: true } } },
     });
     if (!job) return null;
     if (job.status !== JobStatus.queued && job.status !== JobStatus.running) {
@@ -389,7 +432,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
     if (bullJobIdForRun(jobId, job.runSeq) !== bullJobId) {
       return null;
     }
-    return { jobId, runSeq: job.runSeq };
+    return { jobId, runSeq: job.runSeq, demoUserId: job.user?.role === 'demo' ? job.user.id : null };
   }
 
   private async fail(

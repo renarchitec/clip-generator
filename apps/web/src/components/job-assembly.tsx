@@ -1,3 +1,5 @@
+import { DemoResultInvite } from "@/components/feedback"
+import { useWorkspaceUser } from "@/lib/demo-context"
 import { Check, LoaderCircle } from "lucide-react"
 import type { JobSnapshot } from "@/lib/api"
 import type { useT } from "@/lib/i18n"
@@ -13,6 +15,7 @@ function timecode(seconds: number) {
 }
 
 export function JobAssembly({ job, t, layout = "grid" }: { job: JobSnapshot; t: Copy; /** "carousel" = single swipeable row (workspace Results); "grid" = wrapping grid (job details) */ layout?: "grid" | "carousel" }) {
+  const { user, isDemo } = useWorkspaceUser()
   const Cards = layout === "carousel" ? ClipCardCarousel : ClipCardGrid
   const running = job.status === "queued" || job.status === "running"
   const done = job.status === "done"
@@ -27,6 +30,7 @@ export function JobAssembly({ job, t, layout = "grid" }: { job: JobSnapshot; t: 
     : Math.max(0, expected - clips.length)
 
   return <div className="space-y-5">
+    {isDemo && user && done && clips.length > 0 && <DemoResultInvite key={user.id} userId={user.id} jobId={job.id} />}
     {running && <div className="rounded-lg border border-border bg-secondary/20 p-4">
       <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
         <div><p className={job.status === "queued" ? "font-medium" : "hidden font-medium sm:block"}>{job.status === "queued" ? t.status.queued : t.stages[stage]}</p><p className="mt-1 text-xs text-muted-foreground">{job.message || t.assemblingClips}</p></div>

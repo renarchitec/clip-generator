@@ -1182,7 +1182,7 @@ export type LockedDemoFeature = (typeof LOCKED_DEMO_FEATURES)[number];
 
 /** Batasan terpusat untuk akun demo di platform web. */
 export const DEMO_LIMITS = {
-  maxClipsTotal: 3,
+  maxClipsTotal: 1,
   maxJobsTotal: 2,
   maxActiveJobs: 1,
   maxClipsPerJob: 3,

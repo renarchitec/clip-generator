@@ -63,8 +63,8 @@ export class JobsController {
 
   /** Idempoten: job yang sudah selesai/gagal/dibatalkan dikembalikan apa adanya. */
   @Post(':id/cancel')
-  cancel(@Param('id') id: string, @CurrentUser() user: { id: string }) {
-    return this.jobs.cancel(id, user.id);
+  cancel(@Param('id') id: string, @CurrentUser() user: AuthUser) {
+    return this.jobs.cancel(id, user.id, user.role);
   }
 
   /** Buat job baru dari konfigurasi job lama; hanya job failed/cancelled. */

@@ -8,6 +8,9 @@ export type PolicyResult<T = undefined> =
   | { ok: true; data: T }
   | { ok: false; message: string };
 
+export const DEMO_CLIP_QUOTA_EXHAUSTED =
+  `Kuota klip seumur hidup mode demo (maks ${DEMO_LIMITS.maxClipsTotal} klip) sudah habis. Unduh aplikasi desktop atau self-host untuk akses tanpa batas.`;
+
 export function isDemoRole(role: UserRole | string | undefined): boolean {
   return role === 'demo';
 }
@@ -84,6 +87,10 @@ export function validateDemoJob(input: {
     };
   }
 
+  if (input.clipsUsed >= DEMO_LIMITS.maxClipsTotal) {
+    return { ok: false, message: DEMO_CLIP_QUOTA_EXHAUSTED };
+  }
+
   if (input.activeJobs >= DEMO_LIMITS.maxActiveJobs) {
     return {
       ok: false,
@@ -106,20 +113,8 @@ export function validateDemoJob(input: {
     };
   }
 
-  const requestedClips = input.ranges.length;
-  const remainingClips = Math.max(0, DEMO_LIMITS.maxClipsTotal - input.clipsUsed);
-  if (requestedClips < 1) {
-    return { ok: false, message: 'Pilih minimal 1 momen klip.' };
-  }
-
-  if (input.clipsUsed + requestedClips > DEMO_LIMITS.maxClipsTotal) {
-    return {
-      ok: false,
-      message:
-        remainingClips === 0
-          ? `Kuota klip mode demo (maks ${DEMO_LIMITS.maxClipsTotal} klip) sudah habis. Unduh aplikasi desktop atau self-host untuk akses tanpa batas.`
-          : `Kuota klip mode demo tersisa ${remainingClips} dari ${DEMO_LIMITS.maxClipsTotal} klip. Kurangi jumlah momen yang dipilih.`,
-    };
+  if (input.ranges.length !== DEMO_LIMITS.maxClipsTotal) {
+    return { ok: false, message: 'Pilih tepat 1 momen klip untuk mode demo.' };
   }
 
   for (const range of input.ranges) {

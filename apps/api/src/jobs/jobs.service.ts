@@ -38,6 +38,7 @@ import {
 import { BriefHistoryService } from '../briefs/brief-history.service';
 import { hookThumbnailFilePath, resolveClipPath } from '../clips/clip-path';
 import { CLIP_PUBLICATION_SELECT } from '../clips/clip-publications';
+import { lockDemoAccount } from '../demo/demo-clip-quota';
 import { DemoService } from '../demo/demo.service';
 import { latestPerAccount } from '../publish/publish-helpers';
 import { AppConfig } from '../config/app-config.service';
@@ -93,15 +94,15 @@ export class JobsService {
   async create(dto: CreateJobDto, userId: string, role?: UserRole) {
     const rawRanges = normalizeRanges(dto);
     const transcriptSource = dto.transcriptSource ?? DEFAULT_TRANSCRIPT_SOURCE;
+    const renderClipCount = role === 'demo' ? rawRanges.length : dto.clipCount;
 
-    if (this.demo) {
-      await this.demo.assertJobAllowed(userId, role, {
-        mode: dto.mode,
-        transcriptSource,
-        targetDurationSec: dto.targetDurationSec,
-        ranges: rawRanges,
-      });
-    }
+    const demoInput = {
+      mode: dto.mode,
+      transcriptSource,
+      targetDurationSec: dto.targetDurationSec,
+      ranges: rawRanges,
+    };
+    await this.demo?.assertJobAllowed(userId, role, demoInput);
 
     const description =
       dto.mode === 'auto' ? normalizeDescription(dto.description) : null;
@@ -136,7 +137,7 @@ export class JobsService {
 
     const storedOutro = await this.outros.resolveSettings(dto.outro, userId);
 
-    const job = await this.prisma.job.create({
+    const save = (db: Prisma.TransactionClient) => db.job.create({
       data: {
         url,
         primarySource: primarySource ? (primarySource as unknown as Prisma.InputJsonValue) : Prisma.DbNull,
@@ -147,7 +148,7 @@ export class JobsService {
         captions,
         twoSpeakers,
         aspectRatio,
-        clipCount: dto.clipCount,
+        clipCount: renderClipCount,
         targetDurationSec: dto.targetDurationSec,
         maxSourceSec,
         facecam,
@@ -171,6 +172,10 @@ export class JobsService {
         userId,
       },
     });
+
+    const job = await (this.demo
+      ? this.demo.persistRenderJob(userId, role, demoInput, save)
+      : save(this.prisma));
 
     // Riwayat brief bersifat best-effort: gagal menyimpan tidak boleh menggagalkan job.
     if (description) {
@@ -220,7 +225,7 @@ export class JobsService {
       captionStyle,
       maxSourceSec,
       params: {
-        clipCount: dto.clipCount,
+        clipCount: renderClipCount,
         targetDurationSec: dto.targetDurationSec,
       },
       ranges,
@@ -241,14 +246,7 @@ export class JobsService {
         removeOnFail: false,
       });
     } catch (error) {
-      await this.prisma.job.update({
-        where: { id: job.id },
-        data: {
-          status: 'failed',
-          error: 'Gagal memasukkan job ke antrean.',
-          finishedAt: new Date(),
-        },
-      });
+      await this.markEnqueueFailure(job.id, job.runSeq, role);
       throw new InternalServerErrorException(
         `Gagal memasukkan job ke antrean: ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -264,6 +262,22 @@ export class JobsService {
     }
 
     return job;
+  }
+
+  private async markEnqueueFailure(id: string, runSeq: number, role: UserRole | undefined): Promise<void> {
+    const data = {
+      status: JobStatus.failed,
+      error: 'Gagal memasukkan job ke antrean.',
+      finishedAt: new Date(),
+    };
+    if (role === 'demo') {
+      await this.prisma.job.updateMany({
+        where: { id, runSeq, status: { in: [JobStatus.queued, JobStatus.running] } },
+        data,
+      });
+    } else {
+      await this.prisma.job.update({ where: { id }, data });
+    }
   }
 
   async getSourceInfo(url: string): Promise<SourceChannelInfo> {
@@ -298,7 +312,7 @@ export class JobsService {
     return withPublicationSummaries(job);
   }
 
-  async cancel(id: string, userId: string) {
+  async cancel(id: string, userId: string, role?: UserRole) {
     const job = await this.findOne(id, userId);
 
     if (
@@ -334,36 +348,50 @@ export class JobsService {
 
     // Jika sudah ada minimal satu klip aktif yang selesai dirender, selesaikan
     // job (done) alih-alih cancelled agar klip tersebut tetap masuk hasil selesai.
-    const activeClipsCount = await this.prisma.clip.count({
-      where: { jobId: id, deletedAt: null },
-    });
-    const finishInstead = activeClipsCount > 0;
-
-    const updated = await this.prisma.job.update({
-      where: { id },
-      data: finishInstead
-        ? {
-            status: JobStatus.done,
-            stage: 'save',
-            progress: 100,
-            message: null,
-            error: null,
-            finishedAt: new Date(),
-          }
-        : {
-            status: JobStatus.cancelled,
-            message: 'Dibatalkan oleh pengguna.',
-            finishedAt: new Date(),
+    const saveCancellation = async (db: Prisma.TransactionClient) => {
+      const activeClipsCount = await db.clip.count({ where: { jobId: id, deletedAt: null } });
+      const finishInstead = activeClipsCount > 0;
+      return db.job.update({
+        where: { id },
+        data: finishInstead
+          ? {
+              status: JobStatus.done,
+              stage: 'save',
+              progress: 100,
+              message: null,
+              error: null,
+              finishedAt: new Date(),
+            }
+          : {
+              status: JobStatus.cancelled,
+              message: 'Dibatalkan oleh pengguna.',
+              finishedAt: new Date(),
+            },
+        include: {
+          clips: {
+            orderBy: { createdAt: 'asc' },
+            include: { publications: CLIP_PUBLICATION_SELECT },
           },
-      include: {
-        clips: {
-          orderBy: { createdAt: 'asc' },
-          include: { publications: CLIP_PUBLICATION_SELECT },
         },
-      },
-    });
+      });
+    };
+    const updated = role === 'demo'
+      ? await this.prisma.$transaction(async (tx) => {
+          await lockDemoAccount(tx, userId);
+          const current = await tx.job.findUnique({
+            where: { id, userId },
+            include: { clips: { orderBy: { createdAt: 'asc' }, include: { publications: CLIP_PUBLICATION_SELECT } } },
+          });
+          if (!current) throw new NotFoundException(`Job ${id} tidak ditemukan.`);
+          if (current.runSeq !== job.runSeq || (current.status !== JobStatus.queued && current.status !== JobStatus.running)) {
+            return current;
+          }
+          return saveCancellation(tx);
+        })
+      : await saveCancellation(this.prisma);
 
     const result = withPublicationSummaries(updated);
+    if (result.runSeq !== job.runSeq) return result;
     this.jobEvents.publish(toSnapshot(result));
     this.jobEvents.close(id);
 
@@ -380,22 +408,17 @@ export class JobsService {
     const existingClips = dto.existingClips ?? 'replace';
     const rawRanges = normalizeRanges(dto);
     const transcriptSource = dto.transcriptSource ?? DEFAULT_TRANSCRIPT_SOURCE;
+    const renderClipCount = role === 'demo' ? rawRanges.length : dto.clipCount;
     const isOldActive =
       old.status === JobStatus.queued || old.status === JobStatus.running;
-    const replacingClipsCount =
-      existingClips === 'replace' ? old.clips.length : 0;
-
-    if (this.demo) {
-      await this.demo.assertJobAllowed(userId, role, {
-        mode: dto.mode,
-        transcriptSource,
-        targetDurationSec: dto.targetDurationSec,
-        ranges: rawRanges,
-        isEdit: true,
-        editingJobIsActive: isOldActive,
-        replacingClipsCount,
-      });
-    }
+    const demoInput = {
+      mode: dto.mode,
+      transcriptSource,
+      targetDurationSec: dto.targetDurationSec,
+      ranges: rawRanges,
+      editing: { jobId: id, runSeq: old.runSeq },
+    };
+    await this.demo?.assertJobAllowed(userId, role, demoInput);
 
     const description =
       dto.mode === 'auto' ? normalizeDescription(dto.description) : null;
@@ -445,6 +468,68 @@ export class JobsService {
     const nextRunSeq = old.runSeq + 1;
     const newBullId = bullJobIdForRun(id, nextRunSeq);
     const clipFilePrefix = clipFilePrefixForRun(nextRunSeq);
+
+    const save = (db: Prisma.TransactionClient) => db.job.update({
+      where: { id },
+      data: {
+        url,
+        primarySource: primarySource
+          ? (primarySource as unknown as Prisma.InputJsonValue)
+          : Prisma.DbNull,
+        splitScreen: splitScreen
+          ? (splitScreen as unknown as Prisma.InputJsonValue)
+          : Prisma.DbNull,
+        description,
+        mode: dto.mode,
+        reframe,
+        captions,
+        twoSpeakers,
+        aspectRatio,
+        clipCount: renderClipCount,
+        targetDurationSec: dto.targetDurationSec,
+        maxSourceSec,
+        facecam,
+        hookBanner,
+        hookTemplate,
+        normalizeAudio,
+        captionLanguage,
+        transcriptSource,
+        customHashtags,
+        captionStyle: captionStyle
+          ? (captionStyle as unknown as Prisma.InputJsonValue)
+          : Prisma.DbNull,
+        ranges: ranges as unknown as Prisma.InputJsonValue,
+        watermark: persistedWatermark
+          ? (persistedWatermark as unknown as Prisma.InputJsonValue)
+          : Prisma.DbNull,
+        sourceWatermark: sourceWatermark
+          ? (sourceWatermark as unknown as Prisma.InputJsonValue)
+          : Prisma.DbNull,
+        outro: storedOutro
+          ? (storedOutro as unknown as Prisma.InputJsonValue)
+          : Prisma.DbNull,
+        runSeq: nextRunSeq,
+        status: JobStatus.queued,
+        stage: null,
+        progress: 0,
+        message: null,
+        error: null,
+        queuedAt: new Date(),
+        startedAt: null,
+        finishedAt: null,
+      },
+      include: {
+        clips: {
+          orderBy: { createdAt: 'asc' },
+          include: { publications: CLIP_PUBLICATION_SELECT },
+        },
+      },
+    });
+
+    // Demo admission must commit before cancelling an old run or deleting any files.
+    const demoUpdated = this.demo && role === 'demo'
+      ? await this.demo.persistRenderJob(userId, role, demoInput, save)
+      : null;
 
     // Hentikan run sebelumnya bila masih aktif/antre sebelum memasukkan run baru.
     if (isOldActive) {
@@ -506,62 +591,7 @@ export class JobsService {
       }
     }
 
-    const updated = await this.prisma.job.update({
-      where: { id },
-      data: {
-        url,
-        primarySource: primarySource
-          ? (primarySource as unknown as Prisma.InputJsonValue)
-          : Prisma.DbNull,
-        splitScreen: splitScreen
-          ? (splitScreen as unknown as Prisma.InputJsonValue)
-          : Prisma.DbNull,
-        description,
-        mode: dto.mode,
-        reframe,
-        captions,
-        twoSpeakers,
-        aspectRatio,
-        clipCount: dto.clipCount,
-        targetDurationSec: dto.targetDurationSec,
-        maxSourceSec,
-        facecam,
-        hookBanner,
-        hookTemplate,
-        normalizeAudio,
-        captionLanguage,
-        transcriptSource,
-        customHashtags,
-        captionStyle: captionStyle
-          ? (captionStyle as unknown as Prisma.InputJsonValue)
-          : Prisma.DbNull,
-        ranges: ranges as unknown as Prisma.InputJsonValue,
-        watermark: persistedWatermark
-          ? (persistedWatermark as unknown as Prisma.InputJsonValue)
-          : Prisma.DbNull,
-        sourceWatermark: sourceWatermark
-          ? (sourceWatermark as unknown as Prisma.InputJsonValue)
-          : Prisma.DbNull,
-        outro: storedOutro
-          ? (storedOutro as unknown as Prisma.InputJsonValue)
-          : Prisma.DbNull,
-        runSeq: nextRunSeq,
-        status: JobStatus.queued,
-        stage: null,
-        progress: 0,
-        message: null,
-        error: null,
-        queuedAt: new Date(),
-        startedAt: null,
-        finishedAt: null,
-      },
-      include: {
-        clips: {
-          orderBy: { createdAt: 'asc' },
-          include: { publications: CLIP_PUBLICATION_SELECT },
-        },
-      },
-    });
+    const updated = demoUpdated ?? await save(this.prisma);
 
     if (description) {
       try {
@@ -610,7 +640,7 @@ export class JobsService {
       captionStyle,
       maxSourceSec,
       params: {
-        clipCount: dto.clipCount,
+        clipCount: renderClipCount,
         targetDurationSec: dto.targetDurationSec,
       },
       ranges,
@@ -639,14 +669,7 @@ export class JobsService {
         removeOnFail: false,
       });
     } catch (error) {
-      await this.prisma.job.update({
-        where: { id: updated.id },
-        data: {
-          status: 'failed',
-          error: 'Gagal memasukkan job ke antrean.',
-          finishedAt: new Date(),
-        },
-      });
+      await this.markEnqueueFailure(updated.id, updated.runSeq, role);
       throw new InternalServerErrorException(
         `Gagal memasukkan job ke antrean: ${error instanceof Error ? error.message : String(error)}`,
       );
