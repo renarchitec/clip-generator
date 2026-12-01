@@ -66,13 +66,17 @@ export class MediaResolverService {
     if (opts.aspectRatio !== '9:16' || opts.twoSpeakers || opts.facecam) {
       throw new BadRequestException('Split screen hanya untuk 9:16 tanpa dua pembicara atau facecam.');
     }
-    const { ratio, topPct, bottomPct, swap, primaryFit, secondaryFit, secondaryVolume, matchMode, clips } = config;
+    const { ratio, topPct, bottomPct, swap, primaryFit, secondaryFit, topFit, bottomFit, secondaryVolume, matchMode, clips } = config;
     if (!SPLIT_SCREEN_RATIOS.includes(ratio) || !SPLIT_PANEL_FITS.includes(primaryFit) ||
-        !SPLIT_PANEL_FITS.includes(secondaryFit) || !SPLIT_MATCH_MODES.includes(matchMode) ||
+        !SPLIT_PANEL_FITS.includes(secondaryFit) ||
+        (topFit !== undefined && !SPLIT_PANEL_FITS.includes(topFit)) ||
+        (bottomFit !== undefined && !SPLIT_PANEL_FITS.includes(bottomFit)) ||
+        !SPLIT_MATCH_MODES.includes(matchMode) ||
         typeof swap !== 'boolean' || !Number.isFinite(secondaryVolume)) {
       throw new BadRequestException('Pengaturan split screen tidak valid.');
     }
     const proportions: Pick<SplitScreenConfig, 'topPct' | 'bottomPct'> = {};
+    const panelFits: Pick<SplitScreenConfig, 'topFit' | 'bottomFit'> = {};
     const isThreePanel = config.layout === 'three_panel';
     if (isThreePanel) {
       if ((topPct !== undefined && (!Number.isInteger(topPct) || topPct < SPLIT_THREE_PANEL_MIN_SIDE_PCT || topPct > SPLIT_THREE_PANEL_MAX_SIDE_PCT)) ||
@@ -86,6 +90,8 @@ export class MediaResolverService {
       }
       if (topPct !== undefined) proportions.topPct = topPct;
       if (bottomPct !== undefined) proportions.bottomPct = bottomPct;
+      if (topFit !== undefined) panelFits.topFit = topFit;
+      if (bottomFit !== undefined) panelFits.bottomFit = bottomFit;
     } else if (topPct !== undefined) {
       if (!Number.isInteger(topPct) || topPct < SPLIT_TWO_PANEL_MIN_PCT || topPct > SPLIT_TWO_PANEL_MAX_PCT) {
         throw new BadRequestException('Porsi tata letak split screen harus antara 20% dan 80%.');
@@ -118,7 +124,7 @@ export class MediaResolverService {
     return {
       ...(config.layout ? { layout: config.layout } : {}),
       ...proportions,
-      enabled: true, ratio, swap, primaryFit, secondaryFit, matchMode,
+      enabled: true, ratio, swap, primaryFit, secondaryFit, ...panelFits, matchMode,
       secondaryVolume: Math.max(0, Math.min(1, secondaryVolume)),
       clips: resolved,
     };

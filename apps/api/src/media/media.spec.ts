@@ -360,22 +360,52 @@ test('split-screen custom proportions validate bounds for two-panel and three-pa
     { id: 'panel-bottom', kind: 'upload' as const, mediaType: 'image' as const, mediaId: 'img2' },
   ];
   const threeBase = { ...split, layout: 'three_panel' as const, clips: threeClips };
-  const threeCustom = await resolver.resolveSplitScreen(userId, { ...threeBase, topPct: 15, bottomPct: 35 }, opts);
+  const threeCustom = await resolver.resolveSplitScreen(
+    userId,
+    { ...threeBase, topPct: 15, bottomPct: 35, topFit: 'contain_blur', primaryFit: 'contain_blur', bottomFit: 'cover' },
+    opts,
+  );
   assert.equal(threeCustom?.topPct, 15);
   assert.equal(threeCustom?.bottomPct, 35);
+  assert.equal(threeCustom?.topFit, 'contain_blur');
+  assert.equal(threeCustom?.primaryFit, 'contain_blur');
+  assert.equal(threeCustom?.bottomFit, 'cover');
+
+  // Two-panel omits three-panel-only topFit/bottomFit
+  const twoStripped = await resolver.resolveSplitScreen(
+    userId,
+    { ...split, topFit: 'contain_blur', bottomFit: 'contain_blur' },
+    opts,
+  );
+  assert.equal(twoStripped?.topFit, undefined);
+  assert.equal(twoStripped?.bottomFit, undefined);
 
   // Three-panel invalid bounds (side out of 10..60 or center < 20%)
   for (const bad of [{ topPct: 9, bottomPct: 25 }, { topPct: 61, bottomPct: 10 }, { topPct: 45, bottomPct: 40 }]) {
     await assert.rejects(resolver.resolveSplitScreen(userId, { ...threeBase, ...bad }, opts), BadRequestException);
   }
 
-  // DTO validation preserves valid custom proportions and rejects out-of-range values
+  // DTO validation preserves valid custom proportions & fits and rejects invalid values
   const dto = await pipe.transform(
-    { mode: 'manual', primarySource: primary, splitScreen: { ...threeBase, topPct: 20, bottomPct: 30 }, ranges: [{ start: 0, end: 5 }] },
+    {
+      mode: 'manual',
+      primarySource: primary,
+      splitScreen: { ...threeBase, topPct: 20, bottomPct: 30, topFit: 'contain_blur', bottomFit: 'cover' },
+      ranges: [{ start: 0, end: 5 }],
+    },
     { type: 'body', metatype: CreateJobDto },
   );
   assert.equal(dto.splitScreen?.topPct, 20);
   assert.equal(dto.splitScreen?.bottomPct, 30);
+  assert.equal(dto.splitScreen?.topFit, 'contain_blur');
+  assert.equal(dto.splitScreen?.bottomFit, 'cover');
+  await assert.rejects(
+    pipe.transform(
+      { mode: 'manual', primarySource: primary, splitScreen: { ...threeBase, topFit: 'stretch' }, ranges: [{ start: 0, end: 5 }] },
+      { type: 'body', metatype: CreateJobDto },
+    ),
+    BadRequestException,
+  );
   await assert.rejects(
     pipe.transform(
       { mode: 'manual', primarySource: primary, splitScreen: { ...threeBase, topPct: 5, bottomPct: 30 }, ranges: [{ start: 0, end: 5 }] },

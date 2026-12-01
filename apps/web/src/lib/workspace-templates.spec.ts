@@ -51,6 +51,29 @@ test("areTemplateSettingsEqual ignores benign normalization differences and dete
 
   const changed: WorkspaceTemplateSettings = { ...baseSettings, targetDurationSec: 60 }
   assert.equal(areTemplateSettingsEqual(baseSettings, changed), false)
+
+  const threeA: WorkspaceTemplateSettings = {
+    ...baseSettings,
+    facecam: false,
+    splitScreen: {
+      enabled: true,
+      layout: "three_panel",
+      ratio: "50:50",
+      swap: false,
+      primaryFit: "cover",
+      secondaryFit: "cover",
+      topFit: "contain_blur",
+      bottomFit: "cover",
+      secondaryVolume: 0,
+      matchMode: "auto",
+      clips: [],
+    },
+  }
+  const threeB: WorkspaceTemplateSettings = {
+    ...threeA,
+    splitScreen: { ...threeA.splitScreen!, bottomFit: "contain_blur" },
+  }
+  assert.equal(areTemplateSettingsEqual(threeA, threeB), false)
 })
 
 test("resolveTemplateForWorkspace enforces demo limits and skips deleted assets gracefully", () => {

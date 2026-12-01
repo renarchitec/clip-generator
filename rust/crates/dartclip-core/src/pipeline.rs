@@ -724,8 +724,11 @@ impl Pipeline {
             } else if let Some(split) = split.filter(|_| panels.is_some()) {
                 let (top_h, center_h, bottom_h) =
                     split_screen::three_panel_dims(split.config.top_pct, split.config.bottom_pct);
+                let (top_fit, center_fit, bottom_fit) = split.config.three_panel_fits();
                 let (graph, base) = add_subtitles(
-                    split_screen::three_panel_graph(top_h, center_h, bottom_h),
+                    split_screen::three_panel_graph(
+                        top_h, center_h, bottom_h, top_fit, center_fit, bottom_fit,
+                    ),
                     "[stacked]",
                     subtitle,
                 );

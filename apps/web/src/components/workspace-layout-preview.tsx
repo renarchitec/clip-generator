@@ -34,6 +34,7 @@ import { panelImage, type PanelSide } from "@/lib/panel-images"
 import {
   applyThreePanelPcts,
   applyTwoPanelTopPct,
+  resolveThreePanelFits,
   SPLIT_SCREEN_MAX_CLIPS,
   SPLIT_THREE_PANEL_MAX_SIDE_PCT,
   SPLIT_THREE_PANEL_MIN_SIDE_PCT,
@@ -445,30 +446,59 @@ export function WorkspaceLayoutPreview({
     const topPct = layout.topPct ?? 25
     const bottomPct = layout.bottomPct ?? 25
     const middlePct = layout.middlePct ?? Math.max(20, 100 - topPct - bottomPct)
+    const { topFit, centerFit, bottomFit } = resolveThreePanelFits(splitScreen)
     const readout = `${topPct}/${middlePct}/${bottomPct}`
     const editingImage = editingPanelSide ? panelImage(splitScreen, editingPanelSide) : undefined
     const editingPct = editingPanelSide === "top" ? topPct : bottomPct
     const editingLabel = editingPanelSide === "top" ? st.topImage : st.bottomImage
+    const fitLabelOf = (fit: SplitPanelFit) => (fit === "contain_blur" ? st.contain_blur : st.cover)
+
+    const toggleThreeFit = (which: "topFit" | "primaryFit" | "bottomFit") => {
+      if (!onChangeSplitScreen) return
+      const currentFit =
+        which === "topFit" ? topFit : which === "bottomFit" ? bottomFit : centerFit
+      const nextFit: SplitPanelFit = currentFit === "cover" ? "contain_blur" : "cover"
+      onChangeSplitScreen({ ...splitScreen, [which]: nextFit })
+    }
 
     const renderImageSlot = (
       side: PanelSide,
       image: ReturnType<typeof panelImage>,
       label: string,
       pct: number,
+      fit: SplitPanelFit,
     ) => {
       const compact = pct <= 16
       const interactive = Boolean(onSelectPanelImage)
+      const fitKey = side === "top" ? "topFit" : "bottomFit"
+      const fitLabel = fitLabelOf(fit)
       const content = image?.mediaId ? (
         <>
-          <img
-            src={`/api/media/${encodeURIComponent(image.mediaId)}/file`}
-            alt={image.label || label}
-            className="size-full object-cover"
-          />
+          {fit === "contain_blur" ? (
+            <>
+              <img
+                src={`/api/media/${encodeURIComponent(image.mediaId)}/file`}
+                alt=""
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 size-full scale-110 object-cover opacity-55 blur-md"
+              />
+              <img
+                src={`/api/media/${encodeURIComponent(image.mediaId)}/file`}
+                alt={image.label || label}
+                className="pointer-events-none relative z-[1] max-h-full max-w-full object-contain"
+              />
+            </>
+          ) : (
+            <img
+              src={`/api/media/${encodeURIComponent(image.mediaId)}/file`}
+              alt={image.label || label}
+              className="pointer-events-none size-full object-cover"
+            />
+          )}
           {interactive && (
             <span
               aria-hidden="true"
-              className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover/slot:bg-black/35 group-focus-visible/slot:bg-black/35"
+              className="pointer-events-none absolute inset-0 z-[2] flex items-center justify-center bg-black/0 transition-colors group-hover/slot:bg-black/35 group-focus-visible/slot:bg-black/35"
             >
               <span className="inline-flex items-center gap-1 rounded-full border border-white/30 bg-black/75 px-2 py-0.5 text-[10px] font-medium text-white opacity-0 shadow-sm backdrop-blur-[2px] transition-opacity group-hover/slot:opacity-100 group-focus-visible/slot:opacity-100">
                 <ImagePlus className="size-2.5" />
@@ -477,7 +507,7 @@ export function WorkspaceLayoutPreview({
             </span>
           )}
           <span
-            className={`pointer-events-none absolute left-1.5 rounded bg-black/65 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200 ${
+            className={`pointer-events-none absolute left-1.5 z-[3] rounded bg-black/65 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200 ${
               side === "top" ? "top-1.5" : "bottom-1.5"
             }`}
           >
@@ -485,54 +515,82 @@ export function WorkspaceLayoutPreview({
           </span>
         </>
       ) : (
-        <div
-          className={`flex items-center px-2 text-center ${
-            compact ? "flex-row gap-1.5" : "flex-col gap-0.5"
-          }`}
+        <>
+          {fit === "contain_blur" && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-3 top-1/2 h-[54%] -translate-y-1/2 rounded-[4px] border border-white/15 bg-white/[0.06]"
+            />
+          )}
+          <div
+            className={`relative z-[2] flex items-center px-2 text-center ${
+              compact ? "flex-row gap-1.5" : "flex-col gap-0.5"
+            }`}
+          >
+            <ImageIcon
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-zinc-400 transition-colors group-hover/slot:text-accent"
+            />
+            <span className="text-[10px] font-medium text-zinc-300 group-hover/slot:text-white">
+              {label}
+            </span>
+            <span className="font-mono text-[9px] text-zinc-400">
+              {pct}%
+              {interactive && !compact ? ` · ${st.chooseImage}` : ""}
+            </span>
+          </div>
+        </>
+      )
+
+      const fitBadgePos = side === "top" ? "top-1.5 right-1.5" : "bottom-1.5 right-1.5"
+      const fitControl = onChangeSplitScreen ? (
+        <button
+          type="button"
+          data-testid={`three-panel-fit-${side}`}
+          title={st.togglePanelFit}
+          aria-label={`${label}: ${fitLabel}. ${st.togglePanelFit}`}
+          onClick={() => toggleThreeFit(fitKey)}
+          className={`absolute ${fitBadgePos} z-[4] rounded-full border border-white/20 bg-black/60 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200 shadow-xs backdrop-blur-[2px] outline-none transition-colors hover:border-accent/80 hover:bg-black/80 hover:text-white focus-visible:ring-1 focus-visible:ring-accent`}
         >
-          <ImageIcon
-            aria-hidden="true"
-            className="size-3.5 shrink-0 text-zinc-400 transition-colors group-hover/slot:text-accent"
-          />
-          <span className="text-[10px] font-medium text-zinc-300 group-hover/slot:text-white">
-            {label}
-          </span>
-          <span className="font-mono text-[9px] text-zinc-400">
-            {pct}%
-            {interactive && !compact ? ` · ${st.chooseImage}` : ""}
-          </span>
-        </div>
+          {fitLabel}
+        </button>
+      ) : (
+        <span
+          className={`pointer-events-none absolute ${fitBadgePos} z-[4] rounded bg-black/65 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200`}
+        >
+          {fitLabel}
+        </span>
       )
 
       const slotClass = `group/slot relative z-[2] flex w-full items-center justify-center overflow-hidden bg-zinc-900/95 outline-none transition-shadow ${
         side === "top" ? "border-b border-white/15" : "border-t border-white/15"
       } ${
         interactive
-          ? "cursor-pointer hover:ring-1 hover:ring-inset hover:ring-accent/80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+          ? "hover:ring-1 hover:ring-inset hover:ring-accent/80 focus-within:ring-2 focus-within:ring-inset focus-within:ring-accent"
           : ""
       }`
 
-      if (interactive) {
-        return (
-          <button
-            type="button"
-            data-testid={`three-panel-slot-${side}`}
-            aria-label={`${label} (${pct}%) — ${image?.mediaId ? st.changeImage : st.chooseImage}`}
-            style={{ height: `${pct}%` }}
-            onClick={() => setEditingPanelSide(side)}
-            className={slotClass}
-          >
-            {content}
-          </button>
-        )
-      }
-
       return (
         <div style={{ height: `${pct}%` }} className={slotClass}>
-          {content}
+          {interactive ? (
+            <button
+              type="button"
+              data-testid={`three-panel-slot-${side}`}
+              aria-label={`${label} (${pct}%) — ${image?.mediaId ? st.changeImage : st.chooseImage}`}
+              onClick={() => setEditingPanelSide(side)}
+              className="relative flex size-full cursor-pointer items-center justify-center overflow-hidden outline-none"
+            >
+              {content}
+            </button>
+          ) : (
+            content
+          )}
+          {fitControl}
         </div>
       )
     }
+
+    const centerFitLabel = fitLabelOf(centerFit)
 
     return (
       <>
@@ -542,11 +600,17 @@ export function WorkspaceLayoutPreview({
           data-layout-kind="three_panel"
           className="absolute inset-0 flex flex-col bg-zinc-950 select-none"
         >
-          {renderImageSlot("top", topImage, st.topImage, topPct)}
+          {renderImageSlot("top", topImage, st.topImage, topPct, topFit)}
           <div
             style={{ height: `${middlePct}%` }}
             className="relative flex w-full flex-col items-center justify-start overflow-hidden bg-[linear-gradient(160deg,#27272a_0%,#141418_100%)] px-3 pt-3.5 text-center"
           >
+            {centerFit === "contain_blur" && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-3 top-1/2 h-[54%] -translate-y-1/2 rounded-[4px] border border-white/15 bg-white/[0.06]"
+              />
+            )}
             <div
               aria-hidden="true"
               className="pointer-events-none absolute inset-x-0 top-0 h-5 bg-gradient-to-b from-black/60 to-transparent"
@@ -565,11 +629,26 @@ export function WorkspaceLayoutPreview({
                 {st.mainVideo}
               </button>
             ) : (
-              <span className="text-[11px] font-semibold text-zinc-100">{st.mainVideo}</span>
+              <span className="relative z-[3] text-[11px] font-semibold text-zinc-100">{st.mainVideo}</span>
             )}
-            <span className="mt-0.5 font-mono text-[9px] text-zinc-400">{middlePct}%</span>
+            {onChangeSplitScreen ? (
+              <button
+                type="button"
+                data-testid="three-panel-fit-center"
+                title={st.togglePanelFit}
+                aria-label={`${st.mainVideo}: ${centerFitLabel}. ${st.togglePanelFit}`}
+                onClick={() => toggleThreeFit("primaryFit")}
+                className="relative z-[3] mt-1 rounded-full border border-white/20 bg-black/45 px-2 py-0.5 font-mono text-[9px] text-zinc-200 shadow-xs backdrop-blur-[2px] outline-none transition-colors hover:border-accent/80 hover:bg-black/70 hover:text-white focus-visible:ring-1 focus-visible:ring-accent"
+              >
+                {middlePct}% · {centerFitLabel}
+              </button>
+            ) : (
+              <span className="relative z-[3] mt-0.5 font-mono text-[9px] text-zinc-400">
+                {middlePct}% · {centerFitLabel}
+              </span>
+            )}
           </div>
-          {renderImageSlot("bottom", bottomImage, st.bottomImage, bottomPct)}
+          {renderImageSlot("bottom", bottomImage, st.bottomImage, bottomPct, bottomFit)}
 
           {onChangeSplitScreen && (
             <>

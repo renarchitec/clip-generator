@@ -1,5 +1,6 @@
 import {
   formatSplitProportions,
+  resolveThreePanelFits,
   resolveThreePanelPcts,
   resolveTwoPanelPcts,
   type SplitPanelFit,
@@ -42,6 +43,8 @@ export type WorkspaceLayoutSpec = {
   ratio?: SplitScreenRatio
   primaryFit?: SplitPanelFit
   secondaryFit?: SplitPanelFit
+  topFit?: SplitPanelFit
+  bottomFit?: SplitPanelFit
   clipCount?: number
   /** Geometric height (%) of a 16:9 source centered at full output width inside portrait or square frames. */
   videoBandHeightPct?: number
@@ -66,6 +69,7 @@ export function resolveWorkspaceLayout(input: WorkspaceLayoutInput): WorkspaceLa
   if (aspectRatio === "9:16" && splitScreen.enabled) {
     if (splitScreen.layout === "three_panel") {
       const { topPct, middlePct, bottomPct } = resolveThreePanelPcts(splitScreen)
+      const { topFit, centerFit, bottomFit } = resolveThreePanelFits(splitScreen)
       return {
         kind: "three_panel",
         aspectRatio,
@@ -74,6 +78,9 @@ export function resolveWorkspaceLayout(input: WorkspaceLayoutInput): WorkspaceLa
         middlePct,
         bottomPct,
         proportionLabel: formatSplitProportions(splitScreen),
+        primaryFit: centerFit,
+        topFit,
+        bottomFit,
         clipCount: splitScreen.clips.length,
       }
     }

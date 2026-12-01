@@ -74,18 +74,33 @@ assert.deepEqual(threePanel, {
   middlePct: 50,
   bottomPct: 25,
   proportionLabel: "25/50/25",
+  primaryFit: "cover",
+  topFit: "cover",
+  bottomFit: "cover",
   clipCount: 0,
 })
 
 const threePanelCustom = resolveWorkspaceLayout({
   ...base,
-  splitScreen: { ...defaultSplit, enabled: true, layout: "three_panel", topPct: 15, bottomPct: 35 },
+  splitScreen: {
+    ...defaultSplit,
+    enabled: true,
+    layout: "three_panel",
+    topPct: 15,
+    bottomPct: 35,
+    topFit: "contain_blur",
+    primaryFit: "contain_blur",
+    bottomFit: "cover",
+  },
 })
 assert.equal(threePanelCustom.topFraction, 0.15)
 assert.equal(threePanelCustom.topPct, 15)
 assert.equal(threePanelCustom.middlePct, 50)
 assert.equal(threePanelCustom.bottomPct, 35)
 assert.equal(threePanelCustom.proportionLabel, "15/50/35")
+assert.equal(threePanelCustom.topFit, "contain_blur")
+assert.equal(threePanelCustom.primaryFit, "contain_blur")
+assert.equal(threePanelCustom.bottomFit, "cover")
 
 // Proportion update helpers (shared by sidebar sliders and interactive Output Preview drags)
 const twoPreset = applyTwoPanelTopPct({ ...defaultSplit, enabled: true, topPct: 37 }, 40)

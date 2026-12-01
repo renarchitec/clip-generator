@@ -117,6 +117,8 @@ export interface SplitScreenConfig {
   swap: boolean
   primaryFit: SplitPanelFit
   secondaryFit: SplitPanelFit
+  topFit?: SplitPanelFit
+  bottomFit?: SplitPanelFit
   /** 0..1 (0 = mute default) */
   secondaryVolume: number
   matchMode: SplitMatchMode
@@ -172,6 +174,16 @@ export function resolveThreePanelPcts(
     topPct = Math.min(topPct, maxSum - bottomPct)
   }
   return { topPct, middlePct: 100 - topPct - bottomPct, bottomPct }
+}
+
+export function resolveThreePanelFits(
+  config: Pick<SplitScreenConfig, "primaryFit" | "topFit" | "bottomFit">,
+): { topFit: SplitPanelFit; centerFit: SplitPanelFit; bottomFit: SplitPanelFit } {
+  return {
+    topFit: config.topFit ?? "cover",
+    centerFit: config.primaryFit ?? "cover",
+    bottomFit: config.bottomFit ?? "cover",
+  }
 }
 
 export function formatSplitProportions(

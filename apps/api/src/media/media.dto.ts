@@ -208,6 +208,14 @@ export class SplitScreenDto {
   @IsIn(SPLIT_PANEL_FITS)
   secondaryFit: SplitPanelFit;
 
+  @IsOptional()
+  @IsIn(SPLIT_PANEL_FITS)
+  topFit?: SplitPanelFit;
+
+  @IsOptional()
+  @IsIn(SPLIT_PANEL_FITS)
+  bottomFit?: SplitPanelFit;
+
   @ValidateIf((config: SplitScreenDto) => config.enabled)
   @IsNumber()
   secondaryVolume: number;

@@ -57,6 +57,8 @@ function stableNormalizeSplit(split: SplitScreenConfig | null | undefined): Spli
     swap: Boolean(split.swap),
     primaryFit: split.primaryFit,
     secondaryFit: split.secondaryFit,
+    ...(split.layout === "three_panel" && split.topFit ? { topFit: split.topFit } : {}),
+    ...(split.layout === "three_panel" && split.bottomFit ? { bottomFit: split.bottomFit } : {}),
     secondaryVolume: Math.round((split.secondaryVolume ?? 0) * 100) / 100,
     matchMode: split.matchMode,
     clips: (split.clips ?? []).map((clip) => ({

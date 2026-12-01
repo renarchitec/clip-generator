@@ -93,10 +93,25 @@ pub fn fit_panel_filter(
 
 /// The center video sets the time base. Darken its top and bottom 4% edge strips
 /// with a vertical gradient; unlike an overlay image this survives every encoder.
-pub(crate) fn three_panel_graph(top_h: u32, center_h: u32, bottom_h: u32) -> Vec<String> {
+pub(crate) fn three_panel_graph(
+    top_h: u32,
+    center_h: u32,
+    bottom_h: u32,
+    top_fit: SplitPanelFit,
+    center_fit: SplitPanelFit,
+    bottom_fit: SplitPanelFit,
+) -> Vec<String> {
     let mut filters = Vec::new();
-    for (index, name, height) in [(0, "center", center_h), (1, "top", top_h), (2, "bottom", bottom_h)] {
-        filters.push(format!("[{index}:v]setpts=PTS-STARTPTS,fps=30,scale=1080:{height}:force_original_aspect_ratio=increase,crop=1080:{height},setsar=1,format=yuv420p[{name}]"));
+    for (index, name, height, fit) in [
+        (0, "center", center_h, center_fit),
+        (1, "top", top_h, top_fit),
+        (2, "bottom", bottom_h, bottom_fit),
+    ] {
+        let src = format!("[{name}_src]");
+        let fitted = format!("[{name}_fit]");
+        filters.push(format!("[{index}:v]setpts=PTS-STARTPTS,fps=30{src}"));
+        filters.push(fit_panel_filter(&src, 1080, height, fit, &fitted));
+        filters.push(format!("{fitted}format=yuv420p[{name}]"));
     }
     filters.push(format!("color=black:s=1080x{center_h}:r=30[black];[center][black]blend=all_expr='A+(B-A)*0.65*max(0,1-min(Y,H-1-Y)/(H*0.04))':shortest=1[shaded];[top][shaded][bottom]vstack=inputs=3:shortest=1[stacked]"));
     filters
@@ -623,7 +638,8 @@ pub async fn extract_split_cover_frame(
     ];
     if bottom.is_some() {
         let (top_h, center_h, bottom_h) = three_panel_dims(config.top_pct, config.bottom_pct);
-        graph = three_panel_graph(top_h, center_h, bottom_h);
+        let (top_fit, center_fit, bottom_fit) = config.three_panel_fits();
+        graph = three_panel_graph(top_h, center_h, bottom_h, top_fit, center_fit, bottom_fit);
     }
     let mut label = "[stacked]";
     if let Some(filter) = subtitle_filter {
@@ -1068,6 +1084,123 @@ mod tests {
         assert!(px2(300)[0] > 200 && px2(300)[1] > 200 && px2(300)[2] > 200, "top white: {:?}", px2(300));
         // y=700 would be top under 50:50; now under 30:70 (seam=576) it must be bottom blue!
         assert!(px2(700)[2] > 200 && px2(700)[0] < 40, "bottom blue at y=700: {:?}", px2(700));
+    }
+
+    #[tokio::test]
+    async fn three_panel_supports_independent_fit_modes_for_all_three_panels() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = ToolPaths {
+            ffmpeg: "ffmpeg".into(),
+            ffprobe: "ffprobe".into(),
+            ytdlp: "unused".into(),
+        };
+        if std::process::Command::new(&tools.ffmpeg)
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let cancel = CancellationToken::new();
+        let timeout = Duration::from_secs(60);
+
+        // Wide primary video (320x100): red center band (h=40) with blue top/bottom bars (30px each)
+        // Actually simpler: solid green 320x100 video surrounded by black in contain_blur? No, contain_blur blurs the video itself!
+        // Use a 2-color horizontal split: top/bottom edges blue, center bright red — OR portrait 100x320 image with left/right red and center green:
+        // For top & bottom (panel is 1080x480 = wide 2.25:1):
+        // Create a tall portrait image (100x200) whose left/right halves are pure red & center is pure green? No, portrait image placed in wide panel:
+        // - under Cover (fill/crop): top/bottom of image are cropped off; full 1080 width is filled by the image's middle rows!
+        //   So if top/bottom 40px of the portrait image are bright red and the middle 120px are pure green:
+        //   - Cover: the entire 1080x480 panel is pure green (red cropped away).
+        //   - ContainBlur: the entire 100x200 image is shrunk to 240x480 in the center (x=420..660), so top/bottom of the center column (x=540, y near top edge of panel) shows the red strips!
+        // For center video (panel is 1080x960 = 1.125:1):
+        // Create a very wide video (320x80 = 4:1) whose left & right 80px are pure red and middle 160px are pure green:
+        // - Cover: cropped horizontally to ~90x80 (middle only) => pure green everywhere.
+        // - ContainBlur: shrunk to 1080x270 centered vertically (y=480+345..480+615), so x=50 at y=960 (mid-center) shows pure red!
+        let mut portrait = image::RgbImage::from_pixel(100, 200, image::Rgb([0, 255, 0]));
+        for y in 0..45 {
+            for x in 0..100 {
+                portrait.put_pixel(x, y, image::Rgb([255, 0, 0]));
+                portrait.put_pixel(x, 199 - y, image::Rgb([255, 0, 0]));
+            }
+        }
+        portrait.save(dir.path().join("top.png")).unwrap();
+        portrait.save(dir.path().join("bottom.png")).unwrap();
+
+        let mut wide = image::RgbImage::from_pixel(320, 80, image::Rgb([0, 255, 0]));
+        for y in 0..80 {
+            for x in 0..80 {
+                wide.put_pixel(x, y, image::Rgb([255, 0, 0]));
+                wide.put_pixel(319 - x, y, image::Rgb([255, 0, 0]));
+            }
+        }
+        wide.save(dir.path().join("wide.png")).unwrap();
+        tools::run(
+            tools::ffmpeg(&tools.ffmpeg)
+                .args(["-loop", "1", "-framerate", "30", "-i"])
+                .arg(dir.path().join("wide.png"))
+                .args(["-f", "lavfi", "-i", "sine=frequency=440", "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+                .arg(dir.path().join("primary.mp4")),
+            timeout,
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+        let pipeline = Pipeline::new(PipelineConfig::new(tools.clone(), dir.path()));
+        let make_frame = |name: &str, top_fit: &str, primary_fit: &str, bottom_fit: &str| {
+            serde_json::from_value::<FrameRequest>(json!({
+                "primarySource": {"kind": "upload", "filePath": "primary.mp4"},
+                "splitScreen": {
+                    "enabled": true,
+                    "layout": "three_panel",
+                    "primaryFit": primary_fit,
+                    "topFit": top_fit,
+                    "bottomFit": bottom_fit,
+                    "clips": [
+                        {"id": "panel-top", "kind": "upload", "mediaType": "image", "filePath": "top.png"},
+                        {"id": "panel-bottom", "kind": "upload", "mediaType": "image", "filePath": "bottom.png"}
+                    ]
+                },
+                "atSec": 0.2,
+                "outPath": format!(".frames/{name}.jpg"),
+                "aspectRatio": "9:16",
+                "captions": false
+            }))
+            .unwrap()
+        };
+
+        // Case 1: top=contain_blur, center=cover, bottom=cover
+        let res1 = pipeline
+            .run_frame(&make_frame("fit-top-only", "contain_blur", "cover", "cover"), &cancel)
+            .await
+            .unwrap();
+        let img1 = image::open(dir.path().join(res1.file)).unwrap();
+        // Top panel (0..480) in contain_blur keeps top red strip at x=540, y=30
+        let top_px1 = img1.get_pixel(540, 30).0;
+        assert!(top_px1[0] > 180 && top_px1[1] < 80, "top contain_blur should keep red edge: {:?}", top_px1);
+        // Center panel (480..1440) in cover crops wide red sides away => x=50, y=960 is green
+        let center_px1 = img1.get_pixel(50, 960).0;
+        assert!(center_px1[1] > 180 && center_px1[0] < 80, "center cover should crop red sides: {:?}", center_px1);
+        // Bottom panel (1440..1920) in cover crops portrait red top/bottom away => x=540, y=1470 is green
+        let bottom_px1 = img1.get_pixel(540, 1470).0;
+        assert!(bottom_px1[1] > 180 && bottom_px1[0] < 80, "bottom cover should crop red edge: {:?}", bottom_px1);
+
+        // Case 2: top=cover, center=contain_blur, bottom=contain_blur
+        let res2 = pipeline
+            .run_frame(&make_frame("fit-center-bottom", "cover", "contain_blur", "contain_blur"), &cancel)
+            .await
+            .unwrap();
+        let img2 = image::open(dir.path().join(res2.file)).unwrap();
+        // Top panel in cover crops red edge away => green
+        let top_px2 = img2.get_pixel(540, 30).0;
+        assert!(top_px2[1] > 180 && top_px2[0] < 80, "top cover should crop red edge: {:?}", top_px2);
+        // Center panel in contain_blur preserves wide red left side => x=50, y=960 is red
+        let center_px2 = img2.get_pixel(50, 960).0;
+        assert!(center_px2[0] > 180 && center_px2[1] < 80, "center contain_blur should keep red side: {:?}", center_px2);
+        // Bottom panel in contain_blur keeps portrait red top strip => x=540, y=1470 is red
+        let bottom_px2 = img2.get_pixel(540, 1470).0;
+        assert!(bottom_px2[0] > 180 && bottom_px2[1] < 80, "bottom contain_blur should keep red edge: {:?}", bottom_px2);
     }
 
     #[tokio::test]

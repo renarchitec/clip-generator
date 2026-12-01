@@ -4,6 +4,7 @@ import {
   applyThreePanelPcts,
   applyTwoPanelTopPct,
   defaultSplit,
+  resolveThreePanelFits,
   resolveThreePanelPcts,
   resolveTwoPanelPcts,
   SPLIT_THREE_PANEL_MAX_SIDE_PCT,
@@ -133,11 +134,19 @@ export function SplitScreenPanel({
     [adding, setAdding] = useState(false),
     [source, setSource] = useState<PrimaryMediaSource & Pick<SplitScreenClipSource,"startSec"|"endSec">>({ kind: "url" })
   const [legacy, setLegacy] = useState(defaultSplit)
-  const [three, setThree] = useState<SplitScreenConfig>({ ...defaultSplit, layout: "three_panel", secondaryFit: "cover" })
+  const [three, setThree] = useState<SplitScreenConfig>({
+    ...defaultSplit,
+    layout: "three_panel",
+    primaryFit: "cover",
+    secondaryFit: "cover",
+    topFit: "cover",
+    bottomFit: "cover",
+  })
   const patch = (p: Partial<SplitScreenConfig>) => onChange({ ...v, ...p }),
     clips = v.clips
   const twoPcts = resolveTwoPanelPcts(v.layout === "three_panel" ? legacy : v)
   const threePcts = resolveThreePanelPcts(v.layout === "three_panel" ? v : three)
+  const threeFits = resolveThreePanelFits(v.layout === "three_panel" ? v : three)
   const setTwoTopPct = (nextTop: number) => onChange(applyTwoPanelTopPct(v, nextTop))
   const setThreePcts = (nextTop: number, nextBottom: number, changed: "top" | "bottom" | "both" = "both") =>
     onChange(applyThreePanelPcts(v, nextTop, nextBottom, changed))
@@ -274,6 +283,24 @@ export function SplitScreenPanel({
                   </div>
                 </div>
               </fieldset>
+              {(
+                [
+                  ["topFit", t.topImage, threeFits.topFit],
+                  ["primaryFit", t.mainVideo, threeFits.centerFit],
+                  ["bottomFit", t.bottomImage, threeFits.bottomFit],
+                ] as const
+              ).map(([k, title, fitValue]) => (
+                <Options
+                  key={k}
+                  title={title}
+                  value={fitValue}
+                  options={[
+                    ["cover", t.cover],
+                    ["contain_blur", t.contain_blur],
+                  ]}
+                  change={(fit) => patch({ [k]: fit })}
+                />
+              ))}
             </div>
           ) : <>
           <div className="flex items-center justify-between gap-1">

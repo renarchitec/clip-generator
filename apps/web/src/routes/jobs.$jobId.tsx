@@ -1,4 +1,4 @@
-import { formatSplitProportions, sourceVideo } from '@/lib/split-screen'
+import { formatSplitProportions, resolveThreePanelFits, sourceVideo } from '@/lib/split-screen'
 import { useSplitText } from '@/components/media-source-picker'
 import { createFileRoute, Link, redirect, useNavigate } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
@@ -221,7 +221,7 @@ function JobDetail() {
                   <span className="min-w-0 break-all">{sourceName??snapshot.url}</span>
                 </div>
               </Field>
-              {split?.enabled&&<section className="mt-3 space-y-1 text-sm"><h3 className="font-medium">{st.split} · {split.layout === 'three_panel' ? `${st.threePanels} · ${formatSplitProportions(split)}` : formatSplitProportions(split)}</h3>{split.layout === 'three_panel' ? <p>{st.topImage} · {st.pundit} · {st.bottomImage}</p> : <><p>{st.top}: {split.swap?st.broll:st.pundit} · {st.bottom}: {split.swap?st.pundit:st.broll}</p><p>{st[split.matchMode]} · {st.volume}: {Math.round(split.secondaryVolume*100)}%</p></>}<ol className="list-decimal pl-5">{split.clips.map(c=><li key={c.id}>{c.label||t.sourceUrl} · {st[c.kind]}</li>)}</ol></section>}
+              {split?.enabled&&<section className="mt-3 space-y-1 text-sm"><h3 className="font-medium">{st.split} · {split.layout === 'three_panel' ? `${st.threePanels} · ${formatSplitProportions(split)}` : formatSplitProportions(split)}</h3>{split.layout === 'three_panel' ? (() => { const fits = resolveThreePanelFits(split); return <p>{st.topImage}: {st[fits.topFit]} · {st.mainVideo}: {st[fits.centerFit]} · {st.bottomImage}: {st[fits.bottomFit]}</p> })() : <><p>{st.top}: {split.swap?st.broll:st.pundit} · {st.bottom}: {split.swap?st.pundit:st.broll}</p><p>{st[split.matchMode]} · {st.volume}: {Math.round(split.secondaryVolume*100)}%</p></>}<ol className="list-decimal pl-5">{split.clips.map(c=><li key={c.id}>{c.label||t.sourceUrl} · {st[c.kind]}</li>)}</ol></section>}
             </div>
           </section>
 

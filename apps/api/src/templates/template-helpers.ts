@@ -239,6 +239,8 @@ export function sanitizeTemplateSplitScreen(
 
   let topPct: number | undefined;
   let bottomPct: number | undefined;
+  let topFit: SplitPanelFit | undefined;
+  let bottomFit: SplitPanelFit | undefined;
   if (layout === 'three_panel') {
     const maxSum = 100 - SPLIT_THREE_PANEL_MIN_CENTER_PCT;
     if (typeof obj.topPct === 'number' && Number.isFinite(obj.topPct)) {
@@ -249,6 +251,12 @@ export function sanitizeTemplateSplitScreen(
     }
     if (topPct !== undefined && bottomPct !== undefined && topPct + bottomPct > maxSum) {
       bottomPct = Math.max(SPLIT_THREE_PANEL_MIN_SIDE_PCT, maxSum - topPct);
+    }
+    if (typeof obj.topFit === 'string' && (SPLIT_PANEL_FITS as readonly string[]).includes(obj.topFit)) {
+      topFit = obj.topFit as SplitPanelFit;
+    }
+    if (typeof obj.bottomFit === 'string' && (SPLIT_PANEL_FITS as readonly string[]).includes(obj.bottomFit)) {
+      bottomFit = obj.bottomFit as SplitPanelFit;
     }
   } else if (typeof obj.topPct === 'number' && Number.isFinite(obj.topPct)) {
     topPct = clamp(Math.round(obj.topPct), SPLIT_TWO_PANEL_MIN_PCT, SPLIT_TWO_PANEL_MAX_PCT);
@@ -263,6 +271,8 @@ export function sanitizeTemplateSplitScreen(
     swap: Boolean(obj.swap),
     primaryFit,
     secondaryFit,
+    ...(topFit ? { topFit } : {}),
+    ...(bottomFit ? { bottomFit } : {}),
     secondaryVolume,
     matchMode,
     clips,

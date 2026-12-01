@@ -99,6 +99,37 @@ test('sanitizeTemplateSettings normalizes every workspace option and enforces ex
   assert.equal(settings.description, 'Fokus momen lucu dan clutch');
 });
 
+test('sanitizeTemplateSettings preserves three-panel topFit and bottomFit and ignores invalid fits', () => {
+  const settings = sanitizeTemplateSettings({
+    aspectRatio: '9:16',
+    splitScreen: {
+      enabled: true,
+      layout: 'three_panel',
+      primaryFit: 'contain_blur',
+      topFit: 'contain_blur',
+      bottomFit: 'cover',
+      clips: [],
+    },
+  });
+  assert.equal(settings.splitScreen?.layout, 'three_panel');
+  assert.equal(settings.splitScreen?.primaryFit, 'contain_blur');
+  assert.equal(settings.splitScreen?.topFit, 'contain_blur');
+  assert.equal(settings.splitScreen?.bottomFit, 'cover');
+
+  const invalid = sanitizeTemplateSettings({
+    aspectRatio: '9:16',
+    splitScreen: {
+      enabled: true,
+      layout: 'three_panel',
+      topFit: 'invalid',
+      bottomFit: 123,
+      clips: [],
+    },
+  });
+  assert.equal(invalid.splitScreen?.topFit, undefined);
+  assert.equal(invalid.splitScreen?.bottomFit, undefined);
+});
+
 test('sanitizeTemplateSettings disables portrait-only options for 16:9', () => {
   const settings = sanitizeTemplateSettings({
     aspectRatio: '16:9',

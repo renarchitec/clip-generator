@@ -166,6 +166,10 @@ pub struct SplitScreenConfig {
     pub swap: bool,
     pub primary_fit: SplitPanelFit,
     pub secondary_fit: SplitPanelFit,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_fit: Option<SplitPanelFit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bottom_fit: Option<SplitPanelFit>,
     pub secondary_volume: f64,
     pub match_mode: SplitMatchMode,
     pub clips: Vec<SplitScreenClipSource>,
@@ -178,6 +182,14 @@ impl SplitScreenConfig {
 
     pub fn three_panel(&self) -> bool {
         self.layout.as_deref() == Some("three_panel")
+    }
+
+    pub fn three_panel_fits(&self) -> (SplitPanelFit, SplitPanelFit, SplitPanelFit) {
+        (
+            self.top_fit.unwrap_or(SplitPanelFit::Cover),
+            self.primary_fit,
+            self.bottom_fit.unwrap_or(SplitPanelFit::Cover),
+        )
     }
 
     pub fn three_panel_default_ids(&self) -> (Option<&str>, Option<&str>) {

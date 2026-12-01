@@ -1254,7 +1254,15 @@ function Dashboard() {
         setSplit((v) =>
           v.layout === "three_panel"
             ? { ...v, enabled: true }
-            : { ...defaultSplit, enabled: true, layout: "three_panel", secondaryFit: "cover" },
+            : {
+                ...defaultSplit,
+                enabled: true,
+                layout: "three_panel",
+                primaryFit: "cover",
+                secondaryFit: "cover",
+                topFit: "cover",
+                bottomFit: "cover",
+              },
         )
         return
     }
