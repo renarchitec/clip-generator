@@ -9,6 +9,7 @@ export interface MediaAssetResponse {
   id: string
   name: string
   mimeType: string
+  mediaType?: "image" | "video"
   durationSec: number
   width: number
   height: number

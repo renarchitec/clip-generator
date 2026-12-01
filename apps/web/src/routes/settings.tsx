@@ -7,6 +7,7 @@ import { WorkspaceShell } from "@/components/chrome"
 import { SocialAccounts, type SocialPlatform } from "@/components/social-accounts"
 import { WatermarkManager } from "@/components/watermark-manager"
 import { OutroManager } from "@/components/outro-manager"
+import { MediaLibraryManager } from "@/components/media-library-manager"
 import type { User } from "@/lib/api"
 import { getCurrentUser } from "@/lib/auth"
 import { useT } from "@/lib/i18n"
@@ -75,6 +76,15 @@ function SettingsPage() {
           </div>
           <div className="rounded-xl border border-border bg-card p-4 sm:p-5">
             <OutroManager />
+          </div>
+        </section>
+        <section aria-labelledby="image-library-heading">
+          <div className="mb-4">
+            <h3 id="image-library-heading" className="font-display text-lg font-medium tracking-[-.02em]">{t.imageLibrary}</h3>
+            <p className="mt-1 text-sm text-muted-foreground">{t.imageLibraryIntro}</p>
+          </div>
+          <div className="rounded-xl border border-border bg-card p-4 sm:p-5">
+            <MediaLibraryManager />
           </div>
         </section>
       </div>
