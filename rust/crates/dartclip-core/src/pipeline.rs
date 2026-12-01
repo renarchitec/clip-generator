@@ -343,13 +343,16 @@ pub fn watermark_chain(width: u32, wm: &Watermark, input: &str, output: &str) ->
     if wm.is_video() {
         chain.push("setpts=PTS-STARTPTS".into());
     }
+    // Scale before keying and hand overlay yuva420p: keying a full-size (e.g. 2560x1080) video
+    // watermark and overlaying RGBA onto a yuv420p frame made renders ~9x slower.
+    chain.push(format!("scale=w={w}:h=-2"));
     if let Some(ck) = wm.chroma_key.as_ref().filter(|c| c.enabled) {
         chain.extend(chroma_key_filters(ck));
     }
     chain.extend([
-        format!("scale=w={w}:h=-2"),
         "format=rgba".into(),
         format!("colorchannelmixer=aa={:.3}", wm.opacity),
+        "format=yuva420p".into(),
     ]);
     format!("{input}{}{output}", chain.join(","))
 }
@@ -3487,9 +3490,11 @@ esac
         );
         assert_eq!(label, "[wmout]");
         assert_eq!(graph.len(), 11);
-        assert!(graph[1].contains("[1:v]setpts=PTS-STARTPTS,chromakey=color=0x00FF00"));
         assert!(graph[1].contains(
-            "despill=type=green,scale=w=272:h=-2,format=rgba,colorchannelmixer=aa=1.000"
+            "[1:v]setpts=PTS-STARTPTS,scale=w=272:h=-2,chromakey=color=0x00FF00"
+        ));
+        assert!(graph[1].contains(
+            "despill=type=green,format=rgba,colorchannelmixer=aa=1.000,format=yuva420p"
         ));
         assert!(graph[10].starts_with("[wmout3][wm4]overlay"));
         assert!(graph[10].contains("main_h*0.8000-overlay_h/2"));
