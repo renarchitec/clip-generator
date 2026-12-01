@@ -1,4 +1,4 @@
-import { ArrowDownToLine, Check, ChevronDown, ChevronUp, CircleCheck, Clock, Copy, ExternalLink, Eye, Film, Flame, Heart, Info, LoaderCircle, Lock, MessageCircle, MoreVertical, Play, RefreshCw, Send, Trash2, Volume2, VolumeX, X } from "lucide-react"
+import { ArrowDownToLine, Check, ChevronDown, ChevronUp, CircleCheck, Clock, Copy, ExternalLink, Eye, Film, Flame, Heart, Info, LoaderCircle, Lock, MessageCircle, MoreVertical, Pencil, Play, RefreshCw, Send, Trash2, Volume2, VolumeX, X } from "lucide-react"
 import { Link } from "@tanstack/react-router"
 import { Children, createContext, isValidElement, useContext, useEffect, useRef, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
@@ -294,7 +294,10 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
               </a>
             </Button>
             <Button asChild variant="outline" className="min-h-11 w-full justify-start gap-3 px-4 text-sm">
-              <Link to="/clips/$clipId/edit" params={{ clipId: clip.id }} onClick={() => setActionsOpen(false)}>Edit clip</Link>
+              <Link to="/clips/$clipId/edit" params={{ clipId: clip.id }} onClick={() => setActionsOpen(false)}>
+                <Pencil aria-hidden="true" className="size-4"/>
+                Edit clip
+              </Link>
             </Button>
             <Button asChild variant="outline" className="min-h-11 w-full justify-start gap-3 px-4 text-sm">
               <Link to="/jobs/$jobId" params={{ jobId: clip.job.id }} onClick={() => setActionsOpen(false)}>
@@ -946,7 +949,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
         </div>
 
         {/* Horizontal TikTok-style action strip */}
-        <div className="grid grid-cols-4 gap-2">
+        <div className="grid grid-cols-5 gap-2">
           <a
             href={`/api/clips/${activeClip.id}/download`}
             download
@@ -972,6 +975,20 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
             </span>
             <span className="line-clamp-1 w-full text-[11px] font-medium text-white/65 transition-colors group-hover/action:text-white">{t.tiktokCopyCaption}</span>
           </button>
+
+          <Link
+            to="/clips/$clipId/edit"
+            params={{ clipId: activeClip.id }}
+            onClick={() => onOpenChange(false)}
+            aria-label={`Edit clip: ${title}`}
+            title="Edit clip"
+            className="group/action flex flex-col items-center gap-1.5 rounded-xl py-1.5 text-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+          >
+            <span className="grid size-10 place-items-center rounded-full border border-white/10 bg-white/[0.06] text-white/90 transition-colors group-hover/action:bg-white/[0.14]">
+              <Pencil className="size-4" />
+            </span>
+            <span className="line-clamp-1 w-full text-[11px] font-medium text-white/65 transition-colors group-hover/action:text-white">Edit clip</span>
+          </Link>
 
           <Link
             to="/jobs/$jobId"
