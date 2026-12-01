@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import {
   DEFAULT_THREE_PANEL_BOTTOM_PCT, DEFAULT_THREE_PANEL_TOP_PCT, SPLIT_MATCH_MODES, SPLIT_PANEL_FITS,
+  SPLIT_PANEL_PAN_LIMIT, SPLIT_PANEL_ZOOM_MAX, SPLIT_PANEL_ZOOM_MIN,
   SPLIT_SCREEN_MAX_CLIPS, SPLIT_SCREEN_RATIOS, SPLIT_THREE_PANEL_MAX_SIDE_PCT, SPLIT_THREE_PANEL_MIN_CENTER_PCT,
   SPLIT_THREE_PANEL_MIN_SIDE_PCT, SPLIT_TWO_PANEL_MAX_PCT, SPLIT_TWO_PANEL_MIN_PCT,
 } from '@clipper/shared';
@@ -18,6 +19,9 @@ import { PrismaService } from '../prisma/prisma.service';
 import type { MediaActionSourceDto, SplitScreenDto, SplitScreenClipDto } from './media.dto';
 import { isImageMime } from './media-helpers';
 import { MediaService } from './media.service';
+
+type PanelFrameKey = 'topZoom' | 'topPanX' | 'topPanY' | 'bottomZoom' | 'bottomPanX' | 'bottomPanY';
+const PANEL_FRAME_KEYS: readonly PanelFrameKey[] = ['topZoom', 'topPanX', 'topPanY', 'bottomZoom', 'bottomPanX', 'bottomPanY'];
 
 @Injectable()
 export class MediaResolverService {
@@ -77,6 +81,7 @@ export class MediaResolverService {
     }
     const proportions: Pick<SplitScreenConfig, 'topPct' | 'bottomPct'> = {};
     const panelFits: Pick<SplitScreenConfig, 'topFit' | 'bottomFit'> = {};
+    const panelFrames: Pick<SplitScreenConfig, PanelFrameKey> = {};
     const isThreePanel = config.layout === 'three_panel';
     if (isThreePanel) {
       if ((topPct !== undefined && (!Number.isInteger(topPct) || topPct < SPLIT_THREE_PANEL_MIN_SIDE_PCT || topPct > SPLIT_THREE_PANEL_MAX_SIDE_PCT)) ||
@@ -92,6 +97,17 @@ export class MediaResolverService {
       if (bottomPct !== undefined) proportions.bottomPct = bottomPct;
       if (topFit !== undefined) panelFits.topFit = topFit;
       if (bottomFit !== undefined) panelFits.bottomFit = bottomFit;
+      for (const key of PANEL_FRAME_KEYS) {
+        const value = config[key];
+        if (value === undefined) continue;
+        const [min, max] = key.endsWith('Zoom')
+          ? [SPLIT_PANEL_ZOOM_MIN, SPLIT_PANEL_ZOOM_MAX]
+          : [-SPLIT_PANEL_PAN_LIMIT, SPLIT_PANEL_PAN_LIMIT];
+        if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
+          throw new BadRequestException('Zoom atau posisi banner tidak valid.');
+        }
+        panelFrames[key] = value;
+      }
     } else if (topPct !== undefined) {
       if (!Number.isInteger(topPct) || topPct < SPLIT_TWO_PANEL_MIN_PCT || topPct > SPLIT_TWO_PANEL_MAX_PCT) {
         throw new BadRequestException('Porsi tata letak split screen harus antara 20% dan 80%.');
@@ -124,7 +140,7 @@ export class MediaResolverService {
     return {
       ...(config.layout ? { layout: config.layout } : {}),
       ...proportions,
-      enabled: true, ratio, swap, primaryFit, secondaryFit, ...panelFits, matchMode,
+      enabled: true, ratio, swap, primaryFit, secondaryFit, ...panelFits, ...panelFrames, matchMode,
       secondaryVolume: Math.max(0, Math.min(1, secondaryVolume)),
       clips: resolved,
     };

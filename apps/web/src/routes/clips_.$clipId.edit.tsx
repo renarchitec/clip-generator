@@ -1,5 +1,6 @@
 import { createFileRoute, Link, redirect } from "@tanstack/react-router"
 import { apiUrl } from "@/lib/desktop"
+import { useRuntime } from "@/lib/use-runtime"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useForm, useStore } from "@tanstack/react-form"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
@@ -59,6 +60,7 @@ import { getCurrentUser } from "@/lib/auth"
 import { api, fetchSourceInfo, type ApiError, type AspectRatio } from "@/lib/api"
 import {
   CROP_PRESETS,
+  cancelRenderPath,
   conflictRenderId,
   cropMax,
   defaultLayout,
@@ -107,6 +109,11 @@ export const Route = createFileRoute("/clips_/$clipId/edit")({
 })
 
 const endpoint = (id: string) => `/clips/${encodeURIComponent(id)}/editor`
+
+function formatElapsed(seconds: number | undefined) {
+  const total = Math.max(0, Math.round(seconds ?? 0))
+  return `${Math.floor(total / 60).toString().padStart(2, "0")}:${(total % 60).toString().padStart(2, "0")}`
+}
 
 function EditorPage() {
   const { clipId } = Route.useParams()
@@ -237,6 +244,8 @@ function Editor({ data }: { data: EditorData }) {
     queryKey: ["editor-outros"],
     queryFn: () => api<Outro[]>("/outros"),
   })
+  const { isDesktop } = useRuntime()
+  const canCancelRender = !isDesktop
 
   const watermarkList = useMemo(() => marks.data ?? [], [marks.data])
   const watermarkMap = useMemo(
@@ -459,7 +468,18 @@ function Editor({ data }: { data: EditorData }) {
       ),
   })
 
+  const cancelMutation = useMutation({
+    mutationFn: () =>
+      api<RenderStatus>(cancelRenderPath(clip.id, render!.id), { method: "POST" }),
+    onSuccess: (result) =>
+      client.setQueryData(["clip-editor", clip.id, "render", render?.id], result),
+  })
+
   const renderState = status.data?.status
+  const renderProgress = status.data?.progress
+  const stageText = renderProgress
+    ? ((t.stages as Record<string, string>)[renderProgress.stage] ?? renderProgress.stage)
+    : ""
   const statusLost = (status.error as ApiError | null)?.status === 404
   const rendering =
     mutation.isPending ||
@@ -470,7 +490,7 @@ function Editor({ data }: { data: EditorData }) {
     // Invalidate every cached clip query (incl. posters) so an overwrite shows the new render.
     void client.invalidateQueries()
     if (statusLost) return
-    toast.success(t.clipEditorSavedToast)
+    toast.success(t.clipEditorSavedToast, { id: render.id })
     const clipId = status.data?.clipId
     if (clipId && clipId !== clip.id)
       void navigate({ to: "/clips/$clipId/edit", params: { clipId } })
@@ -790,7 +810,26 @@ function Editor({ data }: { data: EditorData }) {
             className="size-4 shrink-0 animate-spin text-[#087f68] motion-reduce:animate-none dark:text-[#5CE1C4]"
             aria-hidden="true"
           />
-          <span className="font-medium">{t.clipEditorRenderingNotice}</span>
+          <span className="font-medium">
+            {t.clipEditorRenderingNotice}
+            {renderProgress && (
+              <span className="ml-1.5 font-normal text-muted-foreground tabular-nums">
+                {renderProgress.message ?? stageText} · {renderProgress.percent}% · {formatElapsed(renderProgress.elapsedSec)}
+              </span>
+            )}
+          </span>
+          {render && canCancelRender && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="ml-auto h-7 text-xs"
+              disabled={cancelMutation.isPending}
+              onClick={() => cancelMutation.mutate()}
+            >
+              {t.clipEditorCancelRender}
+            </Button>
+          )}
         </div>
       )}
 
@@ -813,6 +852,15 @@ function Editor({ data }: { data: EditorData }) {
           <CircleAlert className="size-4" aria-hidden="true" />
           <AlertDescription>
             {status.data?.error ?? t.clipEditorRenderFailed}
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {!render && data.lastRender && (
+        <Alert variant="destructive" className="shrink-0 py-2.5">
+          <CircleAlert className="size-4" aria-hidden="true" />
+          <AlertDescription>
+            {t.clipEditorLastFailure} {data.lastRender.error}
           </AlertDescription>
         </Alert>
       )}

@@ -55,7 +55,11 @@ export class ClipsController {
   /** Klip milik pengguna yang sedang dirender editor. Harus di atas rute :id. */
   @Get('editor/renders/active')
   activeEditorRenders(@CurrentUser() user: { id: string }): ClipEditorActiveRendersResponse {
-    return { clipIds: this.editor.activeClipIds(user.id) };
+    return {
+      clipIds: this.editor.activeClipIds(user.id),
+      active: this.editor.activeRenders(user.id),
+      finished: this.editor.finishedRenders(user.id),
+    };
   }
 
   @Get(':id/editor')
@@ -72,6 +76,12 @@ export class ClipsController {
   @Get(':id/editor/renders/:renderId')
   editorRender(@Param('id') id: string, @Param('renderId') renderId: string, @CurrentUser() user: { id: string }) {
     return this.editor.getRenderStatus(id, user.id, renderId);
+  }
+
+  @Post(':id/editor/renders/:renderId/cancel')
+  @HttpCode(200)
+  cancelEditorRender(@Param('id') id: string, @Param('renderId') renderId: string, @CurrentUser() user: { id: string }) {
+    return this.editor.cancelRender(id, user.id, renderId);
   }
 
   @Get(':id/stream')

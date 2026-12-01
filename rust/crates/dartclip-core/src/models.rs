@@ -1,7 +1,10 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -153,6 +156,38 @@ pub struct SplitScreenSegment {
     pub reason: Option<String>,
 }
 
+/// Zoom (1..3) and pan (-1..1 of the overflow on each axis) of a banner image
+/// on top of its fit mode. Positive pan moves the image right / down.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PanelFrame {
+    pub zoom: f64,
+    pub pan_x: f64,
+    pub pan_y: f64,
+}
+
+impl Default for PanelFrame {
+    fn default() -> Self {
+        Self { zoom: 1., pan_x: 0., pan_y: 0. }
+    }
+}
+
+impl PanelFrame {
+    pub fn new(zoom: Option<f64>, pan_x: Option<f64>, pan_y: Option<f64>) -> Self {
+        let clamp = |v: Option<f64>, min: f64, max: f64, fallback: f64| {
+            v.filter(|v| v.is_finite()).map_or(fallback, |v| v.clamp(min, max))
+        };
+        Self {
+            zoom: clamp(zoom, 1., 3., 1.),
+            pan_x: clamp(pan_x, -100., 100., 0.) / 100.,
+            pan_y: clamp(pan_y, -100., 100., 0.) / 100.,
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SplitScreenConfig {
@@ -170,6 +205,18 @@ pub struct SplitScreenConfig {
     pub top_fit: Option<SplitPanelFit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bottom_fit: Option<SplitPanelFit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_zoom: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_pan_x: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_pan_y: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bottom_zoom: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bottom_pan_x: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bottom_pan_y: Option<f64>,
     pub secondary_volume: f64,
     pub match_mode: SplitMatchMode,
     pub clips: Vec<SplitScreenClipSource>,
@@ -189,6 +236,13 @@ impl SplitScreenConfig {
             self.top_fit.unwrap_or(SplitPanelFit::Cover),
             self.primary_fit,
             self.bottom_fit.unwrap_or(SplitPanelFit::Cover),
+        )
+    }
+
+    pub fn three_panel_frames(&self) -> (PanelFrame, PanelFrame) {
+        (
+            PanelFrame::new(self.top_zoom, self.top_pan_x, self.top_pan_y),
+            PanelFrame::new(self.bottom_zoom, self.bottom_pan_x, self.bottom_pan_y),
         )
     }
 
@@ -1112,6 +1166,11 @@ pub struct JobData {
     pub transcript_source: TranscriptSource,
     pub custom_hashtags: Vec<String>,
     pub max_source_sec: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub render_deadline_ms: Option<u64>,
+    /// Render budget in milliseconds; worker stamps `render_deadline_ms` at job pickup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub render_budget_ms: Option<u64>,
     pub description: Option<String>,
     pub params: JobParams,
     pub ranges: Vec<ManualRange>,
@@ -1153,6 +1212,8 @@ impl Default for JobData {
             transcript_source: TranscriptSource::default(),
             custom_hashtags: vec![],
             max_source_sec: None,
+            render_deadline_ms: None,
+            render_budget_ms: None,
             description: None,
             params: JobParams::default(),
             ranges: vec![],
@@ -1282,6 +1343,12 @@ impl JobData {
             ])),
             custom_hashtags: to_custom_hashtags(get(&["customHashtags", "custom_hashtags"])),
             max_source_sec: max_source(get(&["maxSourceSec", "max_source_sec"])),
+            render_deadline_ms: number(get(&["renderDeadlineMs", "render_deadline_ms"]))
+                .filter(|n| *n > 0.)
+                .map(|n| n as u64),
+            render_budget_ms: number(get(&["renderBudgetMs", "render_budget_ms"]))
+                .filter(|n| *n > 0.)
+                .map(|n| n as u64),
             description: text(&v["description"], 500),
             params: JobParams::from_value(&v["params"]),
             ranges,
@@ -1318,6 +1385,20 @@ impl JobData {
             .filter(|window| window.start >= 0. && window.end > window.start)
             .collect(),
         })
+    }
+
+    /// Absolute render deadline for worker budgeting. Editor cloud jobs send a budget duration
+    /// so the clock starts when the worker picks the job up, not when it was enqueued.
+    pub fn render_deadline_at_pickup(&self) -> Option<u64> {
+        if let Some(budget_ms) = self.render_budget_ms {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()?
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64;
+            return Some(now.saturating_add(budget_ms));
+        }
+        self.render_deadline_ms
     }
 }
 impl<'de> Deserialize<'de> for JobData {
@@ -1840,5 +1921,30 @@ mod transcript_source_tests {
             HookTemplate::from_value(&json!("unknown")),
             HookTemplate::Editorial
         );
+    }
+
+    #[test]
+    fn render_budget_deadline_starts_at_pickup() {
+        let job = JobData::from_json(serde_json::json!({
+            "jobId": "clip-editor-test",
+            "url": "https://example.com/v",
+            "mode": "manual",
+            "ranges": [{"start": 0, "end": 10}],
+            "params": {"clipCount": 1, "targetDurationSec": 10},
+            "renderBudgetMs": 600_000,
+        }))
+        .unwrap();
+        assert_eq!(job.render_budget_ms, Some(600_000));
+        assert!(job.render_deadline_at_pickup().is_some());
+        let legacy = JobData::from_json(serde_json::json!({
+            "jobId": "legacy",
+            "url": "https://example.com/v",
+            "mode": "manual",
+            "ranges": [{"start": 0, "end": 10}],
+            "params": {"clipCount": 1, "targetDurationSec": 10},
+            "renderDeadlineMs": 1_900_000_000_000_u64,
+        }))
+        .unwrap();
+        assert_eq!(legacy.render_deadline_at_pickup(), Some(1_900_000_000_000));
     }
 }

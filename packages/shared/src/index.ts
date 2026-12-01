@@ -409,6 +409,9 @@ export const DEFAULT_THREE_PANEL_TOP_PCT = 25;
 export const DEFAULT_THREE_PANEL_BOTTOM_PCT = 25;
 
 export const SPLIT_PANEL_FITS = ['cover', 'contain_blur'] as const;
+export const SPLIT_PANEL_ZOOM_MIN = 1;
+export const SPLIT_PANEL_ZOOM_MAX = 3;
+export const SPLIT_PANEL_PAN_LIMIT = 100;
 export type SplitPanelFit = (typeof SPLIT_PANEL_FITS)[number];
 
 export const SPLIT_MATCH_MODES = ['auto', 'sequential'] as const;
@@ -526,6 +529,13 @@ export interface SplitScreenConfig {
   topFit?: SplitPanelFit;
   /** Mode isi panel bawah khusus tiga panel (default 'cover'). */
   bottomFit?: SplitPanelFit;
+  /** Zoom 1..3 (default 1) and pan -100..100 (default 0) per banner, three-panel only. */
+  topZoom?: number;
+  topPanX?: number;
+  topPanY?: number;
+  bottomZoom?: number;
+  bottomPanX?: number;
+  bottomPanY?: number;
   /** 0..1 (0 = mute default) */
   secondaryVolume: number;
   matchMode: SplitMatchMode;
@@ -578,6 +588,29 @@ export function resolveThreePanelPcts(
     topPct = Math.min(topPct, maxSum - bottomPct);
   }
   return { topPct, middlePct: 100 - topPct - bottomPct, bottomPct };
+}
+
+export interface ThreePanelFrame {
+  zoom: number;
+  panX: number;
+  panY: number;
+}
+
+const clampNum = (value: number | undefined, min: number, max: number, fallback: number): number =>
+  typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
+
+export function resolveThreePanelFrames(
+  config: Pick<SplitScreenConfig, 'topZoom' | 'topPanX' | 'topPanY' | 'bottomZoom' | 'bottomPanX' | 'bottomPanY'>,
+): { top: ThreePanelFrame; bottom: ThreePanelFrame } {
+  const frame = (zoom?: number, panX?: number, panY?: number): ThreePanelFrame => ({
+    zoom: clampNum(zoom, SPLIT_PANEL_ZOOM_MIN, SPLIT_PANEL_ZOOM_MAX, 1),
+    panX: clampNum(panX, -SPLIT_PANEL_PAN_LIMIT, SPLIT_PANEL_PAN_LIMIT, 0),
+    panY: clampNum(panY, -SPLIT_PANEL_PAN_LIMIT, SPLIT_PANEL_PAN_LIMIT, 0),
+  });
+  return {
+    top: frame(config.topZoom, config.topPanX, config.topPanY),
+    bottom: frame(config.bottomZoom, config.bottomPanX, config.bottomPanY),
+  };
 }
 
 export function resolveThreePanelFits(
@@ -688,6 +721,8 @@ export interface ClipEditorResponse {
   sourceUrl: string | null;
   /** Render in progress for this clip (owner-scoped, in-memory); null when none. */
   activeRender: { renderId: string; status: 'rendering' } | null;
+  /** Most recent failed render of this clip (in-memory, about an hour), so a missed failure is still visible after reopening. */
+  lastRender?: { renderId: string; status: 'failed'; error: string } | null;
 }
 
 export interface SaveClipEditorRequest {
@@ -701,8 +736,19 @@ export interface SaveClipEditorResponse {
   status: 'rendering';
 }
 
+export interface ClipEditorRenderProgress {
+  stage: string;
+  /** 0-100 */
+  percent: number;
+  message?: string;
+  /** Seconds since this render started. */
+  elapsedSec?: number;
+}
+
 export interface ClipEditorRenderStatus {
   status: 'rendering' | 'done' | 'failed';
+  /** Latest worker progress while rendering. */
+  progress?: ClipEditorRenderProgress;
   /** Resulting clip id (the source clip for overwrite, the new copy for mode 'new'). Present when done. */
   clipId?: string;
   /** Present when failed. */
@@ -712,6 +758,10 @@ export interface ClipEditorRenderStatus {
 /** Source clips of the current user that the editor is re-rendering right now. */
 export interface ClipEditorActiveRendersResponse {
   clipIds: string[];
+  /** Active render details keyed by source clip id for card-level progress badges. */
+  active?: Array<{ renderId: string; clipId: string; progress?: ClipEditorRenderProgress }>;
+  /** Renders that ended recently, so the UI can report an outcome the user was not watching. */
+  finished: Array<{ renderId: string; clipId: string; status: 'done' | 'failed'; error?: string }>;
 }
 
 /** 409 body when saving a clip that is already rendering; renderId is present once the render is registered. */
@@ -764,6 +814,13 @@ export interface JobData {
    */
   maxSourceSec?: number | null;
   params: JobParams;
+  /**
+   * Optional absolute deadline (Unix epoch ms); legacy editor payloads only.
+   * Prefer `renderBudgetMs`, which the worker turns into a deadline at job pickup.
+   */
+  renderDeadlineMs?: number;
+  /** Editor render work budget (ms); clock starts when the worker picks the job up. */
+  renderBudgetMs?: number;
   /** hanya dipakai mode manual */
   ranges: ManualRange[];
   /** Awalan nama file klip untuk run ulang job yang sama (mis. "r2-"); kosong pada run pertama. */

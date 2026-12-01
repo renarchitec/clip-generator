@@ -1,5 +1,13 @@
 import assert from "node:assert/strict"
-import { applyThreePanelPcts, applyTwoPanelTopPct, defaultSplit } from "./split-screen.ts"
+import {
+  applyThreePanelFrame,
+  applyThreePanelPcts,
+  applyTwoPanelTopPct,
+  bannerImageRect,
+  defaultSplit,
+  resolveThreePanelFrames,
+  threePanelBannerSize,
+} from "./split-screen.ts"
 import { FACECAM_TOP_FRACTION, resolveWorkspaceLayout } from "./workspace-layout.ts"
 
 const base = {
@@ -141,3 +149,37 @@ assert.deepEqual(
   }),
   { kind: "landscape", aspectRatio: "16:9" },
 )
+
+// Banner zoom/pan: defaults leave the config untouched; values clamp and round.
+const threeBase = { ...defaultSplit, enabled: true, layout: "three_panel" as const }
+assert.deepEqual(resolveThreePanelFrames(threeBase), {
+  top: { zoom: 1, panX: 0, panY: 0 },
+  bottom: { zoom: 1, panX: 0, panY: 0 },
+})
+const framed = applyThreePanelFrame(threeBase, "top", { zoom: 5, panX: -140.4, panY: 12.6 })
+assert.equal(framed.topZoom, 3)
+assert.equal(framed.topPanX, -100)
+assert.equal(framed.topPanY, 13)
+assert.equal(framed.bottomZoom, undefined)
+const reset = applyThreePanelFrame(framed, "top", { zoom: 1, panX: 0, panY: 0 })
+assert.equal(JSON.stringify(reset), JSON.stringify(threeBase))
+
+// Banner image rect mirrors the worker graph (1080x480 banner at 25%).
+const banner = threePanelBannerSize(25)
+assert.deepEqual(banner, { width: 1080, height: 480 })
+assert.deepStrictEqual(bannerImageRect(2000, 1000, banner, "cover", { zoom: 2, panX: 100, panY: 0 }), {
+  left: 0,
+  top: -62.5,
+  width: 200,
+  height: 225,
+})
+assert.equal(bannerImageRect(2000, 1000, banner, "cover", { zoom: 2, panX: -100, panY: 0 }).left, -100)
+const contain = bannerImageRect(1000, 1000, banner, "contain_blur", { zoom: 1, panX: -100, panY: 0 })
+assert.equal(contain.left, 0)
+assert.equal(contain.top, 0)
+assert.equal(contain.height, 100)
+// Whole render pixels: even-rounded scale box, ffmpeg aspect rounding, truncated offsets.
+const toPx = (r: { left: number; top: number; width: number; height: number }) =>
+  [r.left * 10.8, r.top * 4.8, r.width * 10.8, r.height * 4.8].map(Math.round)
+assert.deepEqual(toPx(bannerImageRect(1600, 900, banner, "cover", { zoom: 1.37, panX: 33, panY: -41 })), [-134, -248, 1480, 833])
+assert.deepEqual(toPx(bannerImageRect(900, 900, banner, "contain_blur", { zoom: 1.43, panX: -70, panY: 15 })), [59, -87, 686, 686])

@@ -44,11 +44,13 @@ export type EditorClip = Clip & {
   primarySource?: JobSnapshot["primarySource"]
 }
 export type ActiveRender = { renderId: string; status: "rendering" }
+export type LastRender = { renderId: string; status: "failed"; error: string }
 export type EditorData = {
   clip: EditorClip
   settings: Settings
   sourceUrl?: string
   activeRender?: ActiveRender | null
+  lastRender?: LastRender | null
 }
 export const defaultLayout: Layout = {
   facecam: { x: 0, y: 0, w: 0.5, h: 0.5 },
@@ -308,12 +310,21 @@ export function settingsDiffer(initial: Settings, current: Settings): boolean {
   )
 }
 
+export type RenderProgress = {
+  stage: string
+  percent: number
+  message?: string
+  elapsedSec?: number
+}
 export type RenderStatus = {
   status: "rendering" | "done" | "failed"
+  progress?: RenderProgress
   clipId?: string
   error?: string
 }
 export const RENDER_POLL_MS = 2000
+export const cancelRenderPath = (clipId: string, renderId: string) =>
+  `${renderStatusPath(clipId, renderId)}/cancel`
 export const renderStatusPath = (clipId: string, renderId: string) =>
   `/clips/${encodeURIComponent(clipId)}/editor/renders/${encodeURIComponent(renderId)}`
 /** Poll while the render runs; stop on a terminal status or when the server no longer knows the render (404). */
@@ -332,7 +343,22 @@ export function conflictRenderId(error: unknown): string | undefined {
 }
 
 /** Source clips the signed-in user is re-rendering in the editor (GET /clips/editor/renders/active). */
-export type ActiveEditorRenders = { clipIds: string[] }
+export type FinishedEditorRender = {
+  renderId: string
+  clipId: string
+  status: "done" | "failed"
+  error?: string
+}
+export type ActiveEditorRender = {
+  renderId: string
+  clipId: string
+  progress?: RenderProgress
+}
+export type ActiveEditorRenders = {
+  clipIds: string[]
+  active?: ActiveEditorRender[]
+  finished?: FinishedEditorRender[]
+}
 export const ACTIVE_RENDERS_PATH = "/clips/editor/renders/active"
 export const ACTIVE_RENDERS_BUSY_MS = 3000
 export const ACTIVE_RENDERS_IDLE_MS = 15000
