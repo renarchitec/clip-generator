@@ -31,12 +31,18 @@ import { WatermarksService } from '../watermarks/watermarks.service';
 import { parseClipEditorRequest } from './clip-editor-settings';
 import { hookThumbnailFilePath, resolveClipPath } from './clip-path';
 
+/** Render budget, counted from the moment the worker picks the job up. */
 const WAIT_MS = 10 * 60 * 1000;
-/** A save lock never outlives the render wait plus this margin, even if the finish promise never settles. */
+/** Max time a render may sit in the queue before it starts. */
+const QUEUE_WAIT_MS = 20 * 60 * 1000;
+const QUEUE_POLL_MS = 2000;
+const QUEUED_STATES = new Set(['waiting', 'prioritized', 'delayed', 'waiting-children']);
+/** A save lock never outlives the queue wait plus the render wait plus this margin, even if the finish promise never settles. */
 const LOCK_MARGIN_MS = 30 * 1000;
 const RENDER_STATE_TTL_MS = 60 * 60 * 1000;
 const RENDER_STATE_CAP = 500;
 const GENERIC_FAILURE = 'Render klip gagal. Klip asli tidak berubah.';
+class QueueWaitTimeout extends Error {}
 type RenderState = ClipEditorRenderStatus & { userId: string; sourceClipId: string; updatedAt: number };
 type EditorClip = Prisma.ClipGetPayload<{ include: { job: true } }>;
 type EditorSource = Pick<ClipEditorResponse['clip'], 'url' | 'primarySource'>;
@@ -101,7 +107,7 @@ export class ClipEditorService {
           }
         });
         this.savingClips.delete(id);
-      }, WAIT_MS + LOCK_MARGIN_MS),
+      }, QUEUE_WAIT_MS + WAIT_MS + LOCK_MARGIN_MS),
     };
     entry.timer.unref?.();
     this.savingClips.set(id, entry);
@@ -293,7 +299,8 @@ export class ClipEditorService {
 
   private async enqueue(data: EditorJob) {
     try {
-      return await this.queue.add('clip', data, { jobId: data.jobId, attempts: 1, removeOnComplete: { age: 3600 }, removeOnFail: { age: 3600 } });
+      // lifo: an interactive editor render jumps ahead of waiting pipeline jobs instead of queuing behind them.
+      return await this.queue.add('clip', data, { jobId: data.jobId, attempts: 1, lifo: true, removeOnComplete: { age: 3600 }, removeOnFail: { age: 3600 } });
     } catch (error) {
       this.logger.warn(`Cannot queue ${data.jobId}: ${String(error)}`);
       throw new ServiceUnavailableException('Tidak dapat memasukkan edit ke antrean.');
@@ -301,10 +308,21 @@ export class ClipEditorService {
   }
 
   private async waitForRender(job: Job<EditorJob, JobResult>): Promise<JobResult> {
+    const queuedAt = Date.now();
     try {
-      return await job.waitUntilFinished(this.events, WAIT_MS);
+      const queueDeadline = queuedAt + QUEUE_WAIT_MS;
+      while (QUEUED_STATES.has(await job.getState().catch(() => 'unknown'))) {
+        if (Date.now() >= queueDeadline) throw new QueueWaitTimeout();
+        await new Promise((done) => setTimeout(done, QUEUE_POLL_MS));
+      }
+      const startedAt = Date.now();
+      this.logger.log(`Render ${job.id} mulai setelah antre ${Math.round((startedAt - queuedAt) / 1000)}s.`);
+      const result = await job.waitUntilFinished(this.events, WAIT_MS);
+      this.logger.log(`Render ${job.id} selesai dalam ${Math.round((Date.now() - startedAt) / 1000)}s.`);
+      return result;
     } catch (error) {
-      this.logger.warn(`Render ${job.id}: ${String(error)}`);
+      const queueTimeout = error instanceof QueueWaitTimeout;
+      this.logger.warn(`Render ${job.id} ${queueTimeout ? 'tidak kunjung mulai' : 'gagal/timeout'} setelah ${Math.round((Date.now() - queuedAt) / 1000)}s: ${String(error)}`);
       const renderId = job.data.jobId;
       const state = await job.getState().catch(() => 'unknown');
       if (state === 'completed') {
@@ -322,7 +340,9 @@ export class ClipEditorService {
       }).catch(() => undefined);
       const latest = await job.getState().catch(() => 'unknown');
       if (latest === 'completed' || latest === 'failed') await this.removeRenderDir(renderId);
-      throw new GatewayTimeoutException('Render klip belum selesai. Klip asli tidak berubah.');
+      throw new GatewayTimeoutException(queueTimeout
+        ? 'Antrean render sedang penuh. Klip asli tidak berubah, coba lagi nanti.'
+        : 'Render klip belum selesai. Klip asli tidak berubah.');
     }
   }
 

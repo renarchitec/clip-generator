@@ -106,6 +106,9 @@ async function runTask(task, job, cancelKey) {
   if (await isCancelled()) throw new Error('job dibatalkan');
   if (shutdown.signal.aborted) throw new Error('worker_shutdown');
 
+  const startedAt = Date.now();
+  const queuedSec = job.timestamp ? Math.round((startedAt - job.timestamp) / 1000) : '?';
+  console.log(`worker: ${task} ${job.id} mulai (antre ${queuedSec}s)`);
   const payload = JSON.stringify(job.data ?? {});
   // A separate process group lets us reap orphan tool processes after cancellation.
   const group = process.platform !== 'win32';
@@ -194,6 +197,7 @@ async function runTask(task, job, cancelKey) {
     }
     return result;
   } finally {
+    console.log(`worker: ${task} ${job.id} berhenti setelah ${Math.round((Date.now() - startedAt) / 1000)}s${stopReason ? ` (${stopReason})` : ''}`);
     clearInterval(poller);
     clearTimeout(timeout);
     if (!closed) stop('dartclip_worker_failed');

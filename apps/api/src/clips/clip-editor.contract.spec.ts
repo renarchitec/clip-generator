@@ -381,7 +381,7 @@ test('a stuck finish promise cannot hold the save lock past the wait limit plus 
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { renderId } = await f.service.save('source-clip', 'owner', undefined, request());
   await assert.rejects(f.service.save('source-clip', 'owner', undefined, request()), httpStatus(409));
-  t.mock.timers.tick(10 * 60 * 1000 + 29 * 1000);
+  t.mock.timers.tick(30 * 60 * 1000 + 29 * 1000);
   await assert.rejects(f.service.save('source-clip', 'owner', undefined, request()), httpStatus(409));
   t.mock.timers.tick(2 * 1000);
   const status = await f.service.getRenderStatus('source-clip', 'owner', renderId);
