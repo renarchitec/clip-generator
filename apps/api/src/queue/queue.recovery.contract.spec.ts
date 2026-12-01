@@ -90,9 +90,9 @@ test('progress clip disimpan sebelum emit, dan job batal/selesai tetap diabaikan
     listener.indexOf('private async onCompleted'),
   );
   assert.match(listener, /const active = await this\.resolveActiveRun\(bullJobId\);/);
-  assert.match(progress, /if \(progress\.clip\) await this\.saveProgressClip\(jobId, bullJobId, progress\.clip\);/);
+  assert.match(progress, /if \(progress\.clip\) await this\.saveProgressClip\(jobId, bullJobId, progress\.clip, demoUserId\);/);
   assert.ok(
-    progress.indexOf('saveProgressClip(jobId, bullJobId, progress.clip)') <
+    progress.indexOf('saveProgressClip(jobId, bullJobId, progress.clip, demoUserId)') <
       progress.indexOf('await this.emit(jobId)'),
   );
 });

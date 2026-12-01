@@ -1,4 +1,5 @@
 import {
+  ConflictException,
   ForbiddenException,
   HttpException,
   HttpStatus,
@@ -18,6 +19,7 @@ import { DEMO_LIMITS } from '@clipper/shared';
 import { AppConfig } from '../config/app-config.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { redisConnection } from '../queue/redis';
+import { demoClipReceipt, lockDemoAccount } from './demo-clip-quota';
 import {
   isDemoRole,
   utcDateKey,
@@ -28,6 +30,10 @@ import {
 const LAST_SEEN_THROTTLE_MS = 5 * 60 * 1000;
 const DAILY_KEY_TTL_SEC = 48 * 3600;
 const GOOGLE_OAUTH_STATE_TTL_SEC = 600;
+
+type DemoJobInput = Pick<Parameters<typeof validateDemoJob>[0], 'mode' | 'transcriptSource' | 'targetDurationSec' | 'ranges'> & {
+  editing?: { jobId: string; runSeq: number };
+};
 
 export interface GoogleAuthStatePayload {
   codeVerifier: string;
@@ -145,20 +151,20 @@ export class DemoService implements OnModuleDestroy {
       .catch(() => undefined);
   }
 
-  async getQuota(userId: string): Promise<DemoQuotaSummary> {
-    const [jobsUsed, activeJobs, clipsUsed, previewsUsed] = await Promise.all([
-      this.prisma.job.count({ where: { userId } }),
-      this.prisma.job.count({
+  async getQuota(userId: string, db: Prisma.TransactionClient = this.prisma): Promise<DemoQuotaSummary> {
+    const [jobsUsed, activeJobs, receipt, previewsUsed] = await Promise.all([
+      db.job.count({ where: { userId } }),
+      db.job.count({
         where: { userId, status: { in: ['queued', 'running'] } },
       }),
-      this.prisma.clip.count({ where: { job: { userId } } }),
-      this.prisma.userEvent.count({
+      demoClipReceipt(db, userId),
+      db.userEvent.count({
         where: { userId, event: 'preview_created' },
       }),
     ]);
 
     return {
-      clipsUsed,
+      clipsUsed: receipt === null ? 0 : 1,
       clipsLimit: DEMO_LIMITS.maxClipsTotal,
       jobsUsed,
       jobsLimit: DEMO_LIMITS.maxJobsTotal,
@@ -249,40 +255,11 @@ export class DemoService implements OnModuleDestroy {
   async assertJobAllowed(
     userId: string,
     role: UserRole | undefined,
-    input: {
-      mode: 'auto' | 'manual';
-      transcriptSource: TranscriptSource;
-      targetDurationSec: number;
-      ranges: readonly { start: number; end: number }[];
-      isEdit?: boolean;
-      editingJobIsActive?: boolean;
-      replacingClipsCount?: number;
-    },
+    input: DemoJobInput,
   ): Promise<void> {
     if (!isDemoRole(role)) return;
 
-    const quota = await this.getQuota(userId);
-    const jobsUsed = input.isEdit ? Math.max(0, quota.jobsUsed - 1) : quota.jobsUsed;
-    const activeJobs = input.editingJobIsActive
-      ? Math.max(0, quota.activeJobs - 1)
-      : quota.activeJobs;
-    const clipsUsed = input.replacingClipsCount
-      ? Math.max(0, quota.clipsUsed - input.replacingClipsCount)
-      : quota.clipsUsed;
-    const result = validateDemoJob({
-      mode: input.mode,
-      transcriptSource: input.transcriptSource,
-      targetDurationSec: input.targetDurationSec,
-      ranges: input.ranges,
-      jobsUsed,
-      activeJobs,
-      clipsUsed,
-    });
-
-    if (!result.ok) {
-      throw new ForbiddenException(result.message);
-    }
-
+    await this.checkJobQuota(this.prisma, userId, input);
     const daily = await this.getDailyDemoJobsUsage();
     if (daily.used >= daily.limit) {
       throw new HttpException(
@@ -290,6 +267,43 @@ export class DemoService implements OnModuleDestroy {
         HttpStatus.TOO_MANY_REQUESTS,
       );
     }
+  }
+
+  async persistRenderJob<T>(
+    userId: string,
+    role: UserRole | undefined,
+    input: DemoJobInput,
+    save: (db: Prisma.TransactionClient) => Promise<T>,
+  ): Promise<T> {
+    if (!isDemoRole(role)) return save(this.prisma);
+
+    return this.prisma.$transaction(async (tx) => {
+      await lockDemoAccount(tx, userId);
+      await this.checkJobQuota(tx, userId, input);
+      return save(tx);
+    });
+  }
+
+  private async checkJobQuota(db: Prisma.TransactionClient, userId: string, input: DemoJobInput): Promise<void> {
+    const quota = await this.getQuota(userId, db);
+    let editingActive = false;
+    if (input.editing) {
+      const editingJob = await db.job.findUnique({
+        where: { id: input.editing.jobId, userId },
+        select: { status: true, runSeq: true },
+      });
+      if (editingJob?.runSeq !== input.editing.runSeq) {
+        throw new ConflictException('Job sudah berubah. Muat ulang sebelum mencoba lagi.');
+      }
+      editingActive = editingJob.status === 'queued' || editingJob.status === 'running';
+    }
+    const result = validateDemoJob({
+      ...input,
+      jobsUsed: quota.jobsUsed - (input.editing ? 1 : 0),
+      activeJobs: quota.activeJobs - (editingActive ? 1 : 0),
+      clipsUsed: quota.clipsUsed,
+    });
+    if (!result.ok) throw new ForbiddenException(result.message);
   }
 
   async recordDemoJobCreated(): Promise<void> {

@@ -66,10 +66,7 @@ test('demo job enforces manual/review mode, youtube subtitle, 120m range bound, 
       mode: 'manual',
       transcriptSource: 'youtube',
       targetDurationSec: 60,
-      ranges: [
-        { start: 100, end: 155 },
-        { start: 7100, end: 7160 },
-      ],
+      ranges: [{ start: 7100, end: 7160 }],
       jobsUsed: 0,
       activeJobs: 0,
       clipsUsed: 0,
@@ -105,22 +102,20 @@ test('demo job enforces manual/review mode, youtube subtitle, 120m range bound, 
     false,
   );
 
-  // Rejects clips exceeding remaining total (3)
-  assert.equal(
-    validateDemoJob({
-      mode: 'manual',
-      transcriptSource: 'youtube',
-      targetDurationSec: 45,
-      ranges: [
-        { start: 10, end: 55 },
-        { start: 100, end: 145 },
-      ],
-      jobsUsed: 1,
-      activeJobs: 0,
-      clipsUsed: 2,
-    }).ok,
-    false,
-  );
+  const singleClip = {
+    mode: 'manual',
+    transcriptSource: 'youtube',
+    targetDurationSec: 45,
+    ranges: [{ start: 10, end: 55 }],
+    jobsUsed: 1,
+    activeJobs: 0,
+    clipsUsed: 0,
+  } as const;
+  assert.equal(DEMO_LIMITS.maxClipsTotal, 1);
+  // A prior attempt without a saved clip still leaves the allowance available.
+  assert.equal(validateDemoJob(singleClip).ok, true);
+  assert.equal(validateDemoJob({ ...singleClip, ranges: [...singleClip.ranges, { start: 100, end: 145 }] }).ok, false);
+  assert.equal(validateDemoJob({ ...singleClip, clipsUsed: 1 }).ok, false);
 
   // Rejects concurrent active job
   assert.equal(

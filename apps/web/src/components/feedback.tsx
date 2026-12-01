@@ -1,4 +1,4 @@
-import { useId, useState } from "react"
+import { useEffect, useId, useState } from "react"
 import { useForm } from "@tanstack/react-form"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useRouterState } from "@tanstack/react-router"
@@ -146,6 +146,7 @@ function StarRatingInput({
 interface FeedbackFormProps {
   source: FeedbackSource
   jobId?: string
+  defaultComment?: string
   defaultCategory?: FeedbackCategory
   isFailedJob?: boolean
   variant?: "dialog" | "inline"
@@ -156,6 +157,7 @@ interface FeedbackFormProps {
 export function FeedbackForm({
   source,
   jobId,
+  defaultComment = "",
   defaultCategory = "general",
   isFailedJob = false,
   variant = "dialog",
@@ -196,7 +198,7 @@ export function FeedbackForm({
     defaultValues: {
       rating: 0,
       category: defaultCategory,
-      comment: "",
+      comment: defaultComment,
     },
     onSubmit: async ({ value }) => {
       if (value.rating < 1 || value.rating > 5) {
@@ -566,4 +568,35 @@ export function PostGenerateFeedback({
       />
     </div>
   )
+}
+
+export function DemoResultInvite({ userId, jobId }: { userId: string; jobId: string }) {
+  const t = useT()
+  const [step, setStep] = useState<"invite" | "request" | null>(null)
+  useEffect(() => {
+    const key = `dartclip:demo-result-invite:v1:${userId}`
+    try {
+      if (localStorage.getItem(key)) return
+      localStorage.setItem(key, "seen")
+      setStep("invite")
+    } catch {
+      // Skip the invitation if we cannot remember showing it.
+    }
+  }, [userId])
+
+  return <ResponsiveDialog open={step !== null} onOpenChange={(open) => { if (!open) setStep(null) }}>
+    <ResponsiveDialogContent desktopClassName="max-w-lg" mobileClassName="px-4">
+      <ResponsiveDialogHeader>
+        <ResponsiveDialogTitle>{step === "request" ? t.demoInviteAsk : t.demoInviteTitle}</ResponsiveDialogTitle>
+        <ResponsiveDialogDescription>{step === "request" ? t.feedbackDialogDesc : t.demoInviteBody}</ResponsiveDialogDescription>
+      </ResponsiveDialogHeader>
+      <div className="overflow-y-auto pb-5 sm:pb-0">
+        {step === "request" ? <FeedbackForm source="post_generate" jobId={jobId} defaultComment={t.demoInviteDraft} onSubmitted={() => setStep(null)} onCancel={() => setStep(null)} /> :
+          <div className="flex flex-col gap-2 sm:flex-row">
+            <Button onClick={() => setStep("request")}>{t.demoInviteAsk}</Button>
+            <Button variant="outline" onClick={() => setStep(null)}>{t.demoInviteView}</Button>
+          </div>}
+      </div>
+    </ResponsiveDialogContent>
+  </ResponsiveDialog>
 }
