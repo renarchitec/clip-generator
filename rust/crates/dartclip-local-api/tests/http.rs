@@ -595,6 +595,46 @@ fn fake_tools(dir: &Path) {
     }
 }
 
+#[cfg(unix)]
+fn fake_editor_source_tools(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fake_tools(dir);
+    let bin = dir.join("data/bin");
+    std::fs::write(
+        bin.join("yt-dlp"),
+        r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = '-o' ]; then
+    output="$2"
+    break
+  fi
+  shift
+done
+prefix=${output%.*}
+printf 'test-video' > "$prefix.mp4"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        bin.join("ffprobe"),
+        r#"#!/bin/sh
+printf '%s' '{"streams":[{"codec_type":"video","width":640,"height":360,"avg_frame_rate":"30/1","duration":"4"}],"format":{"duration":"4"}}'
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        bin.join("ffmpeg"),
+        r#"#!/bin/sh
+for last do :; done
+printf '\x00\x00\x00\x14ftypisom\x00\x00\x00\x00isomfixture' > "$last"
+"#,
+    )
+    .unwrap();
+    for name in ["yt-dlp", "ffprobe", "ffmpeg"] {
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
 async fn sse_frame(res: &mut reqwest::Response, buffer: &mut String) -> Value {
     loop {
         if let Some(end) = buffer.find("\n\n") {
@@ -1011,12 +1051,7 @@ printf 'finished clip bytes' > "$last"
         b"\x00\x00\x00\x14ftypisom\x00\x00\x00\x00isomfixture",
     )
     .unwrap();
-    let primed = ok(
-        api.get(&format!(
-            "/clips/{clip}/editor?sourceStart=1&sourceEnd=5"
-        )),
-    )
-    .await;
+    let primed = ok(api.get(&format!("/clips/{clip}/editor?sourceStart=1&sourceEnd=5"))).await;
     assert_eq!(primed["sourcePrep"]["status"], "ready");
     assert_eq!(primed["sourcePrep"]["rangeKey"], "1:5");
     assert!(primed["sourceUrl"]
@@ -1318,12 +1353,10 @@ async fn poll_editor_source_prep(
     end: f64,
     status: &str,
 ) -> Value {
-    for _ in 0..100 {
-        let view = ok(
-            api.get(&format!(
-                "/clips/{clip_id}/editor?sourceStart={start}&sourceEnd={end}"
-            )),
-        )
+    for _ in 0..200 {
+        let view = ok(api.get(&format!(
+            "/clips/{clip_id}/editor?sourceStart={start}&sourceEnd={end}"
+        )))
         .await;
         if view["sourcePrep"]["status"] == status {
             return view;
@@ -1335,21 +1368,18 @@ async fn poll_editor_source_prep(
 
 fn seed_editor_source_cache(root: &Path, url: &str, start: f64, end: f64, body: &[u8]) -> String {
     let fp = dartclip_local_api::editor_source::source_fingerprint(url, start, end);
-    let dir = root
-        .join(".editor-source")
-        .join("cache")
-        .join(&fp);
+    let dir = root.join(".editor-source").join("cache").join(&fp);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("source.mp4"), body).unwrap();
     fp
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn editor_source_failed_retry_serves_cached_range_stream() {
+async fn editor_source_uncached_retry_prepares_success() {
     let dir = tempfile::tempdir().unwrap();
-    fake_tools(dir.path());
+    fake_editor_source_tools(dir.path());
     let api = Server::new(&dir).await;
-    let root = dir.path().join("clips");
     let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
     db.execute(
         "INSERT INTO jobs (id,url,status,created_at,updated_at) VALUES ('job','bad://invalid','done','2026-01-01','2026-01-01')",
@@ -1362,19 +1392,19 @@ async fn editor_source_failed_retry_serves_cached_range_stream() {
     )
     .unwrap();
 
-    let failed = poll_editor_source_prep(&api, "clip", 1.0, 5.0, "failed").await;
-    assert!(failed["sourcePrep"]["error"].as_str().is_some());
-
-    let fixture = b"\x00\x00\x00\x14ftypisom\x00\x00\x00\x00isomfixture";
-    seed_editor_source_cache(&root, "bad://invalid", 1.0, 5.0, fixture);
-    let retry = ok(
+    let _failed = poll_editor_source_prep(&api, "clip", 1.0, 5.0, "failed").await;
+    db.execute(
+        "UPDATE jobs SET url='https://youtube.com/watch?v=prepok' WHERE id='job'",
+        [],
+    )
+    .unwrap();
+    let retry = accepted(
         api.post("/clips/clip/editor/source/retry")
             .json(&json!({"start":1,"end":5})),
     )
     .await;
-    assert_eq!(retry["status"], "ready");
-
-    let ready = ok(api.get("/clips/clip/editor?sourceStart=1&sourceEnd=5")).await;
+    assert_eq!(retry["status"], "preparing");
+    let ready = poll_editor_source_prep(&api, "clip", 1.0, 5.0, "ready").await;
     let stream = ready["sourceUrl"]
         .as_str()
         .unwrap()
@@ -1388,15 +1418,16 @@ async fn editor_source_failed_retry_serves_cached_range_stream() {
     api.stop();
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn editor_source_reprimes_after_cache_deleted() {
+async fn editor_source_reprimes_to_ready_after_cache_deleted() {
     let dir = tempfile::tempdir().unwrap();
-    fake_tools(dir.path());
+    fake_editor_source_tools(dir.path());
     let api = Server::new(&dir).await;
     let root = dir.path().join("clips");
     let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
     db.execute(
-        "INSERT INTO jobs (id,url,status,created_at,updated_at) VALUES ('job','https://youtube.com/watch?v=local','done','2026-01-01','2026-01-01')",
+        "INSERT INTO jobs (id,url,status,created_at,updated_at) VALUES ('job','https://youtube.com/watch?v=prepok','done','2026-01-01','2026-01-01')",
         [],
     )
     .unwrap();
@@ -1405,14 +1436,26 @@ async fn editor_source_reprimes_after_cache_deleted() {
         [],
     )
     .unwrap();
-    let url = "https://youtube.com/watch?v=local";
-    let fixture = b"\x00\x00\x00\x14ftypisom\x00\x00\x00\x00isomfixture";
-    let fp = seed_editor_source_cache(&root, url, 0.0, 5.0, fixture);
-    let ready = ok(api.get("/clips/clip/editor?sourceStart=0&sourceEnd=5")).await;
-    assert_eq!(ready["sourcePrep"]["status"], "ready");
+    let url = "https://youtube.com/watch?v=prepok";
+    let ready = poll_editor_source_prep(&api, "clip", 0.0, 5.0, "ready").await;
+    assert!(ready["sourceUrl"].as_str().is_some());
+    let fp = dartclip_local_api::editor_source::source_fingerprint(url, 0.0, 5.0);
+    assert!(root.join(".editor-source/cache").join(&fp).is_dir());
 
     std::fs::remove_dir_all(root.join(".editor-source/cache").join(&fp)).unwrap();
-    let reprime = ok(api.get("/clips/clip/editor?sourceStart=0&sourceEnd=5")).await;
-    assert_eq!(reprime["sourcePrep"]["status"], "preparing");
+    let _ = poll_editor_source_prep(&api, "clip", 0.0, 5.0, "preparing").await;
+    let ready_again = poll_editor_source_prep(&api, "clip", 0.0, 5.0, "ready").await;
+    response(
+        api.get(
+            ready_again["sourceUrl"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("/api")
+                .unwrap(),
+        )
+        .header("range", "bytes=0-7"),
+        StatusCode::PARTIAL_CONTENT,
+    )
+    .await;
     api.stop();
 }

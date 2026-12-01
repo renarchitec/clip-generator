@@ -4,7 +4,10 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::watch;
@@ -27,7 +30,13 @@ static FLIGHT_GENERATION: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct Store {
     states: HashMap<String, PrepState>,
     flights: HashMap<String, SharedFlight>,
-    cancel_by_fingerprint: HashMap<String, CancellationToken>,
+    cancel_by_fingerprint: HashMap<String, CancelSlot>,
+}
+
+#[derive(Clone)]
+struct CancelSlot {
+    token: CancellationToken,
+    generation: u64,
 }
 
 #[derive(Clone)]
@@ -38,12 +47,14 @@ struct PrepState {
     status: &'static str,
     error: Option<String>,
     file_path: Option<String>,
+    prep_generation: Option<u64>,
     updated_at: Instant,
 }
 
 struct SharedFlight {
     result: watch::Receiver<Option<FlightResult>>,
     generation: u64,
+    binders: Arc<AtomicUsize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,6 +203,7 @@ impl Store {
                     status: "ready",
                     error: None,
                     file_path: Some(rel),
+                    prep_generation: None,
                     updated_at: Instant::now(),
                 },
             );
@@ -215,8 +227,17 @@ impl Store {
                 return self.failed(start_sec, &range_key, current.error.clone());
             }
         }
-        self.ensure_prepare(state, clip_id, url, start_sec, end_sec, &range_key, &fingerprint, false)
-            .await;
+        self.ensure_prepare(
+            state,
+            clip_id,
+            url,
+            start_sec,
+            end_sec,
+            &range_key,
+            &fingerprint,
+            false,
+        )
+        .await;
         self.preparing(start_sec, &range_key)
     }
 
@@ -232,7 +253,7 @@ impl Store {
         let fingerprint = source_fingerprint(url, start_sec, end_sec);
         let state_key = prep_state_key(clip_id, &fingerprint);
         if let Some(rel) = self.read_cached_file(&state.0.config.clips_dir, &fingerprint) {
-            self.finish_flight(&fingerprint, None);
+            self.finish_flight_record(&fingerprint, None);
             self.states.insert(
                 state_key,
                 PrepState {
@@ -242,6 +263,7 @@ impl Store {
                     status: "ready",
                     error: None,
                     file_path: Some(rel),
+                    prep_generation: None,
                     updated_at: Instant::now(),
                 },
             );
@@ -258,8 +280,17 @@ impl Store {
                 }
             }
         }
-        self.ensure_prepare(state, clip_id, url, start_sec, end_sec, &range_key, &fingerprint, true)
-            .await;
+        self.ensure_prepare(
+            state,
+            clip_id,
+            url,
+            start_sec,
+            end_sec,
+            &range_key,
+            &fingerprint,
+            true,
+        )
+        .await;
         json!({"status":"preparing","rangeKey":range_key})
     }
 
@@ -283,7 +314,13 @@ impl Store {
         Ok(rel.to_owned())
     }
 
-    fn ready(&self, clip_id: &str, range_key: &str, start_sec: f64, fingerprint: &str) -> ResolvedSource {
+    fn ready(
+        &self,
+        clip_id: &str,
+        range_key: &str,
+        start_sec: f64,
+        fingerprint: &str,
+    ) -> ResolvedSource {
         ResolvedSource {
             source_url: Some(stream_path(clip_id, fingerprint)),
             source_timeline_offset: Some(start_sec),
@@ -311,7 +348,7 @@ impl Store {
         }
     }
 
-    fn finish_flight(&mut self, fingerprint: &str, generation: Option<u64>) {
+    fn finish_flight_record(&mut self, fingerprint: &str, generation: Option<u64>) {
         let remove = match generation {
             Some(generation) => self
                 .flights
@@ -321,7 +358,93 @@ impl Store {
         };
         if remove {
             self.flights.remove(fingerprint);
+        }
+    }
+
+    fn release_cancel_token(&mut self, fingerprint: &str, generation: u64) {
+        if self
+            .cancel_by_fingerprint
+            .get(fingerprint)
+            .is_some_and(|slot| slot.generation == generation)
+        {
             self.cancel_by_fingerprint.remove(fingerprint);
+        }
+    }
+
+    fn apply_flight_result(
+        &mut self,
+        clips_dir: &Path,
+        clip_id: &str,
+        fingerprint: &str,
+        range_key: &str,
+        generation: u64,
+        flight_result: Option<&FlightResult>,
+    ) {
+        let state_key = prep_state_key(clip_id, fingerprint);
+        let latest = self.states.get(&state_key).cloned();
+        let Some(latest) = latest else {
+            return;
+        };
+        if latest.clip_id != clip_id || latest.prep_generation != Some(generation) {
+            return;
+        }
+        if let Some(FlightResult::Ok { relative }) = flight_result {
+            self.states.insert(
+                state_key,
+                PrepState {
+                    clip_id: clip_id.into(),
+                    fingerprint: fingerprint.into(),
+                    range_key: range_key.into(),
+                    status: "ready",
+                    error: None,
+                    file_path: Some(relative.clone()),
+                    prep_generation: None,
+                    updated_at: Instant::now(),
+                },
+            );
+            return;
+        }
+        if let Some(cached) = self.read_cached_file(clips_dir, fingerprint) {
+            self.states.insert(
+                state_key,
+                PrepState {
+                    clip_id: clip_id.into(),
+                    fingerprint: fingerprint.into(),
+                    range_key: range_key.into(),
+                    status: "ready",
+                    error: None,
+                    file_path: Some(cached),
+                    prep_generation: None,
+                    updated_at: Instant::now(),
+                },
+            );
+            return;
+        }
+        if latest.status == "preparing" && latest.range_key == range_key {
+            self.states.insert(
+                state_key,
+                PrepState {
+                    clip_id: clip_id.into(),
+                    fingerprint: fingerprint.into(),
+                    range_key: range_key.into(),
+                    status: "failed",
+                    error: Some(GENERIC_PREP_FAIL.into()),
+                    file_path: None,
+                    prep_generation: None,
+                    updated_at: Instant::now(),
+                },
+            );
+        }
+    }
+
+    fn release_flight_binder(
+        &mut self,
+        fingerprint: &str,
+        generation: u64,
+        binders: &Arc<AtomicUsize>,
+    ) {
+        if binders.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.finish_flight_record(fingerprint, Some(generation));
         }
     }
 
@@ -333,8 +456,10 @@ impl Store {
         fingerprint: &str,
         generation: u64,
         rx: watch::Receiver<Option<FlightResult>>,
+        binders: Arc<AtomicUsize>,
     ) {
         let state_key = prep_state_key(clip_id, fingerprint);
+        binders.fetch_add(1, Ordering::Relaxed);
         self.states.insert(
             state_key,
             PrepState {
@@ -344,6 +469,7 @@ impl Store {
                 status: "preparing",
                 error: None,
                 file_path: None,
+                prep_generation: Some(generation),
                 updated_at: Instant::now(),
             },
         );
@@ -354,6 +480,7 @@ impl Store {
             fingerprint.to_owned(),
             rx,
             generation,
+            binders,
         ));
     }
 
@@ -374,26 +501,45 @@ impl Store {
         if let Some(flight) = self.flights.get(fingerprint) {
             let terminal = flight.result.borrow().clone();
             let generation = flight.generation;
+            let binders = flight.binders.clone();
+            let rx = flight.result.clone();
             if terminal.is_none() {
                 if retry {
-                    if let Some(token) = self.cancel_by_fingerprint.remove(fingerprint) {
-                        token.cancel();
+                    if let Some(slot) = self.cancel_by_fingerprint.remove(fingerprint) {
+                        slot.token.cancel();
                     }
                     self.flights.remove(fingerprint);
                 } else {
-                    self.attach_inflight(state, clip_id, range_key, fingerprint, generation, flight.result.clone());
+                    self.attach_inflight(
+                        state,
+                        clip_id,
+                        range_key,
+                        fingerprint,
+                        generation,
+                        rx,
+                        binders,
+                    );
                     return;
                 }
+            } else if !retry {
+                self.apply_flight_result(
+                    &state.0.config.clips_dir,
+                    clip_id,
+                    fingerprint,
+                    range_key,
+                    generation,
+                    terminal.as_ref(),
+                );
+                return;
             } else {
-                self.flights.remove(fingerprint);
-                self.cancel_by_fingerprint.remove(fingerprint);
-                if !retry {
-                    return;
+                if let Some(slot) = self.cancel_by_fingerprint.remove(fingerprint) {
+                    slot.token.cancel();
                 }
+                self.flights.remove(fingerprint);
             }
         } else if retry {
-            if let Some(token) = self.cancel_by_fingerprint.remove(fingerprint) {
-                token.cancel();
+            if let Some(slot) = self.cancel_by_fingerprint.remove(fingerprint) {
+                slot.token.cancel();
             }
         }
 
@@ -417,6 +563,7 @@ impl Store {
                         status: "failed",
                         error: Some(CONCURRENCY_FAIL.into()),
                         file_path: None,
+                        prep_generation: None,
                         updated_at: Instant::now(),
                     },
                 );
@@ -427,8 +574,14 @@ impl Store {
         let run_id = Uuid::new_v4().to_string();
         let generation = FLIGHT_GENERATION.fetch_add(1, Ordering::Relaxed);
         let cancel = CancellationToken::new();
-        self.cancel_by_fingerprint
-            .insert(fingerprint.into(), cancel.clone());
+        self.cancel_by_fingerprint.insert(
+            fingerprint.into(),
+            CancelSlot {
+                token: cancel.clone(),
+                generation,
+            },
+        );
+        let binders = Arc::new(AtomicUsize::new(0));
         let (tx, done_rx) = watch::channel(None);
         let fp = fingerprint.to_owned();
         let clips_dir = state.0.config.clips_dir.clone();
@@ -436,46 +589,36 @@ impl Store {
         let url = url.to_owned();
         tokio::spawn(async move {
             let result = run_prepare(
-                &app,
-                &clips_dir,
-                &url,
-                start_sec,
-                end_sec,
-                &run_id,
-                generation,
-                &fp,
-                &cancel,
+                &app, &clips_dir, &url, start_sec, end_sec, &run_id, generation, &fp, &cancel,
             )
             .await;
             drop(permit);
             let _ = tx.send(Some(result));
+            let mut store = app.0.editor_source.write().await;
+            store.release_cancel_token(&fp, generation);
         });
         self.flights.insert(
             fingerprint.into(),
             SharedFlight {
                 result: done_rx.clone(),
                 generation,
+                binders: binders.clone(),
             },
         );
-        self.states.insert(
-            state_key,
-            PrepState {
-                clip_id: clip_id.into(),
-                fingerprint: fingerprint.into(),
-                range_key: range_key.into(),
-                status: "preparing",
-                error: None,
-                file_path: None,
-                updated_at: Instant::now(),
-            },
+        self.attach_inflight(
+            state,
+            clip_id,
+            range_key,
+            fingerprint,
+            generation,
+            done_rx,
+            binders,
         );
-        self.attach_inflight(state, clip_id, range_key, fingerprint, generation, done_rx);
     }
 
     fn read_cached_file(&self, clips_dir: &Path, fingerprint: &str) -> Option<String> {
         let rel = cache_relative(fingerprint);
-        self.verify_cache_file(clips_dir, &rel)
-            .map(|_| rel)
+        self.verify_cache_file(clips_dir, &rel).map(|_| rel)
     }
 
     fn verify_cache_file(&self, clips_dir: &Path, relative: &str) -> Option<PathBuf> {
@@ -523,9 +666,7 @@ impl Store {
             }
             ranked.remove(0);
         }
-        let staging_root = clips_dir
-            .join(EDITOR_SOURCE_BUCKET)
-            .join(STAGING_DIR);
+        let staging_root = clips_dir.join(EDITOR_SOURCE_BUCKET).join(STAGING_DIR);
         if let Ok(staging) = std::fs::read_dir(staging_root) {
             for entry in staging.flatten() {
                 if let Ok(meta) = entry.metadata() {
@@ -560,7 +701,9 @@ impl Store {
     }
 }
 
-async fn wait_flight_result(done: &mut watch::Receiver<Option<FlightResult>>) -> Option<FlightResult> {
+async fn wait_flight_result(
+    done: &mut watch::Receiver<Option<FlightResult>>,
+) -> Option<FlightResult> {
     if let Some(value) = done.borrow().clone() {
         return Some(value);
     }
@@ -586,74 +729,19 @@ async fn bind_flight(
     fingerprint: String,
     mut done: watch::Receiver<Option<FlightResult>>,
     expected_generation: u64,
+    binders: Arc<AtomicUsize>,
 ) {
     let flight_result = wait_flight_result(&mut done).await;
     let mut store = state.0.editor_source.write().await;
-    if store
-        .flights
-        .get(&fingerprint)
-        .is_none_or(|flight| flight.generation != expected_generation)
-    {
-        return;
-    }
-    let state_key = prep_state_key(&clip_id, &fingerprint);
-    let latest = store.states.get(&state_key).cloned();
-    if latest.as_ref().is_none_or(|s| s.clip_id != clip_id) {
-        store.finish_flight(&fingerprint, Some(expected_generation));
-        return;
-    }
-
-    if let Some(FlightResult::Ok { relative }) = flight_result {
-        store.states.insert(
-            state_key,
-            PrepState {
-                clip_id,
-                fingerprint: fingerprint.clone(),
-                range_key: range_key.clone(),
-                status: "ready",
-                error: None,
-                file_path: Some(relative),
-                updated_at: Instant::now(),
-            },
-        );
-        store.finish_flight(&fingerprint, Some(expected_generation));
-        return;
-    }
-
-    if let Some(cached) = store.read_cached_file(&state.0.config.clips_dir, &fingerprint) {
-        store.states.insert(
-            state_key,
-            PrepState {
-                clip_id,
-                fingerprint: fingerprint.clone(),
-                range_key: range_key.clone(),
-                status: "ready",
-                error: None,
-                file_path: Some(cached),
-                updated_at: Instant::now(),
-            },
-        );
-        store.finish_flight(&fingerprint, Some(expected_generation));
-        return;
-    }
-
-    if let Some(latest) = latest {
-        if latest.status == "preparing" && latest.range_key == range_key {
-            store.states.insert(
-                state_key,
-                PrepState {
-                    clip_id,
-                    fingerprint: fingerprint.clone(),
-                    range_key,
-                    status: "failed",
-                    error: Some(GENERIC_PREP_FAIL.into()),
-                    file_path: None,
-                    updated_at: Instant::now(),
-                },
-            );
-        }
-    }
-    store.finish_flight(&fingerprint, Some(expected_generation));
+    store.apply_flight_result(
+        &state.0.config.clips_dir,
+        &clip_id,
+        &fingerprint,
+        &range_key,
+        expected_generation,
+        flight_result.as_ref(),
+    );
+    store.release_flight_binder(&fingerprint, expected_generation, &binders);
 }
 
 async fn run_prepare(
@@ -802,9 +890,16 @@ mod tests {
             SharedFlight {
                 result: rx,
                 generation: 1,
+                binders: Arc::new(AtomicUsize::new(0)),
             },
         );
-        store.cancel_by_fingerprint.insert(fp.clone(), CancellationToken::new());
+        store.cancel_by_fingerprint.insert(
+            fp.clone(),
+            CancelSlot {
+                token: CancellationToken::new(),
+                generation: 1,
+            },
+        );
 
         let root = tempfile::tempdir().unwrap();
         let state = AppState::new(LocalApiConfig {
@@ -848,6 +943,7 @@ mod tests {
             SharedFlight {
                 result: rx.clone(),
                 generation: 9,
+                binders: Arc::new(AtomicUsize::new(0)),
             },
         );
         let root = tempfile::tempdir().unwrap();
@@ -872,6 +968,93 @@ mod tests {
             .await;
         assert_eq!(store.flights.len(), before);
         assert!(store.states.contains_key(&prep_state_key("clip-b", &fp)));
+        let _root = root;
+    }
+
+    #[tokio::test]
+    async fn two_clips_receive_failed_flight_and_retry_isolation() {
+        let fp = "c".repeat(32);
+        let root = tempfile::tempdir().unwrap();
+        let state = AppState::new(LocalApiConfig {
+            data_dir: root.path().join("data"),
+            clips_dir: root.path().join("clips"),
+            ..Default::default()
+        })
+        .unwrap();
+        let (tx, rx) = watch::channel(None);
+        let binders = Arc::new(AtomicUsize::new(0));
+        {
+            let mut store = state.0.editor_source.write().await;
+            store.flights.insert(
+                fp.clone(),
+                SharedFlight {
+                    result: rx.clone(),
+                    generation: 42,
+                    binders: binders.clone(),
+                },
+            );
+            store
+                .ensure_prepare(
+                    &state,
+                    "clip-a",
+                    "https://example.test/v",
+                    1.0,
+                    5.0,
+                    "1:5",
+                    &fp,
+                    false,
+                )
+                .await;
+            store
+                .ensure_prepare(
+                    &state,
+                    "clip-b",
+                    "https://example.test/v",
+                    1.0,
+                    5.0,
+                    "1:5",
+                    &fp,
+                    false,
+                )
+                .await;
+        }
+        let _ = tx.send(Some(FlightResult::Err));
+        let key_a = prep_state_key("clip-a", &fp);
+        let key_b = prep_state_key("clip-b", &fp);
+        for _ in 0..50 {
+            let store = state.0.editor_source.read().await;
+            if store.states[&key_a].status == "failed" && store.states[&key_b].status == "failed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let store = state.0.editor_source.read().await;
+        assert_eq!(store.states[&key_a].status, "failed");
+        assert_eq!(store.states[&key_b].status, "failed");
+        drop(store);
+
+        {
+            let mut store = state.0.editor_source.write().await;
+            store
+                .ensure_prepare(
+                    &state,
+                    "clip-a",
+                    "https://example.test/v",
+                    1.0,
+                    5.0,
+                    "1:5",
+                    &fp,
+                    true,
+                )
+                .await;
+            assert!(
+                store
+                    .flights
+                    .get(&fp)
+                    .is_some_and(|flight| flight.generation != 42),
+                "retry must start a new generation"
+            );
+        }
         let _root = root;
     }
 }
