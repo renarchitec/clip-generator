@@ -22,7 +22,13 @@ export type Settings = Pick<
   hookText: string | null
   facecamLayout: Layout | null
 }
-export type EditorData = { clip: Clip; settings: Settings; sourceUrl?: string }
+export type ActiveRender = { renderId: string; status: "rendering" }
+export type EditorData = {
+  clip: Clip
+  settings: Settings
+  sourceUrl?: string
+  activeRender?: ActiveRender | null
+}
 export const defaultLayout: Layout = {
   facecam: { x: 0, y: 0, w: 0.5, h: 0.5 },
   content: { x: 0, y: 0, w: 1, h: 1 },
@@ -53,4 +59,10 @@ export function renderPollInterval(
 ) {
   if (errorStatus === 404) return false
   return status && status.status !== "rendering" ? false : RENDER_POLL_MS
+}
+/** The render a rejected save should attach to: a 409 whose body carries `renderId`. */
+export function conflictRenderId(error: unknown): string | undefined {
+  const { status, body } = (error ?? {}) as { status?: unknown; body?: unknown }
+  const id = (body as { renderId?: unknown } | null | undefined)?.renderId
+  return status === 409 && typeof id === "string" && id ? id : undefined
 }

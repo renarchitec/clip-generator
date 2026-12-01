@@ -686,6 +686,8 @@ export interface ClipEditorResponse {
   settings: ClipEditorSettings;
   /** Authenticated same-origin URL for an available MP4, M4V, or WebM source. Null when no supported source file is available. */
   sourceUrl: string | null;
+  /** Render in progress for this clip (owner-scoped, in-memory); null when none. */
+  activeRender: { renderId: string; status: 'rendering' } | null;
 }
 
 export interface SaveClipEditorRequest {
@@ -705,6 +707,13 @@ export interface ClipEditorRenderStatus {
   clipId?: string;
   /** Present when failed. */
   error?: string;
+}
+
+/** 409 body when saving a clip that is already rendering; renderId is present once the render is registered. */
+export interface ClipEditorConflictResponse {
+  statusCode: 409;
+  message: string;
+  renderId?: string;
 }
 
 export interface JobParams {

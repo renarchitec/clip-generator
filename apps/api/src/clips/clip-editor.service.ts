@@ -32,6 +32,8 @@ import { parseClipEditorRequest } from './clip-editor-settings';
 import { hookThumbnailFilePath, resolveClipPath } from './clip-path';
 
 const WAIT_MS = 10 * 60 * 1000;
+/** A save lock never outlives the render wait plus this margin, even if the finish promise never settles. */
+const LOCK_MARGIN_MS = 30 * 1000;
 const RENDER_STATE_TTL_MS = 60 * 60 * 1000;
 const RENDER_STATE_CAP = 500;
 const GENERIC_FAILURE = 'Render klip gagal. Klip asli tidak berubah.';
@@ -46,8 +48,8 @@ export class ClipEditorService {
   private readonly logger = new Logger(ClipEditorService.name);
   /** In-memory render state; lost on API restart (the status endpoint then answers 404). */
   private readonly renders = new Map<string, RenderState>();
-  /** Source clips with a save in flight, so double submits cannot race. */
-  private readonly savingClips = new Set<string>();
+  /** Source clips with a save in flight, so double submits cannot race. Each lock carries a safety timer. */
+  private readonly savingClips = new Map<string, { timer: ReturnType<typeof setTimeout> }>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -67,6 +69,36 @@ export class ClipEditorService {
       clip: { id: clip.id, jobId: clip.jobId, title: clip.title, startSec: clip.startSec, endSec: clip.endSec, ...source },
       settings,
       sourceUrl: await this.browserSourceUrl(source, userId),
+      activeRender: this.activeRender(id, userId),
+    };
+  }
+
+  private activeRender(id: string, userId: string): ClipEditorResponse['activeRender'] {
+    // Array.from: the test loader transpiles to ES5, where for-of over a Map is a silent no-op.
+    const active = Array.from(this.renders).find(([, render]) =>
+      render.status === 'rendering' && render.userId === userId && render.sourceClipId === id);
+    return active ? { renderId: active[0], status: 'rendering' } : null;
+  }
+
+  /** Reserves the save lock; the safety timer frees it (and fails a stuck render) if the render never settles. */
+  private lock(id: string): () => void {
+    const entry = {
+      timer: setTimeout(() => {
+        if (this.savingClips.get(id) !== entry) return;
+        this.logger.warn(`Kunci simpan klip ${id} dilepas oleh timer pengaman.`);
+        Array.from(this.renders).forEach(([renderId, render]) => {
+          if (render.sourceClipId === id && render.status === 'rendering') {
+            this.setRender(renderId, { status: 'failed', error: 'Render klip belum selesai. Klip asli tidak berubah.' });
+          }
+        });
+        this.savingClips.delete(id);
+      }, WAIT_MS + LOCK_MARGIN_MS),
+    };
+    entry.timer.unref?.();
+    this.savingClips.set(id, entry);
+    return () => {
+      clearTimeout(entry.timer);
+      if (this.savingClips.get(id) === entry) this.savingClips.delete(id);
     };
   }
 
@@ -103,8 +135,14 @@ export class ClipEditorService {
     const { settings: changes, mode } = parseClipEditorRequest(body);
     if (clip.job.status !== JobStatus.done) throw new ConflictException('Tunggu job selesai sebelum menyimpan edit.');
     // Reserve synchronously (no await since findOwned) so concurrent saves for the same clip are rejected.
-    if (this.savingClips.has(id)) throw new ConflictException('Klip ini sedang dirender. Tunggu sampai selesai.');
-    this.savingClips.add(id);
+    if (this.savingClips.has(id)) {
+      const active = this.activeRender(id, userId);
+      throw new ConflictException({
+        statusCode: 409, message: 'Klip ini sedang dirender. Tunggu sampai selesai.', error: 'Conflict',
+        ...(active ? { renderId: active.renderId } : {}),
+      });
+    }
+    const release = this.lock(id);
     let started = false;
     try {
       const prepared = await this.prepare(clip, id, userId, role, changes, mode);
@@ -120,10 +158,10 @@ export class ClipEditorService {
           this.setRender(renderId, { status: 'failed', error: error instanceof HttpException ? error.message : GENERIC_FAILURE });
         })
         .catch((error: unknown) => this.logger.error(`Render ${renderId}: ${String(error)}`))
-        .finally(() => { this.savingClips.delete(id); });
+        .finally(release);
       return { renderId, status: 'rendering' };
     } finally {
-      if (!started) this.savingClips.delete(id);
+      if (!started) release();
     }
   }
 

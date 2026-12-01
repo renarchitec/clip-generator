@@ -305,3 +305,65 @@ test('editor queue events cannot mutate the parent job or expose partial output'
   await isolated.onCompleted(editorId, result);
   await isolated.onFailed(editorId, 'failed');
 });
+
+test('GET reports the active render only while rendering, owner and clip scoped', async (t) => {
+  const f = await fixture(t);
+  assert.equal((await f.service.get('source-clip', 'owner')).activeRender, null);
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  f.setResult(async () => { await gate; return result; });
+  const { renderId } = await f.service.save('source-clip', 'owner', undefined, request());
+  assert.deepEqual((await f.service.get('source-clip', 'owner')).activeRender, { renderId, status: 'rendering' });
+  assert.equal((await f.service.get('source-clip', 'other-user').catch(() => 'denied')), 'denied');
+  release();
+  for (let i = 0; i < 200 && (await f.service.getRenderStatus('source-clip', 'owner', renderId)).status === 'rendering'; i++) {
+    await new Promise((done) => setTimeout(done, 5));
+  }
+  assert.equal((await f.service.get('source-clip', 'owner')).activeRender, null);
+});
+
+test('the 409 for a clip being rendered carries the renderId', async (t) => {
+  const f = await fixture(t);
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  f.setResult(async () => { await gate; return result; });
+  const first = await f.service.save('source-clip', 'owner', undefined, request());
+  const error = await f.service.save('source-clip', 'owner', undefined, request()).then(() => null, (e: unknown) => e) as
+    { getStatus(): number; getResponse(): { statusCode: number; message: string; renderId: string } };
+  assert.equal(error.getStatus(), 409);
+  assert.deepEqual(
+    { ...error.getResponse() },
+    { statusCode: 409, message: 'Klip ini sedang dirender. Tunggu sampai selesai.', error: 'Conflict', renderId: first.renderId },
+  );
+  release();
+  for (let i = 0; i < 200 && (await f.service.getRenderStatus('source-clip', 'owner', first.renderId)).status === 'rendering'; i++) {
+    await new Promise((done) => setTimeout(done, 5));
+  }
+});
+
+test('the save lock is released after a failed render and after a wait timeout', async (t) => {
+  const f = await fixture(t);
+  f.fail();
+  assert.equal((await saveAndWait(f)).status, 'failed');
+  assert.equal((await f.service.get('source-clip', 'owner')).activeRender, null);
+  f.fail('active');
+  assert.equal((await saveAndWait(f)).status, 'failed');
+  f.setResult(async () => result);
+  assert.equal((await saveAndWait(f)).status, 'done');
+});
+
+test('a stuck finish promise cannot hold the save lock past the wait limit plus margin', async (t) => {
+  const f = await fixture(t);
+  f.setResult(() => new Promise(() => undefined));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { renderId } = await f.service.save('source-clip', 'owner', undefined, request());
+  await assert.rejects(f.service.save('source-clip', 'owner', undefined, request()), httpStatus(409));
+  t.mock.timers.tick(10 * 60 * 1000 + 29 * 1000);
+  await assert.rejects(f.service.save('source-clip', 'owner', undefined, request()), httpStatus(409));
+  t.mock.timers.tick(2 * 1000);
+  const status = await f.service.getRenderStatus('source-clip', 'owner', renderId);
+  assert.equal(status.status, 'failed');
+  assert.equal((await f.service.get('source-clip', 'owner')).activeRender, null);
+  f.setResult(async () => result);
+  assert.equal((await f.service.save('source-clip', 'owner', undefined, request())).status, 'rendering');
+});

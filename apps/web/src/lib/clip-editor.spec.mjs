@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { cropMax, validTrim, defaultLayout, renderPollInterval, renderStatusPath, RENDER_POLL_MS } from './clip-editor.ts'
+import { cropMax, validTrim, defaultLayout, renderPollInterval, renderStatusPath, RENDER_POLL_MS, conflictRenderId } from './clip-editor.ts'
 
 test('trim accepts absolute source seconds and rejects empty, reversed and unbounded ranges', () => {
   assert.equal(validTrim(102.2, 140), true)
@@ -19,4 +19,11 @@ test('render status polling stops on terminal or unknown renders', () => {
   assert.equal(renderPollInterval(undefined, 404), false)
   assert.equal(renderPollInterval(undefined, 500), RENDER_POLL_MS)
   assert.equal(renderStatusPath('a/b', 'c d'), '/clips/a%2Fb/editor/renders/c%20d')
+})
+test('a 409 save attaches to the render id it carries', () => {
+  assert.equal(conflictRenderId({ status: 409, body: { statusCode: 409, renderId: 'clip-editor-1' } }), 'clip-editor-1')
+  assert.equal(conflictRenderId({ status: 409, body: { statusCode: 409 } }), undefined)
+  assert.equal(conflictRenderId({ status: 500, body: { renderId: 'x' } }), undefined)
+  assert.equal(conflictRenderId(new Error('x')), undefined)
+  assert.equal(conflictRenderId(null), undefined)
 })

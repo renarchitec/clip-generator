@@ -287,14 +287,16 @@ export interface AdminUsersResponse {
 export type JobOutro = { outroId: string; filePath: string | null; durationSec: number }
 export type JobWatermark = { watermarkId: string; x: number; y: number; scale: number; opacity: number; filePath: string | null; mimeType?: string; chromaKey?: WatermarkChromaKey | null }
 
-export type ApiError = Error & { status: number; serverMessage?: string }
+export type ApiError = Error & { status: number; serverMessage?: string; body?: unknown }
 
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`/api${path}`, { ...init, headers: { "content-type": "application/json", ...init?.headers } })
   if (!response.ok) {
     let serverMessage: string | undefined
+    let body: unknown
     try {
       const payload = (await response.json()) as { message?: string | string[] }
+      body = payload
       if (typeof payload?.message === "string" && payload.message.trim()) {
         serverMessage = payload.message.trim()
       } else if (Array.isArray(payload?.message) && payload.message.length > 0) {
@@ -306,6 +308,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
     const error = new Error(serverMessage || response.statusText || "Request failed") as ApiError
     error.status = response.status
     error.serverMessage = serverMessage
+    error.body = body
     throw error
   }
   if (response.status === 204) return undefined as T

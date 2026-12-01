@@ -11,6 +11,7 @@ import { DEFAULT_CAPTION_STYLE } from "@/lib/caption-style"
 import { getCurrentUser } from "@/lib/auth"
 import { api, type ApiError } from "@/lib/api"
 import {
+  conflictRenderId,
   cropMax,
   defaultLayout,
   renderPollInterval,
@@ -83,17 +84,25 @@ function Editor({ data }: { data: EditorData }) {
     queryKey: ["editor-outros"],
     queryFn: () => api<Outro[]>("/outros"),
   })
-  const [render, setRender] = useState<{
-    id: string
-    mode: "new" | "overwrite"
-  } | null>(null)
+  const activeRenderId = data.activeRender?.renderId
+  const [render, setRender] = useState<{ id: string } | null>(
+    activeRenderId ? { id: activeRenderId } : null,
+  )
+  useEffect(() => {
+    if (activeRenderId) setRender((current) => current ?? { id: activeRenderId })
+  }, [activeRenderId])
   const mutation = useMutation({
     mutationFn: (mode: "new" | "overwrite") =>
       api<{ renderId: string; status: "rendering" }>(endpoint(clip.id), {
         method: "POST",
         body: JSON.stringify({ mode, settings: s }),
-      }).then((accepted) => ({ ...accepted, mode })),
-    onSuccess: ({ renderId, mode }) => setRender({ id: renderId, mode }),
+      }),
+    onSuccess: ({ renderId }) => setRender({ id: renderId }),
+    onError: (error) => {
+      // Already rendering (e.g. from another tab): follow that render instead of failing.
+      const id = conflictRenderId(error)
+      if (id) setRender({ id })
+    },
   })
   const status = useQuery({
     queryKey: ["clip-editor", clip.id, "render", render?.id],
@@ -117,7 +126,7 @@ function Editor({ data }: { data: EditorData }) {
     if (statusLost) return
     toast.success("Clip saved")
     const clipId = status.data?.clipId
-    if (render.mode === "new" && clipId && clipId !== clip.id)
+    if (clipId && clipId !== clip.id)
       void navigate({ to: "/clips/$clipId/edit", params: { clipId } })
     else void navigate({ to: "/clips" })
   }, [render, renderState, statusLost, status.data?.clipId, clip.id, client, navigate])
@@ -441,7 +450,7 @@ function Editor({ data }: { data: EditorData }) {
               Rendering clip… You can leave this page; the render keeps going.
             </p>
           )}
-          {mutation.error && <p role="alert">{mutation.error.message}</p>}
+          {mutation.error && !render && <p role="alert">{mutation.error.message}</p>}
           {renderState === "failed" && (
             <p role="alert">{status.data?.error ?? "Render failed."}</p>
           )}
