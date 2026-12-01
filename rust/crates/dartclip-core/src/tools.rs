@@ -135,8 +135,18 @@ pub(crate) async fn run(
             Ok(output) => output.with_context(|| format!("could not run {name}"))?,
             Err(_) => {
                 terminate_process(pid).await;
-                let _ = tokio::time::timeout(Duration::from_secs(5), &mut wait).await;
-                bail!("{name}: timed out after {}s", timeout.as_secs());
+                let stderr_tail = match tokio::time::timeout(Duration::from_secs(5), &mut wait).await
+                {
+                    Ok(Ok(output)) => stderr_tail(&output.stderr),
+                    _ => String::new(),
+                };
+                if stderr_tail.is_empty() {
+                    bail!("{name}: timed out after {}s", timeout.as_secs());
+                }
+                bail!(
+                    "{name}: timed out after {}s; stderr: {stderr_tail}",
+                    timeout.as_secs()
+                );
             }
         },
     };
@@ -145,6 +155,28 @@ pub(crate) async fn run(
         bail!("{name} ({}): {}", output.status, stderr.trim());
     }
     Ok(output)
+}
+
+fn stderr_tail(stderr: &[u8]) -> String {
+    const MAX: usize = 2000;
+    let text = String::from_utf8_lossy(stderr);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.len() <= MAX {
+        return trimmed.to_owned();
+    }
+    trimmed[trimmed.len().saturating_sub(MAX)..].to_owned()
+}
+
+#[cfg(unix)]
+fn signal_process_group(pgid: i32, sig: i32) -> bool {
+    if pgid <= 0 {
+        return false;
+    }
+    // SAFETY: kill(2) with a known child process-group id from setpgid(0, 0).
+    unsafe { libc::kill(-pgid, sig) == 0 }
 }
 
 async fn terminate_process(pid: Option<u32>) {
@@ -156,50 +188,40 @@ async fn terminate_process(pid: Option<u32>) {
     }
     #[cfg(unix)]
     {
-        let direct = pid.to_string();
-        let signaled_group = Command::new("kill")
-            .args(["-TERM", &format!("-{pid}")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await
-            .is_ok_and(|status| status.success());
-        if !signaled_group {
-            let _ = Command::new("kill")
-                .args(["-TERM", &direct])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-            let _ = Command::new("pkill")
-                .args(["-TERM", "-P", &direct])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
+        let pgid = pid as i32;
+        if !signal_process_group(pgid, libc::SIGTERM) {
+            // SAFETY: direct child pid when the process group is unavailable.
+            unsafe {
+                let _ = libc::kill(pgid, libc::SIGTERM);
+            }
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let killed_group = Command::new("kill")
-            .args(["-KILL", &format!("-{pid}")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await
-            .is_ok_and(|status| status.success());
-        if !killed_group {
-            let _ = Command::new("kill")
-                .args(["-KILL", &direct])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-            let _ = Command::new("pkill")
-                .args(["-KILL", "-P", &direct])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
+        if !signal_process_group(pgid, libc::SIGKILL) {
+            unsafe {
+                let _ = libc::kill(pgid, libc::SIGKILL);
+            }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod terminate_tests {
+    use super::*;
+    use std::os::unix::process::CommandExt as _;
+
+    #[tokio::test]
+    async fn libc_process_group_kill_ends_sleep_child() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("120");
+        cmd.as_std_mut().process_group(0);
+        let mut child = cmd.spawn().expect("spawn sleep");
+        let pid = child.id().expect("sleep pid");
+        terminate_process(Some(pid)).await;
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("sleep should exit after group kill")
+            .expect("wait sleep");
+        assert!(!status.success());
     }
 }
 pub(crate) fn ffmpeg(program: &Path) -> Command {
