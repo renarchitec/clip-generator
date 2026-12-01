@@ -100,7 +100,10 @@ async fn auth_runtime_tool_status_and_cors() {
         let source = &fields["source"];
         let version = &fields["version"];
         if detected {
-            assert!(matches!(source.as_str(), Some("managed" | "system" | "env")));
+            assert!(matches!(
+                source.as_str(),
+                Some("managed" | "system" | "env")
+            ));
             assert!(version.is_null() || version.as_str().is_some_and(|s| !s.is_empty()));
             response(
                 api.post(&format!("/system/tools/{tool}/download")),
@@ -808,73 +811,62 @@ async fn llm_ping_brief_and_clip_caption_use_saved_endpoint() {
     relay.abort();
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn clip_thumbnail_generates_caches_and_cleans_up() {
+async fn clip_thumbnail_serves_saved_png_or_falls_back_and_cleans_up() {
     let dir = tempfile::tempdir().unwrap();
-    fake_tools(dir.path());
-    let mut jpeg = Cursor::new(Vec::new());
+    let mut png = Cursor::new(Vec::new());
     image::DynamicImage::new_rgb8(16, 8)
-        .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+        .write_to(&mut png, image::ImageFormat::Png)
         .unwrap();
-    let ffmpeg = dir.path().join("data/bin/ffmpeg");
-    let script = r#"#!/bin/sh
-set -eu
-[ "$6" = '-i' ]
-[ -f "$7" ]
-shift 7
-[ "$1:$2:$3:$4:$5:$6" = "-frames:v:1:-vf:scale='min(540,iw):-2':-q:v:4" ]
-cp "${0%/*}/fixture.jpg" "$7"
-"#;
-    std::fs::write(ffmpeg.with_file_name("fixture.jpg"), jpeg.get_ref()).unwrap();
-    std::fs::write(&ffmpeg, script).unwrap();
     let api = Server::new(&dir).await;
-    let root = dir.path().join("clips");
-    for id in ["clip-1", "clip_2"] {
-        std::fs::write(root.join(format!("{id}.mp4")), b"fixture input").unwrap();
-    }
+    let root = dir.path().join("clips").canonicalize().unwrap();
+    let clip1 = "clip-1.mp4";
+    let clip2 = root.join("clip_2.mp4");
+    std::fs::write(root.join(clip1), b"fixture video").unwrap();
+    std::fs::write(&clip2, b"fixture video").unwrap();
     {
         let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
         db.execute("INSERT INTO jobs (id,url,status,created_at,updated_at) VALUES ('job',?1,'done','2026-01-01','2026-01-01')", [SOURCE]).unwrap();
-        for id in ["clip-1", "clip_2"] {
-            db.execute("INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,created_at) VALUES (?1,'job','Test Clip',2,8,?2,'2026-01-01')", rusqlite::params![id, format!("{id}.mp4")]).unwrap();
+        for (id, path) in [("clip-1", clip1), ("clip_2", clip2.to_str().unwrap())] {
+            db.execute("INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,created_at) VALUES (?1,'job','Test Clip',2,8,?2,'2026-01-01')", rusqlite::params![id, path]).unwrap();
         }
     }
 
     let route = "/clips/clip-1/thumbnail";
-    let cached = root.join(".thumbs/clip-1.jpg");
+    let poster = root.join("clip-1.mp4.hook.png");
+    let legacy = root.join(".thumbs/clip-1.jpg");
+    std::fs::create_dir(legacy.parent().unwrap()).unwrap();
+    std::fs::write(&legacy, b"old preview cache").unwrap();
+    response(api.get(route), StatusCode::NOT_FOUND).await;
+    std::fs::write(&poster, b"not png").unwrap();
+    response(api.get(route), StatusCode::NOT_FOUND).await;
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&poster).unwrap();
+        let outside = dir.path().join("outside.png");
+        std::fs::write(&outside, png.get_ref()).unwrap();
+        std::os::unix::fs::symlink(outside, &poster).unwrap();
+        response(api.get(route), StatusCode::NOT_FOUND).await;
+        std::fs::remove_file(&poster).unwrap();
+    }
+    let res = response(api.get("/clips/clip-1/stream"), StatusCode::OK).await;
+    assert_eq!(res.bytes().await.unwrap().as_ref(), b"fixture video");
+
+    std::fs::write(&poster, png.get_ref()).unwrap();
     let res = response(api.get(route), StatusCode::OK).await;
-    assert_eq!(res.headers()["content-type"], "image/jpeg");
-    assert_eq!(res.headers()["cache-control"], "private, max-age=3600");
-    let bytes = res.bytes().await.unwrap();
-    assert!(bytes.starts_with(&[0xff, 0xd8]));
-    assert_eq!(image::load_from_memory(&bytes).unwrap().width(), 16);
-    assert_eq!(std::fs::read(&cached).unwrap(), bytes.as_ref());
-
-    std::fs::write(&ffmpeg, "#!/bin/sh\nexit 1\n").unwrap();
-    let hit = response(api.get(route), StatusCode::OK).await;
-    assert_eq!(hit.bytes().await.unwrap(), bytes);
-    std::fs::write(&ffmpeg, script).unwrap();
-    std::fs::write(&cached, b"stale").unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(&cached)
-        .unwrap()
-        .set_modified(std::time::UNIX_EPOCH)
-        .unwrap();
-    let refreshed = response(api.get(route), StatusCode::OK).await;
-    assert_eq!(refreshed.bytes().await.unwrap(), bytes);
-    assert_eq!(std::fs::read(&cached).unwrap(), bytes.as_ref());
-
+    assert_eq!(res.headers()["content-type"], "image/png");
+    assert_eq!(res.headers()["cache-control"], "private, no-cache");
+    assert_eq!(res.bytes().await.unwrap().as_ref(), png.get_ref());
     response(api.delete("/clips/clip-1"), StatusCode::NO_CONTENT).await;
-    assert!(!cached.exists());
+    assert!(!poster.exists());
+    assert!(!legacy.exists());
     response(api.get(route), StatusCode::NOT_FOUND).await;
 
-    let job_thumb = root.join(".thumbs/clip_2.jpg");
+    let job_poster = root.join("clip_2.mp4.hook.png");
+    std::fs::write(&job_poster, png.get_ref()).unwrap();
     response(api.get("/clips/clip_2/thumbnail"), StatusCode::OK).await;
-    assert!(job_thumb.is_file());
     response(api.delete("/jobs/job"), StatusCode::NO_CONTENT).await;
-    assert!(!job_thumb.exists());
+    assert!(!job_poster.exists());
     api.stop();
 }
 
