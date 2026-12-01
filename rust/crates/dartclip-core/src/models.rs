@@ -1703,6 +1703,25 @@ pub struct CaptureFrameRequest {
     pub out_path: String,
 }
 
+/// Source footage for the clip editor monitor, so crops are drawn on the original source frame.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorSourceRequest {
+    pub url: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub out_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorSourceResult {
+    pub file: String,
+    pub duration_sec: f64,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureFrameResult {

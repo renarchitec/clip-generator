@@ -13,6 +13,7 @@ import {
 import type { Response } from 'express';
 import type { ClipEditorActiveRendersResponse, UserRole } from '@clipper/shared';
 import { ClipEditorService } from './clip-editor.service';
+import { ClipEditorSourceService } from './clip-editor-source.service';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { ClipCaptionsService } from './clip-captions.service';
 import { ClipsService } from './clips.service';
@@ -24,6 +25,7 @@ export class ClipsController {
     private readonly clips: ClipsService,
     private readonly captions: ClipCaptionsService,
     private readonly editor: ClipEditorService,
+    private readonly editorSource: ClipEditorSourceService,
   ) {}
 
   @Get()
@@ -65,6 +67,35 @@ export class ClipsController {
   @Get(':id/editor')
   getEditor(@Param('id') id: string, @CurrentUser() user: { id: string }) {
     return this.editor.get(id, user.id);
+  }
+
+  @Get(':id/editor/source')
+  streamEditorSource(
+    @Param('id') id: string,
+    @Headers('range') range: string | undefined,
+    @Res() res: Response,
+    @CurrentUser() user: { id: string },
+  ) {
+    return this.editorSource.stream(id, user.id, range, res);
+  }
+
+  @Post(':id/editor/source/retry')
+  @HttpCode(202)
+  async retryEditorSource(
+    @Param('id') id: string,
+    @CurrentUser() user: { id: string },
+  ) {
+    const editor = await this.editor.get(id, user.id);
+    if (editor.sourceUrl) {
+      return editor.sourcePrep ?? { status: 'ready' as const, rangeKey: `${editor.settings.start}:${editor.settings.end}` };
+    }
+    return this.editorSource.retryPrepare(
+      id,
+      user.id,
+      editor.clip.url,
+      editor.settings.start,
+      editor.settings.end,
+    );
   }
 
   @Post(':id/editor')

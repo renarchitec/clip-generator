@@ -261,6 +261,7 @@ try {
           if (job.name === 'generate-image') return 'generate-image';
           if (job.name === 'find-moment') return 'find-moment';
           if (job.name === 'capture-frame') return 'capture-frame';
+          if (job.name === 'editor-source') return 'editor-source';
           return 'caption';
         }],
         ['clip-frames', frameConcurrency, () => 'frame'],

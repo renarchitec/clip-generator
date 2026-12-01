@@ -22,6 +22,8 @@ import {
   finishedRenderIds,
   ACTIVE_RENDERS_BUSY_MS,
   ACTIVE_RENDERS_IDLE_MS,
+  editorRangeKey,
+  needsOriginalSourceClip,
 } from './clip-editor.ts'
 
 test('trim accepts absolute source seconds and rejects empty, reversed and unbounded ranges', () => {
@@ -103,4 +105,11 @@ test('prepareEditorSaveSettings strips filePath/layerId/durationSec and preserve
   assert.deepEqual(prepared.outro, { outroId: 'out-1' })
   assert.equal(sanitizeEditorWatermarks([]), null)
   assert.equal(sanitizeEditorOutro(null), null)
+})
+
+test('editor source helpers distinguish URL jobs and stable trim keys', () => {
+  assert.equal(editorRangeKey(22951.61, 23107.89), '22951.61:23107.89')
+  assert.equal(needsOriginalSourceClip({ primarySource: { kind: 'url' } }), true)
+  assert.equal(needsOriginalSourceClip({ primarySource: { kind: 'upload', mediaId: 'm' } }), false)
+  assert.equal(needsOriginalSourceClip({}), true)
 })

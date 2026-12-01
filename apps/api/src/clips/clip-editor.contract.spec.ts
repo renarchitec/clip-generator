@@ -109,6 +109,15 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
       return { ...settings, filePath: 'resolved/outro.mp4', durationSec: 2 };
     } },
     { assertJobAllowed: async () => undefined },
+    {
+      resolveForGet: async () => ({
+        sourceUrl: null,
+        sourceTimelineOffset: 10,
+        sourcePrep: { status: 'preparing', rangeKey: '10:20' },
+      }),
+      stream: async () => undefined,
+      retryPrepare: async () => ({ status: 'preparing', rangeKey: '10:20' }),
+    },
     { client: Promise.resolve({
       set: async (key: string, value: string) => redis.set(key, value),
       get: async (key: string) => redis.get(key) ?? null,

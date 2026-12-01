@@ -64,6 +64,8 @@ import {
   conflictRenderId,
   cropMax,
   defaultLayout,
+  editorRangeKey,
+  needsOriginalSourceClip,
   prepareEditorSaveSettings,
   renderPollInterval,
   renderStatusPath,
@@ -122,6 +124,8 @@ function EditorPage() {
   const query = useQuery({
     queryKey: ["clip-editor", clipId],
     queryFn: () => api<EditorData>(endpoint(clipId)),
+    refetchInterval: (state) =>
+      state.state.data?.sourcePrep?.status === "preparing" ? 2000 : false,
   })
 
   return (
@@ -506,7 +510,51 @@ function Editor({ data }: { data: EditorData }) {
     t.clipEditorSavedToast,
   ])
 
-  const offset = data.sourceUrl ? 0 : clip.startSec
+  const needsOriginalSource = needsOriginalSourceClip(clip)
+  const sourcePrep = data.sourcePrep
+  const sourceVideoSrc = data.sourceUrl
+    ? apiUrl(data.sourceUrl)
+    : needsOriginalSource && layout
+      ? undefined
+      : apiUrl(`/clips/${clip.id}/stream`)
+  const offset =
+    data.sourceTimelineOffset ?? (data.sourceUrl ? 0 : clip.startSec)
+  const sourcePrepMutation = useMutation({
+    mutationFn: () =>
+      api<{ status: string; rangeKey: string; error?: string }>(
+        `/clips/${encodeURIComponent(clip.id)}/editor/source/retry`,
+        { method: "POST" },
+      ),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: ["clip-editor", clip.id] })
+    },
+  })
+
+  const trimRangeKey = useMemo(
+    () => editorRangeKey(s.start, s.end),
+    [s.start, s.end],
+  )
+  const sourceRangeRef = useRef(data.sourcePrep?.rangeKey)
+  useEffect(() => {
+    const prev = sourceRangeRef.current
+    sourceRangeRef.current = trimRangeKey
+    if (
+      !needsOriginalSource ||
+      !s.facecamLayout ||
+      !prev ||
+      prev === trimRangeKey
+    ) {
+      return
+    }
+    patch({ facecamLayout: null })
+    toast.info(t.clipEditorSourceStale)
+  }, [
+    needsOriginalSource,
+    trimRangeKey,
+    s.facecamLayout,
+    patch,
+    t.clipEditorSourceStale,
+  ])
   const seek = useCallback(
     (absolute: number) => {
       const clamped = Math.max(offset, absolute)
@@ -697,11 +745,19 @@ function Editor({ data }: { data: EditorData }) {
   }
 
   const videoFitClass =
-    !data.sourceUrl ||
+    !sourceVideoSrc ||
     s.reframe === "black_bars" ||
     outputAspectRatio === "16:9"
       ? "object-contain"
       : "object-cover"
+
+  const sourcePreviewBlocked =
+    needsOriginalSource &&
+  Boolean(layout) &&
+    !data.sourceUrl &&
+    (sourcePrep?.status === "preparing" ||
+      sourcePrep?.status === "failed" ||
+      sourcePrep?.status === "unavailable")
 
   return (
     <div className="flex min-w-0 flex-col gap-3 pb-20 lg:h-[calc(100dvh-86px)] lg:min-h-[600px] lg:pb-0">
@@ -732,7 +788,7 @@ function Editor({ data }: { data: EditorData }) {
                 variant="secondary"
                 className="hidden shrink-0 rounded-md font-mono text-[10px] font-medium sm:inline-flex"
               >
-                {data.sourceUrl
+                {data.sourceUrl || needsOriginalSource
                   ? t.clipEditorSourcePreview
                   : t.clipEditorSavedPreview}
               </Badge>
@@ -1016,9 +1072,45 @@ function Editor({ data }: { data: EditorData }) {
                       showSourceMonitor ? "min-w-0 flex-1" : "sr-only",
                     )}
                   >
+                    {!sourceVideoSrc && sourcePreviewBlocked ? (
+                      <div className="flex h-full w-full flex-col items-center justify-center gap-3 rounded-md border border-dashed border-white/20 bg-black/80 px-4 text-center text-sm text-white/80">
+                        {sourcePrep?.status === "preparing" ? (
+                          <>
+                            <LoaderCircle
+                              className="size-8 animate-spin text-white/70"
+                              aria-hidden="true"
+                            />
+                            <p>{t.clipEditorSourcePreparing}</p>
+                          </>
+                        ) : (
+                          <>
+                            <CircleAlert
+                              className="size-8 text-amber-300"
+                              aria-hidden="true"
+                            />
+                            <p>
+                              {sourcePrep?.status === "unavailable"
+                                ? t.clipEditorSourceUnavailable
+                                : sourcePrep?.error ?? t.clipEditorSourceFailed}
+                            </p>
+                            {sourcePrep?.status === "failed" && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="secondary"
+                                disabled={sourcePrepMutation.isPending}
+                                onClick={() => sourcePrepMutation.mutate()}
+                              >
+                                {t.clipEditorSourceRetry}
+                              </Button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    ) : (
                     <video
                       ref={video}
-                      src={apiUrl(data.sourceUrl || `/clips/${clip.id}/stream`)}
+                      src={sourceVideoSrc}
                       playsInline
                       preload="metadata"
                       onClick={togglePlay}
@@ -1034,11 +1126,12 @@ function Editor({ data }: { data: EditorData }) {
                         setCursor(offset + e.currentTarget.currentTime)
                       }
                     />
-                    {showSourceMonitor && (
+                    )}
+                    {showSourceMonitor && sourceVideoSrc && (
                       <EditorSourceCropOverlay
                         video={video}
                         layout={layout}
-                        disabled={rendering}
+                        disabled={rendering || sourcePreviewBlocked}
                         activePanel={activeCropPanel}
                         onSelectPanel={(panel) => {
                           setActiveCropPanel(panel)
@@ -1087,7 +1180,7 @@ function Editor({ data }: { data: EditorData }) {
                     background={
                       <video
                         ref={video}
-                        src={apiUrl(data.sourceUrl || `/clips/${clip.id}/stream`)}
+                        src={sourceVideoSrc}
                         playsInline
                         preload="metadata"
                         onClick={togglePlay}

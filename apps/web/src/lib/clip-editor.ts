@@ -45,12 +45,30 @@ export type EditorClip = Clip & {
 }
 export type ActiveRender = { renderId: string; status: "rendering" }
 export type LastRender = { renderId: string; status: "failed"; error: string }
+export type EditorSourcePrep = {
+  status: "ready" | "preparing" | "failed" | "unavailable"
+  rangeKey: string
+  error?: string
+}
+
 export type EditorData = {
   clip: EditorClip
   settings: Settings
   sourceUrl?: string
+  sourceTimelineOffset?: number
+  sourcePrep?: EditorSourcePrep | null
   activeRender?: ActiveRender | null
   lastRender?: LastRender | null
+}
+
+export function editorRangeKey(start: number, end: number) {
+  const a = Math.round(start * 1000) / 1000
+  const b = Math.round(end * 1000) / 1000
+  return `${a}:${b}`
+}
+
+export function needsOriginalSourceClip(clip: EditorClip) {
+  return (clip.primarySource?.kind ?? "url") === "url"
 }
 export const defaultLayout: Layout = {
   facecam: { x: 0, y: 0, w: 0.5, h: 0.5 },
