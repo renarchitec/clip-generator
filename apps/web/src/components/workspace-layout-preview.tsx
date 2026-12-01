@@ -1,4 +1,4 @@
-import { useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react"
+import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react"
 import {
   ArrowUpDown,
   Check,
@@ -6,7 +6,9 @@ import {
   GripHorizontal,
   ImageIcon,
   ImagePlus,
+  Minus,
   Plus,
+  RotateCcw,
   UserRound,
   Video,
   X,
@@ -32,9 +34,15 @@ import {
 import { useT } from "@/lib/i18n"
 import { panelImage, type PanelSide } from "@/lib/panel-images"
 import {
+  applyThreePanelFrame,
   applyThreePanelPcts,
   applyTwoPanelTopPct,
+  bannerImageRect,
+  isDefaultThreePanelFrame,
   resolveThreePanelFits,
+  resolveThreePanelFrames,
+  SPLIT_PANEL_ZOOM_MAX,
+  SPLIT_PANEL_ZOOM_MIN,
   SPLIT_SCREEN_MAX_CLIPS,
   SPLIT_THREE_PANEL_MAX_SIDE_PCT,
   SPLIT_THREE_PANEL_MIN_SIDE_PCT,
@@ -43,6 +51,8 @@ import {
   type SplitPanelFit,
   type SplitScreenClipSource,
   type SplitScreenConfig,
+  threePanelBannerAspect,
+  type ThreePanelFrame,
 } from "@/lib/split-screen"
 import type {
   WorkspaceAspectRatio,
@@ -280,6 +290,148 @@ function SplitSeamHandle({
   )
 }
 
+const BANNER_DRAG_THRESHOLD_PX = 4
+
+function BannerImageLayer({
+  mediaId,
+  alt,
+  fit,
+  frame,
+  bannerAspect,
+  onFrameChange,
+  hint,
+}: {
+  mediaId: string
+  alt: string
+  fit: SplitPanelFit
+  frame: ThreePanelFrame
+  bannerAspect: number
+  onFrameChange?: (patch: Partial<ThreePanelFrame>) => void
+  hint?: string
+}) {
+  const surfaceRef = useRef<HTMLDivElement>(null)
+  const drag = useRef<{ id: number; x: number; y: number; panX: number; panY: number; moved: boolean } | null>(null)
+  const suppressClick = useRef(false)
+  const [imageAspect, setImageAspect] = useState<number | null>(null)
+  const [dragging, setDragging] = useState(false)
+  const src = `/api/media/${encodeURIComponent(mediaId)}/file`
+  const rect = imageAspect ? bannerImageRect(imageAspect, bannerAspect, fit, frame) : null
+
+  const editable = Boolean(onFrameChange)
+  const zoomRef = useRef(frame.zoom)
+  zoomRef.current = frame.zoom
+  const onFrameChangeRef = useRef(onFrameChange)
+  onFrameChangeRef.current = onFrameChange
+  // React registers wheel listeners as passive; Ctrl/⌘ + wheel (and trackpad pinch) must not zoom the page.
+  useEffect(() => {
+    const el = surfaceRef.current
+    if (!el || !editable) return
+    const onWheel = (event: WheelEvent) => {
+      if (!event.ctrlKey && !event.metaKey) return
+      event.preventDefault()
+      onFrameChangeRef.current?.({ zoom: zoomRef.current * Math.exp(-event.deltaY * 0.01) })
+    }
+    el.addEventListener("wheel", onWheel, { passive: false })
+    return () => el.removeEventListener("wheel", onWheel)
+  }, [editable])
+
+  const handlePointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    if (!onFrameChange || event.button !== 0) return
+    drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, panX: frame.panX, panY: frame.panY, moved: false }
+  }
+
+  const handlePointerMove = (event: PointerEvent<HTMLDivElement>) => {
+    const d = drag.current
+    if (!d || d.id !== event.pointerId || !rect || !onFrameChange) return
+    const dx = event.clientX - d.x
+    const dy = event.clientY - d.y
+    if (!d.moved) {
+      if (Math.hypot(dx, dy) < BANNER_DRAG_THRESHOLD_PX) return
+      d.moved = true
+      event.currentTarget.setPointerCapture(event.pointerId)
+      setDragging(true)
+    }
+    const box = event.currentTarget.getBoundingClientRect()
+    const halfGapX = (Math.abs(100 - rect.width) / 100) * box.width / 2
+    const halfGapY = (Math.abs(100 - rect.height) / 100) * box.height / 2
+    onFrameChange({
+      panX: halfGapX > 0.5 ? d.panX + (dx / halfGapX) * 100 : d.panX,
+      panY: halfGapY > 0.5 ? d.panY + (dy / halfGapY) * 100 : d.panY,
+    })
+  }
+
+  const handlePointerEnd = (event: PointerEvent<HTMLDivElement>) => {
+    const d = drag.current
+    if (!d || d.id !== event.pointerId) return
+    suppressClick.current = d.moved
+    drag.current = null
+    setDragging(false)
+  }
+
+  const placed = rect
+    ? { left: `${rect.left}%`, top: `${rect.top}%`, width: `${rect.width}%`, height: `${rect.height}%` }
+    : undefined
+
+  return (
+    <>
+      {fit === "contain_blur" && (
+        <img
+          src={src}
+          alt=""
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 size-full scale-110 object-cover opacity-55 blur-md"
+        />
+      )}
+      <img
+        src={src}
+        alt={alt}
+        draggable={false}
+        onLoad={(event) => {
+          const { naturalWidth, naturalHeight } = event.currentTarget
+          if (naturalWidth > 0 && naturalHeight > 0) setImageAspect(naturalWidth / naturalHeight)
+        }}
+        style={placed}
+        className={
+          placed
+            ? "pointer-events-none absolute z-[1] max-h-none max-w-none"
+            : fit === "contain_blur"
+              ? "pointer-events-none relative z-[1] max-h-full max-w-full object-contain"
+              : "pointer-events-none size-full object-cover"
+        }
+      />
+      {onFrameChange && (
+        <div
+          ref={surfaceRef}
+          aria-hidden="true"
+          data-testid="three-panel-banner-surface"
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerEnd}
+          onPointerCancel={handlePointerEnd}
+          onClick={(event) => {
+            if (!suppressClick.current) return
+            suppressClick.current = false
+            event.preventDefault()
+            event.stopPropagation()
+          }}
+          className={`absolute inset-0 z-[2] touch-none ${dragging ? "cursor-grabbing" : "cursor-grab"}`}
+        />
+      )}
+      {hint && !dragging && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 z-[2] flex items-center justify-center bg-black/0 transition-colors group-hover/slot:bg-black/35 group-focus-visible/slot:bg-black/35"
+        >
+          <span className="inline-flex items-center gap-1 rounded-full border border-white/30 bg-black/75 px-2 py-0.5 text-[10px] font-medium text-white opacity-0 shadow-sm backdrop-blur-[2px] transition-opacity group-hover/slot:opacity-100 group-focus-visible/slot:opacity-100">
+            <ImagePlus className="size-2.5" />
+            {hint}
+          </span>
+        </span>
+      )}
+    </>
+  )
+}
+
 function TwoPanelSlot({
   title,
   meta,
@@ -447,6 +599,7 @@ export function WorkspaceLayoutPreview({
     const bottomPct = layout.bottomPct ?? 25
     const middlePct = layout.middlePct ?? Math.max(20, 100 - topPct - bottomPct)
     const { topFit, centerFit, bottomFit } = resolveThreePanelFits(splitScreen)
+    const frames = resolveThreePanelFrames(splitScreen)
     const readout = `${topPct}/${middlePct}/${bottomPct}`
     const editingImage = editingPanelSide ? panelImage(splitScreen, editingPanelSide) : undefined
     const editingPct = editingPanelSide === "top" ? topPct : bottomPct
@@ -467,45 +620,27 @@ export function WorkspaceLayoutPreview({
       label: string,
       pct: number,
       fit: SplitPanelFit,
+      frame: ThreePanelFrame,
     ) => {
       const compact = pct <= 16
       const interactive = Boolean(onSelectPanelImage)
       const fitKey = side === "top" ? "topFit" : "bottomFit"
       const fitLabel = fitLabelOf(fit)
+      const frameEditable = Boolean(onChangeSplitScreen && image?.mediaId)
+      const setFrame = (patch: Partial<ThreePanelFrame>) =>
+        onChangeSplitScreen?.(applyThreePanelFrame(splitScreen, side, patch))
       const content = image?.mediaId ? (
         <>
-          {fit === "contain_blur" ? (
-            <>
-              <img
-                src={`/api/media/${encodeURIComponent(image.mediaId)}/file`}
-                alt=""
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-0 size-full scale-110 object-cover opacity-55 blur-md"
-              />
-              <img
-                src={`/api/media/${encodeURIComponent(image.mediaId)}/file`}
-                alt={image.label || label}
-                className="pointer-events-none relative z-[1] max-h-full max-w-full object-contain"
-              />
-            </>
-          ) : (
-            <img
-              src={`/api/media/${encodeURIComponent(image.mediaId)}/file`}
-              alt={image.label || label}
-              className="pointer-events-none size-full object-cover"
-            />
-          )}
-          {interactive && (
-            <span
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-0 z-[2] flex items-center justify-center bg-black/0 transition-colors group-hover/slot:bg-black/35 group-focus-visible/slot:bg-black/35"
-            >
-              <span className="inline-flex items-center gap-1 rounded-full border border-white/30 bg-black/75 px-2 py-0.5 text-[10px] font-medium text-white opacity-0 shadow-sm backdrop-blur-[2px] transition-opacity group-hover/slot:opacity-100 group-focus-visible/slot:opacity-100">
-                <ImagePlus className="size-2.5" />
-                {st.changeImage}
-              </span>
-            </span>
-          )}
+          <BannerImageLayer
+            key={image.mediaId}
+            mediaId={image.mediaId}
+            alt={image.label || label}
+            fit={fit}
+            frame={frame}
+            bannerAspect={threePanelBannerAspect(pct)}
+            onFrameChange={frameEditable ? setFrame : undefined}
+            hint={interactive ? (frameEditable ? st.dragBannerHint : st.changeImage) : undefined}
+          />
           <span
             className={`pointer-events-none absolute left-1.5 z-[3] rounded bg-black/65 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200 ${
               side === "top" ? "top-1.5" : "bottom-1.5"
@@ -543,6 +678,56 @@ export function WorkspaceLayoutPreview({
       )
 
       const fitBadgePos = side === "top" ? "top-1.5 right-1.5" : "bottom-1.5 right-1.5"
+      const chipButton =
+        "grid size-4 place-items-center rounded-full text-zinc-200 outline-none transition-colors hover:bg-white/15 hover:text-white focus-visible:ring-1 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
+      const zoomStep = (delta: number) => setFrame({ zoom: frame.zoom + delta })
+      const frameControl = frameEditable ? (
+        <>
+          {!isDefaultThreePanelFrame(frame) && (
+            <button
+              type="button"
+              data-testid={`three-panel-frame-reset-${side}`}
+              title={st.resetBannerFrame}
+              aria-label={`${label}: ${st.resetBannerFrame}`}
+              onClick={() => setFrame({ zoom: 1, panX: 0, panY: 0 })}
+              className={`${chipButton} size-[18px] border border-white/20 bg-black/60 shadow-xs backdrop-blur-[2px]`}
+            >
+              <RotateCcw aria-hidden="true" className="size-2.5" />
+            </button>
+          )}
+          <div className="flex items-center rounded-full border border-white/20 bg-black/60 p-px shadow-xs backdrop-blur-[2px]">
+            <button
+              type="button"
+              data-testid={`three-panel-zoom-out-${side}`}
+              title={st.zoomOut}
+              aria-label={`${label}: ${st.zoomOut}`}
+              disabled={frame.zoom <= SPLIT_PANEL_ZOOM_MIN}
+              onClick={() => zoomStep(-0.1)}
+              className={chipButton}
+            >
+              <Minus aria-hidden="true" className="size-2.5" />
+            </button>
+            <span
+              data-testid={`three-panel-zoom-${side}`}
+              aria-live="polite"
+              className="min-w-7 text-center font-mono text-[9px] tabular-nums text-zinc-200"
+            >
+              {frame.zoom.toFixed(1)}×
+            </span>
+            <button
+              type="button"
+              data-testid={`three-panel-zoom-in-${side}`}
+              title={st.zoomIn}
+              aria-label={`${label}: ${st.zoomIn}`}
+              disabled={frame.zoom >= SPLIT_PANEL_ZOOM_MAX}
+              onClick={() => zoomStep(0.1)}
+              className={chipButton}
+            >
+              <Plus aria-hidden="true" className="size-2.5" />
+            </button>
+          </div>
+        </>
+      ) : null
       const fitControl = onChangeSplitScreen ? (
         <button
           type="button"
@@ -550,17 +735,31 @@ export function WorkspaceLayoutPreview({
           title={st.togglePanelFit}
           aria-label={`${label}: ${fitLabel}. ${st.togglePanelFit}`}
           onClick={() => toggleThreeFit(fitKey)}
-          className={`absolute ${fitBadgePos} z-[4] rounded-full border border-white/20 bg-black/60 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200 shadow-xs backdrop-blur-[2px] outline-none transition-colors hover:border-accent/80 hover:bg-black/80 hover:text-white focus-visible:ring-1 focus-visible:ring-accent`}
+          className="rounded-full border border-white/20 bg-black/60 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200 shadow-xs backdrop-blur-[2px] outline-none transition-colors hover:border-accent/80 hover:bg-black/80 hover:text-white focus-visible:ring-1 focus-visible:ring-accent"
         >
           {fitLabel}
         </button>
       ) : (
-        <span
-          className={`pointer-events-none absolute ${fitBadgePos} z-[4] rounded bg-black/65 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200`}
-        >
+        <span className="pointer-events-none rounded bg-black/65 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200">
           {fitLabel}
         </span>
       )
+      const handleSlotKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+        if (!frameEditable) return
+        const step = event.shiftKey ? 25 : 5
+        const patch: Partial<ThreePanelFrame> | null =
+          event.key === "ArrowLeft" ? { panX: frame.panX - step }
+          : event.key === "ArrowRight" ? { panX: frame.panX + step }
+          : event.key === "ArrowUp" ? { panY: frame.panY - step }
+          : event.key === "ArrowDown" ? { panY: frame.panY + step }
+          : event.key === "+" || event.key === "=" ? { zoom: frame.zoom + 0.1 }
+          : event.key === "-" ? { zoom: frame.zoom - 0.1 }
+          : event.key === "0" ? { zoom: 1, panX: 0, panY: 0 }
+          : null
+        if (!patch) return
+        event.preventDefault()
+        setFrame(patch)
+      }
 
       const slotClass = `group/slot relative z-[2] flex w-full items-center justify-center overflow-hidden bg-zinc-900/95 outline-none transition-shadow ${
         side === "top" ? "border-b border-white/15" : "border-t border-white/15"
@@ -576,8 +775,9 @@ export function WorkspaceLayoutPreview({
             <button
               type="button"
               data-testid={`three-panel-slot-${side}`}
-              aria-label={`${label} (${pct}%) — ${image?.mediaId ? st.changeImage : st.chooseImage}`}
+              aria-label={`${label} (${pct}%) — ${image?.mediaId ? st.changeImage : st.chooseImage}${frameEditable ? `. ${st.bannerKeysHint}` : ""}`}
               onClick={() => setEditingPanelSide(side)}
+              onKeyDown={handleSlotKeyDown}
               className="relative flex size-full cursor-pointer items-center justify-center overflow-hidden outline-none"
             >
               {content}
@@ -585,7 +785,10 @@ export function WorkspaceLayoutPreview({
           ) : (
             content
           )}
-          {fitControl}
+          <div className={`absolute ${fitBadgePos} z-[4] flex items-center gap-1`}>
+            {frameControl}
+            {fitControl}
+          </div>
         </div>
       )
     }
@@ -600,7 +803,7 @@ export function WorkspaceLayoutPreview({
           data-layout-kind="three_panel"
           className="absolute inset-0 flex flex-col bg-zinc-950 select-none"
         >
-          {renderImageSlot("top", topImage, st.topImage, topPct, topFit)}
+          {renderImageSlot("top", topImage, st.topImage, topPct, topFit, frames.top)}
           <div
             style={{ height: `${middlePct}%` }}
             className="relative flex w-full flex-col items-center justify-start overflow-hidden bg-[linear-gradient(160deg,#27272a_0%,#141418_100%)] px-3 pt-3.5 text-center"
@@ -648,7 +851,7 @@ export function WorkspaceLayoutPreview({
               </span>
             )}
           </div>
-          {renderImageSlot("bottom", bottomImage, st.bottomImage, bottomPct, bottomFit)}
+          {renderImageSlot("bottom", bottomImage, st.bottomImage, bottomPct, bottomFit, frames.bottom)}
 
           {onChangeSplitScreen && (
             <>

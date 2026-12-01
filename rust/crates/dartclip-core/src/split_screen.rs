@@ -1,7 +1,8 @@
 use crate::{
     llm::{BrollCatalogItem, LlmClient},
     models::{
-        MediaSourceKind, SplitPanelFit, SplitScreenConfig, SplitScreenRatio, SplitScreenSegment,
+        MediaSourceKind, PanelFrame, SplitPanelFit, SplitScreenConfig, SplitScreenRatio,
+        SplitScreenSegment,
     },
     pipeline::Pipeline,
     tools::{self, ToolPaths},
@@ -91,26 +92,54 @@ pub fn fit_panel_filter(
     }
 }
 
+/// Same placement as the web preview: the fitted image is scaled by `zoom`
+/// around its center, then shifted by `pan` times half of the gap between the
+/// image and the panel on each axis (overflow for fill, free space for fit).
+pub fn framed_panel_filter(
+    input_label: &str,
+    w: u32,
+    h: u32,
+    fit: SplitPanelFit,
+    frame: PanelFrame,
+    out_label: &str,
+) -> String {
+    if frame.is_default() {
+        return fit_panel_filter(input_label, w, h, fit, out_label);
+    }
+    let sw = round_even(f64::from(w) * frame.zoom);
+    let sh = round_even(f64::from(h) * frame.zoom);
+    match fit {
+        SplitPanelFit::Cover => {
+            let fx = (1. - frame.pan_x) / 2.;
+            let fy = (1. - frame.pan_y) / 2.;
+            format!("{input_label}scale={sw}:{sh}:force_original_aspect_ratio=increase,crop={w}:{h}:(in_w-{w})*{fx:.4}:(in_h-{h})*{fy:.4},setsar=1{out_label}")
+        }
+        SplitPanelFit::ContainBlur => {
+            let id = out_label.trim_matches(['[', ']']);
+            let cover = format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}");
+            let x = format!("(W-w)/2{:+.4}*abs(W-w)", frame.pan_x / 2.);
+            let y = format!("(H-h)/2{:+.4}*abs(H-h)", frame.pan_y / 2.);
+            format!("{input_label}split=2[{id}_bg][{id}_fg];[{id}_bg]{cover},gblur=sigma=24[{id}_blur];[{id}_fg]scale={sw}:{sh}:force_original_aspect_ratio=decrease[{id}_sharp];[{id}_blur][{id}_sharp]overlay={x}:{y},setsar=1{out_label}")
+        }
+    }
+}
+
 /// The center video sets the time base. Darken its top and bottom 4% edge strips
 /// with a vertical gradient; unlike an overlay image this survives every encoder.
-pub(crate) fn three_panel_graph(
-    top_h: u32,
-    center_h: u32,
-    bottom_h: u32,
-    top_fit: SplitPanelFit,
-    center_fit: SplitPanelFit,
-    bottom_fit: SplitPanelFit,
-) -> Vec<String> {
+pub(crate) fn three_panel_graph(config: &SplitScreenConfig) -> Vec<String> {
+    let (top_h, center_h, bottom_h) = three_panel_dims(config.top_pct, config.bottom_pct);
+    let (top_fit, center_fit, bottom_fit) = config.three_panel_fits();
+    let (top_frame, bottom_frame) = config.three_panel_frames();
     let mut filters = Vec::new();
-    for (index, name, height, fit) in [
-        (0, "center", center_h, center_fit),
-        (1, "top", top_h, top_fit),
-        (2, "bottom", bottom_h, bottom_fit),
+    for (index, name, height, fit, frame) in [
+        (0, "center", center_h, center_fit, PanelFrame::default()),
+        (1, "top", top_h, top_fit, top_frame),
+        (2, "bottom", bottom_h, bottom_fit, bottom_frame),
     ] {
         let src = format!("[{name}_src]");
         let fitted = format!("[{name}_fit]");
         filters.push(format!("[{index}:v]setpts=PTS-STARTPTS,fps=30{src}"));
-        filters.push(fit_panel_filter(&src, 1080, height, fit, &fitted));
+        filters.push(framed_panel_filter(&src, 1080, height, fit, frame, &fitted));
         filters.push(format!("{fitted}format=yuv420p[{name}]"));
     }
     filters.push(format!("color=black:s=1080x{center_h}:r=30[black];[center][black]blend=all_expr='A+(B-A)*0.65*max(0,1-min(Y,H-1-Y)/(H*0.04))':shortest=1[shaded];[top][shaded][bottom]vstack=inputs=3:shortest=1[stacked]"));
@@ -637,9 +666,7 @@ pub async fn extract_split_cover_frame(
         stack_panels(layout),
     ];
     if bottom.is_some() {
-        let (top_h, center_h, bottom_h) = three_panel_dims(config.top_pct, config.bottom_pct);
-        let (top_fit, center_fit, bottom_fit) = config.three_panel_fits();
-        graph = three_panel_graph(top_h, center_h, bottom_h, top_fit, center_fit, bottom_fit);
+        graph = three_panel_graph(config);
     }
     let mut label = "[stacked]";
     if let Some(filter) = subtitle_filter {
@@ -725,6 +752,77 @@ mod tests {
         assert!(graph.contains("gblur=sigma=24[out_blur]"));
         assert!(graph.contains("force_original_aspect_ratio=decrease[out_sharp]"));
         assert!(graph.ends_with("overlay=(W-w)/2:(H-h)/2,setsar=1[out]"));
+        for fit in [SplitPanelFit::Cover, SplitPanelFit::ContainBlur] {
+            assert_eq!(
+                framed_panel_filter("[in]", 1080, 480, fit, PanelFrame::new(Some(1.), Some(0.), None), "[out]"),
+                fit_panel_filter("[in]", 1080, 480, fit, "[out]")
+            );
+        }
+        let frame = PanelFrame::new(Some(1.5), Some(50.), Some(-100.));
+        assert_eq!(
+            framed_panel_filter("[in]", 1080, 480, SplitPanelFit::Cover, frame, "[out]"),
+            "[in]scale=1620:720:force_original_aspect_ratio=increase,crop=1080:480:(in_w-1080)*0.2500:(in_h-480)*1.0000,setsar=1[out]"
+        );
+        let graph = framed_panel_filter("[in]", 1080, 480, SplitPanelFit::ContainBlur, frame, "[out]");
+        assert!(graph.contains("scale=1620:720:force_original_aspect_ratio=decrease[out_sharp]"));
+        assert!(graph.ends_with("overlay=(W-w)/2+0.2500*abs(W-w):(H-h)/2-0.5000*abs(H-h),setsar=1[out]"));
+    }
+
+    #[tokio::test]
+    async fn three_panel_banner_zoom_and_pan_move_the_image_in_both_fit_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = ToolPaths { ffmpeg: "ffmpeg".into(), ffprobe: "ffprobe".into(), ytdlp: "unused".into() };
+        if std::process::Command::new(&tools.ffmpeg).arg("-version").output().is_err() { return; }
+        let cancel = CancellationToken::new();
+        tools::run(
+            tools::ffmpeg(&tools.ffmpeg)
+                .args(["-f", "lavfi", "-i", "color=white:s=320x180:r=30", "-t", "1", "-c:v", "libx264"])
+                .arg(dir.path().join("primary.mp4")),
+            Duration::from_secs(60),
+            &cancel,
+        )
+        .await
+        .unwrap();
+        // Left half red, right half blue.
+        let two_tone = |w: u32, h: u32| image::RgbImage::from_fn(w, h, |x, _| image::Rgb(if x < w / 2 { [255, 0, 0] } else { [0, 0, 255] }));
+        two_tone(200, 100).save(dir.path().join("top.png")).unwrap();
+        two_tone(100, 100).save(dir.path().join("bottom.png")).unwrap();
+        let pipeline = Pipeline::new(PipelineConfig::new(tools.clone(), dir.path()));
+        let render = |name: &str, frames: serde_json::Value| {
+            let mut split = json!({
+                "enabled": true, "layout": "three_panel", "topFit": "cover", "bottomFit": "contain_blur",
+                "clips": [
+                    {"id": "panel-top", "kind": "upload", "mediaType": "image", "filePath": "top.png"},
+                    {"id": "panel-bottom", "kind": "upload", "mediaType": "image", "filePath": "bottom.png"}
+                ]
+            });
+            split.as_object_mut().unwrap().extend(frames.as_object().unwrap().clone());
+            serde_json::from_value::<FrameRequest>(json!({
+                "primarySource": {"kind": "upload", "filePath": "primary.mp4"},
+                "splitScreen": split, "atSec": 0.2, "outPath": format!(".frames/{name}.jpg"),
+                "aspectRatio": "9:16", "captions": false
+            }))
+            .unwrap()
+        };
+        let red = |p: [u8; 3]| p[0] > 180 && p[2] < 80;
+        let blue = |p: [u8; 3]| p[2] > 180 && p[0] < 80;
+
+        // Top: fill, zoom 2. Pan right shows the image's left (red) half at the center.
+        // Bottom: fit, 480px square centered; x=400 lands on its red half by default.
+        for (name, frames, top_red, bottom_red) in [
+            ("frame-default", json!({}), None, true),
+            ("frame-right", json!({"topZoom": 2, "topPanX": 100}), Some(true), true),
+            ("frame-left", json!({"topZoom": 2, "topPanX": -100, "bottomPanX": -100}), Some(false), false),
+        ] {
+            let res = pipeline.run_frame(&render(name, frames), &cancel).await.unwrap();
+            let img = image::open(dir.path().join(res.file)).unwrap().to_rgb8();
+            let top = img.get_pixel(540, 240).0;
+            let bottom = img.get_pixel(400, 1680).0;
+            if let Some(expect_red) = top_red {
+                assert!(if expect_red { red(top) } else { blue(top) }, "{name} top: {top:?}");
+            }
+            assert!(if bottom_red { red(bottom) } else { blue(bottom) }, "{name} bottom: {bottom:?}");
+        }
     }
 
     #[test]

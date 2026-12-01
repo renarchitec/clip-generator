@@ -409,6 +409,9 @@ export const DEFAULT_THREE_PANEL_TOP_PCT = 25;
 export const DEFAULT_THREE_PANEL_BOTTOM_PCT = 25;
 
 export const SPLIT_PANEL_FITS = ['cover', 'contain_blur'] as const;
+export const SPLIT_PANEL_ZOOM_MIN = 1;
+export const SPLIT_PANEL_ZOOM_MAX = 3;
+export const SPLIT_PANEL_PAN_LIMIT = 100;
 export type SplitPanelFit = (typeof SPLIT_PANEL_FITS)[number];
 
 export const SPLIT_MATCH_MODES = ['auto', 'sequential'] as const;
@@ -526,6 +529,13 @@ export interface SplitScreenConfig {
   topFit?: SplitPanelFit;
   /** Mode isi panel bawah khusus tiga panel (default 'cover'). */
   bottomFit?: SplitPanelFit;
+  /** Zoom 1..3 (default 1) and pan -100..100 (default 0) per banner, three-panel only. */
+  topZoom?: number;
+  topPanX?: number;
+  topPanY?: number;
+  bottomZoom?: number;
+  bottomPanX?: number;
+  bottomPanY?: number;
   /** 0..1 (0 = mute default) */
   secondaryVolume: number;
   matchMode: SplitMatchMode;
@@ -578,6 +588,29 @@ export function resolveThreePanelPcts(
     topPct = Math.min(topPct, maxSum - bottomPct);
   }
   return { topPct, middlePct: 100 - topPct - bottomPct, bottomPct };
+}
+
+export interface ThreePanelFrame {
+  zoom: number;
+  panX: number;
+  panY: number;
+}
+
+const clampNum = (value: number | undefined, min: number, max: number, fallback: number): number =>
+  typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
+
+export function resolveThreePanelFrames(
+  config: Pick<SplitScreenConfig, 'topZoom' | 'topPanX' | 'topPanY' | 'bottomZoom' | 'bottomPanX' | 'bottomPanY'>,
+): { top: ThreePanelFrame; bottom: ThreePanelFrame } {
+  const frame = (zoom?: number, panX?: number, panY?: number): ThreePanelFrame => ({
+    zoom: clampNum(zoom, SPLIT_PANEL_ZOOM_MIN, SPLIT_PANEL_ZOOM_MAX, 1),
+    panX: clampNum(panX, -SPLIT_PANEL_PAN_LIMIT, SPLIT_PANEL_PAN_LIMIT, 0),
+    panY: clampNum(panY, -SPLIT_PANEL_PAN_LIMIT, SPLIT_PANEL_PAN_LIMIT, 0),
+  });
+  return {
+    top: frame(config.topZoom, config.topPanX, config.topPanY),
+    bottom: frame(config.bottomZoom, config.bottomPanX, config.bottomPanY),
+  };
 }
 
 export function resolveThreePanelFits(
