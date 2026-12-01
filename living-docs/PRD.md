@@ -4,7 +4,7 @@
 
 The workspace offers an optional first-clip guide in English and Indonesian. Skipping or finishing hides the invitation for that account on this device; First clip guide remains available for replay.
 
-**Status:** aktif · **Versi:** 2.0 · **Terakhir diperbarui:** 28 November 2026
+**Status:** aktif · **Versi:** 2.0 · **Terakhir diperbarui:** 1 Desember 2026
 **Dokumen terkait:** `IMPLEMENTATION_PLAN.md` (arsitektur, skema database, API contract, deployment)
 
 ---
@@ -15,7 +15,7 @@ Clipper adalah alat internal untuk mengubah satu video panjang (podcast, wawanca
 
 Di Workspace (`/`), pengguna memilih sumber utama dari URL, pustaka unggahan lokal, atau klip DartClip miliknya. Momen dipilih secara **otomatis** (AI berdasarkan transkrip dan brief opsional) atau **manual** (rentang dari pengguna). Mode Split Screen menambahkan panel B-roll. Pemrosesan media, AI, dan encoding berjalan di worker server; hasil dapat diunduh dari browser.
 
-Produk ini mendukung autentikasi multi-pengguna dengan isolasi data per akun, di-deploy di VPS dengan Dokploy project `clipper`, dan dioptimalkan untuk video berbahasa Indonesia maupun Inggris.
+Produk ini tersedia sebagai web multi-pengguna yang di-deploy di VPS dan aplikasi desktop Tauri. Desktop menjalankan UI yang sama terhadap API loopback Rust dan SQLite lokal; fitur yang membutuhkan akun cloud (auth eksternal, admin, feedback, analitik, donasi, dan publikasi sosial) tidak ditampilkan.
 
 ## 2. Masalah
 
@@ -106,6 +106,7 @@ Dashboard memakai shell dua kolom (sidebar sempit, satu header ringkas di mobile
 | **P0** | Pemulihan status job basi (rekonsiliasi DB ↔ state BullMQ tiap 60 detik, onCompleted idempoten) | Selesai |
 | **P0** | Pustaka unggahan lokal dan penggunaan ulang klip DartClip untuk Video A maupun B | Selesai |
 | **P0** | Split Screen multi-klip, Auto AI/Vision dan Sequential, serta timeline yang dapat diedit pada Tinjau Momen | Selesai |
+| **P0** | Paritas aplikasi desktop Tauri: media, template workspace, edit/rerun job, source info, preview/frame, dan poster hook melalui API Rust/SQLite lokal | Selesai |
 | **P1** | Fondasi publikasi sosial: akun YouTube per pengguna via OAuth, token terenkripsi, caption/hashtag AI, dan model publikasi | Fase 1 selesai |
 | **P1** | Retensi otomatis terjadwal via background cron (`downloaded_at` / TTL) | Dalam antrean |
 | **P1** | Publish klip ke YouTube (resumable upload, status & progres, retry, badge kartu) | Fase 2 API selesai |
@@ -200,7 +201,7 @@ Dashboard memakai shell dua kolom (sidebar sempit, satu header ringkas di mobile
 
 ## 9. Model Data (Ringkas)
 
-Database menggunakan PostgreSQL dengan Prisma ORM.
+Web cloud menggunakan PostgreSQL dengan Prisma ORM. Desktop memakai SQLite lokal dengan skema ekuivalen untuk job, klip, media, template workspace, watermark, outro, riwayat brief, dan snapshot editor; migrasi kolom dijalankan idempoten saat aplikasi dibuka agar database pengguna lama tetap dapat dipakai.
 
 - **`users`** — `id` (UUID), `email` (unique), `name`, `passwordHash` (scrypt), `createdAt`.
 - **`sessions`** — `id` (UUID), `userId` (FK ke `users`, cascade delete), `tokenHash` (SHA-256 unique), `expiresAt`, `createdAt`.
@@ -226,6 +227,8 @@ Semua endpoint berawalan `/api`. Sesi diautentikasi lewat cookie `clipper_sessio
 | `/api/jobs` | POST | Membuat job baru | Sesi |
 | `/api/jobs` | GET | Mengambil daftar job milik pengguna | Sesi |
 | `/api/jobs/:id` | GET | Mengambil detail job beserta daftar klip miliknya | Sesi (hanya pemilik) |
+| `/api/jobs/:id` | PATCH | Mengubah konfigurasi dan menjalankan ulang job yang sama; `existingClips=replace\|keep`, `runSeq` naik, run lama dihentikan | Sesi (hanya pemilik) |
+| `/api/jobs/source-info` | GET | Mendeteksi kanal/platform sumber untuk pratinjau source watermark | Sesi |
 | `/api/jobs/:id` | DELETE | Menghapus job: membatalkan bila masih queued/running, menghapus semua file klip, lalu menghapus baris job (klip cascade) | Sesi (hanya pemilik) |
 | `/api/jobs/:id/cancel` | POST | Membatalkan job yang sedang mengantre atau berjalan | Sesi (hanya pemilik) |
 | `/api/jobs/:id/retry` | POST | Membuat job baru dari konfigurasi job lama; hanya job `failed`/`cancelled` (400 selain itu), job lama tidak diubah | Sesi (hanya pemilik) |
@@ -235,7 +238,15 @@ Semua endpoint berawalan `/api`. Sesi diautentikasi lewat cookie `clipper_sessio
 | `/api/media` | GET / POST | Daftar unggahan milik pengguna / unggah satu file multipart (`file`, `name` opsional) | Sesi |
 | `/api/media/:id/file` | GET | Putar file unggahan (HTTP byte-range) | Sesi (hanya pemilik) |
 | `/api/media/:id` | DELETE | Hapus unggahan (204) | Sesi (hanya pemilik) |
+| `/api/media/search-images` | POST | Mencari gambar web; desktop memakai Wikimedia tanpa kredensial tambahan | Sesi |
+| `/api/media/import-image` | POST | Mengimpor gambar HTTP(S) publik ke pustaka media | Sesi |
+| `/api/media/capture-frame` | POST | Mengambil frame sumber URL/unggahan/klip dan menyimpannya sebagai media gambar | Sesi |
+| `/api/media/generate-image` | POST | Membuat gambar lewat provider LLM yang dikonfigurasi dan menyimpannya sebagai media | Sesi |
+| `/api/media/find-moment` | POST | Menemukan rentang momen pada sumber URL/unggahan/klip | Sesi |
+| `/api/templates` | GET / POST | Daftar atau buat template workspace | Sesi |
+| `/api/templates/:id` | PATCH / DELETE | Ubah atau hapus template workspace | Sesi |
 | `/api/clips/:id/stream` | GET | Streaming video klip (mendukung HTTP Range header) | Sesi (hanya pemilik) |
+| `/api/clips/:id/thumbnail` | GET | Poster hook PNG yang berdampingan dengan file klip (`.hook.png`) | Sesi (hanya pemilik) |
 | `/api/clips/:id/download` | GET | Mengunduh file video klip dan mencatat `downloadedAt` | Sesi (hanya pemilik) |
 | `/api/clips/:id/caption` | POST | Meregenerasi caption sosial klip dalam bahasa `{ language: 'auto' \| 'id' \| 'en' }` lewat antrean `captions`; 200 `{ caption, hashtags }` (tersimpan di klip), 404 bukan milik/terhapus, 503 `caption_unavailable` bila LLM gagal/timeout 60 detik | Sesi (hanya pemilik) |
 | `/api/clips/:id` | DELETE | Menghapus file fisik klip dari disk dan menghapus baris DB | Sesi (hanya pemilik) |

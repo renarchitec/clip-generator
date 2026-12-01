@@ -357,6 +357,125 @@ async fn upload_png(api: &Server, name: &str, bytes: &[u8]) -> Value {
     )
     .await
 }
+
+#[tokio::test]
+async fn media_templates_and_source_info_match_the_web_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Server::new(&dir).await;
+    let bytes = png();
+    let media = created(
+        api.post("/media").multipart(
+            Form::new()
+                .part(
+                    "file",
+                    Part::bytes(bytes.clone())
+                        .file_name("panel.png")
+                        .mime_str("image/png")
+                        .unwrap(),
+                )
+                .text("name", "Panel image"),
+        ),
+    )
+    .await;
+    let media_id = media["id"].as_str().unwrap();
+    assert_eq!(media["mediaType"], "image");
+    assert_eq!(media["mimeType"], "image/png");
+    assert_eq!(media["width"], 16);
+    assert_eq!(media["height"], 8);
+    assert_eq!(ok(api.get("/media")).await, json!([media]));
+
+    let streamed = response(
+        api.get(&format!("/media/{media_id}/file"))
+            .header("range", "bytes=0-7"),
+        StatusCode::PARTIAL_CONTENT,
+    )
+    .await;
+    assert_eq!(streamed.headers()["content-type"], "image/png");
+    assert_eq!(
+        streamed.bytes().await.unwrap().as_ref(),
+        &b"\x89PNG\r\n\x1a\n"[..]
+    );
+
+    let template = created(api.post("/templates").json(&json!({
+        "name": "  Three   panel  ",
+        "isDefault": true,
+        "settings": {
+            "splitScreen": {
+                "enabled": false,
+                "clips": [
+                    {"id":"panel-top","kind":"upload","mediaId":media_id,"filePath":"/ignored"},
+                    {"id":"missing","kind":"upload","mediaId":"missing"}
+                ]
+            },
+            "sourceWatermark":{"format":"custom","resolvedText":"ignored"},
+            "watermarks":[]
+        }
+    })))
+    .await;
+    let template_id = template["id"].as_str().unwrap();
+    assert_eq!(template["name"], "Three panel");
+    assert_eq!(template["isDefault"], true);
+    assert_eq!(
+        template["settings"]["splitScreen"]["clips"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(template["settings"]["splitScreen"]["clips"][0]
+        .get("filePath")
+        .is_none());
+    assert!(template["settings"]["sourceWatermark"]
+        .get("resolvedText")
+        .is_none());
+
+    let updated = ok(api
+        .patch(&format!("/templates/{template_id}"))
+        .json(&json!({"name":"Renamed","isDefault":false})))
+    .await;
+    assert_eq!(updated["name"], "Renamed");
+    assert_eq!(updated["isDefault"], false);
+
+    let source = ok(api.get("/jobs/source-info?url=https%3A%2F%2Finstagram.com%2Fcreator")).await;
+    assert_eq!(source["channelName"], "@creator");
+    assert_eq!(source["platform"], "instagram");
+
+    response(
+        api.post("/media/import-image")
+            .json(&json!({"url":"http://127.0.0.1/image.png"})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    response(
+        api.post("/media/generate-image").json(&json!({})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    response(
+        api.post("/media/capture-frame")
+            .json(&json!({"kind":"upload","mediaId":media_id,"atSec":0})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+
+    response(
+        api.delete(&format!("/media/{media_id}")),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    assert_eq!(
+        ok(api.get("/templates")).await[0]["settings"]["splitScreen"]["clips"],
+        json!([])
+    );
+    response(
+        api.delete(&format!("/templates/{template_id}")),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    assert_eq!(ok(api.get("/templates")).await, json!([]));
+    api.stop();
+}
+
 #[tokio::test]
 async fn watermark_range_and_multi_layer_default_pruning() {
     let dir = tempfile::tempdir().unwrap();
@@ -552,11 +671,20 @@ async fn existing_local_database_migrates_transcript_source() {
         .execute_batch("CREATE TABLE clips (jobId TEXT);")
         .unwrap();
     let db = rusqlite::Connection::open(data_dir.join("dartclip-local.db")).unwrap();
-    db.execute_batch(
-        &include_str!("../src/schema.sql")
-            .replace("  transcript_source TEXT NOT NULL DEFAULT 'youtube',\n", ""),
-    )
-    .unwrap();
+    let legacy_schema = [
+        "  transcript_source TEXT NOT NULL DEFAULT 'youtube',\n",
+        "  primary_source_json TEXT,\n",
+        "  split_screen_json TEXT,\n",
+        "  source_watermark_json TEXT,\n",
+        "  hook_template TEXT,\n",
+        "  run_seq INTEGER NOT NULL DEFAULT 1,\n",
+    ]
+    .into_iter()
+    .fold(
+        include_str!("../src/schema.sql").to_owned(),
+        |schema, column| schema.replace(column, ""),
+    );
+    db.execute_batch(&legacy_schema).unwrap();
     db.execute(
         "INSERT INTO jobs (id,url,status,created_at,updated_at) VALUES ('old',?1,'done','2026-01-01','2026-01-01')",
         [SOURCE],
@@ -569,6 +697,11 @@ async fn existing_local_database_migrates_transcript_source() {
     let old = ok(api.get("/jobs/old")).await;
     assert_eq!(old["status"], "done");
     assert_eq!(old["transcriptSource"], "youtube");
+    assert_eq!(old["primarySource"], Value::Null);
+    assert_eq!(old["splitScreen"], Value::Null);
+    assert_eq!(old["sourceWatermark"], Value::Null);
+    assert_eq!(old["hookTemplate"], Value::Null);
+    assert_eq!(old["runSeq"], 1);
     api.stop();
 }
 
@@ -694,7 +827,10 @@ printf 'finished clip bytes' > "$last"
     let editor = format!("/clips/{clip}/editor");
     let initial = ok(api.get(&editor)).await;
     assert_eq!(initial["activeRender"], Value::Null);
-    assert_eq!(ok(api.get("/clips/editor/renders/active")).await, json!({"clipIds": []}));
+    assert_eq!(
+        ok(api.get("/clips/editor/renders/active")).await,
+        json!({"clipIds": []})
+    );
     response(
         api.get(&format!("/clips/{clip}/editor/renders/missing-render")),
         StatusCode::NOT_FOUND,
@@ -820,8 +956,13 @@ printf 'finished clip bytes' > "$last"
     assert_eq!(conflict["renderId"], failed_render_id);
     let failed_result = poll_editor_render(&api, &clip, failed_render_id).await;
     assert_eq!(failed_result["status"], "failed");
-    assert!(failed_result["error"].as_str().is_some_and(|e| !e.is_empty()));
-    assert_eq!(ok(api.get("/clips/editor/renders/active")).await, json!({"clipIds": []}));
+    assert!(failed_result["error"]
+        .as_str()
+        .is_some_and(|e| !e.is_empty()));
+    assert_eq!(
+        ok(api.get("/clips/editor/renders/active")).await,
+        json!({"clipIds": []})
+    );
     assert_eq!(ok(api.get(&editor)).await, previous);
     assert_eq!(
         response(api.get(&format!("/clips/{clip}/stream")), StatusCode::OK)
