@@ -35,13 +35,140 @@ export const defaultLayout: Layout = {
   ratio: 0.35,
   swap: false,
 }
+
+export type CropPresetId =
+  | "topLeft"
+  | "topRight"
+  | "bottomLeft"
+  | "bottomRight"
+  | "full"
+
+export const CROP_PRESETS: Record<CropPresetId, Layout> = {
+  topLeft: {
+    facecam: { x: 0, y: 0, w: 0.38, h: 0.42 },
+    content: { x: 0, y: 0, w: 1, h: 1 },
+    ratio: 0.35,
+    swap: false,
+  },
+  topRight: {
+    facecam: { x: 0.62, y: 0, w: 0.38, h: 0.42 },
+    content: { x: 0, y: 0, w: 1, h: 1 },
+    ratio: 0.35,
+    swap: false,
+  },
+  bottomLeft: {
+    facecam: { x: 0, y: 0.58, w: 0.38, h: 0.42 },
+    content: { x: 0, y: 0, w: 1, h: 1 },
+    ratio: 0.35,
+    swap: false,
+  },
+  bottomRight: {
+    facecam: { x: 0.62, y: 0.58, w: 0.38, h: 0.42 },
+    content: { x: 0, y: 0, w: 1, h: 1 },
+    ratio: 0.35,
+    swap: false,
+  },
+  full: defaultLayout,
+}
+
+const MIN_CROP_SIZE = 0.05
+const round2 = (n: number) => Math.round(n * 100) / 100
+const clamp01 = (n: number, min = 0, max = 1) =>
+  Math.min(max, Math.max(min, n))
+
 export function cropMax(rect: Crop, key: keyof Crop) {
   return 1 - rect[({ x: "w", y: "h", w: "x", h: "y" } as const)[key]]
 }
+
+export function clampCrop(rect: Crop): Crop {
+  const w = round2(clamp01(rect.w, MIN_CROP_SIZE, 1))
+  const h = round2(clamp01(rect.h, MIN_CROP_SIZE, 1))
+  const x = round2(clamp01(rect.x, 0, Math.max(0, 1 - w)))
+  const y = round2(clamp01(rect.y, 0, Math.max(0, 1 - h)))
+  return { x, y, w, h }
+}
+
+export function moveCrop(rect: Crop, dx: number, dy: number): Crop {
+  return {
+    ...rect,
+    x: round2(clamp01(rect.x + dx, 0, Math.max(0, 1 - rect.w))),
+    y: round2(clamp01(rect.y + dy, 0, Math.max(0, 1 - rect.h))),
+  }
+}
+
+export type CropCorner = "nw" | "ne" | "sw" | "se"
+
+export function resizeCrop(
+  rect: Crop,
+  corner: CropCorner,
+  dx: number,
+  dy: number,
+): Crop {
+  let left = rect.x
+  let top = rect.y
+  let right = rect.x + rect.w
+  let bottom = rect.y + rect.h
+
+  if (corner === "nw" || corner === "sw") {
+    left = clamp01(left + dx, 0, right - MIN_CROP_SIZE)
+  } else {
+    right = clamp01(right + dx, left + MIN_CROP_SIZE, 1)
+  }
+
+  if (corner === "nw" || corner === "ne") {
+    top = clamp01(top + dy, 0, bottom - MIN_CROP_SIZE)
+  } else {
+    bottom = clamp01(bottom + dy, top + MIN_CROP_SIZE, 1)
+  }
+
+  return clampCrop({
+    x: left,
+    y: top,
+    w: right - left,
+    h: bottom - top,
+  })
+}
+
 export function validTrim(start: number, end: number) {
   return (
     Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end > start
   )
+}
+
+/** Format seconds into broadcast timecode `MM:SS.d` (or `HH:MM:SS.d` when >= 1 hour). */
+export function formatEditorTimecode(seconds: number): string {
+  const safe = Number.isFinite(seconds) ? Math.max(0, seconds) : 0
+  const totalTenths = Math.round(safe * 10)
+  const tenths = totalTenths % 10
+  const totalSecs = Math.floor(totalTenths / 10)
+  const hrs = Math.floor(totalSecs / 3600)
+  const mins = Math.floor((totalSecs % 3600) / 60)
+  const secs = totalSecs % 60
+  const mm = String(mins).padStart(2, "0")
+  const ss = String(secs).padStart(2, "0")
+  return hrs > 0
+    ? `${String(hrs).padStart(2, "0")}:${mm}:${ss}.${tenths}`
+    : `${mm}:${ss}.${tenths}`
+}
+
+export function timelinePercent(time: number, min: number, max: number): number {
+  const span = max - min
+  if (!Number.isFinite(span) || span <= 0) return 0
+  return clamp01((time - min) / span, 0, 1) * 100
+}
+
+export function timeFromPercent(
+  percent: number,
+  min: number,
+  max: number,
+): number {
+  const span = max - min
+  if (!Number.isFinite(span) || span <= 0) return min
+  return Math.round((min + clamp01(percent / 100, 0, 1) * span) * 10) / 10
+}
+
+export function settingsDiffer(initial: Settings, current: Settings): boolean {
+  return JSON.stringify(initial) !== JSON.stringify(current)
 }
 
 export type RenderStatus = {

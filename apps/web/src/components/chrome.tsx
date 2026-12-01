@@ -68,7 +68,8 @@ export function Topbar({
   const t = useT()
   const pathname = useRouterState({ select: (state) => state.location.pathname })
   const isAdmin = user?.role === "admin"
-  const pageTitle = pathname === "/jobs/" || pathname === "/jobs" ? t.jobs : pathname.startsWith("/jobs/") ? t.jobDetails : pathname === "/clips" ? t.clips : pathname === "/settings" ? t.settings : pathname === "/admin" ? t.admin : t.dashboard
+  const isClipEditor = pathname.startsWith("/clips/") && pathname.endsWith("/edit")
+  const pageTitle = pathname === "/jobs/" || pathname === "/jobs" ? t.jobs : pathname.startsWith("/jobs/") ? t.jobDetails : isClipEditor ? t.clipEditorTitle : pathname === "/clips" ? t.clips : pathname === "/settings" ? t.settings : pathname === "/admin" ? t.admin : t.dashboard
   return <div className="sticky top-0 z-20 bg-gradient-to-b from-background via-background/85 to-transparent px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-1 md:pl-0 md:pr-3">
     <header
       data-testid="floating-header"
@@ -119,7 +120,8 @@ export function WorkspaceShell({ children, user }: { children: React.ReactNode; 
   const t = useT()
   const client = useQueryClient()
   const pathname = useRouterState({ select: (state) => state.location.pathname })
-  const editorWorkspace = pathname === "/"
+  const isClipEditor = pathname.startsWith("/clips/") && pathname.endsWith("/edit")
+  const editorWorkspace = pathname === "/" || isClipEditor
   const [feedbackOpen, setFeedbackOpen] = useState(false)
   const { minimized: sidebarMinimized, setMinimized: setSidebarState, toggle: toggleSidebar } = useSidebarState()
 

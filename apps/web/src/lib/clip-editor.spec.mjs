@@ -1,6 +1,25 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { cropMax, validTrim, defaultLayout, renderPollInterval, renderStatusPath, RENDER_POLL_MS, conflictRenderId, activeRendersInterval, finishedRenderIds, ACTIVE_RENDERS_BUSY_MS, ACTIVE_RENDERS_IDLE_MS } from './clip-editor.ts'
+import {
+  cropMax,
+  clampCrop,
+  moveCrop,
+  resizeCrop,
+  validTrim,
+  defaultLayout,
+  formatEditorTimecode,
+  timelinePercent,
+  timeFromPercent,
+  settingsDiffer,
+  renderPollInterval,
+  renderStatusPath,
+  RENDER_POLL_MS,
+  conflictRenderId,
+  activeRendersInterval,
+  finishedRenderIds,
+  ACTIVE_RENDERS_BUSY_MS,
+  ACTIVE_RENDERS_IDLE_MS,
+} from './clip-editor.ts'
 
 test('trim accepts absolute source seconds and rejects empty, reversed and unbounded ranges', () => {
   assert.equal(validTrim(102.2, 140), true)
@@ -33,4 +52,25 @@ test('active render polling is fast only while something renders and reports fin
   assert.equal(activeRendersInterval({ clipIds: ['a'] }), ACTIVE_RENDERS_BUSY_MS)
   assert.deepEqual(finishedRenderIds({ clipIds: ['a', 'b'] }, { clipIds: ['b'] }), ['a'])
   assert.deepEqual(finishedRenderIds(undefined, { clipIds: ['a'] }), [])
+})
+test('timecode formatter and timeline conversion handle seconds and hours cleanly', () => {
+  assert.equal(formatEditorTimecode(0), '00:00.0')
+  assert.equal(formatEditorTimecode(65.34), '01:05.3')
+  assert.equal(formatEditorTimecode(3661.8), '01:01:01.8')
+  assert.equal(formatEditorTimecode(-4), '00:00.0')
+  assert.equal(timelinePercent(25, 10, 60), 30)
+  assert.equal(timeFromPercent(30, 10, 60), 25)
+  assert.equal(timelinePercent(5, 10, 10), 0)
+})
+test('crop move and corner resize stay clamped inside normalized frame bounds', () => {
+  const moved = moveCrop({ x: 0.7, y: 0.6, w: 0.3, h: 0.3 }, 0.5, -1)
+  assert.deepEqual(moved, { x: 0.7, y: 0, w: 0.3, h: 0.3 })
+  const resized = resizeCrop({ x: 0.2, y: 0.2, w: 0.4, h: 0.4 }, 'nw', -0.5, 0.38)
+  assert.deepEqual(resized, { x: 0, y: 0.55, w: 0.6, h: 0.05 })
+  assert.deepEqual(clampCrop({ x: 0.9, y: 0.9, w: 0.4, h: 0.4 }), { x: 0.6, y: 0.6, w: 0.4, h: 0.4 })
+})
+test('settingsDiffer detects edits accurately', () => {
+  const base = { start: 1, end: 10, hookText: 'A', hookBanner: true, hookTemplate: 'editorial', captions: true, captionStyle: null, watermark: null, sourceWatermark: null, outro: null, facecam: false, facecamLayout: null }
+  assert.equal(settingsDiffer(base, { ...base }), false)
+  assert.equal(settingsDiffer(base, { ...base, end: 11 }), true)
 })
