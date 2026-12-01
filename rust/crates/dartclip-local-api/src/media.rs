@@ -14,6 +14,7 @@ use tokio_util::io::ReaderStream;
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
+        .route("/api/clips", get(list))
         .route("/api/clips/recent", get(recent))
         .route("/api/clips/{id}", axum::routing::delete(remove))
         .route("/api/clips/{id}/stream", get(stream))
@@ -61,6 +62,103 @@ pub(crate) fn remove_file(root: &Path, path: &str) -> ApiResult<()> {
     }
 }
 
+fn map_list_clip(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let mut clip = db::clip(row)?;
+    clip["job"] = json!({
+        "id": row.get::<_, String>("job_id")?,
+        "url": row.get::<_, String>("job_url")?,
+        "aspectRatio": row.get::<_, String>("aspect_ratio")?,
+    });
+    Ok(clip)
+}
+
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+async fn list(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> ApiResult<Json<Value>> {
+    let requested_page = query
+        .get("page")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let limit = query
+        .get("limit")
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|n| *n != 0)
+        .unwrap_or(24)
+        .clamp(1, 48);
+    let search = query
+        .get("search")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .map(|v| format!("%{}%", escape_like(&v.to_lowercase())));
+
+    let db = state.db();
+    let total: i64 = match &search {
+        Some(pattern) => db.query_row(
+            "SELECT COUNT(*) FROM clips c JOIN jobs j ON j.id=c.job_id WHERE j.status='done' AND (LOWER(c.title) LIKE ?1 ESCAPE '\\' OR LOWER(j.url) LIKE ?1 ESCAPE '\\')",
+            [pattern],
+            |row| row.get(0),
+        )?,
+        None => db.query_row(
+            "SELECT COUNT(*) FROM clips c JOIN jobs j ON j.id=c.job_id WHERE j.status='done'",
+            [],
+            |row| row.get(0),
+        )?,
+    };
+
+    let total_pages = ((total + limit - 1) / limit).max(1);
+    let page = requested_page.min(total_pages);
+    let offset = (page - 1) * limit;
+
+    let items: Vec<Value> = if total == 0 {
+        Vec::new()
+    } else {
+        match &search {
+            Some(pattern) => {
+                let mut stmt = db.prepare(
+                    "SELECT c.*, j.url AS job_url, j.aspect_ratio FROM clips c JOIN jobs j ON j.id=c.job_id WHERE j.status='done' AND (LOWER(c.title) LIKE ?1 ESCAPE '\\' OR LOWER(j.url) LIKE ?1 ESCAPE '\\') ORDER BY c.created_at DESC, c.rowid DESC LIMIT ?2 OFFSET ?3",
+                )?;
+                let rows = stmt
+                    .query_map(params![pattern, limit, offset], map_list_clip)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            }
+            None => {
+                let mut stmt = db.prepare(
+                    "SELECT c.*, j.url AS job_url, j.aspect_ratio FROM clips c JOIN jobs j ON j.id=c.job_id WHERE j.status='done' ORDER BY c.created_at DESC, c.rowid DESC LIMIT ?1 OFFSET ?2",
+                )?;
+                let rows = stmt
+                    .query_map(params![limit, offset], map_list_clip)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            }
+        }
+    };
+
+    Ok(Json(json!({
+        "items": items,
+        "total": total,
+        "page": page,
+        "limit": limit,
+        "totalPages": total_pages,
+    })))
+}
+
 async fn recent(
     State(state): State<AppState>,
     Query(query): Query<HashMap<String, String>>,
@@ -73,11 +171,7 @@ async fn recent(
         .clamp(1, 24);
     let db = state.db();
     let mut stmt = db.prepare("SELECT c.*, j.url AS job_url,j.aspect_ratio FROM clips c JOIN jobs j ON j.id=c.job_id WHERE j.status='done' ORDER BY c.created_at DESC,c.rowid DESC LIMIT ?")?;
-    let rows = stmt.query_map([limit], |row| {
-        let mut clip = db::clip(row)?;
-        clip["job"] = json!({"id":row.get::<_,String>("job_id")?,"url":row.get::<_,String>("job_url")?,"aspectRatio":row.get::<_,String>("aspect_ratio")?});
-        Ok(clip)
-    })?.collect::<rusqlite::Result<_>>()?;
+    let rows = stmt.query_map([limit], map_list_clip)?.collect::<rusqlite::Result<_>>()?;
     Ok(Json(rows))
 }
 

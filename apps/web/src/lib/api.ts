@@ -150,6 +150,13 @@ export interface BulkRefreshMetricsResponse {
 }
 export type Clip = { id: string; title: string; startSec: number; endSec: number; downloadedAt: string | null; deletedAt: string | null; caption?: string | null; hashtags?: string[]; platformCaptions?: PlatformCaptions | null; viralScore?: number | null; hookText?: string | null; publications?: ClipPublicationSummary[] }
 export type RecentClip = { id: string; title: string; startSec: number; endSec: number; createdAt: string; caption?: string | null; hashtags?: string[]; platformCaptions?: PlatformCaptions | null; viralScore?: number | null; hookText?: string | null; publications?: ClipPublicationSummary[]; job: { id: string; url: string; aspectRatio: AspectRatio } }
+export interface PaginatedClipsResponse {
+  items: RecentClip[]
+  total: number
+  page: number
+  limit: number
+  totalPages: number
+}
 export type JobSnapshot = SourceSettings & { id: string; url: string; mode: string; reframe: Reframe; captions: boolean; hookBanner?: boolean; normalizeAudio?: boolean; twoSpeakers: boolean; facecam: boolean; aspectRatio: AspectRatio; maxSourceSec: MaxSourceSec; clipCount?: number; targetDurationSec?: number; ranges?: { start: number; end: number; title?: string; reason?: string; hookText?: string; splitTimeline?: SplitScreenSegment[]; panelImages?: ThreePanelImages }[] | null; description: string | null; captionLanguage?: CaptionLanguage; transcriptSource?: TranscriptSource; captionStyle?: CaptionStyle | null; customHashtags?: string[]; watermark?: JobWatermarkValue; sourceWatermark?: SourceWatermarkConfig | null; outro?: JobOutro | null; status: JobStatus; stage: Job["stage"]; progress: number; message: string | null; error: string | null; pendingClipsCount?: number; clips: Clip[] }
 export type UserRole = "admin" | "member" | "demo"
 export type DemoContentType = "gaming" | "podcast" | "sport" | "comedy" | "education" | "other"
