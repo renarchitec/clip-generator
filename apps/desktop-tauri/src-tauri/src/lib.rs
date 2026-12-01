@@ -11,6 +11,7 @@ use tauri_plugin_updater::UpdaterExt;
 use tokio::sync::oneshot;
 
 struct LocalApiShutdown(Mutex<Option<oneshot::Sender<()>>>);
+struct DartClipDataDir(PathBuf);
 
 fn configure_path(bin_dir: &Path) -> Result<(), env::JoinPathsError> {
     let mut paths = vec![bin_dir.to_owned()];
@@ -58,11 +59,17 @@ fn init_script(base_url: &str, platform: &str, app_version: &str) -> String {
 pub fn run() {
     let mut config = LocalApiConfig::default();
     fs::create_dir_all(&config.data_dir).expect("failed to create DartClip's data directory");
-    let bin_dir = config
+    fs::create_dir_all(&config.clips_dir).expect("failed to create DartClip's clips directory");
+    config.data_dir = config
         .data_dir
         .canonicalize()
-        .expect("failed to resolve DartClip's data directory")
-        .join("bin");
+        .expect("failed to resolve DartClip's data directory");
+    config.clips_dir = config
+        .clips_dir
+        .canonicalize()
+        .expect("failed to resolve DartClip's clips directory");
+    let data_dir = config.data_dir.clone();
+    let bin_dir = config.data_dir.join("bin");
     fs::create_dir_all(&bin_dir).expect("failed to create DartClip's bin directory");
     // Set PATH before starting the Tauri runtime or any tool processes.
     configure_path(&bin_dir).expect("failed to configure PATH for DartClip's tools");
@@ -87,6 +94,7 @@ pub fn run() {
             let app_version = app.package_info().version.to_string();
             let script = init_script(&running.base_url, desktop_platform(), &app_version);
             app.manage(LocalApiShutdown(Mutex::new(Some(running.shutdown))));
+            app.manage(DartClipDataDir(data_dir));
 
             WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("DartClip")
@@ -209,9 +217,64 @@ fn resolve_path(path: &str) -> io::Result<PathBuf> {
     std::path::absolute(expand_home(path, home.as_deref())?)
 }
 
+fn path_outside_data_dir() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "Path must be inside DartClip's data directory",
+    )
+}
+
+fn normalize_path(path: &Path) -> io::Result<PathBuf> {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            std::path::Component::RootDir => normalized.push(component.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    return Err(path_outside_data_dir());
+                }
+            }
+            std::path::Component::Normal(segment) => normalized.push(segment),
+        }
+    }
+    Ok(normalized)
+}
+
+fn existing_data_path(path: &str, data_dir: &Path) -> io::Result<PathBuf> {
+    let root = data_dir.canonicalize()?;
+    let resolved = normalize_path(&resolve_path(path)?)?.canonicalize()?;
+    if !resolved.starts_with(&root) {
+        return Err(path_outside_data_dir());
+    }
+    Ok(resolved)
+}
+
+fn data_folder(path: &str, data_dir: &Path) -> io::Result<PathBuf> {
+    let root = data_dir.canonicalize()?;
+    let resolved = normalize_path(&resolve_path(path)?)?;
+    if !resolved.starts_with(&root) {
+        return Err(path_outside_data_dir());
+    }
+    let mut ancestor = resolved.as_path();
+    while !ancestor.exists() {
+        ancestor = ancestor.parent().ok_or_else(path_outside_data_dir)?;
+    }
+    if !ancestor.canonicalize()?.starts_with(&root) {
+        return Err(path_outside_data_dir());
+    }
+    fs::create_dir_all(&resolved)?;
+    let resolved = resolved.canonicalize()?;
+    if !resolved.starts_with(&root) || !resolved.is_dir() {
+        return Err(path_outside_data_dir());
+    }
+    Ok(resolved)
+}
+
 #[tauri::command]
-fn reveal_in_finder(path: String) -> NativeResult {
-    resolve_path(&path)
+fn reveal_in_finder(data_dir: tauri::State<'_, DartClipDataDir>, path: String) -> NativeResult {
+    existing_data_path(&path, &data_dir.0)
         .and_then(|resolved| {
             fs::metadata(&resolved)?;
             #[cfg(target_os = "macos")]
@@ -229,10 +292,9 @@ fn reveal_in_finder(path: String) -> NativeResult {
 }
 
 #[tauri::command]
-fn open_folder(path: String) -> NativeResult {
-    resolve_path(&path)
+fn open_folder(data_dir: tauri::State<'_, DartClipDataDir>, path: String) -> NativeResult {
+    data_folder(&path, &data_dir.0)
         .and_then(|resolved| {
-            fs::create_dir_all(&resolved)?;
             #[cfg(target_os = "macos")]
             let opener = "open";
             #[cfg(target_os = "windows")]
@@ -300,6 +362,47 @@ mod tests {
         );
         assert!(expand_home("~/clips", None).is_err());
         assert!(expand_home("", Some(home)).is_err());
+    }
+
+    #[test]
+    fn confines_native_paths_to_the_data_directory() {
+        let temp = env::temp_dir().join(format!(
+            "dartclip-shell-path-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data = temp.join("DartClip");
+        let outside = temp.join("outside");
+        fs::create_dir_all(data.join("clips")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let data = data.canonicalize().unwrap();
+        let outside = outside.canonicalize().unwrap();
+
+        assert_eq!(
+            existing_data_path(data.join("clips").to_str().unwrap(), &data).unwrap(),
+            data.join("clips")
+        );
+        assert!(existing_data_path(outside.to_str().unwrap(), &data).is_err());
+
+        let nested = data.join("exports/new");
+        assert_eq!(
+            data_folder(nested.to_str().unwrap(), &data).unwrap(),
+            nested
+        );
+        let rejected = outside.join("new");
+        assert!(data_folder(rejected.to_str().unwrap(), &data).is_err());
+        assert!(!rejected.exists());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, data.join("escape")).unwrap();
+            assert!(existing_data_path(data.join("escape").to_str().unwrap(), &data).is_err());
+            assert!(data_folder(data.join("escape/new").to_str().unwrap(), &data).is_err());
+            assert!(!outside.join("new").exists());
+        }
+        fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]

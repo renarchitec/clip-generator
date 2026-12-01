@@ -774,11 +774,21 @@ async fn retry(
     }
     // Re-resolve stored sources so ownership/paths are rechecked against the current library.
     resolve_job_sources(&state, &mut raw).await?;
-    let job = build_job(raw.clone(), &id(), &raw["watermark"], &raw["outro"])?;
     let db = state.db();
+    let missing_asset = |name: &str, error| match error {
+        ApiError(StatusCode::NOT_FOUND, _) => {
+            ApiError::bad(format!("The saved {name} is no longer available"))
+        }
+        error => error,
+    };
+    let watermark = assets::resolve_watermarks(&db, &raw["watermark"])
+        .map_err(|error| missing_asset("watermark", error))?;
+    let outro =
+        assets::resolve_outro(&db, &raw["outro"]).map_err(|error| missing_asset("outro", error))?;
+    let job = build_job(raw, &id(), &watermark, &outro)?;
     Ok((
         StatusCode::CREATED,
-        Json(enqueue(&state, &db, job, &raw["watermark"], &raw["outro"])?),
+        Json(enqueue(&state, &db, job, &watermark, &outro)?),
     ))
 }
 
