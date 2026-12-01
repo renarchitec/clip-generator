@@ -2,6 +2,7 @@
 mod assets;
 mod db;
 mod editor;
+pub mod editor_source;
 mod jobs;
 mod media;
 mod media_assets;
@@ -81,6 +82,8 @@ struct Inner {
     previews: RwLock<HashMap<String, tasks::Task>>,
     frames: RwLock<HashMap<String, tasks::Task>>,
     editor_renders: RwLock<editor::RenderStore>,
+    editor_source: tokio::sync::RwLock<editor_source::Store>,
+    editor_source_slots: Arc<Semaphore>,
     job_cancel_tokens: RwLock<HashMap<String, CancellationToken>>,
     job_events_tx: RwLock<HashMap<String, broadcast::Sender<Value>>>,
     queue: mpsc::UnboundedSender<JobData>,
@@ -107,6 +110,8 @@ impl AppState {
             previews: Default::default(),
             frames: Default::default(),
             editor_renders: Default::default(),
+            editor_source: Default::default(),
+            editor_source_slots: Arc::new(Semaphore::new(2)),
             job_cancel_tokens: Default::default(),
             job_events_tx: Default::default(),
             queue,

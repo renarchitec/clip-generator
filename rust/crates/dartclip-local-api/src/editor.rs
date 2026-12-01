@@ -1,5 +1,8 @@
 use super::*;
-use axum::{extract::Path as Param, http::HeaderMap};
+use axum::{
+    extract::{Path as Param, Query},
+    http::HeaderMap,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::time::{Duration, Instant};
 
@@ -181,6 +184,19 @@ pub(crate) fn routes() -> Router<AppState> {
             get(render_status),
         )
         .route("/api/clips/{id}/editor/source", get(source))
+        .route("/api/clips/{id}/editor/source/retry", post(retry_source))
+        .route(
+            "/api/clips/{id}/editor/source/{fingerprint}",
+            get(source_fingerprint),
+        )
+}
+
+#[derive(serde::Deserialize)]
+struct SourceRangeQuery {
+    #[serde(rename = "sourceStart")]
+    source_start: Option<String>,
+    #[serde(rename = "sourceEnd")]
+    source_end: Option<String>,
 }
 
 const KEYS: &[&str] = &[
@@ -325,12 +341,21 @@ async fn render_status(
         .ok_or_else(ApiError::missing)
 }
 
-async fn view(State(state): State<AppState>, Param(id): Param<String>) -> ApiResult<Json<Value>> {
-    let (ctx, source) = {
+async fn view(
+    State(state): State<AppState>,
+    Param(id): Param<String>,
+    Query(query): Query<SourceRangeQuery>,
+) -> ApiResult<Json<Value>> {
+    let range_query = editor_source::parse_range_query(query.source_start.as_deref(), query.source_end.as_deref())?;
+    let (ctx, local_path) = {
         let db = state.db();
         let ctx = load(&db, &id)?;
-        let source = local_source(&state, &db, &ctx.job["primarySource"])?;
-        (ctx, source)
+        let local_path = local_source(&state, &db, &ctx.job["primarySource"])?;
+        (ctx, local_path)
+    };
+    let (start, end) = match range_query {
+        Some((start, end)) => (start, end),
+        None => editor_source::resolve_prep_range(&ctx.settings, None, None)?,
     };
     let active_render = state
         .0
@@ -338,12 +363,94 @@ async fn view(State(state): State<AppState>, Param(id): Param<String>) -> ApiRes
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .active_render(&id);
-    Ok(Json(json!({
+    let primary = &ctx.job["primarySource"];
+    let mut body = json!({
         "clip": ctx.clip,
         "settings": ctx.settings,
-        "sourceUrl": source.map(|_| format!("/api/clips/{id}/editor/source")),
         "activeRender": active_render,
-    })))
+    });
+    if let Some(_) = local_path {
+        body["sourceUrl"] = json!(format!("/api/clips/{id}/editor/source"));
+        body["sourceTimelineOffset"] = json!(0);
+    } else if editor_source::needs_prepared_primary(primary) {
+        let url = ctx.job["url"].as_str().unwrap_or_default();
+        let mut store = state.0.editor_source.write().await;
+        let resolved = store.resolve_for_get(&state, &id, url, start, end).await;
+        if let Some(source_url) = resolved.source_url {
+            body["sourceUrl"] = json!(source_url);
+        } else {
+            body["sourceUrl"] = Value::Null;
+        }
+        if let Some(offset) = resolved.source_timeline_offset {
+            body["sourceTimelineOffset"] = json!(offset);
+        }
+        if let Some(prep) = resolved.source_prep {
+            body["sourcePrep"] = prep;
+        }
+    } else {
+        body["sourceUrl"] = Value::Null;
+        body["sourcePrep"] = json!({
+            "status":"unavailable",
+            "rangeKey": editor_source::format_range_key(start, end),
+        });
+        body["sourceTimelineOffset"] = json!(start);
+    }
+    Ok(Json(body))
+}
+
+async fn source_fingerprint(
+    State(state): State<AppState>,
+    Param((id, fingerprint)): Param<(String, String)>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let rel = state
+        .0
+        .editor_source
+        .read()
+        .await
+        .stream_relative(&state.0.config.clips_dir, &id, &fingerprint)?;
+    media::serve(
+        &state.0.config.clips_dir,
+        &rel,
+        "video/mp4",
+        &headers,
+        None,
+    )
+    .await
+}
+
+async fn retry_source(
+    State(state): State<AppState>,
+    Param(id): Param<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let (start, end) = editor_source::parse_range_body(&body)?;
+    let url = {
+        let db = state.db();
+        load(&db, &id)?.job["url"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let prep = {
+        let mut store = state.0.editor_source.write().await;
+        store.retry_prepare(&state, &id, &url, start, end).await
+    };
+    let editor = view(
+        State(state.clone()),
+        Param(id.clone()),
+        Query(SourceRangeQuery {
+            source_start: Some(start.to_string()),
+            source_end: Some(end.to_string()),
+        }),
+    )
+    .await?;
+    if editor.0.get("sourceUrl").is_some_and(|u| !u.is_null())
+        && prep["status"] == "ready"
+    {
+        return Ok((StatusCode::OK, Json(prep)));
+    }
+    Ok((StatusCode::ACCEPTED, Json(prep)))
 }
 
 async fn source(

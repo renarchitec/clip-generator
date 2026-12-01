@@ -9,6 +9,15 @@ use tempfile::TempDir;
 
 const SOURCE: &str = "https://www.youtube.com/watch?v=12345678901";
 
+fn editor_without_source(mut value: Value) -> Value {
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("sourcePrep");
+        obj.remove("sourceUrl");
+        obj.remove("sourceTimelineOffset");
+    }
+    value
+}
+
 struct Server {
     running: RunningLocalApi,
     client: Client,
@@ -860,7 +869,10 @@ printf 'finished clip bytes' > "$last"
     assert_eq!(copy["status"], "done");
     let copy_id = copy["clipId"].as_str().unwrap();
     assert_ne!(copy_id, clip);
-    assert_eq!(ok(api.get(&editor)).await, initial);
+    assert_eq!(
+        editor_without_source(ok(api.get(&editor)).await),
+        editor_without_source(initial)
+    );
     assert_eq!(
         ok(api.get(&format!("/clips/{copy_id}/editor"))).await["settings"],
         settings
@@ -973,7 +985,10 @@ printf 'finished clip bytes' > "$last"
         ok(api.get("/clips/editor/renders/active")).await,
         json!({"clipIds": []})
     );
-    assert_eq!(ok(api.get(&editor)).await, previous);
+    assert_eq!(
+        editor_without_source(ok(api.get(&editor)).await),
+        editor_without_source(previous)
+    );
     assert_eq!(
         response(api.get(&format!("/clips/{clip}/stream")), StatusCode::OK)
             .await
@@ -982,7 +997,41 @@ printf 'finished clip bytes' > "$last"
             .unwrap(),
         "finished clip bytes"
     );
+    let job_url = ok(api.get(&format!("/jobs/{id}"))).await["url"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fp = dartclip_local_api::editor_source::source_fingerprint(&job_url, 1.0, 5.0);
     let root = dir.path().join("clips");
+    std::fs::create_dir_all(root.join(".editor-source/cache").join(&fp)).unwrap();
+    std::fs::write(
+        root.join(".editor-source/cache")
+            .join(&fp)
+            .join("source.mp4"),
+        b"\x00\x00\x00\x14ftypisom\x00\x00\x00\x00isomfixture",
+    )
+    .unwrap();
+    let primed = ok(
+        api.get(&format!(
+            "/clips/{clip}/editor?sourceStart=1&sourceEnd=5"
+        )),
+    )
+    .await;
+    assert_eq!(primed["sourcePrep"]["status"], "ready");
+    assert_eq!(primed["sourcePrep"]["rangeKey"], "1:5");
+    assert!(primed["sourceUrl"]
+        .as_str()
+        .is_some_and(|u| u.contains(&fp)));
+    let cached = primed["sourceUrl"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("/api")
+        .unwrap();
+    response(
+        api.get(cached).header("range", "bytes=0-7"),
+        StatusCode::PARTIAL_CONTENT,
+    )
+    .await;
     std::fs::create_dir_all(root.join("media")).unwrap();
     std::fs::write(root.join("media/fixture.webm"), b"source bytes").unwrap();
     let conn = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
