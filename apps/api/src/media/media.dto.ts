@@ -5,7 +5,7 @@ import {
 } from 'class-validator';
 import {
   MEDIA_SOURCE_KINDS, MEDIA_TYPES, MEDIA_UPLOAD_MAX_DURATION_SEC, SPLIT_MATCH_MODES, SPLIT_PANEL_FITS,
-  SPLIT_SCREEN_MAX_CLIPS, SPLIT_SCREEN_RATIOS, SPLIT_THREE_PANEL_MAX_SIDE_PCT, SPLIT_THREE_PANEL_MIN_SIDE_PCT,
+  SPLIT_PANEL_PAN_LIMIT, SPLIT_PANEL_ZOOM_MAX, SPLIT_PANEL_ZOOM_MIN, SPLIT_SCREEN_MAX_CLIPS, SPLIT_SCREEN_RATIOS, SPLIT_THREE_PANEL_MAX_SIDE_PCT, SPLIT_THREE_PANEL_MIN_SIDE_PCT,
   SPLIT_TWO_PANEL_MAX_PCT,
 } from '@clipper/shared';
 import type {
@@ -215,6 +215,42 @@ export class SplitScreenDto {
   @IsOptional()
   @IsIn(SPLIT_PANEL_FITS)
   bottomFit?: SplitPanelFit;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(SPLIT_PANEL_ZOOM_MIN)
+  @Max(SPLIT_PANEL_ZOOM_MAX)
+  topZoom?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(-SPLIT_PANEL_PAN_LIMIT)
+  @Max(SPLIT_PANEL_PAN_LIMIT)
+  topPanX?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(-SPLIT_PANEL_PAN_LIMIT)
+  @Max(SPLIT_PANEL_PAN_LIMIT)
+  topPanY?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(SPLIT_PANEL_ZOOM_MIN)
+  @Max(SPLIT_PANEL_ZOOM_MAX)
+  bottomZoom?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(-SPLIT_PANEL_PAN_LIMIT)
+  @Max(SPLIT_PANEL_PAN_LIMIT)
+  bottomPanX?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(-SPLIT_PANEL_PAN_LIMIT)
+  @Max(SPLIT_PANEL_PAN_LIMIT)
+  bottomPanY?: number;
 
   @ValidateIf((config: SplitScreenDto) => config.enabled)
   @IsNumber()

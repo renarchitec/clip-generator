@@ -278,7 +278,16 @@ Semua endpoint berawalan `/api`. Sesi diautentikasi lewat cookie `clipper_sessio
 
 ## 13. Layout Tiga Panel
 
-Layout tiga panel adalah opsi tambahan pada mode potret 9:16: video utama berada di tengah, dengan gambar atas dan gambar bawah yang diunggah terpisah. Tiap panel gambar mengisi 25% tinggi kanvas dengan crop tengah, sementara video utama mengisi 50% di antaranya. Gradasi gelap memudar ke dalam pada tepi atas dan bawah video utama, terlihat sama di pratinjau dan video hasil ekspor. Audio yang dipakai hanya audio video utama; layout split screen lama tetap tidak berubah bila opsi ini tidak dipilih.
+Layout tiga panel adalah opsi tambahan pada mode potret 9:16: video utama berada di tengah, dengan gambar atas dan gambar bawah (banner) yang diunggah terpisah. Porsi default 25/50/25; tinggi banner atas dan bawah masing-masing bisa diatur 10–60% (video utama minimal 20%) lewat slider atau dengan menyeret garis batas di pratinjau. Tiap panel punya mode isi sendiri: **Fill (crop)** atau **Fit + blur**.
+
+Di atas mode isi tersebut, tiap banner punya kontrol zoom (1–3×) serta posisi horizontal dan vertikal, terpisah untuk banner atas dan bawah:
+
+- **Pratinjau:** seret gambar banner untuk menggeser (desktop/mouse; di layar sentuh aktifkan tombol **Geser gambar** pada banner lalu seret — geseran tanpa mode itu tidak menangkap scroll halaman), Ctrl/⌘ + scroll atau pinch trackpad untuk zoom hanya saat kursor berada di atas banner (scroll biasa tetap menggulir halaman), tombol −/+ pada chip banner, dan tombol reset yang muncul saat zoom/posisi tidak default. Klik tanpa seret tetap membuka pemilih gambar. Saat banner fokus, tombol panah menggeser (Shift untuk langkah besar), plus/minus mengubah zoom, dan 0 mereset.
+- **Panel pengaturan:** slider Zoom, Horizontal, dan Vertikal per banner, plus tombol Reset.
+- **Perilaku:** pada Fill, geseran dibatasi pada bagian gambar yang terpotong sehingga tidak pernah muncul area kosong (pada zoom 1 hanya sumbu yang terpotong yang bisa digeser). Pada Fit + blur, gambar tajam bergeser dan membesar di atas latar blur yang tetap.
+- **Default:** zoom 1 dan posisi tengah, sehingga job dan template lama dirender persis seperti sebelumnya. Nilai ini ikut tersimpan di template ruang kerja.
+
+Pratinjau tata letak memakai geometri yang sama dengan renderer, sehingga posisi banner di pratinjau sama dengan frame pratinjau dan video hasil ekspor. Gradasi gelap memudar ke dalam pada tepi atas dan bawah video utama, terlihat sama di pratinjau dan video hasil ekspor. Audio yang dipakai hanya audio video utama; layout split screen lama tetap tidak berubah bila opsi ini tidak dipilih.
 
 ## 14. Masukan & Ulasan Pengguna (Web Feedback)
 
