@@ -335,6 +335,8 @@ export function applyThreePanelPcts(
   return { ...config, topPct, bottomPct }
 }
 
+import { apiUrl } from "./desktop.ts"
+
 export const defaultSplit: SplitScreenConfig = {
   enabled: false,
   ratio: "50:50",
@@ -347,9 +349,9 @@ export const defaultSplit: SplitScreenConfig = {
 }
 export function sourceVideo(s?: PrimaryMediaSource | null) {
   return s?.kind === "upload" && s.mediaId
-    ? `/api/media/${encodeURIComponent(s.mediaId)}/file`
+    ? apiUrl(`/media/${encodeURIComponent(s.mediaId)}/file`)
     : s?.kind === "clip" && s.clipId
-      ? `/api/clips/${encodeURIComponent(s.clipId)}/stream`
+      ? apiUrl(`/clips/${encodeURIComponent(s.clipId)}/stream`)
       : undefined
 }
 export function clipColor(id: string) {

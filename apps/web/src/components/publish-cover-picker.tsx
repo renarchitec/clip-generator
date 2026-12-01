@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Slider } from "@/components/ui/slider"
 import { Switch } from "@/components/ui/switch"
+import { apiUrl } from "@/lib/desktop"
 import { useT } from "@/lib/i18n"
 import { cn } from "@/lib/utils"
 
@@ -257,7 +258,7 @@ export function PublishCoverPicker({
             <div className="relative mx-auto aspect-[9/16] w-[92px] shrink-0 overflow-hidden rounded-lg border border-border bg-black shadow-xs sm:mx-0 sm:w-[88px]">
               <video
                 ref={videoRef}
-                src={`/api/clips/${clipId}/stream`}
+                src={apiUrl(`/clips/${encodeURIComponent(clipId)}/stream`)}
                 preload="metadata"
                 muted
                 playsInline

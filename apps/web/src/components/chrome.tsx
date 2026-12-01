@@ -4,6 +4,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowUpRight, Coffee, Film, Globe, Library, ListVideo, LogOut, MessageSquare, PanelLeftClose, PanelLeftOpen, Settings, Shield } from "lucide-react"
 import { api, trackUserEvent, type MeResponse, type User } from "@/lib/api"
 import { DESKTOP_DOWNLOAD_URL, WorkspaceUserContext } from "@/lib/demo-context"
+import { isDesktopBuild } from "@/lib/desktop"
+import { useRuntime } from "@/lib/use-runtime"
 import { EditorRenderPoller } from "@/hooks/use-editor-renders"
 import { useLanguage, useT } from "@/lib/i18n"
 import { useSidebarState } from "@/lib/sidebar"
@@ -50,12 +52,13 @@ export function Preferences() {
 
 function AccountMenu({ user }: { user: User }) {
   const t = useT()
+  const { publishEnabled } = useRuntime()
   const navigate = useNavigate()
   const client = useQueryClient()
   const name = user.name || user.email
   const initials = name.split(/[\s@._-]+/).filter(Boolean).slice(0, 2).map((part) => part[0]?.toUpperCase()).join("") || "U"
   const signOut = async () => { await api("/auth/logout", { method: "POST" }).catch(() => {}); client.clear(); await navigate({ to: "/login" }) }
-  return <DropdownMenu><DropdownMenuTrigger aria-label={`${t.accountMenu}: ${name}`} title={name} className="inline-flex size-10 items-center justify-center rounded-xl md:size-9 transition-colors hover:bg-sidebar-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{user.avatarUrl ? <img src={user.avatarUrl} alt="" referrerPolicy="no-referrer" className="size-7 rounded-full object-cover ring-1 ring-border"/> : <span className="grid size-7 place-items-center rounded-full bg-accent/15 font-display text-xs font-semibold tracking-wide text-accent">{initials}</span>}<span className="sr-only">{t.accountMenu}</span></DropdownMenuTrigger><DropdownMenuContent align="end" className="w-[min(16rem,calc(100vw-1.5rem))]"><DropdownMenuLabel className="px-2 py-2"><span className="flex items-center gap-3">{user.avatarUrl ? <img src={user.avatarUrl} alt="" referrerPolicy="no-referrer" className="size-9 shrink-0 rounded-lg object-cover ring-1 ring-border"/> : <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-accent/10 font-display text-sm font-semibold text-accent">{initials}</span>}<span className="min-w-0"><span className="block truncate text-sm font-medium text-foreground">{user.name || t.account}</span><span className="mt-0.5 block truncate text-xs font-normal text-muted-foreground">{user.email}</span></span></span></DropdownMenuLabel><DropdownMenuSeparator/>{user.role === "admin" && <DropdownMenuItem asChild className="min-h-10"><Link to="/admin"><Shield className="size-4"/>{t.admin}</Link></DropdownMenuItem>}<DropdownMenuItem asChild className="min-h-10"><Link to="/settings"><Settings className="size-4"/>{t.settings}</Link></DropdownMenuItem><DropdownMenuItem onSelect={() => void signOut()} className="min-h-10 text-destructive focus:bg-destructive/10 focus:text-destructive"><LogOut className="size-4"/>{t.signOut}</DropdownMenuItem></DropdownMenuContent></DropdownMenu>
+  return <DropdownMenu><DropdownMenuTrigger aria-label={`${t.accountMenu}: ${name}`} title={name} className="inline-flex size-10 items-center justify-center rounded-xl md:size-9 transition-colors hover:bg-sidebar-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{user.avatarUrl ? <img src={user.avatarUrl} alt="" referrerPolicy="no-referrer" className="size-7 rounded-full object-cover ring-1 ring-border"/> : <span className="grid size-7 place-items-center rounded-full bg-accent/15 font-display text-xs font-semibold tracking-wide text-accent">{initials}</span>}<span className="sr-only">{t.accountMenu}</span></DropdownMenuTrigger><DropdownMenuContent align="end" className="w-[min(16rem,calc(100vw-1.5rem))]"><DropdownMenuLabel className="px-2 py-2"><span className="flex items-center gap-3">{user.avatarUrl ? <img src={user.avatarUrl} alt="" referrerPolicy="no-referrer" className="size-9 shrink-0 rounded-lg object-cover ring-1 ring-border"/> : <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-accent/10 font-display text-sm font-semibold text-accent">{initials}</span>}<span className="min-w-0"><span className="block truncate text-sm font-medium text-foreground">{user.name || t.account}</span><span className="mt-0.5 block truncate text-xs font-normal text-muted-foreground">{user.email}</span></span></span></DropdownMenuLabel><DropdownMenuSeparator/>{!isDesktopBuild() && user.role === "admin" && <DropdownMenuItem asChild className="min-h-10"><Link to="/admin"><Shield className="size-4"/>{t.admin}</Link></DropdownMenuItem>}<DropdownMenuItem asChild className="min-h-10"><Link to="/settings"><Settings className="size-4"/>{t.settings}</Link></DropdownMenuItem>{publishEnabled && <DropdownMenuItem onSelect={() => void signOut()} className="min-h-10 text-destructive focus:bg-destructive/10 focus:text-destructive"><LogOut className="size-4"/>{t.signOut}</DropdownMenuItem>}</DropdownMenuContent></DropdownMenu>
 }
 
 export function Topbar({
@@ -67,7 +70,8 @@ export function Topbar({
 }) {
   const t = useT()
   const pathname = useRouterState({ select: (state) => state.location.pathname })
-  const isAdmin = user?.role === "admin"
+  const desktop = isDesktopBuild()
+  const isAdmin = !desktop && user?.role === "admin"
   const isClipEditor = pathname.startsWith("/clips/") && pathname.endsWith("/edit")
   const pageTitle = pathname === "/jobs/" || pathname === "/jobs" ? t.jobs : pathname.startsWith("/jobs/") ? t.jobDetails : isClipEditor ? t.clipEditorTitle : pathname === "/clips" ? t.clips : pathname === "/settings" ? t.settings : pathname === "/admin" ? t.admin : t.dashboard
   return <div className="sticky top-0 z-20 bg-gradient-to-b from-background via-background/85 to-transparent px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-1 md:pl-0 md:pr-3">
@@ -81,7 +85,7 @@ export function Topbar({
           <h1 className="hidden truncate font-display text-sm font-medium tracking-[-.01em] text-foreground md:block">{pageTitle}</h1>
         </div>
         <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
-          <a
+          {!desktop && <a
             href="https://saweria.co/rizkyalfnsyh"
             target="_blank"
             rel="noopener noreferrer"
@@ -91,7 +95,7 @@ export function Topbar({
           >
             <Coffee className="size-[17px] shrink-0" aria-hidden="true" />
             <span className="hidden text-xs font-medium sm:inline">{t.supportClipLink}</span>
-          </a>
+          </a>}
           {user && onOpenFeedback && (
             <button
               type="button"
@@ -118,6 +122,7 @@ export function Topbar({
 
 export function WorkspaceShell({ children, user }: { children: React.ReactNode; user: User }) {
   const t = useT()
+  const desktop = isDesktopBuild()
   const client = useQueryClient()
   const [feedbackOpen, setFeedbackOpen] = useState(false)
   const { minimized: sidebarMinimized, setMinimized: setSidebarState, toggle: toggleSidebar } = useSidebarState()
@@ -126,19 +131,20 @@ export function WorkspaceShell({ children, user }: { children: React.ReactNode; 
     queryKey: ["auth", "me"],
     queryFn: () => api<MeResponse>("/auth/me"),
     staleTime: 30_000,
+    enabled: !desktop,
   })
   const resolvedUser = meQuery.data?.user ?? user
-  const isDemo = resolvedUser.role === "demo"
-  const isAdmin = resolvedUser.role === "admin"
-  const quota = meQuery.data?.demoQuota ?? null
+  const isDemo = !desktop && resolvedUser.role === "demo"
+  const isAdmin = !desktop && resolvedUser.role === "admin"
+  const quota = desktop ? null : (meQuery.data?.demoQuota ?? null)
 
   const contextValue = useMemo(() => ({
     user: resolvedUser,
     isDemo,
     isAdmin,
     quota,
-    refreshQuota: () => { void client.invalidateQueries({ queryKey: ["auth", "me"] }) },
-  }), [resolvedUser, isDemo, isAdmin, quota, client])
+    refreshQuota: () => { if (!desktop) void client.invalidateQueries({ queryKey: ["auth", "me"] }) },
+  }), [resolvedUser, isDemo, isAdmin, quota, client, desktop])
 
   const renderDesktopNavItem = (
     to: "/" | "/jobs" | "/clips" | "/admin",
@@ -239,21 +245,23 @@ export function WorkspaceShell({ children, user }: { children: React.ReactNode; 
         <div className={`mt-auto border-t border-sidebar-border pt-2.5 ${sidebarMinimized ? "flex flex-col items-center gap-1.5" : "space-y-1"}`}>
           {sidebarMinimized ? (
             <>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    onClick={() => setFeedbackOpen(true)}
-                    aria-label={t.feedback}
-                    className="size-10 rounded-xl text-sidebar-foreground/75 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
-                  >
-                    <MessageSquare className="size-4" aria-hidden="true" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="right" sideOffset={8}>{t.feedback}</TooltipContent>
-              </Tooltip>
+              {!desktop && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      onClick={() => setFeedbackOpen(true)}
+                      aria-label={t.feedback}
+                      className="size-10 rounded-xl text-sidebar-foreground/75 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+                    >
+                      <MessageSquare className="size-4" aria-hidden="true" />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="right" sideOffset={8}>{t.feedback}</TooltipContent>
+                </Tooltip>
+              )}
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
@@ -271,7 +279,7 @@ export function WorkspaceShell({ children, user }: { children: React.ReactNode; 
                 <TooltipContent side="right" sideOffset={8}>{t.expandSidebar}</TooltipContent>
               </Tooltip>
             </>
-          ) : (
+          ) : !desktop ? (
             <button
               type="button"
               onClick={() => setFeedbackOpen(true)}
@@ -280,7 +288,7 @@ export function WorkspaceShell({ children, user }: { children: React.ReactNode; 
               <MessageSquare className="size-4 shrink-0" aria-hidden="true" />
               <span className="truncate">{t.feedback}</span>
             </button>
-          )}
+          ) : null}
         </div>
       </aside>
       <div
@@ -290,9 +298,9 @@ export function WorkspaceShell({ children, user }: { children: React.ReactNode; 
       >
         <Topbar
           user={resolvedUser}
-          onOpenFeedback={() => setFeedbackOpen(true)}
+          onOpenFeedback={desktop ? undefined : () => setFeedbackOpen(true)}
         />
-        {isDemo && (
+        {!desktop && isDemo && (
           <div role="status" className="mx-3 mt-2 rounded-xl border border-accent/25 bg-accent/10 px-4 py-2 text-xs md:ml-0 md:mr-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2 text-foreground">
@@ -324,27 +332,36 @@ export function WorkspaceShell({ children, user }: { children: React.ReactNode; 
             </div>
           </div>
         )}
-        <main id="main-content" className="mx-auto w-full max-w-none flex-1 px-3 pt-2 pb-[max(1rem,env(safe-area-inset-bottom))] sm:pb-[max(1.5rem,env(safe-area-inset-bottom))] md:pl-0 md:pr-3">
-          <a href="#main-content" className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-md focus:bg-card focus:px-4 focus:py-3 focus:text-foreground focus:ring-2 focus:ring-ring">{t.skipToContent}</a>
+        <main id="main-content" tabIndex={-1} className="mx-auto w-full max-w-none flex-1 px-3 pt-2 pb-[max(1rem,env(safe-area-inset-bottom))] sm:pb-[max(1.5rem,env(safe-area-inset-bottom))] md:pl-0 md:pr-3">
+          <a href="#main-content" onClick={(event) => {
+            if (!isDesktopBuild()) return
+            // The desktop URL fragment belongs to the router, not the skip link.
+            event.preventDefault()
+            document.getElementById("main-content")?.focus()
+          }} className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-md focus:bg-card focus:px-4 focus:py-3 focus:text-foreground focus:ring-2 focus:ring-ring">{t.skipToContent}</a>
           {children}
           <footer className="mt-8 flex flex-col items-center justify-between gap-2 border-t border-border pt-5 text-xs text-muted-foreground sm:flex-row">
             <div className="flex items-center gap-3">
               <span>© DartClip</span>
-              <span aria-hidden="true">·</span>
-              <button
-                type="button"
-                onClick={() => setFeedbackOpen(true)}
-                className="inline-flex min-h-9 items-center gap-1.5 text-muted-foreground underline-offset-4 transition-colors hover:text-foreground hover:underline sm:min-h-0"
-              >
-                <MessageSquare className="size-3.5" aria-hidden="true" />
-                {t.feedbackFooterLink}
-              </button>
+              {!desktop && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    onClick={() => setFeedbackOpen(true)}
+                    className="inline-flex min-h-9 items-center gap-1.5 text-muted-foreground underline-offset-4 transition-colors hover:text-foreground hover:underline sm:min-h-0"
+                  >
+                    <MessageSquare className="size-3.5" aria-hidden="true" />
+                    {t.feedbackFooterLink}
+                  </button>
+                </>
+              )}
             </div>
             <span>{t.appDesc}</span>
           </footer>
         </main>
       </div>
     </div>
-    <FeedbackDialog open={feedbackOpen} onOpenChange={setFeedbackOpen} />
+    {!desktop && <FeedbackDialog open={feedbackOpen} onOpenChange={setFeedbackOpen} />}
   </WorkspaceUserContext.Provider>
 }

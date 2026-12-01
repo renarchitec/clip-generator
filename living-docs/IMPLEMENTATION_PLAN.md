@@ -15,6 +15,7 @@ Platform dibangun dalam monorepo yang memisahkan aplikasi API, web front-end, pa
 | Web | TanStack Start + TanStack Query + shadcn/ui + Tailwind v4 | SSR + SPA type-safe, styling atomic responsif, caching query, i18n (EN/ID), serta dark/light theme |
 | Web Server | srvx production server | Server runtime produksi performan untuk TanStack Start SSR |
 | Worker | Rust (`dartclip-worker`) + bridge Node.js BullMQ | Menjalankan job render, preview, frame, caption, dan brief; Split Screen dan media lokal memerlukan worker Rust |
+| Desktop | Tauri 2 + `dartclip-local-api` + SQLite | Menyematkan build SPA yang sama, membuka API Rust hanya di loopback, dan menjalankan pipeline tanpa NestJS/Redis |
 | Antrean | Redis di Dokploy | Broker BullMQ (`clip-jobs`, `previews`, `clip-frames`, `captions`, `publish`), sinyal pembatalan, dan heartbeat LLM |
 | Database | PostgreSQL di Dokploy | Penyimpanan relasional pengguna, sesi, metadata job, klip, dan unggahan |
 | Penyimpanan | Bind mount host `/srv/storage/clips` → `/data/clips` | Disk tambahan VPS, di-mount bersama ke API dan worker pada direktori yang sama |
@@ -49,10 +50,12 @@ clipper/
 │        ├─ routes/           # login, register, dashboard (/), job index (/jobs/), job detail (/jobs/$jobId), clips (/clips), settings (/settings: akun sosial terhubung), reverse proxy (/api/$)
 │        ├─ components/       # UI components (shadcn/ui), login-form, llm-status, chrome
 │        └─ lib/              # auth helper, i18n (EN/ID), theme (dark/light/system), api client, formatting helpers
+│  └─ desktop-tauri/          # Shell Tauri 2, bridge native, bundling, updater
 ├─ packages/shared/src/index.ts # Kontrak TypeScript API, Web, dan payload worker
 ├─ rust/crates/
 │  ├─ dartclip-core/src/      # models.rs, pipeline.rs, split_screen.rs, llm.rs, stt.rs, subtitles.rs
 │  ├─ dartclip-face/          # deteksi wajah (YuNet)
+│  ├─ dartclip-local-api/     # API loopback desktop, SQLite, media/template/job/editor routes
 │  └─ dartclip-worker/        # CLI pemrosesan, input JSON / output JSONL
 ├─ worker-rust/               # Dockerfile dan bridge.mjs (BullMQ → CLI Rust)
 ├─ worker/                    # Worker Python; tidak mengimplementasikan Split Screen/media lokal
@@ -108,6 +111,28 @@ Database dikelola melalui Prisma ORM dengan PostgreSQL. Migrasi dijalankan secar
 `apps/api/src/media/` memakai Multer `diskStorage` di `CLIPS_DIR/.tmp-uploads`. `ffprobe` (dari paket `ffmpeg` di `apps/api/Dockerfile`) memvalidasi kontainer MP4/MOV/WebM, stream video, dimensi, dan durasi. Batasnya 100 MiB (104.857.600 byte), 3.600 detik/file, dan 50 aset/pengguna; cek kuota akhir diserialkan dengan lock baris pengguna. File valid dipindah ke `CLIPS_DIR/media/<userId>/<id>.<ext>`.
 
 `POST /api/jobs`, `POST /api/previews`, dan `POST /api/frames` memakai `MediaResolverService` untuk memvalidasi URL HTTP(S) YouTube/TikTok/Instagram dan memastikan aset/klip milik pengguna sesi aktif (klip harus belum dihapus; tidak ditemukan/bukan milik pengguna → 404). API mengisi path dari database sebelum mengantrekan job; klien tidak menentukan path disk. Retry memvalidasi ulang sumber dan meneruskan Split Screen serta rentang lama. Endpoint media juga membatasi akses ke pemilik.
+
+### Runtime desktop Tauri dan API lokal
+
+`apps/desktop-tauri` memulai `dartclip-local-api` pada alamat loopback acak lalu memberikan base URL ke build `apps/web` melalui bridge desktop. Helper `apiUrl()` menjadi satu-satunya pembentuk URL HTTP dari UI bersama: pada web nilainya tetap `/api/...`, sedangkan pada desktop nilainya diarahkan ke server loopback. URL stream, download, thumbnail, media, frame, SSE, cover, watermark, outro, dan editor semuanya melewati helper ini. Perintah native untuk membuka folder atau menampilkan file mengkanonisasi path dan menolaknya bila target berada di luar direktori data DartClip.
+
+SQLite desktop dibuat dari `schema.sql`; `db::open` memeriksa `PRAGMA table_info(jobs)` dan menambahkan kolom `transcript_source`, `primary_source_json`, `split_screen_json`, `source_watermark_json`, `hook_template`, dan `run_seq` bila belum ada. Tabel `media_assets` dan `workspace_templates` dibuat dengan `CREATE TABLE IF NOT EXISTS`. `run_seq` lama dinormalisasi ke 1. Job `queued`/`running` yang tersisa setelah aplikasi tertutup ditandai gagal saat startup.
+
+Rute desktop yang setara dengan pemakaian UI bersama:
+
+| Area | Rute lokal |
+| --- | --- |
+| Media | `GET/POST /api/media`, `GET /api/media/:id/file` (Range), `DELETE /api/media/:id`, serta `import-image`, `capture-frame`, `generate-image`, `find-moment`; `search-images` parsial (hanya Wikimedia) |
+| Template | `GET/POST /api/templates`, `PATCH/DELETE /api/templates/:id`; referensi aset yang hilang dipangkas dan path dari klien dibuang |
+| Job | create/list/detail/SSE/cancel/retry/delete, `PATCH /api/jobs/:id`, dan `GET /api/jobs/source-info` |
+| Preview/frame | sumber upload/clip di-resolve ulang dari SQLite sebelum diteruskan ke `dartclip-core` |
+| Klip | stream/download/delete/caption dan thumbnail hook PNG dari path `<clip>.hook.png` |
+
+Media desktop disimpan relatif terhadap clips root dan tidak pernah menerima `filePath` dari klien. Upload menerima video MP4/MOV/WebM sampai 100 MiB/60 menit atau gambar PNG/JPEG/WebP sampai 15 MiB, maksimal 50 aset; salinan file besar dilakukan tanpa menahan mutex SQLite dan limit diperiksa ulang sebelum insert. Capture frame, generate image, find moment, preview, dan render memakai metode pipeline `dartclip-core` yang sama dengan worker, sementara output sementara generate/capture dijaga `TempDir` agar ikut dibersihkan saat request dibatalkan. Pencarian gambar desktop baru mendukung Wikimedia, bukan provider web lengkap pada cloud; generate image memakai provider LLM yang sudah tersedia di Desktop Settings, sehingga tidak ada kredensial search tambahan.
+
+Token pembatalan job lokal diberi namespace `(jobId, runSeq)`. PATCH menaikkan `runSeq`, membatalkan token run lama, dan mengabaikan progress terlambat melalui kondisi SQL `WHERE run_seq=?`. Stop setelah sedikitnya satu klip selesai menutup job sebagai `done` dan mempertahankan klip tersebut; tanpa klip status menjadi `cancelled`. Retry hanya menerima job `failed`/`cancelled`, melakukan resolusi ulang watermark/outro dari ID, dan membuat ID baru tanpa menyentuh run aktif.
+
+Fitur cloud-only dijaga oleh mode desktop: Umami dan event funnel, feedback, CTA unduh desktop, `/admin`, Google sign-in, Saweria, akun sosial, publish, dan batch scheduling tidak dirender atau dipanggil dari desktop. Perilaku web cloud tidak berubah.
 
 ### Kontrak API kualitas klip
 
@@ -333,6 +358,7 @@ Akses jaringan publik dilindungi menggunakan **Cloudflare Tunnel** yang mengarah
 ## Testing
 
 - **Worker Rust:** Unit test di `dartclip-core` mencakup normalisasi timeline, layout/fit panel, resolusi path lokal, dan penempatan takarir pada seam, termasuk uji integrasi tiga panel yang memeriksa panel merah/biru, gradasi tepi video pada pratinjau dan ekspor, audio utama, serta zoom/geser banner pada mode Fill dan Fit + blur. Suite Python tetap tersedia di `worker/tests/`.
+- **API desktop Rust:** `cargo test -p dartclip-local-api` menguji migrasi SQLite lama, media multipart/range/delete, template create/update/pruning, source-info, lifecycle job/SSE/cancel/retry, editor, dan poster hook.
 - **API (Node):** Contract spec via `node --experimental-strip-types` untuk validasi DTO cancel, delete job, retry job (kepemilikan, status gate, salinan konfigurasi, jalur create yang sama), description, reframe, captions, aspect ratio (persistensi, normalisasi `twoSpeakers` ke `false` di luar 9:16, ukuran output worker), manual ranges/preservasi title-reason, batas pemindaian sumber `maxSourceSec`, pemulihan status job basi, preview momen, penghapusan klip, kriptografi scrypt, sanitasi caption/hashtag, AES-256-GCM token sosial, serta PKCE/URL OAuth (`apps/api/src/**/*.spec.ts`, dijalankan lewat `pnpm --filter api test`).
 - **Verifikasi CLI tanpa Redis:** `dartclip-worker --task job --payload-file <path>` memproses payload job langsung, dengan keluaran JSONL.
 

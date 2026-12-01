@@ -89,7 +89,10 @@ async fn create_preview(
     body: Result<Json<Value>, JsonRejection>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let Json(mut raw) = body.map_err(ApiError::bad)?;
-    raw["url"] = json!(source_url(&raw["url"])?);
+    {
+        let db = state.db();
+        jobs::resolve_sources(&db, &mut raw, true)?;
+    }
     let transcript_source = jobs::validate_preview(&raw)?;
     let mut req: PreviewRequest = serde_json::from_value(raw).map_err(ApiError::bad)?;
     req.transcript_source = transcript_source;
@@ -98,7 +101,7 @@ async fn create_preview(
     insert(
         &state.0.previews,
         &id,
-        json!({"id":id,"url":req.url,"transcriptSource":req.transcript_source,"status":"queued","description":req.description,"error":null,"candidates":null,"cues":null}),
+        json!({"id":id,"url":req.url,"primarySource":req.primary_source,"splitScreen":req.split_screen,"transcriptSource":req.transcript_source,"status":"queued","description":req.description,"error":null,"candidates":null,"cues":null}),
     );
     let task_id = id.clone();
     tokio::spawn(async move {
@@ -129,7 +132,10 @@ async fn create_frame(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let Json(mut raw) = body.map_err(ApiError::bad)?;
     let id = id();
-    raw["url"] = json!(source_url(&raw["url"])?);
+    {
+        let db = state.db();
+        jobs::resolve_sources(&db, &mut raw, false)?;
+    }
     raw["outPath"] = json!(format!(".frames/{id}.jpg"));
     raw["captionSample"] = json!("Sample caption");
     if raw["captions"].is_null() {

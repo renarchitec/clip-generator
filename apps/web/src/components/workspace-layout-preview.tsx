@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react"
 import { BrollImagePreview } from "@/components/broll-image-preview"
+import { apiUrl } from "@/lib/desktop"
 import { BrollTools } from "@/components/broll-tools"
 import { MediaSourcePicker, useSplitText } from "@/components/media-source-picker"
 import { PanelImageInput } from "@/components/panel-image-input"
@@ -317,7 +318,7 @@ function BannerImageLayer({
   const suppressClick = useRef(false)
   const [imageSize, setImageSize] = useState<{ width: number; height: number } | null>(null)
   const [dragging, setDragging] = useState(false)
-  const src = `/api/media/${encodeURIComponent(mediaId)}/file`
+  const src = apiUrl(`/media/${encodeURIComponent(mediaId)}/file`)
   const rect = imageSize ? bannerImageRect(imageSize.width, imageSize.height, banner, fit, frame) : null
 
   const editable = Boolean(onFrameChange)
@@ -476,20 +477,20 @@ function TwoPanelSlot({
           {fit === "contain_blur" ? (
             <>
               <img
-                src={`/api/media/${encodeURIComponent(imageMediaId)}/file`}
+                src={apiUrl(`/media/${encodeURIComponent(imageMediaId)}/file`)}
                 alt=""
                 aria-hidden="true"
                 className="absolute inset-0 size-full scale-110 object-cover opacity-45 blur-md"
               />
               <img
-                src={`/api/media/${encodeURIComponent(imageMediaId)}/file`}
+                src={apiUrl(`/media/${encodeURIComponent(imageMediaId)}/file`)}
                 alt={imageAlt || title}
                 className="absolute inset-2 m-auto max-h-[calc(100%-1rem)] max-w-[calc(100%-1rem)] rounded-[3px] object-contain shadow-sm"
               />
             </>
           ) : (
             <img
-              src={`/api/media/${encodeURIComponent(imageMediaId)}/file`}
+              src={apiUrl(`/media/${encodeURIComponent(imageMediaId)}/file`)}
               alt={imageAlt || title}
               className="absolute inset-0 size-full object-cover opacity-75"
             />

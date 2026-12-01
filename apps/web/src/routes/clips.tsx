@@ -1,3 +1,4 @@
+import { useRuntime } from "@/lib/use-runtime"
 import { createFileRoute, redirect } from "@tanstack/react-router"
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { RefreshCw, Search } from "lucide-react"
@@ -49,6 +50,7 @@ function ClipsPage() {
   const navigate = Route.useNavigate()
   const page = searchPage ?? 1
   const t = useT()
+  const { publishEnabled } = useRuntime()
   const locale = useLanguage().language === "id" ? "id" : "en"
   const client = useQueryClient()
   const [search, setSearch] = useState("")
@@ -162,7 +164,7 @@ function ClipsPage() {
         </p>
       </div>
       <div className="flex w-full min-w-0 flex-wrap items-center gap-2.5 sm:w-auto">
-        {publishedClipIds.length > 0 && (
+        {publishEnabled && publishedClipIds.length > 0 && (
           <Button
             type="button"
             variant="outline"

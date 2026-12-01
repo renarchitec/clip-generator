@@ -1,5 +1,7 @@
+import { apiUrl } from "./desktop.ts"
+
 export function posterPath(id: string | undefined, owner: string | undefined, demo: boolean) {
-  return id && owner && !demo ? `/api/clips/${encodeURIComponent(id)}/thumbnail` : null
+  return id && owner && !demo ? apiUrl(`/clips/${encodeURIComponent(id)}/thumbnail`) : null
 }
 
 export async function loadPoster(path: string, signal: AbortSignal): Promise<Blob | null> {

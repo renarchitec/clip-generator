@@ -8,7 +8,17 @@ use image::{
     imageops::{self, FilterType},
     GrayImage, Luma, RgbImage,
 };
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+/// Sidecar shared with the web worker: `clip.mp4` becomes `clip.mp4.hook.png`.
+pub fn poster_path(clip: &Path) -> PathBuf {
+    let mut path = clip.as_os_str().to_owned();
+    path.push(".hook.png");
+    path.into()
+}
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 

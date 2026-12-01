@@ -4,7 +4,10 @@ use axum::{
     extract::{rejection::JsonRejection, Path as Param, Query},
     http::HeaderMap,
 };
-use dartclip_core::models::{CaptionRequest, CLIP_TRANSCRIPT_MAX};
+use dartclip_core::{
+    hook_thumbnail::poster_path,
+    models::{CaptionRequest, CLIP_TRANSCRIPT_MAX},
+};
 use rusqlite::params;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
@@ -21,8 +24,7 @@ pub(crate) fn routes() -> Router<AppState> {
 }
 
 /// Stored paths may be absolute (imported data) or relative to the clips root.
-pub(crate) fn checked_path(root: &Path, path: &str) -> ApiResult<PathBuf> {
-    let path = Path::new(path);
+fn joined_path(root: &Path, path: &Path) -> ApiResult<PathBuf> {
     let joined = if path.is_absolute() {
         path.to_owned()
     } else {
@@ -36,7 +38,11 @@ pub(crate) fn checked_path(root: &Path, path: &str) -> ApiResult<PathBuf> {
     {
         return Err(ApiError::missing());
     }
-    let resolved = joined.canonicalize()?;
+    Ok(joined)
+}
+
+pub(crate) fn checked_path(root: &Path, path: impl AsRef<Path>) -> ApiResult<PathBuf> {
+    let resolved = joined_path(root, path.as_ref())?.canonicalize()?;
     if !resolved.starts_with(root) || !resolved.is_file() {
         return Err(ApiError::missing());
     }
@@ -211,7 +217,17 @@ fn thumbnail_path(root: &Path, id: &str) -> Option<PathBuf> {
     Some(root.join(".thumbs").join(format!("{id}.jpg")))
 }
 
-pub(crate) fn remove_thumbnail(root: &Path, id: &str) {
+pub(crate) fn remove_thumbnail(root: &Path, id: &str, clip_path: &str) {
+    if let Ok(poster) = joined_path(root, &poster_path(Path::new(clip_path))) {
+        if poster.parent().is_some_and(|parent| {
+            parent
+                .canonicalize()
+                .is_ok_and(|resolved| resolved.starts_with(root))
+        }) {
+            let _ = std::fs::remove_file(poster);
+        }
+    }
+    // Remove previews left by older desktop builds when their clips are deleted.
     if let Some(path) = thumbnail_path(root, id) {
         if path
             .parent()
@@ -224,67 +240,22 @@ pub(crate) fn remove_thumbnail(root: &Path, id: &str) {
 
 async fn thumbnail(State(state): State<AppState>, Param(id): Param<String>) -> ApiResult<Response> {
     let root = &state.0.config.clips_dir;
-    let cache = thumbnail_path(root, &id).ok_or_else(ApiError::missing)?;
     let (path, _) = clip_file(&state, &id)?;
-    let source = checked_path(root, &path)?;
-    let source_mtime = tokio::fs::metadata(&source).await?.modified()?;
-    let dir = cache.parent().unwrap();
-    tokio::fs::create_dir_all(dir).await?;
-    if !tokio::fs::symlink_metadata(dir).await?.is_dir() {
+    let poster = checked_path(root, poster_path(Path::new(&path)))?;
+    let mut file = tokio::fs::File::open(poster).await?;
+    let size = file.metadata().await?.len();
+    let mut signature = [0; 8];
+    if file.read_exact(&mut signature).await.is_err() || &signature != b"\x89PNG\r\n\x1a\n" {
         return Err(ApiError::missing());
     }
-
-    let fresh = tokio::fs::symlink_metadata(&cache).await.is_ok_and(|meta| {
-        meta.is_file() && meta.len() > 0 && meta.modified().is_ok_and(|mtime| mtime >= source_mtime)
-    });
-    if !fresh {
-        let ffmpeg = tools_api::find_tool(&state.0.config.data_dir, "ffmpeg")
-            .ok_or_else(|| ApiError::unavailable("FFmpeg is not installed"))?;
-        let tmp = tempfile::Builder::new().suffix(".jpg").tempfile_in(dir)?;
-        let output = tokio::process::Command::new(ffmpeg)
-            .kill_on_drop(true)
-            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
-            .arg(&source)
-            .args([
-                "-frames:v",
-                "1",
-                "-vf",
-                "scale='min(540,iw):-2'",
-                "-q:v",
-                "4",
-            ])
-            .arg(tmp.path())
-            .output()
-            .await?;
-        if !output.status.success() || tmp.path().metadata()?.len() == 0 {
-            return Err(anyhow::anyhow!(
-                "FFmpeg did not produce a thumbnail: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )
-            .into());
-        }
-
-        // Serialize publication with clip/job deletion so an in-flight extraction cannot
-        // recreate the thumbnail after its clip has been deleted.
-        let db = state.db();
-        db.query_row(
-            "SELECT 1 FROM clips WHERE id=? AND file_path=?",
-            params![id, path],
-            |_| Ok(()),
-        )?;
-        tmp.persist(&cache).map_err(|err| err.error)?;
-    }
-
-    let bytes = tokio::fs::read(cache).await?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, "image/jpeg"),
-            (header::CACHE_CONTROL, "private, max-age=3600"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        ],
-        bytes,
-    )
-        .into_response())
+    file.rewind().await?;
+    Ok(Response::builder()
+        .header(header::CONTENT_TYPE, "image/png")
+        .header(header::CONTENT_LENGTH, size)
+        .header(header::CACHE_CONTROL, "private, no-cache")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from_stream(ReaderStream::new(file.take(size))))
+        .map_err(anyhow::Error::from)?)
 }
 
 async fn download(State(state): State<AppState>, Param(id): Param<String>) -> ApiResult<Response> {
@@ -336,7 +307,7 @@ async fn remove(State(state): State<AppState>, Param(id): Param<String>) -> ApiR
     )?;
     remove_file(&state.0.config.clips_dir, &path)?;
     db.execute("DELETE FROM clips WHERE id=?", [&id])?;
-    remove_thumbnail(&state.0.config.clips_dir, &id);
+    remove_thumbnail(&state.0.config.clips_dir, &id, &path);
     jobs::publish(&state, &db, &job);
     Ok(StatusCode::NO_CONTENT)
 }

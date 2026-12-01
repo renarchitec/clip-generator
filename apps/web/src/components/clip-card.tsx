@@ -1,4 +1,6 @@
-import { ArrowDownToLine, Check, ChevronDown, ChevronUp, CircleCheck, Clock, Copy, ExternalLink, Eye, Film, Flame, Heart, Info, LoaderCircle, Lock, MessageCircle, MoreVertical, Pencil, Play, RefreshCw, Send, Trash2, Volume2, VolumeX, X } from "lucide-react"
+import { ArrowDownToLine, Check, ChevronDown, ChevronUp, CircleCheck, Clock, Copy, ExternalLink, Eye, Film, Flame, FolderOpen, Heart, Info, LoaderCircle, Lock, MessageCircle, MoreVertical, Pencil, Play, RefreshCw, Send, Trash2, Volume2, VolumeX, X } from "lucide-react"
+import { useRuntime } from "@/lib/use-runtime"
+import { apiUrl, revealClipInFinder } from "@/lib/desktop"
 import { Link } from "@tanstack/react-router"
 import { Children, createContext, isValidElement, useContext, useEffect, useRef, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
@@ -106,6 +108,7 @@ export function ClipCardGrid({ aspectRatio, children, className = "", ...props }
 
 export function ClipCard({ clip, meta, downloaded = false, index, frame }: { clip: ClipCardData; meta: string; downloaded?: boolean; index?: number; /** Force one media frame (e.g. mixed-ratio library) */ frame?: "uniform" }) {
   const t = useT()
+  const { isDesktop, publishEnabled } = useRuntime()
   const { isDemo } = useWorkspaceUser()
   const isMobile = useIsMobile()
   const { language } = useLanguage()
@@ -144,7 +147,7 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
   const showHookText = Boolean(hookText && hookText.toLowerCase() !== title.trim().toLowerCase())
 
   return <article className={`clip-card group relative isolate min-w-0 overflow-hidden rounded-lg border border-border bg-card ${frame === "uniform" ? "aspect-[9/16]" : clipAspectClass(clip.job.aspectRatio)}`}>
-    <video poster={poster.url} src={poster.fallback ? `/api/clips/${clip.id}/stream` : undefined} preload="metadata" muted playsInline tabIndex={-1} aria-hidden="true" className="absolute inset-0 size-full bg-black object-contain"/>
+    <video poster={poster.url} src={poster.fallback ? apiUrl(`/clips/${clip.id}/stream`) : undefined} preload="metadata" muted playsInline tabIndex={-1} aria-hidden="true" className="absolute inset-0 size-full bg-black object-contain"/>
     <button type="button" onClick={() => setPlayerOpen(true)} aria-label={`${t.playClip}: ${title}`} className="absolute inset-0 z-[1] grid size-full place-items-center text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
       <span className="clip-card-play grid size-11 place-items-center rounded-full border border-accent/60 bg-background/75 text-primary shadow-lg backdrop-blur-sm transition duration-150 group-hover:scale-105 group-hover:ring-4 group-hover:ring-accent/20"><Play className="ml-0.5 size-[18px] fill-current"/></span>
       <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black via-black/80 to-transparent px-3 pb-3 pt-16 text-left text-white"><span className="line-clamp-2 block min-h-10 text-xs font-semibold leading-5 sm:text-sm">{title}</span><span className="mt-1 line-clamp-2 block text-[10px] leading-4 text-white/80 sm:text-xs">{meta}</span></span>
@@ -162,7 +165,7 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
         )}
       </span>
       <RenderingEditBadge render={editRender}/>
-      {viewsSummary.totalViews !== null && (
+      {publishEnabled && viewsSummary.totalViews !== null && (
         <Tooltip>
           <TooltipTrigger asChild>
             <button
@@ -216,8 +219,9 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
     </button>
     {/* Desktop hover 3-icon bar */}
     <div className="clip-card-actions absolute right-2 top-2 z-[3] hidden -translate-y-1 items-center gap-1 rounded-md border border-white/20 bg-black/65 p-0.5 text-white opacity-0 shadow-lg backdrop-blur-sm transition duration-150 focus-within:translate-y-0 focus-within:opacity-100 group-hover:translate-y-0 group-hover:opacity-100 sm:flex">
-      <a href={`/api/clips/${clip.id}/download`} download aria-label={`${t.download}: ${title}`} title={t.download} className="grid size-7 shrink-0 place-items-center rounded-md text-white transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"><ArrowDownToLine className="size-3.5"/></a>
-      <button type="button" onClick={() => handlePublishClick("clip_card_hover")} aria-label={`${t.publish}: ${title}`} title={isDemo ? t.demoLockedBadge : t.publish} className="grid size-7 shrink-0 place-items-center rounded-md text-white transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">{isDemo ? <Lock className="size-3.5"/> : <Send className="size-3.5"/>}</button>
+      <a href={apiUrl(`/clips/${clip.id}/download`)} download aria-label={`${t.download}: ${title}`} title={t.download} className="grid size-7 shrink-0 place-items-center rounded-md text-white transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"><ArrowDownToLine className="size-3.5"/></a>
+      {publishEnabled && <button type="button" onClick={() => handlePublishClick("clip_card_hover")} aria-label={`${t.publish}: ${title}`} title={isDemo ? t.demoLockedBadge : t.publish} className="grid size-7 shrink-0 place-items-center rounded-md text-white transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">{isDemo ? <Lock className="size-3.5"/> : <Send className="size-3.5"/>}</button>}
+      {isDesktop && <button type="button" onClick={() => void revealClipInFinder(clip.id).catch(() => toast.error(t.desktop.revealFailed))} aria-label={`${t.desktop.showInFinder}: ${title}`} title={t.desktop.showInFinder} className="grid size-7 shrink-0 place-items-center rounded-md text-white transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"><FolderOpen aria-hidden="true" className="size-3.5"/></button>}
       <button type="button" onClick={() => setConfirmOpen(true)} disabled={remove.isPending} aria-label={`${t.deleteClip}: ${title}`} title={t.deleteClip} className="grid size-7 shrink-0 place-items-center rounded-md text-white transition-colors hover:bg-destructive/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-destructive disabled:opacity-50"><Trash2 className="size-3.5"/></button>
     </div>
 
@@ -309,25 +313,41 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
               <Play aria-hidden="true" className="size-4 fill-current"/>
               {t.playClip}
             </Button>
-            <Button
-              type="button"
-              variant="secondary"
-              className="min-h-11 w-full justify-start gap-3 px-4 text-sm"
-              onClick={() => {
-                setActionsOpen(false)
-                handlePublishClick("clip_drawer")
-              }}
-            >
-              {isDemo ? <Lock aria-hidden="true" className="size-4"/> : <Send aria-hidden="true" className="size-4"/>}
-              {t.publish}
-              {isDemo && <Badge variant="outline" className="ml-auto font-mono text-[10px]">{t.demoLockedBadge}</Badge>}
-            </Button>
+            {publishEnabled && (
+              <Button
+                type="button"
+                variant="secondary"
+                className="min-h-11 w-full justify-start gap-3 px-4 text-sm"
+                onClick={() => {
+                  setActionsOpen(false)
+                  handlePublishClick("clip_drawer")
+                }}
+              >
+                {isDemo ? <Lock aria-hidden="true" className="size-4"/> : <Send aria-hidden="true" className="size-4"/>}
+                {t.publish}
+                {isDemo && <Badge variant="outline" className="ml-auto font-mono text-[10px]">{t.demoLockedBadge}</Badge>}
+              </Button>
+            )}
             <Button asChild variant="outline" className="min-h-11 w-full justify-start gap-3 px-4 text-sm">
-              <a href={`/api/clips/${clip.id}/download`} download onClick={() => setActionsOpen(false)}>
+              <a href={apiUrl(`/clips/${clip.id}/download`)} download onClick={() => setActionsOpen(false)}>
                 <ArrowDownToLine aria-hidden="true" className="size-4"/>
                 {t.download}
               </a>
             </Button>
+            {isDesktop && (
+              <Button
+                type="button"
+                variant="outline"
+                className="min-h-11 w-full justify-start gap-3 px-4 text-sm"
+                onClick={() => {
+                  setActionsOpen(false)
+                  void revealClipInFinder(clip.id).catch(() => toast.error(t.desktop.revealFailed))
+                }}
+              >
+                <FolderOpen aria-hidden="true" className="size-4"/>
+                {t.desktop.showInFinder}
+              </Button>
+            )}
             <Button asChild variant="outline" className="min-h-11 w-full justify-start gap-3 px-4 text-sm">
               <Link to="/clips/$clipId/edit" params={{ clipId: clip.id }} onClick={() => setActionsOpen(false)}>
                 <Pencil aria-hidden="true" className="size-4"/>
@@ -359,7 +379,7 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
     </Drawer>
 
     <ClipPlayerDialog clip={clip} open={playerOpen} onOpenChange={setPlayerOpen} meta={meta}/>
-    <PublishDialog clip={clip} open={publishOpen} onOpenChange={setPublishOpen}/>
+    {publishEnabled && <PublishDialog clip={clip} open={publishOpen} onOpenChange={setPublishOpen}/>}
     <AlertDialog open={confirmOpen} onOpenChange={(open) => { if (!remove.isPending) setConfirmOpen(open) }}>
       <AlertDialogContent>
         <AlertDialogHeader><AlertDialogTitle>{t.deleteClipTitle}</AlertDialogTitle><AlertDialogDescription>{t.deleteClipDescription}</AlertDialogDescription></AlertDialogHeader>
@@ -374,6 +394,7 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
 
 export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onPublish }: { clip: ClipCardData | null; open: boolean; onOpenChange: (open: boolean) => void; meta?: string; onDelete?: () => void; onPublish?: () => void }) {
   const t = useT()
+  const { isDesktop, publishEnabled } = useRuntime()
   const { isDemo } = useWorkspaceUser()
   const isMobile = useIsMobile()
   const { language } = useLanguage()
@@ -636,7 +657,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
           key={activeClip.id}
           ref={videoRef}
           poster={poster.url}
-          src={`/api/clips/${activeClip.id}/stream`}
+          src={apiUrl(`/clips/${activeClip.id}/stream`)}
           autoPlay
           loop
           playsInline
@@ -820,11 +841,13 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
 
       {/* Mobile right action rail */}
       <div className="absolute bottom-[calc(4.75rem+env(safe-area-inset-bottom))] right-2 z-30 flex w-14 flex-col items-center gap-2.5 md:hidden">
-        <button type="button" onClick={openPublish} aria-label={`${t.publish}: ${title}`} title={isDemo ? t.demoLockedBadge : t.publish} className="group/rail flex w-full flex-col items-center gap-1 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70">
-          <span className={`grid size-11 place-items-center rounded-full border shadow-lg backdrop-blur-md transition-transform active:scale-95 ${isDemo ? "border-white/15 bg-black/55 text-white/80" : "border-accent/50 bg-accent text-accent-foreground"}`}>{isDemo ? <Lock className="size-[18px]" /> : <Send className="size-[18px]" />}</span>
-          <span className="line-clamp-1 max-w-full text-center text-[10px] font-medium leading-tight text-white/90 drop-shadow">{t.publish}</span>
-        </button>
-        <a href={`/api/clips/${activeClip.id}/download`} download aria-label={`${t.download}: ${title}`} title={t.download} className="flex w-full flex-col items-center gap-1 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70">
+        {publishEnabled && (
+          <button type="button" onClick={openPublish} aria-label={`${t.publish}: ${title}`} title={isDemo ? t.demoLockedBadge : t.publish} className="group/rail flex w-full flex-col items-center gap-1 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70">
+            <span className={`grid size-11 place-items-center rounded-full border shadow-lg backdrop-blur-md transition-transform active:scale-95 ${isDemo ? "border-white/15 bg-black/55 text-white/80" : "border-accent/50 bg-accent text-accent-foreground"}`}>{isDemo ? <Lock className="size-[18px]" /> : <Send className="size-[18px]" />}</span>
+            <span className="line-clamp-1 max-w-full text-center text-[10px] font-medium leading-tight text-white/90 drop-shadow">{t.publish}</span>
+          </button>
+        )}
+        <a href={apiUrl(`/clips/${activeClip.id}/download`)} download aria-label={`${t.download}: ${title}`} title={t.download} className="flex w-full flex-col items-center gap-1 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70">
           <span className="grid size-11 place-items-center rounded-full border border-white/15 bg-black/55 text-white shadow-lg backdrop-blur-md transition-transform active:scale-95"><ArrowDownToLine className="size-[18px]" /></span>
           <span className="line-clamp-1 max-w-full text-center text-[10px] font-medium leading-tight text-white/90 drop-shadow">{t.download}</span>
         </a>
@@ -934,16 +957,29 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
             </p>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={openPublish}
-          aria-label={`${t.publish}: ${title}`}
-          title={isDemo ? t.demoLockedBadge : t.publish}
-          className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-4 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 ${isDemo ? "border border-white/15 bg-white/[0.06] text-white/80 hover:bg-white/10" : "bg-accent text-accent-foreground hover:bg-accent/90"}`}
-        >
-          {isDemo ? <Lock aria-hidden="true" className="size-3.5" /> : <Send aria-hidden="true" className="size-3.5" />}
-          <span>{t.publish}</span>
-        </button>
+        {publishEnabled ? (
+          <button
+            type="button"
+            onClick={openPublish}
+            aria-label={`${t.publish}: ${title}`}
+            title={isDemo ? t.demoLockedBadge : t.publish}
+            className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-4 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 ${isDemo ? "border border-white/15 bg-white/[0.06] text-white/80 hover:bg-white/10" : "bg-accent text-accent-foreground hover:bg-accent/90"}`}
+          >
+            {isDemo ? <Lock aria-hidden="true" className="size-3.5" /> : <Send aria-hidden="true" className="size-3.5" />}
+            <span>{t.publish}</span>
+          </button>
+        ) : isDesktop ? (
+          <button
+            type="button"
+            onClick={() => void revealClipInFinder(activeClip.id).catch(() => toast.error(t.desktop.revealFailed))}
+            aria-label={`${t.desktop.showInFinder}: ${title}`}
+            title={t.desktop.showInFinder}
+            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.06] px-3 text-xs font-semibold text-white/90 transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+          >
+            <FolderOpen aria-hidden="true" className="size-3.5" />
+            <span>{t.desktop.showInFinder}</span>
+          </button>
+        ) : null}
       </div>
 
       {/* Scrollable clip details, quick actions & performance stats */}
@@ -989,7 +1025,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
         {/* Horizontal TikTok-style action strip */}
         <div className="grid grid-cols-5 gap-2">
           <a
-            href={`/api/clips/${activeClip.id}/download`}
+            href={apiUrl(`/clips/${activeClip.id}/download`)}
             download
             aria-label={`${t.download}: ${title}`}
             title={t.download}
@@ -1286,7 +1322,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
       </DrawerContent>
     </Drawer>
 
-    {publishClip && <PublishDialog clip={publishClip} open={Boolean(publishClip)} onOpenChange={(value) => { if (!value) setPublishClip(null) }}/>}
+    {publishEnabled && publishClip && <PublishDialog clip={publishClip} open={Boolean(publishClip)} onOpenChange={(value) => { if (!value) setPublishClip(null) }}/>}
 
     <AlertDialog open={deleteOpen} onOpenChange={(value) => { if (!remove.isPending) setDeleteOpen(value) }}>
       <AlertDialogContent>

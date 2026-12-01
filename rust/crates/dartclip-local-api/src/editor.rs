@@ -639,14 +639,20 @@ async fn execute_render(
         "INSERT OR REPLACE INTO editor_clips(clip_id,settings) VALUES(?1,?2)",
         params![clip_id, settings.to_string()],
     )?;
-    std::fs::rename(file, &dest)?;
+    let staged_poster = dartclip_core::hook_thumbnail::poster_path(&file);
+    let dest_poster = dartclip_core::hook_thumbnail::poster_path(&dest);
+    std::fs::rename(&file, &dest)?;
+    let moved_poster = staged_poster.is_file() && std::fs::rename(&staged_poster, &dest_poster).is_ok();
     if let Err(e) = tx.commit() {
-        let _ = std::fs::remove_file(dest);
+        let _ = std::fs::remove_file(&dest);
+        if moved_poster {
+            let _ = std::fs::remove_file(&dest_poster);
+        }
         return Err(e.into());
     }
     if overwrite {
         let _ = media::remove_file(root, &ctx.path);
-        media::remove_thumbnail(root, &clip_id)
+        media::remove_thumbnail(root, &clip_id, &ctx.path)
     }
     Ok(clip_id)
 }

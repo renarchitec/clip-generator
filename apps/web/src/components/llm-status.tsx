@@ -1,3 +1,5 @@
+import { Link } from "@tanstack/react-router"
+import { isDesktopBuild } from "@/lib/desktop"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useEffect, useState } from "react"
 import { AlertTriangle, CheckCircle2, CircleHelp, Cpu, LoaderCircle } from "lucide-react"
@@ -38,6 +40,11 @@ export function LlmStatus({ jobStatus, compact = false, prominent = false }: { j
   }, [jobStatus, queryClient])
   const data = query.data
   const state: StatusState = query.isError && !data ? "unavailable" : !data ? "unavailable" : !data.workerOnline ? "offline" : !data.configured ? "unconfigured" : data.lastCall?.ok === false ? "failed" : data.lastCall?.ok ? "ready" : "untested"
+  // Older backends, including the desktop local API, may omit STT status.
+  const sttStatus = isDesktopBuild() && data?.sttConfigured === true
+    ? `${t.sttConfigured}${data.sttModel ? ` · ${data.sttModel}` : ""}`
+    : isDesktopBuild() && data?.sttConfigured === false ? t.sttNotConfigured : null
+  const withSttStatus = (label: string) => sttStatus ? `${label} · ${sttStatus}` : label
   const labels: Record<StatusState, string> = {
     offline: t.llmWorkerOffline,
     unconfigured: t.llmNotConfigured,
@@ -57,6 +64,10 @@ export function LlmStatus({ jobStatus, compact = false, prominent = false }: { j
         ? <CircleHelp aria-hidden="true" className="size-3.5" />
         : <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" />
   const detail = state === "failed" ? <span>{errorText} · {t.llmFailureTime.toLowerCase()} {failedAt}</span> : state === "ready" ? <span>{t.llmLastSuccess} {successAt}</span> : state === "untested" ? <span>{t.llmNotTested}</span> : state === "unavailable" ? <span>{t.apiError}</span> : null
+
+  const configureLink = isDesktopBuild() && (state === "unconfigured" || state === "failed") && (
+    <Link to="/settings" className="font-medium underline underline-offset-2 focus-visible:outline-2">{t.desktop.configureLlmLink}</Link>
+  )
 
   const mobileStatusDrawerContent = (
     <DrawerContent className="pb-[max(1.25rem,env(safe-area-inset-bottom))]">
@@ -98,6 +109,8 @@ export function LlmStatus({ jobStatus, compact = false, prominent = false }: { j
             <p className="whitespace-pre-wrap break-words leading-5 text-destructive/90">{errorText}</p>
           </div>
         )}
+        {sttStatus && <p className="text-xs text-muted-foreground">{sttStatus}</p>}
+        {configureLink}
       </div>
     </DrawerContent>
   )
@@ -122,9 +135,9 @@ export function LlmStatus({ jobStatus, compact = false, prominent = false }: { j
           </Drawer>
         )
       }
-      return <p role="status" className="flex items-center gap-2 text-xs text-destructive"><span className="shrink-0">{icon}</span><span className="font-medium">{labels[state]}</span>{state === "failed" && <span className="min-w-0 truncate text-muted-foreground">{errorText} · {failedAt}</span>}</p>
+      return <p role="status" className="flex items-center gap-2 text-xs text-destructive"><span className="shrink-0">{icon}</span><span className="font-medium">{labels[state]}</span>{state === "failed" && <span className="min-w-0 truncate text-muted-foreground">{errorText} · {failedAt}</span>}{sttStatus && <span className="text-muted-foreground">{sttStatus}</span>}{configureLink}</p>
     }
-    if (prominent) return <Alert variant="destructive" className="rounded-md py-2"><AlertDescription className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs"><span className="inline-flex items-center gap-2 font-medium">{icon}{labels[state]}</span>{state === "failed" && <span className="break-words">{errorText} · {failedAt}</span>}</AlertDescription></Alert>
+    if (prominent) return <Alert variant="destructive" className="rounded-md py-2"><AlertDescription className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs"><span className="inline-flex items-center gap-2 font-medium">{icon}{labels[state]}</span>{state === "failed" && <span className="break-words">{errorText} · {failedAt}</span>}{sttStatus && <span className="text-muted-foreground">{sttStatus}</span>}{configureLink}</AlertDescription></Alert>
     if (isMobile) {
       return (
         <Alert variant="destructive" className="rounded-lg py-2.5">
@@ -144,11 +157,13 @@ export function LlmStatus({ jobStatus, compact = false, prominent = false }: { j
                 {mobileStatusDrawerContent}
               </Drawer>
             )}
+            {sttStatus && <span className="text-muted-foreground">{sttStatus}</span>}
+            {configureLink}
           </AlertDescription>
         </Alert>
       )
     }
-    return <Alert variant="destructive" className="rounded-lg py-2.5"><AlertDescription className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm"><span className="inline-flex items-center gap-2 font-medium">{icon}{labels[state]}</span>{state === "failed" && <Tooltip><TooltipTrigger aria-label={`${t.llmFailed}: ${errorText}, ${t.llmFailureTime.toLowerCase()} ${failedAt}`} className="max-w-full cursor-help truncate rounded-sm text-left text-xs underline decoration-dotted underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{errorText} · {t.llmFailureTime.toLowerCase()} {failedAt}</TooltipTrigger><TooltipContent side="top" className="max-w-sm whitespace-normal">{errorText} · {t.llmFailureTime.toLowerCase()} {failedAt}</TooltipContent></Tooltip>}</AlertDescription></Alert>
+    return <Alert variant="destructive" className="rounded-lg py-2.5"><AlertDescription className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm"><span className="inline-flex items-center gap-2 font-medium">{icon}{labels[state]}</span>{state === "failed" && <Tooltip><TooltipTrigger aria-label={`${t.llmFailed}: ${errorText}, ${t.llmFailureTime.toLowerCase()} ${failedAt}`} className="max-w-full cursor-help truncate rounded-sm text-left text-xs underline decoration-dotted underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{errorText} · {t.llmFailureTime.toLowerCase()} {failedAt}</TooltipTrigger><TooltipContent side="top" className="max-w-sm whitespace-normal">{errorText} · {t.llmFailureTime.toLowerCase()} {failedAt}</TooltipContent></Tooltip>}{sttStatus && <span className="text-muted-foreground">{sttStatus}</span>}{configureLink}</AlertDescription></Alert>
   }
 
   if (compact) {
@@ -169,7 +184,7 @@ export function LlmStatus({ jobStatus, compact = false, prominent = false }: { j
         </Drawer>
       )
     }
-    return <Tooltip><TooltipTrigger aria-label={`${labels[state]}${detail ? `, ${state === "ready" ? t.llmLastSuccess : ""} ${state === "ready" ? successAt : ""}` : ""}`} className="inline-flex min-h-8 max-w-full cursor-help items-center gap-1.5 text-xs text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><span className={state === "ready" ? "text-accent" : undefined}>{icon}</span><span className="truncate">{state === "ready" ? t.llmReady : labels[state]}</span></TooltipTrigger><TooltipContent side="top" className="max-w-sm whitespace-normal">{detail ?? labels[state]}</TooltipContent></Tooltip>
+    return <Tooltip><TooltipTrigger aria-label={`${labels[state]}${detail ? `, ${state === "ready" ? t.llmLastSuccess : ""} ${state === "ready" ? successAt : ""}` : ""}`} className="inline-flex min-h-8 max-w-full cursor-help items-center gap-1.5 text-xs text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><span className={state === "ready" ? "text-accent" : undefined}>{icon}</span><span className="truncate">{state === "ready" ? t.llmReady : labels[state]}</span></TooltipTrigger><TooltipContent side="top" className="max-w-sm whitespace-normal">{withSttStatus(labels[state])}{detail && <> · {detail}</>}</TooltipContent></Tooltip>
   }
 
   if (isMobile) {
@@ -192,5 +207,5 @@ export function LlmStatus({ jobStatus, compact = false, prominent = false }: { j
     )
   }
 
-  return <Tooltip><TooltipTrigger aria-label={`${labels[state]}${detail ? `, ${state === "ready" ? t.llmLastSuccess : ""} ${state === "ready" ? successAt : ""}` : ""}`} className="inline-flex max-w-full cursor-help rounded-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><Badge variant={state === "ready" ? "secondary" : "outline"} className="h-8 max-w-full gap-2 rounded-full px-3 text-xs font-normal">{state === "unavailable" ? icon : state === "untested" ? icon : state === "ready" ? icon : <Cpu aria-hidden="true" className="size-3.5"/>}<span className="truncate">{labels[state]}</span></Badge></TooltipTrigger><TooltipContent side="top" className="max-w-sm whitespace-normal">{detail ?? labels[state]}</TooltipContent></Tooltip>
+  return <Tooltip><TooltipTrigger aria-label={`${labels[state]}${detail ? `, ${state === "ready" ? t.llmLastSuccess : ""} ${state === "ready" ? successAt : ""}` : ""}`} className="inline-flex max-w-full cursor-help rounded-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><Badge variant={state === "ready" ? "secondary" : "outline"} className="h-8 max-w-full gap-2 rounded-full px-3 text-xs font-normal">{state === "unavailable" ? icon : state === "untested" ? icon : state === "ready" ? icon : <Cpu aria-hidden="true" className="size-3.5"/>}<span className="truncate">{labels[state]}</span></Badge></TooltipTrigger><TooltipContent side="top" className="max-w-sm whitespace-normal">{withSttStatus(labels[state])}{detail && <> · {detail}</>}</TooltipContent></Tooltip>
 }

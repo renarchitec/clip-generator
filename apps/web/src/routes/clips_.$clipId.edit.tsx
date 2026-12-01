@@ -1,4 +1,6 @@
 import { createFileRoute, Link, redirect } from "@tanstack/react-router"
+import { apiUrl } from "@/lib/desktop"
+import { useRuntime } from "@/lib/use-runtime"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useForm, useStore } from "@tanstack/react-form"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
@@ -242,20 +244,8 @@ function Editor({ data }: { data: EditorData }) {
     queryKey: ["editor-outros"],
     queryFn: () => api<Outro[]>("/outros"),
   })
-  const runtimeQuery = useQuery({
-    queryKey: ["system", "runtime"],
-    queryFn: async () => {
-      try {
-        return await api<{ isDesktop?: boolean }>("/system/runtime")
-      } catch (error) {
-        if ((error as ApiError).status === 404) return { isDesktop: false }
-        throw error
-      }
-    },
-    retry: false,
-    staleTime: 60_000,
-  })
-  const canCancelRender = runtimeQuery.isSuccess && runtimeQuery.data.isDesktop !== true
+  const { isDesktop } = useRuntime()
+  const canCancelRender = !isDesktop
 
   const watermarkList = useMemo(() => marks.data ?? [], [marks.data])
   const watermarkMap = useMemo(
@@ -1028,7 +1018,7 @@ function Editor({ data }: { data: EditorData }) {
                   >
                     <video
                       ref={video}
-                      src={data.sourceUrl || `/api/clips/${clip.id}/stream`}
+                      src={apiUrl(data.sourceUrl || `/clips/${clip.id}/stream`)}
                       playsInline
                       preload="metadata"
                       onClick={togglePlay}
@@ -1097,7 +1087,7 @@ function Editor({ data }: { data: EditorData }) {
                     background={
                       <video
                         ref={video}
-                        src={data.sourceUrl || `/api/clips/${clip.id}/stream`}
+                        src={apiUrl(data.sourceUrl || `/clips/${clip.id}/stream`)}
                         playsInline
                         preload="metadata"
                         onClick={togglePlay}
