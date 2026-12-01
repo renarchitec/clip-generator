@@ -167,7 +167,11 @@ fn stderr_tail(stderr: &[u8]) -> String {
     if trimmed.len() <= MAX {
         return trimmed.to_owned();
     }
-    trimmed[trimmed.len().saturating_sub(MAX)..].to_owned()
+    let mut start = trimmed.len().saturating_sub(MAX);
+    while start < trimmed.len() && !trimmed.is_char_boundary(start) {
+        start += 1;
+    }
+    trimmed[start..].to_owned()
 }
 
 #[cfg(unix)]
@@ -201,6 +205,22 @@ async fn terminate_process(pid: Option<u32>) {
                 let _ = libc::kill(pgid, libc::SIGKILL);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod stderr_tail_tests {
+    use super::stderr_tail;
+
+    #[test]
+    fn tail_does_not_panic_when_cut_lands_mid_utf8() {
+        // Byte index len - MAX sits on the second byte of a 4-byte emoji.
+        let payload = format!("{}{}{}", "a".repeat(1998), "🎬", "b".repeat(1998));
+        assert_eq!(payload.len(), 4000);
+        let tail = stderr_tail(payload.as_bytes());
+        assert!(!tail.is_empty());
+        assert!(tail.is_char_boundary(0));
+        assert_eq!(tail.chars().next(), Some('b'));
     }
 }
 
