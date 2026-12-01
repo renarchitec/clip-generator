@@ -29,10 +29,12 @@ import {
   type UserRole,
 } from "@/lib/api"
 import { getCurrentUser } from "@/lib/auth"
+import { apiUrl, isDesktopBuild } from "@/lib/desktop"
 import { useLanguage, useT } from "@/lib/i18n"
 
 export const Route = createFileRoute("/admin")({
   beforeLoad: async ({ location }) => {
+    if (isDesktopBuild()) throw redirect({ to: "/" })
     const user = await getCurrentUser()
     if (!user) throw redirect({ to: "/login", search: { redirect: location.href } })
     if (user.role !== "admin") throw redirect({ to: "/" })
@@ -187,7 +189,7 @@ function AdminPage() {
           <p className="mt-2 text-sm text-muted-foreground">{t.adminIntro}</p>
         </div>
         <Button asChild variant="outline" className="min-h-10 gap-2">
-          <a href="/api/admin/users/export.csv" download>
+          <a href={apiUrl("/admin/users/export.csv")} download>
             <Download className="size-4" aria-hidden="true" />
             {t.adminExportCsv}
           </a>
@@ -304,7 +306,7 @@ function AdminPage() {
             )}
           </div>
           <Button asChild variant="outline" size="sm" className="min-h-10 gap-2 sm:min-h-9">
-            <a href="/api/admin/feedback/export.csv" download>
+            <a href={apiUrl("/admin/feedback/export.csv")} download>
               <Download className="size-3.5" aria-hidden="true" />
               {t.adminFeedbackExportCsv}
             </a>

@@ -1,4 +1,5 @@
 import { Button } from "@/components/ui/button"
+import { apiUrl } from "@/lib/desktop"
 import { useT } from "@/lib/i18n"
 
 function GoogleMark({ className = "size-4" }: { className?: string }) {
@@ -26,7 +27,7 @@ export function buildGoogleAuthHref(params: {
   if (params.utmCampaign) query.set("utm_campaign", params.utmCampaign)
   if (params.contentType) query.set("content_type", params.contentType)
   const qs = query.toString()
-  return qs ? `/api/auth/google?${qs}` : "/api/auth/google"
+  return apiUrl(qs ? `/auth/google?${qs}` : "/auth/google")
 }
 
 export function GoogleAuthSection({ href }: { href: string }) {
