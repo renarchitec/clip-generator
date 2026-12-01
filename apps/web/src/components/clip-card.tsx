@@ -294,6 +294,9 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
               </a>
             </Button>
             <Button asChild variant="outline" className="min-h-11 w-full justify-start gap-3 px-4 text-sm">
+              <Link to="/clips/$clipId/edit" params={{ clipId: clip.id }} onClick={() => setActionsOpen(false)}>Edit clip</Link>
+            </Button>
+            <Button asChild variant="outline" className="min-h-11 w-full justify-start gap-3 px-4 text-sm">
               <Link to="/jobs/$jobId" params={{ jobId: clip.job.id }} onClick={() => setActionsOpen(false)}>
                 <ExternalLink aria-hidden="true" className="size-4"/>
                 {t.openJob}

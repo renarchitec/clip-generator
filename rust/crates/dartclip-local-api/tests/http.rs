@@ -652,6 +652,29 @@ printf 'finished clip bytes' > "$last"
     );
     let path = dir.path().join("clips").join(id).join("clip-01.mp4");
     assert!(path.is_file());
+    let editor = format!("/clips/{clip}/editor");
+    let initial = ok(api.get(&editor)).await;
+    let mut settings = initial["settings"].clone();
+    settings["start"] = json!(1.0);
+    settings["hookText"] = json!("Edited hook");
+    let copy = ok(api
+        .post(&editor)
+        .json(&json!({"settings":settings,"mode":"new"})))
+    .await;
+    let copy_id = copy["clipId"].as_str().unwrap();
+    assert_ne!(copy_id, clip);
+    assert_eq!(ok(api.get(&editor)).await, initial);
+    assert_eq!(
+        ok(api.get(&format!("/clips/{copy_id}/editor"))).await["settings"],
+        settings
+    );
+    let saved = ok(api
+        .post(&editor)
+        .json(&json!({"settings":settings,"mode":"overwrite"})))
+    .await;
+    assert_eq!(saved["clipId"], clip);
+    assert_eq!(ok(api.get(&editor)).await["settings"], settings);
+    assert!(!path.exists());
 
     let frame = created(api.post("/frames").json(&json!({"url":SOURCE,"atSec":15,"aspectRatio":"9:16","reframe":"black_bars","captions":false}))).await;
     let frame_id = frame["id"].as_str().unwrap();
@@ -714,6 +737,47 @@ printf 'finished clip bytes' > "$last"
     assert_eq!(
         ok(api.get("/outros/default")).await,
         json!({"default":null})
+    );
+    std::fs::write(bin.join("ffmpeg"), "#!/bin/sh\nexit 1\n").unwrap();
+    let previous = ok(api.get(&editor)).await;
+    let failed = api
+        .post(&editor)
+        .json(&json!({"mode":"overwrite","settings":{"start":2,"end":5}}))
+        .send()
+        .await
+        .unwrap();
+    assert!(!failed.status().is_success());
+    assert_eq!(ok(api.get(&editor)).await, previous);
+    assert_eq!(
+        response(api.get(&format!("/clips/{clip}/stream")), StatusCode::OK)
+            .await
+            .text()
+            .await
+            .unwrap(),
+        "finished clip bytes"
+    );
+    let root = dir.path().join("clips");
+    std::fs::create_dir_all(root.join("media")).unwrap();
+    std::fs::write(root.join("media/fixture.webm"), b"source bytes").unwrap();
+    let conn = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+    conn.execute("UPDATE editor_jobs SET snapshot=json_set(snapshot,'$.primarySource',json(?1)) WHERE job_id=?2",rusqlite::params![json!({"kind":"upload","mediaId":"source","filePath":"media/fixture.webm"}).to_string(),id]).unwrap();
+    let local = ok(api.get(&editor)).await;
+    assert!(local["clip"]["primarySource"].get("filePath").is_none());
+    let source = local["sourceUrl"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("/api")
+        .unwrap();
+    assert_eq!(
+        response(
+            api.get(source).header("range", "bytes=0-5"),
+            StatusCode::PARTIAL_CONTENT
+        )
+        .await
+        .text()
+        .await
+        .unwrap(),
+        "source"
     );
     response(api.delete(&format!("/jobs/{id}")), StatusCode::NO_CONTENT).await;
     assert!(!path.exists());

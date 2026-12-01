@@ -1,6 +1,7 @@
 //! Loopback HTTP API for the embedded DartClip desktop application.
 mod assets;
 mod db;
+mod editor;
 mod jobs;
 mod media;
 mod settings;
@@ -201,7 +202,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/system/embed/youtube/{id}", get(youtube_embed))
         .route("/api/social/providers", get(empty))
         .route("/api/social/accounts", get(empty))
-        .merge(jobs::routes()).merge(media::routes()).merge(tasks::routes()).merge(assets::routes())
+        .merge(jobs::routes()).merge(media::routes())
+        .merge(editor::routes()).merge(tasks::routes()).merge(assets::routes())
         .with_state(state)
         .layer(middleware::from_fn(check_origin))
         .layer(CorsLayer::very_permissive().allow_origin(AllowOrigin::predicate(|origin, _| allowed_origin(origin)))

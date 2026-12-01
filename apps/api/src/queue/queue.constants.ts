@@ -7,6 +7,14 @@ export const QUEUE_EVENTS = 'QUEUE_EVENTS';
  */
 export const QUEUE_NAME = 'clip-jobs';
 
+export function isClipEditorRenderId(id: string): boolean {
+  return /^clip-editor-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id);
+}
+
+export function abandonedEditorRenderKey(id: string): string {
+  return `clip-editor-abandoned:${id}`;
+}
+
 /**
  * Antrean terpisah untuk pratinjau momen. Harus sama dengan PREVIEW_QUEUE_NAME
  * di packages/shared/src/index.ts dan worker/clipper/models.py.

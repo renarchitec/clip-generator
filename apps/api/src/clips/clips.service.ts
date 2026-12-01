@@ -54,13 +54,18 @@ export class ClipsService {
         platformCaptions: true,
         viralScore: true,
         hookText: true,
+        editorSettings: true,
         createdAt: true,
         job: { select: { id: true, url: true, aspectRatio: true } },
         publications: CLIP_PUBLICATION_SELECT,
       },
     });
-    return clips.map(({ publications, ...clip }) => ({
+    return clips.map(({ publications, editorSettings, ...clip }) => ({
       ...clip,
+      job: {
+        ...clip.job,
+        aspectRatio: (editorSettings as { settings?: { aspectRatio?: string } } | null)?.settings?.aspectRatio ?? clip.job.aspectRatio,
+      },
       platformCaptions: sanitizePlatformCaptions(clip.platformCaptions),
       publications: latestPerAccount(publications),
     }));
@@ -75,6 +80,7 @@ export class ClipsService {
     const { absolutePath, size, mimeType } = await this.resolve(id, userId);
 
     res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'private, no-cache');
     res.setHeader('Content-Type', mimeType);
 
     if (!rangeHeader) {

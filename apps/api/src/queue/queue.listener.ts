@@ -7,6 +7,9 @@ import {
 } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
 import { JobStatus, Prisma } from '@prisma/client';
+import { rm } from 'node:fs/promises';
+import { resolveClipPath } from '../clips/clip-path';
+import { AppConfig } from '../config/app-config.service';
 import { Queue, QueueEvents } from 'bullmq';
 import type { ClipResult, JobData, JobProgress, JobResult, TranscriptSource } from '@clipper/shared';
 import {
@@ -25,8 +28,10 @@ import type { StoredOutro } from '../outros/outro-helpers';
 import {
   QUEUE_EVENTS,
   QUEUE_NAME,
+  abandonedEditorRenderKey,
   bullJobIdForRun,
   computePendingClipsCount,
+  isClipEditorRenderId,
   parseDbJobId,
 } from './queue.constants';
 
@@ -50,6 +55,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
     @InjectQueue(QUEUE_NAME) private readonly queue: Queue<JobData>,
     private readonly prisma: PrismaService,
     private readonly jobEvents: JobEventsService,
+    private readonly config: AppConfig,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -96,6 +102,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
   }
 
   private async onProgress(bullJobId: string, data: unknown): Promise<void> {
+    if (isClipEditorRenderId(bullJobId)) return;
     const active = await this.resolveActiveRun(bullJobId);
     if (!active) return; // jangan hidupkan ulang job selesai/batal atau run lama
 
@@ -140,6 +147,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
     bullJobId: string,
     returnvalue: unknown,
   ): Promise<void> {
+    if (isClipEditorRenderId(bullJobId)) return this.cleanAbandonedEditorRender(bullJobId);
     const active = await this.resolveActiveRun(bullJobId);
     if (!active) return; // abaikan hasil worker setelah selesai/batal atau dari run lama
 
@@ -298,7 +306,16 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
     });
   }
 
+  private async cleanAbandonedEditorRender(renderId: string): Promise<void> {
+    const client = await this.queue.client;
+    if (!(await client.get(abandonedEditorRenderKey(renderId)))) return;
+    const path = resolveClipPath(this.config.clipsDir, renderId);
+    if (path) await rm(path, { recursive: true, force: true });
+    await client.del(abandonedEditorRenderKey(renderId));
+  }
+
   private async onFailed(bullJobId: string, failedReason: string): Promise<void> {
+    if (isClipEditorRenderId(bullJobId)) return this.cleanAbandonedEditorRender(bullJobId);
     const active = await this.resolveActiveRun(bullJobId);
     if (!active) return; // worker berhenti karena selesai/batal atau berasal dari run lama
     await this.fail(active.jobId, humanizeError(failedReason), active.runSeq);

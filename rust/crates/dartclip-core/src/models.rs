@@ -1,4 +1,4 @@
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -130,9 +130,7 @@ impl SplitScreenClipSource {
         if self.media_type == MediaType::Image {
             return true;
         }
-        self.file_path
-            .as_deref()
-            .is_some_and(is_image_filename)
+        self.file_path.as_deref().is_some_and(is_image_filename)
     }
 }
 
@@ -886,7 +884,10 @@ impl SourceWatermark {
         let font_size = (number(first(v, &["fontSize", "font_size"]))
             .unwrap_or(d.font_size as f64)
             .round_ties_even() as u32)
-            .clamp(SOURCE_WATERMARK_FONT_SIZE_MIN, SOURCE_WATERMARK_FONT_SIZE_MAX);
+            .clamp(
+                SOURCE_WATERMARK_FONT_SIZE_MIN,
+                SOURCE_WATERMARK_FONT_SIZE_MAX,
+            );
         let opacity = number(&v["opacity"])
             .unwrap_or(d.opacity)
             .clamp(SOURCE_WATERMARK_OPACITY_MIN, SOURCE_WATERMARK_OPACITY_MAX);
@@ -981,6 +982,42 @@ impl ManualRange {
     }
 }
 tolerant!(ManualRange, ManualRange::from_value);
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NormalizedCrop {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl NormalizedCrop {
+    fn is_valid(self) -> bool {
+        [self.x, self.y, self.w, self.h]
+            .into_iter()
+            .all(|v| (0.0..=1.0).contains(&v))
+            && self.w > 0.
+            && self.h > 0.
+            && self.x + self.w <= 1. + 1e-9
+            && self.y + self.h <= 1. + 1e-9
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FacecamLayout {
+    pub facecam: NormalizedCrop,
+    pub content: NormalizedCrop,
+    pub ratio: f64,
+    #[serde(default)]
+    pub swap: bool,
+}
+
+impl FacecamLayout {
+    pub fn is_valid(self) -> bool {
+        self.facecam.is_valid() && self.content.is_valid() && self.ratio > 0. && self.ratio < 1.
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobParams {
@@ -1074,6 +1111,11 @@ pub struct JobData {
     pub outro: Option<Outro>,
     pub hook_banner: bool,
     pub hook_template: HookTemplate,
+    /// Explicit manual hook text; an empty string suppresses title fallback.
+    #[serde(rename = "hookText", skip_serializing_if = "Option::is_none")]
+    pub hook_text_override: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub facecam_layout: Option<FacecamLayout>,
     pub normalize_audio: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clip_file_prefix: Option<String>,
@@ -1109,6 +1151,8 @@ impl Default for JobData {
             outro: None,
             hook_banner: false,
             hook_template: HookTemplate::default(),
+            hook_text_override: None,
+            facecam_layout: None,
             normalize_audio: true,
             clip_file_prefix: None,
             manual_range_slots: vec![],
@@ -1168,6 +1212,39 @@ impl JobData {
                 watermarks.extend(Watermark::from_value(&v["watermark"]));
             }
         }
+        let hook_text = get(&["hookText", "hook_text"]);
+        let hook_text_override = if hook_text.is_null() {
+            None
+        } else {
+            Some(
+                cut(
+                    hook_text
+                        .as_str()
+                        .context("hookText must be a string")?
+                        .trim(),
+                    80,
+                )
+                .trim_end()
+                .to_owned(),
+            )
+        };
+        let facecam_layout: Option<FacecamLayout> =
+            serde_json::from_value(get(&["facecamLayout", "facecam_layout"]).clone())
+                .context("invalid facecamLayout")?;
+        let ranges: Vec<_> = v["ranges"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(ManualRange::from_value)
+            .collect();
+        if (hook_text_override.is_some() || facecam_layout.is_some())
+            && (mode != JobMode::Manual || ranges.len() != 1)
+        {
+            bail!("hookText and facecamLayout require a single manual range");
+        }
+        if facecam_layout.is_some_and(|layout| !layout.is_valid()) {
+            bail!("invalid normalized facecamLayout");
+        }
         Ok(Self {
             job_id: required(&["jobId", "job_id"])?,
             url: payload_url(&v, false).ok_or_else(|| anyhow!("url wajib diisi"))?,
@@ -1195,12 +1272,7 @@ impl JobData {
             max_source_sec: max_source(get(&["maxSourceSec", "max_source_sec"])),
             description: text(&v["description"], 500),
             params: JobParams::from_value(&v["params"]),
-            ranges: v["ranges"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(ManualRange::from_value)
-                .collect(),
+            ranges,
             caption_style: CaptionStyle::from_value(get(&["captionStyle", "caption_style"])),
             watermark: watermarks.first().cloned(),
             watermarks,
@@ -1211,6 +1283,8 @@ impl JobData {
             outro: Outro::from_value(&v["outro"]),
             hook_banner: boolean(get(&["hookBanner", "hook_banner"]), false),
             hook_template: HookTemplate::from_value(get(&["hookTemplate", "hook_template"])),
+            hook_text_override,
+            facecam_layout,
             normalize_audio: boolean(get(&["normalizeAudio", "normalize_audio"]), true),
             clip_file_prefix: get(&["clipFilePrefix", "clip_file_prefix"])
                 .as_str()
@@ -1590,6 +1664,33 @@ mod tests {
         assert_eq!(wm.chroma_key.as_ref().unwrap().blend, 0.5);
     }
     #[test]
+    fn editor_fields_require_single_manual_range_and_valid_layout() {
+        let mut raw = json!({
+            "jobId": "edit", "url": "https://example.com", "mode": "manual",
+            "ranges": [{"start": 1, "end": 2}], "hookText": "  ",
+            "facecamLayout": {
+                "facecam": {"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.6},
+                "content": {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0},
+                "ratio": 0.4, "swap": true,
+            },
+        });
+        let job = JobData::from_json(raw.clone()).unwrap();
+        assert_eq!(job.hook_text_override.as_deref(), Some(""));
+        assert_eq!(
+            serde_json::to_value(job).unwrap()["facecamLayout"],
+            raw["facecamLayout"]
+        );
+        raw["mode"] = json!("auto");
+        assert!(JobData::from_json(raw.clone()).is_err());
+        raw["mode"] = json!("manual");
+        raw["facecamLayout"]["facecam"]["x"] = json!(0.8);
+        assert!(JobData::from_json(raw.clone()).is_err());
+        raw["facecamLayout"] = Value::Null;
+        raw["ranges"] = json!([{"start": 1, "end": 2}, {"start": 3, "end": 4}]);
+        assert!(JobData::from_json(raw).is_err());
+    }
+
+    #[test]
     fn job_reframe_defaults_to_center_crop_and_accepts_all_modes() {
         let mut raw = json!({"jobId":"test","url":"local"});
         assert_eq!(JobData::default().reframe, ReframeMode::CenterCrop);
@@ -1712,11 +1813,20 @@ mod transcript_source_tests {
         let split = job.split_screen.as_ref().unwrap();
         assert!(split.clips[0].is_image());
         assert!(!split.clips[1].is_image());
-        assert_eq!(split.clips[1].moment_prompt.as_deref(), Some("goal celebration"));
+        assert_eq!(
+            split.clips[1].moment_prompt.as_deref(),
+            Some("goal celebration")
+        );
         let wire = serde_json::to_value(&job).unwrap();
         assert_eq!(wire["hookTemplate"], "neon_pulse");
         assert_eq!(wire["splitScreen"]["clips"][0]["mediaType"], "image");
-        assert_eq!(wire["splitScreen"]["clips"][1]["momentPrompt"], "goal celebration");
-        assert_eq!(HookTemplate::from_value(&json!("unknown")), HookTemplate::Editorial);
+        assert_eq!(
+            wire["splitScreen"]["clips"][1]["momentPrompt"],
+            "goal celebration"
+        );
+        assert_eq!(
+            HookTemplate::from_value(&json!("unknown")),
+            HookTemplate::Editorial
+        );
     }
 }

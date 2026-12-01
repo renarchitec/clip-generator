@@ -143,6 +143,10 @@ fn enqueue(
         .map(|_| v["captionStyle"].to_string());
     let at = now();
     db.execute("INSERT INTO jobs (id,url,mode,reframe,captions,two_speakers,facecam,aspect_ratio,caption_language,custom_hashtags_json,max_source_sec,description,clip_count,target_duration_sec,ranges_json,caption_style_json,watermark_json,outro_json,hook_banner,normalize_audio,created_at,updated_at,transcript_source) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?21,?22)", params![job.job_id, job.url, v["mode"].as_str(), v["reframe"].as_str(), job.captions, job.two_speakers, job.facecam, v["aspectRatio"].as_str(), job.caption_language, v["customHashtags"].to_string(), job.max_source_sec, job.description, job.params.clip_count, job.params.target_duration_sec, ranges, style, watermark.to_string(), outro.to_string(), job.hook_banner, job.normalize_audio, at, v["transcriptSource"].as_str()])?;
+    db.execute(
+        "INSERT INTO editor_jobs(job_id, snapshot) VALUES (?1, ?2)",
+        params![job.job_id, v.to_string()],
+    )?;
     let initial = db::snapshot(db, &job.job_id)?;
     state
         .0

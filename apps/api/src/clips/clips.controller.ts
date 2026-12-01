@@ -11,6 +11,8 @@ import {
   Res,
 } from '@nestjs/common';
 import type { Response } from 'express';
+import type { UserRole } from '@clipper/shared';
+import { ClipEditorService } from './clip-editor.service';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { ClipCaptionsService } from './clip-captions.service';
 import { ClipsService } from './clips.service';
@@ -21,6 +23,7 @@ export class ClipsController {
   constructor(
     private readonly clips: ClipsService,
     private readonly captions: ClipCaptionsService,
+    private readonly editor: ClipEditorService,
   ) {}
 
   /** Harus di atas rute :id agar tidak tertangkap sebagai id clip. */
@@ -31,6 +34,17 @@ export class ClipsController {
   ) {
     const parsed = Number.parseInt(limit ?? '', 10);
     return this.clips.recent(user.id, Number.isFinite(parsed) ? parsed : 8);
+  }
+
+  @Get(':id/editor')
+  getEditor(@Param('id') id: string, @CurrentUser() user: { id: string }) {
+    return this.editor.get(id, user.id);
+  }
+
+  @Post(':id/editor')
+  @HttpCode(200)
+  saveEditor(@Param('id') id: string, @Body() body: unknown, @CurrentUser() user: { id: string; role: UserRole }) {
+    return this.editor.save(id, user.id, user.role, body);
   }
 
   @Get(':id/stream')

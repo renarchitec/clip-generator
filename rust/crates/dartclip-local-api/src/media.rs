@@ -20,7 +20,7 @@ pub(crate) fn routes() -> Router<AppState> {
 }
 
 /// Stored paths may be absolute (imported data) or relative to the clips root.
-fn checked_path(root: &Path, path: &str) -> ApiResult<PathBuf> {
+pub(crate) fn checked_path(root: &Path, path: &str) -> ApiResult<PathBuf> {
     let path = Path::new(path);
     let joined = if path.is_absolute() {
         path.to_owned()

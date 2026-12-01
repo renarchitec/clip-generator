@@ -789,7 +789,7 @@ function withPublicationSummaries(job: JobWithClipPublications) {
   return {
     ...job,
     pendingClipsCount: computePendingClipsCount(job),
-    clips: job.clips.map(({ publications, ...clip }) => ({
+    clips: job.clips.map(({ publications, editorSettings: _editorSettings, editorRevision: _editorRevision, ...clip }) => ({
       ...clip,
       publications: latestPerAccount(publications),
     })),

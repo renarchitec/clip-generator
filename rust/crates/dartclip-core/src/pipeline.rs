@@ -140,6 +140,7 @@ pub struct RenderOptions {
     pub captions: bool,
     pub two_speakers: bool,
     pub facecam: bool,
+    pub facecam_layout: Option<FacecamLayout>,
     pub caption_style: Option<CaptionStyle>,
     pub watermarks: Vec<(Watermark, PathBuf)>,
     pub source_watermark: Option<(SourceWatermark, PathBuf)>,
@@ -148,6 +149,7 @@ pub struct RenderOptions {
     pub split_screen: Option<Arc<PreparedSplitScreen>>,
     pub split_timeline: Option<Vec<SplitScreenSegment>>,
     pub panel_images: Option<[PathBuf; 2]>,
+    pub exact_range: bool,
 }
 
 #[derive(Debug)]
@@ -164,6 +166,7 @@ impl Default for RenderOptions {
             captions: true,
             two_speakers: false,
             facecam: false,
+            facecam_layout: None,
             caption_style: None,
             watermarks: vec![],
             source_watermark: None,
@@ -172,6 +175,7 @@ impl Default for RenderOptions {
             split_screen: None,
             split_timeline: None,
             panel_images: None,
+            exact_range: false,
         }
     }
 }
@@ -273,6 +277,35 @@ pub fn facecam_graph(
 ) -> (Vec<String>, String) {
     add_subtitles(vec!["[0:v]setpts=PTS-STARTPTS,split=2[fc0][fc1]".into(),format!("[fc0]crop={w}:{h}:{x}:{y},scale=1080:840,setsar=1[top]"),"[fc1]crop=w='min(ih*1080/1080,in_w)':h=ih:x='(in_w-out_w)/2':y=0,scale=1080:1080,setsar=1[bot]".into(),"[top][bot]vstack=inputs=2[v]".into()],"[v]",subtitle_filter)
 }
+fn manual_facecam_graph(
+    layout: FacecamLayout,
+    width: u32,
+    height: u32,
+    subtitle_filter: Option<&str>,
+) -> (Vec<String>, String) {
+    // Keep both heights even for 4:2:0 encoding, without changing the output size.
+    let face_h = ((height as f64 * layout.ratio / 2.).round() as u32 * 2).clamp(2, height - 2);
+    let panel = |label, out, crop: NormalizedCrop, h| {
+        let NormalizedCrop { x, y, w, h: crop_h } = crop;
+        format!("[{label}]crop=w='max(1,round((({x}+{w})*iw))-round({x}*iw))':h='max(1,round((({y}+{crop_h})*ih))-round({y}*ih))':x='round({x}*iw)':y='round({y}*ih)':exact=1,scale={width}:{h}:force_original_aspect_ratio=increase,crop={width}:{h},setsar=1[{out}]")
+    };
+    let order = if layout.swap {
+        "[body][face]"
+    } else {
+        "[face][body]"
+    };
+    add_subtitles(
+        vec![
+            "[0:v:0]setpts=PTS-STARTPTS,split=2[face_src][body_src]".into(),
+            panel("face_src", "face", layout.facecam, face_h),
+            panel("body_src", "body", layout.content, height - face_h),
+            format!("{order}vstack=inputs=2[reframed]"),
+        ],
+        "[reframed]",
+        subtitle_filter,
+    )
+}
+
 pub fn chroma_key_filters(ck: &WatermarkChromaKey) -> Vec<String> {
     let hex = ck.color.trim_start_matches('#');
     let rgb = if hex.len() == 6 {
@@ -514,7 +547,14 @@ impl Pipeline {
         let (w, h) = options.aspect_ratio.output_size();
         let portrait = options.aspect_ratio == AspectRatio::Portrait;
         let landscape = options.aspect_ratio == AspectRatio::Landscape;
-        let split = options.split_screen.as_deref().filter(|_| portrait);
+        let facecam_layout = options.facecam_layout;
+        if facecam_layout.is_some_and(|layout| !layout.is_valid()) {
+            bail!("invalid normalized facecamLayout");
+        }
+        let split = options
+            .split_screen
+            .as_deref()
+            .filter(|_| portrait && facecam_layout.is_none());
         let panels = split.filter(|s| s.config.three_panel()).and_then(|s| {
             if let Some([top, bottom]) = options.panel_images.as_ref() {
                 return Some([top.as_path(), bottom.as_path()]);
@@ -528,7 +568,7 @@ impl Pipeline {
         if split.is_some_and(|s| s.config.three_panel()) && panels.is_none() {
             bail!("three-panel layout requires two images");
         }
-        let duration = if split.is_some() {
+        let duration = if split.is_some() || options.exact_range {
             moment.end - moment.start
         } else {
             (moment.end - moment.start).max(0.5)
@@ -540,7 +580,7 @@ impl Pipeline {
             options.caption_style.as_ref(),
             layout.map(|l| l.seam_y_frac),
         );
-        let two = split.is_none() && portrait && options.two_speakers;
+        let two = facecam_layout.is_none() && split.is_none() && portrait && options.two_speakers;
         let abs_start = moment.start + options.timeline_offset;
         let abs_end = moment.end + options.timeline_offset;
         let clip_cues = if options.captions {
@@ -639,7 +679,8 @@ impl Pipeline {
             )
             .await?;
         }
-        let require_facecam = split.is_none() && portrait && options.facecam && !two;
+        let require_facecam =
+            facecam_layout.is_none() && split.is_none() && portrait && options.facecam && !two;
         let faces = self.faces.clone();
         let src = video.clone();
         let (start, end) = (moment.start, moment.end);
@@ -660,7 +701,8 @@ impl Pipeline {
             } else {
                 None
             };
-            let segments = if !two
+            let segments = if facecam_layout.is_none()
+                && !two
                 && facebox.is_none()
                 && !landscape
                 && split_inactive
@@ -676,7 +718,10 @@ impl Pipeline {
         })
         .await?;
         let reframe_graph = |subtitle| {
-            if let Some(split) = split.filter(|_| panels.is_some()) {
+            if let Some(layout) = facecam_layout {
+                let (graph, base) = manual_facecam_graph(layout, w, h, subtitle);
+                (graph, base, None)
+            } else if let Some(split) = split.filter(|_| panels.is_some()) {
                 let (top_h, center_h, bottom_h) =
                     split_screen::three_panel_dims(split.config.top_pct, split.config.bottom_pct);
                 let (graph, base) = add_subtitles(
@@ -890,12 +935,7 @@ impl Pipeline {
             .arg(tmp.path());
             cmd
         };
-        let run = tools::run(
-            &mut build(has_overlays),
-            self.config.render_timeout,
-            cancel,
-        )
-        .await;
+        let run = tools::run(&mut build(has_overlays), self.config.render_timeout, cancel).await;
         if let Err(e) = run {
             if !has_overlays || cancel.is_cancelled() {
                 return Err(e);
@@ -1424,8 +1464,8 @@ impl Pipeline {
         if meta.len() == 0 {
             bail!("Gagal mengekstrak frame dari video");
         }
-        let (width, height) = image::image_dimensions(tmp.path())
-            .context("Frame hasil ekstrak tidak valid")?;
+        let (width, height) =
+            image::image_dimensions(tmp.path()).context("Frame hasil ekstrak tidak valid")?;
         let size_bytes = meta.len();
         tmp.persist(&dest)?;
         Ok(CaptureFrameResult {
@@ -1509,7 +1549,8 @@ impl Pipeline {
                 .ok_or_else(|| anyhow!("filePath lokal wajib diisi"))?;
             split_screen::resolve_local_media_path(&self.config.clips_dir, rel)?
         };
-        let info = tools::probe_media_cancel(&self.config.tools.ffprobe, &local_path, cancel).await?;
+        let info =
+            tools::probe_media_cancel(&self.config.tools.ffprobe, &local_path, cancel).await?;
         if !info.duration.is_finite() || info.duration <= 0. {
             bail!("Durasi video tidak valid");
         }
@@ -2413,10 +2454,11 @@ impl Pipeline {
         } else {
             None
         };
-        let split_config = job
-            .split_screen
-            .as_ref()
-            .filter(|config| job.aspect_ratio == AspectRatio::Portrait && config.is_active());
+        let split_config = job.split_screen.as_ref().filter(|config| {
+            job.facecam_layout.is_none()
+                && job.aspect_ratio == AspectRatio::Portrait
+                && config.is_active()
+        });
         if job.job_id.is_empty()
             || job.job_id.len() > 64
             || !job
@@ -2436,6 +2478,7 @@ impl Pipeline {
             bail!("Ruang disk tinggal {free:.1} GB, minimal {minimum:.0} GB. Hapus clip lama lalu jalankan ulang job.");
         }
         let manual = job.mode == JobMode::Manual;
+        let exact_range = job.hook_text_override.is_some() || job.facecam_layout.is_some();
         let mut valid_ranges: Vec<_> = job
             .ranges
             .iter()
@@ -2461,7 +2504,12 @@ impl Pipeline {
         let timeout = Duration::from_secs(1800);
         let local_job = local.is_some();
         let mut full = local;
-        if !local_job && job.transcript_source == TranscriptSource::LiveChatStt {
+        let needs_transcript = !manual
+            || job.hook_text_override.is_none()
+            || job.captions
+            || split_config.is_some_and(SplitScreenConfig::auto_match);
+        if !local_job && needs_transcript && job.transcript_source == TranscriptSource::LiveChatStt
+        {
             self.transcriber()?;
         }
         let message = if local_job {
@@ -2495,7 +2543,7 @@ impl Pipeline {
                 );
             }
         }
-        let mut cues = if local_job {
+        let mut cues = if local_job || !needs_transcript {
             vec![]
         } else if manual && !job.captions && split_config.is_some() {
             if split_config.is_some_and(SplitScreenConfig::auto_match) {
@@ -2525,19 +2573,19 @@ impl Pipeline {
             && valid_ranges
                 .iter()
                 .any(|(_, range)| range.split_timeline.as_ref().is_none_or(Vec::is_empty));
-        let manual_stt = if cues.is_empty()
-            && manual
-            && !local_job
-            && (job.captions || split_config.is_none() || needs_split_cues)
-        {
-            if job.captions || split_config.is_none() {
-                Some(self.transcriber()?)
+        let requires_manual_stt =
+            job.captions || (split_config.is_none() && job.hook_text_override.is_none());
+        let manual_stt =
+            if cues.is_empty() && manual && !local_job && (requires_manual_stt || needs_split_cues)
+            {
+                if requires_manual_stt {
+                    Some(self.transcriber()?)
+                } else {
+                    self.transcriber().ok()
+                }
             } else {
-                self.transcriber().ok()
-            }
-        } else {
-            None
-        };
+                None
+            };
         if let Some(info) = local_info.filter(|_| !manual) {
             on_progress(stage(
                 "transcribe",
@@ -2596,13 +2644,18 @@ impl Pipeline {
             valid_ranges
                 .iter()
                 .map(|(_, r)| Moment {
-                    start: if local_job {
+                    start: if local_job || exact_range {
                         r.start
                     } else {
                         llm::round_time(r.start)
                     },
-                    end: local_info
-                        .map_or_else(|| llm::round_time(r.end), |info| r.end.min(info.duration)),
+                    end: if let Some(info) = local_info {
+                        r.end.min(info.duration)
+                    } else if exact_range {
+                        r.end
+                    } else {
+                        llm::round_time(r.end)
+                    },
                     title: r
                         .title
                         .as_deref()
@@ -2617,7 +2670,10 @@ impl Pipeline {
                         .filter(|s| !s.is_empty())
                         .map(|s| cut(s, 200))
                         .unwrap_or_else(|| "manual".into()),
-                    hook_text: r.hook_text.clone(),
+                    hook_text: job
+                        .hook_text_override
+                        .clone()
+                        .or_else(|| r.hook_text.clone()),
                     viral_score: None,
                 })
                 .collect()
@@ -2678,15 +2734,14 @@ impl Pipeline {
             } else {
                 None
             };
-        let prepared_source_wm = self
-            .prepare_source_watermark(job, dir.path(), cancel)
-            .await;
+        let prepared_source_wm = self.prepare_source_watermark(job, dir.path(), cancel).await;
         let mut opts = RenderOptions {
             reframe: job.reframe,
             aspect_ratio: job.aspect_ratio,
             captions: job.captions,
             two_speakers: job.two_speakers,
             facecam: job.facecam,
+            facecam_layout: job.facecam_layout,
             caption_style: job.caption_style.clone(),
             normalize_audio: job.normalize_audio,
             watermarks: watermarks
@@ -2699,6 +2754,7 @@ impl Pipeline {
             split_screen: prepared_split,
             split_timeline: None,
             panel_images: None,
+            exact_range,
         };
         let outro = job
             .outro
@@ -2803,7 +2859,7 @@ impl Pipeline {
                 Some(speech)
             } else if let Some(stt) = manual_stt
                 .as_ref()
-                .filter(|_| job.captions || split_config.is_none() || match_needs_cues)
+                .filter(|_| requires_manual_stt || match_needs_cues)
             {
                 on_progress(stage(
                     "transcribe",
@@ -2855,9 +2911,12 @@ impl Pipeline {
                 _ => format!("clip-{slot:02}.mp4"),
             };
             let clip = outdir.join(&file);
-            let cover_path = job
-                .hook_banner
-                .then(|| dir.path().join(format!("cover-{n:02}.png")));
+            let cover_path = (job.hook_banner
+                && job
+                    .hook_text_override
+                    .as_deref()
+                    .is_none_or(|text| !text.trim().is_empty()))
+            .then(|| dir.path().join(format!("cover-{n:02}.png")));
             if let Some(b) = self
                 .render_window(
                     video,

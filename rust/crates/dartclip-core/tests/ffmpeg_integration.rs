@@ -1,6 +1,8 @@
 use dartclip_core::{
     hook_thumbnail::{extract_cover_frame, prepend_hook_intro, render_hook_thumbnail},
-    models::{AspectRatio, CaptionStyle, Moment, ReframeMode, Watermark, WatermarkChromaKey},
+    models::{
+        AspectRatio, CaptionStyle, JobData, Moment, ReframeMode, Watermark, WatermarkChromaKey,
+    },
     pipeline::{CancellationToken, Pipeline, PipelineConfig, RenderOptions},
     subtitles::parse_vtt,
     tools::{ensure_tool_installed, probe_media, ToolPaths},
@@ -153,7 +155,12 @@ async fn center_crop_renders_wide_to_portrait_and_portrait_to_square() {
     let pipe = Pipeline::new(PipelineConfig::new(t.clone(), p));
     let cancel = CancellationToken::new();
     for (name, size, aspect_ratio, border_box) in [
-        ("wide", "320x180", AspectRatio::Portrait, "x=0:y=0:w=48:h=ih"),
+        (
+            "wide",
+            "320x180",
+            AspectRatio::Portrait,
+            "x=0:y=0:w=48:h=ih",
+        ),
         ("tall", "180x320", AspectRatio::Square, "x=0:y=0:w=iw:h=48"),
     ] {
         let source = p.join(format!("{name}-source.mp4"));
@@ -188,6 +195,73 @@ async fn center_crop_renders_wide_to_portrait_and_portrait_to_square() {
         assert_rgb(&img, 0, 0, [255, 0, 0]);
         assert_rgb(&img, w - 1, h - 1, [255, 0, 0]);
     }
+}
+
+#[tokio::test]
+async fn manual_range_renders_original_source_with_hook_and_custom_facecam() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let t = tools(p).await;
+    let source = p.join("original.mp4");
+    let fixture = "color=c=blue:s=320x180:r=10:d=2,drawbox=x=16:y=18:w=96:h=72:c=red:t=fill:enable='gte(t,0.5)',drawbox=x=176:y=72:w=112:h=90:c=lime:t=fill:enable='gte(t,0.5)'";
+    execute(
+        ffmpeg(&t.ffmpeg)
+            .args(["-f", "lavfi", "-i", fixture, "-c:v", "libx264"])
+            .arg(&source),
+    );
+    let mut config = PipelineConfig::new(t.clone(), p);
+    config.font_dir = Some(fonts());
+    let pipe = Pipeline::new(config);
+    let cancel = CancellationToken::new();
+    let mut payload = serde_json::json!({
+        "jobId": "custom-layout",
+        "primarySource": { "kind": "upload", "filePath": "original.mp4" },
+        "mode": "manual",
+        "captions": false,
+        "hookBanner": true,
+        "hookText": "Custom hook!",
+        "twoSpeakers": true,
+        "ranges": [{"start": 0.5, "end": 1.5, "title": "Title fallback", "hookText": "Old hook"}],
+        "facecamLayout": {
+            "facecam": {"x": 0.05, "y": 0.1, "w": 0.3, "h": 0.4},
+            "content": {"x": 0.55, "y": 0.4, "w": 0.35, "h": 0.5},
+            "ratio": 0.3,
+            "swap": false,
+        },
+    });
+    let job = JobData::from_json(payload.clone()).unwrap();
+    let first = pipe.run_job(&job, &cancel, |_| async {}).await.unwrap();
+    let clip = &first.clips[0];
+    assert_eq!(first.clips.len(), 1);
+    assert_eq!((clip.start, clip.end), (0.5, 1.5));
+    assert_eq!(clip.hook_text.as_deref(), Some("Custom hook!"));
+    let first_dir = p.join(&job.job_id);
+    let poster = first_dir.join(format!("{}.hook.png", clip.file));
+    assert!(poster.is_file());
+    let output = first_dir.join(&clip.file);
+    let img = frame(&t, &output, "0.9");
+    assert_eq!(img.dimensions(), (1080, 1920));
+    assert_rgb(&img, 100, 566, [255, 0, 0]);
+    assert_rgb(&img, 100, 586, [0, 255, 0]);
+
+    payload["jobId"] = "custom-layout-swapped".into();
+    payload["hookText"] = "".into();
+    payload["ranges"][0]["end"] = 0.8.into();
+    payload["facecamLayout"]["swap"] = true.into();
+    let job = JobData::from_json(payload).unwrap();
+    let second = pipe.run_job(&job, &cancel, |_| async {}).await.unwrap();
+    let clip = &second.clips[0];
+    let job_dir = p.join(&job.job_id);
+    assert!(!job_dir.join(format!("{}.hook.png", clip.file)).exists());
+    let output_swapped = job_dir.join(&clip.file);
+    let meta = probe_media(&t.ffprobe, &output_swapped).await.unwrap();
+    assert!((meta.duration - 0.3).abs() < 0.05, "{}", meta.duration);
+    let img = frame(&t, &output_swapped, "0");
+    assert_eq!(img.dimensions(), (1080, 1920));
+    assert_rgb(&img, 100, 1334, [0, 255, 0]);
+    assert_rgb(&img, 100, 1354, [255, 0, 0]);
+    assert!(output.is_file());
+    assert!(poster.is_file());
 }
 
 #[tokio::test]

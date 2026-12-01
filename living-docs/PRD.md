@@ -298,3 +298,7 @@ Untuk mengumpulkan ulasan langsung dari pengguna demo maupun anggota aktif:
 | **Retry** | Membuat job baru dari konfigurasi job lama yang `failed`/`cancelled` lewat `POST /api/jobs/:id/retry`; job lama tetap utuh |
 | **Preview / Tinjau Momen** | Pindai sumber tanpa merender klip, lalu tinjau kandidat, transkrip, dan timeline B-roll bila aktif sebelum membuat job manual |
 | **Dokploy** | Panel orkestrasi deployment Docker di server VPS |
+
+## Workspace editor klip
+
+Dari kartu klip, editor menyediakan trim awal/akhir, crop facecam dan konten, rasio panel dan tukar posisi. Perubahan hook, gaya caption, watermark dan outro terlihat pada hasil render, bukan sebagai overlay langsung. Simpan mengganti klip; simpan sebagai klip baru mempertahankan versi asal.

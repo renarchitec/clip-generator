@@ -7,16 +7,21 @@ import { CAPTION_QUEUE_NAME } from '../queue/queue.constants';
 import { redisConnection } from '../queue/redis';
 import { CAPTION_QUEUE_EVENTS, ClipCaptionsService } from './clip-captions.service';
 import { ClipsController } from './clips.controller';
+import { ClipEditorService } from './clip-editor.service';
+import { MediaModule } from '../media/media.module';
+import { OutrosModule } from '../outros/outros.module';
+import { WatermarksModule } from '../watermarks/watermarks.module';
 import { PublicMediaController } from './public-media.controller';
 import { ClipsService } from './clips.service';
 
 @Module({
   // QueueModule menyediakan koneksi BullMQ root; antrean `captions` didaftarkan lokal.
-  imports: [QueueModule, BullModule.registerQueue({ name: CAPTION_QUEUE_NAME })],
+  imports: [QueueModule, MediaModule, WatermarksModule, OutrosModule, BullModule.registerQueue({ name: CAPTION_QUEUE_NAME })],
   controllers: [ClipsController, PublicMediaController],
   providers: [
     ClipsService,
     ClipCaptionsService,
+    ClipEditorService,
     {
       provide: CAPTION_QUEUE_EVENTS,
       inject: [AppConfig],

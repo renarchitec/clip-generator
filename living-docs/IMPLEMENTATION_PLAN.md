@@ -353,3 +353,7 @@ Kirim `splitScreen.layout = "three_panel"` bersama dua gambar unggahan milik pen
 ## Aset Banner Siap Unggah
 
 Banner kanal 2560×1440 asli (sekitar 2,52 MB per berkas) berada di `~/Downloads/DartClip-Subchannels/<kanal>/`. Salinan siap unggah ada di `artifacts/upload-ready/*.webp` (comedy, gaming, podcast, sport; 30–33 KB per berkas, jauh di bawah batas 2 MiB) dan dibuat ulang dengan `cwebp -q 88 <asli>.png -o artifacts/upload-ready/<nama>.webp`. Bukti render tiga panel (pratinjau dan ekspor 1 detik) tersimpan di `artifacts/verification/`.
+
+## Workspace editor klip
+
+Route `/clips/$clipId/edit` memakai `GET /api/clips/:id/editor` untuk membaca klip dan pengaturan. Kontrak simpan adalah `POST` ke endpoint yang sama dengan `{settings, mode}` (`overwrite` atau `new`); respons sukses berisi `clipId`. Trim memakai detik absolut pada sumber, crop memakai koordinat ternormalisasi. API lokal menyediakan byte-range streaming untuk sumber lokal. Preview dari MP4 jadi bukan referensi crop sumber yang akurat.

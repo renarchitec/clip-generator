@@ -616,6 +616,73 @@ export interface ManualRange {
   panelImages?: ThreePanelImages;
 }
 
+export interface NormalizedCropRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface FacecamLayout {
+  facecam: NormalizedCropRect;
+  content: NormalizedCropRect;
+  /** Fraction of the output height occupied by the top panel. */
+  ratio: number;
+  swap: boolean;
+}
+
+export type ClipEditorSplitScreen = Omit<SplitScreenConfig, 'clips'> & {
+  clips: Omit<SplitScreenClipSource, 'filePath'>[];
+};
+
+export interface ClipEditorSettings {
+  /** Absolute seconds relative to the original primary source, not the rendered clip. */
+  start: number;
+  end: number;
+  reframe: ReframeMode;
+  captions: boolean;
+  hookBanner: boolean;
+  hookTemplate: HookTemplate;
+  hookText: string | null;
+  normalizeAudio: boolean;
+  twoSpeakers: boolean;
+  facecam: boolean;
+  facecamLayout: FacecamLayout | null;
+  aspectRatio: AspectRatio;
+  captionLanguage: CaptionLanguage;
+  transcriptSource: TranscriptSource;
+  customHashtags: string[];
+  captionStyle: CaptionStyle | null;
+  watermark: WorkspaceTemplateWatermark | WorkspaceTemplateWatermark[] | null;
+  sourceWatermark: SourceWatermarkConfig | null;
+  outro: { outroId: string } | null;
+  splitScreen: ClipEditorSplitScreen | null;
+}
+
+export interface ClipEditorResponse {
+  clip: {
+    id: string;
+    jobId: string;
+    title: string;
+    startSec: number;
+    endSec: number;
+    url: string;
+    primarySource: Omit<PrimaryMediaSource, 'filePath'> | null;
+  };
+  settings: ClipEditorSettings;
+  /** Authenticated same-origin URL for an available MP4, M4V, or WebM source. Null when no supported source file is available. */
+  sourceUrl: string | null;
+}
+
+export interface SaveClipEditorRequest {
+  settings: Partial<ClipEditorSettings> & Pick<ClipEditorSettings, 'start' | 'end'>;
+  mode: 'overwrite' | 'new';
+}
+
+export interface SaveClipEditorResponse {
+  clipId: string;
+}
+
 export interface JobParams {
   clipCount: number;
   targetDurationSec: number;
@@ -632,11 +699,15 @@ export interface JobData {
   captions: boolean;
   hookBanner: boolean;
   hookTemplate?: HookTemplate;
+  /** Single-range editor override; empty text explicitly suppresses a hook. */
+  hookText?: string;
   normalizeAudio: boolean;
   /** tata letak dua pembicara (panel atas/bawah 1080x960 vstack); default false; hanya berlaku untuk 9:16 */
   twoSpeakers: boolean;
   /** tata letak streamer (facecam di atas, gameplay di bawah); default false; hanya 9:16 dan eksklusif dengan twoSpeakers */
   facecam: boolean;
+  /** Optional explicit crops; absent/null keeps worker facecam auto-detection. */
+  facecamLayout?: FacecamLayout | null;
   /** rasio output klip; default 9:16; 16:9 mengabaikan reframe */
   aspectRatio: AspectRatio;
   /** bahasa caption sosial; default 'auto' (worker memakai 'auto' bila absent) */
