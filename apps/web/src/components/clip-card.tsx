@@ -12,9 +12,10 @@ import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } fr
 import { Drawer, DrawerContent, DrawerDescription, DrawerHeader, DrawerTitle } from "@/components/ui/drawer"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useClipPoster } from '@/hooks/use-clip-poster'
-import { useEditorRenderingIds } from '@/hooks/use-editor-renders'
+import { useEditorRenderState } from '@/hooks/use-editor-renders'
 import { PreviewFrame } from './preview-frame'
 import { useIsMobile } from "@/hooks/use-mobile"
+import type { ActiveEditorRender } from "@/lib/clip-editor"
 import { formatScheduledDateTime, sourceLabel } from "@/lib/format"
 import { formatCompactCount, formatExactCount, summarizeClipViews } from "@/lib/format-views"
 import { useLanguage, useT } from "@/lib/i18n"
@@ -54,6 +55,17 @@ function formatTimecode(seconds: number) {
   return `${Math.floor(total / 60).toString().padStart(2, "0")}:${(total % 60).toString().padStart(2, "0")}`
 }
 
+function formatElapsed(seconds: number | undefined) {
+  const total = Math.max(0, Math.round(seconds ?? 0))
+  return `${Math.floor(total / 60).toString().padStart(2, "0")}:${(total % 60).toString().padStart(2, "0")}`
+}
+
+function stageLabel(t: ReturnType<typeof useT>, stage: string | undefined) {
+  if (!stage) return ""
+  const stages = t.stages as Record<string, string>
+  return stages[stage] ?? stage
+}
+
 function formatCaption(caption: string | null | undefined, hashtags: string[] | undefined) {
   const tags = (hashtags ?? []).map((tag) => tag.trim().replace(/^#+/, "")).filter(Boolean).map((tag) => `#${tag}`).join(" ")
   return [caption?.trim(), tags].filter(Boolean).join("\n\n")
@@ -64,13 +76,21 @@ export function clipAspectClass(aspectRatio: ClipCardData["job"]["aspectRatio"])
 }
 
 /** "Rendering edit" status. The visible chip is hidden from assistive tech; one polite live region announces it. */
-function RenderingEditBadge({ active, className }: { active: boolean; className?: string }) {
+function RenderingEditBadge({ render, className }: { render: ActiveEditorRender | null; className?: string }) {
   const t = useT()
+  const progress = render?.progress
+  const detail = progress
+    ? `${stageLabel(t, progress.stage)} · ${progress.percent}% · ${formatElapsed(progress.elapsedSec)}`
+    : null
   return <>
-    <span role="status" aria-live="polite" className="sr-only">{active ? t.renderingEdit : ""}</span>
-    {active && <span aria-hidden="true" className={cn("inline-flex h-[22px] items-center gap-1.5 rounded-full border border-white/20 bg-black/80 px-2 text-[10px] font-semibold leading-none text-white shadow-sm backdrop-blur-sm", className)}>
+    <span role="status" aria-live="polite" className="sr-only">{render ? t.renderingEdit : ""}</span>
+    {render && <span
+      aria-hidden="true"
+      title={detail ? `${t.renderingEdit}: ${detail}` : t.renderingEdit}
+      className={cn("inline-flex min-h-[22px] items-center gap-1.5 rounded-full border border-white/20 bg-black/80 px-2 py-0.5 text-[10px] font-semibold leading-none text-white shadow-sm backdrop-blur-sm", className)}
+    >
       <LoaderCircle className="size-3 animate-spin text-accent motion-reduce:animate-none"/>
-      {t.renderingEdit}
+      <span className="line-clamp-1">{detail ?? t.renderingEdit}</span>
     </span>}
   </>
 }
@@ -90,7 +110,7 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
   const isMobile = useIsMobile()
   const { language } = useLanguage()
   const poster = useClipPoster(clip.id)
-  const editRendering = useEditorRenderingIds().includes(clip.id)
+  const editRender = useEditorRenderState(clip.id)
   const [playerOpen, setPlayerOpen] = useState(false)
   const [actionsOpen, setActionsOpen] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
@@ -141,7 +161,7 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
           </span>
         )}
       </span>
-      <RenderingEditBadge active={editRendering}/>
+      <RenderingEditBadge render={editRender}/>
       {viewsSummary.totalViews !== null && (
         <Tooltip>
           <TooltipTrigger asChild>
@@ -377,7 +397,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
   const activeItem = activeIndex >= 0 ? feed[activeIndex] : null
   const activeClip = activeItem?.clip ?? clip
   const poster = useClipPoster(open ? activeClip?.id : undefined)
-  const editRendering = useEditorRenderingIds().includes(activeClip?.id ?? "")
+  const editRender = useEditorRenderState(activeClip?.id)
   const activeMeta = activeItem?.meta ?? meta
   const fallbackDuration = activeClip ? Math.max(0, activeClip.endSec - activeClip.startSec) : 0
   const seekDuration = mediaDuration || fallbackDuration || 1
@@ -665,7 +685,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
             </>
           )}
         </span>
-        <RenderingEditBadge active={editRendering} className="h-9 px-3 text-xs [&>svg]:size-3.5"/>
+        <RenderingEditBadge render={editRender} className="h-9 px-3 text-xs [&>svg]:size-3.5"/>
       </div>
 
       {/* Desktop right-center prev/next navigation */}
@@ -726,7 +746,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
                 </>
               )}
             </span>
-            <RenderingEditBadge active={editRendering} className="h-7"/>
+            <RenderingEditBadge render={editRender} className="h-7"/>
             {viewsSummary.hasPublished && (
               <button
                 type="button"

@@ -42,8 +42,20 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
   const copies: typeof original[] = [];
   let beforeRenderReturns = async (_id: string): Promise<unknown> => result;
   let state = 'completed';
+  const removedJobs = new Set<string>();
+  let queuedJob: {
+    id: string;
+    data: typeof jobs[number];
+    returnvalue?: unknown;
+    getState(): Promise<string>;
+    waitUntilFinished(): Promise<unknown>;
+    remove(): Promise<void>;
+  } | undefined;
+  let beforeCommit = async () => undefined;
+  let commitStarted = false;
   let writes = 0;
   const redis = new Map<string, string>();
+  let progressListener: ((event: { jobId: string; data: unknown }) => void) | undefined;
   let sourcePath = 'resolved/source.mp4';
   let sourceOwned = true;
   const prisma = {
@@ -67,7 +79,11 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
         return { id: copy.id };
       },
     },
-    $transaction: async (run: (tx: { clip: unknown }) => unknown) => run(prisma),
+    $transaction: async (run: (tx: { clip: unknown }) => unknown) => {
+      commitStarted = true;
+      await beforeCommit();
+      return run(prisma);
+    },
   };
   const service = new ClipEditorService(...([
     prisma, { clipsDir },
@@ -93,26 +109,45 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
       return { ...settings, filePath: 'resolved/outro.mp4', durationSec: 2 };
     } },
     { assertJobAllowed: async () => undefined },
-    { client: Promise.resolve({ set: async (key: string, value: string) => redis.set(key, value) }),
+    { client: Promise.resolve({
+      set: async (key: string, value: string) => redis.set(key, value),
+      get: async (key: string) => redis.get(key) ?? null,
+    }),
       add: async (_name: string, data: typeof jobs[number], options: { jobId: string }) => {
       jobs.push(data);
       assert.equal(data.jobId, options.jobId);
-      return {
+      queuedJob = {
         id: data.jobId, data, getState: async () => state,
+        remove: async () => {
+          removedJobs.add(data.jobId);
+          state = 'removed';
+        },
         waitUntilFinished: async () => {
           await mkdir(join(clipsDir, data.jobId));
           await writeFile(join(clipsDir, data.jobId, 'clip-01.mp4'), 'after');
-          return beforeRenderReturns(data.jobId);
+          const returned = await beforeRenderReturns(data.jobId);
+          queuedJob!.returnvalue = returned;
+          return returned;
         },
       };
-    } }, {},
+      return queuedJob;
+    },
+      getJob: async (id: string) => queuedJob?.id === id ? queuedJob : undefined,
+    }, { on: (event: string, listener: (event: { jobId: string; data: unknown }) => void) => {
+      if (event === 'progress') progressListener = listener;
+    } },
   ] as unknown as ConstructorParameters<typeof ClipEditorService>));
   return {
     service, original, jobs, copies, clipsDir, originalPath, redis,
     setSourcePath: (path: string) => { sourcePath = path; },
     removeSourceAccess: () => { sourceOwned = false; },
     setResult: (fn: typeof beforeRenderReturns) => { beforeRenderReturns = fn; },
+    setQueueState: (next: string) => { state = next; },
+    setBeforeCommit: (fn: typeof beforeCommit) => { beforeCommit = fn; },
+    commitStarted: () => commitStarted,
+    emitProgress: (jobId: string, data: unknown) => progressListener?.({ jobId, data }),
     fail: (nextState = 'failed') => { state = nextState; beforeRenderReturns = async () => { throw new Error('worker error'); }; },
+    wasRemovedFromQueue: (id: string) => removedJobs.has(id),
     writes: () => writes,
   };
 }
@@ -212,6 +247,7 @@ test('overwrite waits for successful staged output and commits only the target c
   assert.equal(job.hookText, 'New hook');
   assert.deepEqual(job.facecamLayout, facecamLayout);
   assert.equal(job.primarySource?.filePath, 'resolved/source.mp4');
+  assert.equal(job.renderBudgetMs, 10 * 60 * 1000);
   assert.equal(job.watermarks[0].filePath, 'resolved/wm.png');
   assert.equal(job.outro.filePath, 'resolved/outro.mp4');
   assert.equal(f.original.job.runSeq, 3);
@@ -353,6 +389,106 @@ test('active renders list only the owner source clips and empties after finish',
     await new Promise((done) => setTimeout(done, 5));
   }
   assert.deepEqual(f.service.activeClipIds('owner'), []);
+});
+
+test('render status and active list include worker progress with elapsed seconds', async (t) => {
+  const f = await fixture(t);
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  f.setResult(async () => { await gate; return result; });
+  const { renderId } = await f.service.save('source-clip', 'owner', undefined, request());
+  f.emitProgress(renderId, { stage: 'download', percent: 33.6, message: 'mengunduh clip 1/1' });
+  const status = await f.service.getRenderStatus('source-clip', 'owner', renderId);
+  assert.equal(status.status, 'rendering');
+  assert.equal(status.progress?.stage, 'download');
+  assert.equal(status.progress?.percent, 34);
+  assert.equal(status.progress?.message, 'mengunduh clip 1/1');
+  assert.equal(typeof status.progress?.elapsedSec, 'number');
+  const [active] = f.service.activeRenders('owner');
+  assert.equal(active?.renderId, renderId);
+  assert.equal(active?.clipId, 'source-clip');
+  assert.equal(active?.progress?.stage, 'download');
+  release();
+  for (let i = 0; i < 200 && (await f.service.getRenderStatus('source-clip', 'owner', renderId)).status === 'rendering'; i++) {
+    await new Promise((done) => setTimeout(done, 5));
+  }
+});
+
+test('cancel render sets the worker cancel key and blocks later commit', async (t) => {
+  const f = await fixture(t);
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  f.setResult(async () => { await gate; return result; });
+  const { renderId } = await f.service.save('source-clip', 'owner', undefined, request());
+  const cancelled = await f.service.cancelRender('source-clip', 'owner', renderId);
+  assert.equal(cancelled.status, 'failed');
+  assert.equal(cancelled.error, 'Render dibatalkan.');
+  assert.equal(f.redis.get(`cancel:${renderId}`), '1');
+  release();
+  for (let i = 0; i < 200; i++) {
+    if ((await f.service.get('source-clip', 'owner')).activeRender === null) break;
+    await new Promise((done) => setTimeout(done, 5));
+  }
+  const settled = await f.service.getRenderStatus('source-clip', 'owner', renderId);
+  assert.equal(settled.status, 'failed');
+  assert.equal(f.writes(), 0);
+  assert.equal(await readFile(join(f.clipsDir, f.originalPath), 'utf8'), 'before');
+});
+
+test('cancel removes a queued render and releases the save lock quickly', async (t) => {
+  const f = await fixture(t);
+  f.setQueueState('waiting');
+  const { renderId } = await f.service.save('source-clip', 'owner', undefined, request());
+  const cancelled = await f.service.cancelRender('source-clip', 'owner', renderId);
+  assert.equal(cancelled.status, 'failed');
+  assert.equal(cancelled.error, 'Render dibatalkan.');
+  assert.equal(f.redis.get(`cancel:${renderId}`), '1');
+  assert.equal(f.wasRemovedFromQueue(renderId), true);
+  for (let i = 0; i < 200 && (await f.service.get('source-clip', 'owner')).activeRender !== null; i++) {
+    await new Promise((done) => setTimeout(done, 5));
+  }
+  f.setQueueState('completed');
+  const next = await f.service.save('source-clip', 'owner', undefined, request());
+  assert.equal(next.status, 'rendering');
+  let settled = false;
+  for (let i = 0; i < 200; i++) {
+    const status = await f.service.getRenderStatus('source-clip', 'owner', next.renderId);
+    if (status.status !== 'rendering') {
+      assert.equal(status.status, 'done');
+      settled = true;
+      break;
+    }
+    await new Promise((done) => setTimeout(done, 5));
+  }
+  assert.equal(settled, true);
+});
+
+test('cancel during commit returns 409 and never rewrites a successful commit as failed', async (t) => {
+  const f = await fixture(t);
+  let releaseCommit: () => void = () => undefined;
+  const commitGate = new Promise<void>((resolve) => { releaseCommit = resolve; });
+  f.setBeforeCommit(async () => { await commitGate; });
+  const { renderId } = await f.service.save('source-clip', 'owner', undefined, request());
+  for (let i = 0; i < 200 && !f.commitStarted(); i++) {
+    await new Promise((done) => setTimeout(done, 5));
+  }
+  assert.equal(f.commitStarted(), true);
+  await assert.rejects(f.service.cancelRender('source-clip', 'owner', renderId), httpStatus(409));
+  releaseCommit();
+  let settled = false;
+  for (let i = 0; i < 200; i++) {
+    const status = await f.service.getRenderStatus('source-clip', 'owner', renderId);
+    if (status.status !== 'rendering') {
+      assert.equal(status.status, 'done');
+      settled = true;
+      break;
+    }
+    await new Promise((done) => setTimeout(done, 5));
+  }
+  assert.equal(settled, true);
+  const terminal = await f.service.cancelRender('source-clip', 'owner', renderId);
+  assert.equal(terminal.status, 'done');
+  assert.equal(terminal.error, undefined);
 });
 
 test('the active renders route is declared before the :id routes', async () => {
