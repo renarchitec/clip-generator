@@ -244,6 +244,11 @@
 .publish-indeterminate > span { animation: publish-slide 1.4s ease-in-out infinite; }
 @media (prefers-reduced-motion: reduce) { .publish-indeterminate > span { animation: none; width: 100%; opacity: .35; } }
 
+.route-toploader__bar { box-shadow: 0 0 8px color-mix(in srgb, var(--primary) 45%, transparent); }
+@media (prefers-reduced-motion: reduce) {
+  .route-toploader, .route-toploader__bar { transition: none !important; }
+}
+
 /* Thumbnail artwork uses the renderer palette, independent of editor theme. */
 [data-hook-style]:not([data-hook-style="editorial"]) .hook-rule { display:none }
 [data-hook-style="bold_box"] .hook-headline {gap:.18em}
