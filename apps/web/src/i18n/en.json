@@ -81,6 +81,8 @@
   "swap": "Swap top and bottom",
   "cover": "Fill (crop)",
   "contain_blur": "Fit + blur",
+  "fitShortFill": "Fill",
+  "fitShortBlur": "Fit",
   "volume": "B-roll audio",
   "mute": "Mute",
   "need": "Add a B-roll clip to continue.",
