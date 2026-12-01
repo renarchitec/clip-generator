@@ -688,6 +688,8 @@ export interface ClipEditorResponse {
   sourceUrl: string | null;
   /** Render in progress for this clip (owner-scoped, in-memory); null when none. */
   activeRender: { renderId: string; status: 'rendering' } | null;
+  /** Most recent failed render of this clip (in-memory, about an hour), so a missed failure is still visible after reopening. */
+  lastRender?: { renderId: string; status: 'failed'; error: string } | null;
 }
 
 export interface SaveClipEditorRequest {
@@ -701,8 +703,19 @@ export interface SaveClipEditorResponse {
   status: 'rendering';
 }
 
+export interface ClipEditorRenderProgress {
+  stage: string;
+  /** 0-100 */
+  percent: number;
+  message?: string;
+  /** Seconds since this render started. */
+  elapsedSec?: number;
+}
+
 export interface ClipEditorRenderStatus {
   status: 'rendering' | 'done' | 'failed';
+  /** Latest worker progress while rendering. */
+  progress?: ClipEditorRenderProgress;
   /** Resulting clip id (the source clip for overwrite, the new copy for mode 'new'). Present when done. */
   clipId?: string;
   /** Present when failed. */
@@ -712,6 +725,10 @@ export interface ClipEditorRenderStatus {
 /** Source clips of the current user that the editor is re-rendering right now. */
 export interface ClipEditorActiveRendersResponse {
   clipIds: string[];
+  /** Active render details keyed by source clip id for card-level progress badges. */
+  active?: Array<{ renderId: string; clipId: string; progress?: ClipEditorRenderProgress }>;
+  /** Renders that ended recently, so the UI can report an outcome the user was not watching. */
+  finished: Array<{ renderId: string; clipId: string; status: 'done' | 'failed'; error?: string }>;
 }
 
 /** 409 body when saving a clip that is already rendering; renderId is present once the render is registered. */
@@ -764,6 +781,13 @@ export interface JobData {
    */
   maxSourceSec?: number | null;
   params: JobParams;
+  /**
+   * Optional absolute deadline (Unix epoch ms); legacy editor payloads only.
+   * Prefer `renderBudgetMs`, which the worker turns into a deadline at job pickup.
+   */
+  renderDeadlineMs?: number;
+  /** Editor render work budget (ms); clock starts when the worker picks the job up. */
+  renderBudgetMs?: number;
   /** hanya dipakai mode manual */
   ranges: ManualRange[];
   /** Awalan nama file klip untuk run ulang job yang sama (mis. "r2-"); kosong pada run pertama. */

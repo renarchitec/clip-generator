@@ -649,6 +649,7 @@ dependencies = [
  "fs2",
  "html-escape",
  "image",
+ "libc",
  "log",
  "regex",
  "reqwest",

@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::{
     env,
     path::{Path, PathBuf},
-    process::Output,
+    process::{Output, Stdio},
     time::Duration,
 };
 use tokio::process::Command;
@@ -113,16 +113,136 @@ pub(crate) async fn run(
     cancel: &CancellationToken,
 ) -> Result<Output> {
     let name = cmd.as_std().get_program().to_string_lossy().into_owned();
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.as_std_mut().process_group(0);
+    }
     cmd.kill_on_drop(true);
-    let output = tokio::select! {biased;
-        _=cancel.cancelled()=>bail!("job cancelled"),
-        res=tokio::time::timeout(timeout,cmd.output())=>res.with_context(||format!("{name}: timed out after {}s",timeout.as_secs()))?.with_context(||format!("could not run {name}"))?,
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = cmd.spawn().with_context(|| format!("could not run {name}"))?;
+    let pid = child.id();
+    let wait = child.wait_with_output();
+    tokio::pin!(wait);
+    let output = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            terminate_process(pid).await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), &mut wait).await;
+            bail!("job cancelled");
+        }
+        res = tokio::time::timeout(timeout, &mut wait) => match res {
+            Ok(output) => output.with_context(|| format!("could not run {name}"))?,
+            Err(_) => {
+                terminate_process(pid).await;
+                let stderr_tail = match tokio::time::timeout(Duration::from_secs(5), &mut wait).await
+                {
+                    Ok(Ok(output)) => stderr_tail(&output.stderr),
+                    _ => String::new(),
+                };
+                if stderr_tail.is_empty() {
+                    bail!("{name}: timed out after {}s", timeout.as_secs());
+                }
+                bail!(
+                    "{name}: timed out after {}s; stderr: {stderr_tail}",
+                    timeout.as_secs()
+                );
+            }
+        },
     };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!("{name} ({}): {}", output.status, stderr.trim());
     }
     Ok(output)
+}
+
+fn stderr_tail(stderr: &[u8]) -> String {
+    const MAX: usize = 2000;
+    let text = String::from_utf8_lossy(stderr);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.len() <= MAX {
+        return trimmed.to_owned();
+    }
+    let mut start = trimmed.len().saturating_sub(MAX);
+    while start < trimmed.len() && !trimmed.is_char_boundary(start) {
+        start += 1;
+    }
+    trimmed[start..].to_owned()
+}
+
+#[cfg(unix)]
+fn signal_process_group(pgid: i32, sig: i32) -> bool {
+    if pgid <= 0 {
+        return false;
+    }
+    // SAFETY: kill(2) with a known child process-group id from setpgid(0, 0).
+    unsafe { libc::kill(-pgid, sig) == 0 }
+}
+
+async fn terminate_process(pid: Option<u32>) {
+    let Some(pid) = pid else {
+        return;
+    };
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let pgid = pid as i32;
+        if !signal_process_group(pgid, libc::SIGTERM) {
+            // SAFETY: direct child pid when the process group is unavailable.
+            unsafe {
+                let _ = libc::kill(pgid, libc::SIGTERM);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if !signal_process_group(pgid, libc::SIGKILL) {
+            unsafe {
+                let _ = libc::kill(pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod stderr_tail_tests {
+    use super::stderr_tail;
+
+    #[test]
+    fn tail_does_not_panic_when_cut_lands_mid_utf8() {
+        // Byte index len - MAX sits on the second byte of a 4-byte emoji.
+        let payload = format!("{}{}{}", "a".repeat(1998), "🎬", "b".repeat(1998));
+        assert_eq!(payload.len(), 4000);
+        let tail = stderr_tail(payload.as_bytes());
+        assert!(!tail.is_empty());
+        assert!(tail.is_char_boundary(0));
+        assert_eq!(tail.chars().next(), Some('b'));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod terminate_tests {
+    use super::*;
+    use std::os::unix::process::CommandExt as _;
+
+    #[tokio::test]
+    async fn libc_process_group_kill_ends_sleep_child() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("120");
+        cmd.as_std_mut().process_group(0);
+        let mut child = cmd.spawn().expect("spawn sleep");
+        let pid = child.id().expect("sleep pid");
+        terminate_process(Some(pid)).await;
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("sleep should exit after group kill")
+            .expect("wait sleep");
+        assert!(!status.success());
+    }
 }
 pub(crate) fn ffmpeg(program: &Path) -> Command {
     let mut c = Command::new(program);
