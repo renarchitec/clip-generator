@@ -8,6 +8,7 @@ import { redisConnection } from '../queue/redis';
 import { CAPTION_QUEUE_EVENTS, ClipCaptionsService } from './clip-captions.service';
 import { ClipsController } from './clips.controller';
 import { ClipEditorService } from './clip-editor.service';
+import { ClipEditorSourceService } from './clip-editor-source.service';
 import { MediaModule } from '../media/media.module';
 import { OutrosModule } from '../outros/outros.module';
 import { WatermarksModule } from '../watermarks/watermarks.module';
@@ -22,6 +23,7 @@ import { ClipsService } from './clips.service';
     ClipsService,
     ClipCaptionsService,
     ClipEditorService,
+    ClipEditorSourceService,
     {
       provide: CAPTION_QUEUE_EVENTS,
       inject: [AppConfig],

@@ -163,7 +163,11 @@ async function runTask(task, job, cancelKey) {
       checking = false;
     }
   }, 1_000);
-  const timeout = task === 'frame' && setTimeout(() => stop('frame_render_failed'), 120_000);
+  const timeout = task === 'frame'
+    ? setTimeout(() => stop('frame_render_failed'), 120_000)
+    : task === 'editor-source'
+      ? setTimeout(() => stop('editor_source_timeout'), 9 * 60 * 1000)
+      : undefined;
   try {
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
     let lastProgress = '';
@@ -216,7 +220,8 @@ async function runTask(task, job, cancelKey) {
 function processor(taskForJob) {
   return async (job) => {
     const task = taskForJob(job);
-    const cancelKey = task === 'job' ? `cancel:${job.id ?? job.data?.jobId ?? job.data?.job_id}` : null;
+    const jobId = job.id ?? job.data?.jobId ?? job.data?.job_id;
+    const cancelKey = (task === 'job' || task === 'editor-source') && jobId ? `cancel:${jobId}` : null;
     try {
       return await runTask(task, job, cancelKey);
     } catch (error) {
@@ -261,6 +266,7 @@ try {
           if (job.name === 'generate-image') return 'generate-image';
           if (job.name === 'find-moment') return 'find-moment';
           if (job.name === 'capture-frame') return 'capture-frame';
+          if (job.name === 'editor-source') return 'editor-source';
           return 'caption';
         }],
         ['clip-frames', frameConcurrency, () => 'frame'],

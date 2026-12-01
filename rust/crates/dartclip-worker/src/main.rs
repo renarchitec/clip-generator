@@ -14,7 +14,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use dartclip_core::{
     llm::{LlmClient, LlmConfig},
     models::{
-        CaptionRequest, CaptureFrameRequest, FindMomentRequest, FrameRequest, GenerateImageRequest,
+        CaptionRequest, CaptureFrameRequest, EditorSourceRequest, FindMomentRequest, FrameRequest, GenerateImageRequest,
         JobData, PreviewRequest,
     },
     pipeline::{CancellationToken, Pipeline, PipelineConfig},
@@ -40,6 +40,7 @@ enum Task {
     GenerateImage,
     FindMoment,
     CaptureFrame,
+    EditorSource,
     LlmCheck,
     SelfCheck,
 }
@@ -55,6 +56,7 @@ impl Task {
             "generate-image" => Self::GenerateImage,
             "find-moment" => Self::FindMoment,
             "capture-frame" => Self::CaptureFrame,
+            "editor-source" => Self::EditorSource,
             "llm-check" => Self::LlmCheck,
             "self-check" => Self::SelfCheck,
             _ => bail!("Task tidak dikenal: {task}"),
@@ -336,6 +338,15 @@ async fn run(args: &Args, cancel: &CancellationToken, llm: Option<&LlmClient>) -
             json!(
                 args.pipeline(llm.clone())?
                     .run_capture_frame(&request, cancel)
+                    .await?
+            )
+        }
+        Task::EditorSource => {
+            let request: EditorSourceRequest = serde_json::from_value(payload)
+                .map_err(|_| anyhow!("invalid_editor_source_payload"))?;
+            json!(
+                args.pipeline(llm.clone())?
+                    .run_editor_source(&request, cancel)
                     .await?
             )
         }

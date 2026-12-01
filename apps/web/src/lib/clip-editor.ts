@@ -45,12 +45,86 @@ export type EditorClip = Clip & {
 }
 export type ActiveRender = { renderId: string; status: "rendering" }
 export type LastRender = { renderId: string; status: "failed"; error: string }
+export type EditorSourcePrep = {
+  status: "ready" | "preparing" | "failed" | "unavailable"
+  rangeKey: string
+  error?: string
+}
+
 export type EditorData = {
   clip: EditorClip
   settings: Settings
   sourceUrl?: string
+  sourceTimelineOffset?: number
+  sourcePrep?: EditorSourcePrep | null
   activeRender?: ActiveRender | null
   lastRender?: LastRender | null
+}
+
+export function editorRangeKey(start: number, end: number) {
+  const a = Math.round(start * 1000) / 1000
+  const b = Math.round(end * 1000) / 1000
+  return `${a}:${b}`
+}
+
+export function needsOriginalSourceClip(clip: EditorClip) {
+  return (clip.primarySource?.kind ?? "url") === "url"
+}
+
+export function editorSourceQueryPath(
+  clipId: string,
+  start: number,
+  end: number,
+) {
+  const params = new URLSearchParams({
+    sourceStart: String(start),
+    sourceEnd: String(end),
+  })
+  return `/clips/${encodeURIComponent(clipId)}/editor?${params}`
+}
+
+export function sourcePrepMatchesTrim(
+  sourcePrep: EditorSourcePrep | null | undefined,
+  trimStart: number,
+  trimEnd: number,
+) {
+  if (!sourcePrep) return true
+  return sourcePrep.rangeKey === editorRangeKey(trimStart, trimEnd)
+}
+
+export function originalPreviewReady(input: {
+  sourceUrl?: string | null
+  sourcePrep?: EditorSourcePrep | null
+  trimStart: number
+  trimEnd: number
+}) {
+  return (
+    Boolean(input.sourceUrl) &&
+    sourcePrepMatchesTrim(input.sourcePrep, input.trimStart, input.trimEnd) &&
+    input.sourcePrep?.status !== "failed" &&
+    input.sourcePrep?.status !== "unavailable"
+  )
+}
+
+export function cropSourceReadyForSave(input: {
+  layout: Layout | null
+  sourceUrl?: string | null
+  sourcePrep?: EditorSourcePrep | null
+  trimStart: number
+  trimEnd: number
+}) {
+  if (!input.layout) return true
+  return originalPreviewReady(input)
+}
+
+export function sourcePreviewBlocked(input: {
+  layout: Layout | null
+  sourceUrl?: string | null
+  sourcePrep?: EditorSourcePrep | null
+  trimStart: number
+  trimEnd: number
+}) {
+  return Boolean(input.layout) && !originalPreviewReady(input)
 }
 export const defaultLayout: Layout = {
   facecam: { x: 0, y: 0, w: 0.5, h: 0.5 },

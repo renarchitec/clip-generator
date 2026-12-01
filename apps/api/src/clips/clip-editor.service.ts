@@ -29,6 +29,7 @@ import { QUEUE_EVENTS, QUEUE_NAME, abandonedEditorRenderKey, cancelKey, isClipEd
 import { normalizeStoredWatermarks, serializeWatermarkValue, type WatermarkJobPayload } from '../watermarks/watermark-helpers';
 import { WatermarksService } from '../watermarks/watermarks.service';
 import { parseClipEditorRequest } from './clip-editor-settings';
+import { ClipEditorSourceService } from './clip-editor-source.service';
 import { hookThumbnailFilePath, resolveClipPath } from './clip-path';
 
 /** Render budget, counted from the moment the worker picks the job up. */
@@ -75,6 +76,7 @@ export class ClipEditorService {
     private readonly watermarks: WatermarksService,
     private readonly outros: OutrosService,
     private readonly demo: DemoService,
+    private readonly editorSource: ClipEditorSourceService,
     @InjectQueue(QUEUE_NAME) private readonly queue: Queue<EditorJob, JobResult>,
     @Inject(QUEUE_EVENTS) private readonly events: QueueEvents,
   ) {
@@ -93,13 +95,32 @@ export class ClipEditorService {
     };
   }
 
-  async get(id: string, userId: string): Promise<ClipEditorResponse> {
+  async get(
+    id: string,
+    userId: string,
+    sourceRange?: { start: number; end: number },
+  ): Promise<ClipEditorResponse> {
     const clip = await this.findOwned(id, userId);
     const { source, settings } = snapshot(clip);
+    const directSourceUrl = await this.browserSourceUrl(source, userId);
+    const needsOriginal = needsPreparedOriginalSource(source);
+    const prepRange = resolveSourcePrepRange(settings, sourceRange);
+    const prepared = !directSourceUrl && needsOriginal
+      ? await this.editorSource.resolveForGet(id, userId, source.url, prepRange.start, prepRange.end)
+      : null;
+    const sourceUrl = directSourceUrl ?? prepared?.sourceUrl ?? null;
+    const sourceTimelineOffset = directSourceUrl
+      ? 0
+      : prepared?.sourceTimelineOffset;
+    const sourcePrep = directSourceUrl ? null : prepared?.sourcePrep ?? (needsOriginal
+      ? { status: 'unavailable' as const, rangeKey: formatEditorRangeKey(prepRange.start, prepRange.end) }
+      : null);
     return {
       clip: { id: clip.id, jobId: clip.jobId, title: clip.title, startSec: clip.startSec, endSec: clip.endSec, ...source },
       settings,
-      sourceUrl: await this.browserSourceUrl(source, userId),
+      sourceUrl,
+      ...(sourceTimelineOffset !== undefined ? { sourceTimelineOffset } : {}),
+      ...(sourcePrep ? { sourcePrep } : {}),
       activeRender: this.activeRender(id, userId),
       lastRender: this.lastFailure(id, userId),
     };
@@ -593,4 +614,27 @@ function publicRange(input?: ManualRange): EditorSnapshot['range'] {
 
 function known<T extends string>(options: readonly T[], value: string, fallback: T): T {
   return options.includes(value as T) ? value as T : fallback;
+}
+
+function needsPreparedOriginalSource(source: EditorSource): boolean {
+  const kind = source.primarySource?.kind ?? 'url';
+  return kind === 'url';
+}
+
+function formatEditorRangeKey(startSec: number, endSec: number): string {
+  const start = Math.round(startSec * 1000) / 1000;
+  const end = Math.round(endSec * 1000) / 1000;
+  return `${start}:${end}`;
+}
+
+function resolveSourcePrepRange(
+  settings: ClipEditorSettings,
+  sourceRange?: { start: number; end: number },
+): { start: number; end: number } {
+  if (!sourceRange) return { start: settings.start, end: settings.end };
+  const { start, end } = sourceRange;
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) {
+    throw new BadRequestException('Rentang pratinjau sumber tidak valid.');
+  }
+  return { start, end };
 }

@@ -21,11 +21,14 @@ type PanelKey = "facecam" | "content"
 export function EditorCropPreview({
   video,
   layout,
+  mediaSrc,
   className,
   onClick,
 }: {
   video: RefObject<HTMLVideoElement | null>
   layout: Layout
+  /** Rebinds the draw loop when the <video> mounts or its src becomes available. */
+  mediaSrc?: string
   className?: string
   onClick?: () => void
 }) {
@@ -93,7 +96,7 @@ export function EditorCropPreview({
       for (const name of events) media.removeEventListener(name, draw)
       media.removeEventListener("play", onPlay)
     }
-  }, [video, layout])
+  }, [video, layout, mediaSrc])
 
   const topPanel: PanelKey = layout.swap ? "content" : "facecam"
   const bottomPanel: PanelKey = layout.swap ? "facecam" : "content"
@@ -167,6 +170,7 @@ const CORNERS: { id: CropCorner; pos: string; cursor: string }[] = [
 export function EditorSourceCropOverlay({
   video,
   layout,
+  mediaSrc,
   onChange,
   disabled,
   activePanel,
@@ -174,6 +178,7 @@ export function EditorSourceCropOverlay({
 }: {
   video: RefObject<HTMLVideoElement | null>
   layout: Layout
+  mediaSrc?: string
   onChange: (next: Layout) => void
   disabled?: boolean
   activePanel: PanelKey
@@ -218,7 +223,7 @@ export function EditorSourceCropOverlay({
       media.removeEventListener("loadedmetadata", sync)
       media.removeEventListener("resize", sync)
     }
-  }, [video])
+  }, [video, mediaSrc])
 
   const startDrag = (
     event: PointerEvent<HTMLElement>,

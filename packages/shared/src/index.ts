@@ -506,6 +506,29 @@ export interface CaptureFrameJobResult {
   sizeBytes: number;
 }
 
+export interface EditorSourceJobData {
+  url: string;
+  startSec: number;
+  endSec: number;
+  outPath: string;
+}
+
+export interface EditorSourceJobResult {
+  file: string;
+  durationSec: number;
+  width: number;
+  height: number;
+}
+
+export type ClipEditorSourcePrepStatus = 'ready' | 'preparing' | 'failed' | 'unavailable';
+
+export interface ClipEditorSourcePrep {
+  status: ClipEditorSourcePrepStatus;
+  /** Trim window this preparation (or cache) belongs to. */
+  rangeKey: string;
+  error?: string;
+}
+
 export interface SplitScreenSegment {
   atStart: number;
   atEnd: number;
@@ -719,6 +742,13 @@ export interface ClipEditorResponse {
   settings: ClipEditorSettings;
   /** Authenticated same-origin URL for an available MP4, M4V, or WebM source. Null when no supported source file is available. */
   sourceUrl: string | null;
+  /**
+   * Seconds on the original source timeline that map to `currentTime = 0` on `sourceUrl`.
+   * Set when `sourceUrl` is a trimmed section download; omit for full upload/clip files (offset 0).
+   */
+  sourceTimelineOffset?: number;
+  /** Async original-source preparation for remote URL jobs; null when a direct `sourceUrl` is already served. */
+  sourcePrep?: ClipEditorSourcePrep | null;
   /** Render in progress for this clip (owner-scoped, in-memory); null when none. */
   activeRender: { renderId: string; status: 'rendering' } | null;
   /** Most recent failed render of this clip (in-memory, about an hour), so a missed failure is still visible after reopening. */

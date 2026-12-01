@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -13,6 +14,7 @@ import {
 import type { Response } from 'express';
 import type { ClipEditorActiveRendersResponse, UserRole } from '@clipper/shared';
 import { ClipEditorService } from './clip-editor.service';
+import { ClipEditorSourceService } from './clip-editor-source.service';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { ClipCaptionsService } from './clip-captions.service';
 import { ClipsService } from './clips.service';
@@ -24,6 +26,7 @@ export class ClipsController {
     private readonly clips: ClipsService,
     private readonly captions: ClipCaptionsService,
     private readonly editor: ClipEditorService,
+    private readonly editorSource: ClipEditorSourceService,
   ) {}
 
   @Get()
@@ -63,8 +66,46 @@ export class ClipsController {
   }
 
   @Get(':id/editor')
-  getEditor(@Param('id') id: string, @CurrentUser() user: { id: string }) {
-    return this.editor.get(id, user.id);
+  getEditor(
+    @Param('id') id: string,
+    @Query('sourceStart') sourceStart: string | undefined,
+    @Query('sourceEnd') sourceEnd: string | undefined,
+    @CurrentUser() user: { id: string },
+  ) {
+    const range = parseSourceRangeQuery(sourceStart, sourceEnd);
+    return this.editor.get(id, user.id, range);
+  }
+
+  @Get(':id/editor/source/:fingerprint')
+  streamEditorSource(
+    @Param('id') id: string,
+    @Param('fingerprint') fingerprint: string,
+    @Headers('range') range: string | undefined,
+    @Res() res: Response,
+    @CurrentUser() user: { id: string },
+  ) {
+    return this.editorSource.stream(id, fingerprint, user.id, range, res);
+  }
+
+  @Post(':id/editor/source/retry')
+  @HttpCode(202)
+  async retryEditorSource(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @CurrentUser() user: { id: string },
+  ) {
+    const range = parseSourceRangeBody(body);
+    const editor = await this.editor.get(id, user.id, range);
+    if (editor.sourceUrl && editor.sourcePrep?.status === 'ready') {
+      return editor.sourcePrep;
+    }
+    return this.editorSource.retryPrepare(
+      id,
+      user.id,
+      editor.clip.url,
+      range.start,
+      range.end,
+    );
   }
 
   @Post(':id/editor')
@@ -131,4 +172,35 @@ export class ClipsController {
   ): Promise<void> {
     await this.clips.remove(id, user.id);
   }
+}
+
+function parseSourceRangeQuery(
+  sourceStart: string | undefined,
+  sourceEnd: string | undefined,
+): { start: number; end: number } | undefined {
+  if (sourceStart === undefined && sourceEnd === undefined) return undefined;
+  if (sourceStart === undefined || sourceEnd === undefined) {
+    throw new BadRequestException('sourceStart dan sourceEnd harus diisi bersamaan.');
+  }
+  return parseSourceRangePair(sourceStart, sourceEnd);
+}
+
+function parseSourceRangeBody(body: unknown): { start: number; end: number } {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new BadRequestException('Body retry membutuhkan start dan end.');
+  }
+  const { start, end } = body as { start?: unknown; end?: unknown };
+  if (typeof start !== 'number' || typeof end !== 'number') {
+    throw new BadRequestException('Body retry membutuhkan start dan end numerik.');
+  }
+  return parseSourceRangePair(String(start), String(end));
+}
+
+function parseSourceRangePair(rawStart: string, rawEnd: string): { start: number; end: number } {
+  const start = Number(rawStart);
+  const end = Number(rawEnd);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) {
+    throw new BadRequestException('Rentang pratinjau sumber tidak valid.');
+  }
+  return { start, end };
 }

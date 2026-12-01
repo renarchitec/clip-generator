@@ -1420,6 +1420,78 @@ impl Pipeline {
         })
     }
 
+    pub async fn run_editor_source(
+        &self,
+        request: &EditorSourceRequest,
+        cancel: &CancellationToken,
+    ) -> Result<EditorSourceResult> {
+        check_cancel(cancel)?;
+        validate_url(&request.url)?;
+        let (start, end) = (request.start_sec, request.end_sec);
+        if !start.is_finite() || !end.is_finite() || start < 0. || end <= start || end - start > 1800. {
+            bail!("Rentang video sumber tidak valid");
+        }
+        let relative = relative_output(&request.out_path.replace('\\', "/"))?;
+        fs::create_dir_all(&self.config.clips_dir)?;
+        let root = self.config.clips_dir.canonicalize()?;
+        let dest = destination_in(&root, &relative)?;
+        let dir = self.workdir("editor-source-")?;
+        let source = self
+            .section(
+                &request.url,
+                dir.path(),
+                "editor-src",
+                (start, end),
+                Duration::from_secs(240),
+                Some(Duration::from_secs(150)),
+                cancel,
+            )
+            .await?;
+        let tmp = tempfile::Builder::new()
+            .suffix(".mp4")
+            .tempfile_in(dest.parent().unwrap())?;
+        let mut cmd = tools::ffmpeg(&self.config.tools.ffmpeg);
+        cmd.arg("-i").arg(&source);
+        cmd.args([
+            "-vf",
+            "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p,setsar=1",
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+        ]);
+        tools::video_encoder(&mut cmd, &self.config.video_encoder, "28");
+        cmd.args([
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-movflags",
+            "+faststart",
+            "-sn",
+            "-f",
+            "mp4",
+        ])
+        .arg(tmp.path());
+        tools::run(&mut cmd, Duration::from_secs(240), cancel).await?;
+        let info = tools::probe_media_cancel(&self.config.tools.ffprobe, tmp.path(), cancel).await?;
+        if info.duration <= 0. {
+            bail!("Video sumber kosong");
+        }
+        if info.width == 0 || info.height == 0 || info.width % 2 != 0 || info.height % 2 != 0
+            || info.width > 1280 || info.height > 720
+        {
+            bail!("Output editor sumber tidak valid untuk browser");
+        }
+        tmp.persist(&dest)?;
+        Ok(EditorSourceResult {
+            file: relative.to_string_lossy().replace('\\', "/"),
+            duration_sec: info.duration,
+            width: info.width,
+            height: info.height,
+        })
+    }
+
     pub async fn run_capture_frame(
         &self,
         request: &CaptureFrameRequest,
