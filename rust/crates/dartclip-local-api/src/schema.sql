@@ -5,6 +5,11 @@ CREATE TABLE IF NOT EXISTS jobs (
   id TEXT PRIMARY KEY,
   url TEXT NOT NULL,
   transcript_source TEXT NOT NULL DEFAULT 'youtube',
+  primary_source_json TEXT,
+  split_screen_json TEXT,
+  source_watermark_json TEXT,
+  hook_template TEXT,
+  run_seq INTEGER NOT NULL DEFAULT 1,
   status TEXT NOT NULL DEFAULT 'queued',
   stage TEXT,
   progress REAL NOT NULL DEFAULT 0,
@@ -49,6 +54,26 @@ CREATE TABLE IF NOT EXISTS clips (
   created_at TEXT NOT NULL,
   downloaded_at TEXT,
   UNIQUE(job_id, file_path)
+);
+CREATE TABLE IF NOT EXISTS media_assets (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  file_path TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  duration_sec REAL NOT NULL DEFAULT 0,
+  width INTEGER NOT NULL,
+  height INTEGER NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS media_assets_created_index ON media_assets(created_at);
+CREATE TABLE IF NOT EXISTS workspace_templates (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  is_default INTEGER NOT NULL DEFAULT 0,
+  settings_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS clips_job_index ON clips(job_id);
 CREATE INDEX IF NOT EXISTS clips_created_index ON clips(created_at);

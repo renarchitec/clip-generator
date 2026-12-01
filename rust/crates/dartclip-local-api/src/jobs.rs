@@ -4,13 +4,14 @@ use axum::{
     response::sse::{Event, KeepAlive, Sse},
 };
 use dartclip_core::models::{AspectRatio, ClipResult, JobMode, TranscriptSource};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::convert::Infallible;
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/jobs", get(list).post(create))
-        .route("/api/jobs/{id}", get(detail).delete(remove))
+        .route("/api/jobs/source-info", get(source_info::handler))
+        .route("/api/jobs/{id}", get(detail).patch(update).delete(remove))
         .route("/api/jobs/{id}/events", get(events))
         .route("/api/jobs/{id}/cancel", post(cancel))
         .route("/api/jobs/{id}/retry", post(retry))
@@ -37,7 +38,11 @@ fn validate_params(raw: &Value) -> ApiResult<()> {
         ("targetDurationSec", 15, 180),
         ("maxSourceSec", 60, 36000),
     ] {
-        if !raw[key].is_null() && !raw[key].as_u64().is_some_and(|n| (min..=max).contains(&n)) {
+        if !raw[key].is_null()
+            && !raw[key].as_f64().is_some_and(|n| {
+                n.is_finite() && n.fract() == 0.0 && n >= min as f64 && n <= max as f64
+            })
+        {
             return Err(ApiError::bad(format!(
                 "{key} must be an integer between {min} and {max}"
             )));
@@ -69,17 +74,453 @@ fn transcript_source(value: &Value) -> ApiResult<TranscriptSource> {
     }
 }
 
-async fn create(
-    State(state): State<AppState>,
-    body: Result<Json<Value>, JsonRejection>,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    let Json(mut raw) = body.map_err(ApiError::bad)?;
-    let url = source_url(&raw["url"])?;
+fn not_found(message: String) -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, message)
+}
+fn text_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v[key].as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+fn required_id(v: &Value, key: &str) -> ApiResult<String> {
+    text_of(v, key)
+        .map(str::to_owned)
+        .ok_or_else(|| ApiError::bad("Source ID is required"))
+}
+fn is_image_mime(mime: &str) -> bool {
+    mime.to_ascii_lowercase().starts_with("image/")
+}
+
+struct MediaRow {
+    id: String,
+    name: String,
+    file_path: String,
+    mime_type: String,
+    duration_sec: f64,
+}
+fn find_media(db: &Connection, id: &str) -> ApiResult<MediaRow> {
+    db.query_row(
+        "SELECT id,name,file_path,mime_type,duration_sec FROM media_assets WHERE id=?1",
+        [id],
+        |r| {
+            Ok(MediaRow {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                file_path: r.get(2)?,
+                mime_type: r.get(3)?,
+                duration_sec: r.get(4)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(|| not_found(format!("Media {id} not found")))
+}
+
+struct ClipRow {
+    id: String,
+    title: String,
+    file_path: String,
+    duration_sec: f64,
+    description: Option<String>,
+}
+fn find_clip(db: &Connection, id: &str) -> ApiResult<ClipRow> {
+    db.query_row(
+        "SELECT id,title,file_path,start_sec,end_sec,transcript,caption FROM clips WHERE id=?1",
+        [id],
+        |r| {
+            let (start, end): (f64, f64) = (r.get(3)?, r.get(4)?);
+            let transcript: Option<String> = r.get(5)?;
+            let caption: Option<String> = r.get(6)?;
+            Ok(ClipRow {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                file_path: r.get(2)?,
+                duration_sec: (end - start).max(0.1),
+                description: transcript
+                    .filter(|s| !s.trim().is_empty())
+                    .or(caption.filter(|s| !s.trim().is_empty())),
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(|| not_found(format!("Clip {id} not found")))
+}
+
+/// Returns `(job url, primarySource or null)`. Local sources get a `media://` / `clip://`
+/// placeholder URL; the real path lives only in `primarySource.filePath`.
+pub(crate) fn resolve_primary(
+    db: &Connection,
+    url: &Value,
+    source: &Value,
+) -> ApiResult<(String, Value)> {
+    if source.is_null() {
+        return Ok((source_url(&json!(text_of_value(url)))?, Value::Null));
+    }
+    if !source.is_object() {
+        return Err(ApiError::bad("Invalid video source"));
+    }
+    let label = text_of(source, "label");
+    match source["kind"].as_str() {
+        Some("url") => {
+            let candidate = text_of_value(url)
+                .or_else(|| text_of(source, "url").map(str::to_owned))
+                .unwrap_or_default();
+            Ok((source_url(&json!(candidate))?, Value::Null))
+        }
+        Some("upload") => {
+            let asset = find_media(db, &required_id(source, "mediaId")?)?;
+            if is_image_mime(&asset.mime_type) {
+                return Err(ApiError::bad("The primary source must be a video"));
+            }
+            Ok((
+                format!("media://{}", asset.id),
+                json!({"kind":"upload","mediaId":asset.id,"filePath":asset.file_path,
+                    "label":label.unwrap_or(&asset.name),"durationSec":asset.duration_sec}),
+            ))
+        }
+        Some("clip") => {
+            let clip = find_clip(db, &required_id(source, "clipId")?)?;
+            Ok((
+                format!("clip://{}", clip.id),
+                json!({"kind":"clip","clipId":clip.id,"filePath":clip.file_path,
+                    "label":label.unwrap_or(&clip.title),"durationSec":clip.duration_sec}),
+            ))
+        }
+        _ => Err(ApiError::bad("Invalid video source type")),
+    }
+}
+fn text_of_value(v: &Value) -> Option<String> {
+    v.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn one_of(v: &Value, allowed: &[&str]) -> bool {
+    v.as_str().is_some_and(|s| allowed.contains(&s))
+}
+fn int_in(v: &Value, min: i64, max: i64) -> bool {
+    v.as_f64()
+        .is_some_and(|n| n.fract() == 0. && n >= min as f64 && n <= max as f64)
+}
+fn pct(v: &Value) -> i64 {
+    v.as_f64().unwrap_or_default() as i64
+}
+
+fn optional_sec(v: &Value, key: &str) -> ApiResult<Option<f64>> {
+    if v[key].is_null() {
+        return Ok(None);
+    }
+    v[key]
+        .as_f64()
+        .filter(|n| n.is_finite() && *n >= 0.)
+        .map(Some)
+        .ok_or_else(|| ApiError::bad("Invalid split screen clip range"))
+}
+
+fn resolve_secondary(db: &Connection, src: &Value, id: &str) -> ApiResult<Value> {
+    let (start, end) = (optional_sec(src, "startSec")?, optional_sec(src, "endSec")?);
+    if start.zip(end).is_some_and(|(s, e)| e <= s) {
+        return Err(ApiError::bad("Invalid split screen clip range"));
+    }
+    let label = text_of(src, "label");
+    let description = text_of(src, "description");
+    let mut out = json!({"id":id});
+    let timing = |out: &mut Value| {
+        if let Some(s) = start {
+            out["startSec"] = json!(s);
+        }
+        if let Some(e) = end {
+            out["endSec"] = json!(e);
+        }
+        if let Some(p) = text_of(src, "momentPrompt") {
+            out["momentPrompt"] = json!(p);
+        }
+    };
+    match src["kind"].as_str() {
+        Some("url") => {
+            let url = source_url(&src["url"])?;
+            out["kind"] = json!("url");
+            out["url"] = json!(url);
+            out["label"] = json!(label.unwrap_or(&url));
+            out["description"] = json!(description);
+            if src["mediaType"] == "image" {
+                out["mediaType"] = json!("image");
+            } else {
+                timing(&mut out);
+            }
+        }
+        Some("upload") => {
+            let asset = find_media(db, &required_id(src, "mediaId")?)?;
+            out["kind"] = json!("upload");
+            out["mediaId"] = json!(asset.id);
+            out["filePath"] = json!(asset.file_path);
+            out["label"] = json!(label.unwrap_or(&asset.name));
+            out["description"] = json!(description);
+            if is_image_mime(&asset.mime_type) {
+                out["mediaType"] = json!("image");
+                out["durationSec"] = json!(0);
+            } else {
+                out["durationSec"] = json!(asset.duration_sec);
+                timing(&mut out);
+            }
+        }
+        Some("clip") => {
+            let clip = find_clip(db, &required_id(src, "clipId")?)?;
+            out["kind"] = json!("clip");
+            out["clipId"] = json!(clip.id);
+            out["filePath"] = json!(clip.file_path);
+            out["durationSec"] = json!(clip.duration_sec);
+            out["label"] = json!(label.unwrap_or(&clip.title));
+            out["description"] = json!(description.map(str::to_owned).or(clip.description));
+            timing(&mut out);
+        }
+        _ => return Err(ApiError::bad("Invalid split screen clip type")),
+    }
+    Ok(out)
+}
+
+pub(crate) struct SplitOpts<'a> {
+    pub aspect_ratio: &'a str,
+    pub two_speakers: bool,
+    pub facecam: bool,
+    pub allow_partial_three_panel: bool,
+}
+
+/// Validates and resolves a client split-screen config into a server-built one (or `null`).
+pub(crate) fn resolve_split(db: &Connection, config: &Value, opts: &SplitOpts) -> ApiResult<Value> {
+    if config["enabled"].as_bool() != Some(true) {
+        return Ok(Value::Null);
+    }
+    if opts.aspect_ratio != "9:16" || opts.two_speakers || opts.facecam {
+        return Err(ApiError::bad(
+            "Split screen is only available for 9:16 without two speakers or facecam",
+        ));
+    }
+    let fits = ["cover", "contain_blur"];
+    let optional_fit = |key: &str| config[key].is_null() || one_of(&config[key], &fits);
+    let volume = config["secondaryVolume"].as_f64().filter(|n| n.is_finite());
+    if !one_of(&config["ratio"], &["50:50", "40:60", "60:40"])
+        || !one_of(&config["primaryFit"], &fits)
+        || !one_of(&config["secondaryFit"], &fits)
+        || !optional_fit("topFit")
+        || !optional_fit("bottomFit")
+        || !one_of(&config["matchMode"], &["auto", "sequential"])
+        || !config["swap"].is_boolean()
+        || volume.is_none()
+    {
+        return Err(ApiError::bad("Invalid split screen settings"));
+    }
+    let three = config["layout"].as_str() == Some("three_panel");
+    let mut out = json!({
+        "enabled":true,"ratio":config["ratio"],"swap":config["swap"],
+        "primaryFit":config["primaryFit"],"secondaryFit":config["secondaryFit"],
+        "matchMode":config["matchMode"],"secondaryVolume":volume.unwrap().clamp(0.,1.),
+    });
+    if let Some(layout) = config["layout"].as_str() {
+        out["layout"] = json!(layout);
+    }
+    let (top, bottom) = (&config["topPct"], &config["bottomPct"]);
+    if three {
+        if (!top.is_null() && !int_in(top, 10, 60))
+            || (!bottom.is_null() && !int_in(bottom, 10, 60))
+        {
+            return Err(ApiError::bad(
+                "Top and bottom panel size must be between 10% and 60%",
+            ));
+        }
+        let effective = |v: &Value| if v.is_null() { 25 } else { pct(v) };
+        if effective(top) + effective(bottom) > 80 {
+            return Err(ApiError::bad("The main video panel must be at least 20%"));
+        }
+        for (key, value) in [
+            ("topPct", top),
+            ("bottomPct", bottom),
+            ("topFit", &config["topFit"]),
+            ("bottomFit", &config["bottomFit"]),
+        ] {
+            if !value.is_null() {
+                out[key] = value.clone();
+            }
+        }
+        for key in ["topPct", "bottomPct"] {
+            if !out[key].is_null() {
+                out[key] = json!(pct(&out[key]));
+            }
+        }
+    } else if !top.is_null() {
+        if !int_in(top, 20, 80) {
+            return Err(ApiError::bad(
+                "Split screen layout size must be between 20% and 80%",
+            ));
+        }
+        out["topPct"] = json!(pct(top));
+    }
+    let clips = config["clips"].as_array();
+    let (min, max) = (
+        if three && opts.allow_partial_three_panel {
+            0
+        } else {
+            1
+        },
+        if three { 2 } else { 10 },
+    );
+    let Some(clips) = clips.filter(|c| (min..=max).contains(&c.len())) else {
+        return Err(ApiError::bad(if three {
+            "Three-panel layout needs two uploaded images".to_owned()
+        } else {
+            "Split screen needs 1-10 clips".to_owned()
+        }));
+    };
+    let ids: Vec<String> = clips
+        .iter()
+        .enumerate()
+        .map(|(i, c)| text_of(c, "id").map_or_else(|| format!("b{}", i + 1), str::to_owned))
+        .collect();
+    if ids.iter().enumerate().any(|(i, id)| ids[..i].contains(id)) {
+        return Err(ApiError::bad("Split screen clip IDs must be unique"));
+    }
+    let resolved = clips
+        .iter()
+        .zip(&ids)
+        .map(|(clip, id)| resolve_secondary(db, clip, id))
+        .collect::<ApiResult<Vec<_>>>()?;
+    if three {
+        let image_upload = |c: &Value| c["kind"] == "upload" && c["mediaType"] == "image";
+        if !resolved.iter().all(image_upload)
+            || (!opts.allow_partial_three_panel && resolved.len() != 2)
+        {
+            return Err(ApiError::bad(
+                "Three-panel layout needs two uploaded images",
+            ));
+        }
+        if opts.allow_partial_three_panel
+            && resolved.len() == 1
+            && !one_of(&resolved[0]["id"], &["panel-top", "panel-bottom"])
+        {
+            return Err(ApiError::bad(
+                "Three-panel image IDs must be panel-top or panel-bottom",
+            ));
+        }
+    }
+    out["clips"] = json!(resolved);
+    Ok(out)
+}
+
+/// Rebuilds per-range three-panel images from `media_assets`; strips them for other layouts.
+pub(crate) fn resolve_three_panel_ranges(
+    db: &Connection,
+    ranges: &Value,
+    split: &Value,
+) -> ApiResult<Value> {
+    let Some(list) = ranges.as_array() else {
+        return Ok(ranges.clone());
+    };
+    let three = split["enabled"] == true && split["layout"] == "three_panel";
+    let clips = split["clips"].as_array().cloned().unwrap_or_default();
+    let has_default = |side: &str| {
+        let id = format!("panel-{side}");
+        clips.len() == 2 || clips.iter().any(|c| c["id"] == id.as_str())
+    };
+    let resolve_image = |src: &Value| -> ApiResult<Value> {
+        if src["kind"] != "upload" {
+            return Err(ApiError::bad("Three-panel images must be uploaded images"));
+        }
+        let asset = find_media(db, &required_id(src, "mediaId")?)?;
+        if !is_image_mime(&asset.mime_type) {
+            return Err(ApiError::bad("Three-panel images must be uploaded images"));
+        }
+        Ok(
+            json!({"kind":"upload","mediaType":"image","mediaId":asset.id,"filePath":asset.file_path,
+            "label":text_of(src, "label").unwrap_or(&asset.name)}),
+        )
+    };
+    let mut out = Vec::with_capacity(list.len());
+    for range in list {
+        let mut range = range.clone();
+        let images = range
+            .as_object_mut()
+            .and_then(|o| o.remove("panelImages"))
+            .unwrap_or(Value::Null);
+        if three {
+            let side = |key: &str| {
+                (!images[key].is_null())
+                    .then(|| resolve_image(&images[key]))
+                    .transpose()
+            };
+            let (top, bottom) = (side("top")?, side("bottom")?);
+            if !(top.is_some() || has_default("top"))
+                || !(bottom.is_some() || has_default("bottom"))
+            {
+                return Err(ApiError::bad(
+                    "Every moment in the three-panel layout needs a top and bottom image",
+                ));
+            }
+            if top.is_some() || bottom.is_some() {
+                let mut panel = json!({});
+                if let Some(t) = top {
+                    panel["top"] = t;
+                }
+                if let Some(b) = bottom {
+                    panel["bottom"] = b;
+                }
+                range["panelImages"] = panel;
+            }
+        }
+        out.push(range);
+    }
+    Ok(json!(out))
+}
+
+/// Resolves `url`, `primarySource` and `splitScreen` in place (shared by jobs, previews, frames).
+/// Returns the primary source kind (`url`, `upload` or `clip`).
+pub(crate) fn resolve_sources(
+    db: &Connection,
+    raw: &mut Value,
+    allow_partial_three_panel: bool,
+) -> ApiResult<&'static str> {
+    let (url, primary) = resolve_primary(db, &raw["url"], &raw["primarySource"])?;
+    let kind = match primary["kind"].as_str() {
+        Some("upload") => "upload",
+        Some("clip") => "clip",
+        _ => "url",
+    };
+    let split = resolve_split(
+        db,
+        &raw["splitScreen"],
+        &SplitOpts {
+            aspect_ratio: raw["aspectRatio"].as_str().unwrap_or("9:16"),
+            two_speakers: raw["twoSpeakers"].as_bool().unwrap_or(false),
+            facecam: raw["facecam"].as_bool().unwrap_or(false),
+            allow_partial_three_panel,
+        },
+    )?;
+    raw["url"] = json!(url);
+    raw["primarySource"] = primary;
+    raw["splitScreen"] = split;
+    Ok(kind)
+}
+
+/// Job-level resolution: sources, three-panel range images and the source watermark.
+async fn resolve_job_sources(state: &AppState, raw: &mut Value) -> ApiResult<()> {
+    if !raw.is_object() {
+        return Err(ApiError::bad("Request body must be a JSON object"));
+    }
+    let kind = {
+        let db = state.db();
+        let kind = resolve_sources(&db, raw, raw["mode"] == "manual")?;
+        raw["ranges"] = resolve_three_panel_ranges(&db, &raw["ranges"], &raw["splitScreen"])?;
+        kind
+    };
+    let url = raw["url"].as_str().unwrap_or_default().to_owned();
+    raw["sourceWatermark"] =
+        source_info::resolve_source_watermark(&raw["sourceWatermark"], &url, kind).await;
+    Ok(())
+}
+
+/// Validates the request and turns it into the engine's `JobData`.
+fn build_job(mut raw: Value, job_id: &str, watermark: &Value, outro: &Value) -> ApiResult<JobData> {
     validate_params(&raw)?;
     let source = transcript_source(&raw["transcriptSource"])?;
-    let id = id();
-    raw["jobId"] = json!(id);
-    raw["url"] = json!(url);
+    raw["jobId"] = json!(job_id);
     raw["params"] =
         json!({"clipCount":raw["clipCount"],"targetDurationSec":raw["targetDurationSec"]});
     if !raw["aspectRatio"].is_null()
@@ -87,15 +528,13 @@ async fn create(
     {
         return Err(ApiError::bad("Invalid aspect ratio"));
     }
-    let db = state.db();
-    // Only library IDs are accepted; never use a client-supplied path for rendering.
-    let watermark = assets::resolve_watermarks(&db, &raw["watermark"])?;
-    let outro = assets::resolve_outro(&db, &raw["outro"])?;
     raw["watermark"] = watermark.clone();
     raw["watermarks"] = Value::Null;
     raw["outro"] = outro.clone();
     let mut job = JobData::from_json(raw).map_err(ApiError::bad)?;
     job.transcript_source = source;
+    // The run prefix is assigned server-side only (see `update`).
+    job.clip_file_prefix = None;
     if job.mode == JobMode::Manual {
         if job.ranges.is_empty()
             || job.ranges.len() > 10
@@ -118,11 +557,64 @@ async fn create(
     if !job.captions {
         job.caption_style = None;
     }
+    Ok(job)
+}
+
+async fn create(
+    State(state): State<AppState>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let Json(mut raw) = body.map_err(ApiError::bad)?;
+    resolve_job_sources(&state, &mut raw).await?;
+    let db = state.db();
+    // Only library IDs are accepted; never use a client-supplied path for rendering.
+    let watermark = assets::resolve_watermarks(&db, &raw["watermark"])?;
+    let outro = assets::resolve_outro(&db, &raw["outro"])?;
+    let job = build_job(raw, &id(), &watermark, &outro)?;
     let value = enqueue(&state, &db, job, &watermark, &outro)?;
     if let Some(brief) = value["description"].as_str() {
         let _ = db::record_brief(&db, brief);
     }
     Ok((StatusCode::CREATED, Json(value)))
+}
+
+/// Serialized pieces of a job that map to database columns.
+struct Columns {
+    value: Value,
+    ranges: Option<String>,
+    style: Option<String>,
+    primary: Option<String>,
+    split: Option<String>,
+    source_watermark: Option<String>,
+}
+impl Columns {
+    fn of(job: &JobData) -> ApiResult<Self> {
+        let v = serde_json::to_value(job).map_err(anyhow::Error::from)?;
+        let opt = |key: &str| (!v[key].is_null()).then(|| v[key].to_string());
+        Ok(Self {
+            ranges: (!job.ranges.is_empty()).then(|| v["ranges"].to_string()),
+            style: job
+                .caption_style
+                .as_ref()
+                .map(|_| v["captionStyle"].to_string()),
+            primary: opt("primarySource"),
+            split: opt("splitScreen"),
+            source_watermark: opt("sourceWatermark"),
+            value: v,
+        })
+    }
+}
+
+/// Run sequence encoded in the clip file prefix (`r<N>-`); the first run has no prefix.
+fn run_seq_of(job: &JobData) -> i64 {
+    job.clip_file_prefix
+        .as_deref()
+        .and_then(|p| p.strip_prefix('r')?.strip_suffix('-')?.parse::<i64>().ok())
+        .filter(|n| *n > 1)
+        .unwrap_or(1)
+}
+fn run_key(id: &str, seq: i64) -> String {
+    format!("{id}#{seq}")
 }
 
 fn enqueue(
@@ -135,14 +627,10 @@ fn enqueue(
     if state.0.stop.is_cancelled() {
         return Err(ApiError::unavailable("Local API is shutting down"));
     }
-    let v = serde_json::to_value(&job).map_err(anyhow::Error::from)?;
-    let ranges = (!job.ranges.is_empty()).then(|| v["ranges"].to_string());
-    let style = job
-        .caption_style
-        .as_ref()
-        .map(|_| v["captionStyle"].to_string());
+    let c = Columns::of(&job)?;
+    let v = &c.value;
     let at = now();
-    db.execute("INSERT INTO jobs (id,url,mode,reframe,captions,two_speakers,facecam,aspect_ratio,caption_language,custom_hashtags_json,max_source_sec,description,clip_count,target_duration_sec,ranges_json,caption_style_json,watermark_json,outro_json,hook_banner,normalize_audio,created_at,updated_at,transcript_source) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?21,?22)", params![job.job_id, job.url, v["mode"].as_str(), v["reframe"].as_str(), job.captions, job.two_speakers, job.facecam, v["aspectRatio"].as_str(), job.caption_language, v["customHashtags"].to_string(), job.max_source_sec, job.description, job.params.clip_count, job.params.target_duration_sec, ranges, style, watermark.to_string(), outro.to_string(), job.hook_banner, job.normalize_audio, at, v["transcriptSource"].as_str()])?;
+    db.execute("INSERT INTO jobs (id,url,mode,reframe,captions,two_speakers,facecam,aspect_ratio,caption_language,custom_hashtags_json,max_source_sec,description,clip_count,target_duration_sec,ranges_json,caption_style_json,watermark_json,outro_json,hook_banner,normalize_audio,created_at,updated_at,transcript_source,primary_source_json,split_screen_json,source_watermark_json,hook_template,run_seq) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?21,?22,?23,?24,?25,?26,1)", params![job.job_id, job.url, v["mode"].as_str(), v["reframe"].as_str(), job.captions, job.two_speakers, job.facecam, v["aspectRatio"].as_str(), job.caption_language, v["customHashtags"].to_string(), job.max_source_sec, job.description, job.params.clip_count, job.params.target_duration_sec, c.ranges, c.style, watermark.to_string(), outro.to_string(), job.hook_banner, job.normalize_audio, at, v["transcriptSource"].as_str(), c.primary, c.split, c.source_watermark, v["hookTemplate"].as_str()])?;
     db.execute(
         "INSERT INTO editor_jobs(job_id, snapshot) VALUES (?1, ?2)",
         params![job.job_id, v.to_string()],
@@ -153,31 +641,141 @@ fn enqueue(
         .job_cancel_tokens
         .write()
         .unwrap()
-        .insert(job.job_id.clone(), state.0.stop.child_token());
+        .insert(run_key(&job.job_id, 1), state.0.stop.child_token());
     if state.0.queue.send(job).is_err() {
         let id = initial["id"].as_str().unwrap();
-        state.0.job_cancel_tokens.write().unwrap().remove(id);
+        state
+            .0
+            .job_cancel_tokens
+            .write()
+            .unwrap()
+            .remove(&run_key(id, 1));
         db.execute("UPDATE jobs SET status='failed', error='Local worker unavailable', finished_at=?2, updated_at=?2 WHERE id=?1", params![id, now()])?;
         return Err(ApiError::unavailable("Local worker unavailable"));
     }
     Ok(initial)
 }
 
+/// PATCH: re-run an existing job in place (same id, next run). An active run is cancelled and
+/// superseded; `existingClips` is `replace` (default, delete old clips) or `keep`.
+async fn update(
+    State(state): State<AppState>,
+    Param(id): Param<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let Json(mut raw) = body.map_err(ApiError::bad)?;
+    let replace = match raw["existingClips"].as_str() {
+        None if raw["existingClips"].is_null() => true,
+        Some("replace") => true,
+        Some("keep") => false,
+        _ => return Err(ApiError::bad("existingClips must be replace or keep")),
+    };
+    let old_seq: i64 =
+        state
+            .db()
+            .query_row("SELECT run_seq FROM jobs WHERE id=?1", [&id], |r| r.get(0))?;
+    resolve_job_sources(&state, &mut raw).await?;
+    let db = state.db();
+    let watermark = assets::resolve_watermarks(&db, &raw["watermark"])?;
+    let outro = assets::resolve_outro(&db, &raw["outro"])?;
+    let mut job = build_job(raw, &id, &watermark, &outro)?;
+    let old_seq = old_seq.max(1);
+    let next = old_seq + 1;
+    job.clip_file_prefix = Some(format!("r{next}-"));
+    let value = replace_run(&state, &db, job, &watermark, &outro, old_seq, replace)?;
+    if let Some(brief) = value["description"].as_str() {
+        let _ = db::record_brief(&db, brief);
+    }
+    Ok(Json(value))
+}
+
+fn replace_run(
+    state: &AppState,
+    db: &Connection,
+    job: JobData,
+    watermark: &Value,
+    outro: &Value,
+    old_seq: i64,
+    replace_clips: bool,
+) -> ApiResult<Value> {
+    if state.0.stop.is_cancelled() {
+        return Err(ApiError::unavailable("Local API is shutting down"));
+    }
+    let id = job.job_id.clone();
+    let next = run_seq_of(&job);
+    let c = Columns::of(&job)?;
+    let v = &c.value;
+    let old_clips = if replace_clips {
+        db.prepare("SELECT id,file_path FROM clips WHERE job_id=?1")?
+            .query_map([&id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        vec![]
+    };
+    let tx = db.unchecked_transaction()?;
+    tx.execute("UPDATE jobs SET url=?2,mode=?3,reframe=?4,captions=?5,two_speakers=?6,facecam=?7,aspect_ratio=?8,caption_language=?9,custom_hashtags_json=?10,max_source_sec=?11,description=?12,clip_count=?13,target_duration_sec=?14,ranges_json=?15,caption_style_json=?16,watermark_json=?17,outro_json=?18,hook_banner=?19,normalize_audio=?20,updated_at=?21,transcript_source=?22,primary_source_json=?23,split_screen_json=?24,source_watermark_json=?25,hook_template=?26,run_seq=?27,status='queued',stage=NULL,progress=0,message=NULL,error=NULL,started_at=NULL,finished_at=NULL WHERE id=?1", params![id, job.url, v["mode"].as_str(), v["reframe"].as_str(), job.captions, job.two_speakers, job.facecam, v["aspectRatio"].as_str(), job.caption_language, v["customHashtags"].to_string(), job.max_source_sec, job.description, job.params.clip_count, job.params.target_duration_sec, c.ranges, c.style, watermark.to_string(), outro.to_string(), job.hook_banner, job.normalize_audio, now(), v["transcriptSource"].as_str(), c.primary, c.split, c.source_watermark, v["hookTemplate"].as_str(), next])?;
+    tx.execute(
+        "INSERT INTO editor_jobs(job_id, snapshot) VALUES (?1, ?2) ON CONFLICT(job_id) DO UPDATE SET snapshot=excluded.snapshot",
+        params![id, v.to_string()],
+    )?;
+    if replace_clips {
+        tx.execute("DELETE FROM clips WHERE job_id=?1", [&id])?;
+    }
+    tx.commit()?;
+    // Stop the superseded run; its updates are ignored from now on because run_seq changed.
+    if let Some(token) = state
+        .0
+        .job_cancel_tokens
+        .write()
+        .unwrap()
+        .remove(&run_key(&id, old_seq))
+    {
+        token.cancel();
+    }
+    let root = &state.0.config.clips_dir;
+    for (_, path) in &old_clips {
+        let _ = media::remove_file(root, path);
+    }
+    for (clip_id, path) in &old_clips {
+        media::remove_thumbnail(root, clip_id, path);
+    }
+    state
+        .0
+        .job_cancel_tokens
+        .write()
+        .unwrap()
+        .insert(run_key(&id, next), state.0.stop.child_token());
+    if state.0.queue.send(job).is_err() {
+        state
+            .0
+            .job_cancel_tokens
+            .write()
+            .unwrap()
+            .remove(&run_key(&id, next));
+        db.execute("UPDATE jobs SET status='failed', error='Local worker unavailable', finished_at=?2, updated_at=?2 WHERE id=?1 AND run_seq=?3", params![id, now(), next])?;
+        return Err(ApiError::unavailable("Local worker unavailable"));
+    }
+    publish(state, db, &id);
+    db::snapshot(db, &id)
+}
+
 async fn retry(
     State(state): State<AppState>,
     Param(old_id): Param<String>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let db = state.db();
-    let mut raw = db::snapshot(&db, &old_id)?;
+    let mut raw = db::snapshot(&state.db(), &old_id)?;
+    // Only a finished-unsuccessfully job can be retried; an active (or done) run is never touched.
     if !matches!(raw["status"].as_str(), Some("failed" | "cancelled")) {
         return Err(ApiError::bad(
             "Only failed or cancelled jobs can be retried",
         ));
     }
-    raw["jobId"] = json!(id());
-    raw["params"] =
-        json!({"clipCount":raw["clipCount"],"targetDurationSec":raw["targetDurationSec"]});
-    let job = JobData::from_json(raw.clone()).map_err(ApiError::bad)?;
+    // Re-resolve stored sources so ownership/paths are rechecked against the current library.
+    resolve_job_sources(&state, &mut raw).await?;
+    let job = build_job(raw.clone(), &id(), &raw["watermark"], &raw["outro"])?;
+    let db = state.db();
     Ok((
         StatusCode::CREATED,
         Json(enqueue(&state, &db, job, &raw["watermark"], &raw["outro"])?),
@@ -241,9 +839,31 @@ async fn events(State(state): State<AppState>, Param(id): Param<String>) -> ApiR
 }
 
 fn set_cancelled(state: &AppState, db: &Connection, id: &str) -> ApiResult<()> {
-    let changed = db.execute("UPDATE jobs SET status='cancelled',finished_at=?2,updated_at=?2 WHERE id=?1 AND status IN ('queued','running')", params![id,now()])?;
+    let (run_seq, clips): (i64, i64) = db.query_row(
+        "SELECT j.run_seq,count(c.id) FROM jobs j LEFT JOIN clips c ON c.job_id=j.id WHERE j.id=?1 GROUP BY j.id",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let at = now();
+    let changed = if clips > 0 {
+        db.execute(
+            "UPDATE jobs SET status='done',stage='save',progress=100,message=NULL,error=NULL,finished_at=?2,updated_at=?2 WHERE id=?1 AND run_seq=?3 AND status IN ('queued','running')",
+            params![id, at, run_seq],
+        )?
+    } else {
+        db.execute(
+            "UPDATE jobs SET status='cancelled',message='Cancelled by user',finished_at=?2,updated_at=?2 WHERE id=?1 AND run_seq=?3 AND status IN ('queued','running')",
+            params![id, at, run_seq],
+        )?
+    };
     if changed != 0 {
-        if let Some(token) = state.0.job_cancel_tokens.read().unwrap().get(id) {
+        if let Some(token) = state
+            .0
+            .job_cancel_tokens
+            .read()
+            .unwrap()
+            .get(&run_key(id, run_seq))
+        {
             token.cancel();
         }
         publish(state, db, id);
@@ -261,7 +881,9 @@ async fn cancel(
 }
 async fn remove(State(state): State<AppState>, Param(id): Param<String>) -> ApiResult<StatusCode> {
     let db = state.db();
-    db.query_row("SELECT 1 FROM jobs WHERE id=?", [&id], |_| Ok(()))?;
+    let run_seq: i64 = db.query_row("SELECT run_seq FROM jobs WHERE id=?", [&id], |row| {
+        row.get(0)
+    })?;
     set_cancelled(&state, &db, &id)?;
     let clips = db
         .prepare("SELECT id,file_path FROM clips WHERE job_id=?")?
@@ -277,7 +899,12 @@ async fn remove(State(state): State<AppState>, Param(id): Param<String>) -> ApiR
     for (clip_id, path) in clips {
         media::remove_thumbnail(root, &clip_id, &path);
     }
-    state.0.job_cancel_tokens.write().unwrap().remove(&id);
+    state
+        .0
+        .job_cancel_tokens
+        .write()
+        .unwrap()
+        .remove(&run_key(&id, run_seq));
     state.0.job_events_tx.write().unwrap().remove(&id);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -298,13 +925,15 @@ pub(crate) fn spawn_worker(state: &AppState, mut rx: mpsc::UnboundedReceiver<Job
 
 async fn run(state: AppState, job: JobData) {
     let id = job.job_id.clone();
-    let Some(token) = state.0.job_cancel_tokens.read().unwrap().get(&id).cloned() else {
+    let run_seq = run_seq_of(&job);
+    let key = run_key(&id, run_seq);
+    let Some(token) = state.0.job_cancel_tokens.read().unwrap().get(&key).cloned() else {
         return;
     };
     let result: ApiResult<()> = async {
         {
             let db = state.db();
-            if db.execute("UPDATE jobs SET status='running',started_at=?2,updated_at=?2 WHERE id=?1 AND status='queued'", params![id, now()])? == 0 { return Ok(()); }
+            if db.execute("UPDATE jobs SET status='running',started_at=?2,updated_at=?2 WHERE id=?1 AND run_seq=?3 AND status='queued'", params![id, now(), run_seq])? == 0 { return Ok(()); }
             publish(&state, &db, &id);
         }
         let (pipeline, llm) = state.pipeline().await?;
@@ -313,7 +942,7 @@ async fn run(state: AppState, job: JobData) {
         let result = pipeline.run_job(&job, &token, |progress| {
             let db = state.db();
             let persisted: ApiResult<()> = (|| {
-                let changed = db.execute("UPDATE jobs SET stage=?2,progress=?3,message=?4,updated_at=?5 WHERE id=?1 AND status='running'", params![id, progress.stage, progress.percent.clamp(0.,100.), progress.message, now()])?;
+                let changed = db.execute("UPDATE jobs SET stage=?2,progress=?3,message=?4,updated_at=?5 WHERE id=?1 AND run_seq=?6 AND status='running'", params![id, progress.stage, progress.percent.clamp(0.,100.), progress.message, now(), run_seq])?;
                 if changed != 0 {
                     if let Some(clip) = progress.clip { insert_clip(&db, &id, &clip)?; }
                     publish(&state, &db, &id);
@@ -326,7 +955,7 @@ async fn run(state: AppState, job: JobData) {
         if let Some(error) = progress_error { return Err(error); }
         let mut db = state.db();
         let tx = db.transaction()?;
-        if tx.execute("UPDATE jobs SET status='done',stage='save',progress=100,updated_at=?2,finished_at=?2 WHERE id=?1 AND status='running'", params![id,now()])? != 0 {
+        if tx.execute("UPDATE jobs SET status='done',stage='save',progress=100,updated_at=?2,finished_at=?2 WHERE id=?1 AND run_seq=?3 AND status='running'", params![id,now(),run_seq])? != 0 {
             for clip in result.clips {
                 let (tags, platforms) = clip_json(&clip)?;
                 // Progress already inserted the clip. A user can delete it before captions finish.
@@ -344,11 +973,20 @@ async fn run(state: AppState, job: JobData) {
         } else {
             "failed"
         };
-        let _ = db.execute("UPDATE jobs SET status=?2,error=?3,updated_at=?4,finished_at=?4 WHERE id=?1 AND status='running'", params![id, status, (!token.is_cancelled()).then_some(err.1), now()]);
+        let _ = db.execute("UPDATE jobs SET status=?2,error=?3,updated_at=?4,finished_at=?4 WHERE id=?1 AND run_seq=?5 AND status='running'", params![id, status, (!token.is_cancelled()).then_some(err.1), now(), run_seq]);
         publish(&state, &db, &id);
     }
-    state.0.job_cancel_tokens.write().unwrap().remove(&id);
-    state.0.job_events_tx.write().unwrap().remove(&id);
+    state.0.job_cancel_tokens.write().unwrap().remove(&key);
+    let current_run = db
+        .query_row("SELECT run_seq FROM jobs WHERE id=?1", [&id], |row| {
+            row.get::<_, i64>(0)
+        })
+        .optional()
+        .ok()
+        .flatten();
+    if current_run == Some(run_seq) {
+        state.0.job_events_tx.write().unwrap().remove(&id);
+    }
     if matches!(
         db::snapshot(&db, &id),
         Err(ApiError(StatusCode::NOT_FOUND, _))

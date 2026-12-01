@@ -34,12 +34,22 @@ pub(crate) fn open(dir: &Path) -> anyhow::Result<Connection> {
         .prepare("PRAGMA table_info(jobs)")?
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if !columns.iter().any(|name| name == "transcript_source") {
-        db.execute(
-            "ALTER TABLE jobs ADD COLUMN transcript_source TEXT NOT NULL DEFAULT 'youtube'",
-            [],
-        )?;
+    for (column, ddl) in [
+        (
+            "transcript_source",
+            "transcript_source TEXT NOT NULL DEFAULT 'youtube'",
+        ),
+        ("primary_source_json", "primary_source_json TEXT"),
+        ("split_screen_json", "split_screen_json TEXT"),
+        ("hook_template", "hook_template TEXT"),
+        ("source_watermark_json", "source_watermark_json TEXT"),
+        ("run_seq", "run_seq INTEGER NOT NULL DEFAULT 1"),
+    ] {
+        if !columns.iter().any(|name| name == column) {
+            db.execute(&format!("ALTER TABLE jobs ADD COLUMN {ddl}"), [])?;
+        }
     }
+    db.execute("UPDATE jobs SET run_seq=1 WHERE run_seq<1", [])?;
     db.execute("UPDATE jobs SET status='failed', error='The desktop app closed before this job finished', finished_at=?1, updated_at=?1 WHERE status IN ('queued','running')", [now()])?;
     Ok(db)
 }
@@ -70,7 +80,12 @@ pub(crate) fn job(row: &Row<'_>) -> rusqlite::Result<Value> {
         "description":row.get::<_,Option<String>>("description")?, "clipCount":row.get::<_,i64>("clip_count")?,
         "targetDurationSec":row.get::<_,f64>("target_duration_sec")?, "ranges":json_field(row,"ranges_json",Value::Null)?,
         "captionStyle":json_field(row,"caption_style_json",Value::Null)?, "watermark":json_field(row,"watermark_json",Value::Null)?,
-        "outro":json_field(row,"outro_json",Value::Null)?, "hookBanner":row.get::<_,bool>("hook_banner")?,
+        "outro":json_field(row,"outro_json",Value::Null)?,
+        "primarySource":json_field(row,"primary_source_json",Value::Null)?,
+        "splitScreen":json_field(row,"split_screen_json",Value::Null)?,
+        "sourceWatermark":json_field(row,"source_watermark_json",Value::Null)?,
+        "hookTemplate":row.get::<_,Option<String>>("hook_template")?,
+        "runSeq":row.get::<_,i64>("run_seq")?, "hookBanner":row.get::<_,bool>("hook_banner")?,
         "normalizeAudio":row.get::<_,bool>("normalize_audio")?, "error":row.get::<_,Option<String>>("error")?,
         "message":row.get::<_,Option<String>>("message")?, "createdAt":row.get::<_,String>("created_at")?,
         "updatedAt":row.get::<_,String>("updated_at")?, "startedAt":row.get::<_,Option<String>>("started_at")?,
