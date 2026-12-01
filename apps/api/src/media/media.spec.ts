@@ -380,6 +380,22 @@ test('split-screen custom proportions validate bounds for two-panel and three-pa
   assert.equal(twoStripped?.topFit, undefined);
   assert.equal(twoStripped?.bottomFit, undefined);
 
+  // Banner zoom/pan pass through for three panels, are dropped for two, and reject out-of-range values
+  const framed = await resolver.resolveSplitScreen(
+    userId,
+    { ...threeBase, topZoom: 1.75, topPanX: -30, bottomPanY: 100 },
+    opts,
+  );
+  assert.equal(framed?.topZoom, 1.75);
+  assert.equal(framed?.topPanX, -30);
+  assert.equal(framed?.bottomPanY, 100);
+  assert.equal(framed?.bottomZoom, undefined);
+  const twoFramed = await resolver.resolveSplitScreen(userId, { ...split, topZoom: 2 }, opts);
+  assert.equal(twoFramed?.topZoom, undefined);
+  for (const bad of [{ topZoom: 0.5 }, { bottomZoom: 3.5 }, { topPanY: 101 }, { bottomPanX: Number.NaN }]) {
+    await assert.rejects(resolver.resolveSplitScreen(userId, { ...threeBase, ...bad }, opts), BadRequestException);
+  }
+
   // Three-panel invalid bounds (side out of 10..60 or center < 20%)
   for (const bad of [{ topPct: 9, bottomPct: 25 }, { topPct: 61, bottomPct: 10 }, { topPct: 45, bottomPct: 40 }]) {
     await assert.rejects(resolver.resolveSplitScreen(userId, { ...threeBase, ...bad }, opts), BadRequestException);
@@ -406,6 +422,21 @@ test('split-screen custom proportions validate bounds for two-panel and three-pa
     ),
     BadRequestException,
   );
+  const framedDto = await pipe.transform(
+    { mode: 'manual', primarySource: primary, splitScreen: { ...threeBase, topZoom: 2.5, bottomPanX: -60 }, ranges: [{ start: 0, end: 5 }] },
+    { type: 'body', metatype: CreateJobDto },
+  );
+  assert.equal(framedDto.splitScreen?.topZoom, 2.5);
+  assert.equal(framedDto.splitScreen?.bottomPanX, -60);
+  for (const bad of [{ topZoom: 4 }, { bottomPanY: -120 }, { topPanX: '10' }]) {
+    await assert.rejects(
+      pipe.transform(
+        { mode: 'manual', primarySource: primary, splitScreen: { ...threeBase, ...bad }, ranges: [{ start: 0, end: 5 }] },
+        { type: 'body', metatype: CreateJobDto },
+      ),
+      BadRequestException,
+    );
+  }
   await assert.rejects(
     pipe.transform(
       { mode: 'manual', primarySource: primary, splitScreen: { ...threeBase, topPct: 5, bottomPct: 30 }, ranges: [{ start: 0, end: 5 }] },

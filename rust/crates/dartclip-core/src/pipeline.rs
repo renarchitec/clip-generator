@@ -15,7 +15,7 @@ use std::{
     future::Future,
     path::{Component, Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{process::Command, task::JoinSet};
 pub use tokio_util::sync::CancellationToken;
@@ -723,13 +723,8 @@ impl Pipeline {
                 let (graph, base) = manual_facecam_graph(layout, w, h, subtitle);
                 (graph, base, None)
             } else if let Some(split) = split.filter(|_| panels.is_some()) {
-                let (top_h, center_h, bottom_h) =
-                    split_screen::three_panel_dims(split.config.top_pct, split.config.bottom_pct);
-                let (top_fit, center_fit, bottom_fit) = split.config.three_panel_fits();
                 let (graph, base) = add_subtitles(
-                    split_screen::three_panel_graph(
-                        top_h, center_h, bottom_h, top_fit, center_fit, bottom_fit,
-                    ),
+                    split_screen::three_panel_graph(&split.config),
                     "[stacked]",
                     subtitle,
                 );
@@ -1025,8 +1020,42 @@ impl Pipeline {
 const NO_LIVE_CHAT_LONG_VIDEO_ERROR: &str = "Live chat dan heatmap YouTube tidak tersedia. Transkripsi audio penuh dibatasi 20 menit; batasi durasi sumber atau pilih rentang secara manual.";
 const NO_STT_CUES_ERROR: &str = "Transkripsi audio tidak menemukan dialog yang bisa digunakan.";
 const NO_SUBTITLE_ERROR: &str = "Subtitle YouTube tidak tersedia untuk video ini.";
+const EDITOR_SECTION_TIMEOUT_ERROR: &str = "Unduhan bagian klip melebihi batas waktu render editor. Coba pendekkan rentang klip lalu ulangi.";
 const SECTION_FORMAT: &str = "bv*[height<=1080][vcodec^=avc1][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[height<=1080][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[ext=mp4][protocol^=http]+ba[ext=mp4][protocol^=http]/b[ext=mp4][protocol^=http]";
 const FULL_FORMAT: &str = "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=mp4]/b[ext=mp4]/b";
+fn now_unix_ms() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+}
+fn remaining_budget(deadline_ms: Option<u64>) -> Option<Duration> {
+    let deadline = deadline_ms?;
+    let now = now_unix_ms().unwrap_or(deadline);
+    Some(Duration::from_millis(deadline.saturating_sub(now)))
+}
+fn section_artifact_snapshot(dir: &Path, prefix: &str) -> String {
+    read_files(dir)
+        .into_iter()
+        .filter(|path| filename(path).starts_with(prefix))
+        .filter_map(|path| {
+            let size = fs::metadata(&path).ok()?.len();
+            Some(format!("{}={}B", filename(&path), size))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+fn manual_section_attempt_timeout(
+    window: (f64, f64),
+    timeout: Duration,
+    deadline_ms: Option<u64>,
+) -> Option<Duration> {
+    deadline_ms.map(|deadline| {
+        let cap = Duration::from_secs_f64(((window.1 - window.0).max(0.) * 2.).clamp(90., 240.));
+        let remaining = remaining_budget(Some(deadline)).unwrap_or(timeout);
+        timeout.min(cap).min(remaining)
+    })
+}
 fn read_files(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<_> = fs::read_dir(dir)
         .into_iter()
@@ -1265,6 +1294,7 @@ impl Pipeline {
                         prefix,
                         (start, end),
                         Duration::from_secs(600),
+                        None,
                         cancel,
                     )
                     .await
@@ -1416,6 +1446,7 @@ impl Pipeline {
                     "capture-src",
                     (off, request.at_sec + 3.),
                     Duration::from_secs(120),
+                    None,
                     cancel,
                 )
                 .await
@@ -1948,9 +1979,22 @@ impl Pipeline {
             "8",
             "--http-chunk-size",
             "10M",
+            "--socket-timeout",
+            "30",
+            "--retries",
+            "5",
+            "--fragment-retries",
+            "5",
         ]);
         if let Some((s, e)) = section {
-            cmd.args(["--download-sections", &format!("*{s:.3}-{e:.3}")]);
+            cmd.args([
+                "--download-sections",
+                &format!("*{s:.3}-{e:.3}"),
+                "--downloader",
+                "ffmpeg",
+                "--downloader-args",
+                "ffmpeg_i:-rw_timeout 30000000 -reconnect 1 -reconnect_on_network_error 1 -reconnect_streamed 1 -reconnect_delay_max 5",
+            ]);
             if force_keyframes {
                 cmd.args([
                     "--force-keyframes-at-cuts",
@@ -2035,12 +2079,15 @@ impl Pipeline {
         prefix: &str,
         window: (f64, f64),
         timeout: Duration,
+        attempt_timeout: Option<Duration>,
         cancel: &CancellationToken,
     ) -> Result<PathBuf> {
         // Stream-copy sections first: --force-keyframes-at-cuts re-encodes the entire clip on CPU
         // before render_clip encodes it again. Fall back to forced keyframes only if A/V starts desynced.
         let mut force_keyframes = false;
         let mut retried_403 = false;
+        let mut retried_stall = false;
+        let attempt_timeout = attempt_timeout.unwrap_or(timeout);
         loop {
             let result = self
                 .download_source_inner(
@@ -2049,13 +2096,14 @@ impl Pipeline {
                     prefix,
                     Some(window),
                     force_keyframes,
-                    timeout,
+                    attempt_timeout,
                     cancel,
                 )
                 .await;
             match result {
                 Ok(p) => return Ok(p),
                 Err(e) => {
+                    let artifacts = section_artifact_snapshot(dir, prefix);
                     for file in read_files(dir)
                         .into_iter()
                         .filter(|p| filename(p).starts_with(prefix))
@@ -2063,6 +2111,9 @@ impl Pipeline {
                         let _ = fs::remove_file(file);
                     }
                     let msg = e.to_string();
+                    if msg.contains("timed out after") && !artifacts.is_empty() {
+                        eprintln!("warning: section timeout for {prefix}: {artifacts}");
+                    }
                     if !force_keyframes && msg.contains("section A/V tidak sinkron") {
                         force_keyframes = true;
                         continue;
@@ -2070,6 +2121,13 @@ impl Pipeline {
                     if !retried_403 && msg.contains("403") {
                         retried_403 = true;
                         continue;
+                    }
+                    if !retried_stall && msg.contains("timed out after") {
+                        retried_stall = true;
+                        continue;
+                    }
+                    if !artifacts.is_empty() {
+                        return Err(anyhow!("{msg}; artifacts: {artifacts}"));
                     }
                     return Err(e);
                 }
@@ -2241,6 +2299,7 @@ impl Pipeline {
                 "frame-source",
                 (offset, request.at_sec + 3.),
                 Duration::from_secs(100),
+                None,
                 cancel,
             )
             .await?
@@ -2488,6 +2547,7 @@ impl Pipeline {
         Fut: Future<Output = ()>,
     {
         check_cancel(cancel)?;
+        let render_deadline_ms = job.render_deadline_at_pickup();
         let local = self.local_primary(job.primary_source.as_ref(), &job.url)?;
         let local_info = if let Some(path) = &local {
             Some(tools::probe_media_cancel(&self.config.tools.ffprobe, path, cancel).await?)
@@ -2571,6 +2631,7 @@ impl Pipeline {
                         "source",
                         (0., limit.into()),
                         timeout,
+                        None,
                         cancel,
                     )
                     .await
@@ -2817,30 +2878,58 @@ impl Pipeline {
                 ))
                 .await;
                 let prefix = format!("section-{n:02}");
-                section = self
+                let attempt_timeout = manual_section_attempt_timeout(
+                    (moment.start, moment.end),
+                    timeout,
+                    render_deadline_ms,
+                );
+                match self
                     .section(
                         &job.url,
                         dir.path(),
                         &prefix,
                         (moment.start, moment.end),
                         timeout,
+                        attempt_timeout,
                         cancel,
                     )
                     .await
-                    .ok();
-                if section.is_none() {
-                    check_cancel(cancel)?;
-                    on_progress(stage(
-                        "download",
-                        percent,
-                        "section gagal, mengunduh video penuh".into(),
-                        None,
-                    ))
-                    .await;
-                    full = Some(
-                        self.download_source(&job.url, dir.path(), "source", None, timeout, cancel)
+                {
+                    Ok(path) => section = Some(path),
+                    Err(e) => {
+                        check_cancel(cancel)?;
+                        let msg = e.to_string();
+                        if let Some(remaining) = remaining_budget(render_deadline_ms) {
+                            let full_timeout = timeout.min(remaining);
+                            if full_timeout < timeout {
+                                let secs = remaining.as_secs();
+                                if msg.contains("timed out after") {
+                                    bail!(
+                                        "{EDITOR_SECTION_TIMEOUT_ERROR} Sisa waktu render: {secs}s. {msg}"
+                                    );
+                                }
+                                return Err(e);
+                            }
+                        }
+                        on_progress(stage(
+                            "download",
+                            percent,
+                            "section gagal, mengunduh video penuh".into(),
+                            None,
+                        ))
+                        .await;
+                        full = Some(
+                            self.download_source(
+                                &job.url,
+                                dir.path(),
+                                "source",
+                                None,
+                                timeout,
+                                cancel,
+                            )
                             .await?,
-                    );
+                        );
+                    }
                 }
             }
             let video = section
@@ -3489,6 +3578,7 @@ esac
                 "section-01",
                 (100., 110.),
                 Duration::from_secs(30),
+                None,
                 &CancellationToken::new(),
             )
             .await
@@ -3502,8 +3592,86 @@ esac
         assert_eq!(calls.len(), 2);
         assert!(calls[0].contains("height<=1080"));
         assert!(calls[0].contains("vcodec^=avc1"));
+        assert!(calls[0].contains("--downloader ffmpeg"));
+        assert!(calls[0].contains("ffmpeg_i:-rw_timeout 30000000"));
         assert!(!calls[0].contains("--force-keyframes-at-cuts"));
         assert!(calls[1].contains("--force-keyframes-at-cuts"));
         assert!(calls[1].contains("ffmpeg_o:-preset veryfast"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn section_retries_once_after_timeout_instead_of_hanging() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("ytdlp.log");
+        let attempts = dir.path().join("attempts.txt");
+        let ytdlp = dir.path().join("yt-dlp");
+        let ffprobe = dir.path().join("ffprobe");
+        fs::write(
+            &ytdlp,
+            format!(
+                r#"#!/bin/sh
+count=0
+if [ -f "{}" ]; then count=$(cat "{}"); fi
+count=$((count + 1))
+echo "$count" > "{}"
+printf '%s\n' "$*" >> "{}"
+if [ "$count" -eq 1 ]; then sleep 2; fi
+out=''
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = '-o' ]; then out="$2"; shift; fi
+  shift
+done
+printf 'mp4' > "${{out%.*}}.mp4"
+"#,
+                attempts.display(),
+                attempts.display(),
+                attempts.display(),
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &ffprobe,
+            r#"#!/bin/sh
+case "$*" in
+  *v:0*stream=start_time*) echo '0.000';;
+  *a:0*stream=start_time*) echo '0.000';;
+  *) printf '%s\n' '{"streams":[{"codec_type":"video","width":1920,"height":1080,"r_frame_rate":"60/1","duration":"10.0"},{"codec_type":"audio","duration":"10.0"}]}';;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&ytdlp, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&ffprobe, fs::Permissions::from_mode(0o755)).unwrap();
+        let pipeline = Pipeline::new(PipelineConfig::new(
+            ToolPaths {
+                ytdlp,
+                ffprobe,
+                ffmpeg: "unused".into(),
+            },
+            dir.path(),
+        ));
+        let path = pipeline
+            .section(
+                "https://example.test/vod",
+                dir.path(),
+                "section-01",
+                (10., 20.),
+                Duration::from_secs(1),
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(path.is_file());
+        let calls: Vec<String> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(calls.len(), 2);
     }
 }

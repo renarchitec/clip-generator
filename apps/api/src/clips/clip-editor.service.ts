@@ -14,7 +14,7 @@ import {
   normalizeHookTemplate, normalizeSourceWatermark,
 } from '@clipper/shared';
 import type {
-  ClipEditorRenderStatus, ClipEditorResponse, ClipEditorSettings, ClipResult, JobData, JobResult, ManualRange,
+  ClipEditorActiveRendersResponse, ClipEditorRenderProgress, ClipEditorRenderStatus, ClipEditorResponse, ClipEditorSettings, ClipResult, JobData, JobResult, ManualRange,
   PrimaryMediaSource, SaveClipEditorRequest, SaveClipEditorResponse, SplitScreenConfig, ThreePanelImageSource, UserRole,
 } from '@clipper/shared';
 import { AppConfig } from '../config/app-config.service';
@@ -42,8 +42,19 @@ const LOCK_MARGIN_MS = 30 * 1000;
 const RENDER_STATE_TTL_MS = 60 * 60 * 1000;
 const RENDER_STATE_CAP = 500;
 const GENERIC_FAILURE = 'Render klip gagal. Klip asli tidak berubah.';
+const CANCELLED_FAILURE = 'Render dibatalkan.';
 class QueueWaitTimeout extends Error {}
-type RenderState = ClipEditorRenderStatus & { userId: string; sourceClipId: string; updatedAt: number };
+class RenderCancelled extends Error {}
+type RenderState = ClipEditorRenderStatus & {
+  userId: string;
+  sourceClipId: string;
+  startedAt: number;
+  updatedAt: number;
+  cancelled?: boolean;
+  committing?: boolean;
+};
+/** How long a finished render stays reportable through the active/finished endpoints. */
+const FINISHED_WINDOW_MS = 15 * 60 * 1000;
 type EditorClip = Prisma.ClipGetPayload<{ include: { job: true } }>;
 type EditorSource = Pick<ClipEditorResponse['clip'], 'url' | 'primarySource'>;
 type EditorSnapshot = { settings: ClipEditorSettings; source: EditorSource; range: Pick<ManualRange, 'panelImages' | 'splitTimeline'> };
@@ -66,7 +77,21 @@ export class ClipEditorService {
     private readonly demo: DemoService,
     @InjectQueue(QUEUE_NAME) private readonly queue: Queue<EditorJob, JobResult>,
     @Inject(QUEUE_EVENTS) private readonly events: QueueEvents,
-  ) {}
+  ) {
+    // Editor renders are not DB jobs, so the queue listener skips them; keep their latest worker progress here.
+    this.events.on?.('progress', ({ jobId, data }) => this.recordProgress(jobId, data));
+  }
+
+  private recordProgress(renderId: string, data: unknown) {
+    const render = this.renders.get(renderId);
+    const progress = data as Partial<ClipEditorRenderProgress> | null;
+    if (render?.status !== 'rendering' || typeof progress?.stage !== 'string' || typeof progress.percent !== 'number') return;
+    render.progress = {
+      stage: progress.stage,
+      percent: Math.min(100, Math.max(0, Math.round(progress.percent))),
+      ...(typeof progress.message === 'string' ? { message: progress.message } : {}),
+    };
+  }
 
   async get(id: string, userId: string): Promise<ClipEditorResponse> {
     const clip = await this.findOwned(id, userId);
@@ -76,7 +101,17 @@ export class ClipEditorService {
       settings,
       sourceUrl: await this.browserSourceUrl(source, userId),
       activeRender: this.activeRender(id, userId),
+      lastRender: this.lastFailure(id, userId),
     };
+  }
+
+  private lastFailure(id: string, userId: string): ClipEditorResponse['lastRender'] {
+    this.pruneRenders();
+    const latestTerminal = Array.from(this.renders)
+      .filter(([, render]) => render.status !== 'rendering' && render.userId === userId && render.sourceClipId === id)
+      .sort((a, b) => b[1].updatedAt - a[1].updatedAt)[0];
+    if (!latestTerminal || latestTerminal[1].status !== 'failed' || latestTerminal[1].cancelled) return null;
+    return { renderId: latestTerminal[0], status: 'failed', error: latestTerminal[1].error ?? GENERIC_FAILURE };
   }
 
   private activeRender(id: string, userId: string): ClipEditorResponse['activeRender'] {
@@ -86,6 +121,14 @@ export class ClipEditorService {
     return active ? { renderId: active[0], status: 'rendering' } : null;
   }
 
+  private progressWithElapsed(render: RenderState): ClipEditorRenderProgress | undefined {
+    if (render.status !== 'rendering' || !render.progress) return undefined;
+    return {
+      ...render.progress,
+      elapsedSec: Math.max(0, Math.round((Date.now() - render.startedAt) / 1000)),
+    };
+  }
+
   /** Source clip ids the user is re-rendering right now (status 'rendering' only). */
   activeClipIds(userId: string): string[] {
     const ids = new Set<string>();
@@ -93,6 +136,67 @@ export class ClipEditorService {
       if (render.status === 'rendering' && render.userId === userId) ids.add(render.sourceClipId);
     });
     return Array.from(ids);
+  }
+
+  /** Active render details for progress badges outside the editor page. */
+  activeRenders(userId: string): ClipEditorActiveRendersResponse['active'] {
+    return Array.from(this.renders)
+      .filter(([, render]) => render.status === 'rendering' && render.userId === userId)
+      .map(([renderId, render]) => {
+        const progress = this.progressWithElapsed(render);
+        return {
+          renderId,
+          clipId: render.sourceClipId,
+          ...(progress ? { progress } : {}),
+        };
+      });
+  }
+
+  /** Renders of the user that ended within the last 15 minutes. */
+  finishedRenders(userId: string): ClipEditorActiveRendersResponse['finished'] {
+    const cutoff = Date.now() - FINISHED_WINDOW_MS;
+    return Array.from(this.renders)
+      .filter(([, render]) => render.userId === userId && render.status !== 'rendering' && !render.cancelled && render.updatedAt >= cutoff)
+      .map(([renderId, render]) => ({
+        renderId, clipId: render.clipId ?? render.sourceClipId, status: render.status as 'done' | 'failed',
+        ...(render.error ? { error: render.error } : {}),
+      }));
+  }
+
+  /** Stops a running render: the worker sees the cancel flag, the user sees the result at once. */
+  async cancelRender(id: string, userId: string, renderId: string): Promise<ClipEditorRenderStatus> {
+    const render = this.renders.get(renderId);
+    if (!render || render.userId !== userId || render.sourceClipId !== id) throw new NotFoundException('Status render tidak ditemukan.');
+    if (render.status !== 'rendering') return this.getRenderStatus(id, userId, renderId);
+    if (render.committing) {
+      const terminal = await this.waitTerminalRender(renderId, 1500);
+      if (terminal) return this.getRenderStatus(id, userId, renderId);
+      throw new ConflictException('Render sudah memasuki tahap akhir dan tidak bisa dibatalkan.');
+    }
+    await this.queue.client
+      .then((client) => client.set(cancelKey(renderId), '1', { EX: 3600 }))
+      .catch(() => {
+        throw new ServiceUnavailableException('Tidak dapat membatalkan render sekarang. Coba lagi.');
+      });
+    render.cancelled = true;
+    render.updatedAt = Date.now();
+    await this.queue.getJob(renderId).then(async (job) => {
+      if (!job) return;
+      const state = await job.getState().catch(() => 'unknown');
+      if (QUEUED_STATES.has(state)) await job.remove().catch(() => undefined);
+    }).catch(() => undefined);
+    this.setRender(renderId, { status: 'failed', error: CANCELLED_FAILURE });
+    return this.getRenderStatus(id, userId, renderId);
+  }
+
+  private async waitTerminalRender(renderId: string, timeoutMs: number): Promise<RenderState | null> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const render = this.renders.get(renderId);
+      if (!render || render.status !== 'rendering') return render ?? null;
+      await new Promise((done) => setTimeout(done, 50));
+    }
+    return null;
   }
 
   /** Reserves the save lock; the safety timer frees it (and fails a stuck render) if the render never settles. */
@@ -141,7 +245,8 @@ export class ClipEditorService {
     const render = this.renders.get(renderId);
     if (!render || render.userId !== userId || render.sourceClipId !== id) throw new NotFoundException('Status render tidak ditemukan.');
     const { status, clipId, error } = render;
-    return { status, ...(clipId ? { clipId } : {}), ...(error ? { error } : {}) };
+    const progress = this.progressWithElapsed(render);
+    return { status, ...(clipId ? { clipId } : {}), ...(error ? { error } : {}), ...(status === 'rendering' && progress ? { progress } : {}) };
   }
 
   /** Validates and enqueues the render, then finishes it in the background. Responds as soon as the job is queued. */
@@ -164,11 +269,12 @@ export class ClipEditorService {
       const render = await this.enqueue(prepared.data);
       const renderId = prepared.data.jobId;
       this.pruneRenders();
-      this.renders.set(renderId, { status: 'rendering', userId, sourceClipId: id, updatedAt: Date.now() });
+      this.renders.set(renderId, { status: 'rendering', userId, sourceClipId: id, startedAt: Date.now(), updatedAt: Date.now() });
       started = true;
       void this.finish(render, renderId, clip, userId, mode, prepared)
-        .then((clipId) => this.setRender(renderId, { status: 'done', clipId }))
+        .then((clipId) => { this.setRender(renderId, { status: 'done', clipId }); })
         .catch((error: unknown) => {
+          if (this.renders.get(renderId)?.cancelled) return;
           this.logger.warn(`Render ${renderId} gagal: ${String(error)}`);
           this.setRender(renderId, { status: 'failed', error: error instanceof HttpException ? error.message : GENERIC_FAILURE });
         })
@@ -182,7 +288,14 @@ export class ClipEditorService {
 
   private setRender(renderId: string, next: Pick<RenderState, 'status' | 'clipId' | 'error'>) {
     const current = this.renders.get(renderId);
-    if (current) this.renders.set(renderId, { ...current, ...next, updatedAt: Date.now() });
+    if (!current) return;
+    this.renders.set(renderId, {
+      ...current,
+      ...next,
+      ...(next.status === 'done' ? { cancelled: false } : {}),
+      ...(next.status !== 'rendering' ? { committing: false } : {}),
+      updatedAt: Date.now(),
+    });
   }
 
   private pruneRenders() {
@@ -255,6 +368,7 @@ export class ClipEditorService {
       sourceWatermark, watermarks: layers, watermark: layers[0] ?? null,
       outro: outro && { filePath: outro.filePath, durationSec: outro.durationSec },
       params: { clipCount: 1, targetDurationSec: Math.max(1, Math.ceil(length)) }, ranges,
+      renderBudgetMs: WAIT_MS,
     };
 
     return { data, settings, url, primarySource, splitScreen, ranges, sourceWatermark };
@@ -264,14 +378,19 @@ export class ClipEditorService {
     render: Job<EditorJob, JobResult>, renderId: string, clip: EditorClip, userId: string, mode: 'overwrite' | 'new',
     { settings, url, primarySource, splitScreen, ranges, sourceWatermark }: Awaited<ReturnType<ClipEditorService['prepare']>>,
   ): Promise<string> {
+    const ensureNotCancelled = async () => {
+      if (await this.renderCancelRequested(renderId)) throw new Error('render cancelled');
+    };
     let keepOutput = false;
     let stopped = false;
     try {
       const results = await this.waitForRender(render);
       stopped = true;
+      await ensureNotCancelled();
       const rendered = results?.clips?.length === 1 ? results.clips[0] : null;
       if (!rendered) throw new BadGatewayException('Worker tidak mengembalikan satu klip.');
       const filePath = await this.verifyOutput(renderId, rendered);
+      await ensureNotCancelled();
       const persisted: EditorSnapshot = {
         source: { url, primarySource: publicSource(primarySource) },
         settings: { ...settings, start: rendered.start, end: rendered.end, sourceWatermark, splitScreen: publicSplit(splitScreen) },
@@ -279,6 +398,12 @@ export class ClipEditorService {
       };
       // Never delete a candidate whose database commit outcome is unknown (e.g. connection lost at commit).
       keepOutput = true;
+      const state = this.renders.get(renderId);
+      if (state) {
+        state.committing = true;
+        state.updatedAt = Date.now();
+      }
+      await ensureNotCancelled();
       const clipId = await this.commit(clip, userId, mode, filePath, rendered, persisted);
       if (!clipId) {
         keepOutput = false;
@@ -307,23 +432,38 @@ export class ClipEditorService {
     }
   }
 
+  private async renderCancelRequested(renderId: string): Promise<boolean> {
+    const client = await this.queue.client.catch(() => null);
+    if (client) {
+      const flag = await client.get(cancelKey(renderId)).catch(() => null);
+      if (flag === '1') return true;
+    }
+    return this.renders.get(renderId)?.cancelled === true;
+  }
+
   private async waitForRender(job: Job<EditorJob, JobResult>): Promise<JobResult> {
     const queuedAt = Date.now();
+    const renderId = job.data.jobId;
+    const ensureNotCancelled = async () => {
+      if (await this.renderCancelRequested(renderId)) throw new RenderCancelled('render cancelled');
+    };
     try {
       const queueDeadline = queuedAt + QUEUE_WAIT_MS;
       while (QUEUED_STATES.has(await job.getState().catch(() => 'unknown'))) {
+        await ensureNotCancelled();
         if (Date.now() >= queueDeadline) throw new QueueWaitTimeout();
         await new Promise((done) => setTimeout(done, QUEUE_POLL_MS));
       }
+      await ensureNotCancelled();
       const startedAt = Date.now();
       this.logger.log(`Render ${job.id} mulai setelah antre ${Math.round((startedAt - queuedAt) / 1000)}s.`);
       const result = await job.waitUntilFinished(this.events, WAIT_MS);
       this.logger.log(`Render ${job.id} selesai dalam ${Math.round((Date.now() - startedAt) / 1000)}s.`);
       return result;
     } catch (error) {
+      if (error instanceof RenderCancelled) throw error;
       const queueTimeout = error instanceof QueueWaitTimeout;
       this.logger.warn(`Render ${job.id} ${queueTimeout ? 'tidak kunjung mulai' : 'gagal/timeout'} setelah ${Math.round((Date.now() - queuedAt) / 1000)}s: ${String(error)}`);
-      const renderId = job.data.jobId;
       const state = await job.getState().catch(() => 'unknown');
       if (state === 'completed') {
         const completed = await this.queue.getJob(renderId).catch(() => undefined);
