@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::{
     env,
     path::{Path, PathBuf},
-    process::Output,
+    process::{Output, Stdio},
     time::Duration,
 };
 use tokio::process::Command;
@@ -113,16 +113,94 @@ pub(crate) async fn run(
     cancel: &CancellationToken,
 ) -> Result<Output> {
     let name = cmd.as_std().get_program().to_string_lossy().into_owned();
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.as_std_mut().process_group(0);
+    }
     cmd.kill_on_drop(true);
-    let output = tokio::select! {biased;
-        _=cancel.cancelled()=>bail!("job cancelled"),
-        res=tokio::time::timeout(timeout,cmd.output())=>res.with_context(||format!("{name}: timed out after {}s",timeout.as_secs()))?.with_context(||format!("could not run {name}"))?,
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = cmd.spawn().with_context(|| format!("could not run {name}"))?;
+    let pid = child.id();
+    let wait = child.wait_with_output();
+    tokio::pin!(wait);
+    let output = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            terminate_process(pid).await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), &mut wait).await;
+            bail!("job cancelled");
+        }
+        res = tokio::time::timeout(timeout, &mut wait) => match res {
+            Ok(output) => output.with_context(|| format!("could not run {name}"))?,
+            Err(_) => {
+                terminate_process(pid).await;
+                let _ = tokio::time::timeout(Duration::from_secs(5), &mut wait).await;
+                bail!("{name}: timed out after {}s", timeout.as_secs());
+            }
+        },
     };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!("{name} ({}): {}", output.status, stderr.trim());
     }
     Ok(output)
+}
+
+async fn terminate_process(pid: Option<u32>) {
+    let Some(pid) = pid else {
+        return;
+    };
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let direct = pid.to_string();
+        let signaled_group = Command::new("kill")
+            .args(["-TERM", &format!("-{pid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .is_ok_and(|status| status.success());
+        if !signaled_group {
+            let _ = Command::new("kill")
+                .args(["-TERM", &direct])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+            let _ = Command::new("pkill")
+                .args(["-TERM", "-P", &direct])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let killed_group = Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .is_ok_and(|status| status.success());
+        if !killed_group {
+            let _ = Command::new("kill")
+                .args(["-KILL", &direct])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+            let _ = Command::new("pkill")
+                .args(["-KILL", "-P", &direct])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+    }
 }
 pub(crate) fn ffmpeg(program: &Path) -> Command {
     let mut c = Command::new(program);

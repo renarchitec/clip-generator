@@ -15,7 +15,7 @@ use std::{
     future::Future,
     path::{Component, Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{process::Command, task::JoinSet};
 pub use tokio_util::sync::CancellationToken;
@@ -1024,8 +1024,42 @@ impl Pipeline {
 const NO_LIVE_CHAT_LONG_VIDEO_ERROR: &str = "Live chat dan heatmap YouTube tidak tersedia. Transkripsi audio penuh dibatasi 20 menit; batasi durasi sumber atau pilih rentang secara manual.";
 const NO_STT_CUES_ERROR: &str = "Transkripsi audio tidak menemukan dialog yang bisa digunakan.";
 const NO_SUBTITLE_ERROR: &str = "Subtitle YouTube tidak tersedia untuk video ini.";
+const EDITOR_SECTION_TIMEOUT_ERROR: &str = "Unduhan bagian klip melebihi batas waktu render editor. Coba pendekkan rentang klip lalu ulangi.";
 const SECTION_FORMAT: &str = "bv*[height<=1080][vcodec^=avc1][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[height<=1080][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[ext=mp4][protocol^=http]+ba[ext=mp4][protocol^=http]/b[ext=mp4][protocol^=http]";
 const FULL_FORMAT: &str = "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=mp4]/b[ext=mp4]/b";
+fn now_unix_ms() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+}
+fn remaining_budget(deadline_ms: Option<u64>) -> Option<Duration> {
+    let deadline = deadline_ms?;
+    let now = now_unix_ms().unwrap_or(deadline);
+    Some(Duration::from_millis(deadline.saturating_sub(now)))
+}
+fn section_artifact_snapshot(dir: &Path, prefix: &str) -> String {
+    read_files(dir)
+        .into_iter()
+        .filter(|path| filename(path).starts_with(prefix))
+        .filter_map(|path| {
+            let size = fs::metadata(&path).ok()?.len();
+            Some(format!("{}={}B", filename(&path), size))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+fn manual_section_attempt_timeout(
+    window: (f64, f64),
+    timeout: Duration,
+    deadline_ms: Option<u64>,
+) -> Option<Duration> {
+    deadline_ms.map(|deadline| {
+        let cap = Duration::from_secs_f64(((window.1 - window.0).max(0.) * 2.).clamp(90., 240.));
+        let remaining = remaining_budget(Some(deadline)).unwrap_or(timeout);
+        timeout.min(cap).min(remaining)
+    })
+}
 fn read_files(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<_> = fs::read_dir(dir)
         .into_iter()
@@ -1264,6 +1298,7 @@ impl Pipeline {
                         prefix,
                         (start, end),
                         Duration::from_secs(600),
+                        None,
                         cancel,
                     )
                     .await
@@ -1415,6 +1450,7 @@ impl Pipeline {
                     "capture-src",
                     (off, request.at_sec + 3.),
                     Duration::from_secs(120),
+                    None,
                     cancel,
                 )
                 .await
@@ -1955,7 +1991,14 @@ impl Pipeline {
             "5",
         ]);
         if let Some((s, e)) = section {
-            cmd.args(["--download-sections", &format!("*{s:.3}-{e:.3}")]);
+            cmd.args([
+                "--download-sections",
+                &format!("*{s:.3}-{e:.3}"),
+                "--downloader",
+                "ffmpeg",
+                "--downloader-args",
+                "ffmpeg_i:-rw_timeout 30000000 -reconnect 1 -reconnect_on_network_error 1 -reconnect_streamed 1 -reconnect_delay_max 5",
+            ]);
             if force_keyframes {
                 cmd.args([
                     "--force-keyframes-at-cuts",
@@ -2040,6 +2083,7 @@ impl Pipeline {
         prefix: &str,
         window: (f64, f64),
         timeout: Duration,
+        attempt_timeout: Option<Duration>,
         cancel: &CancellationToken,
     ) -> Result<PathBuf> {
         // Stream-copy sections first: --force-keyframes-at-cuts re-encodes the entire clip on CPU
@@ -2047,10 +2091,7 @@ impl Pipeline {
         let mut force_keyframes = false;
         let mut retried_403 = false;
         let mut retried_stall = false;
-        // A stalled yt-dlp must not eat the whole render budget: section attempts are capped to 90-240s.
-        let attempt_timeout = timeout.min(Duration::from_secs_f64(
-            ((window.1 - window.0).max(0.) * 2.).clamp(90., 240.),
-        ));
+        let attempt_timeout = attempt_timeout.unwrap_or(timeout);
         loop {
             let result = self
                 .download_source_inner(
@@ -2066,6 +2107,7 @@ impl Pipeline {
             match result {
                 Ok(p) => return Ok(p),
                 Err(e) => {
+                    let artifacts = section_artifact_snapshot(dir, prefix);
                     for file in read_files(dir)
                         .into_iter()
                         .filter(|p| filename(p).starts_with(prefix))
@@ -2073,6 +2115,9 @@ impl Pipeline {
                         let _ = fs::remove_file(file);
                     }
                     let msg = e.to_string();
+                    if msg.contains("timed out after") && !artifacts.is_empty() {
+                        eprintln!("warning: section timeout for {prefix}: {artifacts}");
+                    }
                     if !force_keyframes && msg.contains("section A/V tidak sinkron") {
                         force_keyframes = true;
                         continue;
@@ -2084,6 +2129,9 @@ impl Pipeline {
                     if !retried_stall && msg.contains("timed out after") {
                         retried_stall = true;
                         continue;
+                    }
+                    if !artifacts.is_empty() {
+                        return Err(anyhow!("{msg}; artifacts: {artifacts}"));
                     }
                     return Err(e);
                 }
@@ -2255,6 +2303,7 @@ impl Pipeline {
                 "frame-source",
                 (offset, request.at_sec + 3.),
                 Duration::from_secs(100),
+                None,
                 cancel,
             )
             .await?
@@ -2585,6 +2634,7 @@ impl Pipeline {
                         "source",
                         (0., limit.into()),
                         timeout,
+                        None,
                         cancel,
                     )
                     .await
@@ -2831,6 +2881,11 @@ impl Pipeline {
                 ))
                 .await;
                 let prefix = format!("section-{n:02}");
+                let attempt_timeout = manual_section_attempt_timeout(
+                    (moment.start, moment.end),
+                    timeout,
+                    job.render_deadline_ms,
+                );
                 section = self
                     .section(
                         &job.url,
@@ -2838,12 +2893,20 @@ impl Pipeline {
                         &prefix,
                         (moment.start, moment.end),
                         timeout,
+                        attempt_timeout,
                         cancel,
                     )
                     .await
                     .ok();
                 if section.is_none() {
                     check_cancel(cancel)?;
+                    if let Some(remaining) = remaining_budget(job.render_deadline_ms) {
+                        let full_timeout = timeout.min(remaining);
+                        if full_timeout < timeout {
+                            let secs = full_timeout.as_secs();
+                            bail!("{EDITOR_SECTION_TIMEOUT_ERROR} Sisa waktu render: {secs}s.");
+                        }
+                    }
                     on_progress(stage(
                         "download",
                         percent,
@@ -3495,6 +3558,7 @@ esac
                 "section-01",
                 (100., 110.),
                 Duration::from_secs(30),
+                None,
                 &CancellationToken::new(),
             )
             .await
@@ -3508,6 +3572,8 @@ esac
         assert_eq!(calls.len(), 2);
         assert!(calls[0].contains("height<=1080"));
         assert!(calls[0].contains("vcodec^=avc1"));
+        assert!(calls[0].contains("--downloader ffmpeg"));
+        assert!(calls[0].contains("ffmpeg_i:-rw_timeout 30000000"));
         assert!(!calls[0].contains("--force-keyframes-at-cuts"));
         assert!(calls[1].contains("--force-keyframes-at-cuts"));
         assert!(calls[1].contains("ffmpeg_o:-preset veryfast"));
@@ -3575,6 +3641,7 @@ esac
                 "section-01",
                 (10., 20.),
                 Duration::from_secs(1),
+                None,
                 &CancellationToken::new(),
             )
             .await

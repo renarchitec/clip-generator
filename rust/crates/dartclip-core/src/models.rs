@@ -1112,6 +1112,8 @@ pub struct JobData {
     pub transcript_source: TranscriptSource,
     pub custom_hashtags: Vec<String>,
     pub max_source_sec: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub render_deadline_ms: Option<u64>,
     pub description: Option<String>,
     pub params: JobParams,
     pub ranges: Vec<ManualRange>,
@@ -1153,6 +1155,7 @@ impl Default for JobData {
             transcript_source: TranscriptSource::default(),
             custom_hashtags: vec![],
             max_source_sec: None,
+            render_deadline_ms: None,
             description: None,
             params: JobParams::default(),
             ranges: vec![],
@@ -1282,6 +1285,9 @@ impl JobData {
             ])),
             custom_hashtags: to_custom_hashtags(get(&["customHashtags", "custom_hashtags"])),
             max_source_sec: max_source(get(&["maxSourceSec", "max_source_sec"])),
+            render_deadline_ms: number(get(&["renderDeadlineMs", "render_deadline_ms"]))
+                .filter(|n| *n > 0.)
+                .map(|n| n as u64),
             description: text(&v["description"], 500),
             params: JobParams::from_value(&v["params"]),
             ranges,
