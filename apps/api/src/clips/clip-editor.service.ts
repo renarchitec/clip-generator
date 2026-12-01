@@ -80,6 +80,15 @@ export class ClipEditorService {
     return active ? { renderId: active[0], status: 'rendering' } : null;
   }
 
+  /** Source clip ids the user is re-rendering right now (status 'rendering' only). */
+  activeClipIds(userId: string): string[] {
+    const ids = new Set<string>();
+    Array.from(this.renders.values()).forEach((render) => {
+      if (render.status === 'rendering' && render.userId === userId) ids.add(render.sourceClipId);
+    });
+    return Array.from(ids);
+  }
+
   /** Reserves the save lock; the safety timer frees it (and fails a stuck render) if the render never settles. */
   private lock(id: string): () => void {
     const entry = {

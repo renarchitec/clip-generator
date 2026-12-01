@@ -709,6 +709,11 @@ export interface ClipEditorRenderStatus {
   error?: string;
 }
 
+/** Source clips of the current user that the editor is re-rendering right now. */
+export interface ClipEditorActiveRendersResponse {
+  clipIds: string[];
+}
+
 /** 409 body when saving a clip that is already rendering; renderId is present once the render is registered. */
 export interface ClipEditorConflictResponse {
   statusCode: 409;

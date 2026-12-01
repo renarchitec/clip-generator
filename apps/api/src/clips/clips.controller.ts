@@ -11,7 +11,7 @@ import {
   Res,
 } from '@nestjs/common';
 import type { Response } from 'express';
-import type { UserRole } from '@clipper/shared';
+import type { ClipEditorActiveRendersResponse, UserRole } from '@clipper/shared';
 import { ClipEditorService } from './clip-editor.service';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { ClipCaptionsService } from './clip-captions.service';
@@ -34,6 +34,12 @@ export class ClipsController {
   ) {
     const parsed = Number.parseInt(limit ?? '', 10);
     return this.clips.recent(user.id, Number.isFinite(parsed) ? parsed : 8);
+  }
+
+  /** Klip milik pengguna yang sedang dirender editor. Harus di atas rute :id. */
+  @Get('editor/renders/active')
+  activeEditorRenders(@CurrentUser() user: { id: string }): ClipEditorActiveRendersResponse {
+    return { clipIds: this.editor.activeClipIds(user.id) };
   }
 
   @Get(':id/editor')

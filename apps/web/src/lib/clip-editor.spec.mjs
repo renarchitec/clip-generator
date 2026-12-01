@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { cropMax, validTrim, defaultLayout, renderPollInterval, renderStatusPath, RENDER_POLL_MS, conflictRenderId } from './clip-editor.ts'
+import { cropMax, validTrim, defaultLayout, renderPollInterval, renderStatusPath, RENDER_POLL_MS, conflictRenderId, activeRendersInterval, finishedRenderIds, ACTIVE_RENDERS_BUSY_MS, ACTIVE_RENDERS_IDLE_MS } from './clip-editor.ts'
 
 test('trim accepts absolute source seconds and rejects empty, reversed and unbounded ranges', () => {
   assert.equal(validTrim(102.2, 140), true)
@@ -26,4 +26,11 @@ test('a 409 save attaches to the render id it carries', () => {
   assert.equal(conflictRenderId({ status: 500, body: { renderId: 'x' } }), undefined)
   assert.equal(conflictRenderId(new Error('x')), undefined)
   assert.equal(conflictRenderId(null), undefined)
+})
+test('active render polling is fast only while something renders and reports finished clips', () => {
+  assert.equal(activeRendersInterval(undefined), ACTIVE_RENDERS_IDLE_MS)
+  assert.equal(activeRendersInterval({ clipIds: [] }), ACTIVE_RENDERS_IDLE_MS)
+  assert.equal(activeRendersInterval({ clipIds: ['a'] }), ACTIVE_RENDERS_BUSY_MS)
+  assert.deepEqual(finishedRenderIds({ clipIds: ['a', 'b'] }, { clipIds: ['b'] }), ['a'])
+  assert.deepEqual(finishedRenderIds(undefined, { clipIds: ['a'] }), [])
 })

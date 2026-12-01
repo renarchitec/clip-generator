@@ -322,6 +322,29 @@ test('GET reports the active render only while rendering, owner and clip scoped'
   assert.equal((await f.service.get('source-clip', 'owner')).activeRender, null);
 });
 
+test('active renders list only the owner source clips and empties after finish', async (t) => {
+  const f = await fixture(t);
+  assert.deepEqual(f.service.activeClipIds('owner'), []);
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  f.setResult(async () => { await gate; return result; });
+  const { renderId } = await f.service.save('source-clip', 'owner', undefined, request());
+  assert.deepEqual(f.service.activeClipIds('owner'), ['source-clip']);
+  assert.deepEqual(f.service.activeClipIds('other-user'), []);
+  release();
+  for (let i = 0; i < 200 && (await f.service.getRenderStatus('source-clip', 'owner', renderId)).status === 'rendering'; i++) {
+    await new Promise((done) => setTimeout(done, 5));
+  }
+  assert.deepEqual(f.service.activeClipIds('owner'), []);
+});
+
+test('the active renders route is declared before the :id routes', async () => {
+  const source = await readFile(resolve('./clips.controller.ts'), 'utf8');
+  const active = source.indexOf("@Get('editor/renders/active')");
+  assert.ok(active > 0);
+  assert.ok(active < source.indexOf("@Get(':id/editor')"));
+});
+
 test('the 409 for a clip being rendered carries the renderId', async (t) => {
   const f = await fixture(t);
   let release: () => void = () => undefined;

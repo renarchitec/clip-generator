@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowUpRight, Coffee, Film, Globe, Library, ListVideo, LogOut, MessageSquare, PanelLeftClose, PanelLeftOpen, Settings, Shield } from "lucide-react"
 import { api, trackUserEvent, type MeResponse, type User } from "@/lib/api"
 import { DESKTOP_DOWNLOAD_URL, WorkspaceUserContext } from "@/lib/demo-context"
+import { EditorRenderPoller } from "@/hooks/use-editor-renders"
 import { useLanguage, useT } from "@/lib/i18n"
 import { useSidebarState } from "@/lib/sidebar"
 import { ThemeSelect } from "@/lib/theme"
@@ -184,6 +185,7 @@ export function WorkspaceShell({ children, user }: { children: React.ReactNode; 
   }
 
   return <WorkspaceUserContext.Provider value={contextValue}>
+    <EditorRenderPoller />
     <div className="min-h-screen bg-background">
       {!sidebarMinimized && (
         <div

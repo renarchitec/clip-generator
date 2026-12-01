@@ -66,3 +66,21 @@ export function conflictRenderId(error: unknown): string | undefined {
   const id = (body as { renderId?: unknown } | null | undefined)?.renderId
   return status === 409 && typeof id === "string" && id ? id : undefined
 }
+
+/** Source clips the signed-in user is re-rendering in the editor (GET /clips/editor/renders/active). */
+export type ActiveEditorRenders = { clipIds: string[] }
+export const ACTIVE_RENDERS_PATH = "/clips/editor/renders/active"
+export const ACTIVE_RENDERS_BUSY_MS = 3000
+export const ACTIVE_RENDERS_IDLE_MS = 15000
+/** Poll fast only while something renders; otherwise stay cheap (the query also refetches on window focus). */
+export function activeRendersInterval(data: ActiveEditorRenders | undefined) {
+  return data?.clipIds.length ? ACTIVE_RENDERS_BUSY_MS : ACTIVE_RENDERS_IDLE_MS
+}
+/** Clips that were rendering in the previous answer and are gone from the next one (finished or failed). */
+export function finishedRenderIds(
+  previous: ActiveEditorRenders | undefined,
+  next: ActiveEditorRenders,
+) {
+  const now = new Set(next.clipIds)
+  return (previous?.clipIds ?? []).filter((id) => !now.has(id))
+}
