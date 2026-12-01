@@ -1111,7 +1111,7 @@ pub(crate) async fn intro(
         "mp4",
     ])
     .arg(out);
-    tools::run(&mut cmd, Duration::from_secs(180), cancel).await?;
+    tools::run(&mut cmd, Duration::from_secs(420), cancel).await?;
     if std::fs::metadata(out)?.len() == 0 {
         bail!("hook intro output is empty");
     }

@@ -1024,8 +1024,8 @@ impl Pipeline {
 const NO_LIVE_CHAT_LONG_VIDEO_ERROR: &str = "Live chat dan heatmap YouTube tidak tersedia. Transkripsi audio penuh dibatasi 20 menit; batasi durasi sumber atau pilih rentang secara manual.";
 const NO_STT_CUES_ERROR: &str = "Transkripsi audio tidak menemukan dialog yang bisa digunakan.";
 const NO_SUBTITLE_ERROR: &str = "Subtitle YouTube tidak tersedia untuk video ini.";
-const SECTION_FORMAT:&str="bv*[ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[ext=mp4][protocol^=http]+ba[ext=mp4][protocol^=http]/b[ext=mp4][protocol^=http]";
-const FULL_FORMAT: &str = "bv*[ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=mp4]/b[ext=mp4]/b";
+const SECTION_FORMAT: &str = "bv*[height<=1080][vcodec^=avc1][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[height<=1080][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[ext=mp4][protocol^=http]+ba[ext=mp4][protocol^=http]/b[ext=mp4][protocol^=http]";
+const FULL_FORMAT: &str = "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=mp4]/b[ext=mp4]/b";
 fn read_files(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<_> = fs::read_dir(dir)
         .into_iter()
@@ -1909,14 +1909,29 @@ impl Pipeline {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<PathBuf> {
+        self.download_source_inner(url, dir, prefix, section, false, timeout, cancel)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_source_inner(
+        &self,
+        url: &str,
+        dir: &Path,
+        prefix: &str,
+        section: Option<(f64, f64)>,
+        force_keyframes: bool,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<PathBuf> {
         let mut cmd = self.ytdlp();
         cmd.args([
             "-f",
             if prefix.starts_with("broll_") {
                 if section.is_some() {
-                    "bv*[height<=1080][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/b[height<=1080][ext=mp4][protocol^=http]"
+                    "bv*[height<=1080][vcodec^=avc1][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[height<=1080][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/b[height<=1080][ext=mp4][protocol^=http]"
                 } else {
-                    "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b[height<=1080]"
+                    "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b[height<=1080]"
                 }
             } else if section.is_some() {
                 SECTION_FORMAT
@@ -1934,11 +1949,14 @@ impl Pipeline {
             "10M",
         ]);
         if let Some((s, e)) = section {
-            cmd.args([
-                "--download-sections",
-                &format!("*{s:.3}-{e:.3}"),
-                "--force-keyframes-at-cuts",
-            ]);
+            cmd.args(["--download-sections", &format!("*{s:.3}-{e:.3}")]);
+            if force_keyframes {
+                cmd.args([
+                    "--force-keyframes-at-cuts",
+                    "--downloader-args",
+                    "ffmpeg_o:-preset veryfast",
+                ]);
+            }
         }
         cmd.arg("-o")
             .arg(dir.join(format!("{prefix}.%(ext)s")))
@@ -2018,9 +2036,21 @@ impl Pipeline {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<PathBuf> {
-        for attempt in [1, 2] {
+        // Stream-copy sections first: --force-keyframes-at-cuts re-encodes the entire clip on CPU
+        // before render_clip encodes it again. Fall back to forced keyframes only if A/V starts desynced.
+        let mut force_keyframes = false;
+        let mut retried_403 = false;
+        loop {
             let result = self
-                .download_source(url, dir, prefix, Some(window), timeout, cancel)
+                .download_source_inner(
+                    url,
+                    dir,
+                    prefix,
+                    Some(window),
+                    force_keyframes,
+                    timeout,
+                    cancel,
+                )
                 .await;
             match result {
                 Ok(p) => return Ok(p),
@@ -2031,13 +2061,19 @@ impl Pipeline {
                     {
                         let _ = fs::remove_file(file);
                     }
-                    if attempt != 1 || !e.to_string().contains("403") {
-                        return Err(e);
+                    let msg = e.to_string();
+                    if !force_keyframes && msg.contains("section A/V tidak sinkron") {
+                        force_keyframes = true;
+                        continue;
                     }
+                    if !retried_403 && msg.contains("403") {
+                        retried_403 = true;
+                        continue;
+                    }
+                    return Err(e);
                 }
             }
         }
-        unreachable!()
     }
     async fn select(
         &self,
@@ -3384,5 +3420,81 @@ esac
         );
         assert!(relative_output("../still.jpg").is_err());
         assert!(relative_output("C:/still.jpg").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn section_uses_stream_copy_first_and_retries_with_keyframes_on_av_desync() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("ytdlp.log");
+        let ytdlp = dir.path().join("yt-dlp");
+        let ffprobe = dir.path().join("ffprobe");
+        fs::write(
+            &ytdlp,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> "{}"
+out=''
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = '-o' ]; then out="$2"; shift; fi
+  shift
+done
+printf 'mp4' > "${{out%.*}}.mp4"
+"#,
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &ffprobe,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+  *v:0*stream=start_time*)
+    if grep -q -- '--force-keyframes-at-cuts' "{}"; then echo '0.000'; else echo '0.450'; fi
+    ;;
+  *a:0*stream=start_time*) echo '0.000';;
+  *) printf '%s\n' '{{"streams":[{{"codec_type":"video","width":1920,"height":1080,"r_frame_rate":"60/1","duration":"10.0"}},{{"codec_type":"audio","duration":"10.0"}}]}}';;
+esac
+"#,
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&ytdlp, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&ffprobe, fs::Permissions::from_mode(0o755)).unwrap();
+        let pipeline = Pipeline::new(PipelineConfig::new(
+            ToolPaths {
+                ytdlp,
+                ffprobe,
+                ffmpeg: "unused".into(),
+            },
+            dir.path(),
+        ));
+        let path = pipeline
+            .section(
+                "https://example.test/vod",
+                dir.path(),
+                "section-01",
+                (100., 110.),
+                Duration::from_secs(30),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(path.is_file());
+        let calls: Vec<String> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].contains("height<=1080"));
+        assert!(calls[0].contains("vcodec^=avc1"));
+        assert!(!calls[0].contains("--force-keyframes-at-cuts"));
+        assert!(calls[1].contains("--force-keyframes-at-cuts"));
+        assert!(calls[1].contains("ffmpeg_o:-preset veryfast"));
     }
 }

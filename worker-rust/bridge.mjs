@@ -166,6 +166,7 @@ async function runTask(task, job, cancelKey) {
   const timeout = task === 'frame' && setTimeout(() => stop('frame_render_failed'), 120_000);
   try {
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    let lastProgress = '';
     for await (const line of lines) {
       let event;
       try {
@@ -176,6 +177,13 @@ async function runTask(task, job, cancelKey) {
       }
       recordStatus(event?.llmStatus);
       if (event?.type === 'progress') {
+        const stage = event.data?.stage ?? '';
+        const message = event.data?.message ?? '';
+        const label = `${stage}: ${message}`;
+        if (label !== lastProgress) {
+          lastProgress = label;
+          console.log(`worker: ${task} ${job.id} [${Math.round((Date.now() - startedAt) / 1000)}s] ${label}`);
+        }
         try {
           await job.updateProgress(event.data);
         } catch (error) {
