@@ -2,7 +2,7 @@ import { formatSplitProportions, sourceVideo } from '@/lib/split-screen'
 import { useSplitText } from '@/components/media-source-picker'
 import { createFileRoute, Link, redirect, useNavigate } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { ArrowLeft, AudioLines, CalendarClock, Captions, CheckCircle2, CircleAlert, LoaderCircle, Lock, PanelTop, Pencil, Play, Radio, Sparkles, Subtitles, Trash2, Users, Video } from "lucide-react"
+import { ArrowLeft, AudioLines, CalendarClock, Captions, CheckCircle2, CircleAlert, LoaderCircle, Lock, PanelTop, Pencil, Play, Radio, Sparkles, Square, Subtitles, Trash2, Users, Video } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog"
@@ -441,8 +441,14 @@ function JobDetail() {
                 </div>
                 {running && (
                   <Button
+                    type="button"
                     variant={activeClips.length > 0 ? "secondary" : "outline"}
-                    className="h-11 w-full rounded-md"
+                    data-testid="job-detail-cancel"
+                    className={
+                      activeClips.length > 0
+                        ? "h-11 w-full rounded-md"
+                        : "h-11 w-full rounded-md border-destructive/35 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                    }
                     disabled={cancel.isPending}
                     onClick={() => cancel.mutate()}
                   >
@@ -450,10 +456,14 @@ function JobDetail() {
                       <LoaderCircle aria-hidden="true" className="mr-2 size-4 animate-spin" />
                     ) : activeClips.length > 0 ? (
                       <CheckCircle2 aria-hidden="true" className="mr-2 size-4 shrink-0" />
-                    ) : null}
-                    {activeClips.length > 0
-                      ? t.finishJobWithCount.replace("{count}", String(activeClips.length))
-                      : t.cancel}
+                    ) : (
+                      <Square aria-hidden="true" className="mr-2 size-4 shrink-0" />
+                    )}
+                    {cancel.isPending
+                      ? t.cancelling
+                      : activeClips.length > 0
+                        ? t.finishJobWithCount.replace("{count}", String(activeClips.length))
+                        : t.cancelGenerate}
                   </Button>
                 )}
                 <AlertDialog open={deleteJobOpen} onOpenChange={setDeleteJobOpen}>

@@ -35,6 +35,7 @@ import {
 } from "@/lib/split-screen"
 import {
   Check,
+  CheckCircle2,
   CircleAlert,
   Clock,
   Film,
@@ -46,6 +47,7 @@ import {
   Plus,
   RotateCcw,
   Sparkles,
+  Square,
   X,
 } from "lucide-react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
@@ -119,6 +121,8 @@ type ReviewPanelProps = {
   sessionClipsCount?: number
   sessionJobId?: string | null
   sessionJobActive?: boolean
+  onCancelSessionJob?: () => void
+  cancelSessionPending?: boolean
   onViewResults?: () => void
   retry: () => void
   reviewRef: React.RefObject<HTMLDivElement | null>
@@ -159,6 +163,8 @@ export function ReviewPanel({
   sessionClipsCount = 0,
   sessionJobId = null,
   sessionJobActive = false,
+  onCancelSessionJob,
+  cancelSessionPending = false,
   onViewResults,
   retry,
   reviewRef,
@@ -777,6 +783,13 @@ export function ReviewPanel({
     return true
   }
 
+  const canCancelSession = Boolean(sessionJobActive && sessionJobId && onCancelSessionJob)
+  const cancelSessionLabel = cancelSessionPending
+    ? t.cancelling
+    : sessionClipsCount > 0
+      ? t.finishJobWithCount.replace("{count}", String(sessionClipsCount))
+      : t.cancelGenerate
+
   const renderMomentActions = (
     range: ReviewRange,
     momentState: MomentState,
@@ -803,14 +816,35 @@ export function ReviewPanel({
 
     if (momentState.status === "generating") {
       return (
-        <Badge
-          variant="secondary"
-          data-testid={`moment-status-${testIdSuffix}`}
-          className="h-7 gap-1.5 border border-accent/40 bg-accent/15 px-2.5 text-xs font-medium text-foreground"
-        >
-          <LoaderCircle aria-hidden="true" className="size-3 animate-spin text-accent motion-reduce:animate-none" />
-          {t.momentGenerating}
-        </Badge>
+        <div className="inline-flex flex-wrap items-center gap-1.5">
+          <Badge
+            variant="secondary"
+            data-testid={`moment-status-${testIdSuffix}`}
+            className="h-7 gap-1.5 border border-accent/40 bg-accent/15 px-2.5 text-xs font-medium text-foreground"
+          >
+            <LoaderCircle aria-hidden="true" className="size-3 animate-spin text-accent motion-reduce:animate-none" />
+            {t.momentGenerating}
+          </Badge>
+          {canCancelSession && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              data-testid={`moment-cancel-${testIdSuffix}`}
+              title={cancelSessionLabel}
+              disabled={cancelSessionPending}
+              onClick={onCancelSessionJob}
+              className="h-8 gap-1 border-destructive/35 px-2.5 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive sm:h-7"
+            >
+              {cancelSessionPending ? (
+                <LoaderCircle aria-hidden="true" className="size-3 animate-spin" />
+              ) : (
+                <Square aria-hidden="true" className="size-3" />
+              )}
+              {cancelSessionPending ? t.cancelling : t.cancel}
+            </Button>
+          )}
+        </div>
       )
     }
 
@@ -1035,6 +1069,30 @@ export function ReviewPanel({
                   )}
                 </div>
                 <div className="flex flex-wrap items-center gap-1">
+                  {canCancelSession && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={sessionClipsCount > 0 ? "secondary" : "outline"}
+                      data-testid="review-session-cancel"
+                      disabled={cancelSessionPending}
+                      onClick={onCancelSessionJob}
+                      className={
+                        sessionClipsCount > 0
+                          ? "h-7 gap-1 px-2 text-xs"
+                          : "h-7 gap-1 border-destructive/35 px-2 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
+                      }
+                    >
+                      {cancelSessionPending ? (
+                        <LoaderCircle aria-hidden="true" className="size-3 animate-spin" />
+                      ) : sessionClipsCount > 0 ? (
+                        <CheckCircle2 aria-hidden="true" className="size-3" />
+                      ) : (
+                        <Square aria-hidden="true" className="size-3" />
+                      )}
+                      {cancelSessionLabel}
+                    </Button>
+                  )}
                   {queuedCount > 0 && onClearQueue && (
                     <Button
                       type="button"
@@ -1442,6 +1500,29 @@ export function ReviewPanel({
             {createPending && <LoaderCircle className="mr-2 size-4 animate-spin" />}
             {t.renderClips.replace("{count}", String(selectedCount))}
           </Button>
+          {canCancelSession && (
+            <Button
+              type="button"
+              variant={sessionClipsCount > 0 ? "secondary" : "outline"}
+              data-testid="review-footer-cancel"
+              className={
+                sessionClipsCount > 0
+                  ? "h-10 w-full gap-1.5 rounded-md"
+                  : "h-10 w-full gap-1.5 rounded-md border-destructive/35 text-destructive hover:bg-destructive/10 hover:text-destructive"
+              }
+              disabled={cancelSessionPending}
+              onClick={onCancelSessionJob}
+            >
+              {cancelSessionPending ? (
+                <LoaderCircle aria-hidden="true" className="size-4 animate-spin" />
+              ) : sessionClipsCount > 0 ? (
+                <CheckCircle2 aria-hidden="true" className="size-4 shrink-0" />
+              ) : (
+                <Square aria-hidden="true" className="size-4 shrink-0" />
+              )}
+              {cancelSessionLabel}
+            </Button>
+          )}
         </div>
       )}
 
