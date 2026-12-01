@@ -708,19 +708,19 @@ export function WorkspaceLayoutPreview({
       ) : null
       const frameControl = frameEditable ? (
         <>
-          <button
-            type="button"
-            data-testid={`three-panel-move-${side}`}
-            title={st.moveBannerImage}
-            aria-label={`${label}: ${st.moveBannerImage}`}
-            aria-pressed={touchAdjusting}
-            onClick={() => setTouchAdjustSide(touchAdjusting ? null : side)}
-            className={`hidden pointer-coarse:grid ${chipBase} ${chipBadge} shrink-0 aria-pressed:border-accent aria-pressed:bg-accent aria-pressed:text-accent-foreground`}
-          >
-            <Move aria-hidden="true" className="size-2.5 pointer-coarse:size-3.5" />
-          </button>
           {resetChip}
           <div className="flex shrink-0 items-center rounded-full border border-white/20 bg-black/60 p-px shadow-xs backdrop-blur-[2px]">
+            <button
+              type="button"
+              data-testid={`three-panel-move-${side}`}
+              title={st.moveBannerImage}
+              aria-label={`${label}: ${st.moveBannerImage}`}
+              aria-pressed={touchAdjusting}
+              onClick={() => setTouchAdjustSide(touchAdjusting ? null : side)}
+              className={`${chipButton} hidden border-r border-white/15 pointer-coarse:grid aria-pressed:bg-accent aria-pressed:text-accent-foreground`}
+            >
+              <Move aria-hidden="true" className="size-2.5 pointer-coarse:size-3.5" />
+            </button>
             <button
               type="button"
               data-testid={`three-panel-zoom-out-${side}`}
@@ -735,7 +735,7 @@ export function WorkspaceLayoutPreview({
             <span
               data-testid={`three-panel-zoom-${side}`}
               aria-live="polite"
-              className="min-w-7 text-center font-mono text-[9px] tabular-nums text-zinc-200 pointer-coarse:min-w-8 pointer-coarse:text-[10px]"
+              className="min-w-7 text-center font-mono text-[9px] tabular-nums text-zinc-200 pointer-coarse:min-w-6 pointer-coarse:text-[9px]"
             >
               {frame.zoom.toFixed(1)}×
             </span>
@@ -808,7 +808,7 @@ export function WorkspaceLayoutPreview({
       }`
 
       return (
-        <div style={{ height: `${pct}%` }} className={slotClass}>
+        <div style={{ height: `${pct}%` }} className={slotClass} data-testid={`three-panel-banner-${side}`}>
           {interactive ? (
             <button
               type="button"
@@ -824,10 +824,10 @@ export function WorkspaceLayoutPreview({
             content
           )}
           <div
-            className={`absolute ${fitBadgePos} right-1.5 z-[4] flex max-w-[calc(100%-0.75rem)] flex-wrap items-center justify-end gap-1 pointer-coarse:left-[4.75rem] pointer-coarse:max-w-none pointer-coarse:gap-0.5`}
+            className={`absolute z-[4] ${fitBadgePos} right-1.5 flex max-w-[calc(100%-0.75rem)] items-center justify-end gap-1 pointer-coarse:inset-x-0 pointer-coarse:right-auto pointer-coarse:max-w-none pointer-coarse:justify-between pointer-coarse:gap-0.5 pointer-coarse:px-1.5`}
           >
-            {frameControl}
-            {fitControl}
+            <div className="pointer-coarse:order-2 flex items-center justify-end gap-0.5">{frameControl}</div>
+            <div className="pointer-coarse:order-1 shrink-0">{fitControl}</div>
           </div>
         </div>
       )
