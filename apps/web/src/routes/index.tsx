@@ -1,3 +1,4 @@
+import { HookMotionControls, useHookMotion } from "@/components/hook-motion"
 import { useRuntime } from "@/lib/use-runtime"
 import { isDesktopBuild } from "@/lib/desktop"
 import {hasCompleteThreePanelImages, setPanelImage} from "@/lib/panel-images"
@@ -232,6 +233,7 @@ function Dashboard() {
   const [stageView, setStageView] = useState<"layout" | "source" | "frame">("layout")
   const [showSafeZone, setShowSafeZone] = useState(false)
   const [showHookPreview, setShowHookPreview] = useState(false)
+  const hookMotion = useHookMotion('workspace', showHookPreview && hookBanner)
   const [hookPreviewText, setHookPreviewText] = useState("")
   const [error, setError] = useState("")
   /** True while a new job must not be started (see `blockingJob` below). Read inside submit handlers. */
@@ -1713,6 +1715,7 @@ function Dashboard() {
                   showSafeZone={showSafeZone && aspectRatio === "9:16"}
                   showHookPreview={showHookPreview && hookBanner}
                   hookTemplate={hookTemplate}
+                  hookMotionStyle={hookMotion.style}
                   hookPreviewText={effectiveHookPreviewText}
                   sourceWatermark={sourceWatermark}
                   sourceWatermarkText={sourceWatermarkPreview.text}
@@ -2004,6 +2007,7 @@ function Dashboard() {
                             {showHookPreview ? t.hookPreviewHide : t.hookPreviewShow}
                           </Button>
                         </div>
+                        <HookMotionControls motion={hookMotion} show={() => setShowHookPreview(true)} />
                         <p id="hook-preview-hint" className="text-[11px] leading-relaxed text-muted-foreground">
                           {t.hookPreviewInputHint}
                         </p>

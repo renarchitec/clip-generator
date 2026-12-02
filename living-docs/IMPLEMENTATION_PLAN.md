@@ -398,3 +398,6 @@ Web memulai polling status dari `activeRender` saat muat dan dari `renderId` pad
 # Three-panel source preview
 
 `WorkspaceLayoutPreview.sourceVideoUrl` receives the existing playable source URL from the workspace. The middle panel bounds the video element; `object-contain` implements Fit and `object-cover` implements Fill. Panel percentage changes update those bounds directly. No source URL is invented for embedded providers. The export pipeline continues using the panel-sized contain/blur filter in `dartclip-core/src/split_screen.rs`; the interactive source preview does not render that background blur.
+
+### Hook frame motion
+WatermarkOverlay applies the transform to the media and hook artwork together, below editor guides. The 900 ms preview has independent 260 ms entrance and exit windows; playback and timeline seeking derive the frame from clip-relative time, while replay drives a local 900 ms clock. `prefers-reduced-motion` skips the motion. Only preset IDs persist in browser storage, per clip or workspace. No API or schema change. Export parity requires forwarding both presets through the job payload and both render pipelines, then replacing the current single-image `zoompan` intro with a keyframed sequence; this is outside this preview-only change.

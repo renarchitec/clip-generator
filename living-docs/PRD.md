@@ -336,3 +336,6 @@ Di runtime desktop (local API), tombol Cancel di UI disembunyikan pada rute edit
 # Three-panel source preview
 
 For uploaded videos and existing clips with a playable source URL, the layout preview shows the main video inside the middle panel. Fit preserves the full source aspect ratio within the current panel; Fill crops to fill it. Resizing the panel immediately resizes the video without manual zoom. URL-only embedded sources retain the schematic preview; use a generated frame to inspect their rendered output. Export Fit retains the existing blurred background treatment.
+
+### Gerakan pratinjau hook
+Workspace dan editor klip menyediakan pilihan masuk dan keluar terpisah: tanpa gerakan (default), pudar, zum, atau geser. Putar ulang atau geser posisi untuk melihat gerakan seluruh frame hook. Selama playback atau seek editor, animasi mengikuti waktu relatif klip secara deterministik. Pilihan ini lokal di browser, tidak memengaruhi hasil ekspor, dan dinonaktifkan saat `prefers-reduced-motion`.
