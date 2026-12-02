@@ -272,9 +272,6 @@ impl Store {
             _ => (false, None),
         }
     }
-    pub(crate) fn publish_api_base_url(&self) -> &str {
-        &self.prefs.publish_api_base_url
-    }
     fn view(&self, clips: &Path) -> Value {
         fn hint(key: &str) -> Option<String> {
             let chars: Vec<_> = key.chars().collect();

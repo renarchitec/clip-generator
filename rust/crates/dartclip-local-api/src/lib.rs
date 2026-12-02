@@ -285,9 +285,8 @@ async fn youtube_embed(axum::extract::Path(id): axum::extract::Path<String>) -> 
     axum::response::Html(html).into_response()
 }
 async fn runtime(State(state): State<AppState>) -> Json<Value> {
-    let publish_enabled = !state.settings().publish_api_base_url().is_empty();
     Json(
-        json!({"mode":"desktop","isDesktop":true,"publishEnabled":publish_enabled,"clipsDir":state.0.config.clips_dir,"dataDir":state.0.config.data_dir,"platform":std::env::consts::OS}),
+        json!({"mode":"desktop","isDesktop":true,"publishEnabled":false,"clipsDir":state.0.config.clips_dir,"dataDir":state.0.config.data_dir,"platform":std::env::consts::OS}),
     )
 }
 

@@ -158,14 +158,6 @@ async fn auth_runtime_tool_status_and_cors() {
     assert_eq!(saved["publishApiBaseUrl"], "https://clipper.rencraft.site");
     assert_eq!(
         ok(api.get("/system/runtime")).await["publishEnabled"],
-        true
-    );
-    ok(api
-        .patch("/system/desktop-settings")
-        .json(&json!({"publishApiBaseUrl":""})))
-    .await;
-    assert_eq!(
-        ok(api.get("/system/runtime")).await["publishEnabled"],
         false
     );
     response(api.get("/reference-jobs"), StatusCode::NOT_FOUND).await;

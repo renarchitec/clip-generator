@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
-import { getDesktopRuntime, isDesktopBuild } from "@/lib/desktop"
+import { cachedPublishApiBase, getDesktopRuntime, getDesktopSettings, isDesktopBuild } from "@/lib/desktop"
 
 export function useRuntime() {
   const desktopBuild = isDesktopBuild()
@@ -10,9 +10,16 @@ export function useRuntime() {
     enabled: desktopBuild,
     staleTime: Infinity,
   })
+  const settings = useQuery({
+    queryKey: ["desktop", "settings"],
+    queryFn: getDesktopSettings,
+    enabled: desktopBuild,
+    staleTime: Infinity,
+  })
+  const publishBase = settings.data ? settings.data.publishApiBaseUrl : cachedPublishApiBase()
   return {
     ...data,
     isDesktop: data?.isDesktop ?? desktopBuild,
-    publishEnabled: data?.publishEnabled ?? !desktopBuild,
+    publishEnabled: desktopBuild ? Boolean(publishBase.trim()) : true,
   }
 }
