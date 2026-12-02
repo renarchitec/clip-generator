@@ -22,6 +22,10 @@ FRAME_QUEUE_NAME = "clip-frames"
 
 # Bahasa caption sosial; harus sama dengan CAPTION_LANGUAGES.
 CAPTION_LANGUAGES = ("auto", "id", "en")
+HOOK_TEMPLATES = (
+    "editorial", "bold_box", "paper_cut", "neon_pulse", "breaking", "comic_pop",
+    "gold_luxe", "tape_slam", "signal_glitch",
+)
 DEFAULT_CAPTION_LANGUAGE = "auto"
 CaptionLanguage = Literal["auto", "id", "en"]
 TRANSCRIPT_SOURCES = ("youtube", "auto", "live_chat_stt")
@@ -580,8 +584,11 @@ class JobData:
     clip_file_prefix: str = ""
     manual_range_slots: List[int] = field(default_factory=list)
     excluded_moments: List[tuple[float, float]] = field(default_factory=list)
+    hook_template: str = "editorial"
 
     def __post_init__(self) -> None:
+        template = self.hook_template.strip().lower() if isinstance(self.hook_template, str) else ""
+        self.hook_template = template if template in HOOK_TEMPLATES else "editorial"
         if self.watermarks:
             self.watermarks = list(self.watermarks)[:WATERMARK_MAX_PER_JOB]
             if self.watermark is None:
@@ -603,6 +610,7 @@ class JobData:
             "captions": self.captions,
             "twoSpeakers": self.two_speakers,
             "hookBanner": self.hook_banner,
+            "hookTemplate": self.hook_template,
             "normalizeAudio": self.normalize_audio,
             **({"clipFilePrefix": self.clip_file_prefix} if self.clip_file_prefix else {}),
             **({"manualRangeSlots": self.manual_range_slots} if self.manual_range_slots else {}),
@@ -731,6 +739,7 @@ def job_data_from_dict(data: Mapping[str, Any] | JobData) -> JobData:
         ),
         outro=Outro.from_dict(_first(data, "outro")),
         hook_banner=_to_bool(_first(data, "hookBanner", "hook_banner"), False),
+        hook_template=_first(data, "hookTemplate", "hook_template", default="editorial"),
         normalize_audio=_to_bool(_first(data, "normalizeAudio", "normalize_audio"), True),
         manual_range_slots=slots,
         excluded_moments=excluded,

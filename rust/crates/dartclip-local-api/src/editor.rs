@@ -588,6 +588,9 @@ async fn save(
                             | "neon_pulse"
                             | "breaking"
                             | "comic_pop"
+                            | "gold_luxe"
+                            | "tape_slam"
+                            | "signal_glitch"
                     )
                 ),
                 "aspectRatio" => matches!(val.as_str(), Some("9:16" | "1:1" | "16:9")),

@@ -33,6 +33,9 @@ pub enum HookTemplate {
     NeonPulse,
     Breaking,
     ComicPop,
+    GoldLuxe,
+    TapeSlam,
+    SignalGlitch,
 }
 
 impl HookTemplate {
@@ -49,6 +52,9 @@ impl HookTemplate {
             "neon_pulse" => Self::NeonPulse,
             "breaking" => Self::Breaking,
             "comic_pop" => Self::ComicPop,
+            "gold_luxe" => Self::GoldLuxe,
+            "tape_slam" => Self::TapeSlam,
+            "signal_glitch" => Self::SignalGlitch,
             _ => Self::Editorial,
         }
     }
@@ -167,14 +173,19 @@ pub struct PanelFrame {
 
 impl Default for PanelFrame {
     fn default() -> Self {
-        Self { zoom: 1., pan_x: 0., pan_y: 0. }
+        Self {
+            zoom: 1.,
+            pan_x: 0.,
+            pan_y: 0.,
+        }
     }
 }
 
 impl PanelFrame {
     pub fn new(zoom: Option<f64>, pan_x: Option<f64>, pan_y: Option<f64>) -> Self {
         let clamp = |v: Option<f64>, min: f64, max: f64, fallback: f64| {
-            v.filter(|v| v.is_finite()).map_or(fallback, |v| v.clamp(min, max))
+            v.filter(|v| v.is_finite())
+                .map_or(fallback, |v| v.clamp(min, max))
         };
         Self {
             zoom: clamp(zoom, 1., 3., 1.),
@@ -1940,6 +1951,18 @@ mod transcript_source_tests {
             HookTemplate::from_value(&json!("unknown")),
             HookTemplate::Editorial
         );
+        for (key, template) in [
+            ("gold_luxe", HookTemplate::GoldLuxe),
+            ("tape_slam", HookTemplate::TapeSlam),
+            ("signal_glitch", HookTemplate::SignalGlitch),
+        ] {
+            let job = JobData::from_json(json!({
+                "jobId": "hook-test", "url": "https://example.com", "hook_template": key,
+            }))
+            .unwrap();
+            assert_eq!(job.hook_template, template);
+            assert_eq!(serde_json::to_value(job).unwrap()["hookTemplate"], key);
+        }
     }
 
     #[test]
