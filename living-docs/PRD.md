@@ -66,6 +66,7 @@ Kebutuhan utama:
      - **Draf bertahan saat berpindah halaman:** sumber utama, pengaturan Split Screen, mode, reframe, takarir, jumlah klip, durasi, deskripsi, rentang manual, status tinjau momen, `previewId`, pilihan kandidat, rentang transkrip, serta cue awal/akhir disimpan di `sessionStorage` per tab browser (tanpa token/sesi) dan dipulihkan saat pengguna kembali ke dashboard. Polling `GET /api/previews/:id` otomatis berlanjut dari `previewId` tersimpan.
      - Draf dihapus setelah job dibuat, saat pengguna mematikan opsi tinjau momen, atau bila preview sudah kedaluwarsa (404): dashboard menampilkan pesan "preview kedaluwarsa" dan tombol pindai ulang, sambil mempertahankan pilihan sumber dan parameter lain.
    - **Mode manual langsung:** pengguna menentukan sendiri rentang waktu `{start, end}`.
+   - **Siaran YouTube yang sedang live:** Workspace menampilkan **Live now** dan membuka mode manual. Pengguna memasukkan detik mundur dari ujung DVR yang ditampilkan (0 = ujung DVR) atau memilih 30, 60, atau 90 detik terakhir, lalu membuat klip. Preset memeriksa ujung DVR terkini saat dipilih. Rentang maksimal 30 menit dan harus sudah disiarkan serta masih tersedia. Auto, Tinjau Momen, dan pratinjau frame dinonaktifkan untuk sumber ini. Jika takarir aktif, worker mentranskripsi audio klip. Siaran terjadwal, DVR yang tidak tersedia, serta siaran berakhir sebelum rentang diambil mendapat pesan tersendiri.
    - Parameter auto: jumlah klip (1–10, default 3 untuk job, default 5 untuk preview), durasi target (15–180 detik, default 45), deskripsi/arahan konten singkat (opsional, maks 500 karakter), dan batas pemindaian sumber `maxSourceSec` (opsional, 60–36000 detik; kosong = durasi penuh). Bila diisi, hanya bagian 0–limit yang dipindai (preview) atau diunduh (job auto dengan sumber URL); mode manual mengabaikan nilai ini.
    - Rentang manual: daftar 1–10 rentang waktu `{start, end}` dalam detik; `title`/`reason` opsional hanya dikirim untuk kandidat hasil tinjauan LLM. Tanpa judul, worker memakai fallback `Clip mm:ss–mm:ss`.
    - Pilihan reframe: `center_crop` (default), `face_tracking`, `blurred_fill`, atau `black_bars`. Berlaku untuk rasio 9:16 dan 1:1; diabaikan untuk 16:9.
@@ -99,6 +100,7 @@ Dashboard memakai shell dua kolom (sidebar sempit, satu header ringkas di mobile
 | **P0** | Regenerate job via prefill form (`/?from=<jobId>`) | Selesai |
 | **P0** | Indikator status LLM worker (`GET /api/system/llm-status` + Redis heartbeat `worker:status:llm`) | Selesai |
 | **P0** | Tinjau momen sebelum memotong (`POST /api/previews` + `GET /api/previews/:id`: kandidat LLM + transkrip penuh → job manual) | Selesai |
+| **P0** | Rentang manual dan preset 30/60/90 detik terakhir dari YouTube Live dengan DVR di web dan desktop | Selesai |
 | **P0** | Gaya takarir "hook" (Anton, UPPERCASE, kata aktif kuning) dan tata letak dua pembicara (`twoSpeakers`: panel atas/bawah 1080x960) | Selesai |
 | **P0** | Layout streamer (`facecam`): facecam 1080x640 di atas, gameplay 1080x1280 di bawah | Selesai |
 | **P0** | Pilihan rasio output (`aspectRatio`): 9:16 (default) / 1:1 / 16:9 dengan takarir terskala per format | Selesai |
@@ -240,7 +242,7 @@ Semua endpoint berawalan `/api`. Sesi diautentikasi lewat cookie `clipper_sessio
 | `/api/jobs` | GET | Mengambil daftar job milik pengguna | Sesi |
 | `/api/jobs/:id` | GET | Mengambil detail job beserta daftar klip miliknya | Sesi (hanya pemilik) |
 | `/api/jobs/:id` | PATCH | Mengubah konfigurasi dan menjalankan ulang job yang sama; `existingClips=replace\|keep`, `runSeq` naik, run lama dihentikan | Sesi (hanya pemilik) |
-| `/api/jobs/source-info` | GET | Mendeteksi kanal/platform sumber untuk pratinjau source watermark | Sesi |
+| `/api/jobs/source-info` | GET | Mendeteksi kanal/platform sumber untuk pratinjau source watermark. `live=1` memeriksa status YouTube dan jendela DVR yang dapat digunakan | Sesi |
 | `/api/jobs/:id` | DELETE | Menghapus job: membatalkan bila masih queued/running, menghapus semua file klip, lalu menghapus baris job (klip cascade) | Sesi (hanya pemilik) |
 | `/api/jobs/:id/cancel` | POST | Membatalkan job yang sedang mengantre atau berjalan | Sesi (hanya pemilik) |
 | `/api/jobs/:id/retry` | POST | Membuat job baru dari konfigurasi job lama; hanya job `failed`/`cancelled` (400 selain itu), job lama tidak diubah | Sesi (hanya pemilik) |
@@ -294,7 +296,7 @@ Semua endpoint berawalan `/api`. Sesi diautentikasi lewat cookie `clipper_sessio
 
 - **Dokploy & Docker:** Lingkungan orkestrasi kontainer di VPS tunggal dengan database PostgreSQL dan Redis terkelola.
 - **Cloudflare Tunnel:** Menyediakan akses publik HTTPS yang aman ke domain `clipper.rencraft.site` (Web) dan `api-clipper.rencraft.site` (API internal/eksternal).
-- **yt-dlp dan STT:** yt-dlp mengambil media URL dan subtitle yang tersedia; sumber lokal dapat ditranskripsi melalui layanan STT yang kompatibel dengan API OpenAI.
+- **yt-dlp dan STT:** yt-dlp mengambil media URL dan subtitle yang tersedia. Sumber lokal dan audio potongan live dapat ditranskripsi melalui layanan STT yang kompatibel dengan API OpenAI. Klip live memerlukan format DVR YouTube yang dapat dijangkau. Setelah tayang ulang tersedia, URL replay dapat dipakai sebagai sumber biasa. Retry job live memakai posisi DVR yang sama selama rentang itu masih tersedia pada siaran tersebut.
 - **OpenAI-compatible LLM:** Wajib terhubung ke penyedia LLM untuk menjalankan mode otomatis.
 - **YuNet:** Worker Rust memakai deteksi wajah YuNet untuk mode berbasis wajah, termasuk `face_tracking`.
 - **ffmpeg:** Rendering video potret H.264 (`yuv420p`), audio AAC, dan pembakaran takarir ASS kata per kata.

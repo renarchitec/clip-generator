@@ -16,7 +16,7 @@ Platform dibangun dalam monorepo yang memisahkan aplikasi API, web front-end, pa
 | Web Server | srvx production server | Server runtime produksi performan untuk TanStack Start SSR |
 | Worker | Rust (`dartclip-worker`) + bridge Node.js BullMQ | Menjalankan job render, preview, frame, caption, dan brief; Split Screen dan media lokal memerlukan worker Rust |
 | Desktop | Tauri 2 + `dartclip-local-api` + SQLite | Menyematkan build SPA yang sama, membuka API Rust hanya di loopback, dan menjalankan pipeline tanpa NestJS/Redis |
-| Antrean | Redis di Dokploy | Broker BullMQ (`clip-jobs`, `previews`, `clip-frames`, `captions`, `publish`), sinyal pembatalan, dan heartbeat LLM |
+| Antrean | Redis di Dokploy | Broker BullMQ (`clip-jobs`, `previews`, `clip-frames`, `source-info`, `captions`, `publish`), sinyal pembatalan, dan heartbeat LLM |
 | Database | PostgreSQL di Dokploy | Penyimpanan relasional pengguna, sesi, metadata job, klip, dan unggahan |
 | Penyimpanan | Bind mount host `/srv/storage/clips` → `/data/clips` | Disk tambahan VPS, di-mount bersama ke API dan worker pada direktori yang sama |
 | Auth | Multi-user via database (`users` + `sessions`), scrypt, opaque session token | Keamanan cookie `clipper_session` (httpOnly, 30 hari), bearer token, isolasi per akun, klaim legacy jobs otomatis |
@@ -99,6 +99,8 @@ Database dikelola melalui Prisma ORM dengan PostgreSQL. Migrasi dijalankan secar
 
 17. `20261202000000_api_tokens`: Tabel `api_tokens` (model `ApiToken`): `id`, `userId` (FK `users`, cascade), `name`, `tokenHash` (unique, SHA-256 dari token mentah), `prefix` (8 karakter pertama, mis. `dc_AbCdE`), `lastUsedAt`, `expiresAt`, `revokedAt` (semua nullable), `createdAt`; indeks `(userId, createdAt)`.
 
+18. `20261203100000_job_live_stream`: Kolom teks nullable `jobs.liveStreamId` untuk identitas broadcast pada job YouTube Live.
+
 ### Kontrak sumber media & Split Screen
 
 - **`PrimaryMediaSource`**: `kind` (`url`, `upload`, `clip`), dengan `url`, `mediaId`, atau `clipId` sesuai jenis. API mengisi `filePath` relatif untuk sumber lokal, beserta label dan durasi. Untuk URL, `Job.url` tetap URL tervalidasi dan `primarySource` bernilai `null`; sumber lokal memakai `media://<id>` atau `clip://<id>` sebagai `Job.url`.
@@ -150,9 +152,14 @@ Fitur cloud-only yang tidak dirender di desktop: Umami dan event funnel, feedbac
 - `CaptionStyle.animate` memakai nilai boolean eksplisit atau default preset (`true` untuk `hook` dan `beast`, `false` untuk `boxed`, `neon`, dan `cinema`). Perbedaan animasi ikut menentukan preset `custom`. `POST /api/frames` tetap menerima `hookBanner` opsional untuk kompatibilitas (default `false`), tetapi Web tidak mengirimkannya karena kartu intro tidak mengubah frame klip.
 - `ClipResult` dapat memuat `viralScore` dan `hookText`. Listener menyimpan keduanya dari progress dan completion: skor finite dibulatkan dan dibatasi ke 0–100, teks di-trim dan dipotong hingga 80 karakter; nilai yang tidak valid menjadi `NULL`. Detail job, snapshot SSE, dan klip terbaru menyertakan metadata klip ini. Daftar/detail job dan SSE menyertakan kedua opsi boolean job.
 
+### Kontrak YouTube Live dan DVR
+
+- `GET /api/jobs/source-info?url=…&live=1` menambahkan `liveStatus` (`is_live`, `is_upcoming`, `post_live`, `was_live`, `not_live`), `dvrWindow` opsional `{id, startSec, endSec}`, dan `liveError` opsional. Cloud memakai antrean BullMQ `source-info` dan task CLI Rust `source-info`; desktop memanggil core langsung. Metadata kanal untuk watermark memakai cache yang sudah ada. Pemeriksaan status dan DVR membaca sumber terkini.
+- Untuk job manual live, POST/PATCH menerima `liveStreamId` dari `dvrWindow.id` bersama `ranges` dalam detik pada timeline fragmen YouTube. Workspace mengonversi detik mundur dari ujung jendela ke posisi tetap sebelum mengirim. ID mencakup generasi broadcast, disimpan di PostgreSQL (`jobs.liveStreamId`) dan SQLite (`jobs.live_stream_id`), serta dibawa dalam payload worker, snapshot, edit, dan retry. Posisi tetap menghindari pengambilan momen baru ketika job mengantre atau diulang.
+
 ## Pipeline Pemrosesan Worker
 
-`worker-rust/bridge.mjs` menghubungkan `clip-jobs` (concurrency 1), `previews` (2), `captions` (2, termasuk brief), dan `clip-frames` (`FRAME_CONCURRENCY`, default 1) ke CLI Rust. Pipeline render berada di `rust/crates/dartclip-core/src/pipeline.rs`.
+`worker-rust/bridge.mjs` menghubungkan `clip-jobs` (concurrency 1), `previews` (2), `source-info` (2), `captions` (2, termasuk brief), dan `clip-frames` (`FRAME_CONCURRENCY`, default 1) ke CLI Rust. Pipeline render berada di `rust/crates/dartclip-core/src/pipeline.rs`.
 
 ### 1. Pengecekan Awal
 
@@ -160,13 +167,15 @@ Worker memeriksa sisa ruang pada `CLIPS_DIR` (`MIN_FREE_GB`, default 5 GB).
 
 ### 2. Sumber Media (`download`)
 
-- **URL:** `yt-dlp` mengambil sumber. Untuk auto berlimit, worker mencoba section `0–maxSourceSec`; untuk manual, satu section per rentang. Jalur section memakai downloader FFmpeg (`--downloader ffmpeg`) dengan argumen reconnect/timeout (`--downloader-args "ffmpeg_i:-rw_timeout 30000000 -reconnect 1 -reconnect_on_network_error 1 -reconnect_streamed 1 -reconnect_delay_max 5"`), retry 403, dan satu retry timeout. Batas timeout per-attempt 90–240 detik hanya diaktifkan untuk render editor cloud yang membawa `renderDeadlineMs`; caller lain (auto pipeline, B-roll, desktop local API, capture/frame) tetap memakai timeout penuh. Jika section gagal dan render editor tidak lagi punya sisa budget untuk unduh penuh, worker gagal cepat dengan pesan error editor (tanpa fallback unduh VOD penuh). Saat render section manual, seek memakai waktu relatif dalam file, sedangkan cue dan hasil memakai waktu sumber.
+- **URL rekaman:** `yt-dlp` mengambil sumber. Untuk auto berlimit, worker mencoba section `0–maxSourceSec`; untuk manual, satu section per rentang. Jalur section memakai downloader FFmpeg (`--downloader ffmpeg`) dengan argumen reconnect/timeout (`--downloader-args "ffmpeg_i:-rw_timeout 30000000 -reconnect 1 -reconnect_on_network_error 1 -reconnect_streamed 1 -reconnect_delay_max 5"`), retry 403, dan satu retry timeout. Batas timeout per-attempt 90–240 detik hanya diaktifkan untuk render editor cloud yang membawa `renderDeadlineMs`; caller lain (auto pipeline, B-roll, desktop local API, capture/frame) tetap memakai timeout penuh. Jika section gagal dan render editor tidak lagi punya sisa budget untuk unduh penuh, worker gagal cepat dengan pesan error editor. Saat render section manual, seek memakai waktu relatif dalam file, sedangkan cue dan hasil memakai waktu sumber.
+- **YouTube Live:** `dartclip-core::live` membaca `live_status` dari yt-dlp, dengan fallback `is_live`, sebelum auto, preview, atau Find Moment. `is_upcoming` ditolak sampai mulai dan `post_live` sampai replay tersedia. Untuk siaran aktif, `--live-from-start` menemukan format DASH DVR H.264/AAC; unduhan section yt-dlp tidak mendukung format generator live ini. Core memeriksa ujung segmen yang sudah terbit pada kedua jalur dan menguji titik-titik DVR yang lebih lama. Untuk rentang pilihan (maksimal 30 menit), core memverifikasi generasi broadcast, mengambil fragmen audio/video bernomor yang diperlukan dari CDN YouTube, lalu merakit dan memangkasnya dengan FFmpeg menjadi file lokal untuk render biasa. Fragmen di luar retensi, siaran yang berubah/berakhir, dan unduhan terputus gagal dengan pesan khusus. Setiap unduhan memiliki batas waktu dan pembatalan.
 - **Unggahan/klip:** worker membuka file dari volume bersama tanpa unduh; `split_screen.rs` mengkanonikalkan path dan menolak file di luar `CLIPS_DIR`.
 - **Video B:** `split_screen.rs` mengunduh klip URL atau membuka file lokal, membaca durasi dengan `ffprobe`, dan menerapkan trim opsional. Auto-match dapat mendeskripsikan B-roll berlabel generik tanpa deskripsi dengan Vision AI: ambil hingga tiga frame (20%, 50%, 80% durasi) dan kirim ke model `LLM_VISION_MODEL` (default `clipper-vision`) melalui `llm.rs`.
 
 ### 3. Transkrip (`transcribe`)
 
-- **URL:** `transcriptSource` memilih `youtube`, `auto`, atau `live_chat_stt`; worker memakai subtitle atau STT sesuai jalur yang dipilih. Pembacaan subtitle merapikan cue rolling dan menghasilkan timing kata.
+- **URL rekaman:** `transcriptSource` memilih `youtube`, `auto`, atau `live_chat_stt`; worker memakai subtitle atau STT sesuai jalur yang dipilih. Pembacaan subtitle merapikan cue rolling dan menghasilkan timing kata.
+- **YouTube Live:** bila diperlukan untuk takarir atau pencocokan B-roll, STT memakai audio rentang DVR yang sudah diambil. Worker melewati pengambilan subtitle sumber dan chat replay.
 - **Unggahan/klip:** `stt.rs` memakai layanan STT kompatibel OpenAI (model utama default `groq/whisper-large-v3-turbo`). Auto dan preview mentranskripsi jendela sumber (dibatasi `maxSourceSec` bila ada) dan gagal bila tidak ada cue. Mode manual mentranskripsi rentang yang memerlukan takarir atau auto-match tanpa timeline yang sudah disediakan.
 
 ### 4. Pemilihan Momen (`select`)
@@ -203,7 +212,7 @@ Event BullMQ bisa hilang saat Redis/worker restart (job selesai di worker, tetap
   - `completed` → jalankan logika `onCompleted` yang sama dengan `job.returnvalue`.
   - `failed` → jalankan `onFailed` dengan `failedReason`.
   - Job tidak ada di Redis dan `createdAt` lebih tua dari 1 jam → ditandai `failed` dengan pesan `"Job hilang dari antrean (worker/redis restart). Jalankan ulang."`; job yang lebih muda dibiarkan (race dengan `queue.add`).
-- **Idempoten:** `onCompleted` tidak menduplikasi clip (createMany hanya bila job belum punya clip) dan memakai update bersyarat `status in (queued, running)` sehingga job `done`/`failed`/`cancelled` tidak pernah ditimpa; `fail` juga hanya mengubah job yang masih `queued`/`running`. Job `cancelled` tidak pernah disentuh oleh pemulihan maupun event terlambat.
+- **Idempoten:** penulisan klip dari `progress` dan `onCompleted` mengunci baris job yang sama dengan update bersyarat pada `runSeq` dan status `queued`/`running`, lalu mencari klip menurut path. Completion memperbarui metadata klip yang sudah disimpan oleh progress. `fail` juga hanya mengubah job yang masih `queued`/`running`.
 - **Metadata sosial AI:** `caption` opsional dari hasil LLM worker di-trim dan dibatasi 2.200 karakter (kosong menjadi `null`). Setiap hashtag dibuang awalan `#`-nya, hanya huruf/angka Unicode dan underscore yang dipertahankan, lalu dideduplikasi dan dibatasi 15 item. Nilai yang sudah dinormalisasi disimpan bersama clip dan disertakan pada `GET /api/clips/recent`, detail job, serta snapshot SSE.
 
 ## Publikasi Sosial — Fase 1 (YouTube)

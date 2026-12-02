@@ -7,13 +7,14 @@ import { OutrosModule } from '../outros/outros.module';
 import { WatermarksModule } from '../watermarks/watermarks.module';
 import { JobsController } from './jobs.controller';
 import { JobsService } from './jobs.service';
+import { LiveSourceService, SOURCE_INFO_QUEUE } from './live-source.service';
 import { MediaModule } from '../media/media.module';
 
 @Module({
   // registerQueue lokal supaya @InjectQueue tersedia di modul ini; konfigurasi koneksi dari QueueModule.
-  imports: [MediaModule,QueueModule, WatermarksModule, OutrosModule, BriefsModule, BullModule.registerQueue({ name: QUEUE_NAME })],
+  imports: [MediaModule,QueueModule, WatermarksModule, OutrosModule, BriefsModule, BullModule.registerQueue({ name: QUEUE_NAME }, { name: SOURCE_INFO_QUEUE })],
   controllers: [JobsController],
-  providers: [JobsService],
+  providers: [JobsService, LiveSourceService],
   exports: [JobsService],
 })
 export class JobsModule {}

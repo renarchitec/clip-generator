@@ -6,6 +6,7 @@ import {parseHookMotion} from "./hook-motion.ts"
 import {normalizeSourceWatermark, type SourceWatermarkConfig} from "./source-watermark.ts"
 export type ReviewDraft = import("./api").SourceSettings & {
   url: string
+  liveStreamId?: string
   mode: "auto" | "manual"
   reframe: Reframe
   captions: boolean
@@ -42,7 +43,7 @@ export function loadReviewDraft(): ReviewDraft | null {
   try {
     const raw = window.sessionStorage.getItem(KEY)
     if (!raw) return null
-    const d = JSON.parse(raw) as ReviewDraft
+    const { liveStreamId, ...d } = JSON.parse(raw) as ReviewDraft
     if (typeof d.url !== "string" || (d.mode !== "auto" && d.mode !== "manual")) return null
     if (!Array.isArray(d.cueRanges) || d.cueRanges.some((r) => typeof r?.start !== "number" || typeof r?.end !== "number")) return null
     if (d.cueRanges.length > 10) return null
@@ -50,6 +51,7 @@ export function loadReviewDraft(): ReviewDraft | null {
     if (!["center_crop", "face_tracking", "blurred_fill", "black_bars"].includes(d.reframe)) return null
     return {
       ...d,
+      ...(typeof liveStreamId === "string" && /^[\w-]{11}\.\d{1,12}$/.test(liveStreamId) ? { liveStreamId } : {}),
       ...(d.hookTemplate ? {hookTemplate:parseHookTemplate(d.hookTemplate)} : {}),
       ...(typeof d.hookBanner === "boolean" ? { hookBanner: d.hookBanner } : {}),
       hookMotion: parseHookMotion(d.hookMotion),

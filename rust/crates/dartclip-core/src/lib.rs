@@ -1,4 +1,5 @@
 pub mod hook_thumbnail;
+pub mod live;
 pub mod llm;
 pub mod models;
 pub mod pipeline;

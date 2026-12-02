@@ -56,7 +56,7 @@ import {
 } from '../queue/queue.constants';
 import { CreateJobDto } from './dto/create-job.dto';
 import { UpdateJobDto } from './dto/update-job.dto';
-import { fetchSourceChannelInfo, resolveSourceWatermarkForJob } from './source-info';
+import { fetchSourceChannelInfo, parseSourceInfoFromUrl, resolveSourceWatermarkForJob } from './source-info';
 import { normalizeDescription } from './validation';
 import { WatermarksService } from '../watermarks/watermarks.service';
 import { OutrosService } from '../outros/outros.service';
@@ -115,6 +115,7 @@ export class JobsService {
     const captionStyle = captions ? normalizeCaptionStyle(dto.captionStyle) : null;
     const aspectRatio = dto.aspectRatio ?? DEFAULT_ASPECT;
     const { url, primarySource } = await this.mediaResolver.resolvePrimarySource(userId, dto.url, dto.primarySource);
+    validateLiveJob(dto, url, primarySource);
     const splitScreen = await this.mediaResolver.resolveSplitScreen(userId, dto.splitScreen, {
       aspectRatio, twoSpeakers: dto.twoSpeakers, facecam: dto.facecam, allowPartialThreePanel: dto.mode === 'manual',
     });
@@ -142,6 +143,7 @@ export class JobsService {
     const save = (db: Prisma.TransactionClient) => db.job.create({
       data: {
         url,
+        liveStreamId: dto.liveStreamId ?? null,
         primarySource: primarySource ? (primarySource as unknown as Prisma.InputJsonValue) : Prisma.DbNull,
         splitScreen: splitScreen ? (splitScreen as unknown as Prisma.InputJsonValue) : Prisma.DbNull,
         description,
@@ -214,6 +216,7 @@ export class JobsService {
     const data: QueuedJobData = {
       jobId: job.id,
       url,
+      liveStreamId: dto.liveStreamId ?? null,
       primarySource,
       splitScreen,
       mode: dto.mode,
@@ -442,6 +445,7 @@ export class JobsService {
       dto.url,
       dto.primarySource,
     );
+    validateLiveJob(dto, url, primarySource);
     const splitScreen = await this.mediaResolver.resolveSplitScreen(
       userId,
       dto.splitScreen,
@@ -481,6 +485,7 @@ export class JobsService {
       where: { id },
       data: {
         url,
+        liveStreamId: dto.liveStreamId ?? null,
         primarySource: primarySource
           ? (primarySource as unknown as Prisma.InputJsonValue)
           : Prisma.DbNull,
@@ -635,6 +640,7 @@ export class JobsService {
     const data: QueuedJobData = {
       jobId: updated.id,
       url,
+      liveStreamId: dto.liveStreamId ?? null,
       primarySource,
       splitScreen,
       mode: dto.mode,
@@ -733,6 +739,7 @@ export class JobsService {
     dto.captionStyle = normalizeCaptionStyle(old.captionStyle);
     dto.description = old.description ?? undefined;
     dto.ranges = (old.ranges as ManualRange[] | null) ?? undefined;
+    dto.liveStreamId = old.liveStreamId;
     // maxSourceSec hanya relevan untuk mode auto; null = durasi penuh.
     dto.maxSourceSec = old.mode === 'auto' ? old.maxSourceSec : null;
     // Strip snapshot-only fields; create rechecks ownership and resolves the current path/MIME.
@@ -840,6 +847,7 @@ function toSnapshot(job: JobWithClips | JobWithClipSummaries): JobSnapshot {
   return {
     id: job.id,
     url: job.url,
+    liveStreamId: job.liveStreamId,
     primarySource: job.primarySource ?? null,
     splitScreen: job.splitScreen ?? null,
     description: job.description ?? null,
@@ -888,6 +896,12 @@ function toSnapshot(job: JobWithClips | JobWithClipSummaries): JobSnapshot {
       publications: 'publications' in clip ? clip.publications : [],
     })),
   };
+}
+
+function validateLiveJob(dto: CreateJobDto, url: string, primarySource: unknown) {
+  if (dto.liveStreamId && (dto.mode !== 'manual' || primarySource || parseSourceInfoFromUrl(url).platform !== 'youtube')) {
+    throw new BadRequestException('A YouTube DVR window requires a manual job with a YouTube URL.');
+  }
 }
 
 function normalizeRanges(dto: CreateJobDto): ManualRange[] {

@@ -195,37 +195,12 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
     // ada, dan jangan hidupkan ulang klip yang sudah dihapus pengguna.
     const transitioned = await this.prisma.$transaction(async (tx) => {
       if (active.demoUserId) await lockDemoAccount(tx, active.demoUserId);
-      const existing = await tx.job.findUnique({
-        where: { id: jobId },
-        select: {
-          status: true,
-          runSeq: true,
-          clips: { select: { id: true, filePath: true, deletedAt: true } },
-        },
-      });
-      if (
-        !existing ||
-        existing.runSeq !== runSeq ||
-        (existing.status !== JobStatus.queued && existing.status !== JobStatus.running)
-      ) {
-        return false;
-      }
-
-      const byFilePath = new Map(
-        existing.clips.map((clip) => [clip.filePath, clip]),
-      );
       const receipt = active.demoUserId ? await demoClipReceipt(tx, active.demoUserId) : null;
-      // When progress already saved a clip, completion may update it but must
-      // not recreate it after hard deletion or insert a different result.
-      const accepted = !active.demoUserId ? clips : receipt === null
-        ? clips.slice(0, 1)
-        : clips.filter((clip) => clip.filePath === receipt && byFilePath.has(clip.filePath));
       const exhausted = receipt !== null && (
         !receipt.startsWith(`${jobId}/`) || !clipBelongsToRun(receipt, runSeq)
       );
 
-      // Claim the active run before writing its clips: cancel/fail/delete can
-      // race this handler. The transition and the clip receipt commit together.
+      // Lock the active run before reading its clips, so progress and completion see each other's writes.
       const updated = await tx.job.updateMany({
         where: {
           id: jobId,
@@ -245,6 +220,16 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
       });
       if (!updated.count) return false;
       if (exhausted) return true;
+
+      const existing = await tx.job.findUnique({
+        where: { id: jobId },
+        select: { clips: { select: { id: true, filePath: true, deletedAt: true } } },
+      });
+      const byFilePath = new Map(existing?.clips.map((clip) => [clip.filePath, clip]));
+      // A demo receipt survives hard deletion, so only update its existing clip.
+      const accepted = !active.demoUserId ? clips : receipt === null
+        ? clips.slice(0, 1)
+        : clips.filter((clip) => clip.filePath === receipt && byFilePath.has(clip.filePath));
 
       for (const clip of accepted) {
         const found = byFilePath.get(clip.filePath);
@@ -292,8 +277,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
   /**
    * Simpan satu klip dari payload progress worker. Idempoten per jobId+filePath:
    * klip yang sudah ada (mis. event progress terkirim dua kali) tidak
-   * diduplikasi. Schema tidak punya unique constraint di (jobId, filePath), jadi
-   * pemeriksaan keberadaan dilakukan di transaksi yang sama dengan insert.
+   * diduplikasi. Transaksi mengunci baris job sebelum membaca atau menulis klip.
    */
   private async saveProgressClip(
     jobId: string,
@@ -329,14 +313,13 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
         return; // job sudah dihapus, selesai/batal, atau sudah masuk run baru
       }
 
+      if (demoUserId && await demoClipReceipt(tx, demoUserId) !== null) return;
+      const active = await tx.job.updateMany({
+        where: { id: jobId, runSeq: job.runSeq, status: { in: [JobStatus.queued, JobStatus.running] } },
+        data: { status: JobStatus.running },
+      });
+      if (!active.count) return;
       if (demoUserId) {
-        if (await demoClipReceipt(tx, demoUserId) !== null) return;
-        // Lock the active run against concurrent terminal transitions.
-        const active = await tx.job.updateMany({
-          where: { id: jobId, runSeq: job.runSeq, status: { in: [JobStatus.queued, JobStatus.running] } },
-          data: { status: JobStatus.running },
-        });
-        if (!active.count) return;
         await tx.user.update({ where: { id: demoUserId }, data: { demoClipFilePath: filePath } });
       }
 
@@ -492,6 +475,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
     this.jobEvents.publish({
       id: job.id,
       url: job.url,
+      liveStreamId: job.liveStreamId,
       primarySource: job.primarySource ?? null,
       splitScreen: job.splitScreen ?? null,
       description: job.description ?? null,

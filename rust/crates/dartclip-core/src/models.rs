@@ -1233,6 +1233,8 @@ pub struct JobData {
     pub job_id: String,
     pub url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_stream_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub primary_source: Option<PrimaryMediaSource>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub split_screen: Option<SplitScreenConfig>,
@@ -1281,6 +1283,7 @@ impl Default for JobData {
         Self {
             job_id: String::new(),
             url: String::new(),
+            live_stream_id: None,
             primary_source: None,
             split_screen: None,
             mode: JobMode::Auto,
@@ -1403,6 +1406,15 @@ impl JobData {
         Ok(Self {
             job_id: required(&["jobId", "job_id"])?,
             url: payload_url(&v, false).ok_or_else(|| anyhow!("url wajib diisi"))?,
+            live_stream_id: match v.get("liveStreamId").filter(|id| !id.is_null()) {
+                Some(id) => Some(
+                    id.as_str()
+                        .filter(|id| crate::live::valid_broadcast(id))
+                        .ok_or_else(|| anyhow!("Invalid YouTube DVR stream ID"))?
+                        .to_owned(),
+                ),
+                None => None,
+            },
             primary_source: primary_source(&v),
             split_screen: serde_json::from_value(get(&["splitScreen", "split_screen"]).clone())?,
             mode,

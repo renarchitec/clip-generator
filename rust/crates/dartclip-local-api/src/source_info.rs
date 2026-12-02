@@ -373,14 +373,35 @@ pub(crate) async fn resolve_source_watermark(raw: &Value, url: &str, primary_kin
     serde_json::to_value(sw).unwrap_or(Value::Null)
 }
 
+#[derive(Serialize)]
+pub(crate) struct SourceInfoResponse {
+    #[serde(flatten)]
+    channel: SourceChannelInfo,
+    #[serde(flatten)]
+    live: Option<dartclip_core::live::LiveSourceInfo>,
+}
+
 pub(crate) async fn handler(
+    State(state): State<AppState>,
     Query(query): Query<HashMap<String, String>>,
-) -> ApiResult<Json<SourceChannelInfo>> {
+) -> ApiResult<Json<SourceInfoResponse>> {
     let url = query.get("url").map(|u| u.trim()).unwrap_or_default();
     if http_url(url).is_none() {
         return Err(ApiError::bad("url must be a valid http(s) URL"));
     }
-    Ok(Json(fetch_source_channel_info(url).await))
+    let live = async {
+        if query.get("live").is_none_or(|flag| flag != "1")
+            || !http_url(url).is_some_and(|url| is_youtube_host(&host_of(&url)))
+        {
+            return None;
+        }
+        let tools = dartclip_core::tools::ToolPaths::resolve(&state.0.config.data_dir).ok()?;
+        dartclip_core::live::probe(&tools, url, &state.0.stop)
+            .await
+            .ok()
+    };
+    let (channel, live) = tokio::join!(fetch_source_channel_info(url), live);
+    Ok(Json(SourceInfoResponse { channel, live }))
 }
 
 #[cfg(test)]

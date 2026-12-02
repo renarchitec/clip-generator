@@ -1,5 +1,5 @@
 use crate::{
-    hook_thumbnail, live_chat,
+    hook_thumbnail, live, live_chat,
     llm::{self, LlmClient},
     models::*,
     source_watermark,
@@ -1608,6 +1608,13 @@ impl Pipeline {
     ) -> Result<FindMomentResult> {
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
         check_cancel(cancel)?;
+        if request.kind == MediaSourceKind::Url {
+            if let Some(url) = request.url.as_deref() {
+                live::status(&self.config.tools, url, cancel)
+                    .await?
+                    .require_recording()?;
+            }
+        }
         let llm = self
             .llm
             .as_ref()
@@ -2071,6 +2078,12 @@ impl Pipeline {
             "--fragment-retries",
             "5",
         ]);
+        if live::supports_url(url) {
+            cmd.args([
+                "--match-filters",
+                "!is_live & live_status != is_upcoming & live_status != post_live",
+            ]);
+        }
         if let Some((s, e)) = section {
             cmd.args([
                 "--download-sections",
@@ -2252,6 +2265,11 @@ impl Pipeline {
         Fut: Future<Output = ()>,
     {
         let local = self.local_primary(request.primary_source.as_ref(), &request.url)?;
+        if local.is_none() {
+            live::status(&self.config.tools, &request.url, cancel)
+                .await?
+                .require_recording()?;
+        }
         let dir = self.workdir("preview-")?;
         let mut cues = if let Some(path) = &local {
             let info = tools::probe_media_cancel(&self.config.tools.ffprobe, path, cancel).await?;
@@ -2666,7 +2684,47 @@ impl Pipeline {
             bail!("Ruang disk tinggal {free:.1} GB, minimal {minimum:.0} GB. Hapus clip lama lalu jalankan ulang job.");
         }
         let manual = job.mode == JobMode::Manual;
-        let exact_range = job.hook_text_override.is_some() || job.facecam_layout.is_some();
+        if job.live_stream_id.is_some() && (!manual || local.is_some()) {
+            bail!("A YouTube DVR window requires a manual job with a YouTube URL.");
+        }
+        let dvr = if local.is_none() {
+            let status = live::status(&self.config.tools, &job.url, cancel).await;
+            check_cancel(cancel)?;
+            let status = status.map_err(|err| {
+                if job.live_stream_id.is_some() {
+                    let message = err.to_string().to_ascii_lowercase();
+                    if message.contains("not currently live")
+                        || message.contains("live stream recording is not available")
+                    {
+                        return anyhow!(live::ENDED_ERROR);
+                    }
+                }
+                err
+            })?;
+            match (status, job.live_stream_id.as_deref()) {
+                (live::LiveStatus::IsUpcoming, _) => bail!(live::UPCOMING_ERROR),
+                (live::LiveStatus::IsLive, _) if !manual => bail!(live::LIVE_AUTO_ERROR),
+                (live::LiveStatus::IsLive, Some(id)) => {
+                    let dvr = live::Dvr::open(&self.config.tools, &job.url, cancel).await?;
+                    if dvr.id() != id {
+                        bail!(live::ENDED_ERROR);
+                    }
+                    Some(dvr)
+                }
+                (live::LiveStatus::IsLive, None) => {
+                    bail!("Choose a range from the current YouTube DVR window before creating a live clip.");
+                }
+                (_, Some(_)) => bail!(live::ENDED_ERROR),
+                (status, None) => {
+                    status.require_recording()?;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let exact_range =
+            dvr.is_some() || job.hook_text_override.is_some() || job.facecam_layout.is_some();
         let mut valid_ranges: Vec<_> = job
             .ranges
             .iter()
@@ -2677,6 +2735,11 @@ impl Pipeline {
                     && local_info.is_none_or(|info| r.start < info.duration)
             })
             .collect();
+        if let Some(dvr) = &dvr {
+            for range in &job.ranges {
+                dvr.validate_range((range.start, range.end))?;
+            }
+        }
         valid_ranges.sort_by(|a, b| a.1.start.total_cmp(&b.1.start));
         if manual && valid_ranges.is_empty() {
             bail!("mode manual butuh minimal satu range");
@@ -2696,12 +2759,17 @@ impl Pipeline {
             || job.hook_text_override.is_none()
             || job.captions
             || split_config.is_some_and(SplitScreenConfig::auto_match);
-        if !local_job && needs_transcript && job.transcript_source == TranscriptSource::LiveChatStt
+        if !local_job
+            && dvr.is_none()
+            && needs_transcript
+            && job.transcript_source == TranscriptSource::LiveChatStt
         {
             self.transcriber()?;
         }
         let message = if local_job {
             "menyiapkan file video lokal".into()
+        } else if dvr.is_some() {
+            "menyiapkan rentang DVR".into()
         } else if manual {
             format!("mengunduh subtitle untuk {} rentang", valid_ranges.len())
         } else if let Some(n) = limit {
@@ -2732,7 +2800,7 @@ impl Pipeline {
                 );
             }
         }
-        let mut cues = if local_job || !needs_transcript {
+        let mut cues = if local_job || dvr.is_some() || !needs_transcript {
             vec![]
         } else if manual && !job.captions && split_config.is_some() {
             if split_config.is_some_and(SplitScreenConfig::auto_match) {
@@ -2762,8 +2830,8 @@ impl Pipeline {
             && valid_ranges
                 .iter()
                 .any(|(_, range)| range.split_timeline.as_ref().is_none_or(Vec::is_empty));
-        let requires_manual_stt =
-            job.captions || (split_config.is_none() && job.hook_text_override.is_none());
+        let requires_manual_stt = job.captions
+            || (dvr.is_none() && split_config.is_none() && job.hook_text_override.is_none());
         let manual_stt =
             if cues.is_empty() && manual && !local_job && (requires_manual_stt || needs_split_cues)
             {
@@ -2832,7 +2900,7 @@ impl Pipeline {
         let moments = if manual {
             valid_ranges
                 .iter()
-                .map(|(_, r)| Moment {
+                .map(|(index, r)| Moment {
                     start: if local_job || exact_range {
                         r.start
                     } else {
@@ -2851,7 +2919,13 @@ impl Pipeline {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(|s| cut(s, 70))
-                        .unwrap_or_else(|| llm::title_from_cues(&cues, r.start, r.end)),
+                        .unwrap_or_else(|| {
+                            if dvr.is_some() {
+                                format!("Live clip {}", index + 1)
+                            } else {
+                                llm::title_from_cues(&cues, r.start, r.end)
+                            }
+                        }),
                     reason: r
                         .reason
                         .as_deref()
@@ -2971,52 +3045,77 @@ impl Pipeline {
                     timeout,
                     render_deadline_ms,
                 );
-                match self
-                    .section(
-                        &job.url,
-                        dir.path(),
-                        &prefix,
-                        (moment.start, moment.end),
-                        timeout,
-                        attempt_timeout,
-                        cancel,
-                    )
-                    .await
-                {
-                    Ok(path) => section = Some(path),
-                    Err(e) => {
-                        check_cancel(cancel)?;
-                        let msg = e.to_string();
-                        if let Some(remaining) = remaining_budget(render_deadline_ms) {
-                            let full_timeout = timeout.min(remaining);
-                            if full_timeout < timeout {
-                                let secs = remaining.as_secs();
-                                if msg.contains("timed out after") {
-                                    bail!(
+                if let Some(dvr) = &dvr {
+                    match dvr
+                        .capture(
+                            &self.config.tools,
+                            dir.path(),
+                            &prefix,
+                            (moment.start, moment.end),
+                            cancel,
+                        )
+                        .await
+                    {
+                        Ok(path) => section = Some(path),
+                        Err(err) => {
+                            check_cancel(cancel)?;
+                            if live::status(&self.config.tools, &job.url, cancel)
+                                .await
+                                .is_ok_and(|status| status != live::LiveStatus::IsLive)
+                            {
+                                bail!(live::ENDED_ERROR);
+                            }
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    match self
+                        .section(
+                            &job.url,
+                            dir.path(),
+                            &prefix,
+                            (moment.start, moment.end),
+                            timeout,
+                            attempt_timeout,
+                            cancel,
+                        )
+                        .await
+                    {
+                        Ok(path) => section = Some(path),
+                        Err(e) => {
+                            check_cancel(cancel)?;
+                            let msg = e.to_string();
+                            if let Some(remaining) = remaining_budget(render_deadline_ms) {
+                                let full_timeout = timeout.min(remaining);
+                                if full_timeout < timeout {
+                                    let secs = remaining.as_secs();
+                                    if msg.contains("timed out after") {
+                                        bail!(
                                         "{EDITOR_SECTION_TIMEOUT_ERROR} Sisa waktu render: {secs}s. {msg}"
                                     );
+                                    }
+                                    return Err(e);
                                 }
-                                return Err(e);
                             }
-                        }
-                        on_progress(stage(
-                            "download",
-                            percent,
-                            "section gagal, mengunduh video penuh".into(),
-                            None,
-                        ))
-                        .await;
-                        full = Some(
-                            self.download_source(
-                                &job.url,
-                                dir.path(),
-                                "source",
+                            on_progress(stage(
+                                "download",
+                                percent,
+                                "section gagal, mengunduh video penuh".into(),
                                 None,
-                                timeout,
-                                cancel,
-                            )
-                            .await?,
-                        );
+                            ))
+                            .await;
+                            full = Some(
+                                self.download_source(
+                                    &job.url,
+                                    dir.path(),
+                                    "source",
+                                    None,
+                                    timeout,
+                                    cancel,
+                                )
+                                .await?,
+                            );
+                        }
                     }
                 }
             }

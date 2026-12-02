@@ -165,6 +165,8 @@ async function runTask(task, job, cancelKey) {
   }, 1_000);
   const timeout = task === 'frame'
     ? setTimeout(() => stop('frame_render_failed'), 120_000)
+    : task === 'source-info'
+      ? setTimeout(() => stop('source_info_timeout'), 70_000)
     : task === 'editor-source'
       ? setTimeout(() => stop('editor_source_timeout'), 9 * 60 * 1000)
       : undefined;
@@ -270,6 +272,7 @@ try {
           return 'caption';
         }],
         ['clip-frames', frameConcurrency, () => 'frame'],
+        ['source-info', 2, () => 'source-info'],
       ]) {
         const worker = new Worker(queue, processor(task), { connection: queueRedis, concurrency });
         workers.push(worker);

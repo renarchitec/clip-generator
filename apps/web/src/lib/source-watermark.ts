@@ -58,6 +58,9 @@ export const DEFAULT_SOURCE_WATERMARK: SourceWatermarkConfig = {
 }
 
 export interface SourceChannelInfo {
+  liveStatus?: "not_live" | "is_live" | "is_upcoming" | "post_live" | "was_live" | null
+  dvrWindow?: { id: string; startSec: number; endSec: number } | null
+  liveError?: string | null
   channelName: string | null
   channelUrl: string | null
   displayUrl: string | null

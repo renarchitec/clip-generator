@@ -97,6 +97,15 @@ test('progress clip disimpan sebelum emit, dan job batal/selesai tetap diabaikan
   );
 });
 
+test('progress and completion lock the run before checking for a clip at the same path', async () => {
+  const listener = await read('apps/api/src/queue/queue.listener.ts');
+  const complete = listener.slice(listener.indexOf('private async onCompleted'), listener.indexOf('private async saveProgressClip'));
+  const progress = listener.slice(listener.indexOf('private async saveProgressClip'), listener.indexOf('private async cleanAbandonedEditorRender'));
+
+  assert.match(complete, /await tx\.job\.updateMany\([\s\S]+if \(!updated.count\) return false;[\s\S]+const existing = await tx\.job\.findUnique\(/);
+  assert.match(progress, /await tx\.job\.updateMany\([\s\S]+if \(!active.count\) return;[\s\S]+await tx\.clip\.findFirst\(/);
+});
+
 test('clip progress diverifikasi seperti hasil job, path diamankan, dan idempoten per path', async () => {
   const listener = await read('apps/api/src/queue/queue.listener.ts');
   const shared = await read('packages/shared/src/index.ts');

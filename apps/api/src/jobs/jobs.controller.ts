@@ -19,12 +19,14 @@ import { JobEventsService } from '../queue/job-events.service';
 import { CreateJobDto } from './dto/create-job.dto';
 import { UpdateJobDto } from './dto/update-job.dto';
 import { JobsService } from './jobs.service';
+import { LiveSourceService } from './live-source.service';
 
 @Controller('jobs')
 export class JobsController {
   constructor(
     private readonly jobs: JobsService,
     private readonly jobEvents: JobEventsService,
+    private readonly liveSource: LiveSourceService,
   ) {}
 
   @Post()
@@ -39,11 +41,15 @@ export class JobsController {
 
   /** Deteksi info channel sumber (oEmbed allowlist + parser URL) untuk live preview source watermark. */
   @Get('source-info')
-  sourceInfo(@Query('url') url?: string) {
+  async sourceInfo(@Query('url') url?: string, @Query('live') live?: string) {
     if (!url || !/^https?:\/\//i.test(url.trim())) {
       throw new BadRequestException('Parameter url wajib berupa URL http/https yang valid.');
     }
-    return this.jobs.getSourceInfo(url);
+    const [channel, source] = await Promise.all([
+      this.jobs.getSourceInfo(url),
+      live === '1' ? this.liveSource.probe(url.trim()) : undefined,
+    ]);
+    return { ...channel, ...source };
   }
 
   @Get(':id')

@@ -12,6 +12,7 @@ import {
   IsObject,
   IsOptional,
   IsString,
+  Matches,
   Max,
   MaxLength,
   Min,
@@ -181,6 +182,10 @@ export class CreateJobDto extends MediaSourcesDto {
 
   @IsIn(['auto', 'manual'])
   mode: JobMode;
+
+  @IsOptional()
+  @Matches(/^[\w-]{11}\.\d{1,12}$/)
+  liveStreamId?: string | null;
 
   @IsOptional()
   @IsInt()

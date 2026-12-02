@@ -845,12 +845,100 @@ async fn job_creation_sse_cancellation_retry_and_delete() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn youtube_live_source_probe_and_job_persistence() {
+    let dir = tempfile::tempdir().unwrap();
+    fake_tools(dir.path());
+    std::fs::write(
+        dir.path().join("data/bin/yt-dlp"),
+        "#!/bin/sh\nprintf '%s\\n' '{\"id\":\"12345678901\",\"live_status\":\"is_live\",\"formats\":[]}'\n",
+    ).unwrap();
+    let api = Server::new(&dir).await;
+    // A channel live link exercises the Rust probe without the unrelated oEmbed request.
+    let url = "https://www.youtube.com/@example/live";
+    let source = ok(api.get("/jobs/source-info").query(&[("url", url), ("live", "1")])).await;
+    assert_eq!(source["liveStatus"], "is_live");
+    assert!(source["dvrWindow"].is_null());
+    assert!(source["liveError"].as_str().unwrap().contains("no accessible YouTube DVR"));
+
+    let payload = json!({"url":url,"mode":"manual","liveStreamId":"12345678901.1","ranges":[{"start":15,"end":45}],"captions":false});
+    let job = created(api.post("/jobs").json(&payload)).await;
+    let job_path = format!("/jobs/{}", job["id"].as_str().unwrap());
+    assert_eq!(job["liveStreamId"], payload["liveStreamId"]);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let job = ok(api.get(&job_path)).await;
+            if job["status"] == "failed" {
+                assert!(job["error"].as_str().unwrap().contains("no accessible YouTube DVR"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }).await.unwrap();
+    let retry = created(api.post(&format!("{job_path}/retry"))).await;
+    assert_eq!(retry["liveStreamId"], payload["liveStreamId"]);
+    assert_eq!(retry["ranges"], job["ranges"]);
+    api.stop();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn desktop_live_auto_review_and_unavailable_streams_fail_before_download() {
+    use dartclip_core::live::{ENDED_ERROR, LIVE_AUTO_ERROR, UPCOMING_ERROR};
+
+    let dir = tempfile::tempdir().unwrap();
+    fake_tools(dir.path());
+    std::fs::write(
+        dir.path().join("data/bin/yt-dlp"),
+        r#"#!/bin/sh
+for arg; do url="$arg"; done
+case "$url" in
+  */@upcoming/live) status=is_upcoming ;;
+  */@ended/live) status=post_live ;;
+  *) status=is_live ;;
+esac
+printf '{"id":"12345678901","live_status":"%s","formats":[]}\n' "$status"
+"#,
+    )
+    .unwrap();
+    let api = Server::new(&dir).await;
+
+    for (resource, payload, expected) in [
+        ("jobs", json!({"url":"https://www.youtube.com/@running/live","mode":"auto"}), LIVE_AUTO_ERROR),
+        ("previews", json!({"url":"https://www.youtube.com/@running/live"}), LIVE_AUTO_ERROR),
+        ("jobs", json!({"url":"https://www.youtube.com/@upcoming/live","mode":"manual","ranges":[{"start":15,"end":45}]}), UPCOMING_ERROR),
+        ("jobs", json!({"url":"https://www.youtube.com/@ended/live","mode":"manual","liveStreamId":"12345678901.1","ranges":[{"start":15,"end":45}]}), ENDED_ERROR),
+    ] {
+        let value = created(api.post(&format!("/{resource}")).json(&payload)).await;
+        let path = format!("/{resource}/{}", value["id"].as_str().unwrap());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let result = ok(api.get(&path)).await;
+                if result["status"] == "failed" {
+                    assert_eq!(result["error"], expected);
+                    break;
+                }
+                assert_ne!(result["status"], "done");
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    api.stop();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn pipeline_persists_and_streams_incremental_clip_outputs() {
     let dir = tempfile::tempdir().unwrap();
     fake_tools(dir.path());
     let bin = dir.path().join("data/bin");
     std::fs::write(bin.join("yt-dlp"), r#"#!/bin/sh
 while [ "$#" -gt 0 ]; do
+  if [ "$1" = '--print' ]; then
+    printf '%s\n' '{"id":"12345678901","live_status":"not_live"}'
+    exit 0
+  fi
   if [ "$1" = '-o' ]; then
     output="$2"
     break
