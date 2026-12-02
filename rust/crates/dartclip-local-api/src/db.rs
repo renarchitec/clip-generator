@@ -42,6 +42,7 @@ pub(crate) fn open(dir: &Path) -> anyhow::Result<Connection> {
         ("primary_source_json", "primary_source_json TEXT"),
         ("live_stream_id", "live_stream_id TEXT"),
         ("split_screen_json", "split_screen_json TEXT"),
+        ("free_crop_json", "free_crop_json TEXT"),
         ("hook_template", "hook_template TEXT"),
         (
             "hook_motion_entrance",
@@ -82,6 +83,7 @@ pub(crate) fn job(row: &Row<'_>) -> rusqlite::Result<Value> {
         "transcriptSource": row.get::<_, String>("transcript_source")?,
         "status":row.get::<_,String>("status")?, "stage":row.get::<_,Option<String>>("stage")?,
         "progress":row.get::<_,f64>("progress")?, "mode":row.get::<_,String>("mode")?,
+        "freeCrop":json_field(row,"free_crop_json",Value::Null)?,
         "reframe":row.get::<_,String>("reframe")?, "captions":row.get::<_,bool>("captions")?,
         "twoSpeakers":row.get::<_,bool>("two_speakers")?, "facecam":row.get::<_,bool>("facecam")?,
         "aspectRatio":row.get::<_,String>("aspect_ratio")?, "captionLanguage":row.get::<_,String>("caption_language")?,

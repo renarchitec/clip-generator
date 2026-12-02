@@ -19,6 +19,7 @@ export interface JobSnapshot {
   description: string | null;
   mode: string;
   reframe: string;
+  freeCrop?: import("@clipper/shared").FreeCrop | null;
   captions: boolean;
   hookBanner: boolean;
   hookTemplate?: import('@clipper/shared').HookTemplate;

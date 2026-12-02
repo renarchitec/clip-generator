@@ -1,6 +1,6 @@
 import { MediaSourcesDto } from '../../media/media.dto';
-import { IsBoolean, IsIn, IsNumber, IsOptional, Max, Min } from 'class-validator';
-import type { AspectRatio, CaptionStyle, ReframeMode } from '@clipper/shared';
+import { IsBoolean, IsIn, IsNumber, IsObject, IsOptional, Matches, Max, Min } from 'class-validator';
+import type { AspectRatio, CaptionStyle, FreeCrop, ReframeMode } from '@clipper/shared';
 import { IsCaptionStyle } from '../../jobs/dto/create-job.dto';
 import { ASPECT_RATIOS, DEFAULT_ASPECT, DEFAULT_REFRAME, REFRAME_MODES } from '@clipper/shared';
 
@@ -18,6 +18,18 @@ export class CreateFrameDto extends MediaSourcesDto {
   @IsOptional()
   @IsIn(REFRAME_MODES)
   reframe: ReframeMode = DEFAULT_REFRAME;
+
+  @IsOptional()
+  @IsObject()
+  freeCrop?: FreeCrop | null;
+
+  @IsOptional()
+  @IsBoolean()
+  sourcePreview?: boolean;
+
+  @IsOptional()
+  @Matches(/^[\w-]{11}\.\d{1,12}$/)
+  liveStreamId?: string | null;
 
   @IsOptional()
   @IsBoolean()

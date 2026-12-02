@@ -95,6 +95,9 @@ fn sanitize_settings(mut value: Value) -> ApiResult<Value> {
         return Err(ApiError::bad("Template settings must be an object"));
     }
     strip_server_fields(&mut value);
+    if let Some(crop) = value.get_mut("freeCrop") {
+        *crop = json!(dartclip_core::models::FreeCrop::from_value(crop));
+    }
     Ok(value)
 }
 

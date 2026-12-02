@@ -16,7 +16,7 @@ import {
   DEFAULT_TRANSCRIPT_SOURCE,
   normalizeCaptionStyle,
   normalizeHookMotion,
-  normalizeHookTemplate,
+  normalizeFreeCrop, normalizeHookTemplate,
   normalizeSourceWatermark,
 } from '@clipper/shared';
 import { CLIP_PUBLICATION_SELECT } from '../clips/clip-publications';
@@ -481,6 +481,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
       description: job.description ?? null,
       mode: job.mode,
       reframe: job.reframe,
+      freeCrop: normalizeFreeCrop(job.freeCrop),
       captions: job.captions,
       hookBanner: job.hookBanner,
       hookTemplate: normalizeHookTemplate(job.hookTemplate),

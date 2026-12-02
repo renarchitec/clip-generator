@@ -339,6 +339,10 @@ impl Dvr {
         self.fragments(range).map(|_| ())
     }
 
+    pub(crate) fn preview_end(&self, start: f64) -> f64 {
+        (start + 3.).min((self.edge * self.segment_sec) as f64)
+    }
+
     async fn window(&self, cancel: &CancellationToken) -> Result<DvrWindow> {
         let latest = self
             .edge

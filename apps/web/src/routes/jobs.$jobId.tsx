@@ -20,6 +20,9 @@ import { PostGenerateFeedback } from "@/components/feedback"
 import { useT } from "@/lib/i18n"
 import { getCurrentUser } from "@/lib/auth"
 import { sourceLabel } from "@/lib/format"
+import { FreeCropSource } from "@/components/free-crop-monitor"
+import { DEFAULT_FREE_CROP, normalizeFreeCrop } from "@/lib/free-crop"
+import { useFramePreview } from "@/lib/frame-preview"
 import { getVideoEmbed } from "@/lib/embed"
 import { LlmStatus } from "@/components/llm-status"
 import { JobAssembly } from "@/components/job-assembly"
@@ -167,6 +170,11 @@ function JobDetail() {
   const mediaSrc=sourceVideo(snapshot?.primarySource)
   const sourceName=snapshot?.primarySource?.label || (snapshot?.primarySource && snapshot.primarySource.kind!=="url" ?st[snapshot.primarySource.kind]:undefined)
   const split=snapshot?.splitScreen
+  const usesFreeCrop = snapshot?.reframe === "free_crop" && !split?.enabled && !snapshot.twoSpeakers && !snapshot.facecam
+  const freeCrop = normalizeFreeCrop(snapshot?.freeCrop) ?? DEFAULT_FREE_CROP
+  const cropSourcePreview = useFramePreview({
+    url: snapshot?.url ?? "", liveStreamId: snapshot?.liveStreamId, aspectRatio: "16:9", reframe: "free_crop", sourcePreview: true, twoSpeakers: false, facecam: false,
+  }, snapshot?.ranges?.[0]?.start ?? 0)
   const embed = snapshot ? getVideoEmbed(snapshot.url) : null
   const activeClips = useMemo(() => snapshot?.clips.filter((clip) => !clip.deletedAt) ?? [], [snapshot])
   const batchClips = useMemo(
@@ -215,9 +223,15 @@ function JobDetail() {
               {snapshot.liveStreamId && <Badge variant="secondary" className="shrink-0">{t.liveJobSource}</Badge>}
             </div>
             <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-muted p-4">
+              {usesFreeCrop ? (
+                <div className="h-[300px] min-h-0 w-full overflow-hidden rounded-lg border border-border sm:h-[360px] lg:h-full">
+                  <FreeCropSource src={mediaSrc} preview={cropSourcePreview} aspectRatio={snapshot.aspectRatio} crop={freeCrop} />
+                </div>
+              ) : (
               <div className={`relative aspect-video w-full max-w-full overflow-hidden shadow-xl ${embed ? "bg-black" : "border border-border bg-[radial-gradient(ellipse_at_center,var(--monitor-empty-center),var(--monitor-empty-edge))]"}`}>
                 {mediaSrc?<video src={mediaSrc} controls playsInline className="absolute inset-0 size-full object-contain"/>:embed ? <iframe key={embed.src} src={embed.src} title={embed.title} allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen referrerPolicy="strict-origin-when-cross-origin" className="absolute inset-0 size-full border-0" /> : <div className="absolute inset-0 grid place-items-center"><div className="max-w-xs px-5 text-center"><span className="mx-auto mb-4 grid size-14 place-items-center rounded-2xl border border-border bg-card text-primary shadow-sm"><Play aria-hidden="true" className="ml-1 size-5" /></span><p className="font-display text-lg text-foreground">{sourceName??sourceLabel(snapshot.url)}</p><p className="mt-1 text-sm leading-relaxed text-muted-foreground">{t.sourceUrl}</p></div></div>}
               </div>
+              )}
             </div>
             <div className="shrink-0 border-t border-border bg-card p-4">
               <Field>
@@ -273,13 +287,19 @@ function JobDetail() {
                   <p className="mt-2 truncate text-xs text-muted-foreground">{aspectDescription(snapshot.aspectRatio, t)}</p>
                 </Field>
 
-                {snapshot.aspectRatio !== "16:9" && !snapshot.twoSpeakers && !snapshot.facecam && <Field>
-                  <FieldTitle>{t.portraitReframe}</FieldTitle>
+                {(usesFreeCrop || (snapshot.aspectRatio !== "16:9" && snapshot.reframe !== "free_crop" && !snapshot.twoSpeakers && !snapshot.facecam)) && <Field>
+                  <FieldTitle>{usesFreeCrop ? t.freeCropReframe : t.portraitReframe}</FieldTitle>
                   <div className="mt-2 flex min-w-0 items-start gap-2 rounded-md bg-accent/15 px-2 py-2 ring-1 ring-accent/40">
                     <span aria-hidden="true" className="mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border border-accent bg-accent"><span className="size-1.5 rounded-full bg-accent-foreground" /></span>
                     <span className="min-w-0">
-                      <span className="block text-sm font-medium leading-5 text-foreground">{{ center_crop: t.centerCrop, face_tracking: t.faceTracking, blurred_fill: t.blurredFill, black_bars: t.blackBars }[snapshot.reframe]}</span>
-                      <span className="block whitespace-normal text-xs leading-4 text-muted-foreground">{{ center_crop: t.centerCropHint, face_tracking: t.faceTrackingHint, blurred_fill: t.blurredFillHint, black_bars: t.blackBarsHint }[snapshot.reframe]}</span>
+                      <span className="block text-sm font-medium leading-5 text-foreground">{{ center_crop: t.centerCrop, free_crop: t.freeCrop, face_tracking: t.faceTracking, blurred_fill: t.blurredFill, black_bars: t.blackBars }[snapshot.reframe]}</span>
+                      <span className="block whitespace-normal text-xs leading-4 text-muted-foreground">{{ center_crop: t.centerCropHint, free_crop: t.freeCropHint, face_tracking: t.faceTrackingHint, blurred_fill: t.blurredFillHint, black_bars: t.blackBarsHint }[snapshot.reframe]}</span>
+                      {usesFreeCrop && <span className="block text-xs leading-4 text-muted-foreground">
+                        {t.freeCropPosition
+                          .replace("{x}", String(Math.round(freeCrop.centerX * 100)))
+                          .replace("{y}", String(Math.round(freeCrop.centerY * 100)))
+                          .replace("{zoom}", freeCrop.scale.toFixed(1))}
+                      </span>}
                     </span>
                   </div>
                 </Field>}

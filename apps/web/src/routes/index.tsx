@@ -9,6 +9,8 @@ import {SplitChoice} from "@/components/split-choice"
 import {defaultSplit,resolveThreePanelPcts,resolveTwoPanelPcts,sourceVideo,type PrimaryMediaSource,type SplitScreenSegment,type ThreePanelImages} from '@/lib/split-screen'
 import {SplitScreenPanel} from '@/components/split-screen-panel'
 import {MediaSourcePicker,useSplitText} from '@/components/media-source-picker'
+import { FreeCropSource } from "@/components/free-crop-monitor"
+import { DEFAULT_FREE_CROP, normalizeFreeCrop } from "@/lib/free-crop"
 import {OutputLayoutMenu,WorkspaceLayoutPreview,useWorkspaceLayoutLabel,type WorkspaceLayoutChoice} from "@/components/workspace-layout-preview"
 import {resolveWorkspaceLayout} from "@/lib/workspace-layout"
 import { createFileRoute, Link, redirect, useNavigate, useSearch } from "@tanstack/react-router"
@@ -127,7 +129,7 @@ export const Route = createFileRoute("/")({
 
 type ClipRange = { start: string; end: string; title?: string; reason?: string; hookText?: string; splitTimeline?: SplitScreenSegment[]; panelImages?: ThreePanelImages }
 type RangePayload = { start: number; end: number; title?: string; reason?: string; hookText?: string; splitTimeline?: SplitScreenSegment[]; panelImages?: ThreePanelImages }
-type JobInput = import("@/lib/api").SourceSettings & { url: string; liveStreamId?: string; mode: "auto" | "manual"; reframe: Job["reframe"]; captions: boolean; hookBanner: boolean; hookMotion: HookMotionPair; normalizeAudio: boolean; twoSpeakers: boolean; facecam: boolean; aspectRatio: Job["aspectRatio"]; captionLanguage: CaptionLanguage; transcriptSource: TranscriptSource; captionStyle?: CaptionStyle | null; customHashtags?: string[]; maxSourceSec?: number | null; clipCount?: number; targetDurationSec: number; description?: string; ranges?: RangePayload[]; watermark?: WatermarkDefaultValue; sourceWatermark?: SourceWatermarkConfig | null; outro: { outroId: string } | null }
+type JobInput = import("@/lib/api").SourceSettings & { url: string; liveStreamId?: string; mode: "auto" | "manual"; reframe: Job["reframe"]; freeCrop?: Job["freeCrop"]; captions: boolean; hookBanner: boolean; hookMotion: HookMotionPair; normalizeAudio: boolean; twoSpeakers: boolean; facecam: boolean; aspectRatio: Job["aspectRatio"]; captionLanguage: CaptionLanguage; transcriptSource: TranscriptSource; captionStyle?: CaptionStyle | null; customHashtags?: string[]; maxSourceSec?: number | null; clipCount?: number; targetDurationSec: number; description?: string; ranges?: RangePayload[]; watermark?: WatermarkDefaultValue; sourceWatermark?: SourceWatermarkConfig | null; outro: { outroId: string } | null }
 
 const REVIEW_MAX_SELECTABLE = 10
 const SOURCE_PRESET_SECS = [600, 1200, 1800, 3600, 5400, 7200]
@@ -251,7 +253,7 @@ function Dashboard() {
     ? String(Math.min(maxCustomMinutes, Math.max(1, Math.round(draft.maxSourceSec / 60))))
     : "10"
   const form = useForm({
-    defaultValues: { url: draft?.url ?? "", clipCount: isDemo ? Math.min(3, draft?.clipCount ?? 3) : (draft?.clipCount ?? 3), duration: initialDuration, customMinutes: initialCustomMinutes, ranges: draft?.ranges ?? [{ start: "", end: "" }] },
+    defaultValues: { freeCrop: normalizeFreeCrop(draft?.freeCrop), url: draft?.url ?? "", clipCount: isDemo ? Math.min(3, draft?.clipCount ?? 3) : (draft?.clipCount ?? 3), duration: initialDuration, customMinutes: initialCustomMinutes, ranges: draft?.ranges ?? [{ start: "", end: "" }] },
     validators: { onSubmit: ({ value }): string | undefined => {
       if (liveSourceBlock) return liveSourceBlock
       if (isLive && mode !== "manual") return t.liveManualOnly
@@ -283,7 +285,7 @@ function Dashboard() {
         createPreview.mutate({ ...sourceSettings, splitScreen: threePanel ? null : (splitScreen.enabled && splitScreen.clips.length ? splitScreen : null), url: value.url.trim(), clipCount: isDemo ? 3 : REVIEW_MAX_SELECTABLE, targetDurationSec: value.duration, maxSourceSec: resolvedMaxSource, transcriptSource, ...(description.trim() ? { description: description.trim() } : {}) })
         return
       }
-      const body: JobInput = { ...sourceSettings, url: value.url.trim(), mode, reframe, captions, hookBanner, hookMotion: hookMotionRef.current, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, sourceWatermark: sourceWatermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { ranges: value.ranges.map(({ start, end, title, reason, hookText, splitTimeline, panelImages }) => ({ start: Number(start), end: Number(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText ? { hookText } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })) }) }
+      const body: JobInput = { ...sourceSettings, url: value.url.trim(), mode, reframe, freeCrop: reframe === "free_crop" ? value.freeCrop ?? DEFAULT_FREE_CROP : null, captions, hookBanner, hookMotion: hookMotionRef.current, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, sourceWatermark: sourceWatermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { ranges: value.ranges.map(({ start, end, title, reason, hookText, splitTimeline, panelImages }) => ({ start: Number(start), end: Number(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText ? { hookText } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })) }) }
       submitJobPayload(dvrWindow ? { ...body, liveStreamId: dvrWindow.id } : body)
     },
   })
@@ -378,8 +380,16 @@ function Dashboard() {
   })
   const firstReviewedStart = (preview.data?.candidates ?? []).reduce<number | null>((first, candidate) => first === null ? candidate.start : Math.min(first, candidate.start), null)
   const firstManualStart = formValues.ranges.map(({ start }) => Number(start)).find((start) => Number.isFinite(start) && start >= 0)
-  const suggestedFrameSec = firstReviewedStart ?? (mode === "manual" ? firstManualStart : null) ?? FRAME_DEFAULT_SEC
-  const framePreview = useFramePreview({ ...sourceSettings, splitScreen: splitScreen.enabled && !missingGlobalPanel ? splitScreen : null, url: formValues.url, aspectRatio, reframe, twoSpeakers, facecam }, suggestedFrameSec)
+  const freeCropLiveId = reframe === "free_crop" ? dvrWindow?.id : undefined
+  const suggestedFrameSec = freeCropLiveId && dvrWindow
+    ? (firstManualStart !== undefined && firstManualStart >= dvrWindow.startSec && firstManualStart < dvrWindow.endSec
+      ? firstManualStart : Math.max(dvrWindow.startSec, dvrWindow.endSec - 3))
+    : firstReviewedStart ?? (mode === "manual" ? firstManualStart : null) ?? (reframe === "free_crop" ? 0 : FRAME_DEFAULT_SEC)
+  const freeCrop = reframe === "free_crop" ? formValues.freeCrop ?? DEFAULT_FREE_CROP : null
+  const framePreview = useFramePreview({ ...sourceSettings, splitScreen: splitScreen.enabled && !missingGlobalPanel ? splitScreen : null, url: formValues.url, aspectRatio, reframe, freeCrop, liveStreamId: freeCropLiveId, twoSpeakers, facecam }, suggestedFrameSec)
+  const cropSourcePreview = useFramePreview({
+    url: formValues.url, aspectRatio: "16:9", reframe: "free_crop", liveStreamId: freeCropLiveId, sourcePreview: true, twoSpeakers: false, facecam: false,
+  }, framePreview.parsedSec ?? suggestedFrameSec)
   const initializedPreview = useRef<string | null>(draft?.previewId ?? null)
   const { from, edit: editJobId, job: selectedJobId } = useSearch({ from: "/" })
   const prefillJobId = editJobId ?? from
@@ -406,6 +416,7 @@ function Dashboard() {
     setKnownLiveSource(job.liveStreamId ? { url: job.url, id: job.liveStreamId } : null)
     setMode(job.mode === "manual" ? "manual" : "auto")
     setReframe(job.reframe)
+    form.setFieldValue("freeCrop", normalizeFreeCrop(job.freeCrop))
     setAspectRatio(job.aspectRatio ?? "9:16")
     const sourceLimit = job.maxSourceSec ?? null
     if (isDemo) {
@@ -661,6 +672,7 @@ function Dashboard() {
       maxSourceSec: parsedMaxSource,
       aspectRatio,
       reframe,
+      freeCrop,
       twoSpeakers,
       facecam,
       splitScreen: aspectRatio === "9:16" && (splitScreen.enabled || splitScreen.clips.length > 0) ? splitScreen : null,
@@ -687,6 +699,7 @@ function Dashboard() {
     maxSourceChoice,
     aspectRatio,
     reframe,
+    freeCrop,
     twoSpeakers,
     facecam,
     splitScreen,
@@ -732,6 +745,7 @@ function Dashboard() {
     form.setFieldValue("customMinutes", resolved.customMinutes)
     setAspectRatio(next.aspectRatio)
     setReframe(next.reframe)
+    form.setFieldValue("freeCrop", normalizeFreeCrop(next.freeCrop))
     setTwoSpeakers(next.twoSpeakers)
     setFacecam(next.facecam)
     setSplit(resolved.splitScreen)
@@ -809,6 +823,7 @@ function Dashboard() {
       liveStreamId: previousLiveId,
       mode,
       reframe,
+      freeCrop,
       captions,
       hookBanner, hookTemplate, hookMotion: hookMotionPair,
       normalizeAudio,
@@ -833,7 +848,7 @@ function Dashboard() {
       selectedCueStart,
       selectedCueEnd,
     })
-  }, [hookTemplate,hookMotionPair,primarySource,splitScreen,formValues.url, formValues.customMinutes, formValues.clipCount, formValues.duration, formValues.ranges, mode, reframe, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, maxSourceChoice, description, captionLanguage, transcriptSource, captionStyle, sourceWatermark, customHashtagsInput, reviewFirst, previewId, reviewJobId, selectedCandidates, cueRanges, selectedCueStart, selectedCueEnd, previousLiveId, editJobId])
+  }, [hookTemplate,hookMotionPair,primarySource,splitScreen,formValues.url, formValues.customMinutes, formValues.clipCount, formValues.duration, formValues.ranges, mode, reframe, freeCrop, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, maxSourceChoice, description, captionLanguage, transcriptSource, captionStyle, sourceWatermark, customHashtagsInput, reviewFirst, previewId, reviewJobId, selectedCandidates, cueRanges, selectedCueStart, selectedCueEnd, previousLiveId, editJobId])
   const hasTerminalJob = jobs.data?.some((job) => ["done", "failed", "cancelled"].includes(job.status)) ?? false
   const activeJobs = jobs.data?.filter((job) => ["queued", "running"].includes(job.status)) ?? []
   const failedJobs = jobs.data?.filter((job) => job.status === "failed").slice(0, 2) ?? []
@@ -925,6 +940,7 @@ function Dashboard() {
     clipCount: ranges.length,
     targetDurationSec: formValues.duration,
     reframe,
+    freeCrop,
     captions,
     hookBanner,
     hookMotion: hookMotionPair,
@@ -1265,6 +1281,13 @@ function Dashboard() {
     el.scrollIntoView({ behavior: "smooth", block: "nearest" })
     el.querySelector<HTMLElement>("input, button")?.focus()
   }
+  const selectReframe = (next: Job["reframe"]) => {
+    if (next === "free_crop") {
+      if (reframe !== next) form.setFieldValue("freeCrop", null)
+      setStageView("layout")
+    }
+    setReframe(next)
+  }
   const selectWorkspaceLayout = (choice: WorkspaceLayoutChoice) => {
     switch (choice.kind) {
       case "aspect":
@@ -1274,7 +1297,7 @@ function Dashboard() {
         setSplit((v) => (v.enabled ? { ...v, enabled: false } : v))
         setTwoSpeakers(false)
         setFacecam(false)
-        setReframe(choice.reframe)
+        selectReframe(choice.reframe)
         return
       case "two_speakers":
         setSplit((v) => (v.enabled ? { ...v, enabled: false } : v))
@@ -1319,6 +1342,19 @@ function Dashboard() {
     [aspectRatio, reframe, twoSpeakers, facecam, splitScreen],
   )
   const workspaceLayoutLabel = useWorkspaceLayoutLabel(workspaceLayout)
+  const frameUnavailable = momentDetectionUnavailable && (!freeCropLiveId || !!liveSourceBlock)
+  const cropEditing = workspaceLayout.kind === "free_crop" && stageView === "layout"
+  const reframeDisabled = twoSpeakers || facecam || splitScreen.enabled
+  const freeCropOption = { value: "free_crop", label: t.freeCrop, hint: t.freeCropHint }
+  const reframeOptions = aspectRatio === "16:9"
+    ? [{ value: "center_crop", label: st.landscape, hint: "" }, freeCropOption]
+    : [
+        { value: "center_crop", label: t.centerCrop, hint: t.centerCropHint },
+        freeCropOption,
+        { value: "blurred_fill", label: t.blurredFill, hint: t.blurredFillHint },
+        { value: "black_bars", label: t.blackBars, hint: t.blackBarsHint },
+        { value: "face_tracking", label: t.faceTracking, hint: t.faceTrackingHint },
+      ]
   const hasSource =
     primarySource.kind === "url"
       ? Boolean(formValues.url.trim())
@@ -1600,7 +1636,7 @@ function Dashboard() {
               </ToggleGroupItem>
             )}
           </ToggleGroup>
-          {stageView !== "source" && (hookBanner || aspectRatio === "9:16") && (
+          {stageView !== "source" && !cropEditing && (hookBanner || aspectRatio === "9:16") && (
             <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
               {hookBanner && (
                 <Tooltip>
@@ -1662,7 +1698,7 @@ function Dashboard() {
               variant="outline"
               size="sm"
               className="h-8 min-h-9 sm:min-h-8 shrink-0 px-2.5 text-xs"
-              disabled={!framePreview.hasUrl || framePreview.parsedSec === null || framePreview.running || momentDetectionUnavailable}
+              disabled={!framePreview.hasUrl || framePreview.parsedSec === null || framePreview.running || cropSourcePreview.running || frameUnavailable}
               onClick={() => framePreview.render()}
             >
               {framePreview.running ? <LoaderCircle aria-hidden="true" className="mr-1.5 size-3.5 animate-spin motion-reduce:animate-none"/> : <ImageIcon aria-hidden="true" className="mr-1.5 size-3.5"/>}
@@ -1674,7 +1710,7 @@ function Dashboard() {
                 variant="secondary"
                 size="sm"
                 className="h-8 min-h-9 sm:min-h-8 shrink-0 px-2.5 text-xs"
-                disabled={!framePreview.hasUrl || framePreview.running || momentDetectionUnavailable}
+                disabled={!framePreview.hasUrl || framePreview.running || cropSourcePreview.running || frameUnavailable}
                 onClick={() => framePreview.renderAnother()}
               >
                 {t.frameAnother}
@@ -1772,7 +1808,18 @@ function Dashboard() {
                   </OutputLayoutMenu>
                 )}
               </div>
-              <div className={`flex items-center justify-center p-4 ${outputWellHeightClass}`}>
+              <div className={`flex items-center justify-center p-4 ${cropEditing ? "h-[320px] shrink-0 sm:h-[420px] lg:h-auto lg:min-h-0 lg:flex-1" : outputWellHeightClass}`}>
+                {cropEditing ? (
+                  <FreeCropSource
+                    src={videoSrc}
+                    preview={cropSourcePreview}
+                    blocked={frameUnavailable}
+                    busy={framePreview.running}
+                    aspectRatio={aspectRatio}
+                    crop={freeCrop}
+                    onChange={(crop) => form.setFieldValue("freeCrop", crop)}
+                  />
+                ) : (
                 <WatermarkOverlay
                   embedded
                   aspectRatio={aspectRatio}
@@ -1828,6 +1875,7 @@ function Dashboard() {
                       : undefined
                   }
                 />
+                )}
               </div>
             </div>
           )}
@@ -1961,8 +2009,27 @@ function Dashboard() {
             </FieldDescription>
           </Field>}
            <Field><FieldLabel id="aspect-ratio-label">{t.outputFormat}</FieldLabel><RadioGroup aria-labelledby="aspect-ratio-label" value={aspectRatio} onValueChange={changeAspectRatio} className="grid grid-cols-3 gap-1.5 rounded-lg bg-secondary p-1">{([{ value: "9:16", shape: "h-5 w-3" }, { value: "1:1", shape: "size-4" }, { value: "16:9", shape: "w-6 h-3.5" }] as const).map(({ value, shape }) => <label key={value} htmlFor={`aspect-${value}`} className="group relative flex min-w-0 cursor-pointer flex-col items-center justify-center gap-1.5 rounded-md border border-transparent px-1 py-2.5 !transition-none has-[:checked]:border-accent/50 has-[:checked]:bg-accent/15 has-[:checked]:shadow-sm hover:bg-card/60"><RadioGroupItem id={`aspect-${value}`} value={value} className="sr-only"/><span aria-hidden="true" className={`block ${shape} rounded-[3px] border-2 border-muted-foreground group-has-[:checked]:border-accent`}/><span className="font-mono text-xs font-semibold tabular-nums text-foreground">{value}</span></label>)}</RadioGroup><p className="mt-2 truncate text-xs text-muted-foreground">{{ "9:16": t.aspectPortrait, "1:1": t.aspectSquare, "16:9": t.aspectLandscape }[aspectRatio]}</p></Field>
-           <Field className={twoSpeakers || facecam || splitScreen.enabled || aspectRatio === "16:9" ? "opacity-50" : undefined}>
-               <FieldLabel id="reframe-label">{t.portraitReframe}</FieldLabel><RadioGroup disabled={twoSpeakers || facecam || splitScreen.enabled || aspectRatio === "16:9"} aria-labelledby="reframe-label" value={reframe} onValueChange={(value) => { if (!twoSpeakers && !facecam && !splitScreen.enabled && aspectRatio !== "16:9") setReframe(value as Job["reframe"]) }} className="mt-2 grid min-w-0 gap-1.5">{([{ value: "center_crop", label: t.centerCrop, hint: t.centerCropHint }, { value: "blurred_fill", label: t.blurredFill, hint: t.blurredFillHint }, { value: "black_bars", label: t.blackBars, hint: t.blackBarsHint }, { value: "face_tracking", label: t.faceTracking, hint: t.faceTrackingHint }] as const).map((option) => <label key={option.value} htmlFor={`reframe-${option.value}`} className="flex min-w-0 cursor-pointer items-start gap-2 rounded-md px-2 py-2 transition-colors has-[:checked]:bg-accent/15 has-[:checked]:ring-1 has-[:checked]:ring-accent/40 hover:bg-secondary/50"><RadioGroupItem id={`reframe-${option.value}`} value={option.value} className="mt-0.5 shrink-0"/><span className="min-w-0"><span className="block text-sm font-medium leading-5 text-foreground">{option.label}</span><span className="block whitespace-normal text-xs leading-4 text-muted-foreground">{option.hint}</span></span></label>)}</RadioGroup>{twoSpeakers || facecam ? <FieldDescription>{t.reframeIgnored}</FieldDescription> : aspectRatio === "16:9" ? <FieldDescription>{t.reframeUnavailable}</FieldDescription> : null}</Field>
+            <Field className={reframeDisabled ? "opacity-50" : undefined}>
+              <FieldLabel id="reframe-label">{t.freeCropReframe}</FieldLabel>
+              <RadioGroup
+                disabled={reframeDisabled}
+                aria-labelledby="reframe-label"
+                value={aspectRatio === "16:9" && reframe !== "free_crop" ? "center_crop" : reframe}
+                onValueChange={(value) => selectReframe(value as Job["reframe"])}
+                className="mt-2 grid min-w-0 gap-1.5"
+              >
+                {reframeOptions.map((option) => (
+                  <label key={option.value} htmlFor={`reframe-${option.value}`} className="flex min-w-0 cursor-pointer items-start gap-2 rounded-md px-2 py-2 transition-colors has-[:checked]:bg-accent/15 has-[:checked]:ring-1 has-[:checked]:ring-accent/40 hover:bg-secondary/50">
+                    <RadioGroupItem id={`reframe-${option.value}`} value={option.value} className="mt-0.5 shrink-0" />
+                    <span className="min-w-0">
+                      <span className="block text-sm font-medium leading-5 text-foreground">{option.label}</span>
+                      {option.hint && <span className="block whitespace-normal text-xs leading-4 text-muted-foreground">{option.hint}</span>}
+                    </span>
+                  </label>
+                ))}
+              </RadioGroup>
+              {reframeDisabled && <FieldDescription>{t.reframeIgnored}</FieldDescription>}
+            </Field>
             <Field>
               <FieldLabel>{t.processingOptions}</FieldLabel>
               <div className="divide-y divide-border border-y border-border">

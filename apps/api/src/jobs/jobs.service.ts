@@ -33,6 +33,7 @@ import {
   DEFAULT_TRANSCRIPT_SOURCE,
   normalizeCaptionStyle,
   normalizeCustomHashtags,
+  normalizeFreeCrop,
   normalizeHookMotion,
   normalizeSourceWatermark,
 } from '@clipper/shared';
@@ -108,6 +109,7 @@ export class JobsService {
     const description =
       dto.mode === 'auto' ? normalizeDescription(dto.description) : null;
     const reframe = dto.reframe ?? DEFAULT_REFRAME;
+    const freeCrop = reframe === "free_crop" ? normalizeFreeCrop(dto.freeCrop) : null;
     const captions = dto.captions ?? true;
     const hookBanner = Boolean(dto.hookBanner ?? false);
     const hookMotion = normalizeHookMotion(dto.hookMotion);
@@ -149,6 +151,7 @@ export class JobsService {
         description,
         mode: dto.mode,
         reframe,
+        freeCrop: freeCrop ?? Prisma.DbNull,
         captions,
         twoSpeakers,
         aspectRatio,
@@ -221,6 +224,7 @@ export class JobsService {
       splitScreen,
       mode: dto.mode,
       reframe,
+      freeCrop,
       captions,
       twoSpeakers,
       facecam,
@@ -433,6 +437,7 @@ export class JobsService {
     const description =
       dto.mode === 'auto' ? normalizeDescription(dto.description) : null;
     const reframe = dto.reframe ?? DEFAULT_REFRAME;
+    const freeCrop = reframe === "free_crop" ? normalizeFreeCrop(dto.freeCrop) : null;
     const captions = dto.captions ?? true;
     const hookBanner = Boolean(dto.hookBanner ?? false);
     const hookTemplate = normalizeHookTemplate(dto.hookTemplate);
@@ -495,6 +500,7 @@ export class JobsService {
         description,
         mode: dto.mode,
         reframe,
+        freeCrop: freeCrop ?? Prisma.DbNull,
         captions,
         twoSpeakers,
         aspectRatio,
@@ -645,6 +651,7 @@ export class JobsService {
       splitScreen,
       mode: dto.mode,
       reframe,
+      freeCrop,
       captions,
       twoSpeakers,
       facecam,
@@ -722,6 +729,7 @@ export class JobsService {
     dto.clipCount = old.clipCount;
     dto.targetDurationSec = old.targetDurationSec;
     dto.reframe = old.reframe as ReframeMode;
+    dto.freeCrop = normalizeFreeCrop(old.freeCrop);
     dto.captions = old.captions;
     dto.hookBanner = old.hookBanner;
     dto.hookTemplate = normalizeHookTemplate(old.hookTemplate);
@@ -853,6 +861,7 @@ function toSnapshot(job: JobWithClips | JobWithClipSummaries): JobSnapshot {
     description: job.description ?? null,
     mode: job.mode,
     reframe: job.reframe,
+    freeCrop: normalizeFreeCrop(job.freeCrop),
     captions: job.captions,
     hookBanner: job.hookBanner,
     hookTemplate: normalizeHookTemplate(job.hookTemplate),

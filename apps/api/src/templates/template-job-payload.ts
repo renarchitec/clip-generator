@@ -164,6 +164,7 @@ export function buildTemplateJobPayload(
   const payload: Record<string, unknown> = {
     mode,
     reframe: settings.reframe,
+    ...(settings.freeCrop ? { freeCrop: settings.freeCrop } : {}),
     captions: settings.captions,
     hookBanner: settings.hookBanner,
     hookTemplate: settings.hookTemplate,
@@ -207,6 +208,8 @@ export function summarizeTemplateSettings(settings: WorkspaceTemplateSettings): 
     } else if (settings.facecam) parts.push('facecam');
     else if (settings.twoSpeakers) parts.push('two speakers');
     else parts.push(`reframe ${settings.reframe}`);
+  } else if (settings.reframe === "free_crop") {
+    parts.push(`reframe ${settings.reframe}`);
   }
   parts.push(
     settings.mode === 'manual'

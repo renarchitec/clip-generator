@@ -135,6 +135,7 @@ model Job {
   splitScreen       Json?
   description       String?
   mode              JobMode
+  freeCrop          Json?
   reframe           String    @default("center_crop")
   captions          Boolean   @default(true)
   hookBanner        Boolean   @default(false)

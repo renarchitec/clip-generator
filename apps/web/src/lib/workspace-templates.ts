@@ -1,3 +1,4 @@
+import { normalizeFreeCrop, type FreeCrop } from "./free-crop.ts"
 import type { AspectRatio, CaptionLanguage, MaxSourceSec, Reframe, TranscriptSource } from "./api.ts"
 import { DEFAULT_CAPTION_STYLE, normalizeCaptionStyle, type CaptionStyle } from "./caption-style.ts"
 import { parseHookTemplate, type HookTemplate } from "./hook-template.ts"
@@ -20,6 +21,7 @@ export interface WorkspaceTemplateSettings {
   maxSourceSec: MaxSourceSec
   aspectRatio: AspectRatio
   reframe: Reframe
+  freeCrop?: FreeCrop | null
   twoSpeakers: boolean
   facecam: boolean
   splitScreen: SplitScreenConfig | null
@@ -112,6 +114,7 @@ export function canonicalizeTemplateSettings(settings: WorkspaceTemplateSettings
         : null,
     aspectRatio,
     reframe: settings.reframe ?? "center_crop",
+    ...(settings.reframe === "free_crop" ? { freeCrop: normalizeFreeCrop(settings.freeCrop) } : {}),
     twoSpeakers,
     facecam,
     splitScreen,
@@ -235,7 +238,7 @@ export interface TemplateSummaryLabels {
   outro: string
   brief: string
   hashtags: string
-  reframe: Record<Reframe, string>
+  reframe: Record<Exclude<Reframe, "free_crop">, string> & Partial<Record<"free_crop", string>>
 }
 
 export function buildTemplateSummaryChips(
@@ -252,10 +255,10 @@ export function buildTemplateSummaryChips(
     } else if (settings.twoSpeakers) {
       chips.push(labels.twoSpeakers)
     } else {
-      chips.push(labels.reframe[settings.reframe])
+      chips.push(labels.reframe[settings.reframe] ?? settings.reframe)
     }
-  } else if (settings.aspectRatio === "1:1") {
-    chips.push(labels.reframe[settings.reframe])
+  } else if (settings.aspectRatio === "1:1" || settings.reframe === "free_crop") {
+    chips.push(labels.reframe[settings.reframe] ?? settings.reframe)
   }
 
   chips.push(

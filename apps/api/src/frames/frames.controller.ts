@@ -9,4 +9,5 @@ export class FramesController {
   @Post() create(@Body() dto: CreateFrameDto, @CurrentUser() user: { id: string }) { return this.frames.create(dto, user.id); }
   @Get(':id') findOne(@Param('id') id: string, @CurrentUser() user: { id: string }) { return this.frames.findOne(id, user.id); }
   @Get(':id/image') image(@Param('id') id: string, @Res() res: Response, @CurrentUser() user: { id: string }) { return this.frames.image(id, user.id, res); }
+  @Get(':id/video') video(@Param('id') id: string, @Res() res: Response, @CurrentUser() user: { id: string }) { return this.frames.video(id, user.id, res); }
 }

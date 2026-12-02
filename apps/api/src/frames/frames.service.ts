@@ -6,7 +6,7 @@ import { createReadStream } from 'node:fs';
 import type { Response } from 'express';
 import { Queue } from 'bullmq';
 import type { FrameJobData, FrameStatus } from '@clipper/shared';
-import { normalizeCaptionStyle } from '@clipper/shared';
+import { normalizeCaptionStyle, normalizeFreeCrop } from '@clipper/shared';
 import { AppConfig } from '../config/app-config.service';
 import { resolveClipPath } from '../clips/clip-path';
 import { MediaResolverService } from '../media/media-resolver.service';
@@ -37,11 +37,15 @@ export class FramesService {
       aspectRatio, twoSpeakers: dto.twoSpeakers, facecam: dto.facecam,
     });
     const data: FrameJobData = {
-      url, primarySource, splitScreen, atSec: dto.atSec, aspectRatio,
-      reframe: dto.reframe, twoSpeakers, facecam, captions: dto.captions ?? true,
+      url, primarySource, splitScreen, atSec: dto.atSec, aspectRatio, liveStreamId: dto.liveStreamId,
+      reframe: dto.reframe, freeCrop: normalizeFreeCrop(dto.freeCrop), twoSpeakers, facecam, captions: dto.captions ?? true,
       hookBanner: dto.hookBanner ?? false,
       captionSample: 'Sample caption', captionStyle: normalizeCaptionStyle(dto.captionStyle), outPath: `.frames/${id}.jpg`, userId,
     };
+    if (dto.sourcePreview) {
+      data.sourcePreview = true;
+      data.outPath = `.frames/${id}.mp4`;
+    }
     await this.queue.add('frame', data, { jobId: id, attempts: 1,
       removeOnComplete: { age: FRAME_TTL_SECONDS }, removeOnFail: { age: FRAME_TTL_SECONDS } });
     return { id };
@@ -56,18 +60,33 @@ export class FramesService {
       ...(result.width !== undefined ? { width: result.width } : {}),
       ...(result.height !== undefined ? { height: result.height } : {}),
       atSec: job.data.atSec,
-      ...(state === 'completed' ? { imageUrl: `/api/frames/${id}/image` } : {}),
+      ...(state === 'completed' ? (job.data.sourcePreview
+        ? { videoUrl: `/api/frames/${id}/video` }
+        : { imageUrl: `/api/frames/${id}/image` }) : {}),
     };
   }
 
   async image(id: string, userId: string, res: Response): Promise<void> {
-    await this.ownedJob(id, userId);
+    const job = await this.ownedJob(id, userId);
+    if (job.data.sourcePreview) throw new NotFoundException();
     const absolutePath = resolveClipPath(this.config.clipsDir, `.frames/${id}.jpg`);
     if (!absolutePath) throw new NotFoundException(`Frame ${id} tidak ditemukan.`);
     try { await access(absolutePath); } catch { throw new NotFoundException(`Frame ${id} tidak ditemukan.`); }
     res.setHeader('Content-Type', 'image/jpeg');
     res.setHeader('Cache-Control', 'private, max-age=3600');
     createReadStream(absolutePath).pipe(res);
+  }
+
+  async video(id: string, userId: string, res: Response): Promise<void> {
+    const job = await this.ownedJob(id, userId);
+    const path = resolveClipPath(this.config.clipsDir, `.frames/${id}.mp4`);
+    if (!job.data.sourcePreview || !path) throw new NotFoundException();
+    try { await access(path); } catch { throw new NotFoundException(); }
+    res.sendFile(path, {
+      dotfiles: 'allow',
+      maxAge: FRAME_TTL_SECONDS * 1000,
+      headers: { 'Cache-Control': 'private, max-age=3600' },
+    });
   }
 
   private async ownedJob(id: string, userId: string) {

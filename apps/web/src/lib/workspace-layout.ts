@@ -9,7 +9,7 @@ import {
 } from "./split-screen.ts"
 
 export type WorkspaceAspectRatio = "9:16" | "1:1" | "16:9"
-export type WorkspaceReframe = "center_crop" | "face_tracking" | "blurred_fill" | "black_bars"
+export type WorkspaceReframe = import("./api.ts").Reframe
 
 export type WorkspaceLayoutKind =
   | "three_panel"
@@ -17,6 +17,7 @@ export type WorkspaceLayoutKind =
   | "two_speakers"
   | "facecam"
   | "center_crop"
+  | "free_crop"
   | "face_tracking"
   | "blurred_fill"
   | "black_bars"
@@ -62,7 +63,7 @@ export function centeredVideoBandHeightPct(aspectRatio: WorkspaceAspectRatio): n
 export function resolveWorkspaceLayout(input: WorkspaceLayoutInput): WorkspaceLayoutSpec {
   const { aspectRatio, reframe, twoSpeakers, facecam, splitScreen } = input
 
-  if (aspectRatio === "16:9") {
+  if (aspectRatio === "16:9" && reframe !== "free_crop") {
     return { kind: "landscape", aspectRatio }
   }
 

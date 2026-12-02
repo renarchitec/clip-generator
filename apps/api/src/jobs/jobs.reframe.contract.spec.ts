@@ -16,9 +16,9 @@ test('schema.prisma defaults reframe to center_crop and the migration sets that 
   assert.equal(migration.trim(), 'ALTER TABLE "jobs" ALTER COLUMN "reframe" SET DEFAULT \'center_crop\';');
 });
 
-test('shared exports center_crop as the default and keeps the legacy reframe modes', async () => {
+test('shared exports center_crop as the default and includes Free crop and the legacy reframe modes', async () => {
   const shared = await readFile(join(root, 'packages/shared/src/index.ts'), 'utf8');
-  assert.match(shared, /export const REFRAME_MODES = \['center_crop', 'face_tracking', 'black_bars', 'blurred_fill'\]/);
+  assert.match(shared, /export const REFRAME_MODES = \['center_crop', 'face_tracking', 'black_bars', 'blurred_fill', 'free_crop'\]/);
   assert.match(shared, /export const DEFAULT_REFRAME:\s*ReframeMode\s*=\s*'center_crop'/);
   assert.match(shared, /reframe:\s*ReframeMode;/);
 });

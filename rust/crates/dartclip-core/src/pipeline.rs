@@ -136,6 +136,7 @@ impl Pipeline {
 #[derive(Debug, Clone)]
 pub struct RenderOptions {
     pub reframe: ReframeMode,
+    pub free_crop: Option<FreeCrop>,
     pub aspect_ratio: AspectRatio,
     pub captions: bool,
     pub two_speakers: bool,
@@ -162,6 +163,7 @@ impl Default for RenderOptions {
     fn default() -> Self {
         Self {
             reframe: ReframeMode::default(),
+            free_crop: None,
             aspect_ratio: AspectRatio::Portrait,
             captions: true,
             two_speakers: false,
@@ -184,6 +186,17 @@ pub fn center_crop(w: u32, h: u32) -> String {
     let ratio = w as f64 / h as f64;
     format!(
         "crop=w='min(in_w,ih*{ratio:.5})':h='min(in_h,iw/{ratio:.5})':x='(in_w-out_w)/2':y='(in_h-out_h)/2',scale={w}:{h},setsar=1"
+    )
+}
+fn free_crop_filter(crop: FreeCrop, w: u32, h: u32) -> String {
+    let ratio = w as f64 / h as f64;
+    let FreeCrop {
+        center_x,
+        center_y,
+        scale,
+    } = crop;
+    format!(
+        "crop=w='max(1,min(iw,ih*{ratio}/sar)/{scale})':h='max(1,min(ih,iw*sar/{ratio})/{scale})':x='clip({center_x}*iw-ow/2,0,iw-ow)':y='clip({center_y}*ih-oh/2,0,ih-oh)':exact=1,scale={w}:{h},setsar=1"
     )
 }
 pub fn black_bars(w: u32, h: u32) -> String {
@@ -721,7 +734,7 @@ impl Pipeline {
             (facebox, centers, segments)
         })
         .await?;
-        let reframe_graph = |subtitle| {
+        let reframe_graph = |subtitle, reframe| {
             if let Some(layout) = facecam_layout {
                 let (graph, base) = manual_facecam_graph(layout, w, h, subtitle);
                 (graph, base, None)
@@ -755,7 +768,9 @@ impl Pipeline {
                 let (graph, base) = facecam_graph(b, subtitle);
                 (graph, base, None)
             } else {
-                let vf = if landscape || reframe == ReframeMode::BlurredFill {
+                let vf = if reframe == ReframeMode::FreeCrop {
+                    free_crop_filter(options.free_crop.unwrap_or_default(), w, h)
+                } else if landscape || reframe == ReframeMode::BlurredFill {
                     blurred_fill(w, h)
                 } else if reframe == ReframeMode::BlackBars {
                     black_bars(w, h)
@@ -769,7 +784,12 @@ impl Pipeline {
             }
         };
         if let Some(dest) = hook_cover.filter(|_| split.is_none()) {
-            let (graph, base, simple) = reframe_graph(None);
+            let cover_reframe = if reframe == ReframeMode::FreeCrop {
+                ReframeMode::CenterCrop
+            } else {
+                reframe
+            };
+            let (graph, base, simple) = reframe_graph(None, cover_reframe);
             let complex = graph.join(";");
             let filter_args = match simple.as_deref() {
                 Some(vf) => ["-vf", vf, "-map", "0:v:0"],
@@ -793,7 +813,7 @@ impl Pipeline {
             }
             check_cancel(cancel)?;
         }
-        let (graph, base, simple) = reframe_graph(subtitle.as_deref());
+        let (graph, base, simple) = reframe_graph(subtitle.as_deref(), reframe);
         let has_audio =
             if options.normalize_audio || broll.as_ref().is_some_and(|(_, vol)| *vol > 0.001) {
                 !tools::run(
@@ -2388,12 +2408,27 @@ impl Pipeline {
         clean_frames(&root.join(".frames"));
         let dir = self.workdir("frame-")?;
         let (width, height) = request.aspect_ratio.output_size();
-        let offset = if local.is_some() {
+        let offset = if request.live_stream_id.is_some() {
+            request.at_sec
+        } else if local.is_some() {
             0.
         } else {
             (request.at_sec - 1.).max(0.)
         };
-        let source = if let Some(path) = local {
+        let source = if let Some(id) = &request.live_stream_id {
+            let dvr = live::Dvr::open(&self.config.tools, &request.url, cancel).await?;
+            if dvr.id() != id {
+                bail!(live::ENDED_ERROR);
+            }
+            dvr.capture(
+                &self.config.tools,
+                dir.path(),
+                "frame-source",
+                (offset, dvr.preview_end(offset)),
+                cancel,
+            )
+            .await?
+        } else if let Some(path) = local {
             path
         } else {
             self.section(
@@ -2407,11 +2442,34 @@ impl Pipeline {
             )
             .await?
         };
+        let info = tools::probe_media_cancel(&self.config.tools.ffprobe, &source, cancel).await?;
+        let seek = (request.at_sec - offset).min((info.duration - 1. / info.fps).max(0.));
+        if request.source_preview {
+            let tmp = tempfile::Builder::new()
+                .suffix(".mp4")
+                .tempfile_in(dest.parent().unwrap())?;
+            let mut cmd = tools::ffmpeg(&self.config.tools.ffmpeg);
+            cmd.args(["-ss", &format!("{seek:.6}"), "-i"]).arg(&source);
+            cmd.args([
+                "-t", "3", "-map", "0:v:0", "-an",
+                "-vf", "scale=w='max(2,trunc(min(1280,min(iw,720*dar))/2)*2)':h='max(2,trunc(ow/dar/2)*2)',setsar=1,format=yuv420p",
+            ]);
+            tools::video_encoder(&mut cmd, &self.config.video_encoder, "28");
+            cmd.args(["-movflags", "+faststart"]).arg(tmp.path());
+            tools::run(&mut cmd, Duration::from_secs(30), cancel).await?;
+            let info =
+                tools::probe_media_cancel(&self.config.tools.ffprobe, tmp.path(), cancel).await?;
+            tmp.persist(dest)?;
+            return Ok(FrameResult {
+                file: relative.to_string_lossy().replace('\\', "/"),
+                width: info.width,
+                height: info.height,
+                at_sec: request.at_sec,
+            });
+        }
         let tmp = tempfile::Builder::new()
             .suffix(".jpg")
             .tempfile_in(dest.parent().unwrap())?;
-        let info = tools::probe_media_cancel(&self.config.tools.ffprobe, &source, cancel).await?;
-        let seek = (request.at_sec - offset).min((info.duration - 1. / info.fps).max(0.));
         if request.aspect_ratio == AspectRatio::Portrait {
             // A frame payload has no storyboard; only the first B-roll source is needed.
             let mut frame_split = request.split_screen.clone();
@@ -2493,6 +2551,7 @@ impl Pipeline {
         let start = (seek - 1.).max(0.);
         let opts = RenderOptions {
             reframe: request.reframe,
+            free_crop: request.free_crop,
             two_speakers: request.two_speakers,
             facecam: request.facecam,
             captions: request.captions,
@@ -3000,6 +3059,7 @@ impl Pipeline {
         let prepared_source_wm = self.prepare_source_watermark(job, dir.path(), cancel).await;
         let mut opts = RenderOptions {
             reframe: job.reframe,
+            free_crop: job.free_crop,
             aspect_ratio: job.aspect_ratio,
             captions: job.captions,
             two_speakers: job.two_speakers,
@@ -3639,6 +3699,17 @@ esac
         assert_eq!(black_bars(1080,1920),"scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,setsar=1");
         assert!(blurred_fill(1920, 1080)
             .contains(r"boxblur=luma_radius=min(h\,w)/10:luma_power=2[blurred]"));
+        let filter = free_crop_filter(
+            FreeCrop {
+                center_x: 1.,
+                center_y: 0.,
+                scale: 2.,
+            },
+            1920,
+            1080,
+        );
+        assert!(filter.contains("x='clip(1*iw-ow/2,0,iw-ow)':y='clip(0*ih-oh/2,0,ih-oh)'"));
+        assert!(filter.ends_with("scale=1920:1080,setsar=1"));
         assert_eq!(
             portrait_crop_filter(0.5, 1080, 1920),
             "crop=ih*0.56250:ih:0.50000*in_w-ih*0.28125:0,scale=1080:1920"

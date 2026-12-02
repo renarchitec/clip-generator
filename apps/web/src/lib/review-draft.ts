@@ -1,3 +1,4 @@
+import { normalizeFreeCrop, type FreeCrop } from "./free-crop.ts"
 import type { AspectRatio, CaptionLanguage, MaxSourceSec, Reframe, TranscriptSource } from "@/lib/api"
 import type { CaptionStyle } from "@/lib/caption-style"
 
@@ -9,6 +10,7 @@ export type ReviewDraft = import("./api").SourceSettings & {
   liveStreamId?: string
   mode: "auto" | "manual"
   reframe: Reframe
+  freeCrop?: FreeCrop | null
   captions: boolean
   hookBanner?: boolean
   hookMotion?: import("./hook-motion").HookMotionPair
@@ -48,7 +50,8 @@ export function loadReviewDraft(): ReviewDraft | null {
     if (!Array.isArray(d.cueRanges) || d.cueRanges.some((r) => typeof r?.start !== "number" || typeof r?.end !== "number")) return null
     if (d.cueRanges.length > 10) return null
     if (!Array.isArray(d.ranges) || d.ranges.some((r) => typeof r?.start !== "string" || typeof r?.end !== "string")) return null
-    if (!["center_crop", "face_tracking", "blurred_fill", "black_bars"].includes(d.reframe)) return null
+    if (d.freeCrop != null) d.freeCrop = normalizeFreeCrop(d.freeCrop)
+    if (!["center_crop", "face_tracking", "blurred_fill", "black_bars", "free_crop"].includes(d.reframe)) return null
     return {
       ...d,
       ...(typeof liveStreamId === "string" && /^[\w-]{11}\.\d{1,12}$/.test(liveStreamId) ? { liveStreamId } : {}),

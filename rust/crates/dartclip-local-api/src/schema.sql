@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   stage TEXT,
   progress REAL NOT NULL DEFAULT 0,
   mode TEXT NOT NULL DEFAULT 'auto',
+  free_crop_json TEXT,
   reframe TEXT NOT NULL DEFAULT 'center_crop',
   captions INTEGER NOT NULL DEFAULT 1,
   two_speakers INTEGER NOT NULL DEFAULT 0,

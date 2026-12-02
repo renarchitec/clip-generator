@@ -1,6 +1,7 @@
 import { apiUrl } from "@/lib/desktop"
 import { useMutation, useQuery } from "@tanstack/react-query"
 import { useEffect, useState } from "react"
+import type { FreeCrop } from "./free-crop"
 import { api, type AspectRatio, type Reframe } from "@/lib/api"
 
 export const FRAME_DEFAULT_SEC = 30
@@ -9,8 +10,8 @@ export const FRAME_MAX_SEC = 36000
 const FRAME_POLL_MS = 1500
 
 /** Settings that affect the clip frame itself, excluding intro and outro cards. */
-export type FrameParams = import("./api").SourceSettings & { url: string; aspectRatio: AspectRatio; reframe: Reframe; twoSpeakers: boolean; facecam: boolean }
-export type FrameResponse = { id: string; status: "queued" | "running" | "done" | "failed"; error?: string; width?: number; height?: number; atSec?: number; imageUrl?: string }
+export type FrameParams = import("./api").SourceSettings & { url: string; aspectRatio: AspectRatio; reframe: Reframe; freeCrop?: FreeCrop | null; sourcePreview?: boolean; liveStreamId?: string | null; twoSpeakers: boolean; facecam: boolean }
+export type FrameResponse = { id: string; status: "queued" | "running" | "done" | "failed"; error?: string; width?: number; height?: number; atSec?: number; imageUrl?: string; videoUrl?: string }
 export type RenderedFrame = { id: string; imageUrl: string; width: number; height: number; atSec: number }
 export type FrameErrorKind = "busy" | "invalid" | "failed" | "network" | "expired"
 
@@ -32,7 +33,10 @@ export function formatFrameTime(seconds: number): string {
   return hours > 0 ? `${hours}:${String(minutes).padStart(2, "0")}:${rest}` : `${String(minutes).padStart(2, "0")}:${rest}`
 }
 
-const frameKey = (params: FrameParams) => JSON.stringify([params.url.trim(), params.aspectRatio, params.reframe, params.twoSpeakers, params.facecam,params.primarySource,params.splitScreen])
+const frameKey = (params: FrameParams) => JSON.stringify(
+  params.sourcePreview ? [params.url.trim(), params.primarySource, params.liveStreamId, "source"] :
+    [params.url.trim(), params.aspectRatio, params.reframe, params.freeCrop, params.twoSpeakers, params.facecam, params.primarySource, params.splitScreen, params.liveStreamId],
+)
 const statusOf = (error: unknown) => (error as { status?: number } | null)?.status
 
 /**
@@ -43,13 +47,27 @@ export function useFramePreview(params: FrameParams, suggestedSec: number) {
   const key = frameKey(params)
   const [timeInput, setTimeInput] = useState<string | null>(null)
   const [request, setRequest] = useState<{ id: string; atSec: number; key: string } | null>(null)
-  const [kept, setKept] = useState<(RenderedFrame & { key: string }) | null>(null)
+  const [kept, setKept] = useState<(Omit<RenderedFrame, "imageUrl"> & { key: string; url: string }) | null>(null)
   const [brokenIds, setBrokenIds] = useState<string[]>([])
 
   const create = useMutation({
     mutationFn: (variables: { atSec: number; params: FrameParams; key: string }) => api<{ id: string }>("/frames", {
       method: "POST",
-      body: JSON.stringify({ primarySource:variables.params.primarySource,splitScreen:variables.params.splitScreen,url: variables.params.url.trim(), atSec: variables.atSec, aspectRatio: variables.params.aspectRatio, reframe: variables.params.reframe, twoSpeakers: variables.params.twoSpeakers, facecam: variables.params.facecam, captions: false, captionStyle: null }),
+      body: JSON.stringify({
+        primarySource: variables.params.primarySource,
+        splitScreen: variables.params.splitScreen,
+        aspectRatio: variables.params.aspectRatio,
+        reframe: variables.params.reframe,
+        freeCrop: variables.params.freeCrop,
+        twoSpeakers: variables.params.twoSpeakers,
+        facecam: variables.params.facecam,
+        sourcePreview: variables.params.sourcePreview,
+        liveStreamId: variables.params.liveStreamId,
+        url: variables.params.url.trim(),
+        atSec: variables.atSec,
+        captions: false,
+        captionStyle: null,
+      }),
     }),
     onSuccess: ({ id }, variables) => setRequest({ id, atSec: variables.atSec, key: variables.key }),
   })
@@ -67,8 +85,9 @@ export function useFramePreview(params: FrameParams, suggestedSec: number) {
   const running = create.isPending || (!!request && !settled)
   const stale = !!request && request.key !== key
 
-  const current: RenderedFrame | null = request && !stale && data?.status === "done" && data.imageUrl && data.width && data.height
-    ? { id: request.id, imageUrl: apiUrl(data.imageUrl), width: data.width, height: data.height, atSec: data.atSec ?? request.atSec }
+  const url = params.sourcePreview ? data?.videoUrl : data?.imageUrl
+  const current = request && !stale && data?.status === "done" && url && data.width && data.height
+    ? { id: request.id, url: apiUrl(url), width: data.width, height: data.height, atSec: data.atSec ?? request.atSec }
     : null
   useEffect(() => { if (current) setKept({ ...current, key }) }, [current?.id]) // eslint-disable-line react-hooks/exhaustive-deps
   // Keep showing the previous frame while "Another frame" renders, but never one made with different settings.
@@ -96,7 +115,8 @@ export function useFramePreview(params: FrameParams, suggestedSec: number) {
     setTimeText: setTimeInput,
     parsedSec,
     hasUrl,
-    frame,
+    frame: !params.sourcePreview && frame ? { ...frame, imageUrl: frame.url } : null,
+    video: params.sourcePreview ? frame : null,
     running,
     stale,
     queued: !!request && !settled && data?.status !== "running" && !create.isPending,

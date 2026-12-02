@@ -1,3 +1,4 @@
+import { DEFAULT_FREE_CROP, freeCropWindow, normalizeFreeCrop } from "@/lib/free-crop"
 import { HookMotionControls, useHookMotion } from "@/components/hook-motion"
 import { parseHookMotion } from "@/lib/hook-motion"
 import { createFileRoute, Link, redirect } from "@tanstack/react-router"
@@ -807,6 +808,12 @@ function Editor({ data }: { data: EditorData }) {
       patch({ sourceWatermark: next }),
   }
 
+  const [sourceVideoSize, setSourceVideoSize] = useState<{ src?: string; ratio: number }>()
+  const sourceRatio = sourceVideoSize?.src === sourceVideoSrc ? sourceVideoSize?.ratio : undefined
+  const [outputWidth, outputHeight] = outputAspectRatio.split(":").map(Number)
+  const crop = s.reframe === "free_crop" && sourceFields.sourceUrl && sourceRatio
+    ? freeCropWindow(normalizeFreeCrop(s.freeCrop) ?? DEFAULT_FREE_CROP, sourceRatio, outputWidth / outputHeight)
+    : null
   const videoFitClass =
     !sourceVideoSrc ||
     s.reframe === "black_bars" ||
@@ -1251,9 +1258,18 @@ function Editor({ data }: { data: EditorData }) {
                         onClick={togglePlay}
                         className={cn(
                           "absolute inset-0 size-full cursor-pointer bg-black",
-                          videoFitClass,
+                          crop ? "max-w-none object-fill" : videoFitClass,
                         )}
+                        style={crop ? {
+                          width: `${100 / crop.width}%`,
+                          height: `${100 / crop.height}%`,
+                          left: `${100 * (0.5 - crop.centerX / crop.width)}%`,
+                          top: `${100 * (0.5 - crop.centerY / crop.height)}%`,
+                        } : undefined}
                         onLoadedMetadata={(e) => {
+                          if (e.currentTarget.videoHeight) {
+                            setSourceVideoSize({ src: sourceVideoSrc, ratio: e.currentTarget.videoWidth / e.currentTarget.videoHeight })
+                          }
                           setDuration(e.currentTarget.duration)
                           seek(cursorRef.current)
                         }}
