@@ -595,6 +595,9 @@ async fn save(
                             | "neon_pulse"
                             | "breaking"
                             | "comic_pop"
+                            | "gold_luxe"
+                            | "tape_slam"
+                            | "signal_glitch"
                     )
                 ),
                 "hookMotion" => val.as_object().is_some_and(|motion| {

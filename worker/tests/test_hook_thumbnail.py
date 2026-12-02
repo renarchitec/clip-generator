@@ -7,6 +7,7 @@ import pytest
 from PIL import Image
 
 from clipper import hook_thumbnail as hook, pipeline
+from clipper.models import HOOK_TEMPLATES, job_data_from_dict
 
 
 @pytest.mark.parametrize("width,height", [(1080, 1920), (1080, 1080), (1920, 1080)])
@@ -28,6 +29,39 @@ def test_render_hook_thumbnail(tmp_path, width, height, with_frame, text):
     bottom = int(height * (0.765 if height > width else 0.84 if height == width else 0.85))
     assert height * 0.5 < gold_y.min() < gold_y.max() <= bottom
     assert rgb[height // 4, width // 2].mean() > rgb[-1, width // 2].mean()
+
+
+@pytest.mark.parametrize("width,height", [(1080, 1920), (1080, 1080)])
+@pytest.mark.parametrize("template,colors", [
+    ("gold_luxe", [(224, 195, 106), (246, 230, 180)]),
+    ("tape_slam", [(243, 234, 215), (215, 204, 180), (20, 20, 20)]),
+    ("signal_glitch", [(255, 45, 45), (46, 200, 255), (244, 247, 251)]),
+])
+def test_render_hook_cards(tmp_path, width, height, template, colors):
+    text = "Wait Until You See This Twist"
+    png = str(tmp_path / f"{template}.png")
+    editorial = str(tmp_path / "editorial.png")
+    assert hook.render_hook_thumbnail(None, text, width, height, png, template=template) == png
+    hook.render_hook_thumbnail(None, text, width, height, editorial)
+    with Image.open(png) as image, Image.open(editorial) as default:
+        assert image.format == "PNG"
+        assert image.size == (width, height)
+        rgb = np.array(image.convert("RGB"))
+        assert not np.array_equal(rgb, np.array(default.convert("RGB")))
+    for color in colors:
+        assert np.count_nonzero(np.all(rgb == color, axis=-1)) > 100
+
+
+def test_hook_template_job_payload():
+    payload = {"jobId": "job-hook", "url": "https://youtube.com/watch?v=dummy"}
+    for template in HOOK_TEMPLATES:
+        for key in ("hookTemplate", "hook_template"):
+            job = job_data_from_dict({**payload, key: template})
+            assert job.hook_template == template
+            assert job.to_dict()["hookTemplate"] == template
+    for value in (None, True, "unknown"):
+        assert job_data_from_dict({**payload, "hookTemplate": value}).hook_template == "editorial"
+    assert job_data_from_dict(payload).hook_template == "editorial"
 
 
 def test_extract_cover_frame_ranks_candidates_and_releases(monkeypatch):
@@ -112,7 +146,7 @@ def test_prepend_hook_intro_preserves_original_on_error(tmp_path, monkeypatch):
 def test_hook_preview_is_retained_for_clip_thumbnail(tmp_path, monkeypatch):
     job = pipeline.JobData(
         job_id="job-hook-preview", url="https://youtube.com/watch?v=dummy",
-        mode="auto", hook_banner=True, hook_motion=("fade", "zoom"),
+        mode="auto", hook_banner=True, hook_motion=("fade", "zoom"), hook_template="signal_glitch",
     )
     moment = pipeline.llm.Moment(start=1, end=5, title="Hook", hook_text="Lihat ini")
     clip = tmp_path / "clip-01.mp4"
@@ -120,8 +154,9 @@ def test_hook_preview_is_retained_for_clip_thumbnail(tmp_path, monkeypatch):
     preview = clip.with_name(clip.name + ".hook.png")
     monkeypatch.setattr(pipeline, "extract_cover_frame", lambda *args: np.zeros((8, 8, 3), dtype=np.uint8))
 
-    def render_preview(frame, text, width, height, path):
+    def render_preview(frame, text, width, height, path, *, template):
         assert text == "Lihat ini"
+        assert template == "signal_glitch"
         assert not preview.exists()
         Path(path).write_bytes(b"png")
 
@@ -155,7 +190,7 @@ def test_unavailable_hook_preview_leaves_only_the_video(tmp_path, monkeypatch, h
     monkeypatch.setattr(pipeline, "extract_cover_frame", lambda *args: None)
     renders = []
 
-    def fail_render(frame, text, width, height, path):
+    def fail_render(frame, text, width, height, path, *, template):
         renders.append(text)
         Path(path).write_bytes(b"partial")
         raise RuntimeError("render failed")

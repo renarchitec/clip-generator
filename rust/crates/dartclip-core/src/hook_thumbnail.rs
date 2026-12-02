@@ -29,6 +29,16 @@ const HOOK_EXIT_START_SEC: f64 = 0.64;
 const GOLD: [u8; 3] = [250, 204, 21];
 const WHITE: [u8; 3] = [255, 255, 255];
 const STROKE: [u8; 3] = [8, 12, 22];
+const LUXE_FILL: [u8; 3] = [22, 18, 12];
+const LUXE_GOLD: [u8; 3] = [224, 195, 106];
+const LUXE_TEXT: [u8; 3] = [246, 230, 180];
+const TAPE_FILL: [u8; 3] = [243, 234, 215];
+const TAPE_EDGE: [u8; 3] = [215, 204, 180];
+const TAPE_INK: [u8; 3] = [20; 3];
+const SIGNAL_FILL: [u8; 3] = [7, 9, 14];
+const SIGNAL_TEXT: [u8; 3] = [244, 247, 251];
+const SIGNAL_RED: [u8; 3] = [255, 45, 45];
+const SIGNAL_CYAN: [u8; 3] = [46, 200, 255];
 const FONT_MONTSERRAT: &[u8] = include_bytes!("../assets/Montserrat-Bold.ttf");
 const FONT_ANTON: &[u8] = include_bytes!("../assets/Anton-Regular.ttf");
 const FONT_JAKARTA: &[u8] = include_bytes!("../assets/PlusJakartaSans-Bold.ttf");
@@ -300,13 +310,16 @@ impl Bounds {
     }
 }
 fn glyphs(font: &PxScaleFont<&FontRef<'_>>, s: &str) -> (Vec<Glyph>, f32) {
+    tracked_glyphs(font, s, 0.)
+}
+fn tracked_glyphs(font: &PxScaleFont<&FontRef<'_>>, s: &str, tracking: f32) -> (Vec<Glyph>, f32) {
     let mut prev = None;
     let mut x = 0.;
     let mut glyphs = Vec::new();
     for c in s.chars() {
         let id = font.glyph_id(c);
         if let Some(p) = prev {
-            x += font.kern(p, id);
+            x += font.kern(p, id) + tracking;
         }
         glyphs.push(id.with_scale_and_position(font.scale, point(x, 0.)));
         x += font.h_advance(id);
@@ -314,8 +327,8 @@ fn glyphs(font: &PxScaleFont<&FontRef<'_>>, s: &str) -> (Vec<Glyph>, f32) {
     }
     (glyphs, x)
 }
-fn bounds(font: &PxScaleFont<&FontRef<'_>>, s: &str, stroke: i32) -> Bounds {
-    let (glyphs, advance) = glyphs(font, s);
+fn bounds(font: &PxScaleFont<&FontRef<'_>>, s: &str, stroke: i32, tracking: f32) -> Bounds {
+    let (glyphs, advance) = tracked_glyphs(font, s, tracking);
     let mut out = Bounds {
         l: 0,
         t: 0,
@@ -393,8 +406,35 @@ fn balanced_lines(words: &[&str], measure: impl Fn(&str) -> i32, max_width: i32)
     }
     vec![]
 }
+
+fn preview_line_width(line: &str, size: f32, scale: f32) -> i32 {
+    let units: f32 = line
+        .chars()
+        .map(|ch| match ch {
+            ' ' => 0.30,
+            '…' => 0.84,
+            _ if "I|!1.,;:'\"’‘·".contains(ch) => 0.36,
+            _ if "JLT()[]{}/\\-".contains(ch) => 0.58,
+            _ if "MW@".contains(ch) => 0.96,
+            _ if "OQGDHNU".contains(ch) => 0.78,
+            _ => 0.69,
+        })
+        .sum();
+    let reserve = 2. * (0.05 * size / scale).round().max(2.) * scale;
+    ((units * size + reserve) / 0.94).ceil() as i32
+}
+
 fn glyph_mask(mask: &mut GrayImage, font: &PxScaleFont<&FontRef<'_>>, text: &str, x: f32, y: i32) {
-    for mut glyph in glyphs(font, text).0 {
+    draw_glyphs(mask, font, glyphs(font, text).0, x, y);
+}
+fn draw_glyphs(
+    mask: &mut GrayImage,
+    font: &PxScaleFont<&FontRef<'_>>,
+    glyphs: Vec<Glyph>,
+    x: f32,
+    y: i32,
+) {
+    for mut glyph in glyphs {
         glyph.position.x += x;
         glyph.position.y += y as f32;
         if let Some(o) = font.outline_glyph(glyph) {
@@ -448,9 +488,12 @@ fn composite_xy(
         }
         let c = img.get_pixel_mut(nx as u32, ny as u32);
         let a = p[0] as f64 / 255. * opacity;
-        for k in 0..3 {
-            c[k] = byte(c[k] as f64 * (1. - a) + color[k] as f64 * a);
-        }
+        blend(c, color, a);
+    }
+}
+fn blend(pixel: &mut image::Rgb<u8>, color: [u8; 3], alpha: f64) {
+    for k in 0..3 {
+        pixel[k] = byte(pixel[k] as f64 * (1. - alpha) + color[k] as f64 * alpha);
     }
 }
 fn composite(img: &mut RgbImage, mask: &GrayImage, color: [u8; 3], opacity: f64, dy: i32) {
@@ -521,12 +564,203 @@ fn pill_mask(w: u32, h: u32, top: i32, pill_h: i32) -> GrayImage {
     let left = (w as i32 - pw) / 2;
     rounded_rect_mask(w, h, left, top, pw, pill_h, (pill_h.min(pw)) as f64 / 2.)
 }
+struct CardStyle {
+    width: f32,
+    font_size: f32,
+    padding: [f32; 3],
+    border: f32,
+    radius: f32,
+}
+
+fn card_style(template: HookTemplate) -> Option<CardStyle> {
+    let (width, font_size, padding, border, radius) = match template {
+        HookTemplate::GoldLuxe => (0.86, 0.92, [0.55, 0.72, 0.55], 0.055, 0.06),
+        HookTemplate::TapeSlam => (0.90, 1.04, [0.40, 0.70, 0.34], 0., 0.03),
+        HookTemplate::SignalGlitch => (0.88, 1.14, [0.72, 0.50, 0.50], 0., 0.04),
+        _ => return None,
+    };
+    Some(CardStyle {
+        width,
+        font_size,
+        padding,
+        border,
+        radius,
+    })
+}
+
+fn paint_tape(img: &mut RgbImage, card: &GrayImage, ink: &GrayImage, size: f32) {
+    let (sin, cos) = 2.8_f32.to_radians().sin_cos();
+    let (cx, cy) = (
+        (img.width() as f32 - 1.) / 2.,
+        (img.height() as f32 - 1.) / 2.,
+    );
+    let (rx, ry) = (
+        (card.width() as f32 - 1.) / 2.,
+        (card.height() as f32 - 1.) / 2.,
+    );
+    let extent_x = cos * (rx + size * 0.07) + sin * (ry + size * 0.09) + 2.;
+    let extent_y = sin * (rx + size * 0.07) + cos * (ry + size * 0.09) + 2.;
+    let sample = |mask, x, y| {
+        imageops::interpolate_bilinear(mask, x, y).map_or(0., |p: Luma<u8>| p[0] as f64 / 255.)
+    };
+    for y in ((cy - extent_y).floor() as u32)..((cy + extent_y).ceil() as u32).min(img.height()) {
+        for x in ((cx - extent_x).floor() as u32)..((cx + extent_x).ceil() as u32).min(img.width())
+        {
+            let (dx, dy) = (x as f32 - cx, y as f32 - cy);
+            let u = cos * dx - sin * dy + rx;
+            let v = sin * dx + cos * dy + ry;
+            let pixel = img.get_pixel_mut(x, y);
+            let shadow = sample(card, u - size * 0.07, v - size * 0.09);
+            blend(pixel, [26, 20, 12], shadow * 0.4);
+            let paper = sample(card, u, v);
+            let edge = (v + size * 0.08 - card.height() as f32 + 1.).clamp(0., 1.);
+            blend(pixel, TAPE_FILL, paper);
+            blend(pixel, TAPE_EDGE, paper * edge as f64);
+            blend(pixel, TAPE_INK, sample(ink, u, v));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_card(
+    img: &mut RgbImage,
+    template: HookTemplate,
+    style: CardStyle,
+    font: &PxScaleFont<&FontRef<'_>>,
+    size: f32,
+    lines: &[String],
+    boxes: &[Bounds],
+    text_width: i32,
+) {
+    let (w, h) = img.dimensions();
+    let em = |value: f32| (size * value).round() as i32;
+    let [pad_top, pad_x, pad_bottom] = style.padding.map(em);
+    let border = em(style.border);
+    let tape = template == HookTemplate::TapeSlam;
+    let tape_rule_h = em(0.08).max(1);
+    let line_height = size * 1.13;
+    let card_w = text_width + 2 * (pad_x + border);
+    let card_h = (line_height * lines.len() as f32).round() as i32
+        + pad_top
+        + pad_bottom
+        + 2 * border
+        + if tape { em(0.14) + tape_rule_h } else { 0 };
+    // The tape uses card-local masks with a transparent pixel for bilinear sampling.
+    let (mw, mh, l, t) = if tape {
+        ((card_w + 2) as u32, (card_h + 2) as u32, 1, 1)
+    } else {
+        (w, h, (w as i32 - card_w) / 2, (h as i32 - card_h) / 2)
+    };
+    let radius = f64::from(size * style.radius);
+    let shape = |x, y, w, h, radius: f64| rounded_rect_mask(mw, mh, x, y, w, h, radius.max(0.5));
+    let card = shape(l, t, card_w, card_h, radius);
+    let mut text = GrayImage::new(mw, mh);
+    let first_baseline = (line_height + font.ascent() + font.descent()) / 2.;
+    for (i, (line, b)) in lines.iter().zip(boxes).enumerate() {
+        let x = l as f32 + (card_w - b.width()) as f32 / 2. - b.l as f32;
+        let baseline =
+            t + border + pad_top + (first_baseline + i as f32 * line_height).round() as i32;
+        draw_glyphs(
+            &mut text,
+            font,
+            tracked_glyphs(font, line, -0.01 * size).0,
+            x,
+            baseline,
+        );
+    }
+    let rect = |x, y, w, h| shape(x, y, w, h, 0.);
+    match template {
+        HookTemplate::GoldLuxe => {
+            composite(
+                img,
+                &imageops::blur(&card, size * 0.10),
+                [0; 3],
+                136. / 255.,
+                em(0.12),
+            );
+            let inset_shape = |inset, r| {
+                shape(
+                    l + inset,
+                    t + inset,
+                    card_w - 2 * inset,
+                    card_h - 2 * inset,
+                    r,
+                )
+            };
+            composite(img, &card, LUXE_GOLD, 1., 0);
+            composite(
+                img,
+                &inset_shape(border, radius - f64::from(border)),
+                LUXE_FILL,
+                1.,
+                0,
+            );
+            composite(img, &inset_shape(border + em(0.10), 0.), LUXE_GOLD, 1., 0);
+            composite(img, &inset_shape(border + em(0.15), 0.), LUXE_FILL, 1., 0);
+            composite(img, &text, [110, 84, 32], 1., em(0.045));
+            composite(img, &text, LUXE_TEXT, 1., 0);
+        }
+        HookTemplate::TapeSlam => {
+            let rule_w = (0.38 * (card_w - 2 * pad_x) as f32).round() as i32;
+            for y in t + card_h - pad_bottom - tape_rule_h..t + card_h - pad_bottom {
+                for x in l + (card_w - rule_w) / 2..l + (card_w + rule_w) / 2 {
+                    text.put_pixel(x as u32, y as u32, Luma([255]));
+                }
+            }
+            paint_tape(img, &card, &text, size);
+        }
+        HookTemplate::SignalGlitch => {
+            composite_xy(img, &card, SIGNAL_CYAN, 1., -em(0.12), 0);
+            composite_xy(img, &card, SIGNAL_RED, 1., em(0.12), 0);
+            composite(img, &card, SIGNAL_FILL, 1., 0);
+            let period = size * 0.62;
+            let stripe_start = size * 0.55;
+            let stripe_end = |y: f32| {
+                (y / period).floor() * (period - stripe_start) + (y % period - stripe_start).max(0.)
+            };
+            for dy in 0..card_h {
+                let coverage = stripe_end(dy as f32 + 1.) - stripe_end(dy as f32);
+                if coverage <= 0. || !(0..h as i32).contains(&(t + dy)) {
+                    continue;
+                }
+                for x in l.max(0)..(l + card_w).min(w as i32) {
+                    let y = (t + dy) as u32;
+                    let a = f64::from(card.get_pixel(x as u32, y)[0]) / 255.;
+                    blend(
+                        img.get_pixel_mut(x as u32, y),
+                        SIGNAL_TEXT,
+                        0.16 * a * f64::from(coverage),
+                    );
+                }
+            }
+            let bar = rect(
+                l + (card_w as f32 * 0.09).round() as i32,
+                t + em(0.20),
+                (card_w as f32 * 0.42).round() as i32,
+                em(0.09).max(1),
+            );
+            composite_xy(img, &bar, SIGNAL_CYAN, 1., em(0.62), em(0.16));
+            composite(img, &bar, SIGNAL_RED, 1., 0);
+            let accent = rect(l, t + card_h - em(0.10) - em(0.12), card_w, em(0.12));
+            composite(img, &accent, SIGNAL_TEXT, 1., 0);
+            composite_xy(img, &text, SIGNAL_CYAN, 1., -em(0.055), 0);
+            composite_xy(img, &text, SIGNAL_RED, 1., em(0.055), 0);
+            composite(img, &text, SIGNAL_TEXT, 1., 0);
+        }
+        _ => unreachable!(),
+    }
+}
+
 fn template_font_spec(template: HookTemplate) -> (&'static str, &'static [u8]) {
     match template {
-        HookTemplate::Editorial => ("Montserrat-Bold.ttf", FONT_MONTSERRAT),
-        HookTemplate::BoldBox => ("Anton-Regular.ttf", FONT_ANTON),
+        HookTemplate::Editorial | HookTemplate::GoldLuxe => {
+            ("Montserrat-Bold.ttf", FONT_MONTSERRAT)
+        }
+        HookTemplate::BoldBox | HookTemplate::TapeSlam => ("Anton-Regular.ttf", FONT_ANTON),
         HookTemplate::PaperCut => ("PlusJakartaSans-Bold.ttf", FONT_JAKARTA),
-        HookTemplate::NeonPulse => ("BebasNeue-Regular.ttf", FONT_BEBAS),
+        HookTemplate::NeonPulse | HookTemplate::SignalGlitch => {
+            ("BebasNeue-Regular.ttf", FONT_BEBAS)
+        }
         HookTemplate::Breaking => ("Oswald-Bold.ttf", FONT_OSWALD),
         HookTemplate::ComicPop => ("Bangers-Regular.ttf", FONT_BANGERS),
     }
@@ -539,7 +773,13 @@ fn template_background(
     template: HookTemplate,
 ) -> RgbImage {
     let mut img = background(frame, w, h, focus);
-    if template == HookTemplate::Editorial {
+    if matches!(
+        template,
+        HookTemplate::Editorial
+            | HookTemplate::GoldLuxe
+            | HookTemplate::TapeSlam
+            | HookTemplate::SignalGlitch
+    ) {
         return img;
     }
     let wf = w.saturating_sub(1).max(1) as f64;
@@ -551,7 +791,10 @@ fn template_background(
         let ny = 2. * v - 1.;
         let rad = nx.hypot(ny);
         let (tint, alpha) = match template {
-            HookTemplate::Editorial => unreachable!(),
+            HookTemplate::Editorial
+            | HookTemplate::GoldLuxe
+            | HookTemplate::TapeSlam
+            | HookTemplate::SignalGlitch => unreachable!(),
             HookTemplate::BoldBox => {
                 let a = 0.20 + 0.24 * smoothstep((rad - 0.35) / 1.05);
                 ([14., 11., 18.], a)
@@ -661,13 +904,14 @@ pub fn render_hook_thumbnail_with_template(
                     .map_err(|_| anyhow!("invalid bundled font {font_file}"))?,
             );
         let (w, h) = (width as f32, height as f32);
-        let (base_max_w, base_start) = if height > width {
-            (w * 0.74, w * 0.078)
+        let (base_max_w, base_start, ref_start, scale) = if height > width {
+            (w * 0.74, w * 0.078, (1080_f32 * 0.078).round(), w / 1080.)
         } else if width == height {
-            (w * 0.80, w * 0.068)
+            (w * 0.80, w * 0.068, (1080_f32 * 0.068).round(), w / 1080.)
         } else {
-            (w * 0.76, h * 0.080)
+            (w * 0.76, h * 0.080, (1080_f32 * 0.080).round(), w / 1920.)
         };
+        let style = card_style(template);
         let (max_w, start) = match template {
             HookTemplate::Editorial => (base_max_w, base_start),
             HookTemplate::BoldBox => (base_max_w * 0.90, base_start * 1.12),
@@ -675,14 +919,44 @@ pub fn render_hook_thumbnail_with_template(
             HookTemplate::NeonPulse => (base_max_w * 0.88, base_start * 1.22),
             HookTemplate::Breaking => (base_max_w * 0.86, base_start * 1.02),
             HookTemplate::ComicPop => (base_max_w * 0.94, base_start * 1.18),
+            HookTemplate::GoldLuxe | HookTemplate::TapeSlam | HookTemplate::SignalGlitch => {
+                let style = style.as_ref().unwrap();
+                (
+                    base_max_w * style.width,
+                    (ref_start * style.font_size).round() * scale,
+                )
+            }
         };
-        let min = (w.min(h) * 0.044).round_ties_even().max(1.);
-        let mut size = start.round_ties_even().max(min);
+        let min = if style.is_some() {
+            (48. * scale).max(10.)
+        } else {
+            (w.min(h) * 0.044).round_ties_even().max(1.)
+        };
+        let mut size = if style.is_some() {
+            start.max(min)
+        } else {
+            start.round_ties_even().max(min)
+        };
+        let step = if style.is_some() { 4. * scale } else { 4. };
         let stroke_ratio = match template {
-            HookTemplate::PaperCut | HookTemplate::BoldBox => 0.0,
+            HookTemplate::PaperCut
+            | HookTemplate::BoldBox
+            | HookTemplate::GoldLuxe
+            | HookTemplate::TapeSlam
+            | HookTemplate::SignalGlitch => 0.0,
             HookTemplate::ComicPop => 0.075,
             HookTemplate::NeonPulse | HookTemplate::Breaking => 0.04,
             HookTemplate::Editorial => 0.05,
+        };
+        let fit_width = |font: &PxScaleFont<&FontRef<'_>>, line: &str, stroke, size: f32| {
+            if let Some(style) = &style {
+                let inset = (size * style.padding[1]).round() + (size * style.border).round();
+                // Match the web's wrap estimate and keep actual glyphs inside the padded card.
+                let actual = bounds(font, line, 0, -0.01 * size).width() + 2 * inset as i32;
+                actual.max(preview_line_width(line, size, scale))
+            } else {
+                bounds(font, line, stroke, 0.).width()
+            }
         };
         let (scaled, stroke, mut lines) = loop {
             let scaled = (&font).into_scaled(
@@ -694,14 +968,17 @@ pub fn render_hook_thumbnail_with_template(
             } else {
                 0
             };
-            let lines =
-                balanced_lines(&words, |s| bounds(&scaled, s, stroke).width(), max_w as i32);
+            let lines = balanced_lines(
+                &words,
+                |s| fit_width(&scaled, s, stroke, size),
+                max_w as i32,
+            );
             if !lines.is_empty() || size == min {
                 break (scaled, stroke, lines);
             }
-            size = (size - 4.).max(min);
+            size = (size - step).max(min);
         };
-        let measure = |s: &str| bounds(&scaled, s, stroke).width();
+        let measure = |s: &str| fit_width(&scaled, s, stroke, size);
         if lines.is_empty() {
             for n in (1..=words.len()).rev() {
                 let last = format!("{}…", words[n - 1]);
@@ -720,7 +997,11 @@ pub fn render_hook_thumbnail_with_template(
                 lines = vec![format!("{prefix}…")];
             }
         }
-        let boxes: Vec<_> = lines.iter().map(|s| bounds(&scaled, s, stroke)).collect();
+        let tracking = if style.is_some() { -0.01 * size } else { 0. };
+        let boxes: Vec<_> = lines
+            .iter()
+            .map(|s| bounds(&scaled, s, stroke, tracking))
+            .collect();
         let gap = match template {
             HookTemplate::BoldBox => (size * 0.28).round_ties_even().max(10.) as i32,
             HookTemplate::PaperCut => (size * 0.22).round_ties_even().max(8.) as i32,
@@ -732,6 +1013,18 @@ pub fn render_hook_thumbnail_with_template(
         let max_line_w = boxes.iter().map(|b| b.width()).max().unwrap_or(0);
 
         match template {
+            HookTemplate::GoldLuxe | HookTemplate::TapeSlam | HookTemplate::SignalGlitch => {
+                paint_card(
+                    &mut img,
+                    template,
+                    style.unwrap(),
+                    &scaled,
+                    size,
+                    &lines,
+                    &boxes,
+                    max_line_w,
+                );
+            }
             HookTemplate::Editorial => {
                 let total_h = pill_h + pill_gap + text_h;
                 let block_top = ((height as i32 - total_h) / 2).max(0);
@@ -1373,7 +1666,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_all_six_hook_templates_distinctly() {
+    fn renders_all_nine_hook_templates_distinctly() {
         let dir = tempfile::tempdir().unwrap();
         let cover = dir.path().join("cover.png");
         let (w, h) = (360, 640);
@@ -1387,6 +1680,9 @@ mod tests {
             HookTemplate::NeonPulse,
             HookTemplate::Breaking,
             HookTemplate::ComicPop,
+            HookTemplate::GoldLuxe,
+            HookTemplate::TapeSlam,
+            HookTemplate::SignalGlitch,
         ];
         let mut rendered = Vec::new();
         for (i, tpl) in templates.iter().enumerate() {
@@ -1404,6 +1700,18 @@ mod tests {
             .unwrap();
             let img = image::open(&out).unwrap().to_rgb8();
             assert_eq!(img.dimensions(), (w, h));
+            let accents: &[[u8; 3]] = match tpl {
+                HookTemplate::GoldLuxe => &[LUXE_GOLD, LUXE_TEXT],
+                HookTemplate::TapeSlam => &[TAPE_FILL, TAPE_EDGE, TAPE_INK],
+                HookTemplate::SignalGlitch => &[SIGNAL_RED, SIGNAL_CYAN, SIGNAL_TEXT],
+                _ => &[],
+            };
+            for color in accents {
+                assert!(
+                    img.pixels().any(|p| p.0 == *color),
+                    "{tpl:?} has no {color:?}"
+                );
+            }
             rendered.push(img.into_raw());
         }
         // Every template must produce a visually distinct image.

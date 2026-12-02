@@ -1170,7 +1170,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
       <DialogContent className="inset-0 left-0 top-0 h-dvh w-screen max-h-none max-w-none translate-x-0 translate-y-0 overflow-hidden rounded-none border-0 bg-black p-0 text-white shadow-2xl outline-none md:inset-auto md:left-1/2 md:top-1/2 md:h-auto md:max-h-[calc(100dvh-1.5rem)] md:w-auto md:max-w-[calc(100vw-1.5rem)] md:-translate-x-1/2 md:-translate-y-1/2 md:rounded-2xl md:border md:border-white/12 md:p-0" onKeyDown={handleKeyDown}>
         <DialogTitle className="sr-only">{title}</DialogTitle>
         <DialogDescription className="sr-only">{metaLabel}{showTimeRange ? ` · ${timeRange}` : ""}</DialogDescription>
-        <PreviewFrame stage={stage} sidebar={desktopSidebar} />
+        <PreviewFrame stage={stage} sidebar={desktopSidebar} aspectRatio={activeClip.job.aspectRatio} />
       </DialogContent>
     </Dialog>
 

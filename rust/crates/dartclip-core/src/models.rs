@@ -33,6 +33,9 @@ pub enum HookTemplate {
     NeonPulse,
     Breaking,
     ComicPop,
+    GoldLuxe,
+    TapeSlam,
+    SignalGlitch,
 }
 
 impl HookTemplate {
@@ -49,6 +52,9 @@ impl HookTemplate {
             "neon_pulse" => Self::NeonPulse,
             "breaking" => Self::Breaking,
             "comic_pop" => Self::ComicPop,
+            "gold_luxe" => Self::GoldLuxe,
+            "tape_slam" => Self::TapeSlam,
+            "signal_glitch" => Self::SignalGlitch,
             _ => Self::Editorial,
         }
     }
@@ -2029,6 +2035,18 @@ mod transcript_source_tests {
             HookTemplate::from_value(&json!("unknown")),
             HookTemplate::Editorial
         );
+        for (key, template) in [
+            ("gold_luxe", HookTemplate::GoldLuxe),
+            ("tape_slam", HookTemplate::TapeSlam),
+            ("signal_glitch", HookTemplate::SignalGlitch),
+        ] {
+            let job = JobData::from_json(json!({
+                "jobId": "hook-test", "url": "https://example.com", "hook_template": key,
+            }))
+            .unwrap();
+            assert_eq!(job.hook_template, template);
+            assert_eq!(serde_json::to_value(job).unwrap()["hookTemplate"], key);
+        }
     }
 
     #[test]
