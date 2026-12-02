@@ -9,6 +9,15 @@ use tempfile::TempDir;
 
 const SOURCE: &str = "https://www.youtube.com/watch?v=12345678901";
 
+fn editor_without_source(mut value: Value) -> Value {
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("sourcePrep");
+        obj.remove("sourceUrl");
+        obj.remove("sourceTimelineOffset");
+    }
+    value
+}
+
 struct Server {
     running: RunningLocalApi,
     client: Client,
@@ -586,6 +595,46 @@ fn fake_tools(dir: &Path) {
     }
 }
 
+#[cfg(unix)]
+fn fake_editor_source_tools(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fake_tools(dir);
+    let bin = dir.join("data/bin");
+    std::fs::write(
+        bin.join("yt-dlp"),
+        r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = '-o' ]; then
+    output="$2"
+    break
+  fi
+  shift
+done
+prefix=${output%.*}
+printf 'test-video' > "$prefix.mp4"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        bin.join("ffprobe"),
+        r#"#!/bin/sh
+printf '%s' '{"streams":[{"codec_type":"video","width":640,"height":360,"avg_frame_rate":"30/1","duration":"4"}],"format":{"duration":"4"}}'
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        bin.join("ffmpeg"),
+        r#"#!/bin/sh
+for last do :; done
+printf '\x00\x00\x00\x14ftypisom\x00\x00\x00\x00isomfixture' > "$last"
+"#,
+    )
+    .unwrap();
+    for name in ["yt-dlp", "ffprobe", "ffmpeg"] {
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
 async fn sse_frame(res: &mut reqwest::Response, buffer: &mut String) -> Value {
     loop {
         if let Some(end) = buffer.find("\n\n") {
@@ -860,7 +909,10 @@ printf 'finished clip bytes' > "$last"
     assert_eq!(copy["status"], "done");
     let copy_id = copy["clipId"].as_str().unwrap();
     assert_ne!(copy_id, clip);
-    assert_eq!(ok(api.get(&editor)).await, initial);
+    assert_eq!(
+        editor_without_source(ok(api.get(&editor)).await),
+        editor_without_source(initial)
+    );
     assert_eq!(
         ok(api.get(&format!("/clips/{copy_id}/editor"))).await["settings"],
         settings
@@ -973,7 +1025,10 @@ printf 'finished clip bytes' > "$last"
         ok(api.get("/clips/editor/renders/active")).await,
         json!({"clipIds": []})
     );
-    assert_eq!(ok(api.get(&editor)).await, previous);
+    assert_eq!(
+        editor_without_source(ok(api.get(&editor)).await),
+        editor_without_source(previous)
+    );
     assert_eq!(
         response(api.get(&format!("/clips/{clip}/stream")), StatusCode::OK)
             .await
@@ -982,7 +1037,36 @@ printf 'finished clip bytes' > "$last"
             .unwrap(),
         "finished clip bytes"
     );
+    let job_url = ok(api.get(&format!("/jobs/{id}"))).await["url"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fp = dartclip_local_api::editor_source::source_fingerprint(&job_url, 1.0, 5.0);
     let root = dir.path().join("clips");
+    std::fs::create_dir_all(root.join(".editor-source/cache").join(&fp)).unwrap();
+    std::fs::write(
+        root.join(".editor-source/cache")
+            .join(&fp)
+            .join("source.mp4"),
+        b"\x00\x00\x00\x14ftypisom\x00\x00\x00\x00isomfixture",
+    )
+    .unwrap();
+    let primed = ok(api.get(&format!("/clips/{clip}/editor?sourceStart=1&sourceEnd=5"))).await;
+    assert_eq!(primed["sourcePrep"]["status"], "ready");
+    assert_eq!(primed["sourcePrep"]["rangeKey"], "1:5");
+    assert!(primed["sourceUrl"]
+        .as_str()
+        .is_some_and(|u| u.contains(&fp)));
+    let cached = primed["sourceUrl"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("/api")
+        .unwrap();
+    response(
+        api.get(cached).header("range", "bytes=0-7"),
+        StatusCode::PARTIAL_CONTENT,
+    )
+    .await;
     std::fs::create_dir_all(root.join("media")).unwrap();
     std::fs::write(root.join("media/fixture.webm"), b"source bytes").unwrap();
     let conn = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
@@ -1259,5 +1343,119 @@ async fn clips_list_supports_pagination_clamping_and_search() {
     assert_eq!(searched_url["total"], 2);
     assert_eq!(searched_url["items"][0]["id"], "clip-5");
 
+    api.stop();
+}
+
+async fn poll_editor_source_prep(
+    api: &Server,
+    clip_id: &str,
+    start: f64,
+    end: f64,
+    status: &str,
+) -> Value {
+    for _ in 0..200 {
+        let view = ok(api.get(&format!(
+            "/clips/{clip_id}/editor?sourceStart={start}&sourceEnd={end}"
+        )))
+        .await;
+        if view["sourcePrep"]["status"] == status {
+            return view;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("editor source prep did not reach {status}");
+}
+
+fn seed_editor_source_cache(root: &Path, url: &str, start: f64, end: f64, body: &[u8]) -> String {
+    let fp = dartclip_local_api::editor_source::source_fingerprint(url, start, end);
+    let dir = root.join(".editor-source").join("cache").join(&fp);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("source.mp4"), body).unwrap();
+    fp
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn editor_source_uncached_retry_prepares_success() {
+    let dir = tempfile::tempdir().unwrap();
+    fake_editor_source_tools(dir.path());
+    let api = Server::new(&dir).await;
+    let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+    db.execute(
+        "INSERT INTO jobs (id,url,status,created_at,updated_at) VALUES ('job','bad://invalid','done','2026-01-01','2026-01-01')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,created_at) VALUES ('clip','job','Src',0,10,'clip.mp4','2026-01-01')",
+        [],
+    )
+    .unwrap();
+
+    let _failed = poll_editor_source_prep(&api, "clip", 1.0, 5.0, "failed").await;
+    db.execute(
+        "UPDATE jobs SET url='https://youtube.com/watch?v=prepok' WHERE id='job'",
+        [],
+    )
+    .unwrap();
+    let retry = accepted(
+        api.post("/clips/clip/editor/source/retry")
+            .json(&json!({"start":1,"end":5})),
+    )
+    .await;
+    assert_eq!(retry["status"], "preparing");
+    let ready = poll_editor_source_prep(&api, "clip", 1.0, 5.0, "ready").await;
+    let stream = ready["sourceUrl"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("/api")
+        .unwrap();
+    response(
+        api.get(stream).header("range", "bytes=0-7"),
+        StatusCode::PARTIAL_CONTENT,
+    )
+    .await;
+    api.stop();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn editor_source_reprimes_to_ready_after_cache_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    fake_editor_source_tools(dir.path());
+    let api = Server::new(&dir).await;
+    let root = dir.path().join("clips");
+    let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+    db.execute(
+        "INSERT INTO jobs (id,url,status,created_at,updated_at) VALUES ('job','https://youtube.com/watch?v=prepok','done','2026-01-01','2026-01-01')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,created_at) VALUES ('clip','job','Src',0,10,'clip.mp4','2026-01-01')",
+        [],
+    )
+    .unwrap();
+    let url = "https://youtube.com/watch?v=prepok";
+    let ready = poll_editor_source_prep(&api, "clip", 0.0, 5.0, "ready").await;
+    assert!(ready["sourceUrl"].as_str().is_some());
+    let fp = dartclip_local_api::editor_source::source_fingerprint(url, 0.0, 5.0);
+    assert!(root.join(".editor-source/cache").join(&fp).is_dir());
+
+    std::fs::remove_dir_all(root.join(".editor-source/cache").join(&fp)).unwrap();
+    let _ = poll_editor_source_prep(&api, "clip", 0.0, 5.0, "preparing").await;
+    let ready_again = poll_editor_source_prep(&api, "clip", 0.0, 5.0, "ready").await;
+    response(
+        api.get(
+            ready_again["sourceUrl"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("/api")
+                .unwrap(),
+        )
+        .header("range", "bytes=0-7"),
+        StatusCode::PARTIAL_CONTENT,
+    )
+    .await;
     api.stop();
 }
