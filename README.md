@@ -64,6 +64,7 @@ Pilih cara ini jika pengguna ingin membuka DartClip lewat browser sementara serv
 ```text
 apps/api        NestJS + Prisma, REST + SSE
 apps/web        (Fase 2) TanStack Start
+apps/telegram-bot  Bot Telegram (grammY) yang memakai server MCP API, termasuk template workspace
 packages/shared kontrak data job (sumber kebenaran)
 worker          Python: pipeline ffmpeg/yt-dlp + consumer BullMQ
 ```
