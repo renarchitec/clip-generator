@@ -1,3 +1,5 @@
+import { HookMotionControls, useHookMotion } from "@/components/hook-motion"
+import { parseHookMotion } from "@/lib/hook-motion"
 import { createFileRoute, Link, redirect } from "@tanstack/react-router"
 import { apiUrl } from "@/lib/desktop"
 import { useRuntime } from "@/lib/use-runtime"
@@ -550,6 +552,29 @@ function Editor({ data }: { data: EditorData }) {
   const offset =
     sourceFields.sourceTimelineOffset ??
     (sourceFields.sourceUrl ? 0 : clip.startSec)
+  const [hookPlaybackMs, setHookPlaybackMs] = useState(0)
+  useEffect(() => {
+    if (!showHookPreview || !playing) return
+    const media = video.current
+    if (!media) return
+    let frame = 0
+    let last = 0
+    const tick = (now: number) => {
+      if (now - last >= 33) {
+        last = now
+        setHookPlaybackMs(Math.max(0, (offset + media.currentTime - s.start) * 1000))
+      }
+      frame = requestAnimationFrame(tick)
+    }
+    frame = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(frame)
+  }, [offset, playing, s.start, showHookPreview])
+  const hookMotion = useHookMotion(
+    parseHookMotion(s.hookMotion),
+    showHookPreview && Boolean(s.hookBanner),
+    (next) => patch({ hookMotion: next }),
+    playing ? hookPlaybackMs : (cursor - s.start) * 1000,
+  )
   const sourcePrepMutation = useMutation({
     mutationFn: () =>
       api<{ status: string; rangeKey: string; error?: string }>(
@@ -770,6 +795,7 @@ function Editor({ data }: { data: EditorData }) {
     onCaptionStyleChange: (captionStyle: NonNullable<Settings["captionStyle"]>) =>
       patch({ captionStyle }),
     showSafeZone: showSafeZone && outputAspectRatio === "9:16",
+    hookMotionStyle: hookMotion.style,
     showHookPreview: showHookPreview && Boolean(s.hookBanner),
     hookTemplate: parseHookTemplate(s.hookTemplate),
     hookPreviewText: s.hookText?.trim() || clip.title || t.hookPreviewSample,
@@ -1544,6 +1570,7 @@ function Editor({ data }: { data: EditorData }) {
                         />
                       </div>
 
+                      <HookMotionControls motion={hookMotion} show={() => { video.current?.pause(); setShowHookPreview(true) }} />
                       <div className="space-y-1.5">
                         <span className="block text-xs font-medium text-foreground">
                           {t.clipEditorHookTemplate}

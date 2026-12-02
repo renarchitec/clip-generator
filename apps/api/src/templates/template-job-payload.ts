@@ -167,6 +167,7 @@ export function buildTemplateJobPayload(
     captions: settings.captions,
     hookBanner: settings.hookBanner,
     hookTemplate: settings.hookTemplate,
+    hookMotion: settings.hookMotion,
     normalizeAudio: settings.normalizeAudio,
     twoSpeakers,
     facecam,

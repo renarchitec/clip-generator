@@ -25,6 +25,7 @@ const baseSettings: WorkspaceTemplateSettings = {
   transcriptSource: "live_chat_stt",
   hookBanner: true,
   hookTemplate: "editorial",
+  hookMotion: { entrance: "none", exit: "none" },
   normalizeAudio: true,
   watermarks: [{ watermarkId: "wm-1", x: 0.5, y: 0.2, scale: 0.2, opacity: 0.85 }],
   outroId: "outro-1",

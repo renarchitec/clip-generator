@@ -42,6 +42,14 @@ pub(crate) fn open(dir: &Path) -> anyhow::Result<Connection> {
         ("primary_source_json", "primary_source_json TEXT"),
         ("split_screen_json", "split_screen_json TEXT"),
         ("hook_template", "hook_template TEXT"),
+        (
+            "hook_motion_entrance",
+            "hook_motion_entrance TEXT NOT NULL DEFAULT 'none'",
+        ),
+        (
+            "hook_motion_exit",
+            "hook_motion_exit TEXT NOT NULL DEFAULT 'none'",
+        ),
         ("source_watermark_json", "source_watermark_json TEXT"),
         ("run_seq", "run_seq INTEGER NOT NULL DEFAULT 1"),
     ] {
@@ -85,6 +93,7 @@ pub(crate) fn job(row: &Row<'_>) -> rusqlite::Result<Value> {
         "splitScreen":json_field(row,"split_screen_json",Value::Null)?,
         "sourceWatermark":json_field(row,"source_watermark_json",Value::Null)?,
         "hookTemplate":row.get::<_,Option<String>>("hook_template")?,
+        "hookMotion":{"entrance":row.get::<_,String>("hook_motion_entrance")?,"exit":row.get::<_,String>("hook_motion_exit")?},
         "runSeq":row.get::<_,i64>("run_seq")?, "hookBanner":row.get::<_,bool>("hook_banner")?,
         "normalizeAudio":row.get::<_,bool>("normalize_audio")?, "error":row.get::<_,Option<String>>("error")?,
         "message":row.get::<_,Option<String>>("message")?, "createdAt":row.get::<_,String>("created_at")?,

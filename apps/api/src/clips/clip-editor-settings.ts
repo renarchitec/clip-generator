@@ -4,8 +4,8 @@ import { plainToInstance } from 'class-transformer';
 import { validateSync } from 'class-validator';
 import { z } from 'zod';
 import {
-  ASPECT_RATIOS, CAPTION_LANGUAGES, HOOK_TEMPLATES, REFRAME_MODES, TRANSCRIPT_SOURCES,
-  normalizeCaptionStyle, normalizeCustomHashtags,
+  ASPECT_RATIOS, CAPTION_LANGUAGES, HOOK_MOTION_PRESETS, HOOK_TEMPLATES, REFRAME_MODES, TRANSCRIPT_SOURCES,
+  normalizeCaptionStyle, normalizeCustomHashtags, normalizeHookMotion,
 } from '@clipper/shared';
 import type { ClipEditorSettings, SaveClipEditorRequest } from '@clipper/shared';
 import { CreateJobDto } from '../jobs/dto/create-job.dto';
@@ -26,6 +26,10 @@ const requestSchema = z.object({
     captions: z.boolean().optional(),
     hookBanner: z.boolean().optional(),
     hookTemplate: z.enum(HOOK_TEMPLATES).optional(),
+    hookMotion: z.object({
+      entrance: z.enum(HOOK_MOTION_PRESETS),
+      exit: z.enum(HOOK_MOTION_PRESETS),
+    }).strict().optional(),
     hookText: z.string().trim().refine((text) => Array.from(text).length <= 80 && !text.includes('\u0000'),
       'Hook must have at most 80 characters and contain no NUL.').nullable().optional(),
     normalizeAudio: z.boolean().optional(),
@@ -60,6 +64,7 @@ export function parseClipEditorRequest(input: unknown): SaveClipEditorRequest {
     settings: {
       ...rest,
       ...(rest.customHashtags !== undefined ? { customHashtags: normalizeCustomHashtags(rest.customHashtags) } : {}),
+      ...(rest.hookMotion !== undefined ? { hookMotion: normalizeHookMotion(rest.hookMotion) } : {}),
       ...(captionStyle !== undefined ? { captionStyle: normalizeCaptionStyle(captionStyle) } : {}),
       ...(sourceWatermark !== undefined ? { sourceWatermark: sourceWatermark as ClipEditorSettings['sourceWatermark'] } : {}),
       ...(splitScreen !== undefined ? { splitScreen: splitScreen as ClipEditorSettings['splitScreen'] } : {}),

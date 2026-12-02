@@ -1,6 +1,7 @@
 import type { AspectRatio, CaptionLanguage, MaxSourceSec, Reframe, TranscriptSource } from "./api.ts"
 import { DEFAULT_CAPTION_STYLE, normalizeCaptionStyle, type CaptionStyle } from "./caption-style.ts"
 import { parseHookTemplate, type HookTemplate } from "./hook-template.ts"
+import { parseHookMotion, type HookMotionPair } from "./hook-motion.ts"
 import { normalizeSourceWatermark, type SourceWatermarkConfig } from "./source-watermark.ts"
 import { defaultSplit, formatSplitProportions, resolveThreePanelFrames, type SplitScreenConfig } from "./split-screen.ts"
 import { clampWatermark, type WatermarkSettings } from "./watermark.ts"
@@ -28,6 +29,7 @@ export interface WorkspaceTemplateSettings {
   transcriptSource: TranscriptSource
   hookBanner: boolean
   hookTemplate: HookTemplate
+  hookMotion: HookMotionPair
   normalizeAudio: boolean
   watermarks: WatermarkSettings[]
   sourceWatermark?: SourceWatermarkConfig | null
@@ -121,6 +123,7 @@ export function canonicalizeTemplateSettings(settings: WorkspaceTemplateSettings
     transcriptSource: settings.transcriptSource ?? "youtube",
     hookBanner: Boolean(settings.hookBanner),
     hookTemplate: parseHookTemplate(settings.hookTemplate),
+    hookMotion: parseHookMotion(settings.hookMotion),
     normalizeAudio: Boolean(settings.normalizeAudio),
     watermarks: (settings.watermarks ?? []).map((wm) => clampWatermark(wm)),
     sourceWatermark: normalizeSourceWatermark(settings.sourceWatermark, { stripResolved: true }),

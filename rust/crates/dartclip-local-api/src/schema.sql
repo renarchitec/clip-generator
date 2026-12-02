@@ -9,6 +9,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   split_screen_json TEXT,
   source_watermark_json TEXT,
   hook_template TEXT,
+  hook_motion_entrance TEXT NOT NULL DEFAULT 'none',
+  hook_motion_exit TEXT NOT NULL DEFAULT 'none',
   run_seq INTEGER NOT NULL DEFAULT 1,
   status TEXT NOT NULL DEFAULT 'queued',
   stage TEXT,

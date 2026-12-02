@@ -14,6 +14,7 @@ import {
   MIN_SOURCE_SEC,
   normalizeCaptionStyle,
   normalizeCustomHashtags,
+  normalizeHookMotion,
   normalizeHookTemplate,
   normalizeSourceWatermark,
   REFRAME_MODES,
@@ -347,6 +348,7 @@ export function sanitizeTemplateSettings(raw: unknown): WorkspaceTemplateSetting
 
   const hookBanner = typeof obj.hookBanner === 'boolean' ? obj.hookBanner : true;
   const hookTemplate = normalizeHookTemplate(obj.hookTemplate);
+  const hookMotion = normalizeHookMotion(obj.hookMotion);
   const normalizeAudio = typeof obj.normalizeAudio === 'boolean' ? obj.normalizeAudio : true;
   const watermarks = sanitizeTemplateWatermarks(obj.watermarks);
   const sourceWatermark = normalizeSourceWatermark(obj.sourceWatermark, { stripResolved: true });
@@ -375,6 +377,7 @@ export function sanitizeTemplateSettings(raw: unknown): WorkspaceTemplateSetting
     transcriptSource,
     hookBanner,
     hookTemplate,
+    hookMotion,
     normalizeAudio,
     watermarks,
     sourceWatermark,

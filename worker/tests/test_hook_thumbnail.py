@@ -111,6 +111,19 @@ def test_hook_intro_command(has_audio):
     assert ("[1:a:0]" if has_audio else "[3:a:0]") in graph
 
 
+def test_hook_intro_motion_replaces_legacy_zoompan():
+    meta = {"width": 360, "height": 640, "fps": 30.0, "duration": 1.5, "has_audio": True}
+    legacy = hook._hook_intro_command("clip.mp4", "cover.png", "out.tmp", meta, 0.9, ("none", "none"))
+    moved = hook._hook_intro_command("clip.mp4", "cover.png", "out.tmp", meta, 0.9, ("fade", "zoom"))
+    legacy_graph = legacy[legacy.index("-filter_complex") + 1]
+    moved_graph = moved[moved.index("-filter_complex") + 1]
+    assert "zoompan=z='1.06-0.06*(1-pow(1-on/27,2))'" in legacy_graph
+    assert "1.06-0.06" not in moved_graph
+    assert "1+0.08*(0+max(0,(on/30.000-0.64)/0.26))" in moved_graph
+    assert "1-1*max(0,1-T/0.26)-0.18*max(0,(T-0.64)/0.26)" in moved_graph
+    assert "[iv][ia][cv][ca]concat=n=2:v=1:a=1[v][a]" in moved_graph
+
+
 def test_prepend_hook_intro_preserves_original_on_error(tmp_path, monkeypatch):
     clip = tmp_path / "clip.mp4"
     clip.write_bytes(b"original")
@@ -133,7 +146,7 @@ def test_prepend_hook_intro_preserves_original_on_error(tmp_path, monkeypatch):
 def test_hook_preview_is_retained_for_clip_thumbnail(tmp_path, monkeypatch):
     job = pipeline.JobData(
         job_id="job-hook-preview", url="https://youtube.com/watch?v=dummy",
-        mode="auto", hook_banner=True, hook_template="signal_glitch",
+        mode="auto", hook_banner=True, hook_motion=("fade", "zoom"), hook_template="signal_glitch",
     )
     moment = pipeline.llm.Moment(start=1, end=5, title="Hook", hook_text="Lihat ini")
     clip = tmp_path / "clip-01.mp4"
@@ -147,10 +160,12 @@ def test_hook_preview_is_retained_for_clip_thumbnail(tmp_path, monkeypatch):
         assert not preview.exists()
         Path(path).write_bytes(b"png")
 
-    def skip_intro(clip_path, image_path):
+    def skip_intro(clip_path, image_path, duration_sec=0.9, timeout=180, motion=("none", "none")):
         assert clip_path == str(clip)
         assert image_path == str(preview)
         assert preview.read_bytes() == b"png"
+        assert motion == ("fade", "zoom")
+        assert duration_sec == 0.9 and timeout
         return False
 
     monkeypatch.setattr(pipeline, "render_hook_thumbnail", render_preview)
@@ -210,3 +225,76 @@ def test_prepend_hook_intro_smoke(tmp_path, has_audio):
     assert (after["width"], after["height"]) == (360, 640)
     assert after["has_audio"] is True
     assert not (tmp_path / "clip.mp4.hook.tmp").exists()
+
+
+def _rgb(path):
+    with Image.open(path) as image:
+        return np.array(image.convert("RGB"))
+
+
+def _write_clip(path):
+    subprocess.run([
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "color=c=black:s=200x200:r=30:d=0.4",
+        "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+        "-shortest", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(path),
+    ], check=True, timeout=30)
+
+
+def _frame(video, index, dest):
+    subprocess.run([
+        "ffmpeg", "-y", "-v", "error", "-i", str(video),
+        "-vf", f"select=eq(n\\,{index})", "-frames:v", "1", str(dest),
+    ], check=True, timeout=30)
+    return _rgb(dest)
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="FFmpeg is required")
+def test_exported_intro_frames_follow_the_selected_pair(tmp_path):
+    """Sample the 0.9s intro near 0, 260, 450, 640 and 890ms."""
+    marks = (0, 8, 14, 19, 26)  # 0, 267, 467, 633, 867ms at 30fps
+
+    def render(name, image, motion):
+        clip = tmp_path / f"{name}.mp4"
+        cover = tmp_path / f"{name}.png"
+        image.save(cover)
+        _write_clip(clip)
+        assert hook.prepend_hook_intro(str(clip), str(cover), motion=motion, timeout=30)
+        return [_frame(clip, index, tmp_path / f"{name}-{index}.png") for index in marks]
+
+    red = Image.new("RGB", (200, 200), (255, 0, 0))
+    bordered = red.copy()
+    pixels = bordered.load()
+    for x in range(200):
+        for y in range(5):
+            pixels[x, y] = pixels[x, 199 - y] = pixels[y, x] = pixels[199 - y, x] = (0, 255, 0)
+
+    fade = render("fade", red, ("fade", "fade"))
+    zoom = render("zoom", bordered, ("zoom", "none"))
+    slide = render("slide", red, ("slide", "slide"))
+    still = render("none", bordered, ("none", "none"))
+    def red_of(frame):
+        return float(frame[100, 100, 0])
+
+    assert red_of(fade[0]) < 20
+    assert red_of(fade[1]) > 220
+    assert red_of(fade[2]) > 220
+    assert red_of(fade[3]) > 220
+    assert red_of(fade[4]) < 50
+
+    assert zoom[0][0, 0, 1] < 40
+    assert zoom[1][0, 0, 1] > 200
+    assert zoom[2][0, 0, 1] > 200
+    assert zoom[4][0, 0, 1] > 200
+    assert zoom[0][100, 100, 0] < 230  # 1.08 scale is also 82% opaque
+
+    assert slide[0][0, 100, 0] < 20
+    assert slide[0][40, 100, 0] > 180
+    assert slide[1][0, 100, 0] > 220
+    assert slide[3][-1, 100, 0] > 220
+    assert slide[4][-1, 100, 0] < 30
+    assert slide[4][0, 100, 0] > 180
+
+    # Legacy zoompan starts cropped (bottom border is interior red) and eases out to the green edge.
+    assert still[0][-1, 100, 0] > 200 and still[0][-1, 100, 1] < 40
+    assert still[4][-1, 100, 1] > 200

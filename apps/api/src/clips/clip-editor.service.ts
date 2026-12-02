@@ -11,7 +11,7 @@ import { extname } from 'node:path';
 import {
   ASPECT_RATIOS, CAPTION_LANGUAGES, DEFAULT_ASPECT, DEFAULT_CAPTION_LANGUAGE, DEFAULT_REFRAME,
   DEFAULT_TRANSCRIPT_SOURCE, REFRAME_MODES, TRANSCRIPT_SOURCES, normalizeCaptionStyle,
-  normalizeHookTemplate, normalizeSourceWatermark,
+  normalizeHookMotion, normalizeHookTemplate, normalizeSourceWatermark,
 } from '@clipper/shared';
 import type {
   ClipEditorActiveRendersResponse, ClipEditorRenderProgress, ClipEditorRenderStatus, ClipEditorResponse, ClipEditorSettings, ClipResult, JobData, JobResult, ManualRange,
@@ -381,7 +381,8 @@ export class ClipEditorService {
     const data: EditorJob = {
       jobId: renderId, url, primarySource, splitScreen, mode: 'manual',
       reframe: settings.reframe, captions: settings.captions, captionStyle: settings.captionStyle,
-      hookBanner: settings.hookBanner, hookTemplate: settings.hookTemplate, hookText: settings.hookText ?? '',
+      hookBanner: settings.hookBanner, hookTemplate: settings.hookTemplate,
+      hookMotion: normalizeHookMotion(settings.hookMotion), hookText: settings.hookText ?? '',
       normalizeAudio: settings.normalizeAudio,
       twoSpeakers: settings.twoSpeakers, facecam: settings.facecam, facecamLayout: settings.facecamLayout,
       aspectRatio: settings.aspectRatio, captionLanguage: settings.captionLanguage,
@@ -563,7 +564,16 @@ export class ClipEditorService {
 }
 
 function snapshot(clip: EditorClip): EditorSnapshot {
-  if (clip.editorSettings) return clip.editorSettings as unknown as EditorSnapshot;
+  if (clip.editorSettings) {
+    const persisted = clip.editorSettings as unknown as EditorSnapshot;
+    return {
+      ...persisted,
+      settings: {
+        ...persisted.settings,
+        hookMotion: normalizeHookMotion(persisted.settings?.hookMotion),
+      },
+    };
+  }
   const job = clip.job;
   const primarySource = publicSource(job.primarySource as unknown as PrimaryMediaSource | null);
   const ranges = Array.isArray(job.ranges) ? job.ranges as unknown as ManualRange[] : [];
@@ -577,6 +587,10 @@ function snapshot(clip: EditorClip): EditorSnapshot {
     settings: {
       start: clip.startSec, end: clip.endSec, reframe: known(REFRAME_MODES, job.reframe, DEFAULT_REFRAME),
       captions: job.captions, hookBanner: job.hookBanner, hookTemplate: normalizeHookTemplate(job.hookTemplate),
+      hookMotion: normalizeHookMotion({
+        entrance: job.hookMotionEntrance,
+        exit: job.hookMotionExit,
+      }),
       hookText: clip.hookText, normalizeAudio: job.normalizeAudio, twoSpeakers: job.twoSpeakers,
       facecam: job.facecam, facecamLayout: null, aspectRatio: known(ASPECT_RATIOS, job.aspectRatio, DEFAULT_ASPECT),
       captionLanguage: known(CAPTION_LANGUAGES, job.captionLanguage, DEFAULT_CAPTION_LANGUAGE),

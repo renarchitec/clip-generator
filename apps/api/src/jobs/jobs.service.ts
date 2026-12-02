@@ -33,6 +33,7 @@ import {
   DEFAULT_TRANSCRIPT_SOURCE,
   normalizeCaptionStyle,
   normalizeCustomHashtags,
+  normalizeHookMotion,
   normalizeSourceWatermark,
 } from '@clipper/shared';
 import { BriefHistoryService } from '../briefs/brief-history.service';
@@ -109,6 +110,7 @@ export class JobsService {
     const reframe = dto.reframe ?? DEFAULT_REFRAME;
     const captions = dto.captions ?? true;
     const hookBanner = Boolean(dto.hookBanner ?? false);
+    const hookMotion = normalizeHookMotion(dto.hookMotion);
     const normalizeAudio = dto.normalizeAudio ?? true;
     const captionStyle = captions ? normalizeCaptionStyle(dto.captionStyle) : null;
     const aspectRatio = dto.aspectRatio ?? DEFAULT_ASPECT;
@@ -153,7 +155,9 @@ export class JobsService {
         maxSourceSec,
         facecam,
         hookBanner,
-      hookTemplate: normalizeHookTemplate(dto.hookTemplate),
+        hookTemplate: normalizeHookTemplate(dto.hookTemplate),
+        hookMotionEntrance: hookMotion.entrance,
+        hookMotionExit: hookMotion.exit,
         normalizeAudio,
         captionLanguage,
         transcriptSource,
@@ -235,6 +239,7 @@ export class JobsService {
       outro,
       hookBanner,
       hookTemplate: normalizeHookTemplate(dto.hookTemplate),
+      hookMotion,
       normalizeAudio,
     };
 
@@ -428,6 +433,7 @@ export class JobsService {
     const captions = dto.captions ?? true;
     const hookBanner = Boolean(dto.hookBanner ?? false);
     const hookTemplate = normalizeHookTemplate(dto.hookTemplate);
+    const hookMotion = normalizeHookMotion(dto.hookMotion);
     const normalizeAudio = dto.normalizeAudio ?? true;
     const captionStyle = captions ? normalizeCaptionStyle(dto.captionStyle) : null;
     const aspectRatio = dto.aspectRatio ?? DEFAULT_ASPECT;
@@ -493,6 +499,8 @@ export class JobsService {
         facecam,
         hookBanner,
         hookTemplate,
+        hookMotionEntrance: hookMotion.entrance,
+        hookMotionExit: hookMotion.exit,
         normalizeAudio,
         captionLanguage,
         transcriptSource,
@@ -652,6 +660,7 @@ export class JobsService {
       outro,
       hookBanner,
       hookTemplate,
+      hookMotion,
       normalizeAudio,
       ...(clipFilePrefix ? { clipFilePrefix } : {}),
     };
@@ -710,6 +719,10 @@ export class JobsService {
     dto.captions = old.captions;
     dto.hookBanner = old.hookBanner;
     dto.hookTemplate = normalizeHookTemplate(old.hookTemplate);
+    dto.hookMotion = normalizeHookMotion({
+      entrance: old.hookMotionEntrance,
+      exit: old.hookMotionExit,
+    });
     dto.normalizeAudio = old.normalizeAudio;
     dto.twoSpeakers = old.twoSpeakers;
     dto.facecam = old.facecam;
@@ -834,7 +847,11 @@ function toSnapshot(job: JobWithClips | JobWithClipSummaries): JobSnapshot {
     reframe: job.reframe,
     captions: job.captions,
     hookBanner: job.hookBanner,
-      hookTemplate: normalizeHookTemplate(job.hookTemplate),
+    hookTemplate: normalizeHookTemplate(job.hookTemplate),
+    hookMotion: normalizeHookMotion({
+      entrance: job.hookMotionEntrance,
+      exit: job.hookMotionExit,
+    }),
     normalizeAudio: job.normalizeAudio,
     twoSpeakers: job.twoSpeakers,
     facecam: job.facecam,

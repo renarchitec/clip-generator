@@ -60,6 +60,75 @@ impl HookTemplate {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookMotionPreset {
+    #[default]
+    None,
+    Fade,
+    Zoom,
+    Slide,
+}
+
+impl HookMotionPreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Fade => "fade",
+            Self::Zoom => "zoom",
+            Self::Slide => "slide",
+        }
+    }
+
+    fn parse(value: &Value) -> Self {
+        match value
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "fade" => Self::Fade,
+            "zoom" => Self::Zoom,
+            "slide" => Self::Slide,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Entrance and exit presets for the 0.9s full-frame hook intro.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HookMotion {
+    pub entrance: HookMotionPreset,
+    pub exit: HookMotionPreset,
+}
+
+impl Default for HookMotion {
+    fn default() -> Self {
+        Self {
+            entrance: HookMotionPreset::None,
+            exit: HookMotionPreset::None,
+        }
+    }
+}
+
+impl HookMotion {
+    pub fn is_none(self) -> bool {
+        self.entrance == HookMotionPreset::None && self.exit == HookMotionPreset::None
+    }
+
+    pub fn from_value(value: &Value) -> Self {
+        let Some(obj) = value.as_object() else {
+            return Self::default();
+        };
+        Self {
+            entrance: HookMotionPreset::parse(obj.get("entrance").unwrap_or(&Value::Null)),
+            exit: HookMotionPreset::parse(obj.get("exit").unwrap_or(&Value::Null)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PrimaryMediaSource {
@@ -1193,6 +1262,7 @@ pub struct JobData {
     pub outro: Option<Outro>,
     pub hook_banner: bool,
     pub hook_template: HookTemplate,
+    pub hook_motion: HookMotion,
     /// Explicit manual hook text; an empty string suppresses title fallback.
     #[serde(rename = "hookText", skip_serializing_if = "Option::is_none")]
     pub hook_text_override: Option<String>,
@@ -1235,6 +1305,7 @@ impl Default for JobData {
             outro: None,
             hook_banner: false,
             hook_template: HookTemplate::default(),
+            hook_motion: HookMotion::default(),
             hook_text_override: None,
             facecam_layout: None,
             normalize_audio: true,
@@ -1373,6 +1444,7 @@ impl JobData {
             outro: Outro::from_value(&v["outro"]),
             hook_banner: boolean(get(&["hookBanner", "hook_banner"]), false),
             hook_template: HookTemplate::from_value(get(&["hookTemplate", "hook_template"])),
+            hook_motion: HookMotion::from_value(get(&["hookMotion", "hook_motion"])),
             hook_text_override,
             facecam_layout,
             normalize_audio: boolean(get(&["normalizeAudio", "normalize_audio"]), true),
@@ -1933,6 +2005,18 @@ mod transcript_source_tests {
         });
         let job = JobData::from_json(raw).unwrap();
         assert_eq!(job.hook_template, HookTemplate::NeonPulse);
+        assert!(job.hook_motion.is_none());
+        let moved = JobData::from_json(json!({
+            "jobId": "h1",
+            "url": "https://example.com",
+            "hookMotion": {"entrance": "ZOOM", "exit": "nope"}
+        }))
+        .unwrap();
+        assert_eq!(moved.hook_motion.entrance, HookMotionPreset::Zoom);
+        assert_eq!(moved.hook_motion.exit, HookMotionPreset::None);
+        let moved_wire = serde_json::to_value(&moved).unwrap();
+        assert_eq!(moved_wire["hookMotion"]["entrance"], "zoom");
+        assert_eq!(moved_wire["hookMotion"]["exit"], "none");
         let split = job.split_screen.as_ref().unwrap();
         assert!(split.clips[0].is_image());
         assert!(!split.clips[1].is_image());

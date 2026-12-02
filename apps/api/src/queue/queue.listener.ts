@@ -15,6 +15,7 @@ import type { ClipResult, JobData, JobProgress, JobResult, TranscriptSource } fr
 import {
   DEFAULT_TRANSCRIPT_SOURCE,
   normalizeCaptionStyle,
+  normalizeHookMotion,
   normalizeHookTemplate,
   normalizeSourceWatermark,
 } from '@clipper/shared';
@@ -499,6 +500,10 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
       captions: job.captions,
       hookBanner: job.hookBanner,
       hookTemplate: normalizeHookTemplate(job.hookTemplate),
+      hookMotion: normalizeHookMotion({
+        entrance: job.hookMotionEntrance,
+        exit: job.hookMotionExit,
+      }),
       normalizeAudio: job.normalizeAudio,
       twoSpeakers: job.twoSpeakers,
       facecam: job.facecam,

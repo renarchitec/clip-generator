@@ -52,6 +52,7 @@ function webBody(
     reframe: s.reframe,
     captions: s.captions,
     hookBanner: s.hookBanner,
+    hookMotion: s.hookMotion,
     normalizeAudio: s.normalizeAudio,
     twoSpeakers: s.twoSpeakers,
     facecam: s.facecam,

@@ -1,8 +1,8 @@
 use dartclip_core::{
     hook_thumbnail::{extract_cover_frame, prepend_hook_intro, render_hook_thumbnail},
     models::{
-        AspectRatio, CaptionStyle, EditorSourceRequest, JobData, Moment, ReframeMode, Watermark,
-        WatermarkChromaKey,
+        AspectRatio, CaptionStyle, EditorSourceRequest, HookMotion, JobData, Moment, ReframeMode,
+        Watermark, WatermarkChromaKey,
     },
     pipeline::{CancellationToken, Pipeline, PipelineConfig, RenderOptions},
     subtitles::parse_vtt,
@@ -10,12 +10,12 @@ use dartclip_core::{
 };
 use image::{Rgb, RgbImage, Rgba, RgbaImage};
 use serde_json::Value;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
 };
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 
 fn execute(cmd: &mut Command) -> Output {
     let out = cmd
@@ -545,9 +545,18 @@ async fn hook_thumbnail_and_zoom_intro_extend_video_with_valid_audio() {
         "missing white typography"
     );
     let before = probe_media(&t.ffprobe, &src).await.unwrap();
-    prepend_hook_intro(&t.ffmpeg, &t.ffprobe, &src, &thumb, 480, 270, &out)
-        .await
-        .unwrap();
+    prepend_hook_intro(
+        &t.ffmpeg,
+        &t.ffprobe,
+        &src,
+        &thumb,
+        480,
+        270,
+        &out,
+        HookMotion::default(),
+    )
+    .await
+    .unwrap();
     let after = probe_media(&t.ffprobe, &out).await.unwrap();
     assert_eq!((after.width, after.height), (480, 270));
     assert!(after.has_audio);
@@ -627,4 +636,3 @@ async fn broken_watermark_falls_back_and_silent_outro_concats() {
     assert!(after.has_audio);
     assert!((after.duration - before.duration - 0.6).abs() < 0.15);
 }
-

@@ -261,6 +261,10 @@ test('validates absolute trim, normalized crops, mode and asset reference shape'
   assert.equal(overlays.settings.captionStyle?.positionY, 0.72);
   assert.equal(overlays.settings.sourceWatermark?.x, 0.42);
   assert.deepEqual(overlays.settings.outro, { outroId: 'out-1' });
+  assert.deepEqual(parseClipEditorRequest({
+    ...request(),
+    settings: { ...request().settings, hookMotion: { entrance: 'fade', exit: 'slide' } },
+  }).settings.hookMotion, { entrance: 'fade', exit: 'slide' });
   for (const body of [
     { ...request(), mode: 'replace' },
     { ...request(), settings: { start: 22, end: 12 } },
@@ -270,6 +274,7 @@ test('validates absolute trim, normalized crops, mode and asset reference shape'
     { ...request(), settings: { ...request().settings, outro: { outroId: 'outro', filePath: 'fake' } } },
     { ...request(), settings: { ...request().settings, watermark: { watermarkId: 'wm', x: 0.5, y: 0.5, scale: 0.2, opacity: 1, filePath: 'fake' } } },
     { ...request(), settings: { ...request().settings, splitScreen: { enabled: true, ratio: '50:50', swap: false, primaryFit: 'cover', secondaryFit: 'cover', secondaryVolume: 0, matchMode: 'sequential', clips: [{ kind: 'upload', mediaId: 'm', filePath: 'fake' }] } } },
+    { ...request(), settings: { ...request().settings, hookMotion: { entrance: 'spin', exit: 'fade' } } },
   ]) assert.throws(() => parseClipEditorRequest(body), httpStatus(400));
 });
 

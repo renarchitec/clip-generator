@@ -16,6 +16,11 @@ def test_retention_job_fields_parse_and_round_trip(hook_key, audio_key, text_key
     base = {"jobId": "job", "url": "https://example.com/video"}
     defaults = job_data_from_dict(base)
     assert defaults.hook_banner is False and defaults.normalize_audio is True
+    assert defaults.hook_motion == ("none", "none")
+    assert defaults.to_dict()["hookMotion"] == {"entrance": "none", "exit": "none"}
+    moved = job_data_from_dict({**base, "hookMotion": {"entrance": "ZOOM", "exit": "nope"}})
+    assert moved.hook_motion == ("zoom", "none")
+    assert job_data_from_dict(moved.to_dict()) == moved
     job = job_data_from_dict({**base, hook_key: True, audio_key: False, "ranges": [
         {"start": 0, "end": 3, text_key: "  " + "a" * 85 + "  "},
         {"start": 4, "end": 7, text_key: "   "},

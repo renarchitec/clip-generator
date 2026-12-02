@@ -579,6 +579,8 @@ class JobData:
     # Source channel/URL watermark opsional.
     source_watermark: Optional[SourceWatermark] = None
     hook_banner: bool = False
+    # Entrance/exit presets for the 0.9s hook intro. Missing or unknown values are none.
+    hook_motion: tuple[str, str] = ("none", "none")
     normalize_audio: bool = True
     transcript_source: TranscriptSource = DEFAULT_TRANSCRIPT_SOURCE
     clip_file_prefix: str = ""
@@ -610,6 +612,7 @@ class JobData:
             "captions": self.captions,
             "twoSpeakers": self.two_speakers,
             "hookBanner": self.hook_banner,
+            "hookMotion": {"entrance": self.hook_motion[0], "exit": self.hook_motion[1]},
             "hookTemplate": self.hook_template,
             "normalizeAudio": self.normalize_audio,
             **({"clipFilePrefix": self.clip_file_prefix} if self.clip_file_prefix else {}),
@@ -625,6 +628,19 @@ class JobData:
             "params": self.params.to_dict(),
             "ranges": [item.to_dict() for item in self.ranges],
         }
+
+
+_HOOK_MOTION_PRESETS = ("none", "fade", "zoom", "slide")
+
+
+def _normalize_hook_motion(value: Any) -> tuple[str, str]:
+    def preset(raw: Any) -> str:
+        text = raw.strip().lower() if isinstance(raw, str) else ""
+        return text if text in _HOOK_MOTION_PRESETS else "none"
+
+    if isinstance(value, MappingABC):
+        return (preset(value.get("entrance")), preset(value.get("exit")))
+    return ("none", "none")
 
 
 def job_data_from_dict(data: Mapping[str, Any] | JobData) -> JobData:
@@ -739,6 +755,7 @@ def job_data_from_dict(data: Mapping[str, Any] | JobData) -> JobData:
         ),
         outro=Outro.from_dict(_first(data, "outro")),
         hook_banner=_to_bool(_first(data, "hookBanner", "hook_banner"), False),
+        hook_motion=_normalize_hook_motion(_first(data, "hookMotion", "hook_motion")),
         hook_template=_first(data, "hookTemplate", "hook_template", default="editorial"),
         normalize_audio=_to_bool(_first(data, "normalizeAudio", "normalize_audio"), True),
         manual_range_slots=slots,

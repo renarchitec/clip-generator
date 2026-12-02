@@ -210,6 +210,7 @@ const KEYS: &[&str] = &[
     "captions",
     "hookBanner",
     "hookTemplate",
+    "hookMotion",
     "normalizeAudio",
     "twoSpeakers",
     "facecam",
@@ -277,6 +278,9 @@ fn load(db: &Connection, id: &str) -> ApiResult<Context> {
     if settings["hookTemplate"].is_null() {
         settings["hookTemplate"] = json!("editorial")
     }
+    if !settings["hookMotion"].is_object() {
+        settings["hookMotion"] = json!({"entrance": "none", "exit": "none"});
+    }
     if job["watermarks"].as_array().is_some_and(|a| !a.is_empty()) {
         settings["watermark"] = job["watermarks"].clone()
     }
@@ -289,6 +293,9 @@ fn load(db: &Connection, id: &str) -> ApiResult<Context> {
         .optional()?
     {
         settings = serde_json::from_str(&saved).map_err(anyhow::Error::from)?
+    }
+    if !settings["hookMotion"].is_object() {
+        settings["hookMotion"] = json!({"entrance": "none", "exit": "none"});
     }
     public(&mut settings);
     Ok(Context {
@@ -593,6 +600,15 @@ async fn save(
                             | "signal_glitch"
                     )
                 ),
+                "hookMotion" => val.as_object().is_some_and(|motion| {
+                    let preset = |key: &str| {
+                        matches!(
+                            motion.get(key).and_then(Value::as_str),
+                            Some("none" | "fade" | "zoom" | "slide")
+                        )
+                    };
+                    motion.len() == 2 && preset("entrance") && preset("exit")
+                }),
                 "aspectRatio" => matches!(val.as_str(), Some("9:16" | "1:1" | "16:9")),
                 "transcriptSource" => {
                     matches!(val.as_str(), Some("youtube" | "auto" | "live_chat_stt"))

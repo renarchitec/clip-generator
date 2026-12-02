@@ -2,6 +2,7 @@ import type { AspectRatio, CaptionLanguage, MaxSourceSec, Reframe, TranscriptSou
 import type { CaptionStyle } from "@/lib/caption-style"
 
 import {parseHookTemplate} from "./hook-template.ts"
+import {parseHookMotion} from "./hook-motion.ts"
 import {normalizeSourceWatermark, type SourceWatermarkConfig} from "./source-watermark.ts"
 export type ReviewDraft = import("./api").SourceSettings & {
   url: string
@@ -9,6 +10,7 @@ export type ReviewDraft = import("./api").SourceSettings & {
   reframe: Reframe
   captions: boolean
   hookBanner?: boolean
+  hookMotion?: import("./hook-motion").HookMotionPair
   normalizeAudio?: boolean
   twoSpeakers?: boolean
   facecam?: boolean
@@ -50,6 +52,7 @@ export function loadReviewDraft(): ReviewDraft | null {
       ...d,
       ...(d.hookTemplate ? {hookTemplate:parseHookTemplate(d.hookTemplate)} : {}),
       ...(typeof d.hookBanner === "boolean" ? { hookBanner: d.hookBanner } : {}),
+      hookMotion: parseHookMotion(d.hookMotion),
       ...(typeof d.normalizeAudio === "boolean" ? { normalizeAudio: d.normalizeAudio } : {}),
       twoSpeakers: typeof d.twoSpeakers === "boolean" ? d.twoSpeakers : false,
       facecam: typeof d.facecam === "boolean" ? d.facecam : false,

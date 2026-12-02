@@ -726,6 +726,8 @@ async fn existing_local_database_migrates_transcript_source() {
         "  split_screen_json TEXT,\n",
         "  source_watermark_json TEXT,\n",
         "  hook_template TEXT,\n",
+        "  hook_motion_entrance TEXT NOT NULL DEFAULT 'none',\n",
+        "  hook_motion_exit TEXT NOT NULL DEFAULT 'none',\n",
         "  run_seq INTEGER NOT NULL DEFAULT 1,\n",
     ]
     .into_iter()
@@ -750,6 +752,10 @@ async fn existing_local_database_migrates_transcript_source() {
     assert_eq!(old["splitScreen"], Value::Null);
     assert_eq!(old["sourceWatermark"], Value::Null);
     assert_eq!(old["hookTemplate"], Value::Null);
+    assert_eq!(
+        old["hookMotion"],
+        json!({"entrance": "none", "exit": "none"})
+    );
     assert_eq!(old["runSeq"], 1);
     api.stop();
 }
@@ -761,7 +767,7 @@ async fn job_creation_sse_cancellation_retry_and_delete() {
     fake_tools(dir.path());
     let api = Server::new(&dir).await;
     let logo = upload_png(&api, "Logo", &png()).await;
-    let job = created(api.post("/jobs").json(&json!({"url":SOURCE,"mode":"auto","description":"Game highlights","clipCount":2,"targetDurationSec":30,"customHashtags":"#Goal #GOAL #Cup","watermark":{"watermarkId":logo["id"],"filePath":"ignored"}}))).await;
+    let job = created(api.post("/jobs").json(&json!({"url":SOURCE,"mode":"auto","description":"Game highlights","clipCount":2,"targetDurationSec":30,"customHashtags":"#Goal #GOAL #Cup","hookMotion":{"entrance":"fade","exit":"slide"},"watermark":{"watermarkId":logo["id"],"filePath":"ignored"}}))).await;
     let id = job["id"].as_str().unwrap();
     let path = format!("/jobs/{id}");
     assert_eq!(job["status"], "queued");
@@ -770,6 +776,10 @@ async fn job_creation_sse_cancellation_retry_and_delete() {
     assert_eq!(job["clips"], json!([]));
     assert_eq!(job["clipCount"], 2);
     assert_eq!(job["customHashtags"], json!(["Goal", "Cup"]));
+    assert_eq!(
+        job["hookMotion"],
+        json!({"entrance": "fade", "exit": "slide"})
+    );
     assert_eq!(job["watermark"]["watermarkId"], logo["id"]);
     assert_eq!(
         job["watermark"]["filePath"],
@@ -801,6 +811,7 @@ async fn job_creation_sse_cancellation_retry_and_delete() {
     let retry = created(api.post(&format!("{path}/retry"))).await;
     assert_ne!(retry["id"], id);
     assert_eq!(retry["description"], job["description"]);
+    assert_eq!(retry["hookMotion"], job["hookMotion"]);
     assert_eq!(retry["watermark"], job["watermark"]);
     response(
         api.delete(&format!("/jobs/{}", retry["id"].as_str().unwrap())),
