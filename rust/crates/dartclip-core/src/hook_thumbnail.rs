@@ -1545,34 +1545,34 @@ pub(crate) fn intro_video_filter(
     let last = (frames.max(1) - 1) as f64 / fps;
     let exit_start = (last - HOOK_EXIT_SEC).max(HOOK_ENTRANCE_SEC);
     let exit_len = (last - exit_start).max(1. / fps);
-    // Cubic ease-out on the way in, cubic ease-in on the way out; no overshoot.
-    let enter = format!("pow(1-clip(T/{HOOK_ENTRANCE_SEC:.2},0,1),3)");
-    let leave = format!("pow(clip((T-{exit_start:.4})/{exit_len:.4},0,1),3)");
-    let side = |preset: HookMotionPreset, amount: &str| {
-        if preset == HookMotionPreset::None {
-            "0".to_owned()
-        } else {
-            amount.to_owned()
-        }
-    };
-    let only = |want: HookMotionPreset, preset: HookMotionPreset, amount: &str| {
+    // Progress away from rest. Fade: cubic ease-out in / ease-in out on opacity.
+    // Zoom and slide: smoothstep on scale/offset at full opacity; no overshoot.
+    let enter_p = format!("(1-clip(T/{HOOK_ENTRANCE_SEC:.2},0,1))");
+    let leave_p = format!("clip((T-{exit_start:.4})/{exit_len:.4},0,1)");
+    let cubic = |p: &str| format!("pow({p},3)");
+    let smooth = |p: &str| format!("({p}*{p}*(3-2*{p}))");
+    let only = |want: HookMotionPreset, preset: HookMotionPreset, amount: String| {
         if preset == want {
-            amount.to_owned()
+            amount
         } else {
             "0".to_owned()
         }
     };
     let (e, x) = (motion.entrance, motion.exit);
-    let opacity = format!("(1-{}-{})", side(e, &enter), side(x, &leave));
+    let opacity = format!(
+        "(1-{}-{})",
+        only(HookMotionPreset::Fade, e, cubic(&enter_p)),
+        only(HookMotionPreset::Fade, x, cubic(&leave_p))
+    );
     let scale = format!(
         "(1-{HOOK_ZOOM_TRAVEL}*({}+{}))",
-        only(HookMotionPreset::Zoom, e, &enter),
-        only(HookMotionPreset::Zoom, x, &leave)
+        only(HookMotionPreset::Zoom, e, smooth(&enter_p)),
+        only(HookMotionPreset::Zoom, x, smooth(&leave_p))
     );
     let dy = format!(
         "H*{HOOK_SLIDE_TRAVEL}*({}-{})",
-        only(HookMotionPreset::Slide, e, &enter),
-        only(HookMotionPreset::Slide, x, &leave)
+        only(HookMotionPreset::Slide, e, smooth(&enter_p)),
+        only(HookMotionPreset::Slide, x, smooth(&leave_p))
     );
     let sx = format!("W/2+(X-W/2)/{scale}");
     let sy = format!("H/2+(Y-H/2)/{scale}-{dy}");
@@ -1695,10 +1695,26 @@ mod tests {
         assert!(background.contains("zoompan=z=1:x=0:y=0:d=27"));
         assert!(!background.contains("geq"));
         assert!(text.starts_with("[3:v]"));
-        assert!(text.contains("pow(1-clip(T/0.26,0,1),3)"));
-        assert!(text.contains("pow(clip((T-0.6067)/0.2600,0,1),3)"));
-        assert!(text.contains("(1-0.12*(0+pow(clip("));
-        assert!(text.contains("H*0.06*(pow(1-clip(T/0.26,0,1),3)-0)"));
+        let enter = "(1-clip(T/0.26,0,1))";
+        let leave = "clip((T-0.6067)/0.2600,0,1)";
+        // Slide and zoom lock opacity at 1; only fade touches alpha.
+        assert!(text.contains("*(1-0-0)"));
+        assert!(!text.contains("pow("));
+        assert!(text.contains(&format!("(1-0.12*(0+({leave}*{leave}*(3-2*{leave}))))")));
+        assert!(text.contains(&format!("H*0.06*(({enter}*{enter}*(3-2*{enter}))-0)")));
+        let fade = intro_video_filter(
+            360,
+            640,
+            30.0,
+            27,
+            HookMotion {
+                entrance: HookMotionPreset::Fade,
+                exit: HookMotionPreset::None,
+            },
+            Some(3),
+        );
+        assert!(fade.contains(&format!("(1-pow({enter},3)-0)")));
+        assert!(fade.contains("(1-0.12*(0+0))") && fade.contains("H*0.06*(0-0)"));
         assert!(filter.ends_with("format=yuv420p,setpts=PTS-STARTPTS[iv]"));
     }
     #[test]

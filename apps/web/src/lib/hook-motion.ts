@@ -45,14 +45,18 @@ export function resolveHookMotion(pair: HookMotionPair, ms: number): HookTextMot
   const preset = entering ? pair.entrance : pair.exit
   if (preset === "none") return undefined
 
-  // Cubic ease-out in, cubic ease-in out: fast start, soft landing, no overshoot.
-  const amount = entering
-    ? Math.pow(1 - Math.min(1, time / ENTRANCE_MS), 3)
-    : Math.pow(Math.max(0, 1 - (HOOK_PREVIEW_MS - time) / EXIT_MS), 3)
+  // Progress away from rest: 1 at the edge of the window, 0 while settled.
+  const p = entering
+    ? 1 - Math.min(1, time / ENTRANCE_MS)
+    : Math.max(0, 1 - (HOOK_PREVIEW_MS - time) / EXIT_MS)
+  // Fade: cubic ease-out in / ease-in out. Zoom and slide: smoothstep, so the
+  // travel stays visible at full opacity and lands softly with no overshoot.
+  const faded = Math.pow(p, 3)
+  const moved = p * p * (3 - 2 * p)
 
   return {
-    opacity: 1 - amount,
-    scale: preset === "zoom" ? 1 - ZOOM_TRAVEL * amount : 1,
-    offsetY: preset === "slide" ? SLIDE_TRAVEL * amount * (entering ? 1 : -1) : 0,
+    opacity: preset === "fade" ? 1 - faded : 1,
+    scale: preset === "zoom" ? 1 - ZOOM_TRAVEL * moved : 1,
+    offsetY: preset === "slide" ? SLIDE_TRAVEL * moved * (entering ? 1 : -1) : 0,
   }
 }
