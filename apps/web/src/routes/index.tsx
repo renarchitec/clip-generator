@@ -1721,6 +1721,7 @@ function Dashboard() {
                   onSourceWatermarkChange={setSourceWatermark}
                   background={
                     <WorkspaceLayoutPreview
+                      sourceVideoUrl={videoSrc || undefined}
                       layout={workspaceLayout}
                       splitScreen={splitScreen}
                       targetDurationSec={formValues.duration}

@@ -71,6 +71,7 @@ export type WorkspaceLayoutChoice =
   | { kind: "aspect"; aspectRatio: WorkspaceAspectRatio }
 
 type Props = {
+  sourceVideoUrl?: string
   layout: WorkspaceLayoutSpec
   splitScreen: SplitScreenConfig
   targetDurationSec?: number
@@ -583,6 +584,7 @@ function ModeSwitcherChip({
 }
 
 export function WorkspaceLayoutPreview({
+  sourceVideoUrl,
   layout,
   splitScreen,
   targetDurationSec = 45,
@@ -847,9 +849,21 @@ export function WorkspaceLayoutPreview({
           {renderImageSlot("top", topImage, st.topImage, topPct, topFit, frames.top)}
           <div
             style={{ height: `${middlePct}%` }}
-            className="relative flex w-full flex-col items-center justify-start overflow-hidden bg-[linear-gradient(160deg,#27272a_0%,#141418_100%)] px-3 pt-3.5 text-center"
+            className="relative flex w-full shrink-0 flex-col items-center justify-start overflow-hidden bg-[linear-gradient(160deg,#27272a_0%,#141418_100%)] px-3 pt-3.5 text-center"
           >
-            {centerFit === "contain_blur" && (
+            {sourceVideoUrl && (
+              <video
+                key={sourceVideoUrl}
+                src={sourceVideoUrl}
+                muted
+                playsInline
+                controls
+                preload="metadata"
+                aria-label={st.mainVideo}
+                className={`absolute inset-0 size-full ${centerFit === "contain_blur" ? "object-contain" : "object-cover"}`}
+              />
+            )}
+            {!sourceVideoUrl && centerFit === "contain_blur" && (
               <div
                 aria-hidden="true"
                 className="pointer-events-none absolute inset-x-3 top-1/2 h-[54%] -translate-y-1/2 rounded-[4px] border border-white/15 bg-white/[0.06]"
