@@ -196,7 +196,7 @@ fn free_crop_filter(crop: FreeCrop, w: u32, h: u32) -> String {
         scale,
     } = crop;
     format!(
-        "crop=w='max(1,min(iw,ih*{ratio}/sar)/{scale})':h='max(1,min(ih,iw*sar/{ratio})/{scale})':x='clip({center_x}*iw-ow/2,0,iw-ow)':y='clip({center_y}*ih-oh/2,0,ih-oh)':exact=1,scale={w}:{h},setsar=1"
+        "crop=w='max(hsub,min(iw,ih*{ratio}/sar)/{scale})':h='max(vsub,min(ih,iw*sar/{ratio})/{scale})':x='clip({center_x}*iw-ow/2,0,iw-ow)':y='clip({center_y}*ih-oh/2,0,ih-oh)',scale={w}:{h},setsar=1"
     )
 }
 pub fn black_bars(w: u32, h: u32) -> String {

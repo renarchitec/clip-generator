@@ -1971,6 +1971,15 @@ mod tests {
             assert_eq!(job.reframe, mode);
             assert_eq!(serde_json::to_value(job).unwrap()["reframe"], value);
         }
+        raw["reframe"] = json!("free_crop");
+        raw["freeCrop"] = json!({"centerX": 0.8, "centerY": 0.2, "scale": 3});
+        let job = JobData::from_json(raw.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(job).unwrap()["freeCrop"],
+            raw["freeCrop"]
+        );
+        raw["freeCrop"] = json!({"centerX": 0.8, "scale": 3});
+        assert_eq!(JobData::from_json(raw).unwrap().free_crop, None);
     }
     #[test]
     fn caption_preset_is_recomputed() {

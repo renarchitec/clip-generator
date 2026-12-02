@@ -416,6 +416,7 @@ function Dashboard() {
     setKnownLiveSource(job.liveStreamId ? { url: job.url, id: job.liveStreamId } : null)
     setMode(job.mode === "manual" ? "manual" : "auto")
     setReframe(job.reframe)
+    if (job.reframe === "free_crop") setStageView("layout")
     form.setFieldValue("freeCrop", normalizeFreeCrop(job.freeCrop))
     setAspectRatio(job.aspectRatio ?? "9:16")
     const sourceLimit = job.maxSourceSec ?? null
@@ -745,6 +746,7 @@ function Dashboard() {
     form.setFieldValue("customMinutes", resolved.customMinutes)
     setAspectRatio(next.aspectRatio)
     setReframe(next.reframe)
+    if (next.reframe === "free_crop") setStageView("layout")
     form.setFieldValue("freeCrop", normalizeFreeCrop(next.freeCrop))
     setTwoSpeakers(next.twoSpeakers)
     setFacecam(next.facecam)
@@ -1344,6 +1346,15 @@ function Dashboard() {
   const workspaceLayoutLabel = useWorkspaceLayoutLabel(workspaceLayout)
   const frameUnavailable = momentDetectionUnavailable && (!freeCropLiveId || !!liveSourceBlock)
   const cropEditing = workspaceLayout.kind === "free_crop" && stageView === "layout"
+  const requestedCropSource = useRef<string | null>(null)
+  useEffect(() => {
+    if (!cropEditing || videoSrc || frameUnavailable || framePreview.running || cropSourcePreview.running ||
+      debouncedSourceUrl !== rawSourceUrl || !cropSourcePreview.hasUrl) return
+    const key = JSON.stringify([rawSourceUrl, freeCropLiveId])
+    if (requestedCropSource.current === key) return
+    requestedCropSource.current = key
+    if (!cropSourcePreview.video) cropSourcePreview.render()
+  }, [cropEditing, videoSrc, frameUnavailable, framePreview.running, cropSourcePreview, debouncedSourceUrl, rawSourceUrl, freeCropLiveId])
   const reframeDisabled = twoSpeakers || facecam || splitScreen.enabled
   const freeCropOption = { value: "free_crop", label: t.freeCrop, hint: t.freeCropHint }
   const reframeOptions = aspectRatio === "16:9"

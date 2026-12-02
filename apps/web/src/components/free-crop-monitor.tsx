@@ -68,7 +68,7 @@ function FreeCropMonitor({ src, aspectRatio, crop, onChange, onError, sourceActi
       <div className="flex min-h-0 flex-1 items-center justify-center bg-black [container-type:size]">
         <div
           ref={planeRef}
-          className="relative overflow-hidden"
+          className="relative"
           style={{ aspectRatio: sourceRatio || 16 / 9, width: `min(100cqw, ${(sourceRatio || 16 / 9) * 100}cqh)` }}
         >
           <video
@@ -92,7 +92,9 @@ function FreeCropMonitor({ src, aspectRatio, crop, onChange, onError, sourceActi
           />
           {sourceRatio > 0 && (
             <>
-              <div aria-hidden="true" style={cropStyle} className="pointer-events-none absolute border-2 border-white shadow-[0_0_0_200vmax_rgb(0_0_0/0.6),inset_0_0_0_1px_rgb(0_0_0/0.7)]" />
+              <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
+                <div style={cropStyle} className="absolute border-2 border-white shadow-[0_0_0_200vmax_rgb(0_0_0/0.6),inset_0_0_0_1px_rgb(0_0_0/0.7)]" />
+              </div>
               {onChange && (
                 <>
                   <Button
@@ -119,7 +121,7 @@ function FreeCropMonitor({ src, aspectRatio, crop, onChange, onError, sourceActi
                     tabIndex={-1}
                     aria-label={t.freeCropZoom}
                     style={{ left: `${100 * (rect.centerX + rect.width / 2)}%`, top: `${100 * (rect.centerY + rect.height / 2)}%` }}
-                    className="absolute size-7 -translate-x-1/2 -translate-y-1/2 touch-none cursor-nwse-resize rounded-none bg-transparent p-0 hover:bg-transparent"
+                    className="absolute size-7 -translate-x-1/2 -translate-y-1/2 touch-none cursor-nwse-resize rounded-none bg-transparent p-0 hover:bg-transparent pointer-coarse:size-11"
                     onPointerDown={pointerDown}
                     onPointerMove={(event) => pointerMove(event, true)}
                     onLostPointerCapture={() => { drag.current = null }}
@@ -145,7 +147,7 @@ function FreeCropMonitor({ src, aspectRatio, crop, onChange, onError, sourceActi
               disabled={!sourceRatio}
               aria-labelledby="free-crop-zoom-label"
               onValueChange={([scale]) => update({ ...rect, scale })}
-              className="min-h-11 min-w-16 flex-1 [&_[data-slot=slider-thumb]]:size-5"
+              className="min-h-11 min-w-16 flex-1 [&_[data-slot=slider-thumb]]:size-5 [&_[data-slot=slider-track]]:bg-muted-foreground/40"
             />
             <span className="w-10 text-end font-mono text-xs tabular-nums">{rect.scale.toFixed(1)}×</span>
             <Button type="button" size="icon" variant="ghost" aria-label={t.freeCropReset} title={t.freeCropReset} onClick={() => onChange(DEFAULT_FREE_CROP)} className="size-11">
@@ -163,6 +165,11 @@ export function FreeCropSource({
   src, preview, blocked, busy, aspectRatio, crop, onChange,
 }: Omit<Props, "src" | "onError" | "sourceAction"> & { src?: string; preview: FramePreviewState; blocked?: boolean; busy?: boolean }) {
   const t = useT()
+  const error = preview.errorKind && (
+    <p role="alert" className="text-sm text-destructive">
+      {preview.errorKind === "busy" ? t.frameBusy : t.freeCropSourceError}
+    </p>
+  )
   const video = preview.video
   const url = src || video?.url
   if (url) {
@@ -171,11 +178,14 @@ export function FreeCropSource({
     return (
       <FreeCropMonitor key={url} src={url} aspectRatio={aspectRatio} crop={crop} onChange={onChange}
         onError={() => { if (video) preview.markImageBroken(video.id) }}
-        sourceAction={loadAnotherTime && (
-          <Button type="button" size="sm" variant="outline" disabled={blocked || busy || preview.running} onClick={preview.render}>
-            {preview.running ? t.freeCropLoading : t.freeCropLoadAt.replace("{time}", formatFrameTime(nextTime))}
-          </Button>
-        )}
+        sourceAction={<>
+          {loadAnotherTime && (
+            <Button type="button" size="sm" variant="outline" disabled={blocked || busy || preview.running} onClick={preview.render}>
+              {preview.running ? t.freeCropLoading : t.freeCropLoadAt.replace("{time}", formatFrameTime(nextTime))}
+            </Button>
+          )}
+          {error}
+        </>}
       />
     )
   }
@@ -188,11 +198,7 @@ export function FreeCropSource({
           <Button type="button" variant="outline" disabled={preview.running || busy} onClick={preview.render}>
             {preview.running ? t.freeCropLoading : t.freeCropLoadSource}
           </Button>
-          {preview.errorKind && (
-            <p role="alert" className="text-sm text-destructive">
-              {preview.errorKind === "busy" ? t.frameBusy : t.freeCropSourceError}
-            </p>
-          )}
+          {error}
         </>
       )}
     </div>
