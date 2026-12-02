@@ -1,5 +1,9 @@
 # DartClip
 
+## Lisensi
+
+Kode DartClip dilisensikan dengan [MIT License](LICENSE). Copyright (c) 2026 Rizky Alfiansyah (renarchitec). Dependency dan alat pihak ketiga tetap mengikuti lisensinya masing-masing.
+
 Buat klip vertikal bersubtitel dari video panjang. Pilih instalasi desktop untuk memproses video di komputer sendiri, atau self-host untuk mengakses DartClip lewat browser. Panduan berikut memakai tag [`desktop-v0.1.0`](https://github.com/renarchitec/clip-generator/tree/desktop-v0.1.0), bukan branch `main`.
 
 ## Instalasi dengan bantuan AI
