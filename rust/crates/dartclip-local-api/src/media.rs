@@ -125,7 +125,7 @@ async fn list(
     let page = requested_page.min(total_pages);
     let offset = (page - 1) * limit;
 
-    let mut items: Vec<Value> = if total == 0 {
+    let items: Vec<Value> = if total == 0 {
         Vec::new()
     } else {
         match &search {
@@ -149,7 +149,6 @@ async fn list(
             }
         }
     };
-    db::attach_publication_summaries(&db, &mut items)?;
 
     Ok(Json(json!({
         "items": items,
@@ -172,10 +171,9 @@ async fn recent(
         .clamp(1, 24);
     let db = state.db();
     let mut stmt = db.prepare("SELECT c.*, j.url AS job_url,j.aspect_ratio FROM clips c JOIN jobs j ON j.id=c.job_id WHERE j.status='done' ORDER BY c.created_at DESC,c.rowid DESC LIMIT ?")?;
-    let mut rows = stmt
+    let rows = stmt
         .query_map([limit], map_list_clip)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    db::attach_publication_summaries(&db, &mut rows)?;
+        .collect::<rusqlite::Result<_>>()?;
     Ok(Json(rows))
 }
 

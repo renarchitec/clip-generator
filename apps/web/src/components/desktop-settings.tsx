@@ -6,6 +6,7 @@ import {
   Cpu,
   Download,
   FolderOpen,
+  Globe,
   KeyRound,
   LoaderCircle,
   Mic,
@@ -31,12 +32,18 @@ import {
   desktopToolsQuery,
   desktopUpdateInstallKey,
   desktopUpdateQuery,
+  cachePublishApiBase,
+  cachedPublishApiBase,
+  clearPublishSession,
   getDesktopAppVersion,
   getDesktopSettings,
+  getPublishSession,
   hasDesktopToolDownload,
   installDesktopUpdate,
+  normalizePublishApiBase,
   openDesktopFolder,
   saveDesktopSettings,
+  setPublishSession,
   testDesktopLlm,
   trackDesktopToolDownload,
   type DesktopLlmTestResult,
@@ -66,6 +73,194 @@ type FormValues = {
   videoEncoder: DesktopVideoEncoder
 }
 
+function PublishApiCard({ savedUrl, onSaved }: { savedUrl: string; onSaved: (next: DesktopSettingsView) => void }) {
+  const t = useT()
+  const [accountEmail, setAccountEmail] = useState<string | null>(null)
+  const [busy, setBusy] = useState<"save" | "in" | "out" | null>(null)
+  const form = useForm({
+    defaultValues: { url: savedUrl, email: "", password: "" },
+    onSubmit: async ({ value }) => {
+      setBusy("save")
+      try {
+        const next = await persistPublishUrl(value.url, savedUrl)
+        onSaved(next)
+        toast.success(t.desktop.savedToast)
+      } catch {
+        toast.error(t.desktop.saveFailedToast)
+      } finally {
+        setBusy(null)
+      }
+    },
+  })
+
+  useEffect(() => {
+    form.setFieldValue("url", savedUrl)
+  }, [savedUrl, form])
+
+  useEffect(() => {
+    const base = normalizePublishApiBase(savedUrl)
+    const token = getPublishSession()
+    if (!base || !token) {
+      setAccountEmail(null)
+      return
+    }
+    const controller = new AbortController()
+    void fetch(`${base}/api/auth/me`, {
+      headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+      signal: controller.signal,
+    }).then(async (response) => {
+      if (!response.ok) {
+        clearPublishSession()
+        setAccountEmail(null)
+        return
+      }
+      const body = await response.json() as { user?: { email?: string } }
+      setAccountEmail(body.user?.email ?? null)
+    }).catch(() => undefined)
+    return () => controller.abort()
+  }, [savedUrl])
+
+  async function signIn() {
+    setBusy("in")
+    try {
+      const next = await persistPublishUrl(form.getFieldValue("url"), savedUrl)
+      const base = normalizePublishApiBase(next.publishApiBaseUrl || "")
+      if (!base) throw new Error(t.desktop.publishSignInFailed)
+      onSaved(next)
+      const response = await fetch(`${base}/api/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json", "x-dartclip-desktop": "1" },
+        body: JSON.stringify({ email: form.getFieldValue("email").trim(), password: form.getFieldValue("password") }),
+      })
+      const body = await response.json().catch(() => null) as { sessionToken?: string; message?: string | string[]; user?: { email?: string } } | null
+      if (!response.ok || !body?.sessionToken) {
+        const message = Array.isArray(body?.message) ? body.message.join(". ") : body?.message
+        throw new Error(message || t.desktop.publishSignInFailed)
+      }
+      setPublishSession(body.sessionToken)
+      const signedIn = body.user?.email ?? form.getFieldValue("email").trim()
+      setAccountEmail(signedIn)
+      form.setFieldValue("password", "")
+      toast.success(t.desktop.publishSignedIn(signedIn))
+    } catch (error) {
+      toast.error(error instanceof Error && error.message ? error.message : t.desktop.publishSignInFailed)
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function signOut() {
+    setBusy("out")
+    const base = cachedPublishApiBase()
+    const token = getPublishSession()
+    clearPublishSession()
+    setAccountEmail(null)
+    if (base && token) {
+      await fetch(`${base}/api/auth/logout`, { method: "POST", headers: { authorization: `Bearer ${token}` } }).catch(() => undefined)
+    }
+    setBusy(null)
+  }
+
+  return (
+    <div className="rounded-xl border border-border bg-card p-4 sm:p-5">
+      <div className="mb-4 flex items-center gap-2">
+        <Globe aria-hidden="true" className="size-4 text-accent" />
+        <h4 className="text-sm font-semibold">{t.desktop.publishHeading}</h4>
+      </div>
+      <p className="mb-4 text-sm text-muted-foreground">{t.desktop.publishIntro}</p>
+      <form
+        noValidate
+        onSubmit={(event) => {
+          event.preventDefault()
+          void form.handleSubmit()
+        }}
+        className="space-y-4"
+      >
+        <form.Field name="url">
+          {(field) => (
+            <Field>
+              <FieldLabel htmlFor="desktop-publish-api">{t.desktop.publishApiUrl}</FieldLabel>
+              <Input
+                id="desktop-publish-api"
+                type="url"
+                inputMode="url"
+                autoComplete="url"
+                spellCheck={false}
+                className="h-10 font-mono text-xs"
+                placeholder="https://clipper.rencraft.site"
+                value={field.state.value}
+                onChange={(event) => field.handleChange(event.target.value)}
+                onBlur={field.handleBlur}
+              />
+              <FieldDescription>{t.desktop.publishApiHint}</FieldDescription>
+            </Field>
+          )}
+        </form.Field>
+        <Button type="submit" disabled={busy !== null} className="min-h-10">
+          {busy === "save" ? t.desktop.publishSaving : t.desktop.publishSave}
+        </Button>
+        {accountEmail ? (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-sm">{t.desktop.publishSignedIn(accountEmail)}</p>
+            <Button type="button" variant="outline" className="min-h-10" disabled={busy !== null} onClick={() => void signOut()}>
+              {t.desktop.publishSignOut}
+            </Button>
+          </div>
+        ) : (
+          <FieldGroup className="gap-4">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <form.Field name="email">
+                {(field) => (
+                  <Field>
+                    <FieldLabel htmlFor="desktop-publish-email">{t.email}</FieldLabel>
+                    <Input
+                      id="desktop-publish-email"
+                      type="email"
+                      autoComplete="username"
+                      className="h-10"
+                      value={field.state.value}
+                      onChange={(event) => field.handleChange(event.target.value)}
+                      onBlur={field.handleBlur}
+                    />
+                  </Field>
+                )}
+              </form.Field>
+              <form.Field name="password">
+                {(field) => (
+                  <Field>
+                    <FieldLabel htmlFor="desktop-publish-password">{t.password}</FieldLabel>
+                    <Input
+                      id="desktop-publish-password"
+                      type="password"
+                      autoComplete="current-password"
+                      className="h-10"
+                      value={field.state.value}
+                      onChange={(event) => field.handleChange(event.target.value)}
+                      onBlur={field.handleBlur}
+                    />
+                  </Field>
+                )}
+              </form.Field>
+            </div>
+            <Button type="button" variant="outline" className="min-h-10 w-full sm:w-auto" disabled={busy !== null} onClick={() => void signIn()}>
+              {busy === "in" ? t.desktop.publishSigningIn : t.desktop.publishSignIn}
+            </Button>
+          </FieldGroup>
+        )}
+      </form>
+    </div>
+  )
+}
+
+async function persistPublishUrl(url: string, previousUrl: string): Promise<DesktopSettingsView> {
+  const previous = normalizePublishApiBase(previousUrl)
+  const next = await saveDesktopSettings({ publishApiBaseUrl: url.trim() })
+  const saved = normalizePublishApiBase(next.publishApiBaseUrl || "")
+  if (previous && previous !== saved) clearPublishSession()
+  cachePublishApiBase(saved)
+  return next
+}
+
 export function DesktopSettings() {
   const t = useT()
   const runtime = useRuntime()
@@ -89,6 +284,8 @@ export function DesktopSettings() {
     mutationFn: saveDesktopSettings,
     onSuccess: (next) => {
       client.setQueryData<DesktopSettingsView>(desktopSettingsKey, next)
+      cachePublishApiBase(next.publishApiBaseUrl || "")
+      void client.invalidateQueries({ queryKey: ["system", "runtime"] })
       setClearFlags({ nineRouter: false, gemini: false, openai: false, stt: false })
       setTestResult(null)
       void client.invalidateQueries({ queryKey: ["system", "llm-status"] })
@@ -181,6 +378,7 @@ export function DesktopSettings() {
     form.setFieldValue("sttModel", data.sttModel || defaultSttModel)
     form.setFieldValue("sttApiKey", "")
     form.setFieldValue("videoEncoder", data.videoEncoder || "libx264")
+    cachePublishApiBase(data.publishApiBaseUrl || "")
   }, [settingsQuery.data, form])
 
   const saved = settingsQuery.data
@@ -219,6 +417,15 @@ export function DesktopSettings() {
           </AlertDescription>
         </Alert>
       ) : (
+        <div className="space-y-6">
+        <PublishApiCard
+          savedUrl={saved?.publishApiBaseUrl ?? ""}
+          onSaved={(next) => {
+            client.setQueryData<DesktopSettingsView>(desktopSettingsKey, next)
+            void client.invalidateQueries({ queryKey: ["system", "runtime"] })
+            void client.invalidateQueries({ queryKey: ["social"] })
+          }}
+        />
         <form
           noValidate
           onSubmit={(event) => {
@@ -641,6 +848,7 @@ export function DesktopSettings() {
             </Button>
           </div>
         </form>
+        </div>
       )}
       <DesktopTools />
       <DesktopUpdates />

@@ -170,7 +170,7 @@ export class AuthService {
     res.append('Set-Cookie', `first_clip_signup=${encodeURIComponent(account)}; Path=/; SameSite=Lax; Max-Age=86400${process.env.NODE_ENV === 'production' ? '; Secure' : ''}`);
   }
 
-  async login(dto: LoginDto, res: Response) {
+  async login(dto: LoginDto, res: Response, returnToken = false) {
     const email = dto.email.trim().toLowerCase();
     const user = await this.prisma.user.findUnique({ where: { email } });
 
@@ -193,7 +193,7 @@ export class AuthService {
       .update({ where: { id: user.id }, data: { lastSeenAt: new Date() } })
       .catch(() => undefined);
 
-    await this.issueSession(user.id, res);
+    const sessionToken = await this.issueSession(user.id, res);
     const authUser: AuthUser = {
       id: user.id,
       email: user.email,
@@ -206,7 +206,11 @@ export class AuthService {
       authUser.role === 'demo' && this.demo
         ? await this.demo.getQuota(authUser.id)
         : null;
-    return { user: authUser, demoQuota };
+    return {
+      user: authUser,
+      demoQuota,
+      ...(returnToken ? { sessionToken } : {}),
+    };
   }
 
   async startGoogleAuth(query: GoogleStartQuery, res: Response): Promise<void> {

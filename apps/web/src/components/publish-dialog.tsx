@@ -1,4 +1,3 @@
-import { isDesktopBuild } from "@/lib/desktop"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
 import {
@@ -1304,7 +1303,7 @@ function PublicationList({ title, items, clipId, live = false }: { title: string
             </Tooltip>
           )}
         </div>
-        {summary.hasPublished && !isDesktopBuild() && (
+        {summary.hasPublished && (
           <Button
             type="button"
             variant="ghost"

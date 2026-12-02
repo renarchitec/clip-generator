@@ -1,4 +1,4 @@
-import { apiUrl, isDesktopBuild, openExternalUrl } from "@/lib/desktop"
+import { isDesktopBuild, startSocialConnect } from "@/lib/desktop"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowUpRight, Lock, Plus, RefreshCw, TriangleAlert, Unplug } from "lucide-react"
 import { useEffect, useState, type ReactNode } from "react"
@@ -20,12 +20,9 @@ export type SocialAccount = { id: string; platform: SocialPlatform; displayName:
 
 const ORDER: SocialPlatform[] = ["youtube", "instagram", "tiktok"]
 const connect = (platform: SocialPlatform) => {
-  const url = apiUrl(`/social/${platform}/connect`)
-  if (isDesktopBuild()) {
-    void openExternalUrl(url)
-    return
-  }
-  window.location.assign(url)
+  void startSocialConnect(platform).catch((error: unknown) => {
+    toast.error(error instanceof Error ? error.message : "Connect failed")
+  })
 }
 
 export function YouTubeMark({ className = "size-5" }: { className?: string }) {

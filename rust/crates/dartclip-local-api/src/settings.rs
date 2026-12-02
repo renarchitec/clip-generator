@@ -24,6 +24,7 @@ struct Preferences {
     stt_base_url: String,
     stt_model: String,
     video_encoder: String,
+    publish_api_base_url: String,
     #[serde(flatten)]
     extra: serde_json::Map<String, Value>,
 }
@@ -37,6 +38,7 @@ impl Default for Preferences {
             stt_base_url: "https://api.groq.com/openai/v1".into(),
             stt_model: "whisper-large-v3-turbo".into(),
             video_encoder: "libx264".into(),
+            publish_api_base_url: String::new(),
             extra: serde_json::Map::new(),
         }
     }
@@ -49,14 +51,6 @@ struct Secrets {
     gemini_api_key: String,
     openai_api_key: String,
     stt_api_key: String,
-    youtube_client_id: String,
-    youtube_client_secret: String,
-    instagram_client_id: String,
-    instagram_client_secret: String,
-    instagram_config_id: String,
-    tiktok_client_key: String,
-    tiktok_client_secret: String,
-    social_token_key: String,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,6 +67,7 @@ pub(crate) struct Patch {
     stt_model: Option<String>,
     stt_api_key: Option<String>,
     clear_stt_api_key: Option<bool>,
+    publish_api_base_url: Option<String>,
     #[serde(default)]
     clear_nine_router_api_key: bool,
     #[serde(default)]
@@ -277,6 +272,9 @@ impl Store {
             _ => (false, None),
         }
     }
+    pub(crate) fn publish_api_base_url(&self) -> &str {
+        &self.prefs.publish_api_base_url
+    }
     fn view(&self, clips: &Path) -> Value {
         fn hint(key: &str) -> Option<String> {
             let chars: Vec<_> = key.chars().collect();
@@ -300,6 +298,7 @@ impl Store {
             "sttBaseUrl": self.prefs.stt_base_url,
             "sttModel": self.prefs.stt_model,
             "videoEncoder": self.prefs.video_encoder,
+            "publishApiBaseUrl": self.prefs.publish_api_base_url,
         });
         for (label, field, key) in [
             (
@@ -326,6 +325,13 @@ impl Store {
         }
         if let Some(url) = patch.stt_base_url {
             prefs.stt_base_url = http_url(&url, "STT")?.into();
+        }
+        if let Some(url) = patch.publish_api_base_url {
+            let mut normalized = http_url(&url, "Web API")?.to_owned();
+            if let Some(stripped) = normalized.strip_suffix("/api") {
+                normalized = stripped.trim_end_matches('/').to_owned();
+            }
+            prefs.publish_api_base_url = normalized;
         }
         for (dst, value) in [
             (&mut prefs.nine_router_model, patch.nine_router_model),
@@ -378,138 +384,41 @@ impl Store {
             }
         }
         if keys_changed {
-            self.commit_secrets(secrets)?;
+            let serialized = serde_json::to_string(&secrets).map_err(anyhow::Error::from)?;
+            let fallback = self.dir.join(SECRETS);
+            let empty = secrets.nine_router_api_key.is_empty()
+                && secrets.gemini_api_key.is_empty()
+                && secrets.openai_api_key.is_empty()
+                && secrets.stt_api_key.is_empty();
+            let secured = self.entry.as_ref().is_some_and(|entry| {
+                if empty {
+                    matches!(
+                        entry.delete_credential(),
+                        Ok(()) | Err(keyring::Error::NoEntry)
+                    )
+                } else {
+                    entry.set_password(&serialized).is_ok()
+                }
+            });
+            if secured {
+                match std::fs::remove_file(&fallback) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+                self.encrypted = true;
+            } else {
+                persist_private(&fallback, &secrets)?;
+                self.encrypted = false;
+            }
+            self.secrets = secrets;
+            self.tracker = None;
         }
         persist_private(&self.dir.join(SETTINGS), &prefs)?;
         self.prefs = prefs;
         self.tracker = None;
         Ok(())
     }
-
-    fn commit_secrets(&mut self, secrets: Secrets) -> ApiResult<()> {
-        let serialized = serde_json::to_string(&secrets).map_err(anyhow::Error::from)?;
-        let fallback = self.dir.join(SECRETS);
-        let empty = secrets_blank(&secrets);
-        let secured = self.entry.as_ref().is_some_and(|entry| {
-            if empty {
-                matches!(
-                    entry.delete_credential(),
-                    Ok(()) | Err(keyring::Error::NoEntry)
-                )
-            } else {
-                entry.set_password(&serialized).is_ok()
-            }
-        });
-        if secured {
-            match std::fs::remove_file(&fallback) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-            self.encrypted = true;
-        } else {
-            persist_private(&fallback, &secrets)?;
-            self.encrypted = false;
-        }
-        self.secrets = secrets;
-        self.tracker = None;
-        Ok(())
-    }
-
-    pub(crate) fn social_apps(&self) -> SocialApps {
-        SocialApps {
-            youtube_client_id: self.secrets.youtube_client_id.clone(),
-            youtube_client_secret: self.secrets.youtube_client_secret.clone(),
-            instagram_client_id: self.secrets.instagram_client_id.clone(),
-            instagram_client_secret: self.secrets.instagram_client_secret.clone(),
-            instagram_config_id: self.secrets.instagram_config_id.clone(),
-            tiktok_client_key: self.secrets.tiktok_client_key.clone(),
-            tiktok_client_secret: self.secrets.tiktok_client_secret.clone(),
-        }
-    }
-
-    pub(crate) fn save_social_apps(&mut self, apps: SocialApps) -> ApiResult<()> {
-        let mut secrets = self.secrets.clone();
-        secrets.youtube_client_id = apps.youtube_client_id;
-        secrets.youtube_client_secret = apps.youtube_client_secret;
-        secrets.instagram_client_id = apps.instagram_client_id;
-        secrets.instagram_client_secret = apps.instagram_client_secret;
-        secrets.instagram_config_id = apps.instagram_config_id;
-        secrets.tiktok_client_key = apps.tiktok_client_key;
-        secrets.tiktok_client_secret = apps.tiktok_client_secret;
-        self.commit_secrets(secrets)
-    }
-
-    pub(crate) fn token_key(&mut self) -> ApiResult<[u8; 32]> {
-        if let Some(key) = decode_token_key(&self.secrets.social_token_key) {
-            return Ok(key);
-        }
-        let key = random_key();
-        let mut secrets = self.secrets.clone();
-        secrets.social_token_key = hex_encode(&key);
-        self.commit_secrets(secrets)?;
-        Ok(key)
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct SocialApps {
-    pub youtube_client_id: String,
-    pub youtube_client_secret: String,
-    pub instagram_client_id: String,
-    pub instagram_client_secret: String,
-    pub instagram_config_id: String,
-    pub tiktok_client_key: String,
-    pub tiktok_client_secret: String,
-}
-
-fn secrets_blank(secrets: &Secrets) -> bool {
-    [
-        &secrets.nine_router_api_key,
-        &secrets.gemini_api_key,
-        &secrets.openai_api_key,
-        &secrets.stt_api_key,
-        &secrets.youtube_client_id,
-        &secrets.youtube_client_secret,
-        &secrets.instagram_client_id,
-        &secrets.instagram_client_secret,
-        &secrets.instagram_config_id,
-        &secrets.tiktok_client_key,
-        &secrets.tiktok_client_secret,
-        &secrets.social_token_key,
-    ]
-    .iter()
-    .all(|value| value.is_empty())
-}
-
-fn decode_token_key(value: &str) -> Option<[u8; 32]> {
-    if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut key = [0u8; 32];
-    for (i, byte) in key.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(key)
-}
-
-fn random_key() -> [u8; 32] {
-    let mut key = [0u8; 32];
-    let left = uuid::Uuid::new_v4().into_bytes();
-    let right = uuid::Uuid::new_v4().into_bytes();
-    key[..16].copy_from_slice(&left);
-    key[16..].copy_from_slice(&right);
-    key
-}
-
-pub(crate) fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0xf) as usize] as char);
-    }
-    out
 }
 
 #[derive(Clone)]

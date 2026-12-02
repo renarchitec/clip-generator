@@ -23,12 +23,44 @@ async function bootstrap(): Promise<void> {
   const document = SwaggerModule.createDocument(app, swaggerConfig);
   SwaggerModule.setup('api/docs', app, document);
 
+  app.enableCors({
+    origin: (
+      origin: string | undefined,
+      callback: (err: Error | null, allow?: boolean) => void,
+    ) => {
+      callback(null, !origin || desktopOrigin(origin));
+    },
+    methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'X-Dartclip-Desktop'],
+    maxAge: 600,
+  });
   app.enableShutdownHooks();
 
   const config = app.get(AppConfig);
   await app.listen(config.port, '0.0.0.0');
 
   new Logger('Bootstrap').log(`API jalan di port ${config.port}`);
+}
+
+function desktopOrigin(origin: string): boolean {
+  if (
+    origin === 'tauri://localhost' ||
+    origin === 'http://tauri.localhost' ||
+    origin === 'https://tauri.localhost'
+  ) {
+    return true;
+  }
+  try {
+    const url = new URL(origin);
+    return (
+      url.protocol === 'http:' &&
+      (url.hostname === 'localhost' ||
+        url.hostname === '127.0.0.1' ||
+        url.hostname === '[::1]')
+    );
+  } catch {
+    return false;
+  }
 }
 
 void bootstrap();

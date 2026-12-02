@@ -1,6 +1,5 @@
 use super::*;
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use std::collections::{HashMap, HashSet};
 
 fn is_legacy_prisma_db(path: &Path) -> bool {
     if !path.is_file() {
@@ -126,67 +125,6 @@ pub(crate) fn attach_clips(db: &Connection, job: &mut Value) -> ApiResult<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     job["clipsCount"] = json!(clips.len());
     job["clips"] = json!(clips);
-    if let Some(items) = job["clips"].as_array_mut() {
-        attach_publication_summaries(db, items)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn attach_publication_summaries(db: &Connection, clips: &mut [Value]) -> ApiResult<()> {
-    if clips.is_empty() {
-        return Ok(());
-    }
-    let ids: Vec<String> = clips
-        .iter()
-        .filter_map(|clip| clip["id"].as_str().map(str::to_owned))
-        .collect();
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let marks = vec!["?"; ids.len()].join(",");
-    let sql = format!(
-        "SELECT clip_id, platform, status, external_url, scheduled_at, mode, social_account_id, account_external_id FROM publications WHERE clip_id IN ({marks}) ORDER BY created_at DESC"
-    );
-    let mut stmt = db.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, Option<String>>(3)?,
-            row.get::<_, Option<String>>(4)?,
-            row.get::<_, String>(5)?,
-            row.get::<_, Option<String>>(6)?,
-            row.get::<_, Option<String>>(7)?,
-        ))
-    })?;
-    let mut grouped: HashMap<String, Vec<Value>> = HashMap::new();
-    let mut seen = HashSet::new();
-    for row in rows {
-        let (clip_id, platform, status, external_url, scheduled_at, mode, account_id, external_id) = row?;
-        let account = account_id.or(external_id).unwrap_or_default();
-        if !seen.insert(format!("{clip_id}:{account}:{platform}")) {
-            continue;
-        }
-        grouped.entry(clip_id).or_default().push(json!({
-            "platform": platform,
-            "status": status,
-            "externalUrl": external_url,
-            "scheduledAt": scheduled_at,
-            "mode": mode,
-            "viewCount": null,
-            "likeCount": null,
-            "commentCount": null,
-            "metricsUpdatedAt": null,
-            "metricsError": null,
-        }));
-    }
-    for clip in clips.iter_mut() {
-        let Some(id) = clip["id"].as_str() else { continue };
-        if let Some(items) = grouped.remove(id) {
-            clip["publications"] = json!(items);
-        }
-    }
     Ok(())
 }
 
