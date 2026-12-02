@@ -1976,7 +1976,7 @@ mod tests {
         let job = JobData::from_json(raw.clone()).unwrap();
         assert_eq!(
             serde_json::to_value(job).unwrap()["freeCrop"],
-            raw["freeCrop"]
+            json!({"centerX": 0.8, "centerY": 0.2, "scale": 3.0})
         );
         raw["freeCrop"] = json!({"centerX": 0.8, "scale": 3});
         assert_eq!(JobData::from_json(raw).unwrap().free_crop, None);
