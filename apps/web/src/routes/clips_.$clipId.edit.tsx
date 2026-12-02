@@ -796,7 +796,7 @@ function Editor({ data }: { data: EditorData }) {
     onCaptionStyleChange: (captionStyle: NonNullable<Settings["captionStyle"]>) =>
       patch({ captionStyle }),
     showSafeZone: showSafeZone && outputAspectRatio === "9:16",
-    hookMotionStyle: hookMotion.style,
+    hookMotion: hookMotion.style,
     showHookPreview: showHookPreview && Boolean(s.hookBanner),
     hookTemplate: parseHookTemplate(s.hookTemplate),
     hookPreviewText: s.hookText?.trim() || clip.title || t.hookPreviewSample,

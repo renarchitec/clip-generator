@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from "react"
+import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react"
 import { LoaderCircle } from "lucide-react"
 import { HookThumbnailOverlay } from "@/components/hook-thumbnail-overlay"
+import type { HookTextMotion } from "@/lib/hook-motion"
 import { SourceWatermarkOverlay } from "@/components/source-watermark-overlay"
 import { SubtitleOverlay } from "@/components/subtitle-overlay"
 import { WatermarkMedia } from "@/components/watermark-media"
@@ -44,7 +45,7 @@ type Props = {
   twoSpeakers?: boolean
   onCaptionStyleChange?: (next: CaptionStyle) => void
   showSafeZone?: boolean
-  hookMotionStyle?: CSSProperties
+  hookMotion?: HookTextMotion
   showHookPreview?: boolean
   hookTemplate?: import("@/lib/hook-template").HookTemplate
   hookPreviewText?: string
@@ -74,7 +75,7 @@ export function WatermarkOverlay({
   twoSpeakers = false,
   onCaptionStyleChange,
   showSafeZone = false,
-  hookMotionStyle,
+  hookMotion,
   showHookPreview = false,
   hookTemplate,
   hookPreviewText = "",
@@ -240,7 +241,7 @@ export function WatermarkOverlay({
         }`}
         style={overCrop ? undefined : frameStyle}
       >
-        <div className="absolute inset-0 overflow-hidden" style={showHookPreview ? hookMotionStyle : undefined}>
+        <div className="absolute inset-0 overflow-hidden">
         {frame ? (
           <img src={frame.imageUrl} alt={frame.alt} draggable={false} onError={frame.onImageError} className="absolute inset-0 size-full select-none object-fill" />
         ) : !overCrop && background}
@@ -251,6 +252,7 @@ export function WatermarkOverlay({
             frameWidthPx={frameWidthPx}
             frameHeightPx={frameHeightPx}
             hasFrame={Boolean(frame) || overCrop}
+            motion={hookMotion}
           />
         )}
         </div>

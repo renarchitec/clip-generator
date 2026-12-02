@@ -6,7 +6,7 @@ use ab_glyph::{point, Font, FontRef, Glyph, PxScale, PxScaleFont, ScaleFont};
 use anyhow::{anyhow, bail, Context, Result};
 use image::{
     imageops::{self, FilterType},
-    GrayImage, Luma, RgbImage,
+    GrayImage, Luma, RgbImage, Rgba, RgbaImage,
 };
 use std::{
     path::{Path, PathBuf},
@@ -25,7 +25,9 @@ use tokio_util::sync::CancellationToken;
 pub const HOOK_INTRO_DURATION_SEC: f64 = 0.9;
 const HOOK_ENTRANCE_SEC: f64 = 0.26;
 const HOOK_EXIT_SEC: f64 = 0.26;
-const HOOK_EXIT_START_SEC: f64 = 0.64;
+/// Text-only motion: zoom starts at 88% size, slide travels 6% of the frame height.
+const HOOK_ZOOM_TRAVEL: f64 = 0.12;
+const HOOK_SLIDE_TRAVEL: f64 = 0.06;
 const GOLD: [u8; 3] = [250, 204, 21];
 const WHITE: [u8; 3] = [255, 255, 255];
 const STROKE: [u8; 3] = [8, 12, 22];
@@ -883,6 +885,118 @@ pub fn render_hook_thumbnail_with_template(
         .filter(|(x, y)| x.is_finite() && y.is_finite())
         .unwrap_or((0.5, 0.38));
     let mut img = template_background(&frame, width, height, focus, template);
+    paint_hook_text(&mut img, hook_text, font_dir.as_ref(), template, Paint::All)?;
+    img.save_with_format(out_png, image::ImageFormat::Png)?;
+    Ok(())
+}
+
+/// Output paths for the two intro layers.
+#[derive(Clone, Copy)]
+pub struct IntroLayers<'a> {
+    pub background: &'a Path,
+    pub text: &'a Path,
+}
+
+/// Background and text layers for the animated intro, plus the flat poster.
+/// The background holds media, scrim, and template artwork; the text layer
+/// holds the headline block (glyphs, card, rule) with straight alpha.
+#[allow(clippy::too_many_arguments)]
+pub fn render_hook_layers(
+    cover_png: impl AsRef<Path>,
+    hook_text: &str,
+    width: u32,
+    height: u32,
+    face_focus: Option<(f32, f32)>,
+    font_dir: impl AsRef<Path>,
+    template: HookTemplate,
+    out_png: impl AsRef<Path>,
+    layers: IntroLayers<'_>,
+) -> Result<()> {
+    if width == 0 || height == 0 {
+        bail!("invalid thumbnail size");
+    }
+    let frame = image::open(cover_png.as_ref())
+        .context("open cover frame")?
+        .to_rgb8();
+    let focus = face_focus
+        .filter(|(x, y)| x.is_finite() && y.is_finite())
+        .unwrap_or((0.5, 0.38));
+    let mut background = template_background(&frame, width, height, focus, template);
+    let mut img = background.clone();
+    paint_hook_text(&mut img, hook_text, font_dir.as_ref(), template, Paint::All)?;
+    img.save_with_format(out_png, image::ImageFormat::Png)?;
+    paint_hook_text(
+        &mut background,
+        hook_text,
+        font_dir.as_ref(),
+        template,
+        Paint::Accent,
+    )?;
+    background.save_with_format(layers.background, image::ImageFormat::Png)?;
+    text_layer(width, height, |canvas| {
+        paint_hook_text(canvas, hook_text, font_dir.as_ref(), template, Paint::Text)
+    })?
+    .save_with_format(layers.text, image::ImageFormat::Png)?;
+    Ok(())
+}
+
+/// Every paint step is `p * (1 - a) + c * a`, so painting over black and over
+/// white recovers the layer's straight alpha and color exactly (up to rounding).
+fn text_layer(
+    width: u32,
+    height: u32,
+    paint: impl Fn(&mut RgbImage) -> Result<()>,
+) -> Result<RgbaImage> {
+    let mut black = RgbImage::new(width, height);
+    let mut white = RgbImage::from_pixel(width, height, image::Rgb([255; 3]));
+    paint(&mut black)?;
+    paint(&mut white)?;
+    Ok(RgbaImage::from_fn(width, height, |x, y| {
+        let (b, w) = (black.get_pixel(x, y).0, white.get_pixel(x, y).0);
+        let spread = (0..3).map(|k| w[k] as f64 - b[k] as f64).sum::<f64>() / 3.;
+        let alpha = (1. - spread / 255.).clamp(0., 1.);
+        if alpha <= 0. {
+            return Rgba([0; 4]);
+        }
+        Rgba([
+            byte(b[0] as f64 / alpha),
+            byte(b[1] as f64 / alpha),
+            byte(b[2] as f64 / alpha),
+            byte(alpha * 255.),
+        ])
+    }))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Paint {
+    All,
+    /// The headline block: glyphs plus their card, without the still accent rule.
+    Text,
+    /// Only the accent rule above the headline (Editorial, Comic Pop).
+    Accent,
+}
+impl Paint {
+    fn text(self) -> bool {
+        self != Paint::Accent
+    }
+    fn accent(self) -> bool {
+        self != Paint::Text
+    }
+}
+
+fn paint_hook_text(
+    img: &mut RgbImage,
+    hook_text: &str,
+    font_dir: &Path,
+    template: HookTemplate,
+    paint: Paint,
+) -> Result<()> {
+    if paint == Paint::Accent
+        && !matches!(template, HookTemplate::Editorial | HookTemplate::ComicPop)
+    {
+        return Ok(());
+    }
+    let (width, height) = img.dimensions();
     let cleaned = hook_text.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = cleaned
         .trim_matches(['"', '\'', '“', '”', '‘', '’', '«', '»'])
@@ -895,7 +1009,7 @@ pub fn render_hook_thumbnail_with_template(
     let words: Vec<_> = s.split_whitespace().collect();
     if !words.is_empty() {
         let (font_file, bundled_font) = template_font_spec(template);
-        let primary = std::fs::read(font_dir.as_ref().join(font_file)).ok();
+        let primary = std::fs::read(font_dir.join(font_file)).ok();
         let font = primary
             .as_deref()
             .and_then(|b| FontRef::try_from_slice(b).ok())
@@ -1015,7 +1129,7 @@ pub fn render_hook_thumbnail_with_template(
         match template {
             HookTemplate::GoldLuxe | HookTemplate::TapeSlam | HookTemplate::SignalGlitch => {
                 paint_card(
-                    &mut img,
+                    img,
                     template,
                     style.unwrap(),
                     &scaled,
@@ -1059,23 +1173,31 @@ pub fn render_hook_thumbnail_with_template(
                     }
                 }
                 let pill = pill_mask(width, height, block_top, pill_h);
-                composite(&mut img, &imageops::blur(&pill, 12.), GOLD, 90. / 255., 0);
+                if paint.accent() {
+                    composite(img, &imageops::blur(&pill, 12.), GOLD, 90. / 255., 0);
+                }
+                if !paint.text() {
+                    composite(img, &pill, GOLD, 1., 0);
+                    return Ok(());
+                }
                 let mut body = white.clone();
                 for (p, q) in body.pixels_mut().zip(gold.pixels()) {
                     p[0] = p[0].max(q[0]);
                 }
                 let outline = dilate(&body, stroke);
                 composite(
-                    &mut img,
+                    img,
                     &imageops::blur(&outline, (size * 0.18).round_ties_even().max(8.)),
                     [0; 3],
                     225. / 255.,
                     (size * 0.10).round_ties_even().max(6.) as i32,
                 );
-                composite(&mut img, &pill, GOLD, 1., 0);
-                composite(&mut img, &outline, STROKE, 1., 0);
-                composite(&mut img, &white, WHITE, 1., 0);
-                composite(&mut img, &gold, GOLD, 1., 0);
+                if paint.accent() {
+                    composite(img, &pill, GOLD, 1., 0);
+                }
+                composite(img, &outline, STROKE, 1., 0);
+                composite(img, &white, WHITE, 1., 0);
+                composite(img, &gold, GOLD, 1., 0);
             }
             HookTemplate::BoldBox => {
                 let pad_x = (size * 0.34).round_ties_even().max(12.) as i32;
@@ -1101,18 +1223,18 @@ pub fn render_hook_thumbnail_with_template(
                     let is_last = i + 1 == lines.len();
                     let fill = if is_last { GOLD } else { WHITE };
                     let rect = rounded_rect_mask(width, height, sx, y, sw, *sh, radius);
-                    composite_xy(&mut img, &rect, [9, 9, 11], 0.92, shadow_off, shadow_off);
-                    composite(&mut img, &rect, fill, 1.0, 0);
+                    composite_xy(img, &rect, [9, 9, 11], 0.92, shadow_off, shadow_off);
+                    composite(img, &rect, fill, 1.0, 0);
                     let border =
                         rounded_rect_border_mask(width, height, sx, y, sw, *sh, radius, border_t);
-                    composite(&mut img, &border, [9, 9, 11], 1.0, 0);
+                    composite(img, &border, [9, 9, 11], 1.0, 0);
                     let tx =
                         ((width as f32 - b.width() as f32) / 2. - b.l as f32).round_ties_even();
                     let baseline = y + pad_y - b.t;
                     glyph_mask(&mut text_mask, &scaled, line, tx, baseline);
                     y += *sh + strip_gap;
                 }
-                composite(&mut img, &text_mask, [9, 9, 11], 1.0, 0);
+                composite(img, &text_mask, [9, 9, 11], 1.0, 0);
             }
             HookTemplate::PaperCut => {
                 let pad_x = (size * 0.65).round_ties_even().max(24.) as i32;
@@ -1126,17 +1248,17 @@ pub fn render_hook_thumbnail_with_template(
                 let radius = (size * 0.34).max(12.) as f64;
                 let card = rounded_rect_mask(width, height, card_l, card_t, card_w, card_h, radius);
                 composite(
-                    &mut img,
+                    img,
                     &imageops::blur(&card, (size * 0.25).max(8.)),
                     [0, 0, 0],
                     0.55,
                     (size * 0.14).max(6.) as i32,
                 );
-                composite(&mut img, &card, [250, 247, 242], 0.96, 0);
+                composite(img, &card, [250, 247, 242], 0.96, 0);
                 let border = rounded_rect_border_mask(
                     width, height, card_l, card_t, card_w, card_h, radius, 2,
                 );
-                composite(&mut img, &border, [231, 224, 214], 1.0, 0);
+                composite(img, &border, [231, 224, 214], 1.0, 0);
                 let bar_w = (card_w as f32 * 0.18).round_ties_even().max(24.) as i32;
                 let bar = rounded_rect_mask(
                     width,
@@ -1147,7 +1269,7 @@ pub fn render_hook_thumbnail_with_template(
                     bar_h,
                     bar_h as f64 / 2.,
                 );
-                composite(&mut img, &bar, [234, 88, 12], 1.0, 0);
+                composite(img, &bar, [234, 88, 12], 1.0, 0);
                 let mut y = card_t + pad_y + bar_h + bar_gap;
                 let mut ink = GrayImage::new(width, height);
                 let mut accent = GrayImage::new(width, height);
@@ -1167,8 +1289,8 @@ pub fn render_hook_thumbnail_with_template(
                         baseline,
                     );
                 }
-                composite(&mut img, &ink, [24, 24, 27], 1.0, 0);
-                composite(&mut img, &accent, [234, 88, 12], 1.0, 0);
+                composite(img, &ink, [24, 24, 27], 1.0, 0);
+                composite(img, &accent, [234, 88, 12], 1.0, 0);
             }
             HookTemplate::NeonPulse => {
                 let pad_x = (size * 0.50).round_ties_even().max(20.) as i32;
@@ -1184,14 +1306,14 @@ pub fn render_hook_thumbnail_with_template(
                     width, height, card_l, card_t, card_w, card_h, radius, border_t,
                 );
                 composite(
-                    &mut img,
+                    img,
                     &imageops::blur(&border, (size * 0.22).max(10.)),
                     [34, 211, 238],
                     0.75,
                     0,
                 );
-                composite(&mut img, &card, [9, 9, 22], 0.80, 0);
-                composite(&mut img, &border, [34, 211, 238], 0.95, 0);
+                composite(img, &card, [9, 9, 22], 0.80, 0);
+                composite(img, &border, [34, 211, 238], 0.95, 0);
                 let mut y = card_t + pad_y;
                 let mut primary_mask = GrayImage::new(width, height);
                 let mut cyan_mask = GrayImage::new(width, height);
@@ -1217,15 +1339,15 @@ pub fn render_hook_thumbnail_with_template(
                 }
                 let outline = dilate(&body, stroke);
                 composite(
-                    &mut img,
+                    img,
                     &imageops::blur(&cyan_mask, (size * 0.16).max(6.)),
                     [34, 211, 238],
                     0.75,
                     0,
                 );
-                composite(&mut img, &outline, [7, 8, 21], 1.0, 0);
-                composite(&mut img, &primary_mask, [248, 250, 252], 1.0, 0);
-                composite(&mut img, &cyan_mask, [34, 211, 238], 1.0, 0);
+                composite(img, &outline, [7, 8, 21], 1.0, 0);
+                composite(img, &primary_mask, [248, 250, 252], 1.0, 0);
+                composite(img, &cyan_mask, [34, 211, 238], 1.0, 0);
             }
             HookTemplate::Breaking => {
                 let pad_x = (size * 0.52).round_ties_even().max(22.) as i32;
@@ -1238,13 +1360,13 @@ pub fn render_hook_thumbnail_with_template(
                 let radius = (size * 0.12).max(6.) as f64;
                 let card = rounded_rect_mask(width, height, card_l, card_t, card_w, card_h, radius);
                 composite(
-                    &mut img,
+                    img,
                     &imageops::blur(&card, (size * 0.22).max(8.)),
                     [0, 0, 0],
                     0.70,
                     (size * 0.12).max(5.) as i32,
                 );
-                composite(&mut img, &card, [11, 13, 20], 0.92, 0);
+                composite(img, &card, [11, 13, 20], 0.92, 0);
                 let red_strip =
                     rounded_rect_mask(width, height, card_l, card_t, card_w, top_bar_h, 0.);
                 let mut clipped_strip = GrayImage::new(width, height);
@@ -1255,13 +1377,13 @@ pub fn render_hook_thumbnail_with_template(
                     o[0] = s_p[0].min(c_p[0]);
                 }
                 composite(
-                    &mut img,
+                    img,
                     &imageops::blur(&clipped_strip, (size * 0.18).max(6.)),
                     [220, 38, 38],
                     0.65,
                     0,
                 );
-                composite(&mut img, &clipped_strip, [220, 38, 38], 1.0, 0);
+                composite(img, &clipped_strip, [220, 38, 38], 1.0, 0);
                 let bot_h = (top_bar_h / 3).max(2);
                 let bot_strip = rounded_rect_mask(
                     width,
@@ -1272,7 +1394,7 @@ pub fn render_hook_thumbnail_with_template(
                     bot_h,
                     0.,
                 );
-                composite(&mut img, &bot_strip, [220, 38, 38], 0.85, 0);
+                composite(img, &bot_strip, [220, 38, 38], 0.85, 0);
                 let mut y = card_t + top_bar_h + pad_y;
                 let mut white_mask = GrayImage::new(width, height);
                 let mut accent_mask = GrayImage::new(width, height);
@@ -1297,9 +1419,9 @@ pub fn render_hook_thumbnail_with_template(
                     p[0] = p[0].max(q[0]);
                 }
                 let outline = dilate(&body, stroke);
-                composite(&mut img, &outline, [5, 7, 12], 1.0, 0);
-                composite(&mut img, &white_mask, WHITE, 1.0, 0);
-                composite(&mut img, &accent_mask, GOLD, 1.0, 0);
+                composite(img, &outline, [5, 7, 12], 1.0, 0);
+                composite(img, &white_mask, WHITE, 1.0, 0);
+                composite(img, &accent_mask, GOLD, 1.0, 0);
             }
             HookTemplate::ComicPop => {
                 let total_h = pill_h + pill_gap + text_h;
@@ -1332,16 +1454,22 @@ pub fn render_hook_thumbnail_with_template(
                 let outline = dilate(&body, stroke);
                 let hard_dx = (size * 0.08).round_ties_even().max(4.) as i32;
                 let hard_dy = (size * 0.10).round_ties_even().max(5.) as i32;
-                composite_xy(&mut img, &outline, [0, 0, 0], 0.95, hard_dx, hard_dy);
-                composite_xy(&mut img, &pill, [0, 0, 0], 0.95, hard_dx / 2, hard_dy / 2);
-                composite(&mut img, &pill, [236, 72, 153], 1.0, 0);
-                composite(&mut img, &outline, [0, 0, 0], 1.0, 0);
-                composite(&mut img, &yellow_mask, [253, 224, 71], 1.0, 0);
-                composite(&mut img, &sky_mask, [56, 189, 248], 1.0, 0);
+                if paint.text() {
+                    composite_xy(img, &outline, [0, 0, 0], 0.95, hard_dx, hard_dy);
+                }
+                if paint.accent() {
+                    composite_xy(img, &pill, [0, 0, 0], 0.95, hard_dx / 2, hard_dy / 2);
+                    composite(img, &pill, [236, 72, 153], 1.0, 0);
+                }
+                if !paint.text() {
+                    return Ok(());
+                }
+                composite(img, &outline, [0, 0, 0], 1.0, 0);
+                composite(img, &yellow_mask, [253, 224, 71], 1.0, 0);
+                composite(img, &sky_mask, [56, 189, 248], 1.0, 0);
             }
         }
     }
-    img.save_with_format(out_png, image::ImageFormat::Png)?;
     Ok(())
 }
 
@@ -1355,6 +1483,7 @@ pub async fn prepend_hook_intro(
     height: u32,
     out_path: impl AsRef<Path>,
     motion: HookMotion,
+    layers: Option<IntroLayers<'_>>,
 ) -> Result<()> {
     let media = tools::probe_media(ffprobe, clip_path.as_ref()).await?;
     let dest = out_path.as_ref();
@@ -1370,6 +1499,7 @@ pub async fn prepend_hook_intro(
         ffmpeg.as_ref(),
         clip_path.as_ref(),
         thumb_png.as_ref(),
+        layers,
         tmp.path(),
         tools::MediaInfo {
             width,
@@ -1384,62 +1514,77 @@ pub async fn prepend_hook_intro(
     tmp.persist(dest)?;
     Ok(())
 }
-/// Still-image intro filter. `none`/`none` keeps the legacy zoompan string.
-/// Other pairs keyframe the same 0.9s window: entrance for the first 0.26s,
-/// hold, then exit over the last 0.26s. Keep this in sync with
-/// `worker/clipper/hook_thumbnail.py`.
+/// Intro video filter. `none`/`none` keeps the legacy full-frame zoompan on the
+/// flat poster. Any other pair holds the background (media, scrim, template
+/// artwork) still and animates only the text layer (input `[{text}:v]`): an
+/// eased entrance over the first 0.26s and an eased exit that ends on the last
+/// intro frame. Keep the curves in sync with `apps/web/src/components/hook-motion.tsx`.
 pub(crate) fn intro_video_filter(
     w: u32,
     h: u32,
     fps: f64,
     frames: u32,
     motion: HookMotion,
+    text_input: Option<usize>,
 ) -> String {
     let fps_text = format!("{fps:.3}");
-    if motion.is_none() {
+    let hold = |input: &str, fmt: &str| {
+        format!("[{input}:v]scale={w}:{h},setsar=1,format={fmt},zoompan=z=1:x=0:y=0:d={frames}:s={w}x{h}:fps={fps_text}")
+    };
+    let Some(text) = text_input.filter(|_| !motion.is_none()) else {
+        if motion.is_none() {
+            return format!(
+                "[0:v]scale={w}:{h},setsar=1,zoompan=z='1.06-0.06*(1-pow(1-on/{frames},2))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={w}x{h}:fps={fps_text},format=yuv420p,setpts=PTS-STARTPTS[iv]"
+            );
+        }
         return format!(
-            "[0:v]scale={w}:{h},setsar=1,zoompan=z='1.06-0.06*(1-pow(1-on/{frames},2))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={w}x{h}:fps={fps_text},format=yuv420p,setpts=PTS-STARTPTS[iv]"
+            "{},format=yuv420p,setpts=PTS-STARTPTS[iv]",
+            hold("0", "rgb24")
         );
-    }
-    let entrance_amt = format!("max(0,1-on/({fps_text}*{HOOK_ENTRANCE_SEC:.2}))");
-    let exit_amt = format!("max(0,(on/{fps_text}-{HOOK_EXIT_START_SEC:.2})/{HOOK_EXIT_SEC:.2})");
-    let zoom = |preset: HookMotionPreset, amount: &str| {
-        if preset == HookMotionPreset::Zoom {
+    };
+    let last = (frames.max(1) - 1) as f64 / fps;
+    let exit_start = (last - HOOK_EXIT_SEC).max(HOOK_ENTRANCE_SEC);
+    let exit_len = (last - exit_start).max(1. / fps);
+    // Cubic ease-out on the way in, cubic ease-in on the way out; no overshoot.
+    let enter = format!("pow(1-clip(T/{HOOK_ENTRANCE_SEC:.2},0,1),3)");
+    let leave = format!("pow(clip((T-{exit_start:.4})/{exit_len:.4},0,1),3)");
+    let side = |preset: HookMotionPreset, amount: &str| {
+        if preset == HookMotionPreset::None {
+            "0".to_owned()
+        } else {
+            amount.to_owned()
+        }
+    };
+    let only = |want: HookMotionPreset, preset: HookMotionPreset, amount: &str| {
+        if preset == want {
             amount.to_owned()
         } else {
             "0".to_owned()
         }
     };
-    let slide = |preset: HookMotionPreset| {
-        if preset == HookMotionPreset::Slide {
-            "1"
-        } else {
-            "0"
-        }
-    };
-    let opacity = |preset: HookMotionPreset| match preset {
-        HookMotionPreset::Fade => "1",
-        HookMotionPreset::Zoom => "0.18",
-        HookMotionPreset::Slide => "0.12",
-        HookMotionPreset::None => "0",
-    };
-    let z = format!(
-        "1+0.08*({}+{})",
-        zoom(motion.entrance, &entrance_amt),
-        zoom(motion.exit, &exit_amt)
+    let (e, x) = (motion.entrance, motion.exit);
+    let opacity = format!("(1-{}-{})", side(e, &enter), side(x, &leave));
+    let scale = format!(
+        "(1-{HOOK_ZOOM_TRAVEL}*({}+{}))",
+        only(HookMotionPreset::Zoom, e, &enter),
+        only(HookMotionPreset::Zoom, x, &leave)
     );
-    let y = format!(
-        "main_h*0.14*({}*max(0,1-t/{HOOK_ENTRANCE_SEC:.2})-{}*max(0,(t-{HOOK_EXIT_START_SEC:.2})/{HOOK_EXIT_SEC:.2}))",
-        slide(motion.entrance),
-        slide(motion.exit)
+    let dy = format!(
+        "H*{HOOK_SLIDE_TRAVEL}*({}-{})",
+        only(HookMotionPreset::Slide, e, &enter),
+        only(HookMotionPreset::Slide, x, &leave)
     );
-    let alpha = format!(
-        "clip(1-{}*max(0,1-T/{HOOK_ENTRANCE_SEC:.2})-{}*max(0,(T-{HOOK_EXIT_START_SEC:.2})/{HOOK_EXIT_SEC:.2}),0,1)",
-        opacity(motion.entrance),
-        opacity(motion.exit)
-    );
+    let sx = format!("W/2+(X-W/2)/{scale}");
+    let sy = format!("H/2+(Y-H/2)/{scale}-{dy}");
+    let channel = |c: &str| format!("{c}({sx},{sy})*{opacity}");
     format!(
-        "[0:v]scale={w}:{h},setsar=1,format=rgb24,zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={w}x{h}:fps={fps_text},format=rgb24,split[fg][blk];[blk]geq=r=0:g=0:b=0[bg];[bg][fg]overlay=x=0:y='{y}':format=auto,geq=r='r(X,Y)*({alpha})':g='g(X,Y)*({alpha})':b='b(X,Y)*({alpha})',format=yuv420p,setpts=PTS-STARTPTS[iv]"
+        "{bg},format=rgb24[ibg];{fg},premultiply=inplace=1,geq=r='{r}':g='{g}':b='{b}':a='{a}'[ifg];[ibg][ifg]overlay=format=auto:alpha=premultiplied,format=yuv420p,setpts=PTS-STARTPTS[iv]",
+        bg = hold("0", "rgb24"),
+        fg = hold(&text.to_string(), "rgba"),
+        r = channel("r"),
+        g = channel("g"),
+        b = channel("b"),
+        a = channel("alpha"),
     )
 }
 
@@ -1448,6 +1593,7 @@ pub(crate) async fn intro(
     ffmpeg: &Path,
     clip: &Path,
     thumb: &Path,
+    layers: Option<IntroLayers<'_>>,
     out: &Path,
     meta: tools::MediaInfo,
     encoder: &str,
@@ -1457,17 +1603,29 @@ pub(crate) async fn intro(
     let (w, h, fps, d) = (meta.width, meta.height, meta.fps, meta.duration);
     let intro_d = HOOK_INTRO_DURATION_SEC;
     let frames = (intro_d * fps).round_ties_even().max(1.) as u32;
+    let layers = layers.filter(|_| !motion.is_none());
     let mut cmd = tools::ffmpeg(ffmpeg);
-    cmd.arg("-i").arg(thumb).arg("-i").arg(clip);
+    cmd.arg("-i")
+        .arg(layers.map_or(thumb, |l| l.background))
+        .arg("-i")
+        .arg(clip);
     tools::silence(&mut cmd, intro_d);
+    let mut next = 3;
+    let text_input = layers.map(|l| {
+        cmd.arg("-i").arg(l.text);
+        next += 1;
+        next - 1
+    });
+    let clip_audio;
     let audio = if meta.has_audio {
         "1:a:0"
     } else {
         tools::silence(&mut cmd, d);
-        "3:a:0"
+        clip_audio = format!("{next}:a:0");
+        &clip_audio
     };
     let graph = [
-        intro_video_filter(w, h, fps, frames, motion),
+        intro_video_filter(w, h, fps, frames, motion, text_input),
         format!("[1:v]scale={w}:{h},setsar=1,fps={fps:.3},format=yuv420p,setpts=PTS-STARTPTS[cv]"),
         tools::audio_filter("2:a:0", "ia", intro_d, ""),
         tools::audio_filter(
@@ -1509,28 +1667,55 @@ mod tests {
     use image::Rgb;
     #[test]
     fn none_motion_keeps_the_legacy_zoompan_filter() {
-        let filter = intro_video_filter(360, 640, 30.0, 27, HookMotion::default());
+        let legacy = "[0:v]scale=360:640,setsar=1,zoompan=z='1.06-0.06*(1-pow(1-on/27,2))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=27:s=360x640:fps=30.000,format=yuv420p,setpts=PTS-STARTPTS[iv]";
         assert_eq!(
-            filter,
-            "[0:v]scale=360:640,setsar=1,zoompan=z='1.06-0.06*(1-pow(1-on/27,2))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=27:s=360x640:fps=30.000,format=yuv420p,setpts=PTS-STARTPTS[iv]"
+            intro_video_filter(360, 640, 30.0, 27, HookMotion::default(), None),
+            legacy
+        );
+        assert_eq!(
+            intro_video_filter(360, 640, 30.0, 27, HookMotion::default(), Some(3)),
+            legacy
         );
     }
     #[test]
-    fn keyed_motion_uses_entrance_and_exit_windows() {
+    fn keyed_motion_moves_only_the_text_layer() {
         let filter = intro_video_filter(
             360,
             640,
             30.0,
             27,
             HookMotion {
-                entrance: HookMotionPreset::Fade,
+                entrance: HookMotionPreset::Slide,
                 exit: HookMotionPreset::Zoom,
             },
+            Some(3),
         );
-        assert!(!filter.contains("1.06-0.06"));
-        assert!(filter.contains("1+0.08*(0+max(0,(on/30.000-0.64)/0.26))"));
-        assert!(filter.contains("1-1*max(0,1-T/0.26)-0.18*max(0,(T-0.64)/0.26)"));
+        let (background, text) = filter.split_once("[ibg];").unwrap();
+        // The background holds still: no zoom, no offset, no fade.
+        assert!(background.contains("zoompan=z=1:x=0:y=0:d=27"));
+        assert!(!background.contains("geq"));
+        assert!(text.starts_with("[3:v]"));
+        assert!(text.contains("pow(1-clip(T/0.26,0,1),3)"));
+        assert!(text.contains("pow(clip((T-0.6067)/0.2600,0,1),3)"));
+        assert!(text.contains("(1-0.12*(0+pow(clip("));
+        assert!(text.contains("H*0.06*(pow(1-clip(T/0.26,0,1),3)-0)"));
         assert!(filter.ends_with("format=yuv420p,setpts=PTS-STARTPTS[iv]"));
+    }
+    #[test]
+    fn text_layer_recovers_straight_alpha() {
+        let layer = text_layer(4, 1, |img| {
+            blend(img.get_pixel_mut(1, 0), GOLD, 1.);
+            blend(img.get_pixel_mut(2, 0), [200, 40, 40], 0.5);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(layer.get_pixel(0, 0).0, [0; 4]);
+        assert_eq!(layer.get_pixel(1, 0).0, [250, 204, 21, 255]);
+        let half = layer.get_pixel(2, 0).0;
+        assert!(
+            half[3].abs_diff(128) <= 1 && half[0].abs_diff(200) <= 2,
+            "{half:?}"
+        );
     }
     #[test]
     fn prefers_balanced_lines_without_orphans() {

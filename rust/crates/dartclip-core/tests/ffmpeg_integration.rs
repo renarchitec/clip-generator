@@ -1,8 +1,11 @@
 use dartclip_core::{
-    hook_thumbnail::{extract_cover_frame, prepend_hook_intro, render_hook_thumbnail},
+    hook_thumbnail::{
+        extract_cover_frame, prepend_hook_intro, render_hook_layers, render_hook_thumbnail,
+        IntroLayers,
+    },
     models::{
-        AspectRatio, CaptionStyle, EditorSourceRequest, HookMotion, JobData, Moment, ReframeMode,
-        Watermark, WatermarkChromaKey,
+        AspectRatio, CaptionStyle, EditorSourceRequest, HookMotion, HookMotionPreset, HookTemplate,
+        JobData, Moment, ReframeMode, Watermark, WatermarkChromaKey,
     },
     pipeline::{CancellationToken, Pipeline, PipelineConfig, RenderOptions},
     subtitles::parse_vtt,
@@ -560,6 +563,7 @@ async fn hook_thumbnail_and_zoom_intro_extend_video_with_valid_audio() {
         270,
         &out,
         HookMotion::default(),
+        None,
     )
     .await
     .unwrap();
@@ -579,6 +583,111 @@ async fn hook_thumbnail_and_zoom_intro_extend_video_with_valid_audio() {
             .count()
             > 100
     );
+}
+
+#[tokio::test]
+async fn keyed_hook_motion_moves_text_while_the_frame_holds_still() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let t = tools(p).await;
+    let src = p.join("source.mp4");
+    make_source(&t.ffmpeg, &src);
+    let cover = p.join("cover.png");
+    let (bg, text) = (p.join("bg.png"), p.join("text.png"));
+    extract_cover_frame(&t.ffmpeg, &src, 0., 2.4, &cover)
+        .await
+        .unwrap();
+    for (i, template) in [HookTemplate::Editorial, HookTemplate::PaperCut]
+        .into_iter()
+        .enumerate()
+    {
+        let thumb = p.join(format!("hook-{i}.png"));
+        let out = p.join(format!("motion-{i}.mp4"));
+        let layers = IntroLayers {
+            background: &bg,
+            text: &text,
+        };
+        render_hook_layers(
+            &cover,
+            "Wait for the Twist",
+            480,
+            270,
+            None,
+            fonts(),
+            template,
+            &thumb,
+            layers,
+        )
+        .unwrap();
+        let motion = HookMotion {
+            entrance: HookMotionPreset::Slide,
+            exit: HookMotionPreset::Fade,
+        };
+        prepend_hook_intro(
+            &t.ffmpeg,
+            &t.ffprobe,
+            &src,
+            &thumb,
+            480,
+            270,
+            &out,
+            motion,
+            Some(layers),
+        )
+        .await
+        .unwrap();
+        let early = frame(&t, &out, "0.050");
+        let hold = frame(&t, &out, "0.450");
+        let poster = image::open(&thumb).unwrap().to_rgb8();
+        let diff = |a: &RgbImage, b: &RgbImage, x0: u32, y0: u32, x1: u32, y1: u32| {
+            let mut sum = 0u64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    // Luma only: yuv420p subsampling smears chroma on the test pattern.
+                    let luma = |p: &Rgb<u8>| {
+                        (299 * p[0] as u64 + 587 * p[1] as u64 + 114 * p[2] as u64) / 1000
+                    };
+                    sum += luma(a.get_pixel(x, y)).abs_diff(luma(b.get_pixel(x, y)));
+                }
+            }
+            sum as f64 / ((x1 - x0) * (y1 - y0)) as f64
+        };
+        // Corners are frame/background only: they never move or fade.
+        assert!(
+            diff(&early, &hold, 0, 0, 40, 30) < 3.,
+            "{template:?} top-left moved"
+        );
+        assert!(
+            diff(&early, &hold, 440, 240, 480, 270) < 3.,
+            "{template:?} bottom-right moved"
+        );
+        // The headline is mid-slide early on and settles on the poster at the hold.
+        assert!(
+            diff(&early, &hold, 120, 100, 360, 170) > 6.,
+            "{template:?} text did not move"
+        );
+        let settled = diff(&hold, &poster, 60, 40, 420, 230);
+        if let Ok(dump) = std::env::var("HOOK_MOTION_DUMP") {
+            for (name, img) in [("early", &early), ("hold", &hold), ("poster", &poster)] {
+                img.save(Path::new(&dump).join(format!("{template:?}-{name}.png")))
+                    .unwrap();
+            }
+            std::fs::copy(
+                &text,
+                Path::new(&dump).join(format!("{template:?}-text.png")),
+            )
+            .unwrap();
+            std::fs::copy(&bg, Path::new(&dump).join(format!("{template:?}-bg.png"))).unwrap();
+        }
+        // The encoded test pattern differs from the PNG everywhere; the
+        // still corner gives that noise floor.
+        let noise = diff(&hold, &poster, 0, 0, 40, 30);
+        let moving = diff(&early, &poster, 60, 40, 420, 230);
+        assert!(
+            settled < noise + 3. && settled + 3. < moving,
+            "{template:?} hold differs from poster: {settled} vs moving {moving}"
+        );
+    }
 }
 
 #[tokio::test]

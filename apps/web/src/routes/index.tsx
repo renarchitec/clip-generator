@@ -1436,7 +1436,7 @@ function Dashboard() {
       showSafeZone={showSafeZone && aspectRatio === "9:16"}
       showHookPreview={showHookPreview && hookBanner}
       hookTemplate={hookTemplate}
-      hookMotionStyle={hookMotion.style}
+      hookMotion={hookMotion.style}
       hookPreviewText={effectiveHookPreviewText}
       sourceWatermark={sourceWatermark}
       sourceWatermarkText={sourceWatermarkPreview.text}
