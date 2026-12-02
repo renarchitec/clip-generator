@@ -115,6 +115,12 @@ fn ytdlp_fixture_cp(dir: &Path, source: &Path) -> PathBuf {
         &ytdlp,
         format!(
             r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "-j" ] || [ "$arg" = "--skip-download" ]; then
+    printf '%s\n' '{{"protocol":"https"}}'
+    exit 0
+  fi
+done
 ffmpeg=""
 section=""
 out=""

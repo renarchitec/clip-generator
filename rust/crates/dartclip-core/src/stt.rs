@@ -599,25 +599,28 @@ impl Transcriber {
         let temp = tempfile::Builder::new()
             .prefix("section-")
             .tempdir_in(dir)?;
+        let format = "ba[ext=m4a]/ba/b";
+        let chunk = tools::format_allows_http_chunk(&self.tools.ytdlp, format, url, cancel).await?;
         let mut cmd = Command::new(&self.tools.ytdlp);
-        cmd.arg("--ffmpeg-location")
-            .arg(&self.tools.ffmpeg)
-            .args([
-                "-f",
-                "ba[ext=m4a]/ba/b",
-                "--no-playlist",
-                "--no-progress",
-                "--no-warnings",
-                "-N",
-                "8",
-                "--http-chunk-size",
-                "10M",
-                "--download-sections",
-                &format!("*{start:.3}-{end:.3}"),
-                "-o",
-            ])
-            .arg(temp.path().join("audio.%(ext)s"))
-            .args(["--", url]);
+        cmd.arg("--ffmpeg-location").arg(&self.tools.ffmpeg).args([
+            "-f",
+            format,
+            "--no-playlist",
+            "--no-progress",
+            "--no-warnings",
+            "-N",
+            "8",
+        ]);
+        if chunk {
+            cmd.args(["--http-chunk-size", "10M"]);
+        }
+        cmd.args([
+            "--download-sections",
+            &format!("*{start:.3}-{end:.3}"),
+            "-o",
+        ])
+        .arg(temp.path().join("audio.%(ext)s"))
+        .args(["--", url]);
         if tools::run(&mut cmd, Duration::from_secs(300), cancel)
             .await
             .is_err()
@@ -1120,12 +1123,16 @@ mod tests {
                     "#!/bin/sh\nexit 1\n"
                 },
             );
-            let ytdlp = script(
-                "yt-dlp",
-                if succeeds {
-                    "#!/bin/sh\nexit 1\n"
-                } else {
-                    r#"#!/bin/sh
+            let args_log = dir.path().join("ytdlp.args");
+            let fallback = format!(
+                r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "-j" ] || [ "$arg" = "--skip-download" ]; then
+    printf '%s\n' '{{"protocol":"https"}}'
+    exit 0
+  fi
+done
+printf '%s\n' "$*" > "{}"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --download-sections) [ "$2" = '*22.500-24.000' ] || exit 1; shift;;
@@ -1133,8 +1140,16 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
-printf fallback-mp3 > "${output%.*}.mp3"
-"#
+printf fallback-mp3 > "${{output%.*}}.mp3"
+"#,
+                args_log.display()
+            );
+            let ytdlp = script(
+                "yt-dlp",
+                if succeeds {
+                    "#!/bin/sh\nexit 1\n"
+                } else {
+                    &fallback
                 },
             );
             let ffprobe = script("ffprobe", "#!/bin/sh\nprintf '1.5\n'\n");
@@ -1164,6 +1179,11 @@ printf fallback-mp3 > "${output%.*}.mp3"
                 .await
                 .unwrap();
             assert_eq!(cues[0].start, 22.75);
+            if !succeeds {
+                let args = std::fs::read_to_string(&args_log).unwrap();
+                assert!(args.contains("-N 8"), "{args}");
+                assert!(args.contains("--http-chunk-size 10M"), "{args}");
+            }
             let requests = server.join().unwrap();
             assert!(requests[0]
                 .1

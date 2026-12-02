@@ -1026,6 +1026,33 @@ const NO_SUBTITLE_ERROR: &str = "Subtitle YouTube tidak tersedia untuk video ini
 const EDITOR_SECTION_TIMEOUT_ERROR: &str = "Unduhan bagian klip melebihi batas waktu render editor. Coba pendekkan rentang klip lalu ulangi.";
 const SECTION_FORMAT: &str = "bv*[height<=1080][vcodec^=avc1][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[height<=1080][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[ext=mp4][protocol^=http]+ba[ext=mp4][protocol^=http]/b[ext=mp4][protocol^=http]";
 const FULL_FORMAT: &str = "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=mp4]/b[ext=mp4]/b";
+const FULL_VIDEO_FALLBACK_MAX_SEC: f64 = 1200.;
+const FULL_VIDEO_TOO_LONG: &str = "sumber terlalu panjang untuk unduh video penuh";
+fn source_format(prefix: &str, section: bool) -> &'static str {
+    if prefix.starts_with("broll_") {
+        if section {
+            "bv*[height<=1080][vcodec^=avc1][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[height<=1080][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/b[height<=1080][ext=mp4][protocol^=http]"
+        } else {
+            "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b[height<=1080]"
+        }
+    } else if section {
+        SECTION_FORMAT
+    } else {
+        FULL_FORMAT
+    }
+}
+fn full_video_fallback_allowed(duration: Option<f64>) -> bool {
+    duration.is_some_and(|seconds| {
+        seconds.is_finite() && seconds > 0. && seconds <= FULL_VIDEO_FALLBACK_MAX_SEC
+    })
+}
+fn parse_duration_print(stdout: &[u8]) -> Option<f64> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .map(str::trim)
+        .find_map(|line| line.parse::<f64>().ok())
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.)
+}
 fn now_unix_ms() -> Option<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1047,6 +1074,21 @@ fn section_artifact_snapshot(dir: &Path, prefix: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+fn remove_prefix_files(dir: &Path, prefix: &str) {
+    for file in read_files(dir)
+        .into_iter()
+        .filter(|path| filename(path).starts_with(prefix))
+    {
+        let _ = fs::remove_file(file);
+    }
+}
+fn with_section_artifacts(err: anyhow::Error, artifacts: &str) -> anyhow::Error {
+    if artifacts.is_empty() {
+        err
+    } else {
+        anyhow!("{err}; artifacts: {artifacts}")
+    }
 }
 fn manual_section_attempt_timeout(
     window: (f64, f64),
@@ -2033,7 +2075,7 @@ impl Pipeline {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<PathBuf> {
-        self.download_source_inner(url, dir, prefix, section, false, timeout, cancel)
+        self.download_source_inner(url, dir, prefix, section, false, false, timeout, cancel)
             .await
     }
 
@@ -2045,23 +2087,17 @@ impl Pipeline {
         prefix: &str,
         section: Option<(f64, f64)>,
         force_keyframes: bool,
+        native: bool,
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<PathBuf> {
+        let format = source_format(prefix, section.is_some());
+        let chunk =
+            tools::format_allows_http_chunk(&self.config.tools.ytdlp, format, url, cancel).await?;
         let mut cmd = self.ytdlp();
         cmd.args([
             "-f",
-            if prefix.starts_with("broll_") {
-                if section.is_some() {
-                    "bv*[height<=1080][vcodec^=avc1][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[height<=1080][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/b[height<=1080][ext=mp4][protocol^=http]"
-                } else {
-                    "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b[height<=1080]"
-                }
-            } else if section.is_some() {
-                SECTION_FORMAT
-            } else {
-                FULL_FORMAT
-            },
+            format,
             "--merge-output-format",
             "mp4",
             "--no-playlist",
@@ -2069,8 +2105,11 @@ impl Pipeline {
             "--no-warnings",
             "-N",
             "8",
-            "--http-chunk-size",
-            "10M",
+        ]);
+        if chunk {
+            cmd.args(["--http-chunk-size", "10M"]);
+        }
+        cmd.args([
             "--socket-timeout",
             "30",
             "--retries",
@@ -2085,20 +2124,20 @@ impl Pipeline {
             ]);
         }
         if let Some((s, e)) = section {
-            cmd.args([
-                "--download-sections",
-                &format!("*{s:.3}-{e:.3}"),
-                "--downloader",
-                "ffmpeg",
-                "--downloader-args",
-                "ffmpeg_i:-rw_timeout 30000000 -reconnect 1 -reconnect_on_network_error 1 -reconnect_streamed 1 -reconnect_delay_max 5",
-            ]);
-            if force_keyframes {
+            cmd.args(["--download-sections", &format!("*{s:.3}-{e:.3}")]);
+            if !native {
                 cmd.args([
-                    "--force-keyframes-at-cuts",
+                    "--downloader",
+                    "ffmpeg",
                     "--downloader-args",
-                    "ffmpeg_o:-preset veryfast",
+                    "ffmpeg_i:-rw_timeout 30000000 -reconnect 1 -reconnect_on_network_error 1 -reconnect_streamed 1 -reconnect_delay_max 5",
                 ]);
+            }
+            if force_keyframes {
+                cmd.args(["--force-keyframes-at-cuts"]);
+                if !native {
+                    cmd.args(["--downloader-args", "ffmpeg_o:-preset veryfast"]);
+                }
             }
         }
         cmd.arg("-o")
@@ -2140,13 +2179,42 @@ impl Pipeline {
         serde_json::from_slice(&output.stdout).ok()
     }
 
+    /// One duration print. Metadata already in hand wins; a failed print does not fail the job.
+    async fn source_duration_secs(
+        &self,
+        url: &str,
+        known: Option<f64>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<f64>> {
+        if let Some(seconds) = known.filter(|seconds| seconds.is_finite() && *seconds > 0.) {
+            return Ok(Some(seconds));
+        }
+        let mut cmd = self.ytdlp();
+        cmd.args([
+            "--skip-download",
+            "--no-playlist",
+            "--no-warnings",
+            "--print",
+            "%(duration)s",
+            "--",
+            url,
+        ]);
+        match tools::run(&mut cmd, Duration::from_secs(60), cancel).await {
+            Err(err) if err.to_string().contains("job cancelled") => Err(err),
+            Err(_) => Ok(None),
+            Ok(output) => Ok(parse_duration_print(&output.stdout)),
+        }
+    }
+
     async fn prepare_source_watermark(
         &self,
         job: &JobData,
         work_dir: &Path,
         cancel: &CancellationToken,
-    ) -> Option<(SourceWatermark, PathBuf)> {
-        let sw = job.source_watermark.as_ref()?;
+    ) -> (Option<(SourceWatermark, PathBuf)>, Option<f64>) {
+        let Some(sw) = job.source_watermark.as_ref() else {
+            return (None, None);
+        };
         let needs_meta = sw.format != SourceWatermarkFormat::Custom
             && sw.resolved_text.is_none()
             && (job.url.starts_with("http://") || job.url.starts_with("https://"));
@@ -2155,11 +2223,18 @@ impl Pipeline {
         } else {
             None
         };
-        let label = source_watermark::resolve_display_text(sw, meta.as_ref(), &job.url)?;
+        let duration = meta
+            .as_ref()
+            .and_then(|meta| number(&meta["duration"]))
+            .filter(|seconds| *seconds > 0.);
+        let Some(label) = source_watermark::resolve_display_text(sw, meta.as_ref(), &job.url)
+        else {
+            return (None, duration);
+        };
         let platform = source_watermark::resolve_platform(sw, meta.as_ref(), &job.url);
         let (out_w, out_h) = job.aspect_ratio.output_size();
         let png_path = work_dir.join("source_watermark.png");
-        match source_watermark::render_source_watermark_png(
+        let watermark = match source_watermark::render_source_watermark_png(
             sw, &label, platform, out_w, out_h, &png_path,
         ) {
             Ok(_) => Some((sw.clone(), png_path)),
@@ -2167,7 +2242,8 @@ impl Pipeline {
                 eprintln!("warning: gagal merender source watermark PNG: {err}");
                 None
             }
-        }
+        };
+        (watermark, duration)
     }
 
     async fn section(
@@ -2194,6 +2270,7 @@ impl Pipeline {
                     prefix,
                     Some(window),
                     force_keyframes,
+                    false,
                     attempt_timeout,
                     cancel,
                 )
@@ -2202,12 +2279,7 @@ impl Pipeline {
                 Ok(p) => return Ok(p),
                 Err(e) => {
                     let artifacts = section_artifact_snapshot(dir, prefix);
-                    for file in read_files(dir)
-                        .into_iter()
-                        .filter(|p| filename(p).starts_with(prefix))
-                    {
-                        let _ = fs::remove_file(file);
-                    }
+                    remove_prefix_files(dir, prefix);
                     let msg = e.to_string();
                     if msg.contains("timed out after") && !artifacts.is_empty() {
                         eprintln!("warning: section timeout for {prefix}: {artifacts}");
@@ -2224,12 +2296,48 @@ impl Pipeline {
                         retried_stall = true;
                         continue;
                     }
-                    if !artifacts.is_empty() {
-                        return Err(anyhow!("{msg}; artifacts: {artifacts}"));
-                    }
-                    return Err(e);
+                    break;
                 }
             }
+        }
+        self.native_section(url, dir, prefix, window, attempt_timeout, cancel)
+            .await
+    }
+    async fn native_section(
+        &self,
+        url: &str,
+        dir: &Path,
+        prefix: &str,
+        window: (f64, f64),
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<PathBuf> {
+        let finish = |err| {
+            let artifacts = section_artifact_snapshot(dir, prefix);
+            remove_prefix_files(dir, prefix);
+            with_section_artifacts(err, &artifacts)
+        };
+        match self
+            .download_source_inner(url, dir, prefix, Some(window), false, true, timeout, cancel)
+            .await
+        {
+            Ok(path) => Ok(path),
+            Err(err) if err.to_string().contains("section A/V tidak sinkron") => {
+                remove_prefix_files(dir, prefix);
+                self.download_source_inner(
+                    url,
+                    dir,
+                    prefix,
+                    Some(window),
+                    true,
+                    true,
+                    timeout,
+                    cancel,
+                )
+                .await
+                .map_err(finish)
+            }
+            Err(err) => Err(finish(err)),
         }
     }
     async fn select(
@@ -2997,7 +3105,8 @@ impl Pipeline {
             } else {
                 None
             };
-        let prepared_source_wm = self.prepare_source_watermark(job, dir.path(), cancel).await;
+        let (prepared_source_wm, source_duration) =
+            self.prepare_source_watermark(job, dir.path(), cancel).await;
         let mut opts = RenderOptions {
             reframe: job.reframe,
             aspect_ratio: job.aspect_ratio,
@@ -3096,6 +3205,12 @@ impl Pipeline {
                                     }
                                     return Err(e);
                                 }
+                            }
+                            let duration = self
+                                .source_duration_secs(&job.url, source_duration, cancel)
+                                .await?;
+                            if !full_video_fallback_allowed(duration) {
+                                bail!("{msg}; {FULL_VIDEO_TOO_LONG}");
                             }
                             on_progress(stage(
                                 "download",
@@ -3725,6 +3840,12 @@ esac
             &ytdlp,
             format!(
                 r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "-j" ] || [ "$arg" = "--skip-download" ]; then
+    printf '%s\n' '{{"protocol":"https"}}'
+    exit 0
+  fi
+done
 printf '%s\n' "$*" >> "{}"
 out=''
 while [ "$#" -gt 0 ]; do
@@ -3789,6 +3910,11 @@ esac
         assert!(!calls[0].contains("--force-keyframes-at-cuts"));
         assert!(calls[1].contains("--force-keyframes-at-cuts"));
         assert!(calls[1].contains("ffmpeg_o:-preset veryfast"));
+        assert!(calls[1].contains("--downloader ffmpeg"));
+        for call in &calls {
+            assert!(call.contains("-N 8"), "{call}");
+            assert!(call.contains("--http-chunk-size 10M"), "{call}");
+        }
     }
 
     #[cfg(unix)]
@@ -3805,6 +3931,12 @@ esac
             &ytdlp,
             format!(
                 r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "-j" ] || [ "$arg" = "--skip-download" ]; then
+    printf '%s\n' '{{"protocol":"https"}}'
+    exit 0
+  fi
+done
 count=0
 if [ -f "{}" ]; then count=$(cat "{}"); fi
 count=$((count + 1))
@@ -3865,5 +3997,205 @@ esac
             .map(String::from)
             .collect();
         assert_eq!(calls.len(), 2);
+        for call in &calls {
+            assert!(call.contains("-N 8"), "{call}");
+            assert!(call.contains("--http-chunk-size 10M"), "{call}");
+            assert!(call.contains("--downloader ffmpeg"), "{call}");
+        }
+    }
+
+    #[test]
+    fn full_video_fallback_only_for_a_known_short_source() {
+        assert!(full_video_fallback_allowed(Some(1.)));
+        assert!(full_video_fallback_allowed(Some(1200.)));
+        assert!(!full_video_fallback_allowed(Some(1200.1)));
+        assert!(!full_video_fallback_allowed(Some(10_620.)));
+        assert!(!full_video_fallback_allowed(None));
+        assert!(!full_video_fallback_allowed(Some(0.)));
+        assert!(!full_video_fallback_allowed(Some(f64::NAN)));
+        assert!(!full_video_fallback_allowed(Some(f64::INFINITY)));
+        assert_eq!(parse_duration_print(b"1200\n"), Some(1200.));
+        assert_eq!(parse_duration_print(b"NA\n"), None);
+        assert_eq!(parse_duration_print(b"\n"), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dash_section_keeps_parallel_connections_without_http_chunk_size() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("ytdlp.log");
+        let ytdlp = dir.path().join("yt-dlp");
+        let ffprobe = dir.path().join("ffprobe");
+        fs::write(
+            &ytdlp,
+            format!(
+                r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "-j" ] || [ "$arg" = "--skip-download" ]; then
+    printf '%s\n' '{{"requested_formats":[{{"protocol":"http_dash_segments"}},{{"protocol":"m3u8_native"}}]}}'
+    exit 0
+  fi
+done
+printf '%s\n' "$*" >> "{}"
+out=''
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = '-o' ]; then out="$2"; shift; fi
+  shift
+done
+printf 'mp4' > "${{out%.*}}.mp4"
+"#,
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &ffprobe,
+            r#"#!/bin/sh
+case "$*" in
+  *v:0*stream=start_time*) echo '0.000';;
+  *a:0*stream=start_time*) echo '0.000';;
+  *) printf '%s\n' '{"streams":[{"codec_type":"video","width":1920,"height":1080,"r_frame_rate":"60/1","duration":"10.0"},{"codec_type":"audio","duration":"10.0"}]}';;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&ytdlp, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&ffprobe, fs::Permissions::from_mode(0o755)).unwrap();
+        let pipeline = Pipeline::new(PipelineConfig::new(
+            ToolPaths {
+                ytdlp,
+                ffprobe,
+                ffmpeg: "unused".into(),
+            },
+            dir.path(),
+        ));
+        let path = pipeline
+            .section(
+                "https://example.test/vod",
+                dir.path(),
+                "section-01",
+                (840., 960.),
+                Duration::from_secs(30),
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(path.is_file());
+        let calls: Vec<String> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].contains("-N 8"), "{}", calls[0]);
+        assert!(!calls[0].contains("--http-chunk-size"), "{}", calls[0]);
+        assert!(calls[0].contains("--downloader ffmpeg"), "{}", calls[0]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_section_runs_once_after_ffmpeg_and_retries_desync_once() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("ytdlp.log");
+        let ytdlp = dir.path().join("yt-dlp");
+        let ffprobe = dir.path().join("ffprobe");
+        fs::write(
+            &ytdlp,
+            format!(
+                r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "-j" ] || [ "$arg" = "--skip-download" ]; then
+    printf '%s\n' '{{"protocol":"https"}}'
+    exit 0
+  fi
+done
+printf '%s\n' "$*" >> "{}"
+case " $* " in
+  *" --downloader "*) exit 1;;
+esac
+out=''
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = '-o' ]; then out="$2"; shift; fi
+  shift
+done
+printf 'mp4' > "${{out%.*}}.mp4"
+"#,
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &ffprobe,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+  *v:0*stream=start_time*)
+    if grep -q -- '--force-keyframes-at-cuts' "{}"; then echo '0.000'; else echo '0.450'; fi
+    ;;
+  *a:0*stream=start_time*) echo '0.000';;
+  *) printf '%s\n' '{{"streams":[{{"codec_type":"video","width":1920,"height":1080,"r_frame_rate":"60/1","duration":"10.0"}},{{"codec_type":"audio","duration":"10.0"}}]}}';;
+esac
+"#,
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&ytdlp, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&ffprobe, fs::Permissions::from_mode(0o755)).unwrap();
+        let pipeline = Pipeline::new(PipelineConfig::new(
+            ToolPaths {
+                ytdlp,
+                ffprobe,
+                ffmpeg: "unused".into(),
+            },
+            dir.path(),
+        ));
+        let path = pipeline
+            .section(
+                "https://example.test/vod",
+                dir.path(),
+                "section-01",
+                (840., 960.),
+                Duration::from_secs(30),
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(path.is_file());
+        let calls: Vec<String> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(calls[0].contains("--downloader ffmpeg"), "{}", calls[0]);
+        assert!(
+            !calls[0].contains("--force-keyframes-at-cuts"),
+            "{}",
+            calls[0]
+        );
+        assert!(calls[1].contains("--download-sections"), "{}", calls[1]);
+        assert!(!calls[1].contains("--downloader"), "{}", calls[1]);
+        assert!(
+            !calls[1].contains("--force-keyframes-at-cuts"),
+            "{}",
+            calls[1]
+        );
+        assert!(
+            calls[2].contains("--force-keyframes-at-cuts"),
+            "{}",
+            calls[2]
+        );
+        assert!(!calls[2].contains("--downloader"), "{}", calls[2]);
+        for call in &calls {
+            assert!(call.contains("-N 8"), "{call}");
+            assert!(call.contains("--http-chunk-size 10M"), "{call}");
+        }
     }
 }

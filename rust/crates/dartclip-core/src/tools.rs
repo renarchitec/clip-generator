@@ -159,6 +159,89 @@ pub(crate) async fn run(
     Ok(output)
 }
 
+pub(crate) fn allow_http_chunk(info: &Value) -> bool {
+    let Some(protocols) = selected_protocols(info) else {
+        return false;
+    };
+    !protocols.is_empty()
+        && protocols
+            .iter()
+            .all(|protocol| protocol_progressive_http(protocol))
+}
+
+fn selected_protocols(info: &Value) -> Option<Vec<&str>> {
+    if let Some(formats) = info.get("requested_formats").and_then(Value::as_array) {
+        if !formats.is_empty() {
+            let mut protocols = Vec::with_capacity(formats.len());
+            for format in formats {
+                protocols.push(format.get("protocol").and_then(Value::as_str)?);
+            }
+            return Some(protocols);
+        }
+    }
+    Some(
+        info.get("protocol")
+            .and_then(Value::as_str)
+            .into_iter()
+            .collect(),
+    )
+}
+
+fn protocol_parts(protocol: &str) -> Vec<String> {
+    protocol
+        .split('+')
+        .map(|part| part.trim().to_ascii_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+fn protocol_fragmented(protocol: &str) -> bool {
+    let parts = protocol_parts(protocol);
+    parts.is_empty()
+        || parts.iter().any(|part| {
+            part == "http_dash_segments"
+                || part == "m3u8"
+                || part == "m3u8_native"
+                || part.contains("dash")
+                || part.contains("m3u8")
+        })
+}
+
+fn protocol_progressive_http(protocol: &str) -> bool {
+    let parts = protocol_parts(protocol);
+    !parts.is_empty()
+        && !protocol_fragmented(protocol)
+        && parts.iter().all(|part| part == "http" || part == "https")
+}
+
+/// `-f <selector> -j --skip-download`. Failure omits `--http-chunk-size` and does not fail the job.
+pub(crate) async fn format_allows_http_chunk(
+    ytdlp: &Path,
+    format: &str,
+    url: &str,
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    let mut cmd = Command::new(ytdlp);
+    cmd.args([
+        "-f",
+        format,
+        "-j",
+        "--skip-download",
+        "--no-playlist",
+        "--no-warnings",
+        "--",
+        url,
+    ]);
+    match run(&mut cmd, Duration::from_secs(20), cancel).await {
+        Err(err) if err.to_string().contains("job cancelled") => Err(err),
+        Err(_) => Ok(false),
+        Ok(output) => match serde_json::from_slice::<Value>(&output.stdout) {
+            Ok(info) => Ok(allow_http_chunk(&info)),
+            Err(_) => Ok(false),
+        },
+    }
+}
+
 fn stderr_tail(stderr: &[u8]) -> String {
     const MAX: usize = 2000;
     let text = String::from_utf8_lossy(stderr);
@@ -337,4 +420,34 @@ pub(crate) async fn probe_media_cancel(
         duration,
         has_audio: streams.iter().any(|s| s["codec_type"] == "audio"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allow_http_chunk;
+    use serde_json::json;
+
+    #[test]
+    fn http_chunk_only_for_progressive_http() {
+        assert!(allow_http_chunk(&json!({"protocol": "https"})));
+        assert!(allow_http_chunk(&json!({"protocol": "http"})));
+        assert!(allow_http_chunk(&json!({"protocol": "https+https"})));
+        assert!(allow_http_chunk(&json!({
+            "requested_formats": [{"protocol": "https"}, {"protocol": "http"}]
+        })));
+        assert!(!allow_http_chunk(
+            &json!({"protocol": "http_dash_segments"})
+        ));
+        assert!(!allow_http_chunk(&json!({"protocol": "m3u8"})));
+        assert!(!allow_http_chunk(&json!({"protocol": "m3u8_native"})));
+        assert!(!allow_http_chunk(&json!({"protocol": "https+m3u8"})));
+        assert!(!allow_http_chunk(&json!({
+            "requested_formats": [{"protocol": "https"}, {"protocol": "http_dash_segments"}]
+        })));
+        assert!(!allow_http_chunk(&json!({
+            "protocol": "https",
+            "requested_formats": [{"vcodec": "avc1"}]
+        })));
+        assert!(!allow_http_chunk(&json!({})));
+    }
 }
