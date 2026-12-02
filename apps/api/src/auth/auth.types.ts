@@ -10,8 +10,12 @@ export interface AuthUser {
   avatarUrl: string | null;
 }
 
+/** Cara request diautentikasi: cookie/Bearer sesi login, atau token API `dc_…`. */
+export type AuthKind = 'session' | 'api_token';
+
 declare module 'express' {
   interface Request {
     user?: AuthUser;
+    authKind?: AuthKind;
   }
 }
