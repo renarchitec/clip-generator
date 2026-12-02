@@ -1,4 +1,5 @@
 import { HookMotionControls, useHookMotion } from "@/components/hook-motion"
+import { parseHookMotion } from "@/lib/hook-motion"
 import { createFileRoute, Link, redirect } from "@tanstack/react-router"
 import { apiUrl } from "@/lib/desktop"
 import { useRuntime } from "@/lib/use-runtime"
@@ -569,8 +570,9 @@ function Editor({ data }: { data: EditorData }) {
     return () => cancelAnimationFrame(frame)
   }, [offset, playing, s.start, showHookPreview])
   const hookMotion = useHookMotion(
-    clip.id,
+    parseHookMotion(s.hookMotion),
     showHookPreview && Boolean(s.hookBanner),
+    (next) => patch({ hookMotion: next }),
     playing ? hookPlaybackMs : (cursor - s.start) * 1000,
   )
   const sourcePrepMutation = useMutation({

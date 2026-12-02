@@ -86,6 +86,7 @@ test('sanitizeTemplateSettings normalizes every workspace option and enforces ex
   assert.equal(settings.captionLanguage, 'id');
   assert.equal(settings.transcriptSource, 'live_chat_stt');
   assert.equal(settings.hookTemplate, 'neon_pulse');
+  assert.deepEqual(settings.hookMotion, { entrance: 'none', exit: 'none' });
   assert.equal(settings.normalizeAudio, false);
   assert.equal(settings.watermarks.length, 1);
   assert.equal(settings.watermarks[0].x, 1);
@@ -97,6 +98,7 @@ test('sanitizeTemplateSettings normalizes every workspace option and enforces ex
   assert.equal(settings.outroId, 'outro-1');
   assert.deepEqual(settings.customHashtags, ['Gaming', 'Valorant']);
   assert.equal(settings.description, 'Fokus momen lucu dan clutch');
+  assert.deepEqual(sanitizeTemplateSettings({ hookMotion: { entrance: 'fade', exit: 'zoom' } }).hookMotion, { entrance: 'fade', exit: 'zoom' });
 });
 
 test('sanitizeTemplateSettings preserves three-panel topFit and bottomFit and ignores invalid fits', () => {

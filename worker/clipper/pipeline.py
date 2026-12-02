@@ -1293,7 +1293,7 @@ def _apply_hook_intro_for_job(
             temp_png = os.path.join(tmpdir, "hook.png")
             render_hook_thumbnail(frame, text, width, height, temp_png)
             os.replace(temp_png, png_path)
-        prepend_hook_intro(clip_path, str(png_path))
+        prepend_hook_intro(clip_path, str(png_path), motion=job.hook_motion)
     except Exception as exc:
         log.warning("hook intro dilewati karena error: %s", exc)
 

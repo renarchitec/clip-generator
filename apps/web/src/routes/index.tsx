@@ -4,6 +4,7 @@ import { isDesktopBuild } from "@/lib/desktop"
 import {hasCompleteThreePanelImages, setPanelImage} from "@/lib/panel-images"
 import {attachReviewImage, removeReviewClip, upsertReviewClip} from "@/lib/review-image"
 import {hookTemplates, parseHookTemplate} from "@/lib/hook-template"
+import {parseHookMotion, type HookMotionPair} from "@/lib/hook-motion"
 import {SplitChoice} from "@/components/split-choice"
 import {defaultSplit,resolveThreePanelPcts,resolveTwoPanelPcts,sourceVideo,type PrimaryMediaSource,type SplitScreenSegment,type ThreePanelImages} from '@/lib/split-screen'
 import {SplitScreenPanel} from '@/components/split-screen-panel'
@@ -125,7 +126,7 @@ export const Route = createFileRoute("/")({
 
 type ClipRange = { start: string; end: string; title?: string; reason?: string; hookText?: string; splitTimeline?: SplitScreenSegment[]; panelImages?: ThreePanelImages }
 type RangePayload = { start: number; end: number; title?: string; reason?: string; hookText?: string; splitTimeline?: SplitScreenSegment[]; panelImages?: ThreePanelImages }
-type JobInput = import("@/lib/api").SourceSettings & { url: string; mode: "auto" | "manual"; reframe: Job["reframe"]; captions: boolean; hookBanner: boolean; normalizeAudio: boolean; twoSpeakers: boolean; facecam: boolean; aspectRatio: Job["aspectRatio"]; captionLanguage: CaptionLanguage; transcriptSource: TranscriptSource; captionStyle?: CaptionStyle | null; customHashtags?: string[]; maxSourceSec?: number | null; clipCount?: number; targetDurationSec: number; description?: string; ranges?: RangePayload[]; watermark?: WatermarkDefaultValue; sourceWatermark?: SourceWatermarkConfig | null; outro: { outroId: string } | null }
+type JobInput = import("@/lib/api").SourceSettings & { url: string; mode: "auto" | "manual"; reframe: Job["reframe"]; captions: boolean; hookBanner: boolean; hookMotion: HookMotionPair; normalizeAudio: boolean; twoSpeakers: boolean; facecam: boolean; aspectRatio: Job["aspectRatio"]; captionLanguage: CaptionLanguage; transcriptSource: TranscriptSource; captionStyle?: CaptionStyle | null; customHashtags?: string[]; maxSourceSec?: number | null; clipCount?: number; targetDurationSec: number; description?: string; ranges?: RangePayload[]; watermark?: WatermarkDefaultValue; sourceWatermark?: SourceWatermarkConfig | null; outro: { outroId: string } | null }
 
 const REVIEW_MAX_SELECTABLE = 10
 const SOURCE_PRESET_SECS = [600, 1200, 1800, 3600, 5400, 7200]
@@ -166,6 +167,9 @@ function Dashboard() {
   const [captions, setCaptions] = useState(draft?.captions ?? true)
   const [hookTemplate,setHookTemplate] = useState(parseHookTemplate(draft?.hookTemplate))
   const [hookBanner, setHookBanner] = useState(draft?.hookBanner ?? true)
+  const [hookMotionPair, setHookMotionPair] = useState<HookMotionPair>(() => parseHookMotion(draft?.hookMotion))
+  const hookMotionRef = useRef(hookMotionPair)
+  hookMotionRef.current = hookMotionPair
   const [normalizeAudio, setNormalizeAudio] = useState(draft?.normalizeAudio ?? true)
   const st=useSplitText()
   const [primarySource,setPrimary]=useState<PrimaryMediaSource>(draft?.primarySource??{kind:'url',url:draft?.url??''})
@@ -233,7 +237,7 @@ function Dashboard() {
   const [stageView, setStageView] = useState<"layout" | "source" | "frame">("layout")
   const [showSafeZone, setShowSafeZone] = useState(false)
   const [showHookPreview, setShowHookPreview] = useState(false)
-  const hookMotion = useHookMotion('workspace', showHookPreview && hookBanner)
+  const hookMotion = useHookMotion(hookMotionPair, showHookPreview && hookBanner, setHookMotionPair)
   const [hookPreviewText, setHookPreviewText] = useState("")
   const [error, setError] = useState("")
   /** True while a new job must not be started (see `blockingJob` below). Read inside submit handlers. */
@@ -270,7 +274,7 @@ function Dashboard() {
         createPreview.mutate({ ...sourceSettings, splitScreen: threePanel ? null : (splitScreen.enabled && splitScreen.clips.length ? splitScreen : null), url: value.url.trim(), clipCount: isDemo ? 3 : REVIEW_MAX_SELECTABLE, targetDurationSec: value.duration, maxSourceSec: resolvedMaxSource, transcriptSource, ...(description.trim() ? { description: description.trim() } : {}) })
         return
       }
-      const body: JobInput = { ...sourceSettings, url: value.url.trim(), mode, reframe, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, sourceWatermark: sourceWatermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { ranges: value.ranges.map(({ start, end, title, reason, hookText, splitTimeline, panelImages }) => ({ start: Number(start), end: Number(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText ? { hookText } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })) }) }
+      const body: JobInput = { ...sourceSettings, url: value.url.trim(), mode, reframe, captions, hookBanner, hookMotion: hookMotionRef.current, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, sourceWatermark: sourceWatermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { ranges: value.ranges.map(({ start, end, title, reason, hookText, splitTimeline, panelImages }) => ({ start: Number(start), end: Number(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText ? { hookText } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })) }) }
       submitJobPayload(body)
     },
   })
@@ -385,6 +389,7 @@ function Dashboard() {
     setCaptions(job.captions)
     setHookTemplate(parseHookTemplate(job.hookTemplate))
     setHookBanner(Boolean(job.hookBanner))
+    setHookMotionPair(parseHookMotion(job.hookMotion))
     setNormalizeAudio(job.normalizeAudio ?? true)
     setTwoSpeakers(job.aspectRatio === "9:16" && (job.twoSpeakers ?? false))
     setFacecam(job.aspectRatio === "9:16" && (job.facecam ?? false))
@@ -635,6 +640,7 @@ function Dashboard() {
       transcriptSource,
       hookBanner,
       hookTemplate,
+      hookMotion: hookMotionPair,
       normalizeAudio,
       watermarks: appliedWatermarkLayers.map(({ layer }) => stripLayerId(layer)),
       sourceWatermark: normalizeSourceWatermark(sourceWatermark, { stripResolved: true }),
@@ -660,6 +666,7 @@ function Dashboard() {
     transcriptSource,
     hookBanner,
     hookTemplate,
+    hookMotionPair,
     normalizeAudio,
     appliedWatermarkLayers,
     sourceWatermark,
@@ -704,6 +711,7 @@ function Dashboard() {
     setTranscriptSource(next.transcriptSource)
     setHookBanner(next.hookBanner)
     setHookTemplate(next.hookTemplate)
+    setHookMotionPair(parseHookMotion(next.hookMotion))
     setNormalizeAudio(next.normalizeAudio)
     watermarkPrefilled.current = true
     const restoredLayers = next.watermarks.map((wm) => toWatermarkLayer(wm))
@@ -771,7 +779,7 @@ function Dashboard() {
       mode,
       reframe,
       captions,
-      hookBanner, hookTemplate,
+      hookBanner, hookTemplate, hookMotion: hookMotionPair,
       normalizeAudio,
       twoSpeakers,
       facecam,
@@ -794,7 +802,7 @@ function Dashboard() {
       selectedCueStart,
       selectedCueEnd,
     })
-  }, [hookTemplate,primarySource,splitScreen,formValues.url, formValues.customMinutes, formValues.clipCount, formValues.duration, formValues.ranges, mode, reframe, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, maxSourceChoice, description, captionLanguage, transcriptSource, captionStyle, sourceWatermark, customHashtagsInput, reviewFirst, previewId, reviewJobId, selectedCandidates, cueRanges, selectedCueStart, selectedCueEnd])
+  }, [hookTemplate,hookMotionPair,primarySource,splitScreen,formValues.url, formValues.customMinutes, formValues.clipCount, formValues.duration, formValues.ranges, mode, reframe, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, maxSourceChoice, description, captionLanguage, transcriptSource, captionStyle, sourceWatermark, customHashtagsInput, reviewFirst, previewId, reviewJobId, selectedCandidates, cueRanges, selectedCueStart, selectedCueEnd])
   const hasTerminalJob = jobs.data?.some((job) => ["done", "failed", "cancelled"].includes(job.status)) ?? false
   const activeJobs = jobs.data?.filter((job) => ["queued", "running"].includes(job.status)) ?? []
   const failedJobs = jobs.data?.filter((job) => job.status === "failed").slice(0, 2) ?? []
@@ -888,6 +896,7 @@ function Dashboard() {
     reframe,
     captions,
     hookBanner,
+    hookMotion: hookMotionPair,
     normalizeAudio,
     twoSpeakers,
     facecam,

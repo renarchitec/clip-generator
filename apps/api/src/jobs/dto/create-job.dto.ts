@@ -1,4 +1,4 @@
-import { HOOK_TEMPLATES, type HookTemplate } from '@clipper/shared';
+import { HOOK_MOTION_PRESETS, HOOK_TEMPLATES, type HookMotionPreset, type HookTemplate } from '@clipper/shared';
 import { MediaSourcesDto, SplitScreenSegmentDto, ThreePanelImagesDto } from '../../media/media.dto';
 import { registerDecorator, ValidationArguments, ValidationOptions } from 'class-validator';
 import { Type } from 'class-transformer';
@@ -168,7 +168,15 @@ export class SourceWatermarkDto {
   style?: SourceWatermarkStyle;
 }
 
-@ApiExtraModels(WatermarkSettingsDto, WatermarkChromaKeyDto, SourceWatermarkDto)
+export class HookMotionDto {
+  @IsIn(HOOK_MOTION_PRESETS)
+  entrance: HookMotionPreset;
+
+  @IsIn(HOOK_MOTION_PRESETS)
+  exit: HookMotionPreset;
+}
+
+@ApiExtraModels(WatermarkSettingsDto, WatermarkChromaKeyDto, SourceWatermarkDto, HookMotionDto)
 export class CreateJobDto extends MediaSourcesDto {
 
   @IsIn(['auto', 'manual'])
@@ -215,6 +223,13 @@ export class CreateJobDto extends MediaSourcesDto {
   @IsOptional()
   @IsIn(HOOK_TEMPLATES)
   hookTemplate?: HookTemplate;
+
+  /** Entrance/exit presets for the 0.9s hook intro; absent means none/none. */
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => HookMotionDto)
+  hookMotion?: HookMotionDto;
 
   @IsOptional()
   @IsBoolean()

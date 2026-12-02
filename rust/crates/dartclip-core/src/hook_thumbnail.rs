@@ -1,5 +1,5 @@
 use crate::{
-    models::{cut, HookTemplate},
+    models::{cut, HookMotion, HookMotionPreset, HookTemplate},
     tools,
 };
 use ab_glyph::{point, Font, FontRef, Glyph, PxScale, PxScaleFont, ScaleFont};
@@ -23,6 +23,9 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 pub const HOOK_INTRO_DURATION_SEC: f64 = 0.9;
+const HOOK_ENTRANCE_SEC: f64 = 0.26;
+const HOOK_EXIT_SEC: f64 = 0.26;
+const HOOK_EXIT_START_SEC: f64 = 0.64;
 const GOLD: [u8; 3] = [250, 204, 21];
 const WHITE: [u8; 3] = [255, 255, 255];
 const STROKE: [u8; 3] = [8, 12, 22];
@@ -508,10 +511,7 @@ fn rounded_rect_border_mask(
         (radius - t as f64).max(0.),
     );
     let mut out = GrayImage::new(w, h);
-    for (p, (o, i)) in out
-        .pixels_mut()
-        .zip(outer.pixels().zip(inner.pixels()))
-    {
+    for (p, (o, i)) in out.pixels_mut().zip(outer.pixels().zip(inner.pixels())) {
         p[0] = o[0].saturating_sub(i[0]);
     }
     out
@@ -567,7 +567,10 @@ fn template_background(
                 let r = 12. * (1. - magenta) + 192. * magenta * 0.55;
                 let g = 10. * (1. - cyan) + 182. * cyan * 0.45;
                 let b = 34. + 180. * (magenta * 0.45 + cyan * 0.55).min(1.);
-                ([r.min(255.), g.min(255.), b.min(255.)], base_a + 0.22 * (magenta + cyan).min(1.))
+                (
+                    [r.min(255.), g.min(255.), b.min(255.)],
+                    base_a + 0.22 * (magenta + cyan).min(1.),
+                )
             }
             HookTemplate::Breaking => {
                 let red_band = (1. - ((v - 0.5).abs() / 0.32).clamp(0., 1.)).powi(2);
@@ -581,7 +584,10 @@ fn template_background(
                 let r = 20. + 215. * spot * 0.28;
                 let g = 14. + 60. * spot * 0.25;
                 let b = 52. + 160. * spot * 0.35;
-                ([r.min(255.), g.min(255.), b.min(255.)], 0.28 + 0.20 * (1. - spot))
+                (
+                    [r.min(255.), g.min(255.), b.min(255.)],
+                    0.28 + 0.20 * (1. - spot),
+                )
             }
         };
         let a = alpha.clamp(0., 0.85);
@@ -782,9 +788,10 @@ pub fn render_hook_thumbnail_with_template(
                 let pad_x = (size * 0.34).round_ties_even().max(12.) as i32;
                 let pad_y = (size * 0.16).round_ties_even().max(6.) as i32;
                 let strip_gap = (size * 0.18).round_ties_even().max(8.) as i32;
-                let strip_heights: Vec<i32> = boxes.iter().map(|b| b.height() + pad_y * 2).collect();
-                let total_h: i32 = strip_heights.iter().sum::<i32>()
-                    + strip_gap * (lines.len() as i32 - 1);
+                let strip_heights: Vec<i32> =
+                    boxes.iter().map(|b| b.height() + pad_y * 2).collect();
+                let total_h: i32 =
+                    strip_heights.iter().sum::<i32>() + strip_gap * (lines.len() as i32 - 1);
                 let mut y = ((height as i32 - total_h) / 2).max(0);
                 let radius = (size * 0.16).max(6.) as f64;
                 let border_t = (size * 0.045).round_ties_even().max(2.) as i32;
@@ -803,11 +810,11 @@ pub fn render_hook_thumbnail_with_template(
                     let rect = rounded_rect_mask(width, height, sx, y, sw, *sh, radius);
                     composite_xy(&mut img, &rect, [9, 9, 11], 0.92, shadow_off, shadow_off);
                     composite(&mut img, &rect, fill, 1.0, 0);
-                    let border = rounded_rect_border_mask(
-                        width, height, sx, y, sw, *sh, radius, border_t,
-                    );
+                    let border =
+                        rounded_rect_border_mask(width, height, sx, y, sw, *sh, radius, border_t);
                     composite(&mut img, &border, [9, 9, 11], 1.0, 0);
-                    let tx = ((width as f32 - b.width() as f32) / 2. - b.l as f32).round_ties_even();
+                    let tx =
+                        ((width as f32 - b.width() as f32) / 2. - b.l as f32).round_ties_even();
                     let baseline = y + pad_y - b.t;
                     glyph_mask(&mut text_mask, &scaled, line, tx, baseline);
                     y += *sh + strip_gap;
@@ -1045,6 +1052,7 @@ pub fn render_hook_thumbnail_with_template(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn prepend_hook_intro(
     ffmpeg: impl AsRef<Path>,
     ffprobe: impl AsRef<Path>,
@@ -1053,6 +1061,7 @@ pub async fn prepend_hook_intro(
     width: u32,
     height: u32,
     out_path: impl AsRef<Path>,
+    motion: HookMotion,
 ) -> Result<()> {
     let media = tools::probe_media(ffprobe, clip_path.as_ref()).await?;
     let dest = out_path.as_ref();
@@ -1076,11 +1085,72 @@ pub async fn prepend_hook_intro(
         },
         "libx264",
         &CancellationToken::new(),
+        motion,
     )
     .await?;
     tmp.persist(dest)?;
     Ok(())
 }
+/// Still-image intro filter. `none`/`none` keeps the legacy zoompan string.
+/// Other pairs keyframe the same 0.9s window: entrance for the first 0.26s,
+/// hold, then exit over the last 0.26s. Keep this in sync with
+/// `worker/clipper/hook_thumbnail.py`.
+pub(crate) fn intro_video_filter(
+    w: u32,
+    h: u32,
+    fps: f64,
+    frames: u32,
+    motion: HookMotion,
+) -> String {
+    let fps_text = format!("{fps:.3}");
+    if motion.is_none() {
+        return format!(
+            "[0:v]scale={w}:{h},setsar=1,zoompan=z='1.06-0.06*(1-pow(1-on/{frames},2))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={w}x{h}:fps={fps_text},format=yuv420p,setpts=PTS-STARTPTS[iv]"
+        );
+    }
+    let entrance_amt = format!("max(0,1-on/({fps_text}*{HOOK_ENTRANCE_SEC:.2}))");
+    let exit_amt = format!("max(0,(on/{fps_text}-{HOOK_EXIT_START_SEC:.2})/{HOOK_EXIT_SEC:.2})");
+    let zoom = |preset: HookMotionPreset, amount: &str| {
+        if preset == HookMotionPreset::Zoom {
+            amount.to_owned()
+        } else {
+            "0".to_owned()
+        }
+    };
+    let slide = |preset: HookMotionPreset| {
+        if preset == HookMotionPreset::Slide {
+            "1"
+        } else {
+            "0"
+        }
+    };
+    let opacity = |preset: HookMotionPreset| match preset {
+        HookMotionPreset::Fade => "1",
+        HookMotionPreset::Zoom => "0.18",
+        HookMotionPreset::Slide => "0.12",
+        HookMotionPreset::None => "0",
+    };
+    let z = format!(
+        "1+0.08*({}+{})",
+        zoom(motion.entrance, &entrance_amt),
+        zoom(motion.exit, &exit_amt)
+    );
+    let y = format!(
+        "main_h*0.14*({}*max(0,1-t/{HOOK_ENTRANCE_SEC:.2})-{}*max(0,(t-{HOOK_EXIT_START_SEC:.2})/{HOOK_EXIT_SEC:.2}))",
+        slide(motion.entrance),
+        slide(motion.exit)
+    );
+    let alpha = format!(
+        "clip(1-{}*max(0,1-T/{HOOK_ENTRANCE_SEC:.2})-{}*max(0,(T-{HOOK_EXIT_START_SEC:.2})/{HOOK_EXIT_SEC:.2}),0,1)",
+        opacity(motion.entrance),
+        opacity(motion.exit)
+    );
+    format!(
+        "[0:v]scale={w}:{h},setsar=1,format=rgb24,zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={w}x{h}:fps={fps_text},format=rgb24,split[fg][blk];[blk]geq=r=0:g=0:b=0[bg];[bg][fg]overlay=x=0:y='{y}':format=auto,geq=r='r(X,Y)*({alpha})':g='g(X,Y)*({alpha})':b='b(X,Y)*({alpha})',format=yuv420p,setpts=PTS-STARTPTS[iv]"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn intro(
     ffmpeg: &Path,
     clip: &Path,
@@ -1089,6 +1159,7 @@ pub(crate) async fn intro(
     meta: tools::MediaInfo,
     encoder: &str,
     cancel: &CancellationToken,
+    motion: HookMotion,
 ) -> Result<()> {
     let (w, h, fps, d) = (meta.width, meta.height, meta.fps, meta.duration);
     let intro_d = HOOK_INTRO_DURATION_SEC;
@@ -1102,11 +1173,23 @@ pub(crate) async fn intro(
         tools::silence(&mut cmd, d);
         "3:a:0"
     };
-    let graph=[
-        format!("[0:v]scale={w}:{h},setsar=1,zoompan=z='1.06-0.06*(1-pow(1-on/{frames},2))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={w}x{h}:fps={fps:.3},format=yuv420p,setpts=PTS-STARTPTS[iv]"),
+    let graph = [
+        intro_video_filter(w, h, fps, frames, motion),
         format!("[1:v]scale={w}:{h},setsar=1,fps={fps:.3},format=yuv420p,setpts=PTS-STARTPTS[cv]"),
-        tools::audio_filter("2:a:0","ia",intro_d,""),tools::audio_filter(audio,"ca",d,if meta.has_audio{"afade=t=in:st=0:d=0.04,"}else{""}),"[iv][ia][cv][ca]concat=n=2:v=1:a=1[v][a]".into(),
-    ].join(";");
+        tools::audio_filter("2:a:0", "ia", intro_d, ""),
+        tools::audio_filter(
+            audio,
+            "ca",
+            d,
+            if meta.has_audio {
+                "afade=t=in:st=0:d=0.04,"
+            } else {
+                ""
+            },
+        ),
+        "[iv][ia][cv][ca]concat=n=2:v=1:a=1[v][a]".into(),
+    ]
+    .join(";");
     cmd.args(["-filter_complex", &graph, "-map", "[v]", "-map", "[a]"]);
     tools::video_encoder(&mut cmd, encoder, "22");
     cmd.args([
@@ -1131,6 +1214,31 @@ pub(crate) async fn intro(
 mod tests {
     use super::*;
     use image::Rgb;
+    #[test]
+    fn none_motion_keeps_the_legacy_zoompan_filter() {
+        let filter = intro_video_filter(360, 640, 30.0, 27, HookMotion::default());
+        assert_eq!(
+            filter,
+            "[0:v]scale=360:640,setsar=1,zoompan=z='1.06-0.06*(1-pow(1-on/27,2))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=27:s=360x640:fps=30.000,format=yuv420p,setpts=PTS-STARTPTS[iv]"
+        );
+    }
+    #[test]
+    fn keyed_motion_uses_entrance_and_exit_windows() {
+        let filter = intro_video_filter(
+            360,
+            640,
+            30.0,
+            27,
+            HookMotion {
+                entrance: HookMotionPreset::Fade,
+                exit: HookMotionPreset::Zoom,
+            },
+        );
+        assert!(!filter.contains("1.06-0.06"));
+        assert!(filter.contains("1+0.08*(0+max(0,(on/30.000-0.64)/0.26))"));
+        assert!(filter.contains("1-1*max(0,1-T/0.26)-0.18*max(0,(T-0.64)/0.26)"));
+        assert!(filter.ends_with("format=yuv420p,setpts=PTS-STARTPTS[iv]"));
+    }
     #[test]
     fn prefers_balanced_lines_without_orphans() {
         let lines = balanced_lines(&["HELLO", "A", "GOOD", "HOOK"], |s| s.len() as i32, 12);

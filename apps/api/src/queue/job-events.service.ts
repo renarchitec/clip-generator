@@ -21,6 +21,7 @@ export interface JobSnapshot {
   captions: boolean;
   hookBanner: boolean;
   hookTemplate?: import('@clipper/shared').HookTemplate;
+  hookMotion: import('@clipper/shared').HookMotionPair;
   normalizeAudio: boolean;
   twoSpeakers: boolean;
   facecam: boolean;

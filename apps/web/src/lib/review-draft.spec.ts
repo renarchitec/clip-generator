@@ -34,6 +34,7 @@ const sample: ReviewDraft = {
   cueRanges: [{ start: 10, end: 20 }],
   selectedCueStart: 1,
   selectedCueEnd: 4,
+  hookMotion: { entrance: "none", exit: "none" },
 }
 
 // 1. Save and load
@@ -52,6 +53,12 @@ assert.equal(loadReviewDraft()?.maxSourceSec, null)
 store.set("clipper-review-draft", JSON.stringify({ ...sample, captionLanguage: "fr", transcriptSource: "invalid" }))
 assert.equal(loadReviewDraft()?.captionLanguage, "auto")
 assert.equal(loadReviewDraft()?.transcriptSource, "youtube")
+store.set("clipper-review-draft", JSON.stringify({ ...sample, hookMotion: { entrance: "fade", exit: "slide" } }))
+assert.deepEqual(loadReviewDraft()?.hookMotion, { entrance: "fade", exit: "slide" })
+const withoutMotion = { ...sample }
+delete withoutMotion.hookMotion
+store.set("clipper-review-draft", JSON.stringify(withoutMotion))
+assert.deepEqual(loadReviewDraft()?.hookMotion, { entrance: "none", exit: "none" })
 
 // 2. Clear
 clearReviewDraft()

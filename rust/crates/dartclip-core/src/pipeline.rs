@@ -1428,7 +1428,12 @@ impl Pipeline {
         check_cancel(cancel)?;
         validate_url(&request.url)?;
         let (start, end) = (request.start_sec, request.end_sec);
-        if !start.is_finite() || !end.is_finite() || start < 0. || end <= start || end - start > 1800. {
+        if !start.is_finite()
+            || !end.is_finite()
+            || start < 0.
+            || end <= start
+            || end - start > 1800.
+        {
             bail!("Rentang video sumber tidak valid");
         }
         let relative = relative_output(&request.out_path.replace('\\', "/"))?;
@@ -1474,12 +1479,17 @@ impl Pipeline {
         ])
         .arg(tmp.path());
         tools::run(&mut cmd, Duration::from_secs(240), cancel).await?;
-        let info = tools::probe_media_cancel(&self.config.tools.ffprobe, tmp.path(), cancel).await?;
+        let info =
+            tools::probe_media_cancel(&self.config.tools.ffprobe, tmp.path(), cancel).await?;
         if info.duration <= 0. {
             bail!("Video sumber kosong");
         }
-        if info.width == 0 || info.height == 0 || info.width % 2 != 0 || info.height % 2 != 0
-            || info.width > 1280 || info.height > 720
+        if info.width == 0
+            || info.height == 0
+            || info.width % 2 != 0
+            || info.height % 2 != 0
+            || info.width > 1280
+            || info.height > 720
         {
             bail!("Output editor sumber tidak valid untuk browser");
         }
@@ -2513,6 +2523,7 @@ impl Pipeline {
             at_sec: request.at_sec,
         })
     }
+    #[allow(clippy::too_many_arguments)]
     async fn add_hook(
         &self,
         source: &Path,
@@ -2520,6 +2531,7 @@ impl Pipeline {
         clip: &Path,
         pre_reframed_cover: Option<&Path>,
         template: HookTemplate,
+        motion: HookMotion,
         cancel: &CancellationToken,
     ) -> Result<()> {
         let mut sidecar = clip.as_os_str().to_os_string();
@@ -2606,6 +2618,7 @@ impl Pipeline {
             meta,
             &self.config.video_encoder,
             cancel,
+            motion,
         )
         .await?;
         tmp.persist(clip)?;
@@ -3143,6 +3156,7 @@ impl Pipeline {
                     &clip,
                     cover_path.as_deref(),
                     job.hook_template,
+                    job.hook_motion,
                     cancel,
                 )
                 .await
@@ -3331,6 +3345,7 @@ printf '%s\n' '{"streams":[{"codec_type":"video","width":480,"height":270,"durat
                 &clip,
                 Some(&cover),
                 HookTemplate::PaperCut,
+                HookMotion::default(),
                 &cancel
             )
             .await
@@ -3350,6 +3365,7 @@ printf '%s\n' '{"streams":[{"codec_type":"video","width":480,"height":270,"durat
                 &clip,
                 Some(&cover),
                 HookTemplate::PaperCut,
+                HookMotion::default(),
                 &cancel
             )
             .await
@@ -3387,6 +3403,7 @@ printf '%s\n' '{"streams":[{"codec_type":"video","width":480,"height":270,"durat
                     &clip,
                     cover_path,
                     HookTemplate::PaperCut,
+                    HookMotion::default(),
                     &CancellationToken::new(),
                 )
                 .await
@@ -3562,12 +3579,11 @@ esac
         );
         assert_eq!(label, "[wmout]");
         assert_eq!(graph.len(), 11);
-        assert!(graph[1].contains(
-            "[1:v]setpts=PTS-STARTPTS,scale=w=272:h=-2,chromakey=color=0x00FF00"
-        ));
-        assert!(graph[1].contains(
-            "despill=type=green,format=rgba,colorchannelmixer=aa=1.000,format=yuva420p"
-        ));
+        assert!(
+            graph[1].contains("[1:v]setpts=PTS-STARTPTS,scale=w=272:h=-2,chromakey=color=0x00FF00")
+        );
+        assert!(graph[1]
+            .contains("despill=type=green,format=rgba,colorchannelmixer=aa=1.000,format=yuva420p"));
         assert!(graph[10].starts_with("[wmout3][wm4]overlay"));
         assert!(graph[10].contains("main_h*0.8000-overlay_h/2"));
 

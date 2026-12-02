@@ -186,6 +186,39 @@ export function normalizeHookTemplate(raw: unknown): HookTemplate {
   return DEFAULT_HOOK_TEMPLATE;
 }
 
+export const HOOK_MOTION_PRESETS = ['none', 'fade', 'zoom', 'slide'] as const;
+export type HookMotionPreset = (typeof HOOK_MOTION_PRESETS)[number];
+export interface HookMotionPair {
+  entrance: HookMotionPreset;
+  exit: HookMotionPreset;
+}
+export const DEFAULT_HOOK_MOTION: HookMotionPair = { entrance: 'none', exit: 'none' };
+
+function normalizeHookMotionPreset(raw: unknown): HookMotionPreset {
+  if (typeof raw === 'string') {
+    const normalized = raw.trim().toLowerCase();
+    if ((HOOK_MOTION_PRESETS as readonly string[]).includes(normalized)) {
+      return normalized as HookMotionPreset;
+    }
+  }
+  return 'none';
+}
+
+export function normalizeHookMotion(raw: unknown): HookMotionPair {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const value = raw as Record<string, unknown>;
+    return {
+      entrance: normalizeHookMotionPreset(value.entrance),
+      exit: normalizeHookMotionPreset(value.exit),
+    };
+  }
+  return { ...DEFAULT_HOOK_MOTION };
+}
+
+export function isNoHookMotion(pair: HookMotionPair): boolean {
+  return pair.entrance === 'none' && pair.exit === 'none';
+}
+
 export const SOURCE_WATERMARK_STYLES = ['pill_dark', 'pill_light', 'text_shadow'] as const;
 export type SourceWatermarkStyle = (typeof SOURCE_WATERMARK_STYLES)[number];
 export const DEFAULT_SOURCE_WATERMARK_STYLE: SourceWatermarkStyle = 'pill_dark';
@@ -713,6 +746,7 @@ export interface ClipEditorSettings {
   captions: boolean;
   hookBanner: boolean;
   hookTemplate: HookTemplate;
+  hookMotion: HookMotionPair;
   hookText: string | null;
   normalizeAudio: boolean;
   twoSpeakers: boolean;
@@ -817,6 +851,8 @@ export interface JobData {
   captions: boolean;
   hookBanner: boolean;
   hookTemplate?: HookTemplate;
+  /** Entrance/exit presets for the 0.9s full-frame hook intro. Defaults to none/none. */
+  hookMotion?: HookMotionPair;
   /** Single-range editor override; empty text explicitly suppresses a hook. */
   hookText?: string;
   normalizeAudio: boolean;
@@ -1431,6 +1467,7 @@ export interface WorkspaceTemplateSettings {
   transcriptSource: TranscriptSource;
   hookBanner: boolean;
   hookTemplate: HookTemplate;
+  hookMotion: HookMotionPair;
   normalizeAudio: boolean;
   watermarks: WorkspaceTemplateWatermark[];
   sourceWatermark?: SourceWatermarkConfig | null;

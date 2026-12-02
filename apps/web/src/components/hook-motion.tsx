@@ -2,38 +2,19 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties } from "re
 import { RotateCcw } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { useT } from "@/lib/i18n"
+import {
+  hookMotionPresets,
+  type HookMotionPair,
+  type HookMotionPreset,
+} from "@/lib/hook-motion"
+
+function parsePreset(value: string): HookMotionPreset {
+  return hookMotionPresets.find((preset) => preset === value) ?? "none"
+}
 
 export const HOOK_PREVIEW_MS = 900
 const ENTRANCE_MS = 260
 const EXIT_MS = 260
-
-export const hookMotionPresets = ["none", "fade", "zoom", "slide"] as const
-export type HookMotionPreset = (typeof hookMotionPresets)[number]
-export type HookMotionPair = { entrance: HookMotionPreset; exit: HookMotionPreset }
-
-const DEFAULT_PAIR: HookMotionPair = { entrance: "none", exit: "none" }
-
-function parsePreset(value: unknown): HookMotionPreset {
-  return hookMotionPresets.find((preset) => preset === value) ?? "none"
-}
-
-function readPair(key: string): HookMotionPair {
-  try {
-    const saved = JSON.parse(localStorage.getItem(key) || "null") as Partial<HookMotionPair> | null
-    return { entrance: parsePreset(saved?.entrance), exit: parsePreset(saved?.exit) }
-  } catch {
-    return DEFAULT_PAIR
-  }
-}
-
-function writePair(key: string, pair: HookMotionPair) {
-  try {
-    if (pair.entrance === "none" && pair.exit === "none") localStorage.removeItem(key)
-    else localStorage.setItem(key, JSON.stringify(pair))
-  } catch {
-    /* Storage is optional; preview still works in-memory. */
-  }
-}
 
 function clampMs(ms: number): number {
   return Math.max(0, Math.min(HOOK_PREVIEW_MS, ms))
@@ -62,9 +43,12 @@ export function resolveHookMotionStyle(pair: HookMotionPair, ms: number): CSSPro
   }
 }
 
-export function useHookMotion(scope: string, visible: boolean, mediaMs?: number) {
-  const key = `hook-preview-motion:${scope}`
-  const [pair, setPair] = useState<HookMotionPair>(DEFAULT_PAIR)
+export function useHookMotion(
+  pair: HookMotionPair,
+  visible: boolean,
+  onChange: (next: HookMotionPair) => void,
+  mediaMs?: number,
+) {
   const [replayMs, setReplayMs] = useState(0)
   const [overrideMs, setOverrideMs] = useState<number | null>(null)
   const [replaying, setReplaying] = useState(false)
@@ -78,13 +62,6 @@ export function useHookMotion(scope: string, visible: boolean, mediaMs?: number)
     query.addEventListener("change", sync)
     return () => query.removeEventListener("change", sync)
   }, [])
-
-  useEffect(() => {
-    setPair(readPair(key))
-    setReplaying(false)
-    setReplayMs(0)
-    setOverrideMs(null)
-  }, [key])
 
   const stopReplay = useCallback(() => {
     if (raf.current !== null) cancelAnimationFrame(raf.current)
@@ -137,13 +114,9 @@ export function useHookMotion(scope: string, visible: boolean, mediaMs?: number)
 
   const choose = useCallback(
     (side: keyof HookMotionPair, value: HookMotionPreset) => {
-      setPair((current) => {
-        const next = { ...current, [side]: parsePreset(value) }
-        writePair(key, next)
-        return next
-      })
+      onChange({ ...pair, [side]: parsePreset(value) })
     },
-    [key],
+    [onChange, pair],
   )
 
   const replay = useCallback(() => {

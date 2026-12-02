@@ -23,6 +23,7 @@ export type Settings = Pick<
   JobSnapshot,
   | "hookTemplate"
   | "hookBanner"
+  | "hookMotion"
   | "captions"
   | "captionStyle"
   | "sourceWatermark"

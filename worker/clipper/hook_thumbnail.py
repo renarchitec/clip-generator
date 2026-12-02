@@ -13,8 +13,14 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 
 HOOK_INTRO_DURATION_SEC = 0.9
+HOOK_ENTRANCE_SEC = 0.26
+HOOK_EXIT_SEC = 0.26
+HOOK_EXIT_START_SEC = 0.64
 HOOK_INTRO_TIMEOUT_SEC = 180.0
 HOOK_AUDIO_RATE = 44100
+HOOK_MOTION_PRESETS = ("none", "fade", "zoom", "slide")
+# Opacity subtracted per unit of motion. Keep in sync with dartclip-core intro_video_filter.
+_MOTION_OPACITY = {"none": "0", "fade": "1", "zoom": "0.18", "slide": "0.12"}
 
 log = logging.getLogger(__name__)
 _GOLD = (250, 204, 21)
@@ -264,8 +270,64 @@ def render_hook_thumbnail(
     return out_png_path
 
 
+def _motion_preset(value: Any) -> str:
+    text = value.strip().lower() if isinstance(value, str) else ""
+    return text if text in HOOK_MOTION_PRESETS else "none"
+
+
+def normalize_hook_motion(value: Any) -> tuple[str, str]:
+    if isinstance(value, Mapping):
+        return (_motion_preset(value.get("entrance")), _motion_preset(value.get("exit")))
+    if isinstance(value, tuple) and len(value) == 2:
+        return (_motion_preset(value[0]), _motion_preset(value[1]))
+    return ("none", "none")
+
+
+def intro_video_filter(width: int, height: int, fps: float, frames: int, motion: Any) -> str:
+    """Still-image intro filter. none/none keeps the legacy zoompan string.
+
+    Other pairs keyframe the same 0.9s window: entrance for the first 0.26s,
+    hold, then exit over the last 0.26s. Keep this in sync with
+    `intro_video_filter` in dartclip-core.
+    """
+    entrance, exit_motion = normalize_hook_motion(motion)
+    fps_text = f"{fps:.3f}"
+    if entrance == "none" and exit_motion == "none":
+        return (
+            f"[0:v]scale={width}:{height},setsar=1,zoompan=z='1.06-0.06*(1-pow(1-on/{frames},2))':"
+            f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={width}x{height}:fps={fps_text},"
+            "format=yuv420p,setpts=PTS-STARTPTS[iv]"
+        )
+    entrance_amt = f"max(0,1-on/({fps_text}*{HOOK_ENTRANCE_SEC:.2f}))"
+    exit_amt = f"max(0,(on/{fps_text}-{HOOK_EXIT_START_SEC:.2f})/{HOOK_EXIT_SEC:.2f})"
+    zoom = lambda preset, amount: amount if preset == "zoom" else "0"
+    slide = lambda preset: "1" if preset == "slide" else "0"
+    z = f"1+0.08*({zoom(entrance, entrance_amt)}+{zoom(exit_motion, exit_amt)})"
+    y = (
+        f"main_h*0.14*({slide(entrance)}*max(0,1-t/{HOOK_ENTRANCE_SEC:.2f})"
+        f"-{slide(exit_motion)}*max(0,(t-{HOOK_EXIT_START_SEC:.2f})/{HOOK_EXIT_SEC:.2f}))"
+    )
+    alpha = (
+        f"clip(1-{_MOTION_OPACITY[entrance]}*max(0,1-T/{HOOK_ENTRANCE_SEC:.2f})"
+        f"-{_MOTION_OPACITY[exit_motion]}*max(0,(T-{HOOK_EXIT_START_SEC:.2f})/{HOOK_EXIT_SEC:.2f}),0,1)"
+    )
+    return (
+        f"[0:v]scale={width}:{height},setsar=1,format=rgb24,"
+        f"zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={width}x{height}:fps={fps_text},"
+        f"format=rgb24,split[fg][blk];[blk]geq=r=0:g=0:b=0[bg];"
+        f"[bg][fg]overlay=x=0:y='{y}':format=auto,"
+        f"geq=r='r(X,Y)*({alpha})':g='g(X,Y)*({alpha})':b='b(X,Y)*({alpha})',"
+        "format=yuv420p,setpts=PTS-STARTPTS[iv]"
+    )
+
+
 def _hook_intro_command(
-    clip_path: str, thumb_png_path: str, out_path: str, clip_meta: Mapping[str, Any], duration_sec: float
+    clip_path: str,
+    thumb_png_path: str,
+    out_path: str,
+    clip_meta: Mapping[str, Any],
+    duration_sec: float,
+    motion: Any = ("none", "none"),
 ) -> list[str]:
     w, h, fps = clip_meta["width"], clip_meta["height"], clip_meta["fps"]
     clip_dur = clip_meta["duration"]
@@ -288,9 +350,7 @@ def _hook_intro_command(
         )
 
     graph = [
-        f"[0:v]scale={w}:{h},setsar=1,zoompan=z='1.06-0.06*(1-pow(1-on/{frames},2))':"
-        f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={w}x{h}:fps={fps:.3f},"
-        "format=yuv420p,setpts=PTS-STARTPTS[iv]",
+        intro_video_filter(w, h, fps, frames, motion),
         f"[1:v]scale={w}:{h},setsar=1,fps={fps:.3f},format=yuv420p,setpts=PTS-STARTPTS[cv]",
         audio("2:a:0", "ia", duration_sec),
         audio(clip_audio, "ca", clip_dur, "afade=t=in:st=0:d=0.04," if clip_meta["has_audio"] else ""),
@@ -305,7 +365,7 @@ def _hook_intro_command(
 
 def prepend_hook_intro(
     clip_path: str, thumb_png_path: str, duration_sec: float = HOOK_INTRO_DURATION_SEC,
-    timeout: float = HOOK_INTRO_TIMEOUT_SEC,
+    timeout: float = HOOK_INTRO_TIMEOUT_SEC, motion: Any = ("none", "none"),
 ) -> bool:
     """Prepend the cover atomically, preserving the original on any failure."""
     tmp_path = None
@@ -315,7 +375,7 @@ def prepend_hook_intro(
 
         tmp_path = os.fspath(clip_path) + ".hook.tmp"
         clip_meta = _probe_media(clip_path)
-        command = _hook_intro_command(clip_path, thumb_png_path, tmp_path, clip_meta, duration_sec)
+        command = _hook_intro_command(clip_path, thumb_png_path, tmp_path, clip_meta, duration_sec, motion)
         _run(command, timeout=timeout)
         if not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) <= 0:
             raise RuntimeError("hook intro output is empty")
