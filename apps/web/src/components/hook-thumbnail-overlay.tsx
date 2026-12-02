@@ -188,7 +188,7 @@ export function HookThumbnailOverlay({ template="editorial", aspectRatio, text, 
   const t = useT()
   const spec = useMemo(() => {
     const base = ASPECT_SPECS[aspectRatio]
-    const [width,size] = { editorial:[1,1], bold_box:[.90,1.12], paper_cut:[.84,.88], neon_pulse:[.88,1.22], breaking:[.86,1.02], comic_pop:[.94,1.18] }[template]
+    const [width,size] = { editorial:[1,1], bold_box:[.90,1.12], paper_cut:[.84,.88], neon_pulse:[.88,1.22], breaking:[.86,1.02], comic_pop:[.94,1.18], gold_luxe:[.86,.92], tape_slam:[.90,1.04], signal_glitch:[.88,1.14] }[template]
     return {...base, maxTextWidthPct:base.maxTextWidthPct*width, startFontRef:Math.round(base.startFontRef*size), minFontRef:48}
   }, [aspectRatio,template])
 
@@ -262,7 +262,7 @@ export function HookThumbnailOverlay({ template="editorial", aspectRatio, text, 
             className="hook-headline flex flex-col items-center"
             style={{
               maxWidth: `${spec.maxTextWidthPct}%`,
-              fontFamily: { editorial:HEADLINE_FONT_FAMILY,bold_box:"Anton",paper_cut:"Plus Jakarta Sans",neon_pulse:"Bebas Neue",breaking:"Oswald",comic_pop:"Bangers" }[template],
+              fontFamily: { editorial:HEADLINE_FONT_FAMILY,bold_box:"Anton",paper_cut:"Plus Jakarta Sans",neon_pulse:"Bebas Neue",breaking:"Oswald",comic_pop:"Bangers",gold_luxe:"Montserrat",tape_slam:"Anton",signal_glitch:"Bebas Neue" }[template],
               fontWeight: 800,
               fontSize: fontSizePx,
               lineHeight: 1.13,

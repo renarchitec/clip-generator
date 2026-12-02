@@ -1291,7 +1291,7 @@ def _apply_hook_intro_for_job(
         # Publish only a complete PNG. Keep it even if prepending the intro fails.
         with tempfile.TemporaryDirectory(dir=outdir) as tmpdir:
             temp_png = os.path.join(tmpdir, "hook.png")
-            render_hook_thumbnail(frame, text, width, height, temp_png)
+            render_hook_thumbnail(frame, text, width, height, temp_png, template=job.hook_template)
             os.replace(temp_png, png_path)
         prepend_hook_intro(clip_path, str(png_path))
     except Exception as exc:

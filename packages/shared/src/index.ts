@@ -172,6 +172,9 @@ export const HOOK_TEMPLATES = [
   'neon_pulse',
   'breaking',
   'comic_pop',
+  'gold_luxe',
+  'tape_slam',
+  'signal_glitch',
 ] as const;
 export type HookTemplate = (typeof HOOK_TEMPLATES)[number];
 export const DEFAULT_HOOK_TEMPLATE: HookTemplate = 'editorial';
