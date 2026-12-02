@@ -327,6 +327,14 @@ export class DemoService implements OnModuleDestroy {
     }
   }
 
+  assertApiTokenAllowed(role: UserRole | undefined): void {
+    if (isDemoRole(role)) {
+      throw new ForbiddenException(
+        'Token API tidak tersedia di mode demo. Gunakan aplikasi desktop atau self-host.',
+      );
+    }
+  }
+
   watermarkLimitForRole(role: UserRole | undefined, defaultLimit: number): number {
     return isDemoRole(role) ? DEMO_LIMITS.maxWatermarks : defaultLimit;
   }

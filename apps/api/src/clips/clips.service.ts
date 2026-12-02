@@ -114,6 +114,16 @@ export class ClipsService {
     };
   }
 
+  /** Satu klip siap milik user dengan bentuk yang sama seperti item `list()`; 404 bila tidak ada. */
+  async get(id: string, userId: string) {
+    const clip = await this.prisma.clip.findFirst({
+      where: { id, deletedAt: null, job: { userId, status: JobStatus.done } },
+      select: CLIP_LIST_SELECT,
+    });
+    if (!clip) throw new NotFoundException(`Clip ${id} tidak ditemukan.`);
+    return serializeClipListItem(clip);
+  }
+
   /**
    * Klip siap terbaru milik user lintas job (job status done) untuk grid beranda.
    * Limit di-clamp 1..24; default 8.

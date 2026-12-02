@@ -33,5 +33,6 @@ import { ClipsService } from './clips.service';
         }),
     },
   ],
+  exports: [ClipsService, ClipCaptionsService],
 })
 export class ClipsModule {}

@@ -27,5 +27,6 @@ import { YoutubeUploader } from './youtube-uploader';
     TiktokUploader,
     InstagramUploader,
   ],
+  exports: [PublishService, PublicationMetricsService],
 })
 export class PublishModule {}
