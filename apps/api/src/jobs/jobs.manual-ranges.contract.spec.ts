@@ -17,12 +17,14 @@ test('ManualRangeDto validates optional string max title 70 and reason 200', asy
   assert.match(dto, /@MaxLength\(200\)\s*\n\s*reason\?: string;/);
 });
 
-test('jobs.service normalizeRanges preserves sanitized title and reason', async () => {
+test('jobs.service normalizeRanges preserves sanitized title, reason, and hook text', async () => {
   const service = await readFile(join(root, 'apps/api/src/jobs/jobs.service.ts'), 'utf8');
   assert.match(service, /sanitizeMomentText\(range\.title,\s*70\)/);
   assert.match(service, /sanitizeMomentText\(range\.reason,\s*200\)/);
+  assert.match(service, /sanitizeMomentText\(range\.hookText,\s*80\)/);
   assert.match(service, /if \(title\) normalized\.title = title;/);
   assert.match(service, /if \(reason\) normalized\.reason = reason;/);
+  assert.match(service, /if \(hookText\) normalized\.hookText = hookText;/);
 });
 
 test('worker models parses and serializes title and reason on ManualRange', async () => {
@@ -43,9 +45,14 @@ test('worker pipeline preserves title and reason with timestamp fallback', async
   assert.match(pipeline, /reason\[:200\] or "manual"/);
 });
 
-test('web review panel sends candidate title and reason while passing cue ranges through', async () => {
+test('web review panel sends candidate title, reason, and edited hook text', async () => {
   const panel = await readFile(join(root, 'apps/web/src/components/review-panel.tsx'), 'utf8');
+  const form = await readFile(join(root, 'apps/web/src/routes/index.tsx'), 'utf8');
   assert.match(panel, /title:\s*candidate\.title/);
   assert.match(panel, /reason:\s*candidate\.reason/);
+  assert.match(panel, /clip-hook-candidate-/);
+  assert.match(panel, /clip-hook-cue-/);
   assert.match(panel, /cueRanges\.map\(\(range\)\s*=>\s*buildCueRange\(range\)\)/);
+  assert.match(form, /range-hook-/);
+  assert.match(form, /hookText\?\.trim\(\) \? \{ hookText: hookText\.trim\(\) \}/);
 });

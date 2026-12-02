@@ -222,7 +222,9 @@ function Dashboard() {
   const [selectedCandidates, setSelectedCandidates] = useState<number[]>(draft?.selectedCandidates ?? [])
   const [selectedCueStart, setSelectedCueStart] = useState<number | null>(draft?.selectedCueStart ?? null)
   const [selectedCueEnd, setSelectedCueEnd] = useState<number | null>(draft?.selectedCueEnd ?? null)
-  const [cueRanges, setCueRanges] = useState<{ start: number; end: number }[]>(draft?.cueRanges ?? [])
+  const [cueRanges, setCueRanges] = useState<{ start: number; end: number; hookText?: string }[]>(draft?.cueRanges ?? [])
+  const [activeManualIndex, setActiveManualIndex] = useState<number | null>(null)
+  const [reviewHookPreview, setReviewHookPreview] = useState<string | null>(null)
   const [description, setDescription] = useState(draft?.description ?? "")
   const [previousBrief, setPreviousBrief] = useState<string | null>(null)
   const [enhanceError, setEnhanceError] = useState("")
@@ -285,7 +287,7 @@ function Dashboard() {
         createPreview.mutate({ ...sourceSettings, splitScreen: threePanel ? null : (splitScreen.enabled && splitScreen.clips.length ? splitScreen : null), url: value.url.trim(), clipCount: isDemo ? 3 : REVIEW_MAX_SELECTABLE, targetDurationSec: value.duration, maxSourceSec: resolvedMaxSource, transcriptSource, ...(description.trim() ? { description: description.trim() } : {}) })
         return
       }
-      const body: JobInput = { ...sourceSettings, url: value.url.trim(), mode, reframe, freeCrop: reframe === "free_crop" ? value.freeCrop ?? DEFAULT_FREE_CROP : null, captions, hookBanner, hookMotion: hookMotionRef.current, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, sourceWatermark: sourceWatermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { ranges: value.ranges.map(({ start, end, title, reason, hookText, splitTimeline, panelImages }) => ({ start: Number(start), end: Number(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText ? { hookText } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })) }) }
+      const body: JobInput = { ...sourceSettings, url: value.url.trim(), mode, reframe, freeCrop: reframe === "free_crop" ? value.freeCrop ?? DEFAULT_FREE_CROP : null, captions, hookBanner, hookMotion: hookMotionRef.current, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, sourceWatermark: sourceWatermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { ranges: value.ranges.map(({ start, end, title, reason, hookText, splitTimeline, panelImages }) => ({ start: Number(start), end: Number(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText?.trim() ? { hookText: hookText.trim() } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })) }) }
       submitJobPayload(dvrWindow ? { ...body, liveStreamId: dvrWindow.id } : body)
     },
   })
@@ -461,7 +463,7 @@ function Dashboard() {
     setSourceWatermark(normalizeSourceWatermark(job.sourceWatermark, { stripResolved: true }))
     outroPrefilled.current = true
     setOutroId(job.outro?.outroId ?? null)
-    if (job.ranges?.length) form.setFieldValue("ranges", job.ranges.map(({ start, end, title, reason, hookText, splitTimeline, panelImages }) => ({ start: String(start), end: String(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText ? { hookText } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })))
+    if (job.ranges?.length) form.setFieldValue("ranges", job.ranges.map(({ start, end, title, reason, hookText, splitTimeline, panelImages }) => ({ start: String(start), end: String(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText?.trim() ? { hookText: hookText.trim() } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })))
   }, [prefillKey, prefillJobId, editJobId, isDemo, source.data, form])
   const outroDefaults = useOutroDefault()
   const outros = useOutroLibrary()
@@ -1231,7 +1233,12 @@ function Dashboard() {
     }
     return t.hookPreviewSample
   }, [mode, formValues.ranges, previewId, preview.data?.candidates, selectedCandidates, t.hookPreviewSample])
-  const effectiveHookPreviewText = hookPreviewText.trim() || derivedHookSample
+  const clipHookPreview = mode === "manual"
+    ? (activeManualIndex === null ? null : (formValues.ranges[activeManualIndex]?.hookText ?? ""))
+    : (reviewFirst ? reviewHookPreview : null)
+  const effectiveHookPreviewText = clipHookPreview === null
+    ? (hookPreviewText.trim() || derivedHookSample)
+    : (clipHookPreview.trim() || hookPreviewText.trim() || t.hookPreviewSample)
   const retryJob = useMutation({ mutationFn: () => api<JobSnapshot>(`/jobs/${selectedJobId}/retry`, { method: "POST" }), onSuccess: (next) => { void client.invalidateQueries({ queryKey: ["jobs"] }); void navigate({ to: "/", search: (previous) => ({ ...previous, job: next.id }) }) } })
   const stopResultJob = useMutation({
     mutationFn: (id: string) => api<JobSnapshot>(`/jobs/${id}/cancel`, { method: "POST" }),
@@ -1460,6 +1467,7 @@ function Dashboard() {
             setSelectedCueEnd={setSelectedCueEnd}
             cueRanges={cueRanges}
             setCueRanges={setCueRanges}
+            onHookPreview={setReviewHookPreview}
             createPending={locked}
             renderSelected={renderSelected}
             renderMoment={renderMoment}
@@ -1578,11 +1586,39 @@ function Dashboard() {
                       size="icon-sm"
                       aria-label={`${t.removeRange} ${index + 1}`}
                       disabled={formValues.ranges.length === 1}
-                      onClick={() => form.setFieldValue("ranges", formValues.ranges.filter((_, i) => i !== index))}
+                      onClick={() => {
+                        form.setFieldValue("ranges", formValues.ranges.filter((_, i) => i !== index))
+                        setActiveManualIndex((current) => current === null ? null : current === index ? null : current > index ? current - 1 : current)
+                      }}
                       className="mb-0.5 text-muted-foreground hover:text-destructive"
                     >
                       <X className="size-4" />
                     </Button>
+                    <Field className="col-span-full">
+                      <div className="flex items-center justify-between gap-2">
+                        <FieldLabel htmlFor={`range-hook-${index}`} className="text-xs">
+                          {t.clipHookLabel}
+                        </FieldLabel>
+                        <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+                          {Array.from(formValues.ranges[index]?.hookText ?? "").length}/80
+                        </span>
+                      </div>
+                      <Input
+                        id={`range-hook-${index}`}
+                        type="text"
+                        maxLength={80}
+                        data-testid={`range-hook-${index}`}
+                        value={formValues.ranges[index]?.hookText ?? ""}
+                        placeholder={t.clipHookPlaceholder}
+                        onFocus={() => setActiveManualIndex(index)}
+                        onChange={(event) => {
+                          const value = Array.from(event.target.value).slice(0, 80).join("")
+                          updateRange(index, "hookText", value)
+                          setActiveManualIndex(index)
+                        }}
+                        className="h-9 min-h-10 rounded-md bg-background text-xs sm:min-h-9"
+                      />
+                    </Field>
                   </div>
                 ))}
               </div>
