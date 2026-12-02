@@ -10,6 +10,7 @@ import {
   type WorkspaceTemplateSettings,
 } from '@clipper/shared';
 import { PrismaService } from '../prisma/prisma.service';
+import { watermarkKind } from '../watermarks/watermark-helpers';
 import type {
   CreateWorkspaceTemplateDto,
   UpdateWorkspaceTemplateDto,
@@ -170,6 +171,50 @@ export class TemplatesService {
     if (!result.count) {
       throw new NotFoundException(`Template ${id} tidak ditemukan.`);
     }
+  }
+
+  /**
+   * Template untuk membuat job (MCP): `templateId` bila diberikan (bukan milik user → 404),
+   * selain itu template default bila `useDefault`. Mengembalikan pengaturan mentah yang sudah
+   * disanitasi plus pustaka watermark/outro user, agar referensi yang terhapus bisa dilaporkan.
+   */
+  async resolveForJob(
+    userId: string,
+    opts: { templateId?: string; useDefault: boolean },
+  ): Promise<{
+    template: { id: string; name: string; settings: WorkspaceTemplateSettings };
+    watermarkKinds: Map<string, 'image' | 'video'>;
+    outroIds: Set<string>;
+  } | null> {
+    const row = opts.templateId
+      ? await this.prisma.workspaceTemplate.findFirst({
+          where: { id: opts.templateId, userId },
+          select: templateSelect,
+        })
+      : opts.useDefault
+        ? await this.prisma.workspaceTemplate.findFirst({
+            where: { userId, isDefault: true },
+            orderBy: { updatedAt: 'desc' },
+            select: templateSelect,
+          })
+        : null;
+    if (!row) {
+      if (opts.templateId) throw new NotFoundException(`Template ${opts.templateId} tidak ditemukan.`);
+      return null;
+    }
+    const settings = sanitizeTemplateSettings(row.settings);
+    const [watermarks, outros, owned] = await Promise.all([
+      this.prisma.watermark.findMany({ where: { userId }, select: { id: true, mimeType: true } }),
+      this.prisma.outro.findMany({ where: { userId }, select: { id: true } }),
+      this.resolveOwnedAssets(userId, [{ ...settings, watermarks: [], outroId: null }]),
+    ]);
+    // Sumber split screen (media/klip) yang terhapus dibuang agar job tidak gagal 404.
+    const splitScreen = pruneTemplateAssets(settings, { ...owned, watermarkIds: new Set(), outroIds: new Set() }).splitScreen;
+    return {
+      template: { id: row.id, name: row.name, settings: { ...settings, splitScreen } },
+      watermarkKinds: new Map(watermarks.map((w) => [w.id, watermarkKind(w.mimeType)])),
+      outroIds: new Set(outros.map((o) => o.id)),
+    };
   }
 
   private async resolveOwnedAssets(

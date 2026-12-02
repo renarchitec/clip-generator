@@ -11,6 +11,7 @@ import { JobsService } from '../jobs/jobs.service';
 import { PublicationMetricsService } from '../publish/publication-metrics.service';
 import { PublishService } from '../publish/publish.service';
 import { SocialService } from '../social/social.service';
+import { TemplatesService } from '../templates/templates.service';
 import { buildMcpServer, type McpDeps } from './mcp-tools';
 
 /**
@@ -30,9 +31,10 @@ export class McpController {
     metrics: PublicationMetricsService,
     social: SocialService,
     demo: DemoService,
+    templates: TemplatesService,
     config: AppConfig,
   ) {
-    this.deps = { jobs, clips, captions, publish, metrics, social, demo, publicWebUrl: config.publicWebUrl };
+    this.deps = { jobs, clips, captions, publish, metrics, social, demo, templates, publicWebUrl: config.publicWebUrl };
   }
 
   @Post()

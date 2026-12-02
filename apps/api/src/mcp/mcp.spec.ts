@@ -8,7 +8,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createRequire } from 'node:module';
 import test from 'node:test';
-import { ForbiddenException } from '@nestjs/common';
+import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { loadSource } from '../testing/load-source.ts';
 
 const require = createRequire(import.meta.url);
@@ -20,9 +20,34 @@ const { buildMcpServer, MCP_TOOL_NAMES } = loadSource<typeof import('./mcp-tools
   require.resolve('./mcp-tools.ts'),
 );
 
+const { sanitizeTemplateSettings } = loadSource<typeof import('../templates/template-helpers')>(
+  require.resolve('../templates/template-helpers.ts'),
+);
+
+type FakeTemplate = { id: string; name: string; isDefault: boolean; settings: ReturnType<typeof sanitizeTemplateSettings> };
+const defaultTemplates: FakeTemplate[] = [
+  {
+    id: 't-default',
+    name: 'Podcast',
+    isDefault: true,
+    settings: sanitizeTemplateSettings({
+      reviewFirst: false, clipCount: 5, targetDurationSec: 60, aspectRatio: '9:16', twoSpeakers: true,
+      captionLanguage: 'id', hookTemplate: 'breaking', description: 'momen debat',
+      watermarks: [{ watermarkId: 'wm-1', x: 0.5, y: 0.1, scale: 0.2, opacity: 0.8 }, { watermarkId: 'wm-gone', x: 0.5, y: 0.5, scale: 0.2, opacity: 0.8 }],
+      outroId: 'outro-gone',
+    }),
+  },
+  {
+    id: 't-gaming',
+    name: 'Gaming Facecam',
+    isDefault: false,
+    settings: sanitizeTemplateSettings({ reviewFirst: false, clipCount: 4, aspectRatio: '9:16', facecam: true, captions: false }),
+  },
+];
+
 const member = { id: 'u1', email: 'a@b.c', name: 'A', role: 'member', authProvider: 'password', avatarUrl: null };
 
-function fakeDeps() {
+function fakeDeps(templates: FakeTemplate[] = []) {
   const calls: { name: string; args: unknown[] }[] = [];
   const rec = (name: string, result: unknown) => async (...args: unknown[]) => {
     calls.push({ name, args });
@@ -57,13 +82,31 @@ function fakeDeps() {
         if (role === 'demo') throw new ForbiddenException('Koneksi akun sosial dan publikasi tidak tersedia di mode demo.');
       },
     },
+    templates: {
+      list: rec('templates.list', templates.map(({ id, name, isDefault, settings }) => ({ id, name, isDefault, settings }))),
+      resolveForJob: async (userId: string, opts: { templateId?: string; useDefault: boolean }) => {
+        calls.push({ name: 'templates.resolveForJob', args: [userId, opts] });
+        const row = opts.templateId
+          ? templates.find((t) => t.id === opts.templateId)
+          : opts.useDefault ? templates.find((t) => t.isDefault) : undefined;
+        if (!row) {
+          if (opts.templateId) throw new NotFoundException(`Template ${opts.templateId} tidak ditemukan.`);
+          return null;
+        }
+        return {
+          template: { id: row.id, name: row.name, settings: row.settings },
+          watermarkKinds: new Map([['wm-1', 'image']]),
+          outroIds: new Set<string>(),
+        };
+      },
+    },
     publicWebUrl: 'https://clipper.example.com/',
   };
   return { deps, calls };
 }
 
-async function connect(user = member) {
-  const { deps, calls } = fakeDeps();
+async function connect(user = member, templates = defaultTemplates) {
+  const { deps, calls } = fakeDeps(templates);
   const server = buildMcpServer(deps as never, user as never);
   const [clientT, serverT] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: 'spec', version: '1' });
@@ -84,11 +127,13 @@ test('semua tool terdaftar dengan deskripsi dan input schema', async () => {
 });
 
 test('create_job: input valid diteruskan sebagai CreateJobDto dengan default DTO', async () => {
-  const { client, calls } = await connect();
+  const { client, calls } = await connect(member, []);
   const result = await client.callTool({ name: 'create_job', arguments: { url: 'https://youtu.be/abc', clipCount: 2 } });
   assert.equal(result.isError, undefined);
   assert.equal(result.structuredContent.id, 'j1');
-  const [dto, userId, role] = calls[0].args as [Record<string, unknown>, string, string];
+  assert.equal(result.structuredContent.templateId, null);
+  assert.equal(result.structuredContent.templateName, null);
+  const [dto, userId, role] = calls.find((c) => c.name === 'jobs.create')!.args as [Record<string, unknown>, string, string];
   assert.equal(dto.constructor.name, 'CreateJobDto');
   assert.equal(dto.mode, 'auto');
   assert.equal(dto.clipCount, 2);
@@ -96,6 +141,87 @@ test('create_job: input valid diteruskan sebagai CreateJobDto dengan default DTO
   assert.equal(dto.aspectRatio, '9:16');
   assert.equal(userId, 'u1');
   assert.equal(role, 'member');
+});
+
+test('list_templates: id, nama, default, dan ringkasan', async () => {
+  const { client } = await connect();
+  const result = await client.callTool({ name: 'list_templates', arguments: {} });
+  const [first, second] = result.structuredContent.templates;
+  assert.deepEqual(Object.keys(first).sort(), ['id', 'isDefault', 'name', 'summary']);
+  assert.equal(first.isDefault, true);
+  assert.match(first.summary, /two speakers · 5 clips × 60s · captions on \(hook\) · hook breaking · 2 watermarks · outro · language id/);
+  assert.match(second.summary, /facecam .* captions off/);
+});
+
+function createdDto(calls: { name: string; args: unknown[] }[]) {
+  return calls.find((c) => c.name === 'jobs.create')!.args[0] as Record<string, any>;
+}
+
+test('create_job: template default dipakai otomatis; referensi terhapus dilewati', async () => {
+  const { client, calls } = await connect();
+  const result = await client.callTool({ name: 'create_job', arguments: { url: 'https://youtu.be/abc' } });
+  assert.equal(result.isError, undefined);
+  assert.equal(result.structuredContent.templateId, 't-default');
+  assert.equal(result.structuredContent.templateName, 'Podcast');
+  assert.deepEqual(result.structuredContent.templateSkipped, [
+    'watermark wm-gone: deleted from the library',
+    'outro outro-gone: deleted from the library',
+  ]);
+  const dto = createdDto(calls);
+  assert.equal(dto.constructor.name, 'CreateJobDto');
+  assert.equal(dto.clipCount, 5);
+  assert.equal(dto.targetDurationSec, 60);
+  assert.equal(dto.twoSpeakers, true);
+  assert.equal(dto.hookTemplate, 'breaking');
+  assert.equal(dto.captionLanguage, 'id');
+  assert.equal(dto.description, 'momen debat');
+  assert.equal(dto.watermark.watermarkId, 'wm-1');
+  assert.equal(dto.outro, null);
+});
+
+test('create_job: argumen eksplisit menimpa template', async () => {
+  const { client, calls } = await connect();
+  await client.callTool({
+    name: 'create_job',
+    arguments: { url: 'https://youtu.be/abc', clipCount: 2, targetDurationSec: 30, description: 'lucu', captionLanguage: 'en', aspectRatio: '1:1' },
+  });
+  const dto = createdDto(calls);
+  assert.equal(dto.clipCount, 2);
+  assert.equal(dto.targetDurationSec, 30);
+  assert.equal(dto.description, 'lucu');
+  assert.equal(dto.captionLanguage, 'en');
+  assert.equal(dto.aspectRatio, '1:1');
+  assert.equal(dto.twoSpeakers, false);
+  assert.equal(dto.hookTemplate, 'breaking');
+});
+
+test('create_job: templateId memilih template tertentu', async () => {
+  const { client, calls } = await connect();
+  const result = await client.callTool({ name: 'create_job', arguments: { url: 'https://youtu.be/abc', templateId: 't-gaming' } });
+  assert.equal(result.structuredContent.templateName, 'Gaming Facecam');
+  const dto = createdDto(calls);
+  assert.equal(dto.facecam, true);
+  assert.equal(dto.captions, false);
+  assert.equal(dto.captionStyle, null);
+  assert.equal(dto.clipCount, 4);
+});
+
+test('create_job: useDefaultTemplate false memakai default DTO polos', async () => {
+  const { client, calls } = await connect();
+  const result = await client.callTool({ name: 'create_job', arguments: { url: 'https://youtu.be/abc', useDefaultTemplate: false } });
+  assert.equal(result.structuredContent.templateId, null);
+  const dto = createdDto(calls);
+  assert.equal(dto.clipCount, 3);
+  assert.equal(dto.twoSpeakers, false);
+  assert.equal(dto.hookTemplate, undefined);
+});
+
+test('create_job: templateId tidak dikenal → galat tool tanpa membuat job', async () => {
+  const { client, calls } = await connect();
+  const result = await client.callTool({ name: 'create_job', arguments: { url: 'https://youtu.be/abc', templateId: 'nope' } });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /Template nope tidak ditemukan/);
+  assert.equal(calls.some((c) => c.name === 'jobs.create'), false);
 });
 
 test('tool menolak input tidak valid tanpa memanggil service', async () => {

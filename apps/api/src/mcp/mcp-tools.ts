@@ -19,6 +19,8 @@ import { RefreshMetricsDto } from '../publish/dto/refresh-metrics.dto';
 import type { PublicationMetricsService } from '../publish/publication-metrics.service';
 import type { PublishService } from '../publish/publish.service';
 import type { SocialService } from '../social/social.service';
+import { buildTemplateJobPayload, summarizeTemplateSettings } from '../templates/template-job-payload';
+import type { TemplatesService } from '../templates/templates.service';
 
 export interface McpDeps {
   jobs: Pick<JobsService, 'create' | 'findAll' | 'findOne' | 'cancel' | 'retry'>;
@@ -28,12 +30,14 @@ export interface McpDeps {
   metrics: Pick<PublicationMetricsService, 'refreshClipMetrics' | 'refreshUserMetrics'>;
   social: Pick<SocialService, 'listAccounts'>;
   demo: Pick<DemoService, 'assertPublishOrSocialAllowed'>;
+  templates: Pick<TemplatesService, 'list' | 'resolveForJob'>;
   /** Base URL publik (PUBLIC_WEB_URL) untuk membangun downloadUrl absolut. */
   publicWebUrl: string;
 }
 
 export const MCP_TOOL_NAMES = [
   'list_social_accounts',
+  'list_templates',
   'create_job',
   'list_jobs',
   'get_job',
@@ -148,15 +152,34 @@ export function buildMcpServer(deps: McpDeps, user: AuthUser): McpServer {
     () => run(async () => ({ accounts: user.role === 'demo' ? [] : await deps.social.listAccounts(userId) })),
   );
 
+  addTool(server, 'list_templates',
+    {
+      description:
+        'List the saved workspace templates (presets for layout, captions, hook, watermarks, outro, language). The default template is applied automatically by create_job; when the user names a template, call this first and pass its id as create_job templateId.',
+      annotations: { readOnlyHint: true },
+    },
+    () =>
+      run(async () => ({
+        templates: (await deps.templates.list(userId)).map((template) => ({
+          id: template.id,
+          name: template.name,
+          isDefault: template.isDefault,
+          summary: summarizeTemplateSettings(template.settings),
+        })),
+      })),
+  );
+
   addTool(server, 'create_job',
     {
       description:
-        'Start a clip generation job from a YouTube, TikTok or Instagram video URL. Mode "auto" lets AI pick the best moments; "manual" renders the given time ranges. Returns the job id; poll get_job until status is done.',
+        'Start a clip generation job from a YouTube, TikTok or Instagram video URL. Mode "auto" lets AI pick the best moments; "manual" renders the given time ranges. Settings come from a workspace template: templateId if given (see list_templates), otherwise the user\'s default template unless useDefaultTemplate is false. Explicit arguments override the template. Returns the job id and the applied template; poll get_job until status is done.',
       inputSchema: {
         url: z.string().url().describe('Source video URL (YouTube, TikTok or Instagram).'),
-        mode: z.enum(['auto', 'manual']).default('auto').describe('auto = AI picks moments; manual = use ranges.'),
-        clipCount: z.number().int().min(1).max(10).optional().describe('Number of clips for auto mode (default 3).'),
-        targetDurationSec: z.number().int().min(15).max(180).optional().describe('Target clip length in seconds (default 45).'),
+        templateId: z.string().min(1).max(64).optional().describe('Workspace template id from list_templates. Use it when the user names a template.'),
+        useDefaultTemplate: z.boolean().optional().describe('Apply the default template when templateId is omitted (default true). Set false for plain defaults.'),
+        mode: z.enum(['auto', 'manual']).optional().describe('auto = AI picks moments; manual = use ranges. Default: template mode, else auto.'),
+        clipCount: z.number().int().min(1).max(10).optional().describe('Number of clips for auto mode (default: template, else 3).'),
+        targetDurationSec: z.number().int().min(15).max(180).optional().describe('Target clip length in seconds (default: template, else 45).'),
         ranges: z
           .array(
             z.object({
@@ -168,21 +191,45 @@ export function buildMcpServer(deps: McpDeps, user: AuthUser): McpServer {
           )
           .optional()
           .describe('Required for manual mode: time ranges to cut.'),
-        description: z.string().max(2000).optional().describe('Content brief: what kind of moments to look for.'),
-        aspectRatio: z.enum(ASPECT_RATIOS).optional().describe('Output aspect ratio (default 9:16).'),
+        description: z.string().max(2000).optional().describe('Content brief: what kind of moments to look for. Replaces the template brief.'),
+        aspectRatio: z.enum(ASPECT_RATIOS).optional().describe('Output aspect ratio (default: template, else 9:16).'),
         captionLanguage: z.enum(CAPTION_LANGUAGES).optional().describe('Social caption language: auto (follow transcript), id, en.'),
         customHashtags: z
           .union([z.string().max(500), z.array(z.string().max(100)).max(30)])
           .optional()
-          .describe('Extra hashtags added to every clip caption.'),
-        transcriptSource: z.enum(TRANSCRIPT_SOURCES).optional().describe('Transcript source (default youtube captions).'),
+          .describe('Extra hashtags added to every clip caption. Replaces the template hashtags.'),
+        transcriptSource: z.enum(TRANSCRIPT_SOURCES).optional().describe('Transcript source (default: template, else youtube captions).'),
       },
     },
-    (args) =>
+    ({ templateId, useDefaultTemplate, ...args }) =>
       run(async () => {
-        const dto = await toDto(CreateJobDto, args);
+        const resolved = await deps.templates.resolveForJob(userId, {
+          templateId,
+          useDefault: useDefaultTemplate !== false,
+        });
+        let body: Record<string, unknown> = { ...args, mode: args.mode ?? 'auto' };
+        let skipped: string[] = [];
+        if (resolved) {
+          const built = buildTemplateJobPayload(resolved.template.settings, args, {
+            isDemo: user.role === 'demo',
+            watermarkKinds: resolved.watermarkKinds,
+            outroIds: resolved.outroIds,
+          });
+          body = { url: args.url, ...built.payload };
+          skipped = built.skipped;
+        }
+        const dto = await toDto(CreateJobDto, body);
         const job = await deps.jobs.create(dto, userId, user.role);
-        return { id: job.id, status: job.status, mode: job.mode, url: job.url, createdAt: iso(job.createdAt) };
+        return {
+          id: job.id,
+          status: job.status,
+          mode: job.mode,
+          url: job.url,
+          createdAt: iso(job.createdAt),
+          templateId: resolved?.template.id ?? null,
+          templateName: resolved?.template.name ?? null,
+          ...(skipped.length ? { templateSkipped: skipped } : {}),
+        };
       }),
   );
 
