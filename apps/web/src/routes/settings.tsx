@@ -1,7 +1,7 @@
 import { DesktopSettings } from "@/components/desktop-settings"
 import { useRuntime } from "@/lib/use-runtime"
 import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router"
-import { useEffect, useRef } from "react"
+import { useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 import { WorkspaceShell } from "@/components/chrome"
 import { SocialAccounts, type SocialPlatform } from "@/components/social-accounts"
@@ -51,43 +51,87 @@ function SettingsPage() {
     void navigate({ to: "/settings", search: {}, replace: true })
   }, [search.connected, search.social_error, navigate, t, publishEnabled])
 
+  const sections: Array<{ id: string; label: string }> = [
+    isDesktop ? { id: "desktop", label: t.desktop.aiHeading } : null,
+    publishEnabled ? { id: "accounts", label: t.connectedAccounts } : null,
+    { id: "watermark", label: t.watermarkLibrary },
+    { id: "outro", label: t.outroLibrary },
+    { id: "images", label: t.imageLibrary },
+  ].filter((section) => section !== null)
+  const active = useActiveSection(sections.map((section) => section.id))
+  const demoHint = user.role === "demo" ? ` ${t.demoAssetHint.replace("{watermarks}", "2").replace("{outros}", "1")}` : ""
+
   return <WorkspaceShell user={user}>
-    <div className="w-full max-w-3xl">
+    <div className="mx-auto w-full max-w-6xl">
       <header className="mb-8 border-b border-border pb-6">
         <h2 className="font-display text-3xl font-medium tracking-[-.045em]">{t.settings}</h2>
-        <p className="mt-2 text-sm text-muted-foreground">{isDesktop ? t.desktop.settingsIntro : t.settingsIntro}</p>
+        <p className="mt-2 max-w-2xl text-sm text-muted-foreground">{isDesktop ? t.desktop.settingsIntro : t.settingsIntro}</p>
       </header>
-      <div className="space-y-10">
-        {isDesktop && <DesktopSettings />}
-        {publishEnabled && <SocialAccounts />}
-        <section aria-labelledby="watermark-library-heading">
-          <div className="mb-4">
-            <h3 id="watermark-library-heading" className="font-display text-lg font-medium tracking-[-.02em]">{t.watermarkLibrary}</h3>
-            <p className="mt-1 text-sm text-muted-foreground">{t.watermarkLibraryIntro}{user.role === "demo" ? ` ${t.demoAssetHint.replace("{watermarks}", "2").replace("{outros}", "1")}` : ""}</p>
+      <div className="lg:grid lg:grid-cols-[11rem_minmax(0,1fr)] lg:gap-10 xl:grid-cols-[13rem_minmax(0,1fr)] xl:gap-12">
+        <nav aria-label={t.settingsSectionsNav} className="hidden lg:block">
+          <ul className="sticky top-24 space-y-0.5 border-l border-border">
+            {sections.map((section) => <li key={section.id}>
+              <a href={`#${section.id}`} aria-current={active === section.id ? "location" : undefined} onClick={(event) => {
+                // Hash links collide with the desktop build's hash router, so scroll by hand.
+                event.preventDefault()
+                document.getElementById(section.id)?.scrollIntoView({ behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" })
+              }} className={`-ml-px block border-l-2 py-1.5 pr-2 pl-3 text-sm transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset ${active === section.id ? "border-foreground font-medium text-foreground" : "border-transparent text-muted-foreground hover:border-border hover:text-foreground"}`}>{section.label}</a>
+            </li>)}
+          </ul>
+        </nav>
+        <div className="min-w-0 space-y-10">
+          {isDesktop && <div id="desktop" className="scroll-mt-24"><DesktopSettings /></div>}
+          {publishEnabled && <div id="accounts" className="scroll-mt-24"><SocialAccounts /></div>}
+          <div className="grid gap-10 2xl:grid-cols-2 2xl:gap-8">
+            <section id="watermark" aria-labelledby="watermark-library-heading" className="min-w-0 scroll-mt-24">
+              <div className="mb-4">
+                <h3 id="watermark-library-heading" className="font-display text-lg font-medium tracking-[-.02em]">{t.watermarkLibrary}</h3>
+                <p className="mt-1 text-sm text-muted-foreground">{t.watermarkLibraryIntro}{demoHint}</p>
+              </div>
+              <div className="rounded-xl border border-border bg-card p-4 sm:p-5">
+                <WatermarkManager selectedId={null} onSelect={() => {}} />
+              </div>
+            </section>
+            <section id="outro" aria-labelledby="outro-library-heading" className="min-w-0 scroll-mt-24">
+              <div className="mb-4">
+                <h3 id="outro-library-heading" className="font-display text-lg font-medium tracking-[-.02em]">{t.outroLibrary}</h3>
+                <p className="mt-1 text-sm text-muted-foreground">{t.outroLibraryIntro}{demoHint}</p>
+              </div>
+              <div className="rounded-xl border border-border bg-card p-4 sm:p-5">
+                <OutroManager />
+              </div>
+            </section>
           </div>
-          <div className="rounded-xl border border-border bg-card p-4 sm:p-5">
-            <WatermarkManager selectedId={null} onSelect={() => {}} />
-          </div>
-        </section>
-        <section aria-labelledby="outro-library-heading">
-          <div className="mb-4">
-            <h3 id="outro-library-heading" className="font-display text-lg font-medium tracking-[-.02em]">{t.outroLibrary}</h3>
-            <p className="mt-1 text-sm text-muted-foreground">{t.outroLibraryIntro}{user.role === "demo" ? ` ${t.demoAssetHint.replace("{watermarks}", "2").replace("{outros}", "1")}` : ""}</p>
-          </div>
-          <div className="rounded-xl border border-border bg-card p-4 sm:p-5">
-            <OutroManager />
-          </div>
-        </section>
-        <section aria-labelledby="image-library-heading">
-          <div className="mb-4">
-            <h3 id="image-library-heading" className="font-display text-lg font-medium tracking-[-.02em]">{t.imageLibrary}</h3>
-            <p className="mt-1 text-sm text-muted-foreground">{t.imageLibraryIntro}</p>
-          </div>
-          <div className="rounded-xl border border-border bg-card p-4 sm:p-5">
-            <MediaLibraryManager />
-          </div>
-        </section>
+          <section id="images" aria-labelledby="image-library-heading" className="scroll-mt-24">
+            <div className="mb-4">
+              <h3 id="image-library-heading" className="font-display text-lg font-medium tracking-[-.02em]">{t.imageLibrary}</h3>
+              <p className="mt-1 max-w-2xl text-sm text-muted-foreground">{t.imageLibraryIntro}</p>
+            </div>
+            <div className="rounded-xl border border-border bg-card p-4 sm:p-5">
+              <MediaLibraryManager />
+            </div>
+          </section>
+        </div>
       </div>
     </div>
   </WorkspaceShell>
+}
+
+/** Tracks which settings section sits under the sticky header, for the section nav. */
+function useActiveSection(ids: string[]) {
+  const [active, setActive] = useState(ids[0] ?? "")
+  const key = ids.join(",")
+  useEffect(() => {
+    const targets = key.split(",").map((id) => document.getElementById(id)).filter((node): node is HTMLElement => node !== null)
+    if (!targets.length || typeof IntersectionObserver === "undefined") return
+    const visible = new Map<string, boolean>()
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) visible.set(entry.target.id, entry.isIntersecting)
+      const first = targets.find((node) => visible.get(node.id))
+      if (first) setActive(first.id)
+    }, { rootMargin: "-96px 0px -55% 0px" })
+    for (const node of targets) observer.observe(node)
+    return () => observer.disconnect()
+  }, [key])
+  return active
 }
