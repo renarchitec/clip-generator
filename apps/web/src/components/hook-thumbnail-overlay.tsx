@@ -1,6 +1,7 @@
 import { useMemo } from "react"
 import type { AspectRatio } from "@/lib/api"
 import { useT } from "@/lib/i18n"
+import type { HookTextMotion } from "@/lib/hook-motion"
 
 type Props = {
   template?: import("@/lib/hook-template").HookTemplate
@@ -10,6 +11,8 @@ type Props = {
   frameHeightPx: number
   /** When false (e.g. over empty monitor or video embed without a rendered frame), adds a sleek dark backdrop for crisp readability. */
   hasFrame?: boolean
+  /** Entrance/exit motion for the headline block only; the frame and scrim stay still. */
+  motion?: HookTextMotion
 }
 
 type AspectSpec = {
@@ -184,7 +187,7 @@ function layoutHookHeadline(rawText: string, spec: AspectSpec): { lines: string[
   return { lines, fontSizeRef: size }
 }
 
-export function HookThumbnailOverlay({ template="editorial", aspectRatio, text, frameWidthPx, frameHeightPx, hasFrame = true }: Props) {
+export function HookThumbnailOverlay({ template="editorial", aspectRatio, text, frameWidthPx, frameHeightPx, hasFrame = true, motion }: Props) {
   const t = useT()
   const spec = useMemo(() => {
     const base = ASPECT_SPECS[aspectRatio]
@@ -261,6 +264,13 @@ export function HookThumbnailOverlay({ template="editorial", aspectRatio, text, 
           <div
             className="hook-headline flex flex-col items-center"
             style={{
+              // Individual transform properties stack on top of template transforms (Tape Slam tilt).
+              ...(motion && {
+                opacity: motion.opacity,
+                scale: String(motion.scale),
+                translate: `0 ${Math.round(motion.offsetY * effectiveHeight * 10) / 10}px`,
+                willChange: "opacity, scale, translate",
+              }),
               maxWidth: `${spec.maxTextWidthPct}%`,
               fontFamily: { editorial:HEADLINE_FONT_FAMILY,bold_box:"Anton",paper_cut:"Plus Jakarta Sans",neon_pulse:"Bebas Neue",breaking:"Oswald",comic_pop:"Bangers",gold_luxe:"Montserrat",tape_slam:"Anton",signal_glitch:"Bebas Neue" }[template],
               fontWeight: 800,

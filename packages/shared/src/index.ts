@@ -876,7 +876,7 @@ export interface JobData {
   captions: boolean;
   hookBanner: boolean;
   hookTemplate?: HookTemplate;
-  /** Entrance/exit presets for the 0.9s full-frame hook intro. Defaults to none/none. */
+  /** Entrance/exit presets for the hook text in the 0.9s intro. Defaults to none/none. */
   hookMotion?: HookMotionPair;
   /** Single-range editor override; empty text explicitly suppresses a hook. */
   hookText?: string;

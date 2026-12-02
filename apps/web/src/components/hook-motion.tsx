@@ -1,9 +1,12 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { RotateCcw } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { useT } from "@/lib/i18n"
 import {
+  clampMs,
+  HOOK_PREVIEW_MS,
   hookMotionPresets,
+  resolveHookMotion,
   type HookMotionPair,
   type HookMotionPreset,
 } from "@/lib/hook-motion"
@@ -12,35 +15,9 @@ function parsePreset(value: string): HookMotionPreset {
   return hookMotionPresets.find((preset) => preset === value) ?? "none"
 }
 
-export const HOOK_PREVIEW_MS = 900
-const ENTRANCE_MS = 260
-const EXIT_MS = 260
-
-function clampMs(ms: number): number {
-  return Math.max(0, Math.min(HOOK_PREVIEW_MS, ms))
-}
 
 function reducedMotion(): boolean {
   return typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches
-}
-
-export function resolveHookMotionStyle(pair: HookMotionPair, ms: number): CSSProperties | undefined {
-  const time = clampMs(ms)
-  const entering = time <= HOOK_PREVIEW_MS / 2
-  const preset = entering ? pair.entrance : pair.exit
-  if (preset === "none") return undefined
-
-  const progress = entering
-    ? Math.min(1, time / ENTRANCE_MS)
-    : Math.min(1, (HOOK_PREVIEW_MS - time) / EXIT_MS)
-  const amount = 1 - progress
-
-  if (preset === "fade") return { opacity: 1 - amount }
-  if (preset === "zoom") return { opacity: 1 - amount * 0.18, transform: `scale(${1 + amount * 0.08})` }
-  return {
-    opacity: 1 - amount * 0.12,
-    transform: `translate3d(0, ${amount * (entering ? 14 : -14)}%, 0)`,
-  }
 }
 
 export function useHookMotion(
@@ -110,7 +87,7 @@ export function useHookMotion(
   }, [mediaMs])
 
   const effectiveMs = replaying ? replayMs : (overrideMs ?? clampMs(mediaMs ?? HOOK_PREVIEW_MS / 2))
-  const style = visible && !reduced ? resolveHookMotionStyle(pair, effectiveMs) : undefined
+  const style = visible && !reduced ? resolveHookMotion(pair, effectiveMs) : undefined
 
   const choose = useCallback(
     (side: keyof HookMotionPair, value: HookMotionPreset) => {

@@ -96,7 +96,7 @@ impl HookMotionPreset {
     }
 }
 
-/// Entrance and exit presets for the 0.9s full-frame hook intro.
+/// Entrance and exit presets for the hook text in the 0.9s intro.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HookMotion {

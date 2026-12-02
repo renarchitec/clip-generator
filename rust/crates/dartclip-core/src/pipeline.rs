@@ -2768,23 +2768,40 @@ impl Pipeline {
         let fonts = self.config.font_dir.clone().unwrap_or_default();
         let text = text.to_owned();
         // Move the temporary directory into the blocking task so it lives through rendering.
-        let (thumb, _dir) = tokio::task::spawn_blocking(move || {
+        let (thumb, dir) = tokio::task::spawn_blocking(move || {
             let thumb = dir.path().join("hook.png");
             let focus = if needs_focus {
                 faces.detect_cover_face_focus(&cover)
             } else {
                 None
             };
-            hook_thumbnail::render_hook_thumbnail_with_template(
-                &cover,
-                &text,
-                meta.width,
-                meta.height,
-                focus,
-                fonts,
-                template,
-                &thumb,
-            )?;
+            if motion.is_none() {
+                hook_thumbnail::render_hook_thumbnail_with_template(
+                    &cover,
+                    &text,
+                    meta.width,
+                    meta.height,
+                    focus,
+                    fonts,
+                    template,
+                    &thumb,
+                )?;
+            } else {
+                hook_thumbnail::render_hook_layers(
+                    &cover,
+                    &text,
+                    meta.width,
+                    meta.height,
+                    focus,
+                    fonts,
+                    template,
+                    &thumb,
+                    hook_thumbnail::IntroLayers {
+                        background: &dir.path().join("hook-bg.png"),
+                        text: &dir.path().join("hook-text.png"),
+                    },
+                )?;
+            }
             Ok::<_, anyhow::Error>((thumb, dir))
         })
         .await??;
@@ -2799,6 +2816,11 @@ impl Pipeline {
             &self.config.tools.ffmpeg,
             clip,
             &sidecar,
+            // `intro` ignores the layers for none/none and uses the flat poster.
+            Some(hook_thumbnail::IntroLayers {
+                background: &dir.path().join("hook-bg.png"),
+                text: &dir.path().join("hook-text.png"),
+            }),
             tmp.path(),
             meta,
             &self.config.video_encoder,
