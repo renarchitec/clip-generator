@@ -289,10 +289,12 @@ export class JobsService {
     return fetchSourceChannelInfo(url);
   }
 
-  async findAll(userId: string) {
+  /** `take` opsional membatasi ke N job terbaru (dipakai tool MCP `list_jobs`). */
+  async findAll(userId: string, options: { take?: number } = {}) {
     const jobs = await this.prisma.job.findMany({
       where: { userId },
       orderBy: { createdAt: 'desc' },
+      ...(options.take ? { take: options.take } : {}),
       include: { _count: { select: { clips: true } } },
     });
 

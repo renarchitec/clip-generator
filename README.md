@@ -1,5 +1,9 @@
 # DartClip
 
+## Lisensi
+
+Kode DartClip dilisensikan dengan [MIT License](LICENSE). Copyright (c) 2026 Rizky Alfiansyah (renarchitec). Dependency dan alat pihak ketiga tetap mengikuti lisensinya masing-masing.
+
 Buat klip vertikal bersubtitel dari video panjang. Pilih instalasi desktop untuk memproses video di komputer sendiri, atau self-host untuk mengakses DartClip lewat browser. Panduan berikut memakai tag [`desktop-v0.1.0`](https://github.com/renarchitec/clip-generator/tree/desktop-v0.1.0), bukan branch `main`.
 
 ## Instalasi dengan bantuan AI
@@ -60,6 +64,7 @@ Pilih cara ini jika pengguna ingin membuka DartClip lewat browser sementara serv
 ```text
 apps/api        NestJS + Prisma, REST + SSE
 apps/web        (Fase 2) TanStack Start
+apps/telegram-bot  Bot Telegram (grammY) yang memakai server MCP API, termasuk template workspace
 packages/shared kontrak data job (sumber kebenaran)
 worker          Python: pipeline ffmpeg/yt-dlp + consumer BullMQ
 ```

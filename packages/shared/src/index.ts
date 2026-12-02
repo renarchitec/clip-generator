@@ -1484,3 +1484,27 @@ export interface WorkspaceTemplateResponse {
   createdAt: string;
   updatedAt: string;
 }
+
+/** Token API per user (`dc_…`) untuk klien non-browser seperti server MCP / bot. */
+export const API_TOKEN_MAX_ACTIVE = 20;
+export const API_TOKEN_NAME_MAX = 60;
+export const API_TOKEN_EXPIRES_DAYS_MAX = 3650;
+/** Pilihan masa berlaku di UI; `null` = tanpa batas. */
+export const API_TOKEN_EXPIRY_PRESETS = [30, 90, 365, null] as const;
+export type ApiTokenExpiryPreset = (typeof API_TOKEN_EXPIRY_PRESETS)[number];
+
+/** Baris GET /api/api-tokens; hash token tidak pernah dikirim. */
+export interface ApiTokenResponse {
+  id: string;
+  name: string;
+  /** 8 karakter pertama token mentah, mis. `dc_AbCdE`. */
+  prefix: string;
+  lastUsedAt: string | null;
+  expiresAt: string | null;
+  createdAt: string;
+}
+
+/** Respons POST /api/api-tokens; `token` mentah hanya dikirim sekali di sini. */
+export interface CreatedApiTokenResponse extends ApiTokenResponse {
+  token: string;
+}

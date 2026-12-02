@@ -1,11 +1,13 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { AdminModule } from './admin/admin.module';
+import { ApiTokensModule } from './api-tokens/api-tokens.module';
 import { AuthModule } from './auth/auth.module';
 import { BriefsModule } from './briefs/briefs.module';
 import { ClipsModule } from './clips/clips.module';
 import { AppConfigModule } from './config/app-config.module';
 import { validateEnv } from './config/env.validation';
+import { McpModule } from './mcp/mcp.module';
 import { MediaModule } from './media/media.module';
 import { DemoModule } from './demo/demo.module';
 import { FeedbackModule } from './feedback/feedback.module';
@@ -41,6 +43,8 @@ import { WatermarksModule } from './watermarks/watermarks.module';
     SocialModule,
     PublishModule,
     SystemModule,
+    ApiTokensModule,
+    McpModule,
   ],
 })
 export class AppModule {}

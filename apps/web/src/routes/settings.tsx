@@ -8,6 +8,7 @@ import { SocialAccounts, type SocialPlatform } from "@/components/social-account
 import { WatermarkManager } from "@/components/watermark-manager"
 import { OutroManager } from "@/components/outro-manager"
 import { MediaLibraryManager } from "@/components/media-library-manager"
+import { ApiTokens } from "@/components/api-tokens"
 import type { User } from "@/lib/api"
 import { getCurrentUser } from "@/lib/auth"
 import { useT } from "@/lib/i18n"
@@ -57,6 +58,7 @@ function SettingsPage() {
     { id: "watermark", label: t.watermarkLibrary },
     { id: "outro", label: t.outroLibrary },
     { id: "images", label: t.imageLibrary },
+    { id: "api-tokens", label: t.apiTokens.heading },
   ].filter((section) => section !== null)
   const active = useActiveSection(sections.map((section) => section.id))
   const demoHint = user.role === "demo" ? ` ${t.demoAssetHint.replace("{watermarks}", "2").replace("{outros}", "1")}` : ""
@@ -109,6 +111,15 @@ function SettingsPage() {
             </div>
             <div className="rounded-xl border border-border bg-card p-4 sm:p-5">
               <MediaLibraryManager />
+            </div>
+          </section>
+          <section id="api-tokens" aria-labelledby="api-tokens-heading" className="scroll-mt-24">
+            <div className="mb-4">
+              <h3 id="api-tokens-heading" className="font-display text-lg font-medium tracking-[-.02em]">{t.apiTokens.heading}</h3>
+              <p className="mt-1 max-w-2xl text-sm text-muted-foreground">{t.apiTokens.intro}</p>
+            </div>
+            <div className="rounded-xl border border-border bg-card p-4 sm:p-5">
+              <ApiTokens />
             </div>
           </section>
         </div>

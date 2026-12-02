@@ -33,7 +33,9 @@ clipper/
 │  │  ├─ docker-entrypoint.sh # Menjalankan prisma migrate deploy sebelum boot
 │  │  ├─ Dockerfile
 │  │  └─ src/
-│  │     ├─ auth/             # scrypt hash, sessions DB, auth guard, cookie
+│  │     ├─ auth/             # scrypt hash, sessions DB, auth guard (sesi + token API `dc_`), cookie
+│  │     ├─ api-tokens/       # CRUD token API pribadi (GET/POST/DELETE /api/api-tokens)
+│  │     ├─ mcp/              # server MCP Streamable HTTP stateless (POST /api/mcp) + definisi tool
 │  │     ├─ jobs/             # CRUD job, cancel, retry, DTO, snapshot, SSE stream
 │  │     ├─ previews/         # transkrip, kandidat LLM, dan storyboard B-roll
 │  │     ├─ frames/           # pratinjau frame render
@@ -47,9 +49,13 @@ clipper/
 │  └─ web/                    # TanStack Start + Vite
 │     ├─ Dockerfile
 │     └─ src/
-│        ├─ routes/           # login, register, dashboard (/), job index (/jobs/), job detail (/jobs/$jobId), clips (/clips), settings (/settings: akun sosial terhubung, pustaka watermark, outro, dan gambar media via `components/media-library-manager.tsx`; unggah/hapus massal memakai `lib/media-bulk.ts` (rencana kuota + pool konkurensi) di atas `uploadMedia`/`deleteMedia` yang sudah ada), reverse proxy (/api/$)
+│        ├─ routes/           # login, register, dashboard (/), job index (/jobs/), job detail (/jobs/$jobId), clips (/clips), settings (/settings: akun sosial terhubung, pustaka watermark, outro, dan gambar media via `components/media-library-manager.tsx`; unggah/hapus massal memakai `lib/media-bulk.ts` (rencana kuota + pool konkurensi) di atas `uploadMedia`/`deleteMedia` yang sudah ada; bagian API tokens via `components/api-tokens.tsx`: query `["api-tokens"]`, form create TanStack Form, dialog token sekali tampil, revoke AlertDialog, URL endpoint MCP dari `apiUrl("/mcp")`), reverse proxy (/api/$)
 │        ├─ components/       # UI components (shadcn/ui), login-form, llm-status, chrome
 │        └─ lib/              # auth helper, i18n (EN/ID), theme (dark/light/system), api client, formatting helpers
+│  ├─ telegram-bot/           # Bot Telegram grammY (long polling) → klien MCP ke /api/mcp
+│  │  ├─ Dockerfile
+│  │  └─ src/                 # index (boot/shutdown), bot (perintah, tombol, alur publish), agent (loop LLM + guard),
+│  │                          # mcp (klien Streamable HTTP), jobs (polling + kirim klip), flows/interactions (logika murni), config (zod)
 │  └─ desktop-tauri/          # Shell Tauri 2, bridge native, bundling, updater
 ├─ packages/shared/src/index.ts # Kontrak TypeScript API, Web, dan payload worker
 ├─ rust/crates/
@@ -90,6 +96,8 @@ Database dikelola melalui Prisma ORM dengan PostgreSQL. Migrasi dijalankan secar
 15. `20260203000000_hook_banner_viral_score`: Kolom `jobs.hookBanner` (`BOOLEAN NOT NULL DEFAULT false`), `jobs.normalizeAudio` (`BOOLEAN NOT NULL DEFAULT true`), `clips.viralScore` (`INTEGER` nullable), dan `clips.hookText` (`TEXT` nullable).
 
 16. `20261128000000_split_screen_media`: Kolom JSONB nullable `Job.primarySource` dan `Job.splitScreen` pada tabel `jobs`, serta model `MediaAsset` (`media_assets`) di `apps/api/prisma/schema.prisma`. Aset menyimpan `id`, `userId` (FK cascade), `name`, `filePath` relatif, `mimeType`, `durationSec`, `width`, `height`, `sizeBytes`, `createdAt`; indeks `(userId, createdAt)`.
+
+17. `20261202000000_api_tokens`: Tabel `api_tokens` (model `ApiToken`): `id`, `userId` (FK `users`, cascade), `name`, `tokenHash` (unique, SHA-256 dari token mentah), `prefix` (8 karakter pertama, mis. `dc_AbCdE`), `lastUsedAt`, `expiresAt`, `revokedAt` (semua nullable), `createdAt`; indeks `(userId, createdAt)`.
 
 ### Kontrak sumber media & Split Screen
 
@@ -280,6 +288,11 @@ Tinjau Momen memindai sumber, mengembalikan kandidat dan transkrip, lalu memungk
   - Nilai hash SHA-256 dari token disimpan di tabel `sessions`.
   - Token dikirimkan ke klien melalui cookie httpOnly `clipper_session` (masa berlaku 30 hari, `SameSite=Lax`, flag `Secure` aktif di production) atau dapat dikirim melalui header `Authorization: Bearer <token>`.
   - Guard global `AuthGuard` memeriksa validitas sesi pada setiap rute kecuali yang ditandai decorator `@Public()`.
+- **Token API (`src/api-tokens/`, `auth/crypto.ts`):**
+  - Format `dc_` + `randomBytes(32).toString('base64url')`; DB hanya menyimpan `hashToken()` (SHA-256) dan `prefix` 8 karakter. Konstanta bersama di `packages/shared`: `API_TOKEN_MAX_ACTIVE = 20`, `API_TOKEN_NAME_MAX = 60`, `API_TOKEN_EXPIRES_DAYS_MAX = 3650`, `API_TOKEN_EXPIRY_PRESETS = [30, 90, 365, null]`; respons `ApiTokenResponse { id, name, prefix, lastUsedAt, expiresAt, createdAt }` dan `CreatedApiTokenResponse` (+ `token`).
+  - `AuthGuard`: Bearer berawalan `dc_` dicari di `api_tokens`; token dicabut/kedaluwarsa → 401; valid → `request.user` = pemilik dan `request.authKind = 'api_token'`. Bila tidak ada baris yang cocok, guard melanjutkan ke pengecekan sesi biasa (`authKind = 'session'`). `lastUsedAt` ditulis best-effort tanpa menunggu, paling sering sekali per menit per token.
+  - `GET /api/api-tokens` → token belum dicabut, termasuk yang sudah kedaluwarsa (terbaru dulu). `POST /api/api-tokens` body `CreateApiTokenDto { name (trim, 1–60), expiresInDays? (int 1–3650; absen = tanpa kedaluwarsa) }` → 201 `CreatedApiTokenResponse`. `DELETE /api/api-tokens/:id` → 204 (set `revokedAt`, idempoten; bukan pemilik → 404). Ketiganya menolak `authKind === 'api_token'` (403) sehingga token tidak bisa mencetak token lain; role demo → 403 lewat `demo.assertApiTokenAllowed`; token aktif ke-21 → 400.
+- **Server MCP (`src/mcp/`):** `@modelcontextprotocol/sdk` dengan `StreamableHTTPServerTransport` stateless (`sessionIdGenerator: undefined`, `enableJsonResponse: true`). `POST /api/mcp` membangun `McpServer` baru per request lewat `buildMcpServer(user, deps)`, lalu menutup transport dan server saat respons selesai; metode lain → 405 JSON-RPC. Diautentikasi oleh `AuthGuard` global (token API atau sesi). Tool (`MCP_TOOL_NAMES`) memanggil service yang sama dengan controller HTTP: `list_social_accounts`, `list_templates` (`TemplatesService.list` + `summarizeTemplateSettings`), `create_job`, `list_jobs` (20 terbaru), `get_job`, `cancel_job`, `retry_job`, `list_clips` (semua job, `page`/`limit` 1–48/`search`), `get_clip` (menambah `downloadUrl` = `PUBLIC_WEB_URL` + `/api/clips/:id/download`), `regenerate_caption`, `publish_clip`, `schedule_job_publish`, `list_publications` (per klip), `cancel_publication`, `retry_publication`, `refresh_metrics`. Input divalidasi dua lapis: skema zod di SDK, lalu `ValidationPipe({ whitelist, transform })` pada kelas DTO asli (`CreateJobDto`, `PublishClipDto`, `BatchSchedulePublishDto`, `RegenerateCaptionDto`, `RefreshMetricsDto`) agar default dan aturan sama dengan HTTP. Galat (termasuk `HttpException`) dikembalikan sebagai hasil tool `isError`; sukses berisi teks JSON dan `structuredContent`. Role demo: daftar akun/publikasi kosong, tool publish/metrik/cancel/retry publikasi melempar via `demo.assertPublishOrSocialAllowed`. Template di `create_job`: `TemplatesService.resolveForJob(userId, { templateId, useDefault })` mengambil template (`templateId` asing → `NotFoundException`; tanpa id → baris `isDefault`, atau null bila `useDefaultTemplate: false`/tidak ada default), menyanitasi pengaturannya, membuang sumber split screen (media/klip) yang sudah terhapus, dan mengembalikan jenis watermark (`image`/`video`) serta id outro milik user. `buildTemplateJobPayload()` (`templates/template-job-payload.ts`, murni) membangun body yang sama dengan web untuk render langsung (`resolveTemplateForWorkspace` + `onSubmit` di `routes/index.tsx`): clamp demo (3 klip, 60 s, transcript `youtube`, batas pindai 7200 s), `maxSourceSec` dibulatkan ke menit seperti pilihan kustom web, `captionStyle` hanya bila captions aktif, watermark gambar tanpa `chromaKey`, `sourceWatermark` tanpa nilai resolved (server meresolusi ulang dari URL), `outro: { outroId }`, `primarySource: null`. Bagian yang tidak bisa diterapkan dicatat di `templateSkipped` alih-alih membuat job gagal: watermark/outro terhapus, split screen dua panel tanpa sumber sekunder atau tiga panel tanpa gambar `panel-top`/`panel-bottom` (rentang MCP tidak membawa `panelImages`; twoSpeakers/facecam tetap false seperti di template), template `manual` tanpa `ranges` → `auto`, dan `reviewFirst` (alur preview butuh browser; job dirender langsung). Override argumen eksplisit diterapkan di helper; payload akhir tetap melewati `toDto(CreateJobDto, …)`. Paritas diuji terhadap helper web asli di `template-job-payload.spec.ts`. Wrapper `addTool()` melonggarkan tipe `registerTool` untuk menghindari TS2589 dengan zod 3.25; validasi runtime SDK tetap berjalan.
 - **Isolasi Data:** Setiap operasi membaca, streaming, download, membatalkan, atau menghapus job/klip memverifikasi bahwa entitas tersebut terhubung dengan `userId` sesi aktif. Permintaan ke job/klip milik orang lain menghasilkan respons 404 Not Found.
 
 ## Aplikasi Web Front-end
@@ -304,6 +317,21 @@ Aplikasi web berada di `apps/web`:
   - `/jobs/`: Daftar seluruh job pengguna dari `GET /api/jobs`, status/tahap, progres job aktif, jumlah klip, usia relatif; diakses dari sidebar dan navigasi header mobile.
   - `/jobs/$jobId` (`apps/web/src/routes/jobs.$jobId.tsx`): detail progres SSE, pemutar hasil dan sumber lokal, ringkasan rasio/urutan panel/mode/volume serta daftar B-roll, pembatalan, unduh, buat ulang, dan hapus klip.
 
+## Bot Telegram (`apps/telegram-bot`)
+
+- **Runtime:** Node 22, ESM TypeScript (`tsc` → `dist/`, `rewriteRelativeImportExtensions` agar sumber `.ts` juga jalan dengan `node --experimental-strip-types`). `grammy` long polling (`allowed_updates: message, callback_query`) dengan plugin `@grammyjs/auto-retry` (maks. 3 percobaan, tunggu ≤ 60 detik untuk 429/5xx). Tidak membuka port.
+- **Batas akses ke DartClip:** hanya `@modelcontextprotocol/sdk` `Client` + `StreamableHTTPClientTransport` ke `DARTCLIP_MCP_URL` dengan header `Authorization: Bearer ${DARTCLIP_API_TOKEN}`; satu klien baru per panggilan (`src/mcp.ts`, timeout 120 detik), jadi tidak ada sesi yang perlu dipulihkan setelah API restart. Hasil tool `isError` menjadi `McpToolError` (pesan aman ditampilkan); sukses dibaca dari `structuredContent`. Satu-satunya HTTP lain: unduh file `GET <origin DARTCLIP_MCP_URL>/api/clips/:id/download` dengan token yang sama, di-stream dan dihentikan bila melebihi 50 MB (lalu fallback ke link).
+- **Allow-list:** middleware pertama; `ctx.from.id` di luar `TELEGRAM_ALLOWED_USER_IDS` → callback dijawab "Bot ini privat.", pesan di chat pribadi dibalas sekali, grup diabaikan.
+- **Callback data:** `createCallbackMap` menyimpan aksi di memori dengan kunci acak 16 karakter base64url (< 64 byte), terikat ke ID pengguna, TTL 24 jam, maksimal 5000 entri (tertua dibuang). Restart = tombol lama kedaluwarsa.
+- **Pemantauan job (`src/jobs.ts`):** satu tracker per `user:jobId`; `get_job` tiap 15 detik, berhenti di status terminal atau setelah 2 jam; galat MCP sesaat hanya di-log. Pesan status tunggal diedit bila teks berubah dan sudah ≥ 45 detik (selalu pada status terminal). Pengiriman klip diserialkan; `sendVideo` dengan tombol Publish/Caption/Jadwalkan.
+- **Publish via tombol (`src/bot.ts`, `src/flows.ts`):** `get_clip` + `list_social_accounts` (akun `needsReconnect` disaring). Target: YouTube `title` = `platformCaptions.youtube.title` atau judul klip (tanpa `<`/`>`, ≤ 100), `privacy` pilihan (default `private`); TikTok `mode: 'inbox'`; caption = varian `platformCaptions[platform]` + hashtag, fallback caption umum + hashtag, dipotong 5000 (YouTube) / 2200. `publish_clip` hanya setelah tombol konfirmasi; sesi ditandai selesai agar ketukan ganda tidak menerbitkan dua kali. Jadwal: `parseScheduleTime` (`besok HH:MM`, `hari ini HH:MM`, `+Nj`, ISO; tanpa offset = +07:00) → `scheduledAt` ISO UTC. Input jadwal ditunggu 10 menit.
+- **Perintah template:** `/templates` menampilkan hasil `list_templates` (default ditandai, plus ringkasan). `/clip` menerima `t:"nama"` atau `t:nama` (`_` tanpa kutip menjadi spasi). `matchTemplate` mengabaikan huruf: nama persis menang, selain itu satu awalan unik; ambigu atau tidak dikenal dibalas daftar nama dan job tidak dibuat. Tanpa `t:` bot tidak mengirim `templateId`, jadi server menerapkan template default. Pesan status di `jobs.ts` menambah baris `Template: <nama>` bila `create_job` mengembalikan `templateName`.
+- **Agen (`src/agent.ts`):** `POST ${LLM_BASE_URL}/chat/completions` dengan `model = LLM_MODEL`, `tools` = hasil `listTools()` MCP yang dikonversi `toOpenAiTools` (JSON Schema `inputSchema` → `function.parameters`, `properties` default `{}`). Maks. 8 iterasi, timeout 150 detik, riwayat teks 20 pesan per pengguna di memori, satu permintaan agen per pengguna sekaligus. `GUARDED_TOOLS` (`publish_clip`, `schedule_job_publish`, `cancel_job`, `cancel_publication`, `retry_publication`) diintersepsi `runAgentTool`: bot mengirim ringkasan + tombol "Ya, …"/"Batal" dan mengembalikan `{status: 'awaiting_confirmation'}` ke LLM; tool dijalankan hanya saat tombol ditekan. `create_job`/`retry_job` sukses otomatis memasang pemantauan job (nama template dari hasil `create_job` ikut ke pesan status). Nama tool di luar daftar MCP ditolak. Prompt sistem: bila pengguna menyebut template, pakai `templateId` dari `list_templates`; bila tidak, biarkan template default.
+- **Keamanan log:** `createRedactor` menghapus token bot, token API, kunci LLM, serta pola `dc_…`/`bot<id>:…` dari pesan galat; isi permintaan tidak di-log.
+- **Shutdown:** SIGINT/SIGTERM → abort semua fetch/polling, `bot.stop()`, tunggu tracker, keluar (paksa setelah 10 detik).
+- **Variabel lingkungan** (divalidasi zod saat start; galat hanya menyebut nama variabel): `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_IDS` (ID numerik dipisah koma), `DARTCLIP_MCP_URL`, `DARTCLIP_API_TOKEN` (`dc_…`), `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` (default `clipper-llm`), `BOT_LANGUAGE` (`id` default / `en`; dipakai sebagai `captionLanguage` job dan bahasa agen).
+- **Test:** `pnpm --filter telegram-bot test` (`node --experimental-strip-types --test src/*.spec.ts`): parsing perintah/argumen, jadwal Asia/Jakarta, callback map, target publish & ringkasan, intersepsi guarded tool, loop agen dengan LLM palsu, konversi skema, config/redaksi, dan smoke test klien MCP terhadap server MCP Streamable HTTP in-process (Bearer, `isError`).
+
 ## Keteramatan Status LLM
 
 Worker memantau konfigurasi dan status LLM melalui Redis:
@@ -321,6 +349,7 @@ Seluruh aplikasi di-deploy pada VPS tunggal di bawah project Dokploy `clipper`.
 | `clipper-api` | Application | Dockerfile `apps/api` | Bind `/srv/storage/clips` → `/data/clips` | `https://api-clipper.rencraft.site` | Menjalankan `prisma migrate deploy` saat boot |
 | `clipper-web` | Application | Dockerfile `apps/web` | — | `https://clipper.rencraft.site` | Server srvx TanStack Start, reverse proxy `/api/*` |
 | `clipper-worker` | Application | Image Rust dari `worker-rust/Dockerfile` | Bind `/srv/storage/clips` → `/data/clips` | Tanpa domain eksternal | CLI Rust + bridge BullMQ; perlu untuk Split Screen/media lokal |
+| `clipper-telegram-bot` | Application | Dockerfile `apps/telegram-bot` (build context root) | — | Tanpa domain (long polling keluar ke Telegram) | Satu replika saja (dua instance long polling bentrok); env bot di tabel di bawah |
 | Postgres | Database | PostgreSQL Dokploy | Volume internal | Internal | Database relasional untuk API |
 | Redis | Database | Redis Dokploy | Volume internal | Internal | Broker BullMQ (`clip-jobs`, `previews`), cancel keys, LLM heartbeat |
 
@@ -346,9 +375,14 @@ Akses jaringan publik dilindungi menggunakan **Cloudflare Tunnel** yang mengarah
 | `TIKTOK_CLIENT_KEY` | API | Opsional; client key OAuth TikTok |
 | `TIKTOK_CLIENT_SECRET` | API | Opsional; client secret OAuth TikTok |
 | `API_INTERNAL_URL` | Web | URL upstream API untuk reverse proxy server (mis. `http://clipper-api:3000`) |
-| `LLM_BASE_URL` | Worker | URL endpoint OpenAI-compatible (mis. OpenRouter / OpenCode Go) |
-| `LLM_API_KEY` | Worker | Kunci API untuk otentikasi LLM |
-| `LLM_MODEL` | Worker | Nama model LLM yang digunakan untuk pemilihan momen dan refinement batas |
+| `TELEGRAM_BOT_TOKEN` | Bot Telegram | Token dari @BotFather |
+| `TELEGRAM_ALLOWED_USER_IDS` | Bot Telegram | ID pengguna Telegram yang dilayani, numerik dipisah koma |
+| `DARTCLIP_MCP_URL` | Bot Telegram | URL MCP, mis. `https://clipper.rencraft.site/api/mcp` (atau `http://clipper-api:3000/api/mcp` internal); origin-nya juga dipakai untuk unduh klip |
+| `DARTCLIP_API_TOKEN` | Bot Telegram | Token API `dc_…` dari `/settings` milik akun yang dipakai bot |
+| `BOT_LANGUAGE` | Bot Telegram | `id` (default) atau `en` |
+| `LLM_BASE_URL` | Worker, bot Telegram | URL endpoint OpenAI-compatible (mis. OpenRouter / OpenCode Go) |
+| `LLM_API_KEY` | Worker, bot Telegram | Kunci API untuk otentikasi LLM |
+| `LLM_MODEL` | Worker, bot Telegram | Nama model LLM untuk pemilihan momen dan refinement batas; bot memakai model yang sama untuk agen chat (default bot `clipper-llm`, harus mendukung tool calling) |
 | `LLM_VISION_MODEL` | Worker Rust | Model deskripsi B-roll multimodal; default `clipper-vision` |
 | `STT_BASE_URL`, `STT_API_KEY`, `STT_MODEL` | Worker Rust | Layanan transkripsi; endpoint/kunci mengikuti LLM jika kosong, model default `groq/whisper-large-v3-turbo` |
 | `LLM_REFINE` | Worker | Pass-2 refinement batas momen oleh LLM; default aktif, matikan dengan `0`/`false`/`no`/`off` |

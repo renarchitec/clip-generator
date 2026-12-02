@@ -1,0 +1,23 @@
+{
+  "name": "telegram-bot",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --project tsconfig.build.json",
+    "start": "node dist/index.js",
+    "lint": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test src/*.spec.ts"
+  },
+  "dependencies": {
+    "@clipper/shared": "workspace:*",
+    "@grammyjs/auto-retry": "^2.0.2",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "grammy": "^1.48.0",
+    "zod": "^3.25.67"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.32",
+    "typescript": "^5.7.3"
+  }
+}

@@ -49,6 +49,7 @@ model User {
   outroDefault     Json?
 
   sessions       Session[]
+  apiTokens      ApiToken[]
   jobs           Job[]
   socialAccounts SocialAccount[]
   watermarks     Watermark[]
@@ -106,6 +107,24 @@ model Session {
 
   @@index([userId])
   @@map("sessions")
+}
+
+/// Token API per user (`dc_…`) untuk klien non-browser (server MCP, bot). Hanya hash SHA-256 yang disimpan.
+model ApiToken {
+  id         String    @id @default(uuid())
+  userId     String
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name       String
+  tokenHash  String    @unique
+  /// 8 karakter pertama token mentah (mis. `dc_AbCdE`) untuk ditampilkan di UI.
+  prefix     String
+  lastUsedAt DateTime?
+  expiresAt  DateTime?
+  revokedAt  DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([userId, createdAt])
+  @@map("api_tokens")
 }
 
 model Job {
