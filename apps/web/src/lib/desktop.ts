@@ -16,6 +16,7 @@ export type DesktopSettingsView = {
   hasSttApiKey: boolean
   sttApiKeyHint: string | null
   videoEncoder: DesktopVideoEncoder
+  publishApiBaseUrl: string
   encryptionAvailable: boolean
   clipsDir: string
 }
@@ -36,6 +37,7 @@ export type DesktopSettingsPatch = {
   sttApiKey?: string
   clearSttApiKey?: boolean
   videoEncoder?: DesktopVideoEncoder
+  publishApiBaseUrl?: string
 }
 
 export type DesktopLlmTestResult = {
@@ -126,6 +128,75 @@ export function isDesktopBuild(): boolean {
   return import.meta.env?.VITE_DESKTOP === "1" || (typeof window !== "undefined" && Boolean(bridge() || window.__TAURI_INTERNALS__))
 }
 
+const PUBLISH_BASE_KEY = "dartclip.publishApiBase"
+const PUBLISH_SESSION_KEY = "dartclip.publishSession"
+
+function storageGet(key: string): string {
+  try { return localStorage.getItem(key) ?? "" } catch { return "" }
+}
+
+function storageSet(key: string, value: string) {
+  try {
+    if (value) localStorage.setItem(key, value)
+    else localStorage.removeItem(key)
+  } catch { /* Storage can be disabled. */ }
+}
+
+export function normalizePublishApiBase(url: string): string {
+  return url.trim().replace(/\/+$/, "").replace(/\/api$/, "")
+}
+
+export function cachePublishApiBase(url: string) {
+  storageSet(PUBLISH_BASE_KEY, normalizePublishApiBase(url))
+}
+
+export function cachedPublishApiBase(): string {
+  return storageGet(PUBLISH_BASE_KEY)
+}
+
+export function setPublishSession(token: string) {
+  storageSet(PUBLISH_SESSION_KEY, token.trim())
+}
+
+export function getPublishSession(): string {
+  return storageGet(PUBLISH_SESSION_KEY)
+}
+
+export function clearPublishSession() {
+  storageSet(PUBLISH_SESSION_KEY, "")
+}
+
+export function publishAuthHeaders(): Record<string, string> {
+  const token = getPublishSession()
+  return token ? { authorization: `Bearer ${token}` } : {}
+}
+
+export function publishSetupMessage(kind: "url" | "session"): string {
+  const indonesian = storageGet("clipper_language") === "id"
+  if (kind === "url") {
+    return indonesian
+      ? "Isi alamat API web di Pengaturan desktop."
+      : "Add the web API address in Desktop settings."
+  }
+  return indonesian
+    ? "Masuk ke API web di Pengaturan desktop."
+    : "Sign in to the web API in Desktop settings."
+}
+
+function isRemotePublishPath(path: string): boolean {
+  const normalized = path.startsWith("/api/") ? path.slice(4) : path.startsWith("/") ? path : `/${path}`
+  return /^\/(?:social(?:\/|$)|publications(?:\/|$)|clips\/[^/]+\/(?:publish|cover|publications)(?:\/|$)|jobs\/[^/]+\/schedule-publish$)/.test(normalized)
+}
+
+/** Full remote URL for a publish path, "" when the address is missing, null when the path stays local. */
+export function publishApiUrl(path: string): string | null {
+  if (!isDesktopBuild() || !isRemotePublishPath(path)) return null
+  const base = cachedPublishApiBase()
+  if (!base) return ""
+  const normalized = path === "/api" || path.startsWith("/api/") ? path : `/api${path.startsWith("/") ? path : `/${path}`}`
+  return `${base}${normalized}`
+}
+
 export function apiUrl(path: string): string {
   if (!path || /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(path)) return path
   const normalized = path === "/api" || path.startsWith("/api/") ? path : `/api${path.startsWith("/") ? path : `/${path}`}`
@@ -203,6 +274,25 @@ export async function checkForDesktopUpdate(): Promise<DesktopUpdateInfo> {
 
 export async function installDesktopUpdate(): Promise<void> {
   assertNativeResult(await invoke<{ ok: boolean; error?: string | null }>("install_update"))
+}
+
+export async function startSocialConnect(platform: string): Promise<void> {
+  const path = `/social/${platform}/connect`
+  const remote = publishApiUrl(path)
+  if (remote === null) {
+    window.location.assign(apiUrl(path))
+    return
+  }
+  if (!remote) throw new Error(publishSetupMessage("url"))
+  const headers = publishAuthHeaders()
+  if (!headers.authorization) throw new Error(publishSetupMessage("session"))
+  const response = await fetch(remote, { headers: { ...headers, accept: "application/json" } })
+  const body = await response.json().catch(() => null) as { url?: string; message?: string | string[] } | null
+  if (!response.ok || !body?.url) {
+    const message = Array.isArray(body?.message) ? body.message.join(". ") : body?.message
+    throw new Error(message || "Connect failed")
+  }
+  await openExternalUrl(body.url)
 }
 
 export async function openExternalUrl(url: string) {

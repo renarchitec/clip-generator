@@ -151,6 +151,15 @@ async fn auth_runtime_tool_status_and_cors() {
     for path in ["/social/providers", "/social/accounts"] {
         assert_eq!(ok(api.get(path)).await, json!([]));
     }
+    let saved = ok(api
+        .patch("/system/desktop-settings")
+        .json(&json!({"publishApiBaseUrl":"https://clipper.rencraft.site/api/"})))
+    .await;
+    assert_eq!(saved["publishApiBaseUrl"], "https://clipper.rencraft.site");
+    assert_eq!(
+        ok(api.get("/system/runtime")).await["publishEnabled"],
+        false
+    );
     response(api.get("/reference-jobs"), StatusCode::NOT_FOUND).await;
     for origin in [
         "tauri://localhost",

@@ -352,14 +352,14 @@ test('wiring provider/service/config memakai jalur Unified Login bila tersedia',
   const provider = await read('apps/api/src/social/social-provider.ts');
   assert.match(provider, /FACEBOOK_GRAPH_ORIGIN = 'https:\/\/graph\.facebook\.com'/);
   assert.match(provider, /FACEBOOK_GRAPH_VERSION = 'v27\.0'/);
-  assert.match(provider, /private isUnifiedLogin\(accessToken\?: string\)/);
-  assert.match(provider, /this\.config\.instagramConfigId/);
+  assert.match(provider, /private isUnifiedLogin\(accessToken\?: string, configId\?: string\)/);
+  assert.match(provider, /configId: configId \?\? this\.config\.instagramConfigId/);
   assert.match(provider, /exchangeInstagramUnifiedCode\(/);
   assert.match(provider, /fetchInstagramUnifiedAccount\(/);
 
   const service = await read('apps/api/src/social/social.service.ts');
-  assert.match(service, /configId: this\.config\.instagramConfigId/);
-  assert.match(service, /this\.config\.instagramConfigId\s*\?\s*INSTAGRAM_UNIFIED_SCOPES/);
+  assert.match(service, /this\.config\.instagramConfigId/);
+  assert.match(service, /instagramConfigId\s*\?\s*INSTAGRAM_UNIFIED_SCOPES/);
 
   const config = await read('apps/api/src/config/app-config.service.ts');
   assert.match(config, /readonly instagramConfigId: string \| undefined/);

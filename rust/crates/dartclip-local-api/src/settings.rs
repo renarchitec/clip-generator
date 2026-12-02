@@ -24,6 +24,7 @@ struct Preferences {
     stt_base_url: String,
     stt_model: String,
     video_encoder: String,
+    publish_api_base_url: String,
     #[serde(flatten)]
     extra: serde_json::Map<String, Value>,
 }
@@ -37,6 +38,7 @@ impl Default for Preferences {
             stt_base_url: "https://api.groq.com/openai/v1".into(),
             stt_model: "whisper-large-v3-turbo".into(),
             video_encoder: "libx264".into(),
+            publish_api_base_url: String::new(),
             extra: serde_json::Map::new(),
         }
     }
@@ -65,6 +67,7 @@ pub(crate) struct Patch {
     stt_model: Option<String>,
     stt_api_key: Option<String>,
     clear_stt_api_key: Option<bool>,
+    publish_api_base_url: Option<String>,
     #[serde(default)]
     clear_nine_router_api_key: bool,
     #[serde(default)]
@@ -292,6 +295,7 @@ impl Store {
             "sttBaseUrl": self.prefs.stt_base_url,
             "sttModel": self.prefs.stt_model,
             "videoEncoder": self.prefs.video_encoder,
+            "publishApiBaseUrl": self.prefs.publish_api_base_url,
         });
         for (label, field, key) in [
             (
@@ -318,6 +322,13 @@ impl Store {
         }
         if let Some(url) = patch.stt_base_url {
             prefs.stt_base_url = http_url(&url, "STT")?.into();
+        }
+        if let Some(url) = patch.publish_api_base_url {
+            let mut normalized = http_url(&url, "Web API")?.to_owned();
+            if let Some(stripped) = normalized.strip_suffix("/api") {
+                normalized = stripped.trim_end_matches('/').to_owned();
+            }
+            prefs.publish_api_base_url = normalized;
         }
         for (dst, value) in [
             (&mut prefs.nine_router_model, patch.nine_router_model),

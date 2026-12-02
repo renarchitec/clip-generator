@@ -1,4 +1,4 @@
-import { apiUrl, isDesktopBuild } from "@/lib/desktop"
+import { apiUrl, isDesktopBuild, publishApiUrl, publishAuthHeaders, publishSetupMessage } from "@/lib/desktop"
 import {
   MEDIA_UPLOAD_MAX_BYTES,
   type MediaAssetResponse,
@@ -297,8 +297,32 @@ export type JobWatermark = { watermarkId: string; x: number; y: number; scale: n
 
 export type ApiError = Error & { status: number; serverMessage?: string; body?: unknown }
 
+function requestTarget(path: string): { url: string; headers: Record<string, string> } {
+  const remote = publishApiUrl(path)
+  if (remote === "") {
+    const message = publishSetupMessage("url")
+    const error = new Error(message) as ApiError
+    error.status = 0
+    error.serverMessage = message
+    throw error
+  }
+  if (remote) {
+    const headers = publishAuthHeaders()
+    if (!headers.authorization) {
+      const message = publishSetupMessage("session")
+      const error = new Error(message) as ApiError
+      error.status = 401
+      error.serverMessage = message
+      throw error
+    }
+    return { url: remote, headers }
+  }
+  return { url: apiUrl(path), headers: {} }
+}
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(apiUrl(path), { ...init, headers: { "content-type": "application/json", ...init?.headers } })
+  const target = requestTarget(path)
+  const response = await fetch(target.url, { ...init, headers: { "content-type": "application/json", ...target.headers, ...init?.headers } })
   if (!response.ok) {
     let serverMessage: string | undefined
     let body: unknown
@@ -349,9 +373,11 @@ export async function uploadClipCover(clipId: string, blob: Blob): Promise<ClipC
   // The shared api() helper forces JSON content-type; FormData must set its own boundary.
   const body = new FormData()
   body.append("file", blob, "cover.jpg")
-  const response = await fetch(apiUrl(`/clips/${encodeURIComponent(clipId)}/cover`), {
+  const target = requestTarget(`/clips/${encodeURIComponent(clipId)}/cover`)
+  const response = await fetch(target.url, {
     method: "POST",
     body,
+    headers: target.headers,
     credentials: "same-origin",
   })
   if (!response.ok) {

@@ -26,6 +26,14 @@ export interface ExternalSocialAccount {
   avatarUrl?: string;
 }
 
+/** Kredensial aplikasi yang sudah dipilih (Settings atau env). Kosong = pakai env. */
+export interface OAuthClientOverride {
+  clientId?: string;
+  clientSecret?: string;
+  clientKey?: string;
+  configId?: string;
+}
+
 export interface SocialProvider {
   readonly platform: SocialPlatform;
   readonly configured: boolean;
@@ -35,10 +43,11 @@ export interface SocialProvider {
     code: string,
     codeVerifier: string | undefined,
     redirectUri: string,
+    app?: OAuthClientOverride,
   ): Promise<OAuthTokens>;
   fetchAccount(accessToken: string): Promise<ExternalSocialAccount>;
-  refresh(refreshToken: string): Promise<OAuthTokens>;
-  revoke?(accessToken: string): Promise<void>;
+  refresh(refreshToken: string, app?: OAuthClientOverride): Promise<OAuthTokens>;
+  revoke?(accessToken: string, app?: OAuthClientOverride): Promise<void>;
 }
 
 export class SocialProviderError extends Error {
@@ -67,8 +76,9 @@ export class YoutubeProvider implements SocialProvider {
     code: string,
     codeVerifier: string | undefined,
     redirectUri: string,
+    app?: OAuthClientOverride,
   ): Promise<OAuthTokens> {
-    const credentials = this.credentials();
+    const credentials = this.credentials(app);
     if (!codeVerifier) throw new SocialProviderError('token_exchange');
     return this.requestToken(
       {
@@ -122,8 +132,8 @@ export class YoutubeProvider implements SocialProvider {
     };
   }
 
-  async refresh(refreshToken: string): Promise<OAuthTokens> {
-    const credentials = this.credentials();
+  async refresh(refreshToken: string, app?: OAuthClientOverride): Promise<OAuthTokens> {
+    const credentials = this.credentials(app);
     return this.requestToken(
       {
         refresh_token: refreshToken,
@@ -144,9 +154,9 @@ export class YoutubeProvider implements SocialProvider {
     if (!response.ok) throw new SocialProviderError('revoke_failed');
   }
 
-  private credentials(): { clientId: string; clientSecret: string } {
-    const clientId = this.config.googleClientId;
-    const clientSecret = this.config.googleClientSecret;
+  private credentials(app?: OAuthClientOverride): { clientId: string; clientSecret: string } {
+    const clientId = app ? app.clientId : this.config.googleClientId;
+    const clientSecret = app ? app.clientSecret : this.config.googleClientSecret;
     if (!clientId || !clientSecret || !this.config.socialTokenKey) {
       throw new SocialProviderError('not_configured');
     }
@@ -216,8 +226,9 @@ export class TiktokProvider implements SocialProvider {
     code: string,
     _codeVerifier: string | undefined,
     redirectUri: string,
+    app?: OAuthClientOverride,
   ): Promise<OAuthTokens> {
-    const credentials = this.credentials();
+    const credentials = this.credentials(app);
     return this.requestToken(
       {
         client_key: credentials.clientKey,
@@ -262,8 +273,8 @@ export class TiktokProvider implements SocialProvider {
   }
 
   /** Refresh token TikTok berotasi: pemanggil wajib menyimpan refreshToken baru. */
-  async refresh(refreshToken: string): Promise<OAuthTokens> {
-    const credentials = this.credentials();
+  async refresh(refreshToken: string, app?: OAuthClientOverride): Promise<OAuthTokens> {
+    const credentials = this.credentials(app);
     return this.requestToken(
       {
         client_key: credentials.clientKey,
@@ -275,8 +286,8 @@ export class TiktokProvider implements SocialProvider {
     );
   }
 
-  async revoke(accessToken: string): Promise<void> {
-    const credentials = this.credentials();
+  async revoke(accessToken: string, app?: OAuthClientOverride): Promise<void> {
+    const credentials = this.credentials(app);
     const response = await fetch(TIKTOK_REVOKE_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -289,9 +300,9 @@ export class TiktokProvider implements SocialProvider {
     if (!response.ok) throw new SocialProviderError('revoke_failed');
   }
 
-  private credentials(): { clientKey: string; clientSecret: string } {
-    const clientKey = this.config.tiktokClientKey;
-    const clientSecret = this.config.tiktokClientSecret;
+  private credentials(app?: OAuthClientOverride): { clientKey: string; clientSecret: string } {
+    const clientKey = app ? app.clientKey : this.config.tiktokClientKey;
+    const clientSecret = app ? app.clientSecret : this.config.tiktokClientSecret;
     if (!clientKey || !clientSecret || !this.config.socialTokenKey) {
       throw new SocialProviderError('not_configured');
     }
@@ -374,12 +385,13 @@ export class InstagramProvider implements SocialProvider {
     code: string,
     _codeVerifier: string | undefined,
     redirectUri: string,
+    app?: OAuthClientOverride,
   ): Promise<OAuthTokens> {
-    const credentials = this.credentials();
+    const credentials = this.credentials(app);
     // Instagram menambahkan `#_` di belakang code pada redirect.
     const cleanCode = code.trim().replace(/#_?$/, '');
 
-    if (this.isUnifiedLogin()) {
+    if (this.isUnifiedLogin(undefined, app?.configId)) {
       try {
         return await exchangeInstagramUnifiedCode({
           baseUrl: FACEBOOK_GRAPH_URL,
@@ -530,16 +542,16 @@ export class InstagramProvider implements SocialProvider {
   }
 
   /** Unified Login aktif bila config_id di-set atau token berupa SUAT `EAA...`. */
-  private isUnifiedLogin(accessToken?: string): boolean {
+  private isUnifiedLogin(accessToken?: string, configId?: string): boolean {
     return isInstagramUnifiedLogin({
-      configId: this.config.instagramConfigId,
+      configId: configId ?? this.config.instagramConfigId,
       accessToken,
     });
   }
 
-  private credentials(): { clientId: string; clientSecret: string } {
-    const clientId = this.config.instagramClientId;
-    const clientSecret = this.config.instagramClientSecret;
+  private credentials(app?: OAuthClientOverride): { clientId: string; clientSecret: string } {
+    const clientId = app ? app.clientId : this.config.instagramClientId;
+    const clientSecret = app ? app.clientSecret : this.config.instagramClientSecret;
     if (!clientId || !clientSecret || !this.config.socialTokenKey) {
       throw new SocialProviderError('not_configured');
     }

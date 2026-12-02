@@ -14,6 +14,9 @@ import type {
 } from '@clipper/shared';
 import { AppConfig } from '../config/app-config.service';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  SocialAppCredentialsService,
+} from './app-credentials.service';
 import { OAuthStateStore } from './oauth-state.store';
 import {
   buildInstagramAuthorizationUrl,
@@ -33,6 +36,7 @@ import {
   SocialProviderError,
   TiktokProvider,
   YoutubeProvider,
+  type OAuthClientOverride,
   type SocialProvider,
 } from './social-provider';
 import { decideInstagramRefresh } from './instagram-token';
@@ -54,6 +58,7 @@ export class SocialService {
     private readonly tiktok: TiktokProvider,
     private readonly instagram: InstagramProvider,
     private readonly oauthStates: OAuthStateStore,
+    private readonly appCredentials: SocialAppCredentialsService,
   ) {
     this.providers = new Map<SocialPlatform, SocialProvider>([
       [youtube.platform, youtube],
@@ -62,12 +67,14 @@ export class SocialService {
     ]);
   }
 
-  listProviders(): SocialProviderResponse[] {
+  async listProviders(userId: string): Promise<SocialProviderResponse[]> {
+    const apps = await this.appCredentials.resolve(userId);
+    const tokenKey = Boolean(this.config.socialTokenKey);
     return SOCIAL_PLATFORM_LIST.map((platform) => {
       const provider = this.providers.get(platform);
       return {
         platform,
-        configured: provider?.configured ?? false,
+        configured: tokenKey && Boolean(apps[platform]),
         available: provider?.available ?? false,
       };
     });
@@ -110,7 +117,8 @@ export class SocialService {
           account.accessTokenEnc,
           this.tokenKey(),
         );
-        await provider.revoke(accessToken);
+        const apps = await this.appCredentials.resolve(userId);
+        await provider.revoke(accessToken, overrideFor(account.platform, apps));
       } catch {
         // Revokasi bersifat best-effort; pemutusan lokal tetap dilanjutkan.
       }
@@ -124,7 +132,10 @@ export class SocialService {
     if (!provider || !provider.available) {
       throw new SocialProviderError('provider_unavailable');
     }
-    if (!provider.configured) throw new SocialProviderError('not_configured');
+    const apps = await this.appCredentials.resolve(userId);
+    if (!apps[platform] || !this.config.socialTokenKey) {
+      throw new SocialProviderError('not_configured');
+    }
 
     const pending = createOAuthState(userId, platform);
     await this.oauthStates.save(pending);
@@ -133,7 +144,7 @@ export class SocialService {
     if (platform === 'tiktok') {
       // TikTok web: tanpa PKCE; state tetap dikonsumsi sekali pakai.
       return buildTiktokAuthorizationUrl({
-        clientKey: this.config.tiktokClientKey!,
+        clientKey: apps.tiktok!.clientKey,
         enableVideoList: this.config.tiktokEnableVideoList,
         redirectUri,
         state: pending.state,
@@ -142,15 +153,16 @@ export class SocialService {
     if (platform === 'instagram') {
       // Tanpa PKCE. config_id mengaktifkan Instagram API with Unified Login;
       // bila kosong, tetap memakai Instagram Login lama.
+      const instagramConfigId = apps.instagram!.configId || this.config.instagramConfigId;
       return buildInstagramAuthorizationUrl({
-        clientId: this.config.instagramClientId!,
+        clientId: apps.instagram!.clientId,
         redirectUri,
         state: pending.state,
-        configId: this.config.instagramConfigId,
+        configId: instagramConfigId,
       });
     }
     return buildYoutubeAuthorizationUrl({
-      clientId: this.config.googleClientId!,
+      clientId: apps.youtube!.clientId,
       redirectUri,
       state: pending.state,
       codeChallenge: createPkceChallenge(pending.payload.codeVerifier),
@@ -180,12 +192,15 @@ export class SocialService {
     }
     if (!code) throw new SocialProviderError('missing_code');
 
+    const apps = await this.appCredentials.resolve(userId);
+    if (!apps[platform]) throw new SocialProviderError('not_configured');
     const tokens = await provider.exchangeCode(
       code,
       platform === 'tiktok' || platform === 'instagram'
         ? undefined
         : pending.codeVerifier,
       socialCallbackUrl(this.config.publicWebUrl, platform),
+      overrideFor(platform, apps),
     );
     const external = await provider.fetchAccount(tokens.accessToken);
     const key = this.tokenKey();
@@ -196,12 +211,13 @@ export class SocialService {
     const expiresAt = tokens.expiresIn
       ? new Date(Date.now() + tokens.expiresIn * 1000)
       : null;
+    const instagramConfigId = apps.instagram?.configId || this.config.instagramConfigId;
     const scopes =
       tokens.scopes ??
       [...(platform === 'tiktok'
         ? TIKTOK_SCOPES
         : platform === 'instagram'
-          ? this.config.instagramConfigId
+          ? instagramConfigId
             ? INSTAGRAM_UNIFIED_SCOPES
             : INSTAGRAM_SCOPES
           : YOUTUBE_SCOPES)];
@@ -353,6 +369,7 @@ export class SocialService {
   private async refreshAccount(
     account: {
       id: string;
+      userId: string;
       platform: SocialPlatform;
       refreshTokenEnc: string | null;
       scopes: string[];
@@ -363,7 +380,8 @@ export class SocialService {
     if (!provider) throw new SocialProviderError('provider_unavailable');
 
     const refreshToken = decryptSocialToken(account.refreshTokenEnc!, key);
-    const tokens = await provider.refresh(refreshToken);
+    const apps = await this.appCredentials.resolve(account.userId);
+    const tokens = await provider.refresh(refreshToken, overrideFor(account.platform, apps));
     await this.prisma.socialAccount.update({
       where: { id: account.id },
       data: {
@@ -424,4 +442,24 @@ export class SocialService {
     }
     return this.config.socialTokenKey;
   }
+}
+
+function overrideFor(
+  platform: SocialPlatform,
+  apps: Awaited<ReturnType<SocialAppCredentialsService['resolve']>>,
+): OAuthClientOverride | undefined {
+  if (platform === 'youtube' && apps.youtube) {
+    return { clientId: apps.youtube.clientId, clientSecret: apps.youtube.clientSecret };
+  }
+  if (platform === 'tiktok' && apps.tiktok) {
+    return { clientKey: apps.tiktok.clientKey, clientSecret: apps.tiktok.clientSecret };
+  }
+  if (platform === 'instagram' && apps.instagram) {
+    return {
+      clientId: apps.instagram.clientId,
+      clientSecret: apps.instagram.clientSecret,
+      configId: apps.instagram.configId,
+    };
+  }
+  return undefined;
 }
