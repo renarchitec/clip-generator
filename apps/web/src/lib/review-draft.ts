@@ -32,7 +32,7 @@ export type ReviewDraft = import("./api").SourceSettings & {
   previewId: string | null
   reviewJobId?: string | null
   selectedCandidates: number[]
-  cueRanges: { start: number; end: number }[]
+  cueRanges: { start: number; end: number; hookText?: string }[]
   selectedCueStart: number | null
   selectedCueEnd: number | null
 }

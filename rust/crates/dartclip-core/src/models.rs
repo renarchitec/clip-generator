@@ -1949,6 +1949,19 @@ mod tests {
         raw["facecamLayout"] = Value::Null;
         raw["ranges"] = json!([{"start": 1, "end": 2}, {"start": 3, "end": 4}]);
         assert!(JobData::from_json(raw).is_err());
+        let multi = json!({
+            "jobId": "hooks", "url": "https://example.com", "mode": "manual",
+            "ranges": [
+                {"start": 1, "end": 2, "hookText": "  Keep me  "},
+                {"start": 3, "end": 4, "hookText": "   "},
+                {"start": 5, "end": 6}
+            ],
+        });
+        let job = JobData::from_json(multi).unwrap();
+        assert_eq!(job.hook_text_override, None);
+        assert_eq!(job.ranges[0].hook_text.as_deref(), Some("Keep me"));
+        assert_eq!(job.ranges[1].hook_text, None);
+        assert_eq!(job.ranges[2].hook_text, None);
     }
 
     #[test]

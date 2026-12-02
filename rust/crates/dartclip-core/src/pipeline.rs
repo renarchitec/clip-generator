@@ -3193,7 +3193,7 @@ impl Pipeline {
             opts.panel_images = per_moment_panels.as_ref().map(|panels| panels[i].clone());
             let match_needs_cues =
                 needs_split_cues && opts.split_timeline.as_ref().is_none_or(Vec::is_empty);
-            let window = Moment {
+            let mut window = Moment {
                 start: moment.start - offset,
                 end: moment.end - offset,
                 ..moment.clone()
@@ -3287,6 +3287,18 @@ impl Pipeline {
                 _ => format!("clip-{slot:02}.mp4"),
             };
             let clip = outdir.join(&file);
+            if should_write_hook(
+                job.hook_banner,
+                window.hook_text.as_deref(),
+                job.hook_text_override.as_deref(),
+            ) {
+                if let Some(llm) = &self.llm {
+                    let transcript = llm::clip_transcript(active_cues, moment.start, moment.end);
+                    if let Some(text) = llm.write_hook(&transcript).await {
+                        window.hook_text = Some(text);
+                    }
+                }
+            }
             let cover_path = (job.hook_banner
                 && job
                     .hook_text_override
@@ -3341,7 +3353,7 @@ impl Pipeline {
                 file,
                 transcript: (!transcript.is_empty()).then_some(transcript),
                 viral_score: moment.viral_score,
-                hook_text: moment.hook_text.clone(),
+                hook_text: window.hook_text.clone(),
                 ..Default::default()
             };
             clips.push(result.clone());
@@ -3380,6 +3392,13 @@ impl Pipeline {
         on_progress(stage("save", 100., "clip tersimpan".into(), None)).await;
         Ok(JobResult { clips })
     }
+}
+/// A hook the user already typed is final. Empty text still gets an LLM sentence,
+/// except an explicit empty editor override, which suppresses the thumbnail.
+fn should_write_hook(banner: bool, hook: Option<&str>, job_override: Option<&str>) -> bool {
+    banner
+        && hook.is_none_or(|text| text.trim().is_empty())
+        && job_override.is_none_or(|text| !text.trim().is_empty())
 }
 fn relative_output(s: &str) -> Result<PathBuf> {
     if s.contains(':') {
@@ -3450,6 +3469,15 @@ fn clean_frames(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filled_hook_is_kept_and_empty_hook_is_written_unless_suppressed() {
+        assert!(!should_write_hook(true, Some("Keep this hook"), None));
+        assert!(!should_write_hook(true, Some("  "), Some("")));
+        assert!(!should_write_hook(false, None, None));
+        assert!(should_write_hook(true, None, None));
+        assert!(should_write_hook(true, Some("   "), None));
+    }
 
     #[test]
     fn escape_filter_option_strips_windows_extended_length_prefix() {

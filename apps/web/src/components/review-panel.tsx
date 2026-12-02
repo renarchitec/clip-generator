@@ -19,7 +19,7 @@ import {
   removeClipFromTimeline,
   reviewImageId,
 } from "@/lib/review-image"
-import { useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useQueryClient } from "@tanstack/react-query"
 import { SplitTimelineEditor } from "./split-timeline-editor"
 import {
@@ -51,6 +51,7 @@ import {
   X,
 } from "lucide-react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
+import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -63,6 +64,51 @@ import type { JobPreview } from "@/lib/api"
 import type { useT } from "@/lib/i18n"
 
 type ReviewRange = ReviewMomentRange
+type CueRange = { start: number; end: number; hookText?: string }
+
+function clipHookValue(value: string) {
+  return Array.from(value).slice(0, 80).join("")
+}
+
+function ClipHookField({
+  id,
+  label,
+  placeholder,
+  value,
+  onChange,
+  onFocus,
+}: {
+  id: string
+  label: string
+  placeholder: string
+  value: string
+  onChange: (value: string) => void
+  onFocus: () => void
+}) {
+  return (
+    <div className="border-t border-border/60 px-2.5 py-2">
+      <div className="mb-1 flex items-center justify-between gap-2">
+        <label htmlFor={id} className="text-[11px] font-medium text-foreground">
+          {label}
+        </label>
+        <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+          {Array.from(value).length}/80
+        </span>
+      </div>
+      <Input
+        id={id}
+        type="text"
+        maxLength={80}
+        value={value}
+        placeholder={placeholder}
+        data-testid={id}
+        onFocus={onFocus}
+        onChange={(event) => onChange(clipHookValue(event.target.value))}
+        className="h-9 min-h-10 rounded-md bg-background text-xs sm:min-h-9"
+      />
+    </div>
+  )
+}
 
 type ClipDialogState = {
   target:
@@ -107,8 +153,9 @@ type ReviewPanelProps = {
   setSelectedCueStart: React.Dispatch<React.SetStateAction<number | null>>
   selectedCueEnd: number | null
   setSelectedCueEnd: React.Dispatch<React.SetStateAction<number | null>>
-  cueRanges: { start: number; end: number }[]
-  setCueRanges: React.Dispatch<React.SetStateAction<{ start: number; end: number }[]>>
+  cueRanges: CueRange[]
+  setCueRanges: React.Dispatch<React.SetStateAction<CueRange[]>>
+  onHookPreview?: (text: string | null) => void
   createPending: boolean
   renderSelected: (ranges: ReviewRange[]) => void
   renderMoment?: (range: ReviewRange) => void
@@ -151,6 +198,7 @@ export function ReviewPanel({
   setSelectedCueEnd,
   cueRanges,
   setCueRanges,
+  onHookPreview,
   createPending,
   renderSelected,
   renderMoment,
@@ -175,6 +223,8 @@ export function ReviewPanel({
   startReviewDisabled = false,
 }: ReviewPanelProps) {
   const [edits, setEdits] = useState<Record<number, SplitScreenSegment[]>>({})
+  const [hookEdits, setHookEdits] = useState<Record<number, string>>({})
+  const [activeHook, setActiveHook] = useState<string | null>(null)
   const [cueEdits, setCueEdits] = useState<Record<string, SplitScreenSegment[]>>({})
   const [candidatePanels, setCandidatePanels] = useState<Record<number, ThreePanelImages>>({})
   const [cuePanels, setCuePanels] = useState<Record<string, ThreePanelImages>>({})
@@ -746,9 +796,13 @@ export function ReviewPanel({
     ))
   }
 
+  const candidateHook = (candidate: Candidate, index: number) =>
+    (hookEdits[index] ?? candidate.hookText ?? "").trim()
+
   const buildCandidateRange = (candidate: Candidate, index: number): ReviewRange => {
     const tl = isTwoPanel ? timeline(candidate, index) : []
     const panels = isThreePanel ? candidatePanels[index] : undefined
+    const hookText = candidateHook(candidate, index)
     return {
       ...(tl.length ? { splitTimeline: tl } : {}),
       ...(panels && (panels.top || panels.bottom) ? { panelImages: panels } : {}),
@@ -756,20 +810,33 @@ export function ReviewPanel({
       end: candidate.end,
       title: candidate.title,
       reason: candidate.reason,
-      ...(candidate.hookText ? { hookText: candidate.hookText } : {}),
+      ...(hookText ? { hookText } : {}),
     }
   }
 
-  const buildCueRange = (range: { start: number; end: number }): ReviewRange => {
+  const buildCueRange = (range: CueRange): ReviewRange => {
     const tl = isTwoPanel ? cueTimeline(range) : []
     const panels = isThreePanel ? cuePanels[cueRangeKey(range)] : undefined
+    const hookText = range.hookText?.trim() ?? ""
     return {
       ...(tl.length ? { splitTimeline: tl } : {}),
       ...(panels && (panels.top || panels.bottom) ? { panelImages: panels } : {}),
       start: range.start,
       end: range.end,
+      ...(hookText ? { hookText } : {}),
     }
   }
+
+  useEffect(() => {
+    if (!onHookPreview) return
+    if (activeHook !== null) {
+      onHookPreview(activeHook)
+      return
+    }
+    const index = selectedCandidates[0]
+    const candidate = index === undefined ? undefined : candidates[index]
+    onHookPreview(candidate ? (hookEdits[index] ?? candidate.hookText ?? "") : null)
+  }, [activeHook, selectedCandidates, candidates, hookEdits, onHookPreview])
 
   const isMomentMediaReady = (panelImages?: ThreePanelImages) => {
     if (isTwoPanel && !splitScreen?.clips.length) return false
@@ -1214,6 +1281,17 @@ export function ReviewPanel({
                           </span>
                         </span>
                       </label>
+                      <ClipHookField
+                        id={`clip-hook-candidate-${index}`}
+                        label={t.clipHookLabel}
+                        placeholder={t.clipHookPlaceholder}
+                        value={hookEdits[index] ?? candidate.hookText ?? ""}
+                        onFocus={() => setActiveHook(hookEdits[index] ?? candidate.hookText ?? "")}
+                        onChange={(value) => {
+                          setHookEdits((current) => ({ ...current, [index]: value }))
+                          setActiveHook(value)
+                        }}
+                      />
                       {renderMoment && (
                         <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-border/50 bg-secondary/15 px-2.5 py-1.5">
                           {renderMomentActions(candidateRange, momentState, `candidate-${index}`, { kind: "candidate", index })}
@@ -1426,6 +1504,21 @@ export function ReviewPanel({
                         </Button>
                       </div>
                     </div>
+                    <ClipHookField
+                      id={`clip-hook-cue-${index}`}
+                      label={t.clipHookLabel}
+                      placeholder={t.clipHookPlaceholder}
+                      value={range.hookText ?? ""}
+                      onFocus={() => setActiveHook(range.hookText ?? "")}
+                      onChange={(value) => {
+                        setCueRanges((current) =>
+                          current.map((item, itemIndex) =>
+                            itemIndex === index ? { ...item, hookText: value } : item,
+                          ),
+                        )
+                        setActiveHook(value)
+                      }}
+                    />
                     {isTwoPanel && splitScreen && (
                       <>
                         <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 bg-card/40 px-3 py-2 text-xs">

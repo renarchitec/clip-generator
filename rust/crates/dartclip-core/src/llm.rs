@@ -853,6 +853,24 @@ impl LlmClient {
         self.status.record(None);
         Ok(())
     }
+    /// One hook sentence for a clip that has none yet. Failure leaves the caller on its fallback.
+    pub async fn write_hook(&self, transcript: &str) -> Option<String> {
+        let transcript = transcript.trim();
+        if transcript.is_empty() || !self.status().configured {
+            return None;
+        }
+        let prompt = format!(
+            r#"Kamu penulis thumbnail video pendek.
+Tulis SATU kalimat hook untuk 3 detik pertama klip ini.
+Aturan: 3-6 kata, maksimal 48 karakter, sebahasa dengan transkrip, tanpa tanda kutip, tanpa emoji, memancing penasaran.
+Balas HANYA dengan kalimat itu, tanpa penjelasan.
+
+Transkrip:
+{transcript}"#
+        );
+        let raw = self.complete(&prompt, 0.2, false).await.ok()?;
+        hook_sentence(&raw)
+    }
     pub async fn select_moments(
         &self,
         cues: &[TranscriptCue],
@@ -1233,6 +1251,9 @@ pub fn title_from_cues(_cues: &[TranscriptCue], start: f64, end: f64) -> String 
 }
 fn normalize(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+fn hook_sentence(raw: &str) -> Option<String> {
+    hook_text(&Value::String(raw.to_owned()))
 }
 fn hook_text(v: &Value) -> Option<String> {
     let t = normalize(v.as_str()?);
@@ -2296,5 +2317,10 @@ mod tests {
             [Some(100), Some(80)]
         );
         assert_eq!(m[1].hook_text.as_deref(), Some("A hook"));
+        assert_eq!(
+            hook_sentence("  Keep this hook  ").as_deref(),
+            Some("Keep this hook")
+        );
+        assert_eq!(hook_sentence("   "), None);
     }
 }
