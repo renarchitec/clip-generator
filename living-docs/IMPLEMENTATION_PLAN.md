@@ -126,6 +126,7 @@ Database dikelola melalui Prisma ORM dengan PostgreSQL. Migrasi dijalankan secar
 
 - **`FreeCrop`**: `{ centerX, centerY, scale }`. Titik tengah relatif terhadap lebar/tinggi sumber (0–1). Perbesaran 1–8× menghitung ukuran dari bingkai terbesar yang sesuai dengan rasio output. Nilai kosong, tidak lengkap, atau di luar rentang memakai titik tengah (0,5; 0,5) dengan skala 1. Job, snapshot/SSE, dan template memakai properti `freeCrop` saat mode `free_crop` dipilih; retry dan edit membawa pengaturan yang sama.
 - **Pratinjau Potong bebas:** `POST /api/frames` menerima `freeCrop` untuk JPEG hasil, atau `sourcePreview: true` untuk MP4 sumber singkat. Permintaan DVR menyertakan `liveStreamId` dan waktu absolut siaran. Status yang selesai menyediakan `imageUrl` atau `videoUrl`. Rute `GET /api/frames/:id/video` memeriksa kepemilikan dan melayani byte-range. MP4 dan JPEG pratinjau kedaluwarsa setelah satu jam. Monitor menggunakan file sumber langsung untuk unggahan dan klip pustaka.
+- **Overlay Potong bebas:** Workspace web dan desktop memakai `WatermarkOverlay` di dalam bingkai `FreeCropSource`. Pegangan watermark dan `SubtitleOverlay` menerima seretan dan memperbarui koordinat watermark (`x`, `y`) serta `captionStyle.positionY` relatif terhadap bingkai output. Area kosong meneruskan pointer ke kontrol geser bingkai dan pegangan sudut menerima seretan untuk memperbesar. `HookThumbnailOverlay` tetap di tengah bingkai dan memakai progres dari penggeser waktu animasi hook.
 
 ### Runtime desktop Tauri dan API lokal
 

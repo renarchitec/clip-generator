@@ -14,9 +14,10 @@ type Props = {
   onChange?: (crop: FreeCrop) => void
   onError?: () => void
   sourceAction?: ReactNode
+  overlay?: ReactNode
 }
 
-function FreeCropMonitor({ src, aspectRatio, crop, onChange, onError, sourceAction }: Props) {
+function FreeCropMonitor({ src, aspectRatio, crop, onChange, onError, sourceAction, overlay }: Props) {
   const t = useT()
   const mediaRef = useRef<HTMLVideoElement>(null)
   const planeRef = useRef<HTMLDivElement>(null)
@@ -102,7 +103,7 @@ function FreeCropMonitor({ src, aspectRatio, crop, onChange, onError, sourceActi
                     variant="ghost"
                     aria-label={t.freeCropPan}
                     style={cropStyle}
-                    className="absolute touch-none cursor-grab rounded-none bg-transparent p-0 hover:bg-transparent active:cursor-grabbing focus-visible:ring-inset focus-visible:ring-white"
+                    className="absolute touch-none cursor-grab rounded-none bg-transparent p-0 transition-none hover:bg-transparent active:cursor-grabbing focus-visible:ring-inset focus-visible:ring-white"
                     onPointerDown={pointerDown}
                     onPointerMove={(event) => pointerMove(event, false)}
                     onLostPointerCapture={() => { drag.current = null }}
@@ -121,13 +122,14 @@ function FreeCropMonitor({ src, aspectRatio, crop, onChange, onError, sourceActi
                     tabIndex={-1}
                     aria-label={t.freeCropZoom}
                     style={{ left: `${100 * (rect.centerX + rect.width / 2)}%`, top: `${100 * (rect.centerY + rect.height / 2)}%` }}
-                    className="absolute size-7 -translate-x-1/2 -translate-y-1/2 touch-none cursor-nwse-resize rounded-none bg-transparent p-0 hover:bg-transparent pointer-coarse:size-11"
+                    className="absolute z-20 size-7 -translate-x-1/2 -translate-y-1/2 touch-none cursor-nwse-resize rounded-none bg-transparent p-0 transition-none hover:bg-transparent pointer-coarse:size-11"
                     onPointerDown={pointerDown}
                     onPointerMove={(event) => pointerMove(event, true)}
                     onLostPointerCapture={() => { drag.current = null }}
                   ><ArrowDownRight aria-hidden="true" className="size-5 rounded-full bg-black p-0.5 text-white outline outline-white" /></Button>
                 </>
               )}
+              {overlay && <div className="pointer-events-none absolute z-10" style={cropStyle}>{overlay}</div>}
             </>
           )}
         </div>
@@ -162,7 +164,7 @@ function FreeCropMonitor({ src, aspectRatio, crop, onChange, onError, sourceActi
 }
 
 export function FreeCropSource({
-  src, preview, blocked, busy, aspectRatio, crop, onChange,
+  src, preview, blocked, busy, aspectRatio, crop, onChange, overlay,
 }: Omit<Props, "src" | "onError" | "sourceAction"> & { src?: string; preview: FramePreviewState; blocked?: boolean; busy?: boolean }) {
   const t = useT()
   const error = preview.errorKind && (
@@ -176,7 +178,7 @@ export function FreeCropSource({
     const nextTime = preview.parsedSec
     const loadAnotherTime = video && onChange && nextTime !== null && video.atSec !== nextTime
     return (
-      <FreeCropMonitor key={url} src={url} aspectRatio={aspectRatio} crop={crop} onChange={onChange}
+      <FreeCropMonitor key={url} src={url} aspectRatio={aspectRatio} crop={crop} onChange={onChange} overlay={overlay}
         onError={() => { if (video) preview.markImageBroken(video.id) }}
         sourceAction={<>
           {loadAnotherTime && (

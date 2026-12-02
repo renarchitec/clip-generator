@@ -1420,6 +1420,65 @@ function Dashboard() {
     setError("")
   }
 
+  const outputOverlay = (
+    <WatermarkOverlay
+      embedded
+      overCrop={cropEditing}
+      aspectRatio={aspectRatio}
+      layers={appliedWatermarkLayers}
+      selectedLayerId={activeSelectedLayer?.layerId ?? null}
+      onSelectLayer={setSelectedLayerId}
+      onChangeLayer={(layerId, next) => updateWatermarkLayer(layerId, () => next)}
+      captions={captions}
+      captionStyle={splitScreen.enabled && captionStyle.positionY == null ? { ...captionStyle, positionY: seam } : captionStyle}
+      twoSpeakers={twoSpeakers}
+      onCaptionStyleChange={setCaptionStyle}
+      showSafeZone={showSafeZone && aspectRatio === "9:16"}
+      showHookPreview={showHookPreview && hookBanner}
+      hookTemplate={hookTemplate}
+      hookMotionStyle={hookMotion.style}
+      hookPreviewText={effectiveHookPreviewText}
+      sourceWatermark={sourceWatermark}
+      sourceWatermarkText={sourceWatermarkPreview.text}
+      sourceWatermarkPlatform={sourceWatermarkPreview.platform}
+      sourceWatermarkPlaceholder={sourceWatermarkPreview.isPlaceholder}
+      onSourceWatermarkChange={setSourceWatermark}
+      background={
+        <WorkspaceLayoutPreview
+          sourceVideoUrl={videoSrc || undefined}
+          layout={workspaceLayout}
+          splitScreen={splitScreen}
+          targetDurationSec={formValues.duration}
+          onChangeSplitScreen={(next) => {
+            if (next.enabled) {
+              setFacecam(false)
+              setTwoSpeakers(false)
+            }
+            setSplit(next)
+          }}
+          onSelectPanelImage={(side, id, name) =>
+            setSplit((current) => setPanelImage(current, side, id, name))
+          }
+          onSelectLayout={selectWorkspaceLayout}
+          onFocusSource={focusSourcePicker}
+        />
+      }
+      frame={
+        stageView === "frame" && activeFrame
+          ? {
+              imageUrl: activeFrame.imageUrl,
+              width: activeFrame.width,
+              height: activeFrame.height,
+              alt: t.frameImageAlt.replace("{time}", formatFrameTime(activeFrame.atSec)),
+              caption: `${activeFrame.width}×${activeFrame.height} · ${formatFrameTime(activeFrame.atSec)}`,
+              busy: framePreview.running,
+              onImageError: () => framePreview.markImageBroken(activeFrame.id),
+            }
+          : undefined
+      }
+    />
+  )
+
   return <WorkspaceShell user={user}>
     <DesktopToolsBanner />
     <FirstClipGuide key={user.id} account={user.id} />
@@ -1683,7 +1742,7 @@ function Dashboard() {
               </ToggleGroupItem>
             )}
           </ToggleGroup>
-          {stageView !== "source" && !cropEditing && (hookBanner || aspectRatio === "9:16") && (
+          {stageView !== "source" && (hookBanner || aspectRatio === "9:16") && (
             <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
               {hookBanner && (
                 <Tooltip>
@@ -1865,64 +1924,9 @@ function Dashboard() {
                     aspectRatio={aspectRatio}
                     crop={freeCrop}
                     onChange={(crop) => form.setFieldValue("freeCrop", crop)}
+                    overlay={outputOverlay}
                   />
-                ) : (
-                <WatermarkOverlay
-                  embedded
-                  aspectRatio={aspectRatio}
-                  layers={appliedWatermarkLayers}
-                  selectedLayerId={activeSelectedLayer?.layerId ?? null}
-                  onSelectLayer={setSelectedLayerId}
-                  onChangeLayer={(layerId, next) => updateWatermarkLayer(layerId, () => next)}
-                  captions={captions}
-                  captionStyle={splitScreen.enabled && captionStyle.positionY == null ? { ...captionStyle, positionY: seam } : captionStyle}
-                  twoSpeakers={twoSpeakers}
-                  onCaptionStyleChange={setCaptionStyle}
-                  showSafeZone={showSafeZone && aspectRatio === "9:16"}
-                  showHookPreview={showHookPreview && hookBanner}
-                  hookTemplate={hookTemplate}
-                  hookMotionStyle={hookMotion.style}
-                  hookPreviewText={effectiveHookPreviewText}
-                  sourceWatermark={sourceWatermark}
-                  sourceWatermarkText={sourceWatermarkPreview.text}
-                  sourceWatermarkPlatform={sourceWatermarkPreview.platform}
-                  sourceWatermarkPlaceholder={sourceWatermarkPreview.isPlaceholder}
-                  onSourceWatermarkChange={setSourceWatermark}
-                  background={
-                    <WorkspaceLayoutPreview
-                      sourceVideoUrl={videoSrc || undefined}
-                      layout={workspaceLayout}
-                      splitScreen={splitScreen}
-                      targetDurationSec={formValues.duration}
-                      onChangeSplitScreen={(next) => {
-                        if (next.enabled) {
-                          setFacecam(false)
-                          setTwoSpeakers(false)
-                        }
-                        setSplit(next)
-                      }}
-                      onSelectPanelImage={(side, id, name) =>
-                        setSplit((current) => setPanelImage(current, side, id, name))
-                      }
-                      onSelectLayout={selectWorkspaceLayout}
-                      onFocusSource={focusSourcePicker}
-                    />
-                  }
-                  frame={
-                    stageView === "frame" && activeFrame
-                      ? {
-                          imageUrl: activeFrame.imageUrl,
-                          width: activeFrame.width,
-                          height: activeFrame.height,
-                          alt: t.frameImageAlt.replace("{time}", formatFrameTime(activeFrame.atSec)),
-                          caption: `${activeFrame.width}×${activeFrame.height} · ${formatFrameTime(activeFrame.atSec)}`,
-                          busy: framePreview.running,
-                          onImageError: () => framePreview.markImageBroken(activeFrame.id),
-                        }
-                      : undefined
-                  }
-                />
-                )}
+                ) : outputOverlay}
               </div>
             </div>
           )}

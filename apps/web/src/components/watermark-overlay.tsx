@@ -38,6 +38,7 @@ type Props = {
   background?: ReactNode
   /** Renders as a standalone aspect-fitted canvas inside a dedicated Output Preview stage instead of floating over another video. */
   embedded?: boolean
+  overCrop?: boolean
   captions?: boolean
   captionStyle?: CaptionStyle
   twoSpeakers?: boolean
@@ -67,6 +68,7 @@ export function WatermarkOverlay({
   frame,
   background,
   embedded = false,
+  overCrop = false,
   captions = false,
   captionStyle,
   twoSpeakers = false,
@@ -131,7 +133,7 @@ export function WatermarkOverlay({
     })
     observer.observe(el)
     return () => observer.disconnect()
-  }, [aspectRatio, frame?.width, frame?.height])
+  }, [aspectRatio, frame?.width, frame?.height, overCrop])
 
   const moveLayerCenter = (item: WatermarkOverlayLayer, cx: number, cy: number) => {
     const { width, height } = getLayerSize(item.watermark, item.layer.scale)
@@ -230,25 +232,25 @@ export function WatermarkOverlay({
         ref={frameRef}
         data-testid={frame ? "watermark-frame-image" : "watermark-frame-guide"}
         className={`relative max-h-full max-w-full overflow-hidden ${
-          embedded
-            ? "rounded-lg bg-zinc-950 shadow-lg ring-1 ring-white/15"
-            : `rounded-sm ${frame ? "shadow-2xl ring-1 ring-white/15" : "border border-dashed border-accent/60 shadow-[0_0_0_9999px_rgba(0,0,0,.16)]"}`
+          overCrop
+            ? "size-full"
+            : embedded
+              ? "rounded-lg bg-zinc-950 shadow-lg ring-1 ring-white/15"
+              : `rounded-sm ${frame ? "shadow-2xl ring-1 ring-white/15" : "border border-dashed border-accent/60 shadow-[0_0_0_9999px_rgba(0,0,0,.16)]"}`
         }`}
-        style={frameStyle}
+        style={overCrop ? undefined : frameStyle}
       >
         <div className="absolute inset-0 overflow-hidden" style={showHookPreview ? hookMotionStyle : undefined}>
         {frame ? (
           <img src={frame.imageUrl} alt={frame.alt} draggable={false} onError={frame.onImageError} className="absolute inset-0 size-full select-none object-fill" />
-        ) : background ? (
-          background
-        ) : null}
+        ) : !overCrop && background}
         {showHookPreview && (
           <HookThumbnailOverlay
             aspectRatio={aspectRatio}
             template={hookTemplate} text={hookPreviewText}
             frameWidthPx={frameWidthPx}
             frameHeightPx={frameHeightPx}
-            hasFrame={Boolean(frame)}
+            hasFrame={Boolean(frame) || overCrop}
           />
         )}
         </div>
