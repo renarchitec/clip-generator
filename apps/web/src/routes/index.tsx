@@ -105,6 +105,7 @@ import {
   SOURCE_WATERMARK_PREFIX_MAX,
   SOURCE_WATERMARK_STYLES,
   SOURCE_WATERMARK_TEXT_MAX,
+  parseSourceUrlFallback,
   type SourceWatermarkConfig,
   type SourceWatermarkFormat,
   type SourceWatermarkIcon,
@@ -126,7 +127,7 @@ export const Route = createFileRoute("/")({
 
 type ClipRange = { start: string; end: string; title?: string; reason?: string; hookText?: string; splitTimeline?: SplitScreenSegment[]; panelImages?: ThreePanelImages }
 type RangePayload = { start: number; end: number; title?: string; reason?: string; hookText?: string; splitTimeline?: SplitScreenSegment[]; panelImages?: ThreePanelImages }
-type JobInput = import("@/lib/api").SourceSettings & { url: string; mode: "auto" | "manual"; reframe: Job["reframe"]; captions: boolean; hookBanner: boolean; hookMotion: HookMotionPair; normalizeAudio: boolean; twoSpeakers: boolean; facecam: boolean; aspectRatio: Job["aspectRatio"]; captionLanguage: CaptionLanguage; transcriptSource: TranscriptSource; captionStyle?: CaptionStyle | null; customHashtags?: string[]; maxSourceSec?: number | null; clipCount?: number; targetDurationSec: number; description?: string; ranges?: RangePayload[]; watermark?: WatermarkDefaultValue; sourceWatermark?: SourceWatermarkConfig | null; outro: { outroId: string } | null }
+type JobInput = import("@/lib/api").SourceSettings & { url: string; liveStreamId?: string; mode: "auto" | "manual"; reframe: Job["reframe"]; captions: boolean; hookBanner: boolean; hookMotion: HookMotionPair; normalizeAudio: boolean; twoSpeakers: boolean; facecam: boolean; aspectRatio: Job["aspectRatio"]; captionLanguage: CaptionLanguage; transcriptSource: TranscriptSource; captionStyle?: CaptionStyle | null; customHashtags?: string[]; maxSourceSec?: number | null; clipCount?: number; targetDurationSec: number; description?: string; ranges?: RangePayload[]; watermark?: WatermarkDefaultValue; sourceWatermark?: SourceWatermarkConfig | null; outro: { outroId: string } | null }
 
 const REVIEW_MAX_SELECTABLE = 10
 const SOURCE_PRESET_SECS = [600, 1200, 1800, 3600, 5400, 7200]
@@ -240,6 +241,9 @@ function Dashboard() {
   const hookMotion = useHookMotion(hookMotionPair, showHookPreview && hookBanner, setHookMotionPair)
   const [hookPreviewText, setHookPreviewText] = useState("")
   const [error, setError] = useState("")
+  const [knownLiveSource, setKnownLiveSource] = useState<{ url: string; id: string } | null>(
+    draft?.liveStreamId ? { url: draft.url.trim(), id: draft.liveStreamId } : null,
+  )
   /** True while a new job must not be started (see `blockingJob` below). Read inside submit handlers. */
   const generationLocked = useRef(false)
   const initialDuration = isDemo ? Math.min(60, Math.max(15, draft?.duration ?? 45)) : (draft?.duration ?? 45)
@@ -248,7 +252,9 @@ function Dashboard() {
     : "10"
   const form = useForm({
     defaultValues: { url: draft?.url ?? "", clipCount: isDemo ? Math.min(3, draft?.clipCount ?? 3) : (draft?.clipCount ?? 3), duration: initialDuration, customMinutes: initialCustomMinutes, ranges: draft?.ranges ?? [{ start: "", end: "" }] },
-    validators: { onSubmit: ({ value }) => {
+    validators: { onSubmit: ({ value }): string | undefined => {
+      if (liveSourceBlock) return liveSourceBlock
+      if (isLive && mode !== "manual") return t.liveManualOnly
       const invalidSource = sourceError(value.url, mode === "auto" ? { requireGlobalPanels: !reviewFirst } : { ranges: value.ranges })
       if (invalidSource) return invalidSource
       if (mode === "auto" && !reviewFirst && (!Number.isInteger(value.clipCount) || value.clipCount < 1 || value.clipCount > 10)) return t.clipCountInvalid
@@ -259,10 +265,13 @@ function Dashboard() {
         const manualLimit = isDemo ? (demoRemainingClips ?? 3) : 10
         if (isDemo && manualLimit <= 0) return t.demoClipsExhausted
         if (!value.ranges.length || value.ranges.length > manualLimit || value.ranges.some(({ start, end }) => !start.trim() || !end.trim() || !Number.isFinite(Number(start)) || !Number.isFinite(Number(end)) || Number(start) < 0 || Number(end) <= Number(start))) return t.rangesInvalid
+        if (dvrWindow && value.ranges.some(({ start, end }) =>
+          Number(start) < dvrWindow.startSec || Number(end) > dvrWindow.endSec || Number(end) - Number(start) > 1800
+        )) return t.liveRangeInvalid
       }
       return undefined
     } },
-    onSubmit: ({ value }) => {
+    onSubmit: ({ value }): void => {
       if (generationLocked.current) return
       setError("")
       const resolvedMaxSource = maxSourceChoice === "full"
@@ -275,12 +284,13 @@ function Dashboard() {
         return
       }
       const body: JobInput = { ...sourceSettings, url: value.url.trim(), mode, reframe, captions, hookBanner, hookMotion: hookMotionRef.current, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, sourceWatermark: sourceWatermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { ranges: value.ranges.map(({ start, end, title, reason, hookText, splitTimeline, panelImages }) => ({ start: Number(start), end: Number(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText ? { hookText } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })) }) }
-      submitJobPayload(body)
+      submitJobPayload(dvrWindow ? { ...body, liveStreamId: dvrWindow.id } : body)
     },
   })
   const formValues = useSyncExternalStore((onChange) => { const subscription = form.store.subscribe(onChange); return () => subscription.unsubscribe() }, () => form.state.values, () => form.state.values)
   const [debouncedSourceUrl, setDebouncedSourceUrl] = useState("")
   const rawSourceUrl = primarySource.kind === "url" ? formValues.url.trim() : ""
+  const isYoutubeSource = parseSourceUrlFallback(rawSourceUrl).platform === "youtube"
   useEffect(() => {
     if (!rawSourceUrl || !/^https?:\/\//i.test(rawSourceUrl)) {
       setDebouncedSourceUrl("")
@@ -290,13 +300,32 @@ function Dashboard() {
     return () => window.clearTimeout(timer)
   }, [rawSourceUrl])
   const sourceInfoQuery = useQuery({
-    queryKey: ["jobs", "source-info", debouncedSourceUrl],
-    queryFn: () => fetchSourceInfo(debouncedSourceUrl),
-    enabled: Boolean(sourceWatermark && sourceWatermark.format !== "custom" && debouncedSourceUrl),
-    staleTime: 5 * 60 * 1000,
+    queryKey: ["composer-source-info", debouncedSourceUrl],
+    queryFn: ({ signal }) => fetchSourceInfo(debouncedSourceUrl, true, signal),
+    enabled: Boolean(debouncedSourceUrl && (isYoutubeSource || (sourceWatermark && sourceWatermark.format !== "custom"))),
+    staleTime: 15_000,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
     retry: false,
   })
   const activeSourceInfo = debouncedSourceUrl && debouncedSourceUrl === rawSourceUrl ? sourceInfoQuery.data : undefined
+  const isLive = activeSourceInfo?.liveStatus === "is_live"
+  const dvrWindow = isLive ? activeSourceInfo?.dvrWindow : null
+  const checkingLiveSource = isYoutubeSource && (rawSourceUrl !== debouncedSourceUrl || sourceInfoQuery.isFetching)
+  const previousLiveId = knownLiveSource?.url === rawSourceUrl ? knownLiveSource?.id : undefined
+  const liveStatus = activeSourceInfo?.liveStatus
+  const liveSourceBlock = checkingLiveSource ? t.liveChecking
+    : liveStatus === "is_upcoming" ? t.liveUpcoming
+    : liveStatus === "post_live" || (previousLiveId && (liveStatus === "not_live" || liveStatus === "was_live" || (dvrWindow && previousLiveId !== dvrWindow.id))) ? t.liveEnded
+    : isLive && !dvrWindow ? activeSourceInfo?.liveError || t.liveNoDvr
+    : previousLiveId && (sourceInfoQuery.isError || !liveStatus) ? t.liveRefreshFailed
+    : ""
+  const momentDetectionUnavailable = isLive || Boolean(liveSourceBlock)
+  useEffect(() => {
+    if (isLive && mode !== "manual") setMode("manual")
+    if (dvrWindow) setKnownLiveSource((previous) =>
+      previous?.url === rawSourceUrl ? previous : { url: rawSourceUrl, id: dvrWindow.id })
+  }, [isLive, mode, rawSourceUrl, dvrWindow])
   const sourceWatermarkPreview = useMemo(() => {
     if (!sourceWatermark) return { text: "", isPlaceholder: true, platform: null as SourceWatermarkPlatform | null }
     return resolveSourceWatermarkPreviewText(sourceWatermark, activeSourceInfo, rawSourceUrl, {
@@ -374,6 +403,7 @@ function Dashboard() {
       }
     }
     setPrimary(job.primarySource??{kind:"url",url:job.url}); setSplit(job.splitScreen??defaultSplit); form.setFieldValue("url", job.url)
+    setKnownLiveSource(job.liveStreamId ? { url: job.url, id: job.liveStreamId } : null)
     setMode(job.mode === "manual" ? "manual" : "auto")
     setReframe(job.reframe)
     setAspectRatio(job.aspectRatio ?? "9:16")
@@ -776,6 +806,7 @@ function Dashboard() {
     if (!reviewFirst || editJobId) return
     saveReviewDraft({ primarySource,splitScreen,
       url: formValues.url,
+      liveStreamId: previousLiveId,
       mode,
       reframe,
       captions,
@@ -802,7 +833,7 @@ function Dashboard() {
       selectedCueStart,
       selectedCueEnd,
     })
-  }, [hookTemplate,hookMotionPair,primarySource,splitScreen,formValues.url, formValues.customMinutes, formValues.clipCount, formValues.duration, formValues.ranges, mode, reframe, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, maxSourceChoice, description, captionLanguage, transcriptSource, captionStyle, sourceWatermark, customHashtagsInput, reviewFirst, previewId, reviewJobId, selectedCandidates, cueRanges, selectedCueStart, selectedCueEnd])
+  }, [hookTemplate,hookMotionPair,primarySource,splitScreen,formValues.url, formValues.customMinutes, formValues.clipCount, formValues.duration, formValues.ranges, mode, reframe, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, maxSourceChoice, description, captionLanguage, transcriptSource, captionStyle, sourceWatermark, customHashtagsInput, reviewFirst, previewId, reviewJobId, selectedCandidates, cueRanges, selectedCueStart, selectedCueEnd, previousLiveId, editJobId])
   const hasTerminalJob = jobs.data?.some((job) => ["done", "failed", "cancelled"].includes(job.status)) ?? false
   const activeJobs = jobs.data?.filter((job) => ["queued", "running"].includes(job.status)) ?? []
   const failedJobs = jobs.data?.filter((job) => job.status === "failed").slice(0, 2) ?? []
@@ -987,7 +1018,7 @@ function Dashboard() {
   const selectedMaxSourceSec = () => maxSourceChoice === "full" ? (isDemo ? 7200 : null) : maxSourceChoice === "custom" ? Math.min(maxCustomMinutes, Number(formValues.customMinutes)) * 60 : Number(maxSourceChoice)
   const validCustomMinutes = maxSourceChoice !== "custom" || (/^\d+$/.test(formValues.customMinutes) && Number(formValues.customMinutes) >= 1 && Number(formValues.customMinutes) <= maxCustomMinutes)
   const renderSelected = (selectedRanges: RangePayload[]) => {
-    if (generationLocked.current) return
+    if (generationLocked.current || momentDetectionUnavailable) return
     setError("")
     if (isDemo && maxSelectable <= 0) {
       setError(t.demoClipsExhausted)
@@ -1058,6 +1089,7 @@ function Dashboard() {
     })
   const canGenerateSingle =
     !isEditing &&
+    !momentDetectionUnavailable &&
     !createPreview.isPending &&
     !unrelatedActiveJob &&
     (!isDemo || (demoClipsAvailable ?? 0) > 0)
@@ -1066,7 +1098,7 @@ function Dashboard() {
     toast.error(message)
   }
   const renderMoment = (range: RangePayload) => {
-    if (isEditing || createPreview.isPending || unrelatedActiveJob) return
+    if (isEditing || createPreview.isPending || unrelatedActiveJob || momentDetectionUnavailable) return
     setError("")
     if (isDemo && (demoClipsAvailable ?? 0) <= 0) {
       reportMomentError(t.demoClipsExhausted)
@@ -1155,7 +1187,7 @@ function Dashboard() {
   }
   const frameError = framePreview.errorKind ? frameErrorMessages[framePreview.errorKind] : ""
   const activeFrame = framePreview.frame
-  const embed = getVideoEmbed(formValues.url)
+  const embed = getVideoEmbed(dvrWindow ? `https://www.youtube.com/watch?v=${dvrWindow.id.split(".")[0]}` : formValues.url)
   useEffect(() => {
     if (activeFrame) {
       setStageView("frame")
@@ -1295,6 +1327,7 @@ function Dashboard() {
         : Boolean(primarySource.clipId)
   const startReviewScan = () => {
     if (generationLocked.current) return
+    if (momentDetectionUnavailable) { setError(liveSourceBlock || t.liveManualOnly); return }
     setError("")
     const invalidSource = sourceError(formValues.url)
     if (invalidSource) { setError(invalidSource); return }
@@ -1318,6 +1351,20 @@ function Dashboard() {
         ? "h-[300px] shrink-0 sm:h-[340px] lg:h-auto lg:min-h-0 lg:flex-1"
         : "h-[240px] shrink-0 sm:h-[280px] lg:h-auto lg:min-h-0 lg:flex-1"
   const reviewSelectedTotal = selectedCandidates.length + cueRanges.length
+  const dvrSpan = dvrWindow ? dvrWindow.endSec - dvrWindow.startSec : 0
+  const liveOffset = (value: string) => dvrWindow && value !== ""
+    ? String(Math.round((dvrWindow.endSec - Number(value)) * 1000) / 1000)
+    : value
+  const chooseLastSeconds = async (seconds: number) => {
+    const { data, isError } = await sourceInfoQuery.refetch()
+    if (form.state.values.url.trim() !== rawSourceUrl) return
+    if (isError || !data?.liveStatus) { setError(t.liveRefreshFailed); return }
+    if (data.liveStatus !== "is_live") return
+    const window = data.dvrWindow
+    if (!window || window.id !== dvrWindow?.id || window.endSec - window.startSec < seconds) return
+    form.setFieldValue("ranges", [{ ...form.state.values.ranges[0], start: String(window.endSec - seconds), end: String(window.endSec) }])
+    setError("")
+  }
 
   return <WorkspaceShell user={user}>
     <DesktopToolsBanner />
@@ -1387,7 +1434,7 @@ function Dashboard() {
             onStartReview={startReviewScan}
             onFocusSource={focusSourcePicker}
             startReviewPending={createPreview.isPending}
-            startReviewDisabled={locked}
+            startReviewDisabled={locked || momentDetectionUnavailable}
           />
         ) : mode === "auto" ? (
           <div className="relative flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-4 py-8 text-center">
@@ -1418,7 +1465,21 @@ function Dashboard() {
         ) : (
           <>
             <div className="relative min-h-0 flex-1 space-y-3 overflow-y-auto px-3.5 py-3.5">
-              <p className="text-xs leading-relaxed text-muted-foreground">{t.rangeHint}</p>
+              {dvrWindow ? (
+                <div className="space-y-2">
+                  <p className="text-xs leading-relaxed text-muted-foreground">{t.liveRangeHint}</p>
+                  <p className="text-xs font-medium tabular-nums" role="status">{t.liveWindow.replace("{seconds}", dvrSpan.toLocaleString())}</p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {[30, 60, 90].map((seconds) => (
+                      <Button key={seconds} type="button" size="sm" variant="outline" className="min-h-10"
+                        disabled={dvrSpan < seconds || checkingLiveSource || locked}
+                        onClick={() => void chooseLastSeconds(seconds)}>
+                        {t.liveLast.replace("{seconds}", String(seconds))}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+              ) : <p className="text-xs leading-relaxed text-muted-foreground">{t.rangeHint}</p>}
               <div className="space-y-2">
                 {formValues.ranges.map((_, index) => (
                   <div
@@ -1430,7 +1491,7 @@ function Dashboard() {
                     </span>
                     <Field>
                       <FieldLabel htmlFor={`range-start-${index}`} className="text-xs">
-                        {t.startSec}
+                        {dvrWindow ? t.liveStartBack : t.startSec}
                       </FieldLabel>
                       <Input
                         id={`range-start-${index}`}
@@ -1438,16 +1499,17 @@ function Dashboard() {
                         min="0"
                         step="any"
                         required
-                        aria-label={`${t.startSec} ${index + 1}`}
-                        placeholder="0"
-                        value={formValues.ranges[index]?.start ?? ""}
-                        onChange={(e) => updateRange(index, "start", e.target.value)}
+                        aria-label={`${dvrWindow ? t.liveStartBack : t.startSec} ${index + 1}`}
+                        max={dvrWindow ? dvrSpan : undefined}
+                        placeholder={dvrWindow ? "30" : "0"}
+                        value={liveOffset(formValues.ranges[index]?.start ?? "")}
+                        onChange={(e) => updateRange(index, "start", liveOffset(e.target.value))}
                         className="h-9 rounded-md bg-background tabular-nums"
                       />
                     </Field>
                     <Field>
                       <FieldLabel htmlFor={`range-end-${index}`} className="text-xs">
-                        {t.endSec}
+                        {dvrWindow ? t.liveEndBack : t.endSec}
                       </FieldLabel>
                       <Input
                         id={`range-end-${index}`}
@@ -1455,10 +1517,11 @@ function Dashboard() {
                         min="0"
                         step="any"
                         required
-                        aria-label={`${t.endSec} ${index + 1}`}
-                        placeholder="30"
-                        value={formValues.ranges[index]?.end ?? ""}
-                        onChange={(e) => updateRange(index, "end", e.target.value)}
+                        aria-label={`${dvrWindow ? t.liveEndBack : t.endSec} ${index + 1}`}
+                        max={dvrWindow ? dvrSpan : undefined}
+                        placeholder={dvrWindow ? "0" : "30"}
+                        value={liveOffset(formValues.ranges[index]?.end ?? "")}
+                        onChange={(e) => updateRange(index, "end", liveOffset(e.target.value))}
                         className="h-9 rounded-md bg-background tabular-nums"
                       />
                     </Field>
@@ -1599,7 +1662,7 @@ function Dashboard() {
               variant="outline"
               size="sm"
               className="h-8 min-h-9 sm:min-h-8 shrink-0 px-2.5 text-xs"
-              disabled={!framePreview.hasUrl || framePreview.parsedSec === null || framePreview.running}
+              disabled={!framePreview.hasUrl || framePreview.parsedSec === null || framePreview.running || momentDetectionUnavailable}
               onClick={() => framePreview.render()}
             >
               {framePreview.running ? <LoaderCircle aria-hidden="true" className="mr-1.5 size-3.5 animate-spin motion-reduce:animate-none"/> : <ImageIcon aria-hidden="true" className="mr-1.5 size-3.5"/>}
@@ -1611,7 +1674,7 @@ function Dashboard() {
                 variant="secondary"
                 size="sm"
                 className="h-8 min-h-9 sm:min-h-8 shrink-0 px-2.5 text-xs"
-                disabled={!framePreview.hasUrl || framePreview.running}
+                disabled={!framePreview.hasUrl || framePreview.running || momentDetectionUnavailable}
                 onClick={() => framePreview.renderAnother()}
               >
                 {t.frameAnother}
@@ -1774,10 +1837,24 @@ function Dashboard() {
             header={<h3 className="text-xs font-medium text-muted-foreground">{st.source}</h3>}
             value={primarySource.kind === "url" ? { kind: "url", url: formValues.url } : primarySource}
             onChange={(src) => {
+              if (rawSourceUrl !== (src.url ?? "").trim()) {
+                setKnownLiveSource(null)
+                if (isLive || previousLiveId) form.setFieldValue("ranges", [{ start: "", end: "" }])
+              }
               setPrimary(src)
               form.setFieldValue("url", src.kind === "url" ? src.url ?? "" : src.mediaId ? "media://" + src.mediaId : src.clipId ? "clip://" + src.clipId : "")
             }}
           />
+          {isYoutubeSource && (checkingLiveSource || isLive || liveSourceBlock) && (
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              {isLive && <Badge variant="secondary" className="gap-1"><Radio aria-hidden="true" className="size-3" />{t.liveNow}</Badge>}
+              <span role="status" className="text-xs text-muted-foreground">{liveSourceBlock || t.liveManualOnly}</span>
+              {!checkingLiveSource && (
+                <Button type="button" size="sm" variant="ghost" className="min-h-10"
+                  onClick={() => void sourceInfoQuery.refetch()}>{t.liveRefresh}</Button>
+              )}
+            </div>
+          )}
         </div>
       </section>
       <aside
@@ -1804,6 +1881,7 @@ function Dashboard() {
             >
               <ToggleGroupItem
                 value="auto"
+                disabled={momentDetectionUnavailable}
                 className="h-9 rounded-sm text-sm font-medium text-foreground hover:bg-background/60 data-[state=on]:bg-accent data-[state=on]:text-accent-foreground"
               >
                 {t.autoMode}
@@ -1817,7 +1895,7 @@ function Dashboard() {
             </ToggleGroup>
           </Field>
           {mode === "auto" && <Field><FieldLabel htmlFor="source-duration-select">{t.videoDurationScan}</FieldLabel><Select value={maxSourceChoice} onValueChange={setMaxSourceChoice}><SelectTrigger id="source-duration-select" className="h-11 w-full rounded-md"><SelectValue /></SelectTrigger><SelectContent>{!isDemo && <SelectItem value="full">{t.fullVideo}</SelectItem>}<SelectItem value="600">{t.tenMinutes}</SelectItem><SelectItem value="1200">{t.twentyMinutes}</SelectItem><SelectItem value="1800">{t.thirtyMinutes}</SelectItem><SelectItem value="3600">{t.sixtyMinutes}</SelectItem><SelectItem value="5400">{t.ninetyMinutes}</SelectItem><SelectItem value="7200">{t.twoHours}</SelectItem><SelectItem value="custom">{t.customDuration}</SelectItem></SelectContent></Select><FieldDescription>{isDemo ? t.demoScanHint : t.scanDurationHint}</FieldDescription>{maxSourceChoice === "custom" && <Field className="mt-3"><FieldLabel htmlFor="custom-source-minutes">{t.customMinutesLabel}</FieldLabel><Input id="custom-source-minutes" type="number" min={1} max={maxCustomMinutes} step={1} inputMode="numeric" value={formValues.customMinutes} aria-invalid={!validCustomMinutes} onChange={(event) => form.setFieldValue("customMinutes", event.target.value)} required className="h-11 rounded-md tabular-nums" />{!validCustomMinutes && <FieldDescription className="text-destructive">{isDemo ? t.demoScanHint : t.customMinutesInvalid}</FieldDescription>}</Field>}</Field>}
-          <Field>
+          {!isLive && <Field>
             <FieldLabel id="transcript-source-label">{t.transcriptSource}</FieldLabel>
             <RadioGroup
               aria-labelledby="transcript-source-label"
@@ -1881,7 +1959,7 @@ function Dashboard() {
               {" — "}
               {isDemo ? t.demoSttLocked : t.transcriptSourceHints[transcriptSource]}
             </FieldDescription>
-          </Field>
+          </Field>}
            <Field><FieldLabel id="aspect-ratio-label">{t.outputFormat}</FieldLabel><RadioGroup aria-labelledby="aspect-ratio-label" value={aspectRatio} onValueChange={changeAspectRatio} className="grid grid-cols-3 gap-1.5 rounded-lg bg-secondary p-1">{([{ value: "9:16", shape: "h-5 w-3" }, { value: "1:1", shape: "size-4" }, { value: "16:9", shape: "w-6 h-3.5" }] as const).map(({ value, shape }) => <label key={value} htmlFor={`aspect-${value}`} className="group relative flex min-w-0 cursor-pointer flex-col items-center justify-center gap-1.5 rounded-md border border-transparent px-1 py-2.5 !transition-none has-[:checked]:border-accent/50 has-[:checked]:bg-accent/15 has-[:checked]:shadow-sm hover:bg-card/60"><RadioGroupItem id={`aspect-${value}`} value={value} className="sr-only"/><span aria-hidden="true" className={`block ${shape} rounded-[3px] border-2 border-muted-foreground group-has-[:checked]:border-accent`}/><span className="font-mono text-xs font-semibold tabular-nums text-foreground">{value}</span></label>)}</RadioGroup><p className="mt-2 truncate text-xs text-muted-foreground">{{ "9:16": t.aspectPortrait, "1:1": t.aspectSquare, "16:9": t.aspectLandscape }[aspectRatio]}</p></Field>
            <Field className={twoSpeakers || facecam || splitScreen.enabled || aspectRatio === "16:9" ? "opacity-50" : undefined}>
                <FieldLabel id="reframe-label">{t.portraitReframe}</FieldLabel><RadioGroup disabled={twoSpeakers || facecam || splitScreen.enabled || aspectRatio === "16:9"} aria-labelledby="reframe-label" value={reframe} onValueChange={(value) => { if (!twoSpeakers && !facecam && !splitScreen.enabled && aspectRatio !== "16:9") setReframe(value as Job["reframe"]) }} className="mt-2 grid min-w-0 gap-1.5">{([{ value: "center_crop", label: t.centerCrop, hint: t.centerCropHint }, { value: "blurred_fill", label: t.blurredFill, hint: t.blurredFillHint }, { value: "black_bars", label: t.blackBars, hint: t.blackBarsHint }, { value: "face_tracking", label: t.faceTracking, hint: t.faceTrackingHint }] as const).map((option) => <label key={option.value} htmlFor={`reframe-${option.value}`} className="flex min-w-0 cursor-pointer items-start gap-2 rounded-md px-2 py-2 transition-colors has-[:checked]:bg-accent/15 has-[:checked]:ring-1 has-[:checked]:ring-accent/40 hover:bg-secondary/50"><RadioGroupItem id={`reframe-${option.value}`} value={option.value} className="mt-0.5 shrink-0"/><span className="min-w-0"><span className="block text-sm font-medium leading-5 text-foreground">{option.label}</span><span className="block whitespace-normal text-xs leading-4 text-muted-foreground">{option.hint}</span></span></label>)}</RadioGroup>{twoSpeakers || facecam ? <FieldDescription>{t.reframeIgnored}</FieldDescription> : aspectRatio === "16:9" ? <FieldDescription>{t.reframeUnavailable}</FieldDescription> : null}</Field>
@@ -1917,7 +1995,7 @@ function Dashboard() {
                     key: "burn-captions",
                     icon: Captions,
                     label: t.burnCaptions,
-                    hint: t.burnCaptionsHint,
+                    hint: isLive ? t.liveCaptionSource : t.burnCaptionsHint,
                     checked: captions,
                     unavailable: false,
                     onChange: setCaptions,
@@ -2618,7 +2696,7 @@ function Dashboard() {
            </Field>
            {mode === "auto" ? <div className="grid gap-4 sm:grid-cols-2">{!reviewFirst && <Field><FieldLabel htmlFor="clip-count">{t.clipCount}</FieldLabel><Input id="clip-count" type="number" min={1} max={10} step={1} required value={Number.isNaN(formValues.clipCount) ? "" : formValues.clipCount} onChange={(e) => form.setFieldValue("clipCount", e.target.value === "" ? Number.NaN : Number(e.target.value))} className="h-11 rounded-md tabular-nums" /></Field>}<Field className={reviewFirst ? "sm:col-span-2" : undefined}><FieldLabel htmlFor="target-duration">{t.duration}</FieldLabel><div className="relative"><Input id="target-duration" type="number" min={15} max={maxTargetDurationSec} step={1} required value={Number.isNaN(formValues.duration) ? "" : formValues.duration} onChange={(e) => form.setFieldValue("duration", e.target.value === "" ? Number.NaN : Number(e.target.value))} className="h-11 rounded-md pr-14 tabular-nums" /><span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">{t.seconds}</span></div>{isDemo && <FieldDescription>{t.demoDurationHint}</FieldDescription>}</Field><Field className="sm:col-span-2"><div className="flex flex-wrap items-center justify-between gap-2"><FieldLabel htmlFor="clip-description">{t.description}</FieldLabel><div className="flex flex-wrap items-center gap-1.5 sm:gap-2"><span className="text-xs tabular-nums text-muted-foreground">{description.length}/500</span><BriefHistoryMenu brief={description} disabled={locked} onPick={(text) => { setDescription(text.slice(0, 500)); setPreviousBrief(null); setEnhanceError("") }}/><Button type="button" variant="outline" size="sm" className="min-h-9 gap-1 rounded-md px-2 text-xs sm:min-h-7" aria-label={t.enhanceBrief} disabled={description.trim().length < 2 || enhanceBrief.isPending || locked} onClick={() => { setEnhanceError(""); setPreviousBrief(null); enhanceBrief.mutate(description.trim()) }}>{enhanceBrief.isPending ? <LoaderCircle aria-hidden="true" className="size-3 animate-spin motion-reduce:animate-none" /> : <Sparkles aria-hidden="true" className="size-3" />}{enhanceBrief.isPending ? t.enhancingBrief : t.enhanceBrief}</Button></div></div><textarea id="clip-description" maxLength={500} rows={3} value={description} onChange={(e) => { setDescription(e.target.value); setPreviousBrief(null); setEnhanceError("") }} readOnly={enhanceBrief.isPending} placeholder={t.descriptionHint} className="w-full resize-y rounded-md border border-input bg-background px-3 py-2.5 text-sm outline-none transition read-only:opacity-70 focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50" />{previousBrief !== null && <div className="mt-1 flex justify-end"><Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground" onClick={() => { setDescription(previousBrief); setPreviousBrief(null) }}>{t.undoEnhance}</Button></div>}{enhanceError && <FieldDescription role="alert" className="text-destructive">{enhanceError}</FieldDescription>}</Field></div> : <Field><FieldLabel htmlFor="target-duration-manual">{t.duration}</FieldLabel><div className="relative"><Input id="target-duration-manual" type="number" min={15} max={maxTargetDurationSec} step={1} required value={Number.isNaN(formValues.duration) ? "" : formValues.duration} onChange={(e) => form.setFieldValue("duration", e.target.value === "" ? Number.NaN : Number(e.target.value))} className="h-11 rounded-md pr-14 tabular-nums" /><span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">{t.seconds}</span></div>{isDemo && <FieldDescription>{t.demoDurationHint}</FieldDescription>}</Field>}
       </div></div>
-        <div className="shrink-0 border-t border-border bg-card/95 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur lg:sticky lg:bottom-0 lg:pb-3 supports-[backdrop-filter]:bg-card/80">{error && <Alert variant="destructive" className="mb-3"><AlertDescription>{error}</AlertDescription></Alert>}<div className="flex flex-col items-stretch gap-3"><div className="min-w-0"><p className="text-xs leading-5 text-muted-foreground">{mode === "auto" ? (reviewFirst ? t.reviewSummary.replace("{duration}", Number.isFinite(formValues.duration) ? String(formValues.duration) : "—").replace("{max}", String(REVIEW_MAX_SELECTABLE)) : t.autoSummary.replace("{count}", String(formValues.clipCount)).replace("{duration}", String(formValues.duration))) : t.manualSummary.replace("{count}", String(formValues.ranges.length))}</p>{mode === "auto" && <LlmStatus compact prominent jobStatus={jobs.data?.find((job) => ["done", "failed", "cancelled"].includes(job.status))?.status}/>}</div>{blockingJob && <div role="status" className="flex items-start gap-2 rounded-md border border-accent/30 bg-accent/10 px-3 py-2 text-xs leading-5 text-foreground"><LoaderCircle aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 animate-spin text-accent motion-reduce:animate-none"/><span className="min-w-0">{blockingHint}{blockingJob.id !== selectedJobId && <> <Link to="/" search={(previous) => ({ ...previous, job: blockingJob.id })} className="font-medium text-accent underline-offset-2 hover:underline">{t.viewProgress}</Link></>}</span></div>}{needsBroll && <p role="status" className="text-xs text-muted-foreground">{missingPanel ? st.needPanelImages : st.need}</p>}<Button data-guide-submit type="submit" className="h-11 w-full shrink-0 rounded-md px-4" aria-busy={submitting} disabled={locked}>{submitting || blockingJob ? <LoaderCircle aria-hidden="true" className="mr-2 size-4 animate-spin motion-reduce:animate-none"/> : isEditing && !(reviewFirst && mode === "auto") ? <Pencil aria-hidden="true" className="mr-2 size-4"/> : <ArrowUpRight className="mr-2 size-4"/>}{updateJob.isPending ? t.savingJob : create.isPending || blockingJob ? t.generatingClips : reviewFirst && mode === "auto" ? t.startReview : isEditing ? t.saveAndRerun : mode === "auto" ? t.generateClips.replace("{count}", String(formValues.clipCount)) : t.generateManualClips.replace("{count}", String(formValues.ranges.length))}</Button>{blockingJob && <Button type="button" variant={blockingActiveClipsCount > 0 ? "secondary" : "outline"} data-testid="settings-footer-cancel" className={blockingActiveClipsCount > 0 ? "h-11 w-full shrink-0 gap-2 rounded-md px-4" : "h-11 w-full shrink-0 gap-2 rounded-md border-destructive/35 px-4 text-destructive hover:bg-destructive/10 hover:text-destructive"} disabled={stopResultJob.isPending} onClick={() => stopResultJob.mutate(blockingJob.id)}>{cancellingJobId === blockingJob.id ? <LoaderCircle aria-hidden="true" className="size-4 animate-spin"/> : blockingActiveClipsCount > 0 ? <CheckCircle2 aria-hidden="true" className="size-4 shrink-0"/> : <Square aria-hidden="true" className="size-4 shrink-0"/>}{cancellingJobId === blockingJob.id ? t.cancelling : blockingActiveClipsCount > 0 ? t.finishJobWithCount.replace("{count}", String(blockingActiveClipsCount)) : t.cancelGenerate}</Button>}</div></div>
+        <div className="shrink-0 border-t border-border bg-card/95 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur lg:sticky lg:bottom-0 lg:pb-3 supports-[backdrop-filter]:bg-card/80">{error && <Alert variant="destructive" className="mb-3"><AlertDescription>{error}</AlertDescription></Alert>}<div className="flex flex-col items-stretch gap-3"><div className="min-w-0">{!isLive && <p className="text-xs leading-5 text-muted-foreground">{mode === "auto" ? (reviewFirst ? t.reviewSummary.replace("{duration}", Number.isFinite(formValues.duration) ? String(formValues.duration) : "—").replace("{max}", String(REVIEW_MAX_SELECTABLE)) : t.autoSummary.replace("{count}", String(formValues.clipCount)).replace("{duration}", String(formValues.duration))) : t.manualSummary.replace("{count}", String(formValues.ranges.length))}</p>}{mode === "auto" && <LlmStatus compact prominent jobStatus={jobs.data?.find((job) => ["done", "failed", "cancelled"].includes(job.status))?.status}/>}</div>{blockingJob && <div role="status" className="flex items-start gap-2 rounded-md border border-accent/30 bg-accent/10 px-3 py-2 text-xs leading-5 text-foreground"><LoaderCircle aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 animate-spin text-accent motion-reduce:animate-none"/><span className="min-w-0">{blockingHint}{blockingJob.id !== selectedJobId && <> <Link to="/" search={(previous) => ({ ...previous, job: blockingJob.id })} className="font-medium text-accent underline-offset-2 hover:underline">{t.viewProgress}</Link></>}</span></div>}{needsBroll && <p role="status" className="text-xs text-muted-foreground">{missingPanel ? st.needPanelImages : st.need}</p>}<Button data-guide-submit type="submit" className="h-11 w-full shrink-0 rounded-md px-4" aria-busy={submitting} disabled={locked || Boolean(liveSourceBlock) || (isLive && mode === "auto")}>{submitting || blockingJob ? <LoaderCircle aria-hidden="true" className="mr-2 size-4 animate-spin motion-reduce:animate-none"/> : isEditing && !(reviewFirst && mode === "auto") ? <Pencil aria-hidden="true" className="mr-2 size-4"/> : <ArrowUpRight className="mr-2 size-4"/>}{updateJob.isPending ? t.savingJob : create.isPending || blockingJob ? t.generatingClips : reviewFirst && mode === "auto" ? t.startReview : isEditing ? t.saveAndRerun : mode === "auto" ? t.generateClips.replace("{count}", String(formValues.clipCount)) : isLive && formValues.ranges.length === 1 ? t.liveCreateClip : t.generateManualClips.replace("{count}", String(formValues.ranges.length))}</Button>{blockingJob && <Button type="button" variant={blockingActiveClipsCount > 0 ? "secondary" : "outline"} data-testid="settings-footer-cancel" className={blockingActiveClipsCount > 0 ? "h-11 w-full shrink-0 gap-2 rounded-md px-4" : "h-11 w-full shrink-0 gap-2 rounded-md border-destructive/35 px-4 text-destructive hover:bg-destructive/10 hover:text-destructive"} disabled={stopResultJob.isPending} onClick={() => stopResultJob.mutate(blockingJob.id)}>{cancellingJobId === blockingJob.id ? <LoaderCircle aria-hidden="true" className="size-4 animate-spin"/> : blockingActiveClipsCount > 0 ? <CheckCircle2 aria-hidden="true" className="size-4 shrink-0"/> : <Square aria-hidden="true" className="size-4 shrink-0"/>}{cancellingJobId === blockingJob.id ? t.cancelling : blockingActiveClipsCount > 0 ? t.finishJobWithCount.replace("{count}", String(blockingActiveClipsCount)) : t.cancelGenerate}</Button>}</div></div>
       </aside>
     </form>
     <section aria-labelledby="results-heading" className="order-4 mt-0 min-w-0 overflow-hidden rounded-xl border border-border bg-card shadow-sm lg:order-none lg:col-span-3 lg:row-start-2"><div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3"><div><h3 id="results-heading" className="font-display text-lg font-medium">{t.results}</h3></div>{resultJob && <div className="flex flex-wrap items-center gap-2">{isActive(resultJob) && <Button type="button" variant={resultActiveClips.length > 0 ? "secondary" : "outline"} size="sm" data-testid="results-header-cancel" className={resultActiveClips.length > 0 ? "min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" : "min-h-9 gap-1.5 border-destructive/35 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive sm:h-8 sm:min-h-0"} disabled={stopResultJob.isPending} onClick={() => stopResultJob.mutate(resultJob.id)}>{cancellingJobId === resultJob.id ? <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" /> : resultActiveClips.length > 0 ? <CheckCircle2 aria-hidden="true" className="size-3.5" /> : <Square aria-hidden="true" className="size-3.5" />}{cancellingJobId === resultJob.id ? t.cancelling : resultActiveClips.length > 0 ? t.finishJobWithCount.replace("{count}", String(resultActiveClips.length)) : t.cancelGenerate}</Button>}<Button type="button" variant="outline" size="sm" asChild className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0"><Link to="/" search={{ edit: resultJob.id, job: resultJob.id }}><Pencil aria-hidden="true" className="size-3.5" />{t.editJob}</Link></Button><Button type="button" variant="outline" size="sm" asChild className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0"><Link to="/" search={{ from: resultJob.id }}><RefreshCw aria-hidden="true" className="size-3.5" />{t.regenerate}</Link></Button>{publishEnabled && resultActiveClips.length > 0 && <Button type="button" variant="outline" size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={() => { if (isDemo) { trackUserEvent("locked_feature_clicked", { feature: "batch_schedule", source: "studio_results" }); toast.info(t.demoPublishLocked); return } setBatchScheduleOpen(true) }}>{isDemo ? <Lock aria-hidden="true" className="size-3.5" /> : <CalendarClock aria-hidden="true" className="size-3.5" />}{t.scheduleBatch}</Button>}<Link to="/jobs/$jobId" params={{ jobId: resultJob.id }} className="inline-flex min-h-10 items-center gap-2 text-xs text-muted-foreground hover:text-foreground">{t.openFullJob}<ArrowUpRight className="size-4"/></Link></div>}</div><div className="space-y-4 p-4">

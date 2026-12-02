@@ -13,6 +13,7 @@ import type {
 export interface JobSnapshot {
   id: string;
   url: string;
+  liveStreamId?: string | null;
   primarySource?: unknown;
   splitScreen?: unknown;
   description: string | null;

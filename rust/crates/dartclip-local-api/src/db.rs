@@ -40,6 +40,7 @@ pub(crate) fn open(dir: &Path) -> anyhow::Result<Connection> {
             "transcript_source TEXT NOT NULL DEFAULT 'youtube'",
         ),
         ("primary_source_json", "primary_source_json TEXT"),
+        ("live_stream_id", "live_stream_id TEXT"),
         ("split_screen_json", "split_screen_json TEXT"),
         ("hook_template", "hook_template TEXT"),
         (
@@ -90,6 +91,7 @@ pub(crate) fn job(row: &Row<'_>) -> rusqlite::Result<Value> {
         "captionStyle":json_field(row,"caption_style_json",Value::Null)?, "watermark":json_field(row,"watermark_json",Value::Null)?,
         "outro":json_field(row,"outro_json",Value::Null)?,
         "primarySource":json_field(row,"primary_source_json",Value::Null)?,
+        "liveStreamId":row.get::<_,Option<String>>("live_stream_id")?,
         "splitScreen":json_field(row,"split_screen_json",Value::Null)?,
         "sourceWatermark":json_field(row,"source_watermark_json",Value::Null)?,
         "hookTemplate":row.get::<_,Option<String>>("hook_template")?,

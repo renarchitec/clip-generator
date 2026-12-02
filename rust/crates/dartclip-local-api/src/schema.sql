@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   clip_count INTEGER NOT NULL DEFAULT 3,
   target_duration_sec REAL NOT NULL DEFAULT 45,
   ranges_json TEXT,
+  live_stream_id TEXT,
   caption_style_json TEXT,
   watermark_json TEXT,
   outro_json TEXT,

@@ -154,6 +154,7 @@ model Job {
   targetDurationSec Int
   maxSourceSec      Int?
   ranges            Json?
+  liveStreamId      String?
   /// Snapshot watermark: { watermarkId, filePath, x, y, scale, opacity } | null
   watermark         Json?
   /// Pengaturan + snapshot source watermark (credit channel/URL sumber) | null

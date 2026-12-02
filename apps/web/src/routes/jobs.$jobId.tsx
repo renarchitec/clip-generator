@@ -210,7 +210,10 @@ function JobDetail() {
       ) : snapshot ? (
         <div className="grid min-w-0 grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(360px,400px)] lg:grid-rows-[minmax(560px,calc(100vh-120px))_auto]">
           <section className="flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-sm lg:col-start-1 lg:row-start-1 lg:h-full" aria-label={t.sourceMonitor}>
-            <div className="flex min-h-11 items-center border-b border-border px-4 text-sm text-muted-foreground"><span className="min-w-0 truncate">{sourceName??sourceLabel(snapshot.url)}</span></div>
+            <div className="flex min-h-11 items-center justify-between gap-2 border-b border-border px-4 text-sm text-muted-foreground">
+              <span className="min-w-0 truncate">{sourceName??sourceLabel(snapshot.url)}</span>
+              {snapshot.liveStreamId && <Badge variant="secondary" className="shrink-0">{t.liveJobSource}</Badge>}
+            </div>
             <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-muted p-4">
               <div className={`relative aspect-video w-full max-w-full overflow-hidden shadow-xl ${embed ? "bg-black" : "border border-border bg-[radial-gradient(ellipse_at_center,var(--monitor-empty-center),var(--monitor-empty-edge))]"}`}>
                 {mediaSrc?<video src={mediaSrc} controls playsInline className="absolute inset-0 size-full object-contain"/>:embed ? <iframe key={embed.src} src={embed.src} title={embed.title} allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen referrerPolicy="strict-origin-when-cross-origin" className="absolute inset-0 size-full border-0" /> : <div className="absolute inset-0 grid place-items-center"><div className="max-w-xs px-5 text-center"><span className="mx-auto mb-4 grid size-14 place-items-center rounded-2xl border border-border bg-card text-primary shadow-sm"><Play aria-hidden="true" className="ml-1 size-5" /></span><p className="font-display text-lg text-foreground">{sourceName??sourceLabel(snapshot.url)}</p><p className="mt-1 text-sm leading-relaxed text-muted-foreground">{t.sourceUrl}</p></div></div>}

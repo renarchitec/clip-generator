@@ -292,7 +292,13 @@ export const DEFAULT_SOURCE_WATERMARK: SourceWatermarkConfig = {
   style: DEFAULT_SOURCE_WATERMARK_STYLE,
 };
 
-export interface SourceChannelInfo {
+export interface LiveSourceInfo {
+  liveStatus?: 'not_live' | 'is_live' | 'is_upcoming' | 'post_live' | 'was_live' | null;
+  dvrWindow?: { id: string; startSec: number; endSec: number } | null;
+  liveError?: string | null;
+}
+
+export interface SourceChannelInfo extends LiveSourceInfo {
   channelName: string | null;
   channelUrl: string | null;
   displayUrl: string | null;
@@ -846,6 +852,7 @@ export interface JobParams {
 export interface JobData {
   jobId: string;
   url: string;
+  liveStreamId?: string | null;
   primarySource?: PrimaryMediaSource | null;
   splitScreen?: SplitScreenConfig | null;
   mode: JobMode;

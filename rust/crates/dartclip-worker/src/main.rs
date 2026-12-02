@@ -12,10 +12,11 @@ use std::{
 use ab_glyph::FontRef;
 use anyhow::{anyhow, bail, Context, Result};
 use dartclip_core::{
+    live,
     llm::{LlmClient, LlmConfig},
     models::{
-        CaptionRequest, CaptureFrameRequest, EditorSourceRequest, FindMomentRequest, FrameRequest, GenerateImageRequest,
-        JobData, PreviewRequest,
+        CaptionRequest, CaptureFrameRequest, EditorSourceRequest, FindMomentRequest, FrameRequest,
+        GenerateImageRequest, JobData, PreviewRequest,
     },
     pipeline::{CancellationToken, Pipeline, PipelineConfig},
     stt::SttConfig,
@@ -25,7 +26,7 @@ use serde_json::{json, Value};
 use tokio::process::Command;
 
 const USAGE: &str =
-    "dartclip-worker --task <job|preview|frame|caption|brief|generate-image|find-moment|capture-frame|llm-check|self-check> \
+    "dartclip-worker --task <job|preview|frame|caption|brief|generate-image|find-moment|capture-frame|editor-source|source-info|llm-check|self-check> \
     [--payload-file <path> | --payload-stdin] [--clips-dir <path>] [--fonts-dir <path>] \
     [--cancel-file <path>]";
 const MONTSERRAT: &[u8] = include_bytes!("../../dartclip-core/assets/Montserrat-Bold.ttf");
@@ -41,6 +42,7 @@ enum Task {
     FindMoment,
     CaptureFrame,
     EditorSource,
+    SourceInfo,
     LlmCheck,
     SelfCheck,
 }
@@ -57,6 +59,7 @@ impl Task {
             "find-moment" => Self::FindMoment,
             "capture-frame" => Self::CaptureFrame,
             "editor-source" => Self::EditorSource,
+            "source-info" => Self::SourceInfo,
             "llm-check" => Self::LlmCheck,
             "self-check" => Self::SelfCheck,
             _ => bail!("Task tidak dikenal: {task}"),
@@ -268,6 +271,12 @@ async fn run(args: &Args, cancel: &CancellationToken, llm: Option<&LlmClient>) -
     if matches!(args.task, Task::SelfCheck) {
         return self_check(&args.fonts_dir).await;
     }
+    if matches!(args.task, Task::SourceInfo) {
+        let url = payload["url"].as_str().context("url is required")?;
+        return Ok(json!(
+            live::probe(&ToolPaths::resolve(&args.clips_dir)?, url, cancel).await?
+        ));
+    }
     let llm = llm.context("LLM client tidak tersedia")?;
     Ok(match args.task {
         Task::Job => {
@@ -359,7 +368,7 @@ async fn run(args: &Args, cancel: &CancellationToken, llm: Option<&LlmClient>) -
             status["ok"] = json!(ok);
             status
         }
-        Task::SelfCheck => unreachable!(),
+        Task::SelfCheck | Task::SourceInfo => unreachable!(),
     })
 }
 
@@ -405,7 +414,7 @@ async fn main() -> ExitCode {
     let outcome = async {
         // These task types only use the text endpoint; the legacy LLM_VISION_MODEL
         // applies to reference-jobs, which dartclip-core does not implement.
-        let llm = if matches!(args.task, Task::SelfCheck) {
+        let llm = if matches!(args.task, Task::SelfCheck | Task::SourceInfo) {
             None
         } else {
             Some(LlmClient::new(LlmConfig::from_env())?)
