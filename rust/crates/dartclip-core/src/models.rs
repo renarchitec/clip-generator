@@ -411,6 +411,35 @@ pub enum ReframeMode {
     FaceTracking,
     BlackBars,
     BlurredFill,
+    FreeCrop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreeCrop {
+    pub center_x: f64,
+    pub center_y: f64,
+    pub scale: f64,
+}
+
+impl Default for FreeCrop {
+    fn default() -> Self {
+        Self {
+            center_x: 0.5,
+            center_y: 0.5,
+            scale: 1.,
+        }
+    }
+}
+
+impl FreeCrop {
+    pub fn from_value(value: &Value) -> Option<Self> {
+        let crop: Self = serde_json::from_value(value.clone()).ok()?;
+        ((0. ..=1.).contains(&crop.center_x)
+            && (0. ..=1.).contains(&crop.center_y)
+            && (1. ..=8.).contains(&crop.scale))
+        .then_some(crop)
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1240,6 +1269,8 @@ pub struct JobData {
     pub split_screen: Option<SplitScreenConfig>,
     pub mode: JobMode,
     pub reframe: ReframeMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free_crop: Option<FreeCrop>,
     pub captions: bool,
     pub two_speakers: bool,
     pub facecam: bool,
@@ -1288,6 +1319,7 @@ impl Default for JobData {
             split_screen: None,
             mode: JobMode::Auto,
             reframe: ReframeMode::default(),
+            free_crop: None,
             captions: true,
             two_speakers: false,
             facecam: false,
@@ -1351,8 +1383,9 @@ impl JobData {
             "face_tracking" => ReframeMode::FaceTracking,
             "black_bars" => ReframeMode::BlackBars,
             "blurred_fill" => ReframeMode::BlurredFill,
+            "free_crop" => ReframeMode::FreeCrop,
             s => bail!(
-                "reframe tidak dikenal: {s:?} (center_crop/face_tracking/black_bars/blurred_fill)"
+                "reframe tidak dikenal: {s:?} (center_crop/face_tracking/black_bars/blurred_fill/free_crop)"
             ),
         };
         let list = |v: &Value| {
@@ -1419,6 +1452,11 @@ impl JobData {
             split_screen: serde_json::from_value(get(&["splitScreen", "split_screen"]).clone())?,
             mode,
             reframe,
+            free_crop: if reframe == ReframeMode::FreeCrop {
+                FreeCrop::from_value(&v["freeCrop"])
+            } else {
+                None
+            },
             captions: boolean(&v["captions"], true),
             two_speakers: boolean(get(&["twoSpeakers", "two_speakers"]), false),
             facecam: boolean(&v["facecam"], false),
@@ -1593,13 +1631,18 @@ pub struct JobResult {
 pub struct FrameRequest {
     pub url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_stream_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub primary_source: Option<PrimaryMediaSource>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub split_screen: Option<SplitScreenConfig>,
     pub at_sec: f64,
     pub out_path: String,
+    pub source_preview: bool,
     pub aspect_ratio: AspectRatio,
     pub reframe: ReframeMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free_crop: Option<FreeCrop>,
     pub two_speakers: bool,
     pub facecam: bool,
     pub captions: bool,
@@ -1623,13 +1666,24 @@ tolerant!(FrameRequest, |v: &Value| {
         .into();
     let aspect_ratio =
         serde_json::from_value(get(&["aspectRatio", "aspect_ratio"]).clone()).ok()?;
+    let live_stream_id = match &v["liveStreamId"] {
+        Value::Null => None,
+        id => Some(
+            id.as_str()
+                .filter(|id| crate::live::valid_broadcast(id))?
+                .to_owned(),
+        ),
+    };
     Some(Self {
         url,
+        live_stream_id,
         primary_source: primary_source(v),
         split_screen: serde_json::from_value(get(&["splitScreen", "split_screen"]).clone()).ok()?,
         at_sec,
         out_path,
+        source_preview: boolean(&v["sourcePreview"], false),
         aspect_ratio,
+        free_crop: FreeCrop::from_value(&v["freeCrop"]),
         reframe: serde_json::from_value(v["reframe"].clone()).unwrap_or_default(),
         two_speakers: truthy(get(&["twoSpeakers", "two_speakers"])),
         facecam: truthy(&v["facecam"]),
@@ -1910,12 +1964,22 @@ mod tests {
             ("face_tracking", ReframeMode::FaceTracking),
             ("black_bars", ReframeMode::BlackBars),
             ("blurred_fill", ReframeMode::BlurredFill),
+            ("free_crop", ReframeMode::FreeCrop),
         ] {
             raw["reframe"] = json!(value);
             let job = JobData::from_json(raw.clone()).unwrap();
             assert_eq!(job.reframe, mode);
             assert_eq!(serde_json::to_value(job).unwrap()["reframe"], value);
         }
+        raw["reframe"] = json!("free_crop");
+        raw["freeCrop"] = json!({"centerX": 0.8, "centerY": 0.2, "scale": 3});
+        let job = JobData::from_json(raw.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(job).unwrap()["freeCrop"],
+            json!({"centerX": 0.8, "centerY": 0.2, "scale": 3.0})
+        );
+        raw["freeCrop"] = json!({"centerX": 0.8, "scale": 3});
+        assert_eq!(JobData::from_json(raw).unwrap().free_crop, None);
     }
     #[test]
     fn caption_preset_is_recomputed() {

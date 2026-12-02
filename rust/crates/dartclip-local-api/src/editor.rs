@@ -207,6 +207,7 @@ struct SourceRangeQuery {
 
 const KEYS: &[&str] = &[
     "reframe",
+    "freeCrop",
     "captions",
     "hookBanner",
     "hookTemplate",
@@ -616,7 +617,13 @@ async fn save(
                 "captionLanguage" => matches!(val.as_str(), Some("auto" | "en" | "id")),
                 "reframe" => matches!(
                     val.as_str(),
-                    Some("center_crop" | "blurred_fill" | "black_bars" | "face_tracking")
+                    Some(
+                        "center_crop"
+                            | "blurred_fill"
+                            | "black_bars"
+                            | "face_tracking"
+                            | "free_crop"
+                    )
                 ),
                 "customHashtags" => val.as_array().is_some_and(|a| {
                     a.len() <= 30
@@ -629,6 +636,9 @@ async fn save(
                             val.clone(),
                         )
                         .is_ok_and(|v| v.is_valid())
+                }
+                "freeCrop" => {
+                    val.is_null() || dartclip_core::models::FreeCrop::from_value(val).is_some()
                 }
                 "captionStyle" | "sourceWatermark" | "outro" | "splitScreen" => {
                     val.is_null() || val.is_object()

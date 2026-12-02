@@ -94,6 +94,8 @@ export function useWorkspaceLayoutLabel(layout: WorkspaceLayoutSpec): string {
       return `${layout.aspectRatio} · ${t.twoSpeakers}`
     case "facecam":
       return `${layout.aspectRatio} · ${t.facecam}`
+    case "free_crop":
+      return `${layout.aspectRatio} · ${t.freeCrop}`
     case "center_crop":
       return `${layout.aspectRatio} · ${t.centerCrop}`
     case "face_tracking":
@@ -138,6 +140,7 @@ export function OutputLayoutMenu({
       <DropdownMenuContent align={align} className="w-48">
         {layout.aspectRatio === "9:16" ? (
           <>
+            {item(t.freeCrop, layout.kind === "free_crop", { kind: "reframe", reframe: "free_crop" }, "free_crop")}
             {item(t.centerCrop, layout.kind === "center_crop", { kind: "reframe", reframe: "center_crop" }, "center_crop")}
             {item(t.faceTracking, layout.kind === "face_tracking", { kind: "reframe", reframe: "face_tracking" }, "face_tracking")}
             {item(t.blurredFill, layout.kind === "blurred_fill", { kind: "reframe", reframe: "blurred_fill" }, "blurred_fill")}
@@ -151,6 +154,7 @@ export function OutputLayoutMenu({
           </>
         ) : layout.aspectRatio === "1:1" ? (
           <>
+            {item(t.freeCrop, layout.kind === "free_crop", { kind: "reframe", reframe: "free_crop" }, "free_crop")}
             {item(t.centerCrop, layout.kind === "center_crop", { kind: "reframe", reframe: "center_crop" }, "center_crop")}
             {item(t.blurredFill, layout.kind === "blurred_fill", { kind: "reframe", reframe: "blurred_fill" }, "blurred_fill")}
             {item(t.blackBars, layout.kind === "black_bars", { kind: "reframe", reframe: "black_bars" }, "black_bars")}
@@ -159,7 +163,8 @@ export function OutputLayoutMenu({
           <>
             {item("9:16", false, { kind: "aspect", aspectRatio: "9:16" }, "9:16")}
             {item("1:1", false, { kind: "aspect", aspectRatio: "1:1" }, "1:1")}
-            {item(`16:9 · ${st.landscape}`, true, { kind: "aspect", aspectRatio: "16:9" }, "16:9")}
+            {item(`16:9 · ${st.landscape}`, layout.kind === "landscape", layout.kind === "free_crop" ? { kind: "reframe", reframe: "center_crop" } : { kind: "aspect", aspectRatio: "16:9" }, "16:9")}
+            {item(t.freeCrop, layout.kind === "free_crop", { kind: "reframe", reframe: "free_crop" }, "free_crop")}
           </>
         )}
       </DropdownMenuContent>

@@ -23,6 +23,7 @@ import type {
   CaptionLanguage,
   CaptionStyle,
   JobMode,
+  FreeCrop,
   ReframeMode,
   SourceWatermarkFormat,
   SourceWatermarkIcon,
@@ -215,6 +216,10 @@ export class CreateJobDto extends MediaSourcesDto {
   @IsOptional()
   @IsIn(REFRAME_MODES)
   reframe: ReframeMode = DEFAULT_REFRAME;
+
+  @IsOptional()
+  @IsObject()
+  freeCrop?: FreeCrop | null;
 
   /** Apakah subtitle dibakar ke clip; default true untuk kompatibilitas. */
   @IsOptional()

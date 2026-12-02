@@ -25,6 +25,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/frames", post(create_frame))
         .route("/api/frames/{id}", get(frame))
         .route("/api/frames/{id}/image", get(image))
+        .route("/api/frames/{id}/video", get(video))
         .route("/api/briefs/expand", post(expand))
         .route("/api/briefs/history", get(history).post(record))
         .route(
@@ -136,7 +137,12 @@ async fn create_frame(
         let db = state.db();
         jobs::resolve_sources(&db, &mut raw, false)?;
     }
-    raw["outPath"] = json!(format!(".frames/{id}.jpg"));
+    if !raw["sourcePreview"].is_null() && !raw["sourcePreview"].is_boolean() {
+        return Err(ApiError::bad("Invalid source preview request"));
+    }
+    let source_preview = raw["sourcePreview"].as_bool().unwrap_or(false);
+    let ext = if source_preview { "mp4" } else { "jpg" };
+    raw["outPath"] = json!(format!(".frames/{id}.{ext}"));
     raw["captionSample"] = json!("Sample caption");
     if raw["captions"].is_null() {
         raw["captions"] = json!(true);
@@ -147,7 +153,7 @@ async fn create_frame(
         || (!raw["reframe"].is_null()
             && !matches!(
                 raw["reframe"].as_str(),
-                Some("center_crop" | "face_tracking" | "blurred_fill" | "black_bars")
+                Some("center_crop" | "face_tracking" | "blurred_fill" | "black_bars" | "free_crop")
             ))
     {
         return Err(ApiError::bad("Invalid frame request"));
@@ -174,10 +180,17 @@ async fn create_frame(
         let _permit = permit;
         running(&state.0.frames, &task_id);
         let result = async {
-            let (pipeline,_llm) = state.pipeline().await?;
-            let result = pipeline.run_frame(&req,&state.0.stop).await?;
-            Ok(json!({"width":result.width,"height":result.height,"imageUrl":format!("/api/frames/{task_id}/image")}))
-        }.await;
+            let (pipeline, _llm) = state.pipeline().await?;
+            let result = pipeline.run_frame(&req, &state.0.stop).await?;
+            let mut data = json!({"width":result.width,"height":result.height});
+            if source_preview {
+                data["videoUrl"] = json!(format!("/api/frames/{task_id}/video"));
+            } else {
+                data["imageUrl"] = json!(format!("/api/frames/{task_id}/image"));
+            }
+            Ok(data)
+        }
+        .await;
         finish(&state.0.frames, &task_id, result);
     });
     Ok((StatusCode::CREATED, Json(json!({"id":id}))))
@@ -190,14 +203,34 @@ async fn image(
     Param(id): Param<String>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    if view(&state.0.frames, &id)?["status"] != "done" {
+    serve_frame(&state, &id, &headers, "imageUrl", "jpg", "image/jpeg").await
+}
+
+async fn video(
+    State(state): State<AppState>,
+    Param(id): Param<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    serve_frame(&state, &id, &headers, "videoUrl", "mp4", "video/mp4").await
+}
+
+async fn serve_frame(
+    state: &AppState,
+    id: &str,
+    headers: &HeaderMap,
+    url_key: &str,
+    extension: &str,
+    mime: &str,
+) -> ApiResult<Response> {
+    let frame = view(&state.0.frames, id)?;
+    if frame["status"] != "done" || frame[url_key].is_null() {
         return Err(ApiError::missing());
     }
     let mut response = media::serve(
         &state.0.config.clips_dir,
-        &format!(".frames/{id}.jpg"),
-        "image/jpeg",
-        &headers,
+        &format!(".frames/{id}.{extension}"),
+        mime,
+        headers,
         None,
     )
     .await?;

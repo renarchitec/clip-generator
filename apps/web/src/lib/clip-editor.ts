@@ -28,6 +28,7 @@ export type Settings = Pick<
   | "captionStyle"
   | "sourceWatermark"
   | "facecam"
+  | "freeCrop"
 > & {
   start: number
   end: number

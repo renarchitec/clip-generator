@@ -23,6 +23,7 @@ const requestSchema = z.object({
     start: z.number().finite().nonnegative(),
     end: z.number().finite().positive(),
     reframe: z.enum(REFRAME_MODES).optional(),
+    freeCrop: z.object({ centerX: unit, centerY: unit, scale: z.number().finite().min(1).max(8) }).nullable().optional(),
     captions: z.boolean().optional(),
     hookBanner: z.boolean().optional(),
     hookTemplate: z.enum(HOOK_TEMPLATES).optional(),

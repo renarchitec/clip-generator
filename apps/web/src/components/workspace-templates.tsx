@@ -121,6 +121,7 @@ export function WorkspaceTemplatesMenu({
       hashtags: t.customHashtags,
       reframe: {
         center_crop: t.centerCrop,
+        free_crop: t.freeCrop,
         face_tracking: t.faceTracking,
         blurred_fill: t.blurredFill,
         black_bars: t.blackBars,

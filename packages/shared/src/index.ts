@@ -23,9 +23,22 @@ export type JobStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
 export const EXISTING_CLIPS_POLICIES = ['replace', 'keep'] as const;
 export type ExistingClipsPolicy = (typeof EXISTING_CLIPS_POLICIES)[number];
 
-export const REFRAME_MODES = ['center_crop', 'face_tracking', 'black_bars', 'blurred_fill'] as const;
+export const REFRAME_MODES = ['center_crop', 'face_tracking', 'black_bars', 'blurred_fill', 'free_crop'] as const;
 export type ReframeMode = (typeof REFRAME_MODES)[number];
 export const DEFAULT_REFRAME: ReframeMode = 'center_crop';
+
+export type FreeCrop = { centerX: number; centerY: number; scale: number };
+
+export function normalizeFreeCrop(value: unknown): FreeCrop | null {
+  if (!value || typeof value !== 'object') return null;
+  const { centerX, centerY, scale } = value as Partial<FreeCrop>;
+  if (
+    typeof centerX !== 'number' || !(centerX >= 0 && centerX <= 1) ||
+    typeof centerY !== 'number' || !(centerY >= 0 && centerY <= 1) ||
+    typeof scale !== 'number' || !(scale >= 1 && scale <= 8)
+  ) return null;
+  return { centerX, centerY, scale };
+}
 
 /** Rasio output klip: 9:16 (default), 1:1, 16:9. */
 export const ASPECT_RATIOS = ['9:16', '1:1', '16:9'] as const;
@@ -752,6 +765,7 @@ export interface ClipEditorSettings {
   start: number;
   end: number;
   reframe: ReframeMode;
+  freeCrop?: FreeCrop | null;
   captions: boolean;
   hookBanner: boolean;
   hookTemplate: HookTemplate;
@@ -857,6 +871,7 @@ export interface JobData {
   splitScreen?: SplitScreenConfig | null;
   mode: JobMode;
   reframe: ReframeMode;
+  freeCrop?: FreeCrop | null;
   /** apakah subtitle dibakar ke clip; default true */
   captions: boolean;
   hookBanner: boolean;
@@ -872,7 +887,7 @@ export interface JobData {
   facecam: boolean;
   /** Optional explicit crops; absent/null keeps worker facecam auto-detection. */
   facecamLayout?: FacecamLayout | null;
-  /** rasio output klip; default 9:16; 16:9 mengabaikan reframe */
+  /** rasio output klip; default 9:16; Free crop also supports 16:9 */
   aspectRatio: AspectRatio;
   /** bahasa caption sosial; default 'auto' (worker memakai 'auto' bila absent) */
   captionLanguage: CaptionLanguage;
@@ -1015,6 +1030,9 @@ export interface FrameJobData {
   atSec: number;
   aspectRatio: AspectRatio;
   reframe: ReframeMode;
+  freeCrop?: FreeCrop | null;
+  sourcePreview?: boolean;
+  liveStreamId?: string | null;
   twoSpeakers: boolean;
   facecam: boolean;
   captions: boolean;
@@ -1468,6 +1486,7 @@ export interface WorkspaceTemplateSettings {
   maxSourceSec: number | null;
   aspectRatio: AspectRatio;
   reframe: ReframeMode;
+  freeCrop?: FreeCrop | null;
   twoSpeakers: boolean;
   facecam: boolean;
   splitScreen: SplitScreenConfig | null;
