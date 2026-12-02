@@ -6,7 +6,9 @@ pub mod editor_source;
 mod jobs;
 mod media;
 mod media_assets;
+mod publish;
 mod settings;
+mod social;
 mod source_info;
 mod tasks;
 mod templates;
@@ -92,6 +94,7 @@ struct Inner {
     frame_slots: Arc<Semaphore>,
     install_lock: tokio::sync::Mutex<()>,
     pub(crate) tools_state: Mutex<tools_api::ToolsRuntimeState>,
+    oauth: Mutex<HashMap<String, social::Pending>>,
 }
 impl AppState {
     /// Opens the database and starts the single job worker; requires a Tokio runtime.
@@ -120,8 +123,10 @@ impl AppState {
             frame_slots: Arc::new(Semaphore::new(1)),
             install_lock: Default::default(),
             tools_state: Default::default(),
+            oauth: Mutex::new(HashMap::new()),
         }));
         jobs::spawn_worker(&state, rx);
+        publish::spawn(&state);
         Ok(state)
     }
 
@@ -217,8 +222,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/system/tools/{tool}/download", post(tools_api::download))
         .route("/api/system/clips/{id}/local-path", get(media::local_path))
         .route("/api/system/embed/youtube/{id}", get(youtube_embed))
-        .route("/api/social/providers", get(empty))
-        .route("/api/social/accounts", get(empty))
+        .merge(social::routes())
+        .merge(publish::routes())
         .merge(jobs::routes()).merge(media::routes()).merge(media_assets::routes()).merge(templates::routes())
         .merge(editor::routes()).merge(tasks::routes()).merge(assets::routes())
         .with_state(state)
@@ -267,10 +272,6 @@ fn allowed_origin(origin: &HeaderValue) -> bool {
             && url.origin().ascii_serialization() == origin
     })
 }
-async fn empty() -> Json<Value> {
-    Json(json!([]))
-}
-
 async fn youtube_embed(axum::extract::Path(id): axum::extract::Path<String>) -> Response {
     if id.len() != 11
         || !id
@@ -286,7 +287,7 @@ async fn youtube_embed(axum::extract::Path(id): axum::extract::Path<String>) -> 
 }
 async fn runtime(State(state): State<AppState>) -> Json<Value> {
     Json(
-        json!({"mode":"desktop","isDesktop":true,"publishEnabled":false,"clipsDir":state.0.config.clips_dir,"dataDir":state.0.config.data_dir,"platform":std::env::consts::OS}),
+        json!({"mode":"desktop","isDesktop":true,"publishEnabled":true,"clipsDir":state.0.config.clips_dir,"dataDir":state.0.config.data_dir,"platform":std::env::consts::OS}),
     )
 }
 
@@ -302,6 +303,9 @@ impl ApiError {
     }
     fn unavailable(message: impl ToString) -> Self {
         Self(StatusCode::SERVICE_UNAVAILABLE, message.to_string())
+    }
+    fn conflict(message: impl ToString) -> Self {
+        Self(StatusCode::CONFLICT, message.to_string())
     }
 }
 impl IntoResponse for ApiError {

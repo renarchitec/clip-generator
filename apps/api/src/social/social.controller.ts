@@ -1,9 +1,11 @@
 import {
+  Body,
   Controller,
   Delete,
   Get,
   HttpCode,
   Param,
+  Put,
   Query,
   Res,
 } from '@nestjs/common';
@@ -13,6 +15,7 @@ import type { AuthUser } from '../auth/auth.types';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { AppConfig } from '../config/app-config.service';
 import { DemoService } from '../demo/demo.service';
+import { SocialAppCredentialsService } from './app-credentials.service';
 import { buildSettingsRedirect } from './oauth';
 import { SocialProviderError } from './social-provider';
 import { SocialService } from './social.service';
@@ -21,13 +24,25 @@ import { SocialService } from './social.service';
 export class SocialController {
   constructor(
     private readonly social: SocialService,
+    private readonly credentials: SocialAppCredentialsService,
     private readonly config: AppConfig,
     private readonly demo: DemoService,
   ) {}
 
+  @Get('app-credentials')
+  appCredentials(@CurrentUser() user: AuthUser) {
+    return this.credentials.view(user.id);
+  }
+
+  @Put('app-credentials')
+  saveAppCredentials(@CurrentUser() user: AuthUser, @Body() body: unknown) {
+    this.demo.assertPublishOrSocialAllowed(user.role);
+    return this.credentials.save(user.id, body);
+  }
+
   @Get('providers')
-  providers() {
-    return this.social.listProviders();
+  providers(@CurrentUser() user: AuthUser) {
+    return this.social.listProviders(user.id);
   }
 
   @Get('accounts')

@@ -135,12 +135,14 @@ Rute desktop yang setara dengan pemakaian UI bersama:
 | Job | create/list/detail/SSE/cancel/retry/delete, `PATCH /api/jobs/:id`, dan `GET /api/jobs/source-info` |
 | Preview/frame | sumber upload/clip di-resolve ulang dari SQLite sebelum diteruskan ke `dartclip-core` |
 | Klip | stream/download/delete/caption dan thumbnail hook PNG dari path `<clip>.hook.png` |
+| Sosial | `GET/PUT /api/social/app-credentials`, providers, accounts, connect/callback YouTube, Instagram, dan TikTok, serta `tiktok/creator-info` |
+| Publish | `POST /api/clips/:id/publish`, cover, publications, cancel, retry, dan `POST /api/jobs/:id/schedule-publish`. Refresh metrics membalas `refreshed: 0` |
 
 Media desktop disimpan relatif terhadap clips root dan tidak pernah menerima `filePath` dari klien. Upload menerima video MP4/MOV/WebM sampai 100 MiB/60 menit atau gambar PNG/JPEG/WebP sampai 15 MiB, maksimal 50 aset; salinan file besar dilakukan tanpa menahan mutex SQLite dan limit diperiksa ulang sebelum insert. Capture frame, generate image, find moment, preview, dan render memakai metode pipeline `dartclip-core` yang sama dengan worker, sementara output sementara generate/capture dijaga `TempDir` agar ikut dibersihkan saat request dibatalkan. Pencarian gambar desktop baru mendukung Wikimedia, bukan provider web lengkap pada cloud; generate image memakai provider LLM yang sudah tersedia di Desktop Settings, sehingga tidak ada kredensial search tambahan.
 
 Token pembatalan job lokal diberi namespace `(jobId, runSeq)`. PATCH menaikkan `runSeq`, membatalkan token run lama, dan mengabaikan progress terlambat melalui kondisi SQL `WHERE run_seq=?`. Stop setelah sedikitnya satu klip selesai menutup job sebagai `done` dan mempertahankan klip tersebut; tanpa klip status menjadi `cancelled`. Retry hanya menerima job `failed`/`cancelled`, melakukan resolusi ulang watermark/outro dari ID, dan membuat ID baru tanpa menyentuh run aktif.
 
-Fitur cloud-only dijaga oleh mode desktop: Umami dan event funnel, feedback, CTA unduh desktop, `/admin`, Google sign-in, Saweria, akun sosial, publish, dan batch scheduling tidak dirender atau dipanggil dari desktop. Perilaku web cloud tidak berubah.
+Fitur cloud-only yang tidak dirender di desktop: Umami dan event funnel, feedback, CTA unduh desktop, `/admin`, Google sign-in, dan Saweria. Akun sosial, publish, jadwal batch, batal, dan retry memakai API lokal yang sama dengan UI web. `GET /api/system/runtime` mengembalikan `publishEnabled: true`. Kredensial developer disimpan di secret store yang sama dengan API key LLM (keyring, atau `desktop-secrets.json` mode 600). Desktop tidak punya fallback env. Redirect YouTube dan TikTok adalah `http://127.0.0.1:<port>/api/social/<platform>/callback` pada port yang sudah di-bind. Instagram memakai `http://localhost:<port>/api/social/instagram/callback` karena Facebook Login menolak alamat IP mentah; listener IPv6 loopback pada port yang sama sudah ada. TikTok desktop memakai PKCE S256 dengan challenge hex. Web TikTok tetap tanpa PKCE. Unggah Reels desktop memakai `rupload.facebook.com` hanya bila token diawali `EAA`. Tanpa token itu, publikasi Instagram gagal karena Instagram tidak bisa mengambil file dari komputer ini. Tidak ada relay publik. Metrik tayangan tidak disinkronkan di desktop; tombol refresh stats disembunyikan. Worker publish berjalan di samping antrean render, karena antrean itu hanya membawa job klip. Saat startup, baris `uploading` ditandai gagal dan bisa di-retry. Perilaku web cloud tetap memakai env sebagai fallback bila Settings provider belum lengkap.
 
 ### Kontrak API kualitas klip
 
@@ -210,7 +212,9 @@ Fase 1 menyediakan koneksi akun dan model data publikasi; pengunggahan clip mela
 
 | Endpoint | Respons / perilaku |
 | --- | --- |
-| `GET /api/social/providers` | `[{ platform, configured, available }]`. YouTube dan TikTok `available=true`; TikTok `configured=true` bila `TIKTOK_CLIENT_KEY`, `TIKTOK_CLIENT_SECRET`, dan `SOCIAL_TOKEN_KEY` terisi. Instagram tetap `available=false, configured=false`. |
+| `GET /api/social/app-credentials` | `{ youtube, instagram, tiktok }`. Tiap provider memuat id atau client key, `configId` untuk Instagram, `secretConfigured`, `secretHint` (null atau `••••` + 4 karakter terakhir), `saved`, dan `redirectUri`. Rahasia utuh tidak dikembalikan. Tampilan Settings tidak mengisi nilai dari env. |
+| `PUT /api/social/app-credentials` | Body `{ youtube?, instagram?, tiktok? }` dengan field id/key/config/secret atau `{ clear: true }`. Secret kosong mempertahankan secret lama. Server menolak simpan secret baru bila `SOCIAL_TOKEN_KEY` belum di-set (503). |
+| `GET /api/social/providers` | `[{ platform, configured, available }]`. YouTube, TikTok, dan Instagram `available=true`. `configured` true bila Settings provider itu lengkap, atau (hanya server) env-nya lengkap dan `SOCIAL_TOKEN_KEY` terisi. Instagram Settings lengkap hanya bila client id, secret, dan config id terisi. Env Instagram lengkap bila client id dan secret terisi; config id env tetap opsional. |
 | `GET /api/social/accounts` | `[{ id, platform, displayName, avatarUrl, connectedAt, expiresAt, needsReconnect }]`; `needsReconnect=true` bila refresh token tidak ada dan access token sudah kedaluwarsa. Token terenkripsi tidak pernah dikembalikan. |
 | `DELETE /api/social/accounts/:id` | HTTP 204; 404 bila akun bukan milik pengguna. YouTube direvokasi best-effort ke `https://oauth2.googleapis.com/revoke`, TikTok ke `https://open.tiktokapis.com/v2/oauth/revoke/`, lalu baris lokal dihapus. |
 | `GET /api/social/youtube/connect` | HTTP 302 ke Google OAuth, atau ke `/settings?social_error=not_configured` bila konfigurasi belum lengkap. |
@@ -368,12 +372,15 @@ Akses jaringan publik dilindungi menggunakan **Cloudflare Tunnel** yang mengarah
 | `CLIPS_DIR` | API, worker | Lokasi mount volume bersama (`/data/clips`) |
 | `PORT` | API, web | Port listener HTTP (default 3000) |
 | `ALLOW_REGISTRATION` | API | Boolean (`true`/`false`), membuka pendaftaran pengguna tambahan |
-| `SOCIAL_TOKEN_KEY` | API | Opsional; kunci AES-256 32 byte dalam base64 atau hex untuk enkripsi token akun sosial |
-| `PUBLIC_WEB_URL` | API | Opsional; origin web untuk callback/redirect OAuth (default `https://clipper.rencraft.site`) |
-| `GOOGLE_CLIENT_ID` | API | Opsional; client ID OAuth Google untuk koneksi YouTube |
-| `GOOGLE_CLIENT_SECRET` | API | Opsional; client secret OAuth Google untuk koneksi YouTube |
-| `TIKTOK_CLIENT_KEY` | API | Opsional; client key OAuth TikTok |
-| `TIKTOK_CLIENT_SECRET` | API | Opsional; client secret OAuth TikTok |
+| `SOCIAL_TOKEN_KEY` | API | Kunci AES-256 32 byte dalam base64 atau hex untuk enkripsi token akun sosial dan rahasia aplikasi yang disimpan dari Settings. Wajib saat menyimpan secret baru |
+| `PUBLIC_WEB_URL` | API | Opsional; origin web untuk callback/redirect OAuth (default `https://clipper.rencraft.site`). Desktop tidak memakai nilai ini |
+| `GOOGLE_CLIENT_ID` | API | Opsional; fallback client ID YouTube bila Settings YouTube belum lengkap |
+| `GOOGLE_CLIENT_SECRET` | API | Opsional; fallback client secret YouTube bila Settings YouTube belum lengkap |
+| `INSTAGRAM_CLIENT_ID` | API | Opsional; fallback client ID Instagram bila Settings Instagram belum lengkap |
+| `INSTAGRAM_CLIENT_SECRET` | API | Opsional; fallback client secret Instagram bila Settings Instagram belum lengkap |
+| `INSTAGRAM_CONFIG_ID` | API | Opsional; config id Facebook Login. Env tetap opsional supaya Instagram Login lama jalan. Settings menganggap Instagram lengkap hanya bila config id ikut tersimpan |
+| `TIKTOK_CLIENT_KEY` | API | Opsional; fallback client key TikTok bila Settings TikTok belum lengkap |
+| `TIKTOK_CLIENT_SECRET` | API | Opsional; fallback client secret TikTok bila Settings TikTok belum lengkap |
 | `API_INTERNAL_URL` | Web | URL upstream API untuk reverse proxy server (mis. `http://clipper-api:3000`) |
 | `TELEGRAM_BOT_TOKEN` | Bot Telegram | Token dari @BotFather |
 | `TELEGRAM_ALLOWED_USER_IDS` | Bot Telegram | ID pengguna Telegram yang dilayani, numerik dipisah koma |

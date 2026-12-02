@@ -1,7 +1,7 @@
-import { apiUrl } from "@/lib/desktop"
+import { apiUrl, isDesktopBuild, openExternalUrl } from "@/lib/desktop"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowUpRight, Lock, Plus, RefreshCw, TriangleAlert, Unplug } from "lucide-react"
-import { useState, type ReactNode } from "react"
+import { useEffect, useState, type ReactNode } from "react"
 import { toast } from "sonner"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
@@ -19,7 +19,14 @@ export type SocialProvider = { platform: SocialPlatform; configured: boolean; av
 export type SocialAccount = { id: string; platform: SocialPlatform; displayName: string; avatarUrl: string | null; connectedAt: string; expiresAt: string | null; needsReconnect: boolean }
 
 const ORDER: SocialPlatform[] = ["youtube", "instagram", "tiktok"]
-const connect = (platform: SocialPlatform) => window.location.assign(apiUrl(`/social/${platform}/connect`))
+const connect = (platform: SocialPlatform) => {
+  const url = apiUrl(`/social/${platform}/connect`)
+  if (isDesktopBuild()) {
+    void openExternalUrl(url)
+    return
+  }
+  window.location.assign(url)
+}
 
 export function YouTubeMark({ className = "size-5" }: { className?: string }) {
   return <svg viewBox="0 0 24 24" aria-hidden="true" className={className}><path fill="#FF0033" d="M23.5 6.2a3 3 0 0 0-2.1-2.1C19.5 3.6 12 3.6 12 3.6s-7.5 0-9.4.5A3 3 0 0 0 .5 6.2 31 31 0 0 0 0 12a31 31 0 0 0 .5 5.8 3 3 0 0 0 2.1 2.1c1.9.5 9.4.5 9.4.5s7.5 0 9.4-.5a3 3 0 0 0 2.1-2.1A31 31 0 0 0 24 12a31 31 0 0 0-.5-5.8Z"/><path fill="#fff" d="m9.6 15.6 6.2-3.6-6.2-3.6v7.2Z"/></svg>
@@ -35,8 +42,18 @@ const MARKS: Record<SocialPlatform, (props: { className?: string }) => ReactNode
 export function SocialAccounts() {
   const t = useT()
   const { isDemo } = useWorkspaceUser()
+  const [watchConnect, setWatchConnect] = useState(false)
+  useEffect(() => {
+    if (!watchConnect) return
+    const stop = window.setTimeout(() => setWatchConnect(false), 120_000)
+    return () => window.clearTimeout(stop)
+  }, [watchConnect])
   const providers = useQuery({ queryKey: ["social", "providers"], queryFn: () => api<SocialProvider[]>("/social/providers") })
-  const accounts = useQuery({ queryKey: ["social", "accounts"], queryFn: () => api<SocialAccount[]>("/social/accounts") })
+  const accounts = useQuery({
+    queryKey: ["social", "accounts"],
+    queryFn: () => api<SocialAccount[]>("/social/accounts"),
+    refetchInterval: watchConnect ? 2000 : false,
+  })
   const pending = providers.isPending || accounts.isPending
   const failed = providers.isError || accounts.isError
 
@@ -72,13 +89,13 @@ export function SocialAccounts() {
     </div> : failed ? <Alert variant="destructive"><AlertDescription className="flex flex-wrap items-center justify-between gap-3"><span>{t.socialLoadError}</span><Button variant="outline" onClick={() => { void providers.refetch(); void accounts.refetch() }}>{t.retry}</Button></AlertDescription></Alert> : <ul className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
       {ORDER.map((platform) => {
         const provider = providers.data?.find((item) => item.platform === platform) ?? { platform, configured: false, available: false }
-        return <PlatformBlock key={platform} provider={provider} accounts={accounts.data?.filter((item) => item.platform === platform) ?? []} lockedForDemo={isDemo}/>
+        return <PlatformBlock key={platform} provider={provider} accounts={accounts.data?.filter((item) => item.platform === platform) ?? []} lockedForDemo={isDemo} onConnect={() => { if (isDesktopBuild()) setWatchConnect(true); connect(provider.platform) }}/>
       })}
     </ul>}
   </section>
 }
 
-function PlatformBlock({ provider, accounts, lockedForDemo = false }: { provider: SocialProvider; accounts: SocialAccount[]; lockedForDemo?: boolean }) {
+function PlatformBlock({ provider, accounts, lockedForDemo = false, onConnect }: { provider: SocialProvider; accounts: SocialAccount[]; lockedForDemo?: boolean; onConnect: () => void }) {
   const t = useT()
   const Mark = MARKS[provider.platform]
   const name = t.socialPlatforms[provider.platform]
@@ -110,18 +127,18 @@ function PlatformBlock({ provider, accounts, lockedForDemo = false }: { provider
           <span className="sr-only"> {name}</span>
         </Button>
       ) : (
-        <Button variant={accounts.length ? "outline" : "default"} size="lg" className="ml-auto min-h-10 px-3" disabled={unconfigured} aria-describedby={hint ? hintId : undefined} onClick={() => connect(provider.platform)}><Plus aria-hidden="true"/>{accounts.length ? t.socialAddAccount : t.socialConnect}<span className="sr-only"> {name}</span></Button>
+        <Button variant={accounts.length ? "outline" : "default"} size="lg" className="ml-auto min-h-10 px-3" disabled={unconfigured} aria-describedby={hint ? hintId : undefined} onClick={onConnect}><Plus aria-hidden="true"/>{accounts.length ? t.socialAddAccount : t.socialConnect}<span className="sr-only"> {name}</span></Button>
       ))}
     </div>
     {!comingSoon && provider.platform === "instagram" && <p className="mt-3 text-xs text-muted-foreground sm:ml-14">{t.instagramAccountNote}</p>}
     {accounts.length > 0 && <>
       {provider.configured && <p className="mt-3 text-xs text-muted-foreground sm:ml-14 sm:hidden [@media(hover:none)]:block">{t.socialReconnectHint}</p>}
-      <ul className="mt-4 space-y-2 sm:pl-14">{accounts.map((account) => <AccountRow key={account.id} account={account} platformName={name} configured={provider.configured}/>)}</ul>
+      <ul className="mt-4 space-y-2 sm:pl-14">{accounts.map((account) => <AccountRow key={account.id} account={account} platformName={name} configured={provider.configured} onConnect={onConnect}/>)}</ul>
     </>}
   </li>
 }
 
-function AccountRow({ account, platformName, configured = true }: { account: SocialAccount; platformName: string; configured?: boolean }) {
+function AccountRow({ account, platformName, configured = true, onConnect }: { account: SocialAccount; platformName: string; configured?: boolean; onConnect: () => void }) {
   const t = useT()
   const locale = useLanguage().language === "id" ? "id-ID" : "en-US"
   const client = useQueryClient()
@@ -143,7 +160,7 @@ function AccountRow({ account, platformName, configured = true }: { account: Soc
       "min-h-10 max-w-full gap-1.5 whitespace-normal px-3 text-sm sm:min-h-9",
       account.needsReconnect && "border-amber-500/50 bg-amber-500/10 text-amber-800 hover:bg-amber-500/20 hover:text-amber-900 dark:border-amber-400/40 dark:bg-amber-400/10 dark:text-amber-300 dark:hover:bg-amber-400/20 dark:hover:text-amber-200",
     )}
-    onClick={() => connect(account.platform)}
+    onClick={onConnect}
   >
     <RefreshCw aria-hidden="true"/>{t.socialReconnect}<span className="sr-only"> {account.displayName}</span>
   </Button>

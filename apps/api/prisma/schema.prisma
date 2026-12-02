@@ -52,6 +52,7 @@ model User {
   apiTokens      ApiToken[]
   jobs           Job[]
   socialAccounts SocialAccount[]
+  socialAppCredential SocialAppCredential?
   watermarks     Watermark[]
   outros         Outro[]
   mediaAssets    MediaAsset[]
@@ -349,6 +350,21 @@ model Publication {
   @@index([status])
   @@index([scheduledAt])
   @@map("publications")
+}
+
+model SocialAppCredential {
+  userId                   String   @id
+  user                     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  youtubeClientId          String   @default("")
+  youtubeClientSecretEnc   String   @default("")
+  instagramClientId        String   @default("")
+  instagramClientSecretEnc String   @default("")
+  instagramConfigId        String   @default("")
+  tiktokClientKey          String   @default("")
+  tiktokClientSecretEnc    String   @default("")
+  updatedAt                DateTime @updatedAt
+
+  @@map("social_app_credentials")
 }
 
 model WorkspaceTemplate {

@@ -1,6 +1,6 @@
 import { ArrowDownToLine, Check, ChevronDown, ChevronUp, CircleCheck, Clock, Copy, ExternalLink, Eye, Film, Flame, FolderOpen, Heart, Info, LoaderCircle, Lock, MessageCircle, MoreVertical, Pencil, Play, RefreshCw, Send, Trash2, Volume2, VolumeX, X } from "lucide-react"
 import { useRuntime } from "@/lib/use-runtime"
-import { apiUrl, revealClipInFinder } from "@/lib/desktop"
+import { apiUrl, isDesktopBuild, revealClipInFinder } from "@/lib/desktop"
 import { Link } from "@tanstack/react-router"
 import { Children, createContext, isValidElement, useContext, useEffect, useRef, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
@@ -1107,7 +1107,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
                   </p>
                 )}
               </div>
-              <Button
+              {!isDesktopBuild() && <Button
                 type="button"
                 variant="ghost"
                 size="sm"
@@ -1117,7 +1117,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
               >
                 <RefreshCw aria-hidden="true" className={cn("size-3.5", refreshMetrics.isPending && "animate-spin")} />
                 {refreshMetrics.isPending ? t.refreshingStats : t.refreshStats}
-              </Button>
+              </Button>}
             </div>
 
             <div className="divide-y divide-white/[0.08] rounded-xl border border-white/[0.08] bg-white/[0.03] px-3.5">
@@ -1251,7 +1251,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
                     </p>
                   )}
                 </div>
-                <Button
+                {!isDesktopBuild() && <Button
                   type="button"
                   variant="outline"
                   size="sm"
@@ -1261,7 +1261,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
                 >
                   <RefreshCw aria-hidden="true" className={cn("size-3.5", refreshMetrics.isPending && "animate-spin")}/>
                   {refreshMetrics.isPending ? t.refreshingStats : t.refreshStats}
-                </Button>
+                </Button>}
               </div>
               <div className="divide-y divide-border/70">
                 {viewsSummary.byPlatform.map((entry) => (

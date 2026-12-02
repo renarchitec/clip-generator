@@ -4,6 +4,7 @@ import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router"
 import { useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 import { WorkspaceShell } from "@/components/chrome"
+import { DeveloperApps } from "@/components/developer-apps"
 import { SocialAccounts, type SocialPlatform } from "@/components/social-accounts"
 import { WatermarkManager } from "@/components/watermark-manager"
 import { OutroManager } from "@/components/outro-manager"
@@ -54,6 +55,7 @@ function SettingsPage() {
 
   const sections: Array<{ id: string; label: string }> = [
     isDesktop ? { id: "desktop", label: t.desktop.aiHeading } : null,
+    publishEnabled ? { id: "developer-apps", label: t.developerApps.heading } : null,
     publishEnabled ? { id: "accounts", label: t.connectedAccounts } : null,
     { id: "watermark", label: t.watermarkLibrary },
     { id: "outro", label: t.outroLibrary },
@@ -83,6 +85,7 @@ function SettingsPage() {
         </nav>
         <div className="min-w-0 space-y-10">
           {isDesktop && <div id="desktop" className="scroll-mt-24"><DesktopSettings /></div>}
+          {publishEnabled && <div id="developer-apps" className="scroll-mt-24"><DeveloperApps /></div>}
           {publishEnabled && <div id="accounts" className="scroll-mt-24"><SocialAccounts /></div>}
           <div className="grid gap-10 2xl:grid-cols-2 2xl:gap-8">
             <section id="watermark" aria-labelledby="watermark-library-heading" className="min-w-0 scroll-mt-24">

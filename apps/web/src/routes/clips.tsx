@@ -50,7 +50,7 @@ function ClipsPage() {
   const navigate = Route.useNavigate()
   const page = searchPage ?? 1
   const t = useT()
-  const { publishEnabled } = useRuntime()
+  const { publishEnabled, isDesktop } = useRuntime()
   const locale = useLanguage().language === "id" ? "id" : "en"
   const client = useQueryClient()
   const [search, setSearch] = useState("")
@@ -164,7 +164,7 @@ function ClipsPage() {
         </p>
       </div>
       <div className="flex w-full min-w-0 flex-wrap items-center gap-2.5 sm:w-auto">
-        {publishEnabled && publishedClipIds.length > 0 && (
+        {publishEnabled && !isDesktop && publishedClipIds.length > 0 && (
           <Button
             type="button"
             variant="outline"

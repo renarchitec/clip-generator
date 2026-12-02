@@ -5,6 +5,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  applySocialAppPatch,
+  EMPTY_SOCIAL_APPS,
+  maskSecret,
+  resolveSocialApps,
+} from './app-credentials.ts';
+import {
   buildSettingsRedirect,
   buildTiktokAuthorizationUrl,
   buildYoutubeAuthorizationUrl,
@@ -115,4 +121,41 @@ test('authorization URL TikTok memakai scope comma-separated dan tanpa PKCE', ()
     socialCallbackUrl('https://clipper.test/', 'tiktok'),
     'https://clipper.test/api/social/tiktok/callback',
   );
+});
+
+test('Settings lengkap mengalahkan env, dan rahasia tidak dikembalikan utuh', () => {
+  const saved = {
+    ...EMPTY_SOCIAL_APPS,
+    youtubeClientId: 'yt-user',
+    youtubeClientSecret: 'super-secret-value',
+    instagramClientId: 'ig-only',
+    tiktokClientKey: 'tt-user',
+    tiktokClientSecret: 'tt-secret-value',
+  };
+  const resolved = resolveSocialApps(saved, {
+    googleClientId: 'yt-env',
+    googleClientSecret: 'env-secret',
+    instagramClientId: 'ig-env',
+    instagramClientSecret: 'ig-env-secret',
+    instagramConfigId: 'cfg-env',
+    tiktokClientKey: 'tt-env',
+    tiktokClientSecret: 'tt-env-secret',
+  });
+  assert.equal(resolved.youtube?.clientId, 'yt-user');
+  assert.equal(resolved.youtube?.clientSecret, 'super-secret-value');
+  assert.equal(resolved.instagram?.clientId, 'ig-env');
+  assert.equal(resolved.instagram?.configId, 'cfg-env');
+  assert.equal(resolved.tiktok?.clientKey, 'tt-user');
+  assert.equal(maskSecret('super-secret-value'), '••••alue');
+  assert.notEqual(maskSecret('super-secret-value'), 'super-secret-value');
+
+  const cleared = applySocialAppPatch(saved, { youtube: { clear: true } });
+  assert.equal(cleared.youtubeClientId, '');
+  assert.equal(cleared.youtubeClientSecret, '');
+  assert.equal(cleared.tiktokClientKey, 'tt-user');
+  const replaced = applySocialAppPatch(cleared, {
+    youtube: { clientId: 'next', clientSecret: '' },
+  });
+  assert.equal(replaced.youtubeClientId, 'next');
+  assert.equal(replaced.youtubeClientSecret, '');
 });

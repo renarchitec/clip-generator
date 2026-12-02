@@ -116,7 +116,7 @@ async fn auth_runtime_tool_status_and_cors() {
     let runtime = ok(api.get("/system/runtime")).await;
     assert_eq!(
         runtime,
-        json!({"mode":"desktop","isDesktop":true,"publishEnabled":false,"clipsDir":dir.path().join("clips").canonicalize().unwrap(),"dataDir":dir.path().join("data").canonicalize().unwrap(),"platform":std::env::consts::OS})
+        json!({"mode":"desktop","isDesktop":true,"publishEnabled":true,"clipsDir":dir.path().join("clips").canonicalize().unwrap(),"dataDir":dir.path().join("data").canonicalize().unwrap(),"platform":std::env::consts::OS})
     );
     let tools = ok(api.get("/system/tools")).await;
     for tool in ["ffmpeg", "yt-dlp"] {
@@ -148,9 +148,27 @@ async fn auth_runtime_tool_status_and_cors() {
         StatusCode::NOT_FOUND,
     )
     .await;
-    for path in ["/social/providers", "/social/accounts"] {
-        assert_eq!(ok(api.get(path)).await, json!([]));
-    }
+    let providers = ok(api.get("/social/providers")).await;
+    assert_eq!(providers.as_array().map(Vec::len), Some(3));
+    assert!(providers.as_array().unwrap().iter().all(|provider| provider["configured"] == false && provider["available"] == true));
+    assert_eq!(ok(api.get("/social/accounts")).await, json!([]));
+    let credentials = ok(api.get("/social/app-credentials")).await;
+    let port = api.running.addr.port();
+    assert_eq!(credentials["youtube"]["redirectUri"], json!(format!("http://127.0.0.1:{port}/api/social/youtube/callback")));
+    assert_eq!(credentials["tiktok"]["redirectUri"], json!(format!("http://127.0.0.1:{port}/api/social/tiktok/callback")));
+    assert_eq!(credentials["instagram"]["redirectUri"], json!(format!("http://localhost:{port}/api/social/instagram/callback")));
+    assert_eq!(credentials["youtube"]["secretConfigured"], json!(false));
+    let connect = response(api.get("/social/youtube/connect"), StatusCode::OK).await;
+    let page = connect.text().await.unwrap();
+    assert!(page.contains("Settings"));
+    let saved = ok(api.put("/social/app-credentials").json(&json!({"youtube": {"clientId": "desktop-client", "clientSecret": "super-secret-value"}}))).await;
+    assert_eq!(saved["youtube"]["secretConfigured"], json!(true));
+    assert_eq!(saved["youtube"]["secretHint"], json!("••••alue"));
+    assert_eq!(saved["youtube"]["clientId"], json!("desktop-client"));
+    assert!(!saved.to_string().contains("super-secret-value"));
+    let cleared = ok(api.put("/social/app-credentials").json(&json!({"youtube": {"clear": true}}))).await;
+    assert_eq!(cleared["youtube"]["secretConfigured"], json!(false));
+    assert_eq!(cleared["youtube"]["saved"], json!(false));
     response(api.get("/reference-jobs"), StatusCode::NOT_FOUND).await;
     for origin in [
         "tauri://localhost",
