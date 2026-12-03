@@ -24,7 +24,7 @@ export function isNoHookMotion(pair: HookMotionPair): boolean {
 }
 
 export const HOOK_PREVIEW_MS = 900
-const ENTRANCE_MS = 450
+export const ENTRANCE_MS = 450
 const EXIT_MS = 260
 
 export function clampMs(ms: number): number {
@@ -60,4 +60,10 @@ export function resolveHookMotion(pair: HookMotionPair, ms: number): HookTextMot
     // Slide in from the left, leave to the right, as a fraction of the stage width.
     offsetX: preset === "slide" ? SLIDE_TRAVEL * moved * (entering ? -1 : 1) + 0 : 0,
   }
+}
+
+/** Default publish cover: the first frame where an animated hook headline has fully landed. */
+export function hookCoverDefaultMs(clip: { hookText?: string | null; hookBanner?: boolean; hookMotion?: HookMotionPair }): number | null {
+  const animated = clip.hookMotion !== undefined && clip.hookMotion.entrance !== "none"
+  return clip.hookBanner && clip.hookText?.trim() && animated ? ENTRANCE_MS : null
 }

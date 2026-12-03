@@ -39,7 +39,7 @@ test('ClipsService.list: paginasi, clamp halaman & limit, pencarian judul/URL', 
     hookText: null,
     editorSettings: null,
     createdAt: new Date('2026-01-01T00:00:00.000Z'),
-    job: { id: 'job-1', url: 'https://youtube.com/watch?v=abc', aspectRatio: '9:16' },
+    job: { id: 'job-1', url: 'https://youtube.com/watch?v=abc', aspectRatio: '9:16', hookBanner: true, hookMotionEntrance: 'slide', hookMotionExit: 'none' },
     publications: [],
   });
 
@@ -97,4 +97,27 @@ test('ClipsService.list: paginasi, clamp halaman & limit, pencarian judul/URL', 
   const empty = await makeService(0, []).list('user-1', { page: 5, limit: 24 });
   assert.deepEqual(empty, { items: [], total: 0, page: 1, limit: 24, totalPages: 1 });
   assert.equal(calls.findManyArgs, undefined);
+});
+
+test('ClipsService.list: hookBanner/hookMotion dibawa ke item; override editor menang', async () => {
+  const row = (editorSettings: unknown) => ({
+    id: 'c-1', title: 'T', startSec: 0, endSec: 15, caption: null, hashtags: [], platformCaptions: null,
+    viralScore: 1, hookText: 'Hi', editorSettings, createdAt: new Date('2026-01-01T00:00:00.000Z'),
+    job: { id: 'job-1', url: 'u', aspectRatio: '9:16', hookBanner: true, hookMotionEntrance: 'slide', hookMotionExit: 'none' },
+    publications: [],
+  });
+  const list = async (r: unknown) =>
+    (await new ClipsService(
+      { clip: { count: async () => 1, findMany: async () => [r] } } as never,
+      { clipsDir: '/tmp/clips' } as never,
+    ).list('u', { page: 1, limit: 24 })).items[0] as Record<string, unknown>;
+
+  const inherited = await list(row(null));
+  assert.equal(inherited.hookBanner, true);
+  assert.deepEqual(inherited.hookMotion, { entrance: 'slide', exit: 'none' });
+  assert.deepEqual(inherited.job, { id: 'job-1', url: 'u', aspectRatio: '9:16' });
+
+  const overridden = await list(row({ settings: { hookBanner: false, hookMotion: { entrance: 'none', exit: 'fade' } } }));
+  assert.equal(overridden.hookBanner, false);
+  assert.deepEqual(overridden.hookMotion, { entrance: 'none', exit: 'fade' });
 });

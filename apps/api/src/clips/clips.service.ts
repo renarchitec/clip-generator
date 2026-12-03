@@ -4,6 +4,7 @@ import { rm, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import type { Response } from 'express';
 import { JobStatus, type Clip, type Prisma } from '@prisma/client';
+import { normalizeHookMotion } from '@clipper/shared';
 import { AppConfig } from '../config/app-config.service';
 import { DemoService } from '../demo/demo.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -38,19 +39,20 @@ const CLIP_LIST_SELECT = {
   hookText: true,
   editorSettings: true,
   createdAt: true,
-  job: { select: { id: true, url: true, aspectRatio: true } },
+  job: { select: { id: true, url: true, aspectRatio: true, hookBanner: true, hookMotionEntrance: true, hookMotionExit: true } },
   publications: CLIP_PUBLICATION_SELECT,
 } as const;
 
 type ClipListRow = Prisma.ClipGetPayload<{ select: typeof CLIP_LIST_SELECT }>;
 
 function serializeClipListItem({ publications, editorSettings, ...clip }: ClipListRow) {
+  const { hookBanner, hookMotionEntrance, hookMotionExit, ...job } = clip.job;
+  const settings = (editorSettings as { settings?: { aspectRatio?: string; hookBanner?: boolean; hookMotion?: unknown } } | null)?.settings;
   return {
     ...clip,
-    job: {
-      ...clip.job,
-      aspectRatio: (editorSettings as { settings?: { aspectRatio?: string } } | null)?.settings?.aspectRatio ?? clip.job.aspectRatio,
-    },
+    job: { ...job, aspectRatio: settings?.aspectRatio ?? job.aspectRatio },
+    hookBanner: settings?.hookBanner ?? hookBanner,
+    hookMotion: normalizeHookMotion(settings?.hookMotion ?? { entrance: hookMotionEntrance, exit: hookMotionExit }),
     platformCaptions: sanitizePlatformCaptions(clip.platformCaptions),
     publications: latestPerAccount(publications),
   };
