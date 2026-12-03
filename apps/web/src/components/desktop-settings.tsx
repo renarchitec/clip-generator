@@ -75,6 +75,7 @@ type FormValues = {
 
 function PublishApiCard({ savedUrl, onSaved }: { savedUrl: string; onSaved: (next: DesktopSettingsView) => void }) {
   const t = useT()
+  const client = useQueryClient()
   const [accountEmail, setAccountEmail] = useState<string | null>(null)
   const [busy, setBusy] = useState<"save" | "in" | "out" | null>(null)
   const form = useForm({
@@ -138,6 +139,8 @@ function PublishApiCard({ savedUrl, onSaved }: { savedUrl: string; onSaved: (nex
         throw new Error(message || t.desktop.publishSignInFailed)
       }
       setPublishSession(body.sessionToken)
+      // Developer apps and connected accounts load with this same session; refresh them now.
+      void client.invalidateQueries({ queryKey: ["social"] })
       const signedIn = body.user?.email ?? form.getFieldValue("email").trim()
       setAccountEmail(signedIn)
       form.setFieldValue("password", "")
@@ -155,6 +158,7 @@ function PublishApiCard({ savedUrl, onSaved }: { savedUrl: string; onSaved: (nex
     const token = getPublishSession()
     clearPublishSession()
     setAccountEmail(null)
+    client.removeQueries({ queryKey: ["social"] })
     if (base && token) {
       await fetch(`${base}/api/auth/logout`, { method: "POST", headers: { authorization: `Bearer ${token}` } }).catch(() => undefined)
     }

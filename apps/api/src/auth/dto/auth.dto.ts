@@ -42,6 +42,19 @@ export class RegisterDto {
   contentType?: DemoContentType;
 }
 
+export class ChangePasswordDto {
+  /** Wajib bila akun sudah punya password; kosong untuk akun Google yang baru set password. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  currentPassword?: string;
+
+  @IsString()
+  @MinLength(8)
+  @MaxLength(200)
+  newPassword: string;
+}
+
 export class LoginDto {
   @IsEmail()
   email: string;
