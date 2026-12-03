@@ -24,7 +24,7 @@ export function isNoHookMotion(pair: HookMotionPair): boolean {
 }
 
 export const HOOK_PREVIEW_MS = 900
-const ENTRANCE_MS = 260
+const ENTRANCE_MS = 450
 const EXIT_MS = 260
 
 export function clampMs(ms: number): number {
@@ -34,10 +34,10 @@ export function clampMs(ms: number): number {
 /** Text-only motion; the frame, media, scrim and template artwork stay still.
  * Keep curves and travel in sync with `intro_video_filter` in
  * rust/crates/dartclip-core/src/hook_thumbnail.rs. */
-export type HookTextMotion = { opacity: number; scale: number; offsetY: number }
+export type HookTextMotion = { opacity: number; scale: number; offsetX: number }
 
 const ZOOM_TRAVEL = 0.12
-const SLIDE_TRAVEL = 0.06
+const SLIDE_TRAVEL = 0.25
 
 export function resolveHookMotion(pair: HookMotionPair, ms: number): HookTextMotion | undefined {
   const time = clampMs(ms)
@@ -49,14 +49,15 @@ export function resolveHookMotion(pair: HookMotionPair, ms: number): HookTextMot
   const p = entering
     ? 1 - Math.min(1, time / ENTRANCE_MS)
     : Math.max(0, 1 - (HOOK_PREVIEW_MS - time) / EXIT_MS)
-  // Fade: cubic ease-out in / ease-in out. Zoom and slide: smoothstep, so the
-  // travel stays visible at full opacity and lands softly with no overshoot.
+  // Fade: cubic ease-out in / ease-in out. Entrance zoom and slide: quintic
+  // ease-out (fast start, long soft landing, no overshoot). Exit: smoothstep.
   const faded = Math.pow(p, 3)
-  const moved = p * p * (3 - 2 * p)
+  const moved = entering ? Math.pow(p, 5) : p * p * (3 - 2 * p)
 
   return {
-    opacity: preset === "fade" ? 1 - faded : 1,
+    opacity: preset === "fade" ? 1 - faded : preset === "slide" ? 1 - p : 1,
     scale: preset === "zoom" ? 1 - ZOOM_TRAVEL * moved : 1,
-    offsetY: preset === "slide" ? SLIDE_TRAVEL * moved * (entering ? 1 : -1) : 0,
+    // Slide in from the left, leave to the right, as a fraction of the stage width.
+    offsetX: preset === "slide" ? SLIDE_TRAVEL * moved * (entering ? -1 : 1) + 0 : 0,
   }
 }
