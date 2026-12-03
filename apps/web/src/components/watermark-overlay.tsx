@@ -265,9 +265,9 @@ export function WatermarkOverlay({
             {/* Top UI bar (TikTok / Reels / Shorts nav & tabs) */}
             <div className="absolute inset-x-0 top-0 h-[13%] border-b border-dashed border-rose-400/50 bg-rose-500/18" />
             {/* Right action rail (Like / Comment / Share) */}
-            <div className="absolute bottom-[22%] right-0 top-[44%] w-[16%] border-l border-t border-dashed border-rose-400/50 bg-rose-500/18" />
-            {/* Bottom caption & navigation bar */}
-            <div className="absolute inset-x-0 bottom-0 h-[22%] border-t border-dashed border-rose-400/50 bg-rose-500/18" />
+            <div className="absolute bottom-[14%] right-0 top-[44%] w-[16%] border-l border-t border-dashed border-rose-400/50 bg-rose-500/18" />
+            {/* Bottom bar, caption collapsed (TikTok default) */}
+            <div className="absolute inset-x-0 bottom-0 h-[14%] border-t border-dashed border-rose-400/50 bg-rose-500/18" />
             {/* Safe rectangle indicator badge */}
             <span className="absolute left-1.5 top-[14.5%] rounded-sm border border-zinc-300/35 bg-black/65 px-1.5 py-0.5 font-mono text-[9px] font-semibold tracking-wider text-zinc-100 backdrop-blur-[2px]">
               {t.safeZoneBadge}
