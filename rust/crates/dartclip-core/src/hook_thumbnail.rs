@@ -885,7 +885,7 @@ pub fn render_hook_thumbnail_with_template(
         .filter(|(x, y)| x.is_finite() && y.is_finite())
         .unwrap_or((0.5, 0.38));
     let mut img = template_background(&frame, width, height, focus, template);
-    paint_hook_text(&mut img, hook_text, font_dir.as_ref(), template, Paint::All)?;
+    paint_hook_text(&mut img, hook_text, font_dir.as_ref(), template)?;
     img.save_with_format(out_png, image::ImageFormat::Png)?;
     Ok(())
 }
@@ -899,7 +899,7 @@ pub struct IntroLayers<'a> {
 
 /// Background and text layers for the animated intro, plus the flat poster.
 /// The background holds media, scrim, and template artwork; the text layer
-/// holds the headline block (glyphs, card, rule) with straight alpha.
+/// holds the headline block (glyphs, card, accent rule) with straight alpha.
 #[allow(clippy::too_many_arguments)]
 pub fn render_hook_layers(
     cover_png: impl AsRef<Path>,
@@ -921,20 +921,13 @@ pub fn render_hook_layers(
     let focus = face_focus
         .filter(|(x, y)| x.is_finite() && y.is_finite())
         .unwrap_or((0.5, 0.38));
-    let mut background = template_background(&frame, width, height, focus, template);
+    let background = template_background(&frame, width, height, focus, template);
     let mut img = background.clone();
-    paint_hook_text(&mut img, hook_text, font_dir.as_ref(), template, Paint::All)?;
+    paint_hook_text(&mut img, hook_text, font_dir.as_ref(), template)?;
     img.save_with_format(out_png, image::ImageFormat::Png)?;
-    paint_hook_text(
-        &mut background,
-        hook_text,
-        font_dir.as_ref(),
-        template,
-        Paint::Accent,
-    )?;
     background.save_with_format(layers.background, image::ImageFormat::Png)?;
     text_layer(width, height, |canvas| {
-        paint_hook_text(canvas, hook_text, font_dir.as_ref(), template, Paint::Text)
+        paint_hook_text(canvas, hook_text, font_dir.as_ref(), template)
     })?
     .save_with_format(layers.text, image::ImageFormat::Png)?;
     Ok(())
@@ -967,35 +960,12 @@ fn text_layer(
     }))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Paint {
-    All,
-    /// The headline block: glyphs plus their card, without the still accent rule.
-    Text,
-    /// Only the accent rule above the headline (Editorial, Comic Pop).
-    Accent,
-}
-impl Paint {
-    fn text(self) -> bool {
-        self != Paint::Accent
-    }
-    fn accent(self) -> bool {
-        self != Paint::Text
-    }
-}
-
 fn paint_hook_text(
     img: &mut RgbImage,
     hook_text: &str,
     font_dir: &Path,
     template: HookTemplate,
-    paint: Paint,
 ) -> Result<()> {
-    if paint == Paint::Accent
-        && !matches!(template, HookTemplate::Editorial | HookTemplate::ComicPop)
-    {
-        return Ok(());
-    }
     let (width, height) = img.dimensions();
     let cleaned = hook_text.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = cleaned
@@ -1173,13 +1143,7 @@ fn paint_hook_text(
                     }
                 }
                 let pill = pill_mask(width, height, block_top, pill_h);
-                if paint.accent() {
-                    composite(img, &imageops::blur(&pill, 12.), GOLD, 90. / 255., 0);
-                }
-                if !paint.text() {
-                    composite(img, &pill, GOLD, 1., 0);
-                    return Ok(());
-                }
+                composite(img, &imageops::blur(&pill, 12.), GOLD, 90. / 255., 0);
                 let mut body = white.clone();
                 for (p, q) in body.pixels_mut().zip(gold.pixels()) {
                     p[0] = p[0].max(q[0]);
@@ -1192,9 +1156,7 @@ fn paint_hook_text(
                     225. / 255.,
                     (size * 0.10).round_ties_even().max(6.) as i32,
                 );
-                if paint.accent() {
-                    composite(img, &pill, GOLD, 1., 0);
-                }
+                composite(img, &pill, GOLD, 1., 0);
                 composite(img, &outline, STROKE, 1., 0);
                 composite(img, &white, WHITE, 1., 0);
                 composite(img, &gold, GOLD, 1., 0);
@@ -1454,16 +1416,9 @@ fn paint_hook_text(
                 let outline = dilate(&body, stroke);
                 let hard_dx = (size * 0.08).round_ties_even().max(4.) as i32;
                 let hard_dy = (size * 0.10).round_ties_even().max(5.) as i32;
-                if paint.text() {
-                    composite_xy(img, &outline, [0, 0, 0], 0.95, hard_dx, hard_dy);
-                }
-                if paint.accent() {
-                    composite_xy(img, &pill, [0, 0, 0], 0.95, hard_dx / 2, hard_dy / 2);
-                    composite(img, &pill, [236, 72, 153], 1.0, 0);
-                }
-                if !paint.text() {
-                    return Ok(());
-                }
+                composite_xy(img, &outline, [0, 0, 0], 0.95, hard_dx, hard_dy);
+                composite_xy(img, &pill, [0, 0, 0], 0.95, hard_dx / 2, hard_dy / 2);
+                composite(img, &pill, [236, 72, 153], 1.0, 0);
                 composite(img, &outline, [0, 0, 0], 1.0, 0);
                 composite(img, &yellow_mask, [253, 224, 71], 1.0, 0);
                 composite(img, &sky_mask, [56, 189, 248], 1.0, 0);

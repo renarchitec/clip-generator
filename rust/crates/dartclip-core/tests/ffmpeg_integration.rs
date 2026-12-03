@@ -619,6 +619,18 @@ async fn keyed_hook_motion_moves_text_while_the_frame_holds_still() {
             layers,
         )
         .unwrap();
+        // The accent rule lives on the animated text layer, never the still background.
+        if template == HookTemplate::Editorial {
+            let bgi = image::open(&bg).unwrap().to_rgba8();
+            let txt = image::open(&text).unwrap().to_rgba8();
+            let gold = |p: &image::Rgba<u8>| p.0[..3] == [250, 204, 21];
+            let (bg_gold, txt_gold) = (
+                bgi.pixels().filter(|p| gold(p)).count(),
+                txt.pixels().filter(|p| p[3] > 250 && gold(p)).count(),
+            );
+            assert_eq!(bg_gold, 0, "accent rule still painted on background: {bg_gold}");
+            assert!(txt_gold > 50, "accent rule missing from text layer: {txt_gold}");
+        }
         let motion = HookMotion {
             entrance: HookMotionPreset::Slide,
             exit: HookMotionPreset::Fade,
