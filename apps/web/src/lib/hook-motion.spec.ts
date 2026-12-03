@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { resolveHookMotion } from "./hook-motion.ts"
+import { ENTRANCE_MS, hookCoverDefaultMs, resolveHookMotion } from "./hook-motion.ts"
 
 assert.equal(resolveHookMotion({ entrance: "none", exit: "none" }, 0), undefined)
 
@@ -23,4 +23,14 @@ assert.deepEqual(resolveHookMotion({ entrance: "zoom", exit: "fade" }, 0), { opa
 assert.deepEqual(resolveHookMotion({ entrance: "zoom", exit: "fade" }, 900), { opacity: 0, scale: 1, offsetX: 0 })
 assert.deepEqual(resolveHookMotion({ entrance: "fade", exit: "zoom" }, 0), { opacity: 0, scale: 1, offsetX: 0 })
 assert.deepEqual(resolveHookMotion({ entrance: "fade", exit: "zoom" }, 900), { opacity: 1, scale: 0.88, offsetX: 0 })
+// Publish cover defaults to the landed headline only when hook + entrance animation are on.
+const on = { hookText: "Hi", hookBanner: true, hookMotion: { entrance: "slide", exit: "none" } } as const
+assert.equal(hookCoverDefaultMs(on), ENTRANCE_MS)
+assert.equal(hookCoverDefaultMs({ ...on, hookMotion: { entrance: "none", exit: "fade" } }), null)
+assert.equal(hookCoverDefaultMs({ ...on, hookBanner: false }), null)
+assert.equal(hookCoverDefaultMs({ ...on, hookText: "  " }), null)
+assert.equal(hookCoverDefaultMs({ hookText: "Hi", hookBanner: true }), null)
+// The default frame is inside the held phase: entrance done, exit not started.
+const landed = resolveHookMotion({ entrance: "slide", exit: "slide" }, ENTRANCE_MS)!
+assert.deepEqual(landed, { opacity: 1, scale: 1, offsetX: 0 })
 console.log("hook-motion ok")

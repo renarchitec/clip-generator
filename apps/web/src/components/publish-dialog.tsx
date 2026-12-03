@@ -40,6 +40,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Switch } from "@/components/ui/switch"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { hookCoverDefaultMs, type HookMotionPair } from "@/lib/hook-motion"
 import { PublishCoverPicker, type PublishCoverPickerHandle } from "@/components/publish-cover-picker"
 import { InstagramMark, TikTokMark, YouTubeMark, type SocialAccount, type SocialPlatform } from "@/components/social-accounts"
 import {
@@ -96,6 +97,9 @@ export type PublishableClip = {
   platformCaptions?: PlatformCaptions | null
   startSec?: number
   endSec?: number
+  hookText?: string | null
+  hookBanner?: boolean
+  hookMotion?: HookMotionPair
 }
 
 const TITLE_MAX = 100
@@ -244,7 +248,7 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
   // Schedule controls
   const [publishTiming, setPublishTiming] = useState<"now" | "schedule">("now")
   const [scheduledLocal, setScheduledLocal] = useState(() => toDatetimeLocalValue(defaultScheduleDate(3)))
-  const [coverTimestampMs, setCoverTimestampMs] = useState<number | null>(null)
+  const [coverTimestampMs, setCoverTimestampMs] = useState<number | null>(() => hookCoverDefaultMs(clip))
   const coverPickerRef = useRef<PublishCoverPickerHandle>(null)
   const [submitError, setSubmitError] = useState("")
 
