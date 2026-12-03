@@ -37,7 +37,7 @@ async function saveCredentials(body: unknown) {
 export function DeveloperApps() {
   const t = useT()
   const client = useQueryClient()
-  const credentials = useQuery({ queryKey: credentialsKey, queryFn: loadCredentials })
+  const credentials = useQuery<CredentialView, ApiError>({ queryKey: credentialsKey, queryFn: loadCredentials })
 
   if (credentials.isPending) {
     return <section aria-labelledby="developer-apps-heading" aria-busy="true">
@@ -50,7 +50,7 @@ export function DeveloperApps() {
       <h3 id="developer-apps-heading" className="font-display text-lg font-medium tracking-[-.02em]">{t.developerApps.heading}</h3>
       <Alert variant="destructive" className="mt-4">
         <AlertDescription className="flex flex-wrap items-center justify-between gap-3">
-          <span>{t.developerApps.loadError}</span>
+          <span>{credentials.error.status === 0 || credentials.error.status === 401 ? credentials.error.serverMessage ?? t.developerApps.loadError : t.developerApps.loadError}</span>
           <Button type="button" variant="outline" size="sm" onClick={() => void credentials.refetch()}>{t.developerApps.retry}</Button>
         </AlertDescription>
       </Alert>

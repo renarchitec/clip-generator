@@ -26,7 +26,7 @@ import {
   hashToken,
   verifyPassword,
 } from './crypto';
-import { LoginDto, RegisterDto } from './dto/auth.dto';
+import { ChangePasswordDto, LoginDto, RegisterDto } from './dto/auth.dto';
 
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 hari
 export const GOOGLE_STATE_COOKIE = 'clipper_google_state';
@@ -398,7 +398,39 @@ export class AuthService {
       user.role === 'demo' && this.demo
         ? await this.demo.getQuota(user.id)
         : null;
-    return { user, demoQuota };
+    const row = await this.prisma.user.findUnique({
+      where: { id: user.id },
+      select: { passwordHash: true },
+    });
+    return { user, demoQuota, hasPassword: Boolean(row?.passwordHash) };
+  }
+
+  /** Ganti atau set password. Sesi lain dicabut; sesi yang sedang dipakai tetap hidup. */
+  async changePassword(
+    user: AuthUser,
+    dto: ChangePasswordDto,
+    currentToken: string | null,
+  ): Promise<void> {
+    const row = await this.prisma.user.findUnique({
+      where: { id: user.id },
+      select: { passwordHash: true },
+    });
+    if (row?.passwordHash) {
+      const ok =
+        !!dto.currentPassword &&
+        (await verifyPassword(dto.currentPassword, row.passwordHash));
+      if (!ok) throw new UnauthorizedException('Password saat ini salah.');
+    }
+    await this.prisma.user.update({
+      where: { id: user.id },
+      data: { passwordHash: await hashPassword(dto.newPassword) },
+    });
+    await this.prisma.session.deleteMany({
+      where: {
+        userId: user.id,
+        ...(currentToken ? { tokenHash: { not: hashToken(currentToken) } } : {}),
+      },
+    });
   }
 
   private googleCallbackUrl(): string {

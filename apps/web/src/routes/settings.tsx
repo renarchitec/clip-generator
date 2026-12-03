@@ -4,6 +4,7 @@ import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router"
 import { useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 import { WorkspaceShell } from "@/components/chrome"
+import { AccountPassword } from "@/components/account-password"
 import { DeveloperApps } from "@/components/developer-apps"
 import { SocialAccounts, type SocialPlatform } from "@/components/social-accounts"
 import { WatermarkManager } from "@/components/watermark-manager"
@@ -60,6 +61,7 @@ function SettingsPage() {
     { id: "watermark", label: t.watermarkLibrary },
     { id: "outro", label: t.outroLibrary },
     { id: "images", label: t.imageLibrary },
+    isDesktop ? null : { id: "password", label: t.accountPassword.heading },
     { id: "api-tokens", label: t.apiTokens.heading },
   ].filter((section) => section !== null)
   const active = useActiveSection(sections.map((section) => section.id))
@@ -116,6 +118,7 @@ function SettingsPage() {
               <MediaLibraryManager />
             </div>
           </section>
+          {!isDesktop && <div id="password" className="scroll-mt-24"><AccountPassword /></div>}
           <section id="api-tokens" aria-labelledby="api-tokens-heading" className="scroll-mt-24">
             <div className="mb-4">
               <h3 id="api-tokens-heading" className="font-display text-lg font-medium tracking-[-.02em]">{t.apiTokens.heading}</h3>

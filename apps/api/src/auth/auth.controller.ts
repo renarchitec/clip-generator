@@ -19,7 +19,7 @@ import {
 import { AuthService, GOOGLE_STATE_COOKIE } from './auth.service';
 import type { AuthUser } from './auth.types';
 import { CurrentUser } from './current-user.decorator';
-import { LoginDto, RegisterDto } from './dto/auth.dto';
+import { ChangePasswordDto, LoginDto, RegisterDto } from './dto/auth.dto';
 import { Public } from './public.decorator';
 
 @Controller('auth')
@@ -88,6 +88,16 @@ export class AuthController {
     @Res({ passthrough: true }) res: Response,
   ): Promise<void> {
     await this.auth.logout(extractToken(req), res);
+  }
+
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @Post('password')
+  changePassword(
+    @CurrentUser() user: AuthUser,
+    @Body() dto: ChangePasswordDto,
+    @Req() req: Request,
+  ): Promise<void> {
+    return this.auth.changePassword(user, dto, extractToken(req));
   }
 
   @Get('me')
