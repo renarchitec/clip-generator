@@ -23,11 +23,11 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 pub const HOOK_INTRO_DURATION_SEC: f64 = 0.9;
-const HOOK_ENTRANCE_SEC: f64 = 0.26;
+const HOOK_ENTRANCE_SEC: f64 = 0.45;
 const HOOK_EXIT_SEC: f64 = 0.26;
-/// Text-only motion: zoom starts at 88% size, slide travels 6% of the frame height.
+/// Text-only motion: zoom starts at 88% size, slide travels 25% of the frame width.
 const HOOK_ZOOM_TRAVEL: f64 = 0.12;
-const HOOK_SLIDE_TRAVEL: f64 = 0.06;
+const HOOK_SLIDE_TRAVEL: f64 = 0.25;
 const GOLD: [u8; 3] = [250, 204, 21];
 const WHITE: [u8; 3] = [255, 255, 255];
 const STROKE: [u8; 3] = [8, 12, 22];
@@ -1517,7 +1517,7 @@ pub async fn prepend_hook_intro(
 /// Intro video filter. `none`/`none` keeps the legacy full-frame zoompan on the
 /// flat poster. Any other pair holds the background (media, scrim, template
 /// artwork) still and animates only the text layer (input `[{text}:v]`): an
-/// eased entrance over the first 0.26s and an eased exit that ends on the last
+/// eased entrance over the first 0.45s and an eased exit that ends on the last
 /// intro frame. Keep the curves in sync with `apps/web/src/components/hook-motion.tsx`.
 pub(crate) fn intro_video_filter(
     w: u32,
@@ -1546,11 +1546,12 @@ pub(crate) fn intro_video_filter(
     let exit_start = (last - HOOK_EXIT_SEC).max(HOOK_ENTRANCE_SEC);
     let exit_len = (last - exit_start).max(1. / fps);
     // Progress away from rest. Fade: cubic ease-out in / ease-in out on opacity.
-    // Zoom and slide: smoothstep on scale/offset at full opacity; no overshoot.
+    // Entrance zoom/slide: quintic ease-out, slide also fades in from the left; exit: smoothstep.
     let enter_p = format!("(1-clip(T/{HOOK_ENTRANCE_SEC:.2},0,1))");
     let leave_p = format!("clip((T-{exit_start:.4})/{exit_len:.4},0,1)");
     let cubic = |p: &str| format!("pow({p},3)");
     let smooth = |p: &str| format!("({p}*{p}*(3-2*{p}))");
+    let quint = |p: &str| format!("pow({p},5)");
     let only = |want: HookMotionPreset, preset: HookMotionPreset, amount: String| {
         if preset == want {
             amount
@@ -1560,22 +1561,25 @@ pub(crate) fn intro_video_filter(
     };
     let (e, x) = (motion.entrance, motion.exit);
     let opacity = format!(
-        "(1-{}-{})",
+        "(1-{}-{}-{}-{})",
         only(HookMotionPreset::Fade, e, cubic(&enter_p)),
-        only(HookMotionPreset::Fade, x, cubic(&leave_p))
+        only(HookMotionPreset::Fade, x, cubic(&leave_p)),
+        only(HookMotionPreset::Slide, e, enter_p.clone()),
+        only(HookMotionPreset::Slide, x, leave_p.clone())
     );
     let scale = format!(
         "(1-{HOOK_ZOOM_TRAVEL}*({}+{}))",
-        only(HookMotionPreset::Zoom, e, smooth(&enter_p)),
+        only(HookMotionPreset::Zoom, e, quint(&enter_p)),
         only(HookMotionPreset::Zoom, x, smooth(&leave_p))
     );
-    let dy = format!(
-        "H*{HOOK_SLIDE_TRAVEL}*({}-{})",
-        only(HookMotionPreset::Slide, e, smooth(&enter_p)),
+    // Slide in from the left, leave to the right: sample the source offset the other way.
+    let dx = format!(
+        "W*{HOOK_SLIDE_TRAVEL}*({}-{})",
+        only(HookMotionPreset::Slide, e, quint(&enter_p)),
         only(HookMotionPreset::Slide, x, smooth(&leave_p))
     );
-    let sx = format!("W/2+(X-W/2)/{scale}");
-    let sy = format!("H/2+(Y-H/2)/{scale}-{dy}");
+    let sx = format!("W/2+(X-W/2)/{scale}+{dx}");
+    let sy = format!("H/2+(Y-H/2)/{scale}");
     let channel = |c: &str| format!("{c}({sx},{sy})*{opacity}");
     format!(
         "{bg},format=rgb24[ibg];{fg},premultiply=inplace=1,geq=r='{r}':g='{g}':b='{b}':a='{a}'[ifg];[ibg][ifg]overlay=format=auto:alpha=premultiplied,format=yuv420p,setpts=PTS-STARTPTS[iv]",
@@ -1695,13 +1699,12 @@ mod tests {
         assert!(background.contains("zoompan=z=1:x=0:y=0:d=27"));
         assert!(!background.contains("geq"));
         assert!(text.starts_with("[3:v]"));
-        let enter = "(1-clip(T/0.26,0,1))";
+        let enter = "(1-clip(T/0.45,0,1))";
         let leave = "clip((T-0.6067)/0.2600,0,1)";
-        // Slide and zoom lock opacity at 1; only fade touches alpha.
-        assert!(text.contains("*(1-0-0)"));
-        assert!(!text.contains("pow("));
+        // Slide fades in/out linearly with its travel; zoom keeps opacity at 1.
+        assert!(text.contains(&format!("*(1-0-0-{enter}-0)")));
         assert!(text.contains(&format!("(1-0.12*(0+({leave}*{leave}*(3-2*{leave}))))")));
-        assert!(text.contains(&format!("H*0.06*(({enter}*{enter}*(3-2*{enter}))-0)")));
+        assert!(text.contains(&format!("W*0.25*(pow({enter},5)-0)")));
         let fade = intro_video_filter(
             360,
             640,
@@ -1713,8 +1716,8 @@ mod tests {
             },
             Some(3),
         );
-        assert!(fade.contains(&format!("(1-pow({enter},3)-0)")));
-        assert!(fade.contains("(1-0.12*(0+0))") && fade.contains("H*0.06*(0-0)"));
+        assert!(fade.contains(&format!("(1-pow({enter},3)-0-0-0)")));
+        assert!(fade.contains("(1-0.12*(0+0))") && fade.contains("W*0.25*(0-0)"));
         assert!(filter.ends_with("format=yuv420p,setpts=PTS-STARTPTS[iv]"));
     }
     #[test]

@@ -268,7 +268,7 @@ export function HookThumbnailOverlay({ template="editorial", aspectRatio, text, 
               ...(motion && {
                 opacity: motion.opacity,
                 scale: String(motion.scale),
-                translate: `0 ${Math.round(motion.offsetY * effectiveHeight * 10) / 10}px`,
+                translate: `${Math.round(motion.offsetX * effectiveWidth * 10) / 10}px 0`,
                 willChange: "opacity, scale, translate",
               }),
               maxWidth: `${spec.maxTextWidthPct}%`,
