@@ -250,7 +250,17 @@ export function HookThumbnailOverlay({ template="editorial", aspectRatio, text, 
       {lines.length > 0 && (
         <div
           className="absolute inset-x-0 flex flex-col items-center text-center"
-          style={{ top: "50%", transform: "translateY(-50%)" }}
+          style={{
+          top: "50%",
+          transform: "translateY(-50%)",
+          // Rule and headline move together; individual properties stack on the centering transform.
+          ...(motion && {
+            opacity: motion.opacity,
+            scale: String(motion.scale),
+            translate: `${Math.round(motion.offsetX * effectiveWidth * 10) / 10}px 0`,
+            willChange: "opacity, scale, translate",
+          }),
+        }}
         >
           <div
             className="hook-rule rounded-full bg-[#FACC15]"
@@ -264,13 +274,6 @@ export function HookThumbnailOverlay({ template="editorial", aspectRatio, text, 
           <div
             className="hook-headline flex flex-col items-center"
             style={{
-              // Individual transform properties stack on top of template transforms (Tape Slam tilt).
-              ...(motion && {
-                opacity: motion.opacity,
-                scale: String(motion.scale),
-                translate: `${Math.round(motion.offsetX * effectiveWidth * 10) / 10}px 0`,
-                willChange: "opacity, scale, translate",
-              }),
               maxWidth: `${spec.maxTextWidthPct}%`,
               fontFamily: { editorial:HEADLINE_FONT_FAMILY,bold_box:"Anton",paper_cut:"Plus Jakarta Sans",neon_pulse:"Bebas Neue",breaking:"Oswald",comic_pop:"Bangers",gold_luxe:"Montserrat",tape_slam:"Anton",signal_glitch:"Bebas Neue" }[template],
               fontWeight: 800,
