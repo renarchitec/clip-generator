@@ -23,9 +23,10 @@ export function loadSource<T>(filename: string): T {
     },
   });
   const load = runInThisContext(`(function (exports, require) { ${outputText}\n})`, { filename });
-  load(exports, (id: string) => id.startsWith('.')
+  const loadDependency = (id: string) => id.startsWith('.')
     ? loadSource(require.resolve(`${id}.ts`))
-    : require(id));
+    : require(id);
+  load(exports, Object.assign(loadDependency, { resolve: require.resolve }));
   return exports as T;
 }
 

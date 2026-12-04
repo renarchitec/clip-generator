@@ -283,9 +283,14 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
   const [coverTimestampMs, setCoverTimestampMs] = useState<number | null>(() => hookCoverDefaultMs(clip))
   const coverPickerRef = useRef<PublishCoverPickerHandle>(null)
   const [submitError, setSubmitError] = useState("")
-  const [syncingClip, setSyncingClip] = useState(false)
+  const submitErrorRef = useRef<HTMLDivElement>(null)
+  const [syncProgress, setSyncProgress] = useState<number | null>(null)
   const [syncedLink, setSyncedLink] = useState<ClipRemoteLink>()
   const remoteClipId = desktop ? linkedRemoteClipId(syncedLink ?? clip) : clip.id
+
+  useEffect(() => {
+    if (submitError) submitErrorRef.current?.scrollIntoView({ block: "nearest" })
+  }, [submitError])
 
   const accounts = useQuery({ queryKey: ["social", "accounts"], queryFn: () => api<SocialAccount[]>("/social/accounts") })
   const publications = useQuery({
@@ -435,10 +440,10 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
       }
 
       async function syncClip() {
-        setSyncingClip(true)
+        setSyncProgress(0)
         const remoteApiBaseUrl = cachedPublishApiBase()
         try {
-          const imported = await importDesktopClipToRemote(clip)
+          const imported = await importDesktopClipToRemote(clip, { onProgress: setSyncProgress })
           setSyncedLink({ remoteClipId: imported.clipId, remoteApiBaseUrl })
           invalidateClipLists(client)
           if (cachedPublishApiBase() !== remoteApiBaseUrl) throw new Error("The web API address changed.")
@@ -446,7 +451,7 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
         } catch (error) {
           throw new PublishStepError("sync", error)
         } finally {
-          setSyncingClip(false)
+          setSyncProgress(null)
         }
       }
 
@@ -498,7 +503,12 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
       if (step === "sync" && (typed?.code === "clip_too_large" || typed?.status === 413)) setSubmitError(t.publishClipTooLarge)
       else if (desktop && typed?.status === 401) setSubmitError(publishSetupMessage("session"))
       else if (desktop && (typed?.status === 0 || typed?.status === 403) && typed.serverMessage) setSubmitError(typed.serverMessage)
-      else if (step === "sync") setSubmitError(t.publishSyncFailed)
+      else if (step === "sync") {
+        const detail = typed?.serverMessage?.trim() || (typed?.status
+          ? t.publishSyncHttpError.replace("{status}", String(typed.status))
+          : typed?.message?.trim())
+        setSubmitError(detail || t.publishSyncFailed)
+      }
       else if (step === "cover") setSubmitError(t.publishCoverUploadFailed)
       else setSubmitError(typed?.status === 409 ? t.publishConflict : typed?.status === 400 ? t.publishInvalid : t.publishFailedGeneric)
     },
@@ -709,6 +719,9 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
       : selectedTikTok.length && !selectedYouTube.length && !selectedInstagram.length && mode === "inbox"
         ? t.publishSubmitInbox
         : t.publishSubmit
+  const pendingLabel = syncProgress === null
+    ? t.publishSubmitting
+    : t.publishSyncingClip.replace("{percent}", String(syncProgress))
 
   return (
     <form noValidate onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -1294,9 +1307,9 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
           </section>
 
           {submitError && (
-            <Alert variant="destructive">
-              <CircleAlert />
-              <AlertDescription>{submitError}</AlertDescription>
+            <Alert ref={submitErrorRef} variant="destructive" className="*:data-[slot=alert-description]:text-destructive">
+              <CircleAlert aria-hidden="true" />
+              <AlertDescription className="wrap-anywhere">{submitError}</AlertDescription>
             </Alert>
           )}
 
@@ -1307,15 +1320,20 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
       </div>
 
       <div className="flex shrink-0 items-center justify-end gap-2 border-t border-border bg-card px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-6 sm:py-3">
-        <span role="status" className="sr-only">{publish.isPending ? (syncingClip ? t.publishSyncingClip : t.publishSubmitting) : ""}</span>
+        <span role="status" className="sr-only">{publish.isPending ? pendingLabel : ""}</span>
         <Button type="button" variant="ghost" className="min-h-11 px-4 sm:h-10 sm:min-h-10" onClick={onClose}>
           {t.cancelAction}
         </Button>
-        <Button type="submit" className="min-h-11 flex-1 px-4 sm:h-10 sm:min-h-10 sm:flex-none sm:min-w-36" disabled={publish.isPending || submitBlocked}>
+        <Button
+          type="submit"
+          className="min-h-11 min-w-0 flex-1 whitespace-normal px-4 disabled:aria-busy:opacity-100 sm:h-10 sm:min-h-10 sm:flex-none sm:min-w-36"
+          disabled={publish.isPending || submitBlocked}
+          aria-busy={publish.isPending}
+        >
           {publish.isPending ? (
             <>
-              <LoaderCircle aria-hidden="true" className="size-4 animate-spin" />
-              {syncingClip ? t.publishSyncingClip : t.publishSubmitting}
+              <LoaderCircle aria-hidden="true" className="size-4 motion-safe:animate-spin" />
+              {pendingLabel}
             </>
           ) : (
             <>

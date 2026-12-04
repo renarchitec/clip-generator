@@ -16,7 +16,7 @@ import {
 import { FileInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
 import { unlink } from 'node:fs/promises';
-import type { ClipEditorActiveRendersResponse, UserRole } from '@clipper/shared';
+import { CLIP_IMPORT_CHUNK_BYTES, type ClipEditorActiveRendersResponse, type UserRole } from '@clipper/shared';
 import { ClipEditorService } from './clip-editor.service';
 import { ClipEditorSourceService } from './clip-editor-source.service';
 import { CurrentUser } from '../auth/current-user.decorator';
@@ -76,6 +76,39 @@ export class ClipsController {
     } finally {
       if (file) await unlink(file.path).catch(() => undefined);
     }
+  }
+
+  @Post('import/init')
+  initImport(@Body() body: Record<string, unknown>, @CurrentUser() user: { id: string; role: UserRole }) {
+    this.demo.assertPublishOrSocialAllowed(user.role);
+    return this.clips.initImport(body, user.id);
+  }
+
+  @Post('import/:uploadId/chunks/:index')
+  @HttpCode(200)
+  @UseInterceptors(FileInterceptor('file', {
+    limits: { fileSize: CLIP_IMPORT_CHUNK_BYTES + 1, files: 1, fields: 0 },
+  }))
+  async uploadImportChunk(
+    @Param('uploadId') uploadId: string,
+    @Param('index') index: string,
+    @UploadedFile() file: UploadedMedia | undefined,
+    @CurrentUser() user: { id: string; role: UserRole },
+  ) {
+    try {
+      this.demo.assertPublishOrSocialAllowed(user.role);
+      if (!file) throw new BadRequestException('A chunk file is required.');
+      if (!/^\d+$/.test(index)) throw new BadRequestException('Invalid chunk index.');
+      return await this.clips.uploadImportChunk(uploadId, Number(index), file, user.id);
+    } finally {
+      if (file) await unlink(file.path).catch(() => undefined);
+    }
+  }
+
+  @Post('import/:uploadId/complete')
+  completeImport(@Param('uploadId') uploadId: string, @CurrentUser() user: { id: string; role: UserRole }) {
+    this.demo.assertPublishOrSocialAllowed(user.role);
+    return this.clips.completeImport(uploadId, user.id);
   }
 
   /** Klip milik pengguna yang sedang dirender editor. Harus di atas rute :id. */

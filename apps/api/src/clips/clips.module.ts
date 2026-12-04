@@ -1,7 +1,7 @@
 import { Module } from '@nestjs/common';
 import { BullModule } from '@nestjs/bullmq';
 import { MulterModule } from '@nestjs/platform-express';
-import { CLIP_IMPORT_MAX_BYTES } from '@clipper/shared';
+import { CLIP_IMPORT_SINGLE_MAX_BYTES } from '@clipper/shared';
 import { QueueEvents } from 'bullmq';
 import { AppConfig } from '../config/app-config.service';
 import { QueueModule } from '../queue/queue.module';
@@ -29,7 +29,7 @@ import { ClipsService } from './clips.service';
       inject: [AppConfig],
       useFactory: (config: AppConfig) => ({
         storage: diskUploadStorage(config.clipsDir),
-        limits: { fileSize: CLIP_IMPORT_MAX_BYTES + 1, files: 1, fields: 10 },
+        limits: { fileSize: CLIP_IMPORT_SINGLE_MAX_BYTES + 1, files: 1, fields: 10 },
       }),
     }),
   ],

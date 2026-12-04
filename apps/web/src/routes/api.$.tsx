@@ -7,7 +7,7 @@ async function proxy({ request }: { request: Request }) {
   // Hop-by-hop headers must not be forwarded; undici rejects transfer-encoding outright.
   for (const name of ["host", "connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-connection", "content-length"]) headers.delete(name)
   // Stream large desktop imports through to Multer's disk storage.
-  const bufferMultipart = incoming.pathname.replace(/\/$/, "") !== "/api/clips/import" &&
+  const bufferMultipart = !/^\/api\/clips\/import(?:\/|$)/.test(incoming.pathname) &&
     (request.headers.get("content-type") ?? "").toLowerCase().startsWith("multipart/form-data")
   const noBody = ["GET", "HEAD"].includes(request.method)
   const body = noBody

@@ -1,4 +1,7 @@
-import { CLIP_IMPORT_MAX_BYTES, type ClipImportResponse, type ClipRemoteLink } from "@clipper/shared"
+import {
+  CLIP_IMPORT_CHUNK_BYTES, CLIP_IMPORT_MAX_BYTES,
+  type ClipImportChunkResponse, type ClipImportInitResponse, type ClipImportResponse, type ClipRemoteLink,
+} from "@clipper/shared"
 import { apiUrl, cachedPublishApiBase, isDesktopBuild, normalizePublishApiBase, publishApiUrl, publishAuthHeaders, publishSetupMessage } from "@/lib/desktop"
 import {
   MEDIA_UPLOAD_MAX_BYTES,
@@ -368,12 +371,13 @@ export function saveClipRemoteLink(localClipId: string, link: ClipRemoteLink) {
 
 export async function importDesktopClipToRemote(
   clip: Pick<RecentClip, "id" | "title" | "caption" | "hashtags" | "platformCaptions"> & { job?: { aspectRatio?: AspectRatio } },
+  { onProgress }: { onProgress?: (percent: number) => void } = {},
 ): Promise<ClipImportResponse> {
-  const target = requestTarget("/clips/import")
+  const target = requestTarget("/clips/import/init")
   const remoteApiBaseUrl = cachedPublishApiBase()
   const local = await fetch(apiUrl(`/clips/${encodeURIComponent(clip.id)}/stream`))
-  if (!local.ok) throw new Error("Couldn’t read the local clip.")
-  const tooLarge = () => Object.assign(new Error("The video exceeds 95 MiB."), { status: 413, code: "clip_too_large" })
+  if (!local.ok) await readApiResponse(local)
+  const tooLarge = () => Object.assign(new Error("The video exceeds 250 MiB."), { status: 413, code: "clip_too_large" })
   if (Number(local.headers.get("content-length")) > CLIP_IMPORT_MAX_BYTES) {
     void local.body?.cancel().catch(() => undefined)
     throw tooLarge()
@@ -382,19 +386,52 @@ export async function importDesktopClipToRemote(
   if (blob.size > CLIP_IMPORT_MAX_BYTES) throw tooLarge()
   if (blob.size === 0) throw new Error("The local clip is empty.")
 
-  const body = new FormData()
-  body.append("file", blob, "clip.mp4")
-  body.append("title", clip.title)
-  body.append("aspectRatio", clip.job?.aspectRatio ?? "9:16")
-  if (clip.caption) body.append("caption", clip.caption)
-  if (clip.hashtags) body.append("hashtags", JSON.stringify(clip.hashtags))
-  if (clip.platformCaptions) body.append("platformCaptions", JSON.stringify(clip.platformCaptions))
+  const chunkCount = Math.ceil(blob.size / CLIP_IMPORT_CHUNK_BYTES)
   const response = await fetch(target.url, {
-    method: "POST", body, headers: target.headers, credentials: "same-origin",
+    method: "POST",
+    headers: { ...target.headers, "content-type": "application/json" },
+    credentials: "same-origin",
+    body: JSON.stringify({
+      totalSize: blob.size,
+      chunkCount,
+      title: clip.title,
+      aspectRatio: clip.job?.aspectRatio ?? "9:16",
+      caption: clip.caption,
+      hashtags: clip.hashtags,
+      platformCaptions: clip.platformCaptions,
+    }),
   })
-  const imported = await readApiResponse<ClipImportResponse>(response)
+  const { uploadId, chunkSize } = await readApiResponse<ClipImportInitResponse>(response)
+  if (chunkSize !== CLIP_IMPORT_CHUNK_BYTES || !uploadId) throw new Error("The web API returned an invalid upload session.")
+  const sessionUrl = `${target.url.slice(0, -"/init".length)}/${encodeURIComponent(uploadId)}`
+  for (let index = 0; index < chunkCount; index++) {
+    const body = new FormData()
+    body.append("file", blob.slice(index * chunkSize, (index + 1) * chunkSize), "chunk.part")
+    await uploadDesktopClipChunk(`${sessionUrl}/chunks/${index}`, target.headers, body)
+    onProgress?.(Math.round(((index + 1) / chunkCount) * 95))
+  }
+  const complete = await fetch(`${sessionUrl}/complete`, {
+    method: "POST", headers: target.headers, credentials: "same-origin",
+  })
+  const imported = await readApiResponse<ClipImportResponse>(complete)
+  onProgress?.(100)
   await saveClipRemoteLink(clip.id, { remoteClipId: imported.clipId, remoteApiBaseUrl }).catch(() => undefined)
   return imported
+}
+
+async function uploadDesktopClipChunk(url: string, headers: Record<string, string>, body: FormData) {
+  const backoffMs = [500, 1500]
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const response = await fetch(url, { method: "POST", body, headers, credentials: "same-origin" })
+      return await readApiResponse<ClipImportChunkResponse>(response)
+    } catch (error) {
+      const status = (error as Partial<ApiError> | null)?.status
+      const retryable = error instanceof TypeError || status === 408 || status === 429 || (status !== undefined && status >= 500)
+      if (!retryable || attempt >= backoffMs.length) throw error
+      await new Promise((resolve) => setTimeout(resolve, backoffMs[attempt]))
+    }
+  }
 }
 
 export function trackUserEvent(

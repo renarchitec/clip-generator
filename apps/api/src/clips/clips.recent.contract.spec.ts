@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import test from 'node:test';
-import { mkdtemp, readFile, readdir, rm, stat, truncate, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat, truncate, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BadRequestException, ForbiddenException, PayloadTooLargeException } from '@nestjs/common';
-import { CLIP_IMPORT_MAX_BYTES } from '@clipper/shared';
+import { BadRequestException, ForbiddenException, Module, PayloadTooLargeException } from '@nestjs/common';
+import { NestFactory, Reflector } from '@nestjs/core';
+import { MulterModule } from '@nestjs/platform-express';
+import { CLIP_IMPORT_CHUNK_BYTES, CLIP_IMPORT_MAX_BYTES, CLIP_IMPORT_SINGLE_MAX_BYTES } from '@clipper/shared';
 import { loadSource } from '../testing/load-source.ts';
 
 const root = join(process.cwd(), '../..');
@@ -31,7 +33,7 @@ test('desktop import rejects invalid uploads and demo users and removes temporar
   await assert.rejects(stat(path), { code: 'ENOENT' });
 
   await writeFile(path, '');
-  await truncate(path, CLIP_IMPORT_MAX_BYTES + 1);
+  await truncate(path, CLIP_IMPORT_SINGLE_MAX_BYTES + 1);
   await assert.rejects(controller.importClip(file, {}, user), PayloadTooLargeException);
   await assert.rejects(stat(path), { code: 'ENOENT' });
 
@@ -96,6 +98,133 @@ test('desktop import probes duration, reuses the aspect ratio job and rolls back
   await writeFile(path, video);
   await assert.rejects(service.importClip(file, metadata, 'owner'), /Database failure/);
   assert.deepEqual((await readdir(join(dir, 'imports/owner'))).sort(), [`${first.clipId}.mp4`, `${second.clipId}.mp4`].sort());
+});
+
+test('chunked desktop import over HTTP authenticates, replaces retried parts, and cleans up sessions', async (t) => {
+  for (const tool of ['ffmpeg', 'ffprobe']) {
+    try { execFileSync(tool, ['-version'], { stdio: 'ignore' }); } catch { t.skip(`${tool} missing`); return; }
+  }
+  const dir = await mkdtemp(join(tmpdir(), 'clip-chunks-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const source = join(dir, 'source.mp4');
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=size=64x64:rate=15:duration=1', '-c:v', 'mpeg4', source]);
+  const padding = Buffer.alloc(CLIP_IMPORT_CHUNK_BYTES);
+  padding.writeUInt32BE(padding.length);
+  padding.write('free', 4);
+  const video = Buffer.concat([await readFile(source), padding]);
+
+  const { AuthGuard } = loadSource<typeof import('../auth/auth.guard')>(resolve('../auth/auth.guard.ts'));
+  const { hashToken } = loadSource<typeof import('../auth/crypto')>(resolve('../auth/crypto.ts'));
+  const { diskUploadStorage } = loadSource<typeof import('../media/media.module')>(resolve('../media/media.module.ts'));
+  const owners = ['owner', 'other', 'demo'];
+  const clips: { title: string; hashtags: string[]; filePath: string }[] = [];
+  const tx = {
+    $queryRaw: async () => [],
+    job: { findFirst: async () => null, create: async () => ({ id: 'desktop-job' }) },
+    clip: { create: async ({ data }: { data: typeof clips[number] }) => { clips.push(data); } },
+  };
+  const prisma = {
+    $transaction: (operation: (input: typeof tx) => unknown) => operation(tx),
+    session: { findUnique: async ({ where }: { where: { tokenHash: string } }) => {
+      const id = owners.find((owner) => hashToken(owner) === where.tokenHash);
+      return id && { expiresAt: new Date(Date.now() + 60_000), user: { id, role: id === 'demo' ? 'demo' : 'member' } };
+    } },
+  };
+  const [, captions, editor, editorSource] = Reflect.getMetadata('design:paramtypes', ClipsController);
+  class ImportSmokeModule {}
+  Module({
+    imports: [MulterModule.register({
+      storage: diskUploadStorage(dir), limits: { fileSize: CLIP_IMPORT_SINGLE_MAX_BYTES + 1, files: 1, fields: 10 },
+    })],
+    controllers: [ClipsController],
+    providers: [
+      { provide: ClipsService, useValue: new ClipsService(prisma as never, { clipsDir: dir } as never) },
+      { provide: captions, useValue: {} },
+      { provide: editor, useValue: {} },
+      { provide: editorSource, useValue: {} },
+      { provide: DemoService, useValue: { assertPublishOrSocialAllowed: DemoService.prototype.assertPublishOrSocialAllowed } },
+    ],
+  })(ImportSmokeModule);
+  const server = await NestFactory.create(ImportSmokeModule, { logger: false, abortOnError: false });
+  t.after(async () => {
+    server.getHttpServer().closeAllConnections();
+    await server.close();
+  });
+  server.setGlobalPrefix('api');
+  server.useGlobalGuards(new AuthGuard(new Reflector(), prisma as never));
+  await server.listen(0, '127.0.0.1');
+  const base = `${await server.getUrl()}/api/clips/import`;
+
+  const post = (path: string, user: string, body?: FormData | object) => fetch(base + path, {
+    method: 'POST',
+    headers: {
+      ...(user && { authorization: `Bearer ${user}` }),
+      ...(body && !(body instanceof FormData) && { 'content-type': 'application/json' }),
+    },
+    body: body instanceof FormData ? body : body && JSON.stringify(body),
+  });
+  const metadata = { totalSize: video.length, chunkCount: 2, title: '  Clip\u0000 title ', hashtags: ['#goal', 'goal'] };
+  const init = async () => {
+    const response = await post('/init', 'owner', metadata);
+    assert.equal(response.status, 201, await response.clone().text());
+    const { uploadId, chunkSize } = await response.json();
+    assert.equal(chunkSize, CLIP_IMPORT_CHUNK_BYTES);
+    return uploadId as string;
+  };
+  const upload = (id: string, index: string | number, bytes: Buffer, owner = 'owner') => {
+    const data = new FormData();
+    data.append('file', new Blob([new Uint8Array(bytes)]), 'chunk.part');
+    return post(`/${id}/chunks/${index}`, owner, data);
+  };
+  const sessionDir = (id: string) => join(dir, '.tmp-uploads/chunks/owner', id);
+  assert.equal((await post('/init', '', metadata)).status, 401);
+  assert.equal((await post('/init', 'demo', metadata)).status, 403);
+  assert.equal((await post('/init', 'owner', { ...metadata, chunkCount: 3 })).status, 400);
+  assert.equal((await post('/init', 'owner', { ...metadata, totalSize: CLIP_IMPORT_MAX_BYTES + 1 })).status, 413);
+
+  const expired = await init();
+  const old = new Date(Date.now() - 61 * 60 * 1000);
+  await utimes(join(sessionDir(expired), 'meta.json'), old, old);
+  const id = await init();
+  await assert.rejects(stat(sessionDir(expired)), { code: 'ENOENT' });
+  assert.equal((await stat(sessionDir(id))).mode & 0o777, 0o700);
+  assert.equal((await post(`/${id}/complete`, 'other')).status, 404);
+  assert.equal((await post('/%2e%2e%2fowner/complete', 'owner')).status, 400);
+  const tail = video.subarray(CLIP_IMPORT_CHUNK_BYTES);
+  assert.equal((await upload(id, 1, tail, 'other')).status, 404);
+  assert.equal((await upload(id, 1, tail, 'demo')).status, 403);
+  assert.equal((await post(`/${id}/complete`, 'demo')).status, 403);
+  assert.equal((await upload(id, '1e0', tail)).status, 400);
+  assert.equal((await upload(id, 0, tail)).status, 400);
+  const oversized = await upload(id, 0, Buffer.alloc(CLIP_IMPORT_CHUNK_BYTES + 2));
+  assert.equal(oversized.status, 413, await oversized.text());
+
+  const first = video.subarray(0, CLIP_IMPORT_CHUNK_BYTES);
+  const uploaded = await upload(id, 0, Buffer.alloc(first.length));
+  assert.equal(uploaded.status, 200, await uploaded.clone().text());
+  assert.deepEqual(await uploaded.json(), { uploadId: id, index: 0, receivedBytes: first.length });
+  assert.equal((await upload(id, 0, first)).status, 200);
+  assert.equal((await upload(id, 1, tail)).status, 200);
+  const completions = await Promise.all([post(`/${id}/complete`, 'owner'), post(`/${id}/complete`, 'owner')]);
+  const [completed, duplicate] = completions.sort((a, b) => a.status - b.status);
+  assert.equal(completed.status, 201, await completed.clone().text());
+  assert.ok([404, 409].includes(duplicate.status));
+  const { clipId, ...result } = await completed.json();
+  assert.deepEqual(result, { jobId: 'desktop-job', durationSec: 1 });
+  const [clip] = clips;
+  assert.equal(clip.title, 'Clip title');
+  assert.deepEqual(clip.hashtags, ['goal']);
+  assert.equal(clip.filePath, `imports/owner/${clipId}.mp4`);
+  assert.equal(clips.length, 1);
+  assert.deepEqual(await readFile(join(dir, clip.filePath)), video);
+  await assert.rejects(stat(sessionDir(id)), { code: 'ENOENT' });
+  assert.equal((await post(`/${id}/complete`, 'owner')).status, 404);
+
+  const incomplete = await init();
+  assert.equal((await upload(incomplete, 1, tail)).status, 200);
+  assert.equal((await post(`/${incomplete}/complete`, 'owner')).status, 400);
+  await assert.rejects(stat(sessionDir(incomplete)), { code: 'ENOENT' });
+  assert.deepEqual(await readdir(join(dir, '.tmp-uploads')), ['chunks']);
 });
 
 test('ClipsService.recent: scoped ke user + job done, urut terbaru, limit 1..24', async () => {
