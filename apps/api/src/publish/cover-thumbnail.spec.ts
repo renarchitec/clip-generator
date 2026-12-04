@@ -12,6 +12,8 @@ import { runInThisContext } from 'node:vm';
 import ts from 'typescript';
 import * as clipPath from '../clips/clip-path.ts';
 import * as publicMedia from '../clips/public-media.ts';
+import * as mediaHelpers from '../media/media-helpers.ts';
+import * as outroHelpers from '../outros/outro-helpers.ts';
 import * as clipSocial from '../queue/clip-social.ts';
 import * as queueConstants from '../queue/queue.constants.ts';
 import * as instagramHelpers from './instagram-helpers.ts';
@@ -60,6 +62,8 @@ const { ClipsService } = load<typeof import('../clips/clips.service')>('../clips
   './clip-path': clipPath,
   './clip-publications': {},
   '../publish/publish-helpers': helpers,
+  '../media/media-helpers': mediaHelpers,
+  '../outros/outro-helpers': outroHelpers,
   '../queue/clip-social': clipSocial,
 });
 const { PublishProcessor } = load<typeof import('./publish.processor')>('publish.processor', {

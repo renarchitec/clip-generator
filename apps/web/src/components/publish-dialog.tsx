@@ -1,5 +1,6 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
+import type { ClipRemoteLink } from "@clipper/shared"
 import {
   Ban,
   CalendarClock,
@@ -46,11 +47,16 @@ import { InstagramMark, TikTokMark, YouTubeMark, type SocialAccount, type Social
 import {
   api,
   CAPTION_LANGUAGES,
+  importDesktopClipToRemote,
   isActivePublication,
   isCaptionLanguage,
   isScheduledPublication,
   isUploadingPublication,
+  linkedRemoteClipId,
+  saveClipRemoteLink,
   uploadClipCover,
+  type ApiError,
+  type AspectRatio,
   type CaptionLanguage,
   type ClipPublicationSummary,
   type PlatformCaptions,
@@ -59,6 +65,7 @@ import {
   type PublicationStatus,
   type TikTokCreatorInfo,
 } from "@/lib/api"
+import { cachedPublishApiBase, isDesktopBuild, publishSetupMessage } from "@/lib/desktop"
 import { formatScheduledDateTime, relativeAge, toDatetimeLocalValue } from "@/lib/format"
 import { formatCompactCount, formatExactCount, summarizeClipViews } from "@/lib/format-views"
 import { useLanguage, useT } from "@/lib/i18n"
@@ -89,7 +96,7 @@ export function metricsErrorMessage(code: string | null | undefined, t: ReturnTy
   return t.metricsErrors[code as keyof typeof t.metricsErrors] ?? t.metricsErrorUnknown
 }
 
-export type PublishableClip = {
+export type PublishableClip = Partial<ClipRemoteLink> & {
   id: string
   title: string
   caption?: string | null
@@ -100,6 +107,7 @@ export type PublishableClip = {
   hookText?: string | null
   hookBanner?: boolean
   hookMotion?: HookMotionPair
+  job?: { aspectRatio?: AspectRatio }
 }
 
 const TITLE_MAX = 100
@@ -113,6 +121,29 @@ const PLATFORM_ORDER: readonly SocialPlatform[] = ["youtube", "tiktok", "instagr
 const TIKTOK_PRIVACY = ["PUBLIC_TO_EVERYONE", "MUTUAL_FOLLOW_FRIENDS", "FOLLOWER_OF_CREATOR", "SELF_ONLY"]
 
 export const publicationsKey = (clipId: string) => ["clips", clipId, "publications"] as const
+
+const emptyRemoteLink: ClipRemoteLink = { remoteClipId: null, remoteApiBaseUrl: null }
+
+function invalidateClipLists(client: QueryClient) {
+  void client.invalidateQueries({ queryKey: ["jobs"] })
+  void client.invalidateQueries({ queryKey: ["job"] })
+  void client.invalidateQueries({ queryKey: ["clips"], predicate: (query) => query.queryKey[2] !== "publications" })
+}
+
+export async function clearDesktopClipRemoteLink(client: QueryClient, localClipId: string) {
+  await saveClipRemoteLink(localClipId, emptyRemoteLink).catch(() => undefined)
+  invalidateClipLists(client)
+}
+
+class PublishStepError extends Error {
+  constructor(readonly step: "cover" | "sync", readonly cause: unknown) {
+    super(cause instanceof Error ? cause.message : undefined)
+  }
+}
+
+function publishApiError(error: unknown) {
+  return (error instanceof PublishStepError ? error.cause : error) as Partial<ApiError> | undefined
+}
 
 type CaptionResponse = {
   caption: string
@@ -216,6 +247,7 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
   const { language } = useLanguage()
   const locale = language === "id" ? "id-ID" : "en-US"
   const client = useQueryClient()
+  const desktop = isDesktopBuild()
 
   const fallbackCaption = defaultCaption(clip)
   const [view, setView] = useState<"form" | "progress">("form")
@@ -251,11 +283,24 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
   const [coverTimestampMs, setCoverTimestampMs] = useState<number | null>(() => hookCoverDefaultMs(clip))
   const coverPickerRef = useRef<PublishCoverPickerHandle>(null)
   const [submitError, setSubmitError] = useState("")
+  const [syncingClip, setSyncingClip] = useState(false)
+  const [syncedLink, setSyncedLink] = useState<ClipRemoteLink>()
+  const remoteClipId = desktop ? linkedRemoteClipId(syncedLink ?? clip) : clip.id
 
   const accounts = useQuery({ queryKey: ["social", "accounts"], queryFn: () => api<SocialAccount[]>("/social/accounts") })
   const publications = useQuery({
-    queryKey: publicationsKey(clip.id),
-    queryFn: () => api<PublicationResponse[]>(`/clips/${clip.id}/publications`),
+    queryKey: publicationsKey(remoteClipId ?? ""),
+    enabled: Boolean(remoteClipId),
+    queryFn: async ({ signal }) => {
+      try {
+        return await api<PublicationResponse[]>(`/clips/${remoteClipId}/publications`, { signal })
+      } catch (error) {
+        if (!desktop || signal.aborted || (error as ApiError).status !== 404) throw error
+        setSyncedLink(emptyRemoteLink)
+        await clearDesktopClipRemoteLink(client, clip.id)
+        return []
+      }
+    },
     refetchInterval: (query) => (query.state.data?.some((item) => isUploadingPublication(item.status)) ? 3000 : false),
   })
   const wasUploading = useRef(false)
@@ -342,81 +387,120 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
     mutationFn: async () => {
       const hasYoutube = selectedYouTube.length > 0
       const includeCover = coverTimestampMs !== null && hasCoverSupportingTarget
-      let uploadedCoverId: string | undefined
+      let jpegBlob: Blob | undefined
 
       if (includeCover && hasYoutube) {
         try {
           if (!coverPickerRef.current) throw new Error("Cover picker unavailable")
-          const jpegBlob = await coverPickerRef.current.captureJpeg()
-          const uploaded = await uploadClipCover(clip.id, jpegBlob)
-          uploadedCoverId = uploaded.coverId
-        } catch (err) {
-          const coverError = new Error(err instanceof Error ? err.message : "Cover upload failed") as Error & { isCoverError?: boolean }
-          coverError.isCoverError = true
-          throw coverError
+          jpegBlob = await coverPickerRef.current.captureJpeg()
+        } catch (error) {
+          throw new PublishStepError("cover", error)
         }
       }
 
-      return api<PublicationResponse[]>(`/clips/${clip.id}/publish`, {
-        method: "POST",
-        body: JSON.stringify({
-          ...(scheduledIso ? { scheduledAt: scheduledIso } : {}),
-          ...(includeCover ? { coverTimestampMs } : {}),
-          ...(uploadedCoverId ? { coverId: uploadedCoverId } : {}),
-          targets: selectedIds.map((accountId) => {
-            const account = available.find((item) => item.id === accountId)!
-            if (account.platform === "instagram") {
-              return { accountId, title: "", caption: platformCopy.instagram.trim() }
+      const payload = {
+        ...(scheduledIso ? { scheduledAt: scheduledIso } : {}),
+        ...(includeCover ? { coverTimestampMs } : {}),
+        targets: selectedIds.map((accountId) => {
+          const account = available.find((item) => item.id === accountId)!
+          if (account.platform === "instagram") {
+            return { accountId, title: "", caption: platformCopy.instagram.trim() }
+          }
+          if (account.platform === "youtube") {
+            return {
+              accountId,
+              title: youtubeTitle.trim(),
+              caption: platformCopy.youtube.trim(),
+              privacy,
+              madeForKids,
             }
-            if (account.platform === "youtube") {
-              return {
+          }
+          return mode === "inbox"
+            ? { accountId, mode: "inbox", title: "", caption: platformCopy.tiktok.trim() }
+            : {
                 accountId,
-                title: youtubeTitle.trim(),
-                caption: platformCopy.youtube.trim(),
-                privacy,
-                madeForKids,
+                mode: "direct",
+                title: "",
+                caption: platformCopy.tiktok.trim(),
+                tiktok: {
+                  privacyLevel,
+                  disableComment: !allowComment,
+                  disableDuet: !allowDuet,
+                  disableStitch: !allowStitch,
+                  brandContent,
+                  brandOrganic,
+                },
               }
-            }
-            return mode === "inbox"
-              ? { accountId, mode: "inbox", title: "", caption: platformCopy.tiktok.trim() }
-              : {
-                  accountId,
-                  mode: "direct",
-                  title: "",
-                  caption: platformCopy.tiktok.trim(),
-                  tiktok: {
-                    privacyLevel,
-                    disableComment: !allowComment,
-                    disableDuet: !allowDuet,
-                    disableStitch: !allowStitch,
-                    brandContent,
-                    brandOrganic,
-                  },
-                }
-          }),
         }),
-      })
+      }
+
+      async function syncClip() {
+        setSyncingClip(true)
+        const remoteApiBaseUrl = cachedPublishApiBase()
+        try {
+          const imported = await importDesktopClipToRemote(clip)
+          setSyncedLink({ remoteClipId: imported.clipId, remoteApiBaseUrl })
+          invalidateClipLists(client)
+          if (cachedPublishApiBase() !== remoteApiBaseUrl) throw new Error("The web API address changed.")
+          return imported.clipId
+        } catch (error) {
+          throw new PublishStepError("sync", error)
+        } finally {
+          setSyncingClip(false)
+        }
+      }
+
+      async function uploadAndPublish(targetId: string) {
+        let coverId: string | undefined
+        if (jpegBlob) {
+          try {
+            coverId = (await uploadClipCover(targetId, jpegBlob)).coverId
+          } catch (error) {
+            throw new PublishStepError("cover", error)
+          }
+        }
+        const created = await api<PublicationResponse[]>(`/clips/${targetId}/publish`, {
+          method: "POST",
+          body: JSON.stringify({ ...payload, ...(coverId ? { coverId } : {}) }),
+        })
+        return { targetId, created }
+      }
+
+      const targetId = remoteClipId ?? await syncClip()
+      try {
+        return await uploadAndPublish(targetId)
+      } catch (error) {
+        if (!desktop || !remoteClipId || publishApiError(error)?.status !== 404) throw error
+        await client.cancelQueries({ queryKey: publicationsKey(targetId) })
+        setSyncedLink(emptyRemoteLink)
+        await clearDesktopClipRemoteLink(client, clip.id)
+        return uploadAndPublish(await syncClip())
+      }
     },
-    onSuccess: (created) => {
+    onSuccess: async ({ targetId, created }) => {
+      const key = publicationsKey(targetId)
+      await client.cancelQueries({ queryKey: key })
       setSubmitError("")
       setSubmittedIds(created.map((item) => item.id))
-      client.setQueryData<PublicationResponse[]>(publicationsKey(clip.id), (previous = []) => [
+      client.setQueryData<PublicationResponse[]>(key, (previous = []) => [
         ...created,
         ...previous.filter((item) => !created.some((next) => next.id === item.id)),
       ])
-      void client.invalidateQueries({ queryKey: publicationsKey(clip.id) })
+      void client.invalidateQueries({ queryKey: key })
       void client.invalidateQueries({ queryKey: ["clips", "recent"] })
       void client.invalidateQueries({ queryKey: ["jobs"] })
       setView("progress")
       toast.success(publishTiming === "schedule" ? t.publishScheduledToast : t.publishStarted)
     },
     onError: (error) => {
-      const typed = error as Error & { status?: number; isCoverError?: boolean }
-      if (typed.isCoverError) {
-        setSubmitError(t.publishCoverUploadFailed)
-        return
-      }
-      setSubmitError(typed.status === 409 ? t.publishConflict : typed.status === 400 ? t.publishInvalid : t.publishFailedGeneric)
+      const typed = publishApiError(error)
+      const step = error instanceof PublishStepError ? error.step : null
+      if (step === "sync" && (typed?.code === "clip_too_large" || typed?.status === 413)) setSubmitError(t.publishClipTooLarge)
+      else if (desktop && typed?.status === 401) setSubmitError(publishSetupMessage("session"))
+      else if (desktop && (typed?.status === 0 || typed?.status === 403) && typed.serverMessage) setSubmitError(typed.serverMessage)
+      else if (step === "sync") setSubmitError(t.publishSyncFailed)
+      else if (step === "cover") setSubmitError(t.publishCoverUploadFailed)
+      else setSubmitError(typed?.status === 409 ? t.publishConflict : typed?.status === 400 ? t.publishInvalid : t.publishFailedGeneric)
     },
   })
 
@@ -520,9 +604,9 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
             {t.publishGoToSettings}
           </Link>
         </Button>
-        {history.length > 0 && (
+        {remoteClipId && history.length > 0 && (
           <div className="mt-8 text-left">
-            <PublicationList title={t.publishHistory} items={history} clipId={clip.id} />
+            <PublicationList title={t.publishHistory} items={history} clipId={remoteClipId} />
           </div>
         )}
       </div>
@@ -533,9 +617,9 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
     return (
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
         <div className="min-h-0 flex-1 space-y-6 overflow-y-auto overscroll-contain px-4 py-5 sm:px-6">
-          <PublicationList title={t.publishProgress} items={current} clipId={clip.id} live />
-          {publications.isError && <p className="text-sm text-destructive">{t.publishLoadError}</p>}
-          {history.length > 0 && <PublicationList title={t.publishHistory} items={history} clipId={clip.id} />}
+          {remoteClipId && <PublicationList title={t.publishProgress} items={current} clipId={remoteClipId} live />}
+          {(!remoteClipId || publications.isError) && <p role="alert" className="text-sm text-destructive">{t.publishLoadError}</p>}
+          {remoteClipId && history.length > 0 && <PublicationList title={t.publishHistory} items={history} clipId={remoteClipId} />}
         </div>
         <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-border bg-card px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-6 sm:py-3">
           <Button
@@ -588,6 +672,7 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
 
   function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (publish.isPending) return
     if (!selectedIds.length) {
       setAccountError(t.publishChooseAccount)
       return
@@ -1215,11 +1300,14 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
             </Alert>
           )}
 
-          {history.length > 0 && <PublicationList title={t.publishHistory} items={history} clipId={clip.id} />}
+          {remoteClipId && publications.isLoading && <p role="status" className="text-sm text-muted-foreground">{t.loading}</p>}
+          {remoteClipId && publications.isError && <p role="alert" className="text-sm text-destructive">{t.publishLoadError}</p>}
+          {remoteClipId && history.length > 0 && <PublicationList title={t.publishHistory} items={history} clipId={remoteClipId} />}
         </FieldGroup>
       </div>
 
       <div className="flex shrink-0 items-center justify-end gap-2 border-t border-border bg-card px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-6 sm:py-3">
+        <span role="status" className="sr-only">{publish.isPending ? (syncingClip ? t.publishSyncingClip : t.publishSubmitting) : ""}</span>
         <Button type="button" variant="ghost" className="min-h-11 px-4 sm:h-10 sm:min-h-10" onClick={onClose}>
           {t.cancelAction}
         </Button>
@@ -1227,7 +1315,7 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
           {publish.isPending ? (
             <>
               <LoaderCircle aria-hidden="true" className="size-4 animate-spin" />
-              {t.publishSubmitting}
+              {syncingClip ? t.publishSyncingClip : t.publishSubmitting}
             </>
           ) : (
             <>

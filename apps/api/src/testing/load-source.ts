@@ -15,6 +15,8 @@ export function loadSource<T>(filename: string): T {
   const { outputText } = ts.transpileModule(readFileSync(filename, 'utf8'), {
     compilerOptions: {
       module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2023,
+      strict: true,
       esModuleInterop: true,
       experimentalDecorators: true,
       emitDecoratorMetadata: true,

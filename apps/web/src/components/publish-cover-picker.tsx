@@ -258,6 +258,7 @@ export function PublishCoverPicker({
             <div className="relative mx-auto aspect-[9/16] w-[92px] shrink-0 overflow-hidden rounded-lg border border-border bg-black shadow-xs sm:mx-0 sm:w-[88px]">
               <video
                 ref={videoRef}
+                crossOrigin="anonymous"
                 src={apiUrl(`/clips/${encodeURIComponent(clipId)}/stream`)}
                 preload="metadata"
                 muted

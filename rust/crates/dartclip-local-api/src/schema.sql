@@ -57,6 +57,8 @@ CREATE TABLE IF NOT EXISTS clips (
   hook_text TEXT,
   created_at TEXT NOT NULL,
   downloaded_at TEXT,
+  remote_clip_id TEXT,
+  remote_api_base_url TEXT,
   UNIQUE(job_id, file_path)
 );
 CREATE TABLE IF NOT EXISTS media_assets (

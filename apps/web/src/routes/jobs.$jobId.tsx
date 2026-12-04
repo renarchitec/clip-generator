@@ -80,7 +80,7 @@ function JobDetail() {
   const { jobId } = Route.useParams()
   const { user } = Route.useRouteContext() as { user: User }
   const t = useT()
-  const { publishEnabled } = useRuntime()
+  const { publishEnabled, isDesktop } = useRuntime()
   const client = useQueryClient()
   const navigate = useNavigate()
   const queryKey = useMemo(() => ["jobs", jobId], [jobId])
@@ -538,7 +538,7 @@ function JobDetail() {
                     <>
                       <div className="mb-1 flex flex-wrap items-center justify-between gap-3">
                         <p className="font-medium">{activeClips.length} {t.clipsReady}</p>
-                        {publishEnabled && <Button type="button" variant="outline" size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={openBatchSchedule}>
+                        {publishEnabled && !isDesktop && <Button type="button" variant="outline" size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={openBatchSchedule}>
                           {isDemo ? <Lock aria-hidden="true" className="size-3.5" /> : <CalendarClock aria-hidden="true" className="size-3.5" />}
                           {t.scheduleBatch}
                         </Button>}
@@ -559,7 +559,7 @@ function JobDetail() {
                       <p className="mt-1 text-sm text-muted-foreground" aria-live="polite">{t.complete}</p>
                     </div>
                     <div className="flex flex-wrap items-center gap-3">
-                      {publishEnabled && <Button type="button" variant="outline" size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={openBatchSchedule}>
+                      {publishEnabled && !isDesktop && <Button type="button" variant="outline" size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={openBatchSchedule}>
                         {isDemo ? <Lock aria-hidden="true" className="size-3.5" /> : <CalendarClock aria-hidden="true" className="size-3.5" />}
                         {t.scheduleBatch}
                       </Button>}
@@ -584,7 +584,7 @@ function JobDetail() {
           </section>
         </div>
       ) : null}
-      {publishEnabled && snapshot && activeClips.length > 0 && (
+      {publishEnabled && !isDesktop && snapshot && activeClips.length > 0 && (
         <BatchScheduleDialog
           jobId={snapshot.id}
           clips={batchClips}

@@ -10,12 +10,18 @@ import {
   Post,
   Query,
   Res,
+  UploadedFile,
+  UseInterceptors,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
+import { unlink } from 'node:fs/promises';
 import type { ClipEditorActiveRendersResponse, UserRole } from '@clipper/shared';
 import { ClipEditorService } from './clip-editor.service';
 import { ClipEditorSourceService } from './clip-editor-source.service';
 import { CurrentUser } from '../auth/current-user.decorator';
+import { DemoService } from '../demo/demo.service';
+import type { UploadedMedia } from '../media/media-helpers';
 import { ClipCaptionsService } from './clip-captions.service';
 import { ClipsService } from './clips.service';
 import { RegenerateCaptionDto } from './dto/regenerate-caption.dto';
@@ -27,6 +33,7 @@ export class ClipsController {
     private readonly captions: ClipCaptionsService,
     private readonly editor: ClipEditorService,
     private readonly editorSource: ClipEditorSourceService,
+    private readonly demo: DemoService,
   ) {}
 
   @Get()
@@ -53,6 +60,22 @@ export class ClipsController {
   ) {
     const parsed = Number.parseInt(limit ?? '', 10);
     return this.clips.recent(user.id, Number.isFinite(parsed) ? parsed : 8);
+  }
+
+  @Post('import')
+  @UseInterceptors(FileInterceptor('file'))
+  async importClip(
+    @UploadedFile() file: UploadedMedia | undefined,
+    @Body() body: Record<string, unknown>,
+    @CurrentUser() user: { id: string; role: UserRole },
+  ) {
+    try {
+      this.demo.assertPublishOrSocialAllowed(user.role);
+      if (!file) throw new BadRequestException('A video file is required.');
+      return await this.clips.importClip(file, body, user.id);
+    } finally {
+      if (file) await unlink(file.path).catch(() => undefined);
+    }
   }
 
   /** Klip milik pengguna yang sedang dirender editor. Harus di atas rute :id. */

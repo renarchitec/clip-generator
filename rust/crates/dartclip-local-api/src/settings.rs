@@ -134,6 +134,31 @@ fn http_url<'a>(url: &'a str, label: &str) -> ApiResult<&'a str> {
     Ok(url)
 }
 
+pub(crate) fn publish_api_base(url: &str) -> ApiResult<&str> {
+    let url = url.trim();
+    if !url.is_empty()
+        && (url.len() > 512
+            || url
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
+            || !url.split_once("://").is_some_and(|(scheme, host)| {
+                (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                    && !host.is_empty()
+                    && !host.starts_with('/')
+            }))
+    {
+        return Err(ApiError::bad("Invalid Web API URL"));
+    }
+    let mut base = http_url(url, "Web API")?;
+    while let Some(stripped) = base
+        .strip_suffix("/api")
+        .filter(|part| !part.ends_with(":/"))
+    {
+        base = stripped.trim_end_matches('/');
+    }
+    Ok(base)
+}
+
 impl Store {
     pub(crate) fn open(dir: &Path) -> anyhow::Result<Self> {
         let prefs = read_optional(&dir.join(SETTINGS))?.unwrap_or_default();
@@ -345,11 +370,7 @@ impl Store {
             prefs.stt_base_url = http_url(&url, "STT")?.into();
         }
         if let Some(url) = patch.publish_api_base_url {
-            let mut normalized = http_url(&url, "Web API")?.to_owned();
-            if let Some(stripped) = normalized.strip_suffix("/api") {
-                normalized = stripped.trim_end_matches('/').to_owned();
-            }
-            prefs.publish_api_base_url = normalized;
+            prefs.publish_api_base_url = publish_api_base(&url)?.into();
         }
         for (dst, value) in [
             (&mut prefs.nine_router_model, patch.nine_router_model),

@@ -1,4 +1,5 @@
-import { apiUrl, isDesktopBuild, publishApiUrl, publishAuthHeaders, publishSetupMessage } from "@/lib/desktop"
+import { CLIP_IMPORT_MAX_BYTES, type ClipImportResponse, type ClipRemoteLink } from "@clipper/shared"
+import { apiUrl, cachedPublishApiBase, isDesktopBuild, normalizePublishApiBase, publishApiUrl, publishAuthHeaders, publishSetupMessage } from "@/lib/desktop"
 import {
   MEDIA_UPLOAD_MAX_BYTES,
   type MediaAssetResponse,
@@ -148,8 +149,8 @@ export interface BulkRefreshMetricsResponse {
   skipped: number
   nextAllowedAt: string | null
 }
-export type Clip = { id: string; title: string; startSec: number; endSec: number; downloadedAt: string | null; deletedAt: string | null; caption?: string | null; hashtags?: string[]; platformCaptions?: PlatformCaptions | null; viralScore?: number | null; hookText?: string | null; hookBanner?: boolean; hookMotion?: import("./hook-motion").HookMotionPair; publications?: ClipPublicationSummary[] }
-export type RecentClip = { id: string; title: string; startSec: number; endSec: number; createdAt: string; caption?: string | null; hashtags?: string[]; platformCaptions?: PlatformCaptions | null; viralScore?: number | null; hookText?: string | null; hookBanner?: boolean; hookMotion?: import("./hook-motion").HookMotionPair; publications?: ClipPublicationSummary[]; job: { id: string; url: string; aspectRatio: AspectRatio } }
+export type Clip = Partial<ClipRemoteLink> & { id: string; title: string; startSec: number; endSec: number; downloadedAt: string | null; deletedAt: string | null; caption?: string | null; hashtags?: string[]; platformCaptions?: PlatformCaptions | null; viralScore?: number | null; hookText?: string | null; hookBanner?: boolean; hookMotion?: import("./hook-motion").HookMotionPair; publications?: ClipPublicationSummary[] }
+export type RecentClip = Partial<ClipRemoteLink> & { id: string; title: string; startSec: number; endSec: number; createdAt: string; caption?: string | null; hashtags?: string[]; platformCaptions?: PlatformCaptions | null; viralScore?: number | null; hookText?: string | null; hookBanner?: boolean; hookMotion?: import("./hook-motion").HookMotionPair; publications?: ClipPublicationSummary[]; job: { id: string; url: string; aspectRatio: AspectRatio } }
 export interface PaginatedClipsResponse {
   items: RecentClip[]
   total: number
@@ -295,7 +296,7 @@ export interface AdminUsersResponse {
 export type JobOutro = { outroId: string; filePath: string | null; durationSec: number }
 export type JobWatermark = { watermarkId: string; x: number; y: number; scale: number; opacity: number; filePath: string | null; mimeType?: string; chromaKey?: WatermarkChromaKey | null }
 
-export type ApiError = Error & { status: number; serverMessage?: string; body?: unknown }
+export type ApiError = Error & { status: number; serverMessage?: string; body?: unknown; code?: string }
 
 function requestTarget(path: string): { url: string; headers: Record<string, string> } {
   const remote = publishApiUrl(path)
@@ -323,6 +324,10 @@ function requestTarget(path: string): { url: string; headers: Record<string, str
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const target = requestTarget(path)
   const response = await fetch(target.url, { ...init, headers: { "content-type": "application/json", ...target.headers, ...init?.headers } })
+  return readApiResponse<T>(response)
+}
+
+async function readApiResponse<T>(response: Response): Promise<T> {
   if (!response.ok) {
     let serverMessage: string | undefined
     let body: unknown
@@ -345,6 +350,51 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   }
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
+}
+
+export function linkedRemoteClipId(clip: Partial<ClipRemoteLink>): string | null {
+  const base = cachedPublishApiBase()
+  return isDesktopBuild() && base && base === normalizePublishApiBase(clip.remoteApiBaseUrl ?? "")
+    ? clip.remoteClipId || null
+    : null
+}
+
+export function saveClipRemoteLink(localClipId: string, link: ClipRemoteLink) {
+  return api<ClipRemoteLink & { id: string }>(`/clips/${encodeURIComponent(localClipId)}/remote-link`, {
+    method: "PATCH",
+    body: JSON.stringify(link),
+  })
+}
+
+export async function importDesktopClipToRemote(
+  clip: Pick<RecentClip, "id" | "title" | "caption" | "hashtags" | "platformCaptions"> & { job?: { aspectRatio?: AspectRatio } },
+): Promise<ClipImportResponse> {
+  const target = requestTarget("/clips/import")
+  const remoteApiBaseUrl = cachedPublishApiBase()
+  const local = await fetch(apiUrl(`/clips/${encodeURIComponent(clip.id)}/stream`))
+  if (!local.ok) throw new Error("Couldn’t read the local clip.")
+  const tooLarge = () => Object.assign(new Error("The video exceeds 95 MiB."), { status: 413, code: "clip_too_large" })
+  if (Number(local.headers.get("content-length")) > CLIP_IMPORT_MAX_BYTES) {
+    void local.body?.cancel().catch(() => undefined)
+    throw tooLarge()
+  }
+  const blob = await local.blob()
+  if (blob.size > CLIP_IMPORT_MAX_BYTES) throw tooLarge()
+  if (blob.size === 0) throw new Error("The local clip is empty.")
+
+  const body = new FormData()
+  body.append("file", blob, "clip.mp4")
+  body.append("title", clip.title)
+  body.append("aspectRatio", clip.job?.aspectRatio ?? "9:16")
+  if (clip.caption) body.append("caption", clip.caption)
+  if (clip.hashtags) body.append("hashtags", JSON.stringify(clip.hashtags))
+  if (clip.platformCaptions) body.append("platformCaptions", JSON.stringify(clip.platformCaptions))
+  const response = await fetch(target.url, {
+    method: "POST", body, headers: target.headers, credentials: "same-origin",
+  })
+  const imported = await readApiResponse<ClipImportResponse>(response)
+  await saveClipRemoteLink(clip.id, { remoteClipId: imported.clipId, remoteApiBaseUrl }).catch(() => undefined)
+  return imported
 }
 
 export function trackUserEvent(
@@ -380,12 +430,7 @@ export async function uploadClipCover(clipId: string, blob: Blob): Promise<ClipC
     headers: target.headers,
     credentials: "same-origin",
   })
-  if (!response.ok) {
-    const error = new Error(response.statusText || "Cover upload failed") as Error & { status: number }
-    error.status = response.status
-    throw error
-  }
-  return response.json() as Promise<ClipCoverUploadResponse>
+  return readApiResponse<ClipCoverUploadResponse>(response)
 }
 
 export function refreshBulkPublicationMetrics(clipIds?: string[]) {

@@ -1185,6 +1185,19 @@ export interface PublishRequest {
 }
 
 /** Respons POST /api/clips/:id/cover. */
+export const CLIP_IMPORT_MAX_BYTES = 95 * 1024 * 1024;
+
+export interface ClipImportResponse {
+  clipId: string;
+  jobId: string;
+  durationSec: number;
+}
+
+export interface ClipRemoteLink {
+  remoteClipId: string | null;
+  remoteApiBaseUrl: string | null;
+}
+
 export interface ClipCoverUploadResponse {
   coverId: string;
 }
