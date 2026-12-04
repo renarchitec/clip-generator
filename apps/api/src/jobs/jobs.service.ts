@@ -354,7 +354,9 @@ export class JobsService {
       return this.handleWorkspaceWriteError(error, workspaceId);
     });
     const snapshot = toSnapshot(withPublicationSummaries(updated));
-    this.jobEvents.publish(snapshot);
+    if (updated.status === JobStatus.queued || updated.status === JobStatus.running) {
+      this.jobEvents.publish(snapshot);
+    }
     return snapshot;
   }
 
@@ -592,10 +594,10 @@ export class JobsService {
       include: includeJobClips,
     }).catch((error: unknown) => this.handleWorkspaceWriteError(error, workspaceId));
 
-    // Admission or workspace assignment can fail before the old run is cancelled.
+    // Demo admission must commit before cancelling an old run or deleting any files.
     const updatedBeforeCleanup = this.demo && role === 'demo'
       ? await this.demo.persistRenderJob(userId, role, demoInput, save)
-      : workspaceId != null ? await save(this.prisma) : null;
+      : null;
 
     // Hentikan run sebelumnya bila masih aktif/antre sebelum memasukkan run baru.
     if (isOldActive) {
