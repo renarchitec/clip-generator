@@ -58,16 +58,21 @@ function ClipsPage() {
   const [debouncedSearch, setDebouncedSearch] = useState("")
   const [pageInput, setPageInput] = useState(String(page))
   const searchRef = useRef<HTMLInputElement>(null)
-  const { activeWorkspaceId, activeWorkspace, setActiveWorkspaceId } = useWorkspaces()
-  const prevWorkspaceIdRef = useRef(activeWorkspaceId)
+  const { hydrated, effectiveWorkspaceId, activeWorkspace, setActiveWorkspaceId } = useWorkspaces()
+  const prevWorkspaceIdRef = useRef<string | null>(null)
 
   useEffect(() => {
-    if (prevWorkspaceIdRef.current === activeWorkspaceId) return
-    prevWorkspaceIdRef.current = activeWorkspaceId
+    if (!hydrated) return
+    if (prevWorkspaceIdRef.current === null) {
+      prevWorkspaceIdRef.current = effectiveWorkspaceId
+      return
+    }
+    if (prevWorkspaceIdRef.current === effectiveWorkspaceId) return
+    prevWorkspaceIdRef.current = effectiveWorkspaceId
     if (page !== 1) {
       void navigate({ search: {}, replace: true })
     }
-  }, [activeWorkspaceId, page, navigate])
+  }, [hydrated, effectiveWorkspaceId, page, navigate])
 
   useEffect(() => {
     const trimmed = search.trim()
@@ -76,13 +81,14 @@ function ClipsPage() {
   }, [search])
 
   const clips = useQuery({
-    queryKey: ["clips", "recent", "list", { page, limit: CLIPS_PAGE_SIZE, search: debouncedSearch, workspaceId: activeWorkspaceId }],
+    queryKey: ["clips", "recent", "list", { page, limit: CLIPS_PAGE_SIZE, search: debouncedSearch, workspaceId: effectiveWorkspaceId }],
     queryFn: () => {
       const qs = new URLSearchParams({ page: String(page), limit: String(CLIPS_PAGE_SIZE) })
       if (debouncedSearch) qs.set("search", debouncedSearch)
-      if (activeWorkspaceId !== "all") qs.set("workspaceId", activeWorkspaceId)
+      if (effectiveWorkspaceId !== "all") qs.set("workspaceId", effectiveWorkspaceId)
       return api<PaginatedClipsResponse>(`/clips?${qs.toString()}`)
     },
+    enabled: hydrated,
     placeholderData: keepPreviousData,
   })
 
@@ -153,10 +159,10 @@ function ClipsPage() {
       <div>
         <div className="flex flex-wrap items-center gap-2.5">
           <h2 className="font-display text-3xl font-medium tracking-[-.045em]">{t.clips}</h2>
-          {(activeWorkspace || activeWorkspaceId === WORKSPACE_UNCATEGORIZED) && (
+          {(activeWorkspace || effectiveWorkspaceId === WORKSPACE_UNCATEGORIZED) && (
             <WorkspaceBadge
               workspaceId={activeWorkspace?.id ?? null}
-              showUncategorized={activeWorkspaceId === WORKSPACE_UNCATEGORIZED}
+              showUncategorized={effectiveWorkspaceId === WORKSPACE_UNCATEGORIZED}
             />
           )}
         </div>
@@ -310,14 +316,14 @@ function ClipsPage() {
               ? t.noSearchResults
               : activeWorkspace
                 ? t.workspaces.emptyClipsInWorkspace.replace("{name}", activeWorkspace.name)
-                : activeWorkspaceId === WORKSPACE_UNCATEGORIZED
+                : effectiveWorkspaceId === WORKSPACE_UNCATEGORIZED
                   ? t.workspaces.emptyClipsInUncategorized
                   : t.empty}
           </p>
           <p className="mt-2 text-sm text-muted-foreground">
             {debouncedSearch
               ? t.noSearchResults
-              : activeWorkspaceId !== "all"
+              : effectiveWorkspaceId !== "all"
                 ? t.workspaces.emptyClipsHint
                 : t.startNow}
           </p>
@@ -326,7 +332,7 @@ function ClipsPage() {
               <Button asChild size="sm" className="min-h-10 sm:min-h-9">
                 <Link to="/">{t.workspaces.createClipCta}</Link>
               </Button>
-              {activeWorkspaceId !== "all" && (
+              {effectiveWorkspaceId !== "all" && (
                 <Button
                   type="button"
                   variant="outline"

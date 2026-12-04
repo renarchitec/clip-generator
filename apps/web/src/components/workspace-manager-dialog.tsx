@@ -228,7 +228,7 @@ export function WorkspaceFormDialog({
                   title={w.colorNone}
                   onClick={() => setColor(null)}
                   className={cn(
-                    "grid size-10 place-items-center rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:size-9",
+                    "grid size-11 place-items-center rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:size-9",
                     color === null
                       ? "border-foreground bg-secondary text-foreground ring-1 ring-foreground/25"
                       : "border-border bg-card text-muted-foreground hover:bg-secondary/60 hover:text-foreground",
@@ -249,7 +249,7 @@ export function WorkspaceFormDialog({
                       title={label}
                       onClick={() => setColor(key)}
                       className={cn(
-                        "grid size-10 place-items-center rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:size-9",
+                        "grid size-11 place-items-center rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:size-9",
                         selected
                           ? "border-foreground bg-secondary ring-2 ring-foreground/30"
                           : "border-border bg-card hover:bg-secondary/60",
@@ -279,7 +279,7 @@ export function WorkspaceFormDialog({
                   title={w.iconNone}
                   onClick={() => setIcon(null)}
                   className={cn(
-                    "grid size-10 place-items-center rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:size-9",
+                    "grid size-11 place-items-center rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:size-9",
                     icon === null
                       ? "border-foreground bg-secondary text-foreground ring-1 ring-foreground/25"
                       : "border-border bg-card text-muted-foreground hover:bg-secondary/60 hover:text-foreground",
@@ -301,7 +301,7 @@ export function WorkspaceFormDialog({
                       title={label}
                       onClick={() => setIcon(key)}
                       className={cn(
-                        "grid size-10 place-items-center rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:size-9",
+                        "grid size-11 place-items-center rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:size-9",
                         selected
                           ? "border-foreground bg-secondary text-foreground ring-1 ring-foreground/25"
                           : "border-border bg-card text-muted-foreground hover:bg-secondary/60 hover:text-foreground",
@@ -610,7 +610,7 @@ export function WorkspaceManagerList({
                     aria-label={`${w.editAction}: ${workspace.name}`}
                     title={w.editAction}
                     onClick={() => openEdit(workspace)}
-                    className="size-10 rounded-lg text-muted-foreground hover:text-foreground sm:size-8"
+                    className="size-11 rounded-lg text-muted-foreground hover:text-foreground sm:size-8"
                   >
                     <Pencil aria-hidden="true" className="size-4 sm:size-3.5" />
                   </Button>
@@ -621,7 +621,7 @@ export function WorkspaceManagerList({
                     aria-label={`${w.deleteAction}: ${workspace.name}`}
                     title={w.deleteAction}
                     onClick={() => setDeleting(workspace)}
-                    className="size-10 rounded-lg text-muted-foreground hover:bg-destructive/10 hover:text-destructive sm:size-8"
+                    className="size-11 rounded-lg text-muted-foreground hover:bg-destructive/10 hover:text-destructive sm:size-8"
                   >
                     <Trash2 aria-hidden="true" className="size-4 sm:size-3.5" />
                   </Button>

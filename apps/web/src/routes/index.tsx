@@ -475,11 +475,14 @@ function Dashboard() {
   const outroRef = useRef<{ outroId: string } | null>(null)
   outroRef.current = chosenOutro ? { outroId: chosenOutro.id } : null
   const outroPrefilled = useRef(false)
+  const defaultsAppliedInRenderRef = useRef(false)
   useEffect(() => {
     if (outroPrefilled.current || !outroDefaults.isSuccess || !outros.isSuccess) return
     outroPrefilled.current = true
     const saved = outroDefaults.data.default
     if (!saved || !outros.data.some((item) => item.id === saved.outroId)) return
+    defaultsAppliedInRenderRef.current = true
+    appliedBaselineRef.current = null
     setOutroId((current) => current ?? saved.outroId)
   }, [outroDefaults.isSuccess, outroDefaults.data, outros.isSuccess, outros.data])
   useEffect(() => {
@@ -615,6 +618,8 @@ function Dashboard() {
       watermarks.data.some((item) => item.id === settings.watermarkId),
     )
     if (validDefaults.length === 0) return
+    defaultsAppliedInRenderRef.current = true
+    appliedBaselineRef.current = null
     setWatermarkLayers((current) => {
       if (current.length > 0) return current
       const restored = validDefaults.map((settings) => toWatermarkLayer(settings))
@@ -864,8 +869,12 @@ function Dashboard() {
     editJobId,
     draft,
   ])
-  // Capture baseline once initial defaults (or draft) settle when no preset applied it directly.
+  // Capture baseline after initial user-default prefills commit when no preset applied it directly.
   useEffect(() => {
+    if (defaultsAppliedInRenderRef.current) {
+      defaultsAppliedInRenderRef.current = false
+      return
+    }
     if (!initialPresetResolvedRef.current || appliedBaselineRef.current) return
     appliedBaselineRef.current = canonicalizeTemplateSettings(currentTemplateSettings)
   }, [currentTemplateSettings, workspacesHydrated, workspacesPending, workspaceTemplates.isPending, watermarkDefaults.isPending, outroDefaults.isPending])

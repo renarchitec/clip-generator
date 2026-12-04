@@ -27,13 +27,14 @@ function JobsIndex() {
   const t = useT()
   const locale = useLanguage().language === "id" ? "id" : "en"
   const client = useQueryClient()
-  const { activeWorkspaceId, activeWorkspace, setActiveWorkspaceId, workspaces } = useWorkspaces()
+  const { hydrated, effectiveWorkspaceId, activeWorkspace, setActiveWorkspaceId, workspaces } = useWorkspaces()
   const jobs = useQuery({
-    queryKey: ["jobs", "list", activeWorkspaceId],
+    queryKey: ["jobs", "list", effectiveWorkspaceId],
     queryFn: () => {
-      const qs = activeWorkspaceId !== "all" ? `?workspaceId=${encodeURIComponent(activeWorkspaceId)}` : ""
+      const qs = effectiveWorkspaceId !== "all" ? `?workspaceId=${encodeURIComponent(effectiveWorkspaceId)}` : ""
       return api<Job[]>(`/jobs${qs}`)
     },
+    enabled: hydrated,
     refetchInterval: 5000,
   })
   const cancelJob = useMutation({
@@ -54,7 +55,7 @@ function JobsIndex() {
   })
   const cancellingJobId = cancelJob.isPending ? cancelJob.variables : null
   const activeFilterName =
-    activeWorkspaceId === WORKSPACE_UNCATEGORIZED
+    effectiveWorkspaceId === WORKSPACE_UNCATEGORIZED
       ? t.workspaces.uncategorized
       : activeWorkspace?.name ?? null
 
@@ -66,7 +67,7 @@ function JobsIndex() {
           {activeFilterName && (
             <WorkspaceBadge
               workspaceId={activeWorkspace?.id ?? null}
-              showUncategorized={activeWorkspaceId === WORKSPACE_UNCATEGORIZED}
+              showUncategorized={effectiveWorkspaceId === WORKSPACE_UNCATEGORIZED}
             />
           )}
         </div>
@@ -87,7 +88,7 @@ function JobsIndex() {
                 {(job.workspaceId || workspaces.length > 0) && (
                   <WorkspaceBadge
                     workspaceId={job.workspaceId}
-                    showUncategorized={activeWorkspaceId === "all" && workspaces.length > 0}
+                    showUncategorized={effectiveWorkspaceId === "all" && workspaces.length > 0}
                   />
                 )}
               </span>
@@ -135,18 +136,18 @@ function JobsIndex() {
       <p className="font-medium">
         {activeWorkspace
           ? t.workspaces.emptyJobsInWorkspace.replace("{name}", activeWorkspace.name)
-          : activeWorkspaceId === WORKSPACE_UNCATEGORIZED
+          : effectiveWorkspaceId === WORKSPACE_UNCATEGORIZED
             ? t.workspaces.emptyJobsInUncategorized
             : t.emptyJobs}
       </p>
       <p className="mt-1 text-sm text-muted-foreground">
-        {activeWorkspaceId !== "all" ? t.workspaces.emptyJobsHint : t.startNow}
+        {effectiveWorkspaceId !== "all" ? t.workspaces.emptyJobsHint : t.startNow}
       </p>
       <div className="mt-4 flex flex-wrap items-center gap-2">
         <Button asChild size="sm" className="min-h-10 sm:min-h-9">
           <Link to="/">{t.workspaces.createClipCta}</Link>
         </Button>
-        {activeWorkspaceId !== "all" && (
+        {effectiveWorkspaceId !== "all" && (
           <Button
             type="button"
             variant="outline"

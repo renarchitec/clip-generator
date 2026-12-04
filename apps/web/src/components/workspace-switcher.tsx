@@ -142,7 +142,7 @@ export function MoveJobWorkspaceMenu({
             aria-label={w.moveToWorkspace}
             title={w.moveToWorkspace}
             className={cn(
-              "size-10 shrink-0 rounded-lg text-muted-foreground hover:text-foreground sm:size-8",
+              "size-11 shrink-0 rounded-lg text-muted-foreground hover:text-foreground sm:size-8",
               className,
             )}
           >

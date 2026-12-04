@@ -142,6 +142,7 @@ interface WorkspaceContextValue {
   hydrated: boolean
   refetch: () => Promise<unknown>
   activeWorkspaceId: ActiveWorkspaceSelection
+  effectiveWorkspaceId: ActiveWorkspaceSelection
   setActiveWorkspaceId: (next: ActiveWorkspaceSelection) => void
   activeWorkspace: WorkspaceResponse | null
   activeWorkspaceUuidOrNull: string | null
@@ -216,6 +217,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     return workspacesById.get(activeWorkspaceId) ?? null
   }, [activeWorkspaceId, workspacesById])
 
+  const effectiveWorkspaceId: ActiveWorkspaceSelection =
+    activeWorkspaceId !== "all" &&
+    activeWorkspaceId !== WORKSPACE_UNCATEGORIZED &&
+    workspacesQuery.isError
+      ? "all"
+      : activeWorkspaceId
+
   const activeWorkspaceUuidOrNull = activeWorkspace ? activeWorkspace.id : null
   const refetch = useCallback(() => workspacesQuery.refetch(), [workspacesQuery])
 
@@ -230,6 +238,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       hydrated,
       refetch,
       activeWorkspaceId,
+      effectiveWorkspaceId,
       setActiveWorkspaceId,
       activeWorkspace,
       activeWorkspaceUuidOrNull,
@@ -249,6 +258,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       hydrated,
       refetch,
       activeWorkspaceId,
+      effectiveWorkspaceId,
       setActiveWorkspaceId,
       activeWorkspace,
       activeWorkspaceUuidOrNull,
