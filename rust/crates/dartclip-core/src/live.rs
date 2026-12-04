@@ -121,6 +121,7 @@ async fn metadata(
     cancel: &CancellationToken,
 ) -> Result<Value> {
     let mut cmd = Command::new(&tools.ytdlp);
+    tools::apply_cookies(&mut cmd);
     cmd.arg("--ffmpeg-location").arg(&tools.ffmpeg);
     if from_start {
         cmd.arg("--live-from-start");

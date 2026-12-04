@@ -73,6 +73,52 @@ type FormValues = {
   videoEncoder: DesktopVideoEncoder
 }
 
+function CookiesCard({ saved, onSave, busy }: { saved: boolean; onSave: (patch: DesktopSettingsPatch) => void; busy: boolean }) {
+  const t = useT()
+  const [text, setText] = useState("")
+  return (
+    <div className="rounded-xl border border-border bg-card p-4 sm:p-5">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <KeyRound aria-hidden="true" className="size-4 text-accent" />
+          <h4 className="text-sm font-semibold">{t.desktop.cookiesHeading}</h4>
+        </div>
+        <Badge variant="outline" className="font-normal">{saved ? t.desktop.cookiesSaved : t.desktop.cookiesNone}</Badge>
+      </div>
+      <p className="mb-4 text-sm text-muted-foreground">{t.desktop.cookiesIntro}</p>
+      <textarea
+        aria-label={t.desktop.cookiesHeading}
+        spellCheck={false}
+        autoComplete="off"
+        rows={5}
+        placeholder={t.desktop.cookiesPlaceholder}
+        value={text}
+        onChange={(event) => setText(event.target.value)}
+        className="w-full rounded-lg border border-input bg-transparent p-3 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      />
+      <div className="mt-3 flex flex-wrap gap-2">
+        <Button
+          type="button"
+          className="min-h-10"
+          disabled={busy || !text.trim()}
+          onClick={() => {
+            onSave({ ytdlpCookies: text })
+            setText("")
+          }}
+        >
+          {t.desktop.cookiesSave}
+        </Button>
+        {saved && (
+          <Button type="button" variant="outline" className="min-h-10" disabled={busy} onClick={() => onSave({ clearYtdlpCookies: true })}>
+            <Trash2 aria-hidden="true" className="size-3.5" />
+            {t.desktop.cookiesClear}
+          </Button>
+        )}
+      </div>
+    </div>
+  )
+}
+
 function PublishApiCard({ savedUrl, onSaved }: { savedUrl: string; onSaved: (next: DesktopSettingsView) => void }) {
   const t = useT()
   const [accountEmail, setAccountEmail] = useState<string | null>(null)
@@ -754,6 +800,8 @@ export function DesktopSettings() {
               </form.Field>
             </FieldGroup>
           </div>
+
+          <CookiesCard saved={Boolean(saved?.hasYtdlpCookies)} busy={saveMutation.isPending} onSave={(patch) => saveMutation.mutate(patch)} />
 
           {/* Local encoding & storage */}
           <div className="rounded-xl border border-border bg-card p-4 sm:p-5">

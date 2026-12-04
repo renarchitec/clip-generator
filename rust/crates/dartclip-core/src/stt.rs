@@ -602,6 +602,7 @@ impl Transcriber {
         let format = "ba[ext=m4a]/ba/b";
         let chunk = tools::format_allows_http_chunk(&self.tools.ytdlp, format, url, cancel).await?;
         let mut cmd = Command::new(&self.tools.ytdlp);
+        tools::apply_cookies(&mut cmd);
         cmd.arg("--ffmpeg-location").arg(&self.tools.ffmpeg).args([
             "-f",
             format,

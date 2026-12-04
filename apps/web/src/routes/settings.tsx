@@ -10,6 +10,7 @@ import { WatermarkManager } from "@/components/watermark-manager"
 import { OutroManager } from "@/components/outro-manager"
 import { MediaLibraryManager } from "@/components/media-library-manager"
 import { ApiTokens } from "@/components/api-tokens"
+import { YtdlpCookies } from "@/components/ytdlp-cookies"
 import type { User } from "@/lib/api"
 import { getCurrentUser } from "@/lib/auth"
 import { useT } from "@/lib/i18n"
@@ -85,6 +86,7 @@ function SettingsPage() {
         </nav>
         <div className="min-w-0 space-y-10">
           {isDesktop && <div id="desktop" className="scroll-mt-24"><DesktopSettings /></div>}
+          {!isDesktop && user.role !== "demo" && <div id="ytdlp-cookies" className="scroll-mt-24 rounded-xl border border-border bg-card p-4 sm:p-5"><YtdlpCookies /></div>}
           {publishEnabled && <div id="developer-apps" className="scroll-mt-24"><DeveloperApps /></div>}
           {publishEnabled && <div id="accounts" className="scroll-mt-24"><SocialAccounts /></div>}
           <div className="grid gap-10 2xl:grid-cols-2 2xl:gap-8">

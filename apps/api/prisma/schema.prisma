@@ -40,6 +40,8 @@ model User {
   utmCampaign      String?
   contentType      String?
   lastSeenAt       DateTime?
+  /// yt-dlp cookies.txt, AES-256-GCM (SOCIAL_TOKEN_KEY). Null = none.
+  ytdlpCookiesEnc  String?
   /// Permanent receipt for the first saved demo clip; empty string = legacy evidence without a clip row.
   demoClipFilePath String?
   createdAt        DateTime  @default(now())

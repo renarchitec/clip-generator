@@ -1,4 +1,5 @@
 import { InjectQueue } from '@nestjs/bullmq';
+import { YtdlpCookiesService } from '../ytdlp-cookies/ytdlp-cookies.service';
 import {
   Inject,
   Injectable,
@@ -6,6 +7,7 @@ import {
   NotFoundException,
   OnApplicationShutdown,
   ServiceUnavailableException,
+  Optional,
 } from '@nestjs/common';
 import type {
   ClipEditorSourcePrep,
@@ -70,6 +72,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
     private readonly config: AppConfig,
     @InjectQueue(CAPTION_QUEUE_NAME) private readonly queue: Queue<EditorSourceJobData>,
     @Inject(CAPTION_QUEUE_EVENTS) private readonly events: QueueEvents,
+    @Optional() private readonly ytdlpCookies?: YtdlpCookiesService,
   ) {}
 
   async onApplicationShutdown(): Promise<void> {
@@ -265,7 +268,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
 
     const runId = randomUUID();
     const generation = Date.now();
-    const promise = this.runPrepare(fingerprint, runId, generation, url, startSec, endSec);
+    const promise = this.runPrepare(fingerprint, runId, generation, url, startSec, endSec, userId);
     this.flights.set(fingerprint, { promise, runId, generation });
     this.states.set(stateKey, {
       clipId,
@@ -337,6 +340,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
     url: string,
     startSec: number,
     endSec: number,
+    userId?: string,
   ): Promise<FlightResult> {
     this.active++;
     const cachedBefore = await this.readCachedFile(fingerprint);
@@ -357,6 +361,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
         startSec,
         endSec,
         outPath: stagedRelative,
+        ...(userId ? ((await this.ytdlpCookies?.payload(userId)) ?? {}) : {}),
       }, {
         jobId: `editor-source-${runId}`,
         attempts: 1,

@@ -1,6 +1,8 @@
 import { InjectQueue } from '@nestjs/bullmq';
+import { YtdlpCookiesService } from '../ytdlp-cookies/ytdlp-cookies.service';
 import {
   BadRequestException, Inject, Injectable, NotFoundException, OnApplicationShutdown, ServiceUnavailableException,
+  Optional,
 } from '@nestjs/common';
 import type {
   CaptureFrameJobData, CaptureFrameJobResult, FindMomentJobData, FindMomentJobResult, GenerateImageJobData,
@@ -35,7 +37,12 @@ export class MediaActionsService implements OnApplicationShutdown {
     private readonly config: AppConfig,
     @InjectQueue(CAPTION_QUEUE_NAME) private readonly queue: Queue<MediaJobs[keyof MediaJobs]>,
     @Inject(MEDIA_QUEUE_EVENTS) private readonly events: QueueEvents,
+    @Optional() private readonly ytdlpCookies?: YtdlpCookiesService,
   ) {}
+
+  private async cookiesFor(userId: string): Promise<{ ytdlpCookiesEnc?: string }> {
+    return (await this.ytdlpCookies?.payload(userId)) ?? {};
+  }
 
   async onApplicationShutdown(): Promise<void> {
     await this.events.close().catch(() => undefined);
@@ -46,7 +53,7 @@ export class MediaActionsService implements OnApplicationShutdown {
     const name = `Frame ${dto.atSec}s`;
     if (source.kind === 'url') {
       return this.createImage(userId, name, 'jpg', true, (outPath) =>
-        this.runJob('capture-frame', { kind: source.kind, url: source.url, atSec: dto.atSec, outPath }));
+        this.runJob(userId, 'capture-frame', { kind: source.kind, url: source.url, atSec: dto.atSec, outPath }));
     }
     const input = await this.existingSource(source.filePath);
     if (dto.atSec >= source.durationSec) throw new BadRequestException('Timestamp harus berada dalam durasi video.');
@@ -62,14 +69,14 @@ export class MediaActionsService implements OnApplicationShutdown {
 
   async generateImage(dto: GenerateMediaImageDto, userId: string): Promise<MediaAssetResponse> {
     return this.createImage(userId, dto.prompt, 'png', true, (outPath) =>
-      this.runJob('generate-image', { prompt: dto.prompt, aspectRatio: dto.aspectRatio ?? undefined, outPath }));
+      this.runJob(userId, 'generate-image', { prompt: dto.prompt, aspectRatio: dto.aspectRatio ?? undefined, outPath }));
   }
 
   async findMoment(dto: FindMediaMomentDto, userId: string): Promise<FindMomentJobResult> {
     const source = await this.resolver.resolveVideoActionSource(userId, dto);
     if (source.kind !== 'url') await this.existingSource(source.filePath);
     const input = source.kind === 'url' ? { url: source.url } : { filePath: source.filePath };
-    const result = asRecord(await this.runJob('find-moment', {
+    const result = asRecord(await this.runJob(userId, 'find-moment', {
       kind: source.kind, ...input, prompt: dto.prompt, targetDurationSec: dto.targetDurationSec ?? undefined,
     }));
     const { startSec, endSec, reason, durationSec } = result ?? {};
@@ -123,12 +130,12 @@ export class MediaActionsService implements OnApplicationShutdown {
     }
   }
 
-  private async runJob<K extends keyof MediaJobs>(name: K, data: MediaJobs[K]): Promise<unknown> {
+  private async runJob<K extends keyof MediaJobs>(userId: string, name: K, data: MediaJobs[K]): Promise<unknown> {
     let job: Job<MediaJobs[keyof MediaJobs]> | undefined;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const work = async () => {
-      job = await this.queue.add(name, data, { attempts: 1, removeOnComplete: true, removeOnFail: true });
+      job = await this.queue.add(name, { ...data, ...(await this.cookiesFor(userId)) }, { attempts: 1, removeOnComplete: true, removeOnFail: true });
       if (stopped) {
         void job.remove().catch(() => undefined);
         return;

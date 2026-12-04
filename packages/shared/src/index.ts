@@ -531,6 +531,8 @@ export interface WebImageSearchResponse {
 }
 
 export interface FindMomentJobData {
+  /** AES-GCM cookies.txt for yt-dlp; the worker bridge decrypts it per task. */
+  ytdlpCookiesEnc?: string;
   kind: MediaSourceKind;
   url?: string;
   filePath?: string;
@@ -546,6 +548,8 @@ export interface FindMomentJobResult {
 }
 
 export interface CaptureFrameJobData {
+  /** AES-GCM cookies.txt for yt-dlp; the worker bridge decrypts it per task. */
+  ytdlpCookiesEnc?: string;
   kind: MediaSourceKind;
   url?: string;
   filePath?: string;
@@ -562,6 +566,8 @@ export interface CaptureFrameJobResult {
 }
 
 export interface EditorSourceJobData {
+  /** AES-GCM cookies.txt for yt-dlp; the worker bridge decrypts it per task. */
+  ytdlpCookiesEnc?: string;
   url: string;
   startSec: number;
   endSec: number;
@@ -864,6 +870,8 @@ export interface JobParams {
 }
 
 export interface JobData {
+  /** AES-GCM cookies.txt for yt-dlp; the worker bridge decrypts it per task. */
+  ytdlpCookiesEnc?: string;
   jobId: string;
   url: string;
   liveStreamId?: string | null;
@@ -1005,6 +1013,8 @@ export interface PreviewCue {
 export type PreviewStatus = 'queued' | 'running' | 'done' | 'failed';
 
 export interface PreviewJobData {
+  /** AES-GCM cookies.txt for yt-dlp; the worker bridge decrypts it per task. */
+  ytdlpCookiesEnc?: string;
   url: string;
   primarySource?: PrimaryMediaSource | null;
   splitScreen?: SplitScreenConfig | null;
@@ -1024,6 +1034,8 @@ export interface PreviewJobResult {
 }
 
 export interface FrameJobData {
+  /** AES-GCM cookies.txt for yt-dlp; the worker bridge decrypts it per task. */
+  ytdlpCookiesEnc?: string;
   url: string;
   primarySource?: PrimaryMediaSource | null;
   splitScreen?: SplitScreenConfig | null;

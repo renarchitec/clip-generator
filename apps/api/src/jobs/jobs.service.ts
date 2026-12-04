@@ -1,4 +1,5 @@
 import { normalizeHookTemplate } from '@clipper/shared';
+import { YtdlpCookiesService } from '../ytdlp-cookies/ytdlp-cookies.service';
 import {
   BadRequestException,
   Injectable,
@@ -91,7 +92,12 @@ export class JobsService {
     @InjectQueue(QUEUE_NAME) private readonly queue: Queue<JobData>,
     private readonly mediaResolver: MediaResolverService,
     @Optional() private readonly demo?: DemoService,
+    @Optional() private readonly ytdlpCookies?: YtdlpCookiesService,
   ) {}
+
+  private async cookiesFor(userId: string): Promise<{ ytdlpCookiesEnc?: string }> {
+    return (await this.ytdlpCookies?.payload(userId)) ?? {};
+  }
 
   async create(dto: CreateJobDto, userId: string, role?: UserRole) {
     const rawRanges = normalizeRanges(dto);
@@ -251,7 +257,7 @@ export class JobsService {
     };
 
     try {
-      await this.queue.add('clip', data, {
+      await this.queue.add('clip', { ...data, ...(await this.cookiesFor(userId)) }, {
         jobId: job.id,
         attempts: 1,
         removeOnComplete: false,
@@ -686,7 +692,7 @@ export class JobsService {
     }
 
     try {
-      await this.queue.add('clip', data, {
+      await this.queue.add('clip', { ...data, ...(await this.cookiesFor(userId)) }, {
         jobId: newBullId,
         attempts: 1,
         removeOnComplete: false,
