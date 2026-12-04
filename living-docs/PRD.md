@@ -111,6 +111,7 @@ Dashboard memakai shell dua kolom (sidebar sempit, satu header ringkas di mobile
 | **P0** | Pustaka unggahan lokal dan penggunaan ulang klip DartClip untuk Video A maupun B | Selesai |
 | **P0** | Split Screen multi-klip, Auto AI/Vision dan Sequential, serta timeline yang dapat diedit pada Tinjau Momen | Selesai |
 | **P0** | Paritas aplikasi desktop Tauri: media, template workspace, edit/rerun job, source info, preview/frame, dan poster hook melalui API Rust/SQLite lokal | Selesai |
+| **P0** | Workspace kategori untuk mengelompokkan job dan klip | API cloud dan desktop tersedia |
 | **P1** | Fondasi publikasi sosial: akun YouTube per pengguna via OAuth, token terenkripsi, caption/hashtag AI, dan model publikasi | Fase 1 selesai |
 | **P1** | Token API pribadi, server MCP, dan bot Telegram (perintah + agen LLM, publish berkonfirmasi) | Selesai |
 | **P1** | Retensi otomatis terjadwal via background cron (`downloaded_at` / TTL) | Dalam antrean |
@@ -181,6 +182,8 @@ Dashboard memakai shell dua kolom (sidebar sempit, satu header ringkas di mobile
 | FR-4.5 | Penghapusan klip via `DELETE /api/clips/:id` | Mengembalikan HTTP 204, menghapus file video fisik dari disk, dan menghapus baris dari tabel `clips` |
 | FR-4.6 | Penghapusan job via `DELETE /api/jobs/:id` | Mengembalikan HTTP 204, menghapus semua file klip fisik dari disk, membatalkan job yang masih mengantre/berjalan (sinyal Redis + cabut dari BullMQ), dan menghapus baris job beserta klipnya (cascade). 404 bila bukan milik user |
 | FR-4.7 | Pemulihan status job basi: saat init API dan tiap 60 detik, listener membandingkan status DB (`queued`/`running`) dengan state job BullMQ | State BullMQ `completed` → job ditandai `done` tanpa duplikasi clip (idempoten, update bersyarat hanya untuk job queued/running); `failed` → gagal dengan alasan yang sama; job hilang dari Redis dan lebih tua dari 1 jam → gagal dengan pesan `"Job hilang dari antrean (worker/redis restart). Jalankan ulang."`. Job `done`/`failed`/`cancelled` tidak pernah ditimpa |
+| FR-4.8 | Workspace kategori menyimpan nama, warna, ikon, dan preset pembuatan klip opsional | Satu akun cloud atau instalasi desktop dapat memiliki hingga 30 workspace dengan nama 1–40 karakter. Setiap workspace menampilkan jumlah job. Referensi preset ke aset yang sudah dihapus dipangkas saat dimuat |
+| FR-4.9 | Job dan klip dapat difilter per workspace, termasuk Uncategorized | Klip mengikuti workspace job sumbernya. Pemindahan job mempertahankan hasil dan status render. Penghapusan workspace memindahkan semua job dan klip terkait ke Uncategorized. Retry mewarisi kategori job asal |
 
 ### FR-5 Publikasi Sosial — Fase 1 (P1)
 
@@ -215,7 +218,7 @@ Dashboard memakai shell dua kolom (sidebar sempit, satu header ringkas di mobile
 
 ## 9. Model Data (Ringkas)
 
-Web cloud menggunakan PostgreSQL dengan Prisma ORM. Desktop memakai SQLite lokal dengan skema ekuivalen untuk job, klip, media, template workspace, watermark, outro, riwayat brief, dan snapshot editor; migrasi kolom dijalankan idempoten saat aplikasi dibuka agar database pengguna lama tetap dapat dipakai.
+Web cloud menggunakan PostgreSQL dengan Prisma ORM. Desktop memakai SQLite lokal untuk job, klip, workspace kategori, media, template workspace, watermark, outro, riwayat brief, dan snapshot editor. Migrasi kolom dijalankan idempoten saat aplikasi dibuka agar database pengguna lama tetap dapat dipakai.
 
 SQLite menyimpan tautan salinan klip yang dipublikasikan di `clips.remote_clip_id` dan `clips.remote_api_base_url`. Kedua kolom bernilai NULL sebelum unggahan pertama.
 
@@ -224,6 +227,7 @@ SQLite menyimpan tautan salinan klip yang dipublikasikan di `clips.remote_clip_i
 - **`api_tokens`** — `id`, `userId` (FK ke `users`, cascade delete), `name`, `tokenHash` (SHA-256 unique), `prefix` (8 karakter pertama token), `lastUsedAt`, `expiresAt`, `revokedAt` (opsional), `createdAt`; indeks `(userId, createdAt)`.
 - **`jobs`** — `id` (UUID), `url`, `primarySource` (JSON opsional), `splitScreen` (JSON opsional), `description` (opsional), `mode` (`auto` / `manual`), `reframe` (string, default `center_crop`), `freeCrop` (JSON opsional berisi `centerX`, `centerY`, `scale`), `captions` (boolean, default `true`), `hookBanner` (boolean, default `false`), `hookMotionEntrance` dan `hookMotionExit` (string, default `none`; `none`/`fade`/`zoom`/`slide`), `normalizeAudio` (boolean, default `true`), `twoSpeakers` (boolean, default `false`, hanya berlaku untuk 9:16), `facecam` (boolean, default `false`, hanya 9:16 dan bila `twoSpeakers` nonaktif), `aspectRatio` (string, default `9:16`), `captionLanguage` (string, default `auto`; `auto`/`id`/`en`), `customHashtags` (array string, default `[]`; hashtag kustom, maks 15), `clipCount` (int), `targetDurationSec` (int), `maxSourceSec` (int opsional, 60–36000 detik, NULL = durasi penuh; hanya dipakai mode auto), `ranges` (JSON), `status` (`queued`, `running`, `done`, `failed`, `cancelled`), `stage`, `progress`, `message`, `error`, `userId` (FK ke `users`, set null), `createdAt`, `startedAt`, `finishedAt`.
 - **`media_assets`** — unggahan milik pengguna dengan nama, path relatif, MIME, durasi, dimensi, ukuran, dan waktu unggah.
+- **`workspaces`** menyimpan nama, warna, ikon, preset opsional, dan cap waktu. `jobs.workspaceId` (cloud) atau `jobs.workspace_id` (desktop) menghubungkan job ke satu workspace. Nilai `NULL` menandai Uncategorized dan menjadi nilai awal untuk job lama.
 - **`clips`** — `id` (UUID), `jobId` (FK ke `jobs`, cascade delete), `title`, `startSec` (float), `endSec` (float), `filePath`, `caption` (opsional), `hashtags` (array), `platformCaptions` (JSON opsional), `transcript` (cuplikan transkrip klip ≤ 2.000 karakter, opsional; NULL untuk klip lama), `viralScore` (integer 0–100 atau NULL), `hookText` (teks hook ≤ 80 karakter atau NULL), `downloadedAt` (timestamp opsional), `deletedAt` (timestamp opsional), `createdAt`.
 - **`social_accounts`** — akun platform per pengguna dengan identitas eksternal, profil, scope, access/refresh token terenkripsi, dan waktu kedaluwarsa; unik per `(userId, platform, externalId)` dan cascade saat pengguna dihapus.
 - **`publications`** — status unggah klip ke akun sosial (`scheduled`, `queued`, `uploading`, `processing`, `published`, `failed`, `cancelled`), `scheduledAt` (timestamp opsional), `title`, caption/privacy, `madeForKids`, `progress` (persen unggah), ID/URL eksternal, error, jumlah percobaan, dan `publishedAt`. Diproses antrean BullMQ `publish` di API.
@@ -245,10 +249,13 @@ Semua endpoint berawalan `/api`. Sesi diautentikasi lewat cookie `clipper_sessio
 | `/api/api-tokens` | POST | Membuat token API `{ name, expiresInDays? }`; 201 berisi `token` mentah sekali saja | Sesi login saja, bukan demo |
 | `/api/api-tokens/:id` | DELETE | Mencabut token API (204, idempoten); 404 bila bukan milik pengguna | Sesi login saja |
 | `/api/mcp` | POST | Endpoint MCP Streamable HTTP stateless (JSON-RPC); `GET`/`DELETE` → 405 | Sesi atau token API |
-| `/api/jobs` | POST | Membuat job baru | Sesi |
-| `/api/jobs` | GET | Mengambil daftar job milik pengguna | Sesi |
+| `/api/workspaces` | GET / POST | Daftar workspace menurut waktu pembuatan, atau buat workspace (201) | Sesi |
+| `/api/workspaces/:id` | PATCH / DELETE | Ubah sebagian metadata atau preset (200), atau hapus workspace (204) | Sesi (hanya pemilik) |
+| `/api/jobs` | POST | Membuat job baru dengan `workspaceId` opsional | Sesi |
+| `/api/jobs` | GET | Mengambil daftar job milik pengguna dengan filter `workspaceId` opsional | Sesi |
 | `/api/jobs/:id` | GET | Mengambil detail job beserta daftar klip miliknya | Sesi (hanya pemilik) |
 | `/api/jobs/:id` | PATCH | Mengubah konfigurasi dan menjalankan ulang job yang sama; `existingClips=replace\|keep`, `runSeq` naik, run lama dihentikan | Sesi (hanya pemilik) |
+| `/api/jobs/:id/workspace` | PATCH | Memindahkan job dan klipnya ke `workspaceId` baru atau Uncategorized (`null`), dengan respons snapshot job (200) | Sesi (hanya pemilik) |
 | `/api/jobs/source-info` | GET | Mendeteksi kanal/platform sumber untuk pratinjau source watermark. `live=1` memeriksa status YouTube dan jendela DVR yang dapat digunakan | Sesi |
 | `/api/jobs/:id` | DELETE | Menghapus job: membatalkan bila masih queued/running, menghapus semua file klip, lalu menghapus baris job (klip cascade) | Sesi (hanya pemilik) |
 | `/api/jobs/:id/cancel` | POST | Membatalkan job yang sedang mengantre atau berjalan | Sesi (hanya pemilik) |
@@ -266,6 +273,8 @@ Semua endpoint berawalan `/api`. Sesi diautentikasi lewat cookie `clipper_sessio
 | `/api/media/find-moment` | POST | Menemukan rentang momen pada sumber URL/unggahan/klip | Sesi |
 | `/api/templates` | GET / POST | Daftar atau buat template workspace | Sesi |
 | `/api/templates/:id` | PATCH / DELETE | Ubah atau hapus template workspace | Sesi |
+| `/api/clips` | GET | Daftar klip selesai dengan paginasi, pencarian, dan filter `workspaceId` opsional | Sesi |
+| `/api/clips/recent` | GET | Daftar klip selesai terbaru dengan filter `workspaceId` opsional | Sesi |
 | `/api/clips/editor/renders/active` | GET | Ringkasan render editor aktif milik pengguna (`clipIds`, detail progress `active[]`, dan hasil terminal terbaru `finished[]`) untuk badge kartu + toast global | Sesi |
 | `/api/clips/:id/editor` | GET / POST | Ambil data editor klip (termasuk render aktif + gagal terakhir) / simpan edit asinkron (`202 { renderId }`) | Sesi (hanya pemilik) |
 | `/api/clips/:id/editor/renders/:renderId` | GET | Status render editor per `renderId` (`rendering`/`done`/`failed`) dengan progress tahap, persen, dan elapsed detik saat berjalan | Sesi (hanya pemilik) |

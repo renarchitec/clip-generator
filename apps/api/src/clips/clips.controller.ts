@@ -42,6 +42,7 @@ export class ClipsController {
     @Query('limit') limit: string | undefined,
     @Query('search') search: string | undefined,
     @CurrentUser() user: { id: string },
+    @Query('workspaceId') workspaceId?: string,
   ) {
     const parsedPage = Number.parseInt(page ?? '', 10);
     const parsedLimit = Number.parseInt(limit ?? '', 10);
@@ -49,6 +50,7 @@ export class ClipsController {
       page: Number.isFinite(parsedPage) ? parsedPage : 1,
       limit: Number.isFinite(parsedLimit) ? parsedLimit : 24,
       search,
+      workspaceId,
     });
   }
 
@@ -57,9 +59,10 @@ export class ClipsController {
   recent(
     @Query('limit') limit: string | undefined,
     @CurrentUser() user: { id: string },
+    @Query('workspaceId') workspaceId?: string,
   ) {
     const parsed = Number.parseInt(limit ?? '', 10);
-    return this.clips.recent(user.id, Number.isFinite(parsed) ? parsed : 8);
+    return this.clips.recent(user.id, Number.isFinite(parsed) ? parsed : 8, workspaceId);
   }
 
   @Post('import')

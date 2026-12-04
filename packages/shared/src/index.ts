@@ -1552,6 +1552,27 @@ export interface WorkspaceTemplateResponse {
   updatedAt: string;
 }
 
+export const WORKSPACE_NAME_MAX = 40;
+export const WORKSPACE_MAX_PER_USER = 30;
+export const WORKSPACE_UNCATEGORIZED = 'uncategorized' as const;
+export const WORKSPACE_COLORS = ['slate', 'red', 'orange', 'amber', 'emerald', 'teal', 'sky', 'indigo', 'violet', 'rose'] as const;
+export type WorkspaceColor = (typeof WORKSPACE_COLORS)[number];
+export const WORKSPACE_ICONS = ['folder', 'gamepad', 'mic', 'graduation', 'trophy', 'laugh', 'film', 'music', 'code', 'tv'] as const;
+export type WorkspaceIcon = (typeof WORKSPACE_ICONS)[number];
+
+export type WorkspacePreset = WorkspaceTemplateSettings;
+
+export interface WorkspaceResponse {
+  id: string;
+  name: string;
+  color: WorkspaceColor | null;
+  icon: WorkspaceIcon | null;
+  preset: WorkspacePreset | null;
+  jobsCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 /** Token API per user (`dc_…`) untuk klien non-browser seperti server MCP / bot. */
 export const API_TOKEN_MAX_ACTIVE = 20;
 export const API_TOKEN_NAME_MAX = 60;

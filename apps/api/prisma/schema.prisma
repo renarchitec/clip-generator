@@ -60,6 +60,7 @@ model User {
   mediaAssets    MediaAsset[]
   briefHistory       BriefHistory[]
   workspaceTemplates WorkspaceTemplate[]
+  workspaces         Workspace[]
   events             UserEvent[]
   feedbacks          Feedback[]
 
@@ -176,11 +177,14 @@ model Job {
   finishedAt        DateTime?
   userId            String?
   user              User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
+  workspaceId       String?
+  workspace         Workspace? @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
 
   clips     Clip[]
   feedbacks Feedback[]
 
   @@index([userId])
+  @@index([userId, workspaceId])
   @@map("jobs")
 }
 
@@ -383,4 +387,21 @@ model WorkspaceTemplate {
 
   @@index([userId, updatedAt])
   @@map("workspace_templates")
+}
+
+model Workspace {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name      String
+  color     String?
+  icon      String?
+  preset    Json?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  jobs      Job[]
+
+  @@index([userId, updatedAt])
+  @@map("workspaces")
 }
