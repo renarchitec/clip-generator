@@ -1,6 +1,6 @@
 import { ArrowDownToLine, Check, ChevronDown, ChevronUp, CircleCheck, Clock, Copy, ExternalLink, Eye, Film, Flame, FolderOpen, Heart, Info, LoaderCircle, Lock, MessageCircle, MoreVertical, Pencil, Play, RefreshCw, Send, Trash2, Volume2, VolumeX, X } from "lucide-react"
 import { useRuntime } from "@/lib/use-runtime"
-import { apiUrl, revealClipInFinder } from "@/lib/desktop"
+import { apiUrl, isDesktopBuild, revealClipInFinder } from "@/lib/desktop"
 import { Link } from "@tanstack/react-router"
 import { Children, createContext, isValidElement, useContext, useEffect, useRef, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
@@ -14,6 +14,7 @@ import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } fr
 import { Drawer, DrawerContent, DrawerDescription, DrawerHeader, DrawerTitle } from "@/components/ui/drawer"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useClipPoster } from '@/hooks/use-clip-poster'
+import { invalidatePublicationSummaries, useDesktopClipPublications } from "@/hooks/use-desktop-clip-publications"
 import { useEditorRenderState } from '@/hooks/use-editor-renders'
 import { PreviewFrame } from './preview-frame'
 import { useIsMobile } from "@/hooks/use-mobile"
@@ -30,10 +31,19 @@ export type ClipCardData = Omit<RecentClip, "createdAt"> & { downloadedAt?: stri
 export type ClipFeedItem = { clip: ClipCardData; meta: string; index?: number }
 
 /** Ordered sibling clips, supplied automatically by grids and carousels. */
-export const ClipFeedContext = createContext<ClipFeedItem[]>([])
+export const ClipFeedContext = createContext<{
+  items: ClipFeedItem[]
+  publicationsFor: (clip: ClipCardData) => ClipPublication[] | undefined
+} | null>(null)
 
 export function ClipFeedProvider({ items, children }: { items: ClipFeedItem[]; children: React.ReactNode }) {
-  return <ClipFeedContext.Provider value={items}>{children}</ClipFeedContext.Provider>
+  const summaries = useDesktopClipPublications(items.map(({ clip }) => clip))
+  const publicationsFor = (clip: ClipCardData) => {
+    if (!isDesktopBuild()) return clip.publications
+    const remoteId = linkedRemoteClipId(clip)
+    return remoteId && summaries && Object.hasOwn(summaries, remoteId) ? summaries[remoteId] : undefined
+  }
+  return <ClipFeedContext.Provider value={{ items, publicationsFor }}>{children}</ClipFeedContext.Provider>
 }
 
 function feedItemsFromChildren(children: React.ReactNode): ClipFeedItem[] {
@@ -98,17 +108,20 @@ function RenderingEditBadge({ render, className }: { render: ActiveEditorRender 
 }
 
 export function ClipCardGrid({ aspectRatio, children, className = "", ...props }: { aspectRatio: ClipCardData["job"]["aspectRatio"]; children: React.ReactNode; className?: string; "aria-label"?: string }) {
+  const feed = useContext(ClipFeedContext)
   const columns = aspectRatio === "16:9"
     ? "grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5"
     : aspectRatio === "1:1"
       ? "grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7"
       : "grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 xl:grid-cols-7 2xl:grid-cols-8"
-  return <ClipFeedProvider items={feedItemsFromChildren(children)}><div {...props} className={`grid items-start ${columns} gap-x-3 gap-y-5 sm:gap-4 ${className}`}>{children}</div></ClipFeedProvider>
+  const grid = <div {...props} className={`grid items-start ${columns} gap-x-3 gap-y-5 sm:gap-4 ${className}`}>{children}</div>
+  return feed ? grid : <ClipFeedProvider items={feedItemsFromChildren(children)}>{grid}</ClipFeedProvider>
 }
 
 export function ClipCard({ clip, meta, downloaded = false, index, frame }: { clip: ClipCardData; meta: string; downloaded?: boolean; index?: number; /** Force one media frame (e.g. mixed-ratio library) */ frame?: "uniform" }) {
   const t = useT()
   const { isDesktop, publishEnabled } = useRuntime()
+  const feed = useContext(ClipFeedContext)
   const { isDemo } = useWorkspaceUser()
   const isMobile = useIsMobile()
   const { language } = useLanguage()
@@ -118,6 +131,7 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
   const [actionsOpen, setActionsOpen] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [publishOpen, setPublishOpen] = useState(false)
+  const openPlayer = () => setPlayerOpen(true)
   const handlePublishClick = (source: string) => {
     if (isDemo) {
       trackUserEvent("locked_feature_clicked", { feature: "publish", source })
@@ -141,14 +155,15 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
   })
   const title = clip.title || `${t.clip} ${index === undefined ? "" : index + 1}`.trim()
   const duration = Math.max(0, clip.endSec - clip.startSec)
-  const viewsSummary = summarizeClipViews(clip.publications)
+  const publications = feed ? feed.publicationsFor(clip) : clip.publications
+  const viewsSummary = summarizeClipViews(publications)
   const isDownloaded = Boolean(downloaded || clip.downloadedAt)
   const hookText = clip.hookText?.trim() ?? ""
   const showHookText = Boolean(hookText && hookText.toLowerCase() !== title.trim().toLowerCase())
 
   return <article className={`clip-card group relative isolate min-w-0 overflow-hidden rounded-lg border border-border bg-card ${frame === "uniform" ? "aspect-[9/16]" : clipAspectClass(clip.job.aspectRatio)}`}>
     <video poster={poster.url} src={poster.fallback ? apiUrl(`/clips/${clip.id}/stream`) : undefined} preload="metadata" muted playsInline tabIndex={-1} aria-hidden="true" className="absolute inset-0 size-full bg-black object-contain"/>
-    <button type="button" onClick={() => setPlayerOpen(true)} aria-label={`${t.playClip}: ${title}`} className="absolute inset-0 z-[1] grid size-full place-items-center text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+    <button type="button" onClick={openPlayer} aria-label={`${t.playClip}: ${title}`} className="absolute inset-0 z-[1] grid size-full place-items-center text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
       <span className="clip-card-play grid size-11 place-items-center rounded-full border border-accent/60 bg-background/75 text-primary shadow-lg backdrop-blur-sm transition duration-150 group-hover:scale-105 group-hover:ring-4 group-hover:ring-accent/20"><Play className="ml-0.5 size-[18px] fill-current"/></span>
       <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black via-black/80 to-transparent px-3 pb-3 pt-16 text-left text-white"><span className="line-clamp-2 block min-h-10 text-xs font-semibold leading-5 sm:text-sm">{title}</span><span className="mt-1 line-clamp-2 block text-[10px] leading-4 text-white/80 sm:text-xs">{meta}</span></span>
     </button>
@@ -156,7 +171,6 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
       <span className="flex flex-wrap items-center gap-1">
         <span className="rounded-full border border-accent/40 bg-accent/90 px-2 py-1 font-mono text-[10px] font-semibold tabular-nums text-accent-foreground shadow-sm">{shortDuration(duration)}</span>
         {typeof clip.viralScore === "number" && <ViralScorePill score={clip.viralScore} />}
-        <PublishBadge publications={clip.publications}/>
         {isDownloaded && (
           <span title={t.downloaded} className="inline-flex h-[22px] items-center justify-center rounded-full border border-accent/40 bg-background/85 px-1.5 text-primary shadow-sm sm:hidden">
             <CircleCheck aria-hidden="true" className="size-3.5"/>
@@ -164,6 +178,7 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
           </span>
         )}
       </span>
+      <PublishBadge publications={publications} onPlay={openPlayer}/>
       <RenderingEditBadge render={editRender}/>
       {publishEnabled && viewsSummary.totalViews !== null && (
         <Tooltip>
@@ -399,7 +414,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
   const isMobile = useIsMobile()
   const { language } = useLanguage()
   const client = useQueryClient()
-  const feed = useContext(ClipFeedContext)
+  const feed = useContext(ClipFeedContext)?.items ?? []
   const [activeClipId, setActiveClipId] = useState(clip?.id ?? "")
   const [muted, setMuted] = useState(false)
   const [playing, setPlaying] = useState(true)
@@ -463,6 +478,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
       void client.invalidateQueries({ queryKey: ["clips", "recent"] })
       void client.invalidateQueries({ queryKey: ["jobs"] })
       void client.invalidateQueries({ queryKey: publicationsKey(id) })
+      void invalidatePublicationSummaries(client)
       if (result.refreshed > 0) {
         toast.success(result.refreshed === 1 ? t.statsRefreshedOne : t.statsRefreshed.replace("{count}", String(result.refreshed)))
       } else {
@@ -1386,7 +1402,7 @@ function PlatformMark({ platform, className }: { platform: SocialPlatform; class
   return <YouTubeMark className={className}/>
 }
 
-function PublishBadge({ publications }: { publications?: ClipPublication[] }) {
+function PublishBadge({ publications, onPlay }: { publications?: ClipPublication[]; onPlay?: () => void }) {
   const t = useT()
   const locale = useLanguage().language === "id" ? "id-ID" : "en-US"
   if (!publications?.length) return null
@@ -1410,20 +1426,31 @@ function PublishBadge({ publications }: { publications?: ClipPublication[] }) {
   const formattedTime = earliestScheduledAt ? formatScheduledDateTime(earliestScheduledAt, locale) : ""
   const scheduledTitle = scheduledSingle ? t.scheduledFor.replace("{platform}", scheduledSingle) : t.scheduledBadge
   const scheduledTooltip = formattedTime ? `${scheduledTitle} · ${formattedTime}` : scheduledTitle
+  const LiveTrigger = onPlay ? "button" : "span"
 
   return (
-    <>
+    <span className={cn("inline-flex flex-wrap items-center gap-1", onPlay && "sm:mt-2")}>
       {(busy || published) && (
-        <span
-          title={liveLabel}
-          className="inline-flex h-[22px] items-center gap-1 rounded-full border border-white/15 bg-black/60 pl-1 pr-1.5 text-white shadow-sm backdrop-blur-sm"
-        >
-          {livePlatforms.includes("youtube") && <YouTubeMark className="size-3.5" />}
-          {livePlatforms.includes("tiktok") && <TikTokMark className="size-3.5 [&_.fill-foreground]:fill-white" />}
-          {livePlatforms.includes("instagram") && <InstagramMark className="size-3.5" />}
-          {busy ? <LoaderCircle aria-hidden="true" className="size-3 animate-spin text-white/80" /> : <CircleCheck aria-hidden="true" className="size-3" />}
-          <span className="sr-only">{liveLabel}</span>
-        </span>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <LiveTrigger
+              type={onPlay ? "button" : undefined}
+              tabIndex={onPlay ? undefined : 0}
+              onClick={onPlay}
+              aria-label={onPlay ? `${t.playClip} · ${liveLabel}` : liveLabel}
+              className={cn(
+                "pointer-events-auto inline-flex h-[22px] items-center gap-1 rounded-full border border-white/15 bg-black/85 pl-1 pr-1.5 text-white shadow-sm backdrop-blur-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-1 focus-visible:ring-offset-black [&_svg]:pointer-events-none",
+                onPlay && "cursor-pointer hover:bg-black/90 active:bg-black/95",
+              )}
+            >
+              {livePlatforms.includes("youtube") && <YouTubeMark className="size-3.5" />}
+              {livePlatforms.includes("tiktok") && <TikTokMark className="size-3.5 [&_.fill-foreground]:fill-white" />}
+              {livePlatforms.includes("instagram") && <InstagramMark className="size-3.5" />}
+              {busy ? <LoaderCircle aria-hidden="true" className="size-3 text-white/80 motion-safe:animate-spin" /> : <CircleCheck aria-hidden="true" className="size-3" />}
+            </LiveTrigger>
+          </TooltipTrigger>
+          <TooltipContent side="bottom" align="start">{liveLabel}</TooltipContent>
+        </Tooltip>
       )}
       {hasScheduled && (
         <Tooltip>
@@ -1431,7 +1458,7 @@ function PublishBadge({ publications }: { publications?: ClipPublication[] }) {
             <span
               tabIndex={0}
               aria-label={scheduledTooltip}
-              className="pointer-events-auto inline-flex h-[22px] items-center gap-1 rounded-full border border-sky-400/40 bg-sky-950/75 pl-1 pr-1.5 text-sky-100 shadow-sm backdrop-blur-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+              className="pointer-events-auto inline-flex h-[22px] items-center gap-1 rounded-full border border-sky-400/40 bg-sky-950 pl-1 pr-1.5 text-sky-100 shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 [&_svg]:pointer-events-none"
             >
               {scheduledPlatforms.includes("youtube") && <YouTubeMark className="size-3.5" />}
               {scheduledPlatforms.includes("tiktok") && <TikTokMark className="size-3.5 [&_.fill-foreground]:fill-white" />}
@@ -1446,6 +1473,6 @@ function PublishBadge({ publications }: { publications?: ClipPublication[] }) {
           </TooltipContent>
         </Tooltip>
       )}
-    </>
+    </span>
   )
 }

@@ -133,6 +133,8 @@ export function isDesktopBuild(): boolean {
 
 const PUBLISH_BASE_KEY = "dartclip.publishApiBase"
 const PUBLISH_SESSION_KEY = "dartclip.publishSession"
+const publishSessionListeners = new Set<() => void>()
+let publishSessionRevision = 0
 
 function storageGet(key: string): string {
   try { return localStorage.getItem(key) ?? "" } catch { return "" }
@@ -162,15 +164,28 @@ export function cachedPublishApiBase(): string {
 }
 
 export function setPublishSession(token: string) {
-  storageSet(PUBLISH_SESSION_KEY, token.trim())
+  const next = token.trim()
+  if (getPublishSession() === next) return
+  storageSet(PUBLISH_SESSION_KEY, next)
+  publishSessionRevision++
+  publishSessionListeners.forEach((listener) => listener())
 }
 
 export function getPublishSession(): string {
   return storageGet(PUBLISH_SESSION_KEY)
 }
 
+export function getPublishSessionRevision(): number {
+  return publishSessionRevision
+}
+
+export function subscribePublishSession(listener: () => void) {
+  publishSessionListeners.add(listener)
+  return () => { publishSessionListeners.delete(listener) }
+}
+
 export function clearPublishSession() {
-  storageSet(PUBLISH_SESSION_KEY, "")
+  setPublishSession("")
 }
 
 export function publishAuthHeaders(): Record<string, string> {

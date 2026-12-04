@@ -18,11 +18,13 @@ import { dirname } from 'node:path';
 import type {
   BatchSchedulePublishResponse,
   ClipCoverUploadResponse,
+  ClipPublicationSummary,
   PublicationResponse,
   PublishMode,
   PublishJobData,
 } from '@clipper/shared';
 import { findHookThumbnail, resolveClipPath } from '../clips/clip-path';
+import { CLIP_PUBLICATION_SELECT } from '../clips/clip-publications';
 import { AppConfig } from '../config/app-config.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { PUBLISH_QUEUE_NAME } from '../queue/queue.constants';
@@ -33,6 +35,7 @@ import {
   MAX_COVER_IMAGE_BYTES,
   coverErrorFromOptions,
   coverTimestampFromOptions,
+  latestPerAccount,
   parseScheduledAt,
   sanitizeCaption,
   sanitizeTiktokCaption,
@@ -327,6 +330,17 @@ export class PublishService {
       orderBy: { createdAt: 'desc' },
     });
     return rows.map(toPublicationResponse);
+  }
+
+  async summariesForClips(clipIds: string[], userId: string): Promise<Record<string, ClipPublicationSummary[]>> {
+    const uniqueIds = [...new Set(clipIds)];
+    if (!uniqueIds.length) return {};
+
+    const clips = await this.prisma.clip.findMany({
+      where: { id: { in: uniqueIds }, deletedAt: null, job: { userId } },
+      select: { id: true, publications: CLIP_PUBLICATION_SELECT },
+    });
+    return Object.fromEntries(clips.map(({ id, publications }) => [id, latestPerAccount(publications)]));
   }
 
   async cancel(id: string, userId: string): Promise<PublicationResponse> {

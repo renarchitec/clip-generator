@@ -3,9 +3,13 @@
  * Jalankan dari apps/api: node --experimental-strip-types src/publish/publish.contract.spec.ts
  */
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { Module, ValidationPipe } from '@nestjs/common';
+import { NestFactory, Reflector } from '@nestjs/core';
+import { loadSource } from '../testing/load-source.ts';
 
 const root = join(process.cwd(), '../..');
 const read = (path: string) => readFile(join(root, path), 'utf8');
@@ -22,6 +26,68 @@ test('rute publish owner-scoped terdaftar', async () => {
   assert.match(service, /job: \{ userId \}/);
   assert.match(service, /platform_unavailable/);
   assert.match(service, /ConflictException\('publication_in_progress'\)/);
+});
+
+test('publication summaries validate the batch and return the latest statuses for owned clips', async (t) => {
+  const resolve = createRequire(import.meta.url).resolve;
+  const { PublishController } = loadSource<typeof import('./publish.controller')>(resolve('./publish.controller.ts'));
+  const { PublishService } = loadSource<typeof import('./publish.service')>(resolve('./publish.service.ts'));
+  const { AuthGuard } = loadSource<typeof import('../auth/auth.guard')>(resolve('../auth/auth.guard.ts'));
+  const { hashToken } = loadSource<typeof import('../auth/crypto')>(resolve('../auth/crypto.ts'));
+  let lookups = 0;
+  const prisma = {
+    session: { findUnique: async ({ where }: { where: { tokenHash: string } }) => {
+      const role = where.tokenHash === hashToken('demo-token') ? 'demo' : 'member';
+      return { expiresAt: new Date(Date.now() + 60_000), user: { id: 'owner', role } };
+    } },
+    clip: { findMany: async ({ where, select }: { where: unknown; select: unknown }) => {
+      lookups++;
+      assert.deepEqual(where, { id: { in: ['owned', 'foreign', 'deleted'] }, deletedAt: null, job: { userId: 'owner' } });
+      const { CLIP_PUBLICATION_SELECT } = loadSource<typeof import('../clips/clip-publications')>(resolve('../clips/clip-publications.ts'));
+      assert.deepEqual(select, { id: true, publications: CLIP_PUBLICATION_SELECT });
+      return [{ id: 'owned', publications: [
+        { socialAccountId: 'channel', platform: 'youtube', status: 'published', viewCount: 42 },
+        { socialAccountId: 'channel', platform: 'youtube', status: 'failed' },
+      ] }];
+    } },
+  };
+  const [, metrics, demo] = Reflect.getMetadata('design:paramtypes', PublishController);
+  class SummariesTestModule {}
+  Module({
+    controllers: [PublishController],
+    providers: [
+      { provide: PublishService, useValue: new PublishService(prisma as never, {} as never, {} as never) },
+      { provide: metrics, useValue: {} },
+      { provide: demo, useValue: {} },
+    ],
+  })(SummariesTestModule);
+  const app = await NestFactory.create(SummariesTestModule, { logger: false, abortOnError: false });
+  t.after(() => app.close());
+  app.setGlobalPrefix('api');
+  app.useGlobalGuards(new AuthGuard(new Reflector(), prisma as never));
+  app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
+  await app.listen(0, '127.0.0.1');
+  const url = `${await app.getUrl()}/api/publications/summaries`;
+  const post = (body: object, token = 'member-token') => fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...(token && { authorization: `Bearer ${token}` }) },
+    body: JSON.stringify(body),
+  });
+
+  assert.equal((await post({ clipIds: [] }, '')).status, 401);
+  for (const body of [{}, { clipIds: [1] }, { clipIds: Array(51).fill('owned') }]) {
+    assert.equal((await post(body)).status, 400);
+  }
+  assert.deepEqual(await (await post({ clipIds: [] })).json(), {});
+  assert.deepEqual(await (await post({ clipIds: ['owned'] }, 'demo-token')).json(), {});
+  const response = await post({ clipIds: ['owned', 'foreign', 'owned', 'deleted'] });
+  assert.equal(response.status, 200);
+  const summaries = await response.json();
+  assert.deepEqual(Object.keys(summaries), ['owned']);
+  assert.deepEqual(summaries.owned.map(({ status, viewCount }: { status: string; viewCount: number }) => ({ status, viewCount })), [
+    { status: 'published', viewCount: 42 },
+  ]);
+  assert.equal(lookups, 1);
 });
 
 test('antrean publish sama di API dan shared; processor concurrency 2', async () => {

@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { runInThisContext } from 'node:vm';
 import ts from 'typescript';
 import * as clipPath from '../clips/clip-path.ts';
+import * as clipPublications from '../clips/clip-publications.ts';
 import * as publicMedia from '../clips/public-media.ts';
 import * as mediaHelpers from '../media/media-helpers.ts';
 import * as outroHelpers from '../outros/outro-helpers.ts';
@@ -55,12 +56,13 @@ const publishService = load<typeof import('./publish.service')>('publish.service
   './publish-helpers': helpers,
   './instagram-helpers': instagramHelpers,
   '../clips/clip-path': clipPath,
+  '../clips/clip-publications': clipPublications,
   '../queue/clip-social': clipSocial,
   '../queue/queue.constants': queueConstants,
 });
 const { ClipsService } = load<typeof import('../clips/clips.service')>('../clips/clips.service', {
   './clip-path': clipPath,
-  './clip-publications': {},
+  './clip-publications': clipPublications,
   '../publish/publish-helpers': helpers,
   '../media/media-helpers': mediaHelpers,
   '../outros/outro-helpers': outroHelpers,

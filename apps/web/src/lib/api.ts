@@ -470,6 +470,16 @@ export async function uploadClipCover(clipId: string, blob: Blob): Promise<ClipC
   return readApiResponse<ClipCoverUploadResponse>(response)
 }
 
+export const publicationSummariesKey = ["publications", "summaries"] as const
+
+export function fetchPublicationSummaries(clipIds: string[], signal?: AbortSignal): Promise<Record<string, ClipPublicationSummary[]>> {
+  return api("/publications/summaries", {
+    method: "POST",
+    body: JSON.stringify({ clipIds }),
+    signal,
+  })
+}
+
 export function refreshBulkPublicationMetrics(clipIds?: string[]) {
   return api<BulkRefreshMetricsResponse>("/publications/refresh-metrics", {
     method: "POST",

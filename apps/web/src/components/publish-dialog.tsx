@@ -22,6 +22,7 @@ import {
 } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
+import { invalidatePublicationSummaries } from "@/hooks/use-desktop-clip-publications"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -128,6 +129,12 @@ function invalidateClipLists(client: QueryClient) {
   void client.invalidateQueries({ queryKey: ["jobs"] })
   void client.invalidateQueries({ queryKey: ["job"] })
   void client.invalidateQueries({ queryKey: ["clips"], predicate: (query) => query.queryKey[2] !== "publications" })
+}
+
+function invalidatePublicationLists(client: QueryClient) {
+  void client.invalidateQueries({ queryKey: ["clips", "recent"] })
+  void client.invalidateQueries({ queryKey: ["jobs"] })
+  void invalidatePublicationSummaries(client)
 }
 
 export async function clearDesktopClipRemoteLink(client: QueryClient, localClipId: string) {
@@ -312,8 +319,7 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
   const anyUploading = !!publications.data?.some((item) => isUploadingPublication(item.status))
   useEffect(() => {
     if (wasUploading.current && !anyUploading) {
-      void client.invalidateQueries({ queryKey: ["clips", "recent"] })
-      void client.invalidateQueries({ queryKey: ["jobs"] })
+      invalidatePublicationLists(client)
     }
     wasUploading.current = anyUploading
   }, [anyUploading, client])
@@ -492,8 +498,7 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
         ...previous.filter((item) => !created.some((next) => next.id === item.id)),
       ])
       void client.invalidateQueries({ queryKey: key })
-      void client.invalidateQueries({ queryKey: ["clips", "recent"] })
-      void client.invalidateQueries({ queryKey: ["jobs"] })
+      invalidatePublicationLists(client)
       setView("progress")
       toast.success(publishTiming === "schedule" ? t.publishScheduledToast : t.publishStarted)
     },
@@ -1382,8 +1387,7 @@ function PublicationList({ title, items, clipId, live = false }: { title: string
     mutationFn: () => refreshClipPublicationMetrics(clipId),
     onSuccess: (result) => {
       client.setQueryData<PublicationResponse[]>(publicationsKey(clipId), result.publications)
-      void client.invalidateQueries({ queryKey: ["clips", "recent"] })
-      void client.invalidateQueries({ queryKey: ["jobs"] })
+      invalidatePublicationLists(client)
       if (result.refreshed > 0) {
         toast.success(result.refreshed === 1 ? t.statsRefreshedOne : t.statsRefreshed.replace("{count}", String(result.refreshed)))
       } else {
@@ -1460,8 +1464,7 @@ function PublicationRow({ item, clipId }: { item: PublicationResponse; clipId: s
         )
       }
       void client.invalidateQueries({ queryKey: publicationsKey(clipId) })
-      void client.invalidateQueries({ queryKey: ["clips", "recent"] })
-      void client.invalidateQueries({ queryKey: ["jobs"] })
+      invalidatePublicationLists(client)
     },
     onError: () => toast.error(t.retryUploadFailed),
   })
@@ -1475,8 +1478,7 @@ function PublicationRow({ item, clipId }: { item: PublicationResponse; clipId: s
         )
       }
       void client.invalidateQueries({ queryKey: publicationsKey(clipId) })
-      void client.invalidateQueries({ queryKey: ["clips", "recent"] })
-      void client.invalidateQueries({ queryKey: ["jobs"] })
+      invalidatePublicationLists(client)
       toast.success(t.publishScheduleCancelled)
     },
     onError: () => toast.error(t.publishCancelFailed),

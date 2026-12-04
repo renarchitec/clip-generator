@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { runInThisContext } from 'node:vm';
 import ts from 'typescript';
 import * as clipPath from '../clips/clip-path.ts';
+import * as clipPublications from '../clips/clip-publications.ts';
 import * as clipSocial from '../queue/clip-social.ts';
 import * as instagramHelpers from './instagram-helpers.ts';
 import * as publishHelpers from './publish-helpers.ts';
@@ -26,6 +27,7 @@ const { outputText } = ts.transpileModule(readFileSync(file, 'utf8'), {
 const require = createRequire(file);
 const dependencies: Record<string, unknown> = {
   '../clips/clip-path': clipPath,
+  '../clips/clip-publications': clipPublications,
   '../queue/clip-social': clipSocial,
   '../queue/queue.constants': { PUBLISH_QUEUE_NAME: 'publish' },
   './publish-helpers': publishHelpers,
