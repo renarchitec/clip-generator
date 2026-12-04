@@ -125,6 +125,8 @@ async function actionFixture(t: TestContext) {
   };
   const prisma = {
     mediaAsset,
+    user: { findUnique: async ({ where }: { where: { id: string } }) =>
+      where.id === userId ? { imageGenModel: 'cx/gpt-image-1.5' } : null },
     clip: { findFirst: async ({ where }: { where: { id: string; deletedAt: null; job: { userId: string } } }) =>
       where.id === 'clip' && where.deletedAt === null && where.job.userId === userId
         ? { id: 'clip', filePath: 'clips/sample.mp4', startSec: 42, endSec: 44, title: 'Sample' } : null },
@@ -140,7 +142,7 @@ async function actionFixture(t: TestContext) {
     waitUntilFinished: async (_events: unknown, timeout: number) => { calls.push({ name, data, timeout }); return answer(name, data); },
     remove: async () => undefined,
   }) };
-  const actions = new MediaActionsService(...[media, resolver, config, queue, {}] as unknown as ConstructorParameters<typeof MediaActionsService>);
+  const actions = new MediaActionsService(...[media, resolver, config, queue, {}, prisma] as unknown as ConstructorParameters<typeof MediaActionsService>);
   return { root, media, resolver, actions, rows, calls, setAnswer: (fn: typeof answer) => { answer = fn; },
     lockCount: () => locked, setFull: () => { full = true; } };
 }
@@ -218,6 +220,7 @@ test('worker media jobs validate contracts and clean their temporary files', { s
   assert.equal(frame.mediaType, 'image');
   assert.deepEqual(moment, { startSec: 2, endSec: 5, reason: 'Match', durationSec: 8 });
   assert.deepEqual(calls.map(({ name }) => name), ['generate-image', 'capture-frame', 'find-moment']);
+  assert.equal(calls[0].data.imageModel, 'cx/gpt-image-1.5');
   assert.deepEqual(calls[1].data, { kind: 'url', url, atSec: 0, outPath: calls[1].data.outPath });
   assert.ok(calls.every(({ timeout }) => Number.isFinite(timeout) && timeout > 0));
   assert.deepEqual(await readdir(join(root, '.tmp-media')), []);

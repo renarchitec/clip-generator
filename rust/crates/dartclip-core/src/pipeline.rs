@@ -1440,7 +1440,7 @@ impl Pipeline {
         let (mut bytes, mut mime_type) = tokio::select! {
             biased;
             _ = cancel.cancelled() => bail!("job cancelled"),
-            res = llm.generate_image(&request.prompt, request.aspect_ratio.as_deref()) => res?,
+            res = llm.generate_image(&request.prompt, request.aspect_ratio.as_deref(), request.image_model.as_deref()) => res?,
         };
         let decoded = image::load_from_memory(&bytes).context("Gambar AI tidak dapat dibaca")?;
         let mut decoded = decoded;

@@ -3,6 +3,7 @@ import {
   CLIP_IMPORT_CHUNK_BYTES, CLIP_IMPORT_MAX_BYTES,
   type BulkDeleteClipsResponse, type BulkMoveClipsWorkspaceResponse,
   type ClipImportChunkResponse, type ClipImportInitResponse, type ClipImportResponse, type ClipRemoteLink,
+  type ImageGenSettings, type ImageGenSettingsPatch,
   type WorkspaceColor, type WorkspaceIcon, type WorkspacePreset, type WorkspaceResponse,
 } from "@clipper/shared"
 export { CLIP_BULK_MAX, type BulkDeleteClipsResponse, type BulkMoveClipsWorkspaceResponse }
@@ -567,16 +568,43 @@ export const bulkDeleteClips = (clipIds: string[]) =>
   })
 export const deleteMedia = (id:string) => api<void>(`/media/${encodeURIComponent(id)}`, {method:"DELETE"})
 export const mediaFileUrl = (id:string) => apiUrl(`/media/${encodeURIComponent(id)}/file`)
-export const searchWebImages = (payload: {
+export const getImageGenSettings = () => api<ImageGenSettings>("/media/image-settings")
+export const updateImageGenSettings = (patch: ImageGenSettingsPatch) =>
+  api<ImageGenSettings>("/media/image-settings", { method: "PATCH", body: JSON.stringify(patch) })
+
+export async function searchWebImages(payload: {
   query: string
   orientation?: WebImageOrientation
   source?: WebImageSearchSource
   limit?: number
-}) =>
-  api<WebImageSearchResponse>("/media/search-images", {
-    method: "POST",
-    body: JSON.stringify(payload),
-  })
+}): Promise<WebImageSearchResponse> {
+  const path = "/media/search-images"
+  const request = { method: "POST", body: JSON.stringify(payload) }
+  if (isDesktopBuild() && payload.source !== "wikimedia") {
+    const base = cachedPublishApiBase()
+    const headers = publishAuthHeaders()
+    if (base && headers.authorization) {
+      const controller = new AbortController()
+      const timeout = setTimeout(() => controller.abort(), 22_000)
+      try {
+        const response = await fetch(`${base}/api${path}`, {
+          ...request,
+          headers: { "content-type": "application/json", ...headers },
+          credentials: "omit",
+          redirect: "error",
+          signal: controller.signal,
+        })
+        const result = await readApiResponse<WebImageSearchResponse>(response)
+        if (Array.isArray(result.results) && result.results.length > 0) return result
+      } catch {
+        // A linked Web API can be unavailable while Wikimedia is reachable.
+      } finally {
+        clearTimeout(timeout)
+      }
+    }
+  }
+  return api<WebImageSearchResponse>(path, request)
+}
 export const importWebImage = (payload: {
   url: string
   fallbackUrl?: string

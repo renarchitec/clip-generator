@@ -135,16 +135,20 @@ impl AppState {
         let mut config = PipelineConfig::new(tools, &self.0.config.clips_dir);
         config.temp_root = Some(self.0.config.data_dir.join("work"));
         config.font_dir = self.0.config.fonts_dir.clone();
-        let (providers, stt_config) = {
+        let (providers, image_endpoint, stt_config) = {
             let store = self.settings();
             config.video_encoder = store.encoder().to_owned();
-            (store.providers(), store.stt_config())
+            (
+                store.providers(),
+                store.image_endpoint(),
+                store.stt_config(),
+            )
         };
         let mut pipeline = Pipeline::new(config).with_face_analyzer(Arc::new(OnnxFaceAnalyzer));
         if let Some(stt) = stt_config {
             pipeline = pipeline.with_stt(stt);
         }
-        let llm = settings::PipelineLlm::new(providers).await?;
+        let llm = settings::PipelineLlm::new(providers, image_endpoint).await?;
         if let Some(llm) = &llm {
             pipeline = pipeline.with_llm(llm.client.clone());
         }

@@ -267,10 +267,11 @@ Semua endpoint berawalan `/api`. Sesi diautentikasi lewat cookie `clipper_sessio
 | `/api/media` | GET / POST | Daftar unggahan milik pengguna / unggah satu file multipart (`file`, `name` opsional) | Sesi |
 | `/api/media/:id/file` | GET | Putar file unggahan (HTTP byte-range) | Sesi (hanya pemilik) |
 | `/api/media/:id` | DELETE | Hapus unggahan (204) | Sesi (hanya pemilik) |
-| `/api/media/search-images` | POST | Mencari gambar web; dukungan desktop parsial dan hanya memakai Wikimedia tanpa kredensial tambahan | Sesi |
+| `/api/media/search-images` | POST | Mencari gambar web. Desktop memakai API Web yang tertaut untuk sumber `auto` dan `web` saat sesi tersedia, lalu memakai Wikimedia lokal bila pencarian Web gagal atau tidak menghasilkan gambar. Sumber `wikimedia` di Desktop langsung memakai Wikimedia dan gambar yang diimpor masuk ke pustaka Desktop | Sesi |
 | `/api/media/import-image` | POST | Mengimpor gambar HTTP(S) publik ke pustaka media | Sesi |
 | `/api/media/capture-frame` | POST | Mengambil frame sumber URL/unggahan/klip dan menyimpannya sebagai media gambar | Sesi |
-| `/api/media/generate-image` | POST | Membuat gambar lewat provider LLM yang dikonfigurasi dan menyimpannya sebagai media | Sesi |
+| `/api/media/generate-image` | POST | Membuat gambar dengan model AI yang dipilih pengguna atau model bawaan provider dan menyimpannya di pustaka gambar. Web dan Desktop menerima `imageModel` opsional untuk satu permintaan | Sesi |
+| `/api/media/image-settings` | GET / PATCH | Membaca dan menyimpan pilihan model gambar AI untuk akun Web (`imageGenModel`). Nilai kosong mengembalikan pengaturan ke model bawaan. Desktop menyimpan pilihan yang sama di pengaturan perangkat | Sesi |
 | `/api/media/find-moment` | POST | Menemukan rentang momen pada sumber URL/unggahan/klip | Sesi |
 | `/api/templates` | GET / POST | Daftar atau buat template workspace | Sesi |
 | `/api/templates/:id` | PATCH / DELETE | Ubah atau hapus template workspace | Sesi |

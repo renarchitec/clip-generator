@@ -1,7 +1,7 @@
 use super::*;
 use anyhow::Context;
 use dartclip_core::{
-    llm::{LlmClient, LlmConfig, LlmEndpoint, LlmStatusTracker},
+    llm::{LlmClient, LlmConfig, LlmEndpoint, LlmStatusTracker, DEFAULT_IMAGE_GEN_MODEL},
     stt::{SttConfig, DEFAULT_STT_FALLBACK_MODEL},
 };
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,8 @@ struct Preferences {
     nine_router_model: String,
     gemini_model: String,
     openai_model: String,
+    #[serde(rename = "imageGenModel", default)]
+    image_gen_model: Option<String>,
     stt_base_url: String,
     stt_model: String,
     video_encoder: String,
@@ -37,6 +39,7 @@ impl Default for Preferences {
             nine_router_model: String::new(),
             gemini_model: "gemini-2.5-flash".into(),
             openai_model: "gpt-4o-mini".into(),
+            image_gen_model: None,
             stt_base_url: "https://api.groq.com/openai/v1".into(),
             stt_model: "whisper-large-v3-turbo".into(),
             video_encoder: "libx264".into(),
@@ -61,6 +64,8 @@ pub(crate) struct Patch {
     nine_router_model: Option<String>,
     gemini_model: Option<String>,
     openai_model: Option<String>,
+    #[serde(rename = "imageGenModel", default)]
+    image_gen_model: Option<String>,
     video_encoder: Option<String>,
     nine_router_api_key: Option<String>,
     gemini_api_key: Option<String>,
@@ -159,6 +164,14 @@ pub(crate) fn publish_api_base(url: &str) -> ApiResult<&str> {
     Ok(base)
 }
 
+pub(crate) fn image_gen_model(value: &str) -> ApiResult<Option<&str>> {
+    let model = value.trim();
+    if model.chars().count() > 120 {
+        return Err(ApiError::bad("Image model must be 120 characters or fewer"));
+    }
+    Ok((!model.is_empty()).then_some(model))
+}
+
 impl Store {
     pub(crate) fn open(dir: &Path) -> anyhow::Result<Self> {
         let prefs = read_optional(&dir.join(SETTINGS))?.unwrap_or_default();
@@ -244,6 +257,39 @@ impl Store {
             },
         })
         .collect()
+    }
+    pub(crate) fn image_endpoint(&self) -> Option<LlmEndpoint> {
+        [
+            (
+                self.prefs.nine_router_url.as_str(),
+                &self.secrets.nine_router_api_key,
+                DEFAULT_IMAGE_GEN_MODEL,
+            ),
+            (
+                "https://api.openai.com/v1",
+                &self.secrets.openai_api_key,
+                "gpt-image-1",
+            ),
+            (
+                GEMINI_BASE_URL,
+                &self.secrets.gemini_api_key,
+                "gemini-2.5-flash-image",
+            ),
+        ]
+        .into_iter()
+        .find(|(url, key, _)| !url.trim().is_empty() && !key.trim().is_empty())
+        .map(|(base_url, api_key, default_model)| LlmEndpoint {
+            base_url: base_url.into(),
+            api_key: api_key.clone(),
+            model: self
+                .prefs
+                .image_gen_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+                .unwrap_or(default_model)
+                .into(),
+        })
     }
     pub(crate) fn stt_config(&self) -> Option<SttConfig> {
         let prefs = &self.prefs;
@@ -337,6 +383,7 @@ impl Store {
             "nineRouterModel": self.prefs.nine_router_model,
             "geminiModel": self.prefs.gemini_model,
             "openaiModel": self.prefs.openai_model,
+            "imageGenModel": self.prefs.image_gen_model,
             "sttBaseUrl": self.prefs.stt_base_url,
             "sttModel": self.prefs.stt_model,
             "videoEncoder": self.prefs.video_encoder,
@@ -371,6 +418,9 @@ impl Store {
         }
         if let Some(url) = patch.publish_api_base_url {
             prefs.publish_api_base_url = publish_api_base(&url)?.into();
+        }
+        if let Some(value) = patch.image_gen_model {
+            prefs.image_gen_model = image_gen_model(&value)?.map(str::to_owned);
         }
         for (dst, value) in [
             (&mut prefs.nine_router_model, patch.nine_router_model),
@@ -597,15 +647,26 @@ impl Drop for PipelineLlm {
     }
 }
 impl PipelineLlm {
-    pub(crate) async fn new(providers: Vec<Provider>) -> anyhow::Result<Option<Self>> {
-        let Some(first) = providers.first() else {
+    pub(crate) async fn new(
+        providers: Vec<Provider>,
+        image: Option<LlmEndpoint>,
+    ) -> anyhow::Result<Option<Self>> {
+        if providers.is_empty() && image.is_none() {
             return Ok(None);
-        };
+        }
         let mut config = LlmConfig {
-            primary: first.endpoint.clone(),
+            primary: providers
+                .first()
+                .map(|provider| provider.endpoint.clone())
+                .unwrap_or_default(),
             timeout: REQUEST_TIMEOUT,
             ..Default::default()
         };
+        if let Some(image) = image {
+            config.image_base_url = image.base_url;
+            config.image_api_key = image.api_key;
+            config.image_model = image.model;
+        }
         if providers.len() <= 2 {
             config.fallback = providers.get(1).map(|p| p.endpoint.clone());
             return Ok(Some(Self {
