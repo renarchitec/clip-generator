@@ -180,6 +180,10 @@ export class HookMotionDto {
 
 @ApiExtraModels(WatermarkSettingsDto, WatermarkChromaKeyDto, SourceWatermarkDto, HookMotionDto)
 export class CreateJobDto extends MediaSourcesDto {
+  @IsOptional()
+  @IsString()
+  workspaceId?: string | null;
+
 
   @IsIn(['auto', 'manual'])
   mode: JobMode;

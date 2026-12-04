@@ -54,11 +54,19 @@ pub(crate) fn open(dir: &Path) -> anyhow::Result<Connection> {
         ),
         ("source_watermark_json", "source_watermark_json TEXT"),
         ("run_seq", "run_seq INTEGER NOT NULL DEFAULT 1"),
+        (
+            "workspace_id",
+            "workspace_id TEXT REFERENCES workspaces(id) ON DELETE SET NULL",
+        ),
     ] {
         if !columns.iter().any(|name| name == column) {
             db.execute(&format!("ALTER TABLE jobs ADD COLUMN {ddl}"), [])?;
         }
     }
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS jobs_workspace_index ON jobs(workspace_id)",
+        [],
+    )?;
     let columns = db
         .prepare("PRAGMA table_info(clips)")?
         .query_map([], |row| row.get::<_, String>(1))?
@@ -73,7 +81,7 @@ pub(crate) fn open(dir: &Path) -> anyhow::Result<Connection> {
     Ok(db)
 }
 
-fn json_field(row: &Row<'_>, name: &str, default: Value) -> rusqlite::Result<Value> {
+pub(crate) fn json_field(row: &Row<'_>, name: &str, default: Value) -> rusqlite::Result<Value> {
     let Some(text) = row.get::<_, Option<String>>(name)? else {
         return Ok(default);
     };
@@ -89,6 +97,7 @@ fn json_field(row: &Row<'_>, name: &str, default: Value) -> rusqlite::Result<Val
 pub(crate) fn job(row: &Row<'_>) -> rusqlite::Result<Value> {
     Ok(json!({
         "id":row.get::<_,String>("id")?, "url":row.get::<_,String>("url")?,
+        "workspaceId":row.get::<_,Option<String>>("workspace_id")?,
         "transcriptSource": row.get::<_, String>("transcript_source")?,
         "status":row.get::<_,String>("status")?, "stage":row.get::<_,Option<String>>("stage")?,
         "progress":row.get::<_,f64>("progress")?, "mode":row.get::<_,String>("mode")?,

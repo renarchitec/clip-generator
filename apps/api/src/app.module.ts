@@ -20,6 +20,7 @@ import { SocialModule } from './social/social.module';
 import { SystemModule } from './system/system.module';
 import { OutrosModule } from './outros/outros.module';
 import { TemplatesModule } from './templates/templates.module';
+import { WorkspacesModule } from './workspaces/workspaces.module';
 import { YtdlpCookiesModule } from './ytdlp-cookies/ytdlp-cookies.module';
 import { WatermarksModule } from './watermarks/watermarks.module';
 
@@ -41,6 +42,7 @@ import { WatermarksModule } from './watermarks/watermarks.module';
     ClipsModule,
     BriefsModule,
     TemplatesModule,
+    WorkspacesModule,
     SocialModule,
     PublishModule,
     SystemModule,

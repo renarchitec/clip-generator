@@ -217,7 +217,7 @@ export class TemplatesService {
     };
   }
 
-  private async resolveOwnedAssets(
+  async resolveOwnedAssets(
     userId: string,
     settingsList: readonly WorkspaceTemplateSettings[],
   ): Promise<ValidTemplateAssetIds> {

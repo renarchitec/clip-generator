@@ -17,6 +17,7 @@ import type { AuthUser } from '../auth/auth.types';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { JobEventsService } from '../queue/job-events.service';
 import { CreateJobDto } from './dto/create-job.dto';
+import { SetJobWorkspaceDto } from './dto/set-job-workspace.dto';
 import { UpdateJobDto } from './dto/update-job.dto';
 import { JobsService } from './jobs.service';
 import { LiveSourceService } from './live-source.service';
@@ -35,8 +36,8 @@ export class JobsController {
   }
 
   @Get()
-  findAll(@CurrentUser() user: { id: string }) {
-    return this.jobs.findAll(user.id);
+  findAll(@CurrentUser() user: { id: string }, @Query('workspaceId') workspaceId?: string) {
+    return this.jobs.findAll(user.id, { workspaceId });
   }
 
   /** Deteksi info channel sumber (oEmbed allowlist + parser URL) untuk live preview source watermark. */
@@ -69,6 +70,15 @@ export class JobsController {
     @CurrentUser() user: AuthUser,
   ) {
     return this.jobs.update(id, dto, user.id, user.role);
+  }
+
+  @Patch(':id/workspace')
+  setWorkspace(
+    @Param('id') id: string,
+    @Body() dto: SetJobWorkspaceDto,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.jobs.setWorkspace(user.id, id, dto.workspaceId);
   }
 
   /** Idempoten: job yang sudah selesai/gagal/dibatalkan dikembalikan apa adanya. */

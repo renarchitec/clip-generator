@@ -60,6 +60,7 @@ import { CreateJobDto } from './dto/create-job.dto';
 import { UpdateJobDto } from './dto/update-job.dto';
 import { fetchSourceChannelInfo, parseSourceInfoFromUrl, resolveSourceWatermarkForJob } from './source-info';
 import { normalizeDescription } from './validation';
+import { workspaceFilter } from '../workspaces/workspace-filter';
 import { WatermarksService } from '../watermarks/watermarks.service';
 import { OutrosService } from '../outros/outros.service';
 import type { OutroJobPayload, StoredOutro } from '../outros/outro-helpers';
@@ -77,6 +78,13 @@ type QueuedJobData = JobData & {
   watermarks: WatermarkJobPayload[];
   outro: OutroJobPayload | null;
 };
+
+const includeJobClips = {
+  clips: {
+    orderBy: { createdAt: 'asc' },
+    include: { publications: CLIP_PUBLICATION_SELECT },
+  },
+} as const;
 
 @Injectable()
 export class JobsService {
@@ -100,6 +108,8 @@ export class JobsService {
   }
 
   async create(dto: CreateJobDto, userId: string, role?: UserRole) {
+    const workspaceId = dto.workspaceId || null;
+    if (workspaceId !== null) await this.assertWorkspaceOwned(userId, workspaceId);
     const rawRanges = normalizeRanges(dto);
     const transcriptSource = dto.transcriptSource ?? DEFAULT_TRANSCRIPT_SOURCE;
     const renderClipCount = role === 'demo' ? rawRanges.length : dto.clipCount;
@@ -151,6 +161,7 @@ export class JobsService {
     const save = (db: Prisma.TransactionClient) => db.job.create({
       data: {
         url,
+        workspaceId,
         liveStreamId: dto.liveStreamId ?? null,
         primarySource: primarySource ? (primarySource as unknown as Prisma.InputJsonValue) : Prisma.DbNull,
         splitScreen: splitScreen ? (splitScreen as unknown as Prisma.InputJsonValue) : Prisma.DbNull,
@@ -186,7 +197,7 @@ export class JobsService {
           : Prisma.DbNull,
         userId,
       },
-    });
+    }).catch((error: unknown) => this.handleWorkspaceWriteError(error, workspaceId));
 
     const job = await (this.demo
       ? this.demo.persistRenderJob(userId, role, demoInput, save)
@@ -303,9 +314,9 @@ export class JobsService {
   }
 
   /** `take` opsional membatasi ke N job terbaru (dipakai tool MCP `list_jobs`). */
-  async findAll(userId: string, options: { take?: number } = {}) {
+  async findAll(userId: string, options: { take?: number; workspaceId?: string } = {}) {
     const jobs = await this.prisma.job.findMany({
-      where: { userId },
+      where: { userId, ...workspaceFilter(options.workspaceId) },
       orderBy: { createdAt: 'desc' },
       ...(options.take ? { take: options.take } : {}),
       include: { _count: { select: { clips: true } } },
@@ -320,16 +331,48 @@ export class JobsService {
   async findOne(id: string, userId: string) {
     const job = await this.prisma.job.findUnique({
       where: { id, userId },
-      include: {
-        clips: {
-          orderBy: { createdAt: 'asc' },
-          include: { publications: CLIP_PUBLICATION_SELECT },
-        },
-      },
+      include: includeJobClips,
     });
 
     if (!job) throw new NotFoundException(`Job ${id} tidak ditemukan.`);
     return withPublicationSummaries(job);
+  }
+
+  async setWorkspace(userId: string, id: string, workspaceId: string | null): Promise<JobSnapshot> {
+    const job = await this.prisma.job.findUnique({ where: { id, userId }, select: { id: true } });
+    if (!job) throw new NotFoundException(`Job ${id} tidak ditemukan.`);
+    if (workspaceId !== null) await this.assertWorkspaceOwned(userId, workspaceId);
+
+    const updated = await this.prisma.job.update({
+      where: { id, userId },
+      data: { workspaceId },
+      include: includeJobClips,
+    }).catch((error: unknown) => {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+        throw new NotFoundException(`Job ${id} tidak ditemukan.`);
+      }
+      return this.handleWorkspaceWriteError(error, workspaceId);
+    });
+    const snapshot = toSnapshot(withPublicationSummaries(updated));
+    if (updated.status === JobStatus.queued || updated.status === JobStatus.running) {
+      this.jobEvents.publish(snapshot);
+    }
+    return snapshot;
+  }
+
+  private async assertWorkspaceOwned(userId: string, id: string): Promise<void> {
+    const workspace = await this.prisma.workspace.findUnique({ where: { id, userId }, select: { id: true } });
+    if (!workspace) throw new NotFoundException(`Workspace ${id} tidak ditemukan.`);
+  }
+
+  private handleWorkspaceWriteError(error: unknown, workspaceId: string | null | undefined): never {
+    if (
+      workspaceId != null && error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === 'P2003' && String(error.meta?.field_name).startsWith('jobs_workspaceId_fkey')
+    ) {
+      throw new NotFoundException(`Workspace ${workspaceId} tidak ditemukan.`);
+    }
+    throw error;
   }
 
   async cancel(id: string, userId: string, role?: UserRole) {
@@ -425,6 +468,8 @@ export class JobsService {
    */
   async update(id: string, dto: UpdateJobDto, userId: string, role?: UserRole) {
     const old = await this.findOne(id, userId);
+    const { workspaceId } = dto;
+    if (workspaceId != null) await this.assertWorkspaceOwned(userId, workspaceId);
     const existingClips = dto.existingClips ?? 'replace';
     const rawRanges = normalizeRanges(dto);
     const transcriptSource = dto.transcriptSource ?? DEFAULT_TRANSCRIPT_SOURCE;
@@ -496,6 +541,7 @@ export class JobsService {
       where: { id },
       data: {
         url,
+        workspaceId,
         liveStreamId: dto.liveStreamId ?? null,
         primarySource: primarySource
           ? (primarySource as unknown as Prisma.InputJsonValue)
@@ -545,16 +591,11 @@ export class JobsService {
         startedAt: null,
         finishedAt: null,
       },
-      include: {
-        clips: {
-          orderBy: { createdAt: 'asc' },
-          include: { publications: CLIP_PUBLICATION_SELECT },
-        },
-      },
-    });
+      include: includeJobClips,
+    }).catch((error: unknown) => this.handleWorkspaceWriteError(error, workspaceId));
 
     // Demo admission must commit before cancelling an old run or deleting any files.
-    const demoUpdated = this.demo && role === 'demo'
+    const updatedBeforeCleanup = this.demo && role === 'demo'
       ? await this.demo.persistRenderJob(userId, role, demoInput, save)
       : null;
 
@@ -618,7 +659,7 @@ export class JobsService {
       }
     }
 
-    const updated = demoUpdated ?? await save(this.prisma);
+    const updated = updatedBeforeCleanup ?? await save(this.prisma);
 
     if (description) {
       try {
@@ -705,7 +746,9 @@ export class JobsService {
       );
     }
 
-    const result = withPublicationSummaries(updated);
+    const result = withPublicationSummaries(
+      updatedBeforeCleanup && existingClips === 'replace' ? { ...updated, clips: [] } : updated,
+    );
     this.jobEvents.publish(toSnapshot(result));
     return result;
   }
@@ -729,6 +772,7 @@ export class JobsService {
 
     const dto = new CreateJobDto();
     dto.url = old.url;
+    dto.workspaceId = old.workspaceId ?? null;
     dto.primarySource = (old.primarySource as unknown as PrimaryMediaSource | null) ?? null;
     dto.splitScreen = (old.splitScreen as unknown as SplitScreenConfig | null) ?? null;
     dto.mode = old.mode;
@@ -860,6 +904,7 @@ type JobWithClipSummaries = ReturnType<typeof withPublicationSummaries>;
 function toSnapshot(job: JobWithClips | JobWithClipSummaries): JobSnapshot {
   return {
     id: job.id,
+    workspaceId: job.workspaceId ?? null,
     url: job.url,
     liveStreamId: job.liveStreamId,
     primarySource: job.primarySource ?? null,

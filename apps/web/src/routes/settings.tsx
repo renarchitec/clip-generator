@@ -11,6 +11,7 @@ import { WatermarkManager } from "@/components/watermark-manager"
 import { OutroManager } from "@/components/outro-manager"
 import { MediaLibraryManager } from "@/components/media-library-manager"
 import { ApiTokens } from "@/components/api-tokens"
+import { WorkspaceManagerList } from "@/components/workspace-manager-dialog"
 import { YtdlpCookies } from "@/components/ytdlp-cookies"
 import type { User } from "@/lib/api"
 import { getCurrentUser } from "@/lib/auth"
@@ -59,6 +60,7 @@ function SettingsPage() {
     isDesktop ? { id: "desktop", label: t.desktop.aiHeading } : null,
     !isDesktop && publishEnabled ? { id: "developer-apps", label: t.developerApps.heading } : null,
     publishEnabled ? { id: "accounts", label: t.connectedAccounts } : null,
+    { id: "workspaces", label: t.workspaces.title },
     { id: "watermark", label: t.watermarkLibrary },
     { id: "outro", label: t.outroLibrary },
     { id: "images", label: t.imageLibrary },
@@ -91,6 +93,15 @@ function SettingsPage() {
           {!isDesktop && user.role !== "demo" && <div id="ytdlp-cookies" className="scroll-mt-24 rounded-xl border border-border bg-card p-4 sm:p-5"><YtdlpCookies /></div>}
           {!isDesktop && publishEnabled && <div id="developer-apps" className="scroll-mt-24"><DeveloperApps /></div>}
           {publishEnabled && <div id="accounts" className="scroll-mt-24"><SocialAccounts /></div>}
+          <section id="workspaces" aria-labelledby="workspaces-heading" className="scroll-mt-24">
+            <div className="mb-4">
+              <h3 id="workspaces-heading" className="font-display text-lg font-medium tracking-[-.02em]">{t.workspaces.title}</h3>
+              <p className="mt-1 max-w-2xl text-sm text-muted-foreground">{t.workspaces.intro}</p>
+            </div>
+            <div className="rounded-xl border border-border bg-card p-4 sm:p-5">
+              <WorkspaceManagerList />
+            </div>
+          </section>
           <div className="grid gap-10 2xl:grid-cols-2 2xl:gap-8">
             <section id="watermark" aria-labelledby="watermark-library-heading" className="min-w-0 scroll-mt-24">
               <div className="mb-4">

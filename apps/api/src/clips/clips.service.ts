@@ -20,6 +20,7 @@ import { latestPerAccount } from '../publish/publish-helpers';
 import { platformCaptionsJson, sanitizeClipSocialMetadata, sanitizePlatformCaptions } from '../queue/clip-social';
 import { findHookThumbnail, hookThumbnailFilePath, resolveClipPath } from './clip-path';
 import { CLIP_PUBLICATION_SELECT } from './clip-publications';
+import { workspaceFilter } from '../workspaces/workspace-filter';
 
 const MIME_BY_EXT: Record<string, string> = {
   '.mp4': 'video/mp4',
@@ -47,7 +48,7 @@ const CLIP_LIST_SELECT = {
   hookText: true,
   editorSettings: true,
   createdAt: true,
-  job: { select: { id: true, url: true, aspectRatio: true, hookBanner: true, hookMotionEntrance: true, hookMotionExit: true } },
+  job: { select: { id: true, workspaceId: true, url: true, aspectRatio: true, hookBanner: true, hookMotionEntrance: true, hookMotionExit: true } },
   publications: CLIP_PUBLICATION_SELECT,
 } as const;
 
@@ -279,7 +280,7 @@ export class ClipsService {
    */
   async list(
     userId: string,
-    params: { page?: number; limit?: number; search?: string } = {},
+    params: { page?: number; limit?: number; search?: string; workspaceId?: string } = {},
   ) {
     const requestedPage = Math.max(1, Math.trunc(params.page || 1));
     const limit = Math.min(Math.max(Math.trunc(params.limit || 24), 1), 48);
@@ -287,7 +288,7 @@ export class ClipsService {
 
     const where: Prisma.ClipWhereInput = {
       deletedAt: null,
-      job: { userId, status: JobStatus.done },
+      job: { userId, status: JobStatus.done, ...workspaceFilter(params.workspaceId) },
       ...(search
         ? {
             OR: [
@@ -337,10 +338,10 @@ export class ClipsService {
    * Klip siap terbaru milik user lintas job (job status done) untuk grid beranda.
    * Limit di-clamp 1..24; default 8.
    */
-  async recent(userId: string, limit = 8) {
+  async recent(userId: string, limit = 8, workspaceId?: string) {
     const take = Math.min(Math.max(Math.trunc(limit) || 8, 1), 24);
     const clips = await this.prisma.clip.findMany({
-      where: { deletedAt: null, job: { userId, status: JobStatus.done } },
+      where: { deletedAt: null, job: { userId, status: JobStatus.done, ...workspaceFilter(workspaceId) } },
       orderBy: { createdAt: 'desc' },
       take,
       select: CLIP_LIST_SELECT,

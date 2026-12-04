@@ -70,6 +70,7 @@ fn map_list_clip(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let mut clip = db::clip(row)?;
     clip["job"] = json!({
         "id": row.get::<_, String>("job_id")?,
+        "workspaceId": row.get::<_, Option<String>>("workspace_id")?,
         "url": row.get::<_, String>("job_url")?,
         "aspectRatio": row.get::<_, String>("aspect_ratio")?,
     });
@@ -112,18 +113,16 @@ async fn list(
         .map(|v| format!("%{}%", escape_like(&v.to_lowercase())));
 
     let db = state.db();
-    let total: i64 = match &search {
-        Some(pattern) => db.query_row(
-            "SELECT COUNT(*) FROM clips c JOIN jobs j ON j.id=c.job_id WHERE j.status='done' AND (LOWER(c.title) LIKE ?1 ESCAPE '\\' OR LOWER(j.url) LIKE ?1 ESCAPE '\\')",
-            [pattern],
-            |row| row.get(0),
-        )?,
-        None => db.query_row(
-            "SELECT COUNT(*) FROM clips c JOIN jobs j ON j.id=c.job_id WHERE j.status='done'",
-            [],
-            |row| row.get(0),
-        )?,
-    };
+    let (workspace_filter, workspace_id) = workspaces::job_filter(&query);
+    let from = format!(
+        "FROM clips c JOIN jobs j ON j.id=c.job_id WHERE j.status='done' AND {workspace_filter}
+         AND (?2 IS NULL OR LOWER(c.title) LIKE ?2 ESCAPE '\\' OR LOWER(j.url) LIKE ?2 ESCAPE '\\')"
+    );
+    let total: i64 = db.query_row(
+        &format!("SELECT COUNT(*) {from}"),
+        params![workspace_id, search],
+        |row| row.get(0),
+    )?;
 
     let total_pages = ((total + limit - 1) / limit).max(1);
     let page = requested_page.min(total_pages);
@@ -132,26 +131,12 @@ async fn list(
     let items: Vec<Value> = if total == 0 {
         Vec::new()
     } else {
-        match &search {
-            Some(pattern) => {
-                let mut stmt = db.prepare(
-                    "SELECT c.*, j.url AS job_url, j.aspect_ratio FROM clips c JOIN jobs j ON j.id=c.job_id WHERE j.status='done' AND (LOWER(c.title) LIKE ?1 ESCAPE '\\' OR LOWER(j.url) LIKE ?1 ESCAPE '\\') ORDER BY c.created_at DESC, c.rowid DESC LIMIT ?2 OFFSET ?3",
-                )?;
-                let rows = stmt
-                    .query_map(params![pattern, limit, offset], map_list_clip)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                rows
-            }
-            None => {
-                let mut stmt = db.prepare(
-                    "SELECT c.*, j.url AS job_url, j.aspect_ratio FROM clips c JOIN jobs j ON j.id=c.job_id WHERE j.status='done' ORDER BY c.created_at DESC, c.rowid DESC LIMIT ?1 OFFSET ?2",
-                )?;
-                let rows = stmt
-                    .query_map(params![limit, offset], map_list_clip)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                rows
-            }
-        }
+        let mut stmt = db.prepare(&format!(
+            "SELECT c.*, j.url AS job_url, j.aspect_ratio, j.workspace_id {from}
+             ORDER BY c.created_at DESC, c.rowid DESC LIMIT ?3 OFFSET ?4"
+        ))?;
+        let rows = stmt.query_map(params![workspace_id, search, limit, offset], map_list_clip)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
 
     Ok(Json(json!({
@@ -174,9 +159,13 @@ async fn recent(
         .unwrap_or(8)
         .clamp(1, 24);
     let db = state.db();
-    let mut stmt = db.prepare("SELECT c.*, j.url AS job_url,j.aspect_ratio FROM clips c JOIN jobs j ON j.id=c.job_id WHERE j.status='done' ORDER BY c.created_at DESC,c.rowid DESC LIMIT ?")?;
+    let (workspace_filter, workspace_id) = workspaces::job_filter(&query);
+    let mut stmt = db.prepare(&format!(
+        "SELECT c.*, j.url AS job_url, j.aspect_ratio, j.workspace_id FROM clips c JOIN jobs j ON j.id=c.job_id
+         WHERE j.status='done' AND {workspace_filter} ORDER BY c.created_at DESC,c.rowid DESC LIMIT ?2"
+    ))?;
     let rows = stmt
-        .query_map([limit], map_list_clip)?
+        .query_map(params![workspace_id, limit], map_list_clip)?
         .collect::<rusqlite::Result<_>>()?;
     Ok(Json(rows))
 }

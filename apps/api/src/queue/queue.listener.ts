@@ -474,6 +474,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
 
     this.jobEvents.publish({
       id: job.id,
+      workspaceId: job.workspaceId ?? null,
       url: job.url,
       liveStreamId: job.liveStreamId,
       primarySource: job.primarySource ?? null,

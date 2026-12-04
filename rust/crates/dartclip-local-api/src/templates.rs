@@ -90,7 +90,7 @@ fn strip_server_fields(value: &mut Value) {
     }
 }
 
-fn sanitize_settings(mut value: Value) -> ApiResult<Value> {
+pub(crate) fn sanitize_settings(mut value: Value) -> ApiResult<Value> {
     if !value.is_object() {
         return Err(ApiError::bad("Template settings must be an object"));
     }
@@ -106,8 +106,8 @@ fn exists(db: &Connection, table: &str, id: &str) -> ApiResult<bool> {
     Ok(db.query_row(&query, [id], |_| Ok(())).optional()?.is_some())
 }
 
-fn prune_assets(db: &Connection, settings: &mut Value) -> ApiResult<()> {
-    if let Some(watermarks) = settings["watermarks"].as_array_mut() {
+pub(crate) fn prune_assets(db: &Connection, settings: &mut Value) -> ApiResult<()> {
+    if let Some(watermarks) = settings.get_mut("watermarks").and_then(Value::as_array_mut) {
         let mut kept = Vec::with_capacity(watermarks.len().min(5));
         for watermark in watermarks.drain(..).take(5) {
             let valid = match watermark["watermarkId"].as_str() {
@@ -125,7 +125,11 @@ fn prune_assets(db: &Connection, settings: &mut Value) -> ApiResult<()> {
             settings["outroId"] = Value::Null;
         }
     }
-    if let Some(clips) = settings["splitScreen"]["clips"].as_array_mut() {
+    if let Some(clips) = settings
+        .get_mut("splitScreen")
+        .and_then(|split| split.get_mut("clips"))
+        .and_then(Value::as_array_mut)
+    {
         let mut kept = Vec::with_capacity(clips.len().min(10));
         for clip in clips.drain(..).take(10) {
             let valid = match clip["kind"].as_str() {

@@ -10,6 +10,7 @@ mod settings;
 mod source_info;
 mod tasks;
 mod templates;
+mod workspaces;
 mod tools_api;
 
 use axum::{
@@ -220,6 +221,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/social/providers", get(empty))
         .route("/api/social/accounts", get(empty))
         .merge(jobs::routes()).merge(media::routes()).merge(media_assets::routes()).merge(templates::routes())
+        .merge(workspaces::routes())
         .merge(editor::routes()).merge(tasks::routes()).merge(assets::routes())
         .with_state(state)
         .layer(middleware::from_fn(check_origin))

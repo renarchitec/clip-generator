@@ -6,10 +6,12 @@ import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { WorkspaceShell } from "@/components/chrome"
+import { MoveJobWorkspaceMenu, WorkspaceBadge } from "@/components/workspace-switcher"
 import { api, type Job, type JobSnapshot, type User } from "@/lib/api"
 import { getCurrentUser } from "@/lib/auth"
 import { relativeAge, sourceLabel } from "@/lib/format"
 import { useLanguage, useT } from "@/lib/i18n"
+import { useWorkspaces, WORKSPACE_UNCATEGORIZED } from "@/lib/workspaces"
 
 export const Route = createFileRoute("/jobs/")({
   beforeLoad: async ({ location }) => {
@@ -25,7 +27,16 @@ function JobsIndex() {
   const t = useT()
   const locale = useLanguage().language === "id" ? "id" : "en"
   const client = useQueryClient()
-  const jobs = useQuery({ queryKey: ["jobs"], queryFn: () => api<Job[]>("/jobs"), refetchInterval: 5000 })
+  const { hydrated, effectiveWorkspaceId, activeWorkspace, setActiveWorkspaceId, workspaces } = useWorkspaces()
+  const jobs = useQuery({
+    queryKey: ["jobs", "list", effectiveWorkspaceId],
+    queryFn: () => {
+      const qs = effectiveWorkspaceId !== "all" ? `?workspaceId=${encodeURIComponent(effectiveWorkspaceId)}` : ""
+      return api<Job[]>(`/jobs${qs}`)
+    },
+    enabled: hydrated,
+    refetchInterval: 5000,
+  })
   const cancelJob = useMutation({
     mutationFn: (id: string) => api<JobSnapshot>(`/jobs/${id}/cancel`, { method: "POST" }),
     onSuccess: (updated) => {
@@ -43,20 +54,46 @@ function JobsIndex() {
     onError: () => toast.error(t.jobStopFailed),
   })
   const cancellingJobId = cancelJob.isPending ? cancelJob.variables : null
+  const activeFilterName =
+    effectiveWorkspaceId === WORKSPACE_UNCATEGORIZED
+      ? t.workspaces.uncategorized
+      : activeWorkspace?.name ?? null
 
   return <WorkspaceShell user={user}>
-    <div className="mb-4 flex items-end justify-between gap-4 border-b border-border pb-4 sm:mb-6 sm:pb-5">
-      <div><h2 className="font-display text-xl font-medium tracking-[-.025em]">{t.jobs}</h2><p className="mt-1 text-sm text-muted-foreground">{t.jobsDescription}</p></div>
+    <div className="mb-4 flex flex-wrap items-end justify-between gap-4 border-b border-border pb-4 sm:mb-6 sm:pb-5">
+      <div className="min-w-0">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h2 className="font-display text-xl font-medium tracking-[-.025em]">{t.jobs}</h2>
+          {activeFilterName && (
+            <WorkspaceBadge
+              workspaceId={activeWorkspace?.id ?? null}
+              showUncategorized={effectiveWorkspaceId === WORKSPACE_UNCATEGORIZED}
+            />
+          )}
+        </div>
+        <p className="mt-1 text-sm text-muted-foreground">{t.jobsDescription}</p>
+      </div>
       {jobs.data && <span className="font-mono text-xs tabular-nums text-muted-foreground">{jobs.data.length}</span>}
     </div>
     {jobs.isPending ? <div className="divide-y divide-border border-y border-border" role="status" aria-label={t.loading}>{[0, 1, 2, 3].map((item) => <div key={item} className="space-y-3 py-5"><Skeleton className="h-4 w-1/3"/><Skeleton className="h-2 w-full"/></div>)}</div> : jobs.isError ? <Alert variant="destructive"><AlertDescription className="flex flex-wrap items-center justify-between gap-3"><span>{t.apiError}</span><Button variant="outline" onClick={() => jobs.refetch()}>{t.retry}</Button></AlertDescription></Alert> : jobs.data?.length ? <div className="divide-y divide-border border-y border-border">{jobs.data.map((job) => {
       const active = job.status === "queued" || job.status === "running"
       const stopping = cancellingJobId === job.id
       const progress = Math.max(0, Math.min(100, job.progress))
-      return <div key={job.id} className="group flex flex-col transition-colors hover:bg-secondary/30 sm:flex-row sm:items-center sm:gap-3 sm:px-3">
+      return <div key={job.id} className="group flex flex-col transition-colors hover:bg-secondary/30 sm:flex-row sm:items-center sm:gap-2 sm:px-3">
         <Link to="/jobs/$jobId" params={{ jobId: job.id }} className="flex min-h-20 min-w-0 flex-1 flex-col gap-y-2 py-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:grid sm:grid-cols-[minmax(0,1fr)_auto_auto_auto] sm:items-center sm:gap-x-6">
           <span className="flex items-center gap-3 sm:contents">
-            <span className="min-w-0 flex-1"><span className="block truncate text-sm font-medium">{sourceLabel(job.url)}</span><span className="mt-1 block truncate text-xs text-muted-foreground">{job.url}</span></span>
+            <span className="min-w-0 flex-1">
+              <span className="flex flex-wrap items-center gap-2">
+                <span className="truncate text-sm font-medium">{sourceLabel(job.url)}</span>
+                {(job.workspaceId || workspaces.length > 0) && (
+                  <WorkspaceBadge
+                    workspaceId={job.workspaceId}
+                    showUncategorized={effectiveWorkspaceId === "all" && workspaces.length > 0}
+                  />
+                )}
+              </span>
+              <span className="mt-1 block truncate text-xs text-muted-foreground">{job.url}</span>
+            </span>
             <span className={`shrink-0 rounded-sm border px-2 py-1 text-xs ${job.status === "failed" ? "border-destructive/40 text-destructive" : job.status === "done" || job.status === "cancelled" ? "border-border text-muted-foreground" : "border-accent/40 text-accent"}`}>{job.status === "running" && job.stage ? t.stages[job.stage] : t.status[job.status]}</span>
           </span>
           <span className="flex items-center gap-3 sm:contents">
@@ -67,8 +104,9 @@ function JobsIndex() {
             <span className="flex shrink-0 items-center gap-1 whitespace-nowrap text-xs text-muted-foreground sm:gap-2">{relativeAge(job.createdAt, locale)}<ArrowUpRight className="size-4 shrink-0 transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5" aria-hidden="true"/></span>
           </span>
         </Link>
-        {active && (
-          <div className="flex shrink-0 justify-end pb-4 sm:pb-0">
+        <div className="flex shrink-0 items-center justify-end gap-1.5 pb-4 sm:pb-0">
+          <MoveJobWorkspaceMenu jobId={job.id} workspaceId={job.workspaceId} variant="icon" />
+          {active && (
             <Button
               type="button"
               size="sm"
@@ -91,9 +129,36 @@ function JobsIndex() {
                   ? t.finishJobWithCount.replace("{count}", String(job.clipsCount))
                   : t.cancelGenerate}
             </Button>
-          </div>
+          )}
+        </div>
+      </div>
+    })}</div> : <div className="border-y border-border py-12">
+      <p className="font-medium">
+        {activeWorkspace
+          ? t.workspaces.emptyJobsInWorkspace.replace("{name}", activeWorkspace.name)
+          : effectiveWorkspaceId === WORKSPACE_UNCATEGORIZED
+            ? t.workspaces.emptyJobsInUncategorized
+            : t.emptyJobs}
+      </p>
+      <p className="mt-1 text-sm text-muted-foreground">
+        {effectiveWorkspaceId !== "all" ? t.workspaces.emptyJobsHint : t.startNow}
+      </p>
+      <div className="mt-4 flex flex-wrap items-center gap-2">
+        <Button asChild size="sm" className="min-h-10 sm:min-h-9">
+          <Link to="/">{t.workspaces.createClipCta}</Link>
+        </Button>
+        {effectiveWorkspaceId !== "all" && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setActiveWorkspaceId("all")}
+            className="min-h-10 sm:min-h-9"
+          >
+            {t.workspaces.viewAllCta}
+          </Button>
         )}
       </div>
-    })}</div> : <div className="border-y border-border py-12"><p className="font-medium">{t.emptyJobs}</p><p className="mt-1 text-sm text-muted-foreground">{t.startNow}</p></div>}
+    </div>}
   </WorkspaceShell>
 }

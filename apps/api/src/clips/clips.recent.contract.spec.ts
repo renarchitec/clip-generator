@@ -232,7 +232,7 @@ test('ClipsService.recent: scoped ke user + job done, urut terbaru, limit 1..24'
   const controllerCode = await readFile(join(root, 'apps/api/src/clips/clips.controller.ts'), 'utf8');
 
   // hanya clip hidup dari job done milik user
-  assert.match(serviceCode, /where:\s*\{\s*deletedAt:\s*null,\s*job:\s*\{\s*userId,\s*status:\s*JobStatus\.done\s*\}\s*\}/);
+  assert.match(serviceCode, /where:\s*\{\s*deletedAt:\s*null,\s*job:\s*\{\s*userId,\s*status:\s*JobStatus\.done,\s*\.\.\.workspaceFilter\(workspaceId\)\s*\}\s*\}/);
   assert.match(serviceCode, /orderBy:\s*\{\s*createdAt:\s*'desc'\s*\}/);
 
   // limit di-clamp 1..24, default 8
@@ -321,7 +321,7 @@ test('ClipsService.list: hookBanner/hookMotion dibawa ke item; override editor m
   const row = (editorSettings: unknown) => ({
     id: 'c-1', title: 'T', startSec: 0, endSec: 15, caption: null, hashtags: [], platformCaptions: null,
     viralScore: 1, hookText: 'Hi', editorSettings, createdAt: new Date('2026-01-01T00:00:00.000Z'),
-    job: { id: 'job-1', url: 'u', aspectRatio: '9:16', hookBanner: true, hookMotionEntrance: 'slide', hookMotionExit: 'none' },
+    job: { id: 'job-1', workspaceId: 'workspace-1', url: 'u', aspectRatio: '9:16', hookBanner: true, hookMotionEntrance: 'slide', hookMotionExit: 'none' },
     publications: [],
   });
   const list = async (r: unknown) =>
@@ -333,7 +333,7 @@ test('ClipsService.list: hookBanner/hookMotion dibawa ke item; override editor m
   const inherited = await list(row(null));
   assert.equal(inherited.hookBanner, true);
   assert.deepEqual(inherited.hookMotion, { entrance: 'slide', exit: 'none' });
-  assert.deepEqual(inherited.job, { id: 'job-1', url: 'u', aspectRatio: '9:16' });
+  assert.deepEqual(inherited.job, { id: 'job-1', workspaceId: 'workspace-1', url: 'u', aspectRatio: '9:16' });
 
   const overridden = await list(row({ settings: { hookBanner: false, hookMotion: { entrance: 'none', exit: 'fade' } } }));
   assert.equal(overridden.hookBanner, false);

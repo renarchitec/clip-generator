@@ -1426,7 +1426,7 @@ async fn clip_range_download_local_path_and_deletion() {
     let recent = ok(api.get("/clips/recent?limit=24")).await;
     assert_eq!(
         recent[0]["job"],
-        json!({"id":"job","url":SOURCE,"aspectRatio":"9:16"})
+        json!({"id":"job","url":SOURCE,"aspectRatio":"9:16","workspaceId":null})
     );
     assert_eq!(recent[0]["startSec"], 2.0);
     assert_eq!(

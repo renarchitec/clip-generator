@@ -25,6 +25,8 @@ import { useLanguage, useT } from "@/lib/i18n"
 import { cn } from "@/lib/utils"
 import { clearDesktopClipRemoteLink, isUploadingPublication, metricsErrorMessage, publicationsKey, PublishDialog, refreshClipPublicationMetrics, type ClipPublication, type PublicationResponse } from "@/components/publish-dialog"
 import { InstagramMark, TikTokMark, YouTubeMark, type SocialPlatform } from "@/components/social-accounts"
+import { MoveJobWorkspaceMenu, WorkspaceBadge } from "@/components/workspace-switcher"
+import { useWorkspaces, workspaceColorDotClass } from "@/lib/workspaces"
 
 export type ClipCardData = Omit<RecentClip, "createdAt"> & { downloadedAt?: string | null }
 
@@ -123,6 +125,9 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
   const { isDesktop, publishEnabled } = useRuntime()
   const feed = useContext(ClipFeedContext)
   const { isDemo } = useWorkspaceUser()
+  const { activeWorkspaceId, workspacesById } = useWorkspaces()
+  const clipWorkspace = clip.job.workspaceId ? workspacesById.get(clip.job.workspaceId) ?? null : null
+  const clipWorkspaceDot = clipWorkspace ? workspaceColorDotClass(clipWorkspace.color) : null
   const isMobile = useIsMobile()
   const { language } = useLanguage()
   const poster = useClipPoster(clip.id)
@@ -165,7 +170,7 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
     <video poster={poster.url} src={poster.fallback ? apiUrl(`/clips/${clip.id}/stream`) : undefined} preload="metadata" muted playsInline tabIndex={-1} aria-hidden="true" className="absolute inset-0 size-full bg-black object-contain"/>
     <button type="button" onClick={openPlayer} aria-label={`${t.playClip}: ${title}`} className="absolute inset-0 z-[1] grid size-full place-items-center text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
       <span className="clip-card-play grid size-11 place-items-center rounded-full border border-accent/60 bg-background/75 text-primary shadow-lg backdrop-blur-sm transition duration-150 group-hover:scale-105 group-hover:ring-4 group-hover:ring-accent/20"><Play className="ml-0.5 size-[18px] fill-current"/></span>
-      <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black via-black/80 to-transparent px-3 pb-3 pt-16 text-left text-white"><span className="line-clamp-2 block min-h-10 text-xs font-semibold leading-5 sm:text-sm">{title}</span><span className="mt-1 line-clamp-2 block text-[10px] leading-4 text-white/80 sm:text-xs">{meta}</span></span>
+      <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black via-black/80 to-transparent px-3 pb-3 pt-16 text-left text-white"><span className="line-clamp-2 block min-h-10 text-xs font-semibold leading-5 sm:text-sm">{title}</span><span className="mt-1 line-clamp-2 block text-[10px] leading-4 text-white/80 sm:text-xs">{meta}</span>{activeWorkspaceId === "all" && clipWorkspace && <span className="mt-1 flex items-center gap-1.5 text-[10px] leading-4 text-white/75">{clipWorkspaceDot && <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", clipWorkspaceDot)} />}<span className="truncate">{clipWorkspace.name}</span></span>}</span>
     </button>
     <div className="pointer-events-none absolute left-2 right-12 top-2 z-[2] flex flex-col items-start gap-1.5 sm:right-2">
       <span className="flex flex-wrap items-center gap-1">
@@ -257,6 +262,7 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
                   {t.downloaded}
                 </Badge>
               )}
+              {clip.job.workspaceId && <WorkspaceBadge workspaceId={clip.job.workspaceId} />}
               {meta && <span className="truncate">{meta}</span>}
             </div>
           </DrawerDescription>
@@ -375,6 +381,7 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
                 {t.openJob}
               </Link>
             </Button>
+            <MoveJobWorkspaceMenu jobId={clip.job.id} workspaceId={clip.job.workspaceId} variant="row" />
             <Button
               type="button"
               variant="ghost"
@@ -653,10 +660,6 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
   }
 
   if (!activeClip) return null
-
-  const hasMetaBadges = typeof activeClip.viralScore === "number"
-    || activeClip.job.aspectRatio !== "9:16"
-    || Boolean(activePublications?.some((item) => item.status === "published" || item.status === "scheduled" || isUploadingPublication(item.status)))
 
   const stage = (
     <>
@@ -1014,17 +1017,22 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
         <div className="space-y-3 rounded-xl border border-white/[0.08] bg-white/[0.03] p-4">
           <h2 className="font-display text-[15px] font-semibold leading-snug text-white">{title}</h2>
 
-          {hasMetaBadges && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              {typeof activeClip.viralScore === "number" && <ViralScorePill score={activeClip.viralScore} />}
-              {activeClip.job.aspectRatio !== "9:16" && (
-                <Badge variant="outline" className="h-[22px] border-white/15 bg-white/[0.06] px-2 text-[10px] text-white/85">
-                  {activeClip.job.aspectRatio}
-                </Badge>
-              )}
-              <PublishBadge publications={activePublications} />
-            </div>
-          )}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {typeof activeClip.viralScore === "number" && <ViralScorePill score={activeClip.viralScore} />}
+            {activeClip.job.aspectRatio !== "9:16" && (
+              <Badge variant="outline" className="h-[22px] border-white/15 bg-white/[0.06] px-2 text-[10px] text-white/85">
+                {activeClip.job.aspectRatio}
+              </Badge>
+            )}
+            <PublishBadge publications={activePublications} />
+            <MoveJobWorkspaceMenu
+              jobId={activeClip.job.id}
+              workspaceId={activeClip.job.workspaceId}
+              variant="pill"
+              surface="dark"
+              className="min-h-7 h-7 px-2 text-[11px] sm:min-h-7"
+            />
+          </div>
 
           {showHookText && (
             <div className="rounded-lg border border-white/10 bg-black/35 px-3 py-2 text-xs">

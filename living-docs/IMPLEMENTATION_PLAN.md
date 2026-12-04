@@ -103,6 +103,16 @@ Database dikelola melalui Prisma ORM dengan PostgreSQL. Migrasi dijalankan secar
 
 19. `20261203110000_job_free_crop`: Kolom JSONB nullable `jobs.freeCrop`. SQLite desktop menyimpan JSON di `jobs.free_crop_json` dan menambahkan kolom saat membuka database lama.
 
+20. `20261205100000_category_workspaces` menambahkan `workspaces` dengan relasi pemilik `ON DELETE CASCADE` dan indeks `(userId, updatedAt)`. Relasi `jobs.workspaceId` bernilai nullable dan memakai `ON DELETE SET NULL` serta indeks `(userId, workspaceId)`.
+
+### Kontrak workspace kategori
+
+- `GET /api/workspaces` mengembalikan `WorkspaceResponse[]` urut `createdAt ASC`. Setiap baris memuat `id`, `name`, `color`, `icon`, `preset`, `jobsCount`, `createdAt`, dan `updatedAt`. `POST` menerima `name` dan opsi `color`, `icon`, `preset`, lalu mengembalikan workspace baru (201). Nama dirapikan menjadi 1–40 karakter dan batas koleksi adalah 30 workspace. Warna dan ikon mengikuti allowlist bersama di `@clipper/shared`.
+- `PATCH /api/workspaces/:id` mengubah bidang yang dikirim dan mengembalikan workspace (200). `null` mengosongkan `color`, `icon`, atau `preset`. `DELETE` mengembalikan 204 dan mengosongkan FK workspace pada job terkait. API cloud membatasi operasi pada workspace milik pengguna. ID yang tidak ditemukan atau milik akun lain menghasilkan 404.
+- `WorkspacePreset` memakai `WorkspaceTemplateSettings`. API cloud memakai sanitizer dan pemeriksaan aset milik pengguna dari template. API lokal memakai sanitizer dan pustaka aset SQLite dari template desktop. Keduanya memangkas referensi watermark, outro, media, dan klip yang sudah hilang dari preset saat dimuat.
+- `GET /api/jobs`, `GET /api/clips`, dan `GET /api/clips/recent` menerima filter `workspaceId`. Parameter yang hilang atau `all` menampilkan seluruh workspace, `uncategorized` memilih FK `NULL`, dan ID memilih workspace tersebut. Status, paginasi, pencarian, dan kepemilikan klip tetap berlaku. Respons job dan SSE memuat `workspaceId`, dan daftar klip memuat `job.workspaceId`.
+- `POST /api/jobs` menerima `workspaceId` atau `null`. `PATCH /api/jobs/:id` mempertahankan workspace jika bidang dihilangkan, dan retry mewarisinya. `PATCH /api/jobs/:id/workspace` mewajibkan `{ workspaceId: string | null }` dan mengembalikan snapshot terbaru (200) tanpa menjalankan ulang job. Preset dipakai oleh pemanggil untuk menyusun pengaturan render. Payload worker memakai konfigurasi render yang sudah di-resolve.
+
 ### Kontrak sumber media & Split Screen
 
 - **`PrimaryMediaSource`**: `kind` (`url`, `upload`, `clip`), dengan `url`, `mediaId`, atau `clipId` sesuai jenis. API mengisi `filePath` relatif untuk sumber lokal, beserta label dan durasi. Untuk URL, `Job.url` tetap URL tervalidasi dan `primarySource` bernilai `null`; sumber lokal memakai `media://<id>` atau `clip://<id>` sebagai `Job.url`.
@@ -132,7 +142,7 @@ Database dikelola melalui Prisma ORM dengan PostgreSQL. Migrasi dijalankan secar
 
 `apps/desktop-tauri` memulai `dartclip-local-api` pada alamat loopback acak lalu memberikan base URL ke build `apps/web` melalui bridge desktop. Helper `apiUrl()` menjadi satu-satunya pembentuk URL HTTP dari UI bersama: pada web nilainya tetap `/api/...`, sedangkan pada desktop nilainya diarahkan ke server loopback. URL stream, download, thumbnail, media, frame, SSE, cover, watermark, outro, dan editor semuanya melewati helper ini. Perintah native untuk membuka folder atau menampilkan file mengkanonisasi path dan menolaknya bila target berada di luar direktori data DartClip.
 
-SQLite desktop dibuat dari `schema.sql`; `db::open` memeriksa `PRAGMA table_info(jobs)` dan menambahkan kolom `transcript_source`, `primary_source_json`, `split_screen_json`, `source_watermark_json`, `hook_template`, `hook_motion_entrance`, `hook_motion_exit`, dan `run_seq` bila belum ada. Nilai motion yang hilang menjadi `none`. Tabel `media_assets` dan `workspace_templates` dibuat dengan `CREATE TABLE IF NOT EXISTS`. `run_seq` lama dinormalisasi ke 1. Job `queued`/`running` yang tersisa setelah aplikasi tertutup ditandai gagal saat startup.
+SQLite desktop dibuat dari `schema.sql`. `db::open` memeriksa `PRAGMA table_info(jobs)` dan menambahkan kolom `transcript_source`, `primary_source_json`, `split_screen_json`, `source_watermark_json`, `hook_template`, `hook_motion_entrance`, `hook_motion_exit`, `run_seq`, dan `workspace_id` bila belum ada. Tabel `media_assets`, `workspace_templates`, dan `workspaces` dibuat dengan `CREATE TABLE IF NOT EXISTS`. `jobs_workspace_index` dibuat setelah kolom `workspace_id` tersedia. SQLite mengaktifkan foreign key dan memakai `ON DELETE SET NULL` saat workspace dihapus. Nilai motion yang hilang menjadi `none`, dan `run_seq` lama dinormalisasi ke 1. Job `queued`/`running` yang tersisa setelah aplikasi tertutup ditandai gagal saat startup.
 
 Rute desktop yang setara dengan pemakaian UI bersama:
 
@@ -140,9 +150,10 @@ Rute desktop yang setara dengan pemakaian UI bersama:
 | --- | --- |
 | Media | `GET/POST /api/media`, `GET /api/media/:id/file` (Range), `DELETE /api/media/:id`, serta `import-image`, `capture-frame`, `generate-image`, `find-moment`; `search-images` parsial (hanya Wikimedia) |
 | Template | `GET/POST /api/templates`, `PATCH/DELETE /api/templates/:id`; referensi aset yang hilang dipangkas dan path dari klien dibuang |
-| Job | create/list/detail/SSE/cancel/retry/delete, `PATCH /api/jobs/:id`, dan `GET /api/jobs/source-info` |
+| Workspace | `GET/POST /api/workspaces`, `PATCH/DELETE /api/workspaces/:id` pada SQLite pengguna lokal |
+| Job | create/list/detail/SSE/cancel/retry/delete, `PATCH /api/jobs/:id`, `PATCH /api/jobs/:id/workspace`, dan `GET /api/jobs/source-info` |
 | Preview/frame | sumber upload/clip di-resolve ulang dari SQLite sebelum diteruskan ke `dartclip-core` |
-| Klip | stream/download/delete/caption, thumbnail hook PNG dari path `<clip>.hook.png`, dan `PATCH /api/clips/:id/remote-link` |
+| Klip | list/recent dengan filter workspace, stream/download/delete/caption, thumbnail hook PNG dari path `<clip>.hook.png`, dan `PATCH /api/clips/:id/remote-link` |
 | Sosial | `GET /api/social/providers` dan `GET /api/social/accounts` membalas `[]`. Connect, callback, dan kredensial developer tidak ada di API lokal |
 | Publish | Desktop mengimpor klip bila perlu, lalu memanggil endpoint cover, publish, dan publikasi di API web |
 
