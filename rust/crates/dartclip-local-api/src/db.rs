@@ -27,7 +27,7 @@ pub(crate) fn open(dir: &Path) -> anyhow::Result<Connection> {
     } else {
         default_path
     };
-    let db = Connection::open(db_path)?;
+    let mut db = Connection::open(db_path)?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
     db.execute_batch(include_str!("schema.sql"))?;
     let columns = db
@@ -76,6 +76,22 @@ pub(crate) fn open(dir: &Path) -> anyhow::Result<Connection> {
             db.execute(&format!("ALTER TABLE clips ADD COLUMN {column} TEXT"), [])?;
         }
     }
+    if !columns.iter().any(|name| name == "workspace_id") {
+        let tx = db.transaction()?;
+        tx.execute(
+            "ALTER TABLE clips ADD COLUMN workspace_id TEXT REFERENCES workspaces(id) ON DELETE SET NULL",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE clips SET workspace_id = (SELECT workspace_id FROM jobs WHERE jobs.id = clips.job_id) WHERE workspace_id IS NULL",
+            [],
+        )?;
+        tx.commit()?;
+    }
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS clips_workspace_index ON clips(workspace_id)",
+        [],
+    )?;
     db.execute("UPDATE jobs SET run_seq=1 WHERE run_seq<1", [])?;
     db.execute("UPDATE jobs SET status='failed', error='The desktop app closed before this job finished', finished_at=?1, updated_at=?1 WHERE status IN ('queued','running')", [now()])?;
     Ok(db)
@@ -127,6 +143,7 @@ pub(crate) fn job(row: &Row<'_>) -> rusqlite::Result<Value> {
 pub(crate) fn clip(row: &Row<'_>) -> rusqlite::Result<Value> {
     Ok(json!({
         "id":row.get::<_,String>("id")?, "title":row.get::<_,String>("title")?,
+        "workspaceId":row.get::<_,Option<String>>("workspace_id")?,
         "startSec":row.get::<_,f64>("start_sec")?, "endSec":row.get::<_,f64>("end_sec")?,
         "createdAt":row.get::<_,String>("created_at")?, "downloadedAt":row.get::<_,Option<String>>("downloaded_at")?,
         "deletedAt":null, "caption":row.get::<_,Option<String>>("caption")?,

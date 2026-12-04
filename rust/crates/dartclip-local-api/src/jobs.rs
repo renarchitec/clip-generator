@@ -51,13 +51,19 @@ async fn set_workspace(
     let value = raw
         .get("workspaceId")
         .ok_or_else(|| ApiError::bad("workspaceId is required"))?;
-    let db = state.db();
-    db.query_row("SELECT 1 FROM jobs WHERE id=?1", [&id], |_| Ok(()))?;
-    let workspace_id = workspaces::resolve_id(&db, value)?;
-    db.execute(
+    let mut db = state.db();
+    let tx = db.transaction()?;
+    tx.query_row("SELECT 1 FROM jobs WHERE id=?1", [&id], |_| Ok(()))?;
+    let workspace_id = workspaces::resolve_id(&tx, value)?;
+    tx.execute(
         "UPDATE jobs SET workspace_id=?2, updated_at=?3 WHERE id=?1",
         params![id, workspace_id, now()],
     )?;
+    tx.execute(
+        "UPDATE clips SET workspace_id=?2 WHERE job_id=?1",
+        params![id, workspace_id],
+    )?;
+    tx.commit()?;
     publish(&state, &db, &id);
     Ok(Json(db::snapshot(&db, &id)?))
 }
@@ -1106,6 +1112,6 @@ fn clip_json(clip: &ClipResult) -> ApiResult<(String, String)> {
 fn insert_clip(db: &Connection, job: &str, clip: &ClipResult) -> ApiResult<()> {
     let path = clip_path(job, clip);
     let (tags, platforms) = clip_json(clip)?;
-    db.execute("INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,caption,hashtags_json,platform_captions_json,transcript,viral_score,hook_text,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) ON CONFLICT(job_id,file_path) DO UPDATE SET title=excluded.title,caption=excluded.caption,hashtags_json=excluded.hashtags_json,platform_captions_json=excluded.platform_captions_json,transcript=excluded.transcript,viral_score=excluded.viral_score,hook_text=excluded.hook_text", params![id(),job,clip.title,clip.start,clip.end,path,clip.caption,tags,platforms,clip.transcript,clip.viral_score,clip.hook_text,now()])?;
+    db.execute("INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,caption,hashtags_json,platform_captions_json,transcript,viral_score,hook_text,created_at,workspace_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,(SELECT workspace_id FROM jobs WHERE id=?2)) ON CONFLICT(job_id,file_path) DO UPDATE SET title=excluded.title,caption=excluded.caption,hashtags_json=excluded.hashtags_json,platform_captions_json=excluded.platform_captions_json,transcript=excluded.transcript,viral_score=excluded.viral_score,hook_text=excluded.hook_text", params![id(),job,clip.title,clip.start,clip.end,path,clip.caption,tags,platforms,clip.transcript,clip.viral_score,clip.hook_text,now()])?;
     Ok(())
 }

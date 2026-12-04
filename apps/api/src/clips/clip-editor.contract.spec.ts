@@ -27,6 +27,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
   await writeFile(join(clipsDir, 'resolved/source.mp4'), 'source');
   const original = {
     id: 'source-clip', jobId: 'parent', title: 'Title', startSec: 10, endSec: 20,
+    workspaceId: 'original-workspace',
     filePath: originalPath, deletedAt: null, editorRevision: 0, editorSettings: null as unknown,
     viralScore: 87, hookText: 'Old hook',
     job: {
@@ -64,6 +65,10 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
         assert.equal(where.deletedAt, null);
         const found = [original, ...copies].find((clip) => clip.id === where.id && clip.job.userId === where.job.userId);
         return found && !found.deletedAt ? structuredClone(found) : null;
+      },
+      findUnique: async ({ where }: { where: { id: string } }) => {
+        assert.equal(where.id, original.id);
+        return { workspaceId: original.workspaceId };
       },
       updateMany: async ({ where, data }: { where: typeof original; data: { editorRevision: number | { increment: number } } }) => {
         if (where.editorRevision !== original.editorRevision || where.filePath !== original.filePath || where.job.runSeq !== original.job.runSeq) return { count: 0 };
@@ -299,6 +304,7 @@ test('overwrite waits for successful staged output and commits only the target c
   assert.equal(job.outro.filePath, 'resolved/outro.mp4');
   assert.equal(f.original.job.runSeq, 3);
   assert.equal(f.original.editorRevision, 1);
+  assert.equal(f.original.workspaceId, 'original-workspace');
   assert.equal(await readFile(join(f.clipsDir, f.original.filePath), 'utf8'), 'after');
   assert.ok(!JSON.stringify(f.original.editorSettings).includes('filePath'));
   assert.deepEqual((await f.service.get('source-clip', 'owner')).settings.facecamLayout, facecamLayout);
@@ -306,10 +312,15 @@ test('overwrite waits for successful staged output and commits only the target c
 
 test('new mode saves a sibling, retaining the original row and file', async (t) => {
   const f = await fixture(t);
+  f.setBeforeCommit(async () => {
+    f.original.workspaceId = 'new-workspace';
+    return undefined;
+  });
   assert.deepEqual(await saveAndWait(f, request('new')), { status: 'done', clipId: 'copy-clip' });
   assert.equal(f.original.editorRevision, 0);
   assert.equal(f.original.startSec, 10);
   assert.equal(f.copies[0].jobId, f.original.jobId);
+  assert.equal(f.copies[0].workspaceId, 'new-workspace');
   assert.equal((await f.service.get('copy-clip', 'owner')).settings.start, 12);
   assert.equal(await readFile(join(f.clipsDir, f.originalPath), 'utf8'), 'before');
 });

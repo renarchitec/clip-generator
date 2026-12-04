@@ -1187,6 +1187,18 @@ export interface PublishRequest {
 export const CLIP_IMPORT_CHUNK_BYTES = 8 * 1024 * 1024;
 export const CLIP_IMPORT_MAX_BYTES = 250 * 1024 * 1024;
 export const CLIP_IMPORT_SINGLE_MAX_BYTES = 95 * 1024 * 1024;
+export const CLIP_BULK_MAX = 100;
+
+export interface BulkMoveClipsWorkspaceResponse {
+  updatedCount: number;
+  clipIds: string[];
+  workspaceId: string | null;
+}
+
+export interface BulkDeleteClipsResponse {
+  deletedCount: number;
+  clipIds: string[];
+}
 
 export interface ClipImportInitResponse {
   uploadId: string;

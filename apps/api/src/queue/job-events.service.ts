@@ -57,6 +57,7 @@ export interface JobSnapshot {
 
 export interface ClipSnapshot {
   id: string;
+  workspaceId: string | null;
   title: string;
   startSec: number;
   endSec: number;

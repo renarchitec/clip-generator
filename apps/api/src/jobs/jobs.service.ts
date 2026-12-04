@@ -343,10 +343,10 @@ export class JobsService {
     if (!job) throw new NotFoundException(`Job ${id} tidak ditemukan.`);
     if (workspaceId !== null) await this.assertWorkspaceOwned(userId, workspaceId);
 
-    const updated = await this.prisma.job.update({
-      where: { id, userId },
-      data: { workspaceId },
-      include: includeJobClips,
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await tx.job.update({ where: { id, userId }, data: { workspaceId } });
+      await tx.clip.updateMany({ where: { jobId: id }, data: { workspaceId } });
+      return tx.job.findUniqueOrThrow({ where: { id, userId }, include: includeJobClips });
     }).catch((error: unknown) => {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
         throw new NotFoundException(`Job ${id} tidak ditemukan.`);
@@ -943,6 +943,7 @@ function toSnapshot(job: JobWithClips | JobWithClipSummaries): JobSnapshot {
     pendingClipsCount: computePendingClipsCount(job),
     clips: job.clips.map((clip) => ({
       id: clip.id,
+      workspaceId: clip.workspaceId ?? null,
       title: clip.title,
       startSec: clip.startSec,
       endSec: clip.endSec,

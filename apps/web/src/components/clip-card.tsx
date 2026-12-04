@@ -7,7 +7,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { Badge } from "@/components/ui/badge"
-import { api, linkedRemoteClipId, trackUserEvent, type ApiError, type RecentClip } from "@/lib/api"
+import { api, linkedRemoteClipId, resolveClipWorkspaceId, trackUserEvent, type ApiError, type RecentClip } from "@/lib/api"
 import { useWorkspaceUser } from "@/lib/demo-context"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
@@ -25,7 +25,7 @@ import { useLanguage, useT } from "@/lib/i18n"
 import { cn } from "@/lib/utils"
 import { clearDesktopClipRemoteLink, isUploadingPublication, metricsErrorMessage, publicationsKey, PublishDialog, refreshClipPublicationMetrics, type ClipPublication, type PublicationResponse } from "@/components/publish-dialog"
 import { InstagramMark, TikTokMark, YouTubeMark, type SocialPlatform } from "@/components/social-accounts"
-import { MoveJobWorkspaceMenu, WorkspaceBadge } from "@/components/workspace-switcher"
+import { MoveClipWorkspaceMenu, WorkspaceBadge } from "@/components/workspace-switcher"
 import { useWorkspaces, workspaceColorDotClass } from "@/lib/workspaces"
 
 export type ClipCardData = Omit<RecentClip, "createdAt"> & { downloadedAt?: string | null }
@@ -120,13 +120,35 @@ export function ClipCardGrid({ aspectRatio, children, className = "", ...props }
   return feed ? grid : <ClipFeedProvider items={feedItemsFromChildren(children)}>{grid}</ClipFeedProvider>
 }
 
-export function ClipCard({ clip, meta, downloaded = false, index, frame }: { clip: ClipCardData; meta: string; downloaded?: boolean; index?: number; /** Force one media frame (e.g. mixed-ratio library) */ frame?: "uniform" }) {
+export function ClipCard({
+  clip,
+  meta,
+  downloaded = false,
+  index,
+  frame,
+  selectable = false,
+  selectionMode = false,
+  selected = false,
+  onToggleSelect,
+}: {
+  clip: ClipCardData
+  meta: string
+  downloaded?: boolean
+  index?: number
+  /** Force one media frame (e.g. mixed-ratio library) */
+  frame?: "uniform"
+  selectable?: boolean
+  selectionMode?: boolean
+  selected?: boolean
+  onToggleSelect?: (clipId: string) => void
+}) {
   const t = useT()
   const { isDesktop, publishEnabled } = useRuntime()
   const feed = useContext(ClipFeedContext)
   const { isDemo } = useWorkspaceUser()
   const { activeWorkspaceId, workspacesById } = useWorkspaces()
-  const clipWorkspace = clip.job.workspaceId ? workspacesById.get(clip.job.workspaceId) ?? null : null
+  const clipWorkspaceId = resolveClipWorkspaceId(clip)
+  const clipWorkspace = clipWorkspaceId ? workspacesById.get(clipWorkspaceId) ?? null : null
   const clipWorkspaceDot = clipWorkspace ? workspaceColorDotClass(clipWorkspace.color) : null
   const isMobile = useIsMobile()
   const { language } = useLanguage()
@@ -166,10 +188,23 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
   const hookText = clip.hookText?.trim() ?? ""
   const showHookText = Boolean(hookText && hookText.toLowerCase() !== title.trim().toLowerCase())
 
-  return <article className={`clip-card group relative isolate min-w-0 overflow-hidden rounded-lg border border-border bg-card ${frame === "uniform" ? "aspect-[9/16]" : clipAspectClass(clip.job.aspectRatio)}`}>
+  return <article className={cn(
+    "clip-card group relative isolate min-w-0 overflow-hidden rounded-lg border border-border bg-card",
+    frame === "uniform" ? "aspect-[9/16]" : clipAspectClass(clip.job.aspectRatio),
+    selectionMode && selected && "border-accent ring-2 ring-accent ring-offset-2 ring-offset-background",
+  )}>
     <video poster={poster.url} src={poster.fallback ? apiUrl(`/clips/${clip.id}/stream`) : undefined} preload="metadata" muted playsInline tabIndex={-1} aria-hidden="true" className="absolute inset-0 size-full bg-black object-contain"/>
-    <button type="button" onClick={openPlayer} aria-label={`${t.playClip}: ${title}`} className="absolute inset-0 z-[1] grid size-full place-items-center text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
-      <span className="clip-card-play grid size-11 place-items-center rounded-full border border-accent/60 bg-background/75 text-primary shadow-lg backdrop-blur-sm transition duration-150 group-hover:scale-105 group-hover:ring-4 group-hover:ring-accent/20"><Play className="ml-0.5 size-[18px] fill-current"/></span>
+    <button
+      type="button"
+      onClick={selectionMode ? () => onToggleSelect?.(clip.id) : openPlayer}
+      aria-label={selectionMode ? `${selected ? t.workspaces.bulkDeselectClip : t.workspaces.bulkSelectClip}: ${title}` : `${t.playClip}: ${title}`}
+      aria-pressed={selectionMode ? selected : undefined}
+      className="absolute inset-0 z-[1] grid size-full place-items-center text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+    >
+      {selectionMode && selected && <span aria-hidden="true" className="pointer-events-none absolute inset-0 bg-accent/10" />}
+      {!selectionMode && (
+        <span className="clip-card-play grid size-11 place-items-center rounded-full border border-accent/60 bg-background/75 text-primary shadow-lg backdrop-blur-sm transition duration-150 group-hover:scale-105 group-hover:ring-4 group-hover:ring-accent/20"><Play className="ml-0.5 size-[18px] fill-current"/></span>
+      )}
       <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black via-black/80 to-transparent px-3 pb-3 pt-16 text-left text-white"><span className="line-clamp-2 block min-h-10 text-xs font-semibold leading-5 sm:text-sm">{title}</span><span className="mt-1 line-clamp-2 block text-[10px] leading-4 text-white/80 sm:text-xs">{meta}</span>{activeWorkspaceId === "all" && clipWorkspace && <span className="mt-1 flex items-center gap-1.5 text-[10px] leading-4 text-white/75">{clipWorkspaceDot && <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", clipWorkspaceDot)} />}<span className="truncate">{clipWorkspace.name}</span></span>}</span>
     </button>
     <div className="pointer-events-none absolute left-2 right-12 top-2 z-[2] flex flex-col items-start gap-1.5 sm:right-2">
@@ -183,9 +218,18 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
           </span>
         )}
       </span>
-      <PublishBadge publications={publications} onPlay={openPlayer}/>
+      <PublishBadge publications={publications} onPlay={selectionMode ? undefined : openPlayer} interactive={!selectionMode}/>
       <RenderingEditBadge render={editRender}/>
       {publishEnabled && viewsSummary.totalViews !== null && (
+        selectionMode ? (
+          <span
+            aria-hidden="true"
+            className="inline-flex h-[22px] items-center gap-1 rounded-full border border-white/15 bg-black/60 px-2 font-mono text-[10px] font-semibold tabular-nums text-white shadow-sm backdrop-blur-sm"
+          >
+            <Eye aria-hidden="true" className="size-3 text-white/85"/>
+            {formatCompactCount(viewsSummary.totalViews)}
+          </span>
+        ) : (
         <Tooltip>
           <TooltipTrigger asChild>
             <button
@@ -222,28 +266,57 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
             </div>
           </TooltipContent>
         </Tooltip>
+        )
       )}
     </div>
-    {isDownloaded && <span title={t.downloaded} className="absolute right-2 top-2 z-[2] hidden size-7 items-center justify-center rounded-full border border-accent/40 bg-background/85 text-primary shadow-sm transition-opacity duration-150 group-focus-within:opacity-0 group-hover:opacity-0 sm:inline-flex"><CircleCheck aria-hidden="true" className="size-4"/><span className="sr-only">{t.downloaded}</span></span>}
-    {/* Mobile crisp MoreVertical trigger -> Clip Actions & Details Drawer */}
-    <button
-      type="button"
-      onClick={(event) => {
-        event.stopPropagation()
-        setActionsOpen(true)
-      }}
-      aria-label={`${t.moreActions}: ${title}`}
-      className="absolute right-1.5 top-1.5 z-[3] grid size-9 place-items-center rounded-full border border-white/20 bg-black/60 text-white shadow-md backdrop-blur-sm transition-colors active:bg-black/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent sm:hidden"
-    >
-      <MoreVertical aria-hidden="true" className="size-4"/>
-    </button>
-    {/* Desktop hover 3-icon bar */}
-    <div className="clip-card-actions absolute right-2 top-2 z-[3] hidden -translate-y-1 items-center gap-1 rounded-md border border-white/20 bg-black/65 p-0.5 text-white opacity-0 shadow-lg backdrop-blur-sm transition duration-150 focus-within:translate-y-0 focus-within:opacity-100 group-hover:translate-y-0 group-hover:opacity-100 sm:flex">
-      <a href={apiUrl(`/clips/${clip.id}/download`)} download aria-label={`${t.download}: ${title}`} title={t.download} className="grid size-7 shrink-0 place-items-center rounded-md text-white transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"><ArrowDownToLine className="size-3.5"/></a>
-      {publishEnabled && <button type="button" onClick={() => handlePublishClick("clip_card_hover")} aria-label={`${t.publish}: ${title}`} title={isDemo ? t.demoLockedBadge : t.publish} className="grid size-7 shrink-0 place-items-center rounded-md text-white transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">{isDemo ? <Lock className="size-3.5"/> : <Send className="size-3.5"/>}</button>}
-      {isDesktop && <button type="button" onClick={() => void revealClipInFinder(clip.id).catch(() => toast.error(t.desktop.revealFailed))} aria-label={`${t.desktop.showInFinder}: ${title}`} title={t.desktop.showInFinder} className="grid size-7 shrink-0 place-items-center rounded-md text-white transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"><FolderOpen aria-hidden="true" className="size-3.5"/></button>}
-      <button type="button" onClick={() => setConfirmOpen(true)} disabled={remove.isPending} aria-label={`${t.deleteClip}: ${title}`} title={t.deleteClip} className="grid size-7 shrink-0 place-items-center rounded-md text-white transition-colors hover:bg-destructive/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-destructive disabled:opacity-50"><Trash2 className="size-3.5"/></button>
-    </div>
+    {selectionMode ? (
+      <span
+        aria-hidden="true"
+        className={cn(
+          "pointer-events-none absolute right-2 top-2 z-[4] grid size-6 place-items-center rounded-md border-2 shadow-md transition-colors motion-reduce:transition-none",
+          selected
+            ? "border-accent bg-accent text-accent-foreground"
+            : "border-white/85 bg-black/55 text-transparent backdrop-blur-xs",
+        )}
+      >
+        <Check className="size-3.5 stroke-[3]" />
+      </span>
+    ) : (
+      <>
+        {isDownloaded && <span title={t.downloaded} className="absolute right-2 top-2 z-[2] hidden size-7 items-center justify-center rounded-full border border-accent/40 bg-background/85 text-primary shadow-sm transition-opacity duration-150 group-focus-within:opacity-0 group-hover:opacity-0 sm:inline-flex"><CircleCheck aria-hidden="true" className="size-4"/><span className="sr-only">{t.downloaded}</span></span>}
+        <button
+          type="button"
+          onClick={(event) => {
+            event.stopPropagation()
+            setActionsOpen(true)
+          }}
+          aria-label={`${t.moreActions}: ${title}`}
+          className="absolute right-1.5 top-1.5 z-[3] grid size-9 place-items-center rounded-full border border-white/20 bg-black/60 text-white shadow-md backdrop-blur-sm transition-colors active:bg-black/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent sm:hidden"
+        >
+          <MoreVertical aria-hidden="true" className="size-4"/>
+        </button>
+        <div className="clip-card-actions absolute right-2 top-2 z-[3] hidden max-w-[calc(100%-1rem)] -translate-y-1 flex-wrap items-center justify-end gap-0.5 rounded-md border border-white/20 bg-black/65 p-0.5 text-white opacity-0 shadow-lg backdrop-blur-sm transition duration-150 focus-within:translate-y-0 focus-within:opacity-100 group-hover:translate-y-0 group-hover:opacity-100 sm:flex">
+          {selectable && onToggleSelect && (
+            <button
+              type="button"
+              onClick={(event) => {
+                event.stopPropagation()
+                onToggleSelect(clip.id)
+              }}
+              aria-label={`${t.workspaces.bulkSelectClip}: ${title}`}
+              title={t.workspaces.bulkSelectClip}
+              className="grid size-7 shrink-0 place-items-center rounded-md text-white transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+            >
+              <span aria-hidden="true" className="size-3.5 rounded-[3px] border-[1.75px] border-current" />
+            </button>
+          )}
+          <a href={apiUrl(`/clips/${clip.id}/download`)} download aria-label={`${t.download}: ${title}`} title={t.download} className="grid size-7 shrink-0 place-items-center rounded-md text-white transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"><ArrowDownToLine className="size-3.5"/></a>
+          {publishEnabled && <button type="button" onClick={() => handlePublishClick("clip_card_hover")} aria-label={`${t.publish}: ${title}`} title={isDemo ? t.demoLockedBadge : t.publish} className="grid size-7 shrink-0 place-items-center rounded-md text-white transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">{isDemo ? <Lock className="size-3.5"/> : <Send className="size-3.5"/>}</button>}
+          {isDesktop && <button type="button" onClick={() => void revealClipInFinder(clip.id).catch(() => toast.error(t.desktop.revealFailed))} aria-label={`${t.desktop.showInFinder}: ${title}`} title={t.desktop.showInFinder} className="grid size-7 shrink-0 place-items-center rounded-md text-white transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"><FolderOpen aria-hidden="true" className="size-3.5"/></button>}
+          <button type="button" onClick={() => setConfirmOpen(true)} disabled={remove.isPending} aria-label={`${t.deleteClip}: ${title}`} title={t.deleteClip} className="grid size-7 shrink-0 place-items-center rounded-md text-white transition-colors hover:bg-destructive/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-destructive disabled:opacity-50"><Trash2 className="size-3.5"/></button>
+        </div>
+      </>
+    )}
 
     {/* Mobile Clip Actions & Details Drawer */}
     <Drawer open={actionsOpen} onOpenChange={setActionsOpen}>
@@ -262,7 +335,7 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
                   {t.downloaded}
                 </Badge>
               )}
-              {clip.job.workspaceId && <WorkspaceBadge workspaceId={clip.job.workspaceId} />}
+              {clipWorkspaceId && <WorkspaceBadge workspaceId={clipWorkspaceId} />}
               {meta && <span className="truncate">{meta}</span>}
             </div>
           </DrawerDescription>
@@ -381,7 +454,7 @@ export function ClipCard({ clip, meta, downloaded = false, index, frame }: { cli
                 {t.openJob}
               </Link>
             </Button>
-            <MoveJobWorkspaceMenu jobId={clip.job.id} workspaceId={clip.job.workspaceId} variant="row" />
+            <MoveClipWorkspaceMenu clipId={clip.id} workspaceId={clipWorkspaceId} variant="row" />
             <Button
               type="button"
               variant="ghost"
@@ -1025,9 +1098,9 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
               </Badge>
             )}
             <PublishBadge publications={activePublications} />
-            <MoveJobWorkspaceMenu
-              jobId={activeClip.job.id}
-              workspaceId={activeClip.job.workspaceId}
+            <MoveClipWorkspaceMenu
+              clipId={activeClip.id}
+              workspaceId={resolveClipWorkspaceId(activeClip)}
               variant="pill"
               surface="dark"
               className="min-h-7 h-7 px-2 text-[11px] sm:min-h-7"
@@ -1224,6 +1297,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
                 </>
               )}
               {typeof activeClip.viralScore === "number" && <ViralScorePill score={activeClip.viralScore} surface="card" />}
+              {resolveClipWorkspaceId(activeClip) && <WorkspaceBadge workspaceId={resolveClipWorkspaceId(activeClip)} />}
               {activeClip.job.aspectRatio !== "9:16" && (
                 <Badge variant="outline" className="h-5 px-1.5 text-[10px]">
                   {activeClip.job.aspectRatio}
@@ -1340,6 +1414,12 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
             </div>
           )}
 
+          <MoveClipWorkspaceMenu
+            clipId={activeClip.id}
+            workspaceId={resolveClipWorkspaceId(activeClip)}
+            variant="row"
+          />
+
           <Button asChild variant="outline" className="min-h-11 w-full justify-center gap-2 text-sm">
             <Link
               to="/jobs/$jobId"
@@ -1410,7 +1490,7 @@ function PlatformMark({ platform, className }: { platform: SocialPlatform; class
   return <YouTubeMark className={className}/>
 }
 
-function PublishBadge({ publications, onPlay }: { publications?: ClipPublication[]; onPlay?: () => void }) {
+function PublishBadge({ publications, onPlay, interactive = true }: { publications?: ClipPublication[]; onPlay?: () => void; interactive?: boolean }) {
   const t = useT()
   const locale = useLanguage().language === "id" ? "id-ID" : "en-US"
   if (!publications?.length) return null
@@ -1434,52 +1514,76 @@ function PublishBadge({ publications, onPlay }: { publications?: ClipPublication
   const formattedTime = earliestScheduledAt ? formatScheduledDateTime(earliestScheduledAt, locale) : ""
   const scheduledTitle = scheduledSingle ? t.scheduledFor.replace("{platform}", scheduledSingle) : t.scheduledBadge
   const scheduledTooltip = formattedTime ? `${scheduledTitle} · ${formattedTime}` : scheduledTitle
-  const LiveTrigger = onPlay ? "button" : "span"
+  const LiveTrigger = interactive && onPlay ? "button" : "span"
 
   return (
     <span className={cn("inline-flex flex-wrap items-center gap-1", onPlay && "sm:mt-2")}>
       {(busy || published) && (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <LiveTrigger
-              type={onPlay ? "button" : undefined}
-              tabIndex={onPlay ? undefined : 0}
-              onClick={onPlay}
-              aria-label={onPlay ? `${t.playClip} · ${liveLabel}` : liveLabel}
-              className={cn(
-                "pointer-events-auto inline-flex h-[22px] items-center gap-1 rounded-full border border-white/15 bg-black/85 pl-1 pr-1.5 text-white shadow-sm backdrop-blur-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-1 focus-visible:ring-offset-black [&_svg]:pointer-events-none",
-                onPlay && "cursor-pointer hover:bg-black/90 active:bg-black/95",
-              )}
-            >
-              {livePlatforms.includes("youtube") && <YouTubeMark className="size-3.5" />}
-              {livePlatforms.includes("tiktok") && <TikTokMark className="size-3.5 [&_.fill-foreground]:fill-white" />}
-              {livePlatforms.includes("instagram") && <InstagramMark className="size-3.5" />}
-              {busy ? <LoaderCircle aria-hidden="true" className="size-3 text-white/80 motion-safe:animate-spin" /> : <CircleCheck aria-hidden="true" className="size-3" />}
-            </LiveTrigger>
-          </TooltipTrigger>
-          <TooltipContent side="bottom" align="start">{liveLabel}</TooltipContent>
-        </Tooltip>
+        interactive ? (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <LiveTrigger
+                type={onPlay ? "button" : undefined}
+                tabIndex={onPlay ? undefined : 0}
+                onClick={onPlay}
+                aria-label={onPlay ? `${t.playClip} · ${liveLabel}` : liveLabel}
+                className={cn(
+                  "pointer-events-auto inline-flex h-[22px] items-center gap-1 rounded-full border border-white/15 bg-black/85 pl-1 pr-1.5 text-white shadow-sm backdrop-blur-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-1 focus-visible:ring-offset-black [&_svg]:pointer-events-none",
+                  onPlay && "cursor-pointer hover:bg-black/90 active:bg-black/95",
+                )}
+              >
+                {livePlatforms.includes("youtube") && <YouTubeMark className="size-3.5" />}
+                {livePlatforms.includes("tiktok") && <TikTokMark className="size-3.5 [&_.fill-foreground]:fill-white" />}
+                {livePlatforms.includes("instagram") && <InstagramMark className="size-3.5" />}
+                {busy ? <LoaderCircle aria-hidden="true" className="size-3 text-white/80 motion-safe:animate-spin" /> : <CircleCheck aria-hidden="true" className="size-3" />}
+              </LiveTrigger>
+            </TooltipTrigger>
+            <TooltipContent side="bottom" align="start">{liveLabel}</TooltipContent>
+          </Tooltip>
+        ) : (
+          <span
+            aria-hidden="true"
+            className="inline-flex h-[22px] items-center gap-1 rounded-full border border-white/15 bg-black/85 pl-1 pr-1.5 text-white shadow-sm backdrop-blur-sm [&_svg]:pointer-events-none"
+          >
+            {livePlatforms.includes("youtube") && <YouTubeMark className="size-3.5" />}
+            {livePlatforms.includes("tiktok") && <TikTokMark className="size-3.5 [&_.fill-foreground]:fill-white" />}
+            {livePlatforms.includes("instagram") && <InstagramMark className="size-3.5" />}
+            {busy ? <LoaderCircle aria-hidden="true" className="size-3 text-white/80 motion-safe:animate-spin" /> : <CircleCheck aria-hidden="true" className="size-3" />}
+          </span>
+        )
       )}
       {hasScheduled && (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <span
-              tabIndex={0}
-              aria-label={scheduledTooltip}
-              className="pointer-events-auto inline-flex h-[22px] items-center gap-1 rounded-full border border-sky-400/40 bg-sky-950 pl-1 pr-1.5 text-sky-100 shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 [&_svg]:pointer-events-none"
-            >
-              {scheduledPlatforms.includes("youtube") && <YouTubeMark className="size-3.5" />}
-              {scheduledPlatforms.includes("tiktok") && <TikTokMark className="size-3.5 [&_.fill-foreground]:fill-white" />}
-              {scheduledPlatforms.includes("instagram") && <InstagramMark className="size-3.5" />}
-              <Clock aria-hidden="true" className="size-3 text-sky-300" />
-              <span className="sr-only">{scheduledTooltip}</span>
-            </span>
-          </TooltipTrigger>
-          <TooltipContent side="bottom" align="start">
-            <Clock aria-hidden="true" className="size-3 text-sky-400" />
-            <span>{scheduledTooltip}</span>
-          </TooltipContent>
-        </Tooltip>
+        interactive ? (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span
+                tabIndex={0}
+                aria-label={scheduledTooltip}
+                className="pointer-events-auto inline-flex h-[22px] items-center gap-1 rounded-full border border-sky-400/40 bg-sky-950 pl-1 pr-1.5 text-sky-100 shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 [&_svg]:pointer-events-none"
+              >
+                {scheduledPlatforms.includes("youtube") && <YouTubeMark className="size-3.5" />}
+                {scheduledPlatforms.includes("tiktok") && <TikTokMark className="size-3.5 [&_.fill-foreground]:fill-white" />}
+                {scheduledPlatforms.includes("instagram") && <InstagramMark className="size-3.5" />}
+                <Clock aria-hidden="true" className="size-3 text-sky-300" />
+                <span className="sr-only">{scheduledTooltip}</span>
+              </span>
+            </TooltipTrigger>
+            <TooltipContent side="bottom" align="start">
+              <Clock aria-hidden="true" className="size-3 text-sky-400" />
+              <span>{scheduledTooltip}</span>
+            </TooltipContent>
+          </Tooltip>
+        ) : (
+          <span
+            aria-hidden="true"
+            className="inline-flex h-[22px] items-center gap-1 rounded-full border border-sky-400/40 bg-sky-950 pl-1 pr-1.5 text-sky-100 shadow-sm [&_svg]:pointer-events-none"
+          >
+            {scheduledPlatforms.includes("youtube") && <YouTubeMark className="size-3.5" />}
+            {scheduledPlatforms.includes("tiktok") && <TikTokMark className="size-3.5 [&_.fill-foreground]:fill-white" />}
+            {scheduledPlatforms.includes("instagram") && <InstagramMark className="size-3.5" />}
+            <Clock aria-hidden="true" className="size-3 text-sky-300" />
+          </span>
+        )
       )}
     </span>
   )

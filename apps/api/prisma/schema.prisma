@@ -260,6 +260,8 @@ model Clip {
   id           String    @id @default(uuid())
   jobId        String
   job          Job       @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  workspaceId  String?
+  workspace    Workspace? @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
   title        String
   startSec     Float
   endSec       Float
@@ -280,6 +282,7 @@ model Clip {
   publications Publication[]
 
   @@index([jobId])
+  @@index([workspaceId])
   @@index([createdAt])
   @@map("clips")
 }
@@ -401,6 +404,7 @@ model Workspace {
   updatedAt DateTime @updatedAt
 
   jobs      Job[]
+  clips     Clip[]
 
   @@index([userId, updatedAt])
   @@map("workspaces")

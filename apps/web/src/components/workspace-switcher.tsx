@@ -32,7 +32,12 @@ import {
 import { Skeleton } from "@/components/ui/skeleton"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useIsMobile } from "@/hooks/use-mobile"
-import { setJobWorkspace, workspacesKey, type JobSnapshot } from "@/lib/api"
+import {
+  bulkMoveClipsWorkspace,
+  setJobWorkspace,
+  workspacesKey,
+  type JobSnapshot,
+} from "@/lib/api"
 import { useT } from "@/lib/i18n"
 import { cn } from "@/lib/utils"
 import {
@@ -81,6 +86,139 @@ export function WorkspaceBadge({
   )
 }
 
+function WorkspaceMoveMenu({
+  workspaceId,
+  variant = "icon",
+  surface = "default",
+  className,
+  hint,
+  isPending,
+  onSelectWorkspace,
+}: {
+  workspaceId: string | null | undefined
+  variant?: "icon" | "pill" | "row"
+  surface?: "default" | "dark"
+  className?: string
+  hint: string
+  isPending: boolean
+  onSelectWorkspace: (nextWorkspaceId: string | null) => void
+}) {
+  const t = useT()
+  const w = t.workspaces
+  const { workspaces, workspacesById } = useWorkspaces()
+
+  const currentWorkspace = workspaceId ? workspacesById.get(workspaceId) ?? null : null
+  const currentDot = currentWorkspace ? workspaceColorDotClass(currentWorkspace.color) : null
+  const CurrentIcon = currentWorkspace ? workspaceIconComponent(currentWorkspace.icon) : Inbox
+
+  return (
+    <DropdownMenu modal={false}>
+      <DropdownMenuTrigger asChild>
+        {variant === "icon" ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            disabled={isPending}
+            aria-label={w.moveToWorkspace}
+            title={w.moveToWorkspace}
+            className={cn(
+              "size-11 shrink-0 rounded-lg text-muted-foreground hover:text-foreground sm:size-8",
+              className,
+            )}
+          >
+            {isPending ? (
+              <LoaderCircle aria-hidden="true" className="size-4 animate-spin motion-reduce:animate-none" />
+            ) : (
+              <FolderInput aria-hidden="true" className="size-4" />
+            )}
+          </Button>
+        ) : variant === "row" ? (
+          <Button
+            type="button"
+            variant="outline"
+            disabled={isPending}
+            className={cn("min-h-11 w-full justify-between gap-2 px-4 text-sm", className)}
+          >
+            <span className="flex min-w-0 items-center gap-2.5">
+              {isPending ? (
+                <LoaderCircle aria-hidden="true" className="size-4 shrink-0 animate-spin motion-reduce:animate-none" />
+              ) : (
+                <FolderInput aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+              )}
+              <span className="truncate">{w.moveToWorkspace}</span>
+            </span>
+            <span className="flex min-w-0 max-w-[45%] items-center gap-1.5 text-xs text-muted-foreground">
+              {currentDot && <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", currentDot)} />}
+              <span className="truncate">{currentWorkspace ? currentWorkspace.name : w.uncategorized}</span>
+              <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 opacity-65" />
+            </span>
+          </Button>
+        ) : (
+          <Button
+            type="button"
+            variant={surface === "dark" ? "ghost" : "outline"}
+            size="sm"
+            disabled={isPending}
+            aria-label={`${w.moveToWorkspace}: ${currentWorkspace ? currentWorkspace.name : w.uncategorized}`}
+            className={cn(
+              "min-h-10 max-w-[14rem] gap-1.5 rounded-lg px-2.5 text-xs font-medium sm:min-h-8",
+              surface === "dark" &&
+                "border border-white/15 bg-white/[0.06] text-white/90 hover:bg-white/[0.14] hover:text-white",
+              className,
+            )}
+          >
+            {isPending ? (
+              <LoaderCircle aria-hidden="true" className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
+            ) : currentDot ? (
+              <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", currentDot)} />
+            ) : (
+              <CurrentIcon aria-hidden="true" className="size-3.5 shrink-0 opacity-75" />
+            )}
+            <span className="truncate">{currentWorkspace ? currentWorkspace.name : w.uncategorized}</span>
+            <ChevronDown aria-hidden="true" className="size-3 shrink-0 opacity-65" />
+          </Button>
+        )}
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-[min(16rem,calc(100vw-2rem))]">
+        <DropdownMenuLabel className="text-xs">{w.moveToWorkspace}</DropdownMenuLabel>
+        <p className="px-2 pb-1.5 text-[11px] leading-snug text-muted-foreground">{hint}</p>
+        <DropdownMenuSeparator />
+        <div className="max-h-64 overflow-y-auto">
+          <DropdownMenuItem
+            onSelect={() => onSelectWorkspace(null)}
+            className="min-h-9 gap-2 text-xs"
+          >
+            <Inbox aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+            <span className="min-w-0 flex-1 truncate">{w.uncategorized}</span>
+            {!workspaceId && <Check aria-hidden="true" className="size-3.5 shrink-0 text-accent" />}
+          </DropdownMenuItem>
+          {workspaces.map((ws) => {
+            const dot = workspaceColorDotClass(ws.color)
+            const Icon = workspaceIconComponent(ws.icon)
+            const selected = workspaceId === ws.id
+            return (
+              <DropdownMenuItem
+                key={ws.id}
+                onSelect={() => onSelectWorkspace(ws.id)}
+                className="min-h-9 gap-2 text-xs"
+              >
+                {dot ? (
+                  <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", dot)} />
+                ) : (
+                  <Icon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+                )}
+                <span className="min-w-0 flex-1 truncate">{ws.name}</span>
+                {selected && <Check aria-hidden="true" className="size-3.5 shrink-0 text-accent" />}
+              </DropdownMenuItem>
+            )
+          })}
+        </div>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+}
+
 export function MoveJobWorkspaceMenu({
   jobId,
   workspaceId,
@@ -99,11 +237,7 @@ export function MoveJobWorkspaceMenu({
   const t = useT()
   const w = t.workspaces
   const client = useQueryClient()
-  const { workspaces, workspacesById } = useWorkspaces()
-
-  const currentWorkspace = workspaceId ? workspacesById.get(workspaceId) ?? null : null
-  const currentDot = currentWorkspace ? workspaceColorDotClass(currentWorkspace.color) : null
-  const CurrentIcon = currentWorkspace ? workspaceIconComponent(currentWorkspace.icon) : Inbox
+  const { workspacesById } = useWorkspaces()
 
   const moveMutation = useMutation({
     mutationFn: (nextWorkspaceId: string | null) => setJobWorkspace(jobId, nextWorkspaceId),
@@ -131,110 +265,73 @@ export function MoveJobWorkspaceMenu({
   }
 
   return (
-    <DropdownMenu modal={false}>
-      <DropdownMenuTrigger asChild>
-        {variant === "icon" ? (
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            disabled={moveMutation.isPending}
-            aria-label={w.moveToWorkspace}
-            title={w.moveToWorkspace}
-            className={cn(
-              "size-11 shrink-0 rounded-lg text-muted-foreground hover:text-foreground sm:size-8",
-              className,
-            )}
-          >
-            {moveMutation.isPending ? (
-              <LoaderCircle aria-hidden="true" className="size-4 animate-spin motion-reduce:animate-none" />
-            ) : (
-              <FolderInput aria-hidden="true" className="size-4" />
-            )}
-          </Button>
-        ) : variant === "row" ? (
-          <Button
-            type="button"
-            variant="outline"
-            disabled={moveMutation.isPending}
-            className={cn("min-h-11 w-full justify-between gap-2 px-4 text-sm", className)}
-          >
-            <span className="flex min-w-0 items-center gap-2.5">
-              {moveMutation.isPending ? (
-                <LoaderCircle aria-hidden="true" className="size-4 shrink-0 animate-spin motion-reduce:animate-none" />
-              ) : (
-                <FolderInput aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
-              )}
-              <span className="truncate">{w.moveToWorkspace}</span>
-            </span>
-            <span className="flex min-w-0 max-w-[45%] items-center gap-1.5 text-xs text-muted-foreground">
-              {currentDot && <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", currentDot)} />}
-              <span className="truncate">{currentWorkspace ? currentWorkspace.name : w.uncategorized}</span>
-              <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 opacity-65" />
-            </span>
-          </Button>
-        ) : (
-          <Button
-            type="button"
-            variant={surface === "dark" ? "ghost" : "outline"}
-            size="sm"
-            disabled={moveMutation.isPending}
-            aria-label={`${w.moveToWorkspace}: ${currentWorkspace ? currentWorkspace.name : w.uncategorized}`}
-            className={cn(
-              "min-h-10 max-w-[14rem] gap-1.5 rounded-lg px-2.5 text-xs font-medium sm:min-h-8",
-              surface === "dark" &&
-                "border border-white/15 bg-white/[0.06] text-white/90 hover:bg-white/[0.14] hover:text-white",
-              className,
-            )}
-          >
-            {moveMutation.isPending ? (
-              <LoaderCircle aria-hidden="true" className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
-            ) : currentDot ? (
-              <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", currentDot)} />
-            ) : (
-              <CurrentIcon aria-hidden="true" className="size-3.5 shrink-0 opacity-75" />
-            )}
-            <span className="truncate">{currentWorkspace ? currentWorkspace.name : w.uncategorized}</span>
-            <ChevronDown aria-hidden="true" className="size-3 shrink-0 opacity-65" />
-          </Button>
-        )}
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-[min(16rem,calc(100vw-2rem))]">
-        <DropdownMenuLabel className="text-xs">{w.moveToWorkspace}</DropdownMenuLabel>
-        <p className="px-2 pb-1.5 text-[11px] leading-snug text-muted-foreground">{w.moveJobHint}</p>
-        <DropdownMenuSeparator />
-        <div className="max-h-64 overflow-y-auto">
-          <DropdownMenuItem
-            onSelect={() => handleMove(null)}
-            className="min-h-9 gap-2 text-xs"
-          >
-            <Inbox aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-            <span className="min-w-0 flex-1 truncate">{w.uncategorized}</span>
-            {!workspaceId && <Check aria-hidden="true" className="size-3.5 shrink-0 text-accent" />}
-          </DropdownMenuItem>
-          {workspaces.map((ws) => {
-            const dot = workspaceColorDotClass(ws.color)
-            const Icon = workspaceIconComponent(ws.icon)
-            const selected = workspaceId === ws.id
-            return (
-              <DropdownMenuItem
-                key={ws.id}
-                onSelect={() => handleMove(ws.id)}
-                className="min-h-9 gap-2 text-xs"
-              >
-                {dot ? (
-                  <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", dot)} />
-                ) : (
-                  <Icon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-                )}
-                <span className="min-w-0 flex-1 truncate">{ws.name}</span>
-                {selected && <Check aria-hidden="true" className="size-3.5 shrink-0 text-accent" />}
-              </DropdownMenuItem>
-            )
-          })}
-        </div>
-      </DropdownMenuContent>
-    </DropdownMenu>
+    <WorkspaceMoveMenu
+      workspaceId={workspaceId}
+      variant={variant}
+      surface={surface}
+      className={className}
+      hint={w.moveJobHint}
+      isPending={moveMutation.isPending}
+      onSelectWorkspace={handleMove}
+    />
+  )
+}
+
+export function MoveClipWorkspaceMenu({
+  clipId,
+  workspaceId,
+  variant = "pill",
+  surface = "default",
+  className,
+}: {
+  clipId: string
+  workspaceId: string | null | undefined
+  variant?: "icon" | "pill" | "row"
+  surface?: "default" | "dark"
+  className?: string
+}) {
+  const t = useT()
+  const w = t.workspaces
+  const client = useQueryClient()
+  const { workspacesById } = useWorkspaces()
+
+  const moveMutation = useMutation({
+    mutationFn: (nextWorkspaceId: string | null) => bulkMoveClipsWorkspace([clipId], nextWorkspaceId),
+    onSuccess: (updated, nextWorkspaceId) => {
+      void client.invalidateQueries({ queryKey: ["clips"] })
+      void client.invalidateQueries({ queryKey: ["jobs"] })
+      void client.invalidateQueries({ queryKey: workspacesKey })
+      if (updated.updatedCount === 0) {
+        toast.error(w.moveClipError)
+        return
+      }
+      const target = nextWorkspaceId ? workspacesById.get(nextWorkspaceId) : null
+      toast.success(
+        target
+          ? w.movedClipToWorkspaceToast.replace("{name}", target.name)
+          : w.movedClipToUncategorizedToast,
+      )
+    },
+    onError: () => {
+      toast.error(w.moveClipError)
+    },
+  })
+
+  const handleMove = (nextWorkspaceId: string | null) => {
+    if ((workspaceId ?? null) === nextWorkspaceId || moveMutation.isPending) return
+    moveMutation.mutate(nextWorkspaceId)
+  }
+
+  return (
+    <WorkspaceMoveMenu
+      workspaceId={workspaceId}
+      variant={variant}
+      surface={surface}
+      className={className}
+      hint={w.moveClipHint}
+      isPending={moveMutation.isPending}
+      onSelectWorkspace={handleMove}
+    />
   )
 }
 

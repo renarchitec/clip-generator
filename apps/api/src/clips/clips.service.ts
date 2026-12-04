@@ -9,6 +9,7 @@ import { JobMode, JobStatus, Prisma, type Clip } from '@prisma/client';
 import {
   ASPECT_RATIOS, CLIP_IMPORT_CHUNK_BYTES, CLIP_IMPORT_MAX_BYTES, CLIP_IMPORT_SINGLE_MAX_BYTES,
   DEFAULT_ASPECT, normalizeHookMotion,
+  type BulkDeleteClipsResponse, type BulkMoveClipsWorkspaceResponse,
   type ClipImportChunkResponse, type ClipImportInitResponse, type ClipImportResponse,
 } from '@clipper/shared';
 import { AppConfig } from '../config/app-config.service';
@@ -20,6 +21,7 @@ import { latestPerAccount } from '../publish/publish-helpers';
 import { platformCaptionsJson, sanitizeClipSocialMetadata, sanitizePlatformCaptions } from '../queue/clip-social';
 import { findHookThumbnail, hookThumbnailFilePath, resolveClipPath } from './clip-path';
 import { CLIP_PUBLICATION_SELECT } from './clip-publications';
+import type { BulkDeleteClipsDto, BulkMoveClipsWorkspaceDto } from './dto/bulk-clips.dto';
 import { workspaceFilter } from '../workspaces/workspace-filter';
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -38,6 +40,7 @@ interface ResolvedClip {
 
 const CLIP_LIST_SELECT = {
   id: true,
+  workspaceId: true,
   title: true,
   startSec: true,
   endSec: true,
@@ -65,6 +68,12 @@ function serializeClipListItem({ publications, editorSettings, ...clip }: ClipLi
     platformCaptions: sanitizePlatformCaptions(clip.platformCaptions),
     publications: latestPerAccount(publications),
   };
+}
+
+function uniqueClipIds(clipIds: string[]): string[] {
+  const trimmed = clipIds.map((id) => id.trim());
+  if (trimmed.includes('')) throw new BadRequestException('clipIds must contain non-empty strings.');
+  return [...new Set(trimmed)];
 }
 
 function parseImportField(value: unknown): unknown {
@@ -251,17 +260,18 @@ export class ClipsService {
         // Serialize bucket creation when the same user imports clips concurrently.
         await tx.$queryRaw`SELECT id FROM "users" WHERE id = ${userId} FOR UPDATE`;
         const bucket = { userId, url: 'Desktop upload', aspectRatio, mode: JobMode.manual, status: JobStatus.done };
-        const job = (await tx.job.findFirst({ where: bucket, select: { id: true } })) ??
+        const job = (await tx.job.findFirst({ where: bucket, select: { id: true, workspaceId: true } })) ??
           (await tx.job.create({
             data: {
               ...bucket, stage: 'save', progress: 100, clipCount: 1,
               targetDurationSec: Math.max(1, Math.round(info.durationSec)), finishedAt: new Date(),
             },
-            select: { id: true },
+            select: { id: true, workspaceId: true },
           }));
         await tx.clip.create({
           data: {
-            id: clipId, jobId: job.id, title, filePath, startSec: 0, endSec: info.durationSec, caption, hashtags,
+            id: clipId, jobId: job.id, workspaceId: job.workspaceId ?? null,
+            title, filePath, startSec: 0, endSec: info.durationSec, caption, hashtags,
             platformCaptions: platformCaptionsJson(platformCaptions) ?? Prisma.DbNull,
           },
         });
@@ -288,7 +298,8 @@ export class ClipsService {
 
     const where: Prisma.ClipWhereInput = {
       deletedAt: null,
-      job: { userId, status: JobStatus.done, ...workspaceFilter(params.workspaceId) },
+      ...workspaceFilter(params.workspaceId),
+      job: { userId, status: JobStatus.done },
       ...(search
         ? {
             OR: [
@@ -341,12 +352,54 @@ export class ClipsService {
   async recent(userId: string, limit = 8, workspaceId?: string) {
     const take = Math.min(Math.max(Math.trunc(limit) || 8, 1), 24);
     const clips = await this.prisma.clip.findMany({
-      where: { deletedAt: null, job: { userId, status: JobStatus.done, ...workspaceFilter(workspaceId) } },
+      where: { deletedAt: null, ...workspaceFilter(workspaceId), job: { userId, status: JobStatus.done } },
       orderBy: { createdAt: 'desc' },
       take,
       select: CLIP_LIST_SELECT,
     });
     return clips.map(serializeClipListItem);
+  }
+
+  async bulkMoveWorkspace(userId: string, dto: BulkMoveClipsWorkspaceDto): Promise<BulkMoveClipsWorkspaceResponse> {
+    const ids = uniqueClipIds(dto.clipIds);
+    const { workspaceId } = dto;
+    const missingWorkspace = () => new NotFoundException(`Workspace ${workspaceId} tidak ditemukan.`);
+    if (workspaceId !== null) {
+      const workspace = await this.prisma.workspace.findUnique({ where: { id: workspaceId, userId }, select: { id: true } });
+      if (!workspace) throw missingWorkspace();
+    }
+
+    const where = { id: { in: ids }, deletedAt: null, job: { userId } };
+    const owned = await this.prisma.clip.findMany({ where, select: { id: true } });
+    const ownedIds = new Set(owned.map((clip) => clip.id));
+    const clipIds = ids.filter((id) => ownedIds.has(id));
+    if (clipIds.length) {
+      await this.prisma.clip.updateMany({ where: { ...where, id: { in: clipIds } }, data: { workspaceId } }).catch((error: unknown) => {
+        if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2003' &&
+          String(error.meta?.field_name).startsWith('clips_workspaceId_fkey')) {
+          throw missingWorkspace();
+        }
+        throw error;
+      });
+    }
+    return { updatedCount: clipIds.length, clipIds, workspaceId };
+  }
+
+  async bulkDelete(userId: string, dto: BulkDeleteClipsDto): Promise<BulkDeleteClipsResponse> {
+    const ids = uniqueClipIds(dto.clipIds);
+    const clips = await this.prisma.clip.findMany({
+      where: { id: { in: ids }, job: { userId } },
+      select: { id: true, filePath: true },
+    });
+    const ownedIds = new Set(clips.map((clip) => clip.id));
+    const clipIds = ids.filter((id) => ownedIds.has(id));
+    const paths = clips.map((clip) => this.clipPath(clip));
+    for (const absolutePath of paths) await this.unlinkVideo(absolutePath);
+    if (clipIds.length) {
+      await this.prisma.clip.deleteMany({ where: { id: { in: clipIds }, job: { userId } } });
+      await Promise.all(clips.map((clip) => this.removeClipArtwork(clip)));
+    }
+    return { deletedCount: clipIds.length, clipIds };
   }
 
   async stream(
@@ -433,21 +486,27 @@ export class ClipsService {
     if (!clip) throw new NotFoundException(`Clip ${id} tidak ditemukan.`);
 
     const absolutePath = this.clipPath(clip);
+    await this.unlinkVideo(absolutePath);
+    await this.prisma.clip.deleteMany({ where: { id, job: { userId } } });
+    await this.removeClipArtwork(clip);
+  }
 
+  private async unlinkVideo(absolutePath: string): Promise<void> {
     try {
       await unlink(absolutePath);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
+  }
 
-    await this.prisma.clip.deleteMany({ where: { id, job: { userId } } });
+  private async removeClipArtwork(clip: Pick<Clip, 'id' | 'filePath'>): Promise<void> {
     const thumbnail = resolveClipPath(this.config.clipsDir, hookThumbnailFilePath(clip.filePath));
     if (thumbnail) await unlink(thumbnail).catch(() => undefined);
     await rm(path.join(this.config.clipsDir, 'covers', clip.id), { recursive: true, force: true }).catch(() => undefined);
   }
 
   /** Path selalu dibentuk dari id database, lalu diverifikasi tetap di dalam CLIPS_DIR. */
-  private clipPath(clip: Clip): string {
+  private clipPath(clip: Pick<Clip, 'id' | 'filePath'>): string {
     const target = resolveClipPath(this.config.clipsDir, clip.filePath);
     if (!target) {
       throw new NotFoundException(`Clip ${clip.id} tidak ditemukan.`);

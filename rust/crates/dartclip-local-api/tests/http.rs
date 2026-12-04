@@ -719,7 +719,7 @@ async fn transcript_source_is_validated_and_preserved() {
 }
 
 #[tokio::test]
-async fn existing_local_database_migrates_transcript_source() {
+async fn existing_local_database_migrates_transcript_source_and_backfills_clip_workspace_once() {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
@@ -729,6 +729,10 @@ async fn existing_local_database_migrates_transcript_source() {
         .execute_batch("CREATE TABLE clips (jobId TEXT);")
         .unwrap();
     let db = rusqlite::Connection::open(data_dir.join("dartclip-local.db")).unwrap();
+    let schema_without_clip_workspace = include_str!("../src/schema.sql").replace(
+        "job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,\n  workspace_id TEXT REFERENCES workspaces(id) ON DELETE SET NULL,",
+        "job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,",
+    );
     let legacy_schema = [
         "  transcript_source TEXT NOT NULL DEFAULT 'youtube',\n",
         "  primary_source_json TEXT,\n",
@@ -742,17 +746,18 @@ async fn existing_local_database_migrates_transcript_source() {
         "  remote_api_base_url TEXT,\n",
     ]
     .into_iter()
-    .fold(
-        include_str!("../src/schema.sql").to_owned(),
-        |schema, column| schema.replace(column, ""),
-    );
+    .fold(schema_without_clip_workspace, |schema, column| {
+        schema.replace(column, "")
+    });
     db.execute_batch(&legacy_schema).unwrap();
+    db.execute("INSERT INTO workspaces (id,name,created_at,updated_at) VALUES ('legacy','Legacy','2026-01-01','2026-01-01')", []).unwrap();
     db.execute(
-        "INSERT INTO jobs (id,url,status,created_at,updated_at) VALUES ('old',?1,'done','2026-01-01','2026-01-01')",
+        "INSERT INTO jobs (id,workspace_id,url,status,created_at,updated_at) VALUES ('old','legacy',?1,'done','2026-01-01','2026-01-01')",
         [SOURCE],
     )
     .unwrap();
     assert!(db.prepare("SELECT transcript_source FROM jobs").is_err());
+    assert!(db.prepare("SELECT workspace_id FROM clips").is_err());
     db.execute("INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,created_at) VALUES ('clip','old','Legacy',0,1,'clip.mp4','2026-01-01')", []).unwrap();
     drop(db);
 
@@ -771,6 +776,20 @@ async fn existing_local_database_migrates_transcript_source() {
     assert_eq!(old["runSeq"], 1);
     assert_eq!(old["clips"][0]["remoteClipId"], Value::Null);
     assert_eq!(old["clips"][0]["remoteApiBaseUrl"], Value::Null);
+    assert_eq!(old["clips"][0]["workspaceId"], "legacy");
+    assert_eq!(
+        ok(api
+            .patch("/clips/bulk-workspace")
+            .json(&json!({"clipIds":["clip"],"workspaceId":null})))
+        .await,
+        json!({"updatedCount":1,"clipIds":["clip"],"workspaceId":null})
+    );
+    api.stop();
+
+    let api = Server::new(&dir).await;
+    let old = ok(api.get("/jobs/old")).await;
+    assert_eq!(old["workspaceId"], "legacy");
+    assert_eq!(old["clips"][0]["workspaceId"], Value::Null);
     api.stop();
 }
 
@@ -1025,7 +1044,8 @@ printf 'finished clip bytes' > "$last"
     )
     .unwrap();
     let api = Server::new(&dir).await;
-    let job = created(api.post("/jobs").json(&json!({"url":SOURCE,"mode":"manual","ranges":[{"start":0,"end":5,"title":"Fixture clip"}],"reframe":"black_bars","captions":false,"normalizeAudio":false}))).await;
+    let workspace = created(api.post("/workspaces").json(&json!({"name":"Source"}))).await;
+    let job = created(api.post("/jobs").json(&json!({"url":SOURCE,"workspaceId":workspace["id"],"mode":"manual","ranges":[{"start":0,"end":5,"title":"Fixture clip"}],"reframe":"black_bars","captions":false,"normalizeAudio":false}))).await;
     let id = job["id"].as_str().unwrap();
     let mut events = response(api.get(&format!("/jobs/{id}/events")), StatusCode::OK).await;
     let mut buffer = String::new();
@@ -1036,6 +1056,7 @@ printf 'finished clip bytes' > "$last"
         if let Some(clip) = snapshot["clips"][0]["id"].as_str() {
             let established = clip_id.get_or_insert_with(|| clip.to_owned());
             assert_eq!(established, clip);
+            assert_eq!(snapshot["clips"][0]["workspaceId"], workspace["id"]);
         }
         if snapshot["status"] == "done" {
             assert_eq!(snapshot["clipsCount"], 1);
@@ -1054,6 +1075,11 @@ printf 'finished clip bytes' > "$last"
     );
     let path = dir.path().join("clips").join(id).join("clip-01.mp4");
     assert!(path.is_file());
+    let edits = created(api.post("/workspaces").json(&json!({"name":"Edits"}))).await;
+    ok(api
+        .patch("/clips/bulk-workspace")
+        .json(&json!({"clipIds":[clip],"workspaceId":edits["id"]})))
+    .await;
     let editor = format!("/clips/{clip}/editor");
     let initial = ok(api.get(&editor)).await;
     assert_eq!(initial["activeRender"], Value::Null);
@@ -1103,12 +1129,12 @@ printf 'finished clip bytes' > "$last"
     assert_eq!(saved["clipId"], clip);
     assert_eq!(ok(api.get(&editor)).await["settings"], settings);
     let snapshot = ok(api.get(&format!("/jobs/{id}"))).await;
-    let overwritten = snapshot["clips"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["id"] == clip)
-        .unwrap();
+    assert_eq!(snapshot["workspaceId"], workspace["id"]);
+    let clips = snapshot["clips"].as_array().unwrap();
+    let copied = clips.iter().find(|item| item["id"] == copy_id).unwrap();
+    assert_eq!(copied["workspaceId"], edits["id"]);
+    let overwritten = clips.iter().find(|item| item["id"] == clip).unwrap();
+    assert_eq!(overwritten["workspaceId"], edits["id"]);
     assert_eq!(overwritten["remoteClipId"], Value::Null);
     assert_eq!(overwritten["remoteApiBaseUrl"], Value::Null);
     assert!(!path.exists());
@@ -1402,6 +1428,140 @@ async fn clip_thumbnail_serves_saved_png_or_falls_back_and_cleans_up() {
     response(api.get("/clips/clip_2/thumbnail"), StatusCode::OK).await;
     response(api.delete("/jobs/job"), StatusCode::NO_CONTENT).await;
     assert!(!job_poster.exists());
+    api.stop();
+}
+
+#[tokio::test]
+async fn bulk_clip_actions_move_filter_publish_and_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Server::new(&dir).await;
+    let root = dir.path().join("clips");
+    std::fs::create_dir(root.join(".thumbs")).unwrap();
+    for file in [
+        "one.mp4",
+        "one.mp4.hook.png",
+        ".thumbs/one.jpg",
+        "two.mp4.hook.png",
+        "keep.mp4",
+    ] {
+        std::fs::write(root.join(file), b"fixture").unwrap();
+    }
+    {
+        let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+        db.execute_batch("INSERT INTO workspaces (id,name,created_at,updated_at) VALUES ('original','Original','2026-01-01','2026-01-01'), ('target','Target','2026-01-01','2026-01-01');
+            INSERT INTO jobs (id,workspace_id,url,status,created_at,updated_at) VALUES ('job','original','source','done','2026-01-01','2026-01-01'), ('active',NULL,'source','running','2026-01-01','2026-01-01');
+            INSERT INTO clips (id,job_id,workspace_id,title,start_sec,end_sec,file_path,created_at) VALUES ('one','job','original','One',0,1,'one.mp4','2026-01-01'), ('two','job','original','Two',1,2,'two.mp4','2026-01-01'), ('keep','job','original','Keep',2,3,'keep.mp4','2026-01-01'), ('live','active',NULL,'Live',0,1,'live.mp4','2026-01-01');
+            INSERT INTO editor_clips (clip_id,settings) VALUES ('one','{}');").unwrap();
+    }
+    let move_path = "/clips/bulk-workspace";
+    let delete_path = "/clips/bulk-delete";
+    for clip_ids in [
+        json!([]),
+        json!([1]),
+        json!(["  "]),
+        json!(vec!["one"; 101]),
+    ] {
+        response(
+            api.patch(move_path)
+                .json(&json!({"clipIds":clip_ids,"workspaceId":null})),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        response(
+            api.post(delete_path).json(&json!({"clipIds":clip_ids})),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    for invalid in [
+        json!({"clipIds":["one"]}),
+        json!({"clipIds":["one"],"workspaceId":1}),
+        json!({"clipIds":["one"],"workspaceId":""}),
+    ] {
+        response(api.patch(move_path).json(&invalid), StatusCode::BAD_REQUEST).await;
+    }
+    response(
+        api.patch(move_path)
+            .json(&json!({"clipIds":["one"],"workspaceId":"missing"})),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+
+    let mut events = response(api.get("/jobs/active/events"), StatusCode::OK).await;
+    let mut buffer = String::new();
+    assert_eq!(
+        sse_frame(&mut events, &mut buffer).await["clips"][0]["workspaceId"],
+        Value::Null
+    );
+    let moved = ok(api
+        .patch(move_path)
+        .json(&json!({"clipIds":[" two ","live","unknown","one","two"],"workspaceId":"target"})))
+    .await;
+    assert_eq!(
+        moved,
+        json!({"updatedCount":3,"clipIds":["two","live","one"],"workspaceId":"target"})
+    );
+    assert_eq!(
+        sse_frame(&mut events, &mut buffer).await["clips"][0]["workspaceId"],
+        "target"
+    );
+    let source = ok(api.get("/clips?workspaceId=original")).await;
+    assert_eq!(source["total"], 1);
+    assert_eq!(source["items"][0]["id"], "keep");
+    let target = ok(api.get("/clips/recent?workspaceId=target")).await;
+    let target = target.as_array().unwrap();
+    assert_eq!(target.len(), 2);
+    for clip in target {
+        assert_eq!(clip["workspaceId"], "target");
+        assert_eq!(clip["job"]["workspaceId"], "original");
+    }
+
+    let updated = ok(api
+        .patch("/jobs/job/workspace")
+        .json(&json!({"workspaceId":"target"})))
+    .await;
+    assert_eq!(updated["workspaceId"], "target");
+    assert!(updated["clips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|clip| clip["workspaceId"] == "target"));
+
+    let delete = json!({"clipIds":["two","live","one","live","unknown"]});
+    assert_eq!(
+        ok(api.post(delete_path).json(&delete)).await,
+        json!({"deletedCount":3,"clipIds":["two","live","one"]})
+    );
+    assert_eq!(
+        sse_frame(&mut events, &mut buffer).await["clips"],
+        json!([])
+    );
+    drop(events);
+    assert_eq!(
+        ok(api.post(delete_path).json(&delete)).await,
+        json!({"deletedCount":0,"clipIds":[]})
+    );
+    for file in [
+        "one.mp4",
+        "one.mp4.hook.png",
+        ".thumbs/one.jpg",
+        "two.mp4.hook.png",
+    ] {
+        assert!(!root.join(file).exists());
+    }
+    assert!(root.join("keep.mp4").is_file());
+    let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM editor_clips", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    response(api.delete("/workspaces/target"), StatusCode::NO_CONTENT).await;
+    let uncategorized = ok(api.get("/clips?workspaceId=uncategorized")).await;
+    assert_eq!(uncategorized["items"][0]["id"], "keep");
+    assert_eq!(uncategorized["items"][0]["workspaceId"], Value::Null);
+    assert_eq!(uncategorized["items"][0]["job"]["workspaceId"], Value::Null);
     api.stop();
 }
 
