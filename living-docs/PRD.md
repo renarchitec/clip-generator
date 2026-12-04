@@ -304,6 +304,7 @@ Semua endpoint berawalan `/api`. Sesi diautentikasi lewat cookie `clipper_sessio
 - **OpenAI-compatible LLM:** Wajib terhubung ke penyedia LLM untuk menjalankan mode otomatis.
 - **YuNet:** Worker Rust memakai deteksi wajah YuNet untuk mode berbasis wajah, termasuk `face_tracking`.
 - **ffmpeg:** Rendering video potret H.264 (`yuv420p`), audio AAC, dan pembakaran takarir ASS kata per kata.
+- **Sertifikat HTTPS desktop:** Di macOS dan Linux, alat media menggunakan bundel CA sistem yang tersedia untuk memverifikasi koneksi HTTPS jika pengguna tidak mengatur `SSL_CERT_FILE` atau `SSL_CERT_DIR`.
 
 ## 13. Layout Tiga Panel
 
