@@ -259,12 +259,13 @@ Fase 1 menyediakan koneksi akun dan model data publikasi; pengunggahan clip mela
 
 ## Publikasi Sosial — Fase 2 (Publish dan Penjadwalan)
 
-Fase 2 mengunggah klip ke akun YouTube, TikTok, dan Instagram terhubung. Pemrosesan berlangsung di API lewat antrean BullMQ `publish` (`PUBLISH_QUEUE_NAME` di `queue.constants.ts` dan `packages/shared`). Semua rute berada di balik `AuthGuard` global; clip dan akun yang bukan milik pengguna menghasilkan 404.
+Fase 2 mengunggah klip ke akun YouTube, TikTok, dan Instagram terhubung. Pemrosesan berlangsung di API lewat antrean BullMQ `publish` (`PUBLISH_QUEUE_NAME` di `queue.constants.ts` dan `packages/shared`). Semua rute berada di balik `AuthGuard` global. Rute per klip atau akun mengembalikan 404 untuk ID di luar kepemilikan pengguna.
 
 | Endpoint | Respons / perilaku |
 | --- | --- |
 | `POST /api/clips/:id/publish` | `PublishRequest` berisi 1..5 target (akun unik), opsional `scheduledAt` ISO di tingkat permintaan maupun target. Jadwal target non-null menggantikan jadwal permintaan. Klip harus sudah dirender dan belum dihapus, tetapi job tidak harus `done`. Pasangan dengan publikasi aktif (`scheduled`/`queued`/`uploading`/`processing`) → 409 `publication_in_progress`. HTTP 201 `PublicationResponse[]`. |
 | `GET /api/clips/:id/publications` | `PublicationResponse[]` milik clip, terbaru dulu. |
+| `POST /api/publications/summaries` | HTTP 200 `Record<string, ClipPublicationSummary[]>` dengan publikasi terbaru per akun. Body `{ clipIds: string[] }` menerima hingga 50 ID dan mengabaikan duplikat. Klip asing, terhapus, atau tidak ditemukan dilewati. Daftar kosong dan akun demo mendapat `{}`. |
 | `POST /api/publications/:id/retry` | Hanya `failed` atau `cancelled`; 409 bila ada publikasi aktif lain untuk klip+akun. Reset ke `queued` dan kosongkan jadwal, progres, error, ID/URL eksternal, serta waktu publikasi. Masukkan unggahan tanpa delay. |
 | `POST /api/publications/:id/cancel` | HTTP 200 `PublicationResponse`; hanya `scheduled`/`queued`, lain → 400 `publication_not_cancellable`. Klaim status `cancelled` dengan `updateMany` bersyarat sebelum menghapus job BullMQ secara best-effort. |
 | `POST /api/jobs/:id/schedule-publish` | HTTP 201 `{ scheduled, skipped }`; body `{ clipIds? (maks. 20), accountIds (1..5), startAt?, intervalHours (0.5..168), privacy?, madeForKids?, tiktokMode?, tiktok? }`. Hanya klip belum dihapus, urutan `clipIds` bila diberikan atau `viralScore DESC NULLS LAST, createdAt ASC`. Satu slot per klip, semua akunnya memakai slot sama. Lewati pasangan aktif atau `published` dengan alasan `already_published_or_scheduled`. YouTube default `private`; TikTok default `inbox`, opsi divalidasi untuk `direct`. |
@@ -273,7 +274,7 @@ Untuk TikTok, target dapat menambahkan `mode?: 'direct'|'inbox'` (default `direc
 
 Tanggal awal ISO ditolak jika lebih dari 60 detik di masa lalu atau 90 hari di masa depan; sampai 15 detik ke depan dihitung langsung. Batch menghitung slot dari waktu awal + indeks × interval. Baris `scheduled` menyimpan `scheduledAt` dan job `upload` dijadwalkan lewat `delay` BullMQ. Batch memakai metadata `platformCaptions[platform]` bila tersedia, atau judul/caption/hashtag generik, serta menerapkan batas metadata masing-masing platform.
 
-`PublicationResponse` dan `ClipPublicationSummary` di `packages/shared` mengembalikan `scheduledAt` sebagai ISO atau `null`. Klip terbaru, detail job, dan SSE tetap merangkum publikasi terbaru per akun. Migrasi `20260205000000_platform_captions_scheduled_publish` menambah nilai enum `scheduled`/`cancelled`, `clips.platformCaptions` (JSONB nullable), serta `publications.scheduledAt` (`TIMESTAMP(3)` nullable dengan indeks).
+`PublicationResponse` dan `ClipPublicationSummary` di `packages/shared` mengembalikan `scheduledAt` sebagai ISO atau `null`. Di web, klip terbaru, detail job, dan SSE menyertakan ringkasan publikasi terbaru per akun. Di desktop, `ClipFeedProvider` mengambil ringkasan melalui API web untuk ID klip remote yang tertaut saat ada sesi aktif. Badge dan metrik memakai cache tersebut. Query mengecek ulang setiap 3 detik selama ada status `queued`, `uploading`, atau `processing`. Jika permintaan gagal, kartu tetap dapat digunakan tanpa ringkasan. Refresh Stats di `/clips` mengirim ID remote dan memperbarui cache ringkasan. Migrasi `20260205000000_platform_captions_scheduled_publish` menambah nilai enum `scheduled`/`cancelled`, `clips.platformCaptions` (JSONB nullable), serta `publications.scheduledAt` (`TIMESTAMP(3)` nullable dengan indeks).
 
 **Alur `PublishProcessor` (`@Processor('publish')`, concurrency 2):**
 

@@ -1,9 +1,10 @@
 import { Body, Controller, Get, HttpCode, Param, Post, UploadedFile, UseInterceptors } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
-import type { BatchSchedulePublishResponse, BulkRefreshMetricsResponse, ClipCoverUploadResponse, PublicationResponse, RefreshMetricsResponse } from '@clipper/shared';
+import type { BatchSchedulePublishResponse, BulkRefreshMetricsResponse, ClipCoverUploadResponse, ClipPublicationSummary, PublicationResponse, RefreshMetricsResponse } from '@clipper/shared';
 import type { AuthUser } from '../auth/auth.types';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { DemoService } from '../demo/demo.service';
+import { PublicationSummariesDto } from './dto/publication-summaries.dto';
 import { BatchSchedulePublishDto, PublishClipDto } from './dto/publish-clip.dto';
 import { RefreshMetricsDto } from './dto/refresh-metrics.dto';
 import { PublicationMetricsService } from './publication-metrics.service';
@@ -51,6 +52,16 @@ export class PublishController {
   ): Promise<PublicationResponse[]> {
     if (user.role === 'demo') return Promise.resolve([]);
     return this.publish.listForClip(id, user.id);
+  }
+
+  @Post('publications/summaries')
+  @HttpCode(200)
+  async summaries(
+    @Body() body: PublicationSummariesDto,
+    @CurrentUser() user: AuthUser,
+  ): Promise<Record<string, ClipPublicationSummary[]>> {
+    if (user.role === 'demo') return {};
+    return this.publish.summariesForClips(body.clipIds, user.id);
   }
 
   @Post('clips/:id/publications/refresh-metrics')

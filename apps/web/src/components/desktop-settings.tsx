@@ -25,6 +25,7 @@ import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
+import { publicationSummariesKey } from "@/lib/api"
 import {
   desktopPlatform,
   desktopToolDownloadKey,
@@ -156,8 +157,10 @@ function PublishApiCard({ savedUrl, onSaved }: { savedUrl: string; onSaved: (nex
       headers: { authorization: `Bearer ${token}`, accept: "application/json" },
       signal: controller.signal,
     }).then(async (response) => {
+      if (controller.signal.aborted || getPublishSession() !== token) return
       if (!response.ok) {
         clearPublishSession()
+        client.removeQueries({ queryKey: publicationSummariesKey })
         setAccountEmail(null)
         return
       }
@@ -165,7 +168,7 @@ function PublishApiCard({ savedUrl, onSaved }: { savedUrl: string; onSaved: (nex
       setAccountEmail(body.user?.email ?? null)
     }).catch(() => undefined)
     return () => controller.abort()
-  }, [savedUrl])
+  }, [client, savedUrl])
 
   async function signIn() {
     setBusy("in")
@@ -184,7 +187,9 @@ function PublishApiCard({ savedUrl, onSaved }: { savedUrl: string; onSaved: (nex
         const message = Array.isArray(body?.message) ? body.message.join(". ") : body?.message
         throw new Error(message || t.desktop.publishSignInFailed)
       }
+      client.removeQueries({ queryKey: publicationSummariesKey })
       setPublishSession(body.sessionToken)
+      void client.invalidateQueries({ queryKey: publicationSummariesKey })
       // Developer apps and connected accounts load with this same session; refresh them now.
       void client.invalidateQueries({ queryKey: ["social"] })
       const signedIn = body.user?.email ?? form.getFieldValue("email").trim()
@@ -205,6 +210,7 @@ function PublishApiCard({ savedUrl, onSaved }: { savedUrl: string; onSaved: (nex
     clearPublishSession()
     setAccountEmail(null)
     client.removeQueries({ queryKey: ["social"] })
+    client.removeQueries({ queryKey: publicationSummariesKey })
     if (base && token) {
       await fetch(`${base}/api/auth/logout`, { method: "POST", headers: { authorization: `Bearer ${token}` } }).catch(() => undefined)
     }

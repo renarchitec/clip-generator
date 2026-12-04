@@ -2,7 +2,7 @@ import { useRuntime } from "@/lib/use-runtime"
 import { createFileRoute, redirect } from "@tanstack/react-router"
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { RefreshCw, Search } from "lucide-react"
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useContext, useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
@@ -16,7 +16,8 @@ import {
 } from "@/components/ui/pagination"
 import { Skeleton } from "@/components/ui/skeleton"
 import { WorkspaceShell } from "@/components/chrome"
-import { api, refreshBulkPublicationMetrics, type PaginatedClipsResponse, type User } from "@/lib/api"
+import { invalidatePublicationSummaries } from "@/hooks/use-desktop-clip-publications"
+import { api, linkedRemoteClipId, refreshBulkPublicationMetrics, type PaginatedClipsResponse, type User } from "@/lib/api"
 import { getCurrentUser } from "@/lib/auth"
 import {
   CLIPS_PAGE_SIZE,
@@ -27,7 +28,7 @@ import {
 import { relativeAge, sourceLabel } from "@/lib/format"
 import { useLanguage, useT } from "@/lib/i18n"
 import { cn } from "@/lib/utils"
-import { ClipCard, ClipCardGrid, type ClipCardData } from "@/components/clip-card"
+import { ClipCard, ClipCardGrid, ClipFeedContext, ClipFeedProvider } from "@/components/clip-card"
 
 type ClipsSearch = { page?: number }
 
@@ -50,9 +51,7 @@ function ClipsPage() {
   const navigate = Route.useNavigate()
   const page = searchPage ?? 1
   const t = useT()
-  const { publishEnabled } = useRuntime()
   const locale = useLanguage().language === "id" ? "id" : "en"
-  const client = useQueryClient()
   const [search, setSearch] = useState("")
   const [debouncedSearch, setDebouncedSearch] = useState("")
   const [pageInput, setPageInput] = useState(String(page))
@@ -75,6 +74,11 @@ function ClipsPage() {
   })
 
   const items = clips.data?.items ?? []
+  const feedItems = items.map((clip, index) => ({
+    clip,
+    index,
+    meta: `${sourceLabel(clip.job.url)} · ${relativeAge(clip.createdAt, locale)}`,
+  }))
   const total = clips.data?.total ?? 0
   const totalPages = clips.data?.totalPages ?? 1
   const currentPage = clips.data?.page ?? page
@@ -125,36 +129,13 @@ function ClipsPage() {
     }
   }
 
-  const publishedClipIds = useMemo(
-    () => items.filter((clip) => clip.publications?.some((pub) => pub.status === "published")).map((clip) => clip.id),
-    [items],
-  )
-
-  const refreshStats = useMutation({
-    mutationFn: (clipIds: string[]) => refreshBulkPublicationMetrics(clipIds),
-    onSuccess: (result) => {
-      void client.invalidateQueries({ queryKey: ["clips", "recent"] })
-      void client.invalidateQueries({ queryKey: ["jobs"] })
-      if (result.refreshed > 0) {
-        toast.success(
-          result.refreshed === 1
-            ? t.statsRefreshedOne
-            : t.statsRefreshed.replace("{count}", String(result.refreshed)),
-        )
-      } else {
-        toast.info(t.statsUpToDate)
-      }
-    },
-    onError: () => toast.error(t.statsRefreshFailed),
-  })
-
   const { from, to } = clipsPageRange(currentPage, clips.data?.limit ?? CLIPS_PAGE_SIZE, total)
   const isFirstPage = currentPage <= 1
   const isLastPage = currentPage >= totalPages
   const prevPage = Math.max(1, currentPage - 1)
   const nextPage = Math.min(totalPages, currentPage + 1)
 
-  return <WorkspaceShell user={user}>
+  return <ClipFeedProvider items={feedItems}><WorkspaceShell user={user}>
     <div className="mb-5 flex flex-wrap items-end justify-between gap-4 border-b border-border pb-4 sm:mb-7 sm:gap-5 sm:pb-6">
       <div>
         <h2 className="font-display text-3xl font-medium tracking-[-.045em]">{t.clips}</h2>
@@ -164,19 +145,7 @@ function ClipsPage() {
         </p>
       </div>
       <div className="flex w-full min-w-0 flex-wrap items-center gap-2.5 sm:w-auto">
-        {publishEnabled && publishedClipIds.length > 0 && (
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="w-full min-h-10 gap-1.5 px-3 sm:w-auto sm:min-h-9"
-            disabled={refreshStats.isPending}
-            onClick={() => refreshStats.mutate(publishedClipIds)}
-          >
-            <RefreshCw aria-hidden="true" className={cn("size-3.5", refreshStats.isPending && "animate-spin")}/>
-            {refreshStats.isPending ? t.refreshingStats : t.refreshStats}
-          </Button>
-        )}
+        <RefreshClipStats />
         <div className="relative w-full sm:w-72">
           <Search aria-hidden className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"/>
           <label className="sr-only" htmlFor="clip-search">{t.searchClips}</label>
@@ -216,14 +185,8 @@ function ClipsPage() {
       <>
         <div className={cn(clips.isPlaceholderData && "opacity-60 transition-opacity")}>
           <ClipCardGrid aspectRatio="9:16">
-            {items.map((clip, index) => (
-              <ClipCard
-                key={clip.id}
-                frame="uniform"
-                clip={clip as ClipCardData}
-                index={index}
-                meta={`${sourceLabel(clip.job.url)} · ${relativeAge(clip.createdAt, locale)}`}
-              />
+            {feedItems.map((item) => (
+              <ClipCard key={item.clip.id} frame="uniform" {...item} />
             ))}
           </ClipCardGrid>
         </div>
@@ -326,5 +289,51 @@ function ClipsPage() {
         </div>
       </div>
     )}
-  </WorkspaceShell>
+  </WorkspaceShell></ClipFeedProvider>
+}
+
+function RefreshClipStats() {
+  const t = useT()
+  const { isDesktop, publishEnabled } = useRuntime()
+  const feed = useContext(ClipFeedContext)
+  const client = useQueryClient()
+  const publishedClipIds = new Set<string>()
+  for (const { clip } of feed?.items ?? []) {
+    const id = isDesktop ? linkedRemoteClipId(clip) : clip.id
+    if (id && feed?.publicationsFor(clip)?.some((pub) => pub.status === "published")) publishedClipIds.add(id)
+  }
+
+  const refreshStats = useMutation({
+    mutationFn: (clipIds: string[]) => refreshBulkPublicationMetrics(clipIds),
+    onSuccess: (result) => {
+      void client.invalidateQueries({ queryKey: ["clips", "recent"] })
+      void client.invalidateQueries({ queryKey: ["jobs"] })
+      void invalidatePublicationSummaries(client)
+      if (result.refreshed > 0) {
+        toast.success(
+          result.refreshed === 1
+            ? t.statsRefreshedOne
+            : t.statsRefreshed.replace("{count}", String(result.refreshed)),
+        )
+      } else {
+        toast.info(t.statsUpToDate)
+      }
+    },
+    onError: () => toast.error(t.statsRefreshFailed),
+  })
+
+  if (!publishEnabled || !publishedClipIds.size) return null
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      className="w-full min-h-10 gap-1.5 px-3 sm:w-auto sm:min-h-9"
+      disabled={refreshStats.isPending}
+      onClick={() => refreshStats.mutate([...publishedClipIds])}
+    >
+      <RefreshCw aria-hidden="true" className={cn("size-3.5", refreshStats.isPending && "motion-safe:animate-spin")}/>
+      {refreshStats.isPending ? t.refreshingStats : t.refreshStats}
+    </Button>
+  )
 }
