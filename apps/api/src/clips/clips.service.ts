@@ -1,15 +1,18 @@
-import { Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException, Optional, PayloadTooLargeException } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { rm, stat, unlink } from 'node:fs/promises';
+import { chmod, open, rm, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import type { Response } from 'express';
-import { JobStatus, type Clip, type Prisma } from '@prisma/client';
-import { normalizeHookMotion } from '@clipper/shared';
+import { JobMode, JobStatus, Prisma, type Clip } from '@prisma/client';
+import { ASPECT_RATIOS, CLIP_IMPORT_MAX_BYTES, DEFAULT_ASPECT, normalizeHookMotion, type ClipImportResponse } from '@clipper/shared';
 import { AppConfig } from '../config/app-config.service';
 import { DemoService } from '../demo/demo.service';
+import { ensureMediaDirectory, moveUpload, probeMedia, type UploadedMedia } from '../media/media-helpers';
+import { sniffOutroMime } from '../outros/outro-helpers';
 import { PrismaService } from '../prisma/prisma.service';
 import { latestPerAccount } from '../publish/publish-helpers';
-import { sanitizePlatformCaptions } from '../queue/clip-social';
+import { platformCaptionsJson, sanitizeClipSocialMetadata, sanitizePlatformCaptions } from '../queue/clip-social';
 import { findHookThumbnail, hookThumbnailFilePath, resolveClipPath } from './clip-path';
 import { CLIP_PUBLICATION_SELECT } from './clip-publications';
 
@@ -58,6 +61,15 @@ function serializeClipListItem({ publications, editorSettings, ...clip }: ClipLi
   };
 }
 
+function parseImportField(value: unknown): unknown {
+  if (typeof value !== 'string') return undefined;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return undefined;
+  }
+}
+
 @Injectable()
 export class ClipsService {
   constructor(
@@ -65,6 +77,66 @@ export class ClipsService {
     private readonly config: AppConfig,
     @Optional() private readonly demo?: DemoService,
   ) {}
+
+  async importClip(file: UploadedMedia, body: Record<string, unknown>, userId: string): Promise<ClipImportResponse> {
+    const stats = await stat(file.path).catch(() => null);
+    if (!stats?.isFile() || stats.size === 0) throw new BadRequestException('A video file is required.');
+    if (stats.size > CLIP_IMPORT_MAX_BYTES) throw new PayloadTooLargeException('The video exceeds 95 MiB.');
+
+    const source = await open(file.path, 'r');
+    try {
+      const { buffer, bytesRead } = await source.read(Buffer.alloc(16), 0, 16, 0);
+      if (!sniffOutroMime(buffer.subarray(0, bytesRead))) {
+        throw new BadRequestException('Upload a valid MP4 or MOV video.');
+      }
+    } finally {
+      await source.close();
+    }
+    const info = await probeMedia(file.path).catch(() => null);
+    if (!info || (info.mimeType !== 'video/mp4' && info.mimeType !== 'video/quicktime') || info.durationSec > 3600) {
+      throw new BadRequestException('Upload a valid MP4 or MOV video up to 60 minutes long.');
+    }
+
+    const clipId = randomUUID();
+    const filePath = `imports/${userId}/${clipId}.mp4`;
+    const absolutePath = resolveClipPath(this.config.clipsDir, filePath);
+    if (!absolutePath) throw new Error('Invalid clip import path');
+    await ensureMediaDirectory(this.config.clipsDir, 0o755, 'imports', userId);
+
+    const aspectRatio = ASPECT_RATIOS.find((ratio) => ratio === body.aspectRatio) ?? DEFAULT_ASPECT;
+    const rawTitle = typeof body.title === 'string' ? body.title.replace(/\p{Cc}/gu, '').trim() : '';
+    const title = Array.from(rawTitle).slice(0, 100).join('').trimEnd() || 'Desktop clip';
+    const social = sanitizeClipSocialMetadata({ caption: body.caption, hashtags: parseImportField(body.hashtags) });
+    const platformCaptions = sanitizePlatformCaptions(parseImportField(body.platformCaptions));
+    try {
+      await moveUpload(file.path, absolutePath);
+      await chmod(absolutePath, 0o644);
+      const jobId = await this.prisma.$transaction(async (tx) => {
+        // Serialize bucket creation when the same user imports clips concurrently.
+        await tx.$queryRaw`SELECT id FROM "users" WHERE id = ${userId} FOR UPDATE`;
+        const bucket = { userId, url: 'Desktop upload', aspectRatio, mode: JobMode.manual, status: JobStatus.done };
+        const job = (await tx.job.findFirst({ where: bucket, select: { id: true } })) ??
+          (await tx.job.create({
+            data: {
+              ...bucket, stage: 'save', progress: 100, clipCount: 1,
+              targetDurationSec: Math.max(1, Math.round(info.durationSec)), finishedAt: new Date(),
+            },
+            select: { id: true },
+          }));
+        await tx.clip.create({
+          data: {
+            id: clipId, jobId: job.id, title, filePath, startSec: 0, endSec: info.durationSec, ...social,
+            platformCaptions: platformCaptionsJson(platformCaptions) ?? Prisma.DbNull,
+          },
+        });
+        return job.id;
+      });
+      return { clipId, jobId, durationSec: info.durationSec };
+    } catch (error) {
+      await unlink(absolutePath).catch(() => undefined);
+      throw error;
+    }
+  }
 
   /**
    * Daftar klip siap milik user dengan pagination & pencarian (judul / URL sumber).

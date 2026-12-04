@@ -738,6 +738,8 @@ async fn existing_local_database_migrates_transcript_source() {
         "  hook_motion_entrance TEXT NOT NULL DEFAULT 'none',\n",
         "  hook_motion_exit TEXT NOT NULL DEFAULT 'none',\n",
         "  run_seq INTEGER NOT NULL DEFAULT 1,\n",
+        "  remote_clip_id TEXT,\n",
+        "  remote_api_base_url TEXT,\n",
     ]
     .into_iter()
     .fold(
@@ -751,6 +753,7 @@ async fn existing_local_database_migrates_transcript_source() {
     )
     .unwrap();
     assert!(db.prepare("SELECT transcript_source FROM jobs").is_err());
+    db.execute("INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,created_at) VALUES ('clip','old','Legacy',0,1,'clip.mp4','2026-01-01')", []).unwrap();
     drop(db);
 
     let api = Server::new(&dir).await;
@@ -766,6 +769,66 @@ async fn existing_local_database_migrates_transcript_source() {
         json!({"entrance": "none", "exit": "none"})
     );
     assert_eq!(old["runSeq"], 1);
+    assert_eq!(old["clips"][0]["remoteClipId"], Value::Null);
+    assert_eq!(old["clips"][0]["remoteApiBaseUrl"], Value::Null);
+    api.stop();
+}
+
+#[tokio::test]
+async fn clip_remote_link_persists_and_can_be_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Server::new(&dir).await;
+    {
+        let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+        db.execute("INSERT INTO jobs (id,url,status,created_at,updated_at) VALUES ('job',?1,'done','2026-01-01','2026-01-01')", [SOURCE]).unwrap();
+        db.execute("INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,created_at) VALUES ('clip','job','Clip',0,1,'clip.mp4','2026-01-01')", []).unwrap();
+    }
+    let path = "/clips/clip/remote-link";
+    let linked = ok(api.patch(path).json(&json!({
+        "remoteClipId": " remote-clip_1 ",
+        "remoteApiBaseUrl": " https://example.com/proxy/api/ ",
+    })))
+    .await;
+    assert_eq!(
+        linked,
+        json!({
+            "id": "clip", "remoteClipId": "remote-clip_1", "remoteApiBaseUrl": "https://example.com/proxy",
+        })
+    );
+    let job = ok(api.get("/jobs/job")).await;
+    assert_eq!(job["clips"][0]["remoteClipId"], linked["remoteClipId"]);
+    let list = ok(api.get("/clips")).await;
+    assert_eq!(
+        list["items"][0]["remoteApiBaseUrl"],
+        linked["remoteApiBaseUrl"]
+    );
+    for invalid in [
+        json!({"remoteClipId":"partial"}),
+        json!({"remoteClipId":123,"remoteApiBaseUrl":"https://example.com"}),
+        json!({"remoteClipId":"a/b","remoteApiBaseUrl":"https://example.com"}),
+        json!({"remoteClipId":"clip","remoteApiBaseUrl":"ftp://example.com"}),
+        json!({"remoteClipId":"clip","remoteApiBaseUrl":"https:example.com"}),
+        json!({"remoteClipId":"clip","remoteApiBaseUrl":"///"}),
+    ] {
+        response(api.patch(path).json(&invalid), StatusCode::BAD_REQUEST).await;
+    }
+    let cleared = ok(api
+        .patch(path)
+        .json(&json!({"remoteClipId": null, "remoteApiBaseUrl": ""})))
+    .await;
+    assert_eq!(
+        cleared,
+        json!({"id": "clip", "remoteClipId": null, "remoteApiBaseUrl": null})
+    );
+    assert_eq!(
+        ok(api.get("/clips/recent")).await[0]["remoteClipId"],
+        Value::Null
+    );
+    response(
+        api.patch("/clips/missing/remote-link").json(&cleared),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
     api.stop();
 }
 
@@ -1025,6 +1088,10 @@ printf 'finished clip bytes' > "$last"
         ok(api.get(&format!("/clips/{copy_id}/editor"))).await["settings"],
         settings
     );
+    ok(api
+        .patch(&format!("/clips/{clip}/remote-link"))
+        .json(&json!({"remoteClipId":"linked","remoteApiBaseUrl":"https://example.com"})))
+    .await;
     let save_started = accepted(
         api.post(&editor)
             .json(&json!({"settings":settings,"mode":"overwrite"})),
@@ -1035,6 +1102,15 @@ printf 'finished clip bytes' > "$last"
     assert_eq!(saved["status"], "done");
     assert_eq!(saved["clipId"], clip);
     assert_eq!(ok(api.get(&editor)).await["settings"], settings);
+    let snapshot = ok(api.get(&format!("/jobs/{id}"))).await;
+    let overwritten = snapshot["clips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == clip)
+        .unwrap();
+    assert_eq!(overwritten["remoteClipId"], Value::Null);
+    assert_eq!(overwritten["remoteApiBaseUrl"], Value::Null);
     assert!(!path.exists());
 
     let frame = created(api.post("/frames").json(&json!({"url":SOURCE,"atSec":15,"aspectRatio":"9:16","reframe":"black_bars","captions":false}))).await;

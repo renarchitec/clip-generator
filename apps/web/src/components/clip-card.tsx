@@ -7,7 +7,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { Badge } from "@/components/ui/badge"
-import { api, trackUserEvent, type PlatformCaptions } from "@/lib/api"
+import { api, linkedRemoteClipId, trackUserEvent, type ApiError, type RecentClip } from "@/lib/api"
 import { useWorkspaceUser } from "@/lib/demo-context"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
@@ -22,10 +22,10 @@ import { formatScheduledDateTime, sourceLabel } from "@/lib/format"
 import { formatCompactCount, formatExactCount, summarizeClipViews } from "@/lib/format-views"
 import { useLanguage, useT } from "@/lib/i18n"
 import { cn } from "@/lib/utils"
-import { isUploadingPublication, metricsErrorMessage, publicationsKey, PublishDialog, refreshClipPublicationMetrics, type ClipPublication, type PublicationResponse } from "@/components/publish-dialog"
+import { clearDesktopClipRemoteLink, isUploadingPublication, metricsErrorMessage, publicationsKey, PublishDialog, refreshClipPublicationMetrics, type ClipPublication, type PublicationResponse } from "@/components/publish-dialog"
 import { InstagramMark, TikTokMark, YouTubeMark, type SocialPlatform } from "@/components/social-accounts"
 
-export type ClipCardData = { id: string; title: string; startSec: number; endSec: number; downloadedAt?: string | null; caption?: string | null; hashtags?: string[]; platformCaptions?: PlatformCaptions | null; viralScore?: number | null; hookText?: string | null; publications?: ClipPublication[]; job: { id: string; url: string; aspectRatio: "9:16" | "1:1" | "16:9" } }
+export type ClipCardData = Omit<RecentClip, "createdAt"> & { downloadedAt?: string | null }
 
 export type ClipFeedItem = { clip: ClipCardData; meta: string; index?: number }
 
@@ -408,7 +408,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
   const [bufferedTime, setBufferedTime] = useState(0)
   const [detailsOpen, setDetailsOpen] = useState(false)
   const [copied, setCopied] = useState(false)
-  const [publishClip, setPublishClip] = useState<ClipCardData | null>(null)
+  const [publishClipId, setPublishClipId] = useState<string | null>(null)
   const [deleteOpen, setDeleteOpen] = useState(false)
   const videoRef = useRef<HTMLVideoElement>(null)
   const touchStartY = useRef<number | null>(null)
@@ -417,6 +417,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
   const activeIndex = feed.findIndex((item) => item.clip.id === activeClipId)
   const activeItem = activeIndex >= 0 ? feed[activeIndex] : null
   const activeClip = activeItem?.clip ?? clip
+  const publishClip = publishClipId === activeClip?.id ? activeClip : null
   const poster = useClipPoster(open ? activeClip?.id : undefined)
   const editRender = useEditorRenderState(activeClip?.id)
   const activeMeta = activeItem?.meta ?? meta
@@ -437,12 +438,22 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
   const tags = (activeClip?.hashtags ?? []).map((tag) => tag.trim().replace(/^#+/, "")).filter(Boolean)
   const hasCaption = Boolean(captionText || tags.length)
 
+  const localClipId = activeClip?.id
+  const remoteClipId = isDesktop ? linkedRemoteClipId(activeClip ?? {}) : localClipId ?? null
   const cachedPublications = useQuery({
-    queryKey: publicationsKey(activeClip?.id ?? ""),
-    queryFn: () => api<PublicationResponse[]>(`/clips/${activeClip!.id}/publications`),
-    enabled: false,
+    queryKey: publicationsKey(remoteClipId ?? ""),
+    queryFn: async ({ signal }) => {
+      try {
+        return await api<PublicationResponse[]>(`/clips/${remoteClipId}/publications`, { signal })
+      } catch (error) {
+        if (!isDesktop || !localClipId || signal.aborted || (error as ApiError).status !== 404) throw error
+        await clearDesktopClipRemoteLink(client, localClipId)
+        return []
+      }
+    },
+    enabled: isDesktop && publishEnabled && open && Boolean(remoteClipId),
   })
-  const activePublications = cachedPublications.data ?? activeClip?.publications
+  const activePublications = remoteClipId ? cachedPublications.data ?? activeClip?.publications : undefined
   const viewsSummary = summarizeClipViews(activePublications)
 
   const refreshMetrics = useMutation({
@@ -577,7 +588,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
       toast.info(t.demoPublishLocked)
       return
     }
-    setPublishClip(activeClip)
+    setPublishClipId(activeClip.id)
   }
 
   function openDelete() {
@@ -1111,8 +1122,8 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
                 type="button"
                 variant="ghost"
                 size="sm"
-                disabled={refreshMetrics.isPending}
-                onClick={() => refreshMetrics.mutate(activeClip.id)}
+                disabled={refreshMetrics.isPending || !remoteClipId}
+                onClick={() => { if (remoteClipId) refreshMetrics.mutate(remoteClipId) }}
                 className="h-8 gap-1.5 rounded-lg border border-white/10 bg-white/[0.05] px-2.5 text-xs text-white/85 hover:bg-white/[0.12] hover:text-white"
               >
                 <RefreshCw aria-hidden="true" className={cn("size-3.5", refreshMetrics.isPending && "animate-spin")} />
@@ -1255,8 +1266,8 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
                   type="button"
                   variant="outline"
                   size="sm"
-                  disabled={refreshMetrics.isPending}
-                  onClick={() => refreshMetrics.mutate(activeClip.id)}
+                  disabled={refreshMetrics.isPending || !remoteClipId}
+                  onClick={() => { if (remoteClipId) refreshMetrics.mutate(remoteClipId) }}
                   className="min-h-10 gap-1.5 px-3 text-xs"
                 >
                   <RefreshCw aria-hidden="true" className={cn("size-3.5", refreshMetrics.isPending && "animate-spin")}/>
@@ -1322,7 +1333,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
       </DrawerContent>
     </Drawer>
 
-    {publishEnabled && publishClip && <PublishDialog clip={publishClip} open={Boolean(publishClip)} onOpenChange={(value) => { if (!value) setPublishClip(null) }}/>}
+    {publishEnabled && publishClip && <PublishDialog clip={publishClip} open onOpenChange={(value) => { if (!value) setPublishClipId(null) }}/>}
 
     <AlertDialog open={deleteOpen} onOpenChange={(value) => { if (!remove.isPending) setDeleteOpen(value) }}>
       <AlertDialogContent>

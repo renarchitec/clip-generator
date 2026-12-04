@@ -59,6 +59,15 @@ pub(crate) fn open(dir: &Path) -> anyhow::Result<Connection> {
             db.execute(&format!("ALTER TABLE jobs ADD COLUMN {ddl}"), [])?;
         }
     }
+    let columns = db
+        .prepare("PRAGMA table_info(clips)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for column in ["remote_clip_id", "remote_api_base_url"] {
+        if !columns.iter().any(|name| name == column) {
+            db.execute(&format!("ALTER TABLE clips ADD COLUMN {column} TEXT"), [])?;
+        }
+    }
     db.execute("UPDATE jobs SET run_seq=1 WHERE run_seq<1", [])?;
     db.execute("UPDATE jobs SET status='failed', error='The desktop app closed before this job finished', finished_at=?1, updated_at=?1 WHERE status IN ('queued','running')", [now()])?;
     Ok(db)
@@ -113,6 +122,8 @@ pub(crate) fn clip(row: &Row<'_>) -> rusqlite::Result<Value> {
         "createdAt":row.get::<_,String>("created_at")?, "downloadedAt":row.get::<_,Option<String>>("downloaded_at")?,
         "deletedAt":null, "caption":row.get::<_,Option<String>>("caption")?,
         "hashtags":json_field(row,"hashtags_json",json!([]))?, "platformCaptions":json_field(row,"platform_captions_json",Value::Null)?,
+        "remoteClipId":row.get::<_,Option<String>>("remote_clip_id")?,
+        "remoteApiBaseUrl":row.get::<_,Option<String>>("remote_api_base_url")?,
         "viralScore":row.get::<_,Option<i64>>("viral_score")?, "hookText":row.get::<_,Option<String>>("hook_text")?, "publications":[],
     }))
 }

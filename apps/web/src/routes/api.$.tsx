@@ -6,14 +6,13 @@ async function proxy({ request }: { request: Request }) {
   const headers = new Headers(request.headers)
   // Hop-by-hop headers must not be forwarded; undici rejects transfer-encoding outright.
   for (const name of ["host", "connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-connection", "content-length"]) headers.delete(name)
-  // Multipart (file upload) dikirim utuh lewat arrayBuffer: boundary tetap ada di
-  // content-type, dan body tidak bergantung pada stream yang sudah dikonsumsi.
-  // Untuk method lain, stream diteruskan langsung (duplex half).
-  const isMultipart = (request.headers.get("content-type") ?? "").toLowerCase().startsWith("multipart/form-data")
+  // Stream large desktop imports through to Multer's disk storage.
+  const bufferMultipart = incoming.pathname.replace(/\/$/, "") !== "/api/clips/import" &&
+    (request.headers.get("content-type") ?? "").toLowerCase().startsWith("multipart/form-data")
   const noBody = ["GET", "HEAD"].includes(request.method)
   const body = noBody
     ? undefined
-    : isMultipart
+    : bufferMultipart
       ? new Uint8Array(await request.arrayBuffer())
       : request.body
   const response = await fetch(upstream, { method: request.method, headers, body, duplex: "half", redirect: "manual" } as RequestInit)

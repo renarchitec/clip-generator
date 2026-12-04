@@ -25,18 +25,22 @@ const multer: {
   }): NonNullable<MulterOptions['storage']>;
 } = createRequire(require.resolve('@nestjs/platform-express'))('multer');
 
+export function diskUploadStorage(clipsDir: string) {
+  return multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      ensureMediaDirectory(clipsDir, 0o700, '.tmp-uploads').then(
+        (directory) => cb(null, directory), (error: Error) => cb(error, ''),
+      );
+    },
+    filename: (_req, _file, cb) => cb(null, randomUUID()),
+  });
+}
+
 @Module({
   imports: [QueueModule, BullModule.registerQueue({ name: CAPTION_QUEUE_NAME }), MulterModule.registerAsync({
     inject: [AppConfig],
     useFactory: (config: AppConfig): MulterOptions => ({
-      storage: multer.diskStorage({
-        destination: (_req, _file, cb) => {
-          ensureMediaDirectory(config.clipsDir, 0o700, '.tmp-uploads').then(
-            (directory) => cb(null, directory), (error: Error) => cb(error, ''),
-          );
-        },
-        filename: (_req, _file, cb) => cb(null, randomUUID()),
-      }),
+      storage: diskUploadStorage(config.clipsDir),
       limits: { fileSize: MEDIA_UPLOAD_MAX_BYTES + 1, files: 1, fields: 4 },
     }),
   })],

@@ -21,6 +21,10 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/clips/{id}/thumbnail", get(thumbnail))
         .route("/api/clips/{id}/download", get(download))
         .route("/api/clips/{id}/caption", post(caption))
+        .route(
+            "/api/clips/{id}/remote-link",
+            axum::routing::patch(set_remote_link),
+        )
 }
 
 /// Stored paths may be absolute (imported data) or relative to the clips root.
@@ -313,6 +317,51 @@ async fn remove(State(state): State<AppState>, Param(id): Param<String>) -> ApiR
     jobs::publish(&state, &db, &job);
     Ok(StatusCode::NO_CONTENT)
 }
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteLink {
+    remote_clip_id: Option<String>,
+    remote_api_base_url: Option<String>,
+}
+
+async fn set_remote_link(
+    State(state): State<AppState>,
+    Param(id): Param<String>,
+    body: Result<Json<RemoteLink>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let Json(link) = body.map_err(ApiError::bad)?;
+    let clip = link.remote_clip_id.as_deref().unwrap_or_default().trim();
+    let base = link
+        .remote_api_base_url
+        .as_deref()
+        .unwrap_or_default()
+        .trim();
+    let (remote_clip_id, remote_api_base_url) = match (clip.is_empty(), base.is_empty()) {
+        (true, true) => (None, None),
+        (false, false)
+            if clip.len() <= 128
+                && clip
+                    .bytes()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_')) =>
+        {
+            (Some(clip), Some(settings::publish_api_base(base)?))
+        }
+        _ => return Err(ApiError::bad("Invalid remote clip link")),
+    };
+
+    let db = state.db();
+    let job: String = db.query_row(
+        "UPDATE clips SET remote_clip_id=?2,remote_api_base_url=?3 WHERE id=?1 RETURNING job_id",
+        params![id, remote_clip_id, remote_api_base_url],
+        |row| row.get(0),
+    )?;
+    jobs::publish(&state, &db, &job);
+    Ok(Json(
+        json!({"id": id, "remoteClipId": remote_clip_id, "remoteApiBaseUrl": remote_api_base_url}),
+    ))
+}
+
 async fn caption(
     State(state): State<AppState>,
     Param(id): Param<String>,

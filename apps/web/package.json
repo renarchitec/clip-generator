@@ -11,6 +11,7 @@
     "test": "node --experimental-strip-types src/lib/review-draft.spec.ts && node --experimental-strip-types src/lib/hook-motion.spec.ts && node --experimental-strip-types src/lib/review-moments.spec.ts && node --experimental-strip-types src/lib/embed.spec.ts && node --experimental-strip-types src/lib/caption-style.spec.ts && node --experimental-strip-types src/lib/panel-images.spec.ts && node --experimental-strip-types src/lib/workspace-layout.spec.ts && node --experimental-strip-types src/lib/watermark.spec.ts && node --experimental-strip-types src/lib/source-watermark.spec.ts && node --experimental-strip-types src/lib/format-views.spec.ts && node --experimental-strip-types src/lib/workspace-templates.spec.ts && node --experimental-strip-types src/lib/route-toploader.spec.ts && node --experimental-strip-types src/lib/clips-pagination.spec.ts && node --experimental-strip-types src/lib/media-bulk.spec.ts && node --experimental-strip-types src/lib/clip-editor.spec.mjs"
   },
   "dependencies": {
+    "@clipper/shared": "workspace:*",
     "@fontsource-variable/geist": "^5.3.0",
     "@tailwindcss/vite": "^4",
     "@tanstack/react-form": "^1.33.5",

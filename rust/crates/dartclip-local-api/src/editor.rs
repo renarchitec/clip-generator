@@ -753,7 +753,7 @@ async fn execute_render(
     let dest = parent.join(format!("edit-{}.mp4", id()));
     let rel = dest.strip_prefix(root).unwrap().to_string_lossy();
     let sql = if overwrite {
-        "UPDATE clips SET job_id=?2,title=?3,start_sec=?4,end_sec=?5,file_path=?6,caption=?7,hashtags_json=?8,platform_captions_json=?9,transcript=?10,viral_score=?11,hook_text=?12,downloaded_at=NULL WHERE id=?1 AND ?13 IS NOT NULL"
+        "UPDATE clips SET job_id=?2,title=?3,start_sec=?4,end_sec=?5,file_path=?6,caption=?7,hashtags_json=?8,platform_captions_json=?9,transcript=?10,viral_score=?11,hook_text=?12,downloaded_at=NULL,remote_clip_id=NULL,remote_api_base_url=NULL WHERE id=?1 AND ?13 IS NOT NULL"
     } else {
         "INSERT INTO clips(id,job_id,title,start_sec,end_sec,file_path,caption,hashtags_json,platform_captions_json,transcript,viral_score,hook_text,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)"
     };

@@ -1,13 +1,102 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import test from 'node:test';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat, truncate, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { BadRequestException, ForbiddenException, PayloadTooLargeException } from '@nestjs/common';
+import { CLIP_IMPORT_MAX_BYTES } from '@clipper/shared';
 import { loadSource } from '../testing/load-source.ts';
 
 const root = join(process.cwd(), '../..');
 const resolve = createRequire(import.meta.url).resolve;
 const { ClipsService } = loadSource<typeof import('./clips.service')>(resolve('./clips.service.ts'));
+const { ClipsController } = loadSource<typeof import('./clips.controller')>(resolve('./clips.controller.ts'));
+const { DemoService } = loadSource<typeof import('../demo/demo.service')>(resolve('../demo/demo.service.ts'));
+
+test('desktop import rejects invalid uploads and demo users and removes temporary files', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'clip-import-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const service = new ClipsService({} as never, { clipsDir: dir } as never);
+  const controller = new ClipsController(service, {} as never, {} as never, {} as never, Object.create(DemoService.prototype));
+  const user = { id: 'owner', role: 'member' } as const;
+  const path = join(dir, 'upload');
+  const file = { path, originalname: 'video.mp4', size: 1 };
+  assert.match(await readFile(resolve('./clips.controller.ts'), 'utf8'), /@Post\('import'\)[\s\S]*@Get\(':id\/editor'\)/);
+  await assert.rejects(controller.importClip(undefined, {}, user), BadRequestException);
+
+  await writeFile(path, 'invalid video');
+  await assert.rejects(controller.importClip(file, {}, user), BadRequestException);
+  await assert.rejects(stat(path), { code: 'ENOENT' });
+
+  await writeFile(path, '');
+  await truncate(path, CLIP_IMPORT_MAX_BYTES + 1);
+  await assert.rejects(controller.importClip(file, {}, user), PayloadTooLargeException);
+  await assert.rejects(stat(path), { code: 'ENOENT' });
+
+  await writeFile(path, 'demo upload');
+  await assert.rejects(controller.importClip(file, {}, { ...user, role: 'demo' }), ForbiddenException);
+  await assert.rejects(stat(path), { code: 'ENOENT' });
+});
+
+test('desktop import probes duration, reuses the aspect ratio job and rolls back the file on a database error', async (t) => {
+  for (const tool of ['ffmpeg', 'ffprobe']) {
+    try { execFileSync(tool, ['-version'], { stdio: 'ignore' }); } catch { t.skip(`${tool} missing`); return; }
+  }
+  const dir = await mkdtemp(join(tmpdir(), 'clip-import-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const source = join(dir, 'source.mp4');
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=size=64x64:rate=15:duration=1', '-c:v', 'mpeg4', source]);
+  const video = await readFile(source);
+  const clips: unknown[] = [];
+  let bucket: { id: string } | undefined;
+  let fail = false;
+  const tx = {
+    $queryRaw: async () => [],
+    job: {
+      findFirst: async ({ where }: { where: unknown }) => {
+        assert.deepEqual(where, { userId: 'owner', url: 'Desktop upload', aspectRatio: '1:1', mode: 'manual', status: 'done' });
+        return bucket;
+      },
+      create: async () => {
+        assert.equal(bucket, undefined);
+        return bucket = { id: 'desktop-job' };
+      },
+    },
+    clip: { create: async ({ data }: { data: unknown }) => {
+      if (fail) throw new Error('Database failure');
+      clips.push(data);
+    } },
+  };
+  const service = new ClipsService({ $transaction: (operation: (input: typeof tx) => unknown) => operation(tx) } as never,
+    { clipsDir: dir } as never);
+  const path = join(dir, 'upload');
+  const file = { path, originalname: '../../../remote.mp4', size: video.length };
+  const metadata = {
+    title: '  Clip\u0000 title  ', aspectRatio: '1:1', caption: ' Caption ', hashtags: '["#goal", "goal"]',
+    platformCaptions: '{"youtube":{"title":" YouTube title ","caption":" Copy ","hashtags":["#goal"]}}',
+  };
+  await writeFile(path, video);
+  const first = await service.importClip(file, metadata, 'owner');
+  const filePath = `imports/owner/${first.clipId}.mp4`;
+  assert.deepEqual(first, { clipId: first.clipId, jobId: 'desktop-job', durationSec: 1 });
+  assert.deepEqual(clips[0], {
+    id: first.clipId, jobId: 'desktop-job', title: 'Clip title', filePath, startSec: 0, endSec: 1,
+    caption: 'Caption', hashtags: ['goal'], platformCaptions: { youtube: { title: 'YouTube title', caption: 'Copy', hashtags: ['goal'] } },
+  });
+  assert.equal((await stat(join(dir, filePath))).mode & 0o777, 0o644);
+
+  await writeFile(path, video);
+  const second = await service.importClip(file, metadata, 'owner');
+  assert.equal(second.jobId, first.jobId);
+  assert.notEqual(second.clipId, first.clipId);
+
+  fail = true;
+  await writeFile(path, video);
+  await assert.rejects(service.importClip(file, metadata, 'owner'), /Database failure/);
+  assert.deepEqual((await readdir(join(dir, 'imports/owner'))).sort(), [`${first.clipId}.mp4`, `${second.clipId}.mp4`].sort());
+});
 
 test('ClipsService.recent: scoped ke user + job done, urut terbaru, limit 1..24', async () => {
   const serviceCode = await readFile(join(root, 'apps/api/src/clips/clips.service.ts'), 'utf8');
