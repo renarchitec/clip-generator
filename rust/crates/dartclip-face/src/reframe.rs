@@ -733,12 +733,13 @@ enum FacecamZone {
 impl FacecamZone {
     fn of(face: FaceBox) -> Self {
         let (cx, cy) = (face.cx(), face.cy());
-        if !(0.28..=0.72).contains(&cx) && !(0.28..=0.72).contains(&cy) {
-            Self::Corner
-        } else if !(0.30..=0.70).contains(&cx) {
+        let center_band = 0.30..=0.70;
+        if center_band.contains(&cx) {
+            Self::Center
+        } else if center_band.contains(&cy) {
             Self::Side
         } else {
-            Self::Center
+            Self::Corner
         }
     }
 }
@@ -811,19 +812,20 @@ fn stable_candidate(
         })
     };
     let most_votes = eligible().map(|(ids, _)| ids.len()).max()?;
-    // Allow one missed keyframe before ranking by motion and placement.
+    // Allow one missed keyframe before ranking by placement and motion.
     eligible()
         .filter(|(ids, _)| ids.len() + 1 >= most_votes)
         .map(|(ids, face)| {
+            let zone = FacecamZone::of(*face);
             let live = has_face_motion(*face, ids.iter().map(|&id| frames[id]));
-            (*face, (live, FacecamZone::of(*face), ids.len()))
+            (*face, (zone != FacecamZone::Center, live, zone, ids.len()))
         })
         .max_by(|(a, a_rank), (b, b_rank)| {
             a_rank
                 .cmp(b_rank)
                 .then_with(|| (a.h * a.score).total_cmp(&(b.h * b.score)))
         })
-        .map(|(face, (live, _, _))| (face, live))
+        .map(|(face, (_, live, _, _))| (face, live))
 }
 
 fn representative_face(faces: &[FaceBox]) -> FaceBox {
@@ -1094,6 +1096,23 @@ mod tests {
             assert_eq!(
                 sampled_faces(&[(character, true), (camera, true)]),
                 Some((camera, true))
+            );
+        }
+    }
+
+    #[test]
+    fn prefers_still_corner_and_side_facecams_over_a_live_center_character() {
+        let character = face(0.565, 0.164, 0.18);
+        let corner = face(0.29, 0.71, 0.136);
+        let side = face(0.29, 0.50, 0.10);
+        assert_eq!(FacecamZone::of(character), FacecamZone::Center);
+        assert_eq!(FacecamZone::of(corner), FacecamZone::Corner);
+        assert_eq!(FacecamZone::of(side), FacecamZone::Side);
+        assert_eq!(sampled_faces(&[(character, true)]), Some((character, true)));
+        for camera in [corner, side] {
+            assert_eq!(
+                sampled_faces(&[(character, true), (camera, false)]),
+                Some((camera, false))
             );
         }
     }
