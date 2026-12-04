@@ -7,6 +7,7 @@ import {
   Headers,
   HttpCode,
   Param,
+  Patch,
   Post,
   Query,
   Res,
@@ -24,6 +25,7 @@ import { DemoService } from '../demo/demo.service';
 import type { UploadedMedia } from '../media/media-helpers';
 import { ClipCaptionsService } from './clip-captions.service';
 import { ClipsService } from './clips.service';
+import { BulkDeleteClipsDto, BulkMoveClipsWorkspaceDto } from './dto/bulk-clips.dto';
 import { RegenerateCaptionDto } from './dto/regenerate-caption.dto';
 
 @Controller('clips')
@@ -63,6 +65,17 @@ export class ClipsController {
   ) {
     const parsed = Number.parseInt(limit ?? '', 10);
     return this.clips.recent(user.id, Number.isFinite(parsed) ? parsed : 8, workspaceId);
+  }
+
+  @Patch('bulk-workspace')
+  bulkMoveWorkspace(@Body() dto: BulkMoveClipsWorkspaceDto, @CurrentUser() user: { id: string }) {
+    return this.clips.bulkMoveWorkspace(user.id, dto);
+  }
+
+  @Post('bulk-delete')
+  @HttpCode(200)
+  bulkDelete(@Body() dto: BulkDeleteClipsDto, @CurrentUser() user: { id: string }) {
+    return this.clips.bulkDelete(user.id, dto);
   }
 
   @Post('import')

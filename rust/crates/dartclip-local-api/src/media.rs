@@ -3,12 +3,14 @@ use axum::{
     body::Body,
     extract::{rejection::JsonRejection, Path as Param, Query},
     http::HeaderMap,
+    routing::patch,
 };
 use dartclip_core::{
     hook_thumbnail::poster_path,
     models::{CaptionRequest, CLIP_TRANSCRIPT_MAX},
 };
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use std::collections::HashSet;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
@@ -16,6 +18,8 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/clips", get(list))
         .route("/api/clips/recent", get(recent))
+        .route("/api/clips/bulk-workspace", patch(bulk_move_workspace))
+        .route("/api/clips/bulk-delete", post(bulk_delete))
         .route("/api/clips/{id}", axum::routing::delete(remove))
         .route("/api/clips/{id}/stream", get(stream))
         .route("/api/clips/{id}/thumbnail", get(thumbnail))
@@ -70,7 +74,7 @@ fn map_list_clip(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let mut clip = db::clip(row)?;
     clip["job"] = json!({
         "id": row.get::<_, String>("job_id")?,
-        "workspaceId": row.get::<_, Option<String>>("workspace_id")?,
+        "workspaceId": row.get::<_, Option<String>>("job_workspace_id")?,
         "url": row.get::<_, String>("job_url")?,
         "aspectRatio": row.get::<_, String>("aspect_ratio")?,
     });
@@ -113,7 +117,7 @@ async fn list(
         .map(|v| format!("%{}%", escape_like(&v.to_lowercase())));
 
     let db = state.db();
-    let (workspace_filter, workspace_id) = workspaces::job_filter(&query);
+    let (workspace_filter, workspace_id) = workspaces::clip_filter(&query);
     let from = format!(
         "FROM clips c JOIN jobs j ON j.id=c.job_id WHERE j.status='done' AND {workspace_filter}
          AND (?2 IS NULL OR LOWER(c.title) LIKE ?2 ESCAPE '\\' OR LOWER(j.url) LIKE ?2 ESCAPE '\\')"
@@ -132,7 +136,7 @@ async fn list(
         Vec::new()
     } else {
         let mut stmt = db.prepare(&format!(
-            "SELECT c.*, j.url AS job_url, j.aspect_ratio, j.workspace_id {from}
+            "SELECT c.*, j.url AS job_url, j.aspect_ratio, j.workspace_id AS job_workspace_id {from}
              ORDER BY c.created_at DESC, c.rowid DESC LIMIT ?3 OFFSET ?4"
         ))?;
         let rows = stmt.query_map(params![workspace_id, search, limit, offset], map_list_clip)?;
@@ -159,15 +163,122 @@ async fn recent(
         .unwrap_or(8)
         .clamp(1, 24);
     let db = state.db();
-    let (workspace_filter, workspace_id) = workspaces::job_filter(&query);
+    let (workspace_filter, workspace_id) = workspaces::clip_filter(&query);
     let mut stmt = db.prepare(&format!(
-        "SELECT c.*, j.url AS job_url, j.aspect_ratio, j.workspace_id FROM clips c JOIN jobs j ON j.id=c.job_id
+        "SELECT c.*, j.url AS job_url, j.aspect_ratio, j.workspace_id AS job_workspace_id FROM clips c JOIN jobs j ON j.id=c.job_id
          WHERE j.status='done' AND {workspace_filter} ORDER BY c.created_at DESC,c.rowid DESC LIMIT ?2"
     ))?;
     let rows = stmt
         .query_map(params![workspace_id, limit], map_list_clip)?
         .collect::<rusqlite::Result<_>>()?;
     Ok(Json(rows))
+}
+
+const CLIP_BULK_MAX: usize = 100;
+
+fn bulk_clip_ids(raw: &Value) -> ApiResult<Vec<&str>> {
+    let entries = raw["clipIds"]
+        .as_array()
+        .filter(|entries| (1..=CLIP_BULK_MAX).contains(&entries.len()))
+        .ok_or_else(|| ApiError::bad(format!("clipIds must contain 1 to {CLIP_BULK_MAX} IDs")))?;
+    let mut seen = HashSet::new();
+    let mut ids = Vec::new();
+    for entry in entries {
+        let id = entry
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| ApiError::bad("clipIds must contain non-empty strings"))?;
+        if seen.insert(id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+async fn bulk_move_workspace(
+    State(state): State<AppState>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let Json(raw) = body.map_err(ApiError::bad)?;
+    let ids = bulk_clip_ids(&raw)?;
+    let value = raw
+        .get("workspaceId")
+        .filter(|value| value.as_str() != Some(""))
+        .ok_or_else(|| ApiError::bad("workspaceId must be a non-empty string or null"))?;
+    let mut db = state.db();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let workspace_id = workspaces::resolve_id(&tx, value)?;
+    let mut clip_ids = Vec::new();
+    let mut affected_jobs = HashSet::new();
+    {
+        let mut update =
+            tx.prepare("UPDATE clips SET workspace_id=?2 WHERE id=?1 RETURNING job_id")?;
+        for id in ids {
+            let job = update
+                .query_row(params![id, workspace_id], |row| row.get::<_, String>(0))
+                .optional()?;
+            if let Some(job) = job {
+                affected_jobs.insert(job);
+                clip_ids.push(id);
+            }
+        }
+    }
+    tx.commit()?;
+    for job in affected_jobs {
+        jobs::publish(&state, &db, &job);
+    }
+    Ok(Json(
+        json!({"updatedCount": clip_ids.len(), "clipIds": clip_ids, "workspaceId": workspace_id}),
+    ))
+}
+
+async fn bulk_delete(
+    State(state): State<AppState>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let Json(raw) = body.map_err(ApiError::bad)?;
+    let ids = bulk_clip_ids(&raw)?;
+    let root = &state.0.config.clips_dir;
+    let mut db = state.db();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut clips = Vec::new();
+    {
+        let mut select = tx.prepare("SELECT file_path, job_id FROM clips WHERE id=?1")?;
+        for id in ids {
+            let clip = select
+                .query_row([id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .optional()?;
+            if let Some((path, job)) = clip {
+                clips.push((id, path, job));
+            }
+        }
+    }
+    for (_, path, _) in &clips {
+        remove_file(root, path)?;
+    }
+    {
+        let mut delete = tx.prepare("DELETE FROM clips WHERE id=?1")?;
+        for (id, _, _) in &clips {
+            delete.execute([id])?;
+        }
+    }
+    tx.commit()?;
+    let mut clip_ids = Vec::new();
+    let mut affected_jobs = HashSet::new();
+    for (id, path, job) in clips {
+        remove_thumbnail(root, id, &path);
+        clip_ids.push(id);
+        affected_jobs.insert(job);
+    }
+    for job in affected_jobs {
+        jobs::publish(&state, &db, &job);
+    }
+    Ok(Json(
+        json!({"deletedCount": clip_ids.len(), "clipIds": clip_ids}),
+    ))
 }
 
 fn clip_file(state: &AppState, id: &str) -> ApiResult<(String, String)> {

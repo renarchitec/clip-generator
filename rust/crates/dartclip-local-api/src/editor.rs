@@ -752,29 +752,33 @@ async fn execute_render(
         .to_owned();
     let dest = parent.join(format!("edit-{}.mp4", id()));
     let rel = dest.strip_prefix(root).unwrap().to_string_lossy();
-    let sql = if overwrite {
-        "UPDATE clips SET job_id=?2,title=?3,start_sec=?4,end_sec=?5,file_path=?6,caption=?7,hashtags_json=?8,platform_captions_json=?9,transcript=?10,viral_score=?11,hook_text=?12,downloaded_at=NULL,remote_clip_id=NULL,remote_api_base_url=NULL WHERE id=?1 AND ?13 IS NOT NULL"
+    let args: &[&dyn rusqlite::ToSql] = params![
+        clip_id,
+        job_id,
+        c.title,
+        c.start,
+        c.end,
+        rel,
+        c.caption,
+        json!(c.hashtags).to_string(),
+        json!(c.platform_captions).to_string(),
+        c.transcript,
+        c.viral_score,
+        c.hook_text,
+        now(),
+        original,
+    ];
+    if overwrite {
+        tx.execute(
+            "UPDATE clips SET job_id=?2,title=?3,start_sec=?4,end_sec=?5,file_path=?6,caption=?7,hashtags_json=?8,platform_captions_json=?9,transcript=?10,viral_score=?11,hook_text=?12,downloaded_at=NULL,remote_clip_id=NULL,remote_api_base_url=NULL WHERE id=?1",
+            &args[..12],
+        )?;
     } else {
-        "INSERT INTO clips(id,job_id,title,start_sec,end_sec,file_path,caption,hashtags_json,platform_captions_json,transcript,viral_score,hook_text,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)"
-    };
-    tx.execute(
-        sql,
-        params![
-            clip_id,
-            job_id,
-            c.title,
-            c.start,
-            c.end,
-            rel,
-            c.caption,
-            json!(c.hashtags).to_string(),
-            json!(c.platform_captions).to_string(),
-            c.transcript,
-            c.viral_score,
-            c.hook_text,
-            now()
-        ],
-    )?;
+        tx.execute(
+            "INSERT INTO clips(id,job_id,title,start_sec,end_sec,file_path,caption,hashtags_json,platform_captions_json,transcript,viral_score,hook_text,created_at,workspace_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,(SELECT workspace_id FROM clips WHERE id=?14))",
+            args,
+        )?;
+    }
     tx.execute(
         "INSERT OR REPLACE INTO editor_clips(clip_id,settings) VALUES(?1,?2)",
         params![clip_id, settings.to_string()],

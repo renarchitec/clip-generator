@@ -323,15 +323,49 @@ test('JobsService.update edits same Job ID: bumps runSeq, supports replace vs ke
   }
 });
 
+test('JobsService moves the job and its clips before reading and publishing the snapshot', async () => {
+  const job = { id: 'job-1', status: 'running', workspaceId: 'original', clips: [
+    { id: 'clip-1', workspaceId: 'independent', deletedAt: null, publications: [] },
+  ] };
+  const calls: string[] = [];
+  const tx = {
+    job: {
+      update: async ({ where, data }: { where: unknown; data: { workspaceId: string } }) => {
+        assert.deepEqual(where, { id: job.id, userId });
+        calls.push('job');
+        job.workspaceId = data.workspaceId;
+      },
+      findUniqueOrThrow: async () => { calls.push('snapshot'); return job; },
+    },
+    clip: { updateMany: async ({ where, data }: { where: unknown; data: { workspaceId: string } }) => {
+      assert.deepEqual(where, { jobId: job.id });
+      calls.push('clips');
+      job.clips[0].workspaceId = data.workspaceId;
+    } },
+  };
+  const prisma = {
+    job: { findUnique: async () => job },
+    workspace: { findUnique: async () => ({ id: 'target' }) },
+    $transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn(tx),
+  };
+  const events = { publish: () => calls.push('publish') };
+  const service = new JobsService(...([prisma, events] as unknown as ConstructorParameters<typeof JobsService>));
+  const snapshot = await service.setWorkspace(userId, job.id, 'target');
+  assert.deepEqual(calls, ['job', 'clips', 'snapshot', 'publish']);
+  assert.equal(snapshot.workspaceId, 'target');
+  assert.equal(snapshot.clips[0].workspaceId, 'target');
+});
+
 test('QueueListener ignores stale runSeq and already-finished jobs, and maps edited run to dbJobId', async () => {
   const updatedJobs: unknown[] = [];
   const createdClips: Array<Record<string, unknown>> = [];
   const emitted: string[] = [];
 
-  let dbJob: { id: string; status: string; runSeq: number; clips: [] } = {
+  let dbJob: { id: string; status: string; runSeq: number; workspaceId: string; clips: [] } = {
     id: 'job-1',
     status: 'running',
     runSeq: 2,
+    workspaceId: 'original',
     clips: [],
   };
 
@@ -366,6 +400,7 @@ test('QueueListener ignores stale runSeq and already-finished jobs, and maps edi
       }),
       updateMany: async (args: unknown) => {
         updatedJobs.push(args);
+        dbJob.workspaceId = 'moved-while-progress-started';
         return { count: 1 };
       },
     },
@@ -412,6 +447,7 @@ test('QueueListener ignores stale runSeq and already-finished jobs, and maps edi
   });
   assert.equal(createdClips.length, 1);
   assert.equal(createdClips[0].jobId, 'job-1');
+  assert.equal(createdClips[0].workspaceId, 'moved-while-progress-started');
   assert.equal(createdClips[0].filePath, 'job-1/r2-clip_01.mp4');
   assert.deepEqual(emitted, ['job-1']);
 

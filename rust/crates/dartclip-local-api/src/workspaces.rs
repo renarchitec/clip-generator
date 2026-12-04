@@ -39,6 +39,14 @@ pub(crate) fn job_filter(query: &HashMap<String, String>) -> (&'static str, Opti
     }
 }
 
+pub(crate) fn clip_filter(query: &HashMap<String, String>) -> (&'static str, Option<&str>) {
+    match query.get("workspaceId").map(String::as_str) {
+        None | Some("all") => ("?1 IS NULL", None),
+        Some("uncategorized") => ("c.workspace_id IS ?1", None),
+        Some(workspace_id) => ("c.workspace_id IS ?1", Some(workspace_id)),
+    }
+}
+
 pub(crate) fn resolve_id<'a>(db: &Connection, value: &'a Value) -> ApiResult<Option<&'a str>> {
     if value.is_null() {
         return Ok(None);

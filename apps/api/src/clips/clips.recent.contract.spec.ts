@@ -2,19 +2,21 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import test from 'node:test';
-import { mkdtemp, readFile, readdir, rm, stat, truncate, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, truncate, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BadRequestException, ForbiddenException, Module, PayloadTooLargeException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Module, NotFoundException, PayloadTooLargeException, ValidationPipe } from '@nestjs/common';
 import { NestFactory, Reflector } from '@nestjs/core';
 import { MulterModule } from '@nestjs/platform-express';
-import { CLIP_IMPORT_CHUNK_BYTES, CLIP_IMPORT_MAX_BYTES, CLIP_IMPORT_SINGLE_MAX_BYTES } from '@clipper/shared';
+import { Prisma } from '@prisma/client';
+import { CLIP_BULK_MAX, CLIP_IMPORT_CHUNK_BYTES, CLIP_IMPORT_MAX_BYTES, CLIP_IMPORT_SINGLE_MAX_BYTES } from '@clipper/shared';
 import { loadSource } from '../testing/load-source.ts';
 
 const root = join(process.cwd(), '../..');
 const resolve = createRequire(import.meta.url).resolve;
 const { ClipsService } = loadSource<typeof import('./clips.service')>(resolve('./clips.service.ts'));
 const { ClipsController } = loadSource<typeof import('./clips.controller')>(resolve('./clips.controller.ts'));
+const { BulkDeleteClipsDto, BulkMoveClipsWorkspaceDto } = loadSource<typeof import('./dto/bulk-clips.dto')>(resolve('./dto/bulk-clips.dto.ts'));
 const { DemoService } = loadSource<typeof import('../demo/demo.service')>(resolve('../demo/demo.service.ts'));
 
 test('desktop import rejects invalid uploads and demo users and removes temporary files', async (t) => {
@@ -52,7 +54,7 @@ test('desktop import probes duration, reuses the aspect ratio job and rolls back
   execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=size=64x64:rate=15:duration=1', '-c:v', 'mpeg4', source]);
   const video = await readFile(source);
   const clips: unknown[] = [];
-  let bucket: { id: string } | undefined;
+  let bucket: { id: string; workspaceId: string } | undefined;
   let fail = false;
   const tx = {
     $queryRaw: async () => [],
@@ -63,7 +65,7 @@ test('desktop import probes duration, reuses the aspect ratio job and rolls back
       },
       create: async () => {
         assert.equal(bucket, undefined);
-        return bucket = { id: 'desktop-job' };
+        return bucket = { id: 'desktop-job', workspaceId: 'desktop-workspace' };
       },
     },
     clip: { create: async ({ data }: { data: unknown }) => {
@@ -84,7 +86,7 @@ test('desktop import probes duration, reuses the aspect ratio job and rolls back
   const filePath = `imports/owner/${first.clipId}.mp4`;
   assert.deepEqual(first, { clipId: first.clipId, jobId: 'desktop-job', durationSec: 1 });
   assert.deepEqual(clips[0], {
-    id: first.clipId, jobId: 'desktop-job', title: 'Clip title', filePath, startSec: 0, endSec: 1,
+    id: first.clipId, jobId: 'desktop-job', workspaceId: 'desktop-workspace', title: 'Clip title', filePath, startSec: 0, endSec: 1,
     caption: 'Caption', hashtags: ['goal'], platformCaptions: { youtube: { title: 'YouTube title', caption: 'Copy', hashtags: ['goal'] } },
   });
   assert.equal((await stat(join(dir, filePath))).mode & 0o777, 0o644);
@@ -232,7 +234,7 @@ test('ClipsService.recent: scoped ke user + job done, urut terbaru, limit 1..24'
   const controllerCode = await readFile(join(root, 'apps/api/src/clips/clips.controller.ts'), 'utf8');
 
   // hanya clip hidup dari job done milik user
-  assert.match(serviceCode, /where:\s*\{\s*deletedAt:\s*null,\s*job:\s*\{\s*userId,\s*status:\s*JobStatus\.done,\s*\.\.\.workspaceFilter\(workspaceId\)\s*\}\s*\}/);
+  assert.match(serviceCode, /where:\s*\{\s*deletedAt:\s*null,\s*\.\.\.workspaceFilter\(workspaceId\),\s*job:\s*\{\s*userId,\s*status:\s*JobStatus\.done\s*\}\s*\}/);
   assert.match(serviceCode, /orderBy:\s*\{\s*createdAt:\s*'desc'\s*\}/);
 
   // limit di-clamp 1..24, default 8
@@ -247,6 +249,7 @@ test('ClipsService.list: paginasi, clamp halaman & limit, pencarian judul/URL', 
   const calls: { countWhere?: unknown; findManyArgs?: Record<string, unknown> } = {};
   const sampleRow = (id: string, title: string) => ({
     id,
+    workspaceId: 'clip-workspace',
     title,
     startSec: 0,
     endSec: 15,
@@ -257,7 +260,7 @@ test('ClipsService.list: paginasi, clamp halaman & limit, pencarian judul/URL', 
     hookText: null,
     editorSettings: null,
     createdAt: new Date('2026-01-01T00:00:00.000Z'),
-    job: { id: 'job-1', url: 'https://youtube.com/watch?v=abc', aspectRatio: '9:16', hookBanner: true, hookMotionEntrance: 'slide', hookMotionExit: 'none' },
+    job: { id: 'job-1', workspaceId: 'job-workspace', url: 'https://youtube.com/watch?v=abc', aspectRatio: '9:16', hookBanner: true, hookMotionEntrance: 'slide', hookMotionExit: 'none' },
     publications: [],
   });
 
@@ -283,16 +286,20 @@ test('ClipsService.list: paginasi, clamp halaman & limit, pencarian judul/URL', 
     page: 2,
     limit: 24,
     search: '  clutch  ',
+    workspaceId: 'clip-workspace',
   });
   assert.equal(page2.page, 2);
   assert.equal(page2.limit, 24);
   assert.equal(page2.total, 55);
   assert.equal(page2.totalPages, 3);
   assert.equal(page2.items.length, 1);
+  assert.equal(page2.items[0].workspaceId, 'clip-workspace');
+  assert.equal(page2.items[0].job.workspaceId, 'job-workspace');
   assert.equal(calls.findManyArgs?.skip, 24);
   assert.equal(calls.findManyArgs?.take, 24);
   assert.deepEqual(calls.countWhere, {
     deletedAt: null,
+    workspaceId: 'clip-workspace',
     job: { userId: 'user-1', status: 'done' },
     OR: [
       { title: { contains: 'clutch', mode: 'insensitive' } },
@@ -319,7 +326,7 @@ test('ClipsService.list: paginasi, clamp halaman & limit, pencarian judul/URL', 
 
 test('ClipsService.list: hookBanner/hookMotion dibawa ke item; override editor menang', async () => {
   const row = (editorSettings: unknown) => ({
-    id: 'c-1', title: 'T', startSec: 0, endSec: 15, caption: null, hashtags: [], platformCaptions: null,
+    id: 'c-1', workspaceId: null, title: 'T', startSec: 0, endSec: 15, caption: null, hashtags: [], platformCaptions: null,
     viralScore: 1, hookText: 'Hi', editorSettings, createdAt: new Date('2026-01-01T00:00:00.000Z'),
     job: { id: 'job-1', workspaceId: 'workspace-1', url: 'u', aspectRatio: '9:16', hookBanner: true, hookMotionEntrance: 'slide', hookMotionExit: 'none' },
     publications: [],
@@ -332,10 +339,92 @@ test('ClipsService.list: hookBanner/hookMotion dibawa ke item; override editor m
 
   const inherited = await list(row(null));
   assert.equal(inherited.hookBanner, true);
+  assert.equal(inherited.workspaceId, null);
   assert.deepEqual(inherited.hookMotion, { entrance: 'slide', exit: 'none' });
   assert.deepEqual(inherited.job, { id: 'job-1', workspaceId: 'workspace-1', url: 'u', aspectRatio: '9:16' });
 
   const overridden = await list(row({ settings: { hookBanner: false, hookMotion: { entrance: 'none', exit: 'fade' } } }));
   assert.equal(overridden.hookBanner, false);
   assert.deepEqual(overridden.hookMotion, { entrance: 'none', exit: 'fade' });
+});
+
+test('Bulk clip routes precede dynamic routes and require valid clip IDs and an explicit destination', async () => {
+  const controller = await readFile(resolve('./clips.controller.ts'), 'utf8');
+  assert.match(controller, /@Get\('recent'\)[\s\S]*@Patch\('bulk-workspace'\)[\s\S]*@Post\('bulk-delete'\)\s*@HttpCode\(200\)[\s\S]*@Get\(':id\/editor'\)/);
+
+  const pipe = new ValidationPipe({ whitelist: true, transform: true });
+  const move = (body: unknown) => pipe.transform(body, { type: 'body', metatype: BulkMoveClipsWorkspaceDto });
+  const remove = (body: unknown) => pipe.transform(body, { type: 'body', metatype: BulkDeleteClipsDto });
+  assert.equal((await move({ clipIds: ['one'], workspaceId: null })).workspaceId, null);
+  assert.equal((await move({ clipIds: ['one'], workspaceId: 'workspace' })).workspaceId, 'workspace');
+  await assert.rejects(move({ clipIds: ['one'] }), BadRequestException);
+  for (const workspaceId of [1, '', [], {}]) {
+    await assert.rejects(move({ clipIds: ['one'], workspaceId }), BadRequestException);
+  }
+  for (const clipIds of [undefined, [], [''], [1], 'one', Array(CLIP_BULK_MAX + 1).fill('one')]) {
+    await assert.rejects(move({ clipIds, workspaceId: null }), BadRequestException);
+    await assert.rejects(remove({ clipIds }), BadRequestException);
+  }
+  assert.equal((await remove({ clipIds: Array(CLIP_BULK_MAX).fill('one') })).clipIds.length, CLIP_BULK_MAX);
+});
+
+test('Bulk workspace changes are scoped to owned active clips and preserve request order', async () => {
+  const clipIds = [' two ', 'foreign', 'deleted', 'one', 'two'];
+  let workspaceDeleted = false;
+  const service = new ClipsService({
+    workspace: { findUnique: async ({ where }: { where: { id: string; userId: string } }) => {
+      assert.equal(where.userId, 'owner');
+      return where.id === 'workspace' ? { id: where.id } : null;
+    } },
+    clip: {
+      findMany: async ({ where }: { where: unknown }) => {
+        assert.deepEqual(where, { id: { in: ['two', 'foreign', 'deleted', 'one'] }, deletedAt: null, job: { userId: 'owner' } });
+        return [{ id: 'one' }, { id: 'two' }];
+      },
+      updateMany: async ({ where, data }: { where: unknown; data: { workspaceId: string | null } }) => {
+        assert.deepEqual(where, { id: { in: ['two', 'one'] }, deletedAt: null, job: { userId: 'owner' } });
+        assert.ok(data.workspaceId === 'workspace' || data.workspaceId === null);
+        if (workspaceDeleted) throw new Prisma.PrismaClientKnownRequestError('Workspace removed', {
+          code: 'P2003', clientVersion: 'test', meta: { field_name: 'clips_workspaceId_fkey (index)' },
+        });
+        return { count: 2 };
+      },
+    },
+  } as never, {} as never);
+  for (const workspaceId of ['workspace', null]) {
+    assert.deepEqual(await service.bulkMoveWorkspace('owner', { clipIds, workspaceId }), {
+      updatedCount: 2, clipIds: ['two', 'one'], workspaceId,
+    });
+  }
+  await assert.rejects(service.bulkMoveWorkspace('owner', { clipIds: [' '], workspaceId: null }), BadRequestException);
+  await assert.rejects(service.bulkMoveWorkspace('owner', { clipIds, workspaceId: 'foreign' }), NotFoundException);
+  workspaceDeleted = true;
+  await assert.rejects(service.bulkMoveWorkspace('owner', { clipIds, workspaceId: 'workspace' }), NotFoundException);
+});
+
+test('Bulk deletion removes owned rows and files even if one video is missing', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'clip-bulk-delete-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(join(dir, 'covers/two'), { recursive: true });
+  for (const path of ['two.mp4', 'two.mp4.hook.png', 'missing.mp4.hook.png', 'covers/two/cover.png', 'foreign.mp4']) {
+    await writeFile(join(dir, path), 'fixture');
+  }
+  const service = new ClipsService({ clip: {
+    findMany: async ({ where, select }: { where: unknown; select: unknown }) => {
+      assert.deepEqual(where, { id: { in: ['two', 'foreign', 'missing'] }, job: { userId: 'owner' } });
+      assert.deepEqual(select, { id: true, filePath: true });
+      return [{ id: 'missing', filePath: 'missing.mp4' }, { id: 'two', filePath: 'two.mp4' }];
+    },
+    deleteMany: async ({ where }: { where: unknown }) => {
+      assert.deepEqual(where, { id: { in: ['two', 'missing'] }, job: { userId: 'owner' } });
+      await assert.rejects(stat(join(dir, 'two.mp4')), { code: 'ENOENT' });
+      return { count: 2 };
+    },
+  } } as never, { clipsDir: dir } as never);
+  await assert.rejects(service.bulkDelete('owner', { clipIds: [' '] }), BadRequestException);
+  assert.deepEqual(await service.bulkDelete('owner', { clipIds: ['two', 'foreign', 'missing', 'two'] }), {
+    deletedCount: 2, clipIds: ['two', 'missing'],
+  });
+  assert.deepEqual((await readdir(dir)).sort(), ['covers', 'foreign.mp4']);
+  assert.deepEqual(await readdir(join(dir, 'covers')), []);
 });

@@ -223,7 +223,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
 
       const existing = await tx.job.findUnique({
         where: { id: jobId },
-        select: { clips: { select: { id: true, filePath: true, deletedAt: true } } },
+        select: { workspaceId: true, clips: { select: { id: true, filePath: true, deletedAt: true } } },
       });
       const byFilePath = new Map(existing?.clips.map((clip) => [clip.filePath, clip]));
       // A demo receipt survives hard deletion, so only update its existing clip.
@@ -235,7 +235,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
         const found = byFilePath.get(clip.filePath);
 
         if (!found) {
-          const created = await tx.clip.create({ data: { ...clip, jobId } });
+          const created = await tx.clip.create({ data: { ...clip, jobId, workspaceId: existing?.workspaceId ?? null } });
           byFilePath.set(clip.filePath, {
             id: created.id,
             filePath: clip.filePath,
@@ -301,21 +301,21 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
 
     await this.prisma.$transaction(async (tx) => {
       if (demoUserId) await lockDemoAccount(tx, demoUserId);
-      const job = await tx.job.findUnique({
+      const activeJob = await tx.job.findUnique({
         where: { id: jobId },
-        select: { id: true, status: true, runSeq: true },
+        select: { status: true, runSeq: true },
       });
       if (
-        !job ||
-        (job.status !== JobStatus.queued && job.status !== JobStatus.running) ||
-        bullJobIdForRun(jobId, job.runSeq) !== bullJobId
+        !activeJob ||
+        (activeJob.status !== JobStatus.queued && activeJob.status !== JobStatus.running) ||
+        bullJobIdForRun(jobId, activeJob.runSeq) !== bullJobId
       ) {
         return; // job sudah dihapus, selesai/batal, atau sudah masuk run baru
       }
 
       if (demoUserId && await demoClipReceipt(tx, demoUserId) !== null) return;
       const active = await tx.job.updateMany({
-        where: { id: jobId, runSeq: job.runSeq, status: { in: [JobStatus.queued, JobStatus.running] } },
+        where: { id: jobId, runSeq: activeJob.runSeq, status: { in: [JobStatus.queued, JobStatus.running] } },
         data: { status: JobStatus.running },
       });
       if (!active.count) return;
@@ -329,7 +329,9 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
       });
       if (found) return;
 
-      await tx.clip.create({ data: { ...data, jobId } });
+      const job = await tx.job.findUnique({ where: { id: jobId }, select: { workspaceId: true } });
+      if (!job) return;
+      await tx.clip.create({ data: { ...data, jobId, workspaceId: job.workspaceId ?? null } });
     });
   }
 
@@ -453,6 +455,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
           orderBy: { createdAt: 'asc' },
           select: {
             id: true,
+            workspaceId: true,
             title: true,
             startSec: true,
             endSec: true,
@@ -513,6 +516,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
       pendingClipsCount: computePendingClipsCount(job),
       clips: job.clips.map(({ publications, filePath: _filePath, ...clip }) => ({
         ...clip,
+        workspaceId: clip.workspaceId ?? null,
         platformCaptions: sanitizePlatformCaptions(clip.platformCaptions),
         publications: latestPerAccount(publications),
       })),

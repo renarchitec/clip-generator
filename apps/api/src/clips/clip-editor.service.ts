@@ -546,7 +546,11 @@ export class ClipEditorService {
       });
       if (!updated.count) return null;
       if (mode === 'overwrite') return clip.id;
-      const copy = await tx.clip.create({ data: { ...data, jobId: clip.jobId }, select: { id: true } });
+      const source = await tx.clip.findUnique({ where: { id: clip.id }, select: { workspaceId: true } });
+      const copy = await tx.clip.create({
+        data: { ...data, jobId: clip.jobId, workspaceId: source?.workspaceId ?? null },
+        select: { id: true },
+      });
       return copy.id;
     });
   }
