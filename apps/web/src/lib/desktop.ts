@@ -192,7 +192,7 @@ export function publishSetupMessage(kind: "url" | "session"): string {
 
 function isRemotePublishPath(path: string): boolean {
   const normalized = path.startsWith("/api/") ? path.slice(4) : path.startsWith("/") ? path : `/${path}`
-  return /^\/(?:social(?:\/|$)|publications(?:\/|$)|clips\/import$|clips\/[^/]+\/(?:publish|cover|publications)(?:\/|$)|jobs\/[^/]+\/schedule-publish$)/.test(normalized)
+  return /^\/(?:social(?:\/|$)|publications(?:\/|$)|clips\/import(?:\/|$)|clips\/[^/]+\/(?:publish|cover|publications)(?:\/|$)|jobs\/[^/]+\/schedule-publish$)/.test(normalized)
 }
 
 /** Full remote URL for a publish path, "" when the address is missing, null when the path stays local. */

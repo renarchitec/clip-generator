@@ -1184,8 +1184,20 @@ export interface PublishRequest {
   coverId?: string | null;
 }
 
-/** Respons POST /api/clips/:id/cover. */
-export const CLIP_IMPORT_MAX_BYTES = 95 * 1024 * 1024;
+export const CLIP_IMPORT_CHUNK_BYTES = 8 * 1024 * 1024;
+export const CLIP_IMPORT_MAX_BYTES = 250 * 1024 * 1024;
+export const CLIP_IMPORT_SINGLE_MAX_BYTES = 95 * 1024 * 1024;
+
+export interface ClipImportInitResponse {
+  uploadId: string;
+  chunkSize: number;
+}
+
+export interface ClipImportChunkResponse {
+  uploadId: string;
+  index: number;
+  receivedBytes: number;
+}
 
 export interface ClipImportResponse {
   clipId: string;
@@ -1198,6 +1210,7 @@ export interface ClipRemoteLink {
   remoteApiBaseUrl: string | null;
 }
 
+/** Respons POST /api/clips/:id/cover. */
 export interface ClipCoverUploadResponse {
   coverId: string;
 }

@@ -1,14 +1,19 @@
-import { BadRequestException, Injectable, NotFoundException, Optional, PayloadTooLargeException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, Optional, PayloadTooLargeException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { chmod, open, rm, stat, unlink } from 'node:fs/promises';
+import { chmod, mkdir, open, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import type { Response } from 'express';
 import { JobMode, JobStatus, Prisma, type Clip } from '@prisma/client';
-import { ASPECT_RATIOS, CLIP_IMPORT_MAX_BYTES, DEFAULT_ASPECT, normalizeHookMotion, type ClipImportResponse } from '@clipper/shared';
+import {
+  ASPECT_RATIOS, CLIP_IMPORT_CHUNK_BYTES, CLIP_IMPORT_MAX_BYTES, CLIP_IMPORT_SINGLE_MAX_BYTES,
+  DEFAULT_ASPECT, normalizeHookMotion,
+  type ClipImportChunkResponse, type ClipImportInitResponse, type ClipImportResponse,
+} from '@clipper/shared';
 import { AppConfig } from '../config/app-config.service';
 import { DemoService } from '../demo/demo.service';
-import { ensureMediaDirectory, moveUpload, probeMedia, type UploadedMedia } from '../media/media-helpers';
+import { ensureMediaDirectory, moveUpload, probeMedia, resolveExistingMediaFile, type UploadedMedia } from '../media/media-helpers';
 import { sniffOutroMime } from '../outros/outro-helpers';
 import { PrismaService } from '../prisma/prisma.service';
 import { latestPerAccount } from '../publish/publish-helpers';
@@ -70,6 +75,50 @@ function parseImportField(value: unknown): unknown {
   }
 }
 
+function sanitizeImportMetadata(body: Record<string, unknown>) {
+  const aspectRatio = ASPECT_RATIOS.find((ratio) => ratio === body.aspectRatio) ?? DEFAULT_ASPECT;
+  const rawTitle = typeof body.title === 'string' ? body.title.replace(/\p{Cc}/gu, '').trim() : '';
+  const title = Array.from(rawTitle).slice(0, 100).join('').trimEnd() || 'Desktop clip';
+  const social = sanitizeClipSocialMetadata({ caption: body.caption, hashtags: body.hashtags });
+  return { title, aspectRatio, ...social, platformCaptions: sanitizePlatformCaptions(body.platformCaptions) };
+}
+
+type ImportMetadata = ReturnType<typeof sanitizeImportMetadata>;
+type ImportSession = ImportMetadata & {
+  userId: string;
+  totalSize: number;
+  chunkCount: number;
+  chunkSize: number;
+  createdAt: number;
+};
+
+const IMPORT_SESSION_TTL_MS = 60 * 60 * 1000;
+const IMPORT_UPLOAD_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
+
+function expectedChunkSize(meta: ImportSession, index: number): number {
+  return Math.min(meta.chunkSize, meta.totalSize - index * meta.chunkSize);
+}
+
+async function sweepExpiredImports(root: string): Promise<void> {
+  const cutoff = Date.now() - IMPORT_SESSION_TTL_MS;
+  for (const owner of await readdir(root, { withFileTypes: true })) {
+    if (!owner.isDirectory()) continue;
+    const ownerDir = path.join(root, owner.name);
+    for (const entry of await readdir(ownerDir, { withFileTypes: true }).catch(() => [])) {
+      if (!entry.isDirectory() || !IMPORT_UPLOAD_ID.test(entry.name)) continue;
+      const sessionDir = path.join(ownerDir, entry.name);
+      const stats = await stat(path.join(sessionDir, 'meta.json')).catch(() => stat(sessionDir).catch(() => null));
+      if (stats && stats.mtimeMs < cutoff) {
+        await rm(sessionDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+  }
+}
+
+async function* readImportChunks(parts: string[]) {
+  for (const part of parts) yield* createReadStream(part);
+}
+
 @Injectable()
 export class ClipsService {
   constructor(
@@ -81,9 +130,99 @@ export class ClipsService {
   async importClip(file: UploadedMedia, body: Record<string, unknown>, userId: string): Promise<ClipImportResponse> {
     const stats = await stat(file.path).catch(() => null);
     if (!stats?.isFile() || stats.size === 0) throw new BadRequestException('A video file is required.');
-    if (stats.size > CLIP_IMPORT_MAX_BYTES) throw new PayloadTooLargeException('The video exceeds 95 MiB.');
+    if (stats.size > CLIP_IMPORT_SINGLE_MAX_BYTES) throw new PayloadTooLargeException('The video exceeds 95 MiB.');
+    return this.persistImport(file.path, sanitizeImportMetadata({
+      ...body,
+      hashtags: parseImportField(body.hashtags),
+      platformCaptions: parseImportField(body.platformCaptions),
+    }), userId);
+  }
 
-    const source = await open(file.path, 'r');
+  async initImport(body: Record<string, unknown>, userId: string): Promise<ClipImportInitResponse> {
+    const { totalSize, chunkCount } = body ?? {};
+    if (typeof totalSize !== 'number' || !Number.isInteger(totalSize) || totalSize <= 0) {
+      throw new BadRequestException('Invalid video size.');
+    }
+    if (totalSize > CLIP_IMPORT_MAX_BYTES) throw new PayloadTooLargeException('The video exceeds 250 MiB.');
+    const chunkSize = CLIP_IMPORT_CHUNK_BYTES;
+    if (chunkCount !== Math.ceil(totalSize / chunkSize)) throw new BadRequestException('Invalid chunk count.');
+
+    const metadata = sanitizeImportMetadata(body);
+    const ownerDir = await ensureMediaDirectory(this.config.clipsDir, 0o700, '.tmp-uploads', 'chunks', userId);
+    await sweepExpiredImports(path.dirname(ownerDir)).catch(() => undefined);
+    const uploadId = randomUUID();
+    const sessionDir = path.join(ownerDir, uploadId);
+    await mkdir(sessionDir, { mode: 0o700 });
+    try {
+      const meta: ImportSession = { ...metadata, userId, totalSize, chunkCount, chunkSize, createdAt: Date.now() };
+      await writeFile(path.join(sessionDir, 'meta.json'), JSON.stringify(meta), { mode: 0o600 });
+    } catch (error) {
+      await rm(sessionDir, { recursive: true, force: true });
+      throw error;
+    }
+    return { uploadId, chunkSize };
+  }
+
+  async uploadImportChunk(uploadId: string, index: number, file: UploadedMedia, userId: string): Promise<ClipImportChunkResponse> {
+    const { sessionDir, meta } = await this.importSession(uploadId, userId);
+    if (!Number.isInteger(index) || index < 0 || index >= meta.chunkCount) {
+      throw new BadRequestException('Invalid chunk index.');
+    }
+    if (file.size !== expectedChunkSize(meta, index)) throw new BadRequestException('Invalid chunk size.');
+    await rename(file.path, path.join(sessionDir, `${index}.part`)).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') throw new NotFoundException('Upload session not found.');
+      throw error;
+    });
+    return { uploadId, index, receivedBytes: file.size };
+  }
+
+  async completeImport(uploadId: string, userId: string): Promise<ClipImportResponse> {
+    const { sessionDir, meta } = await this.importSession(uploadId, userId);
+    const assembled = path.join(sessionDir, 'assembled.mp4');
+    // Claim completion once across processes sharing the upload directory.
+    const output = await open(assembled, 'wx', 0o600).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'EEXIST') throw new ConflictException('Upload completion is already in progress.');
+      if (error.code === 'ENOENT') throw new NotFoundException('Upload session not found.');
+      throw error;
+    });
+    try {
+      const parts = Array.from({ length: meta.chunkCount }, (_, index) => path.join(sessionDir, `${index}.part`));
+      const sizes = await Promise.all(parts.map(async (part) => {
+        const stats = await stat(part).catch(() => null);
+        return stats?.isFile() ? stats.size : 0;
+      }));
+      if (sizes.some((size, index) => size !== expectedChunkSize(meta, index)) ||
+          sizes.reduce((total, size) => total + size, 0) !== meta.totalSize) {
+        throw new BadRequestException('The uploaded chunks are incomplete or invalid.');
+      }
+      await pipeline(readImportChunks(parts), output.createWriteStream());
+      return await this.persistImport(assembled, meta, userId);
+    } finally {
+      try {
+        await output.close();
+      } finally {
+        await rm(sessionDir, { recursive: true, force: true });
+      }
+    }
+  }
+
+  private async importSession(uploadId: string, userId: string) {
+    if (!IMPORT_UPLOAD_ID.test(uploadId)) throw new BadRequestException('Invalid upload ID.');
+    const metadataPath = await resolveExistingMediaFile(this.config.clipsDir, `.tmp-uploads/chunks/${userId}/${uploadId}/meta.json`);
+    const raw = metadataPath && await readFile(metadataPath, 'utf8').catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (!metadataPath || !raw) throw new NotFoundException('Upload session not found.');
+    const meta = JSON.parse(raw) as ImportSession;
+    if (meta.userId !== userId || Date.now() - meta.createdAt > IMPORT_SESSION_TTL_MS) {
+      throw new NotFoundException('Upload session not found.');
+    }
+    return { sessionDir: path.dirname(metadataPath), meta };
+  }
+
+  private async persistImport(sourcePath: string, metadata: ImportMetadata, userId: string): Promise<ClipImportResponse> {
+    const source = await open(sourcePath, 'r');
     try {
       const { buffer, bytesRead } = await source.read(Buffer.alloc(16), 0, 16, 0);
       if (!sniffOutroMime(buffer.subarray(0, bytesRead))) {
@@ -92,7 +231,7 @@ export class ClipsService {
     } finally {
       await source.close();
     }
-    const info = await probeMedia(file.path).catch(() => null);
+    const info = await probeMedia(sourcePath).catch(() => null);
     if (!info || (info.mimeType !== 'video/mp4' && info.mimeType !== 'video/quicktime') || info.durationSec > 3600) {
       throw new BadRequestException('Upload a valid MP4 or MOV video up to 60 minutes long.');
     }
@@ -103,13 +242,9 @@ export class ClipsService {
     if (!absolutePath) throw new Error('Invalid clip import path');
     await ensureMediaDirectory(this.config.clipsDir, 0o755, 'imports', userId);
 
-    const aspectRatio = ASPECT_RATIOS.find((ratio) => ratio === body.aspectRatio) ?? DEFAULT_ASPECT;
-    const rawTitle = typeof body.title === 'string' ? body.title.replace(/\p{Cc}/gu, '').trim() : '';
-    const title = Array.from(rawTitle).slice(0, 100).join('').trimEnd() || 'Desktop clip';
-    const social = sanitizeClipSocialMetadata({ caption: body.caption, hashtags: parseImportField(body.hashtags) });
-    const platformCaptions = sanitizePlatformCaptions(parseImportField(body.platformCaptions));
+    const { aspectRatio, title, caption, hashtags, platformCaptions } = metadata;
     try {
-      await moveUpload(file.path, absolutePath);
+      await moveUpload(sourcePath, absolutePath);
       await chmod(absolutePath, 0o644);
       const jobId = await this.prisma.$transaction(async (tx) => {
         // Serialize bucket creation when the same user imports clips concurrently.
@@ -125,7 +260,7 @@ export class ClipsService {
           }));
         await tx.clip.create({
           data: {
-            id: clipId, jobId: job.id, title, filePath, startSec: 0, endSec: info.durationSec, ...social,
+            id: clipId, jobId: job.id, title, filePath, startSec: 0, endSec: info.durationSec, caption, hashtags,
             platformCaptions: platformCaptionsJson(platformCaptions) ?? Prisma.DbNull,
           },
         });
