@@ -623,6 +623,7 @@ const messages = {
     instagramAccountNote: "Requires an Instagram Business or Creator account.",
     socialComingSoonHint: "Publishing to this platform isn’t available yet.",
     socialNotConfiguredHint: "Add this platform’s client credentials under Developer apps.",
+    socialNotConfiguredDesktopHint: "Add this platform’s client credentials in Settings on the web.",
     developerApps: {
       heading: "Developer apps",
       intro: "Paste the client credentials from each developer console. Secrets stay encrypted and are never shown again.",
@@ -1942,6 +1943,7 @@ const messages = {
     instagramAccountNote: "Perlu akun Instagram Bisnis atau Kreator.",
     socialComingSoonHint: "Publikasi ke platform ini belum tersedia.",
     socialNotConfiguredHint: "Isi kredensial klien platform ini di bagian Aplikasi developer.",
+    socialNotConfiguredDesktopHint: "Isi kredensial klien platform ini di Pengaturan web.",
     developerApps: {
       heading: "Aplikasi developer",
       intro: "Tempel kredensial klien dari setiap konsol developer. Rahasia disimpan terenkripsi dan tidak ditampilkan lagi.",
