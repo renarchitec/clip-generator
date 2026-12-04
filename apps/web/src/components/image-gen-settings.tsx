@@ -1,7 +1,7 @@
 import { IMAGE_GEN_MODEL_MAX_LENGTH, type ImageGenSettings as ImageGenSettingsData } from "@clipper/shared"
 import { useForm } from "@tanstack/react-form"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { Check, CheckCircle2, Image, LoaderCircle, RotateCcw } from "lucide-react"
+import { Check, CheckCircle2, LoaderCircle, RotateCcw } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 import { Alert, AlertDescription } from "@/components/ui/alert"
@@ -266,11 +266,7 @@ export function ImageGenSettings() {
 
               return (
                 <div className="space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <Image aria-hidden="true" className="size-4 text-accent" />
-                      <h4 className="text-sm font-semibold">{copy.heading}</h4>
-                    </div>
+                  <div className="flex justify-end">
                     <Badge variant={status.variant} className="font-normal">
                       {status.label}
                     </Badge>

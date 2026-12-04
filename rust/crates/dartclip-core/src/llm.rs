@@ -551,7 +551,7 @@ impl LlmClient {
                     bail!("No image generation model is available");
                 }
                 discovered = true;
-                candidates.extend(self.discover_image_models(base, key).await);
+                candidates.extend(self.discover_image_models(base, key, &attempted).await);
                 continue;
             };
             if !attempted.insert(model.clone()) {
@@ -578,6 +578,26 @@ impl LlmClient {
                         e.without_url()
                     )
                 })?;
+            }
+            if status == reqwest::StatusCode::BAD_REQUEST {
+                let error_body = response
+                    .text()
+                    .await
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if [
+                    "content_policy",
+                    "content policy",
+                    "moderation_blocked",
+                    "safety",
+                    "policy_violation",
+                    "policy violation",
+                ]
+                .iter()
+                .any(|marker| error_body.contains(marker))
+                {
+                    bail!("Image generation rejected by the provider's content policy (HTTP {status})");
+                }
             }
             if !matches!(status.as_u16(), 400 | 401 | 403 | 404 | 429) && !status.is_server_error()
             {
@@ -623,7 +643,12 @@ impl LlmClient {
         Ok((bytes, mime))
     }
 
-    async fn discover_image_models(&self, base: &str, key: &str) -> Vec<String> {
+    async fn discover_image_models(
+        &self,
+        base: &str,
+        key: &str,
+        attempted: &HashSet<String>,
+    ) -> Vec<String> {
         let Ok(response) = self
             .http
             .get(format!("{base}/models"))
@@ -638,6 +663,7 @@ impl LlmClient {
         let Ok(list) = response.json::<Value>().await else {
             return Vec::new();
         };
+        let mut seen = HashSet::new();
         list["data"]
             .as_array()
             .into_iter()
@@ -659,6 +685,8 @@ impl LlmClient {
                 .iter()
                 .any(|tag| name.contains(tag))
             })
+            .filter(|id| !attempted.contains(*id) && seen.insert(*id))
+            .take(3)
             .map(str::to_owned)
             .collect()
     }
