@@ -16,7 +16,7 @@ import {resolveWorkspaceLayout} from "@/lib/workspace-layout"
 import { createFileRoute, Link, redirect, useNavigate, useSearch } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useForm } from "@tanstack/react-form"
-import { ArrowDown, ArrowUp, ArrowUpRight, AudioLines, CalendarClock, Captions, CheckCircle2, ChevronDown, CircleAlert, Image as ImageIcon, LayoutPanelTop, ListChecks, LoaderCircle, Lock, PanelTop, Pencil, Play, Plus, Radio, RefreshCw, Scan, Sparkles, Square, Subtitles, Users, Video, X } from "lucide-react"
+import { ArrowDown, ArrowUp, ArrowUpRight, AudioLines, BookmarkCheck, CalendarClock, Captions, CheckCircle2, ChevronDown, CircleAlert, Image as ImageIcon, Inbox, LayoutPanelTop, ListChecks, LoaderCircle, Lock, PanelTop, Pencil, Play, Plus, Radio, RefreshCw, Scan, Sparkles, Square, Subtitles, Users, Video, X } from "lucide-react"
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { toast } from "sonner"
 import { Alert, AlertDescription } from "@/components/ui/alert"
@@ -30,7 +30,7 @@ import { Field, FieldDescription, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { api, CAPTION_LANGUAGES, CUSTOM_HASHTAGS_MAX, DEFAULT_TRANSCRIPT_SOURCE, fetchSourceInfo, formatCustomHashtagsInput, isCaptionLanguage, isTranscriptSource, parseCustomHashtags, trackUserEvent, TRANSCRIPT_SOURCES, type ApiError, type CaptionLanguage, type Job, type JobPreview, type JobSnapshot, type MeResponse, type TranscriptSource, type User } from "@/lib/api"
+import { api, CAPTION_LANGUAGES, CUSTOM_HASHTAGS_MAX, DEFAULT_TRANSCRIPT_SOURCE, fetchSourceInfo, formatCustomHashtagsInput, isCaptionLanguage, isTranscriptSource, parseCustomHashtags, trackUserEvent, TRANSCRIPT_SOURCES, updateWorkspace, workspacesKey, type ApiError, type CaptionLanguage, type Job, type JobInput, type JobPreview, type JobRangePayload, type JobSnapshot, type MeResponse, type TranscriptSource, type User } from "@/lib/api"
 import { DEFAULT_CAPTION_STYLE, detectCaptionPreset, normalizeCaptionStyle, type CaptionStyle } from "@/lib/caption-style"
 import { CaptionStyleEditor } from "@/components/caption-style-editor"
 import { WorkspaceShell } from "@/components/chrome"
@@ -62,7 +62,9 @@ import {
 import { WatermarkOverlay } from "@/components/watermark-overlay"
 import { BriefHistoryMenu, briefHistoryKey } from "@/components/brief-history-menu"
 import { WorkspaceTemplatesMenu, useWorkspaceTemplates } from "@/components/workspace-templates"
-import { resolveTemplateForWorkspace, type WorkspaceTemplate, type WorkspaceTemplateSettings } from "@/lib/workspace-templates"
+import { WorkspaceBadge } from "@/components/workspace-switcher"
+import { areTemplateSettingsEqual, canonicalizeTemplateSettings, resolveTemplateForWorkspace, type WorkspaceTemplate, type WorkspaceTemplateSettings } from "@/lib/workspace-templates"
+import { matchesWorkspaceFilter, useWorkspaces, WORKSPACE_UNCATEGORIZED, workspaceColorDotClass, workspaceIconComponent, type WorkspacePreset } from "@/lib/workspaces"
 import { OutroPreview, useOutroDefault, useOutroLibrary } from "@/components/outro-manager"
 import { formatOutroDuration } from "@/lib/outro"
 import {
@@ -128,8 +130,7 @@ export const Route = createFileRoute("/")({
 })
 
 type ClipRange = { start: string; end: string; title?: string; reason?: string; hookText?: string; splitTimeline?: SplitScreenSegment[]; panelImages?: ThreePanelImages }
-type RangePayload = { start: number; end: number; title?: string; reason?: string; hookText?: string; splitTimeline?: SplitScreenSegment[]; panelImages?: ThreePanelImages }
-type JobInput = import("@/lib/api").SourceSettings & { url: string; liveStreamId?: string; mode: "auto" | "manual"; reframe: Job["reframe"]; freeCrop?: Job["freeCrop"]; captions: boolean; hookBanner: boolean; hookMotion: HookMotionPair; normalizeAudio: boolean; twoSpeakers: boolean; facecam: boolean; aspectRatio: Job["aspectRatio"]; captionLanguage: CaptionLanguage; transcriptSource: TranscriptSource; captionStyle?: CaptionStyle | null; customHashtags?: string[]; maxSourceSec?: number | null; clipCount?: number; targetDurationSec: number; description?: string; ranges?: RangePayload[]; watermark?: WatermarkDefaultValue; sourceWatermark?: SourceWatermarkConfig | null; outro: { outroId: string } | null }
+type RangePayload = JobRangePayload
 
 const REVIEW_MAX_SELECTABLE = 10
 const SOURCE_PRESET_SECS = [600, 1200, 1800, 3600, 5400, 7200]
@@ -287,7 +288,8 @@ function Dashboard() {
         createPreview.mutate({ ...sourceSettings, splitScreen: threePanel ? null : (splitScreen.enabled && splitScreen.clips.length ? splitScreen : null), url: value.url.trim(), clipCount: isDemo ? 3 : REVIEW_MAX_SELECTABLE, targetDurationSec: value.duration, maxSourceSec: resolvedMaxSource, transcriptSource, ...(description.trim() ? { description: description.trim() } : {}) })
         return
       }
-      const body: JobInput = { ...sourceSettings, url: value.url.trim(), mode, reframe, freeCrop: reframe === "free_crop" ? value.freeCrop ?? DEFAULT_FREE_CROP : null, captions, hookBanner, hookMotion: hookMotionRef.current, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, sourceWatermark: sourceWatermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { ranges: value.ranges.map(({ start, end, title, reason, hookText, splitTimeline, panelImages }) => ({ start: Number(start), end: Number(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText?.trim() ? { hookText: hookText.trim() } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })) }) }
+      const submitWorkspaceId = resolveSubmitWorkspaceId()
+      const body: JobInput = { ...sourceSettings, ...(submitWorkspaceId !== undefined ? { workspaceId: submitWorkspaceId } : {}), url: value.url.trim(), mode, reframe, freeCrop: reframe === "free_crop" ? value.freeCrop ?? DEFAULT_FREE_CROP : null, captions, hookBanner, hookMotion: hookMotionRef.current, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, sourceWatermark: sourceWatermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { ranges: value.ranges.map(({ start, end, title, reason, hookText, splitTimeline, panelImages }) => ({ start: Number(start), end: Number(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText?.trim() ? { hookText: hookText.trim() } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })) }) }
       submitJobPayload(dvrWindow ? { ...body, liveStreamId: dvrWindow.id } : body)
     },
   })
@@ -401,11 +403,13 @@ function Dashboard() {
   useEffect(() => {
     if (!prefillKey) {
       prefilledKeyRef.current = null
+      userSwitchedWorkspaceRef.current = false
       return
     }
     const job = source.data
     if (!job || job.id !== prefillJobId || prefilledKeyRef.current === prefillKey) return
     prefilledKeyRef.current = prefillKey
+    userSwitchedWorkspaceRef.current = false
     if (editJobId) {
       if (job.mode !== "manual" && !isDemo) {
         setReviewFirst(false)
@@ -658,8 +662,20 @@ function Dashboard() {
     })
   }
   const workspaceTemplates = useWorkspaceTemplates()
+  const {
+    workspacesById,
+    activeWorkspaceId,
+    activeWorkspace,
+    activeWorkspaceUuidOrNull,
+    isPending: workspacesPending,
+    hydrated: workspacesHydrated,
+    registerPresetGetter,
+  } = useWorkspaces()
   const [activeTemplateId, setActiveTemplateId] = useState<string | null>(null)
-  const defaultTemplateApplied = useRef(false)
+  const initialPresetResolvedRef = useRef(false)
+  const appliedBaselineRef = useRef<WorkspaceTemplateSettings | null>(null)
+  const lastWorkspaceIdRef = useRef<string | null>(null)
+  const userSwitchedWorkspaceRef = useRef(false)
   const currentTemplateSettings = useMemo<WorkspaceTemplateSettings>(() => {
     const parsedMaxSource =
       maxSourceChoice === "full"
@@ -720,10 +736,31 @@ function Dashboard() {
     parsedCustomHashtags,
     description,
   ])
-  const applyWorkspaceTemplate = (template: WorkspaceTemplate, opts?: { silent?: boolean }) => {
+  const currentTemplateSettingsRef = useRef<WorkspaceTemplateSettings>(currentTemplateSettings)
+  currentTemplateSettingsRef.current = currentTemplateSettings
+  useEffect(
+    () => registerPresetGetter(() => currentTemplateSettingsRef.current),
+    [registerPresetGetter],
+  )
+  const resolveSubmitWorkspaceId = (): string | null | undefined => {
+    if (editJobId) return undefined
+    if (from && !userSwitchedWorkspaceRef.current && source.data) {
+      return source.data.workspaceId ?? null
+    }
+    return activeWorkspaceUuidOrNull
+  }
+  const applyPresetSettings = (
+    settings: WorkspacePreset,
+    opts?: {
+      label?: string
+      silent?: boolean
+      source?: "template" | "workspace"
+      templateId?: string | null
+    },
+  ) => {
     const watermarkIds = watermarks.isSuccess ? new Set(watermarks.data.map((item) => item.id)) : undefined
     const outroIds = outros.isSuccess ? new Set(outros.data.map((item) => item.id)) : undefined
-    const resolved = resolveTemplateForWorkspace(template.settings, {
+    const resolved = resolveTemplateForWorkspace(settings, {
       isDemo,
       maxTargetDurationSec,
       maxCustomMinutes,
@@ -733,15 +770,6 @@ function Dashboard() {
     const next = resolved.settings
     setMode(next.mode)
     setReviewFirst(next.reviewFirst)
-    if (!next.reviewFirst) {
-      setPreviewId(null)
-      setReviewJobId(null)
-      setQueuedMoments([])
-      setSubmittingMomentKeys([])
-      setPreviewExpired(false)
-      initializedPreview.current = null
-      clearReviewDraft()
-    }
     form.setFieldValue("clipCount", next.clipCount)
     form.setFieldValue("duration", next.targetDurationSec)
     setMaxSourceChoice(resolved.maxSourceChoice)
@@ -772,29 +800,122 @@ function Dashboard() {
     setDescription(next.description)
     setPreviousBrief(null)
     setEnhanceError("")
-    setActiveTemplateId(template.id)
-    if (!opts?.silent) {
+    setActiveTemplateId(opts?.source === "template" ? (opts.templateId ?? null) : null)
+    appliedBaselineRef.current = canonicalizeTemplateSettings(next)
+    if (!opts?.silent && opts?.label) {
       const skipped = resolved.skippedWatermarks + (resolved.skippedOutro ? 1 : 0)
-      if (skipped > 0) {
+      if (opts.source === "workspace") {
+        if (skipped > 0) {
+          toast.success(
+            t.workspaces.presetAppliedSkippedToast
+              .replace("{name}", opts.label)
+              .replace("{skipped}", String(skipped)),
+          )
+        } else {
+          toast.success(t.workspaces.presetAppliedToast.replace("{name}", opts.label))
+        }
+      } else if (skipped > 0) {
         toast.success(
           t.workspaceTemplateAppliedSkipped
-            .replace("{name}", template.name)
+            .replace("{name}", opts.label)
             .replace("{skipped}", String(skipped)),
         )
       } else {
-        toast.success(t.workspaceTemplateApplied.replace("{name}", template.name))
+        toast.success(t.workspaceTemplateApplied.replace("{name}", opts.label))
       }
     }
   }
+  const applyWorkspaceTemplate = (template: WorkspaceTemplate, opts?: { silent?: boolean }) => {
+    applyPresetSettings(template.settings, {
+      label: template.name,
+      silent: opts?.silent,
+      source: "template",
+      templateId: template.id,
+    })
+  }
   useEffect(() => {
-    if (defaultTemplateApplied.current || from || editJobId || draft) return
-    if (!workspaceTemplates.isSuccess) return
-    if (watermarks.isPending || outros.isPending) return
-    defaultTemplateApplied.current = true
-    const defaultTpl = workspaceTemplates.data.find((item) => item.isDefault)
-    if (!defaultTpl) return
-    applyWorkspaceTemplate(defaultTpl, { silent: true })
-  }, [workspaceTemplates.isSuccess, workspaceTemplates.data, watermarks.isPending, outros.isPending, from, editJobId, draft])
+    if (initialPresetResolvedRef.current) return
+    if (!workspacesHydrated || workspacesPending) return
+    if (workspaceTemplates.isPending || watermarks.isPending || outros.isPending) return
+    if (watermarkDefaults.isPending || outroDefaults.isPending) return
+    initialPresetResolvedRef.current = true
+    lastWorkspaceIdRef.current = activeWorkspaceId
+    if (from || editJobId || draft) return
+    if (activeWorkspace?.preset) {
+      applyPresetSettings(activeWorkspace.preset, { silent: true, source: "workspace" })
+      return
+    }
+    const defaultTpl = workspaceTemplates.data?.find((item) => item.isDefault)
+    if (defaultTpl) {
+      applyWorkspaceTemplate(defaultTpl, { silent: true })
+    }
+  }, [
+    workspacesHydrated,
+    workspacesPending,
+    workspaceTemplates.isPending,
+    workspaceTemplates.data,
+    watermarks.isPending,
+    outros.isPending,
+    watermarkDefaults.isPending,
+    outroDefaults.isPending,
+    activeWorkspaceId,
+    activeWorkspace,
+    from,
+    editJobId,
+    draft,
+  ])
+  // Capture baseline once initial defaults (or draft) settle when no preset applied it directly.
+  useEffect(() => {
+    if (!initialPresetResolvedRef.current || appliedBaselineRef.current) return
+    appliedBaselineRef.current = canonicalizeTemplateSettings(currentTemplateSettings)
+  }, [currentTemplateSettings, workspacesHydrated, workspacesPending, workspaceTemplates.isPending, watermarkDefaults.isPending, outroDefaults.isPending])
+  useEffect(() => {
+    if (!initialPresetResolvedRef.current) return
+    if (lastWorkspaceIdRef.current === activeWorkspaceId) return
+    lastWorkspaceIdRef.current = activeWorkspaceId
+    userSwitchedWorkspaceRef.current = true
+    const target = workspacesById.get(activeWorkspaceId)
+    if (!target?.preset) return
+    const modified = appliedBaselineRef.current
+      ? !areTemplateSettingsEqual(currentTemplateSettingsRef.current, appliedBaselineRef.current)
+      : false
+    const protectedMode = Boolean(editJobId || from) || modified
+    if (protectedMode) {
+      const presetToApply = target.preset
+      const targetName = target.name
+      toast(t.workspaces.switchedKeptSettingsToast.replace("{name}", targetName), {
+        action: {
+          label: t.workspaces.applyPresetAction,
+          onClick: () =>
+            applyPresetSettings(presetToApply, {
+              label: targetName,
+              source: "workspace",
+            }),
+        },
+      })
+      return
+    }
+    applyPresetSettings(target.preset, { label: target.name, source: "workspace" })
+  }, [activeWorkspaceId, workspacesById, editJobId, from, t.workspaces])
+  const saveWorkspacePreset = useMutation({
+    mutationFn: ({ id, preset }: { id: string; preset: WorkspacePreset }) =>
+      updateWorkspace(id, { preset }),
+    onSuccess: (updated) => {
+      void client.invalidateQueries({ queryKey: workspacesKey })
+      appliedBaselineRef.current = canonicalizeTemplateSettings(currentTemplateSettingsRef.current)
+      toast.success(t.workspaces.presetSavedToast.replace("{name}", updated.name))
+    },
+    onError: () => {
+      toast.error(t.workspaces.presetSaveError)
+    },
+  })
+  const activeWorkspacePresetMatches = useMemo(
+    () =>
+      activeWorkspace?.preset
+        ? areTemplateSettingsEqual(currentTemplateSettings, activeWorkspace.preset)
+        : false,
+    [activeWorkspace, currentTemplateSettings],
+  )
   const jobs = useQuery({ queryKey: ["jobs"], queryFn: () => api<Job[]>("/jobs"), refetchInterval: 5000 })
   const selectedJob = useQuery({ queryKey: ["jobs", selectedJobId], queryFn: () => api<JobSnapshot>(`/jobs/${selectedJobId}`), enabled: !!selectedJobId, refetchInterval: (query) => query.state.data && ["done", "failed", "cancelled"].includes(query.state.data.status) ? false : 3000 })
   useEffect(() => {
@@ -855,7 +976,10 @@ function Dashboard() {
   }, [hookTemplate,hookMotionPair,primarySource,splitScreen,formValues.url, formValues.customMinutes, formValues.clipCount, formValues.duration, formValues.ranges, mode, reframe, freeCrop, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, maxSourceChoice, description, captionLanguage, transcriptSource, captionStyle, sourceWatermark, customHashtagsInput, reviewFirst, previewId, reviewJobId, selectedCandidates, cueRanges, selectedCueStart, selectedCueEnd, previousLiveId, editJobId])
   const hasTerminalJob = jobs.data?.some((job) => ["done", "failed", "cancelled"].includes(job.status)) ?? false
   const activeJobs = jobs.data?.filter((job) => ["queued", "running"].includes(job.status)) ?? []
-  const failedJobs = jobs.data?.filter((job) => job.status === "failed").slice(0, 2) ?? []
+  const visibleActiveJobs = activeJobs.filter((job) => matchesWorkspaceFilter(job.workspaceId, activeWorkspaceId))
+  const visibleFailedJobs = (jobs.data ?? [])
+    .filter((job) => job.status === "failed" && matchesWorkspaceFilter(job.workspaceId, activeWorkspaceId))
+    .slice(0, 2)
   useEffect(() => { if (hasTerminalJob) { void client.invalidateQueries({ queryKey: ["system", "llm-status"] }); void client.invalidateQueries({ queryKey: ["clips", "recent"] }) } }, [hasTerminalJob, client])
   const createPreview = useMutation({
     mutationFn: (body: import("@/lib/api").SourceSettings & { url: string; description?: string; clipCount?: number; targetDurationSec?: number; maxSourceSec?: number | null; transcriptSource?: TranscriptSource }) => api<{ id: string }>("/previews", { method: "POST", body: JSON.stringify(body) }),
@@ -927,6 +1051,7 @@ function Dashboard() {
     onSuccess: (job) => {
       clearReviewDraft()
       void client.invalidateQueries({ queryKey: ["jobs"] })
+      void client.invalidateQueries({ queryKey: workspacesKey })
       void client.invalidateQueries({ queryKey: ["auth", "me"] })
       void client.invalidateQueries({ queryKey: briefHistoryKey })
       void navigate({ to: "/", search: (previous) => ({ ...previous, job: job.id }) })
@@ -936,8 +1061,11 @@ function Dashboard() {
       setError(err.status === 401 ? t.error : (err.serverMessage || t.apiError))
     },
   })
-  const buildManualJobInput = (ranges: RangePayload[]): JobInput => ({
+  const buildManualJobInput = (ranges: RangePayload[]): JobInput => {
+    const submitWorkspaceId = resolveSubmitWorkspaceId()
+    return {
     ...sourceSettings,
+    ...(submitWorkspaceId !== undefined ? { workspaceId: submitWorkspaceId } : {}),
     url: formValues.url.trim(),
     mode: "manual",
     ranges,
@@ -960,7 +1088,8 @@ function Dashboard() {
     sourceWatermark: sourceWatermarkRef.current,
     outro: outroRef.current,
     ...(description.trim() ? { description: description.trim() } : {}),
-  })
+    }
+  }
   const appendOrCreateReviewJob = useMutation({
     mutationFn: async ({
       ranges,
@@ -1002,6 +1131,7 @@ function Dashboard() {
       }
       void client.invalidateQueries({ queryKey: ["jobs"] })
       void client.invalidateQueries({ queryKey: ["jobs", job.id] })
+      void client.invalidateQueries({ queryKey: workspacesKey })
       void client.invalidateQueries({ queryKey: ["clips", "recent"] })
       void client.invalidateQueries({ queryKey: ["auth", "me"] })
       void client.invalidateQueries({ queryKey: briefHistoryKey })
@@ -1964,6 +2094,75 @@ function Dashboard() {
           <h2 className="truncate font-display text-base font-medium">{t.toolsAndSettings}</h2>
           <WorkspaceTemplatesMenu currentSettings={currentTemplateSettings} activeTemplateId={activeTemplateId} onApply={(template) => applyWorkspaceTemplate(template)} onActiveTemplateChange={setActiveTemplateId} />
         </div>
+        {(activeWorkspace || activeWorkspaceId === WORKSPACE_UNCATEGORIZED) && (
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/80 bg-secondary/25 px-4 py-2 text-xs">
+            <div className="flex min-w-0 items-center gap-1.5">
+              {activeWorkspace ? (
+                <>
+                  {workspaceColorDotClass(activeWorkspace.color) ? (
+                    <span
+                      aria-hidden="true"
+                      className={`size-2 shrink-0 rounded-full ${workspaceColorDotClass(activeWorkspace.color)}`}
+                    />
+                  ) : (() => {
+                    const WsIcon = workspaceIconComponent(activeWorkspace.icon)
+                    return <WsIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+                  })()}
+                  <span className="truncate font-medium text-foreground">{activeWorkspace.name}</span>
+                </>
+              ) : (
+                <>
+                  <Inbox aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span className="truncate font-medium text-foreground">{t.workspaces.uncategorized}</span>
+                </>
+              )}
+            </div>
+            {activeWorkspace && (
+              <div className="flex shrink-0 items-center gap-1">
+                {activeWorkspace.preset && !activeWorkspacePresetMatches && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() =>
+                      applyPresetSettings(activeWorkspace.preset!, {
+                        label: activeWorkspace.name,
+                        source: "workspace",
+                      })
+                    }
+                    className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground sm:h-7"
+                  >
+                    {t.workspaces.applyPresetAction}
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={saveWorkspacePreset.isPending}
+                  onClick={() =>
+                    saveWorkspacePreset.mutate({
+                      id: activeWorkspace.id,
+                      preset: currentTemplateSettings,
+                    })
+                  }
+                  className="h-8 max-w-[14rem] gap-1.5 px-2 text-xs sm:h-7"
+                >
+                  {saveWorkspacePreset.isPending ? (
+                    <LoaderCircle aria-hidden="true" className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
+                  ) : (
+                    <BookmarkCheck aria-hidden="true" className="size-3.5 shrink-0" />
+                  )}
+                  <span className="truncate">
+                    {saveWorkspacePreset.isPending
+                      ? t.workspaces.savingPreset
+                      : t.workspaces.saveCurrentToWorkspace.replace("{name}", activeWorkspace.name)}
+                  </span>
+                </Button>
+              </div>
+            )}
+          </div>
+        )}
         {isEditing && <div role="status" className="shrink-0 border-b border-accent/30 bg-accent/10 px-4 py-2.5 text-xs"><div className="flex items-start justify-between gap-2"><div className="flex min-w-0 items-start gap-2"><Pencil aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-accent" /><div className="min-w-0"><p className="font-medium text-foreground">{t.editingJobBanner.replace("{id}", editJobId.slice(0, 8))}</p><p className="mt-0.5 leading-relaxed text-muted-foreground">{isActive(editingJob) ? t.editingJobActiveHint : t.editingJobHint}</p></div></div><Button type="button" variant="ghost" size="sm" className="h-7 shrink-0 px-2 text-xs" onClick={() => void navigate({ to: "/", search: selectedJobId ? { job: selectedJobId } : {} })}>{t.cancelEdit}</Button></div></div>}
         <div className="relative min-h-0 flex-1 overflow-y-auto px-4 py-4"><div className="relative space-y-4">
           {aspectRatio==='9:16'&&<SplitScreenPanel selectImage={(side,id,name)=>setSplit(current=>setPanelImage(current,side,id,name))} targetDurationSec={formValues.duration} value={splitScreen} summaries={preview.data?.brollSummaries} onChange={next=>{if(next.enabled){setFacecam(false);setTwoSpeakers(false)}setSplit(next)}}/>}
@@ -2819,8 +3018,8 @@ function Dashboard() {
     </form>
     <section aria-labelledby="results-heading" className="order-4 mt-0 min-w-0 overflow-hidden rounded-xl border border-border bg-card shadow-sm lg:order-none lg:col-span-3 lg:row-start-2"><div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3"><div><h3 id="results-heading" className="font-display text-lg font-medium">{t.results}</h3></div>{resultJob && <div className="flex flex-wrap items-center gap-2">{isActive(resultJob) && <Button type="button" variant={resultActiveClips.length > 0 ? "secondary" : "outline"} size="sm" data-testid="results-header-cancel" className={resultActiveClips.length > 0 ? "min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" : "min-h-9 gap-1.5 border-destructive/35 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive sm:h-8 sm:min-h-0"} disabled={stopResultJob.isPending} onClick={() => stopResultJob.mutate(resultJob.id)}>{cancellingJobId === resultJob.id ? <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" /> : resultActiveClips.length > 0 ? <CheckCircle2 aria-hidden="true" className="size-3.5" /> : <Square aria-hidden="true" className="size-3.5" />}{cancellingJobId === resultJob.id ? t.cancelling : resultActiveClips.length > 0 ? t.finishJobWithCount.replace("{count}", String(resultActiveClips.length)) : t.cancelGenerate}</Button>}<Button type="button" variant="outline" size="sm" asChild className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0"><Link to="/" search={{ edit: resultJob.id, job: resultJob.id }}><Pencil aria-hidden="true" className="size-3.5" />{t.editJob}</Link></Button><Button type="button" variant="outline" size="sm" asChild className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0"><Link to="/" search={{ from: resultJob.id }}><RefreshCw aria-hidden="true" className="size-3.5" />{t.regenerate}</Link></Button>{publishEnabled && !isDesktop && resultActiveClips.length > 0 && <Button type="button" variant="outline" size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={() => { if (isDemo) { trackUserEvent("locked_feature_clicked", { feature: "batch_schedule", source: "studio_results" }); toast.info(t.demoPublishLocked); return } setBatchScheduleOpen(true) }}>{isDemo ? <Lock aria-hidden="true" className="size-3.5" /> : <CalendarClock aria-hidden="true" className="size-3.5" />}{t.scheduleBatch}</Button>}<Link to="/jobs/$jobId" params={{ jobId: resultJob.id }} className="inline-flex min-h-10 items-center gap-2 text-xs text-muted-foreground hover:text-foreground">{t.openFullJob}<ArrowUpRight className="size-4"/></Link></div>}</div><div className="space-y-4 p-4">
       <div ref={resultsJobRef}>
-      {selectedJobId && selectedJob.isPending ? <div role="status" className="flex items-center gap-3 py-5 text-sm text-muted-foreground"><LoaderCircle className="size-4 animate-spin text-primary"/>{t.loading}</div> : selectedJob.isError ? <Alert variant="destructive"><AlertDescription className="flex flex-wrap items-center justify-between gap-3"><span>{t.apiError}</span><Button variant="outline" onClick={() => selectedJob.refetch()}>{t.retry}</Button></AlertDescription></Alert> : resultJob ? resultJob.status === "failed" || resultJob.status === "cancelled" ? <div className="space-y-4"><div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-destructive/25 bg-destructive/5 p-4"><div className="flex min-w-0 gap-3"><CircleAlert className="mt-0.5 size-5 shrink-0 text-destructive"/><div><p className="font-medium">{t.status[resultJob.status]}</p><p className="mt-1 break-words text-sm text-muted-foreground">{resultJob.error || (resultJob.status === "cancelled" ? t.jobCancelledFallback : t.jobFailedFallback)}</p></div></div><Button className="min-h-11" disabled={retryJob.isPending} onClick={() => retryJob.mutate()}>{retryJob.isPending && <LoaderCircle className="mr-2 size-4 animate-spin"/>}{t.retryJobInline}</Button></div>{resultActiveClips.length > 0 && <ClipCardCarousel aspectRatio={resultJob.aspectRatio} aria-label={t.readyClips}>{resultActiveClips.map((clip, index) => <ClipCard key={clip.id} clip={{ ...clip, job: { id: resultJob.id, url: resultJob.url, aspectRatio: resultJob.aspectRatio } }} index={index} meta={`${formatClipTimecode(clip.startSec)}–${formatClipTimecode(clip.endSec)}`}/>)}</ClipCardCarousel>}</div> : <JobAssembly job={resultJob} t={t} layout="carousel"/>
-      : activeJobs.length || failedJobs.length ? <div className="grid gap-3 md:grid-cols-2">{[...activeJobs, ...failedJobs].map((job) => { const jobActive = isActive(job); const stopping = cancellingJobId === job.id; return <div key={job.id} className="flex min-w-0 flex-col gap-2.5 rounded-lg border border-border p-3 transition-colors hover:bg-secondary/30"><Link to="/" search={(previous) => ({ ...previous, job: job.id })} className="block min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><div className="flex items-center justify-between gap-2"><span className="truncate text-sm font-medium">{job.primarySource?.label || sourceLabel(job.url)}</span><span className="shrink-0 text-xs text-muted-foreground">{job.status === "running" && job.stage ? t.stages[job.stage] : t.status[job.status]}</span></div><div className="mt-3 h-1 overflow-hidden rounded-full bg-secondary"><span className="block h-full bg-accent" style={{ width: `${Math.max(0, Math.min(100, job.progress))}%` }}/></div></Link>{jobActive && <div className="flex justify-end"><Button type="button" size="sm" variant={job.clipsCount > 0 ? "secondary" : "outline"} data-testid={`active-job-cancel-${job.id}`} disabled={stopResultJob.isPending} onClick={() => stopResultJob.mutate(job.id)} className={job.clipsCount > 0 ? "h-8 gap-1.5 text-xs" : "h-8 gap-1.5 border-destructive/35 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"}>{stopping ? <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" /> : job.clipsCount > 0 ? <CheckCircle2 aria-hidden="true" className="size-3.5" /> : <Square aria-hidden="true" className="size-3.5" />}{stopping ? t.cancelling : job.clipsCount > 0 ? t.finishJobWithCount.replace("{count}", String(job.clipsCount)) : t.cancelGenerate}</Button></div>}</div> })}</div> : <div className="grid min-h-28 place-items-center rounded-lg border border-dashed border-border text-sm text-muted-foreground">{t.generatedAppear}</div>}
+      {selectedJobId && selectedJob.isPending ? <div role="status" className="flex items-center gap-3 py-5 text-sm text-muted-foreground"><LoaderCircle className="size-4 animate-spin text-primary"/>{t.loading}</div> : selectedJob.isError ? <Alert variant="destructive"><AlertDescription className="flex flex-wrap items-center justify-between gap-3"><span>{t.apiError}</span><Button variant="outline" onClick={() => selectedJob.refetch()}>{t.retry}</Button></AlertDescription></Alert> : resultJob ? resultJob.status === "failed" || resultJob.status === "cancelled" ? <div className="space-y-4"><div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-destructive/25 bg-destructive/5 p-4"><div className="flex min-w-0 gap-3"><CircleAlert className="mt-0.5 size-5 shrink-0 text-destructive"/><div><p className="font-medium">{t.status[resultJob.status]}</p><p className="mt-1 break-words text-sm text-muted-foreground">{resultJob.error || (resultJob.status === "cancelled" ? t.jobCancelledFallback : t.jobFailedFallback)}</p></div></div><Button className="min-h-11" disabled={retryJob.isPending} onClick={() => retryJob.mutate()}>{retryJob.isPending && <LoaderCircle className="mr-2 size-4 animate-spin"/>}{t.retryJobInline}</Button></div>{resultActiveClips.length > 0 && <ClipCardCarousel aspectRatio={resultJob.aspectRatio} aria-label={t.readyClips}>{resultActiveClips.map((clip, index) => <ClipCard key={clip.id} clip={{ ...clip, job: { id: resultJob.id, url: resultJob.url, aspectRatio: resultJob.aspectRatio, workspaceId: resultJob.workspaceId ?? null } }} index={index} meta={`${formatClipTimecode(clip.startSec)}–${formatClipTimecode(clip.endSec)}`}/>)}</ClipCardCarousel>}</div> : <JobAssembly job={resultJob} t={t} layout="carousel"/>
+      : visibleActiveJobs.length || visibleFailedJobs.length ? <div className="grid gap-3 md:grid-cols-2">{[...visibleActiveJobs, ...visibleFailedJobs].map((job) => { const jobActive = isActive(job); const stopping = cancellingJobId === job.id; return <div key={job.id} className="flex min-w-0 flex-col gap-2.5 rounded-lg border border-border p-3 transition-colors hover:bg-secondary/30"><Link to="/" search={(previous) => ({ ...previous, job: job.id })} className="block min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><div className="flex items-center justify-between gap-2"><span className="truncate text-sm font-medium">{job.primarySource?.label || sourceLabel(job.url)}</span><span className="shrink-0 text-xs text-muted-foreground">{job.status === "running" && job.stage ? t.stages[job.stage] : t.status[job.status]}</span></div>{activeWorkspaceId === "all" && job.workspaceId && <div className="mt-1.5"><WorkspaceBadge workspaceId={job.workspaceId} /></div>}<div className="mt-3 h-1 overflow-hidden rounded-full bg-secondary"><span className="block h-full bg-accent" style={{ width: `${Math.max(0, Math.min(100, job.progress))}%` }}/></div></Link>{jobActive && <div className="flex justify-end"><Button type="button" size="sm" variant={job.clipsCount > 0 ? "secondary" : "outline"} data-testid={`active-job-cancel-${job.id}`} disabled={stopResultJob.isPending} onClick={() => stopResultJob.mutate(job.id)} className={job.clipsCount > 0 ? "h-8 gap-1.5 text-xs" : "h-8 gap-1.5 border-destructive/35 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"}>{stopping ? <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" /> : job.clipsCount > 0 ? <CheckCircle2 aria-hidden="true" className="size-3.5" /> : <Square aria-hidden="true" className="size-3.5" />}{stopping ? t.cancelling : job.clipsCount > 0 ? t.finishJobWithCount.replace("{count}", String(job.clipsCount)) : t.cancelGenerate}</Button></div>}</div> })}</div> : <div className="grid min-h-28 place-items-center rounded-lg border border-dashed border-border text-sm text-muted-foreground">{t.generatedAppear}</div>}
       </div>
       {!isDesktopBuild() && resultJob && (resultJob.status === "done" || resultJob.status === "failed") && (
         <PostGenerateFeedback

@@ -11,6 +11,7 @@ import { RouteTopLoader } from "@/components/route-toploader"
 import { I18nProvider, useT, type Language } from "@/lib/i18n"
 import { SidebarProvider } from "@/lib/sidebar"
 import { ThemeProvider } from "@/lib/theme"
+import { WorkspaceProvider } from "@/lib/workspaces"
 import appCss from "../styles.css?url"
 
 export const Route = createRootRoute({
@@ -36,5 +37,5 @@ function RootComponent() {
   const preferences = Route.useRouteContext()
   const [queryClient] = useState(() => new QueryClient({ defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } } }))
   useRouterState({ select: (state) => state.location.pathname })
-  return <QueryClientProvider client={queryClient}><I18nProvider initialLanguage={preferences.language as Language}><ThemeProvider initialTheme={preferences.theme as "light" | "dark" | "system"}><SidebarProvider initialMinimized={preferences.sidebarMinimized}><TooltipProvider><RouteTopLoader /><Outlet /><Toaster richColors position="top-right" mobileOffset={{ top: "max(12px, env(safe-area-inset-top))" }} /></TooltipProvider></SidebarProvider></ThemeProvider></I18nProvider></QueryClientProvider>
+  return <QueryClientProvider client={queryClient}><I18nProvider initialLanguage={preferences.language as Language}><ThemeProvider initialTheme={preferences.theme as "light" | "dark" | "system"}><SidebarProvider initialMinimized={preferences.sidebarMinimized}><WorkspaceProvider><TooltipProvider><RouteTopLoader /><Outlet /><Toaster richColors position="top-right" mobileOffset={{ top: "max(12px, env(safe-area-inset-top))" }} /></TooltipProvider></WorkspaceProvider></SidebarProvider></ThemeProvider></I18nProvider></QueryClientProvider>
 }

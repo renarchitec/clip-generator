@@ -1,5 +1,5 @@
 import { useRuntime } from "@/lib/use-runtime"
-import { createFileRoute, redirect } from "@tanstack/react-router"
+import { createFileRoute, Link, redirect } from "@tanstack/react-router"
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { RefreshCw, Search } from "lucide-react"
 import { useContext, useEffect, useRef, useState } from "react"
@@ -16,6 +16,8 @@ import {
 } from "@/components/ui/pagination"
 import { Skeleton } from "@/components/ui/skeleton"
 import { WorkspaceShell } from "@/components/chrome"
+import { WorkspaceBadge } from "@/components/workspace-switcher"
+import { useWorkspaces, WORKSPACE_UNCATEGORIZED } from "@/lib/workspaces"
 import { invalidatePublicationSummaries } from "@/hooks/use-desktop-clip-publications"
 import { api, linkedRemoteClipId, refreshBulkPublicationMetrics, type PaginatedClipsResponse, type User } from "@/lib/api"
 import { getCurrentUser } from "@/lib/auth"
@@ -56,6 +58,16 @@ function ClipsPage() {
   const [debouncedSearch, setDebouncedSearch] = useState("")
   const [pageInput, setPageInput] = useState(String(page))
   const searchRef = useRef<HTMLInputElement>(null)
+  const { activeWorkspaceId, activeWorkspace, setActiveWorkspaceId } = useWorkspaces()
+  const prevWorkspaceIdRef = useRef(activeWorkspaceId)
+
+  useEffect(() => {
+    if (prevWorkspaceIdRef.current === activeWorkspaceId) return
+    prevWorkspaceIdRef.current = activeWorkspaceId
+    if (page !== 1) {
+      void navigate({ search: {}, replace: true })
+    }
+  }, [activeWorkspaceId, page, navigate])
 
   useEffect(() => {
     const trimmed = search.trim()
@@ -64,10 +76,11 @@ function ClipsPage() {
   }, [search])
 
   const clips = useQuery({
-    queryKey: ["clips", "recent", "list", { page, limit: CLIPS_PAGE_SIZE, search: debouncedSearch }],
+    queryKey: ["clips", "recent", "list", { page, limit: CLIPS_PAGE_SIZE, search: debouncedSearch, workspaceId: activeWorkspaceId }],
     queryFn: () => {
       const qs = new URLSearchParams({ page: String(page), limit: String(CLIPS_PAGE_SIZE) })
       if (debouncedSearch) qs.set("search", debouncedSearch)
+      if (activeWorkspaceId !== "all") qs.set("workspaceId", activeWorkspaceId)
       return api<PaginatedClipsResponse>(`/clips?${qs.toString()}`)
     },
     placeholderData: keepPreviousData,
@@ -138,7 +151,15 @@ function ClipsPage() {
   return <ClipFeedProvider items={feedItems}><WorkspaceShell user={user}>
     <div className="mb-5 flex flex-wrap items-end justify-between gap-4 border-b border-border pb-4 sm:mb-7 sm:gap-5 sm:pb-6">
       <div>
-        <h2 className="font-display text-3xl font-medium tracking-[-.045em]">{t.clips}</h2>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h2 className="font-display text-3xl font-medium tracking-[-.045em]">{t.clips}</h2>
+          {(activeWorkspace || activeWorkspaceId === WORKSPACE_UNCATEGORIZED) && (
+            <WorkspaceBadge
+              workspaceId={activeWorkspace?.id ?? null}
+              showUncategorized={activeWorkspaceId === WORKSPACE_UNCATEGORIZED}
+            />
+          )}
+        </div>
         <p className="mt-2 text-sm text-muted-foreground">
           {t.latestFirst}
           {total > 0 ? ` · ${total} ${t.clipCountLabel}` : ""}
@@ -282,10 +303,42 @@ function ClipsPage() {
         )}
       </>
     ) : (
-      <div className="grid min-h-64 place-items-center rounded-xl border border-dashed border-border bg-card/40 px-5 text-center">
+      <div className="grid min-h-64 place-items-center rounded-xl border border-dashed border-border bg-card/40 px-5 py-8 text-center">
         <div>
-          <p className="font-medium">{debouncedSearch ? t.noSearchResults : t.empty}</p>
-          <p className="mt-2 text-sm text-muted-foreground">{debouncedSearch ? t.noSearchResults : t.startNow}</p>
+          <p className="font-medium">
+            {debouncedSearch
+              ? t.noSearchResults
+              : activeWorkspace
+                ? t.workspaces.emptyClipsInWorkspace.replace("{name}", activeWorkspace.name)
+                : activeWorkspaceId === WORKSPACE_UNCATEGORIZED
+                  ? t.workspaces.emptyClipsInUncategorized
+                  : t.empty}
+          </p>
+          <p className="mt-2 text-sm text-muted-foreground">
+            {debouncedSearch
+              ? t.noSearchResults
+              : activeWorkspaceId !== "all"
+                ? t.workspaces.emptyClipsHint
+                : t.startNow}
+          </p>
+          {!debouncedSearch && (
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              <Button asChild size="sm" className="min-h-10 sm:min-h-9">
+                <Link to="/">{t.workspaces.createClipCta}</Link>
+              </Button>
+              {activeWorkspaceId !== "all" && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setActiveWorkspaceId("all")}
+                  className="min-h-10 sm:min-h-9"
+                >
+                  {t.workspaces.viewAllCta}
+                </Button>
+              )}
+            </div>
+          )}
         </div>
       </div>
     )}

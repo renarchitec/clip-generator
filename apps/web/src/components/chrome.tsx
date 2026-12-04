@@ -11,6 +11,9 @@ import { useLanguage, useT } from "@/lib/i18n"
 import { useSidebarState } from "@/lib/sidebar"
 import { ThemeSelect } from "@/lib/theme"
 import { FeedbackDialog } from "@/components/feedback"
+import { WorkspaceFormDialog, WorkspaceManagerDialog } from "@/components/workspace-manager-dialog"
+import { WorkspaceSwitcher } from "@/components/workspace-switcher"
+import { useEnableWorkspacesQuery } from "@/lib/workspaces"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
@@ -64,9 +67,13 @@ function AccountMenu({ user }: { user: User }) {
 export function Topbar({
   user,
   onOpenFeedback,
+  onOpenCreateWorkspace,
+  onOpenManageWorkspaces,
 }: {
   user?: User
   onOpenFeedback?: () => void
+  onOpenCreateWorkspace?: () => void
+  onOpenManageWorkspaces?: () => void
 }) {
   const t = useT()
   const pathname = useRouterState({ select: (state) => state.location.pathname })
@@ -74,6 +81,7 @@ export function Topbar({
   const isAdmin = !desktop && user?.role === "admin"
   const isClipEditor = pathname.startsWith("/clips/") && pathname.endsWith("/edit")
   const pageTitle = pathname === "/jobs/" || pathname === "/jobs" ? t.jobs : pathname.startsWith("/jobs/") ? t.jobDetails : isClipEditor ? t.clipEditorTitle : pathname === "/clips" ? t.clips : pathname === "/settings" ? t.settings : pathname === "/admin" ? t.admin : t.dashboard
+  const showMobileWorkspaceSwitcher = Boolean(user && onOpenCreateWorkspace && onOpenManageWorkspaces)
   return <div className="sticky top-0 z-20 bg-gradient-to-b from-background via-background/85 to-transparent px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-1 md:pl-0 md:pr-3">
     <header
       data-testid="floating-header"
@@ -82,6 +90,15 @@ export function Topbar({
       <div className="flex min-h-13 items-center justify-between gap-2 px-3 sm:px-4">
         <div className="flex min-w-0 items-center gap-2.5">
           <span className="md:hidden"><Brand/></span>
+          {showMobileWorkspaceSwitcher && (
+            <div className="hidden min-w-0 sm:flex md:hidden">
+              <WorkspaceSwitcher
+                variant="mobile-inline"
+                onOpenCreate={onOpenCreateWorkspace!}
+                onOpenManage={onOpenManageWorkspaces!}
+              />
+            </div>
+          )}
           <h1 className="hidden truncate font-display text-sm font-medium tracking-[-.01em] text-foreground md:block">{pageTitle}</h1>
         </div>
         <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
@@ -112,6 +129,15 @@ export function Topbar({
           {user && <AccountMenu user={user}/>}
         </div>
       </div>
+      {showMobileWorkspaceSwitcher && (
+        <div className="border-t border-sidebar-border/80 px-2 py-0.5 sm:hidden">
+          <WorkspaceSwitcher
+            variant="mobile"
+            onOpenCreate={onOpenCreateWorkspace!}
+            onOpenManage={onOpenManageWorkspaces!}
+          />
+        </div>
+      )}
       <nav aria-label={t.mainNavigation} className={`grid gap-1 border-t border-sidebar-border/80 px-2 py-1.5 md:hidden ${isAdmin ? "grid-cols-4" : "grid-cols-3"}`}>
         {navItems.map(({ to, exact, icon: Icon, key }) => <Link key={to} to={to} activeOptions={{ exact }} className="group relative flex min-h-9 min-w-0 items-center justify-center gap-1.5 rounded-xl px-1.5 text-center text-[11px] leading-tight transition-colors sm:gap-2 sm:px-3 sm:text-xs" inactiveProps={{ className: "text-sidebar-foreground/70 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground" }} activeProps={{ className: "bg-accent/12 font-medium text-foreground ring-1 ring-accent/20 dark:bg-accent/20" }}><Icon className="size-3.5 shrink-0 group-data-[status=active]:text-accent sm:size-4" aria-hidden="true"/><span className="min-w-0 truncate">{t[key]}</span></Link>)}
         {isAdmin && <Link to="/admin" activeOptions={{ exact: false }} className="group relative flex min-h-9 min-w-0 items-center justify-center gap-1.5 rounded-xl px-1.5 text-center text-[11px] leading-tight transition-colors sm:gap-2 sm:px-3 sm:text-xs" inactiveProps={{ className: "text-sidebar-foreground/70 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground" }} activeProps={{ className: "bg-accent/12 font-medium text-foreground ring-1 ring-accent/20 dark:bg-accent/20" }}><Shield className="size-3.5 shrink-0 group-data-[status=active]:text-accent sm:size-4" aria-hidden="true"/><span className="min-w-0 truncate">{t.admin}</span></Link>}
@@ -125,7 +151,10 @@ export function WorkspaceShell({ children, user }: { children: React.ReactNode; 
   const desktop = isDesktopBuild()
   const client = useQueryClient()
   const [feedbackOpen, setFeedbackOpen] = useState(false)
+  const [createWorkspaceOpen, setCreateWorkspaceOpen] = useState(false)
+  const [manageWorkspacesOpen, setManageWorkspacesOpen] = useState(false)
   const { minimized: sidebarMinimized, setMinimized: setSidebarState, toggle: toggleSidebar } = useSidebarState()
+  useEnableWorkspacesQuery()
 
   const meQuery = useQuery({
     queryKey: ["auth", "me"],
@@ -238,7 +267,15 @@ export function WorkspaceShell({ children, user }: { children: React.ReactNode; 
             </>
           )}
         </div>
-        <nav aria-label={t.mainNavigation} className={`mt-5 flex-1 overflow-y-auto ${sidebarMinimized ? "space-y-1.5" : "space-y-1"}`}>
+        <div className="mt-3">
+          <WorkspaceSwitcher
+            variant="sidebar"
+            minimized={sidebarMinimized}
+            onOpenCreate={() => setCreateWorkspaceOpen(true)}
+            onOpenManage={() => setManageWorkspacesOpen(true)}
+          />
+        </div>
+        <nav aria-label={t.mainNavigation} className={`mt-4 flex-1 overflow-y-auto ${sidebarMinimized ? "space-y-1.5" : "space-y-1"}`}>
           {navItems.map(({ to, exact, icon, key }) => renderDesktopNavItem(to, exact, icon, t[key]))}
           {isAdmin && renderDesktopNavItem("/admin", false, Shield, t.admin)}
         </nav>
@@ -299,6 +336,8 @@ export function WorkspaceShell({ children, user }: { children: React.ReactNode; 
         <Topbar
           user={resolvedUser}
           onOpenFeedback={desktop ? undefined : () => setFeedbackOpen(true)}
+          onOpenCreateWorkspace={() => setCreateWorkspaceOpen(true)}
+          onOpenManageWorkspaces={() => setManageWorkspacesOpen(true)}
         />
         {!desktop && isDemo && (
           <div role="status" className="mx-3 mt-2 rounded-xl border border-accent/25 bg-accent/10 px-4 py-2 text-xs md:ml-0 md:mr-3">
@@ -363,5 +402,7 @@ export function WorkspaceShell({ children, user }: { children: React.ReactNode; 
       </div>
     </div>
     {!desktop && <FeedbackDialog open={feedbackOpen} onOpenChange={setFeedbackOpen} />}
+    <WorkspaceFormDialog open={createWorkspaceOpen} onOpenChange={setCreateWorkspaceOpen} />
+    <WorkspaceManagerDialog open={manageWorkspacesOpen} onOpenChange={setManageWorkspacesOpen} />
   </WorkspaceUserContext.Provider>
 }

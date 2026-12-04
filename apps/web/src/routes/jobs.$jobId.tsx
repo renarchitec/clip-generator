@@ -13,9 +13,10 @@ import { Button } from "@/components/ui/button"
 import { Field, FieldDescription, FieldTitle } from "@/components/ui/field"
 import { toast } from "sonner"
 import { Skeleton } from "@/components/ui/skeleton"
-import { api, isTranscriptSource, mediaFileUrl, trackUserEvent, type Job, type JobSnapshot, type TranscriptSource, type User } from "@/lib/api"
+import { api, isTranscriptSource, mediaFileUrl, trackUserEvent, workspacesKey, type Job, type JobSnapshot, type TranscriptSource, type User } from "@/lib/api"
 import { DEFAULT_CAPTION_STYLE, detectCaptionPreset, normalizeCaptionStyle } from "@/lib/caption-style"
 import { WorkspaceShell } from "@/components/chrome"
+import { MoveJobWorkspaceMenu } from "@/components/workspace-switcher"
 import { PostGenerateFeedback } from "@/components/feedback"
 import { useT } from "@/lib/i18n"
 import { getCurrentUser } from "@/lib/auth"
@@ -118,6 +119,7 @@ function JobDetail() {
     mutationFn: () => api<JobSnapshot>(`/jobs/${jobId}/retry`, { method: "POST" }),
     onSuccess: (next) => {
       void client.invalidateQueries({ queryKey: ["jobs"] })
+      void client.invalidateQueries({ queryKey: workspacesKey })
       toast.success(t.retryStarted)
       void navigate({ to: "/jobs/$jobId", params: { jobId: next.id } })
     },
@@ -140,6 +142,7 @@ function JobDetail() {
       client.removeQueries({ queryKey })
       void client.invalidateQueries({ queryKey: ["jobs"] })
       void client.invalidateQueries({ queryKey: ["clips", "recent"] })
+      void client.invalidateQueries({ queryKey: workspacesKey })
       toast.success(t.jobDeleted)
       void navigate({ to: "/jobs" })
     },
@@ -192,7 +195,12 @@ function JobDetail() {
         <Link to="/jobs" className="inline-flex min-h-11 items-center gap-2 text-sm text-muted-foreground transition-colors hover:text-foreground">
           <ArrowLeft aria-hidden="true" className="size-4" />{t.back}
         </Link>
-        {snapshot && <LlmStatus jobStatus={snapshot.status} />}
+        {snapshot && (
+          <div className="flex flex-wrap items-center gap-2">
+            <MoveJobWorkspaceMenu jobId={snapshot.id} workspaceId={snapshot.workspaceId} variant="pill" />
+            <LlmStatus jobStatus={snapshot.status} />
+          </div>
+        )}
       </div>
 
       {job.isPending ? (
@@ -544,7 +552,7 @@ function JobDetail() {
                         </Button>}
                       </div>
                       <ClipCardGrid aspectRatio={snapshot.aspectRatio} aria-label={t.readyClips}>
-                        {activeClips.map((clip, index) => <ClipCard key={clip.id} clip={{ ...clip, job: { id: snapshot.id, url: snapshot.url, aspectRatio: snapshot.aspectRatio } }} index={index} meta={`${formatTime(clip.startSec)}–${formatTime(clip.endSec)}`} downloaded={!!clip.downloadedAt} />)}
+                        {activeClips.map((clip, index) => <ClipCard key={clip.id} clip={{ ...clip, job: { id: snapshot.id, url: snapshot.url, aspectRatio: snapshot.aspectRatio, workspaceId: snapshot.workspaceId ?? null } }} index={index} meta={`${formatTime(clip.startSec)}–${formatTime(clip.endSec)}`} downloaded={!!clip.downloadedAt} />)}
                       </ClipCardGrid>
                     </>
                   )}
@@ -567,7 +575,7 @@ function JobDetail() {
                     </div>
                   </div>
                   <ClipCardGrid aspectRatio={snapshot.aspectRatio} aria-label={t.readyClips}>
-                    {activeClips.map((clip, index) => <ClipCard key={clip.id} clip={{ ...clip, job: { id: snapshot.id, url: snapshot.url, aspectRatio: snapshot.aspectRatio } }} index={index} meta={`${formatTime(clip.startSec)}–${formatTime(clip.endSec)}`} downloaded={!!clip.downloadedAt} />)}
+                    {activeClips.map((clip, index) => <ClipCard key={clip.id} clip={{ ...clip, job: { id: snapshot.id, url: snapshot.url, aspectRatio: snapshot.aspectRatio, workspaceId: snapshot.workspaceId ?? null } }} index={index} meta={`${formatTime(clip.startSec)}–${formatTime(clip.endSec)}`} downloaded={!!clip.downloadedAt} />)}
                   </ClipCardGrid>
                 </>
               ) : (
