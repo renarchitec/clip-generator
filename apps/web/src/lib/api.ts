@@ -1,8 +1,11 @@
 import {
+  CLIP_BULK_MAX,
   CLIP_IMPORT_CHUNK_BYTES, CLIP_IMPORT_MAX_BYTES,
+  type BulkDeleteClipsResponse, type BulkMoveClipsWorkspaceResponse,
   type ClipImportChunkResponse, type ClipImportInitResponse, type ClipImportResponse, type ClipRemoteLink,
   type WorkspaceColor, type WorkspaceIcon, type WorkspacePreset, type WorkspaceResponse,
 } from "@clipper/shared"
+export { CLIP_BULK_MAX, type BulkDeleteClipsResponse, type BulkMoveClipsWorkspaceResponse }
 import { apiUrl, cachedPublishApiBase, isDesktopBuild, normalizePublishApiBase, publishApiUrl, publishAuthHeaders, publishSetupMessage } from "@/lib/desktop"
 import {
   MEDIA_UPLOAD_MAX_BYTES,
@@ -155,8 +158,12 @@ export interface BulkRefreshMetricsResponse {
   skipped: number
   nextAllowedAt: string | null
 }
-export type Clip = Partial<ClipRemoteLink> & { id: string; title: string; startSec: number; endSec: number; downloadedAt: string | null; deletedAt: string | null; caption?: string | null; hashtags?: string[]; platformCaptions?: PlatformCaptions | null; viralScore?: number | null; hookText?: string | null; hookBanner?: boolean; hookMotion?: import("./hook-motion").HookMotionPair; publications?: ClipPublicationSummary[] }
-export type RecentClip = Partial<ClipRemoteLink> & { id: string; title: string; startSec: number; endSec: number; createdAt: string; caption?: string | null; hashtags?: string[]; platformCaptions?: PlatformCaptions | null; viralScore?: number | null; hookText?: string | null; hookBanner?: boolean; hookMotion?: import("./hook-motion").HookMotionPair; publications?: ClipPublicationSummary[]; job: { id: string; url: string; aspectRatio: AspectRatio; workspaceId?: string | null } }
+export type Clip = Partial<ClipRemoteLink> & { id: string; workspaceId?: string | null; title: string; startSec: number; endSec: number; downloadedAt: string | null; deletedAt: string | null; caption?: string | null; hashtags?: string[]; platformCaptions?: PlatformCaptions | null; viralScore?: number | null; hookText?: string | null; hookBanner?: boolean; hookMotion?: import("./hook-motion").HookMotionPair; publications?: ClipPublicationSummary[] }
+export type RecentClip = Partial<ClipRemoteLink> & { id: string; workspaceId?: string | null; title: string; startSec: number; endSec: number; createdAt: string; caption?: string | null; hashtags?: string[]; platformCaptions?: PlatformCaptions | null; viralScore?: number | null; hookText?: string | null; hookBanner?: boolean; hookMotion?: import("./hook-motion").HookMotionPair; publications?: ClipPublicationSummary[]; job: { id: string; url: string; aspectRatio: AspectRatio; workspaceId?: string | null } }
+
+export function resolveClipWorkspaceId(clip: { workspaceId?: string | null; job?: { workspaceId?: string | null } }): string | null {
+  return clip.workspaceId !== undefined ? clip.workspaceId : (clip.job?.workspaceId ?? null)
+}
 export interface PaginatedClipsResponse {
   items: RecentClip[]
   total: number
@@ -545,6 +552,18 @@ export const setJobWorkspace = (jobId: string, workspaceId: string | null) =>
   api<JobSnapshot>(`/jobs/${encodeURIComponent(jobId)}/workspace`, {
     method: "PATCH",
     body: JSON.stringify({ workspaceId }),
+  })
+
+export const bulkMoveClipsWorkspace = (clipIds: string[], workspaceId: string | null) =>
+  api<BulkMoveClipsWorkspaceResponse>("/clips/bulk-workspace", {
+    method: "PATCH",
+    body: JSON.stringify({ clipIds, workspaceId }),
+  })
+
+export const bulkDeleteClips = (clipIds: string[]) =>
+  api<BulkDeleteClipsResponse>("/clips/bulk-delete", {
+    method: "POST",
+    body: JSON.stringify({ clipIds }),
   })
 export const deleteMedia = (id:string) => api<void>(`/media/${encodeURIComponent(id)}`, {method:"DELETE"})
 export const mediaFileUrl = (id:string) => apiUrl(`/media/${encodeURIComponent(id)}/file`)
