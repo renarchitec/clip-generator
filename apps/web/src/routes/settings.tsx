@@ -1,4 +1,5 @@
 import { DesktopSettings } from "@/components/desktop-settings"
+import { ImageGenSettings } from "@/components/image-gen-settings"
 import { useRuntime } from "@/lib/use-runtime"
 import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router"
 import { useEffect, useRef, useState } from "react"
@@ -58,6 +59,7 @@ function SettingsPage() {
 
   const sections: Array<{ id: string; label: string }> = [
     isDesktop ? { id: "desktop", label: t.desktop.aiHeading } : null,
+    !isDesktop ? { id: "image-gen", label: t.imageGenSettings.heading } : null,
     !isDesktop && publishEnabled ? { id: "developer-apps", label: t.developerApps.heading } : null,
     publishEnabled ? { id: "accounts", label: t.connectedAccounts } : null,
     { id: "workspaces", label: t.workspaces.title },
@@ -90,6 +92,7 @@ function SettingsPage() {
         </nav>
         <div className="min-w-0 space-y-10">
           {isDesktop && <div id="desktop" className="scroll-mt-24"><DesktopSettings /></div>}
+          {!isDesktop && <div id="image-gen" className="scroll-mt-24"><ImageGenSettings /></div>}
           {!isDesktop && user.role !== "demo" && <div id="ytdlp-cookies" className="scroll-mt-24 rounded-xl border border-border bg-card p-4 sm:p-5"><YtdlpCookies /></div>}
           {!isDesktop && publishEnabled && <div id="developer-apps" className="scroll-mt-24"><DeveloperApps /></div>}
           {publishEnabled && <div id="accounts" className="scroll-mt-24"><SocialAccounts /></div>}

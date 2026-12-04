@@ -271,7 +271,7 @@ Semua endpoint berawalan `/api`. Sesi diautentikasi lewat cookie `clipper_sessio
 | `/api/media/import-image` | POST | Mengimpor gambar HTTP(S) publik ke pustaka media | Sesi |
 | `/api/media/capture-frame` | POST | Mengambil frame sumber URL/unggahan/klip dan menyimpannya sebagai media gambar | Sesi |
 | `/api/media/generate-image` | POST | Membuat gambar dengan model AI yang dipilih pengguna atau model bawaan provider dan menyimpannya di pustaka gambar. Web dan Desktop menerima `imageModel` opsional untuk satu permintaan | Sesi |
-| `/api/media/image-settings` | GET / PATCH | Membaca dan menyimpan pilihan model gambar AI untuk akun Web (`imageGenModel`). Nilai kosong mengembalikan pengaturan ke model bawaan. Desktop menyimpan pilihan yang sama di pengaturan perangkat | Sesi |
+| `/api/media/image-settings` | GET / PATCH | Membaca dan menyimpan pilihan model gambar AI untuk akun Web (`imageGenModel`). Nilai kosong mengembalikan pengaturan ke model bawaan. Di `/settings`, Web menampilkan bagian Model gambar AI mandiri dan Desktop menampilkan kartu yang setara di dalam pengaturan perangkat (input teks bebas maks 120 karakter, preset cepat `cx/gpt-image-1.5` dan `gpt-image-1`, serta tombol kembalikan ke bawaan tanpa kartu ganda) | Sesi |
 | `/api/media/find-moment` | POST | Menemukan rentang momen pada sumber URL/unggahan/klip | Sesi |
 | `/api/templates` | GET / POST | Daftar atau buat template workspace | Sesi |
 | `/api/templates/:id` | PATCH / DELETE | Ubah atau hapus template workspace | Sesi |
