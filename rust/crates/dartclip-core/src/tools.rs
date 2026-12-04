@@ -107,6 +107,38 @@ pub async fn ensure_tool_installed(data_dir: impl AsRef<Path>, tool: &str) -> Re
     Ok(p)
 }
 
+#[cfg(target_os = "macos")]
+const SYSTEM_CA_BUNDLES: &[&str] = &["/etc/ssl/cert.pem"];
+
+#[cfg(all(unix, not(target_os = "macos")))]
+const SYSTEM_CA_BUNDLES: &[&str] = &[
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+];
+
+#[cfg(unix)]
+fn apply_system_ca_bundle(
+    cmd: &mut Command,
+    process_env: impl Fn(&'static str) -> Option<std::ffi::OsString>,
+    bundles: &[&str],
+) {
+    for key in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
+        if process_env(key).is_some_and(|value| !value.is_empty())
+            || cmd
+                .as_std()
+                .get_envs()
+                .any(|(name, value)| name == key && value.is_some_and(|value| !value.is_empty()))
+        {
+            return;
+        }
+    }
+    if let Some(bundle) = bundles.iter().find(|path| Path::new(path).is_file()) {
+        cmd.env("SSL_CERT_FILE", bundle);
+    }
+}
+
 pub(crate) async fn run(
     cmd: &mut Command,
     timeout: Duration,
@@ -119,6 +151,7 @@ pub(crate) async fn run(
     {
         use std::os::unix::process::CommandExt as _;
         cmd.as_std_mut().process_group(0);
+        apply_system_ca_bundle(cmd, env::var_os, SYSTEM_CA_BUNDLES);
     }
     cmd.kill_on_drop(true);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -434,6 +467,51 @@ pub(crate) async fn probe_media_cancel(
 mod tests {
     use super::allow_http_chunk;
     use serde_json::json;
+
+    #[cfg(unix)]
+    use super::{apply_system_ca_bundle, Command};
+    #[cfg(unix)]
+    use std::ffi::{OsStr, OsString};
+
+    #[cfg(unix)]
+    const TEST_BUNDLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+
+    #[cfg(unix)]
+    #[test]
+    fn sets_system_ca_bundle_when_unset_or_empty() {
+        for value in [None, Some(OsString::new())] {
+            let mut cmd = Command::new("ffmpeg");
+            if let Some(value) = &value {
+                cmd.env("SSL_CERT_FILE", value).env("SSL_CERT_DIR", value);
+            }
+            apply_system_ca_bundle(&mut cmd, |_| value.clone(), &[TEST_BUNDLE]);
+            assert!(cmd.as_std().get_envs().any(|(name, value)| {
+                name == "SSL_CERT_FILE" && value == Some(OsStr::new(TEST_BUNDLE))
+            }));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_custom_ca_configuration() {
+        let custom = OsStr::new("/custom-ca");
+        for key in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
+            let mut cmd = Command::new("ffmpeg");
+            apply_system_ca_bundle(
+                &mut cmd,
+                |name| (name == key).then(|| custom.into()),
+                &[TEST_BUNDLE],
+            );
+            assert_eq!(cmd.as_std().get_envs().next(), None);
+
+            cmd.env(key, custom);
+            apply_system_ca_bundle(&mut cmd, |_| None, &[TEST_BUNDLE]);
+            assert!(cmd
+                .as_std()
+                .get_envs()
+                .eq([(OsStr::new(key), Some(custom))]));
+        }
+    }
 
     #[test]
     fn http_chunk_only_for_progressive_http() {
