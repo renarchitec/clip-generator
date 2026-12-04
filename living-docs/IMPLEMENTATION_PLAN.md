@@ -154,7 +154,8 @@ Rute desktop yang setara dengan pemakaian UI bersama:
 
 | Area | Rute lokal |
 | --- | --- |
-| Media | `GET/POST /api/media`, `GET /api/media/:id/file` (Range), `DELETE /api/media/:id`, serta `import-image`, `capture-frame`, `generate-image`, `find-moment`; `search-images` parsial (hanya Wikimedia) |
+| Media | `GET/POST /api/media`, `GET /api/media/:id/file` (Range), `DELETE /api/media/:id`, serta `import-image`, `capture-frame`, `generate-image`, `find-moment`, dan `search-images` untuk Wikimedia lokal |
+| Pengaturan Desktop | `GET/PATCH /api/system/desktop-settings` mencakup `imageGenModel` opsional (string atau `null` saat dibaca) |
 | Template | `GET/POST /api/templates`, `PATCH/DELETE /api/templates/:id`; referensi aset yang hilang dipangkas dan path dari klien dibuang |
 | Workspace | `GET/POST /api/workspaces`, `PATCH/DELETE /api/workspaces/:id` pada SQLite pengguna lokal |
 | Job | create/list/detail/SSE/cancel/retry/delete, `PATCH /api/jobs/:id`, `PATCH /api/jobs/:id/workspace`, dan `GET /api/jobs/source-info` |
@@ -163,7 +164,13 @@ Rute desktop yang setara dengan pemakaian UI bersama:
 | Sosial | `GET /api/social/providers` dan `GET /api/social/accounts` membalas `[]`. Connect, callback, dan kredensial developer tidak ada di API lokal |
 | Publish | Desktop mengimpor klip bila perlu, lalu memanggil endpoint cover, publish, dan publikasi di API web |
 
-Media desktop disimpan relatif terhadap clips root dan tidak pernah menerima `filePath` dari klien. Upload menerima video MP4/MOV/WebM sampai 100 MiB/60 menit atau gambar PNG/JPEG/WebP sampai 15 MiB, maksimal 50 aset; salinan file besar dilakukan tanpa menahan mutex SQLite dan limit diperiksa ulang sebelum insert. Capture frame, generate image, find moment, preview, dan render memakai metode pipeline `dartclip-core` yang sama dengan worker, sementara output sementara generate/capture dijaga `TempDir` agar ikut dibersihkan saat request dibatalkan. Pencarian gambar desktop baru mendukung Wikimedia, bukan provider web lengkap pada cloud; generate image memakai provider LLM yang sudah tersedia di Desktop Settings, sehingga tidak ada kredensial search tambahan.
+Media desktop disimpan relatif terhadap clips root dan tidak pernah menerima `filePath` dari klien. Upload menerima video MP4/MOV/WebM sampai 100 MiB/60 menit atau gambar PNG/JPEG/WebP sampai 15 MiB, maksimal 50 aset. Salinan file besar dilakukan tanpa menahan mutex SQLite dan limit diperiksa ulang sebelum insert. Capture frame, generate image, find moment, preview, dan render memakai pipeline `dartclip-core` yang sama dengan worker. `TempDir` membersihkan output sementara generate dan capture saat request dibatalkan.
+
+`searchWebImages()` di webview Desktop mengirim pencarian `auto` atau `web` ke `publishApiBaseUrl` dengan token sesi publish jika tersedia. API Web dapat memakai SearXNG dan Serper. Pencarian yang gagal atau kosong beralih ke `/api/media/search-images` lokal, yang juga langsung dipakai untuk sumber `wikimedia`. Pencarian Wikimedia menyaring MIME JPEG/PNG/WebP dan memberi peringkat menurut ukuran dan orientasi. `import-image` memakai API lokal dengan User-Agent khusus Wikimedia dan memvalidasi host serta IP pada tiap hop sebelum mengikuti hingga empat redirect.
+
+Model gambar Web disimpan sebagai `users.imageGenModel` (nullable) dan diakses melalui `GET/PATCH /api/media/image-settings`. Respons berisi `{ imageGenModel: string | null }`. PATCH menerima `{ imageGenModel: string }`, memangkas spasi, membatasi 120 karakter, dan menyimpan `null` untuk string kosong. Helper Web ialah `getImageGenSettings()` dan `updateImageGenSettings(patch)`. Desktop menyimpan preferensi ini di `desktop-settings.json` dan memakai `getDesktopSettings()` serta `saveDesktopSettings(patch)` dengan field yang sama. Jika field dihilangkan dari patch Desktop, nilai sebelumnya dipertahankan. UI `/settings` berbagi komponen input `ImageGenModelFields` (`apps/web/src/components/image-gen-settings.tsx`) dengan input teks bebas monospace maks 120 karakter, preset cepat `cx/gpt-image-1.5` dan `gpt-image-1`, serta aksi reset ke bawaan: Web merender bagian mandiri `#image-gen` saat `!isDesktop`, sedangkan Desktop menyertakannya di dalam form `DesktopSettings` tanpa duplikasi kartu.
+
+`POST /api/media/generate-image` menerima `imageModel` opsional. Web mengirim model dari permintaan atau preferensi pengguna sebagai `imageModel` pada job BullMQ `generate-image`. Desktop memakai endpoint gambar langsung dari provider pertama yang memiliki alamat dan kunci API dalam urutan 9Router (`cx/gpt-image-1.5`), OpenAI (`gpt-image-1`), lalu Gemini (`gemini-2.5-flash-image`). ID dalam kurung adalah model bawaan jika preferensi kosong. Pipeline Rust mencoba model permintaan, model konfigurasi, dan daftar fallback tanpa mengulang ID. Pipeline beralih model pada respons HTTP 400/401/403/404/429/5xx. Jika respons HTTP 400 menandakan penolakan kebijakan konten, pipeline langsung menghentikan permintaan. Setelah daftar habis, pipeline mencoba hingga tiga model gambar tambahan dari `/models` di endpoint yang sama. Web mencatat pesan galat worker di log Nest dan mengembalikan 503 ke klien bila job gagal.
 
 Token pembatalan job lokal diberi namespace `(jobId, runSeq)`. PATCH menaikkan `runSeq`, membatalkan token run lama, dan mengabaikan progress terlambat melalui kondisi SQL `WHERE run_seq=?`. Stop setelah sedikitnya satu klip selesai menutup job sebagai `done` dan mempertahankan klip tersebut; tanpa klip status menjadi `cancelled`. Retry hanya menerima job `failed`/`cancelled`, melakukan resolusi ulang watermark/outro dari ID, dan membuat ID baru tanpa menyentuh run aktif.
 
@@ -433,6 +440,9 @@ Akses jaringan publik dilindungi menggunakan **Cloudflare Tunnel** yang mengarah
 | `LLM_API_KEY` | Worker, bot Telegram | Kunci API untuk otentikasi LLM |
 | `LLM_MODEL` | Worker, bot Telegram | Nama model LLM untuk pemilihan momen dan refinement batas; bot memakai model yang sama untuk agen chat (default bot `clipper-llm`, harus mendukung tool calling) |
 | `LLM_VISION_MODEL` | Worker Rust | Model deskripsi B-roll multimodal; default `clipper-vision` |
+| `IMAGE_GEN_MODEL` | Worker Rust | Model gambar bawaan. Default `cx/gpt-image-1.5` |
+| `IMAGE_GEN_FALLBACK_MODELS` | Worker Rust | Daftar ID model gambar dipisahkan koma. Default `cx/gpt-image-1.5,gpt-image-1` atau `gemini-2.5-flash-image` untuk endpoint Gemini langsung |
+| `IMAGE_GEN_BASE_URL`, `IMAGE_GEN_API_KEY` | Worker Rust | Endpoint dan kunci pembuatan gambar. Default mengikuti `LLM_BASE_URL` dan `LLM_API_KEY` |
 | `STT_BASE_URL`, `STT_API_KEY`, `STT_MODEL` | Worker Rust | Layanan transkripsi; endpoint/kunci mengikuti LLM jika kosong, model default `groq/whisper-large-v3-turbo` |
 | `LLM_REFINE` | Worker | Pass-2 refinement batas momen oleh LLM; default aktif, matikan dengan `0`/`false`/`no`/`off` |
 | `MIN_FREE_GB` | Worker | Ambang batas ruang disk minimum (default `5.0`) |

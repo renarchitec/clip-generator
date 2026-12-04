@@ -5,7 +5,7 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     env,
     sync::{Arc, LazyLock, Mutex},
     time::Duration,
@@ -22,6 +22,7 @@ pub struct BrollCatalogItem {
 }
 
 const DEFAULT_IMAGE_SEGMENT_SEC: f64 = 5.0;
+pub const DEFAULT_IMAGE_GEN_MODEL: &str = "cx/gpt-image-1.5";
 
 fn usable_broll(item: &BrollCatalogItem) -> bool {
     !item.id.is_empty()
@@ -303,7 +304,7 @@ impl Default for LlmConfig {
             vision_model: "clipper-vision".into(),
             image_base_url: String::new(),
             image_api_key: String::new(),
-            image_model: "ag/gemini-4-hydrogen-low".into(),
+            image_model: DEFAULT_IMAGE_GEN_MODEL.into(),
             fallback: None,
             timeout: Duration::from_secs(180),
             refine: true,
@@ -325,7 +326,7 @@ impl LlmConfig {
         let image_api_key =
             env_nonempty("IMAGE_GEN_API_KEY").unwrap_or_else(|| primary.api_key.clone());
         let image_model =
-            env_nonempty("IMAGE_GEN_MODEL").unwrap_or_else(|| "ag/gemini-4-hydrogen-low".into());
+            env_nonempty("IMAGE_GEN_MODEL").unwrap_or_else(|| DEFAULT_IMAGE_GEN_MODEL.into());
         Self {
             primary,
             vision_model: env_nonempty("LLM_VISION_MODEL")
@@ -496,6 +497,7 @@ impl LlmClient {
         &self,
         prompt: &str,
         aspect_ratio: Option<&str>,
+        image_model: Option<&str>,
     ) -> Result<(Vec<u8>, String)> {
         let clean_prompt = cut(&normalize(prompt), 1000);
         if clean_prompt.chars().count() < 2 {
@@ -503,97 +505,105 @@ impl LlmClient {
         }
         let base = self.config.image_base_url.trim().trim_end_matches('/');
         let key = self.config.image_api_key.trim();
-        let model = self.config.image_model.trim();
-        if base.is_empty() || key.is_empty() || model.is_empty() {
+        if base.is_empty() || key.is_empty() {
             bail!("Layanan pembuat gambar AI belum dikonfigurasi (IMAGE_GEN_BASE_URL / LLM_BASE_URL).");
         }
-        let endpoint = if base.ends_with("/images/generations") {
-            base.to_owned()
-        } else if base.ends_with("/chat/completions") {
-            format!(
-                "{}/images/generations",
-                base.trim_end_matches("/chat/completions")
-            )
-        } else {
-            format!("{base}/images/generations")
-        };
+        let base = base
+            .strip_suffix("/images/generations")
+            .or_else(|| base.strip_suffix("/chat/completions"))
+            .unwrap_or(base);
+        let endpoint = format!("{base}/images/generations");
+        let gemini = reqwest::Url::parse(base)
+            .is_ok_and(|url| url.host_str() == Some("generativelanguage.googleapis.com"));
         let framing = match aspect_ratio.unwrap_or("1:1") {
             "16:9" => "Wide horizontal 16:9 composition, crisp visual detail, no watermarks.",
             "4:3" => "Horizontal 4:3 composition, crisp visual detail, no watermarks.",
             _ => "Balanced 1:1 composition, crisp visual detail, no watermarks.",
         };
         let full_prompt = format!("{clean_prompt}. {framing}");
-        let mut current = model.to_owned();
+        let fallback = env::var("IMAGE_GEN_FALLBACK_MODELS").unwrap_or_else(|_| {
+            if gemini {
+                "gemini-2.5-flash-image".into()
+            } else {
+                format!("{DEFAULT_IMAGE_GEN_MODEL},gpt-image-1")
+            }
+        });
+        let mut candidates: VecDeque<String> = image_model
+            .into_iter()
+            .chain(std::iter::once(self.config.image_model.as_str()))
+            .chain(fallback.split(','))
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let mut attempted = HashSet::new();
+        let mut last_status = None;
+        let mut discovered = false;
         let body = loop {
+            let Some(model) = candidates.pop_front() else {
+                if discovered {
+                    if let Some(status) = last_status {
+                        bail!(
+                            "Image generation failed after trying {} model(s) (last HTTP {status})",
+                            attempted.len()
+                        );
+                    }
+                    bail!("No image generation model is available");
+                }
+                discovered = true;
+                candidates.extend(self.discover_image_models(base, key, &attempted).await);
+                continue;
+            };
+            if !attempted.insert(model.clone()) {
+                continue;
+            }
+            let mut payload = json!({ "model": model, "prompt": full_prompt, "n": 1 });
+            if gemini {
+                payload["response_format"] = json!("b64_json");
+            }
             let response = self
                 .http
                 .post(&endpoint)
                 .bearer_auth(key)
                 .header(reqwest::header::ACCEPT, "application/json")
-                .json(&json!({
-                    "model": current,
-                    "prompt": full_prompt,
-                    "n": 1
-                }))
+                .json(&payload)
                 .send()
                 .await
-                .map_err(|e| anyhow!("{}", e.without_url()))?;
+                .map_err(|e| anyhow!("Image generation request failed: {}", e.without_url()))?;
             let status = response.status();
-            let body = response
-                .text()
-                .await
-                .map_err(|e| anyhow!("{}", e.without_url()))?;
             if status.is_success() {
-                break body;
+                break response.text().await.map_err(|e| {
+                    anyhow!(
+                        "Could not read image generation response: {}",
+                        e.without_url()
+                    )
+                })?;
             }
-            if current == model && (status.as_u16() == 429 || status.is_server_error()) {
-                let configured = std::env::var("IMAGE_GEN_FALLBACK_MODELS")
-                    .unwrap_or_else(|_| "cx/gpt-image-1.5".to_owned());
-                let mut alternatives: Vec<String> = configured
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                if alternatives.is_empty() {
-                    let url = format!(
-                        "{}/models",
-                        endpoint.trim_end_matches("/images/generations")
-                    );
-                    if let Ok(res) = self.http.get(url).bearer_auth(key).send().await {
-                        if let Ok(list) = res.json::<Value>().await {
-                            for entry in list["data"].as_array().into_iter().flatten() {
-                                if let Some(id) = entry["id"].as_str() {
-                                    let name = id.to_ascii_lowercase();
-                                    if [
-                                        "gpt-image",
-                                        "imagen-",
-                                        "flux",
-                                        "gemini-4-hydrogen",
-                                        "image-generation",
-                                        "flash-image",
-                                        "pro-image",
-                                    ]
-                                    .iter()
-                                    .any(|tag| name.contains(tag))
-                                    {
-                                        alternatives.push(id.to_owned());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(next) = alternatives.into_iter().find(|id| id != model) {
-                    eprintln!("Image model unavailable ({status}); trying {next}");
-                    current = next;
-                    continue;
+            if status == reqwest::StatusCode::BAD_REQUEST {
+                let error_body = response
+                    .text()
+                    .await
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if [
+                    "content_policy",
+                    "content policy",
+                    "moderation_blocked",
+                    "safety",
+                    "policy_violation",
+                    "policy violation",
+                ]
+                .iter()
+                .any(|marker| error_body.contains(marker))
+                {
+                    bail!("Image generation rejected by the provider's content policy (HTTP {status})");
                 }
             }
+            if !matches!(status.as_u16(), 400 | 401 | 403 | 404 | 429) && !status.is_server_error()
             {
-                let preview = cut(body.trim(), 200);
-                bail!("Image generation HTTP {status}: {preview}");
+                bail!("Image generation failed (HTTP {status})");
             }
+            last_status = Some(status);
         };
         let payload: Value = serde_json::from_str(&body)
             .map_err(|e| anyhow!("Respons gambar AI tidak valid: {e}"))?;
@@ -631,6 +641,54 @@ impl LlmClient {
         let mime = detect_image_mime(&bytes).to_owned();
         self.status.record(None);
         Ok((bytes, mime))
+    }
+
+    async fn discover_image_models(
+        &self,
+        base: &str,
+        key: &str,
+        attempted: &HashSet<String>,
+    ) -> Vec<String> {
+        let Ok(response) = self
+            .http
+            .get(format!("{base}/models"))
+            .bearer_auth(key)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+        else {
+            return Vec::new();
+        };
+        let Ok(list) = response.json::<Value>().await else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        list["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry["id"].as_str())
+            .map(str::trim)
+            .filter(|id| {
+                let name = id.to_ascii_lowercase();
+                [
+                    "gpt-image",
+                    "dall-e",
+                    "imagen-",
+                    "flux",
+                    "gemini-4-hydrogen",
+                    "image-generation",
+                    "flash-image",
+                    "pro-image",
+                ]
+                .iter()
+                .any(|tag| name.contains(tag))
+            })
+            .filter(|id| !attempted.contains(*id) && seen.insert(*id))
+            .take(3)
+            .map(str::to_owned)
+            .collect()
     }
 
     pub async fn find_moment_from_transcript(

@@ -18,6 +18,10 @@ const UPLOAD_MAX: usize = 100 * MIB;
 const IMAGE_MAX: usize = 15 * MIB;
 const MEDIA_MAX: i64 = 50;
 const DURATION_MAX: f64 = 3600.0;
+const MAX_IMAGE_REDIRECTS: usize = 4;
+const WIKIMEDIA_USER_AGENT: &str =
+    "DartClip/1.0 (https://clipper.rencraft.site; contact@rencraft.site)";
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
@@ -426,6 +430,11 @@ async fn generate_image(
     let Json(raw) = body.map_err(ApiError::bad)?;
     let prompt = body_text(&raw, "prompt", 2000)?.to_owned();
     let aspect_ratio = valid_aspect(&raw)?;
+    let image_model = match &raw["imageModel"] {
+        Value::Null => None,
+        Value::String(value) => settings::image_gen_model(value)?.map(str::to_owned),
+        _ => return Err(ApiError::bad("imageModel must be a string")),
+    };
     let (_directory, out_path, output) = action_output(&state, "tmp")?;
     async {
         let (pipeline, llm) = state.pipeline().await?;
@@ -437,6 +446,7 @@ async fn generate_image(
                 &GenerateImageRequest {
                     prompt: prompt.clone(),
                     aspect_ratio,
+                    image_model,
                     out_path,
                 },
                 &state.0.stop,
@@ -550,33 +560,30 @@ async fn find_moment(
 fn public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
-            let octets = ip.octets();
-            !(octets[0] == 0
-                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
-                || (octets[0] == 198 && matches!(octets[1], 18 | 19))
-                || ip.is_private()
+            !(matches!(
+                ip.octets(),
+                [0 | 224..=255, ..]
+                    | [100, 64..=127, ..]
+                    | [192, 0, 0 | 2, _]
+                    | [198, 18 | 19, ..]
+                    | [198, 51, 100, _]
+                    | [203, 0, 113, _]
+            ) || ip.is_private()
                 || ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_multicast()
-                || ip.is_unspecified()
-                || ip.is_broadcast())
+                || ip.is_link_local())
         }
         IpAddr::V6(ip) => {
             if let Some(ipv4) = ip.to_ipv4_mapped() {
                 return public_ip(IpAddr::V4(ipv4));
             }
-            let first = ip.segments()[0];
-            !(ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || first & 0xfe00 == 0xfc00
-                || first & 0xffc0 == 0xfe80)
+            matches!(ip.segments()[0], 0x2000..=0x3fff)
+                && !matches!(ip.segments(), [0x2002, ..] | [0x2001, 0 | 0xdb8, ..])
         }
     }
 }
 
-async fn public_url(raw: &str) -> ApiResult<(reqwest::Url, String, std::net::SocketAddr)> {
-    let url = reqwest::Url::parse(raw.trim()).map_err(ApiError::bad)?;
+async fn public_url(raw: &str) -> ApiResult<(reqwest::Url, String, Vec<SocketAddr>)> {
+    let url = reqwest::Url::parse(raw.trim()).map_err(|_| ApiError::bad("Invalid image URL"))?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
         || url.password().is_some()
@@ -585,7 +592,14 @@ async fn public_url(raw: &str) -> ApiResult<(reqwest::Url, String, std::net::Soc
     }
     let host = url
         .host_str()
-        .filter(|host| !host.eq_ignore_ascii_case("localhost"))
+        .map(|host| host.trim_matches(['[', ']']))
+        .filter(|host| {
+            let name = host.trim_end_matches('.');
+            name != "localhost"
+                && ![".localhost", ".local", ".internal"]
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
+        })
         .ok_or_else(|| ApiError::bad("Image URL must have a public host"))?
         .to_owned();
     let port = url.port_or_known_default().unwrap_or(443);
@@ -596,22 +610,57 @@ async fn public_url(raw: &str) -> ApiResult<(reqwest::Url, String, std::net::Soc
     if addresses.is_empty() || addresses.iter().any(|address| !public_ip(address.ip())) {
         return Err(ApiError::bad("Image URL must have a public host"));
     }
-    Ok((url, host, addresses[0]))
+    Ok((url, host, addresses))
 }
 
 async fn download_image(raw: &str, directory: &Path) -> ApiResult<tempfile::NamedTempFile> {
-    let (url, host, address) = public_url(raw).await?;
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve(&host, address)
-        .build()
-        .map_err(anyhow::Error::from)?;
-    let mut response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|_| ApiError::unavailable("Image download failed"))?;
+    let mut current = raw.to_owned();
+    let mut redirects = 0;
+    let mut response = loop {
+        let (url, host, addresses) = public_url(&current).await?;
+        let domain = host.trim_end_matches('.');
+        let user_agent = if ["wikimedia.org", "wikipedia.org"].iter().any(|root| {
+            domain == *root
+                || domain
+                    .strip_suffix(root)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        }) {
+            WIKIMEDIA_USER_AGENT
+        } else {
+            BROWSER_USER_AGENT
+        };
+        // Connect to the address we checked even if DNS changes before the request.
+        let response = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .resolve_to_addrs(&host, &addresses)
+            .build()
+            .map_err(anyhow::Error::from)?
+            .get(url.clone())
+            .header(header::USER_AGENT, user_agent)
+            .header(
+                header::ACCEPT,
+                "image/webp,image/png,image/jpeg,image/*;q=0.8",
+            )
+            .send()
+            .await
+            .map_err(|_| ApiError::unavailable("Image download failed"))?;
+        if !response.status().is_redirection() {
+            break response;
+        }
+        if redirects == MAX_IMAGE_REDIRECTS {
+            return Err(ApiError::bad("Image URL has too many redirects"));
+        }
+        let target = response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|location| location.to_str().ok())
+            .and_then(|location| url.join(location).ok())
+            .ok_or_else(|| ApiError::bad("Invalid image redirect URL"))?;
+        current = target.into();
+        redirects += 1;
+    };
     if !response.status().is_success() {
         return Err(ApiError::bad(format!(
             "Image download returned HTTP {}",
@@ -695,7 +744,7 @@ async fn import_image(
 async fn search_images(body: Result<Json<Value>, JsonRejection>) -> ApiResult<Json<Value>> {
     let Json(raw) = body.map_err(ApiError::bad)?;
     let query = body_text(&raw, "query", 200)?.to_owned();
-    let orientation = raw["orientation"].as_str().unwrap_or("any");
+    let orientation = raw["orientation"].as_str().unwrap_or("landscape");
     if !matches!(orientation, "landscape" | "portrait" | "any") {
         return Err(ApiError::bad(
             "orientation must be landscape, portrait, or any",
@@ -713,24 +762,24 @@ async fn search_images(body: Result<Json<Value>, JsonRejection>) -> ApiResult<Js
         [
             ("action", "query".to_owned()),
             ("generator", "search".to_owned()),
-            ("gsrsearch", format!("file:{query}")),
+            ("gsrsearch", query.clone()),
             ("gsrnamespace", "6".to_owned()),
-            ("gsrlimit", (limit * 2).min(40).to_string()),
+            ("gsrlimit", (limit * 2).min(24).to_string()),
             ("prop", "imageinfo".to_owned()),
-            ("iiprop", "url|size".to_owned()),
+            ("iiprop", "url|size|mime".to_owned()),
             ("iiurlwidth", "640".to_owned()),
             ("format", "json".to_owned()),
             ("formatversion", "2".to_owned()),
-            ("origin", "*".to_owned()),
         ],
     )
     .map_err(anyhow::Error::from)?;
     let payload: Value = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(7))
         .build()
         .map_err(anyhow::Error::from)?
         .get(url)
-        .header(header::USER_AGENT, "DartClip Desktop/1.0")
+        .header(header::USER_AGENT, WIKIMEDIA_USER_AGENT)
+        .header(header::ACCEPT, "application/json")
         .send()
         .await
         .map_err(|_| ApiError::unavailable("Image search is unavailable"))?
@@ -744,41 +793,75 @@ async fn search_images(body: Result<Json<Value>, JsonRejection>) -> ApiResult<Js
         let Some(info) = page["imageinfo"].as_array().and_then(|items| items.first()) else {
             continue;
         };
-        let Some(image_url) = info["url"].as_str() else {
-            continue;
-        };
-        let lower = image_url.to_ascii_lowercase();
-        if lower.ends_with(".svg") || lower.ends_with(".gif") {
+        if !matches!(
+            info["mime"].as_str(),
+            Some("image/jpeg" | "image/png" | "image/webp")
+        ) {
             continue;
         }
         let (width, height) = (
             info["width"].as_u64().unwrap_or_default(),
             info["height"].as_u64().unwrap_or_default(),
         );
-        if (orientation == "landscape" && width <= height)
-            || (orientation == "portrait" && height <= width)
-        {
+        if (width > 0 && width < 280) || (height > 0 && height < 180) {
             continue;
         }
-        results.push(json!({
-            "id": format!("wikimedia-{}", page["pageid"].as_i64().unwrap_or_default()),
-            "title": page["title"].as_str().unwrap_or("Image").trim_start_matches("File:"),
-            "imageUrl": image_url,
-            "thumbnailUrl": info["thumburl"].as_str().unwrap_or(image_url),
-            "sourceUrl": info["descriptionurl"],
-            "sourceDomain": "commons.wikimedia.org",
-            "width": width,
-            "height": height,
-            "provider": "wikimedia",
-        }));
-        if results.len() >= limit {
-            break;
+        let original = info["url"].as_str();
+        let thumbnail = info["thumburl"].as_str();
+        let oversized = info["size"]
+            .as_u64()
+            .is_some_and(|size| size > (12 * MIB) as u64);
+        let Some(image_url) = (if oversized {
+            thumbnail.or(original)
+        } else {
+            original.or(thumbnail)
+        }) else {
+            continue;
+        };
+        let mut score = 0;
+        if width > 0 && height > 0 {
+            let ratio = width as f64 / height as f64;
+            score += if width < 320 || height < 200 {
+                -25
+            } else if width >= 800 {
+                8
+            } else {
+                0
+            };
+            score += match orientation {
+                "landscape" if (1.15..=2.4).contains(&ratio) => 18,
+                "landscape" if ratio < 0.85 => -10,
+                "portrait" if ratio <= 0.9 => 18,
+                "portrait" if ratio > 1.3 => -10,
+                _ => 0,
+            };
         }
+        results.push((
+            score,
+            page["index"].as_u64().unwrap_or(u64::MAX),
+            json!({
+                "id": format!("wikimedia-{}", page["pageid"].as_i64().unwrap_or_default()),
+                "title": page["title"].as_str().unwrap_or("Image").trim_start_matches("File:"),
+                "imageUrl": image_url,
+                "thumbnailUrl": thumbnail.unwrap_or(image_url),
+                "sourceUrl": info["descriptionurl"],
+                "sourceDomain": "commons.wikimedia.org",
+                "width": width,
+                "height": height,
+                "provider": "wikimedia",
+            }),
+        ));
     }
+    results.sort_by_key(|(score, index, _)| (std::cmp::Reverse(*score), *index));
+    let results: Vec<_> = results
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, item)| item)
+        .collect();
     Ok(Json(json!({
         "query": query,
         "provider": "wikimedia",
-        "providersUsed": ["wikimedia"],
+        "providersUsed": if results.is_empty() { Vec::new() } else { vec!["wikimedia"] },
         "results": results,
     })))
 }

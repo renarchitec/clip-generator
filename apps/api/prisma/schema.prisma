@@ -49,6 +49,7 @@ model User {
   watermarkDefault Json?
   /// Outro default: { outroId } | null
   outroDefault     Json?
+  imageGenModel    String?
 
   sessions       Session[]
   apiTokens      ApiToken[]

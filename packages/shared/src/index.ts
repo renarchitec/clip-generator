@@ -493,9 +493,20 @@ export interface SplitScreenClipSource {
   durationSec?: number | null;
 }
 
+export const IMAGE_GEN_MODEL_MAX_LENGTH = 120;
+
+export interface ImageGenSettings {
+  imageGenModel: string | null;
+}
+
+export interface ImageGenSettingsPatch {
+  imageGenModel: string;
+}
+
 export interface GenerateImageJobData {
   prompt: string;
   aspectRatio?: '1:1' | '16:9' | '4:3';
+  imageModel?: string;
   outPath: string;
 }
 

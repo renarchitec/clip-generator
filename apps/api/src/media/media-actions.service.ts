@@ -1,12 +1,12 @@
 import { InjectQueue } from '@nestjs/bullmq';
 import { YtdlpCookiesService } from '../ytdlp-cookies/ytdlp-cookies.service';
 import {
-  BadRequestException, Inject, Injectable, NotFoundException, OnApplicationShutdown, ServiceUnavailableException,
+  BadRequestException, Inject, Injectable, Logger, NotFoundException, OnApplicationShutdown, ServiceUnavailableException,
   Optional,
 } from '@nestjs/common';
 import type {
   CaptureFrameJobData, CaptureFrameJobResult, FindMomentJobData, FindMomentJobResult, GenerateImageJobData,
-  GenerateImageJobResult, MediaAssetResponse,
+  GenerateImageJobResult, ImageGenSettings, ImageGenSettingsPatch, MediaAssetResponse,
 } from '@clipper/shared';
 import { MEDIA_IMAGE_MAX_BYTES } from '@clipper/shared';
 import type { Job, Queue, QueueEvents } from 'bullmq';
@@ -14,6 +14,7 @@ import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import * as path from 'node:path';
 import { AppConfig } from '../config/app-config.service';
+import { PrismaService } from '../prisma/prisma.service';
 import { CAPTION_QUEUE_NAME } from '../queue/queue.constants';
 import type { CaptureMediaFrameDto, FindMediaMomentDto, GenerateMediaImageDto } from './media.dto';
 import { captureLocalFrame, ensureMediaDirectory, isImageMime, resolveExistingMediaFile } from './media-helpers';
@@ -31,12 +32,15 @@ const WORKER_WAIT_MS = 120_000;
 
 @Injectable()
 export class MediaActionsService implements OnApplicationShutdown {
+  private readonly logger = new Logger(MediaActionsService.name);
+
   constructor(
     private readonly media: MediaService,
     private readonly resolver: MediaResolverService,
     private readonly config: AppConfig,
     @InjectQueue(CAPTION_QUEUE_NAME) private readonly queue: Queue<MediaJobs[keyof MediaJobs]>,
     @Inject(MEDIA_QUEUE_EVENTS) private readonly events: QueueEvents,
+    private readonly prisma: PrismaService,
     @Optional() private readonly ytdlpCookies?: YtdlpCookiesService,
   ) {}
 
@@ -68,8 +72,25 @@ export class MediaActionsService implements OnApplicationShutdown {
   }
 
   async generateImage(dto: GenerateMediaImageDto, userId: string): Promise<MediaAssetResponse> {
-    return this.createImage(userId, dto.prompt, 'png', true, (outPath) =>
-      this.runJob(userId, 'generate-image', { prompt: dto.prompt, aspectRatio: dto.aspectRatio ?? undefined, outPath }));
+    return this.createImage(userId, dto.prompt, 'png', true, async (outPath) => {
+      const imageModel = dto.imageModel?.trim() || (await this.getImageGenSettings(userId)).imageGenModel;
+      return this.runJob(userId, 'generate-image', {
+        prompt: dto.prompt, aspectRatio: dto.aspectRatio ?? undefined, imageModel: imageModel ?? undefined, outPath,
+      });
+    });
+  }
+
+  async getImageGenSettings(userId: string): Promise<ImageGenSettings> {
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { imageGenModel: true } });
+    return { imageGenModel: user?.imageGenModel ?? null };
+  }
+
+  updateImageGenSettings(dto: ImageGenSettingsPatch, userId: string): Promise<ImageGenSettings> {
+    return this.prisma.user.update({
+      where: { id: userId },
+      data: { imageGenModel: dto.imageGenModel.trim() || null },
+      select: { imageGenModel: true },
+    });
   }
 
   async findMoment(dto: FindMediaMomentDto, userId: string): Promise<FindMomentJobResult> {
@@ -144,11 +165,12 @@ export class MediaActionsService implements OnApplicationShutdown {
     };
     try {
       return await Promise.race([work(), new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(unavailable(name)), WORKER_WAIT_MS);
+        timer = setTimeout(() => reject(new Error(`Worker timed out after ${WORKER_WAIT_MS} ms`)), WORKER_WAIT_MS);
       })]);
-    } catch {
+    } catch (error) {
       stopped = true;
       if (job) void job.remove().catch(() => undefined); // A running job cannot be removed.
+      this.logger.warn(`${name} job ${job?.id ?? 'not queued'} failed: ${error instanceof Error ? error.message : String(error)}`);
       throw unavailable(name);
     } finally {
       clearTimeout(timer);

@@ -7,6 +7,7 @@ import {
   Download,
   FolderOpen,
   Globe,
+  Image,
   KeyRound,
   LoaderCircle,
   Mic,
@@ -19,6 +20,7 @@ import {
 import { useEffect, useState } from "react"
 import { toast } from "sonner"
 import { Alert, AlertDescription } from "@/components/ui/alert"
+import { ImageGenModelFields, getImageGenStatus } from "@/components/image-gen-settings"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field"
@@ -68,6 +70,7 @@ type FormValues = {
   geminiModel: string
   openaiApiKey: string
   openaiModel: string
+  imageGenModel: string
   sttBaseUrl: string
   sttApiKey: string
   sttModel: string
@@ -376,6 +379,7 @@ export function DesktopSettings() {
       geminiModel: "gemini-2.5-flash",
       openaiApiKey: "",
       openaiModel: "gpt-4o-mini",
+      imageGenModel: "",
       sttBaseUrl: defaultSttBaseUrl,
       sttApiKey: "",
       sttModel: defaultSttModel,
@@ -387,6 +391,7 @@ export function DesktopSettings() {
         nineRouterModel: value.nineRouterModel.trim(),
         geminiModel: value.geminiModel.trim(),
         openaiModel: value.openaiModel.trim(),
+        imageGenModel: value.imageGenModel.trim(),
         sttBaseUrl: value.sttBaseUrl.trim(),
         sttModel: value.sttModel.trim(),
         videoEncoder: value.videoEncoder,
@@ -430,6 +435,7 @@ export function DesktopSettings() {
     form.setFieldValue("nineRouterModel", data.nineRouterModel || "")
     form.setFieldValue("geminiModel", data.geminiModel || "gemini-2.5-flash")
     form.setFieldValue("openaiModel", data.openaiModel || "gpt-4o-mini")
+    form.setFieldValue("imageGenModel", data.imageGenModel || "")
     form.setFieldValue("sttBaseUrl", data.sttBaseUrl || defaultSttBaseUrl)
     form.setFieldValue("sttModel", data.sttModel || defaultSttModel)
     form.setFieldValue("sttApiKey", "")
@@ -713,6 +719,39 @@ export function DesktopSettings() {
               </div>
             </div>
           </div>
+
+          <form.Field name="imageGenModel">
+            {(field) => {
+              const status = getImageGenStatus(field.state.value, saved?.imageGenModel, t.imageGenSettings)
+              return (
+                <div className="rounded-xl border border-border bg-card p-4 sm:p-5">
+                  <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Image aria-hidden="true" className="size-4 text-accent" />
+                      <h4 className="text-sm font-semibold">{t.imageGenSettings.heading}</h4>
+                    </div>
+                    <Badge variant={status.variant} className="font-normal">
+                      {status.label}
+                    </Badge>
+                  </div>
+                  <p className="mb-4 text-xs leading-5 text-muted-foreground">{t.imageGenSettings.introDesktop}</p>
+                  <ImageGenModelFields
+                    inputId="desktop-image-gen-model"
+                    value={field.state.value}
+                    disabled={saveMutation.isPending}
+                    hint={t.imageGenSettings.hintDesktop}
+                    showInlineReset
+                    onBlur={field.handleBlur}
+                    onChange={(next) => field.handleChange(next)}
+                    onReset={() => field.handleChange("")}
+                  />
+                  {status.isDirty && (
+                    <p className="mt-3 text-xs text-muted-foreground">{t.imageGenSettings.desktopSaveHint}</p>
+                  )}
+                </div>
+              )
+            }}
+          </form.Field>
 
           <div className="rounded-xl border border-border bg-card p-4 sm:p-5">
             <div className="mb-4">

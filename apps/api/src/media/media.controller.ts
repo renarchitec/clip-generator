@@ -1,10 +1,10 @@
-import { Body, Controller, Delete, Get, HttpCode, Param, Post, Res, UploadedFile, UseInterceptors } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, Param, Patch, Post, Res, UploadedFile, UseInterceptors } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { MediaActionsService } from './media-actions.service';
 import {
-  CaptureMediaFrameDto, FindMediaMomentDto, GenerateMediaImageDto, ImportWebImageDto, SearchWebImagesDto,
+  CaptureMediaFrameDto, FindMediaMomentDto, GenerateMediaImageDto, ImageGenSettingsDto, ImportWebImageDto, SearchWebImagesDto,
 } from './media.dto';
 import type { UploadedMedia } from './media-helpers';
 import { MediaService } from './media.service';
@@ -37,6 +37,16 @@ export class MediaController {
   @Post('generate-image')
   generateImage(@Body() body: GenerateMediaImageDto, @CurrentUser() user: { id: string }) {
     return this.actions.generateImage(body, user.id);
+  }
+
+  @Get('image-settings')
+  getImageGenSettings(@CurrentUser() user: { id: string }) {
+    return this.actions.getImageGenSettings(user.id);
+  }
+
+  @Patch('image-settings')
+  updateImageGenSettings(@Body() body: ImageGenSettingsDto, @CurrentUser() user: { id: string }) {
+    return this.actions.updateImageGenSettings(body, user.id);
   }
 
   @Post('find-moment')

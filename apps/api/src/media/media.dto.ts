@@ -4,12 +4,12 @@ import {
   IsOptional, IsString, IsUrl, Max, MaxLength, Min, ValidateIf, ValidateNested,
 } from 'class-validator';
 import {
-  MEDIA_SOURCE_KINDS, MEDIA_TYPES, MEDIA_UPLOAD_MAX_DURATION_SEC, SPLIT_MATCH_MODES, SPLIT_PANEL_FITS,
+  IMAGE_GEN_MODEL_MAX_LENGTH, MEDIA_SOURCE_KINDS, MEDIA_TYPES, MEDIA_UPLOAD_MAX_DURATION_SEC, SPLIT_MATCH_MODES, SPLIT_PANEL_FITS,
   SPLIT_PANEL_PAN_LIMIT, SPLIT_PANEL_ZOOM_MAX, SPLIT_PANEL_ZOOM_MIN, SPLIT_SCREEN_MAX_CLIPS, SPLIT_SCREEN_RATIOS, SPLIT_THREE_PANEL_MAX_SIDE_PCT, SPLIT_THREE_PANEL_MIN_SIDE_PCT,
   SPLIT_TWO_PANEL_MAX_PCT,
 } from '@clipper/shared';
 import type {
-  GenerateImageJobData, MediaSourceKind, MediaType, SplitMatchMode, SplitPanelFit, SplitScreenRatio,
+  GenerateImageJobData, ImageGenSettingsPatch, MediaSourceKind, MediaType, SplitMatchMode, SplitPanelFit, SplitScreenRatio,
   SplitScreenSegment, WebImageOrientation, WebImageSearchSource,
 } from '@clipper/shared';
 
@@ -76,6 +76,19 @@ export class GenerateMediaImageDto {
   @IsOptional()
   @IsIn(imageAspectRatios)
   aspectRatio?: GenerateImageJobData['aspectRatio'];
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(IMAGE_GEN_MODEL_MAX_LENGTH)
+  imageModel?: string;
+}
+
+export class ImageGenSettingsDto implements ImageGenSettingsPatch {
+  @Transform(trim)
+  @IsString()
+  @MaxLength(IMAGE_GEN_MODEL_MAX_LENGTH)
+  imageGenModel: string;
 }
 
 export class SearchWebImagesDto {

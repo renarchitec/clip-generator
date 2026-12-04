@@ -9,6 +9,7 @@ export type DesktopSettingsView = {
   hasGeminiApiKey: boolean
   geminiApiKeyHint: string | null
   openaiModel: string
+  imageGenModel: string | null
   hasOpenaiApiKey: boolean
   openaiApiKeyHint: string | null
   sttBaseUrl: string
@@ -33,6 +34,7 @@ export type DesktopSettingsPatch = {
   openaiApiKey?: string
   clearOpenaiApiKey?: boolean
   openaiModel?: string
+  imageGenModel?: string
   sttBaseUrl?: string
   sttModel?: string
   sttApiKey?: string
