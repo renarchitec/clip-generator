@@ -836,7 +836,7 @@ function ClipBulkActionBar({
             <AlertDialogDescription>{deleteDescription}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel disabled={isDeleting}>{t.cancel}</AlertDialogCancel>
+            <AlertDialogCancel disabled={isDeleting}>{t.cancelAction}</AlertDialogCancel>
             <AlertDialogAction
               disabled={isDeleting}
               className="bg-destructive text-white hover:bg-destructive/90 dark:bg-red-700 dark:text-white dark:hover:bg-red-800"

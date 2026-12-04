@@ -36,7 +36,6 @@ import {
   bulkMoveClipsWorkspace,
   setJobWorkspace,
   workspacesKey,
-  type BulkMoveClipsWorkspaceResponse,
   type JobSnapshot,
 } from "@/lib/api"
 import { useT } from "@/lib/i18n"
@@ -284,14 +283,12 @@ export function MoveClipWorkspaceMenu({
   variant = "pill",
   surface = "default",
   className,
-  onMoved,
 }: {
   clipId: string
   workspaceId: string | null | undefined
   variant?: "icon" | "pill" | "row"
   surface?: "default" | "dark"
   className?: string
-  onMoved?: (updated: BulkMoveClipsWorkspaceResponse) => void
 }) {
   const t = useT()
   const w = t.workspaces
@@ -308,7 +305,6 @@ export function MoveClipWorkspaceMenu({
         toast.error(w.moveClipError)
         return
       }
-      onMoved?.(updated)
       const target = nextWorkspaceId ? workspacesById.get(nextWorkspaceId) : null
       toast.success(
         target
