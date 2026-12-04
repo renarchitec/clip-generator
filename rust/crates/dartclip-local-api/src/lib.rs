@@ -404,7 +404,7 @@ impl FaceAnalyzer for OnnxFaceAnalyzer {
         end: f64,
         cached: Option<FacecamBox>,
     ) -> anyhow::Result<Option<FacecamBox>> {
-        Ok(dartclip_face::detect_facecam_box(path, start, end, cached))
+        dartclip_face::reframe::try_detect_facecam_box(path, start, end, cached)
     }
     fn detect_cover_face_focus(&self, path: &Path) -> Option<(f32, f32)> {
         dartclip_face::detect_cover_face_focus(path)

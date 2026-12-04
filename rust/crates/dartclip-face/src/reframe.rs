@@ -394,11 +394,13 @@ const FACECAM_FACE_SCALE: f64 = 3.0;
 const VERIFY_SAMPLES: usize = 5;
 const KEYFRAMES: usize = 6;
 const REFINE_SAMPLES: usize = 30;
+const FACE_PATCH_SIDE: usize = 16;
+const FACE_MOTION_FLOOR: f64 = 0.02;
 
 /// Source pixel rectangle `(x, y, width, height)`.
 pub type FacecamBox = (u32, u32, u32, u32);
 
-/// Verify a cached panel before reusing it; otherwise rescan this clip window.
+/// Rescan stale or static cached panels. Keep a static match if no live facecam is found.
 pub fn detect_facecam_box(
     video_path: impl AsRef<Path>,
     start: f64,
@@ -418,13 +420,11 @@ pub fn try_detect_facecam_box(
 ) -> Result<Option<FacecamBox>> {
     let scan = FacecamScan::new(video_path.as_ref(), start, end)?;
     if let Some(cached) = cached_box {
-        match scan.verify(cached)? {
-            CacheStatus::Matches => return Ok(Some(cached)),
-            CacheStatus::Fullscreen => return Ok(None),
-            CacheStatus::Mismatch => {} // stale box: rescan the window
-        }
+        return scan
+            .verify(cached)?
+            .resolve(cached, |live_only| scan.rescan(live_only));
     }
-    scan.rescan()
+    scan.rescan(false)
 }
 
 pub fn facecam_box_matches_window(
@@ -435,14 +435,30 @@ pub fn facecam_box_matches_window(
 ) -> bool {
     matches!(
         FacecamScan::new(video_path.as_ref(), start, end).and_then(|scan| scan.verify(cached_box)),
-        Ok(CacheStatus::Matches)
+        Ok(CacheStatus::Matches | CacheStatus::StaticMatch)
     )
 }
 
 enum CacheStatus {
     Matches,
+    StaticMatch,
     Fullscreen,
     Mismatch,
+}
+
+impl CacheStatus {
+    fn resolve(
+        self,
+        cached: FacecamBox,
+        rescan: impl FnOnce(bool) -> Result<Option<FacecamBox>>,
+    ) -> Result<Option<FacecamBox>> {
+        match self {
+            Self::Matches => Ok(Some(cached)),
+            Self::StaticMatch => Ok(rescan(true)?.or(Some(cached))),
+            Self::Fullscreen => Ok(None),
+            Self::Mismatch => rescan(false),
+        }
+    }
 }
 
 struct FacecamScan<'a> {
@@ -482,6 +498,8 @@ impl<'a> FacecamScan<'a> {
 
     fn verify(&self, cached: FacecamBox) -> Result<CacheStatus> {
         let mut evidence = Evidence::default();
+        let mut frames = Vec::new();
+        let mut faces = Vec::new();
         let region = project_region(
             cached,
             (self.info.width, self.info.height),
@@ -491,29 +509,38 @@ impl<'a> FacecamScan<'a> {
             let rgb = rgb?;
             let full_faces = self.detector.detect(&rgb)?;
             let full = is_fullscreen(&full_faces);
-            let small = match region {
+            let face = match region {
                 Some(region) if !full => self
                     .detector
                     .detect_region(&rgb, region)?
                     .into_iter()
-                    .any(|b| {
+                    .filter(|&b| {
                         fits_cached_panel(b, region, rgb.dimensions())
                             && !full_faces.iter().any(|&upper| is_chest_graphic(upper, b))
-                    }),
-                _ => false,
+                    })
+                    .max_by(|a, b| (a.h * a.score).total_cmp(&(b.h * b.score))),
+                _ => None,
             };
-            evidence.observe(full, small);
+            evidence.observe(full, face.is_some());
+            if let Some(face) = face {
+                frames.push(rgb);
+                faces.push(face);
+            }
         }
         Ok(if majority(evidence.full, evidence.total) {
             CacheStatus::Fullscreen
         } else if evidence.accepts() {
-            CacheStatus::Matches
+            if has_face_motion(representative_face(&faces), frames.iter()) {
+                CacheStatus::Matches
+            } else {
+                CacheStatus::StaticMatch
+            }
         } else {
             CacheStatus::Mismatch
         })
     }
 
-    fn rescan(&self) -> Result<Option<FacecamBox>> {
+    fn rescan(&self, live_only: bool) -> Result<Option<FacecamBox>> {
         let mut keyframes = Vec::new();
         let mut full_hits = 0;
         for rgb in self.sample(KEYFRAMES) {
@@ -549,9 +576,13 @@ impl<'a> FacecamScan<'a> {
                 );
             }
         }
-        let Some(candidate) = stable_candidate(&candidates, keyframes.len()) else {
+        let frames: Vec<_> = keyframes.iter().map(|(rgb, _)| rgb).collect();
+        let Some((candidate, is_live)) = stable_candidate(&candidates, &frames) else {
             return Ok(None);
         };
+        if live_only && !is_live {
+            return Ok(None);
+        }
         let (w, h) = self.info.proxy_dimensions();
         let face_px = (candidate.h * h as f32).max(1.0);
         let rw = w.min(((face_px * 6.0).round() as u32).max(80));
@@ -692,14 +723,67 @@ fn is_chest_graphic(upper: FaceBox, lower: FaceBox) -> bool {
         && (0.5 * upper.h..=3.2 * upper.h).contains(&(lower.cy() - upper.cy()))
 }
 
-fn is_peripheral(face: FaceBox) -> bool {
-    !(0.32..=0.68).contains(&face.cx()) || !(0.30..=0.70).contains(&face.cy())
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum FacecamZone {
+    Center,
+    Side,
+    Corner,
 }
 
-fn stable_candidate(candidates: &[(usize, FaceBox)], frame_count: usize) -> Option<FaceBox> {
+impl FacecamZone {
+    fn of(face: FaceBox) -> Self {
+        let (cx, cy) = (face.cx(), face.cy());
+        if !(0.28..=0.72).contains(&cx) && !(0.28..=0.72).contains(&cy) {
+            Self::Corner
+        } else if !(0.30..=0.70).contains(&cx) {
+            Self::Side
+        } else {
+            Self::Center
+        }
+    }
+}
+
+fn face_patch(rgb: &RgbImage, face: FaceBox) -> [f64; FACE_PATCH_SIDE * FACE_PATCH_SIDE] {
+    let inset = |i| 0.15 + 0.7 * (i as f32 + 0.5) / FACE_PATCH_SIDE as f32;
+    let mut patch = std::array::from_fn(|i| {
+        let x = face.x + face.w * inset(i % FACE_PATCH_SIDE);
+        let y = face.y + face.h * inset(i / FACE_PATCH_SIDE);
+        let px = ((x * rgb.width() as f32) as u32).min(rgb.width() - 1);
+        let py = ((y * rgb.height() as f32) as u32).min(rgb.height() - 1);
+        let [r, g, b] = rgb.get_pixel(px, py).0.map(f64::from);
+        luma(r, g, b) / 255.0
+    });
+    let mean = patch.iter().sum::<f64>() / patch.len() as f64;
+    patch.iter_mut().for_each(|value| *value -= mean);
+    patch
+}
+
+fn has_face_motion<'a>(face: FaceBox, frames: impl Iterator<Item = &'a RgbImage>) -> bool {
+    let mut previous = None;
+    // Use one box across frames so detector jitter cannot create apparent motion.
+    let mut changes = frames
+        .map(|rgb| face_patch(rgb, face))
+        .filter_map(|patch| {
+            previous.replace(patch).map(|older| {
+                patch
+                    .iter()
+                    .zip(older)
+                    .map(|(a, b)| (a - b).abs())
+                    .sum::<f64>()
+                    / patch.len() as f64
+            })
+        })
+        .peekable();
+    changes.peek().is_some() && median(changes) > FACE_MOTION_FLOOR
+}
+
+fn stable_candidate(
+    candidates: &[(usize, FaceBox)],
+    frames: &[&RgbImage],
+) -> Option<(FaceBox, bool)> {
     let mut clusters = Vec::new();
     for &(_, face) in candidates {
-        let mut per_frame = vec![None; frame_count];
+        let mut per_frame = vec![None; frames.len()];
         for &(id, other) in candidates {
             if let Some(distance) = cluster_distance(face, other) {
                 let matched = (distance, other);
@@ -708,44 +792,50 @@ fn stable_candidate(candidates: &[(usize, FaceBox)], frame_count: usize) -> Opti
                 }
             }
         }
-        let near: Vec<_> = per_frame.into_iter().flatten().map(|(_, b)| b).collect();
-        let votes = near.len();
-        if votes < 2 {
+        let (ids, near): (Vec<_>, Vec<_>) = per_frame
+            .into_iter()
+            .enumerate()
+            .filter_map(|(id, hit)| hit.map(|(_, b)| (id, b)))
+            .unzip();
+        if near.len() < 2 {
             continue;
         }
-        let (cx, cy, h) = medians(&near);
-        let w = median(near.iter().map(|b| f64::from(b.w)));
-        clusters.push((
-            votes,
-            FaceBox {
-                x: (cx - w / 2.0) as f32,
-                y: (cy - h / 2.0) as f32,
-                w: w as f32,
-                h: h as f32,
-                score: median(near.iter().map(|b| f64::from(b.score))) as f32,
-            },
-        ));
+        clusters.push((ids, representative_face(&near)));
     }
 
     let eligible = || {
-        clusters.iter().copied().filter(|&(_, face)| {
+        clusters.iter().filter(|&&(_, face)| {
             !clusters
                 .iter()
                 .any(|&(_, upper)| is_chest_graphic(upper, face))
         })
     };
-    let most_votes = eligible().map(|(votes, _)| votes).max()?;
-    // One missed keyframe shouldn't make a center character or a tiny icon
-    // win. Preserve the stronger temporal evidence when the gap is larger.
+    let most_votes = eligible().map(|(ids, _)| ids.len()).max()?;
+    // Allow one missed keyframe before ranking by motion and placement.
     eligible()
-        .filter(|&(votes, _)| votes + 1 >= most_votes)
-        .max_by(|(a_votes, a), (b_votes, b)| {
-            is_peripheral(*a)
-                .cmp(&is_peripheral(*b))
-                .then_with(|| (a.h * a.score).total_cmp(&(b.h * b.score)))
-                .then_with(|| a_votes.cmp(b_votes))
+        .filter(|(ids, _)| ids.len() + 1 >= most_votes)
+        .map(|(ids, face)| {
+            let live = has_face_motion(*face, ids.iter().map(|&id| frames[id]));
+            (*face, (live, FacecamZone::of(*face), ids.len()))
         })
-        .map(|(_, face)| face)
+        .max_by(|(a, a_rank), (b, b_rank)| {
+            a_rank
+                .cmp(b_rank)
+                .then_with(|| (a.h * a.score).total_cmp(&(b.h * b.score)))
+        })
+        .map(|(face, (live, _, _))| (face, live))
+}
+
+fn representative_face(faces: &[FaceBox]) -> FaceBox {
+    let (cx, cy, h) = medians(faces);
+    let w = median(faces.iter().map(|b| f64::from(b.w)));
+    FaceBox {
+        x: (cx - w / 2.0) as f32,
+        y: (cy - h / 2.0) as f32,
+        w: w as f32,
+        h: h as f32,
+        score: median(faces.iter().map(|b| f64::from(b.score))) as f32,
+    }
 }
 
 fn median(values: impl Iterator<Item = f64>) -> f64 {
@@ -942,19 +1032,86 @@ mod tests {
 
     #[test]
     fn overlapping_tiles_cannot_outvote_distinct_keyframes() {
+        let rgb = RgbImage::new(1, 1);
+        let frames = [&rgb; KEYFRAMES];
         let spam = face(0.85, 0.82, 0.04);
         let stable = face(0.2, 0.2, 0.07);
         let mut candidates = vec![(0, spam); 10];
-        assert!(stable_candidate(&candidates, 6).is_none());
+        assert!(stable_candidate(&candidates, &frames).is_none());
         candidates.extend([(1, stable), (3, stable), (5, stable)]);
-        assert!((stable_candidate(&candidates, 6).unwrap().cx() - stable.cx()).abs() < 1e-6);
+        let (selected, live) = stable_candidate(&candidates, &frames).unwrap();
+        assert!((selected.cx() - stable.cx()).abs() < 1e-6);
+        assert!(!live);
     }
 
     fn stable_faces(faces: &[FaceBox]) -> Option<FaceBox> {
-        let candidates: Vec<_> = (0..KEYFRAMES)
-            .flat_map(|id| faces.iter().copied().map(move |b| (id, b)))
+        let faces: Vec<_> = faces.iter().map(|&face| (face, false)).collect();
+        sampled_faces(&faces).map(|(face, _)| face)
+    }
+
+    fn sampled_faces(faces: &[(FaceBox, bool)]) -> Option<(FaceBox, bool)> {
+        let frames: Vec<_> = (0..KEYFRAMES)
+            .map(|id| {
+                RgbImage::from_fn(160, 90, |x, y| {
+                    let (nx, ny) = (x as f32 / 160.0, y as f32 / 90.0);
+                    let changing = faces.iter().any(|&(face, live)| {
+                        live && nx >= face.x
+                            && nx < face.x + face.w
+                            && ny >= face.y
+                            && ny < face.y + face.h
+                    });
+                    let stripe = (x / 4 + u32::from(changing) * id as u32) % 2;
+                    let brightness = 60 + 100 * stripe as u8 + id as u8 * 3;
+                    image::Rgb([brightness; 3])
+                })
+            })
             .collect();
-        stable_candidate(&candidates, KEYFRAMES)
+        let candidates: Vec<_> = (0..KEYFRAMES)
+            .flat_map(|id| faces.iter().map(move |&(b, _)| (id, b)))
+            .collect();
+        stable_candidate(&candidates, &frames.iter().collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn prefers_a_live_facecam_over_larger_wallpaper_faces() {
+        let center = face(0.565, 0.164, 0.171);
+        let artwork = face(0.815, 0.26, 0.158);
+        let camera = face(0.893, 0.855, 0.136);
+        assert_eq!(FacecamZone::of(center), FacecamZone::Center);
+        assert_eq!(sampled_faces(&[(artwork, false)]), Some((artwork, false)));
+        assert_eq!(
+            sampled_faces(&[(center, false), (artwork, false), (camera, true)]),
+            Some((camera, true))
+        );
+    }
+
+    #[test]
+    fn prefers_live_corner_and_side_facecams_over_a_live_center_character() {
+        let character = face(0.565, 0.164, 0.18);
+        let corner = face(0.893, 0.855, 0.136);
+        let side = face(0.12, 0.50, 0.10);
+        for camera in [corner, side] {
+            assert_eq!(
+                sampled_faces(&[(character, true), (camera, true)]),
+                Some((camera, true))
+            );
+        }
+    }
+
+    #[test]
+    fn static_cache_is_replaced_only_if_a_live_facecam_is_found() -> Result<()> {
+        let cached = (460, 20, 110, 90);
+        let live = (510, 245, 120, 100);
+        for found in [None, Some(live)] {
+            assert_eq!(
+                CacheStatus::StaticMatch.resolve(cached, |live_only| {
+                    assert!(live_only);
+                    Ok(found)
+                })?,
+                Some(found.unwrap_or(cached))
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -967,7 +1124,11 @@ mod tests {
         let mut candidates: Vec<_> = (0..KEYFRAMES).map(|id| (id, print)).collect();
         assert_eq!(stable_faces(&[print, streamer]), Some(streamer));
         candidates.extend((0..4).map(|id| (id, streamer)));
-        assert_eq!(stable_candidate(&candidates, KEYFRAMES), Some(streamer));
+        let rgb = RgbImage::new(1, 1);
+        assert_eq!(
+            stable_candidate(&candidates, &[&rgb; KEYFRAMES]),
+            Some((streamer, false))
+        );
         assert_eq!(matching_face(streamer, [print, streamer]), Some(streamer));
         assert_eq!(matching_face(streamer, [print]), None);
         // A nearby chest graphic can even fall inside the generic cluster gate.

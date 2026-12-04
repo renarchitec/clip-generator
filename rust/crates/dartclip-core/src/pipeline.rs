@@ -705,11 +705,20 @@ impl Pipeline {
         let split_inactive = split.is_none();
         let (facebox, centers, segments) = tokio::task::spawn_blocking(move || {
             let facebox = if require_facecam {
-                faces
-                    .detect_facecam_box(&src, start, end, cached)
-                    .ok()
-                    .flatten()
-                    .filter(|&(_, _, w, h)| w > 0 && h > 0)
+                match faces.detect_facecam_box(&src, start, end, cached) {
+                    Ok(Some(box_ @ (_, _, w, h))) if w > 0 && h > 0 => {
+                        log::debug!("Facecam selected for {start:.2}..{end:.2}s: {box_:?}");
+                        Some(box_)
+                    }
+                    Ok(_) => None,
+                    Err(err) => {
+                        log::warn!(
+                            "Facecam detection failed for {} ({start:.2}..{end:.2}s): {err:#}",
+                            src.display()
+                        );
+                        None
+                    }
+                }
             } else {
                 None
             };

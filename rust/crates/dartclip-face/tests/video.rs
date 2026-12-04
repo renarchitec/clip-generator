@@ -156,3 +156,45 @@ fn rejects_fullscreen_and_rescans_stale_facecam_cache() -> Result<()> {
     assert!(detect_facecam_box(&fullscreen, 0.0, 1.0, Some(repaired)).is_none());
     Ok(())
 }
+
+#[test]
+fn moving_corner_facecam_beats_larger_static_artwork_and_replaces_its_cache() -> Result<()> {
+    let fixtures = FixtureDir::new()?;
+    let portrait = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/astronaut.png");
+    let portrait = portrait.to_str().context("fixture path was not UTF-8")?;
+    let path = fixtures.video(
+        &[
+            "-loop",
+            "1",
+            "-framerate",
+            "6",
+            "-i",
+            portrait,
+            "-t",
+            "3",
+            "-filter_complex",
+            "[0:v]crop=200:200:95:14,split[art][cam];\
+             [art]scale=128:128,pad=640:360:440:0:color=black[bg];\
+             [cam]scale=84:84[small];\
+             [bg][small]overlay=x='516+16*mod(floor(t*2),2)':y=246[out]",
+            "-map",
+            "[out]",
+        ],
+        "wallpaper-and-facecam.mkv",
+    )?;
+
+    let cached_artwork = (436, 12, 144, 112);
+    assert!(facecam_box_matches_window(&path, 0.0, 3.0, cached_artwork));
+    let selected = detect_facecam_box(&path, 0.0, 3.0, None).context("missing live facecam")?;
+    let (x, y, w, h) = selected;
+    let (face_x, face_y) = (x as f64 + 0.5 * w as f64, y as f64 + 0.72 * h as f64);
+    assert!(
+        (550.0..590.0).contains(&face_x) && (270.0..310.0).contains(&face_y),
+        "{selected:?}"
+    );
+    assert_eq!(
+        detect_facecam_box(&path, 0.0, 3.0, Some(cached_artwork)),
+        Some(selected)
+    );
+    Ok(())
+}
