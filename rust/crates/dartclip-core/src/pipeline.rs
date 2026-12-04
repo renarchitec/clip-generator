@@ -1815,6 +1815,7 @@ impl Pipeline {
     fn ytdlp(&self) -> Command {
         let mut cmd = Command::new(&self.config.tools.ytdlp);
         cmd.arg("--ffmpeg-location").arg(&self.config.tools.ffmpeg);
+        tools::apply_cookies(&mut cmd);
         cmd
     }
     async fn fetch_cues(

@@ -214,6 +214,13 @@ fn protocol_progressive_http(protocol: &str) -> bool {
         && parts.iter().all(|part| part == "http" || part == "https")
 }
 
+/// Login-gated videos: `YTDLP_COOKIES_FILE` = Netscape cookies.txt exported from a logged-in browser.
+pub(crate) fn apply_cookies(cmd: &mut Command) {
+    if let Some(path) = env::var_os("YTDLP_COOKIES_FILE").filter(|p| !p.is_empty()) {
+        cmd.arg("--cookies").arg(path);
+    }
+}
+
 /// `-f <selector> -j --skip-download`. Failure omits `--http-chunk-size` and does not fail the job.
 pub(crate) async fn format_allows_http_chunk(
     ytdlp: &Path,
@@ -222,6 +229,7 @@ pub(crate) async fn format_allows_http_chunk(
     cancel: &CancellationToken,
 ) -> Result<bool> {
     let mut cmd = Command::new(ytdlp);
+    apply_cookies(&mut cmd);
     cmd.args([
         "-f",
         format,

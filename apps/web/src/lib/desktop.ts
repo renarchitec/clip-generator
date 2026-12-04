@@ -17,6 +17,7 @@ export type DesktopSettingsView = {
   sttApiKeyHint: string | null
   videoEncoder: DesktopVideoEncoder
   publishApiBaseUrl: string
+  hasYtdlpCookies: boolean
   encryptionAvailable: boolean
   clipsDir: string
 }
@@ -38,6 +39,8 @@ export type DesktopSettingsPatch = {
   clearSttApiKey?: boolean
   videoEncoder?: DesktopVideoEncoder
   publishApiBaseUrl?: string
+  ytdlpCookies?: string
+  clearYtdlpCookies?: boolean
 }
 
 export type DesktopLlmTestResult = {

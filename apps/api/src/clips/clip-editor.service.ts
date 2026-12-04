@@ -1,7 +1,9 @@
 import {
   BadGatewayException, BadRequestException, ConflictException, ForbiddenException, GatewayTimeoutException,
   HttpException, Inject, Injectable, Logger, NotFoundException, ServiceUnavailableException,
+  Optional,
 } from '@nestjs/common';
+import { YtdlpCookiesService } from '../ytdlp-cookies/ytdlp-cookies.service';
 import { InjectQueue } from '@nestjs/bullmq';
 import { JobStatus, Prisma } from '@prisma/client';
 import type { Job, Queue, QueueEvents } from 'bullmq';
@@ -79,6 +81,7 @@ export class ClipEditorService {
     private readonly editorSource: ClipEditorSourceService,
     @InjectQueue(QUEUE_NAME) private readonly queue: Queue<EditorJob, JobResult>,
     @Inject(QUEUE_EVENTS) private readonly events: QueueEvents,
+    @Optional() private readonly ytdlpCookies?: YtdlpCookiesService,
   ) {
     // Editor renders are not DB jobs, so the queue listener skips them; keep their latest worker progress here.
     this.events.on?.('progress', ({ jobId, data }) => this.recordProgress(jobId, data));
@@ -287,7 +290,7 @@ export class ClipEditorService {
     let started = false;
     try {
       const prepared = await this.prepare(clip, id, userId, role, changes, mode);
-      const render = await this.enqueue(prepared.data);
+      const render = await this.enqueue({ ...prepared.data, ...((await this.ytdlpCookies?.payload(userId)) ?? {}) });
       const renderId = prepared.data.jobId;
       this.pruneRenders();
       this.renders.set(renderId, { status: 'rendering', userId, sourceClipId: id, startedAt: Date.now(), updatedAt: Date.now() });

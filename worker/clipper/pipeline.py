@@ -176,10 +176,15 @@ def _find_subtitles(workdir: str) -> Optional[str]:
     return files[0]
 
 
+def _cookie_args() -> List[str]:
+    # Video yang butuh login: YTDLP_COOKIES_FILE = cookies.txt (Netscape) dari browser yang sudah login.
+    path = os.environ.get("YTDLP_COOKIES_FILE")
+    return ["--cookies", path] if path else []
+
 def _subtitle_cmd(url: str, workdir: str, auto: bool) -> List[str]:
     # --ignore-errors: satu bahasa kena 429 (mis. `id` hasil terjemahan) tidak boleh
     # membatalkan bahasa lain (en-orig) dalam perintah yang sama.
-    cmd = ["yt-dlp", "--skip-download", "--ignore-errors"]
+    cmd = ["yt-dlp", *_cookie_args(), "--skip-download", "--ignore-errors"]
     cmd.append("--write-auto-subs" if auto else "--write-subs")
     cmd += [
         "--extractor-args",
@@ -226,6 +231,7 @@ def _yt_dlp_base(sections: bool = False) -> List[str]:
         fmt = "bv*[ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=mp4]/b[ext=mp4]/b"
     return [
         "yt-dlp",
+        *_cookie_args(),
         "-f",
         fmt,
         "--merge-output-format",
@@ -467,7 +473,7 @@ async def _download_one_section(
 
 
 def _fetch_video_meta(url: str) -> Dict[str, Any]:
-    out = _run(["yt-dlp", "--dump-single-json", "--skip-download", "--no-warnings",
+    out = _run(["yt-dlp", *_cookie_args(), "--dump-single-json", "--skip-download", "--no-warnings",
                 "--no-playlist", url], timeout=60)
     meta = json.loads(out)
     return meta if isinstance(meta, dict) else {}

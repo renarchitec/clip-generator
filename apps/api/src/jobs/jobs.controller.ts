@@ -41,13 +41,17 @@ export class JobsController {
 
   /** Deteksi info channel sumber (oEmbed allowlist + parser URL) untuk live preview source watermark. */
   @Get('source-info')
-  async sourceInfo(@Query('url') url?: string, @Query('live') live?: string) {
+  async sourceInfo(
+    @CurrentUser() user: { id: string },
+    @Query('url') url?: string,
+    @Query('live') live?: string,
+  ) {
     if (!url || !/^https?:\/\//i.test(url.trim())) {
       throw new BadRequestException('Parameter url wajib berupa URL http/https yang valid.');
     }
     const [channel, source] = await Promise.all([
       this.jobs.getSourceInfo(url),
-      live === '1' ? this.liveSource.probe(url.trim()) : undefined,
+      live === '1' ? this.liveSource.probe(url.trim(), user.id) : undefined,
     ]);
     return { ...channel, ...source };
   }

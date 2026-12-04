@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { YtdlpCookiesService } from '../ytdlp-cookies/ytdlp-cookies.service';
 import { InjectQueue } from '@nestjs/bullmq';
 import { randomUUID } from 'node:crypto';
 import { Queue } from 'bullmq';
@@ -28,7 +29,12 @@ export class PreviewsService {
     private readonly queue: Queue<PreviewJobData>,
     private readonly mediaResolver: MediaResolverService,
     @Optional() private readonly demo?: DemoService,
+    @Optional() private readonly ytdlpCookies?: YtdlpCookiesService,
   ) {}
+
+  private async cookiesFor(userId: string): Promise<{ ytdlpCookiesEnc?: string }> {
+    return (await this.ytdlpCookies?.payload(userId)) ?? {};
+  }
 
   async create(dto: CreatePreviewDto, userId: string, role?: UserRole) {
     const transcriptSource = dto.transcriptSource ?? DEFAULT_TRANSCRIPT_SOURCE;
@@ -58,7 +64,7 @@ export class PreviewsService {
       maxSourceSec: allowed.maxSourceSec,
     };
 
-    await this.queue.add('preview', data, {
+    await this.queue.add('preview', { ...data, ...(await this.cookiesFor(userId)) }, {
       jobId: id,
       attempts: 1,
       removeOnComplete: { age: PREVIEW_TTL_SECONDS },

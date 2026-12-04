@@ -1,4 +1,8 @@
 import { spawn } from 'node:child_process';
+import { createDecipheriv } from 'node:crypto';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Worker } from 'bullmq';
@@ -92,6 +96,18 @@ async function waitForRedis() {
   throw new Error('Redis tidak bisa dihubungi');
 }
 
+// Per-user yt-dlp cookies arrive AES-256-GCM encrypted (same key and `v1:iv:tag:data` format as the API's SOCIAL_TOKEN_KEY).
+function decryptCookies(encoded) {
+  const raw = envText('SOCIAL_TOKEN_KEY');
+  if (!raw) throw new Error('ytdlp_cookies_key_missing');
+  const key = /^[0-9a-fA-F]{64}$/.test(raw) ? Buffer.from(raw, 'hex') : Buffer.from(raw, 'base64');
+  const [version, iv, tag, data] = encoded.split(':');
+  if (key.length !== 32 || version !== 'v1' || !iv || !tag || data === undefined) throw new Error('ytdlp_cookies_invalid');
+  const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(iv, 'base64url'));
+  decipher.setAuthTag(Buffer.from(tag, 'base64url'));
+  return Buffer.concat([decipher.update(Buffer.from(data, 'base64url')), decipher.final()]);
+}
+
 async function runTask(task, job, cancelKey) {
   if (shutdown.signal.aborted) throw new Error('worker_shutdown');
   async function isCancelled() {
@@ -109,11 +125,26 @@ async function runTask(task, job, cancelKey) {
   const startedAt = Date.now();
   const queuedSec = job.timestamp ? Math.round((startedAt - job.timestamp) / 1000) : '?';
   console.log(`worker: ${task} ${job.id} mulai (antre ${queuedSec}s)`);
-  const payload = JSON.stringify(job.data ?? {});
+  const { ytdlpCookiesEnc, ...jobData } = job.data ?? {};
+  const payload = JSON.stringify(jobData);
+  let cookieDir;
+  const env = { ...process.env };
+  if (typeof ytdlpCookiesEnc === 'string' && ytdlpCookiesEnc) {
+    cookieDir = await mkdtemp(join(tmpdir(), 'ytdlp-cookies-'));
+    try {
+      const file = join(cookieDir, 'cookies.txt');
+      await writeFile(file, decryptCookies(ytdlpCookiesEnc), { mode: 0o600 });
+      env.YTDLP_COOKIES_FILE = file;
+    } catch (error) {
+      await rm(cookieDir, { recursive: true, force: true });
+      throw error;
+    }
+  }
   // A separate process group lets us reap orphan tool processes after cancellation.
   const group = process.platform !== 'win32';
   const child = spawn(binary, ['--task', task, '--payload-stdin'], {
     detached: group,
+    env,
     stdio: ['pipe', 'pipe', 'inherit'],
   });
   let result;
@@ -213,6 +244,7 @@ async function runTask(task, job, cancelKey) {
   } finally {
     console.log(`worker: ${task} ${job.id} berhenti setelah ${Math.round((Date.now() - startedAt) / 1000)}s${stopReason ? ` (${stopReason})` : ''}`);
     clearInterval(poller);
+    if (cookieDir) await rm(cookieDir, { recursive: true, force: true }).catch(() => undefined);
     clearTimeout(timeout);
     if (!closed) stop('dartclip_worker_failed');
     await exited;

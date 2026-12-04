@@ -410,6 +410,8 @@ Akses jaringan publik dilindungi menggunakan **Cloudflare Tunnel** yang mengarah
 | `STT_BASE_URL`, `STT_API_KEY`, `STT_MODEL` | Worker Rust | Layanan transkripsi; endpoint/kunci mengikuti LLM jika kosong, model default `groq/whisper-large-v3-turbo` |
 | `LLM_REFINE` | Worker | Pass-2 refinement batas momen oleh LLM; default aktif, matikan dengan `0`/`false`/`no`/`off` |
 | `MIN_FREE_GB` | Worker | Ambang batas ruang disk minimum (default `5.0`) |
+| `YTDLP_COOKIES_FILE` | Worker (Rust + Python), desktop | Opsional. Path cookies.txt (Netscape) dari browser yang sudah login. Bila diisi, semua panggilan `yt-dlp` (metadata, subtitle, section/unduh, probe format, live) memakai `--cookies <path>` agar video yang wajib login bisa diunduh. Jangan commit file ini |. Desktop: Pengaturan > Cookie YouTube menyimpan teks cookies.txt ke `<data_dir>/cookies.txt` (0600, maks 2 MiB) lewat `PATCH /settings` (`ytdlpCookies`, `clearYtdlpCookies`; `GET` mengembalikan `hasYtdlpCookies`) dan mengatur env ini ke file itu saat boot/simpan
+| `YTDLP_COOKIES_FILE` (web per-user) | API + `worker-rust/bridge.mjs` | Web multi-user: `PUT/GET/DELETE /api/ytdlp-cookies` (sesi login saja, bukan API token) menyimpan cookies.txt terenkripsi AES-256-GCM (`SOCIAL_TOKEN_KEY`) di `users.ytdlpCookiesEnc`. Tiap payload antrean job/preview/frame/media/editor/source-info membawa `ytdlpCookiesEnc` bila user punya cookies. Bridge mendekripsi ke file sementara 0600, menyetel `YTDLP_COOKIES_FILE` hanya untuk subprocess task itu, lalu menghapusnya. Worker butuh `SOCIAL_TOKEN_KEY` yang sama dengan API. Tanpa cookies user, subprocess mewarisi env worker (cookie bersama opsional) |
 | `LOG_LEVEL` | Worker | Tingkat logging (`INFO`, `DEBUG`, dsb.) |
 
 ## Testing

@@ -1,4 +1,5 @@
-import { HttpException, Injectable, NotFoundException } from '@nestjs/common';
+import { HttpException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { YtdlpCookiesService } from '../ytdlp-cookies/ytdlp-cookies.service';
 import { InjectQueue } from '@nestjs/bullmq';
 import { randomUUID } from 'node:crypto';
 import { access } from 'node:fs/promises';
@@ -21,7 +22,12 @@ export class FramesService {
     private readonly config: AppConfig,
     @InjectQueue(FRAME_QUEUE_NAME) private readonly queue: Queue<FrameJobData>,
     private readonly mediaResolver: MediaResolverService,
+    @Optional() private readonly ytdlpCookies?: YtdlpCookiesService,
   ) {}
+
+  private async cookiesFor(userId: string): Promise<{ ytdlpCookiesEnc?: string }> {
+    return (await this.ytdlpCookies?.payload(userId)) ?? {};
+  }
 
   async create(dto: CreateFrameDto, userId: string) {
     const active = await this.queue.getJobs(['waiting', 'active']);
@@ -46,6 +52,7 @@ export class FramesService {
       data.sourcePreview = true;
       data.outPath = `.frames/${id}.mp4`;
     }
+    Object.assign(data, await this.cookiesFor(userId));
     await this.queue.add('frame', data, { jobId: id, attempts: 1,
       removeOnComplete: { age: FRAME_TTL_SECONDS }, removeOnFail: { age: FRAME_TTL_SECONDS } });
     return { id };

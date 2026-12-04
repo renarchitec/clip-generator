@@ -9,6 +9,8 @@ use std::{io::Write, time::Duration};
 
 const SETTINGS: &str = "desktop-settings.json";
 const SECRETS: &str = "desktop-secrets.json";
+const COOKIES: &str = "cookies.txt";
+const COOKIES_MAX: usize = 2 * 1024 * 1024;
 const SERVICE: &str = "site.rencraft.dartclip";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -68,6 +70,9 @@ pub(crate) struct Patch {
     stt_api_key: Option<String>,
     clear_stt_api_key: Option<bool>,
     publish_api_base_url: Option<String>,
+    ytdlp_cookies: Option<String>,
+    #[serde(default)]
+    clear_ytdlp_cookies: bool,
     #[serde(default)]
     clear_nine_router_api_key: bool,
     #[serde(default)]
@@ -155,14 +160,29 @@ impl Store {
         if fallback.is_some() {
             encrypted = false;
         }
-        Ok(Self {
+        let store = Self {
             dir: dir.into(),
             prefs,
             secrets: fallback.or(secure).unwrap_or_default(),
             entry,
             encrypted,
             tracker: None,
-        })
+        };
+        store.sync_cookies_env();
+        Ok(store)
+    }
+    fn cookies_path(&self) -> PathBuf {
+        self.dir.join(COOKIES)
+    }
+    /// yt-dlp reads `YTDLP_COOKIES_FILE` (see dartclip-core tools::apply_cookies).
+    /// ponytail: process-wide env; fine for the single-user desktop, switch to a per-job option if multi-tenant.
+    fn sync_cookies_env(&self) {
+        let path = self.cookies_path();
+        if path.is_file() {
+            std::env::set_var("YTDLP_COOKIES_FILE", &path);
+        } else if std::env::var_os("YTDLP_COOKIES_FILE").is_some_and(|v| v == path.as_os_str()) {
+            std::env::remove_var("YTDLP_COOKIES_FILE");
+        }
     }
     pub(crate) fn encoder(&self) -> &str {
         &self.prefs.video_encoder
@@ -310,6 +330,7 @@ impl Store {
             value[format!("has{label}ApiKey")] = json!(!key.is_empty());
             value[format!("{field}ApiKeyHint")] = json!(hint(key));
         }
+        value["hasYtdlpCookies"] = json!(self.cookies_path().is_file());
         value["encryptionAvailable"] = json!(self.encrypted);
         value["clipsDir"] = json!(clips);
         value
@@ -346,6 +367,31 @@ impl Store {
             }
             prefs.video_encoder = value;
         }
+        let cookies = self.cookies_path();
+        if patch.clear_ytdlp_cookies {
+            match std::fs::remove_file(&cookies) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        } else if let Some(text) = patch.ytdlp_cookies.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if text.len() > COOKIES_MAX || text.contains('\0') {
+                return Err(ApiError::bad("Invalid cookies file"));
+            }
+            let mut file = tempfile::NamedTempFile::new_in(&self.dir).map_err(anyhow::Error::from)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.as_file()
+                    .set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(anyhow::Error::from)?;
+            }
+            file.write_all(text.as_bytes()).map_err(anyhow::Error::from)?;
+            file.write_all(b"\n").map_err(anyhow::Error::from)?;
+            file.as_file().sync_all().map_err(anyhow::Error::from)?;
+            file.persist(&cookies).map_err(|e| anyhow::Error::from(e.error))?;
+        }
+        self.sync_cookies_env();
         let mut keys_changed = false;
         for (dst, value, clear) in [
             (
