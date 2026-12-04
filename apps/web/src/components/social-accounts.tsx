@@ -98,7 +98,8 @@ function PlatformBlock({ provider, accounts, lockedForDemo = false, onConnect }:
   const name = t.socialPlatforms[provider.platform]
   const comingSoon = !provider.available
   const unconfigured = provider.available && !provider.configured
-  const hint = lockedForDemo ? t.demoSocialLocked : comingSoon ? t.socialComingSoonHint : unconfigured ? t.socialNotConfiguredHint : accounts.length ? null : t.socialNoAccounts
+  const notConfiguredHint = isDesktopBuild() ? t.socialNotConfiguredDesktopHint : t.socialNotConfiguredHint
+  const hint = lockedForDemo ? t.demoSocialLocked : comingSoon ? t.socialComingSoonHint : unconfigured ? notConfiguredHint : accounts.length ? null : t.socialNoAccounts
   const hintId = `social-${provider.platform}-hint`
 
   return <li className={cn("p-4 sm:p-5", (comingSoon || lockedForDemo) && "bg-muted/30")}>

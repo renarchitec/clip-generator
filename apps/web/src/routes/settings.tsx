@@ -57,7 +57,7 @@ function SettingsPage() {
 
   const sections: Array<{ id: string; label: string }> = [
     isDesktop ? { id: "desktop", label: t.desktop.aiHeading } : null,
-    publishEnabled ? { id: "developer-apps", label: t.developerApps.heading } : null,
+    !isDesktop && publishEnabled ? { id: "developer-apps", label: t.developerApps.heading } : null,
     publishEnabled ? { id: "accounts", label: t.connectedAccounts } : null,
     { id: "watermark", label: t.watermarkLibrary },
     { id: "outro", label: t.outroLibrary },
@@ -89,7 +89,7 @@ function SettingsPage() {
         <div className="min-w-0 space-y-10">
           {isDesktop && <div id="desktop" className="scroll-mt-24"><DesktopSettings /></div>}
           {!isDesktop && user.role !== "demo" && <div id="ytdlp-cookies" className="scroll-mt-24 rounded-xl border border-border bg-card p-4 sm:p-5"><YtdlpCookies /></div>}
-          {publishEnabled && <div id="developer-apps" className="scroll-mt-24"><DeveloperApps /></div>}
+          {!isDesktop && publishEnabled && <div id="developer-apps" className="scroll-mt-24"><DeveloperApps /></div>}
           {publishEnabled && <div id="accounts" className="scroll-mt-24"><SocialAccounts /></div>}
           <div className="grid gap-10 2xl:grid-cols-2 2xl:gap-8">
             <section id="watermark" aria-labelledby="watermark-library-heading" className="min-w-0 scroll-mt-24">
