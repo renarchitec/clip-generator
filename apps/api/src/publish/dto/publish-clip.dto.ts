@@ -19,6 +19,7 @@ import {
   ValidateNested,
 } from 'class-validator';
 import type { PublicationPrivacy, PublishMode } from '@clipper/shared';
+import { YoutubeCategoryDto } from '../../workspaces/dto/engagement-settings.dto';
 import {
   CAPTION_MAX,
   PRIVACIES,
@@ -51,7 +52,7 @@ export class TiktokOptionsDto {
   brandOrganic: boolean;
 }
 
-export class PublishTargetDto {
+export class PublishTargetDto extends YoutubeCategoryDto {
   @IsString()
   @IsNotEmpty()
   @MaxLength(64)
@@ -92,7 +93,7 @@ export class PublishTargetDto {
   scheduledAt?: string;
 }
 
-export class PublishClipDto {
+export class PublishClipDto extends YoutubeCategoryDto {
   @IsOptional()
   @IsInt()
   @Min(0)
@@ -115,7 +116,7 @@ export class PublishClipDto {
   targets: PublishTargetDto[];
 }
 
-export class BatchSchedulePublishDto {
+export class BatchSchedulePublishDto extends YoutubeCategoryDto {
   @IsOptional()
   @IsArray()
   @ArrayMaxSize(20)

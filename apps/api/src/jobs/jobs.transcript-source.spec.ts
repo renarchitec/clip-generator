@@ -48,13 +48,16 @@ for (const [source, expected] of cases) {
     const persisted: unknown[] = [];
     const queued: unknown[] = [];
     const oldJob = { url, mode: 'auto', status: 'failed', clips: [], ...sourceInput(source) };
-    const prisma = { job: {
-      create: async ({ data }: { data: { transcriptSource: string } }) => {
-        persisted.push(data.transcriptSource);
-        return { id: 'job-1', ...data };
+    const prisma = {
+      user: { findUnique: async () => null },
+      job: {
+        create: async ({ data }: { data: { transcriptSource: string } }) => {
+          persisted.push(data.transcriptSource);
+          return { id: 'job-1', ...data };
+        },
+        findUnique: async () => oldJob,
       },
-      findUnique: async () => oldJob,
-    } };
+    };
     const queue = { add: async (_name: string, data: { transcriptSource: string }) => {
       queued.push(data.transcriptSource);
     } };
@@ -77,7 +80,7 @@ for (const [source, expected] of cases) {
       add: async (_name: string, payload: typeof data) => { data = payload; },
       getJob: async () => ({ data, getState: async () => 'waiting' }),
     };
-    const service = new PreviewsService(queue as unknown as ConstructorParameters<typeof PreviewsService>[0], mediaResolver);
+    const service = new PreviewsService(...[queue, mediaResolver, {}] as unknown as ConstructorParameters<typeof PreviewsService>);
     const dto = Object.assign(new CreatePreviewDto(), { url },
       source === undefined ? {} : { transcriptSource: source });
 

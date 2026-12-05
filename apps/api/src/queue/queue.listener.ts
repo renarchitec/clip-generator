@@ -23,6 +23,7 @@ import { CLIP_PUBLICATION_SELECT } from '../clips/clip-publications';
 import { demoClipReceipt, lockDemoAccount } from '../demo/demo-clip-quota';
 import { DEMO_CLIP_QUOTA_EXHAUSTED } from '../demo/demo-policy';
 import { PrismaService } from '../prisma/prisma.service';
+import { readJobEngagement } from '../workspaces/engagement-settings';
 import { latestPerAccount } from '../publish/publish-helpers';
 import { platformCaptionsJson, sanitizeClipSocialMetadata, sanitizeClipTranscript, sanitizePlatformCaptions } from './clip-social';
 import { JobEventsService } from './job-events.service';
@@ -488,6 +489,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
       freeCrop: normalizeFreeCrop(job.freeCrop),
       captions: job.captions,
       hookBanner: job.hookBanner,
+      ...readJobEngagement(job),
       hookTemplate: normalizeHookTemplate(job.hookTemplate),
       hookMotion: normalizeHookMotion({
         entrance: job.hookMotionEntrance,

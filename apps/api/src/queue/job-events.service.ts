@@ -4,13 +4,16 @@ import type { StoredOutro } from '../outros/outro-helpers';
 import { Observable, Subject } from 'rxjs';
 import type {
   CaptionStyle,
+  ClipGoal,
   ClipPublicationSummary,
   PlatformCaptions,
   SourceWatermarkConfig,
   TranscriptSource,
+  WorkspaceCaptionContext,
+  WorkspaceEngagementSettings,
 } from '@clipper/shared';
 
-export interface JobSnapshot {
+export interface JobSnapshot extends WorkspaceEngagementSettings {
   id: string;
   workspaceId: string | null;
   url: string;
@@ -32,6 +35,8 @@ export interface JobSnapshot {
   /** Bahasa caption sosial: auto | id | en. */
   captionLanguage: string;
   transcriptSource: TranscriptSource;
+  clipGoal?: ClipGoal;
+  workspaceContext?: WorkspaceCaptionContext;
   /** Hashtag kustom job; bila diisi, caption klip memakainya tanpa hashtag otomatis. */
   customHashtags?: string[];
   captionStyle?: CaptionStyle | null;

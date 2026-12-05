@@ -30,6 +30,7 @@ import { platformCaptionsJson, sanitizeClipSocialMetadata, sanitizeClipTranscrip
 import { QUEUE_EVENTS, QUEUE_NAME, abandonedEditorRenderKey, cancelKey, isClipEditorRenderId } from '../queue/queue.constants';
 import { normalizeStoredWatermarks, serializeWatermarkValue, type WatermarkJobPayload } from '../watermarks/watermark-helpers';
 import { WatermarksService } from '../watermarks/watermarks.service';
+import { readEngagementSettings, selectionPayload } from '../workspaces/engagement-settings';
 import { parseClipEditorRequest } from './clip-editor-settings';
 import { ClipEditorSourceService } from './clip-editor-source.service';
 import { hookThumbnailFilePath, resolveClipPath } from './clip-path';
@@ -378,22 +379,23 @@ export class ClipEditorService {
       this.watermarks.resolveSettings(settings.watermark, userId),
       this.outros.resolveSettings(settings.outro, userId),
       resolveSourceWatermarkForJob(settings.sourceWatermark, url, primarySource?.kind ?? 'url'),
-      clip.workspaceId ? this.prisma.workspace.findUnique({
+      clip.job.workspaceContext == null && clip.workspaceId ? this.prisma.workspace.findUnique({
         where: { id: clip.workspaceId, userId }, select: { preset: true },
       }) : null,
     ]);
-    const workspaceContext = normalizeWorkspaceCaptionContext(workspace?.preset);
+    const workspaceContext = normalizeWorkspaceCaptionContext(clip.job.workspaceContext ?? workspace?.preset);
     const renderId = `clip-editor-${randomUUID()}`;
     const layers = watermarks.map(({ watermarkId: _id, ...layer }) => layer);
     const data: EditorJob = {
       jobId: renderId, url, primarySource, splitScreen, mode: 'manual',
       reframe: settings.reframe, freeCrop: settings.freeCrop, captions: settings.captions, captionStyle: settings.captionStyle,
       hookBanner: settings.hookBanner, hookTemplate: settings.hookTemplate,
+      ...readEngagementSettings({ ...settings, youtubeCategoryId: clip.job.youtubeCategoryId }),
       hookMotion: normalizeHookMotion(settings.hookMotion), hookText: settings.hookText ?? '',
       normalizeAudio: settings.normalizeAudio,
       twoSpeakers: settings.twoSpeakers, facecam: settings.facecam, facecamLayout: settings.facecamLayout,
       aspectRatio: settings.aspectRatio, captionLanguage: settings.captionLanguage,
-      ...(Object.keys(workspaceContext).length ? { workspaceContext } : {}),
+      ...selectionPayload(workspaceContext, clip.job.clipGoal),
       transcriptSource: settings.transcriptSource, customHashtags: settings.customHashtags,
       sourceWatermark, watermarks: layers, watermark: layers[0] ?? null,
       outro: outro && { filePath: outro.filePath, durationSec: outro.durationSec },
@@ -587,6 +589,7 @@ function snapshot(clip: EditorClip): EditorSnapshot {
     };
   }
   const job = clip.job;
+  const { hookDisplayMode, hookOverlayDuration, microPrompt } = readEngagementSettings(job);
   const primarySource = publicSource(job.primarySource as unknown as PrimaryMediaSource | null);
   const ranges = Array.isArray(job.ranges) ? job.ranges as unknown as ManualRange[] : [];
   const originalRange = ranges.find((range) => Math.abs(range.start - clip.startSec) < 0.01 &&
@@ -600,6 +603,9 @@ function snapshot(clip: EditorClip): EditorSnapshot {
       start: clip.startSec, end: clip.endSec, reframe: known(REFRAME_MODES, job.reframe, DEFAULT_REFRAME),
       freeCrop: normalizeFreeCrop(job.freeCrop),
       captions: job.captions, hookBanner: job.hookBanner, hookTemplate: normalizeHookTemplate(job.hookTemplate),
+      ...(hookDisplayMode ? { hookDisplayMode } : {}),
+      ...(hookOverlayDuration !== undefined ? { hookOverlayDuration } : {}),
+      ...(microPrompt ? { microPrompt } : {}),
       hookMotion: normalizeHookMotion({
         entrance: job.hookMotionEntrance,
         exit: job.hookMotionExit,

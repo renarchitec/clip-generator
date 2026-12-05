@@ -9,7 +9,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
-import { JobStatus, Prisma } from '@prisma/client';
+import { JobStatus, Prisma, type Job } from '@prisma/client';
 import { Queue } from 'bullmq';
 import { rm, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -30,14 +30,16 @@ import type {
 import {
   DEFAULT_ASPECT,
   DEFAULT_CAPTION_LANGUAGE,
+  DEFAULT_HOOK_DISPLAY_MODE,
+  DEFAULT_HOOK_OVERLAY_DURATION,
   DEFAULT_REFRAME,
   DEFAULT_TRANSCRIPT_SOURCE,
+  LEGACY_HOOK_DISPLAY_MODE,
   normalizeCaptionStyle,
   normalizeCustomHashtags,
   normalizeFreeCrop,
   normalizeHookMotion,
   normalizeSourceWatermark,
-  normalizeWorkspaceCaptionContext,
 } from '@clipper/shared';
 import { BriefHistoryService } from '../briefs/brief-history.service';
 import { hookThumbnailFilePath, resolveClipPath } from '../clips/clip-path';
@@ -62,6 +64,7 @@ import { UpdateJobDto } from './dto/update-job.dto';
 import { fetchSourceChannelInfo, parseSourceInfoFromUrl, resolveSourceWatermarkForJob } from './source-info';
 import { normalizeDescription } from './validation';
 import { workspaceFilter } from '../workspaces/workspace-filter';
+import { readEngagementSettings, readJobEngagement, selectionContext, selectionPayload } from '../workspaces/engagement-settings';
 import { WatermarksService } from '../watermarks/watermarks.service';
 import { OutrosService } from '../outros/outros.service';
 import type { OutroJobPayload, StoredOutro } from '../outros/outro-helpers';
@@ -87,6 +90,24 @@ const includeJobClips = {
   },
 } as const;
 
+const workspaceEngagementSelect = {
+  hookDisplayMode: true,
+  hookOverlayDuration: true,
+  microPrompt: true,
+  youtubeCategoryId: true,
+} as const;
+
+function persistEngagement(settings: ReturnType<typeof readJobEngagement>) {
+  return {
+    hookDisplayMode: settings.hookDisplayMode ?? null,
+    hookOverlayDuration: settings.hookOverlayDuration ?? Prisma.DbNull,
+    microPrompt: settings.microPrompt ? { ...settings.microPrompt } : Prisma.DbNull,
+    clipGoal: settings.clipGoal ?? null,
+    workspaceContext: { ...settings.workspaceContext },
+    youtubeCategoryId: settings.youtubeCategoryId ?? null,
+  };
+}
+
 @Injectable()
 export class JobsService {
   private readonly logger = new Logger(JobsService.name);
@@ -108,11 +129,24 @@ export class JobsService {
     return (await this.ytdlpCookies?.payload(userId)) ?? {};
   }
 
-  async create(dto: CreateJobDto, userId: string, role?: UserRole) {
+  async create(dto: CreateJobDto, userId: string, role?: UserRole, retryOf?: Job) {
     const workspaceId = dto.workspaceId || null;
-    const workspaceContext = workspaceId === null
-      ? undefined
-      : normalizeWorkspaceCaptionContext((await this.assertWorkspaceOwned(userId, workspaceId)).preset);
+    const workspace = workspaceId ? await this.assertWorkspaceOwned(userId, workspaceId) : null;
+    const defaultSettings = retryOf ?? workspace ?? await this.prisma.user.findUnique({
+      where: { id: userId }, select: workspaceEngagementSelect,
+    });
+    const defaults = readEngagementSettings(defaultSettings ?? {});
+    const workspaceContext = selectionContext(dto, retryOf?.workspaceContext ?? workspace?.preset);
+    const engagement = {
+      ...readEngagementSettings({
+        hookDisplayMode: dto.hookDisplayMode ?? defaults.hookDisplayMode ??
+          (retryOf ? LEGACY_HOOK_DISPLAY_MODE : DEFAULT_HOOK_DISPLAY_MODE),
+        hookOverlayDuration: dto.hookOverlayDuration ?? defaults.hookOverlayDuration ?? DEFAULT_HOOK_OVERLAY_DURATION,
+        microPrompt: dto.microPrompt === undefined ? defaults.microPrompt : dto.microPrompt,
+        youtubeCategoryId: dto.youtubeCategoryId === undefined ? defaults.youtubeCategoryId : dto.youtubeCategoryId,
+      }),
+      ...selectionPayload(workspaceContext, retryOf ? retryOf.clipGoal : dto.clipGoal),
+    };
     const rawRanges = normalizeRanges(dto);
     const transcriptSource = dto.transcriptSource ?? DEFAULT_TRANSCRIPT_SOURCE;
     const renderClipCount = role === 'demo' ? rawRanges.length : dto.clipCount;
@@ -183,6 +217,7 @@ export class JobsService {
         hookTemplate: normalizeHookTemplate(dto.hookTemplate),
         hookMotionEntrance: hookMotion.entrance,
         hookMotionExit: hookMotion.exit,
+        ...persistEngagement(engagement),
         normalizeAudio,
         captionLanguage,
         transcriptSource,
@@ -252,7 +287,7 @@ export class JobsService {
       description,
       captionLanguage,
       transcriptSource,
-      ...(workspaceContext && Object.keys(workspaceContext).length ? { workspaceContext } : {}),
+      ...engagement,
       customHashtags,
       captionStyle,
       maxSourceSec,
@@ -365,7 +400,9 @@ export class JobsService {
   }
 
   private async assertWorkspaceOwned(userId: string, id: string) {
-    const workspace = await this.prisma.workspace.findUnique({ where: { id, userId }, select: { preset: true } });
+    const workspace = await this.prisma.workspace.findUnique({
+      where: { id, userId }, select: { preset: true, ...workspaceEngagementSelect },
+    });
     if (!workspace) throw new NotFoundException(`Workspace ${id} tidak ditemukan.`);
     return workspace;
   }
@@ -479,7 +516,18 @@ export class JobsService {
       : workspaceId === undefined && old.workspaceId
         ? await this.prisma.workspace.findUnique({ where: { id: old.workspaceId, userId }, select: { preset: true } })
         : null;
-    const workspaceContext = normalizeWorkspaceCaptionContext(workspace?.preset);
+    const workspaceContext = selectionContext(dto, workspaceId === undefined || workspaceId === old.workspaceId
+      ? old.workspaceContext ?? workspace?.preset
+      : workspace?.preset);
+    const engagement = {
+      ...readEngagementSettings({
+        hookDisplayMode: dto.hookDisplayMode ?? old.hookDisplayMode,
+        hookOverlayDuration: dto.hookOverlayDuration ?? old.hookOverlayDuration,
+        microPrompt: dto.microPrompt === undefined ? old.microPrompt : dto.microPrompt,
+        youtubeCategoryId: dto.youtubeCategoryId === undefined ? old.youtubeCategoryId : dto.youtubeCategoryId,
+      }),
+      ...selectionPayload(workspaceContext, dto.clipGoal ?? old.clipGoal),
+    };
     const existingClips = dto.existingClips ?? 'replace';
     const rawRanges = normalizeRanges(dto);
     const transcriptSource = dto.transcriptSource ?? DEFAULT_TRANSCRIPT_SOURCE;
@@ -574,6 +622,7 @@ export class JobsService {
         hookTemplate,
         hookMotionEntrance: hookMotion.entrance,
         hookMotionExit: hookMotion.exit,
+        ...persistEngagement(engagement),
         normalizeAudio,
         captionLanguage,
         transcriptSource,
@@ -716,7 +765,7 @@ export class JobsService {
       description,
       captionLanguage,
       transcriptSource,
-      ...(Object.keys(workspaceContext).length ? { workspaceContext } : {}),
+      ...engagement,
       customHashtags,
       captionStyle,
       maxSourceSec,
@@ -823,7 +872,7 @@ export class JobsService {
     dto.sourceWatermark = existingSourceWatermark;
     dto.outro = (old.outro as StoredOutro | null) ?? null;
 
-    return this.create(dto, userId, role);
+    return this.create(dto, userId, role, old);
   }
 
   async snapshot(id: string, userId: string): Promise<JobSnapshot> {
@@ -926,6 +975,7 @@ function toSnapshot(job: JobWithClips | JobWithClipSummaries): JobSnapshot {
     freeCrop: normalizeFreeCrop(job.freeCrop),
     captions: job.captions,
     hookBanner: job.hookBanner,
+    ...readJobEngagement(job),
     hookTemplate: normalizeHookTemplate(job.hookTemplate),
     hookMotion: normalizeHookMotion({
       entrance: job.hookMotionEntrance,

@@ -86,6 +86,20 @@ const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0]);
 const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
 const pngPath = 'covers/clip/cover.png';
 
+test('YouTube upload uses the selected category and defaults blank categories to 22', async (t) => {
+  const categories: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, request: RequestInit) => {
+    categories.push(JSON.parse(request.body as string).snippet.categoryId);
+    return new Response(null, { headers: { location: 'https://youtube.test/upload' } });
+  });
+  const uploader = new YoutubeUploader();
+  const metadata = { title: 'Clip', description: '', privacyStatus: 'private', madeForKids: false };
+  for (const youtubeCategoryId of [' 20 ', '  ', undefined]) {
+    await uploader.startSession('token', { ...metadata, youtubeCategoryId }, 1024);
+  }
+  assert.deepEqual(categories, ['20', '22', '22']);
+});
+
 async function tempClips(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), 'cover-thumbnail-'));
   t.after(() => rm(root, { recursive: true, force: true }));
