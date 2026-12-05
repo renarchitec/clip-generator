@@ -1,4 +1,5 @@
 use crate::{
+    editor_source_cache::{self, CacheMeta},
     hook_thumbnail, live, live_chat,
     llm::{self, LlmClient},
     models::*,
@@ -1361,12 +1362,38 @@ const NO_LIVE_CHAT_LONG_VIDEO_ERROR: &str = "Live chat dan heatmap YouTube tidak
 const NO_STT_CUES_ERROR: &str = "Transkripsi audio tidak menemukan dialog yang bisa digunakan.";
 const NO_SUBTITLE_ERROR: &str = "Subtitle YouTube tidak tersedia untuk video ini.";
 const EDITOR_SECTION_TIMEOUT_ERROR: &str = "Unduhan bagian klip melebihi batas waktu render editor. Coba pendekkan rentang klip lalu ulangi.";
+const EDITOR_SECTION_FORMAT: &str = "bv*[height<=720][vcodec^=avc1][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/b[height<=720][ext=mp4][protocol^=http]/bv*[height<=720][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[height<=720][protocol^=http]+ba[protocol^=http]/b[height<=720][protocol^=http]/bv*[ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*+ba/b";
+const EDITOR_PREVIEW_FILTER: &str = "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p,setsar=1";
+const EDITOR_PREVIEW_SEED_TIMEOUT: Duration = Duration::from_secs(60);
+
+struct PreviewSeed<'a> {
+    url: &'a str,
+    path: &'a Path,
+    input_origin: f64,
+    window: (f64, f64),
+    secondary_id: Option<&'a str>,
+    workspace_scope: Option<&'a str>,
+    reached_eof: bool,
+}
+
+impl PreviewSeed<'_> {
+    fn max_span(&self) -> f64 {
+        if self.workspace_scope.is_some() {
+            600.
+        } else {
+            900.
+        }
+    }
+}
+
 const SECTION_FORMAT: &str = "bv*[height<=1080][vcodec^=avc1][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[height<=1080][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[ext=mp4][protocol^=http]+ba[ext=mp4][protocol^=http]/b[ext=mp4][protocol^=http]";
 const FULL_FORMAT: &str = "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=mp4]/b[ext=mp4]/b";
 const FULL_VIDEO_FALLBACK_MAX_SEC: f64 = 1200.;
 const FULL_VIDEO_TOO_LONG: &str = "sumber terlalu panjang untuk unduh video penuh";
 fn source_format(prefix: &str, section: bool) -> &'static str {
-    if prefix.starts_with("broll_") {
+    if prefix == "editor-src" {
+        EDITOR_SECTION_FORMAT
+    } else if prefix.starts_with("broll_") {
         if section {
             "bv*[height<=1080][vcodec^=avc1][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[height<=1080][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/b[height<=1080][ext=mp4][protocol^=http]"
         } else {
@@ -1830,33 +1857,194 @@ impl Pipeline {
         fs::create_dir_all(&self.config.clips_dir)?;
         let root = self.config.clips_dir.canonicalize()?;
         let dest = destination_in(&root, &relative)?;
-        let dir = self.workdir("editor-source-")?;
-        let source = self
-            .section(
-                &request.url,
-                dir.path(),
-                "editor-src",
-                (start, end),
-                true,
-                Duration::from_secs(240),
-                Some(Duration::from_secs(150)),
-                cancel,
-            )
-            .await?;
         let tmp = tempfile::Builder::new()
             .suffix(".mp4")
             .tempfile_in(dest.parent().unwrap())?;
+        let info = match self
+            .direct_editor_preview(&request.url, (start, end), tmp.path(), cancel)
+            .await
+        {
+            Ok(info) => info,
+            Err(_) => {
+                check_cancel(cancel)?;
+                let dir = self.workdir("editor-source-")?;
+                let source = self
+                    .section(
+                        &request.url,
+                        dir.path(),
+                        "editor-src",
+                        (start, end),
+                        true,
+                        Duration::from_secs(240),
+                        Some(Duration::from_secs(150)),
+                        cancel,
+                    )
+                    .await?;
+                self.encode_local_preview(
+                    &source,
+                    0.,
+                    end - start,
+                    tmp.path(),
+                    Duration::from_secs(240),
+                    cancel,
+                )
+                .await?
+            }
+        };
+        tmp.persist(&dest)?;
+        Ok(EditorSourceResult {
+            file: relative.to_string_lossy().replace('\\', "/"),
+            duration_sec: info.duration,
+            width: info.width,
+            height: info.height,
+        })
+    }
+
+    async fn direct_editor_preview(
+        &self,
+        url: &str,
+        (start, end): (f64, f64),
+        dest: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<tools::MediaInfo> {
+        let result = tools::run(
+            self.ytdlp().args([
+                "-j",
+                "--skip-download",
+                "--no-playlist",
+                "--no-warnings",
+                "--socket-timeout",
+                "15",
+                "--match-filters",
+                "!is_live & live_status != is_upcoming & live_status != post_live",
+                "-f",
+                EDITOR_SECTION_FORMAT,
+                "--",
+                url,
+            ]),
+            Duration::from_secs(30),
+            cancel,
+        )
+        .await?;
+        let info: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+        let formats = info["requested_formats"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(&info));
+        if !(1..=2).contains(&formats.len()) {
+            bail!("unexpected editor source format selection");
+        }
         let mut cmd = tools::ffmpeg(&self.config.tools.ffmpeg);
-        cmd.arg("-i").arg(&source);
+        cmd.arg("-xerror");
+        for format in formats {
+            let direct = format["url"]
+                .as_str()
+                .context("missing editor source URL")?;
+            validate_url(direct)?;
+            if !matches!(format["protocol"].as_str(), Some("http" | "https")) {
+                bail!("editor source is not a progressive HTTP stream");
+            }
+            if let Some(headers) = format["http_headers"]
+                .as_object()
+                .or_else(|| info["http_headers"].as_object())
+            {
+                let mut http_headers = String::new();
+                for (name, value) in headers {
+                    if ["User-Agent", "Referer", "Origin"]
+                        .iter()
+                        .any(|allowed| name.eq_ignore_ascii_case(allowed))
+                    {
+                        if let Some(value) =
+                            value.as_str().filter(|value| !value.contains(['\r', '\n']))
+                        {
+                            http_headers.push_str(&format!("{name}: {value}\r\n"));
+                        }
+                    }
+                }
+                if !http_headers.is_empty() {
+                    cmd.arg("-headers").arg(http_headers);
+                }
+            }
+            cmd.args([
+                "-protocol_whitelist",
+                "http,https,tcp,tls",
+                "-rw_timeout",
+                "15000000",
+                "-ss",
+                &format!("{start:.6}"),
+                "-i",
+                direct,
+            ]);
+        }
+        let audio = if formats.len() == 2 {
+            "1:a:0"
+        } else {
+            "0:a:0?"
+        };
+        let result = self
+            .encode_editor_preview(
+                cmd,
+                audio,
+                end - start,
+                dest,
+                Duration::from_secs(90),
+                cancel,
+            )
+            .await?;
+        let video_start = self
+            .stream_start(dest, "v:0", cancel)
+            .await?
+            .context("missing preview video timestamp")?;
+        if video_start.abs() > 0.05 {
+            bail!("editor preview video does not start at zero");
+        }
+        if result.has_audio {
+            let audio_start = self
+                .stream_start(dest, "a:0", cancel)
+                .await?
+                .context("missing preview audio timestamp")?;
+            if (video_start - audio_start).abs() > 0.05 {
+                bail!("editor preview audio is out of sync");
+            }
+        }
+        Ok(result)
+    }
+
+    async fn encode_local_preview(
+        &self,
+        path: &Path,
+        start: f64,
+        duration: f64,
+        dest: &Path,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<tools::MediaInfo> {
+        let mut cmd = tools::ffmpeg(&self.config.tools.ffmpeg);
+        cmd.args(["-ss", &format!("{start:.6}"), "-i"]).arg(path);
+        self.encode_editor_preview(cmd, "0:a:0?", duration, dest, timeout, cancel)
+            .await
+    }
+
+    async fn encode_editor_preview(
+        &self,
+        mut cmd: Command,
+        audio: &str,
+        duration: f64,
+        dest: &Path,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<tools::MediaInfo> {
         cmd.args([
             "-vf",
-            "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p,setsar=1",
+            EDITOR_PREVIEW_FILTER,
             "-map",
             "0:v:0",
             "-map",
-            "0:a:0?",
+            audio,
+            "-t",
+            &format!("{duration:.6}"),
         ]);
-        tools::video_encoder(&mut cmd, &self.config.video_encoder, "28");
+        tools::video_encoder(&mut cmd, "libx264", "28");
         cmd.args([
             "-c:a",
             "aac",
@@ -1868,15 +2056,10 @@ impl Pipeline {
             "-f",
             "mp4",
         ])
-        .arg(tmp.path());
-        tools::run(&mut cmd, Duration::from_secs(240), cancel).await?;
-        let info =
-            tools::probe_media_cancel(&self.config.tools.ffprobe, tmp.path(), cancel).await?;
-        if info.duration <= 0. {
-            bail!("Video sumber kosong");
-        }
-        if info.width == 0
-            || info.height == 0
+        .arg(dest);
+        tools::run(&mut cmd, timeout, cancel).await?;
+        let info = tools::probe_media_cancel(&self.config.tools.ffprobe, dest, cancel).await?;
+        if info.duration <= 0.
             || info.width % 2 != 0
             || info.height % 2 != 0
             || info.width > 1280
@@ -1884,13 +2067,101 @@ impl Pipeline {
         {
             bail!("Output editor sumber tidak valid untuk browser");
         }
-        tmp.persist(&dest)?;
-        Ok(EditorSourceResult {
-            file: relative.to_string_lossy().replace('\\', "/"),
+        Ok(info)
+    }
+
+    async fn try_seed_editor_preview(
+        &self,
+        root: &Path,
+        seed: PreviewSeed<'_>,
+        budget: &mut Duration,
+        deadline_ms: Option<u64>,
+        cancel: &CancellationToken,
+    ) {
+        let timeout = remaining_budget(deadline_ms).map_or(*budget, |left| {
+            (*budget).min(left.saturating_sub(Duration::from_secs(30)))
+        });
+        if timeout.is_zero() || cancel.is_cancelled() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            timeout,
+            self.seed_editor_preview(root, seed, timeout, cancel),
+        )
+        .await;
+        *budget = budget.saturating_sub(started.elapsed());
+        if !matches!(result, Ok(Ok(()))) {
+            log::debug!("Could not seed editor preview: {result:?}");
+        }
+    }
+
+    async fn seed_editor_preview(
+        &self,
+        root: &Path,
+        seed: PreviewSeed<'_>,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let (start, end) = seed.window;
+        let limit = start + seed.max_span();
+        let covered_end = end.min(limit);
+        if covered_end <= start {
+            return Ok(());
+        }
+        let cache = destination_in(
+            root,
+            &Path::new(editor_source_cache::CACHE_DIRECTORY).join("placeholder"),
+        )?;
+        let cache = cache.parent().unwrap();
+        editor_source_cache::prune(cache)?;
+        let fingerprint = editor_source_cache::fingerprint(
+            seed.url,
+            start,
+            covered_end,
+            seed.secondary_id,
+            seed.workspace_scope,
+        );
+        let target = cache.join(fingerprint);
+        if target.exists() {
+            return Ok(());
+        }
+        let dir = tempfile::Builder::new()
+            .prefix(".seed-")
+            .tempdir_in(cache)?;
+        let video = dir.path().join("source.mp4");
+        let info = self
+            .encode_local_preview(
+                seed.path,
+                (start - seed.input_origin).max(0.),
+                covered_end - start,
+                &video,
+                timeout,
+                cancel,
+            )
+            .await?;
+        let meta = CacheMeta {
+            url: seed.url,
+            start_sec: editor_source_cache::round_sec(start),
+            end_sec: editor_source_cache::round_sec(covered_end.min(start + info.duration)),
             duration_sec: info.duration,
-            width: info.width,
-            height: info.height,
-        })
+            reached_eof: seed.reached_eof && covered_end >= end,
+            workspace_scope: seed.workspace_scope,
+        };
+        if meta.end_sec <= meta.start_sec {
+            return Ok(());
+        }
+        let metadata = dir.path().join("meta.json");
+        fs::write(&metadata, serde_json::to_vec(&meta)?)?;
+        editor_source_cache::readable(dir.path(), 0o755)?;
+        editor_source_cache::readable(&metadata, 0o644)?;
+        editor_source_cache::readable(&video, 0o644)?;
+        match fs::rename(dir.path(), &target) {
+            Ok(()) => editor_source_cache::prune(cache)?,
+            Err(_) if target.is_dir() => {}
+            Err(err) => return Err(err.into()),
+        }
+        Ok(())
     }
 
     pub async fn run_capture_frame(
@@ -2443,8 +2714,9 @@ impl Pipeline {
         cancel: &CancellationToken,
     ) -> Result<PathBuf> {
         let format = source_format(prefix, section.is_some());
-        let chunk =
-            tools::format_allows_http_chunk(&self.config.tools.ytdlp, format, url, cancel).await?;
+        let chunk = prefix != "editor-src"
+            && tools::format_allows_http_chunk(&self.config.tools.ytdlp, format, url, cancel)
+                .await?;
         let mut cmd = self.ytdlp();
         cmd.args([
             "-f",
@@ -3174,6 +3446,9 @@ impl Pipeline {
     {
         check_cancel(cancel)?;
         let render_deadline_ms = job.render_deadline_at_pickup();
+        let scope = job.editor_source_cache_scope.as_deref();
+        let seed_previews = scope.is_some() || std::env::var_os("YTDLP_COOKIES_FILE").is_none();
+        let mut seed_budget = EDITOR_PREVIEW_SEED_TIMEOUT;
         let local = self.local_primary(job.primary_source.as_ref(), &job.url)?;
         let local_info = if let Some(path) = &local {
             Some(tools::probe_media_cancel(&self.config.tools.ffprobe, path, cancel).await?)
@@ -3628,7 +3903,8 @@ impl Pipeline {
                             dir.path(),
                             &prefix,
                             (moment.start, moment.end),
-                            split_config.is_some()
+                            seed_previews
+                                || split_config.is_some()
                                 || (manual && valid_ranges[i].1.primary_segments.is_some()),
                             timeout,
                             attempt_timeout,
@@ -3914,6 +4190,25 @@ impl Pipeline {
                 let _ = self.append_outro(&clip, outro, &clip, cancel).await;
                 check_cancel(cancel)?;
             }
+            if seed_previews && local_info.is_none() && dvr.is_none() {
+                let seed = PreviewSeed {
+                    url: &job.url,
+                    path: video,
+                    input_origin: offset,
+                    window: (moment.start, moment.end),
+                    secondary_id: None,
+                    workspace_scope: scope,
+                    reached_eof: false,
+                };
+                self.try_seed_editor_preview(
+                    &root,
+                    seed,
+                    &mut seed_budget,
+                    render_deadline_ms,
+                    cancel,
+                )
+                .await;
+            }
             if let Some(section) = section {
                 let _ = fs::remove_file(section);
             }
@@ -3975,6 +4270,45 @@ impl Pipeline {
         });
         if clips.is_empty() {
             bail!("tidak ada file clip yang tersisa setelah render");
+        }
+        if seed_previews {
+            if let Some(split) = opts.split_screen.as_deref() {
+                for source in split
+                    .config
+                    .clips
+                    .iter()
+                    .filter(|source| source.kind == MediaSourceKind::Url)
+                {
+                    let (Some(url), Some(clip)) =
+                        (source.url.as_deref(), split.clips.get(&source.id))
+                    else {
+                        continue;
+                    };
+                    if clip.is_image {
+                        continue;
+                    }
+                    let start = clip.source_start_sec;
+                    let seed = PreviewSeed {
+                        url,
+                        path: &clip.path,
+                        input_origin: start,
+                        window: (start, start + clip.duration_sec),
+                        secondary_id: Some(&source.id),
+                        workspace_scope: scope,
+                        reached_eof: source
+                            .end_sec
+                            .is_none_or(|end| start + clip.duration_sec < end - 1.5),
+                    };
+                    self.try_seed_editor_preview(
+                        &root,
+                        seed,
+                        &mut seed_budget,
+                        render_deadline_ms,
+                        cancel,
+                    )
+                    .await;
+                }
+            }
         }
         on_progress(stage("save", 100., "clip tersimpan".into(), None)).await;
         Ok(JobResult { clips })

@@ -1112,6 +1112,7 @@ export interface JobData extends WorkspaceEngagementSettings {
   /** AES-GCM cookies.txt for yt-dlp; the worker bridge decrypts it per task. */
   ytdlpCookiesEnc?: string;
   jobId: string;
+  editorSourceCacheScope?: string;
   url: string;
   liveStreamId?: string | null;
   primarySource?: PrimaryMediaSource | null;

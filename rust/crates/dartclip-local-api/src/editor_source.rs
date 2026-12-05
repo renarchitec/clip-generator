@@ -1,7 +1,10 @@
 use super::*;
-use dartclip_core::models::EditorSourceRequest;
+pub(crate) use dartclip_core::editor_source_cache::format_range_key;
+use dartclip_core::{
+    editor_source_cache::{fingerprint, CACHE_CAP, CACHE_DIRECTORY, CACHE_TTL},
+    models::EditorSourceRequest,
+};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -12,8 +15,6 @@ use uuid::Uuid;
 const EDITOR_SOURCE_BUCKET: &str = ".editor-source";
 const CACHE_DIR: &str = "cache";
 const STAGING_DIR: &str = "staging";
-const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-const CACHE_CAP: usize = 64;
 const STATE_TTL: Duration = Duration::from_secs(60 * 60);
 const STATE_CAP: usize = 200;
 const WORK_WAIT: Duration = Duration::from_secs(8 * 60);
@@ -27,6 +28,7 @@ pub(crate) struct Store {
     flights: HashMap<String, SharedFlight>,
     slot_flights: HashMap<String, String>,
     cache_index: Option<HashMap<String, CacheMeta>>,
+    cache_modified_at: Option<SystemTime>,
 }
 
 struct PrepState {
@@ -77,32 +79,8 @@ pub(crate) fn needs_prepared_primary(primary: &Value) -> bool {
         == "url"
 }
 
-pub(crate) fn format_range_key(start_sec: f64, end_sec: f64) -> String {
-    let start = (start_sec * 1000.).round() / 1000.;
-    let end = (end_sec * 1000.).round() / 1000.;
-    format!("{start}:{end}")
-}
-
 pub fn source_fingerprint(url: &str, start_sec: f64, end_sec: f64) -> String {
-    scoped_fingerprint(url, start_sec, end_sec, None)
-}
-
-fn scoped_fingerprint(
-    url: &str,
-    start_sec: f64,
-    end_sec: f64,
-    secondary_clip_id: Option<&str>,
-) -> String {
-    let digest = Sha256::new()
-        .chain_update(b"exact-cut\0")
-        .chain_update(url.as_bytes())
-        .chain_update([0u8])
-        .chain_update(format_range_key(start_sec, end_sec).as_bytes())
-        .chain_update([0u8])
-        .chain_update(secondary_clip_id.unwrap_or_default().as_bytes())
-        .finalize();
-    let hex = format!("{digest:x}");
-    hex[..32].to_string()
+    fingerprint(url, start_sec, end_sec, None, None)
 }
 
 fn prep_state_key(clip_id: &str, fingerprint: &str) -> String {
@@ -276,7 +254,7 @@ impl Store {
         let root = &state.0.config.clips_dir;
         self.prune_cache(root);
         self.prune_states();
-        let exact = scoped_fingerprint(url, start, end, secondary_clip_id);
+        let exact = fingerprint(url, start, end, secondary_clip_id, None);
         let range_key = format_range_key(start, end);
         let slot = match secondary_clip_id {
             Some(id) => format!("{clip_id}:secondary:{id}"),
@@ -288,7 +266,7 @@ impl Store {
             120_f64.min((900. - (end - start)).max(0.))
         };
         let (dl_start, dl_end) = padded_download_range(start, end, pad, 900.);
-        let download_fp = scoped_fingerprint(url, dl_start, dl_end, secondary_clip_id);
+        let download_fp = fingerprint(url, dl_start, dl_end, secondary_clip_id, None);
         if let Some((fingerprint, relative, meta)) =
             self.find_cache(root, &exact, &download_fp, url, (start, end), workspace)
         {
@@ -445,10 +423,31 @@ impl Store {
         (start, end): (f64, f64),
         workspace: bool,
     ) -> Option<(String, String, Option<CacheMeta>)> {
-        if self.cache_index.is_none() {
-            self.cache_index = Some(hydrate_cache_index(root));
+        let modified_at = std::fs::metadata(root.join(CACHE_DIRECTORY))
+            .and_then(|meta| meta.modified())
+            .ok();
+        if self.cache_modified_at == modified_at {
+            if let Some(found) =
+                self.find_indexed_cache(root, exact, download_fp, url, (start, end), workspace)
+            {
+                return Some(found);
+            }
         }
-        let index = self.cache_index.as_ref().unwrap();
+        self.cache_modified_at = modified_at;
+        self.cache_index = Some(hydrate_cache_index(root));
+        self.find_indexed_cache(root, exact, download_fp, url, (start, end), workspace)
+    }
+
+    fn find_indexed_cache(
+        &self,
+        root: &Path,
+        exact: &str,
+        download_fp: &str,
+        url: &str,
+        (start, end): (f64, f64),
+        workspace: bool,
+    ) -> Option<(String, String, Option<CacheMeta>)> {
+        let index = self.cache_index.as_ref()?;
         if let Some(relative) = self.read_cached_file(root, exact) {
             return Some((exact.to_owned(), relative, index.get(exact).cloned()));
         }

@@ -524,3 +524,41 @@ test('workspace preview is authenticated, serves owned inputs, and scopes remote
   assert.equal(bounded.sourcePrep.rangeKey, '25:625');
   assert.equal(bounded.secondarySources.primary.prep.rangeKey, '20:620');
 });
+
+test('clip and workspace previews discover owner-scoped files seeded outside the service after boot', async (t) => {
+  const { rm } = await import('node:fs/promises');
+  const { workspaceScopeId, workspaceSourceStreamPath } = loadSource<typeof import('./clip-editor-source.service')>(resolve('./clip-editor-source.service.ts'));
+  const clipsDir = await mkdtemp(join(tmpdir(), 'external-editor-seed-'));
+  t.after(() => rm(clipsDir, { recursive: true, force: true }));
+  const stub = stubQueue();
+  const service = new ClipEditorSourceService(...[{ clipsDir }, stub.queue, stub.events] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
+  const owner = 'owner';
+  const scope = workspaceScopeId(owner);
+  const seed = async (url: string, startSec: number, endSec: number) => {
+    const fp = sourceFingerprint(url, startSec, endSec, undefined, scope);
+    const dir = join(clipsDir, '.editor-source', 'cache', fp);
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'source.mp4'), 'seeded preview');
+    await writeFile(join(dir, 'meta.json'), JSON.stringify({
+      url, workspaceScope: scope, startSec, endSec, durationSec: endSec - startSec, reachedEof: false,
+    }));
+    return fp;
+  };
+
+  await service.onModuleInit();
+  const warm = 'https://www.youtube.com/watch?v=warmingcache';
+  await seed(warm, 0, 10);
+  assert.equal((await service.resolveForGet('clip', owner, warm, 2, 8)).sourcePrep?.status, 'ready');
+  const url = 'https://www.youtube.com/watch?v=seededmedia';
+  const fingerprint = await seed(url, 5, 20);
+  const saved = await service.resolveForGet('clip', owner, url, 7, 13);
+  assert.equal(saved.sourceUrl, editorSourceStreamPath('clip', fingerprint));
+  const workspace = await service.resolveForGet(scope, owner, url, 8, 12, undefined, workspaceSourceStreamPath);
+  assert.equal(workspace.sourceUrl, workspaceSourceStreamPath(fingerprint));
+  assert.deepEqual(workspace.sourcePrep, { status: 'ready', rangeKey: '8:12', coveredStartSec: 5, coveredEndSec: 20 });
+  assert.equal(stub.calls.length, 0);
+
+  const other = 'other';
+  await assert.rejects(service.stream(workspaceScopeId(other), fingerprint, other, undefined, {} as never), NotFoundException);
+  assert.equal((await service.resolveForGet('other-clip', other, url, 8, 12)).sourceUrl, null);
+});

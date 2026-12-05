@@ -44,6 +44,7 @@ import {
 } from '@clipper/shared';
 import { BriefHistoryService } from '../briefs/brief-history.service';
 import { ClipEditorService } from '../clips/clip-editor.service';
+import { workspaceScopeId } from '../clips/clip-editor-source.service';
 import { primarySegmentsSchema, validSecondarySourceEnd } from '../clips/clip-editor-settings';
 import { hookThumbnailFilePath, resolveClipPath } from '../clips/clip-path';
 import { CLIP_PUBLICATION_SELECT } from '../clips/clip-publications';
@@ -311,7 +312,7 @@ export class JobsService {
     };
 
     try {
-      await this.queue.add('clip', { ...data, ...(await this.cookiesFor(userId)) }, {
+      await this.queue.add('clip', { ...data, editorSourceCacheScope: workspaceScopeId(userId), ...(await this.cookiesFor(userId)) }, {
         jobId: job.id,
         attempts: 1,
         removeOnComplete: false,
@@ -797,7 +798,7 @@ export class JobsService {
     }
 
     try {
-      await this.queue.add('clip', { ...data, ...(await this.cookiesFor(userId)) }, {
+      await this.queue.add('clip', { ...data, editorSourceCacheScope: workspaceScopeId(userId), ...(await this.cookiesFor(userId)) }, {
         jobId: newBullId,
         attempts: 1,
         removeOnComplete: false,

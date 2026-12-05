@@ -33,7 +33,7 @@ import { normalizeStoredWatermarks, serializeWatermarkValue, type WatermarkJobPa
 import { WatermarksService } from '../watermarks/watermarks.service';
 import { readClipEngagement, readEngagementSettings, selectionPayload } from '../workspaces/engagement-settings';
 import { parseClipEditorRequest } from './clip-editor-settings';
-import { ClipEditorSourceService, MAX_SECONDARY_EDITOR_SPAN_SEC } from './clip-editor-source.service';
+import { ClipEditorSourceService, MAX_SECONDARY_EDITOR_SPAN_SEC, workspaceScopeId } from './clip-editor-source.service';
 import { hookThumbnailFilePath, resolveClipPath } from './clip-path';
 
 /** Render budget, counted from the moment the worker picks the job up. */
@@ -478,7 +478,7 @@ export class ClipEditorService {
     const renderId = `clip-editor-${randomUUID()}`;
     const layers = watermarks.map(({ watermarkId: _id, ...layer }) => layer);
     const data: EditorJob = {
-      jobId: renderId, url, primarySource, splitScreen, mode: 'manual',
+      jobId: renderId, editorSourceCacheScope: workspaceScopeId(userId), url, primarySource, splitScreen, mode: 'manual',
       reframe: settings.reframe, freeCrop: settings.freeCrop, captions: settings.captions, captionStyle: settings.captionStyle,
       hookBanner: settings.hookBanner, hookTemplate: settings.hookTemplate,
       ...readEngagementSettings({ ...settings, youtubeCategoryId: clip.job.youtubeCategoryId }),

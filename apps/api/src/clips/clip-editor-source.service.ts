@@ -6,6 +6,7 @@ import {
   Logger,
   NotFoundException,
   OnApplicationShutdown,
+  OnModuleInit,
   ServiceUnavailableException,
   Optional,
 } from '@nestjs/common';
@@ -82,13 +83,12 @@ type FingerprintFlight = {
 };
 
 @Injectable()
-export class ClipEditorSourceService implements OnApplicationShutdown {
+export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleInit {
   private readonly logger = new Logger(ClipEditorSourceService.name);
   private readonly states = new Map<string, PrepState>();
   private readonly flights = new Map<string, FingerprintFlight>();
   private readonly slots = new Map<string, FingerprintFlight>();
   private readonly cacheIndex = new Map<string, CacheMeta>();
-  private cacheHydration?: Promise<void>;
 
   constructor(
     private readonly config: AppConfig,
@@ -96,6 +96,11 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
     @Inject(CAPTION_QUEUE_EVENTS) private readonly events: QueueEvents,
     @Optional() private readonly ytdlpCookies?: YtdlpCookiesService,
   ) {}
+
+  async onModuleInit(): Promise<void> {
+    await ensureMediaDirectory(this.config.clipsDir, 0o1777, EDITOR_SOURCE_BUCKET, CACHE_DIR)
+      .catch((error) => this.logger.warn(`Editor source cache directory unavailable: ${String(error)}`));
+  }
 
   async onApplicationShutdown(): Promise<void> {
     await this.events.close().catch(() => undefined);
@@ -118,11 +123,10 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
     secondaryClipId: string | undefined, retry: boolean,
     streamPathBuilder: StreamPathBuilder = (fingerprint) => editorSourceStreamPath(clipId, fingerprint),
   ): Promise<ResolveResult> {
-    // Workspace downloads may use the owner's cookies, so their cache and flights share the stream's scope.
-    const workspaceScope = clipId === workspaceScopeId(userId) ? clipId : undefined;
+    const ownerScope = workspaceScopeId(userId);
+    const workspaceScope = clipId === ownerScope ? ownerScope : undefined;
     if (workspaceScope || secondaryClipId !== undefined) endSec = Math.min(endSec, startSec + MAX_SECONDARY_EDITOR_SPAN_SEC);
     await this.pruneExpiredCache();
-    await (this.cacheHydration ??= this.hydrateCacheIndex());
     this.pruneStates();
     const rangeKey = formatRangeKey(startSec, endSec);
     const fingerprint = sourceFingerprint(url, startSec, endSec, secondaryClipId, workspaceScope);
@@ -146,7 +150,8 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
     if (exact) return cacheHit(fingerprint, exact, this.cacheIndex.get(fingerprint));
 
     const candidates = Array.from(this.cacheIndex)
-      .filter(([, meta]) => meta.workspaceScope === workspaceScope && meta.url === url && covers(meta.startSec, meta.endSec, startSec, endSec, meta.reachedEof))
+      .filter(([, meta]) => (meta.workspaceScope === ownerScope || (!workspaceScope && meta.workspaceScope === undefined))
+        && meta.url === url && covers(meta.startSec, meta.endSec, startSec, endSec, meta.reachedEof))
       .sort(([, a], [, b]) => a.endSec - a.startSec - (b.endSec - b.startSec));
     for (const [candidate, meta] of candidates) {
       const cached = await this.readCachedFile(candidate);
@@ -370,21 +375,16 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
     }
   }
 
-  private async hydrateCacheIndex(): Promise<void> {
-    const root = resolveClipPath(this.config.clipsDir, `${EDITOR_SOURCE_BUCKET}/${CACHE_DIR}`);
-    if (!root) return;
-    const entries = await readdir(root).catch(() => []);
-    await Promise.all(entries.filter((name) => FINGERPRINT_RE.test(name)).map(async (name) => {
-      const relative = path.join(path.dirname(cacheFilePath(name)), 'meta.json');
-      const file = await resolveExistingMediaFile(this.config.clipsDir, relative);
-      if (!file) return;
-      const meta = await readFile(file, 'utf8').then((contents) => JSON.parse(contents) as CacheMeta).catch(() => null);
-      if (meta && typeof meta.url === 'string' && Number.isFinite(meta.startSec) && Number.isFinite(meta.endSec)
-        && Number.isFinite(meta.durationSec) && typeof meta.reachedEof === 'boolean'
-        && meta.startSec >= 0 && meta.endSec > meta.startSec && meta.durationSec > 0) {
-        this.cacheIndex.set(name, meta);
-      }
-    }));
+  private async hydrateCacheEntry(fingerprint: string): Promise<void> {
+    const relative = path.join(path.dirname(cacheFilePath(fingerprint)), 'meta.json');
+    const file = await resolveExistingMediaFile(this.config.clipsDir, relative);
+    if (!file) return;
+    const meta = await readFile(file, 'utf8').then((contents) => JSON.parse(contents) as CacheMeta).catch(() => null);
+    if (meta && typeof meta.url === 'string' && Number.isFinite(meta.startSec) && Number.isFinite(meta.endSec)
+      && Number.isFinite(meta.durationSec) && typeof meta.reachedEof === 'boolean'
+      && meta.startSec >= 0 && meta.endSec > meta.startSec && meta.durationSec > 0) {
+      this.cacheIndex.set(fingerprint, meta);
+    }
   }
 
   private async readCachedFile(fingerprint: string): Promise<string | null> {
@@ -420,7 +420,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
       return;
     }
     const ranked: { name: string; mtimeMs: number }[] = [];
-    for (const name of entries) {
+    for (const name of entries.filter((entry) => FINGERPRINT_RE.test(entry))) {
       const dir = path.join(cacheRoot, name);
       const file = path.join(dir, 'source.mp4');
       const stats = await stat(file).catch(() => null);
@@ -446,6 +446,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
       this.cacheIndex.delete(drop.name);
       await rm(path.join(cacheRoot, drop.name), { recursive: true, force: true }).catch(() => undefined);
     }
+    await Promise.all(ranked.filter(({ name }) => !this.cacheIndex.has(name)).map(({ name }) => this.hydrateCacheEntry(name)));
     const stagingRoot = resolveClipPath(this.config.clipsDir, `${EDITOR_SOURCE_BUCKET}/${STAGING_DIR}`);
     if (!stagingRoot) return;
     const stagingEntries = await readdir(stagingRoot).catch(() => []);

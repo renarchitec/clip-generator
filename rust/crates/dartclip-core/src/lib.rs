@@ -1,3 +1,4 @@
+pub mod editor_source_cache;
 pub mod hook_thumbnail;
 pub mod live;
 pub mod llm;

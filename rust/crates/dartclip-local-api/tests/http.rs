@@ -1094,12 +1094,19 @@ while [ "$#" -gt 0 ]; do
   shift
  done
 [ -n "$output" ] || exit 0
+printf '%s\n' "$output" >> "${0%/*}/downloads"
 case "$output" in
   */source.*) printf 'WEBVTT\n\n00:00:00.000 --> 00:00:08.000\nA fixture subtitle.\n' > "${output%.*}.en.vtt" ;;
   *) prefix=${output%.*}; printf 'test-video' > "$prefix.mp4" ;;
 esac
 "#).unwrap();
     std::fs::write(bin.join("ffprobe"), r#"#!/bin/sh
+for last do :; done
+case "$last" in
+  */.editor-source/cache/.seed-*/source.mp4)
+    printf '%s' '{"streams":[{"codec_type":"video","width":640,"height":360,"avg_frame_rate":"30/1","duration":"5"}],"format":{"duration":"5"}}'
+    exit 0;;
+esac
 printf '%s' '{"streams":[{"codec_type":"video","width":1920,"height":1080,"avg_frame_rate":"30/1","duration":"10"}],"format":{"duration":"10"}}'
 "#).unwrap();
     std::fs::write(
@@ -1111,6 +1118,12 @@ printf 'finished clip bytes' > "$last"
     )
     .unwrap();
     let api = Server::new(&dir).await;
+    let warm_url = "https://www.youtube.com/watch?v=cachewarm00";
+    seed_editor_source_cache(&dir.path().join("clips"), warm_url, 0., 3., b"warm preview");
+    let warm = ok(api.post("/editor/preview-source").json(&json!({
+        "primarySource":{"kind":"url","url":warm_url},"start":0,"end":3
+    }))).await;
+    assert_eq!(warm["sourcePrep"]["status"], "ready");
     let workspace = created(api.post("/workspaces").json(&json!({"name":"Source"}))).await;
     let badge = json!({"presetId":"sides","enabled":false});
     let scores = json!({"hookStrength":88,"debatePotential":92,"shareSavePotential":40,"followWorthiness":70});
@@ -1135,6 +1148,14 @@ printf 'finished clip bytes' > "$last"
             break;
         }
     }
+    let downloads = std::fs::read_to_string(bin.join("downloads")).unwrap();
+    let source = ok(api.post("/editor/preview-source").json(&json!({
+        "primarySource":{"kind":"url","url":SOURCE},"start":1,"end":4
+    }))).await;
+    assert_eq!(source["sourcePrep"]["status"], "ready");
+    assert_eq!(source["sourceTimelineOffset"], 0.);
+    assert_eq!(source["sourcePrep"]["coveredEndSec"], 5.);
+    assert_eq!(std::fs::read_to_string(bin.join("downloads")).unwrap(), downloads);
     let clip = clip_id.unwrap();
     assert_eq!(
         response(api.get(&format!("/clips/{clip}/stream")), StatusCode::OK)
