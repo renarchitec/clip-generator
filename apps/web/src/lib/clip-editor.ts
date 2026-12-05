@@ -1,5 +1,9 @@
 import type { AspectRatio, Clip, JobSnapshot } from "./api"
 import type { SourceWatermarkConfig } from "./source-watermark"
+import {
+  clampSplitSyncOffset,
+  type SplitScreenConfig,
+} from "./split-screen.ts"
 import type {
   JobWatermarkValue,
   WatermarkChromaKey,
@@ -42,6 +46,7 @@ export type Settings = Pick<
   aspectRatio?: AspectRatio
   twoSpeakers?: boolean
   reframe?: JobSnapshot["reframe"]
+  splitScreen?: SplitScreenConfig | null
 }
 export type EditorClip = Clip & {
   jobId?: string
@@ -56,12 +61,19 @@ export type EditorSourcePrep = {
   error?: string
 }
 
+export type SecondarySourcePreview = {
+  url: string | null
+  timelineOffset?: number
+  prep?: EditorSourcePrep | null
+}
+
 export type EditorData = {
   clip: EditorClip
   settings: Settings
   sourceUrl?: string
   sourceTimelineOffset?: number
   sourcePrep?: EditorSourcePrep | null
+  secondarySources?: Record<string, SecondarySourcePreview>
   activeRender?: ActiveRender | null
   lastRender?: LastRender | null
 }
@@ -365,6 +377,80 @@ export function sanitizeEditorOutro(
   return id ? { outroId: id } : null
 }
 
+/** Strips transient clip filePath and omits zero or three-panel syncOffsetSec. */
+export function sanitizeEditorSplitScreen(
+  split: Settings["splitScreen"],
+): SplitScreenConfig | null | undefined {
+  if (split === undefined) return undefined
+  if (split === null) return null
+  const { syncOffsetSec: rawSync, clips, ...rest } = split
+  const sync = split.layout === "three_panel" ? 0 : clampSplitSyncOffset(rawSync)
+  const cleanClips = (clips ?? []).map(({ filePath: _filePath, ...clip }) => clip)
+  return {
+    ...rest,
+    ...(sync !== 0 ? { syncOffsetSec: sync } : {}),
+    clips: cleanClips,
+  }
+}
+
+export type SecondaryPreviewTime = {
+  elementTime: number
+  state: "waiting" | "playing" | "ended"
+  waitRemainingSec: number
+}
+
+/** Maps primary timeline position onto secondary <video> playback state using t_sec = baseStart - syncOffsetSec + t_clip. */
+export function computeSecondaryPreviewTime(input: {
+  primaryTimeSec: number
+  trimStartSec: number
+  secondaryStartSec?: number | null
+  secondaryTimelineOffset?: number | null
+  syncOffsetSec?: number | null
+  secondaryDurationSec?: number | null
+}): SecondaryPreviewTime {
+  const tClip = Math.max(0, input.primaryTimeSec - input.trimStartSec)
+  const baseStart =
+    typeof input.secondaryStartSec === "number" && Number.isFinite(input.secondaryStartSec)
+      ? Math.max(0, input.secondaryStartSec)
+      : 0
+  const timelineOffset =
+    typeof input.secondaryTimelineOffset === "number" &&
+    Number.isFinite(input.secondaryTimelineOffset)
+      ? Math.max(0, input.secondaryTimelineOffset)
+      : 0
+  const sync = clampSplitSyncOffset(input.syncOffsetSec)
+  const rawElementTime = baseStart - sync + tClip - timelineOffset
+
+  if (rawElementTime < 0) {
+    return {
+      elementTime: 0,
+      state: "waiting",
+      waitRemainingSec: round3(-rawElementTime),
+    }
+  }
+
+  const duration =
+    typeof input.secondaryDurationSec === "number" &&
+    Number.isFinite(input.secondaryDurationSec) &&
+    input.secondaryDurationSec > 0
+      ? input.secondaryDurationSec
+      : null
+
+  if (duration !== null && rawElementTime >= duration) {
+    return {
+      elementTime: round3(duration),
+      state: "ended",
+      waitRemainingSec: 0,
+    }
+  }
+
+  return {
+    elementTime: round3(rawElementTime),
+    state: "playing",
+    waitRemainingSec: 0,
+  }
+}
+
 /** Builds the strict payload expected by POST /api/clips/:id/editor on both cloud and desktop APIs. */
 export function prepareEditorSaveSettings(
   settings: Settings,
@@ -374,8 +460,10 @@ export function prepareEditorSaveSettings(
     sourceWatermarkOverride !== undefined
       ? sourceWatermarkOverride
       : settings.sourceWatermark ?? null
+  const splitScreen = sanitizeEditorSplitScreen(settings.splitScreen)
   return {
     ...settings,
+    ...(splitScreen !== undefined ? { splitScreen } : {}),
     watermark: sanitizeEditorWatermarks(settings.watermark),
     sourceWatermark,
     outro: sanitizeEditorOutro(settings.outro),

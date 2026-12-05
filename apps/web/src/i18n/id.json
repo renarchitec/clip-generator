@@ -142,5 +142,19 @@
   "webSearchHint": "Pilih foto yang bersih dari hasil, atau tempel URL gambar langsung.",
   "webImageUrlPlaceholder": "Atau tempel URL gambar langsung (https://…)",
   "importImageUrl": "Pakai URL",
-  "importingImage": "Mengunduh…"
+  "importingImage": "Mengunduh…",
+  "syncOffset": "Penyelarasan waktu Video 2",
+  "syncOffsetHint": "Geser video kedua lebih cepat (-) atau lebih lambat (+) agar sinkron dengan video utama.",
+  "syncOffsetInputLabel": "Offset persis (dtk)",
+  "syncOffsetRange": "Penggeser offset halus",
+  "syncInSync": "Sinkron (0,00 dtk)",
+  "syncLater": "Video 2 lebih lambat +{sec} dtk",
+  "syncEarlier": "Video 2 lebih cepat {sec} dtk",
+  "syncReset": "Reset",
+  "syncPreparing": "Menyiapkan video kedua untuk pratinjau sinkronisasi…",
+  "syncPreviewUnavailable": "Pratinjau video kedua tidak tersedia. Anda tetap bisa atur offset angka lalu render.",
+  "syncWaiting": "Mulai dalam {sec} dtk",
+  "syncSectionTitle": "Sinkronisasi layar terbagi",
+  "syncPrimaryPreparing": "Menyiapkan video utama asli untuk pratinjau sinkronisasi…",
+  "syncPrimaryUnavailable": "Pratinjau video utama asli tidak tersedia. Anda tetap bisa atur offset angka lalu render."
 }
