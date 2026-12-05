@@ -55,6 +55,28 @@ export const DEFAULT_CAPTION_LANGUAGE: CaptionLanguage = 'auto';
 
 export const CLIP_GOALS = ['reach', 'debate_comment', 'share_save', 'follow_series'] as const;
 export type ClipGoal = (typeof CLIP_GOALS)[number];
+
+export interface ClipCandidateScores {
+  hookStrength: number;
+  debatePotential: number;
+  shareSavePotential: number;
+  followWorthiness: number;
+}
+
+export interface HookVariant {
+  archetype: 'hot_take' | 'breakdown' | 'relate' | 'series';
+  text: string;
+}
+
+export interface ClipCandidateEngagement {
+  /** Each score ranges from 0 to 100. */
+  scores?: ClipCandidateScores;
+  primaryGoalFit?: ClipGoal;
+  selectionReason?: string;
+  /** Generated candidates offer three variants. */
+  hookVariants?: HookVariant[];
+}
+
 export const SHARE_SAVE_ACTIONS = ['share', 'save'] as const;
 export type ShareSaveAction = (typeof SHARE_SAVE_ACTIONS)[number];
 export const PINNED_COMMENT_MAX = 160;
@@ -232,6 +254,58 @@ export const HOOK_TEMPLATES = [
 ] as const;
 export type HookTemplate = (typeof HOOK_TEMPLATES)[number];
 export const DEFAULT_HOOK_TEMPLATE: HookTemplate = 'editorial';
+
+export const HOOK_DISPLAY_MODES = ['live_overlay', 'intro_card'] as const;
+export type HookDisplayMode = (typeof HOOK_DISPLAY_MODES)[number];
+export const DEFAULT_HOOK_DISPLAY_MODE: HookDisplayMode = 'live_overlay';
+export const LEGACY_HOOK_DISPLAY_MODE: HookDisplayMode = 'intro_card';
+
+export const HOOK_OVERLAY_DURATION_PRESETS = [2.5, 3.2, 4.0] as const;
+export type HookOverlayDuration = number | 'full_clip';
+export const DEFAULT_HOOK_OVERLAY_DURATION = 3.2;
+
+export const MICRO_PROMPT_PRESET_IDS = ['debate', 'rating', 'sides', 'follow'] as const;
+export type MicroPromptPresetId = (typeof MICRO_PROMPT_PRESET_IDS)[number];
+
+export interface MicroPromptConfig {
+  presetId: MicroPromptPresetId;
+  text?: string;
+  enabled?: boolean;
+}
+
+export const MICRO_PROMPT_DEFAULT_TEXTS = {
+  debate: { id: 'Skill atau Luck? Komen ↓', en: 'Skill or luck? Comment ↓' },
+  rating: { id: 'Rate momen ini 1–10 ↓', en: 'Rate this play 1–10 ↓' },
+  sides: { id: 'Setuju atau nggak? ↓', en: 'Agree or disagree? ↓' },
+  follow: {
+    id: 'Klip {{niche}} harian → Follow {{handle}}',
+    en: 'Daily {{niche}} clips → Follow {{handle}}',
+  },
+} as const satisfies Record<MicroPromptPresetId, Record<'id' | 'en', string>>;
+
+export function resolveMicroPromptText(
+  config: MicroPromptConfig,
+  language: 'id' | 'en',
+  context?: Pick<WorkspaceCaptionContext, 'niche' | 'channelHandle'>,
+): string {
+  return (config.text?.trim() || MICRO_PROMPT_DEFAULT_TEXTS[config.presetId][language])
+    .replace(/\s*{{(niche|handle)}}/g, (_, key: string) => {
+      const value = (key === 'niche' ? context?.niche : context?.channelHandle)?.trim();
+      return value ? ` ${value}` : '';
+    })
+    .trim();
+}
+
+export interface HookPresentationSettings {
+  /** Absent on legacy records, which use intro_card. */
+  hookDisplayMode?: HookDisplayMode;
+  hookOverlayDuration?: HookOverlayDuration;
+  microPrompt?: MicroPromptConfig;
+}
+
+export interface WorkspaceEngagementSettings extends HookPresentationSettings {
+  youtubeCategoryId?: string;
+}
 
 export function normalizeHookTemplate(raw: unknown): HookTemplate {
   if (typeof raw === 'string') {
@@ -592,11 +666,12 @@ export interface FindMomentJobData {
   targetDurationSec?: number;
 }
 
-export interface FindMomentJobResult {
+export interface FindMomentJobResult extends ClipCandidateEngagement {
   startSec: number;
   endSec: number;
   reason?: string;
   durationSec?: number;
+  viralScore?: number;
 }
 
 export interface CaptureFrameJobData {
@@ -818,7 +893,7 @@ export type ClipEditorSplitScreen = Omit<SplitScreenConfig, 'clips'> & {
   clips: Omit<SplitScreenClipSource, 'filePath'>[];
 };
 
-export interface ClipEditorSettings {
+export interface ClipEditorSettings extends HookPresentationSettings {
   /** Absolute seconds relative to the original primary source, not the rendered clip. */
   start: number;
   end: number;
@@ -921,7 +996,7 @@ export interface JobParams {
   targetDurationSec: number;
 }
 
-export interface JobData {
+export interface JobData extends WorkspaceEngagementSettings {
   /** AES-GCM cookies.txt for yt-dlp; the worker bridge decrypts it per task. */
   ytdlpCookiesEnc?: string;
   jobId: string;
@@ -936,7 +1011,7 @@ export interface JobData {
   captions: boolean;
   hookBanner: boolean;
   hookTemplate?: HookTemplate;
-  /** Entrance/exit presets for the hook text in the 0.9s intro. Defaults to none/none. */
+  /** Entrance/exit presets for the hook text. Defaults to none/none. */
   hookMotion?: HookMotionPair;
   /** Single-range editor override; empty text explicitly suppresses a hook. */
   hookText?: string;
@@ -995,7 +1070,7 @@ export interface JobProgress {
   clip?: ClipResult;
 }
 
-export interface ClipResult {
+export interface ClipResult extends ClipCandidateEngagement {
   title: string;
   start: number;
   end: number;
@@ -1008,6 +1083,7 @@ export interface ClipResult {
   platformCaptions?: PlatformCaptions | null;
   /** Cuplikan transkrip klip (≤ 2000 karakter); tidak ada bila kosong. */
   transcript?: string;
+  /** 0–100 when available. */
   viralScore?: number | null;
   hookText?: string | null;
 }
@@ -1057,11 +1133,12 @@ export interface JobResult {
   clips: ClipResult[];
 }
 
-export interface PreviewCandidate {
+export interface PreviewCandidate extends ClipCandidateEngagement {
   start: number;
   end: number;
   title: string;
   reason: string;
+  viralScore?: number;
   splitTimeline?: SplitScreenSegment[];
 }
 
@@ -1080,6 +1157,8 @@ export interface PreviewJobData {
   primarySource?: PrimaryMediaSource | null;
   splitScreen?: SplitScreenConfig | null;
   transcriptSource?: TranscriptSource;
+  clipGoal?: ClipGoal;
+  workspaceContext?: WorkspaceCaptionContext;
   userId: string;
   description?: string | null;
   clipCount: number;
@@ -1220,6 +1299,7 @@ export interface PublishTarget {
   /** Wajib untuk YouTube; diabaikan untuk TikTok dan Instagram. */
   privacy?: PublicationPrivacy;
   madeForKids?: boolean;
+  youtubeCategoryId?: string;
   /** Hanya TikTok; default 'direct'. */
   mode?: PublishMode;
   /** Hanya TikTok mode direct (wajib di sana); diabaikan pada inbox. */
@@ -1242,6 +1322,7 @@ export interface TiktokCreatorInfoResponse {
 /** Body POST /api/clips/:id/publish (1..5 target). */
 export interface PublishRequest {
   targets: PublishTarget[];
+  youtubeCategoryId?: string;
   scheduledAt?: string | null;
   /** Posisi frame cover bersama dalam milidetik (opsional; dipakai IG thumb_offset, TikTok Direct video_cover_timestamp_ms, dan YouTube bila coverId dikirim). */
   coverTimestampMs?: number | null;
@@ -1300,6 +1381,7 @@ export interface BatchSchedulePublishRequest {
   intervalHours: number;
   privacy?: PublicationPrivacy;
   madeForKids?: boolean;
+  youtubeCategoryId?: string;
   tiktokMode?: PublishMode;
   tiktok?: TiktokPublishOptions;
 }
@@ -1655,7 +1737,7 @@ export interface WorkspaceTemplateWatermark {
   chromaKey?: WorkspaceTemplateWatermarkChromaKey | null;
 }
 
-export interface WorkspaceTemplateSettings {
+export interface WorkspaceTemplateSettings extends WorkspaceEngagementSettings {
   mode: JobMode;
   reviewFirst: boolean;
   clipCount: number;
@@ -1701,7 +1783,7 @@ export type WorkspaceIcon = (typeof WORKSPACE_ICONS)[number];
 
 export type WorkspacePreset = WorkspaceTemplateSettings & WorkspaceCaptionContext;
 
-export interface WorkspaceResponse {
+export interface WorkspaceResponse extends WorkspaceEngagementSettings {
   id: string;
   name: string;
   color: WorkspaceColor | null;
