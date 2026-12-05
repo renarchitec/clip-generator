@@ -604,6 +604,14 @@ export type SplitMatchMode = (typeof SPLIT_MATCH_MODES)[number];
 export const DEFAULT_SPLIT_MATCH_MODE: SplitMatchMode = 'auto';
 
 export const SPLIT_SCREEN_MAX_CLIPS = 10;
+export const SPLIT_SYNC_OFFSET_MIN = -300;
+export const SPLIT_SYNC_OFFSET_MAX = 300;
+
+export function normalizeSplitSyncOffset(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) ||
+      value < SPLIT_SYNC_OFFSET_MIN || value > SPLIT_SYNC_OFFSET_MAX) return undefined;
+  return Math.round(value * 1000) / 1000 || undefined;
+}
 
 export interface SplitScreenClipSource {
   id: string;
@@ -764,6 +772,8 @@ export interface SplitScreenConfig {
   bottomPanY?: number;
   /** 0..1 (0 = mute default) */
   secondaryVolume: number;
+  /** Positive values delay the secondary video. Negative values advance it. */
+  syncOffsetSec?: number;
   matchMode: SplitMatchMode;
   clips: SplitScreenClipSource[];
 }
@@ -956,6 +966,7 @@ export interface ClipEditorResponse {
   sourceTimelineOffset?: number;
   /** Async original-source preparation for remote URL jobs; null when a direct `sourceUrl` is already served. */
   sourcePrep?: ClipEditorSourcePrep | null;
+  secondarySources?: Record<string, { url: string | null; timelineOffset?: number; prep?: ClipEditorSourcePrep | null }>;
   /** Render in progress for this clip (owner-scoped, in-memory); null when none. */
   activeRender: { renderId: string; status: 'rendering' } | null;
   /** Most recent failed render of this clip (in-memory, about an hour), so a missed failure is still visible after reopening. */

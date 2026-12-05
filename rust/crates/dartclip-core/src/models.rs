@@ -437,6 +437,8 @@ pub struct SplitScreenConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bottom_pan_y: Option<f64>,
     pub secondary_volume: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_offset_sec: Option<f64>,
     pub match_mode: SplitMatchMode,
     pub clips: Vec<SplitScreenClipSource>,
 }
@@ -448,6 +450,16 @@ impl SplitScreenConfig {
 
     pub fn three_panel(&self) -> bool {
         self.layout.as_deref() == Some("three_panel")
+    }
+
+    pub fn sync_offset(&self) -> f64 {
+        if self.three_panel() {
+            return 0.;
+        }
+        self.sync_offset_sec
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.)
+            .clamp(-300., 300.)
     }
 
     pub fn three_panel_fits(&self) -> (SplitPanelFit, SplitPanelFit, SplitPanelFit) {
