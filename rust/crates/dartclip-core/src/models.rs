@@ -96,7 +96,7 @@ impl HookMotionPreset {
     }
 }
 
-/// Entrance and exit presets for the hook text in the 0.9s intro.
+/// Entrance and exit presets for the hook text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HookMotion {
@@ -126,6 +126,140 @@ impl HookMotion {
             entrance: HookMotionPreset::parse(obj.get("entrance").unwrap_or(&Value::Null)),
             exit: HookMotionPreset::parse(obj.get("exit").unwrap_or(&Value::Null)),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookDisplayMode {
+    LiveOverlay,
+    #[default]
+    IntroCard,
+}
+
+impl HookDisplayMode {
+    pub fn from_value(value: &Value) -> Option<Self> {
+        match value.as_str()? {
+            "live_overlay" => Some(Self::LiveOverlay),
+            "intro_card" => Some(Self::IntroCard),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HookOverlayDuration {
+    Seconds(f64),
+    FullClip,
+}
+
+impl Serialize for HookOverlayDuration {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            Self::Seconds(seconds) => serializer.serialize_f64(seconds),
+            Self::FullClip => serializer.serialize_str("full_clip"),
+        }
+    }
+}
+
+impl Default for HookOverlayDuration {
+    fn default() -> Self {
+        Self::Seconds(3.2)
+    }
+}
+
+impl HookOverlayDuration {
+    pub fn from_value(value: &Value) -> Option<Self> {
+        match value {
+            Value::String(s) if s == "full_clip" => Some(Self::FullClip),
+            Value::Number(n) => match n.as_f64()? {
+                2.5 => Some(Self::Seconds(2.5)),
+                3.2 => Some(Self::Seconds(3.2)),
+                4.0 => Some(Self::Seconds(4.0)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for HookOverlayDuration {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::from_value(&Value::deserialize(deserializer)?)
+            .ok_or_else(|| serde::de::Error::custom("invalid hook overlay duration"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MicroPromptPreset {
+    Debate,
+    Rating,
+    Sides,
+    Follow,
+}
+
+impl MicroPromptPreset {
+    fn default_text(self, english: bool) -> &'static str {
+        match (self, english) {
+            (Self::Debate, false) => "Setuju atau nggak?",
+            (Self::Debate, true) => "Agree or disagree?",
+            (Self::Rating, false) => "Kasih nilai 1–10",
+            (Self::Rating, true) => "Rate it 1–10",
+            (Self::Sides, false) => "Kamu di pihak mana?",
+            (Self::Sides, true) => "Whose side are you on?",
+            (Self::Follow, false) => "Follow {{handle}} buat lanjutannya",
+            (Self::Follow, true) => "Follow {{handle}} for the next one",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MicroPromptBadge {
+    pub preset_id: MicroPromptPreset,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    pub enabled: bool,
+}
+
+impl MicroPromptBadge {
+    pub fn from_value(value: &Value) -> Option<Self> {
+        Some(Self {
+            preset_id: serde_json::from_value(first(value, &["presetId", "preset_id"]).clone())
+                .ok()?,
+            text: single_line(&value["text"], 80),
+            enabled: value["enabled"].as_bool()?,
+        })
+    }
+
+    pub fn resolve_text(
+        &self,
+        language: &str,
+        context: Option<&WorkspaceCaptionContext>,
+    ) -> String {
+        let english = language == "en";
+        let niche = context.and_then(|context| context.niche.as_deref());
+        let handle = context.and_then(|context| context.channel_handle.as_deref());
+        let default = match (self.preset_id, english, handle) {
+            (MicroPromptPreset::Follow, true, None) => "Follow for the next one",
+            (MicroPromptPreset::Follow, false, None) => "Follow buat lanjutannya",
+            _ => self.preset_id.default_text(english),
+        };
+        let template = self
+            .text
+            .as_deref()
+            .filter(|text| {
+                (niche.is_some() || !text.contains("{{niche}}"))
+                    && (handle.is_some() || !text.contains("{{handle}}"))
+            })
+            .unwrap_or(default);
+        cut(
+            &template
+                .replace("{{niche}}", niche.unwrap_or_default())
+                .replace("{{handle}}", handle.unwrap_or_default()),
+            80,
+        )
     }
 }
 
@@ -555,6 +689,77 @@ impl ClipGoal {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngagementScores {
+    pub hook_strength: u32,
+    pub debate_potential: u32,
+    pub share_save_potential: u32,
+    pub follow_worthiness: u32,
+}
+
+impl EngagementScores {
+    pub(crate) fn from_value(value: &Value) -> Option<Self> {
+        let axis = |camel, snake| score_from_value(first(value, &[camel, snake]));
+        Some(Self {
+            hook_strength: axis("hookStrength", "hook_strength")?,
+            debate_potential: axis("debatePotential", "debate_potential")?,
+            share_save_potential: axis("shareSavePotential", "share_save_potential")?,
+            follow_worthiness: axis("followWorthiness", "follow_worthiness")?,
+        })
+    }
+}
+
+pub(crate) fn score_from_value(value: &Value) -> Option<u32> {
+    number(value)
+        .filter(|_| !value.is_boolean())
+        .map(|score| score.clamp(0., 100.) as u32)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookArchetype {
+    HotTake,
+    Breakdown,
+    Relate,
+    Series,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HookVariant {
+    pub archetype: HookArchetype,
+    pub text: String,
+}
+
+impl HookVariant {
+    pub(crate) fn list_from_value(value: &Value) -> Vec<Self> {
+        let mut variants: Vec<Self> = Vec::new();
+        let mut texts = HashSet::new();
+        for item in value.as_array().into_iter().flatten() {
+            let Ok(archetype) = serde_json::from_value(item["archetype"].clone()) else {
+                continue;
+            };
+            let Some(text) = single_line(&item["text"], 55) else {
+                continue;
+            };
+            let slot = |a| match a {
+                HookArchetype::HotTake => 0,
+                HookArchetype::Breakdown => 1,
+                HookArchetype::Relate | HookArchetype::Series => 2,
+            };
+            if variants
+                .iter()
+                .all(|v| slot(v.archetype) != slot(archetype))
+                && texts.insert(text.to_lowercase())
+            {
+                variants.push(Self { archetype, text });
+            }
+        }
+        variants
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShareSaveAction {
     Share,
@@ -595,6 +800,10 @@ pub struct WorkspaceCaptionContext {
     pub default_clip_goal: Option<ClipGoal>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caption_credit_template: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub micro_prompt_badge: Option<MicroPromptBadge>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub youtube_category_id: Option<String>,
 }
 
 impl WorkspaceCaptionContext {
@@ -605,6 +814,8 @@ impl WorkspaceCaptionContext {
             brand_voice: single_line(&value["brandVoice"], 300),
             default_clip_goal: ClipGoal::from_value(&value["defaultClipGoal"]),
             caption_credit_template: single_line(&value["captionCreditTemplate"], 200),
+            micro_prompt_badge: MicroPromptBadge::from_value(&value["microPromptBadge"]),
+            youtube_category_id: single_line(&value["youtubeCategoryId"], 32),
         };
         (context != Self::default()).then_some(context)
     }
@@ -903,6 +1114,8 @@ pub struct Watermark {
     pub mime_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chroma_key: Option<WatermarkChromaKey>,
+    #[serde(flatten)]
+    pub window: OverlayWindow,
 }
 impl Default for Watermark {
     fn default() -> Self {
@@ -914,6 +1127,7 @@ impl Default for Watermark {
             opacity: 1.,
             mime_type: None,
             chroma_key: None,
+            window: OverlayWindow::default(),
         }
     }
 }
@@ -938,10 +1152,41 @@ impl Watermark {
             opacity: f("opacity", 1.),
             mime_type: text(first(v, &["mimeType", "mime_type"]), 512),
             chroma_key: WatermarkChromaKey::from_value(first(v, &["chromaKey", "chroma_key"])),
+            window: OverlayWindow::from_value(v),
         })
     }
 }
 tolerant!(Watermark, Watermark::from_value);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayWindow {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_offset_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_end_sec: Option<f64>,
+}
+
+impl OverlayWindow {
+    pub(crate) fn from_value(value: &Value) -> Self {
+        let seconds = |keys: &[&str]| first(value, keys).as_f64().filter(|n| *n >= 0.);
+        Self {
+            start_offset_sec: seconds(&["startOffsetSec", "start_offset_sec"]),
+            from_end_sec: seconds(&["fromEndSec", "from_end_sec"]),
+        }
+    }
+
+    pub(crate) fn start(self, duration: f64) -> Option<f64> {
+        if self == Self::default() {
+            return None;
+        }
+        Some(
+            self.start_offset_sec
+                .unwrap_or(0.)
+                .max(self.from_end_sec.map_or(0., |seconds| duration - seconds)),
+        )
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1237,6 +1482,18 @@ pub struct ManualRange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hook_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub viral_score: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scores: Option<EngagementScores>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_goal_fit: Option<ClipGoal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection_reason: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hook_variants: Vec<HookVariant>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub micro_prompt_badge: Option<MicroPromptBadge>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub split_timeline: Option<Vec<SplitScreenSegment>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub panel_images: Option<ThreePanelImages>,
@@ -1250,6 +1507,21 @@ impl ManualRange {
             title: text(&v["title"], 70),
             reason: text(&v["reason"], 200),
             hook_text: text(first(v, &["hookText", "hook_text"]), 80).map(|s| s.trim_end().into()),
+            viral_score: score_from_value(first(v, &["viralScore", "viral_score"])),
+            scores: EngagementScores::from_value(&v["scores"]),
+            primary_goal_fit: ClipGoal::from_value(first(
+                v,
+                &["primaryGoalFit", "primary_goal_fit"],
+            )),
+            selection_reason: single_line(first(v, &["selectionReason", "selection_reason"]), 200),
+            hook_variants: HookVariant::list_from_value(first(
+                v,
+                &["hookVariants", "hook_variants"],
+            )),
+            micro_prompt_badge: MicroPromptBadge::from_value(first(
+                v,
+                &["microPromptBadge", "micro_prompt_badge"],
+            )),
             split_timeline: serde_json::from_value(
                 first(v, &["splitTimeline", "split_timeline"]).clone(),
             )
@@ -1403,6 +1675,14 @@ pub struct JobData {
     pub hook_banner: bool,
     pub hook_template: HookTemplate,
     pub hook_motion: HookMotion,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hook_display_mode: Option<HookDisplayMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hook_overlay_duration: Option<HookOverlayDuration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub micro_prompt_badge: Option<MicroPromptBadge>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub youtube_category_id: Option<String>,
     /// Explicit manual hook text; an empty string suppresses title fallback.
     #[serde(rename = "hookText", skip_serializing_if = "Option::is_none")]
     pub hook_text_override: Option<String>,
@@ -1449,6 +1729,10 @@ impl Default for JobData {
             hook_banner: false,
             hook_template: HookTemplate::default(),
             hook_motion: HookMotion::default(),
+            hook_display_mode: Some(HookDisplayMode::LiveOverlay),
+            hook_overlay_duration: None,
+            micro_prompt_badge: None,
+            youtube_category_id: None,
             hook_text_override: None,
             facecam_layout: None,
             normalize_audio: true,
@@ -1604,6 +1888,22 @@ impl JobData {
             hook_banner: boolean(get(&["hookBanner", "hook_banner"]), false),
             hook_template: HookTemplate::from_value(get(&["hookTemplate", "hook_template"])),
             hook_motion: HookMotion::from_value(get(&["hookMotion", "hook_motion"])),
+            hook_display_mode: HookDisplayMode::from_value(get(&[
+                "hookDisplayMode",
+                "hook_display_mode",
+            ])),
+            hook_overlay_duration: HookOverlayDuration::from_value(get(&[
+                "hookOverlayDuration",
+                "hook_overlay_duration",
+            ])),
+            micro_prompt_badge: MicroPromptBadge::from_value(get(&[
+                "microPromptBadge",
+                "micro_prompt_badge",
+            ])),
+            youtube_category_id: single_line(
+                get(&["youtubeCategoryId", "youtube_category_id"]),
+                32,
+            ),
             hook_text_override,
             facecam_layout,
             normalize_audio: boolean(get(&["normalizeAudio", "normalize_audio"]), true),
@@ -1680,6 +1980,18 @@ pub struct Moment {
     pub viral_score: Option<u32>,
     #[serde(alias = "hook_text", skip_serializing_if = "Option::is_none")]
     pub hook_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scores: Option<EngagementScores>,
+    #[serde(alias = "primary_goal_fit", skip_serializing_if = "Option::is_none")]
+    pub primary_goal_fit: Option<ClipGoal>,
+    #[serde(alias = "selection_reason", skip_serializing_if = "Option::is_none")]
+    pub selection_reason: Option<String>,
+    #[serde(
+        default,
+        alias = "hook_variants",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub hook_variants: Vec<HookVariant>,
 }
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -1725,6 +2037,20 @@ pub struct ClipResult {
     pub viral_score: Option<u32>,
     #[serde(alias = "hook_text", skip_serializing_if = "Option::is_none")]
     pub hook_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scores: Option<EngagementScores>,
+    #[serde(alias = "primary_goal_fit", skip_serializing_if = "Option::is_none")]
+    pub primary_goal_fit: Option<ClipGoal>,
+    #[serde(alias = "selection_reason", skip_serializing_if = "Option::is_none")]
+    pub selection_reason: Option<String>,
+    #[serde(
+        default,
+        alias = "hook_variants",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub hook_variants: Vec<HookVariant>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub micro_prompt_badge: Option<MicroPromptBadge>,
     #[serde(alias = "platform_captions", skip_serializing_if = "Option::is_none")]
     pub platform_captions: Option<PlatformCaptions>,
 }
@@ -1837,6 +2163,16 @@ pub struct PreviewRequest {
     pub max_source_sec: Option<u32>,
     pub transcript_source: TranscriptSource,
     pub caption_language: String,
+    #[serde(flatten)]
+    pub caption_options: CaptionOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hook_display_mode: Option<HookDisplayMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hook_overlay_duration: Option<HookOverlayDuration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub micro_prompt_badge: Option<MicroPromptBadge>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub youtube_category_id: Option<String>,
 }
 tolerant!(PreviewRequest, |v: &Value| Some(Self {
     url: payload_url(v, false)?,
@@ -1851,6 +2187,20 @@ tolerant!(PreviewRequest, |v: &Value| Some(Self {
         &["transcriptSource", "transcript_source"]
     )),
     caption_language: to_caption_language(first(v, &["captionLanguage", "caption_language"])),
+    caption_options: CaptionOptions::from_value(v),
+    hook_display_mode: HookDisplayMode::from_value(first(
+        v,
+        &["hookDisplayMode", "hook_display_mode"]
+    )),
+    hook_overlay_duration: HookOverlayDuration::from_value(first(
+        v,
+        &["hookOverlayDuration", "hook_overlay_duration"]
+    )),
+    micro_prompt_badge: MicroPromptBadge::from_value(first(
+        v,
+        &["microPromptBadge", "micro_prompt_badge"]
+    )),
+    youtube_category_id: single_line(first(v, &["youtubeCategoryId", "youtube_category_id"]), 32),
 }));
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2197,6 +2547,44 @@ mod transcript_source_tests {
             serde_json::to_value(TranscriptSource::LiveChatStt).unwrap(),
             "live_chat_stt"
         );
+    }
+
+    #[test]
+    fn engagement_settings_round_trip_and_resolve_legacy_defaults() {
+        let raw = json!({"jobId": "job", "url": "https://example.com"});
+        let legacy = JobData::from_json(raw.clone()).unwrap();
+        assert_eq!(
+            legacy.hook_display_mode.unwrap_or_default(),
+            HookDisplayMode::IntroCard
+        );
+        assert_eq!(
+            legacy.hook_overlay_duration.unwrap_or_default(),
+            HookOverlayDuration::Seconds(3.2)
+        );
+        assert_eq!(
+            JobData::default().hook_display_mode,
+            Some(HookDisplayMode::LiveOverlay)
+        );
+        for duration in [json!(2.5), json!(3.2), json!(4.0), json!("full_clip")] {
+            let mut payload = raw.clone();
+            payload["hookOverlayDuration"] = duration.clone();
+            payload["hookDisplayMode"] = json!("live_overlay");
+            let wire = json!(JobData::from_json(payload).unwrap());
+            assert_eq!(wire["hookOverlayDuration"], duration);
+            assert_eq!(wire["hookDisplayMode"], "live_overlay");
+        }
+        let context = WorkspaceCaptionContext::from_value(&json!({
+            "niche": "futsal", "channelHandle": "@taktik", "youtubeCategoryId": "17",
+            "microPromptBadge": {"presetId": "follow", "enabled": true, "text": "{{niche}} tips from {{handle}}"}
+        })).unwrap();
+        let badge = context.micro_prompt_badge.as_ref().unwrap();
+        assert_eq!(
+            badge.resolve_text("en", Some(&context)),
+            "futsal tips from @taktik"
+        );
+        assert_eq!(badge.resolve_text("en", None), "Follow for the next one");
+        assert_eq!(badge.resolve_text("id", None), "Follow buat lanjutannya");
+        assert_eq!(json!(context)["youtubeCategoryId"], "17");
     }
 
     #[test]

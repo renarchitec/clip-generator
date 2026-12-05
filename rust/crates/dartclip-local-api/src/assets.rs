@@ -332,6 +332,13 @@ fn validate_watermarks(db: &Connection, raw: &Value, snapshot: bool) -> ApiResul
             v => v.as_f64().map(|n| n.clamp(min,1.)).ok_or_else(|| ApiError::bad(format!("Invalid {key}"))),
         };
         let mut value = json!({"watermarkId":id,"x":f("x",0.5,0.)?,"y":f("y",0.5,0.)?,"scale":f("scale",0.18,0.03)?,"opacity":f("opacity",0.8,0.1)?});
+        for key in ["startOffsetSec", "fromEndSec"] {
+            if !item[key].is_null() {
+                let seconds = item[key].as_f64().filter(|n| *n >= 0.)
+                    .ok_or_else(|| ApiError::bad(format!("Invalid {key}")))?;
+                value[key] = json!(seconds);
+            }
+        }
         if let Some(key) = item.get("chromaKey") {
             if !key.is_null() && !key.is_object() { return Err(ApiError::bad("Invalid chromaKey")); }
             value["chromaKey"] = if asset.mime.starts_with("video/") { json!(WatermarkChromaKey::from_value(key)) } else { Value::Null };

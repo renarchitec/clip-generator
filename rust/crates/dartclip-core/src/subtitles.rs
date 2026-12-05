@@ -508,6 +508,17 @@ pub fn ass_text(
     two_speakers: bool,
     style: Option<&CaptionStyle>,
 ) -> String {
+    ass_text_avoiding_badge(cues, width, height, two_speakers, style, None)
+}
+
+pub(crate) fn ass_text_avoiding_badge(
+    cues: &[Cue],
+    width: u32,
+    height: u32,
+    two_speakers: bool,
+    style: Option<&CaptionStyle>,
+    badge_start: Option<f64>,
+) -> String {
     let wide = width > height;
     let (max_words, mut max_chars, max_lead_sec) = if wide {
         (
@@ -601,6 +612,12 @@ pub fn ass_text(
     } else {
         ("", "")
     };
+    let badge_position = format!(r"{{\an5\pos({},{})}}", width / 2, height / 2);
+    let badge_start = badge_start.filter(|_| {
+        style
+            .and_then(|style| style.position_y)
+            .map_or(alignment == 2, |y| (0.55..=0.83).contains(&y))
+    });
     for part in render_parts(cues, max_words, max_chars, max_lead_sec) {
         let texts: Vec<_> = part
             .iter()
@@ -615,26 +632,37 @@ pub fn ass_text(
             })
             .collect();
         for (i, w) in part.iter().enumerate() {
-            let _ = write!(
-                ass,
-                "Dialogue: 0,{},{},Default,,0,0,0,,{position}",
-                timestamp(w.start),
-                timestamp(w.end)
-            );
-            for (j, text) in texts.iter().enumerate() {
-                if j > 0 {
-                    ass.push(' ');
+            let write_dialogue = |ass: &mut String, start, end, position: &str| {
+                let _ = write!(
+                    ass,
+                    "Dialogue: 0,{},{},Default,,0,0,0,,{position}",
+                    timestamp(start),
+                    timestamp(end)
+                );
+                for (j, text) in texts.iter().enumerate() {
+                    if j > 0 {
+                        ass.push(' ');
+                    }
+                    if i == j {
+                        let _ = write!(
+                            ass,
+                            r"{{\c{highlight}&{pop}}}{text}{{\c{primary}&{restore}}}"
+                        );
+                    } else {
+                        ass.push_str(text);
+                    }
                 }
-                if i == j {
-                    let _ = write!(
-                        ass,
-                        r"{{\c{highlight}&{pop}}}{text}{{\c{primary}&{restore}}}"
-                    );
-                } else {
-                    ass.push_str(text);
+                ass.push('\n');
+            };
+            match badge_start.filter(|&start| start < w.end) {
+                Some(start) => {
+                    if w.start < start {
+                        write_dialogue(&mut ass, w.start, start, &position);
+                    }
+                    write_dialogue(&mut ass, w.start.max(start), w.end, &badge_position);
                 }
+                None => write_dialogue(&mut ass, w.start, w.end, &position),
             }
-            ass.push('\n');
         }
     }
     ass
@@ -961,5 +989,22 @@ mod tests {
         style.animate = false;
         style.effect = "box".into();
         assert!(!ass_text(&cues, 1920, 1080, false, Some(&style)).contains("fscx110"));
+    }
+
+    #[test]
+    fn ass_clears_the_badge_only_while_it_is_visible() {
+        let cues = [Cue {
+            start: 8.5,
+            end: 9.5,
+            text: "Replay".into(),
+            words: vec![],
+        }];
+        let style = CaptionStyle {
+            position_y: Some(0.70),
+            ..Default::default()
+        };
+        let ass = ass_text_avoiding_badge(&cues, 1080, 1920, false, Some(&style), Some(8.8));
+        assert!(ass.contains(r"0:00:08.50,0:00:08.80,Default,,0,0,0,,{\an5\pos(540,1344)}"));
+        assert!(ass.contains(r"0:00:08.80,0:00:09.50,Default,,0,0,0,,{\an5\pos(540,960)}"));
     }
 }
