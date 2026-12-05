@@ -50,6 +50,10 @@ model User {
   /// Outro default: { outroId } | null
   outroDefault     Json?
   imageGenModel    String?
+  hookDisplayMode     String?
+  hookOverlayDuration Json?
+  microPrompt         Json?
+  youtubeCategoryId   String?
 
   sessions       Session[]
   apiTokens      ApiToken[]
@@ -146,6 +150,12 @@ model Job {
   hookTemplate      String    @default("editorial")
   hookMotionEntrance String   @default("none")
   hookMotionExit     String   @default("none")
+  hookDisplayMode     String?
+  hookOverlayDuration Json?
+  microPrompt         Json?
+  clipGoal            String?
+  workspaceContext    Json?
+  youtubeCategoryId   String?
   normalizeAudio    Boolean   @default(true)
   twoSpeakers       Boolean   @default(false)
   facecam           Boolean   @default(false)
@@ -275,6 +285,7 @@ model Clip {
   transcript   String?
   viralScore   Int?
   hookText     String?
+  engagement   Json?
   /// Clip-specific render settings and original source reference; null inherits the parent job.
   editorSettings Json?
   editorRevision Int   @default(0)
@@ -404,6 +415,10 @@ model Workspace {
   color     String?
   icon      String?
   preset    Json?
+  hookDisplayMode     String?
+  hookOverlayDuration Json?
+  microPrompt         Json?
+  youtubeCategoryId   String?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 

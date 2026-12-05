@@ -3,6 +3,9 @@ use axum::{
     extract::{Path as Param, Query},
     http::HeaderMap,
 };
+use dartclip_core::models::{
+    ClipGoal, HookDisplayMode, HookOverlayDuration, MicroPromptBadge, ShareSaveAction,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::time::{Duration, Instant};
 
@@ -212,6 +215,12 @@ const KEYS: &[&str] = &[
     "hookBanner",
     "hookTemplate",
     "hookMotion",
+    "hookDisplayMode",
+    "hookOverlayDuration",
+    "microPrompt",
+    "youtubeCategoryId",
+    "clipGoal",
+    "shareSaveAction",
     "normalizeAudio",
     "twoSpeakers",
     "facecam",
@@ -275,6 +284,9 @@ fn load(db: &Connection, id: &str) -> ApiResult<Context> {
         json!({"start":clip["startSec"],"end":clip["endSec"],"hookText":clip["hookText"]});
     for &key in KEYS {
         settings[key] = job[key].clone()
+    }
+    if let Some(badge) = clip.get("microPrompt") {
+        settings["microPrompt"] = badge.clone();
     }
     if settings["hookTemplate"].is_null() {
         settings["hookTemplate"] = json!("editorial")
@@ -496,6 +508,17 @@ fn prepare(
     for &key in KEYS {
         raw[key] = s[key].clone()
     }
+    for key in [
+        "viralScore",
+        "scores",
+        "primaryGoalFit",
+        "selectionReason",
+        "hookVariants",
+    ] {
+        if let Some(value) = ctx.clip.get(key) {
+            raw["ranges"][0][key] = value.clone();
+        }
+    }
     raw["primarySource"] = ctx.job["primarySource"].clone();
     if let Some(path) = local_source(state, db, &raw["primarySource"])? {
         raw["primarySource"]["filePath"] = json!(path)
@@ -534,11 +557,9 @@ fn prepare(
     }
     raw["watermark"] = assets::resolve_watermarks(db, &s["watermark"])?;
     raw["outro"] = assets::resolve_outro(db, &s["outro"])?;
-    raw["workspaceContext"] = json!(workspaces::caption_context(
-        db,
-        ctx.clip["workspaceId"].as_str()
-    )?);
-    JobData::from_json(raw).map_err(ApiError::bad)
+    let mut job = JobData::from_json(raw).map_err(ApiError::bad)?;
+    jobs::apply_workspace(db, &mut job, ctx.clip["workspaceId"].as_str())?;
+    Ok(job)
 }
 
 async fn save(
@@ -614,6 +635,16 @@ async fn save(
                     };
                     motion.len() == 2 && preset("entrance") && preset("exit")
                 }),
+                "hookDisplayMode" => val.is_null() || HookDisplayMode::from_value(val).is_some(),
+                "hookOverlayDuration" => {
+                    val.is_null() || HookOverlayDuration::from_value(val).is_some()
+                }
+                "microPrompt" => val.is_null() || MicroPromptBadge::from_value(val).is_some(),
+                "youtubeCategoryId" => {
+                    val.is_null() || val.as_str().is_some_and(|id| id.len() <= 32)
+                }
+                "clipGoal" => val.is_null() || ClipGoal::from_value(val).is_some(),
+                "shareSaveAction" => val.is_null() || ShareSaveAction::from_value(val).is_some(),
                 "aspectRatio" => matches!(val.as_str(), Some("9:16" | "1:1" | "16:9")),
                 "transcriptSource" => {
                     matches!(val.as_str(), Some("youtube" | "auto" | "live_chat_stt"))
@@ -756,6 +787,7 @@ async fn execute_render(
         .to_owned();
     let dest = parent.join(format!("edit-{}.mp4", id()));
     let rel = dest.strip_prefix(root).unwrap().to_string_lossy();
+    let engagement = db::engagement_json(&json!(c), db::CLIP_ENGAGEMENT_FIELDS);
     let args: &[&dyn rusqlite::ToSql] = params![
         clip_id,
         job_id,
@@ -769,17 +801,18 @@ async fn execute_render(
         c.transcript,
         c.viral_score,
         c.hook_text,
+        engagement,
         now(),
         original,
     ];
     if overwrite {
         tx.execute(
-            "UPDATE clips SET job_id=?2,title=?3,start_sec=?4,end_sec=?5,file_path=?6,caption=?7,hashtags_json=?8,platform_captions_json=?9,transcript=?10,viral_score=?11,hook_text=?12,downloaded_at=NULL,remote_clip_id=NULL,remote_api_base_url=NULL WHERE id=?1",
-            &args[..12],
+            "UPDATE clips SET job_id=?2,title=?3,start_sec=?4,end_sec=?5,file_path=?6,caption=?7,hashtags_json=?8,platform_captions_json=?9,transcript=?10,viral_score=?11,hook_text=?12,engagement_json=?13,downloaded_at=NULL,remote_clip_id=NULL,remote_api_base_url=NULL WHERE id=?1",
+            &args[..13],
         )?;
     } else {
         tx.execute(
-            "INSERT INTO clips(id,job_id,title,start_sec,end_sec,file_path,caption,hashtags_json,platform_captions_json,transcript,viral_score,hook_text,created_at,workspace_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,(SELECT workspace_id FROM clips WHERE id=?14))",
+            "INSERT INTO clips(id,job_id,title,start_sec,end_sec,file_path,caption,hashtags_json,platform_captions_json,transcript,viral_score,hook_text,engagement_json,created_at,workspace_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,(SELECT workspace_id FROM clips WHERE id=?15))",
             args,
         )?;
     }

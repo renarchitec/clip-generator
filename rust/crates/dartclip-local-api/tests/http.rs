@@ -678,22 +678,47 @@ async fn transcript_source_is_validated_and_preserved() {
         assert!(error.to_string().contains("transcriptSource"));
     }
 
+    let badge = json!({"presetId":"follow","enabled":false,"text":"More from {{handle}}"});
+    let workspace = created(api.post("/workspaces").json(&json!({
+        "name": "Series",
+        "youtubeCategoryId":"17", "microPrompt":badge, "preset": {"channelHandle":"@taktik"}
+    })))
+    .await;
+    assert_eq!(workspace["microPrompt"], badge);
+    assert_eq!(workspace["hookOverlayDuration"], 3.2);
+    assert_eq!(workspace["captionContext"]["channelHandle"], "@taktik");
+    assert!(workspace["preset"].is_null());
     let preview = created(
         api.post("/previews")
-            .json(&json!({"url":SOURCE,"transcriptSource":"auto"})),
+            .json(&json!({"url":SOURCE,"transcriptSource":"auto","workspaceId":workspace["id"],"clipGoal":"follow_series","hookOverlayDuration":"full_clip","niche":"futsal","brandVoice":"dry"})),
     )
     .await;
     let preview_path = format!("/previews/{}", preview["id"].as_str().unwrap());
-    assert_eq!(ok(api.get(&preview_path)).await["transcriptSource"], "auto");
+    let preview = ok(api.get(&preview_path)).await;
+    assert_eq!(preview["transcriptSource"], "auto");
+    assert_eq!(preview["clipGoal"], "follow_series");
+    assert_eq!(preview["hookDisplayMode"], "live_overlay");
+    assert_eq!(preview["hookOverlayDuration"], "full_clip");
+    assert_eq!(preview["youtubeCategoryId"], "17");
+    assert_eq!(preview["microPrompt"], badge);
+    assert_eq!(
+        preview["workspaceContext"],
+        json!({"niche":"futsal","brandVoice":"dry","channelHandle":"@taktik"})
+    );
 
     let job = created(
         api.post("/jobs")
-            .json(&json!({"url":SOURCE,"transcriptSource":"live_chat_stt"})),
+            .json(&json!({"url":SOURCE,"transcriptSource":"live_chat_stt","workspaceId":workspace["id"],"clipGoal":"debate_comment","hookOverlayDuration":2.5})),
     )
     .await;
     let id = job["id"].as_str().unwrap();
     let path = format!("/jobs/{id}");
     assert_eq!(job["transcriptSource"], "live_chat_stt");
+    assert_eq!(job["clipGoal"], "debate_comment");
+    assert_eq!(job["hookDisplayMode"], "live_overlay");
+    assert_eq!(job["hookOverlayDuration"], 2.5);
+    assert_eq!(job["youtubeCategoryId"], "17");
+    assert_eq!(job["microPrompt"], badge);
     assert_eq!(
         ok(api.get(&path)).await["transcriptSource"],
         "live_chat_stt"
@@ -710,6 +735,15 @@ async fn transcript_source_is_validated_and_preserved() {
     let retry = created(api.post(&format!("{path}/retry"))).await;
     assert_ne!(retry["id"], job["id"]);
     assert_eq!(retry["transcriptSource"], "live_chat_stt");
+    for key in [
+        "clipGoal",
+        "hookDisplayMode",
+        "hookOverlayDuration",
+        "microPrompt",
+        "youtubeCategoryId",
+    ] {
+        assert_eq!(retry[key], job[key]);
+    }
     let retry_path = format!("/jobs/{}", retry["id"].as_str().unwrap());
     assert_eq!(
         ok(api.get(&retry_path)).await["transcriptSource"],
@@ -938,10 +972,16 @@ async fn youtube_live_source_probe_and_job_persistence() {
     let api = Server::new(&dir).await;
     // A channel live link exercises the Rust probe without the unrelated oEmbed request.
     let url = "https://www.youtube.com/@example/live";
-    let source = ok(api.get("/jobs/source-info").query(&[("url", url), ("live", "1")])).await;
+    let source = ok(api
+        .get("/jobs/source-info")
+        .query(&[("url", url), ("live", "1")]))
+    .await;
     assert_eq!(source["liveStatus"], "is_live");
     assert!(source["dvrWindow"].is_null());
-    assert!(source["liveError"].as_str().unwrap().contains("no accessible YouTube DVR"));
+    assert!(source["liveError"]
+        .as_str()
+        .unwrap()
+        .contains("no accessible YouTube DVR"));
 
     let payload = json!({"url":url,"mode":"manual","liveStreamId":"12345678901.1","ranges":[{"start":15,"end":45}],"captions":false});
     let job = created(api.post("/jobs").json(&payload)).await;
@@ -951,12 +991,17 @@ async fn youtube_live_source_probe_and_job_persistence() {
         loop {
             let job = ok(api.get(&job_path)).await;
             if job["status"] == "failed" {
-                assert!(job["error"].as_str().unwrap().contains("no accessible YouTube DVR"));
+                assert!(job["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no accessible YouTube DVR"));
                 break;
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let retry = created(api.post(&format!("{job_path}/retry"))).await;
     assert_eq!(retry["liveStreamId"], payload["liveStreamId"]);
     assert_eq!(retry["ranges"], job["ranges"]);
@@ -986,10 +1031,26 @@ printf '{"id":"12345678901","live_status":"%s","formats":[]}\n' "$status"
     let api = Server::new(&dir).await;
 
     for (resource, payload, expected) in [
-        ("jobs", json!({"url":"https://www.youtube.com/@running/live","mode":"auto"}), LIVE_AUTO_ERROR),
-        ("previews", json!({"url":"https://www.youtube.com/@running/live"}), LIVE_AUTO_ERROR),
-        ("jobs", json!({"url":"https://www.youtube.com/@upcoming/live","mode":"manual","ranges":[{"start":15,"end":45}]}), UPCOMING_ERROR),
-        ("jobs", json!({"url":"https://www.youtube.com/@ended/live","mode":"manual","liveStreamId":"12345678901.1","ranges":[{"start":15,"end":45}]}), ENDED_ERROR),
+        (
+            "jobs",
+            json!({"url":"https://www.youtube.com/@running/live","mode":"auto"}),
+            LIVE_AUTO_ERROR,
+        ),
+        (
+            "previews",
+            json!({"url":"https://www.youtube.com/@running/live"}),
+            LIVE_AUTO_ERROR,
+        ),
+        (
+            "jobs",
+            json!({"url":"https://www.youtube.com/@upcoming/live","mode":"manual","ranges":[{"start":15,"end":45}]}),
+            UPCOMING_ERROR,
+        ),
+        (
+            "jobs",
+            json!({"url":"https://www.youtube.com/@ended/live","mode":"manual","liveStreamId":"12345678901.1","ranges":[{"start":15,"end":45}]}),
+            ENDED_ERROR,
+        ),
     ] {
         let value = created(api.post(&format!("/{resource}")).json(&payload)).await;
         let path = format!("/{resource}/{}", value["id"].as_str().unwrap());
@@ -1046,7 +1107,9 @@ printf 'finished clip bytes' > "$last"
     .unwrap();
     let api = Server::new(&dir).await;
     let workspace = created(api.post("/workspaces").json(&json!({"name":"Source"}))).await;
-    let job = created(api.post("/jobs").json(&json!({"url":SOURCE,"workspaceId":workspace["id"],"mode":"manual","ranges":[{"start":0,"end":5,"title":"Fixture clip"}],"reframe":"black_bars","captions":false,"normalizeAudio":false}))).await;
+    let badge = json!({"presetId":"sides","enabled":false});
+    let scores = json!({"hookStrength":88,"debatePotential":92,"shareSavePotential":40,"followWorthiness":70});
+    let job = created(api.post("/jobs").json(&json!({"url":SOURCE,"workspaceId":workspace["id"],"mode":"manual","ranges":[{"start":0,"end":5,"title":"Fixture clip","microPromptBadge":badge,"scores":scores,"primaryGoalFit":"debate_comment","selectionReason":"A disputed call.","hookVariants":[{"archetype":"hot_take","text":"That tackle was clean"}]}],"reframe":"black_bars","captions":false,"normalizeAudio":false}))).await;
     let id = job["id"].as_str().unwrap();
     let mut events = response(api.get(&format!("/jobs/{id}/events")), StatusCode::OK).await;
     let mut buffer = String::new();
@@ -1058,6 +1121,8 @@ printf 'finished clip bytes' > "$last"
             let established = clip_id.get_or_insert_with(|| clip.to_owned());
             assert_eq!(established, clip);
             assert_eq!(snapshot["clips"][0]["workspaceId"], workspace["id"]);
+            assert_eq!(snapshot["clips"][0]["scores"], scores);
+            assert_eq!(snapshot["clips"][0]["microPrompt"], badge);
         }
         if snapshot["status"] == "done" {
             assert_eq!(snapshot["clipsCount"], 1);
@@ -1094,8 +1159,10 @@ printf 'finished clip bytes' > "$last"
     )
     .await;
     let mut settings = initial["settings"].clone();
+    assert_eq!(settings["microPrompt"], badge);
     settings["start"] = json!(1.0);
     settings["hookText"] = json!("Edited hook");
+    settings["hookOverlayDuration"] = json!("full_clip");
     let copy_started = accepted(
         api.post(&editor)
             .json(&json!({"settings":settings,"mode":"new"})),
@@ -1134,6 +1201,8 @@ printf 'finished clip bytes' > "$last"
     let clips = snapshot["clips"].as_array().unwrap();
     let copied = clips.iter().find(|item| item["id"] == copy_id).unwrap();
     assert_eq!(copied["workspaceId"], edits["id"]);
+    assert_eq!(copied["scores"], scores);
+    assert_eq!(copied["hookVariants"][0]["text"], "That tackle was clean");
     let overwritten = clips.iter().find(|item| item["id"] == clip).unwrap();
     assert_eq!(overwritten["workspaceId"], edits["id"]);
     assert_eq!(overwritten["remoteClipId"], Value::Null);

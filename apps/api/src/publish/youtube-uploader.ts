@@ -26,6 +26,7 @@ export interface YoutubeVideoMetadata {
   description: string;
   privacyStatus: string;
   madeForKids: boolean;
+  youtubeCategoryId?: string;
 }
 
 type ChunkResult =
@@ -90,7 +91,7 @@ export class YoutubeUploader {
           snippet: {
             title: metadata.title,
             description: metadata.description,
-            categoryId: '22',
+            categoryId: metadata.youtubeCategoryId?.trim() || '22',
           },
           status: {
             privacyStatus: metadata.privacyStatus,

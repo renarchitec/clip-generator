@@ -90,20 +90,27 @@ async fn create_preview(
     body: Result<Json<Value>, JsonRejection>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let Json(mut raw) = body.map_err(ApiError::bad)?;
-    {
+    let (req, workspace_id) = {
         let db = state.db();
         jobs::resolve_sources(&db, &mut raw, true)?;
-    }
-    let transcript_source = jobs::validate_preview(&raw)?;
-    let mut req: PreviewRequest = serde_json::from_value(raw).map_err(ApiError::bad)?;
-    req.transcript_source = transcript_source;
+        let workspace_id = workspaces::resolve_id(&db, &raw["workspaceId"])?.map(String::from);
+        workspaces::apply_engagement_defaults(&db, &mut raw, workspace_id.as_deref())?;
+        let transcript_source = jobs::validate_preview(&raw)?;
+        let mut req: PreviewRequest = serde_json::from_value(raw).map_err(ApiError::bad)?;
+        req.transcript_source = transcript_source;
+        workspaces::apply_caption_context(&db, &mut req.caption_options, workspace_id.as_deref())?;
+        (req, workspace_id)
+    };
     let permit = slot(&state.0.preview_slots, "Preview queue is busy")?;
     let id = id();
-    insert(
-        &state.0.previews,
-        &id,
-        json!({"id":id,"url":req.url,"primarySource":req.primary_source,"splitScreen":req.split_screen,"transcriptSource":req.transcript_source,"status":"queued","description":req.description,"error":null,"candidates":null,"cues":null}),
-    );
+    let payload = json!(req);
+    let mut initial = json!({"id":id,"url":req.url,"primarySource":req.primary_source,"splitScreen":req.split_screen,"workspaceId":workspace_id,"transcriptSource":req.transcript_source,"status":"queued","description":req.description,"error":null,"candidates":null,"cues":null});
+    for &key in db::JOB_ENGAGEMENT_FIELDS {
+        if let Some(value) = payload.get(key) {
+            initial[key] = value.clone();
+        }
+    }
+    insert(&state.0.previews, &id, initial);
     let task_id = id.clone();
     tokio::spawn(async move {
         let _permit = permit;

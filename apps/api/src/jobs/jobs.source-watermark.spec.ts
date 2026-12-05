@@ -255,6 +255,7 @@ test('JobsService persists, queues, retries, and emits sourceWatermark', async (
     sourceWatermark: customSw,
   };
   const prisma = {
+    user: { findUnique: async () => null },
     job: {
       create: async ({ data }: { data: { sourceWatermark: unknown } }) => {
         persisted.push(data.sourceWatermark);

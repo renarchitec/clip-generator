@@ -1,6 +1,9 @@
 use super::*;
 use axum::extract::{rejection::JsonRejection, Path as Param};
-use dartclip_core::models::WorkspaceCaptionContext;
+use dartclip_core::models::{
+    CaptionOptions, ClipGoal, HookDisplayMode, HookOverlayDuration, MicroPromptBadge,
+    WorkspaceCaptionContext,
+};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::Map;
 
@@ -28,6 +31,12 @@ const CAPTION_CONTEXT_FIELDS: &[&str] = &[
     "brandVoice",
     "defaultClipGoal",
     "captionCreditTemplate",
+];
+const ENGAGEMENT_FIELDS: &[&str] = &[
+    "hookDisplayMode",
+    "hookOverlayDuration",
+    "microPrompt",
+    "youtubeCategoryId",
 ];
 
 pub(crate) fn routes() -> Router<AppState> {
@@ -74,19 +83,135 @@ pub(crate) fn caption_context(
     db: &Connection,
     workspace_id: Option<&str>,
 ) -> ApiResult<Option<WorkspaceCaptionContext>> {
-    let Some(id) = workspace_id else {
-        return Ok(None);
-    };
-    let preset = db
+    let mut preset = workspace_preset(db, workspace_id)?;
+    if let Some(fields) = preset.as_object_mut() {
+        fields.remove("microPrompt");
+        fields.remove("microPromptBadge");
+        fields.remove("youtubeCategoryId");
+    }
+    Ok(WorkspaceCaptionContext::from_value(&preset))
+}
+
+fn workspace_preset(db: &Connection, workspace_id: Option<&str>) -> ApiResult<Value> {
+    Ok(db
         .query_row(
             "SELECT preset_json FROM workspaces WHERE id=?1",
-            [id],
+            [workspace_id],
             |row| db::json_field(row, "preset_json", Value::Null),
         )
-        .optional()?;
-    Ok(preset
-        .as_ref()
-        .and_then(WorkspaceCaptionContext::from_value))
+        .optional()?
+        .unwrap_or(Value::Null))
+}
+
+pub(crate) fn apply_caption_context(
+    db: &Connection,
+    options: &mut CaptionOptions,
+    workspace_id: Option<&str>,
+) -> ApiResult<()> {
+    let mut fields = match json!(caption_context(db, workspace_id)?) {
+        Value::Object(fields) => fields,
+        _ => Map::new(),
+    };
+    if let Value::Object(overrides) = json!(options.workspace_context) {
+        fields.extend(overrides);
+    }
+    options.workspace_context = WorkspaceCaptionContext::from_value(&Value::Object(fields));
+    if options.clip_goal.is_none() {
+        options.clip_goal = options
+            .workspace_context
+            .as_ref()
+            .and_then(|context| context.default_clip_goal);
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_engagement_defaults(
+    db: &Connection,
+    raw: &mut Value,
+    workspace_id: Option<&str>,
+) -> ApiResult<()> {
+    let mut defaults = engagement_fields(&workspace_preset(db, workspace_id)?)?;
+    defaults
+        .entry("hookDisplayMode")
+        .or_insert(json!(HookDisplayMode::LiveOverlay));
+    defaults
+        .entry("hookOverlayDuration")
+        .or_insert(json!(HookOverlayDuration::default()));
+    if let Some(fields) = raw.as_object_mut() {
+        for (key, value) in defaults {
+            if key == "hookDisplayMode" || key == "hookOverlayDuration" {
+                if fields.get(&key).is_none_or(Value::is_null) {
+                    let alias = if key == "hookDisplayMode" {
+                        "hook_display_mode"
+                    } else {
+                        "hook_overlay_duration"
+                    };
+                    fields.insert(key, fields.get(alias).cloned().unwrap_or(value));
+                }
+            } else if key != "microPrompt"
+                || (!fields.contains_key("microPromptBadge")
+                    && !fields.contains_key("micro_prompt_badge"))
+            {
+                fields.entry(key).or_insert(value);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn engagement_fields(raw: &Value) -> ApiResult<Map<String, Value>> {
+    let mut settings = Map::new();
+    for &key in ENGAGEMENT_FIELDS {
+        let value = raw.get(key).or_else(|| {
+            (key == "microPrompt")
+                .then(|| raw.get("microPromptBadge"))
+                .flatten()
+        });
+        let Some(value) = value else { continue };
+        let setting = if value.is_null() {
+            Value::Null
+        } else {
+            match key {
+                "hookDisplayMode" => HookDisplayMode::from_value(value).map(|mode| json!(mode)),
+                "hookOverlayDuration" => {
+                    HookOverlayDuration::from_value(value).map(|duration| json!(duration))
+                }
+                "microPrompt" => MicroPromptBadge::from_value(value).map(|prompt| json!(prompt)),
+                "youtubeCategoryId" => value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|id| id.bytes().all(|byte| byte.is_ascii_digit()))
+                    .map(|id| {
+                        if id.is_empty() {
+                            Value::Null
+                        } else {
+                            json!(id)
+                        }
+                    }),
+                _ => unreachable!(),
+            }
+            .ok_or_else(|| ApiError::bad(format!("Invalid {key}")))?
+        };
+        settings.insert(key.to_owned(), setting);
+    }
+    Ok(settings)
+}
+
+pub(crate) fn validate_selection(raw: &Value) -> ApiResult<()> {
+    engagement_fields(raw)?;
+    if !raw["clipGoal"].is_null() && ClipGoal::from_value(&raw["clipGoal"]).is_none() {
+        return Err(ApiError::bad("Invalid clipGoal"));
+    }
+    for (key, max) in [("niche", 100), ("brandVoice", 300), ("channelHandle", 100)] {
+        if !raw[key].is_null()
+            && !raw[key]
+                .as_str()
+                .is_some_and(|value| value.chars().count() <= max)
+        {
+            return Err(ApiError::bad(format!("Invalid {key}")));
+        }
+    }
+    Ok(())
 }
 
 fn name(raw: &Value) -> ApiResult<String> {
@@ -117,15 +242,21 @@ fn option<'a>(value: &'a Value, field: &str, allowed: &[&str]) -> ApiResult<Opti
 fn clean_preset(db: &Connection, mut preset: Value) -> ApiResult<Value> {
     if !preset.is_null() {
         preset = templates::sanitize_settings(preset)?;
-        let context = WorkspaceCaptionContext::from_value(&preset);
+        let engagement = engagement_fields(&preset)?;
         let fields = preset.as_object_mut().unwrap();
         let has_fields = !fields.is_empty();
+        for key in ENGAGEMENT_FIELDS.iter().chain(&["microPromptBadge"]) {
+            fields.remove(*key);
+        }
+        let context = WorkspaceCaptionContext::from_value(&preset);
+        let fields = preset.as_object_mut().unwrap();
         for key in CAPTION_CONTEXT_FIELDS {
             fields.remove(*key);
         }
         if let Some(Value::Object(context)) = context.map(|value| json!(value)) {
             fields.extend(context);
         }
+        fields.extend(engagement.into_iter().filter(|(_, value)| !value.is_null()));
         if has_fields && fields.is_empty() {
             return Ok(Value::Null);
         }
@@ -153,13 +284,26 @@ fn map_workspace(row: &Row<'_>) -> rusqlite::Result<Value> {
 
 fn view(db: &Connection, mut workspace: Value) -> ApiResult<Value> {
     let preset = clean_preset(db, workspace["preset"].take())?;
+    for (key, value) in engagement_fields(&preset)? {
+        workspace[key] = value;
+    }
     if let Some(fields) = preset.as_object().filter(|fields| {
         !fields.is_empty()
-            && fields
-                .keys()
-                .all(|key| CAPTION_CONTEXT_FIELDS.contains(&key.as_str()))
+            && fields.keys().all(|key| {
+                CAPTION_CONTEXT_FIELDS.contains(&key.as_str())
+                    || ENGAGEMENT_FIELDS.contains(&key.as_str())
+            })
     }) {
-        workspace["captionContext"] = json!(fields);
+        workspace["captionContext"] = json!(WorkspaceCaptionContext::from_value(&Value::Object(
+            fields
+                .iter()
+                .filter(|(key, _)| CAPTION_CONTEXT_FIELDS.contains(&key.as_str()))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        )));
+        if workspace["captionContext"].is_null() {
+            workspace.as_object_mut().unwrap().remove("captionContext");
+        }
     } else {
         workspace["preset"] = preset;
     }
@@ -192,10 +336,21 @@ async fn create(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let Json(mut raw) = body.map_err(ApiError::bad)?;
     let name = name(raw.get("name").unwrap_or(&Value::Null))?;
-    let preset = raw.remove("preset").unwrap_or(Value::Null);
+    let mut preset = raw.remove("preset").unwrap_or(Value::Null);
     let color = option(raw.get("color").unwrap_or(&Value::Null), "color", COLORS)?;
     let icon = option(raw.get("icon").unwrap_or(&Value::Null), "icon", ICONS)?;
     let db = state.db();
+    let mut engagement = engagement_fields(&preset)?;
+    engagement.extend(engagement_fields(&Value::Object(raw.clone()))?);
+    for (key, default) in [
+        ("hookDisplayMode", json!(HookDisplayMode::LiveOverlay)),
+        ("hookOverlayDuration", json!(HookOverlayDuration::default())),
+    ] {
+        if engagement.get(key).is_none_or(Value::is_null) {
+            engagement.insert(key.to_owned(), default);
+        }
+    }
+    set_engagement(&mut preset, engagement)?;
     let preset = clean_preset(&db, preset)?;
     let workspace_id = id();
     let inserted = db.execute(
@@ -222,6 +377,20 @@ async fn create(
     ))
 }
 
+fn set_engagement(preset: &mut Value, engagement: Map<String, Value>) -> ApiResult<()> {
+    if preset.is_null() && !engagement.is_empty() {
+        *preset = json!({});
+    }
+    if !preset.is_null() {
+        let fields = preset
+            .as_object_mut()
+            .ok_or_else(|| ApiError::bad("Template settings must be an object"))?;
+        fields.remove("microPromptBadge");
+        fields.extend(engagement);
+    }
+    Ok(())
+}
+
 async fn update(
     State(state): State<AppState>,
     Param(workspace_id): Param<String>,
@@ -231,22 +400,23 @@ async fn update(
     let db = state.db();
     let existing = get_workspace(&db, &workspace_id)?;
     let preset_provided = raw.contains_key("preset");
-    let preset = match raw.remove("preset") {
+    let mut engagement = engagement_fields(&existing["preset"])?;
+    let mut preset = match raw.remove("preset") {
         Some(mut value) => {
+            engagement.extend(engagement_fields(&value)?);
             if let Some(fields) = value.as_object_mut() {
                 if !CAPTION_CONTEXT_FIELDS
                     .iter()
                     .any(|key| fields.contains_key(*key))
                 {
-                    if let Some(Value::Object(context)) =
-                        WorkspaceCaptionContext::from_value(&existing["preset"])
-                            .map(|value| json!(value))
-                    {
-                        fields.extend(context);
+                    for &key in CAPTION_CONTEXT_FIELDS {
+                        if let Some(saved) = existing["preset"].get(key) {
+                            fields.insert(key.to_owned(), saved.clone());
+                        }
                     }
                 }
             }
-            clean_preset(&db, value)?
+            value
         }
         None => existing["preset"].clone(),
     };
@@ -259,7 +429,13 @@ async fn update(
         .get("icon")
         .map(|value| option(value, "icon", ICONS))
         .transpose()?;
-    if name.is_some() || color.is_some() || icon.is_some() || preset_provided {
+    let patch = engagement_fields(&Value::Object(raw.clone()))?;
+    let engagement_provided = !patch.is_empty();
+    engagement.extend(patch);
+    set_engagement(&mut preset, engagement)?;
+    let preset = clean_preset(&db, preset)?;
+    if name.is_some() || color.is_some() || icon.is_some() || preset_provided || engagement_provided
+    {
         db.execute(
             "UPDATE workspaces SET name=?2,color=?3,icon=?4,preset_json=?5,updated_at=?6 WHERE id=?1",
             params![

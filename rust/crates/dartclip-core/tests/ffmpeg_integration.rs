@@ -246,6 +246,104 @@ async fn center_crop_renders_wide_to_portrait_and_portrait_to_square() {
     }
 }
 
+#[tokio::test]
+async fn live_hook_renders_on_the_original_timeline_and_legacy_keeps_the_intro() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let tools = tools(root).await;
+    std::fs::create_dir(root.join("media")).unwrap();
+    let source = root.join("media/input.mp4");
+    execute(
+        ffmpeg(&tools.ffmpeg)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "color=green:size=180x320:rate=10:duration=5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=5",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&source),
+    );
+    let pipeline = Pipeline::new(PipelineConfig::new(tools.clone(), root));
+    let cancel = CancellationToken::new();
+    let legacy = serde_json::json!({
+        "jobId": "legacy", "mode": "manual",
+        "primarySource": {"kind": "upload", "filePath": "media/input.mp4"},
+        "ranges": [{"start": 0, "end": 5, "hookText": "Watch the left foot"}],
+        "hookBanner": true, "hookTemplate": "paper_cut", "captions": false, "normalizeAudio": false,
+    });
+    let mut live = legacy.clone();
+    live["jobId"] = serde_json::json!("live");
+    live["hookDisplayMode"] = serde_json::json!("live_overlay");
+    live["hookOverlayDuration"] = serde_json::json!(2.5);
+    live["hookMotion"] = serde_json::json!({"entrance": "slide", "exit": "fade"});
+    live["workspaceContext"] = serde_json::json!({
+        "microPromptBadge": {"presetId": "debate", "enabled": false}
+    });
+    live["ranges"][0]["microPromptBadge"] = serde_json::json!({
+        "presetId": "rating", "enabled": true, "text": "Rate it 1–10"
+    });
+    for payload in [legacy, live] {
+        let job = JobData::from_json(payload).unwrap();
+        pipeline
+            .run_job(&job, &cancel, |_| std::future::ready(()))
+            .await
+            .unwrap();
+    }
+    let legacy = root.join("legacy/clip-01.mp4");
+    let live = root.join("live/clip-01.mp4");
+    for (clip, expected) in [(&legacy, 5.9), (&live, 5.)] {
+        let media = probe_media(&tools.ffprobe, clip).await.unwrap();
+        assert!(
+            (media.duration - expected).abs() < 0.12,
+            "{clip:?} {media:?}"
+        );
+        assert!(media.has_audio);
+    }
+    let first_audio_peak = |clip: &Path| {
+        let pcm = execute(
+            ffmpeg(&tools.ffmpeg)
+                .arg("-i")
+                .arg(clip)
+                .args(["-t", "0.20", "-vn", "-f", "s16le", "pipe:1"]),
+        )
+        .stdout;
+        pcm.chunks_exact(2)
+            .map(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs())
+            .max()
+            .unwrap()
+    };
+    assert!(first_audio_peak(&live) > 100);
+    assert_eq!(first_audio_peak(&legacy), 0);
+
+    let changed = |img: &RgbImage, top: f64, bottom: f64| {
+        img.enumerate_pixels()
+            .filter(|(_, y, p)| {
+                (top..bottom).contains(&(*y as f64 / img.height() as f64))
+                    && (p[0] > 40 || p[1].abs_diff(128) > 25 || p[2] > 40)
+            })
+            .count()
+    };
+    let cover = image::open(root.join("live/clip-01.mp4.hook.png"))
+        .unwrap()
+        .to_rgb8();
+    assert!(changed(&cover, 0.15, 0.28) > 500);
+    assert_eq!(changed(&cover, 0.0, 0.14), 0);
+    assert_eq!(changed(&cover, 0.29, 1.0), 0);
+    let middle = frame(&tools, &live, "3.0");
+    assert_eq!(changed(&middle, 0.15, 0.28), 0);
+    assert!(changed(&middle, 0.62, 0.73) > 500);
+    assert_eq!(changed(&middle, 0.74, 1.0), 0);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn editor_source_preview_matches_trimmed_manual_facecam_render() {
@@ -628,8 +726,14 @@ async fn keyed_hook_motion_moves_text_while_the_frame_holds_still() {
                 bgi.pixels().filter(|p| gold(p)).count(),
                 txt.pixels().filter(|p| p[3] > 250 && gold(p)).count(),
             );
-            assert_eq!(bg_gold, 0, "accent rule still painted on background: {bg_gold}");
-            assert!(txt_gold > 50, "accent rule missing from text layer: {txt_gold}");
+            assert_eq!(
+                bg_gold, 0,
+                "accent rule still painted on background: {bg_gold}"
+            );
+            assert!(
+                txt_gold > 50,
+                "accent rule missing from text layer: {txt_gold}"
+            );
         }
         let motion = HookMotion {
             entrance: HookMotionPreset::Slide,

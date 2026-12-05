@@ -182,6 +182,49 @@ impl Default for RenderOptions {
     }
 }
 
+#[derive(Clone, Copy)]
+struct LiveHook<'a> {
+    text: &'a str,
+    template: HookTemplate,
+    motion: HookMotion,
+    duration: HookOverlayDuration,
+}
+
+#[derive(Default)]
+struct EngagementOverlays<'a> {
+    hook: Option<LiveHook<'a>>,
+    badge: Option<&'a str>,
+}
+
+const BADGE_WINDOW: OverlayWindow = OverlayWindow {
+    start_offset_sec: None,
+    from_end_sec: Some(3.2),
+};
+
+#[derive(Clone, Copy)]
+struct OverlayTiming {
+    start: f64,
+    end: f64,
+}
+
+impl OverlayTiming {
+    fn fade_in(self) -> String {
+        let fade = 0.2_f64.min(self.end - self.start);
+        format!("fade=t=in:st={:.3}:d={fade:.3}:alpha=1", self.start)
+    }
+
+    fn enable(self) -> String {
+        format!(":enable='between(t,{:.3},{:.3})'", self.start, self.end)
+    }
+}
+
+fn micro_prompt_filter(input: usize, base: &str, timing: OverlayTiming) -> [String; 2] {
+    [
+        format!("[{input}:v]format=rgba,{}[microprompt]", timing.fade_in()),
+        format!("{base}[microprompt]overlay=x=(main_w-overlay_w)/2:y=main_h*0.72-overlay_h:format=auto{}[badgeout]", timing.enable()),
+    ]
+}
+
 pub fn center_crop(w: u32, h: u32) -> String {
     let ratio = w as f64 / h as f64;
     format!(
@@ -370,14 +413,33 @@ pub fn watermark_chain(width: u32, wm: &Watermark, input: &str, output: &str) ->
     format!("{input}{}{output}", chain.join(","))
 }
 pub fn watermark_overlay(label: &str, wm: &Watermark, wm_label: &str, output: &str) -> String {
-    format!("{label}{wm_label}overlay=x='max(0,min(main_w-overlay_w,main_w*{:.4}-overlay_w/2))':y='max(0,min(main_h-overlay_h,main_h*{:.4}-overlay_h/2))':shortest=1:format=auto{output}",wm.x,wm.y)
+    watermark_overlay_timed(label, wm, wm_label, output, "")
+}
+fn watermark_overlay_timed(
+    label: &str,
+    wm: &Watermark,
+    wm_label: &str,
+    output: &str,
+    enable: &str,
+) -> String {
+    format!("{label}{wm_label}overlay=x='max(0,min(main_w-overlay_w,main_w*{:.4}-overlay_w/2))':y='max(0,min(main_h-overlay_h,main_h*{:.4}-overlay_h/2))':shortest=1:format=auto{enable}{output}",wm.x,wm.y)
 }
 pub fn with_watermarks(
+    graph: Vec<String>,
+    label: &str,
+    width: u32,
+    watermarks: &[Watermark],
+    first_wm_input_idx: usize,
+) -> (Vec<String>, String) {
+    with_timed_watermarks(graph, label, width, watermarks, first_wm_input_idx, None)
+}
+fn with_timed_watermarks(
     mut graph: Vec<String>,
     label: &str,
     width: u32,
     watermarks: &[Watermark],
     first_wm_input_idx: usize,
+    duration: Option<f64>,
 ) -> (Vec<String>, String) {
     let count = watermarks.len().min(WATERMARK_MAX_PER_JOB);
     let mut current = label.to_owned();
@@ -393,8 +455,25 @@ pub fn with_watermarks(
         } else {
             format!("[wmout{i}]")
         };
-        graph.push(watermark_chain(width, wm, &input, &wm_label));
-        graph.push(watermark_overlay(&current, wm, &wm_label, &output));
+        if let Some(timing) = duration.and_then(|end| {
+            wm.window
+                .start(end)
+                .map(|start| OverlayTiming { start, end })
+        }) {
+            let prepared = format!("[wmprepared{i}]");
+            graph.push(watermark_chain(width, wm, &input, &prepared));
+            graph.push(format!("{prepared}{}{wm_label}", timing.fade_in()));
+            graph.push(watermark_overlay_timed(
+                &current,
+                wm,
+                &wm_label,
+                &output,
+                &timing.enable(),
+            ));
+        } else {
+            graph.push(watermark_chain(width, wm, &input, &wm_label));
+            graph.push(watermark_overlay(&current, wm, &wm_label, &output));
+        }
         current = output;
     }
     (graph, current)
@@ -538,9 +617,19 @@ impl Pipeline {
         options: &RenderOptions,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        self.render_window(video, moment, cues, out, options, None, None, cancel)
-            .await
-            .map(|_| ())
+        self.render_window(
+            video,
+            moment,
+            cues,
+            out,
+            options,
+            None,
+            None,
+            EngagementOverlays::default(),
+            cancel,
+        )
+        .await
+        .map(|_| ())
     }
     #[allow(clippy::too_many_arguments)]
     async fn render_window(
@@ -552,6 +641,7 @@ impl Pipeline {
         options: &RenderOptions,
         cached: Option<FacecamBox>,
         hook_cover: Option<&Path>,
+        overlays: EngagementOverlays<'_>,
         cancel: &CancellationToken,
     ) -> Result<Option<FacecamBox>> {
         check_cancel(cancel)?;
@@ -590,6 +680,39 @@ impl Pipeline {
         } else {
             (moment.end - moment.start).max(0.5)
         };
+        let hook_path = work.path().join("live-hook.png");
+        let badge_path = work.path().join("micro-prompt.png");
+        let hook_end = overlays.hook.map(|hook| match hook.duration {
+            HookOverlayDuration::Seconds(seconds) => seconds.min(duration),
+            HookOverlayDuration::FullClip => duration,
+        });
+        let badge_timing = overlays
+            .badge
+            .and_then(|_| BADGE_WINDOW.start(duration))
+            .map(|start| OverlayTiming {
+                start,
+                end: duration,
+            });
+        if hook_end.is_some() || badge_timing.is_some() {
+            let fonts = self.config.font_dir.clone().unwrap_or_default();
+            let hook = overlays
+                .hook
+                .map(|hook| (hook.text.to_owned(), hook.template, hook_path.clone()));
+            let badge = overlays
+                .badge
+                .map(|text| (text.to_owned(), badge_path.clone()));
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                if let Some((text, template, path)) = hook {
+                    hook_thumbnail::render_live_banner(&text, w, h, &fonts, template, &path)?;
+                }
+                if let Some((text, path)) = badge {
+                    hook_thumbnail::render_micro_prompt(&text, w, h, &path)?;
+                }
+                Ok(())
+            })
+            .await??;
+            check_cancel(cancel)?;
+        }
         let layout = split
             .filter(|_| panels.is_none())
             .map(|split| split_screen::split_panel_dims_for(&split.config));
@@ -608,7 +731,14 @@ impl Pipeline {
         let subtitle = if !clip_cues.is_empty() {
             fs::write(
                 work.path().join("caption.ass"),
-                subtitles::ass_text(&clip_cues, w, h, two, style.as_ref()),
+                subtitles::ass_text_avoiding_badge(
+                    &clip_cues,
+                    w,
+                    h,
+                    two,
+                    style.as_ref(),
+                    badge_timing.map(|timing| timing.start),
+                ),
             )?;
             let fonts = self
                 .config
@@ -855,6 +985,13 @@ impl Pipeline {
         let mut layers = Vec::new();
         let mut wm_args = Vec::new();
         for (wm, path) in options.watermarks.iter().take(WATERMARK_MAX_PER_JOB) {
+            if wm
+                .window
+                .start(duration)
+                .is_some_and(|start| start >= duration)
+            {
+                continue;
+            }
             let path = path.canonicalize().unwrap_or_else(|_| path.clone());
             wm_args.extend(self.watermark_input(wm, &path, duration, cancel).await?);
             layers.push(wm.clone());
@@ -903,17 +1040,23 @@ impl Pipeline {
             if let Some((path, _)) = &broll {
                 cmd.arg("-i").arg(path);
             }
-            let (mut chain, label) = if with_marks {
+            let first_wm_idx = if panels.is_some() {
+                3
+            } else if broll.is_some() {
+                2
+            } else {
+                1
+            };
+            let (mut chain, mut label) = if with_marks {
                 cmd.arg("-xerror").args(&wm_args);
-                let first_wm_idx = if panels.is_some() {
-                    3
-                } else if broll.is_some() {
-                    2
-                } else {
-                    1
-                };
-                let (mut g, mut lbl) =
-                    with_watermarks(graph.clone(), &base, w, &layers, first_wm_idx);
+                let (mut g, mut lbl) = with_timed_watermarks(
+                    graph.clone(),
+                    &base,
+                    w,
+                    &layers,
+                    first_wm_idx,
+                    Some(duration),
+                );
                 if let Some(sw) = src_wm.as_ref() {
                     (g, lbl) = with_source_watermark(g, &lbl, sw, first_wm_idx + layers.len());
                 }
@@ -921,6 +1064,43 @@ impl Pipeline {
             } else {
                 (graph.clone(), base.clone())
             };
+            let mut input = first_wm_idx;
+            if with_marks {
+                input += layers.len() + usize::from(src_wm.is_some());
+            }
+            let mut image_input = |path: &Path, seconds: f64| {
+                cmd.args([
+                    "-loop",
+                    "1",
+                    "-framerate",
+                    "30",
+                    "-t",
+                    &format!("{seconds:.3}"),
+                    "-i",
+                ])
+                .arg(path);
+                let idx = input;
+                input += 1;
+                idx
+            };
+            if let Some((hook, end)) = overlays.hook.zip(hook_end) {
+                chain.extend(hook_thumbnail::live_banner_filter(
+                    image_input(&hook_path, end),
+                    &label,
+                    duration,
+                    end,
+                    hook.motion,
+                ));
+                label = "[livehookout]".into();
+            }
+            if let Some(timing) = badge_timing {
+                chain.extend(micro_prompt_filter(
+                    image_input(&badge_path, duration),
+                    &label,
+                    timing,
+                ));
+                label = "[badgeout]".into();
+            }
             if let Some(vol) = mix_vol {
                 let norm = if loudnorm {
                     ",loudnorm=I=-14:TP=-1.5:LRA=11,aresample=44100,aformat=channel_layouts=stereo"
@@ -929,7 +1109,10 @@ impl Pipeline {
                 };
                 chain.push(format!("[0:a:0]aformat=sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS,volume=1.0[a0];[1:a:0]aformat=sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS,volume={vol:.6}[a1];[a0][a1]amix=inputs=2:duration=first:dropout_transition=0:normalize=0{norm}[mixed]"));
             }
-            if let Some(vf) = simple.as_ref().filter(|_| !with_marks) {
+            if let Some(vf) = simple
+                .as_ref()
+                .filter(|_| !with_marks && hook_end.is_none() && badge_timing.is_none())
+            {
                 cmd.args(["-vf", vf, "-map", "0:v:0"]);
             } else {
                 cmd.args(["-filter_complex", &chain.join(";"), "-map", &label]);
@@ -2377,12 +2560,13 @@ impl Pipeline {
         desc: Option<&str>,
         all: bool,
         excluded: &[SourceWindow],
+        options: &CaptionOptions,
         cancel: &CancellationToken,
     ) -> Result<Vec<Moment>> {
         let client = self.llm.as_ref().ok_or_else(|| {
             anyhow!("LLM tidak dikonfigurasi: set LLM_BASE_URL, LLM_API_KEY, LLM_MODEL di worker.")
         })?;
-        tokio::select! {biased;_=cancel.cancelled()=>bail!("job cancelled"),r=client.select_moments_excluding(cues,params,desc,all,excluded)=>r}
+        tokio::select! {biased;_=cancel.cancelled()=>bail!("job cancelled"),r=client.select_moments_excluding(cues,params,desc,all,excluded,options)=>r}
     }
     pub async fn run_preview(
         &self,
@@ -2462,6 +2646,7 @@ impl Pipeline {
                 request.description.as_deref(),
                 true,
                 &[],
+                &request.caption_options,
                 cancel,
             )
             .await?;
@@ -2729,27 +2914,14 @@ impl Pipeline {
         motion: HookMotion,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let mut sidecar = clip.as_os_str().to_os_string();
-        sidecar.push(".hook.png");
-        let sidecar = PathBuf::from(sidecar);
-        // Retries can replace a clip without generating a new hook poster.
-        match fs::remove_file(&sidecar) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+        let sidecar = hook_thumbnail::poster_path(clip);
+        remove_hook_poster(&sidecar)?;
         // A requested cover path also indicates that the job has hooks enabled.
         // The file itself may be missing if reframed cover extraction failed.
         let Some(pre_reframed_cover) = pre_reframed_cover else {
             return Ok(());
         };
-        let Some(text) = moment
-            .hook_text
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| Some(moment.title.trim()).filter(|s| !s.is_empty()))
-        else {
+        let Some(text) = hook_banner_text(moment) else {
             return Ok(());
         };
         let parent = clip.parent().unwrap();
@@ -3136,7 +3308,11 @@ impl Pipeline {
                         .hook_text_override
                         .clone()
                         .or_else(|| r.hook_text.clone()),
-                    viral_score: None,
+                    viral_score: r.viral_score,
+                    scores: r.scores,
+                    primary_goal_fit: r.primary_goal_fit,
+                    selection_reason: r.selection_reason.clone(),
+                    hook_variants: r.hook_variants.clone(),
                 })
                 .collect()
         } else {
@@ -3146,6 +3322,7 @@ impl Pipeline {
                 job.description.as_deref(),
                 false,
                 &job.excluded_moments,
+                &job.caption_options,
                 cancel,
             )
             .await?
@@ -3446,12 +3623,33 @@ impl Pipeline {
                     }
                 }
             }
-            let cover_path = (job.hook_banner
+            let hook_enabled = job.hook_banner
                 && job
                     .hook_text_override
                     .as_deref()
-                    .is_none_or(|text| !text.trim().is_empty()))
-            .then(|| dir.path().join(format!("cover-{n:02}.png")));
+                    .is_none_or(|text| !text.trim().is_empty());
+            let live_overlay =
+                job.hook_display_mode.unwrap_or_default() == HookDisplayMode::LiveOverlay;
+            let live_hook = (hook_enabled && live_overlay)
+                .then(|| hook_banner_text(&window))
+                .flatten()
+                .map(|text| LiveHook {
+                    text,
+                    template: job.hook_template,
+                    motion: job.hook_motion,
+                    duration: job.hook_overlay_duration.unwrap_or_default(),
+                });
+            let workspace = job.caption_options.workspace_context.as_ref();
+            let badge_override = manual
+                .then(|| valid_ranges[i].1.micro_prompt_badge.as_ref())
+                .flatten()
+                .or(job.micro_prompt_badge.as_ref());
+            let badge_text = badge_override
+                .or_else(|| workspace.and_then(|context| context.micro_prompt_badge.as_ref()))
+                .filter(|badge| badge.enabled)
+                .map(|badge| badge.resolve_text(&job.caption_language, workspace));
+            let cover_path = (hook_enabled && !live_overlay)
+                .then(|| dir.path().join(format!("cover-{n:02}.png")));
             if let Some(b) = self
                 .render_window(
                     video,
@@ -3461,14 +3659,32 @@ impl Pipeline {
                     &opts,
                     cached,
                     cover_path.as_deref(),
+                    EngagementOverlays {
+                        hook: live_hook,
+                        badge: badge_text.as_deref(),
+                    },
                     cancel,
                 )
                 .await?
             {
                 cached = Some(b);
             }
-            if let Err(e) = self
-                .add_hook(
+            let poster = if live_overlay {
+                let sidecar = hook_thumbnail::poster_path(&clip);
+                match remove_hook_poster(&sidecar) {
+                    Ok(()) if live_hook.is_some() => {
+                        hook_thumbnail::live_cover_frame(
+                            &self.config.tools.ffmpeg,
+                            &clip,
+                            window.end - window.start,
+                            cancel,
+                        )
+                        .await
+                    }
+                    result => result,
+                }
+            } else {
+                self.add_hook(
                     video,
                     &window,
                     &clip,
@@ -3478,8 +3694,9 @@ impl Pipeline {
                     cancel,
                 )
                 .await
-            {
-                log::warn!("hook intro dilewati karena error: {e:#}");
+            };
+            if let Err(e) = poster {
+                log::warn!("hook cover atau intro dilewati karena error: {e:#}");
             }
             if let Some(cover) = cover_path {
                 let _ = fs::remove_file(cover);
@@ -3501,6 +3718,11 @@ impl Pipeline {
                 transcript: (!transcript.is_empty()).then_some(transcript),
                 viral_score: moment.viral_score,
                 hook_text: window.hook_text.clone(),
+                scores: moment.scores,
+                primary_goal_fit: moment.primary_goal_fit,
+                selection_reason: moment.selection_reason.clone(),
+                hook_variants: moment.hook_variants.clone(),
+                micro_prompt_badge: badge_override.cloned(),
                 ..Default::default()
             };
             clips.push(result.clone());
@@ -3557,6 +3779,23 @@ fn should_write_hook(banner: bool, hook: Option<&str>, job_override: Option<&str
     banner
         && hook.is_none_or(|text| text.trim().is_empty())
         && job_override.is_none_or(|text| !text.trim().is_empty())
+}
+
+fn hook_banner_text(moment: &Moment) -> Option<&str> {
+    moment
+        .hook_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .or_else(|| Some(moment.title.trim()).filter(|text| !text.is_empty()))
+}
+
+fn remove_hook_poster(sidecar: &Path) -> Result<()> {
+    match fs::remove_file(sidecar) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 fn relative_output(s: &str) -> Result<PathBuf> {
     if s.contains(':') {
@@ -3627,6 +3866,22 @@ fn clean_frames(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn micro_prompt_uses_the_end_window_and_clears_the_bottom_safe_zone() {
+        let end = 12.;
+        let start = BADGE_WINDOW.start(end).unwrap();
+        let filters = micro_prompt_filter(3, "[base]", OverlayTiming { start, end });
+        assert!(filters[0].contains("fade=t=in:st=8.800:d=0.200:alpha=1"));
+        assert!(filters[1].contains("enable='between(t,8.800,12.000)'"));
+        assert!(filters[1].contains("y=main_h*0.72-overlay_h"));
+        assert_eq!(BADGE_WINDOW.start(1.5), Some(0.));
+        let timed = OverlayWindow {
+            start_offset_sec: Some(9.),
+            ..BADGE_WINDOW
+        };
+        assert_eq!(timed.start(end), Some(9.));
+    }
 
     #[test]
     fn filled_hook_is_kept_and_empty_hook_is_written_unless_suppressed() {

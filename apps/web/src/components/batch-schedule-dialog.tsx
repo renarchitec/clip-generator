@@ -40,6 +40,11 @@ import {
   type PublishMode,
   type TikTokCreatorInfo,
 } from "@/lib/api"
+import {
+  clipEngagementBucket,
+  orderClipsForBatch,
+  type BatchScheduleOrder,
+} from "@/lib/engagement"
 import { formatScheduledDateTime, formatScheduleSlot, toDatetimeLocalValue } from "@/lib/format"
 import { useLanguage, useT } from "@/lib/i18n"
 import { cn } from "@/lib/utils"
@@ -79,16 +84,8 @@ function presetTomorrow09(): Date {
   return new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 9, 0, 0, 0)
 }
 
-function sortClipsForBatch(clips: ClipCardData[]): ClipCardData[] {
-  return clips
-    .map((clip, originalIndex) => ({ clip, originalIndex }))
-    .sort((a, b) => {
-      const scoreA = typeof a.clip.viralScore === "number" && Number.isFinite(a.clip.viralScore) ? a.clip.viralScore : -Infinity
-      const scoreB = typeof b.clip.viralScore === "number" && Number.isFinite(b.clip.viralScore) ? b.clip.viralScore : -Infinity
-      if (scoreB !== scoreA) return scoreB - scoreA
-      return a.originalIndex - b.originalIndex
-    })
-    .map((entry) => entry.clip)
+function sortClipsForBatch(clips: ClipCardData[], order: BatchScheduleOrder): ClipCardData[] {
+  return orderClipsForBatch(clips, order)
 }
 
 export function BatchScheduleDialog({
@@ -151,8 +148,11 @@ function BatchScheduleBody({
   const locale = language === "id" ? "id-ID" : "en-US"
   const client = useQueryClient()
 
-  const sortedClips = useMemo(() => sortClipsForBatch(clips), [clips])
-  const [selectedClipIds, setSelectedClipIds] = useState<string[]>(() => sortedClips.slice(0, MAX_CLIPS).map((clip) => clip.id))
+  const [scheduleOrder, setScheduleOrder] = useState<BatchScheduleOrder>("viral")
+  const sortedClips = useMemo(() => sortClipsForBatch(clips, scheduleOrder), [clips, scheduleOrder])
+  const [selectedClipIds, setSelectedClipIds] = useState<string[]>(() =>
+    sortClipsForBatch(clips, "viral").slice(0, MAX_CLIPS).map((clip) => clip.id),
+  )
   const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>([])
 
   // Timing state
@@ -820,19 +820,51 @@ function BatchScheduleBody({
                   {orderedSelectedClips.length}/{sortedClips.length}
                 </Badge>
               </div>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="min-h-9 px-2.5 text-xs text-muted-foreground hover:text-foreground sm:h-7 sm:min-h-0 sm:px-2"
-                onClick={() =>
-                  setSelectedClipIds(allSelected ? [] : sortedClips.slice(0, MAX_CLIPS).map((clip) => clip.id))
-                }
-              >
-                {allSelected ? t.batchClipsClearAll : t.batchClipsSelectAll}
-              </Button>
+              <div className="flex flex-wrap items-center gap-2">
+                <ToggleGroup
+                  type="single"
+                  value={scheduleOrder}
+                  onValueChange={(value) => {
+                    if (value === "viral" || value === "mix_engagement") {
+                      setScheduleOrder(value)
+                    }
+                  }}
+                  aria-label={t.batchOrderLabel}
+                  data-testid="batch-schedule-order"
+                  spacing={1}
+                  className="rounded-lg border border-border bg-secondary/50 p-0.5"
+                >
+                  <ToggleGroupItem
+                    value="viral"
+                    size="sm"
+                    className="min-h-11 rounded-md px-3 text-xs font-medium data-[state=on]:bg-card data-[state=on]:text-foreground data-[state=on]:shadow-xs sm:h-7 sm:min-h-0 sm:px-2.5"
+                  >
+                    {t.batchOrderViral}
+                  </ToggleGroupItem>
+                  <ToggleGroupItem
+                    value="mix_engagement"
+                    size="sm"
+                    className="min-h-11 rounded-md px-3 text-xs font-medium data-[state=on]:bg-card data-[state=on]:text-foreground data-[state=on]:shadow-xs sm:h-7 sm:min-h-0 sm:px-2.5"
+                  >
+                    {t.batchOrderMix}
+                  </ToggleGroupItem>
+                </ToggleGroup>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="min-h-11 px-2.5 text-xs text-muted-foreground hover:text-foreground sm:h-7 sm:min-h-0 sm:px-2"
+                  onClick={() =>
+                    setSelectedClipIds(allSelected ? [] : sortedClips.slice(0, MAX_CLIPS).map((clip) => clip.id))
+                  }
+                >
+                  {allSelected ? t.batchClipsClearAll : t.batchClipsSelectAll}
+                </Button>
+              </div>
             </div>
-            <p className="text-xs text-muted-foreground">{t.batchClipsMaxHint}</p>
+            <p className="text-xs text-muted-foreground">
+              {scheduleOrder === "mix_engagement" ? t.batchOrderMixHint : t.batchClipsMaxHint}
+            </p>
 
             <ul className="max-h-64 divide-y divide-border overflow-y-auto rounded-lg border border-border bg-background">
               {sortedClips.map((clip, listIdx) => {
@@ -877,6 +909,14 @@ function BatchScheduleBody({
                         </span>
                       </div>
                       <div className="flex shrink-0 flex-wrap items-center gap-1.5 pl-7 sm:pl-0">
+                        {(scheduleOrder === "mix_engagement" || clip.primaryGoalFit) && (
+                          <Badge
+                            variant="outline"
+                            className="h-5 shrink-0 px-1.5 text-[10px] font-medium text-muted-foreground"
+                          >
+                            {t.batchBucketLabels[clipEngagementBucket(clip)]}
+                          </Badge>
+                        )}
                         {score !== null && (
                           <span
                             className={cn(

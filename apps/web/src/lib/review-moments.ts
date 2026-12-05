@@ -1,15 +1,6 @@
-import type { JobSnapshot } from "@/lib/api"
-import type { SplitScreenSegment, ThreePanelImages } from "@/lib/split-screen"
+import type { JobRangePayload, JobSnapshot } from "@/lib/api"
 
-export type ReviewMomentRange = {
-  start: number
-  end: number
-  title?: string
-  reason?: string
-  hookText?: string
-  splitTimeline?: SplitScreenSegment[]
-  panelImages?: ThreePanelImages
-}
+export type ReviewMomentRange = JobRangePayload
 
 export type QueuedMoment<TRange = ReviewMomentRange> = {
   key: string

@@ -284,13 +284,16 @@ test('jobs persist and enqueue local primary, split-screen and manual timeline o
   const { resolver } = fixture();
   const persisted: Record<string, unknown>[] = [];
   const queued: Record<string, unknown>[] = [];
-  const prisma = { job: {
-    create: async ({ data }: { data: Record<string, unknown> }) => {
-      persisted.push(data);
-      return { id: 'job-id' };
+  const prisma = {
+    user: { findUnique: async () => null },
+    job: {
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        persisted.push(data);
+        return { id: 'job-id' };
+      },
+      findUnique: async () => ({ ...persisted[0], status: 'failed', clips: [] }),
     },
-    findUnique: async () => ({ ...persisted[0], status: 'failed', clips: [] }),
-  } };
+  };
   const queue = { add: async (_: string, data: Record<string, unknown>) => { queued.push(data); } };
   const deps = [prisma, {}, {}, { resolveSettings: async () => [] }, { resolveSettings: async () => null }, {}, queue, resolver];
   const service = new JobsService(...deps as unknown as ConstructorParameters<typeof JobsService>);
@@ -305,7 +308,65 @@ test('jobs persist and enqueue local primary, split-screen and manual timeline o
     assert.equal((data.primarySource as { mediaId: string }).mediaId, 'asset');
     assert.equal((data.splitScreen as { clips: { id: string }[] }).clips[0].id, 'b1');
     assert.deepEqual(JSON.parse(JSON.stringify(data.ranges)), [{ start: 1, end: 9, splitTimeline: timeline }]);
+    assert.equal(data.hookDisplayMode, 'live_overlay');
+    assert.equal(data.hookOverlayDuration, 3.2);
   }
+});
+
+test('workspace selection defaults survive retries and legacy retries keep intro cards', async () => {
+  const { resolver } = fixture();
+  const workspace = {
+    preset: { defaultClipGoal: 'share_save', niche: 'gaming', channelHandle: '@channel' },
+    hookDisplayMode: 'live_overlay', hookOverlayDuration: 'full_clip',
+    microPrompt: { presetId: 'rating' }, youtubeCategoryId: '20',
+  };
+  let saved: Record<string, unknown> = {};
+  let queued: Record<string, unknown> = {};
+  const prisma = {
+    workspace: { findUnique: async ({ where }) => where.userId === userId && where.id === 'ws' ? workspace : null },
+    job: {
+      create: async ({ data }) => { saved = data; return { id: 'job-id' }; },
+      findUnique: async () => ({ ...saved, status: 'failed', clips: [] }),
+    },
+  };
+  const queue = { add: async (_name, data) => { queued = data; } };
+  const previews = new PreviewsService(...[queue, resolver, prisma] as unknown as ConstructorParameters<typeof PreviewsService>);
+  const preview = await pipe.transform({ workspaceId: 'ws', primarySource: primary, niche: 'esports' }, { type: 'body', metatype: CreatePreviewDto });
+  await assert.rejects(previews.create(preview, 'other-user'), NotFoundException);
+  await previews.create(preview, userId);
+  assert.equal(queued.clipGoal, 'share_save');
+  assert.equal(queued.hookDisplayMode, 'live_overlay');
+  assert.equal(queued.hookOverlayDuration, 'full_clip');
+  assert.equal(queued.youtubeCategoryId, '20');
+  assert.deepEqual(queued.microPrompt, { presetId: 'rating' });
+  assert.deepEqual(queued.workspaceContext, { niche: 'esports', channelHandle: '@channel', defaultClipGoal: 'share_save' });
+
+  const deps = [prisma, {}, {}, { resolveSettings: async () => [] }, { resolveSettings: async () => null }, {}, queue, resolver];
+  const jobs = new JobsService(...deps as unknown as ConstructorParameters<typeof JobsService>);
+  const create = { ...preview, mode: 'auto', clipGoal: 'debate_comment', brandVoice: 'dry' };
+  const meta = { type: 'body' as const, metatype: CreateJobDto };
+  await assert.rejects(pipe.transform({ ...create, hookOverlayDuration: '3.2' }, meta), BadRequestException);
+  await assert.rejects(pipe.transform({ ...create, hookOverlayDuration: 3 }, meta), BadRequestException);
+  const dto = await pipe.transform({ ...create, microPrompt: { presetId: 'debate', enabled: false } }, meta);
+  await jobs.create(dto, userId);
+  assert.equal(queued.hookOverlayDuration, 'full_clip');
+  assert.equal(queued.youtubeCategoryId, '20');
+  assert.equal(queued.clipGoal, 'debate_comment');
+  assert.deepEqual(queued.microPrompt, { presetId: 'debate', enabled: false });
+  const context = { niche: 'esports', channelHandle: '@channel', brandVoice: 'dry', defaultClipGoal: 'share_save' };
+  assert.deepEqual(saved.workspaceContext, context);
+  workspace.preset.channelHandle = '@changed';
+  workspace.hookOverlayDuration = '3.2';
+  await jobs.retry('job-id', userId);
+  assert.deepEqual(queued.workspaceContext, context);
+  assert.equal(queued.clipGoal, 'debate_comment');
+  assert.equal(queued.hookOverlayDuration, 'full_clip');
+
+  saved = { ...saved, hookDisplayMode: null, hookOverlayDuration: null, microPrompt: null, youtubeCategoryId: null, workspaceContext: null, clipGoal: null };
+  await jobs.retry('job-id', userId);
+  assert.equal(queued.hookDisplayMode, 'intro_card');
+  assert.equal(queued.microPrompt, undefined);
+  assert.equal(queued.youtubeCategoryId, undefined);
 });
 
 test('previews expose resolved options and worker summaries; frames enqueue resolved options', async () => {
@@ -559,8 +620,9 @@ test('three-panel supports per-moment panelImages overrides, fallback to globals
   );
 
   // Full DTO + JobsService create & retry flow with 0 global clips and per-moment panelImages
+  const jobPrisma = { ...prisma, user: { findUnique: async () => null } };
   const queue = { add: async (_: string, data: Record<string, unknown>) => { queued.push(data); } };
-  const jobs = new JobsService(...[prisma, {}, {}, { resolveSettings: async () => [] }, { resolveSettings: async () => null }, {}, queue, resolver] as unknown as ConstructorParameters<typeof JobsService>);
+  const jobs = new JobsService(...[jobPrisma, {}, {}, { resolveSettings: async () => [] }, { resolveSettings: async () => null }, {}, queue, resolver] as unknown as ConstructorParameters<typeof JobsService>);
   const dto = await pipe.transform(
     {
       mode: 'manual',

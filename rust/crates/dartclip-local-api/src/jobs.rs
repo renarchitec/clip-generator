@@ -95,6 +95,7 @@ fn validate_params(raw: &Value) -> ApiResult<()> {
 }
 pub(crate) fn validate_preview(raw: &Value) -> ApiResult<TranscriptSource> {
     validate_params(raw)?;
+    workspaces::validate_selection(raw)?;
     transcript_source(&raw["transcriptSource"])
 }
 
@@ -626,6 +627,8 @@ async fn create(
     // Only library IDs are accepted; never use a client-supplied path for rendering.
     let watermark = assets::resolve_watermarks(&db, &raw["watermark"])?;
     let outro = assets::resolve_outro(&db, &raw["outro"])?;
+    workspaces::apply_engagement_defaults(&db, &mut raw, workspace_id)?;
+    workspaces::validate_selection(&raw)?;
     let job = build_job(raw, &id(), &watermark, &outro)?;
     let value = enqueue(&state, &db, job, &watermark, &outro, workspace_id)?;
     if let Some(brief) = value["description"].as_str() {
@@ -642,6 +645,7 @@ struct Columns {
     primary: Option<String>,
     split: Option<String>,
     source_watermark: Option<String>,
+    engagement: Option<String>,
 }
 impl Columns {
     fn of(job: &JobData) -> ApiResult<Self> {
@@ -656,6 +660,7 @@ impl Columns {
             primary: opt("primarySource"),
             split: opt("splitScreen"),
             source_watermark: opt("sourceWatermark"),
+            engagement: db::engagement_json(&v, db::JOB_ENGAGEMENT_FIELDS),
             value: v,
         })
     }
@@ -673,6 +678,14 @@ fn run_key(id: &str, seq: i64) -> String {
     format!("{id}#{seq}")
 }
 
+pub(crate) fn apply_workspace(
+    db: &Connection,
+    job: &mut JobData,
+    workspace_id: Option<&str>,
+) -> ApiResult<()> {
+    workspaces::apply_caption_context(db, &mut job.caption_options, workspace_id)
+}
+
 fn enqueue(
     state: &AppState,
     db: &Connection,
@@ -684,12 +697,11 @@ fn enqueue(
     if state.0.stop.is_cancelled() {
         return Err(ApiError::unavailable("Local API is shutting down"));
     }
-    job.caption_options = Default::default();
-    job.caption_options.workspace_context = workspaces::caption_context(db, workspace_id)?;
+    apply_workspace(db, &mut job, workspace_id)?;
     let c = Columns::of(&job)?;
     let v = &c.value;
     let at = now();
-    db.execute("INSERT INTO jobs (id,url,mode,reframe,captions,two_speakers,facecam,aspect_ratio,caption_language,custom_hashtags_json,max_source_sec,description,clip_count,target_duration_sec,ranges_json,caption_style_json,watermark_json,outro_json,hook_banner,normalize_audio,created_at,updated_at,transcript_source,primary_source_json,split_screen_json,source_watermark_json,hook_template,hook_motion_entrance,hook_motion_exit,live_stream_id,run_seq,free_crop_json,workspace_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?21,?22,?23,?24,?25,?26,?27,?28,?29,1,?30,?31)", params![job.job_id, job.url, v["mode"].as_str(), v["reframe"].as_str(), job.captions, job.two_speakers, job.facecam, v["aspectRatio"].as_str(), job.caption_language, v["customHashtags"].to_string(), job.max_source_sec, job.description, job.params.clip_count, job.params.target_duration_sec, c.ranges, c.style, watermark.to_string(), outro.to_string(), job.hook_banner, job.normalize_audio, at, v["transcriptSource"].as_str(), c.primary, c.split, c.source_watermark, v["hookTemplate"].as_str(), job.hook_motion.entrance.as_str(), job.hook_motion.exit.as_str(), job.live_stream_id, job.free_crop.map(|_| v["freeCrop"].to_string()), workspace_id])?;
+    db.execute("INSERT INTO jobs (id,url,mode,reframe,captions,two_speakers,facecam,aspect_ratio,caption_language,custom_hashtags_json,max_source_sec,description,clip_count,target_duration_sec,ranges_json,caption_style_json,watermark_json,outro_json,hook_banner,normalize_audio,created_at,updated_at,transcript_source,primary_source_json,split_screen_json,source_watermark_json,hook_template,hook_motion_entrance,hook_motion_exit,live_stream_id,run_seq,free_crop_json,workspace_id,engagement_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?21,?22,?23,?24,?25,?26,?27,?28,?29,1,?30,?31,?32)", params![job.job_id, job.url, v["mode"].as_str(), v["reframe"].as_str(), job.captions, job.two_speakers, job.facecam, v["aspectRatio"].as_str(), job.caption_language, v["customHashtags"].to_string(), job.max_source_sec, job.description, job.params.clip_count, job.params.target_duration_sec, c.ranges, c.style, watermark.to_string(), outro.to_string(), job.hook_banner, job.normalize_audio, at, v["transcriptSource"].as_str(), c.primary, c.split, c.source_watermark, v["hookTemplate"].as_str(), job.hook_motion.entrance.as_str(), job.hook_motion.exit.as_str(), job.live_stream_id, job.free_crop.map(|_| v["freeCrop"].to_string()), workspace_id, c.engagement])?;
     db.execute(
         "INSERT INTO editor_jobs(job_id, snapshot) VALUES (?1, ?2)",
         params![job.job_id, v.to_string()],
@@ -729,10 +741,21 @@ async fn update(
         Some("keep") => false,
         _ => return Err(ApiError::bad("existingClips must be replace or keep")),
     };
-    let old_seq: i64 =
-        state
-            .db()
-            .query_row("SELECT run_seq FROM jobs WHERE id=?1", [&id], |r| r.get(0))?;
+    let (old_seq, engagement): (i64, Value) = state.db().query_row(
+        "SELECT run_seq,engagement_json FROM jobs WHERE id=?1",
+        [&id],
+        |row| {
+            Ok((
+                row.get(0)?,
+                db::json_field(row, "engagement_json", Value::Null)?,
+            ))
+        },
+    )?;
+    if let Some(fields) = raw.as_object_mut() {
+        for (key, value) in engagement.as_object().into_iter().flatten() {
+            fields.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
     resolve_job_sources(&state, &mut raw).await?;
     let db = state.db();
     let workspace = raw
@@ -744,6 +767,7 @@ async fn update(
         .transpose()?;
     let watermark = assets::resolve_watermarks(&db, &raw["watermark"])?;
     let outro = assets::resolve_outro(&db, &raw["outro"])?;
+    workspaces::validate_selection(&raw)?;
     let mut job = build_job(raw, &id, &watermark, &outro)?;
     let old_seq = old_seq.max(1);
     let next = old_seq + 1;
@@ -784,8 +808,7 @@ fn replace_run(
             row.get(0)
         })?,
     };
-    job.caption_options = Default::default();
-    job.caption_options.workspace_context = workspaces::caption_context(db, context_id.as_deref())?;
+    apply_workspace(db, &mut job, context_id.as_deref())?;
     let next = run_seq_of(&job);
     let c = Columns::of(&job)?;
     let v = &c.value;
@@ -799,7 +822,7 @@ fn replace_run(
         vec![]
     };
     let tx = db.unchecked_transaction()?;
-    tx.execute("UPDATE jobs SET url=?2,mode=?3,reframe=?4,captions=?5,two_speakers=?6,facecam=?7,aspect_ratio=?8,caption_language=?9,custom_hashtags_json=?10,max_source_sec=?11,description=?12,clip_count=?13,target_duration_sec=?14,ranges_json=?15,caption_style_json=?16,watermark_json=?17,outro_json=?18,hook_banner=?19,normalize_audio=?20,updated_at=?21,transcript_source=?22,primary_source_json=?23,split_screen_json=?24,source_watermark_json=?25,hook_template=?26,hook_motion_entrance=?27,hook_motion_exit=?28,run_seq=?29,live_stream_id=?30,free_crop_json=?31,workspace_id=CASE WHEN ?32 THEN ?33 ELSE workspace_id END,status='queued',stage=NULL,progress=0,message=NULL,error=NULL,started_at=NULL,finished_at=NULL WHERE id=?1", params![id, job.url, v["mode"].as_str(), v["reframe"].as_str(), job.captions, job.two_speakers, job.facecam, v["aspectRatio"].as_str(), job.caption_language, v["customHashtags"].to_string(), job.max_source_sec, job.description, job.params.clip_count, job.params.target_duration_sec, c.ranges, c.style, watermark.to_string(), outro.to_string(), job.hook_banner, job.normalize_audio, now(), v["transcriptSource"].as_str(), c.primary, c.split, c.source_watermark, v["hookTemplate"].as_str(), job.hook_motion.entrance.as_str(), job.hook_motion.exit.as_str(), next, job.live_stream_id, job.free_crop.map(|_| v["freeCrop"].to_string()), workspace_id.is_some(), workspace_id.flatten()])?;
+    tx.execute("UPDATE jobs SET url=?2,mode=?3,reframe=?4,captions=?5,two_speakers=?6,facecam=?7,aspect_ratio=?8,caption_language=?9,custom_hashtags_json=?10,max_source_sec=?11,description=?12,clip_count=?13,target_duration_sec=?14,ranges_json=?15,caption_style_json=?16,watermark_json=?17,outro_json=?18,hook_banner=?19,normalize_audio=?20,updated_at=?21,transcript_source=?22,primary_source_json=?23,split_screen_json=?24,source_watermark_json=?25,hook_template=?26,hook_motion_entrance=?27,hook_motion_exit=?28,run_seq=?29,live_stream_id=?30,free_crop_json=?31,workspace_id=CASE WHEN ?32 THEN ?33 ELSE workspace_id END,engagement_json=?34,status='queued',stage=NULL,progress=0,message=NULL,error=NULL,started_at=NULL,finished_at=NULL WHERE id=?1", params![id, job.url, v["mode"].as_str(), v["reframe"].as_str(), job.captions, job.two_speakers, job.facecam, v["aspectRatio"].as_str(), job.caption_language, v["customHashtags"].to_string(), job.max_source_sec, job.description, job.params.clip_count, job.params.target_duration_sec, c.ranges, c.style, watermark.to_string(), outro.to_string(), job.hook_banner, job.normalize_audio, now(), v["transcriptSource"].as_str(), c.primary, c.split, c.source_watermark, v["hookTemplate"].as_str(), job.hook_motion.entrance.as_str(), job.hook_motion.exit.as_str(), next, job.live_stream_id, job.free_crop.map(|_| v["freeCrop"].to_string()), workspace_id.is_some(), workspace_id.flatten(), c.engagement])?;
     tx.execute(
         "INSERT INTO editor_jobs(job_id, snapshot) VALUES (?1, ?2) ON CONFLICT(job_id) DO UPDATE SET snapshot=excluded.snapshot",
         params![id, v.to_string()],
@@ -1122,6 +1145,7 @@ fn clip_json(clip: &ClipResult) -> ApiResult<(String, String)> {
 fn insert_clip(db: &Connection, job: &str, clip: &ClipResult) -> ApiResult<()> {
     let path = clip_path(job, clip);
     let (tags, platforms) = clip_json(clip)?;
-    db.execute("INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,caption,hashtags_json,platform_captions_json,transcript,viral_score,hook_text,created_at,workspace_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,(SELECT workspace_id FROM jobs WHERE id=?2)) ON CONFLICT(job_id,file_path) DO UPDATE SET title=excluded.title,caption=excluded.caption,hashtags_json=excluded.hashtags_json,platform_captions_json=excluded.platform_captions_json,transcript=excluded.transcript,viral_score=excluded.viral_score,hook_text=excluded.hook_text", params![id(),job,clip.title,clip.start,clip.end,path,clip.caption,tags,platforms,clip.transcript,clip.viral_score,clip.hook_text,now()])?;
+    let engagement = db::engagement_json(&json!(clip), db::CLIP_ENGAGEMENT_FIELDS);
+    db.execute("INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,caption,hashtags_json,platform_captions_json,transcript,viral_score,hook_text,created_at,workspace_id,engagement_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,(SELECT workspace_id FROM jobs WHERE id=?2),?14) ON CONFLICT(job_id,file_path) DO UPDATE SET title=excluded.title,caption=excluded.caption,hashtags_json=excluded.hashtags_json,platform_captions_json=excluded.platform_captions_json,transcript=excluded.transcript,viral_score=excluded.viral_score,hook_text=excluded.hook_text,engagement_json=excluded.engagement_json", params![id(),job,clip.title,clip.start,clip.end,path,clip.caption,tags,platforms,clip.transcript,clip.viral_score,clip.hook_text,now(),engagement])?;
     Ok(())
 }

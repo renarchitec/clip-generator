@@ -23,6 +23,7 @@ import { CLIP_PUBLICATION_SELECT } from '../clips/clip-publications';
 import { demoClipReceipt, lockDemoAccount } from '../demo/demo-clip-quota';
 import { DEMO_CLIP_QUOTA_EXHAUSTED } from '../demo/demo-policy';
 import { PrismaService } from '../prisma/prisma.service';
+import { readClipEngagement, readJobEngagement } from '../workspaces/engagement-settings';
 import { latestPerAccount } from '../publish/publish-helpers';
 import { platformCaptionsJson, sanitizeClipSocialMetadata, sanitizeClipTranscript, sanitizePlatformCaptions } from './clip-social';
 import { JobEventsService } from './job-events.service';
@@ -255,6 +256,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
             transcript: clip.transcript,
             viralScore: clip.viralScore,
             hookText: clip.hookText,
+            engagement: clip.engagement,
           },
         });
       }
@@ -465,6 +467,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
             platformCaptions: true,
             viralScore: true,
             hookText: true,
+            engagement: true,
             downloadedAt: true,
             deletedAt: true,
             publications: CLIP_PUBLICATION_SELECT,
@@ -488,6 +491,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
       freeCrop: normalizeFreeCrop(job.freeCrop),
       captions: job.captions,
       hookBanner: job.hookBanner,
+      ...readJobEngagement(job),
       hookTemplate: normalizeHookTemplate(job.hookTemplate),
       hookMotion: normalizeHookMotion({
         entrance: job.hookMotionEntrance,
@@ -514,8 +518,9 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
       message: job.message,
       error: job.error,
       pendingClipsCount: computePendingClipsCount(job),
-      clips: job.clips.map(({ publications, filePath: _filePath, ...clip }) => ({
+      clips: job.clips.map(({ publications, filePath: _filePath, engagement, ...clip }) => ({
         ...clip,
+        ...readClipEngagement(engagement),
         workspaceId: clip.workspaceId ?? null,
         platformCaptions: sanitizePlatformCaptions(clip.platformCaptions),
         publications: latestPerAccount(publications),
@@ -524,11 +529,11 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
   }
 }
 
-function sanitizeClipRetentionMetadata({ viralScore, hookText }: {
-  viralScore?: unknown;
-  hookText?: unknown;
-}) {
+function sanitizeClipRetentionMetadata(clip: ClipResult) {
+  const { viralScore, hookText } = clip;
+  const engagement = readClipEngagement(clip);
   return {
+    engagement: Object.keys(engagement).length ? engagement : Prisma.DbNull,
     viralScore: typeof viralScore === 'number' && Number.isFinite(viralScore)
       ? Math.min(100, Math.max(0, Math.round(viralScore)))
       : null,
