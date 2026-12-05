@@ -285,12 +285,22 @@ test('editor returns owned video sources and retries the chosen secondary URL', 
   ]);
   await controller.retryEditorSource('source-clip', { secondaryClipId: 'url-card', start: 13, end: 19 }, owner);
   assert.deepEqual(retried.at(-1), ['source-clip', 'owner', url, 13, 19, 'url-card']);
+  const clamped = await controller.getEditor('source-clip', undefined, undefined, owner, 'url-card', '0', '50');
+  assert.equal(clamped.secondarySources?.['url-card'].prep?.rangeKey, '10:20');
+  await controller.retryEditorSource('source-clip', { secondaryClipId: 'url-card', start: 0, end: 50 }, owner);
+  assert.deepEqual(retried.at(-1), ['source-clip', 'owner', url, 10, 20, 'url-card']);
+  await assert.rejects(controller.getEditor('source-clip', undefined, undefined, owner, 'url-card', '21', '50'),
+    httpStatus(400));
   assert.throws(() => controller.retryEditorSource('source-clip', { secondaryClipId: 'url-card', start: 13 }, owner),
     httpStatus(400));
   await assert.rejects(controller.retryEditorSource('source-clip', { secondaryClipId: 'upload-card' }, owner), httpStatus(404));
   await assert.rejects(controller.retryEditorSource('source-clip', { secondaryClipId: 'url-card' }, { id: 'stranger' }), httpStatus(404));
   const split = f.original.job.splitScreen;
   delete split.clips[2].endSec;
+  const bounded = await controller.getEditor('source-clip', undefined, undefined, owner, 'url-card', '15', '3000');
+  assert.equal(bounded.secondarySources?.['url-card'].prep?.rangeKey, '15:615');
+  await controller.retryEditorSource('source-clip', { secondaryClipId: 'url-card', start: 15, end: 3000 }, owner);
+  assert.deepEqual(retried.at(-1), ['source-clip', 'owner', url, 15, 615, 'url-card']);
   const timeline = [{ atStart: 0, atEnd: 10, clipId: 'url-card', sourceStartSec: 4 }];
   f.original.job.ranges = [{ start: 10, end: 20, splitTimeline: timeline }];
   await writeFile(join(f.clipsDir, 'resolved/source.mkv'), 'unsupported');

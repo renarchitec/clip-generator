@@ -1686,8 +1686,8 @@ impl JobParams {
             clip_count: (number(first(v, &["clipCount", "clip_count"])).unwrap_or(3.) as usize)
                 .max(1),
             target_duration_sec: number(first(v, &["targetDurationSec", "target_duration_sec"]))
-                .unwrap_or(45.)
-                .max(1.),
+                .map(|duration| if duration > 0. { duration } else { 1. })
+                .unwrap_or(45.),
         }
     }
 }
@@ -2471,6 +2471,15 @@ mod tests {
         let old: PreviewJobResult =
             serde_json::from_value(json!({"candidates":[],"cues":[]})).unwrap();
         assert!(old.broll_summaries.is_none());
+    }
+
+    #[test]
+    fn job_params_preserve_fractional_editor_duration() {
+        let params: JobParams = serde_json::from_value(json!({
+            "clipCount": 1, "targetDurationSec": 0.65,
+        }))
+        .unwrap();
+        assert_eq!(params.target_duration_sec, 0.65);
     }
 
     #[test]

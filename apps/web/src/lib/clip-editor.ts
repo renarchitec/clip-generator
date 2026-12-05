@@ -94,6 +94,10 @@ export function editorRangeKey(start: number, end: number) {
   return `${a}:${b}`
 }
 
+export function secondarySourceRangeKey(range?: SecondarySourceRangeParam | null) {
+  return range ? `${range.clipId}:${editorRangeKey(range.start, range.end)}` : ""
+}
+
 export function needsOriginalSourceClip(clip: EditorClip) {
   return (clip.primarySource?.kind ?? "url") === "url"
 }
@@ -239,6 +243,49 @@ export function retainEditorSourcePreviews(
     sourcePrep: primary.sourcePrep,
     secondarySources,
   }
+}
+
+export function secondaryRangeCovered(
+  range: SecondarySourceRangeParam,
+  source?: SecondarySourcePreview,
+) {
+  return isRangeCoveredBySource({
+    sourceUrl: source?.url,
+    sourcePrep: source?.prep,
+    offset: source?.timelineOffset ?? 0,
+    duration: 0,
+    trimStart: range.start,
+    trimEnd: range.end,
+  })
+}
+
+export function uncoveredSecondarySourceRanges(
+  segments: SplitScreenSegment[],
+  clips: SplitScreenClipSource[],
+  outputDuration: number,
+  sources: Record<string, SecondarySourcePreview>,
+): SecondarySourceRangeParam[] {
+  const byClip = new Map<string, SecondarySourceRangeParam>()
+  for (const [index, segment] of segments.entries()) {
+    const clip = clips.find((clip) => clip.id === segment.clipId)
+    if (clip?.kind !== "url" || clip.mediaType === "image") continue
+    const origin = Math.max(0, clip.startSec ?? 0)
+    const start = origin + Math.max(0, segment.sourceStartSec ?? 0)
+    const renderStart = index === 0 ? 0 : segment.atStart
+    const renderEnd = segments[index + 1]?.atStart ?? outputDuration
+    const requestedEnd = segment.sourceEndSec == null
+      ? start + renderEnd - renderStart
+      : origin + segment.sourceEndSec
+    const end = Math.min(clip.endSec ?? Infinity, requestedEnd)
+    if (!validTrim(start, end)) continue
+    const previous = byClip.get(clip.id)
+    byClip.set(clip.id, {
+      clipId: clip.id,
+      start: Math.min(previous?.start ?? start, start),
+      end: Math.max(previous?.end ?? end, end),
+    })
+  }
+  return Array.from(byClip.values()).filter((range) => !secondaryRangeCovered(range, sources[range.clipId]))
 }
 
 export function cropSourceReadyForSave(input: {

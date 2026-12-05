@@ -35,7 +35,8 @@ const CACHE_CAP = 64;
 const STATE_TTL_MS = 60 * 60 * 1000;
 const STATE_CAP = 200;
 const MAX_CONCURRENT = 6;
-const CONCURRENCY_FAIL = 'Terlalu banyak unduhan sumber. Coba lagi sebentar.';
+const MAX_CONCURRENT_PER_USER = 3;
+export const MAX_SECONDARY_EDITOR_SPAN_SEC = 600;
 const PREP_FAIL = 'Video sumber asli tidak dapat disiapkan. Coba lagi.';
 const WORKER_WAIT_MS = 8 * 60 * 1000;
 const JOB_SETTLE_MS = 2 * 60 * 1000;
@@ -66,12 +67,12 @@ type CacheMeta = {
 type Waiter = Pick<PrepState, 'clipId' | 'userId' | 'rangeKey' | 'fingerprint'>;
 
 type FingerprintFlight = {
+  userId: string;
   url: string;
   startSec: number;
   endSec: number;
   runId: string;
   job?: Job<EditorSourceJobData>;
-  drainingSlot?: string;
   waiters: Map<string, Waiter>;
   controller: AbortController;
 };
@@ -84,7 +85,6 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
   private readonly slots = new Map<string, FingerprintFlight>();
   private readonly cacheIndex = new Map<string, CacheMeta>();
   private cacheHydration?: Promise<void>;
-  private active = 0;
 
   constructor(
     private readonly config: AppConfig,
@@ -112,6 +112,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
     clipId: string, userId: string, url: string, startSec: number, endSec: number,
     secondaryClipId: string | undefined, retry: boolean,
   ): Promise<ResolveResult> {
+    if (secondaryClipId !== undefined) endSec = Math.min(endSec, startSec + MAX_SECONDARY_EDITOR_SPAN_SEC);
     await this.pruneExpiredCache();
     await (this.cacheHydration ??= this.hydrateCacheIndex());
     this.pruneStates();
@@ -169,23 +170,23 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
     }
     this.detachSlot(slot);
     const current = this.states.get(stateKey);
-    if (!retry && current?.userId === userId && current.rangeKey === rangeKey && current.status === 'failed') {
-      return failed(current.error);
+    if (current?.userId === userId && current.rangeKey === rangeKey && current.status === 'failed') {
+      if (!retry) return failed(current.error);
+      this.states.delete(stateKey);
     }
-    if (this.flights.has(downloadFingerprint) || this.active >= MAX_CONCURRENT) {
-      const draining = Array.from(this.flights.values()).some((flight) => flight.drainingSlot === slot);
-      return draining || this.flights.has(downloadFingerprint) ? preparing : failed(CONCURRENCY_FAIL);
+    if (this.flights.has(downloadFingerprint) || this.flights.size >= MAX_CONCURRENT
+      || Array.from(this.flights.values()).filter((flight) => flight.userId === userId).length >= MAX_CONCURRENT_PER_USER) {
+      return preparing;
     }
 
     this.states.delete(stateKey);
     const next: FingerprintFlight = {
-      url, startSec: dlStart, endSec: dlEnd, runId: randomUUID(),
+      userId, url, startSec: dlStart, endSec: dlEnd, runId: randomUUID(),
       waiters: new Map([[slot, waiter]]), controller: new AbortController(),
     };
     this.flights.set(downloadFingerprint, next);
     this.slots.set(slot, next);
-    this.active++;
-    void this.runPrepare(downloadFingerprint, next, userId).then((ok) => {
+    void this.runPrepare(downloadFingerprint, next).then((ok) => {
       this.flights.delete(downloadFingerprint);
       for (const [key, bound] of Array.from(next.waiters)) {
         this.slots.delete(key);
@@ -202,10 +203,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
     if (!old) return;
     this.slots.delete(slot);
     old.waiters.delete(slot);
-    if (old.waiters.size === 0) {
-      old.drainingSlot = slot;
-      old.controller.abort();
-    }
+    if (old.waiters.size === 0) old.controller.abort();
   }
 
   async stream(
@@ -281,9 +279,9 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
   }
 
   private async runPrepare(
-    fingerprint: string, flight: FingerprintFlight, userId: string,
+    fingerprint: string, flight: FingerprintFlight,
   ): Promise<boolean> {
-    const { runId, url, startSec, endSec, controller } = flight;
+    const { runId, url, startSec, endSec, controller, userId } = flight;
     const { signal } = controller;
     let stagingDir: string | undefined;
     let removed = false;
@@ -352,12 +350,9 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
         if (state === 'waiting' || state === 'delayed' || state === 'prioritized') {
           removed = await job.remove().then(() => true, () => false);
         }
-        if (removed) this.active--;
-        else await this.releaseDownloadSlot(job);
+        if (!removed) await this.waitForDownloadSlotRelease(job);
         const finalState = await job.getState().catch(() => 'unknown');
         if (JOB_SETTLE_STATES.has(finalState)) void job.remove().catch(() => undefined);
-      } else {
-        this.active--;
       }
       if (stagingDir) await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
     }
@@ -485,7 +480,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
       .catch((error) => this.logger.warn(`Gagal set cancel ${job.id}: ${String(error)}`));
   }
 
-  private async releaseDownloadSlot(job: Job<EditorSourceJobData>): Promise<void> {
+  private async waitForDownloadSlotRelease(job: Job<EditorSourceJobData>): Promise<void> {
     let settled = await this.pollJobTerminal(job, JOB_SETTLE_MS);
     if (!settled) {
       this.logger.warn(`Editor source job ${job.id ?? '?'} belum terminal setelah ${JOB_SETTLE_MS}ms; memperpanjang pemantauan slot.`);
@@ -498,7 +493,6 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
       );
       await this.flagCancellation(job);
     }
-    this.active = Math.max(0, this.active - 1);
   }
 
   private async pollJobTerminal(job: Job<EditorSourceJobData>, windowMs: number): Promise<boolean> {

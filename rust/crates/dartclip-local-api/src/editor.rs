@@ -445,16 +445,17 @@ async fn view(
             ))
         }
     };
-    let (ctx, local_path, mut secondary_sources) = {
+    let (ctx, local_path, mut secondary_sources, secondary_query) = {
         let db = state.db();
         let ctx = load(&db, &id)?;
-        if let Some((id, _)) = secondary_query {
-            if !secondary_videos(&ctx.settings)
-                .any(|clip| clip["id"] == id && clip["kind"] == "url" && clip["url"].is_string())
-            {
-                return Err(ApiError::missing());
-            }
-        }
+        let secondary_query = if let Some((id, bounds)) = secondary_query {
+            let clip = secondary_videos(&ctx.settings)
+                .find(|clip| clip["id"] == id && clip["kind"] == "url" && clip["url"].is_string())
+                .ok_or_else(ApiError::missing)?;
+            Some((id, clamp_secondary_range(clip, bounds)?))
+        } else {
+            None
+        };
         let local_path = local_source(&state, &db, &ctx.job["primarySource"])?;
         let mut sources = serde_json::Map::new();
         for clip in secondary_videos(&ctx.settings).filter(|clip| clip["kind"] != "url") {
@@ -467,7 +468,7 @@ async fn view(
                 );
             }
         }
-        (ctx, local_path, sources)
+        (ctx, local_path, sources, secondary_query)
     };
     let (start, end) = match range_query {
         Some((start, end)) => (start, end),
@@ -517,9 +518,10 @@ async fn view(
         let (Some(clip_id), Some(url)) = (clip["id"].as_str(), clip["url"].as_str()) else {
             continue;
         };
-        let (start, end) = secondary_query
-            .filter(|(id, _)| *id == clip_id)
-            .map_or_else(|| secondary_prep_range(&ctx, clip), |(_, bounds)| bounds);
+        let (start, end) = match secondary_query.filter(|(id, _)| *id == clip_id) {
+            Some((_, bounds)) => bounds,
+            None => secondary_prep_range(&ctx, clip)?,
+        };
         let resolved = state
             .0
             .editor_source
@@ -574,7 +576,18 @@ fn secondary_videos(settings: &Value) -> impl Iterator<Item = &Value> {
         })
 }
 
-fn secondary_prep_range(ctx: &Context, clip: &Value) -> (f64, f64) {
+fn clamp_secondary_range(clip: &Value, (start, end): (f64, f64)) -> ApiResult<(f64, f64)> {
+    let start = start.max(clip["startSec"].as_f64().unwrap_or(0.));
+    let end = end
+        .min(clip["endSec"].as_f64().unwrap_or(f64::INFINITY))
+        .min(start + editor_source::MAX_SECONDARY_EDITOR_SPAN_SEC);
+    if end <= start {
+        return Err(ApiError::bad("Rentang pratinjau video sekunder di luar sumber."));
+    }
+    Ok((start, end))
+}
+
+fn secondary_prep_range(ctx: &Context, clip: &Value) -> ApiResult<(f64, f64)> {
     let settings = &ctx.settings;
     let start = clip["startSec"].as_f64().unwrap_or(0.);
     let margin = settings["splitScreen"]["syncOffsetSec"]
@@ -604,11 +617,8 @@ fn secondary_prep_range(ctx: &Context, clip: &Value) -> (f64, f64) {
             })
         })
         .fold(0., f64::max);
-    let end = clip["endSec"]
-        .as_f64()
-        .unwrap_or(f64::INFINITY)
-        .min(start + (duration.max(segment_end) + margin).max(15.));
-    (start, end)
+    let end = start + (duration.max(segment_end) + margin).max(15.);
+    clamp_secondary_range(clip, (start, end))
 }
 
 fn local_secondary_url(
@@ -673,7 +683,10 @@ async fn retry_source(
             .find(|clip| clip["id"] == clip_id && clip["kind"] == "url")
             .ok_or_else(ApiError::missing)?;
         let url = clip["url"].as_str().ok_or_else(ApiError::missing)?;
-        let (start, end) = requested.unwrap_or_else(|| secondary_prep_range(&ctx, clip));
+        let (start, end) = match requested {
+            Some(bounds) => clamp_secondary_range(clip, bounds)?,
+            None => secondary_prep_range(&ctx, clip)?,
+        };
         (url, start, end, Some(clip_id))
     } else {
         if !editor_source::needs_prepared_primary(&ctx.job["primarySource"]) {
@@ -887,7 +900,6 @@ fn prepare(
     raw["watermark"] = assets::resolve_watermarks(db, &s["watermark"])?;
     raw["outro"] = assets::resolve_outro(db, &s["outro"])?;
     let mut job = JobData::from_json(raw).map_err(ApiError::bad)?;
-    job.params.target_duration_sec = effective_duration;
     jobs::apply_workspace(db, &mut job, ctx.clip["workspaceId"].as_str())?;
     Ok(job)
 }

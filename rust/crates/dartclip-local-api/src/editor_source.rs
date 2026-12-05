@@ -19,7 +19,7 @@ const STATE_CAP: usize = 200;
 const WORK_WAIT: Duration = Duration::from_secs(8 * 60);
 const SETTLE_AFTER_CANCEL: Duration = Duration::from_secs(120);
 const GENERIC_PREP_FAIL: &str = "Video sumber asli tidak dapat disiapkan. Coba lagi.";
-const CONCURRENCY_FAIL: &str = "Terlalu banyak unduhan sumber. Coba lagi sebentar.";
+pub(crate) const MAX_SECONDARY_EDITOR_SPAN_SEC: f64 = 900.;
 
 #[derive(Default)]
 pub(crate) struct Store {
@@ -40,7 +40,6 @@ struct SharedFlight {
     end_sec: f64,
     cancel: CancellationToken,
     waiters: HashMap<String, String>,
-    draining_slot: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -262,6 +261,11 @@ impl Store {
         secondary_clip_id: Option<&str>,
         retry: bool,
     ) -> ResolvedSource {
+        let end = if secondary_clip_id.is_some() {
+            end.min(start + MAX_SECONDARY_EDITOR_SPAN_SEC)
+        } else {
+            end
+        };
         let root = &state.0.config.clips_dir;
         self.prune_cache(root);
         self.prune_states();
@@ -331,26 +335,22 @@ impl Store {
             return response(None);
         }
         self.detach_slot(&slot);
-        if !retry
-            && self
-                .states
-                .get(&state_key)
-                .is_some_and(|state| state.file_path.is_none())
+        if self
+            .states
+            .get(&state_key)
+            .is_some_and(|state| state.file_path.is_none())
         {
-            return response(Some(GENERIC_PREP_FAIL));
+            if !retry {
+                return response(Some(GENERIC_PREP_FAIL));
+            }
+            self.states.remove(&state_key);
         }
         if self.flights.contains_key(&download_fp) {
             return response(None);
         }
         let permit = match state.0.editor_source_slots.clone().try_acquire_owned() {
             Ok(permit) => permit,
-            Err(_) => {
-                let draining = self
-                    .flights
-                    .values()
-                    .any(|flight| flight.draining_slot.as_deref() == Some(slot.as_str()));
-                return response((!draining).then_some(CONCURRENCY_FAIL));
-            }
+            Err(_) => return response(None),
         };
         self.states.remove(&state_key);
         let cancel = CancellationToken::new();
@@ -363,7 +363,6 @@ impl Store {
                 end_sec: dl_end,
                 cancel: cancel.clone(),
                 waiters: HashMap::from([(slot, state_key)]),
-                draining_slot: None,
             },
         );
         let app = state.clone();
@@ -400,7 +399,6 @@ impl Store {
         flight.waiters.remove(slot);
         if flight.waiters.is_empty() {
             flight.cancel.cancel();
-            flight.draining_slot = Some(slot.to_owned());
         }
     }
 
@@ -789,7 +787,6 @@ mod tests {
                 end_sec: 200.,
                 cancel: token.clone(),
                 waiters: HashMap::new(),
-                draining_slot: None,
             },
         );
         for clip in ["a", "b"] {
@@ -805,7 +802,7 @@ mod tests {
             .await
             .source_prep
             .unwrap();
-        assert_eq!(prep["error"], CONCURRENCY_FAIL);
+        assert_eq!(prep, json!({"status":"preparing","rangeKey":"300:310"}));
         assert!(!token.is_cancelled());
         let prep = store
             .resolve_for_get(&state, "b", url, 300., 310., None)

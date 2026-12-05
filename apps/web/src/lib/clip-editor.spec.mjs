@@ -31,6 +31,7 @@ import {
   sourcePrepMatchesTrim,
   isRangeCoveredBySource,
   retainEditorSourcePreviews,
+  uncoveredSecondarySourceRanges,
   computeSecondaryPreviewTime,
   firstSplitPreviewVideo,
   sanitizeEditorSplitScreen,
@@ -487,4 +488,27 @@ test('source expansion keeps the last playable file and its own offset through p
   assert.equal(isRangeCoveredBySource({
     ...next, offset: 3, duration: 60, trimStart: 5, trimEnd: 20,
   }), false)
+})
+
+test('a commit collects every uncovered secondary URL and groups cuts of the same source', () => {
+  const segments = [
+    { atStart: 0, atEnd: 1, clipId: 'a', sourceStartSec: 80, sourceEndSec: 81 },
+    { atStart: 1, atEnd: 2, clipId: 'b', sourceStartSec: 40, sourceEndSec: 41 },
+    { atStart: 2, atEnd: 3, clipId: 'covered', sourceStartSec: 5, sourceEndSec: 6 },
+    { atStart: 3, atEnd: 4, clipId: 'a', sourceStartSec: 90, sourceEndSec: 95 },
+    { atStart: 4, atEnd: 5, clipId: 'local' },
+  ]
+  const clips = [
+    { id: 'a', kind: 'url', startSec: 10, endSec: 103 },
+    { id: 'b', kind: 'url' },
+    { id: 'covered', kind: 'url' },
+    { id: 'local', kind: 'upload' },
+  ]
+  const sources = {
+    covered: { url: '/covered', prep: { status: 'ready', rangeKey: '0:20', coveredStartSec: 0, coveredEndSec: 20 } },
+  }
+  assert.deepEqual(uncoveredSecondarySourceRanges(segments, clips, 5, sources), [
+    { clipId: 'a', start: 90, end: 103 },
+    { clipId: 'b', start: 40, end: 41 },
+  ])
 })

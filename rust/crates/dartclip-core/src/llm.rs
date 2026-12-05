@@ -90,14 +90,15 @@ pub fn normalize_split_timeline(
     clip_dur: f64,
     catalog: &[BrollCatalogItem],
 ) -> Vec<SplitScreenSegment> {
-    normalize_split_timeline_with_min(raw, clip_dur, catalog, 1.5)
+    normalize_split_timeline_with_options(raw, clip_dur, catalog, 1.5, false)
 }
 
-pub(crate) fn normalize_split_timeline_with_min(
+pub(crate) fn normalize_split_timeline_with_options(
     mut raw: Vec<SplitScreenSegment>,
     clip_dur: f64,
     catalog: &[BrollCatalogItem],
     min_segment_sec: f64,
+    manual: bool,
 ) -> Vec<SplitScreenSegment> {
     if !clip_dur.is_finite() || clip_dur <= 0. {
         return vec![];
@@ -120,7 +121,7 @@ pub(crate) fn normalize_split_timeline_with_min(
         if seg.at_end <= seg.at_start {
             continue;
         }
-        let tail = if min_segment_sec == 0.2 { 0.05 } else { 0.5 };
+        let tail = if manual { 0.05 } else { 0.5 };
         let source_start = if item.is_image {
             0.
         } else {
@@ -145,7 +146,7 @@ pub(crate) fn normalize_split_timeline_with_min(
         .max_by(|(_, a), (_, b)| (a.at_end - a.at_start).total_cmp(&(b.at_end - b.at_start)))
         .unwrap()
         .0;
-    let frame_slack = if min_segment_sec == 0.2 {
+    let frame_slack = if manual {
         1. / 60. + 1e-9
     } else {
         0.

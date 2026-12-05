@@ -32,7 +32,7 @@ import { normalizeStoredWatermarks, serializeWatermarkValue, type WatermarkJobPa
 import { WatermarksService } from '../watermarks/watermarks.service';
 import { readClipEngagement, readEngagementSettings, selectionPayload } from '../workspaces/engagement-settings';
 import { parseClipEditorRequest } from './clip-editor-settings';
-import { ClipEditorSourceService } from './clip-editor-source.service';
+import { ClipEditorSourceService, MAX_SECONDARY_EDITOR_SPAN_SEC } from './clip-editor-source.service';
 import { hookThumbnailFilePath, resolveClipPath } from './clip-path';
 
 /** Render budget, counted from the moment the worker picks the job up. */
@@ -108,9 +108,12 @@ export class ClipEditorService {
   ): Promise<ClipEditorResponse> {
     const clip = await this.findOwned(id, userId);
     const { source, settings, range } = snapshot(clip);
-    if (secondaryRange && !secondaryVideos(settings).some((clip) =>
-      clip.id === secondaryRange.clipId && clip.kind === 'url' && clip.url)) {
-      throw new NotFoundException('Video sekunder editor tidak tersedia.');
+    if (secondaryRange) {
+      const { clipId } = secondaryRange;
+      const secondary = secondaryVideos(settings).find((clip) =>
+        clip.id === clipId && clip.kind === 'url' && clip.url);
+      if (!secondary) throw new NotFoundException('Video sekunder editor tidak tersedia.');
+      secondaryRange = { clipId: secondary.id, ...clampSecondaryRange(secondary, secondaryRange) };
     }
     const directSourceUrl = await this.browserSourceUrl(source, userId);
     const needsOriginal = needsPreparedOriginalSource(source);
@@ -148,7 +151,7 @@ export class ClipEditorService {
     if (!clips.length) return undefined;
     const entries = await Promise.all(clips.map(async (clip) => {
       if (clip.kind === 'url' && clip.url) {
-        const { start, end } = secondaryPrepRange(settings, clip, timeline, requested?.clipId === clip.id ? requested : undefined);
+        const { start, end } = requested?.clipId === clip.id ? requested : secondaryPrepRange(settings, clip, timeline);
         const prepared = await this.editorSource.resolveForGet(id, userId, clip.url, start, end, clip.id);
         return [clip.id, {
           url: prepared.sourceUrl ? `/api${prepared.sourceUrl}` : null,
@@ -168,7 +171,7 @@ export class ClipEditorService {
     if (secondaryClipId !== undefined) {
       const clip = secondaryVideos(settings).find((clip) => clip.id === secondaryClipId);
       if (clip?.kind !== 'url' || !clip.url) throw new NotFoundException('Video sekunder editor tidak tersedia.');
-      const { start, end } = range ?? secondaryPrepRange(settings, clip, savedRange?.splitTimeline);
+      const { start, end } = range ? clampSecondaryRange(clip, range) : secondaryPrepRange(settings, clip, savedRange?.splitTimeline);
       return this.editorSource.retryPrepare(id, userId, clip.url, start, end, clip.id);
     }
     if (!needsPreparedOriginalSource(source)) throw new NotFoundException('Video sumber editor tidak tersedia.');
@@ -751,11 +754,14 @@ function secondaryVideos(settings: ClipEditorSettings): SplitScreenClipSource[] 
   return split?.enabled && split.layout !== 'three_panel' ? split.clips.filter((clip) => clip.mediaType !== 'image') : [];
 }
 
-function secondaryPrepRange(
-  settings: ClipEditorSettings, clip: SplitScreenClipSource, timeline: ManualRange['splitTimeline'],
-  requested?: SecondaryRange,
-) {
-  if (requested) return requested;
+function clampSecondaryRange(clip: SplitScreenClipSource, requested: { start: number; end: number }) {
+  const start = Math.max(clip.startSec ?? 0, requested.start);
+  const end = Math.min(clip.endSec ?? Infinity, requested.end, start + MAX_SECONDARY_EDITOR_SPAN_SEC);
+  if (end <= start) throw new BadRequestException('Rentang pratinjau video sekunder di luar sumber.');
+  return { start, end };
+}
+
+function secondaryPrepRange(settings: ClipEditorSettings, clip: SplitScreenClipSource, timeline: ManualRange['splitTimeline']) {
   const origin = clip.startSec ?? 0;
   const margin = Math.abs(settings.splitScreen?.syncOffsetSec ?? 0) + 45;
   const maxSourceEnd = (timeline ?? []).reduce((latest, cut) => cut.clipId === clip.id
@@ -764,7 +770,7 @@ function secondaryPrepRange(
   const effectiveLength = settings.primarySegments?.reduce((sum, cut) => sum + cut.endSec - cut.startSec, 0)
     ?? settings.end - settings.start;
   const needed = origin + Math.max(effectiveLength, maxSourceEnd);
-  return { start: origin, end: Math.min(clip.endSec ?? Infinity, Math.max(origin + 15, needed + margin)) };
+  return clampSecondaryRange(clip, { start: origin, end: Math.max(origin + 15, needed + margin) });
 }
 
 function formatEditorRangeKey(startSec: number, endSec: number): string {

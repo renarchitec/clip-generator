@@ -1958,6 +1958,13 @@ async fn split_editor_prepares_secondary_and_saves_sync_with_new_upload() {
     let retried = ok(api.post("/clips/clip/editor/source/retry")
         .json(&json!({"secondaryClipId":"b1","start":2,"end":4}))).await;
     assert_eq!(retried["rangeKey"], "2:4");
+    let clamped = ok(api.get("/clips/clip/editor?secondaryClipId=b1&secondaryStart=0&secondaryEnd=50")).await;
+    assert_eq!(clamped["secondarySources"]["b1"]["prep"]["rangeKey"], "1:5");
+    let retried = ok(api.post("/clips/clip/editor/source/retry")
+        .json(&json!({"secondaryClipId":"b1","start":0,"end":50}))).await;
+    assert_eq!(retried["rangeKey"], "1:5");
+    response(api.get("/clips/clip/editor?secondaryClipId=b1&secondaryStart=6&secondaryEnd=50"),
+        StatusCode::BAD_REQUEST).await;
     response(api.post("/clips/clip/editor/source/retry")
         .json(&json!({"secondaryClipId":"b1","start":2})), StatusCode::BAD_REQUEST).await;
     response(
@@ -1989,6 +1996,12 @@ async fn split_editor_prepares_secondary_and_saves_sync_with_new_upload() {
         .await
         .unwrap();
     assert_eq!(retry["rangeKey"], "1:127.25");
+    let bounded = ok(api.get("/clips/clip/editor?secondaryClipId=b1&secondaryStart=2&secondaryEnd=3000")).await;
+    assert_eq!(bounded["secondarySources"]["b1"]["prep"]["rangeKey"], "2:902");
+    let retried = api.post("/clips/clip/editor/source/retry")
+        .json(&json!({"secondaryClipId":"b1","start":2,"end":3000}))
+        .send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(retried["rangeKey"], "2:902");
 
     let mut split = config;
     split["clips"] = json!([{"id":"b1","kind":"upload","mediaId":"new-upload","startSec":1}]);

@@ -1625,11 +1625,12 @@ impl Pipeline {
         cancel: &CancellationToken,
     ) -> Result<Vec<SplitScreenSegment>> {
         if let Some(segments) = manual.filter(|s| !s.is_empty()) {
-            return Ok(llm::normalize_split_timeline_with_min(
+            return Ok(llm::normalize_split_timeline_with_options(
                 segments.to_vec(),
                 end - start,
                 &split.catalog,
                 0.2,
+                true,
             ));
         }
         let offset = split.config.sync_offset();
@@ -3882,20 +3883,18 @@ impl Pipeline {
                     result => result,
                 }
             } else {
-                let cover_window;
-                let (cover_source, cover_moment) = if opts.primary_segments.is_some() {
-                    cover_window = Moment {
-                        start: 0.,
-                        end: effective_duration,
+                let cover_window = opts
+                    .primary_segments
+                    .as_ref()
+                    .and_then(|cuts| cuts.first())
+                    .map(|first| Moment {
+                        start: (first.start_sec - offset).max(0.),
+                        end: first.end_sec - offset,
                         ..window.clone()
-                    };
-                    (clip.as_path(), &cover_window)
-                } else {
-                    (video.as_path(), &window)
-                };
+                    });
                 self.add_hook(
-                    cover_source,
-                    cover_moment,
+                    video,
+                    cover_window.as_ref().unwrap_or(&window),
                     &clip,
                     cover_path.as_deref(),
                     job.hook_template,

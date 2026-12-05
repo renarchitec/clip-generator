@@ -2,8 +2,27 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { createRequire } from 'node:module';
+import { loadSource } from '../testing/load-source.ts';
 
 const root = join(process.cwd(), '../..');
+
+test('manual jobs reject a secondary end at or below the minimum source span before queueing', async () => {
+  const resolve = createRequire(import.meta.url).resolve;
+  const { JobsService } = loadSource<typeof import('./jobs.service')>(resolve('./jobs.service.ts'));
+  const { CreateJobDto } = loadSource<typeof import('./dto/create-job.dto')>(resolve('./dto/create-job.dto.ts'));
+  const service = new JobsService(...[
+    { user: { findUnique: async () => null } },
+  ] as unknown as ConstructorParameters<typeof JobsService>);
+  const dto = Object.assign(new CreateJobDto(), {
+    mode: 'manual',
+    ranges: [{
+      start: 0, end: 4,
+      splitTimeline: [{ atStart: 0, atEnd: 2, clipId: 'b', sourceStartSec: 2, sourceEndSec: 2.05 }],
+    }],
+  });
+  await assert.rejects(service.create(dto, 'owner'), { status: 400, message: /sourceEndSec/ });
+});
 
 test('shared exports ManualRange with optional title and reason', async () => {
   const shared = await readFile(join(root, 'packages/shared/src/index.ts'), 'utf8');

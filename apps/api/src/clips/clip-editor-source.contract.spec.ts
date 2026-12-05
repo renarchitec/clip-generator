@@ -110,7 +110,7 @@ test('disk index reuses the narrowest covering download across slots and clips',
   assert.equal(stub.calls.length, 0);
 });
 
-test('six download slots recover from transient saturation and cancel a superseded waiter', async (t) => {
+test('global and per-user download caps keep requests pollable and cancel a superseded waiter', async (t) => {
   const clipsDir = await mkdtemp(join(tmpdir(), 'editor-source-'));
   const { rm } = await import('node:fs/promises');
   t.after(() => rm(clipsDir, { recursive: true, force: true }));
@@ -145,19 +145,24 @@ test('six download slots recover from transient saturation and cancel a supersed
   };
   const urls = Array.from({ length: 7 }, (_, i) => `https://youtube.test/${i}`);
   for (let i = 0; i < 6; i++) {
-    const prep = await service.resolveForGet(`clip-${i >> 1}`, 'owner', urls[i], 1, 5, i % 2 ? 'broll' : undefined);
+    if (i === 3) {
+      const busy = await service.resolveForGet('new', 'owner', urls[6], 1, 5);
+      assert.deepEqual(busy.sourcePrep, { status: 'preparing', rangeKey: '1:5' });
+      await check(() => pending.size === 3);
+    }
+    const prep = await service.resolveForGet(`clip-${i < 2 ? 0 : i}`, i < 3 ? 'owner' : 'other', urls[i], 1, 5, i % 2 ? 'broll' : undefined);
     assert.equal(prep.sourcePrep?.status, 'preparing');
   }
   await check(() => pending.size === 6);
-  const busy = await service.resolveForGet('new', 'owner', urls[6], 1, 5);
-  assert.equal(busy.sourcePrep?.status, 'failed');
-  const { states } = service as unknown as { states: Map<string, unknown> };
+  const busy = await service.resolveForGet('new', 'third-owner', urls[6], 1, 5);
+  assert.deepEqual(busy.sourcePrep, { status: 'preparing', rangeKey: '1:5' });
+  const { states, flights } = service as unknown as { states: Map<string, unknown>; flights: Map<string, unknown> };
   assert.ok(!states.has(prepStateKey('new', sourceFingerprint(urls[6], 1, 5))));
 
   const superseded = await service.resolveForGet('clip-0', 'owner', urls[0], 100, 110);
   assert.equal(superseded.sourcePrep?.status, 'preparing');
   await check(() => cancelled.size === 1);
-  const active = () => (service as unknown as { active: number }).active;
+  const active = () => flights.size;
   await check(() => active() === 5);
   const retried = await service.resolveForGet('new', 'owner', urls[6], 1, 5);
   assert.equal(retried.sourcePrep?.status, 'preparing');

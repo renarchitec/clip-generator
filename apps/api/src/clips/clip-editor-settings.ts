@@ -28,6 +28,10 @@ export const primarySegmentsSchema = z.array(z.object({ startSec: time, endSec: 
   .min(1).max(30).refine((cuts) => validCuts(cuts.map(({ startSec, endSec }) => [startSec, endSec])),
     'Primary cuts must be sorted, at least 0.2 seconds long, and non-overlapping.');
 
+export function validSecondarySourceEnd({ sourceStartSec, sourceEndSec }: { sourceStartSec?: number; sourceEndSec?: number }) {
+  return sourceEndSec == null || sourceEndSec > (sourceStartSec ?? 0) + 0.05;
+}
+
 const splitTimelineSchema = z.array(z.object({
   clipId: z.string().min(1),
   atStart: time,
@@ -35,9 +39,7 @@ const splitTimelineSchema = z.array(z.object({
   sourceStartSec: time.optional(),
   sourceEndSec: time.optional(),
   reason: z.string().optional(),
-}).strict().refine(({ sourceStartSec, sourceEndSec }) =>
-  sourceEndSec === undefined || sourceEndSec > (sourceStartSec ?? 0) + 0.05,
-'The secondary source end must be more than 0.05 seconds after its start.'))
+}).strict().refine(validSecondarySourceEnd, 'The secondary source end must be more than 0.05 seconds after its start.'))
   .min(1).max(30).refine((cuts) => validCuts(cuts.map(({ atStart, atEnd }) => [atStart, atEnd])),
     'Secondary cuts must be sorted, at least 0.2 seconds long, and non-overlapping.');
 
