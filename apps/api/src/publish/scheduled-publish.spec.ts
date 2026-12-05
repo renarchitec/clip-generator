@@ -181,7 +181,7 @@ test('batch respects clip order, spaces slots, skips active/published pairs and 
   assert.deepEqual(enqueued, [['upload', 'p1', undefined], ['upload', 'p2', undefined], ['upload', 'p3', 1_800_000]]);
 });
 
-test('single-clip publish applies target schedules before the request default', async (t) => {
+test('single-clip publish applies target schedules and YouTube category overrides', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: start });
   const defaultAt = new Date(start.getTime() + 120_000).toISOString();
   const targetAt = new Date(start.getTime() + 60_000).toISOString();
@@ -189,7 +189,7 @@ test('single-clip publish applies target schedules before the request default', 
   const rows = [];
   const delays = [];
   const prisma = {
-    clip: { findFirst: async () => ({ id: 'clip', filePath: 'clip.mp4' }) },
+    clip: { findFirst: async () => ({ id: 'clip', filePath: 'clip.mp4', workspace: { youtubeCategoryId: '20' } }) },
     socialAccount: { findMany: async () => accounts },
     publication: {
       findFirst: async () => null,
@@ -211,14 +211,15 @@ test('single-clip publish applies target schedules before the request default', 
     scheduledAt: defaultAt,
     targets: [
       { ...target, accountId: 'default' },
-      { ...target, accountId: 'override', scheduledAt: targetAt },
-      { ...target, accountId: 'immediate', scheduledAt: start.toISOString() },
+      { ...target, accountId: 'override', scheduledAt: targetAt, youtubeCategoryId: '24' },
+      { ...target, accountId: 'immediate', scheduledAt: start.toISOString(), youtubeCategoryId: '  ' },
     ],
   }, 'owner');
   assert.deepEqual(pubs.map(({ status, scheduledAt }) => [status, scheduledAt]), [
     ['scheduled', defaultAt], ['scheduled', targetAt], ['queued', null],
   ]);
   assert.deepEqual(delays, [120_000, 60_000, undefined]);
+  assert.deepEqual(rows.map(({ options }) => options.youtubeCategoryId), ['20', '24', '20']);
 });
 
 test('batch rejects invalid TikTok direct options before creating publications', async () => {

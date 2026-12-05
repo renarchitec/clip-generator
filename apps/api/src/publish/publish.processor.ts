@@ -3,7 +3,7 @@ import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
 import { PublicationStatus, type Prisma } from '@prisma/client';
 import { Job, Queue } from 'bullmq';
 import { stat } from 'node:fs/promises';
-import type { PublishJobData } from '@clipper/shared';
+import { normalizeYoutubeCategoryId, type PublishJobData } from '@clipper/shared';
 import { resolveClipPath } from '../clips/clip-path';
 import { AppConfig } from '../config/app-config.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -150,6 +150,7 @@ export class PublishProcessor extends WorkerHost implements OnApplicationBootstr
           description: publication.caption,
           privacyStatus: publication.privacy,
           madeForKids: publication.madeForKids,
+          youtubeCategoryId: normalizeYoutubeCategoryId(asRecord(publication.options)?.youtubeCategoryId),
         },
         size,
       );

@@ -78,7 +78,7 @@ test('retry: job baru dibuat lewat this.create (tanpa duplikasi payload antrean)
   );
 
   const body = service.slice(service.indexOf('async retry('));
-  assert.match(body, /return this\.create\(dto, userId(?:, role)?\)/);
+  assert.match(body, /return this\.create\(dto, userId, role, old\)/);
   // Job lama tidak diubah: di dalam retry tidak boleh ada prisma.job.update.
   const retryOnly = body.slice(0, body.indexOf('async snapshot('));
   assert.doesNotMatch(retryOnly, /prisma\.job\.update/);

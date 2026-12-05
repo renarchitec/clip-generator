@@ -1,5 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import {
+  DEFAULT_HOOK_DISPLAY_MODE,
+  DEFAULT_HOOK_OVERLAY_DURATION,
   normalizeWorkspaceCaptionContext,
   WORKSPACE_CAPTION_TEXT_LIMITS,
   WORKSPACE_MAX_PER_USER,
@@ -14,6 +16,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { pruneTemplateAssets, sanitizeTemplateSettings } from '../templates/template-helpers';
 import { TemplatesService } from '../templates/templates.service';
+import { engagementSettingsKeys, readEngagementSettings } from './engagement-settings';
 import type { CreateWorkspaceDto, UpdateWorkspaceDto } from './dto/workspace.dto';
 
 const includeJobsCount = { _count: { select: { jobs: true } } } as const;
@@ -34,7 +37,8 @@ function captionContextKey(key: string): boolean {
 function readPreset(raw: unknown) {
   const captionContext = normalizeWorkspaceCaptionContext(raw);
   const keys = raw && typeof raw === 'object' && !Array.isArray(raw) ? Object.keys(raw) : undefined;
-  const hasRenderSettings = keys && (!keys.length || keys.some((key) => !captionContextKey(key)));
+  const hasRenderSettings = keys && (!keys.length || keys.some((key) =>
+    !captionContextKey(key) && !engagementSettingsKeys.some((setting) => setting === key)));
   return {
     preset: hasRenderSettings ? { ...sanitizeTemplateSettings(raw), ...captionContext } : null,
     captionContext: Object.keys(captionContext).length ? captionContext : undefined,
@@ -42,16 +46,32 @@ function readPreset(raw: unknown) {
 }
 
 function toResponse(row: WorkspaceRow, preset: WorkspacePreset | null, captionContext?: WorkspaceCaptionContext): WorkspaceResponse {
+  const engagement = readEngagementSettings(row);
   return {
     id: row.id,
     name: row.name,
     color: row.color as WorkspaceColor | null,
     icon: row.icon as WorkspaceIcon | null,
-    preset,
+    ...engagement,
+    preset: preset ? { ...preset, ...engagement } : null,
     ...(!preset && captionContext ? { captionContext } : {}),
     jobsCount: row._count.jobs,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+function engagementWrite(dto: CreateWorkspaceDto | UpdateWorkspaceDto) {
+  const raw = {
+    ...dto.preset,
+    ...Object.fromEntries(engagementSettingsKeys.filter((key) => dto[key] !== undefined).map((key) => [key, dto[key]])),
+  };
+  const settings = readEngagementSettings(raw);
+  return {
+    hookDisplayMode: raw.hookDisplayMode === undefined ? undefined : settings.hookDisplayMode ?? null,
+    hookOverlayDuration: raw.hookOverlayDuration === undefined ? undefined : settings.hookOverlayDuration ?? Prisma.DbNull,
+    microPrompt: raw.microPrompt === undefined ? undefined : settings.microPrompt ? { ...settings.microPrompt } : Prisma.DbNull,
+    youtubeCategoryId: raw.youtubeCategoryId === undefined ? undefined : settings.youtubeCategoryId ?? null,
   };
 }
 
@@ -80,6 +100,7 @@ export class WorkspacesService {
   async create(userId: string, dto: CreateWorkspaceDto): Promise<WorkspaceResponse> {
     const name = workspaceName(dto.name);
     const settings = await this.cleanPreset(userId, dto.preset ?? null);
+    const engagement = engagementWrite(dto);
     const row = await this.prisma.$transaction(async (tx) => {
       // Serialize the cap check across API replicas for the same account.
       await tx.$queryRaw`SELECT id FROM "users" WHERE id = ${userId} FOR NO KEY UPDATE`;
@@ -94,6 +115,9 @@ export class WorkspacesService {
           color: dto.color,
           icon: dto.icon,
           preset: presetJson(settings),
+          ...engagement,
+          hookDisplayMode: engagement.hookDisplayMode ?? DEFAULT_HOOK_DISPLAY_MODE,
+          hookOverlayDuration: engagement.hookOverlayDuration ?? DEFAULT_HOOK_OVERLAY_DURATION,
         },
         include: includeJobsCount,
       });
@@ -103,13 +127,16 @@ export class WorkspacesService {
 
   async update(userId: string, id: string, dto: UpdateWorkspaceDto): Promise<WorkspaceResponse> {
     const name = dto.name === undefined ? undefined : workspaceName(dto.name);
-    const next = dto.preset === undefined ? undefined : await this.cleanPreset(userId, dto.preset);
+    const presetKeys = Object.keys(dto.preset ?? {});
+    const engagementOnly = presetKeys.length > 0 && presetKeys.every((key) => engagementSettingsKeys.some((setting) => setting === key));
+    const next = dto.preset === undefined || engagementOnly ? undefined : await this.cleanPreset(userId, dto.preset);
     const args = {
       where: { id, userId },
       data: {
         name,
         color: dto.color,
         icon: dto.icon,
+        ...engagementWrite(dto),
         ...(next && {
           preset: presetJson(next),
         }),

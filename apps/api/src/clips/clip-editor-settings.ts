@@ -10,6 +10,7 @@ import {
 import type { ClipEditorSettings, SaveClipEditorRequest } from '@clipper/shared';
 import { CreateJobDto } from '../jobs/dto/create-job.dto';
 import { watermarkListSchema, watermarkSettingsSchema } from '../watermarks/watermark-helpers';
+import { hookDisplayModeSchema, hookOverlayDurationSchema, microPromptSchema } from '../workspaces/engagement-settings';
 
 const ClipEditorJobFields = PickType(CreateJobDto, ['captionStyle', 'sourceWatermark', 'splitScreen'] as const);
 
@@ -26,6 +27,9 @@ const requestSchema = z.object({
     freeCrop: z.object({ centerX: unit, centerY: unit, scale: z.number().finite().min(1).max(8) }).nullable().optional(),
     captions: z.boolean().optional(),
     hookBanner: z.boolean().optional(),
+    hookDisplayMode: hookDisplayModeSchema.optional(),
+    hookOverlayDuration: hookOverlayDurationSchema.optional(),
+    microPrompt: microPromptSchema.optional(),
     hookTemplate: z.enum(HOOK_TEMPLATES).optional(),
     hookMotion: z.object({
       entrance: z.enum(HOOK_MOTION_PRESETS),

@@ -307,6 +307,13 @@ export interface WorkspaceEngagementSettings extends HookPresentationSettings {
   youtubeCategoryId?: string;
 }
 
+export const YOUTUBE_CATEGORY_ID_PATTERN = /^\d*$/;
+
+export function normalizeYoutubeCategoryId(value: unknown): string | undefined {
+  const id = typeof value === 'string' ? value.trim() : '';
+  return id && YOUTUBE_CATEGORY_ID_PATTERN.test(id) ? id : undefined;
+}
+
 export function normalizeHookTemplate(raw: unknown): HookTemplate {
   if (typeof raw === 'string') {
     const normalized = raw.trim().toLowerCase();

@@ -23,7 +23,7 @@ test('schema.prisma punya kolom description nullable + migration-nya', async () 
 
 test('shared JobData menyertakan description', async () => {
   const shared = await readFile(join(root, 'packages/shared/src/index.ts'), 'utf8');
-  assert.match(shared, /interface JobData\s*\{[^}]*description\?\s*:\s*string \| null/);
+  assert.match(shared, /interface JobData(?: extends \w+)?\s*\{[^}]*description\?\s*:\s*string \| null/);
 });
 
 test('worker models mem-parse description ke JobData', async () => {

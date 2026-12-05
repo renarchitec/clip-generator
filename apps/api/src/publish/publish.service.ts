@@ -15,6 +15,7 @@ import { isUUID } from 'class-validator';
 import { randomUUID } from 'node:crypto';
 import { mkdir, stat, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { normalizeYoutubeCategoryId } from '@clipper/shared';
 import type {
   BatchSchedulePublishResponse,
   ClipCoverUploadResponse,
@@ -69,6 +70,17 @@ const PUBLISH_ACCOUNT_SELECT = {
 type PublishAccount = Prisma.SocialAccountGetPayload<{ select: typeof PUBLISH_ACCOUNT_SELECT }>;
 const CANCELLABLE_STATUSES: PublicationStatus[] = [PublicationStatus.scheduled, PublicationStatus.queued];
 const RETRYABLE_STATUSES: PublicationStatus[] = [PublicationStatus.failed, PublicationStatus.cancelled];
+const CLIP_WORKSPACE_CATEGORY_SELECT = { select: { youtubeCategoryId: true } } as const;
+
+function publishCategory(
+  override: string | null | undefined,
+  clip: { workspace: { youtubeCategoryId: string | null } | null },
+  job: { workspaceId: string | null; youtubeCategoryId: string | null },
+) {
+  return normalizeYoutubeCategoryId(override) ?? normalizeYoutubeCategoryId(
+    clip.workspace ? clip.workspace.youtubeCategoryId : job?.workspaceId === null ? job.youtubeCategoryId : undefined,
+  );
+}
 
 /** Id job BullMQ deterministik; ':' dilarang BullMQ sehingga dipakai '-'. */
 export function publishJobId(publicationId: string, suffix = 'upload'): string {
@@ -139,7 +151,11 @@ export class PublishService {
 
     const clip = await this.prisma.clip.findFirst({
       where: { id: clipId, job: { userId } },
-      select: { id: true, filePath: true, deletedAt: true },
+      select: {
+        id: true, filePath: true, deletedAt: true,
+        workspace: CLIP_WORKSPACE_CATEGORY_SELECT,
+        job: { select: { workspaceId: true, youtubeCategoryId: true } },
+      },
     });
     if (!clip || clip.deletedAt) {
       throw new NotFoundException(`Clip ${clipId} tidak ditemukan.`);
@@ -179,6 +195,7 @@ export class PublishService {
         ? await this.automaticYoutubeCover(clip.filePath)
         : null;
     const schedules = dto.targets.map((target) => parseScheduledAt(target.scheduledAt ?? dto.scheduledAt));
+    const category = publishCategory(dto.youtubeCategoryId, clip, clip.job);
     const created = await this.prisma.$transaction(async (tx) => {
       const active = await tx.publication.findFirst({
         where: {
@@ -194,7 +211,7 @@ export class PublishService {
       for (const [i, target] of dto.targets.entries()) {
         const account = byId.get(target.accountId)!;
         rows.push(await tx.publication.create({
-          data: publicationData(clipId, account, target, schedules[i], coverTimestampMs, coverFilePath),
+          data: publicationData(clipId, account, target, schedules[i], coverTimestampMs, coverFilePath, category),
           include: PUBLICATION_INCLUDE,
         }));
       }
@@ -222,10 +239,15 @@ export class PublishService {
     const job = await this.prisma.job.findFirst({
       where: { id: jobId, userId },
       select: {
+        workspaceId: true,
+        youtubeCategoryId: true,
         clips: {
           where: { deletedAt: null, ...(clipIds ? { id: { in: clipIds } } : {}) },
           orderBy: [{ viralScore: { sort: 'desc', nulls: 'last' } }, { createdAt: 'asc' }],
-          select: { id: true, title: true, caption: true, hashtags: true, platformCaptions: true, filePath: true },
+          select: {
+            id: true, title: true, caption: true, hashtags: true, platformCaptions: true, filePath: true,
+            workspace: CLIP_WORKSPACE_CATEGORY_SELECT,
+          },
         },
       },
     });
@@ -275,6 +297,7 @@ export class PublishService {
         const slotDate = new Date(baseTime.getTime() + Math.round(i * dto.intervalHours * 3_600_000));
         const scheduledAt = uploadDelay(slotDate) > 15_000 ? slotDate : null;
         const variants = sanitizePlatformCaptions(clip.platformCaptions);
+        const category = publishCategory(dto.youtubeCategoryId, clip, job);
         let automaticCover: string | null | undefined;
         for (const account of accounts) {
           if (blocked.has(JSON.stringify([clip.id, account.id]))) {
@@ -298,7 +321,7 @@ export class PublishService {
             automaticCover = await this.automaticYoutubeCover(clip.filePath);
           }
           publications.push(await tx.publication.create({
-            data: publicationData(clip.id, account, target, scheduledAt, null, automaticCover ?? null),
+            data: publicationData(clip.id, account, target, scheduledAt, null, automaticCover ?? null, category),
             include: PUBLICATION_INCLUDE,
           }));
         }
@@ -492,13 +515,17 @@ function composeBatchCaption(caption: string, hashtags: string[]): string {
 function publicationData(
   clipId: string,
   account: PublishAccount,
-  target: Pick<PublishTargetDto, 'title' | 'caption' | 'privacy' | 'mode' | 'tiktok' | 'madeForKids'>,
+  target: Pick<PublishTargetDto, 'title' | 'caption' | 'privacy' | 'mode' | 'tiktok' | 'madeForKids' | 'youtubeCategoryId'>,
   scheduledAt: Date | null,
   coverTimestampMs: number | null = null,
   coverFilePath: string | null = null,
+  defaultYoutubeCategoryId?: string,
 ): Prisma.PublicationUncheckedCreateInput {
   const mode = account.platform === 'tiktok' ? tiktokMode(target) : 'direct';
   const tiktok = account.platform === 'tiktok' && mode === 'direct' ? target.tiktok : undefined;
+  const youtubeCategoryId = account.platform === 'youtube'
+    ? normalizeYoutubeCategoryId(target.youtubeCategoryId) ?? defaultYoutubeCategoryId
+    : undefined;
   const options = {
     ...(tiktok && {
       privacyLevel: tiktok.privacyLevel,
@@ -510,6 +537,7 @@ function publicationData(
     }),
     ...(coverTimestampMs !== null && mode !== 'inbox' && { coverTimestampMs }),
     ...(account.platform === 'youtube' && coverFilePath && { coverFilePath }),
+    ...(youtubeCategoryId && { youtubeCategoryId }),
   };
   return {
     clipId,

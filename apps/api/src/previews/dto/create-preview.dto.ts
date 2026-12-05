@@ -1,9 +1,9 @@
-import { MediaSourcesDto } from '../../media/media.dto';
+import { ClipSelectionDto } from '../../jobs/dto/clip-selection.dto';
 import { IsBoolean, IsIn, IsInt, IsOptional, IsString, Max, Min } from 'class-validator';
 import type { AspectRatio, TranscriptSource } from '@clipper/shared';
 import { ASPECT_RATIOS, DEFAULT_ASPECT, MAX_SOURCE_SEC, MIN_SOURCE_SEC, TRANSCRIPT_SOURCES } from '@clipper/shared';
 
-export class CreatePreviewDto extends MediaSourcesDto {
+export class CreatePreviewDto extends ClipSelectionDto {
   @IsOptional()
   @IsIn(ASPECT_RATIOS)
   aspectRatio: AspectRatio = DEFAULT_ASPECT;

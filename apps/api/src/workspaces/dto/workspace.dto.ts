@@ -1,7 +1,8 @@
 import { WORKSPACE_COLORS, WORKSPACE_ICONS, type WorkspaceColor, type WorkspaceIcon } from '@clipper/shared';
 import { IsIn, IsObject, IsOptional, IsString, ValidateIf } from 'class-validator';
+import { WorkspaceEngagementSettingsDto } from './engagement-settings.dto';
 
-class WorkspaceDetailsDto {
+class WorkspaceDetailsDto extends WorkspaceEngagementSettingsDto {
   @IsOptional()
   @IsIn(WORKSPACE_COLORS)
   color?: WorkspaceColor | null;
