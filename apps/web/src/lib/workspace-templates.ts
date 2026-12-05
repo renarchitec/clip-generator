@@ -1,3 +1,12 @@
+import {
+  isHookDisplayMode,
+  normalizeHookOverlayDuration,
+  normalizeMicroPrompt,
+  normalizeYoutubeCategoryId,
+  type HookDisplayMode,
+  type HookOverlayDuration,
+  type MicroPromptConfig,
+} from "./engagement.ts"
 import { normalizeFreeCrop, type FreeCrop } from "./free-crop.ts"
 import type { AspectRatio, CaptionLanguage, MaxSourceSec, Reframe, TranscriptSource } from "./api.ts"
 import { DEFAULT_CAPTION_STYLE, normalizeCaptionStyle, type CaptionStyle } from "./caption-style.ts"
@@ -32,6 +41,10 @@ export interface WorkspaceTemplateSettings {
   hookBanner: boolean
   hookTemplate: HookTemplate
   hookMotion: HookMotionPair
+  hookDisplayMode?: HookDisplayMode
+  hookOverlayDuration?: HookOverlayDuration
+  microPrompt?: MicroPromptConfig
+  youtubeCategoryId?: string
   normalizeAudio: boolean
   watermarks: WatermarkSettings[]
   sourceWatermark?: SourceWatermarkConfig | null
@@ -127,6 +140,14 @@ export function canonicalizeTemplateSettings(settings: WorkspaceTemplateSettings
     hookBanner: Boolean(settings.hookBanner),
     hookTemplate: parseHookTemplate(settings.hookTemplate),
     hookMotion: parseHookMotion(settings.hookMotion),
+    ...(isHookDisplayMode(settings.hookDisplayMode) ? { hookDisplayMode: settings.hookDisplayMode } : {}),
+    ...(settings.hookOverlayDuration !== undefined
+      ? { hookOverlayDuration: normalizeHookOverlayDuration(settings.hookOverlayDuration) }
+      : {}),
+    ...(normalizeMicroPrompt(settings.microPrompt) ? { microPrompt: normalizeMicroPrompt(settings.microPrompt) } : {}),
+    ...(normalizeYoutubeCategoryId(settings.youtubeCategoryId)
+      ? { youtubeCategoryId: normalizeYoutubeCategoryId(settings.youtubeCategoryId) }
+      : {}),
     normalizeAudio: Boolean(settings.normalizeAudio),
     watermarks: (settings.watermarks ?? []).map((wm) => clampWatermark(wm)),
     sourceWatermark: normalizeSourceWatermark(settings.sourceWatermark, { stripResolved: true }),

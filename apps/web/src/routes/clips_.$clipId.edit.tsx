@@ -1,6 +1,15 @@
+import { resolveMicroPromptText } from "@clipper/shared"
 import { DEFAULT_FREE_CROP, freeCropWindow, normalizeFreeCrop } from "@/lib/free-crop"
 import { HookMotionControls, useHookMotion } from "@/components/hook-motion"
 import { parseHookMotion } from "@/lib/hook-motion"
+import {
+  HOOK_DISPLAY_MODES,
+  HOOK_OVERLAY_DURATION_PRESETS,
+  normalizeHookOverlayDuration,
+  resolveEditorHookDisplayMode,
+  type HookDisplayMode,
+  type HookOverlayDuration,
+} from "@/lib/engagement"
 import { createFileRoute, Link, redirect } from "@tanstack/react-router"
 import { apiUrl } from "@/lib/desktop"
 import { useRuntime } from "@/lib/use-runtime"
@@ -57,6 +66,7 @@ import { Separator } from "@/components/ui/separator"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Slider } from "@/components/ui/slider"
 import { Switch } from "@/components/ui/switch"
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { DEFAULT_CAPTION_STYLE } from "@/lib/caption-style"
 import { getCurrentUser } from "@/lib/auth"
@@ -85,7 +95,7 @@ import {
   type Settings,
 } from "@/lib/clip-editor"
 import { hookTemplates, parseHookTemplate } from "@/lib/hook-template"
-import { useT } from "@/lib/i18n"
+import { useLanguage, useT } from "@/lib/i18n"
 import {
   normalizeSourceWatermark,
   prepareSourceWatermarkPayload,
@@ -182,6 +192,7 @@ type MonitorView = "split" | "source" | "output"
 function Editor({ data }: { data: EditorData }) {
   const { clip } = data
   const t = useT()
+  const { language } = useLanguage()
   const initialSourceWatermark = useMemo(
     () => normalizeSourceWatermark(data.settings.sourceWatermark),
     [data.settings.sourceWatermark],
@@ -553,11 +564,14 @@ function Editor({ data }: { data: EditorData }) {
   const offset =
     sourceFields.sourceTimelineOffset ??
     (sourceFields.sourceUrl ? 0 : clip.startSec)
+  const hookDisplayMode = resolveEditorHookDisplayMode(s.hookDisplayMode)
+  const hookOverlayDuration = normalizeHookOverlayDuration(s.hookOverlayDuration)
   const [hookPlaybackMs, setHookPlaybackMs] = useState(0)
   useEffect(() => {
     if (!showHookPreview || !playing) return
     const media = video.current
     if (!media) return
+    setHookPlaybackMs(Math.max(0, (offset + media.currentTime - s.start) * 1000))
     let frame = 0
     let last = 0
     const tick = (now: number) => {
@@ -574,8 +588,12 @@ function Editor({ data }: { data: EditorData }) {
     parseHookMotion(s.hookMotion),
     showHookPreview && Boolean(s.hookBanner),
     (next) => patch({ hookMotion: next }),
-    playing ? hookPlaybackMs : (cursor - s.start) * 1000,
+    playing ? hookPlaybackMs : Math.max(0, (cursor - s.start) * 1000),
+    { displayMode: hookDisplayMode, overlayDuration: hookOverlayDuration },
   )
+  const microPromptPreviewText = s.microPrompt?.enabled
+    ? resolveMicroPromptText(s.microPrompt, language === "id" ? "id" : "en")
+    : null
   const sourcePrepMutation = useMutation({
     mutationFn: () =>
       api<{ status: string; rangeKey: string; error?: string }>(
@@ -798,6 +816,10 @@ function Editor({ data }: { data: EditorData }) {
     showSafeZone: showSafeZone && outputAspectRatio === "9:16",
     hookMotion: hookMotion.style,
     showHookPreview: showHookPreview && Boolean(s.hookBanner),
+    hookDisplayMode,
+    hookOverlayDuration,
+    hookVisible: hookMotion.overlayVisible,
+    microPromptText: microPromptPreviewText,
     hookTemplate: parseHookTemplate(s.hookTemplate),
     hookPreviewText: s.hookText?.trim() || clip.title || t.hookPreviewSample,
     sourceWatermark: s.sourceWatermark ?? null,
@@ -1586,7 +1608,89 @@ function Editor({ data }: { data: EditorData }) {
                         />
                       </div>
 
-                      <HookMotionControls motion={hookMotion} show={() => { video.current?.pause(); setShowHookPreview(true) }} />
+                      <div className="space-y-1.5">
+                        <span className="block text-xs font-medium text-foreground">
+                          {t.hookDisplayModeLabel}
+                        </span>
+                        <ToggleGroup
+                          type="single"
+                          value={hookDisplayMode}
+                          onValueChange={(value) => {
+                            if (!value) return
+                            patch({ hookDisplayMode: value as HookDisplayMode })
+                            setShowHookPreview(true)
+                          }}
+                          aria-label={t.hookDisplayModeLabel}
+                          spacing={1}
+                          className="grid w-full grid-cols-2 rounded-lg border border-border bg-secondary/40 p-0.5"
+                        >
+                          {HOOK_DISPLAY_MODES.map((modeOption) => (
+                            <ToggleGroupItem
+                              key={modeOption}
+                              value={modeOption}
+                              size="sm"
+                              className="min-h-11 rounded-md px-2 text-xs font-medium data-[state=on]:bg-card data-[state=on]:text-foreground data-[state=on]:shadow-xs sm:min-h-8"
+                            >
+                              {t.hookDisplayModes[modeOption]}
+                            </ToggleGroupItem>
+                          ))}
+                        </ToggleGroup>
+                        <p className="text-[11px] leading-relaxed text-muted-foreground">
+                          {t.hookDisplayModeHints[hookDisplayMode]}
+                        </p>
+                      </div>
+
+                      {hookDisplayMode === "live_overlay" && (
+                        <div className="space-y-1.5">
+                          <span className="block text-xs font-medium text-foreground">
+                            {t.hookOverlayDurationLabel}
+                          </span>
+                          <ToggleGroup
+                            type="single"
+                            value={String(hookOverlayDuration)}
+                            onValueChange={(value) => {
+                              if (!value) return
+                              const next: HookOverlayDuration =
+                                value === "full_clip" ? "full_clip" : Number(value)
+                              patch({ hookOverlayDuration: next })
+                              setShowHookPreview(true)
+                            }}
+                            aria-label={t.hookOverlayDurationLabel}
+                            spacing={1}
+                            className="grid w-full grid-cols-4 rounded-lg border border-border bg-secondary/40 p-0.5"
+                          >
+                            {HOOK_OVERLAY_DURATION_PRESETS.map((sec) => (
+                              <ToggleGroupItem
+                                key={sec}
+                                value={String(sec)}
+                                size="sm"
+                                className="min-h-11 rounded-md px-1.5 font-mono text-xs tabular-nums data-[state=on]:bg-card data-[state=on]:text-foreground data-[state=on]:shadow-xs sm:min-h-8"
+                              >
+                                {sec}s
+                              </ToggleGroupItem>
+                            ))}
+                            <ToggleGroupItem
+                              value="full_clip"
+                              size="sm"
+                              className="min-h-11 rounded-md px-1.5 text-xs data-[state=on]:bg-card data-[state=on]:text-foreground data-[state=on]:shadow-xs sm:min-h-8"
+                            >
+                              {t.hookOverlayDurationFull}
+                            </ToggleGroupItem>
+                          </ToggleGroup>
+                        </div>
+                      )}
+
+                      <HookMotionControls
+                        motion={hookMotion}
+                        show={() => { video.current?.pause(); setShowHookPreview(true) }}
+                        hint={
+                          hookDisplayMode === "live_overlay"
+                            ? hookOverlayDuration === "full_clip"
+                              ? t.hookOverlayFullHint
+                              : t.hookOverlayFadeHint.replace("{duration}", `${hookOverlayDuration}s`)
+                            : undefined
+                        }
+                      />
                       <div className="space-y-1.5">
                         <span className="block text-xs font-medium text-foreground">
                           {t.clipEditorHookTemplate}
