@@ -65,9 +65,9 @@ test("desktop collects the filtered pages before ranking, preserving newest ties
   const equalNewer = { id: "newer-tie", publications: [published({ viewCount: 100, commentCount: 2, shareCount: 5, saveCount: 0 })] }
   const equalOlder = { id: "older-tie", publications: [published({ viewCount: 200, commentCount: 4, shareCount: 1, saveCount: null })] }
   const best = { id: "best-share", publications: [published({ viewCount: 100, commentCount: 1, shareCount: 3, saveCount: 3 })] }
-  const flat = await collectClipPages(async (page) => ({ page, totalPages: 2, items: page === 1
+  const flat = await collectClipPages<{ id: string; publications?: ClipPublicationSummary[] }>(async (page) => ({ page, totalPages: 2, items: page === 1
     ? [missing, zero, equalNewer] : [equalNewer, equalOlder, best] }))
-  const rank = (sort: unknown) => rankClips(flat, parseClipSort(sort), (clip) => "publications" in clip ? clip.publications : undefined).map(({ id }) => id)
+  const rank = (sort: unknown) => rankClips(flat, parseClipSort(sort), (clip) => clip.publications).map(({ id }) => id)
   assert.deepEqual(rank("newest"), [missing.id, zero.id, equalNewer.id, equalOlder.id, best.id])
   assert.deepEqual(rank("views"), [zero.id, equalOlder.id, equalNewer.id, best.id, missing.id])
   assert.deepEqual(rank("comment-rate"), [equalNewer.id, equalOlder.id, best.id, zero.id, missing.id])
