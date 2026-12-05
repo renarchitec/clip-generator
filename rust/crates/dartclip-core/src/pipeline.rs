@@ -1915,8 +1915,6 @@ impl Pipeline {
                 "--no-warnings",
                 "--socket-timeout",
                 "15",
-                "--match-filters",
-                "!is_live & live_status != is_upcoming & live_status != post_live",
                 "-f",
                 EDITOR_SECTION_FORMAT,
                 "--",
@@ -1927,6 +1925,14 @@ impl Pipeline {
         )
         .await?;
         let info: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+        if info["is_live"].as_bool() == Some(true)
+            || matches!(
+                info["live_status"].as_str(),
+                Some("is_live" | "is_upcoming" | "post_live")
+            )
+        {
+            bail!("editor preview requires a playable recording");
+        }
         let formats = info["requested_formats"]
             .as_array()
             .map(Vec::as_slice)
