@@ -276,7 +276,7 @@ function WorkspaceSplitCutSession({
       start: committedSourceRange.start,
       end: committedSourceRange.end,
       secondaryClips: previewSecondaryClips,
-      syncOffsetSec: resolveSplitSyncOffset(splitScreen),
+      syncOffsetSec,
       ...(resolvedSecondarySegments.length ? { splitTimeline: resolvedSecondarySegments } : {}),
       ...(committedSecondaryRange ? { secondaryRange: committedSecondaryRange } : {}),
       ...overrides,
@@ -288,7 +288,7 @@ function WorkspaceSplitCutSession({
       normalizedPrimary,
       previewSecondaryClips,
       resolvedSecondarySegments,
-      splitScreen,
+      syncOffsetSec,
     ],
   )
 

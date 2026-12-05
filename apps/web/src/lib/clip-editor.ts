@@ -1,5 +1,20 @@
 import type { AspectRatio, Clip, JobSnapshot } from "./api"
-import type { ClipEditorSourcePrep } from "@clipper/shared"
+import type {
+  ClipActiveRenderSummary,
+  ClipEditorActiveRender,
+  ClipEditorActiveRendersResponse,
+  ClipEditorLastRender,
+  ClipEditorRenderProgress,
+  ClipEditorRenderStatus,
+  ClipEditorSourcePrep,
+} from "@clipper/shared"
+export type {
+  ClipActiveRenderSummary,
+  ClipEditorRenderMode,
+  WorkspacePreviewSourceClipInput,
+  WorkspacePreviewSourceRequest,
+  WorkspacePreviewSourceResponse,
+} from "@clipper/shared"
 import { MAX_SEGMENTS, MIN_SEGMENT_SEC, hasSecondarySourceEnd } from "./split-cuts.ts"
 import type { SourceWatermarkConfig } from "./source-watermark"
 import {
@@ -60,68 +75,13 @@ export type EditorClip = Clip & {
   url?: string
   primarySource?: JobSnapshot["primarySource"]
 }
-export type ClipEditorRenderMode = "overwrite" | "new"
-export type ClipActiveRenderSummary = {
-  renderId: string
-  clipId: string
-  jobId: string
-  title: string
-  mode: ClipEditorRenderMode
-  status: "rendering"
-  progress?: RenderProgress
-}
-export type ActiveRender = {
-  renderId: string
-  mode?: ClipEditorRenderMode
-  status: "rendering"
-  progress?: RenderProgress
+export type ActiveRender = Omit<ClipEditorActiveRender, "pendingSettings"> & {
   pendingSettings?: Settings
 }
-export type LastRender = {
-  renderId: string
-  mode?: ClipEditorRenderMode
-  status: "failed"
-  error: string
+export type LastRender = Omit<ClipEditorLastRender, "pendingSettings"> & {
   pendingSettings?: Settings
 }
 export type EditorSourcePrep = ClipEditorSourcePrep
-
-export type WorkspacePreviewSourceClipInput = {
-  id: string
-  kind: "url" | "upload" | "clip"
-  mediaType?: "video" | "image"
-  url?: string
-  mediaId?: string
-  clipId?: string
-  startSec?: number | null
-  endSec?: number | null
-  durationSec?: number | null
-}
-
-export type WorkspacePreviewSourceRequest = {
-  primarySource: {
-    kind: "url" | "upload" | "clip"
-    url?: string
-    mediaId?: string
-    clipId?: string
-    durationSec?: number | null
-  }
-  start: number
-  end: number
-  secondaryClips?: WorkspacePreviewSourceClipInput[]
-  syncOffsetSec?: number
-  splitTimeline?: SplitScreenSegment[]
-  secondaryRange?: { clipId: string; start: number; end: number }
-  retry?: boolean
-  retrySecondaryClipId?: string
-}
-
-export type WorkspacePreviewSourceResponse = {
-  sourceUrl: string | null
-  sourceTimelineOffset?: number
-  sourcePrep?: EditorSourcePrep | null
-  secondarySources?: Record<string, SecondarySourcePreview>
-}
 
 export const WORKSPACE_PREVIEW_SOURCE_PATH = "/editor/preview-source"
 
@@ -857,18 +817,8 @@ export function settingsDiffer(initial: Settings, current: Settings): boolean {
   return JSON.stringify(norm(a)) !== JSON.stringify(norm(b))
 }
 
-export type RenderProgress = {
-  stage: string
-  percent: number
-  message?: string
-  elapsedSec?: number
-}
-export type RenderStatus = {
-  status: "rendering" | "done" | "failed"
-  mode?: ClipEditorRenderMode
-  progress?: RenderProgress
-  clipId?: string
-  error?: string
+export type RenderProgress = ClipEditorRenderProgress
+export type RenderStatus = Omit<ClipEditorRenderStatus, "pendingSettings"> & {
   pendingSettings?: Settings
 }
 export const RENDER_POLL_MS = 2000
@@ -892,29 +842,9 @@ export function conflictRenderId(error: unknown): string | undefined {
 }
 
 /** Source clips the signed-in user is re-rendering in the editor (GET /clips/editor/renders/active). */
-export type FinishedEditorRender = {
-  renderId: string
-  clipId: string
-  sourceClipId?: string
-  jobId?: string
-  mode?: ClipEditorRenderMode
-  status: "done" | "failed"
-  error?: string
-}
-export type ActiveEditorRender = {
-  renderId: string
-  clipId: string
-  jobId?: string
-  title?: string
-  mode?: ClipEditorRenderMode
-  status?: "rendering"
-  progress?: RenderProgress
-}
-export type ActiveEditorRenders = {
-  clipIds: string[]
-  active?: ActiveEditorRender[]
-  finished?: FinishedEditorRender[]
-}
+export type FinishedEditorRender = ClipEditorActiveRendersResponse["finished"][number]
+export type ActiveEditorRender = ClipActiveRenderSummary
+export type ActiveEditorRenders = ClipEditorActiveRendersResponse
 export const ACTIVE_RENDERS_PATH = "/clips/editor/renders/active"
 export const ACTIVE_RENDERS_BUSY_MS = 3000
 export const ACTIVE_RENDERS_IDLE_MS = 15000
