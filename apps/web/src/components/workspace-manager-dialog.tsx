@@ -1,4 +1,22 @@
-import { CLIP_GOALS, isClipGoal, normalizeWorkspaceCaptionContext, WORKSPACE_CAPTION_TEXT_LIMITS, type WorkspaceCaptionContext } from "@clipper/shared"
+import {
+  CLIP_GOALS,
+  DEFAULT_HOOK_DISPLAY_MODE,
+  DEFAULT_HOOK_OVERLAY_DURATION,
+  HOOK_DISPLAY_MODES,
+  HOOK_OVERLAY_DURATION_PRESETS,
+  isClipGoal,
+  MICRO_PROMPT_DEFAULT_TEXTS,
+  MICRO_PROMPT_PRESET_IDS,
+  normalizeWorkspaceCaptionContext,
+  resolveMicroPromptText,
+  WORKSPACE_CAPTION_TEXT_LIMITS,
+  type HookDisplayMode,
+  type HookOverlayDuration,
+  type MicroPromptConfig,
+  type MicroPromptPresetId,
+  type WorkspaceCaptionContext,
+  type WorkspaceEngagementSettings,
+} from "@clipper/shared"
 import { useForm } from "@tanstack/react-form"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { Ban, BookmarkCheck, Folder, LoaderCircle, Pencil, Plus, Trash2, X } from "lucide-react"
@@ -20,6 +38,8 @@ import { Button } from "@/components/ui/button"
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Switch } from "@/components/ui/switch"
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import {
   ResponsiveDialog,
   ResponsiveDialogContent,
@@ -38,7 +58,16 @@ import {
   type CreateWorkspacePayload,
   type UpdateWorkspacePayload,
 } from "@/lib/api"
-import { useT } from "@/lib/i18n"
+import {
+  extractWorkspaceEngagement,
+  isHookDisplayMode,
+  isMicroPromptPresetId,
+  isYoutubeCategoryId,
+  MICRO_PROMPT_TEXT_MAX,
+  normalizeHookOverlayDuration,
+  YOUTUBE_CATEGORIES,
+} from "@/lib/engagement"
+import { useLanguage, useT } from "@/lib/i18n"
 import { cn } from "@/lib/utils"
 import { buildTemplateSummaryChips } from "@/lib/workspace-templates"
 import {
@@ -65,12 +94,31 @@ export interface WorkspaceFormDialogProps {
   activateOnCreate?: boolean
 }
 
+const DEFAULT_YOUTUBE_CATEGORY_VALUE = "__default__"
+
+interface WorkspaceDefaultsFormValues extends WorkspaceCaptionContext {
+  youtubeCategoryId?: string
+  hookDisplayMode: HookDisplayMode
+  hookOverlayDuration: HookOverlayDuration
+  microPromptEnabled: boolean
+  microPromptPresetId: MicroPromptPresetId
+  microPromptText: string
+}
+
 const emptyCaptionContext: WorkspaceCaptionContext = {
   niche: "",
   channelHandle: "",
   brandVoice: "",
   captionCreditTemplate: "",
   defaultClipGoal: undefined,
+}
+const emptyEngagementDefaults: Omit<WorkspaceDefaultsFormValues, keyof WorkspaceCaptionContext> = {
+  youtubeCategoryId: undefined,
+  hookDisplayMode: DEFAULT_HOOK_DISPLAY_MODE,
+  hookOverlayDuration: DEFAULT_HOOK_OVERLAY_DURATION,
+  microPromptEnabled: false,
+  microPromptPresetId: "debate",
+  microPromptText: "",
 }
 const captionContextFieldClass = "min-h-11 border-ring focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:min-h-9"
 
@@ -81,6 +129,8 @@ export function WorkspaceFormDialog({
   activateOnCreate = true,
 }: WorkspaceFormDialogProps) {
   const t = useT()
+  const { language } = useLanguage()
+  const lang: "id" | "en" = language === "id" ? "id" : "en"
   const w = t.workspaces
   const client = useQueryClient()
   const { setActiveWorkspaceId, getCurrentPreset, hasPresetGetter } = useWorkspaces()
@@ -92,10 +142,21 @@ export function WorkspaceFormDialog({
   const [draftPreset, setDraftPreset] = useState<WorkspacePreset | null>(null)
   const [presetTouched, setPresetTouched] = useState(false)
   const [formError, setFormError] = useState("")
-  const captionDefaults = useMemo(() => ({
-    ...emptyCaptionContext,
-    ...normalizeWorkspaceCaptionContext(workspace?.captionContext ?? workspace?.preset),
-  }), [workspace])
+  const captionDefaults = useMemo<WorkspaceDefaultsFormValues>(() => {
+    const caption = normalizeWorkspaceCaptionContext(workspace?.captionContext ?? workspace?.preset)
+    const engagement = extractWorkspaceEngagement(workspace)
+    return {
+      ...emptyCaptionContext,
+      ...emptyEngagementDefaults,
+      ...caption,
+      youtubeCategoryId: engagement.youtubeCategoryId,
+      hookDisplayMode: engagement.hookDisplayMode ?? DEFAULT_HOOK_DISPLAY_MODE,
+      hookOverlayDuration: engagement.hookOverlayDuration ?? DEFAULT_HOOK_OVERLAY_DURATION,
+      microPromptEnabled: Boolean(engagement.microPrompt?.enabled),
+      microPromptPresetId: engagement.microPrompt?.presetId ?? "debate",
+      microPromptText: engagement.microPrompt?.text ?? "",
+    }
+  }, [workspace])
   const captionForm = useForm({ defaultValues: captionDefaults })
 
   useEffect(() => {
@@ -171,17 +232,45 @@ export function WorkspaceFormDialog({
       return
     }
     setFormError("")
-    const context = normalizeWorkspaceCaptionContext(captionForm.state.values)
+    const values = captionForm.state.values
+    const context = normalizeWorkspaceCaptionContext(values)
+    const trimmedPrompt = values.microPromptText.trim().slice(0, MICRO_PROMPT_TEXT_MAX)
+    const microPrompt: MicroPromptConfig = {
+      presetId: values.microPromptPresetId,
+      enabled: values.microPromptEnabled,
+      ...(trimmedPrompt ? { text: trimmedPrompt } : {}),
+    }
+    const engagement: WorkspaceEngagementSettings = {
+      ...(isYoutubeCategoryId(values.youtubeCategoryId) ? { youtubeCategoryId: values.youtubeCategoryId } : {}),
+      hookDisplayMode: values.hookDisplayMode,
+      hookOverlayDuration: normalizeHookOverlayDuration(values.hookOverlayDuration),
+      microPrompt,
+    }
+    const hasCustomEngagement =
+      Boolean(engagement.youtubeCategoryId) ||
+      engagement.hookDisplayMode !== DEFAULT_HOOK_DISPLAY_MODE ||
+      engagement.hookOverlayDuration !== DEFAULT_HOOK_OVERLAY_DURATION ||
+      Boolean(microPrompt.enabled || microPrompt.text)
     const preset = draftPreset
-      ? { ...draftPreset, ...emptyCaptionContext, ...context }
-      : Object.keys(context).length ? context : null
+      ? {
+          ...draftPreset,
+          ...emptyCaptionContext,
+          ...context,
+          youtubeCategoryId: engagement.youtubeCategoryId,
+          hookDisplayMode: engagement.hookDisplayMode,
+          hookOverlayDuration: engagement.hookOverlayDuration,
+          microPrompt: engagement.microPrompt,
+        }
+      : Object.keys(context).length || hasCustomEngagement
+        ? { ...context, ...engagement }
+        : null
 
     if (workspace) {
       const payload: UpdateWorkspacePayload = {
         name: trimmedName,
         color,
         icon,
-        ...(presetTouched || captionForm.state.isDirty ? { preset } : {}),
+        ...(presetTouched || captionForm.state.isDirty ? { preset, ...engagement } : {}),
       }
       updateMutation.mutate({ id: workspace.id, payload })
     } else {
@@ -190,6 +279,7 @@ export function WorkspaceFormDialog({
         color,
         icon,
         ...(preset ? { preset } : {}),
+        ...(hasCustomEngagement ? engagement : {}),
       }
       createMutation.mutate(payload)
     }
@@ -430,6 +520,252 @@ export function WorkspaceFormDialog({
                   )}
                 </captionForm.Field>
               </div>
+            </fieldset>
+
+            <fieldset disabled={pending} className="min-w-0 space-y-4 border-t border-border pt-4">
+              <legend className="pr-2 text-sm font-medium">{w.engagementSectionLabel}</legend>
+              <p className="text-xs text-muted-foreground">{w.engagementSectionHint}</p>
+
+              <captionForm.Field name="youtubeCategoryId">
+                {(field) => (
+                  <Field>
+                    <FieldLabel htmlFor="workspace-youtubeCategoryId">{t.youtubeCategoryLabel}</FieldLabel>
+                    <Select
+                      disabled={pending}
+                      value={field.state.value ?? DEFAULT_YOUTUBE_CATEGORY_VALUE}
+                      onValueChange={(value) =>
+                        field.handleChange(
+                          value === DEFAULT_YOUTUBE_CATEGORY_VALUE
+                            ? undefined
+                            : isYoutubeCategoryId(value)
+                              ? value
+                              : undefined,
+                        )
+                      }
+                    >
+                      <SelectTrigger
+                        id="workspace-youtubeCategoryId"
+                        data-testid="workspace-youtube-category"
+                        aria-describedby="workspace-youtube-category-hint"
+                        className={cn(captionContextFieldClass, "w-full cursor-pointer")}
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent position="popper">
+                        <SelectItem value={DEFAULT_YOUTUBE_CATEGORY_VALUE}>
+                          {t.youtubeCategoryWorkspaceDefault}
+                        </SelectItem>
+                        {YOUTUBE_CATEGORIES.map((category) => (
+                          <SelectItem key={category.id} value={category.id}>
+                            {t.youtubeCategories[category.key]}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    <FieldDescription id="workspace-youtube-category-hint">
+                      {t.youtubeCategoryHint}
+                    </FieldDescription>
+                  </Field>
+                )}
+              </captionForm.Field>
+
+              <captionForm.Field name="hookDisplayMode">
+                {(modeField) => (
+                  <div className="space-y-3">
+                    <Field>
+                      <FieldLabel>{t.hookDisplayModeLabel}</FieldLabel>
+                      <ToggleGroup
+                        type="single"
+                        value={modeField.state.value}
+                        onValueChange={(value) => {
+                          if (isHookDisplayMode(value)) modeField.handleChange(value)
+                        }}
+                        aria-label={t.hookDisplayModeLabel}
+                        data-testid="workspace-hook-display-mode"
+                        spacing={1}
+                        className="grid w-full grid-cols-2 rounded-lg border border-border bg-secondary/40 p-0.5"
+                      >
+                        {HOOK_DISPLAY_MODES.map((modeOption) => (
+                          <ToggleGroupItem
+                            key={modeOption}
+                            value={modeOption}
+                            size="sm"
+                            className="min-h-11 rounded-md px-2 text-xs font-medium data-[state=on]:bg-card data-[state=on]:text-foreground data-[state=on]:shadow-xs sm:min-h-9"
+                          >
+                            {t.hookDisplayModes[modeOption]}
+                          </ToggleGroupItem>
+                        ))}
+                      </ToggleGroup>
+                      <FieldDescription>{t.hookDisplayModeHints[modeField.state.value]}</FieldDescription>
+                    </Field>
+
+                    {modeField.state.value === "live_overlay" && (
+                      <captionForm.Field name="hookOverlayDuration">
+                        {(durationField) => (
+                          <Field>
+                            <FieldLabel>{t.hookOverlayDurationLabel}</FieldLabel>
+                            <ToggleGroup
+                              type="single"
+                              value={String(durationField.state.value)}
+                              onValueChange={(value) => {
+                                if (!value) return
+                                const next: HookOverlayDuration =
+                                  value === "full_clip" ? "full_clip" : Number(value)
+                                durationField.handleChange(next)
+                              }}
+                              aria-label={t.hookOverlayDurationLabel}
+                              data-testid="workspace-hook-overlay-duration"
+                              spacing={1}
+                              className="grid w-full grid-cols-4 rounded-lg border border-border bg-secondary/40 p-0.5"
+                            >
+                              {HOOK_OVERLAY_DURATION_PRESETS.map((sec) => (
+                                <ToggleGroupItem
+                                  key={sec}
+                                  value={String(sec)}
+                                  size="sm"
+                                  className="min-h-11 rounded-md px-2 font-mono text-xs tabular-nums data-[state=on]:bg-card data-[state=on]:text-foreground data-[state=on]:shadow-xs sm:min-h-9"
+                                >
+                                  {sec}s
+                                </ToggleGroupItem>
+                              ))}
+                              <ToggleGroupItem
+                                value="full_clip"
+                                size="sm"
+                                className="min-h-11 rounded-md px-2 text-xs data-[state=on]:bg-card data-[state=on]:text-foreground data-[state=on]:shadow-xs sm:min-h-9"
+                              >
+                                {t.hookOverlayDurationFull}
+                              </ToggleGroupItem>
+                            </ToggleGroup>
+                          </Field>
+                        )}
+                      </captionForm.Field>
+                    )}
+                  </div>
+                )}
+              </captionForm.Field>
+
+              <captionForm.Subscribe
+                selector={(state) => ({
+                  enabled: state.values.microPromptEnabled,
+                  presetId: state.values.microPromptPresetId,
+                  text: state.values.microPromptText,
+                  niche: state.values.niche,
+                  channelHandle: state.values.channelHandle,
+                })}
+              >
+                {({ enabled, presetId, text, niche, channelHandle }) => {
+                  const defaultPresetText = MICRO_PROMPT_DEFAULT_TEXTS[presetId][lang]
+                  const resolvedPreview = resolveMicroPromptText(
+                    { presetId, enabled, text },
+                    lang,
+                    { niche, channelHandle },
+                  )
+                  return (
+                    <div className="space-y-3 rounded-lg border border-border bg-secondary/20 p-3">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0 space-y-0.5">
+                          <FieldLabel htmlFor="workspace-microPrompt-enabled">
+                            {t.microPromptEnable}
+                          </FieldLabel>
+                          <p className="text-xs text-muted-foreground">{t.microPromptEnableHint}</p>
+                        </div>
+                        <captionForm.Field name="microPromptEnabled">
+                          {(enabledField) => (
+                            <Switch
+                              id="workspace-microPrompt-enabled"
+                              data-testid="workspace-micro-prompt-toggle"
+                              checked={enabledField.state.value}
+                              disabled={pending}
+                              onCheckedChange={enabledField.handleChange}
+                            />
+                          )}
+                        </captionForm.Field>
+                      </div>
+
+                      {enabled && (
+                        <div className="space-y-3 border-t border-border/70 pt-3">
+                          <captionForm.Field name="microPromptPresetId">
+                            {(presetField) => (
+                              <Field>
+                                <FieldLabel>{t.microPromptPresetLabel}</FieldLabel>
+                                <ToggleGroup
+                                  type="single"
+                                  value={presetField.state.value}
+                                  onValueChange={(value) => {
+                                    if (!isMicroPromptPresetId(value)) return
+                                    const prevDefaultId = MICRO_PROMPT_DEFAULT_TEXTS[presetField.state.value].id
+                                    const prevDefaultEn = MICRO_PROMPT_DEFAULT_TEXTS[presetField.state.value].en
+                                    presetField.handleChange(value)
+                                    const trimmed = captionForm.state.values.microPromptText.trim()
+                                    if (trimmed === prevDefaultId || trimmed === prevDefaultEn) {
+                                      captionForm.setFieldValue("microPromptText", "")
+                                    }
+                                  }}
+                                  aria-label={t.microPromptPresetLabel}
+                                  data-testid="workspace-micro-prompt-preset"
+                                  spacing={1}
+                                  className="grid w-full grid-cols-2 gap-1 sm:grid-cols-4"
+                                >
+                                  {MICRO_PROMPT_PRESET_IDS.map((id) => (
+                                    <ToggleGroupItem
+                                      key={id}
+                                      value={id}
+                                      variant="outline"
+                                      size="sm"
+                                      className="min-h-11 rounded-md px-2 text-xs font-medium data-[state=on]:border-foreground data-[state=on]:bg-card data-[state=on]:text-foreground sm:min-h-8"
+                                    >
+                                      {t.microPromptPresets[id]}
+                                    </ToggleGroupItem>
+                                  ))}
+                                </ToggleGroup>
+                              </Field>
+                            )}
+                          </captionForm.Field>
+
+                          <captionForm.Field name="microPromptText">
+                            {(textField) => (
+                              <Field>
+                                <div className="flex items-center justify-between gap-2">
+                                  <FieldLabel htmlFor="workspace-microPrompt-text">
+                                    {t.microPromptTextLabel}
+                                  </FieldLabel>
+                                  <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+                                    {textField.state.value.length}/{MICRO_PROMPT_TEXT_MAX}
+                                  </span>
+                                </div>
+                                <Input
+                                  id="workspace-microPrompt-text"
+                                  data-testid="workspace-micro-prompt-text"
+                                  value={textField.state.value}
+                                  maxLength={MICRO_PROMPT_TEXT_MAX}
+                                  placeholder={defaultPresetText}
+                                  onChange={(event) => textField.handleChange(event.target.value)}
+                                  onBlur={textField.handleBlur}
+                                  aria-describedby="workspace-micro-prompt-hint"
+                                  className={captionContextFieldClass}
+                                />
+                                <FieldDescription id="workspace-micro-prompt-hint">
+                                  {t.microPromptTextHint}
+                                </FieldDescription>
+                              </Field>
+                            )}
+                          </captionForm.Field>
+
+                          {resolvedPreview && (
+                            <p
+                              data-testid="workspace-micro-prompt-preview"
+                              className="flex flex-wrap items-center gap-1.5 rounded-md border border-border/70 bg-background px-2.5 py-1.5 text-xs text-foreground"
+                            >
+                              <span className="text-muted-foreground">{t.microPromptPreviewLabel}</span>
+                              <span className="font-medium break-words">{resolvedPreview}</span>
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )
+                }}
+              </captionForm.Subscribe>
             </fieldset>
           </div>
 

@@ -4,12 +4,21 @@ import { Button } from "@/components/ui/button"
 import { useT } from "@/lib/i18n"
 import {
   clampMs,
+  ENTRANCE_MS,
   HOOK_PREVIEW_MS,
   hookMotionPresets,
   resolveHookMotion,
   type HookMotionPair,
   type HookMotionPreset,
 } from "@/lib/hook-motion"
+import {
+  DEFAULT_HOOK_OVERLAY_DURATION,
+  hookPreviewDurationMs,
+  LEGACY_HOOK_DISPLAY_MODE,
+  resolveLiveOverlayMotion,
+  type HookDisplayMode,
+  type HookOverlayDuration,
+} from "@/lib/engagement"
 
 function parsePreset(value: string): HookMotionPreset {
   return hookMotionPresets.find((preset) => preset === value) ?? "none"
@@ -25,7 +34,16 @@ export function useHookMotion(
   visible: boolean,
   onChange: (next: HookMotionPair) => void,
   mediaMs?: number,
+  options?: {
+    displayMode?: HookDisplayMode
+    overlayDuration?: HookOverlayDuration
+  },
 ) {
+  const displayMode: HookDisplayMode = options?.displayMode ?? LEGACY_HOOK_DISPLAY_MODE
+  const overlayDuration: HookOverlayDuration = options?.overlayDuration ?? DEFAULT_HOOK_OVERLAY_DURATION
+  const maxMs = hookPreviewDurationMs(displayMode, overlayDuration)
+  const clampWindow = useCallback((ms: number) => Math.max(0, Math.min(maxMs, ms)), [maxMs])
+
   const [replayMs, setReplayMs] = useState(0)
   const [overrideMs, setOverrideMs] = useState<number | null>(null)
   const [replaying, setReplaying] = useState(false)
@@ -49,19 +67,19 @@ export function useHookMotion(
   useEffect(() => {
     if (!visible || !replaying) return
     if (reduced) {
-      setReplayMs(HOOK_PREVIEW_MS)
+      setReplayMs(displayMode === "live_overlay" ? Math.min(ENTRANCE_MS, maxMs) : maxMs)
       setReplaying(false)
       return
     }
     const start = performance.now() - replayMs
     const tick = (now: number) => {
-      const ms = clampMs(now - start)
+      const ms = clampWindow(now - start)
       setReplayMs(ms)
-      if (ms < HOOK_PREVIEW_MS) raf.current = requestAnimationFrame(tick)
+      if (ms < maxMs) raf.current = requestAnimationFrame(tick)
       else {
         raf.current = null
         setReplaying(false)
-        setOverrideMs(HOOK_PREVIEW_MS)
+        setOverrideMs(maxMs)
       }
     }
     raf.current = requestAnimationFrame(tick)
@@ -69,7 +87,7 @@ export function useHookMotion(
       if (raf.current !== null) cancelAnimationFrame(raf.current)
       raf.current = null
     }
-  }, [visible, replaying, replayToken, reduced]) // replayMs is read only when a replay starts
+  }, [visible, replaying, replayToken, reduced, displayMode, maxMs, clampWindow]) // replayMs is read only when a replay starts
 
   useEffect(() => {
     if (!visible) {
@@ -86,8 +104,29 @@ export function useHookMotion(
     raf.current = null
   }, [mediaMs])
 
-  const effectiveMs = replaying ? replayMs : (overrideMs ?? clampMs(mediaMs ?? HOOK_PREVIEW_MS / 2))
-  const style = visible && !reduced ? resolveHookMotion(pair, effectiveMs) : undefined
+  const defaultStaticMs = displayMode === "live_overlay" ? Math.min(ENTRANCE_MS, maxMs) : HOOK_PREVIEW_MS / 2
+  const effectiveMs = replaying
+    ? replayMs
+    : overrideMs !== null
+      ? overrideMs
+      : mediaMs !== undefined
+        ? displayMode === "live_overlay"
+          ? Math.max(0, mediaMs)
+          : clampMs(mediaMs)
+        : defaultStaticMs
+
+  const liveResolved =
+    visible && displayMode === "live_overlay"
+      ? resolveLiveOverlayMotion(pair, effectiveMs, overlayDuration, reduced)
+      : null
+  const style = visible
+    ? displayMode === "live_overlay"
+      ? liveResolved?.motion
+      : !reduced
+        ? resolveHookMotion(pair, effectiveMs)
+        : undefined
+    : undefined
+  const overlayVisible = visible ? (displayMode === "live_overlay" ? Boolean(liveResolved?.visible) : true) : false
 
   const choose = useCallback(
     (side: keyof HookMotionPair, value: HookMotionPreset) => {
@@ -107,22 +146,23 @@ export function useHookMotion(
   const seek = useCallback(
     (ms: number) => {
       stopReplay()
-      const next = clampMs(ms)
+      const next = clampWindow(ms)
       setReplayMs(next)
       setOverrideMs(next)
     },
-    [stopReplay],
+    [stopReplay, clampWindow],
   )
 
-  return { pair, style, ms: effectiveMs, replaying, choose, replay, seek }
+  return { pair, style, overlayVisible, ms: effectiveMs, maxMs, replaying, choose, replay, seek }
 }
 
 type HookMotionControlsProps = {
   motion: ReturnType<typeof useHookMotion>
   show: () => void
+  hint?: string
 }
 
-export function HookMotionControls({ motion, show }: HookMotionControlsProps) {
+export function HookMotionControls({ motion, show, hint }: HookMotionControlsProps) {
   const t = useT()
   const names = t.hookMotionNames as Record<HookMotionPreset, string>
 
@@ -170,9 +210,9 @@ export function HookMotionControls({ motion, show }: HookMotionControlsProps) {
             aria-label={t.hookSeek}
             type="range"
             min={0}
-            max={HOOK_PREVIEW_MS}
+            max={motion.maxMs}
             step={10}
-            value={Math.round(motion.ms)}
+            value={Math.min(motion.maxMs, Math.round(motion.ms))}
             onChange={(event) => {
               show()
               motion.seek(Number(event.target.value))
@@ -181,7 +221,7 @@ export function HookMotionControls({ motion, show }: HookMotionControlsProps) {
           />
         </label>
       </div>
-      <p className="text-[11px] leading-relaxed text-muted-foreground">{t.hookMotionHint}</p>
+      <p className="text-[11px] leading-relaxed text-muted-foreground">{hint ?? t.hookMotionHint}</p>
     </fieldset>
   )
 }

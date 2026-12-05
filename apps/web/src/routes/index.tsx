@@ -1,4 +1,17 @@
+import { CLIP_GOALS, isClipGoal, resolveMicroPromptText, type ClipGoal } from "@clipper/shared"
 import { HookMotionControls, useHookMotion } from "@/components/hook-motion"
+import {
+  DEFAULT_HOOK_DISPLAY_MODE,
+  extractWorkspaceEngagement,
+  HOOK_DISPLAY_MODES,
+  HOOK_OVERLAY_DURATION_PRESETS,
+  normalizeHookDisplayMode,
+  normalizeHookOverlayDuration,
+  normalizeMicroPrompt,
+  type HookDisplayMode,
+  type HookOverlayDuration,
+  type MicroPromptConfig,
+} from "@/lib/engagement"
 import { useRuntime } from "@/lib/use-runtime"
 import { isDesktopBuild } from "@/lib/desktop"
 import {hasCompleteThreePanelImages, setPanelImage} from "@/lib/panel-images"
@@ -35,7 +48,7 @@ import { DEFAULT_CAPTION_STYLE, detectCaptionPreset, normalizeCaptionStyle, type
 import { CaptionStyleEditor } from "@/components/caption-style-editor"
 import { WorkspaceShell } from "@/components/chrome"
 import { PostGenerateFeedback } from "@/components/feedback"
-import { useT } from "@/lib/i18n"
+import { useLanguage, useT } from "@/lib/i18n"
 import { getCurrentUser } from "@/lib/auth"
 import { clearReviewDraft, loadReviewDraft, saveReviewDraft } from "@/lib/review-draft"
 import { DesktopToolsBanner } from "@/components/desktop-tools-banner"
@@ -154,6 +167,7 @@ function Dashboard() {
   const maxTargetDurationSec = isDemo ? 60 : 180
   const maxCustomMinutes = isDemo ? 120 : 600
   const t = useT()
+  const { language } = useLanguage()
   const { publishEnabled, isDesktop } = useRuntime()
   const client = useQueryClient()
   const navigate = useNavigate()
@@ -174,6 +188,17 @@ function Dashboard() {
   const [hookMotionPair, setHookMotionPair] = useState<HookMotionPair>(() => parseHookMotion(draft?.hookMotion))
   const hookMotionRef = useRef(hookMotionPair)
   hookMotionRef.current = hookMotionPair
+  const [hookDisplayMode, setHookDisplayMode] = useState<HookDisplayMode>(() =>
+    normalizeHookDisplayMode(draft?.hookDisplayMode, DEFAULT_HOOK_DISPLAY_MODE),
+  )
+  const [hookOverlayDuration, setHookOverlayDuration] = useState<HookOverlayDuration>(() =>
+    normalizeHookOverlayDuration(draft?.hookOverlayDuration),
+  )
+  const [microPrompt, setMicroPrompt] = useState<MicroPromptConfig | undefined>(() =>
+    normalizeMicroPrompt(draft?.microPrompt),
+  )
+  const [clipGoal, setClipGoal] = useState<ClipGoal>(() => (isClipGoal(draft?.clipGoal) ? draft.clipGoal : "reach"))
+  const clipGoalTouchedRef = useRef(Boolean(draft?.clipGoal))
   const [normalizeAudio, setNormalizeAudio] = useState(draft?.normalizeAudio ?? true)
   const st=useSplitText()
   const [primarySource,setPrimary]=useState<PrimaryMediaSource>(draft?.primarySource??{kind:'url',url:draft?.url??''})
@@ -243,7 +268,10 @@ function Dashboard() {
   const [stageView, setStageView] = useState<"layout" | "source" | "frame">("layout")
   const [showSafeZone, setShowSafeZone] = useState(false)
   const [showHookPreview, setShowHookPreview] = useState(false)
-  const hookMotion = useHookMotion(hookMotionPair, showHookPreview && hookBanner, setHookMotionPair)
+  const hookMotion = useHookMotion(hookMotionPair, showHookPreview && hookBanner, setHookMotionPair, undefined, {
+    displayMode: hookDisplayMode,
+    overlayDuration: hookOverlayDuration,
+  })
   const [hookPreviewText, setHookPreviewText] = useState("")
   const [error, setError] = useState("")
   const [knownLiveSource, setKnownLiveSource] = useState<{ url: string; id: string } | null>(
@@ -285,11 +313,11 @@ function Dashboard() {
           ? Math.min(maxCustomMinutes, Number(value.customMinutes)) * 60
           : Number(maxSourceChoice)
       if (mode === "auto" && reviewFirst) {
-        createPreview.mutate({ ...sourceSettings, splitScreen: threePanel ? null : (splitScreen.enabled && splitScreen.clips.length ? splitScreen : null), url: value.url.trim(), clipCount: isDemo ? 3 : REVIEW_MAX_SELECTABLE, targetDurationSec: value.duration, maxSourceSec: resolvedMaxSource, transcriptSource, ...(description.trim() ? { description: description.trim() } : {}) })
+        createPreview.mutate({ ...sourceSettings, splitScreen: threePanel ? null : (splitScreen.enabled && splitScreen.clips.length ? splitScreen : null), url: value.url.trim(), clipGoal, clipCount: isDemo ? 3 : REVIEW_MAX_SELECTABLE, targetDurationSec: value.duration, maxSourceSec: resolvedMaxSource, transcriptSource, ...(description.trim() ? { description: description.trim() } : {}) })
         return
       }
       const submitWorkspaceId = resolveSubmitWorkspaceId()
-      const body: JobInput = { ...sourceSettings, ...(submitWorkspaceId !== undefined ? { workspaceId: submitWorkspaceId } : {}), url: value.url.trim(), mode, reframe, freeCrop: reframe === "free_crop" ? value.freeCrop ?? DEFAULT_FREE_CROP : null, captions, hookBanner, hookMotion: hookMotionRef.current, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, sourceWatermark: sourceWatermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { ranges: value.ranges.map(({ start, end, title, reason, hookText, splitTimeline, panelImages }) => ({ start: Number(start), end: Number(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText?.trim() ? { hookText: hookText.trim() } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })) }) }
+      const body: JobInput = { ...sourceSettings, ...(submitWorkspaceId !== undefined ? { workspaceId: submitWorkspaceId } : {}), clipGoal, hookDisplayMode, hookOverlayDuration, ...(microPrompt ? { microPrompt } : {}), url: value.url.trim(), mode, reframe, freeCrop: reframe === "free_crop" ? value.freeCrop ?? DEFAULT_FREE_CROP : null, captions, hookBanner, hookMotion: hookMotionRef.current, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, sourceWatermark: sourceWatermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { ranges: value.ranges.map(({ start, end, title, reason, hookText, splitTimeline, panelImages }) => ({ start: Number(start), end: Number(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText?.trim() ? { hookText: hookText.trim() } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })) }) }
       submitJobPayload(dvrWindow ? { ...body, liveStreamId: dvrWindow.id } : body)
     },
   })
@@ -438,6 +466,13 @@ function Dashboard() {
     setHookTemplate(parseHookTemplate(job.hookTemplate))
     setHookBanner(Boolean(job.hookBanner))
     setHookMotionPair(parseHookMotion(job.hookMotion))
+    if (job.hookDisplayMode) setHookDisplayMode(normalizeHookDisplayMode(job.hookDisplayMode, DEFAULT_HOOK_DISPLAY_MODE))
+    if (job.hookOverlayDuration !== undefined) setHookOverlayDuration(normalizeHookOverlayDuration(job.hookOverlayDuration))
+    setMicroPrompt(normalizeMicroPrompt(job.microPrompt))
+    if (isClipGoal(job.clipGoal)) {
+      clipGoalTouchedRef.current = true
+      setClipGoal(job.clipGoal)
+    }
     setNormalizeAudio(job.normalizeAudio ?? true)
     setTwoSpeakers(job.aspectRatio === "9:16" && (job.twoSpeakers ?? false))
     setFacecam(job.aspectRatio === "9:16" && (job.facecam ?? false))
@@ -707,6 +742,9 @@ function Dashboard() {
       hookBanner,
       hookTemplate,
       hookMotion: hookMotionPair,
+      hookDisplayMode,
+      hookOverlayDuration,
+      ...(microPrompt ? { microPrompt } : {}),
       normalizeAudio,
       watermarks: appliedWatermarkLayers.map(({ layer }) => stripLayerId(layer)),
       sourceWatermark: normalizeSourceWatermark(sourceWatermark, { stripResolved: true }),
@@ -734,6 +772,9 @@ function Dashboard() {
     hookBanner,
     hookTemplate,
     hookMotionPair,
+    hookDisplayMode,
+    hookOverlayDuration,
+    microPrompt,
     normalizeAudio,
     appliedWatermarkLayers,
     sourceWatermark,
@@ -793,6 +834,9 @@ function Dashboard() {
     setHookBanner(next.hookBanner)
     setHookTemplate(next.hookTemplate)
     setHookMotionPair(parseHookMotion(next.hookMotion))
+    if (next.hookDisplayMode) setHookDisplayMode(normalizeHookDisplayMode(next.hookDisplayMode, DEFAULT_HOOK_DISPLAY_MODE))
+    if (next.hookOverlayDuration !== undefined) setHookOverlayDuration(normalizeHookOverlayDuration(next.hookOverlayDuration))
+    setMicroPrompt(normalizeMicroPrompt(next.microPrompt))
     setNormalizeAudio(next.normalizeAudio)
     watermarkPrefilled.current = true
     const restoredLayers = next.watermarks.map((wm) => toWatermarkLayer(wm))
@@ -848,8 +892,18 @@ function Dashboard() {
     if (from || editJobId || draft) return
     if (activeWorkspace?.preset) {
       applyPresetSettings(activeWorkspace.preset, { silent: true, source: "workspace" })
+      if (workspaceEngagement.hookDisplayMode) setHookDisplayMode(workspaceEngagement.hookDisplayMode)
+      if (workspaceEngagement.hookOverlayDuration !== undefined) {
+        setHookOverlayDuration(workspaceEngagement.hookOverlayDuration)
+      }
+      if (workspaceEngagement.microPrompt) setMicroPrompt(workspaceEngagement.microPrompt)
       return
     }
+    if (workspaceEngagement.hookDisplayMode) setHookDisplayMode(workspaceEngagement.hookDisplayMode)
+    if (workspaceEngagement.hookOverlayDuration !== undefined) {
+      setHookOverlayDuration(workspaceEngagement.hookOverlayDuration)
+    }
+    if (workspaceEngagement.microPrompt) setMicroPrompt(workspaceEngagement.microPrompt)
     const defaultTpl = workspaceTemplates.data?.find((item) => item.isDefault)
     if (defaultTpl) {
       applyWorkspaceTemplate(defaultTpl, { silent: true })
@@ -878,12 +932,45 @@ function Dashboard() {
     if (!initialPresetResolvedRef.current || appliedBaselineRef.current) return
     appliedBaselineRef.current = canonicalizeTemplateSettings(currentTemplateSettings)
   }, [currentTemplateSettings, workspacesHydrated, workspacesPending, workspaceTemplates.isPending, watermarkDefaults.isPending, outroDefaults.isPending])
+  const workspaceDefaultGoal: ClipGoal =
+    activeWorkspace?.captionContext?.defaultClipGoal ??
+    activeWorkspace?.preset?.defaultClipGoal ??
+    "reach"
+  const workspaceEngagement = useMemo(
+    () => extractWorkspaceEngagement(activeWorkspace),
+    [activeWorkspace],
+  )
+  const microPromptPreviewText = useMemo(() => {
+    if (!microPrompt?.enabled) return null
+    const ctx = activeWorkspace?.captionContext ?? activeWorkspace?.preset
+    return resolveMicroPromptText(microPrompt, language === "id" ? "id" : "en", {
+      niche: ctx?.niche,
+      channelHandle: ctx?.channelHandle,
+    })
+  }, [microPrompt, activeWorkspace, language])
+  useEffect(() => {
+    if (!workspacesHydrated || workspacesPending) return
+    if (from || editJobId || clipGoalTouchedRef.current) return
+    setClipGoal(workspaceDefaultGoal)
+  }, [workspacesHydrated, workspacesPending, workspaceDefaultGoal, from, editJobId])
   useEffect(() => {
     if (!initialPresetResolvedRef.current) return
     if (lastWorkspaceIdRef.current === activeWorkspaceId) return
     lastWorkspaceIdRef.current = activeWorkspaceId
     userSwitchedWorkspaceRef.current = true
     const target = workspacesById.get(activeWorkspaceId)
+    const targetGoal =
+      target?.captionContext?.defaultClipGoal ??
+      target?.preset?.defaultClipGoal ??
+      "reach"
+    clipGoalTouchedRef.current = false
+    setClipGoal(targetGoal)
+    const targetEngagement = extractWorkspaceEngagement(target)
+    if (targetEngagement.hookDisplayMode) setHookDisplayMode(targetEngagement.hookDisplayMode)
+    if (targetEngagement.hookOverlayDuration !== undefined) {
+      setHookOverlayDuration(targetEngagement.hookOverlayDuration)
+    }
+    setMicroPrompt(targetEngagement.microPrompt)
     if (!target?.preset) return
     const modified = appliedBaselineRef.current
       ? !areTemplateSettingsEqual(currentTemplateSettingsRef.current, appliedBaselineRef.current)
@@ -960,6 +1047,10 @@ function Dashboard() {
       freeCrop,
       captions,
       hookBanner, hookTemplate, hookMotion: hookMotionPair,
+      hookDisplayMode,
+      hookOverlayDuration,
+      ...(microPrompt ? { microPrompt } : {}),
+      clipGoal,
       normalizeAudio,
       twoSpeakers,
       facecam,
@@ -982,7 +1073,7 @@ function Dashboard() {
       selectedCueStart,
       selectedCueEnd,
     })
-  }, [hookTemplate,hookMotionPair,primarySource,splitScreen,formValues.url, formValues.customMinutes, formValues.clipCount, formValues.duration, formValues.ranges, mode, reframe, freeCrop, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, maxSourceChoice, description, captionLanguage, transcriptSource, captionStyle, sourceWatermark, customHashtagsInput, reviewFirst, previewId, reviewJobId, selectedCandidates, cueRanges, selectedCueStart, selectedCueEnd, previousLiveId, editJobId])
+  }, [hookTemplate,hookMotionPair,hookDisplayMode,hookOverlayDuration,microPrompt,clipGoal,primarySource,splitScreen,formValues.url, formValues.customMinutes, formValues.clipCount, formValues.duration, formValues.ranges, mode, reframe, freeCrop, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, maxSourceChoice, description, captionLanguage, transcriptSource, captionStyle, sourceWatermark, customHashtagsInput, reviewFirst, previewId, reviewJobId, selectedCandidates, cueRanges, selectedCueStart, selectedCueEnd, previousLiveId, editJobId])
   const hasTerminalJob = jobs.data?.some((job) => ["done", "failed", "cancelled"].includes(job.status)) ?? false
   const activeJobs = jobs.data?.filter((job) => ["queued", "running"].includes(job.status)) ?? []
   const visibleActiveJobs = activeJobs.filter((job) => matchesWorkspaceFilter(job.workspaceId, activeWorkspaceId))
@@ -991,7 +1082,7 @@ function Dashboard() {
     .slice(0, 2)
   useEffect(() => { if (hasTerminalJob) { void client.invalidateQueries({ queryKey: ["system", "llm-status"] }); void client.invalidateQueries({ queryKey: ["clips", "recent"] }) } }, [hasTerminalJob, client])
   const createPreview = useMutation({
-    mutationFn: (body: import("@/lib/api").SourceSettings & { url: string; description?: string; clipCount?: number; targetDurationSec?: number; maxSourceSec?: number | null; transcriptSource?: TranscriptSource }) => api<{ id: string }>("/previews", { method: "POST", body: JSON.stringify(body) }),
+    mutationFn: (body: import("@/lib/api").SourceSettings & { url: string; clipGoal?: ClipGoal; description?: string; clipCount?: number; targetDurationSec?: number; maxSourceSec?: number | null; transcriptSource?: TranscriptSource }) => api<{ id: string }>("/previews", { method: "POST", body: JSON.stringify(body) }),
     onSuccess: ({ id }) => {
       setPreviewExpired(false)
       setReviewJobId(null)
@@ -1075,6 +1166,10 @@ function Dashboard() {
     return {
     ...sourceSettings,
     ...(submitWorkspaceId !== undefined ? { workspaceId: submitWorkspaceId } : {}),
+    clipGoal,
+    hookDisplayMode,
+    hookOverlayDuration,
+    ...(microPrompt ? { microPrompt } : {}),
     url: formValues.url.trim(),
     mode: "manual",
     ranges,
@@ -1530,6 +1625,7 @@ function Dashboard() {
       ...sourceSettings,
       splitScreen: threePanel ? null : (splitScreen.enabled && splitScreen.clips.length ? splitScreen : null),
       url: formValues.url.trim(),
+      clipGoal,
       clipCount: isDemo ? 3 : REVIEW_MAX_SELECTABLE,
       targetDurationSec: formValues.duration,
       maxSourceSec: selectedMaxSourceSec(),
@@ -1574,6 +1670,10 @@ function Dashboard() {
       onCaptionStyleChange={setCaptionStyle}
       showSafeZone={showSafeZone && aspectRatio === "9:16"}
       showHookPreview={showHookPreview && hookBanner}
+      hookDisplayMode={hookDisplayMode}
+      hookOverlayDuration={hookOverlayDuration}
+      hookVisible={hookMotion.overlayVisible}
+      microPromptText={microPromptPreviewText}
       hookTemplate={hookTemplate}
       hookMotion={hookMotion.style}
       hookPreviewText={effectiveHookPreviewText}
@@ -1653,6 +1753,7 @@ function Dashboard() {
             key={previewId}
             splitScreen={splitScreen}
             preview={preview.data}
+            clipGoal={clipGoal}
             loading={createPreview.isPending || (!!previewId && preview.isPending) || preview.data?.status === "queued" || preview.data?.status === "running"}
             error={previewExpired ? t.previewExpired : createPreview.isError || preview.isError || preview.data?.status === "failed" ? preview.data?.error || t.previewFailed : ""}
             t={t}
@@ -2420,7 +2521,78 @@ function Dashboard() {
                             {showHookPreview ? t.hookPreviewHide : t.hookPreviewShow}
                           </Button>
                         </div>
-                        <HookMotionControls motion={hookMotion} show={() => setShowHookPreview(true)} />
+                        <div className="space-y-1.5">
+                          <span className="block text-[11px] font-medium text-foreground">{t.hookDisplayModeLabel}</span>
+                          <ToggleGroup
+                            type="single"
+                            value={hookDisplayMode}
+                            onValueChange={(value) => {
+                              if (!value) return
+                              setHookDisplayMode(value as HookDisplayMode)
+                              setShowHookPreview(true)
+                            }}
+                            aria-label={t.hookDisplayModeLabel}
+                            spacing={1}
+                            className="grid w-full grid-cols-2 rounded-lg border border-border bg-background p-0.5"
+                          >
+                            {HOOK_DISPLAY_MODES.map((modeOption) => (
+                              <ToggleGroupItem
+                                key={modeOption}
+                                value={modeOption}
+                                size="sm"
+                                className="min-h-11 rounded-md px-2 text-xs font-medium data-[state=on]:bg-secondary data-[state=on]:text-foreground sm:min-h-8"
+                              >
+                                {t.hookDisplayModes[modeOption]}
+                              </ToggleGroupItem>
+                            ))}
+                          </ToggleGroup>
+                        </div>
+                        {hookDisplayMode === "live_overlay" && (
+                          <div className="space-y-1.5">
+                            <span className="block text-[11px] font-medium text-foreground">{t.hookOverlayDurationLabel}</span>
+                            <ToggleGroup
+                              type="single"
+                              value={String(hookOverlayDuration)}
+                              onValueChange={(value) => {
+                                if (!value) return
+                                setHookOverlayDuration(value === "full_clip" ? "full_clip" : Number(value))
+                                setShowHookPreview(true)
+                              }}
+                              aria-label={t.hookOverlayDurationLabel}
+                              spacing={1}
+                              className="grid w-full grid-cols-4 rounded-lg border border-border bg-background p-0.5"
+                            >
+                              {HOOK_OVERLAY_DURATION_PRESETS.map((sec) => (
+                                <ToggleGroupItem
+                                  key={sec}
+                                  value={String(sec)}
+                                  size="sm"
+                                  className="min-h-11 rounded-md px-1 font-mono text-xs tabular-nums data-[state=on]:bg-secondary data-[state=on]:text-foreground sm:min-h-8"
+                                >
+                                  {sec}s
+                                </ToggleGroupItem>
+                              ))}
+                              <ToggleGroupItem
+                                value="full_clip"
+                                size="sm"
+                                className="min-h-11 rounded-md px-1 text-[11px] data-[state=on]:bg-secondary data-[state=on]:text-foreground sm:min-h-8"
+                              >
+                                {t.hookOverlayDurationFull}
+                              </ToggleGroupItem>
+                            </ToggleGroup>
+                          </div>
+                        )}
+                        <HookMotionControls
+                          motion={hookMotion}
+                          show={() => setShowHookPreview(true)}
+                          hint={
+                            hookDisplayMode === "live_overlay"
+                              ? hookOverlayDuration === "full_clip"
+                                ? t.hookOverlayFullHint
+                                : t.hookOverlayFadeHint.replace("{duration}", `${hookOverlayDuration}s`)
+                              : undefined
+                          }
+                        />
                         <p id="hook-preview-hint" className="text-[11px] leading-relaxed text-muted-foreground">
                           {t.hookPreviewInputHint}
                         </p>
@@ -3019,6 +3191,34 @@ function Dashboard() {
                </div>
              )}
              <FieldDescription id="custom-hashtags-hint">{parsedCustomHashtags.length > 0 ? t.customHashtagsActiveHint.replace("{count}", String(parsedCustomHashtags.length)) : t.customHashtagsHint}</FieldDescription>
+           </Field>
+           <Field>
+             <FieldLabel htmlFor="scan-clip-goal">{t.scanClipGoalLabel}</FieldLabel>
+             <Select
+               value={clipGoal}
+               onValueChange={(value) => {
+                 if (!isClipGoal(value)) return
+                 clipGoalTouchedRef.current = true
+                 setClipGoal(value)
+               }}
+             >
+               <SelectTrigger
+                 id="scan-clip-goal"
+                 data-testid="scan-clip-goal"
+                 aria-describedby="scan-clip-goal-hint"
+                 className="min-h-11 w-full rounded-md bg-background sm:min-h-10"
+               >
+                 <SelectValue />
+               </SelectTrigger>
+               <SelectContent position="popper">
+                 {CLIP_GOALS.map((goal) => (
+                   <SelectItem key={goal} value={goal}>
+                     {t.captionGoals[goal]}
+                   </SelectItem>
+                 ))}
+               </SelectContent>
+             </Select>
+             <FieldDescription id="scan-clip-goal-hint">{t.scanClipGoalHint}</FieldDescription>
            </Field>
            {mode === "auto" ? <div className="grid gap-4 sm:grid-cols-2">{!reviewFirst && <Field><FieldLabel htmlFor="clip-count">{t.clipCount}</FieldLabel><Input id="clip-count" type="number" min={1} max={10} step={1} required value={Number.isNaN(formValues.clipCount) ? "" : formValues.clipCount} onChange={(e) => form.setFieldValue("clipCount", e.target.value === "" ? Number.NaN : Number(e.target.value))} className="h-11 rounded-md tabular-nums" /></Field>}<Field className={reviewFirst ? "sm:col-span-2" : undefined}><FieldLabel htmlFor="target-duration">{t.duration}</FieldLabel><div className="relative"><Input id="target-duration" type="number" min={15} max={maxTargetDurationSec} step={1} required value={Number.isNaN(formValues.duration) ? "" : formValues.duration} onChange={(e) => form.setFieldValue("duration", e.target.value === "" ? Number.NaN : Number(e.target.value))} className="h-11 rounded-md pr-14 tabular-nums" /><span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">{t.seconds}</span></div>{isDemo && <FieldDescription>{t.demoDurationHint}</FieldDescription>}</Field><Field className="sm:col-span-2"><div className="flex flex-wrap items-center justify-between gap-2"><FieldLabel htmlFor="clip-description">{t.description}</FieldLabel><div className="flex flex-wrap items-center gap-1.5 sm:gap-2"><span className="text-xs tabular-nums text-muted-foreground">{description.length}/500</span><BriefHistoryMenu brief={description} disabled={locked} onPick={(text) => { setDescription(text.slice(0, 500)); setPreviousBrief(null); setEnhanceError("") }}/><Button type="button" variant="outline" size="sm" className="min-h-9 gap-1 rounded-md px-2 text-xs sm:min-h-7" aria-label={t.enhanceBrief} disabled={description.trim().length < 2 || enhanceBrief.isPending || locked} onClick={() => { setEnhanceError(""); setPreviousBrief(null); enhanceBrief.mutate(description.trim()) }}>{enhanceBrief.isPending ? <LoaderCircle aria-hidden="true" className="size-3 animate-spin motion-reduce:animate-none" /> : <Sparkles aria-hidden="true" className="size-3" />}{enhanceBrief.isPending ? t.enhancingBrief : t.enhanceBrief}</Button></div></div><textarea id="clip-description" maxLength={500} rows={3} value={description} onChange={(e) => { setDescription(e.target.value); setPreviousBrief(null); setEnhanceError("") }} readOnly={enhanceBrief.isPending} placeholder={t.descriptionHint} className="w-full resize-y rounded-md border border-input bg-background px-3 py-2.5 text-sm outline-none transition read-only:opacity-70 focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50" />{previousBrief !== null && <div className="mt-1 flex justify-end"><Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground" onClick={() => { setDescription(previousBrief); setPreviousBrief(null) }}>{t.undoEnhance}</Button></div>}{enhanceError && <FieldDescription role="alert" className="text-destructive">{enhanceError}</FieldDescription>}</Field></div> : <Field><FieldLabel htmlFor="target-duration-manual">{t.duration}</FieldLabel><div className="relative"><Input id="target-duration-manual" type="number" min={15} max={maxTargetDurationSec} step={1} required value={Number.isNaN(formValues.duration) ? "" : formValues.duration} onChange={(e) => form.setFieldValue("duration", e.target.value === "" ? Number.NaN : Number(e.target.value))} className="h-11 rounded-md pr-14 tabular-nums" /><span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">{t.seconds}</span></div>{isDemo && <FieldDescription>{t.demoDurationHint}</FieldDescription>}</Field>}
       </div></div>

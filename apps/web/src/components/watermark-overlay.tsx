@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react"
 import { LoaderCircle } from "lucide-react"
 import { HookThumbnailOverlay } from "@/components/hook-thumbnail-overlay"
+import type { HookDisplayMode, HookOverlayDuration } from "@/lib/engagement"
 import type { HookTextMotion } from "@/lib/hook-motion"
 import { SourceWatermarkOverlay } from "@/components/source-watermark-overlay"
 import { SubtitleOverlay } from "@/components/subtitle-overlay"
@@ -47,6 +48,10 @@ type Props = {
   showSafeZone?: boolean
   hookMotion?: HookTextMotion
   showHookPreview?: boolean
+  hookDisplayMode?: HookDisplayMode
+  hookOverlayDuration?: HookOverlayDuration
+  hookVisible?: boolean
+  microPromptText?: string | null
   hookTemplate?: import("@/lib/hook-template").HookTemplate
   hookPreviewText?: string
   sourceWatermark?: SourceWatermarkConfig | null
@@ -77,6 +82,10 @@ export function WatermarkOverlay({
   showSafeZone = false,
   hookMotion,
   showHookPreview = false,
+  hookDisplayMode = "intro_card",
+  hookOverlayDuration,
+  hookVisible = true,
+  microPromptText = null,
   hookTemplate,
   hookPreviewText = "",
   sourceWatermark = null,
@@ -248,11 +257,16 @@ export function WatermarkOverlay({
         {showHookPreview && (
           <HookThumbnailOverlay
             aspectRatio={aspectRatio}
-            template={hookTemplate} text={hookPreviewText}
+            template={hookTemplate}
+            text={hookPreviewText}
             frameWidthPx={frameWidthPx}
             frameHeightPx={frameHeightPx}
             hasFrame={Boolean(frame) || overCrop}
             motion={hookMotion}
+            displayMode={hookDisplayMode}
+            overlayDuration={hookOverlayDuration}
+            visible={hookVisible}
+            microPromptText={microPromptText}
           />
         )}
         </div>
@@ -285,7 +299,7 @@ export function WatermarkOverlay({
             <span className="sr-only">{t.frameRendering}</span>
           </div>
         )}
-        {!showHookPreview && layers.map((item, index) => {
+        {!(showHookPreview && hookDisplayMode === "intro_card") && layers.map((item, index) => {
           const { layer, watermark } = item
           const { width, height } = getLayerSize(watermark, layer.scale)
           const leftFrac = layer.x - width / 2
@@ -354,7 +368,7 @@ export function WatermarkOverlay({
             </button>
           )
         })}
-        {!showHookPreview && showSourceWatermark && sourceWatermark && onSourceWatermarkChange && frameWidthPx > 0 && frameHeightPx > 0 && (
+        {!(showHookPreview && hookDisplayMode === "intro_card") && showSourceWatermark && sourceWatermark && onSourceWatermarkChange && frameWidthPx > 0 && frameHeightPx > 0 && (
           <SourceWatermarkOverlay
             config={sourceWatermark}
             text={sourceWatermarkText}
@@ -365,7 +379,7 @@ export function WatermarkOverlay({
             onChange={onSourceWatermarkChange}
           />
         )}
-        {!showHookPreview && showSubtitle && captionStyle && onCaptionStyleChange && frameHeightPx > 0 && (
+        {!(showHookPreview && hookDisplayMode === "intro_card") && showSubtitle && captionStyle && onCaptionStyleChange && frameHeightPx > 0 && (
           <SubtitleOverlay
             style={captionStyle}
             twoSpeakers={twoSpeakers}

@@ -51,6 +51,7 @@ import {
   isScheduledPublication,
   isUploadingPublication,
   linkedRemoteClipId,
+  resolveClipWorkspaceId,
   saveClipRemoteLink,
   uploadClipCover,
   type ApiError,
@@ -63,10 +64,12 @@ import {
   type TikTokCreatorInfo,
 } from "@/lib/api"
 import { cachedPublishApiBase, isDesktopBuild, publishSetupMessage } from "@/lib/desktop"
+import { extractWorkspaceEngagement, isYoutubeCategoryId, YOUTUBE_CATEGORIES } from "@/lib/engagement"
 import { formatScheduledDateTime, relativeAge, toDatetimeLocalValue } from "@/lib/format"
 import { formatCompactCount, formatExactCount, summarizeClipViews } from "@/lib/format-views"
 import { useLanguage, useT } from "@/lib/i18n"
 import { cn } from "@/lib/utils"
+import { useWorkspaces } from "@/lib/workspaces"
 
 export type Privacy = "public" | "unlisted" | "private"
 export type { PublicationStatus }
@@ -117,6 +120,7 @@ const INSTAGRAM_CAPTION_MAX = 2200
 const INSTAGRAM_HASHTAG_MAX = 30
 const SCHEDULE_MAX_DAYS = 90
 const PRIVACY: Privacy[] = ["public", "unlisted", "private"]
+const DEFAULT_YOUTUBE_CATEGORY_VALUE = "__default__"
 const PLATFORM_ORDER: readonly SocialPlatform[] = ["youtube", "tiktok", "instagram"]
 const TIKTOK_PRIVACY = ["PUBLIC_TO_EVERYONE", "MUTUAL_FOLLOW_FRIENDS", "FOLLOWER_OF_CREATOR", "SELF_ONLY"]
 
@@ -253,8 +257,16 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
   const [activePlatformTab, setActivePlatformTab] = useState<SocialPlatform>("youtube")
 
   // Platform settings
+  const { activeWorkspace, workspacesById } = useWorkspaces()
+  const clipWorkspaceId = resolveClipWorkspaceId(clip)
+  const clipWorkspace = (clipWorkspaceId ? workspacesById.get(clipWorkspaceId) : undefined) ?? activeWorkspace
+  const workspaceYoutubeCategoryId = extractWorkspaceEngagement(clipWorkspace).youtubeCategoryId
   const [privacy, setPrivacy] = useState<Privacy>("public")
   const [madeForKids, setMadeForKids] = useState(false)
+  const [youtubeCategoryOverride, setYoutubeCategoryOverride] = useState<string>("")
+  const effectiveYoutubeCategoryId = isYoutubeCategoryId(youtubeCategoryOverride)
+    ? youtubeCategoryOverride
+    : workspaceYoutubeCategoryId
   const [mode, setMode] = useState<"direct" | "inbox">("direct")
   const [privacyLevel, setPrivacyLevel] = useState("")
   const [allowComment, setAllowComment] = useState(false)
@@ -397,6 +409,7 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
       const payload = {
         ...(scheduledIso ? { scheduledAt: scheduledIso } : {}),
         ...(includeCover ? { coverTimestampMs } : {}),
+        ...(hasYoutube && effectiveYoutubeCategoryId ? { youtubeCategoryId: effectiveYoutubeCategoryId } : {}),
         targets: selectedIds.map((accountId) => {
           const account = available.find((item) => item.id === accountId)!
           if (account.platform === "instagram") {
@@ -409,6 +422,7 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
               caption: composedCopy.youtube,
               privacy,
               madeForKids,
+              ...(effectiveYoutubeCategoryId ? { youtubeCategoryId: effectiveYoutubeCategoryId } : {}),
             }
           }
           return mode === "inbox"
@@ -1183,6 +1197,50 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
                   </div>
                   <FieldDescription id="publish-kids-hint" className="text-xs">
                     {t.publishMadeForKidsHint}
+                  </FieldDescription>
+                </Field>
+                <Field className="relative sm:col-span-2">
+                  <FieldLabel htmlFor="publish-youtube-category">{t.youtubeCategoryLabel}</FieldLabel>
+                  <Select
+                    value={youtubeCategoryOverride || DEFAULT_YOUTUBE_CATEGORY_VALUE}
+                    onValueChange={(value) =>
+                      setYoutubeCategoryOverride(
+                        value === DEFAULT_YOUTUBE_CATEGORY_VALUE
+                          ? ""
+                          : isYoutubeCategoryId(value)
+                            ? value
+                            : "",
+                      )
+                    }
+                  >
+                    <SelectTrigger
+                      id="publish-youtube-category"
+                      data-testid="publish-youtube-category"
+                      className="min-h-11 w-full bg-background sm:min-h-10"
+                      aria-describedby="publish-youtube-category-hint"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent position="popper">
+                      <SelectItem value={DEFAULT_YOUTUBE_CATEGORY_VALUE}>
+                        {workspaceYoutubeCategoryId
+                          ? t.youtubeCategoryPublishDefault.replace(
+                              "{category}",
+                              t.youtubeCategories[
+                                YOUTUBE_CATEGORIES.find((item) => item.id === workspaceYoutubeCategoryId)?.key ?? "peopleBlogs"
+                              ],
+                            )
+                          : t.youtubeCategoryWorkspaceDefault}
+                      </SelectItem>
+                      {YOUTUBE_CATEGORIES.map((category) => (
+                        <SelectItem key={category.id} value={category.id}>
+                          {t.youtubeCategories[category.key]}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <FieldDescription id="publish-youtube-category-hint" className="text-xs">
+                    {t.youtubeCategoryHint}
                   </FieldDescription>
                 </Field>
               </div>

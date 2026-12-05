@@ -1,3 +1,12 @@
+import { isClipGoal, type ClipGoal } from "@clipper/shared"
+import {
+  isHookDisplayMode,
+  normalizeHookOverlayDuration,
+  normalizeMicroPrompt,
+  type HookDisplayMode,
+  type HookOverlayDuration,
+  type MicroPromptConfig,
+} from "./engagement.ts"
 import { normalizeFreeCrop, type FreeCrop } from "./free-crop.ts"
 import type { AspectRatio, CaptionLanguage, MaxSourceSec, Reframe, TranscriptSource } from "@/lib/api"
 import type { CaptionStyle } from "@/lib/caption-style"
@@ -14,6 +23,10 @@ export type ReviewDraft = import("./api").SourceSettings & {
   captions: boolean
   hookBanner?: boolean
   hookMotion?: import("./hook-motion").HookMotionPair
+  hookDisplayMode?: HookDisplayMode
+  hookOverlayDuration?: HookOverlayDuration
+  microPrompt?: MicroPromptConfig
+  clipGoal?: ClipGoal
   normalizeAudio?: boolean
   twoSpeakers?: boolean
   facecam?: boolean
@@ -58,6 +71,10 @@ export function loadReviewDraft(): ReviewDraft | null {
       ...(d.hookTemplate ? {hookTemplate:parseHookTemplate(d.hookTemplate)} : {}),
       ...(typeof d.hookBanner === "boolean" ? { hookBanner: d.hookBanner } : {}),
       hookMotion: parseHookMotion(d.hookMotion),
+      ...(isHookDisplayMode(d.hookDisplayMode) ? { hookDisplayMode: d.hookDisplayMode } : {}),
+      ...(d.hookOverlayDuration !== undefined ? { hookOverlayDuration: normalizeHookOverlayDuration(d.hookOverlayDuration) } : {}),
+      ...(normalizeMicroPrompt(d.microPrompt) ? { microPrompt: normalizeMicroPrompt(d.microPrompt) } : {}),
+      ...(isClipGoal(d.clipGoal) ? { clipGoal: d.clipGoal } : {}),
       ...(typeof d.normalizeAudio === "boolean" ? { normalizeAudio: d.normalizeAudio } : {}),
       twoSpeakers: typeof d.twoSpeakers === "boolean" ? d.twoSpeakers : false,
       facecam: typeof d.facecam === "boolean" ? d.facecam : false,

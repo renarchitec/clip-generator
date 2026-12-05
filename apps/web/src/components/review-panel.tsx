@@ -1,3 +1,4 @@
+import type { ClipGoal, HookVariant } from "@clipper/shared"
 import { api, mediaFileUrl } from "@/lib/api"
 import { useSplitText } from "./media-source-picker"
 import { PanelImageInput } from "./panel-image-input"
@@ -54,11 +55,18 @@ import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import {
   ResponsiveDialog,
   ResponsiveDialogContent,
   ResponsiveDialogTitle,
 } from "@/components/ui/responsive-dialog"
+import {
+  CANDIDATE_SORT_OPTIONS,
+  primarySubScoreForGoal,
+  sortReviewCandidates,
+  type CandidateSortOption,
+} from "@/lib/engagement"
 import { momentKey, type MomentState, type ReviewMomentRange } from "@/lib/review-moments"
 import type { JobPreview } from "@/lib/api"
 import type { useT } from "@/lib/i18n"
@@ -75,6 +83,9 @@ function ClipHookField({
   label,
   placeholder,
   value,
+  variants,
+  variantsLabel,
+  archetypeLabels,
   onChange,
   onFocus,
 }: {
@@ -82,30 +93,82 @@ function ClipHookField({
   label: string
   placeholder: string
   value: string
+  variants?: HookVariant[]
+  variantsLabel?: string
+  archetypeLabels?: Record<HookVariant["archetype"], string>
   onChange: (value: string) => void
   onFocus: () => void
 }) {
+  const validVariants = (variants ?? []).filter((variant) => variant?.text?.trim()).slice(0, 3)
+
   return (
-    <div className="border-t border-border/60 px-2.5 py-2">
-      <div className="mb-1 flex items-center justify-between gap-2">
-        <label htmlFor={id} className="text-[11px] font-medium text-foreground">
-          {label}
-        </label>
-        <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
-          {Array.from(value).length}/80
-        </span>
+    <div className="space-y-2 border-t border-border/60 px-2.5 py-2">
+      <div>
+        <div className="mb-1 flex items-center justify-between gap-2">
+          <label htmlFor={id} className="text-[11px] font-medium text-foreground">
+            {label}
+          </label>
+          <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+            {Array.from(value).length}/80
+          </span>
+        </div>
+        <Input
+          id={id}
+          type="text"
+          maxLength={80}
+          value={value}
+          placeholder={placeholder}
+          data-testid={id}
+          onFocus={onFocus}
+          onChange={(event) => onChange(clipHookValue(event.target.value))}
+          className="h-9 min-h-11 rounded-md bg-background text-xs sm:min-h-9"
+        />
       </div>
-      <Input
-        id={id}
-        type="text"
-        maxLength={80}
-        value={value}
-        placeholder={placeholder}
-        data-testid={id}
-        onFocus={onFocus}
-        onChange={(event) => onChange(clipHookValue(event.target.value))}
-        className="h-9 min-h-10 rounded-md bg-background text-xs sm:min-h-9"
-      />
+      {validVariants.length > 0 && (
+        <div className="space-y-1.5" role="group" aria-label={variantsLabel}>
+          {variantsLabel && (
+            <span className="block text-[10px] font-medium text-muted-foreground">
+              {variantsLabel}
+            </span>
+          )}
+          <div className="flex flex-wrap gap-1.5">
+            {validVariants.map((variant, variantIdx) => {
+              const clipped = clipHookValue(variant.text.trim())
+              const active = value.trim() === clipped
+              const archetypeLabel = archetypeLabels?.[variant.archetype] ?? variant.archetype
+              return (
+                <button
+                  key={`${variant.archetype}-${variantIdx}`}
+                  type="button"
+                  data-testid={`${id}-variant-${variantIdx}`}
+                  aria-pressed={active}
+                  onClick={() => {
+                    onFocus()
+                    onChange(clipped)
+                  }}
+                  title={clipped}
+                  className={`inline-flex min-h-11 max-w-full cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-left text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8 sm:py-1 ${
+                    active
+                      ? "border-primary bg-primary text-primary-foreground"
+                      : "border-border bg-secondary/40 text-foreground hover:border-foreground/40 hover:bg-secondary/70"
+                  }`}
+                >
+                  <span
+                    className={`shrink-0 rounded px-1 py-0.5 text-[10px] font-medium ${
+                      active
+                        ? "bg-primary-foreground/15 text-primary-foreground"
+                        : "bg-background text-muted-foreground"
+                    }`}
+                  >
+                    {archetypeLabel}
+                  </span>
+                  <span className="min-w-0 truncate">{clipped}</span>
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      )}
     </div>
   )
 }
@@ -143,6 +206,7 @@ type ReviewPanelProps = {
   onUpsertClip?: (clip: SplitScreenClipSource) => void
   onRemoveClip?: (clipId: string) => void
   preview?: JobPreview
+  clipGoal?: ClipGoal
   loading: boolean
   error: string
   t: ReturnType<typeof useT>
@@ -186,6 +250,7 @@ export function ReviewPanel({
   onRemoveClip,
   splitScreen,
   preview,
+  clipGoal,
   loading,
   error,
   t,
@@ -225,6 +290,7 @@ export function ReviewPanel({
   const [edits, setEdits] = useState<Record<number, SplitScreenSegment[]>>({})
   const [hookEdits, setHookEdits] = useState<Record<number, string>>({})
   const [activeHook, setActiveHook] = useState<string | null>(null)
+  const [candidateSort, setCandidateSort] = useState<CandidateSortOption>("best_for_goal")
   const [cueEdits, setCueEdits] = useState<Record<string, SplitScreenSegment[]>>({})
   const [candidatePanels, setCandidatePanels] = useState<Record<number, ThreePanelImages>>({})
   const [cuePanels, setCuePanels] = useState<Record<string, ThreePanelImages>>({})
@@ -235,6 +301,8 @@ export function ReviewPanel({
   const queryClient = useQueryClient()
   const candidates = preview?.candidates ?? []
   const cues = preview?.cues ?? []
+  const activeGoal: ClipGoal = clipGoal ?? preview?.clipGoal ?? "reach"
+  const orderedCandidates = sortReviewCandidates(candidates, candidateSort, activeGoal)
   const st = useSplitText()
   const lock = useRef(false)
   const panelLocks = useRef<Set<string>>(new Set())
@@ -1186,16 +1254,43 @@ export function ReviewPanel({
               </div>
             )}
             <div>
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <p className="text-xs font-medium text-muted-foreground">
-                  {t.candidateMoments}
-                </p>
-                <Badge variant="secondary" className="h-5 rounded-full px-1.5 font-mono text-[10px] font-normal tabular-nums">
-                  {candidates.length}
-                </Badge>
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <p className="text-xs font-medium text-muted-foreground">
+                    {t.candidateMoments}
+                  </p>
+                  <Badge variant="secondary" className="h-5 rounded-full px-1.5 font-mono text-[10px] font-normal tabular-nums">
+                    {candidates.length}
+                  </Badge>
+                </div>
+                {candidates.length > 1 && (
+                  <Select
+                    value={candidateSort}
+                    onValueChange={(value) => {
+                      if ((CANDIDATE_SORT_OPTIONS as readonly string[]).includes(value)) {
+                        setCandidateSort(value as CandidateSortOption)
+                      }
+                    }}
+                  >
+                    <SelectTrigger
+                      aria-label={t.candidateSortLabel}
+                      data-testid="review-candidate-sort"
+                      className="min-h-11 w-auto min-w-[140px] max-w-full bg-background text-xs sm:h-8 sm:min-h-8"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent position="popper">
+                      {CANDIDATE_SORT_OPTIONS.map((option) => (
+                        <SelectItem key={option} value={option}>
+                          {t.candidateSortOptions[option]}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
               </div>
               <div className="space-y-2">
-                {candidates.map((candidate, index) => {
+                {orderedCandidates.map(({ candidate, originalIndex: index }) => {
                   const checked = selectedCandidates.includes(index)
                   const disabled = !checked && selectedCount >= maxSelectable
                   const duration = Math.max(0.1, candidate.end - candidate.start)
@@ -1203,16 +1298,25 @@ export function ReviewPanel({
                     typeof candidate.viralScore === "number" && Number.isFinite(candidate.viralScore)
                       ? Math.max(0, Math.min(100, Math.round(candidate.viralScore)))
                       : null
-                  const scoreTone =
-                    score === null
-                      ? ""
-                      : score >= 80
-                        ? "border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
-                        : score >= 60
-                          ? "border-amber-500/30 bg-amber-500/12 text-amber-700 dark:text-amber-300"
-                          : "border-zinc-500/30 bg-zinc-500/12 text-zinc-700 dark:text-zinc-300"
+                  const subScore = primarySubScoreForGoal(candidate, activeGoal)
+                  const scoreToneFor = (value: number) =>
+                    value >= 80
+                      ? "border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                      : value >= 60
+                        ? "border-amber-500/30 bg-amber-500/12 text-amber-700 dark:text-amber-300"
+                        : "border-zinc-500/30 bg-zinc-500/12 text-zinc-700 dark:text-zinc-300"
+                  const scoreTone = score === null ? "" : scoreToneFor(score)
                   const scoreTooltip =
                     score !== null ? t.viralScoreTooltip.replace("{score}", String(score)) : undefined
+                  const subScoreLabel = subScore ? t.goalScoreLabels[subScore.goal] : null
+                  const subScoreTooltip =
+                    subScore && subScoreLabel
+                      ? t.goalScoreTooltip
+                          .replace("{label}", subScoreLabel)
+                          .replace("{score}", String(subScore.score))
+                      : undefined
+                  const selectionReason = candidate.selectionReason?.trim() || ""
+                  const showLegacyReason = Boolean(candidate.reason?.trim() && candidate.reason.trim() !== selectionReason)
                   const prompt = isTwoPanel ? discussionPrompt(candidate, cues) : null
                   const image = isTwoPanel ? attached(candidate) : undefined
                   const segments = isTwoPanel ? timeline(candidate, index) : []
@@ -1260,7 +1364,18 @@ export function ReviewPanel({
                             <span className="line-clamp-2 min-w-0 break-words text-sm font-medium">
                               {candidate.title}
                             </span>
-                            <span className="inline-flex shrink-0 items-center gap-1.5">
+                            <span className="inline-flex shrink-0 flex-wrap items-center gap-1.5">
+                              {subScore && subScoreLabel && (
+                                <span
+                                  data-testid={`candidate-subscore-${index}`}
+                                  title={subScoreTooltip}
+                                  aria-label={subScoreTooltip}
+                                  className={`inline-flex h-5 items-center gap-1 rounded-full border px-1.5 font-mono text-[10px] font-semibold tabular-nums ${scoreToneFor(subScore.score)}`}
+                                >
+                                  <span>{subScoreLabel}</span>
+                                  <span>{subScore.score}</span>
+                                </span>
+                              )}
                               {score !== null && (
                                 <span
                                   title={scoreTooltip}
@@ -1276,9 +1391,20 @@ export function ReviewPanel({
                               </span>
                             </span>
                           </span>
-                          <span className="mt-1 block break-words text-xs leading-relaxed text-muted-foreground">
-                            {candidate.reason}
-                          </span>
+                          {selectionReason && (
+                            <span
+                              data-testid={`candidate-selection-reason-${index}`}
+                              title={selectionReason}
+                              className="mt-1 line-clamp-1 block text-xs font-medium text-foreground/85"
+                            >
+                              {selectionReason}
+                            </span>
+                          )}
+                          {showLegacyReason && (
+                            <span className="mt-1 block break-words text-xs leading-relaxed text-muted-foreground">
+                              {candidate.reason}
+                            </span>
+                          )}
                         </span>
                       </label>
                       <ClipHookField
@@ -1286,6 +1412,9 @@ export function ReviewPanel({
                         label={t.clipHookLabel}
                         placeholder={t.clipHookPlaceholder}
                         value={hookEdits[index] ?? candidate.hookText ?? ""}
+                        variants={candidate.hookVariants}
+                        variantsLabel={t.hookVariantsLabel}
+                        archetypeLabels={t.hookVariantArchetypes}
                         onFocus={() => setActiveHook(hookEdits[index] ?? candidate.hookText ?? "")}
                         onChange={(value) => {
                           setHookEdits((current) => ({ ...current, [index]: value }))

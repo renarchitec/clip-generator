@@ -1,5 +1,11 @@
 import { useMemo } from "react"
 import type { AspectRatio } from "@/lib/api"
+import {
+  DEFAULT_HOOK_OVERLAY_DURATION,
+  LEGACY_HOOK_DISPLAY_MODE,
+  type HookDisplayMode,
+  type HookOverlayDuration,
+} from "@/lib/engagement"
 import { useT } from "@/lib/i18n"
 import type { HookTextMotion } from "@/lib/hook-motion"
 
@@ -13,6 +19,14 @@ type Props = {
   hasFrame?: boolean
   /** Entrance/exit motion for the headline block only; the frame and scrim stay still. */
   motion?: HookTextMotion
+  /** Display mode: live_overlay renders in the upper-third safe zone (15-28% from top) over live video; intro_card is the legacy 0.9s full-frame intro. */
+  displayMode?: HookDisplayMode
+  /** Duration for live_overlay badge label (seconds or "full_clip"). */
+  overlayDuration?: HookOverlayDuration
+  /** False once live_overlay passes its fade-out window during preview playback. */
+  visible?: boolean
+  /** Optional resolved micro-prompt badge text previewed above the collapsed 14% bottom safe zone. */
+  microPromptText?: string | null
 }
 
 type AspectSpec = {
@@ -53,6 +67,9 @@ const SCRIM_BACKGROUNDS = [
   "linear-gradient(to bottom, rgba(5, 8, 17, 0) 72%, rgba(5, 8, 17, 0.28) 100%)",
   "radial-gradient(ellipse at center, transparent 58%, rgba(5, 8, 17, 0.22) 100%)",
 ].join(", ")
+
+const LIVE_OVERLAY_SCRIM =
+  "linear-gradient(to bottom, rgba(5, 8, 17, 0.44) 0%, rgba(5, 8, 17, 0.24) 24%, rgba(5, 8, 17, 0) 40%)"
 
 const HEADLINE_FONT_FAMILY = '"Montserrat", "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif'
 
@@ -187,13 +204,32 @@ function layoutHookHeadline(rawText: string, spec: AspectSpec): { lines: string[
   return { lines, fontSizeRef: size }
 }
 
-export function HookThumbnailOverlay({ template="editorial", aspectRatio, text, frameWidthPx, frameHeightPx, hasFrame = true, motion }: Props) {
+export function HookThumbnailOverlay({
+  template = "editorial",
+  aspectRatio,
+  text,
+  frameWidthPx,
+  frameHeightPx,
+  hasFrame = true,
+  motion,
+  displayMode = LEGACY_HOOK_DISPLAY_MODE,
+  overlayDuration = DEFAULT_HOOK_OVERLAY_DURATION,
+  visible = true,
+  microPromptText,
+}: Props) {
   const t = useT()
+  const isLiveOverlay = displayMode === "live_overlay"
   const spec = useMemo(() => {
     const base = ASPECT_SPECS[aspectRatio]
-    const [width,size] = { editorial:[1,1], bold_box:[.90,1.12], paper_cut:[.84,.88], neon_pulse:[.88,1.22], breaking:[.86,1.02], comic_pop:[.94,1.18], gold_luxe:[.86,.92], tape_slam:[.90,1.04], signal_glitch:[.88,1.14] }[template]
-    return {...base, maxTextWidthPct:base.maxTextWidthPct*width, startFontRef:Math.round(base.startFontRef*size), minFontRef:48}
-  }, [aspectRatio,template])
+    const [width, size] = { editorial: [1, 1], bold_box: [.90, 1.12], paper_cut: [.84, .88], neon_pulse: [.88, 1.22], breaking: [.86, 1.02], comic_pop: [.94, 1.18], gold_luxe: [.86, .92], tape_slam: [.90, 1.04], signal_glitch: [.88, 1.14] }[template]
+    const modeScale = isLiveOverlay ? 0.78 : 1
+    return {
+      ...base,
+      maxTextWidthPct: base.maxTextWidthPct * width,
+      startFontRef: Math.round(base.startFontRef * size * modeScale),
+      minFontRef: Math.round(48 * modeScale),
+    }
+  }, [aspectRatio, template, isLiveOverlay])
 
   const { lines, fontSizeRef } = useMemo(() => layoutHookHeadline(text, spec), [text, spec])
 
@@ -201,7 +237,7 @@ export function HookThumbnailOverlay({ template="editorial", aspectRatio, text, 
   const effectiveHeight = frameHeightPx > 0 ? frameHeightPx : spec.refH * 0.25
   const scale = effectiveWidth / spec.refW
 
-  const fontSizePx = Math.max(10, Math.round(fontSizeRef * scale * 10) / 10)
+  const fontSizePx = Math.max(9, Math.round(fontSizeRef * scale * 10) / 10)
   const strokeRef = Math.max(2, Math.round(fontSizeRef * 0.05))
   // With `paintOrder: "stroke fill"`, CSS centers the stroke on the glyph edge (half outside), so 2× matches Pillow's outer stroke width.
   const strokePx = Math.max(1, Math.round(strokeRef * 2 * scale * 10) / 10)
@@ -228,39 +264,52 @@ export function HookThumbnailOverlay({ template="editorial", aspectRatio, text, 
     }
   }, [lines])
 
+  const badgeLabel = isLiveOverlay
+    ? overlayDuration === "full_clip"
+      ? t.hookOverlayPreviewBadgeFull
+      : t.hookOverlayPreviewBadge.replace("{duration}", `${overlayDuration}s`)
+    : t.hookPreviewBadge
+  const effectiveOpacity = !visible ? 0 : (motion?.opacity ?? 1)
+  const trimmedMicroPrompt = microPromptText?.trim() || ""
+
   return (
     <div
       data-hook-style={template}
+      data-hook-display-mode={displayMode}
       data-testid="hook-thumbnail-overlay"
       aria-hidden="true"
-      className={`pointer-events-none absolute inset-0 z-[12] select-none overflow-hidden ${hasFrame ? "" : "bg-zinc-950/60"}`}
+      className={`pointer-events-none absolute inset-0 z-[12] select-none overflow-hidden ${!isLiveOverlay && !hasFrame ? "bg-zinc-950/60" : ""}`}
     >
-      {/* Center-balanced cinematic scrim + subtle top, bottom & radial vignette matching rust/crates/dartclip-core/src/hook_thumbnail.rs */}
+      {/* Scrim: subtle upper-third gradient for live_overlay; full cinematic scrim for intro_card */}
       <div
         className="absolute inset-0"
-        style={{ backgroundImage: SCRIM_BACKGROUNDS }}
+        style={{
+          backgroundImage: isLiveOverlay ? LIVE_OVERLAY_SCRIM : SCRIM_BACKGROUNDS,
+          ...(isLiveOverlay ? { opacity: effectiveOpacity } : {}),
+        }}
       />
 
       {/* Top-right indicator pill */}
       <span className="absolute right-1.5 top-1.5 rounded-sm border border-amber-400/40 bg-black/65 px-1.5 py-0.5 font-mono text-[9px] font-semibold tracking-wider text-amber-200 backdrop-blur-[2px]">
-        {t.hookPreviewBadge}
+        {badgeLabel}
       </span>
 
-      {/* Editorial headline + glowing gold accent pill centered vertically & horizontally */}
-      {lines.length > 0 && (
+      {/* Headline positioned in upper-third safe zone (~15-28% from top) for live_overlay, centered for intro_card */}
+      {lines.length > 0 && visible && (
         <div
+          data-testid="hook-headline-block"
           className="absolute inset-x-0 flex flex-col items-center text-center"
           style={{
-          top: "50%",
-          transform: "translateY(-50%)",
-          // Rule and headline move together; individual properties stack on the centering transform.
-          ...(motion && {
-            opacity: motion.opacity,
-            scale: String(motion.scale),
-            translate: `${Math.round(motion.offsetX * effectiveWidth * 10) / 10}px 0`,
-            willChange: "opacity, scale, translate",
-          }),
-        }}
+            top: isLiveOverlay ? "21.5%" : "50%",
+            transform: "translateY(-50%)",
+            // Rule and headline move together; individual properties stack on the vertical anchor transform.
+            ...(motion && {
+              opacity: motion.opacity,
+              scale: String(motion.scale),
+              translate: `${Math.round(motion.offsetX * effectiveWidth * 10) / 10}px 0`,
+              willChange: "opacity, scale, translate",
+            }),
+          }}
         >
           <div
             className="hook-rule rounded-full bg-[#FACC15]"
@@ -275,7 +324,7 @@ export function HookThumbnailOverlay({ template="editorial", aspectRatio, text, 
             className="hook-headline flex flex-col items-center"
             style={{
               maxWidth: `${spec.maxTextWidthPct}%`,
-              fontFamily: { editorial:HEADLINE_FONT_FAMILY,bold_box:"Anton",paper_cut:"Plus Jakarta Sans",neon_pulse:"Bebas Neue",breaking:"Oswald",comic_pop:"Bangers",gold_luxe:"Montserrat",tape_slam:"Anton",signal_glitch:"Bebas Neue" }[template],
+              fontFamily: { editorial: HEADLINE_FONT_FAMILY, bold_box: "Anton", paper_cut: "Plus Jakarta Sans", neon_pulse: "Bebas Neue", breaking: "Oswald", comic_pop: "Bangers", gold_luxe: "Montserrat", tape_slam: "Anton", signal_glitch: "Bebas Neue" }[template],
               fontWeight: 800,
               fontSize: fontSizePx,
               lineHeight: 1.13,
@@ -283,7 +332,7 @@ export function HookThumbnailOverlay({ template="editorial", aspectRatio, text, 
               letterSpacing: "-0.01em",
             }}
           >
-            {singleLineSplit && template==="editorial" ? (
+            {singleLineSplit && template === "editorial" ? (
               <span className="block whitespace-nowrap">
                 <span style={{ color: "#FFFFFF", ...textStyle }}>{singleLineSplit.first}</span>
                 <span> </span>
@@ -307,6 +356,22 @@ export function HookThumbnailOverlay({ template="editorial", aspectRatio, text, 
               })
             )}
           </div>
+        </div>
+      )}
+
+      {/* Optional micro-prompt pill kept cleanly above the collapsed 14% bottom TikTok safe zone */}
+      {trimmedMicroPrompt && (
+        <div
+          data-testid="micro-prompt-preview"
+          className="absolute inset-x-0 flex justify-center px-3"
+          style={{ bottom: "15.5%" }}
+        >
+          <span
+            className="max-w-[84%] truncate rounded-full border border-white/20 bg-black/75 px-2.5 py-1 text-center font-medium text-white shadow-sm"
+            style={{ fontSize: Math.max(9, Math.round(effectiveWidth * 0.036)) }}
+          >
+            {trimmedMicroPrompt}
+          </span>
         </div>
       )}
     </div>
