@@ -1051,6 +1051,7 @@ export interface ClipActiveRenderSummary {
   renderId: string;
   clipId: string;
   jobId: string;
+  workspaceId?: string | null;
   title: string;
   mode: ClipEditorRenderMode;
   status: 'rendering';

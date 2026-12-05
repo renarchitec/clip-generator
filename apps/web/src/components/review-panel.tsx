@@ -1531,7 +1531,7 @@ export function ReviewPanel({
                                   title: candidate.title,
                                 })
                               }
-                              className="h-7 gap-1 px-2 text-xs"
+                              className="min-h-11 gap-1 px-2 text-xs sm:h-7"
                             >
                               <Scissors aria-hidden="true" className="size-3" />
                               <span>{t.workspaceSplitCutAction}</span>
@@ -1782,7 +1782,7 @@ export function ReviewPanel({
                                   title: rangeLabel,
                                 })
                               }
-                              className="h-7 gap-1 px-2 text-xs"
+                              className="min-h-11 gap-1 px-2 text-xs sm:h-7"
                             >
                               <Scissors aria-hidden="true" className="size-3" />
                               <span>{t.workspaceSplitCutAction}</span>

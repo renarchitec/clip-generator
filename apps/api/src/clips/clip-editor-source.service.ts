@@ -33,6 +33,7 @@ const CACHE_DIR = 'cache';
 const STAGING_DIR = 'staging';
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const CACHE_CAP = 64;
+const CACHE_PRUNE_INTERVAL_MS = 60 * 1000;
 const STATE_TTL_MS = 60 * 60 * 1000;
 const STATE_CAP = 200;
 const MAX_CONCURRENT = 6;
@@ -89,6 +90,8 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
   private readonly flights = new Map<string, FingerprintFlight>();
   private readonly slots = new Map<string, FingerprintFlight>();
   private readonly cacheIndex = new Map<string, CacheMeta>();
+  private cacheRootMtimeMs: number | null = null;
+  private lastPruneAt = 0;
 
   constructor(
     private readonly config: AppConfig,
@@ -126,7 +129,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     const ownerScope = workspaceScopeId(userId);
     const workspaceScope = clipId === ownerScope ? ownerScope : undefined;
     if (workspaceScope || secondaryClipId !== undefined) endSec = Math.min(endSec, startSec + MAX_SECONDARY_EDITOR_SPAN_SEC);
-    await this.pruneExpiredCache();
+    const scanned = await this.refreshCacheState();
     this.pruneStates();
     const rangeKey = formatRangeKey(startSec, endSec);
     const fingerprint = sourceFingerprint(url, startSec, endSec, secondaryClipId, workspaceScope);
@@ -146,16 +149,26 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
         },
       };
     };
-    const exact = await this.readCachedFile(fingerprint);
-    if (exact) return cacheHit(fingerprint, exact, this.cacheIndex.get(fingerprint));
+    const lookupCache = async (): Promise<ResolveResult | null> => {
+      const exact = await this.readCachedFile(fingerprint);
+      if (exact) return cacheHit(fingerprint, exact, this.cacheIndex.get(fingerprint));
 
-    const candidates = Array.from(this.cacheIndex)
-      .filter(([, meta]) => (meta.workspaceScope === ownerScope || (!workspaceScope && meta.workspaceScope === undefined))
-        && meta.url === url && covers(meta.startSec, meta.endSec, startSec, endSec, meta.reachedEof))
-      .sort(([, a], [, b]) => a.endSec - a.startSec - (b.endSec - b.startSec));
-    for (const [candidate, meta] of candidates) {
-      const cached = await this.readCachedFile(candidate);
-      if (cached) return cacheHit(candidate, cached, meta);
+      const candidates = Array.from(this.cacheIndex)
+        .filter(([, meta]) => (meta.workspaceScope === ownerScope || (!workspaceScope && meta.workspaceScope === undefined))
+          && meta.url === url && covers(meta.startSec, meta.endSec, startSec, endSec, meta.reachedEof))
+        .sort(([, a], [, b]) => a.endSec - a.startSec - (b.endSec - b.startSec));
+      for (const [candidate, meta] of candidates) {
+        const cached = await this.readCachedFile(candidate);
+        if (cached) return cacheHit(candidate, cached, meta);
+      }
+      return null;
+    };
+    const hit = await lookupCache();
+    if (hit) return hit;
+    if (!scanned) {
+      await this.syncCacheIndex(true);
+      const rescannedHit = await lookupCache();
+      if (rescannedHit) return rescannedHit;
     }
 
     const preparing: ResolveResult = { sourceUrl: null, sourceTimelineOffset: startSec, sourcePrep: { status: 'preparing', rangeKey } };
@@ -349,6 +362,10 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
           await writeFile(path.join(cacheDir, 'meta.json'), JSON.stringify(meta), { mode: 0o644 });
           await rename(temp, path.join(cacheDir, 'source.mp4'));
           this.cacheIndex.set(fingerprint, meta);
+          const cacheRoot = resolveClipPath(this.config.clipsDir, `${EDITOR_SOURCE_BUCKET}/${CACHE_DIR}`);
+          if (cacheRoot) {
+            this.cacheRootMtimeMs = await stat(cacheRoot).then((s) => s.mtimeMs).catch(() => this.cacheRootMtimeMs);
+          }
           return true;
         } finally {
           await rm(temp, { force: true }).catch(() => undefined);
@@ -410,6 +427,37 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     return stats?.isFile() && stats.size > 0 && Date.now() - stats.mtimeMs <= CACHE_TTL_MS ? absolute : null;
   }
 
+  private async refreshCacheState(): Promise<boolean> {
+    const now = Date.now();
+    if (now - this.lastPruneAt >= CACHE_PRUNE_INTERVAL_MS) {
+      this.lastPruneAt = now;
+      await this.pruneExpiredCache();
+      return true;
+    }
+    return this.syncCacheIndex(false);
+  }
+
+  private async syncCacheIndex(force: boolean): Promise<boolean> {
+    const cacheRoot = resolveClipPath(this.config.clipsDir, `${EDITOR_SOURCE_BUCKET}/${CACHE_DIR}`);
+    if (!cacheRoot) return false;
+    const stats = await stat(cacheRoot).catch(() => null);
+    if (!stats) return false;
+    if (!force && this.cacheRootMtimeMs === stats.mtimeMs) return false;
+    this.cacheRootMtimeMs = stats.mtimeMs;
+    const entries = await readdir(cacheRoot).catch(() => null);
+    if (!entries) return false;
+    const valid = new Set(entries.filter((entry) => FINGERPRINT_RE.test(entry)));
+    for (const cached of Array.from(this.cacheIndex.keys())) {
+      if (!valid.has(cached)) this.cacheIndex.delete(cached);
+    }
+    await Promise.all(
+      Array.from(valid)
+        .filter((name) => !this.cacheIndex.has(name))
+        .map((name) => this.hydrateCacheEntry(name)),
+    );
+    return true;
+  }
+
   private async pruneExpiredCache(): Promise<void> {
     const cacheRoot = resolveClipPath(this.config.clipsDir, `${EDITOR_SOURCE_BUCKET}/${CACHE_DIR}`);
     if (!cacheRoot) return;
@@ -446,7 +494,12 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
       this.cacheIndex.delete(drop.name);
       await rm(path.join(cacheRoot, drop.name), { recursive: true, force: true }).catch(() => undefined);
     }
+    const retained = new Set(ranked.map(({ name }) => name));
+    for (const cached of Array.from(this.cacheIndex.keys())) {
+      if (!retained.has(cached)) this.cacheIndex.delete(cached);
+    }
     await Promise.all(ranked.filter(({ name }) => !this.cacheIndex.has(name)).map(({ name }) => this.hydrateCacheEntry(name)));
+    this.cacheRootMtimeMs = await stat(cacheRoot).then((s) => s.mtimeMs).catch(() => this.cacheRootMtimeMs);
     const stagingRoot = resolveClipPath(this.config.clipsDir, `${EDITOR_SOURCE_BUCKET}/${STAGING_DIR}`);
     if (!stagingRoot) return;
     const stagingEntries = await readdir(stagingRoot).catch(() => []);

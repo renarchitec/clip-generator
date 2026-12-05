@@ -558,6 +558,32 @@ test('clip and workspace previews discover owner-scoped files seeded outside the
   assert.deepEqual(workspace.sourcePrep, { status: 'ready', rangeKey: '8:12', coveredStartSec: 5, coveredEndSec: 20 });
   assert.equal(stub.calls.length, 0);
 
+  // Repeated steady-state cache hits skip full prune/hydration while cacheRoot mtime is unchanged.
+  let hydrateCalls = 0;
+  let pruneCalls = 0;
+  const internal = service as unknown as {
+    hydrateCacheEntry: (fp: string) => Promise<void>;
+    pruneExpiredCache: () => Promise<void>;
+  };
+  const origHydrate = internal.hydrateCacheEntry.bind(service);
+  const origPrune = internal.pruneExpiredCache.bind(service);
+  internal.hydrateCacheEntry = async (fp: string) => { hydrateCalls++; return origHydrate(fp); };
+  internal.pruneExpiredCache = async () => { pruneCalls++; return origPrune(); };
+
+  assert.equal((await service.resolveForGet('clip', owner, url, 7, 13)).sourceUrl, editorSourceStreamPath('clip', fingerprint));
+  assert.equal((await service.resolveForGet('clip', owner, url, 7, 13)).sourceUrl, editorSourceStreamPath('clip', fingerprint));
+  assert.equal(pruneCalls, 0);
+  assert.equal(hydrateCalls, 0);
+
+  // A new external seed changes cacheRoot mtime and is picked up immediately without waiting for the prune interval.
+  const laterUrl = 'https://www.youtube.com/watch?v=seededlater';
+  const laterFp = await seed(laterUrl, 10, 30);
+  const laterHit = await service.resolveForGet('clip', owner, laterUrl, 12, 20);
+  assert.equal(laterHit.sourceUrl, editorSourceStreamPath('clip', laterFp));
+  assert.equal(pruneCalls, 0);
+  assert.equal(hydrateCalls, 1);
+  assert.equal(stub.calls.length, 0);
+
   const other = 'other';
   await assert.rejects(service.stream(workspaceScopeId(other), fingerprint, other, undefined, {} as never), NotFoundException);
   assert.equal((await service.resolveForGet('other-clip', other, url, 8, 12)).sourceUrl, null);

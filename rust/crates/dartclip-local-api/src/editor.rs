@@ -30,6 +30,7 @@ struct RenderProgress {
 struct RenderEntry {
     source_clip_id: String,
     job_id: String,
+    workspace_id: Option<String>,
     title: String,
     mode: &'static str,
     progress: Option<RenderProgress>,
@@ -70,7 +71,7 @@ impl RenderEntry {
     fn summary(&self, render_id: &str) -> Value {
         self.with_progress(json!({
             "renderId": render_id, "clipId": self.source_clip_id, "jobId": self.job_id,
-            "title": self.title, "mode": self.mode, "status": "rendering",
+            "workspaceId": self.workspace_id, "title": self.title, "mode": self.mode, "status": "rendering",
         }))
     }
 
@@ -1511,6 +1512,10 @@ async fn save(
         let entry = RenderEntry {
             source_clip_id: original.clone(),
             job_id: ctx.clip["jobId"].as_str().unwrap().into(),
+            workspace_id: ctx.clip["workspaceId"]
+                .as_str()
+                .or_else(|| ctx.job["workspaceId"].as_str())
+                .map(str::to_owned),
             title: ctx.clip["title"].as_str().unwrap().into(),
             mode: if overwrite { "overwrite" } else { "new" },
             progress: None,
@@ -1525,16 +1530,15 @@ async fn save(
             error: None,
         };
         if let Some(existing_id) = store.try_start(&db, &render_id, entry)? {
-            return Ok((
-                StatusCode::CONFLICT,
-                Json(json!({
-                    "statusCode": 409,
-                    "message": "This clip is already rendering. Wait until it finishes.",
-                    "error": "Conflict",
-                    "renderId": existing_id,
-                })),
-            )
-                .into_response());
+            let mut body = json!({
+                "statusCode": 409,
+                "message": "This clip is already rendering. Wait until it finishes.",
+                "error": "Conflict",
+            });
+            if store.active_render(&original).is_some() {
+                body["renderId"] = json!(existing_id);
+            }
+            return Ok((StatusCode::CONFLICT, Json(body)).into_response());
         }
     }
 

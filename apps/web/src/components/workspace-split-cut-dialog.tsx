@@ -986,7 +986,7 @@ function WorkspaceSplitCutSession({
                   setMuted(nextMuted)
                 }}
                 aria-label={muted ? t.unmuteClip : t.muteClip}
-                className="size-9 text-muted-foreground hover:text-foreground sm:size-7"
+                className="size-11 text-muted-foreground hover:text-foreground sm:size-7"
               >
                 {muted ? (
                   <VolumeX className="size-3.5" aria-hidden="true" />

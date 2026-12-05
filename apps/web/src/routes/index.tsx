@@ -1960,7 +1960,7 @@ function Dashboard() {
                                 data-testid={`manual-range-sync-cut-${index}`}
                                 disabled={Boolean(syncCutDisabledReason)}
                                 onClick={() => setManualSplitCutIndex(index)}
-                                className="min-h-9 gap-1.5 px-2.5 text-xs sm:min-h-8"
+                                className="min-h-11 gap-1.5 px-2.5 text-xs sm:min-h-8"
                               >
                                 <Scissors aria-hidden="true" className="size-3.5" />
                                 <span>{t.workspaceSplitCutAction}</span>

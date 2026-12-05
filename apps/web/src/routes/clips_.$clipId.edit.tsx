@@ -185,7 +185,7 @@ function EditorPage() {
   })
 
   const editorKey = query.data
-    ? `${clipId}:${query.data.clip.editorRevision ?? 0}:${query.data.activeRender?.renderId ?? query.data.lastRender?.renderId ?? "saved"}`
+    ? `${clipId}:${query.data.clip.editorRevision ?? 0}`
     : clipId
 
   return (
@@ -274,6 +274,13 @@ function Editor({ data }: { data: EditorData }) {
   )
 
   const form = useForm({ defaultValues: { settings: hydratedSettings } })
+  const lastHydratedRenderIdRef = useRef<string | null>(
+    data.activeRender?.pendingSettings
+      ? data.activeRender.renderId
+      : data.lastRender?.pendingSettings
+        ? data.lastRender.renderId
+        : null,
+  )
   const s = useStore(form.store, (state) => state.values.settings)
   const patch = useCallback(
     (changes: Partial<Settings>) =>
@@ -619,6 +626,7 @@ function Editor({ data }: { data: EditorData }) {
       setRender(null)
     },
     onSuccess: ({ renderId }) => {
+      lastHydratedRenderIdRef.current = renderId
       setRender({ id: renderId })
       void client.invalidateQueries({ queryKey: ["clips", "editor-renders"] })
       void client.invalidateQueries({ queryKey: ["clip-editor", clip.id] })
@@ -1338,6 +1346,25 @@ function Editor({ data }: { data: EditorData }) {
   })
   const canSave = valid && sourceWatermarkValid && saveCropReady
   const dirty = settingsDiffer(initialSettings, s)
+  const incomingPendingRender = data.activeRender?.pendingSettings ? data.activeRender : null
+  useEffect(() => {
+    if (!incomingPendingRender?.pendingSettings) return
+    if (incomingPendingRender.renderId === lastHydratedRenderIdRef.current) return
+    if (dirty) return
+    lastHydratedRenderIdRef.current = incomingPendingRender.renderId
+    const nextSettings: Settings = {
+      ...incomingPendingRender.pendingSettings,
+      sourceWatermark: normalizeSourceWatermark(incomingPendingRender.pendingSettings.sourceWatermark),
+    }
+    form.setFieldValue("settings", nextSettings)
+    const nextLayers = normalizeWatermarkSettingsList(nextSettings.watermark).map((layer) =>
+      toWatermarkLayer(layer),
+    )
+    watermarkLayersRef.current = nextLayers
+    setWatermarkLayers(nextLayers)
+    setSelectedLayerId(nextLayers[0]?.layerId ?? null)
+    setLastAttemptMode(incomingPendingRender.mode)
+  }, [dirty, form, incomingPendingRender])
   const hookCharCount = (s.hookText ?? "").length
   const outputAspectRatio: AspectRatio =
     layout || showSplitPreview ? "9:16" : (s.aspectRatio ?? "9:16")

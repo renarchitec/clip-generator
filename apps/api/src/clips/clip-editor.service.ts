@@ -54,6 +54,7 @@ type RenderState = ClipEditorRenderStatus & {
   userId: string;
   sourceClipId: string;
   jobId: string;
+  workspaceId: string | null;
   title: string;
   mode: ClipEditorRenderMode;
   pendingSettings: ClipEditorSettings;
@@ -232,7 +233,7 @@ export class ClipEditorService {
         return {
           renderId,
           clipId: render.sourceClipId,
-          jobId: render.jobId, title: render.title, mode: render.mode, status: 'rendering' as const,
+          jobId: render.jobId, workspaceId: render.workspaceId, title: render.title, mode: render.mode, status: 'rendering' as const,
           ...(progress ? { progress } : {}),
         };
       });
@@ -361,7 +362,8 @@ export class ClipEditorService {
       }, (key, value) => key === 'filePath' || key === 'file_path' ? undefined : value)) as ClipEditorSettings;
       const now = Date.now();
       this.renders.set(renderId, {
-        status: 'rendering', userId, sourceClipId: id, jobId: clip.jobId, title: clip.title, mode,
+        status: 'rendering', userId, sourceClipId: id, jobId: clip.jobId,
+        workspaceId: clip.workspaceId ?? clip.job.workspaceId ?? null, title: clip.title, mode,
         pendingSettings, startedAt: now, updatedAt: now,
       });
       started = true;

@@ -2349,6 +2349,7 @@ exec sleep 60
     assert_eq!(active["status"], "rendering");
     assert_eq!(active["clipId"], "clip");
     assert_eq!(active["jobId"], "job");
+    assert_eq!(active["workspaceId"], Value::Null);
     assert_eq!(active["title"], "Original");
     assert_eq!(active["mode"], "new");
     assert!(active.get("pendingSettings").is_none());
@@ -2397,6 +2398,98 @@ exec sleep 60
         )
         .unwrap();
     assert_eq!(persisted, "failed");
+    api.stop();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn conflict_during_post_cancel_teardown_omits_cancelled_render_id() {
+    let dir = tempfile::tempdir().unwrap();
+    fake_tools(dir.path());
+    // Ignore SIGTERM so terminate_process waits ~500ms before SIGKILL, holding the clip lock during teardown.
+    std::fs::write(
+        dir.path().join("data/bin/yt-dlp"),
+        r#"#!/bin/sh
+for arg do
+  if [ "$arg" = "--print" ]; then
+    printf "%s\n" "{\"id\":\"12345678901\",\"live_status\":\"not_live\"}"
+    exit 0
+  fi
+done
+trap '' TERM
+sleep 5
+"#,
+    )
+    .unwrap();
+    let api = Server::new(&dir).await;
+    let root = dir.path().join("clips");
+    std::fs::write(root.join("clip.mp4"), b"original").unwrap();
+    seed_editor_source_cache(&root, SOURCE, 0., 10., b"preview");
+    let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+    let ws = created(api.post("/workspaces").json(&json!({"name":"Gaming"}))).await;
+    let ws_id = ws["id"].as_str().unwrap();
+    db.execute(
+        "INSERT INTO jobs(id,url,status,captions,workspace_id,created_at,updated_at)
+         VALUES('job',?1,'done',0,?2,'2026-01-01','2026-01-01')",
+        rusqlite::params![SOURCE, ws_id],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO clips(id,job_id,title,start_sec,end_sec,file_path,workspace_id,created_at)
+         VALUES('clip','job','Original',0,10,'clip.mp4',?1,'2026-01-01')",
+        [ws_id],
+    )
+    .unwrap();
+
+    let editor = "/clips/clip/editor";
+    let body = json!({"mode":"new","settings":{"start":1,"end":5,"hookText":"Teardown"}});
+    let first = accepted(api.post(editor).json(&body)).await;
+    let render_id = first["renderId"].as_str().unwrap();
+
+    // Verify workspaceId is exposed on active render summary.
+    let active = ok(api.get("/clips/editor/renders/active")).await;
+    assert_eq!(active["active"][0]["workspaceId"], ws_id);
+
+    // Wait until the worker enters the download stage and installs its SIGTERM trap.
+    let status_path = format!("{editor}/renders/{render_id}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = ok(api.get(&status_path)).await;
+            if status["progress"].is_object() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let cancelled = ok(api.post(&format!("{status_path}/cancel"))).await;
+    assert_eq!(cancelled["status"], "failed");
+
+    // Re-saving during teardown returns 409 WITHOUT the cancelled renderId.
+    let conflict = data(api.post(editor).json(&body), StatusCode::CONFLICT).await;
+    assert!(
+        conflict.get("renderId").is_none(),
+        "cancelled renderId must not be returned on 409 teardown conflict: {conflict}"
+    );
+
+    // Once SIGKILL completes teardown, a fresh save succeeds with a new renderId.
+    let retry = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let res = api.post(editor).json(&body).send().await.unwrap();
+            if res.status() == StatusCode::ACCEPTED {
+                break res.json::<Value>().await.unwrap();
+            }
+            assert_eq!(res.status(), StatusCode::CONFLICT);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let retry_id = retry["renderId"].as_str().unwrap();
+    assert_ne!(retry_id, render_id);
+    ok(api.post(&format!("{editor}/renders/{retry_id}/cancel"))).await;
     api.stop();
 }
 

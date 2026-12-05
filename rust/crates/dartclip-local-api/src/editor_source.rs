@@ -550,10 +550,27 @@ impl Store {
         };
         let mut ranked = Vec::new();
         for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with(".seed-") {
+                if entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|mtime| mtime.elapsed().ok())
+                    .is_some_and(|age| age > CACHE_TTL)
+                {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+                continue;
+            }
+            if !valid_fingerprint(&name_str) {
+                continue;
+            }
             let path = entry.path().join("source.mp4");
             let Ok(meta) = std::fs::metadata(&path) else {
                 if let Some(index) = &mut self.cache_index {
-                    index.remove(entry.file_name().to_string_lossy().as_ref());
+                    index.remove(name_str.as_ref());
                 }
                 if entry
                     .metadata()
@@ -571,12 +588,12 @@ impl Store {
                 .is_ok_and(|age| age > CACHE_TTL)
             {
                 if let Some(index) = &mut self.cache_index {
-                    index.remove(entry.file_name().to_string_lossy().as_ref());
+                    index.remove(name_str.as_ref());
                 }
                 let _ = std::fs::remove_dir_all(entry.path());
                 continue;
             }
-            ranked.push((entry.file_name(), meta.modified().ok()));
+            ranked.push((name, meta.modified().ok()));
         }
         ranked.sort_by_key(|(_, mtime)| *mtime);
         while ranked.len() > CACHE_CAP {
@@ -835,5 +852,34 @@ mod tests {
             .unwrap();
         assert_eq!(prep["status"], "preparing");
         assert_eq!(state.0.editor_source_slots.available_permits(), 3);
+    }
+
+    #[test]
+    fn prune_cache_skips_active_seed_tempdirs_and_prunes_expired_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let cache_root = root.path().join(EDITOR_SOURCE_BUCKET).join(CACHE_DIR);
+        std::fs::create_dir_all(&cache_root).unwrap();
+        for i in 0..CACHE_CAP {
+            let dir = cache_root.join(format!("{i:032x}"));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("source.mp4"), b"mp4").unwrap();
+        }
+        let fresh_seed = cache_root.join(".seed-inflight");
+        std::fs::create_dir(&fresh_seed).unwrap();
+        std::fs::write(fresh_seed.join("source.mp4"), b"partial").unwrap();
+
+        let mut store = Store::default();
+        store.prune_cache(root.path());
+
+        assert!(fresh_seed.is_dir(), "in-flight .seed-* must not be deleted");
+        let valid_count = std::fs::read_dir(&cache_root)
+            .unwrap()
+            .flatten()
+            .filter(|e| valid_fingerprint(&e.file_name().to_string_lossy()))
+            .count();
+        assert_eq!(
+            valid_count, CACHE_CAP,
+            ".seed-* must not count toward CACHE_CAP"
+        );
     }
 }

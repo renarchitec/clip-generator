@@ -63,9 +63,7 @@ import {
   CLIP_BULK_MAX,
   linkedRemoteClipId,
   refreshBulkPublicationMetrics,
-  resolveClipWorkspaceId,
   workspacesKey,
-  type Job,
   type PaginatedClipsResponse,
   type User,
 } from "@/lib/api"
@@ -199,24 +197,15 @@ function ClipsPage() {
   const newCopyRenders = useMemo(() => {
     if (currentPage !== 1) return []
     const query = debouncedSearch.trim().toLowerCase()
-    const cachedJobs = client.getQueryData<Job[]>(["jobs"])
     return activeEditorRenders.filter((render) => {
       if (render.mode !== "new") return false
       if (query && !(render.title ?? "").toLowerCase().includes(query)) return false
       if (effectiveWorkspaceId !== "all") {
-        const matchedClip = items.find((c) => c.id === render.clipId || (render.jobId && c.job.id === render.jobId))
-        if (matchedClip) {
-          return matchesWorkspaceFilter(resolveClipWorkspaceId(matchedClip), effectiveWorkspaceId)
-        }
-        const matchedJob = render.jobId ? cachedJobs?.find((j) => j.id === render.jobId) : undefined
-        if (matchedJob) {
-          return matchesWorkspaceFilter(matchedJob.workspaceId ?? null, effectiveWorkspaceId)
-        }
-        return false
+        return matchesWorkspaceFilter(render.workspaceId ?? null, effectiveWorkspaceId)
       }
       return true
     })
-  }, [activeEditorRenders, client, currentPage, debouncedSearch, effectiveWorkspaceId, items])
+  }, [activeEditorRenders, currentPage, debouncedSearch, effectiveWorkspaceId])
 
   const visibleIds = useMemo(() => new Set(items.map((clip) => clip.id)), [items])
   const selectablePageIds = useMemo(() => items.slice(0, CLIP_BULK_MAX).map((clip) => clip.id), [items])

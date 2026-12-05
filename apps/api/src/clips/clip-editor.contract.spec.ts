@@ -675,6 +675,7 @@ test('render status and active list include worker progress with elapsed seconds
   assert.equal(active?.renderId, renderId);
   assert.equal(active?.clipId, 'source-clip');
   assert.equal(active?.jobId, 'parent');
+  assert.equal(active?.workspaceId, 'original-workspace');
   assert.equal(active?.mode, 'overwrite');
   assert.equal(active?.status, 'rendering');
   assert.equal(active?.title, 'Title');

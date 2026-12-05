@@ -188,6 +188,7 @@ export function ClipCard({
   const { language } = useLanguage()
   const poster = useClipPoster(clip.id, clip.editorRevision)
   const editRender = useEditorRenderState(clip.id) ?? clip.activeRender ?? null
+  const isOverwriting = editRender?.mode === "overwrite"
   const [playerOpen, setPlayerOpen] = useState(false)
   const [actionsOpen, setActionsOpen] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
@@ -246,7 +247,7 @@ export function ClipCard({
     selectionMode && selected && "border-accent ring-2 ring-accent ring-offset-2 ring-offset-background",
   )}>
     <video key={`${clip.id}:${clip.editorRevision ?? 0}`} poster={poster.url} src={poster.fallback ? clipStreamUrl(clip.id, clip.editorRevision) : undefined} preload="metadata" muted playsInline tabIndex={-1} aria-hidden="true" className="absolute inset-0 size-full bg-black object-contain"/>
-    {editRender && (
+    {isOverwriting && (
       <div aria-hidden="true" className="pointer-events-none absolute inset-0 z-[1] bg-black/45" />
     )}
     <button
@@ -291,7 +292,7 @@ export function ClipCard({
         {activeWorkspaceId === "all" && clipWorkspace && <span className="mt-1 flex items-center gap-1.5 text-[10px] leading-4 text-white/75">{clipWorkspaceDot && <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", clipWorkspaceDot)} />}<span className="truncate">{clipWorkspace.name}</span></span>}
       </span>
     </button>
-    {editRender && renderPercent !== null && (
+    {isOverwriting && renderPercent !== null && (
       <div
         role="progressbar"
         aria-label={t.renderingEdit}
@@ -317,7 +318,7 @@ export function ClipCard({
           </span>
         )}
       </span>
-      <RenderingEditBadge render={editRender}/>
+      <RenderingEditBadge render={isOverwriting ? editRender : null}/>
     </div>
     {selectionMode ? (
       <span
