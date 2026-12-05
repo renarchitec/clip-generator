@@ -1,7 +1,10 @@
 use super::*;
-use dartclip_core::models::EditorSourceRequest;
+pub(crate) use dartclip_core::editor_source_cache::format_range_key;
+use dartclip_core::{
+    editor_source_cache::{fingerprint, CACHE_CAP, CACHE_DIRECTORY, CACHE_TTL},
+    models::EditorSourceRequest,
+};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -12,8 +15,6 @@ use uuid::Uuid;
 const EDITOR_SOURCE_BUCKET: &str = ".editor-source";
 const CACHE_DIR: &str = "cache";
 const STAGING_DIR: &str = "staging";
-const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-const CACHE_CAP: usize = 64;
 const STATE_TTL: Duration = Duration::from_secs(60 * 60);
 const STATE_CAP: usize = 200;
 const WORK_WAIT: Duration = Duration::from_secs(8 * 60);
@@ -27,6 +28,7 @@ pub(crate) struct Store {
     flights: HashMap<String, SharedFlight>,
     slot_flights: HashMap<String, String>,
     cache_index: Option<HashMap<String, CacheMeta>>,
+    cache_modified_at: Option<SystemTime>,
 }
 
 struct PrepState {
@@ -77,40 +79,22 @@ pub(crate) fn needs_prepared_primary(primary: &Value) -> bool {
         == "url"
 }
 
-pub(crate) fn format_range_key(start_sec: f64, end_sec: f64) -> String {
-    let start = (start_sec * 1000.).round() / 1000.;
-    let end = (end_sec * 1000.).round() / 1000.;
-    format!("{start}:{end}")
-}
-
 pub fn source_fingerprint(url: &str, start_sec: f64, end_sec: f64) -> String {
-    scoped_fingerprint(url, start_sec, end_sec, None)
-}
-
-fn scoped_fingerprint(
-    url: &str,
-    start_sec: f64,
-    end_sec: f64,
-    secondary_clip_id: Option<&str>,
-) -> String {
-    let digest = Sha256::new()
-        .chain_update(b"exact-cut\0")
-        .chain_update(url.as_bytes())
-        .chain_update([0u8])
-        .chain_update(format_range_key(start_sec, end_sec).as_bytes())
-        .chain_update([0u8])
-        .chain_update(secondary_clip_id.unwrap_or_default().as_bytes())
-        .finalize();
-    let hex = format!("{digest:x}");
-    hex[..32].to_string()
+    fingerprint(url, start_sec, end_sec, None, None)
 }
 
 fn prep_state_key(clip_id: &str, fingerprint: &str) -> String {
     format!("{clip_id}:{fingerprint}")
 }
 
+pub(crate) const WORKSPACE_SCOPE: &str = "workspace";
+
 pub(crate) fn stream_path(clip_id: &str, fingerprint: &str) -> String {
-    format!("/api/clips/{clip_id}/editor/source/{fingerprint}")
+    if clip_id == WORKSPACE_SCOPE {
+        format!("/api/editor/preview-source/{fingerprint}")
+    } else {
+        format!("/api/clips/{clip_id}/editor/source/{fingerprint}")
+    }
 }
 
 fn cache_relative(fingerprint: &str) -> String {
@@ -252,7 +236,7 @@ impl Store {
         .unwrap_or_default()
     }
 
-    fn resolve(
+    pub(crate) fn resolve(
         &mut self,
         state: &AppState,
         clip_id: &str,
@@ -261,7 +245,8 @@ impl Store {
         secondary_clip_id: Option<&str>,
         retry: bool,
     ) -> ResolvedSource {
-        let end = if secondary_clip_id.is_some() {
+        let workspace = clip_id == WORKSPACE_SCOPE;
+        let end = if workspace || secondary_clip_id.is_some() {
             end.min(start + MAX_SECONDARY_EDITOR_SPAN_SEC)
         } else {
             end
@@ -269,18 +254,21 @@ impl Store {
         let root = &state.0.config.clips_dir;
         self.prune_cache(root);
         self.prune_states();
-        let exact = scoped_fingerprint(url, start, end, secondary_clip_id);
+        let exact = fingerprint(url, start, end, secondary_clip_id, None);
         let range_key = format_range_key(start, end);
-        let slot = format!("{clip_id}:{}", secondary_clip_id.unwrap_or("primary"));
+        let slot = match secondary_clip_id {
+            Some(id) => format!("{clip_id}:secondary:{id}"),
+            None => format!("{clip_id}:primary"),
+        };
         let pad = if secondary_clip_id.is_some() {
             0.
         } else {
             120_f64.min((900. - (end - start)).max(0.))
         };
         let (dl_start, dl_end) = padded_download_range(start, end, pad, 900.);
-        let download_fp = scoped_fingerprint(url, dl_start, dl_end, secondary_clip_id);
+        let download_fp = fingerprint(url, dl_start, dl_end, secondary_clip_id, None);
         if let Some((fingerprint, relative, meta)) =
-            self.find_cache(root, &exact, &download_fp, url, start, end)
+            self.find_cache(root, &exact, &download_fp, url, (start, end), workspace)
         {
             self.detach_slot(&slot);
             self.states.insert(
@@ -318,6 +306,8 @@ impl Store {
         let covering = self.flights.iter().find_map(|(fp, flight)| {
             (!flight.cancel.is_cancelled()
                 && flight.url == url
+                && (!workspace
+                    || flight.end_sec - flight.start_sec <= MAX_SECONDARY_EDITOR_SPAN_SEC)
                 && (fp == &download_fp
                     || covers(flight.start_sec, flight.end_sec, start, end, false)))
             .then(|| fp.clone())
@@ -430,13 +420,34 @@ impl Store {
         exact: &str,
         download_fp: &str,
         url: &str,
-        start: f64,
-        end: f64,
+        (start, end): (f64, f64),
+        workspace: bool,
     ) -> Option<(String, String, Option<CacheMeta>)> {
-        if self.cache_index.is_none() {
-            self.cache_index = Some(hydrate_cache_index(root));
+        let modified_at = std::fs::metadata(root.join(CACHE_DIRECTORY))
+            .and_then(|meta| meta.modified())
+            .ok();
+        if self.cache_modified_at == modified_at {
+            if let Some(found) =
+                self.find_indexed_cache(root, exact, download_fp, url, (start, end), workspace)
+            {
+                return Some(found);
+            }
         }
-        let index = self.cache_index.as_ref().unwrap();
+        self.cache_modified_at = modified_at;
+        self.cache_index = Some(hydrate_cache_index(root));
+        self.find_indexed_cache(root, exact, download_fp, url, (start, end), workspace)
+    }
+
+    fn find_indexed_cache(
+        &self,
+        root: &Path,
+        exact: &str,
+        download_fp: &str,
+        url: &str,
+        (start, end): (f64, f64),
+        workspace: bool,
+    ) -> Option<(String, String, Option<CacheMeta>)> {
+        let index = self.cache_index.as_ref()?;
         if let Some(relative) = self.read_cached_file(root, exact) {
             return Some((exact.to_owned(), relative, index.get(exact).cloned()));
         }
@@ -444,6 +455,8 @@ impl Store {
             .iter()
             .filter(|(_, meta)| {
                 meta.url == url
+                    && (!workspace
+                        || meta.end_sec - meta.start_sec <= MAX_SECONDARY_EDITOR_SPAN_SEC)
                     && covers(meta.start_sec, meta.end_sec, start, end, meta.reached_eof)
             })
             .collect();
@@ -500,6 +513,7 @@ impl Store {
         let relative = self
             .states
             .get(&prep_state_key(clip_id, fingerprint))
+            .filter(|state| state.updated_at.elapsed() <= STATE_TTL)
             .and_then(|state| state.file_path.as_deref())
             .ok_or_else(ApiError::missing)?;
         self.verify_cache_file(clips_dir, relative)
@@ -536,10 +550,27 @@ impl Store {
         };
         let mut ranked = Vec::new();
         for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with(".seed-") {
+                if entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|mtime| mtime.elapsed().ok())
+                    .is_some_and(|age| age > CACHE_TTL)
+                {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+                continue;
+            }
+            if !valid_fingerprint(&name_str) {
+                continue;
+            }
             let path = entry.path().join("source.mp4");
             let Ok(meta) = std::fs::metadata(&path) else {
                 if let Some(index) = &mut self.cache_index {
-                    index.remove(entry.file_name().to_string_lossy().as_ref());
+                    index.remove(name_str.as_ref());
                 }
                 if entry
                     .metadata()
@@ -557,12 +588,12 @@ impl Store {
                 .is_ok_and(|age| age > CACHE_TTL)
             {
                 if let Some(index) = &mut self.cache_index {
-                    index.remove(entry.file_name().to_string_lossy().as_ref());
+                    index.remove(name_str.as_ref());
                 }
                 let _ = std::fs::remove_dir_all(entry.path());
                 continue;
             }
-            ranked.push((entry.file_name(), meta.modified().ok()));
+            ranked.push((name, meta.modified().ok()));
         }
         ranked.sort_by_key(|(_, mtime)| *mtime);
         while ranked.len() > CACHE_CAP {
@@ -821,5 +852,34 @@ mod tests {
             .unwrap();
         assert_eq!(prep["status"], "preparing");
         assert_eq!(state.0.editor_source_slots.available_permits(), 3);
+    }
+
+    #[test]
+    fn prune_cache_skips_active_seed_tempdirs_and_prunes_expired_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let cache_root = root.path().join(EDITOR_SOURCE_BUCKET).join(CACHE_DIR);
+        std::fs::create_dir_all(&cache_root).unwrap();
+        for i in 0..CACHE_CAP {
+            let dir = cache_root.join(format!("{i:032x}"));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("source.mp4"), b"mp4").unwrap();
+        }
+        let fresh_seed = cache_root.join(".seed-inflight");
+        std::fs::create_dir(&fresh_seed).unwrap();
+        std::fs::write(fresh_seed.join("source.mp4"), b"partial").unwrap();
+
+        let mut store = Store::default();
+        store.prune_cache(root.path());
+
+        assert!(fresh_seed.is_dir(), "in-flight .seed-* must not be deleted");
+        let valid_count = std::fs::read_dir(&cache_root)
+            .unwrap()
+            .flatten()
+            .filter(|e| valid_fingerprint(&e.file_name().to_string_lossy()))
+            .count();
+        assert_eq!(
+            valid_count, CACHE_CAP,
+            ".seed-* must not count toward CACHE_CAP"
+        );
     }
 }

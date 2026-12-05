@@ -4,6 +4,7 @@ import type { StoredOutro } from '../outros/outro-helpers';
 import { Observable, Subject } from 'rxjs';
 import type {
   CaptionStyle,
+  ClipActiveRenderSummary,
   ClipCandidateEngagement,
   ClipGoal,
   ClipPublicationSummary,
@@ -73,6 +74,8 @@ export interface ClipSnapshot extends ClipCandidateEngagement, HookPresentationS
   platformCaptions: PlatformCaptions | null;
   viralScore?: number | null;
   hookText?: string | null;
+  editorRevision?: number;
+  activeRender?: ClipActiveRenderSummary | null;
   downloadedAt: Date | null;
   deletedAt: Date | null;
   /** Ringkasan publikasi terbaru per akun untuk badge kartu. */
@@ -88,8 +91,18 @@ export interface ClipSnapshot extends ClipCandidateEngagement, HookPresentationS
 export class JobEventsService {
   private readonly streams = new Map<string, Subject<JobSnapshot>>();
 
-  publish(snapshot: JobSnapshot): void {
-    this.streamFor(snapshot.id).next(snapshot);
+  private editorRenderLookup?: (userId: string) => Map<string, ClipActiveRenderSummary>;
+
+  setEditorRenderLookup(lookup: (userId: string) => Map<string, ClipActiveRenderSummary>): void {
+    this.editorRenderLookup = lookup;
+  }
+
+  publish(snapshot: JobSnapshot, userId?: string): void {
+    const active = userId ? this.editorRenderLookup?.(userId) : undefined;
+    this.streamFor(snapshot.id).next(active ? {
+      ...snapshot,
+      clips: snapshot.clips.map((clip) => ({ ...clip, activeRender: active.get(clip.id) ?? null })),
+    } : snapshot);
   }
 
   watch(jobId: string): Observable<JobSnapshot> {

@@ -184,6 +184,7 @@ pub struct PreparedBrollClip {
     pub description: Option<String>,
     pub path: PathBuf,
     pub duration_sec: f64,
+    pub source_start_sec: f64,
     pub fps: f64,
     pub is_image: bool,
 }
@@ -385,6 +386,7 @@ pub async fn prepare_broll_sources(
                     .map(str::to_owned),
                 path,
                 duration_sec: 0.,
+                source_start_sec: 0.,
                 fps: 30.,
                 is_image: true,
             });
@@ -478,6 +480,7 @@ pub async fn prepare_broll_sources(
                 .map(str::to_owned),
             path,
             duration_sec: info.duration,
+            source_start_sec: start,
             fps: info.fps,
             is_image: false,
         });
@@ -1028,6 +1031,7 @@ mod tests {
                 description: None,
                 path: source,
                 duration_sec: 3.,
+                source_start_sec: 0.,
                 fps: 30.,
                 is_image: false,
             },

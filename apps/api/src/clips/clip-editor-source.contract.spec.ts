@@ -403,3 +403,188 @@ test('editor source worker results must use even dimensions <= 720p', () => {
   assert.equal(valid(1279, 720), false);
   assert.equal(valid(1280, 721), false);
 });
+
+test('workspace preview is authenticated, serves owned inputs, and scopes remote cache and ranges', async (t) => {
+  const { Module } = await import('@nestjs/common');
+  const { NestFactory, Reflector } = await import('@nestjs/core');
+  const { rm, utimes } = await import('node:fs/promises');
+  const { EditorPreviewController } = loadSource<typeof import('./editor-preview.controller')>(resolve('./editor-preview.controller.ts'));
+  const { MediaResolverService } = loadSource<typeof import('../media/media-resolver.service')>(resolve('../media/media-resolver.service.ts'));
+  const { AuthGuard } = loadSource<typeof import('../auth/auth.guard')>(resolve('../auth/auth.guard.ts'));
+  const { hashToken } = loadSource<typeof import('../auth/crypto')>(resolve('../auth/crypto.ts'));
+  const { workspaceScopeId, workspaceSourceStreamPath } = loadSource<typeof import('./clip-editor-source.service')>(resolve('./clip-editor-source.service.ts'));
+  const clipsDir = await mkdtemp(join(tmpdir(), 'workspace-source-'));
+  t.after(() => rm(clipsDir, { recursive: true, force: true }));
+
+  const url = 'https://www.youtube.com/watch?v=12345678901';
+  const primarySource = { kind: 'url', url };
+  const cache = async (userId: string, bytes: string) => {
+    const workspaceScope = workspaceScopeId(userId);
+    const fp = sourceFingerprint(url, 20, 90, undefined, workspaceScope);
+    const dir = join(clipsDir, '.editor-source', 'cache', fp);
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'source.mp4'), bytes);
+    await writeFile(join(dir, 'meta.json'), JSON.stringify({
+      workspaceScope, url, startSec: 20, endSec: 90, durationSec: 70, reachedEof: false,
+    }));
+    return fp;
+  };
+  const ownerFp = await cache('owner', 'owner-preview');
+  const otherFp = await cache('other', 'other-preview');
+  await writeFile(join(clipsDir, 'upload.mp4'), 'local-preview');
+  const stub = stubQueue();
+  const service = new ClipEditorSourceService(...[{ clipsDir }, stub.queue, stub.events] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
+  const prisma = {
+    session: { findUnique: async ({ where }: { where: { tokenHash: string } }) => {
+      const id = ['owner', 'other'].find((id) => hashToken(id) === where.tokenHash);
+      return id && { user: { id, role: 'member' }, expiresAt: new Date(Date.now() + 60_000) };
+    } },
+    clip: { findFirst: async ({ where }: { where: { id: string; job: { userId: string } } }) =>
+      where.id === 'ready-clip' && where.job.userId === 'owner'
+        ? { id: where.id, title: 'Ready clip', startSec: 0, endSec: 40, filePath: 'upload.mp4' } : null },
+  };
+  const media = new MediaResolverService(prisma as never, {
+    findOwned: async (id: string, userId: string) => {
+      if (id !== 'ready-upload' || userId !== 'owner') throw new NotFoundException();
+      return { id, name: 'Upload', mimeType: 'video/mp4', filePath: 'upload.mp4', durationSec: 40 };
+    },
+  } as never);
+  const [mediaToken, serviceToken, configToken] = Reflect.getMetadata('design:paramtypes', EditorPreviewController);
+  class WorkspacePreviewTestModule {}
+  Module({
+    controllers: [EditorPreviewController],
+    providers: [
+      { provide: mediaToken, useValue: media },
+      { provide: serviceToken, useValue: service },
+      { provide: configToken, useValue: { clipsDir } },
+    ],
+  })(WorkspacePreviewTestModule);
+  const app = await NestFactory.create(WorkspacePreviewTestModule, { logger: false, abortOnError: false });
+  t.after(async () => {
+    app.getHttpServer().closeAllConnections();
+    await app.close();
+  });
+  app.setGlobalPrefix('api');
+  app.useGlobalGuards(new AuthGuard(new Reflector(), prisma as never));
+  await app.listen(0, '127.0.0.1');
+  const base = await app.getUrl();
+  const post = (body: object, user = 'owner') => fetch(`${base}/api/editor/preview-source`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...(user ? { authorization: `Bearer ${user}` } : {}) },
+    body: JSON.stringify(body),
+  });
+  const stream = (fp: string, user = 'owner') => fetch(base + workspaceSourceStreamPath(fp), {
+    headers: { authorization: `Bearer ${user}`, range: 'bytes=0-4' },
+  });
+
+  const request = { primarySource, start: 25, end: 50 };
+  assert.equal((await post(request, '')).status, 401);
+  assert.equal((await post({ ...request, start: -1 })).status, 400);
+  assert.equal((await post({ ...request, primarySource: { kind: 'url', url: 'https://example.org/video' } })).status, 400);
+  assert.equal((await post({ ...request, secondaryClips: Array(11).fill({ id: 'extra', ...primarySource }) })).status, 400);
+  assert.equal((await stream(ownerFp)).status, 404);
+  const owner = await post(request);
+  assert.equal(owner.status, 200, await owner.clone().text());
+  const ready = await owner.json();
+  assert.equal(ready.sourceUrl, workspaceSourceStreamPath(ownerFp));
+  assert.equal(ready.sourceTimelineOffset, 20);
+  assert.equal(ready.sourcePrep.status, 'ready');
+  const other = await post(request, 'other');
+  assert.equal(other.status, 200);
+  assert.equal((await other.json()).sourceUrl, workspaceSourceStreamPath(otherFp));
+  assert.equal((await stream(ownerFp, 'other')).status, 404);
+  const range = await stream(ownerFp);
+  assert.equal(range.status, 206);
+  assert.equal(range.headers.get('cache-control'), 'private, no-cache');
+  assert.equal(range.headers.get('accept-ranges'), 'bytes');
+  assert.match(range.headers.get('content-type') ?? '', /^video\/mp4/);
+  assert.equal(await range.text(), 'owner');
+  const expired = new Date(Date.now() - 25 * 60 * 60 * 1000);
+  await utimes(join(clipsDir, '.editor-source', 'cache', ownerFp, 'source.mp4'), expired, expired);
+  assert.equal((await stream(ownerFp)).status, 404);
+
+  const local = {
+    ...request, primarySource: { kind: 'upload', mediaId: 'ready-upload', filePath: '/untrusted.mp4' },
+    secondaryClips: [{ id: 'second', kind: 'clip', clipId: 'ready-clip', startSec: 2 }],
+  };
+  assert.equal((await post(local, 'other')).status, 404);
+  assert.equal((await post({ ...local, primarySource }, 'other')).status, 404);
+  const direct = await post(local);
+  assert.equal(direct.status, 200, await direct.clone().text());
+  assert.deepEqual(await direct.json(), {
+    sourceUrl: '/api/media/ready-upload/file', sourceTimelineOffset: 0, sourcePrep: null,
+    secondarySources: { second: { url: '/api/clips/ready-clip/stream', timelineOffset: 2, prep: null } },
+  });
+  assert.equal(stub.calls.length, 0);
+
+  const bounded = await (await post({
+    ...request, end: 3600, secondaryClips: [{ id: 'primary', ...primarySource, startSec: 10 }],
+    secondaryRange: { clipId: 'primary', start: 20, end: 2000 }, retrySecondaryClipId: 'primary',
+  })).json();
+  assert.equal(bounded.sourcePrep.rangeKey, '25:625');
+  assert.equal(bounded.secondarySources.primary.prep.rangeKey, '20:620');
+});
+
+test('clip and workspace previews discover owner-scoped files seeded outside the service after boot', async (t) => {
+  const { rm } = await import('node:fs/promises');
+  const { workspaceScopeId, workspaceSourceStreamPath } = loadSource<typeof import('./clip-editor-source.service')>(resolve('./clip-editor-source.service.ts'));
+  const clipsDir = await mkdtemp(join(tmpdir(), 'external-editor-seed-'));
+  t.after(() => rm(clipsDir, { recursive: true, force: true }));
+  const stub = stubQueue();
+  const service = new ClipEditorSourceService(...[{ clipsDir }, stub.queue, stub.events] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
+  const owner = 'owner';
+  const scope = workspaceScopeId(owner);
+  const seed = async (url: string, startSec: number, endSec: number) => {
+    const fp = sourceFingerprint(url, startSec, endSec, undefined, scope);
+    const dir = join(clipsDir, '.editor-source', 'cache', fp);
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'source.mp4'), 'seeded preview');
+    await writeFile(join(dir, 'meta.json'), JSON.stringify({
+      url, workspaceScope: scope, startSec, endSec, durationSec: endSec - startSec, reachedEof: false,
+    }));
+    return fp;
+  };
+
+  await service.onModuleInit();
+  const warm = 'https://www.youtube.com/watch?v=warmingcache';
+  await seed(warm, 0, 10);
+  assert.equal((await service.resolveForGet('clip', owner, warm, 2, 8)).sourcePrep?.status, 'ready');
+  const url = 'https://www.youtube.com/watch?v=seededmedia';
+  const fingerprint = await seed(url, 5, 20);
+  const saved = await service.resolveForGet('clip', owner, url, 7, 13);
+  assert.equal(saved.sourceUrl, editorSourceStreamPath('clip', fingerprint));
+  const workspace = await service.resolveForGet(scope, owner, url, 8, 12, undefined, workspaceSourceStreamPath);
+  assert.equal(workspace.sourceUrl, workspaceSourceStreamPath(fingerprint));
+  assert.deepEqual(workspace.sourcePrep, { status: 'ready', rangeKey: '8:12', coveredStartSec: 5, coveredEndSec: 20 });
+  assert.equal(stub.calls.length, 0);
+
+  // Repeated steady-state cache hits skip full prune/hydration while cacheRoot mtime is unchanged.
+  let hydrateCalls = 0;
+  let pruneCalls = 0;
+  const internal = service as unknown as {
+    hydrateCacheEntry: (fp: string) => Promise<void>;
+    pruneExpiredCache: () => Promise<void>;
+  };
+  const origHydrate = internal.hydrateCacheEntry.bind(service);
+  const origPrune = internal.pruneExpiredCache.bind(service);
+  internal.hydrateCacheEntry = async (fp: string) => { hydrateCalls++; return origHydrate(fp); };
+  internal.pruneExpiredCache = async () => { pruneCalls++; return origPrune(); };
+
+  assert.equal((await service.resolveForGet('clip', owner, url, 7, 13)).sourceUrl, editorSourceStreamPath('clip', fingerprint));
+  assert.equal((await service.resolveForGet('clip', owner, url, 7, 13)).sourceUrl, editorSourceStreamPath('clip', fingerprint));
+  assert.equal(pruneCalls, 0);
+  assert.equal(hydrateCalls, 0);
+
+  // A new external seed changes cacheRoot mtime and is picked up immediately without waiting for the prune interval.
+  const laterUrl = 'https://www.youtube.com/watch?v=seededlater';
+  const laterFp = await seed(laterUrl, 10, 30);
+  const laterHit = await service.resolveForGet('clip', owner, laterUrl, 12, 20);
+  assert.equal(laterHit.sourceUrl, editorSourceStreamPath('clip', laterFp));
+  assert.equal(pruneCalls, 0);
+  assert.equal(hydrateCalls, 1);
+  assert.equal(stub.calls.length, 0);
+
+  const other = 'other';
+  await assert.rejects(service.stream(workspaceScopeId(other), fingerprint, other, undefined, {} as never), NotFoundException);
+  assert.equal((await service.resolveForGet('other-clip', other, url, 8, 12)).sourceUrl, null);
+});

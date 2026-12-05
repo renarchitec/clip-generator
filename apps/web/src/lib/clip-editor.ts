@@ -1,5 +1,20 @@
 import type { AspectRatio, Clip, JobSnapshot } from "./api"
-import type { ClipEditorSourcePrep } from "@clipper/shared"
+import type {
+  ClipActiveRenderSummary,
+  ClipEditorActiveRender,
+  ClipEditorActiveRendersResponse,
+  ClipEditorLastRender,
+  ClipEditorRenderProgress,
+  ClipEditorRenderStatus,
+  ClipEditorSourcePrep,
+} from "@clipper/shared"
+export type {
+  ClipActiveRenderSummary,
+  ClipEditorRenderMode,
+  WorkspacePreviewSourceClipInput,
+  WorkspacePreviewSourceRequest,
+  WorkspacePreviewSourceResponse,
+} from "@clipper/shared"
 import { MAX_SEGMENTS, MIN_SEGMENT_SEC, hasSecondarySourceEnd } from "./split-cuts.ts"
 import type { SourceWatermarkConfig } from "./source-watermark"
 import {
@@ -60,9 +75,15 @@ export type EditorClip = Clip & {
   url?: string
   primarySource?: JobSnapshot["primarySource"]
 }
-export type ActiveRender = { renderId: string; status: "rendering" }
-export type LastRender = { renderId: string; status: "failed"; error: string }
+export type ActiveRender = Omit<ClipEditorActiveRender, "pendingSettings"> & {
+  pendingSettings?: Settings
+}
+export type LastRender = Omit<ClipEditorLastRender, "pendingSettings"> & {
+  pendingSettings?: Settings
+}
 export type EditorSourcePrep = ClipEditorSourcePrep
+
+export const WORKSPACE_PREVIEW_SOURCE_PATH = "/editor/preview-source"
 
 export type SecondarySourceRangeParam = {
   clipId: string
@@ -796,17 +817,9 @@ export function settingsDiffer(initial: Settings, current: Settings): boolean {
   return JSON.stringify(norm(a)) !== JSON.stringify(norm(b))
 }
 
-export type RenderProgress = {
-  stage: string
-  percent: number
-  message?: string
-  elapsedSec?: number
-}
-export type RenderStatus = {
-  status: "rendering" | "done" | "failed"
-  progress?: RenderProgress
-  clipId?: string
-  error?: string
+export type RenderProgress = ClipEditorRenderProgress
+export type RenderStatus = Omit<ClipEditorRenderStatus, "pendingSettings"> & {
+  pendingSettings?: Settings
 }
 export const RENDER_POLL_MS = 2000
 export const cancelRenderPath = (clipId: string, renderId: string) =>
@@ -829,22 +842,9 @@ export function conflictRenderId(error: unknown): string | undefined {
 }
 
 /** Source clips the signed-in user is re-rendering in the editor (GET /clips/editor/renders/active). */
-export type FinishedEditorRender = {
-  renderId: string
-  clipId: string
-  status: "done" | "failed"
-  error?: string
-}
-export type ActiveEditorRender = {
-  renderId: string
-  clipId: string
-  progress?: RenderProgress
-}
-export type ActiveEditorRenders = {
-  clipIds: string[]
-  active?: ActiveEditorRender[]
-  finished?: FinishedEditorRender[]
-}
+export type FinishedEditorRender = ClipEditorActiveRendersResponse["finished"][number]
+export type ActiveEditorRender = ClipActiveRenderSummary
+export type ActiveEditorRenders = ClipEditorActiveRendersResponse
 export const ACTIVE_RENDERS_PATH = "/clips/editor/renders/active"
 export const ACTIVE_RENDERS_BUSY_MS = 3000
 export const ACTIVE_RENDERS_IDLE_MS = 15000

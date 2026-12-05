@@ -1009,3 +1009,252 @@ async fn broken_watermark_falls_back_and_silent_outro_concats() {
     assert!(after.has_audio);
     assert!((after.duration - before.duration - 0.6).abs() < 0.15);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn direct_editor_preview_starts_on_the_requested_frame_and_audio_in_one_encode() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let tools = tools(root).await;
+    let input = root.join("long-gop.mp4");
+    execute(
+        ffmpeg(&tools.ffmpeg)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "color=blue:s=960x800:r=25:d=2,drawbox=c=red:t=fill:enable='gte(t,1)'",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc='0.6*sin(2*PI*if(lt(t,1),440,880)*t)':s=48000:d=2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "250",
+                "-sc_threshold",
+                "0",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&input),
+    );
+    let content = Arc::new(std::fs::read(&input).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/source.mp4", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let content = content.clone();
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(stream);
+                let mut start = 0;
+                let mut end = content.len() - 1;
+                let mut partial = false;
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    let line = line.to_ascii_lowercase();
+                    if let Some((from, to)) = line
+                        .trim()
+                        .strip_prefix("range: bytes=")
+                        .and_then(|value| value.split_once('-'))
+                    {
+                        start = from.parse().unwrap();
+                        end = to.parse::<usize>().unwrap_or(end).min(end);
+                        partial = true;
+                    }
+                }
+                if start > end {
+                    return;
+                }
+                let status = if partial {
+                    "206 Partial Content"
+                } else {
+                    "200 OK"
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\n\r\n",
+                    end - start + 1, content.len(),
+                );
+                let stream = stream.get_mut();
+                if stream.write_all(response.as_bytes()).await.is_ok() {
+                    let _ = stream.write_all(&content[start..=end]).await;
+                }
+            });
+        }
+    });
+
+    let mut config_tools = tools.clone();
+    config_tools.ytdlp = root.join("yt-dlp");
+    let json = serde_json::json!({
+        "requested_formats": [
+            {"url":url,"protocol":"http"},
+            {"url":url,"protocol":"http"}
+        ]
+    });
+    std::fs::write(&config_tools.ytdlp, format!("#!/bin/sh\ncase \" $* \" in *\" -j \"*720*) printf '%s\\n' '{json}' ;; *) exit 1 ;; esac\n")).unwrap();
+    config_tools.ffmpeg = root.join("count-ffmpeg");
+    let calls = root.join("encode-calls");
+    std::fs::write(
+        &config_tools.ffmpeg,
+        format!(
+            "#!/bin/sh\nprintf 'encode\\n' >> '{}'\nexec '{}' \"$@\"\n",
+            calls.display(),
+            tools.ffmpeg.display()
+        ),
+    )
+    .unwrap();
+    for path in [&config_tools.ytdlp, &config_tools.ffmpeg] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let preview = Pipeline::new(PipelineConfig::new(config_tools, root))
+        .run_editor_source(
+            &EditorSourceRequest {
+                url: "https://example.test/video".into(),
+                start_sec: 1.,
+                end_sec: 1.8,
+                out_path: "preview.mp4".into(),
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    server.abort();
+
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), "encode\n");
+    assert_eq!(preview.height, 720);
+    assert!((preview.duration_sec - 0.8).abs() < 0.05);
+    let output = root.join(preview.file);
+    let first = frame(&tools, &output, "0");
+    assert_rgb(&first, first.width() / 2, first.height() / 2, [255, 0, 0]);
+    let bytes = std::fs::read(&output).unwrap();
+    let atom = |tag: &[u8]| bytes.windows(4).position(|window| window == tag).unwrap();
+    assert!(atom(b"moov") < atom(b"mdat"));
+
+    let streams = execute(
+        Command::new(&tools.ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name,pix_fmt,start_time",
+                "-of",
+                "json",
+            ])
+            .arg(&output),
+    );
+    let probe: serde_json::Value = serde_json::from_slice(&streams.stdout).unwrap();
+    assert_eq!(probe["streams"][0]["codec_name"], "h264");
+    assert_eq!(probe["streams"][0]["pix_fmt"], "yuv420p");
+    assert_eq!(probe["streams"][1]["codec_name"], "aac");
+    for stream in probe["streams"].as_array().unwrap() {
+        assert!(
+            stream["start_time"]
+                .as_str()
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+                .abs()
+                < 0.03
+        );
+    }
+    let decoded = execute(ffmpeg(&tools.ffmpeg).arg("-i").arg(output).args([
+        "-vn", "-t", "0.12", "-ar", "8000", "-ac", "1", "-f", "s16le", "pipe:1",
+    ]));
+    let samples: Vec<_> = decoded
+        .stdout
+        .chunks_exact(2)
+        .map(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]))
+        .collect();
+    let crossings = samples
+        .windows(2)
+        .filter(|pair| pair[0] <= 0 && pair[1] > 0)
+        .count();
+    assert!(
+        crossings > 85,
+        "expected the 880 Hz section at t=0, got {crossings} crossings"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rendered_url_job_seeds_owner_scoped_primary_and_broll_previews() {
+    use dartclip_core::editor_source_cache::{fingerprint, CACHE_DIRECTORY};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut tools = tools(root).await;
+    let input = root.join("original.mp4");
+    execute(
+        ffmpeg(&tools.ffmpeg)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:s=320x180:r=25:d=3",
+                "-c:v",
+                "libx264",
+            ])
+            .arg(&input),
+    );
+    tools.ytdlp = ytdlp_fixture_cp(root, &input);
+    let primary = "https://example.test/primary";
+    let secondary = "https://example.test/broll";
+    let scope = "workspace:owner";
+    let job = JobData::from_json(serde_json::json!({
+        "jobId":"seeded", "url":primary, "editorSourceCacheScope":scope,
+        "mode":"manual", "ranges":[{"start":1,"end":2}], "hookText":"Fixture",
+        "captions":false, "normalizeAudio":false,
+        "splitScreen":{"enabled":true,"ratio":"50:50","clips":[
+            {"id":"broll","kind":"url","url":secondary,"startSec":0.5,"endSec":2.5}
+        ]}
+    }))
+    .unwrap();
+    let result = Pipeline::new(PipelineConfig::new(tools.clone(), root))
+        .run_job(&job, &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(result.clips.len(), 1);
+    for (url, start, end, id) in [
+        (primary, 1., 2., None),
+        (secondary, 0.5, 2.5, Some("broll")),
+    ] {
+        let cache = root
+            .join(CACHE_DIRECTORY)
+            .join(fingerprint(url, start, end, id, Some(scope)));
+        let meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(cache.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(meta["workspaceScope"], scope);
+        assert_eq!(meta["url"], url);
+        assert_eq!(meta["startSec"].as_f64(), Some(start));
+        assert!((meta["endSec"].as_f64().unwrap() - end).abs() < 0.05);
+        assert_eq!(
+            std::fs::metadata(cache.join("source.mp4"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        assert_rgb(
+            &frame(&tools, &cache.join("source.mp4"), "0"),
+            20,
+            20,
+            [255, 0, 0],
+        );
+    }
+}

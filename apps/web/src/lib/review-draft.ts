@@ -40,7 +40,7 @@ export type ReviewDraft = import("./api").SourceSettings & {
   captionStyle?: CaptionStyle
   sourceWatermark?: SourceWatermarkConfig | null
   customHashtags?: string
-  ranges: { start: string; end: string; title?: string; reason?: string; hookText?: string; splitTimeline?: import("./split-screen").SplitScreenSegment[]; panelImages?: import("./split-screen").ThreePanelImages }[]
+  ranges: { start: string; end: string; title?: string; reason?: string; hookText?: string; primarySegments?: import("./split-screen").MediaCutSegment[]; splitTimeline?: import("./split-screen").SplitScreenSegment[]; panelImages?: import("./split-screen").ThreePanelImages }[]
   reviewFirst: boolean
   previewId: string | null
   reviewJobId?: string | null

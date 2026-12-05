@@ -4,6 +4,11 @@ import { useSplitText } from "./media-source-picker"
 import { PanelImageInput } from "./panel-image-input"
 import { ReviewClipDialog } from "./review-clip-dialog"
 import {
+  WorkspaceSplitCutDialog,
+  countWorkspaceSplitEdits,
+  type WorkspaceSplitCutResult,
+} from "./workspace-split-cut-dialog"
+import {
   createPanelImageSource,
   effectivePanelImage,
   hasCompleteThreePanelImages,
@@ -29,6 +34,8 @@ import {
   resolveThreePanelPcts,
   SPLIT_SCREEN_MAX_CLIPS,
   type MediaAssetResponse,
+  type MediaCutSegment,
+  type PrimaryMediaSource,
   type SplitScreenClipSource,
   type SplitScreenConfig,
   type SplitScreenSegment,
@@ -47,6 +54,7 @@ import {
   LoaderCircle,
   Plus,
   RotateCcw,
+  Scissors,
   Sparkles,
   Square,
   X,
@@ -201,7 +209,10 @@ function formatMomentTime(seconds: number) {
 }
 
 type ReviewPanelProps = {
+  primarySource?: PrimaryMediaSource
+  sourceUrl?: string
   splitScreen?: SplitScreenConfig
+  onChangeSyncOffset?: (syncOffsetSec: number) => void
   attachImage: (key: string, mediaId: string, label: string) => void
   onUpsertClip?: (clip: SplitScreenClipSource) => void
   onRemoveClip?: (clipId: string) => void
@@ -245,9 +256,12 @@ type ReviewPanelProps = {
 }
 
 export function ReviewPanel({
+  primarySource,
+  sourceUrl = "",
   attachImage,
   onUpsertClip,
   onRemoveClip,
+  onChangeSyncOffset,
   splitScreen,
   preview,
   clipGoal,
@@ -288,16 +302,27 @@ export function ReviewPanel({
   startReviewDisabled = false,
 }: ReviewPanelProps) {
   const [edits, setEdits] = useState<Record<number, SplitScreenSegment[]>>({})
+  const [rangeEdits, setRangeEdits] = useState<
+    Record<number, { start: number; end: number; primarySegments?: MediaCutSegment[] | null }>
+  >({})
   const [hookEdits, setHookEdits] = useState<Record<number, string>>({})
   const [activeHook, setActiveHook] = useState<string | null>(null)
   const [candidateSort, setCandidateSort] = useState<CandidateSortOption>("best_for_goal")
   const [cueEdits, setCueEdits] = useState<Record<string, SplitScreenSegment[]>>({})
+  const [cueCutEdits, setCueCutEdits] = useState<
+    Record<string, { start: number; end: number; primarySegments?: MediaCutSegment[] | null }>
+  >({})
   const [candidatePanels, setCandidatePanels] = useState<Record<number, ThreePanelImages>>({})
   const [cuePanels, setCuePanels] = useState<Record<string, ThreePanelImages>>({})
   const [panelPending, setPanelPending] = useState<Record<string, boolean>>({})
   const [panelErrors, setPanelErrors] = useState<Record<string, string>>({})
   const [panelPicker, setPanelPicker] = useState<PanelPickerState | null>(null)
   const [clipDialog, setClipDialog] = useState<ClipDialogState | null>(null)
+  const [splitCutTarget, setSplitCutTarget] = useState<
+    | { kind: "candidate"; index: number; title: string }
+    | { kind: "cue"; cueKey: string; title: string }
+    | null
+  >(null)
   const queryClient = useQueryClient()
   const candidates = preview?.candidates ?? []
   const cues = preview?.cues ?? []
@@ -312,6 +337,18 @@ export function ReviewPanel({
 
   const isThreePanel = Boolean(splitScreen?.enabled && splitScreen.layout === "three_panel")
   const isTwoPanel = Boolean(splitScreen?.enabled && splitScreen.layout !== "three_panel")
+  const hasTwoPanelVideo = Boolean(
+    isTwoPanel && splitScreen?.clips.some((clip) => clip.mediaType !== "image"),
+  )
+  const hasValidPrimarySource = Boolean(
+    primarySource &&
+      (primarySource.kind === "upload"
+        ? primarySource.mediaId
+        : primarySource.kind === "clip"
+          ? primarySource.clipId
+          : /^https?:\/\//i.test((primarySource.url?.trim() || sourceUrl.trim()))),
+  )
+  const canOpenSplitCut = hasTwoPanelVideo && hasValidPrimarySource
   const threePcts = splitScreen ? resolveThreePanelPcts(splitScreen) : { topPct: 25, middlePct: 50, bottomPct: 25 }
 
   const clipMap = new Map((splitScreen?.clips ?? []).map((clip) => [clip.id, clip]))
@@ -871,11 +908,14 @@ export function ReviewPanel({
     const tl = isTwoPanel ? timeline(candidate, index) : []
     const panels = isThreePanel ? candidatePanels[index] : undefined
     const hookText = candidateHook(candidate, index)
+    const cutEdit = rangeEdits[index]
+    const primarySegments = cutEdit?.primarySegments ?? undefined
     return {
       ...(tl.length ? { splitTimeline: tl } : {}),
+      ...(primarySegments?.length ? { primarySegments } : {}),
       ...(panels && (panels.top || panels.bottom) ? { panelImages: panels } : {}),
-      start: candidate.start,
-      end: candidate.end,
+      start: cutEdit?.start ?? candidate.start,
+      end: cutEdit?.end ?? candidate.end,
       title: candidate.title,
       reason: candidate.reason,
       viralScore: candidate.viralScore ?? undefined,
@@ -888,16 +928,54 @@ export function ReviewPanel({
   }
 
   const buildCueRange = (range: CueRange): ReviewRange => {
+    const cueKey = cueRangeKey(range)
     const tl = isTwoPanel ? cueTimeline(range) : []
-    const panels = isThreePanel ? cuePanels[cueRangeKey(range)] : undefined
+    const panels = isThreePanel ? cuePanels[cueKey] : undefined
     const hookText = range.hookText?.trim() ?? ""
+    const cutEdit = cueCutEdits[cueKey]
+    const primarySegments = cutEdit?.primarySegments ?? undefined
     return {
       ...(tl.length ? { splitTimeline: tl } : {}),
+      ...(primarySegments?.length ? { primarySegments } : {}),
       ...(panels && (panels.top || panels.bottom) ? { panelImages: panels } : {}),
-      start: range.start,
-      end: range.end,
+      start: cutEdit?.start ?? range.start,
+      end: cutEdit?.end ?? range.end,
       ...(hookText ? { hookText } : {}),
     }
+  }
+
+  const handleApplySplitCut = (result: WorkspaceSplitCutResult) => {
+    if (!splitCutTarget) return
+    if (splitCutTarget.kind === "candidate") {
+      const idx = splitCutTarget.index
+      setRangeEdits((prev) => ({
+        ...prev,
+        [idx]: {
+          start: result.start,
+          end: result.end,
+          primarySegments: result.primarySegments ?? null,
+        },
+      }))
+      setEdits((prev) => ({
+        ...prev,
+        [idx]: result.splitTimeline ?? [],
+      }))
+    } else {
+      const key = splitCutTarget.cueKey
+      setCueCutEdits((prev) => ({
+        ...prev,
+        [key]: {
+          start: result.start,
+          end: result.end,
+          primarySegments: result.primarySegments ?? null,
+        },
+      }))
+      setCueEdits((prev) => ({
+        ...prev,
+        [key]: result.splitTimeline ?? [],
+      }))
+    }
+    onChangeSyncOffset?.(result.syncOffsetSec)
   }
 
   useEffect(() => {
@@ -1298,7 +1376,6 @@ export function ReviewPanel({
                 {orderedCandidates.map(({ candidate, originalIndex: index }) => {
                   const checked = selectedCandidates.includes(index)
                   const disabled = !checked && selectedCount >= maxSelectable
-                  const duration = Math.max(0.1, candidate.end - candidate.start)
                   const score =
                     typeof candidate.viralScore === "number" && Number.isFinite(candidate.viralScore)
                       ? Math.max(0, Math.min(100, Math.round(candidate.viralScore)))
@@ -1325,16 +1402,21 @@ export function ReviewPanel({
                   const prompt = isTwoPanel ? discussionPrompt(candidate, cues) : null
                   const image = isTwoPanel ? attached(candidate) : undefined
                   const segments = isTwoPanel ? timeline(candidate, index) : []
+                  const candidateRange = buildCandidateRange(candidate, index)
+                  const effectiveDuration = Math.max(0.1, candidateRange.end - candidateRange.start)
                   const target: ClipDialogState["target"] = {
                     kind: "candidate",
                     index,
-                    duration,
+                    duration: effectiveDuration,
                   }
-                  const dialogTitle = `${candidate.title} (${formatMomentTime(candidate.start)}–${formatMomentTime(candidate.end)})`
-                  const candidateRange = buildCandidateRange(candidate, index)
+                  const dialogTitle = `${candidate.title} (${formatMomentTime(candidateRange.start)}–${formatMomentTime(candidateRange.end)})`
                   const momentState: MomentState = getMomentState
-                    ? getMomentState(candidate)
+                    ? getMomentState(candidateRange)
                     : { status: "idle" }
+                  const cutEditCount = countWorkspaceSplitEdits(
+                    candidateRange.primarySegments,
+                    segments,
+                  )
 
                   return (
                     <div
@@ -1392,7 +1474,7 @@ export function ReviewPanel({
                                 </span>
                               )}
                               <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
-                                {formatMomentTime(candidate.start)}–{formatMomentTime(candidate.end)}
+                                {formatMomentTime(candidateRange.start)}–{formatMomentTime(candidateRange.end)}
                               </span>
                             </span>
                           </span>
@@ -1434,6 +1516,32 @@ export function ReviewPanel({
                       {isTwoPanel && splitScreen && (
                         <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 bg-card/40 px-3 py-2 text-xs">
                           {renderMomentClipChips(segments, target, dialogTitle)}
+                          {hasTwoPanelVideo && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              data-testid={`review-sync-cut-${index}`}
+                              disabled={!canOpenSplitCut}
+                              title={!hasValidPrimarySource ? t.workspaceSplitCutNeedSource : undefined}
+                              onClick={() =>
+                                setSplitCutTarget({
+                                  kind: "candidate",
+                                  index,
+                                  title: candidate.title,
+                                })
+                              }
+                              className="min-h-11 gap-1 px-2 text-xs sm:h-7"
+                            >
+                              <Scissors aria-hidden="true" className="size-3" />
+                              <span>{t.workspaceSplitCutAction}</span>
+                              {cutEditCount > 0 && (
+                                <Badge variant="secondary" className="h-4 px-1 font-mono text-[10px] tabular-nums">
+                                  {cutEditCount}
+                                </Badge>
+                              )}
+                            </Button>
+                          )}
                           {onUpsertClip && (
                             <Button
                               type="button"
@@ -1477,7 +1585,7 @@ export function ReviewPanel({
                       {isTwoPanel && splitScreen && (
                         <SplitTimelineEditor
                           clips={splitScreen.clips}
-                          duration={duration}
+                          duration={effectiveDuration}
                           value={segments}
                           original={candidate.splitTimeline}
                           onChange={(v) => setEdits((prev) => ({ ...prev, [index]: v }))}
@@ -1572,7 +1680,8 @@ export function ReviewPanel({
               )}
               {selectedCandidates.map((index) => {
                 const candidate = candidates[index]
-                return candidate ? (
+                const effectiveRange = candidate ? buildCandidateRange(candidate, index) : null
+                return candidate && effectiveRange ? (
                   <div
                     key={`candidate-${index}`}
                     className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-secondary/20 px-2.5 py-2 text-xs"
@@ -1582,7 +1691,7 @@ export function ReviewPanel({
                         {candidate.title}
                       </span>
                       <span className="mt-0.5 block font-mono text-[11px] tabular-nums text-muted-foreground">
-                        {formatMomentTime(candidate.start)}–{formatMomentTime(candidate.end)}
+                        {formatMomentTime(effectiveRange.start)}–{formatMomentTime(effectiveRange.end)}
                       </span>
                     </span>
                     <Button
@@ -1603,16 +1712,17 @@ export function ReviewPanel({
               })}
               {cueRanges.map((range, index) => {
                 const cueKey = cueRangeKey(range)
-                const duration = Math.max(0.1, range.end - range.start)
+                const cuePayload = buildCueRange(range)
+                const duration = Math.max(0.1, cuePayload.end - cuePayload.start)
                 const segments = cueTimeline(range)
                 const target: ClipDialogState["target"] = {
                   kind: "cue",
                   cueKey,
                   duration,
                 }
-                const rangeLabel = `${formatMomentTime(range.start)}–${formatMomentTime(range.end)}`
-                const cuePayload = buildCueRange(range)
-                const cueState: MomentState = getMomentState ? getMomentState(range) : { status: "idle" }
+                const rangeLabel = `${formatMomentTime(cuePayload.start)}–${formatMomentTime(cuePayload.end)}`
+                const cueState: MomentState = getMomentState ? getMomentState(cuePayload) : { status: "idle" }
+                const cueCutCount = countWorkspaceSplitEdits(cuePayload.primarySegments, segments)
 
                 return (
                   <div
@@ -1657,6 +1767,32 @@ export function ReviewPanel({
                       <>
                         <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 bg-card/40 px-3 py-2 text-xs">
                           {renderMomentClipChips(segments, target, rangeLabel)}
+                          {hasTwoPanelVideo && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              data-testid={`review-cue-sync-cut-${index}`}
+                              disabled={!canOpenSplitCut}
+                              title={!hasValidPrimarySource ? t.workspaceSplitCutNeedSource : undefined}
+                              onClick={() =>
+                                setSplitCutTarget({
+                                  kind: "cue",
+                                  cueKey,
+                                  title: rangeLabel,
+                                })
+                              }
+                              className="min-h-11 gap-1 px-2 text-xs sm:h-7"
+                            >
+                              <Scissors aria-hidden="true" className="size-3" />
+                              <span>{t.workspaceSplitCutAction}</span>
+                              {cueCutCount > 0 && (
+                                <Badge variant="secondary" className="h-4 px-1 font-mono text-[10px] tabular-nums">
+                                  {cueCutCount}
+                                </Badge>
+                              )}
+                            </Button>
+                          )}
                           {onUpsertClip && (
                             <Button
                               type="button"
@@ -1809,6 +1945,37 @@ export function ReviewPanel({
           }
         />
       )}
+
+      {splitCutTarget && splitScreen && primarySource && (() => {
+        const current =
+          splitCutTarget.kind === "candidate"
+            ? candidates[splitCutTarget.index]
+              ? buildCandidateRange(candidates[splitCutTarget.index], splitCutTarget.index)
+              : null
+            : (() => {
+                const match = cueRanges.find((r) => cueRangeKey(r) === splitCutTarget.cueKey)
+                return match ? buildCueRange(match) : null
+              })()
+        if (!current) return null
+        return (
+          <WorkspaceSplitCutDialog
+            open
+            onOpenChange={(open) => {
+              if (!open) setSplitCutTarget(null)
+            }}
+            title={splitCutTarget.title}
+            primarySource={primarySource}
+            sourceUrl={sourceUrl}
+            splitScreen={splitScreen}
+            initialStart={current.start}
+            initialEnd={current.end}
+            initialPrimarySegments={current.primarySegments}
+            initialSplitTimeline={current.splitTimeline}
+            multiRangeNote={selectedCount > 1 || candidates.length + cueRanges.length > 1}
+            onApply={handleApplySplitCut}
+          />
+        )
+      })()}
     </div>
   )
 }

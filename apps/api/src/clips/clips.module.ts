@@ -8,6 +8,7 @@ import { QueueModule } from '../queue/queue.module';
 import { CAPTION_QUEUE_NAME } from '../queue/queue.constants';
 import { redisConnection } from '../queue/redis';
 import { CAPTION_QUEUE_EVENTS, ClipCaptionsService } from './clip-captions.service';
+import { EditorPreviewController } from './editor-preview.controller';
 import { ClipsController } from './clips.controller';
 import { ClipEditorService } from './clip-editor.service';
 import { ClipEditorSourceService } from './clip-editor-source.service';
@@ -15,7 +16,7 @@ import { diskUploadStorage, MediaModule } from '../media/media.module';
 import { OutrosModule } from '../outros/outros.module';
 import { WatermarksModule } from '../watermarks/watermarks.module';
 import { PublicMediaController } from './public-media.controller';
-import { ClipsService } from './clips.service';
+import { CLIP_EDITOR_RENDER_LOOKUP, ClipsService } from './clips.service';
 
 @Module({
   // QueueModule menyediakan koneksi BullMQ root; antrean `captions` didaftarkan lokal.
@@ -33,12 +34,13 @@ import { ClipsService } from './clips.service';
       }),
     }),
   ],
-  controllers: [ClipsController, PublicMediaController],
+  controllers: [ClipsController, PublicMediaController, EditorPreviewController],
   providers: [
     ClipsService,
     ClipCaptionsService,
     ClipEditorService,
     ClipEditorSourceService,
+    { provide: CLIP_EDITOR_RENDER_LOOKUP, useExisting: ClipEditorService },
     {
       provide: CAPTION_QUEUE_EVENTS,
       inject: [AppConfig],
@@ -48,6 +50,6 @@ import { ClipsService } from './clips.service';
         }),
     },
   ],
-  exports: [ClipsService, ClipCaptionsService],
+  exports: [ClipsService, ClipCaptionsService, ClipEditorService, ClipEditorSourceService],
 })
 export class ClipsModule {}

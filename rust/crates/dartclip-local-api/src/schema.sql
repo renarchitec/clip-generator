@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS clips (
   downloaded_at TEXT,
   remote_clip_id TEXT,
   remote_api_base_url TEXT,
+  editor_revision INTEGER NOT NULL DEFAULT 0,
   UNIQUE(job_id, file_path)
 );
 CREATE TABLE IF NOT EXISTS media_assets (
@@ -136,3 +137,18 @@ CREATE TABLE IF NOT EXISTS editor_clips (
   clip_id TEXT PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,
   settings TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS editor_renders (
+  render_id TEXT PRIMARY KEY,
+  source_clip_id TEXT NOT NULL REFERENCES clips(id) ON DELETE CASCADE,
+  job_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  status TEXT NOT NULL,
+  output_clip_id TEXT,
+  error TEXT,
+  pending_settings_json TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS editor_renders_source_updated ON editor_renders(source_clip_id, updated_at DESC);

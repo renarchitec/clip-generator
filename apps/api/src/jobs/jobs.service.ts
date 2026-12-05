@@ -17,6 +17,7 @@ import type {
   AspectRatio,
   CaptionLanguage,
   CaptionStyle,
+  ClipActiveRenderSummary,
   JobData,
   ManualRange,
   PrimaryMediaSource,
@@ -42,6 +43,8 @@ import {
   normalizeSourceWatermark,
 } from '@clipper/shared';
 import { BriefHistoryService } from '../briefs/brief-history.service';
+import { ClipEditorService } from '../clips/clip-editor.service';
+import { workspaceScopeId } from '../clips/clip-editor-source.service';
 import { primarySegmentsSchema, validSecondarySourceEnd } from '../clips/clip-editor-settings';
 import { hookThumbnailFilePath, resolveClipPath } from '../clips/clip-path';
 import { CLIP_PUBLICATION_SELECT } from '../clips/clip-publications';
@@ -124,6 +127,7 @@ export class JobsService {
     private readonly mediaResolver: MediaResolverService,
     @Optional() private readonly demo?: DemoService,
     @Optional() private readonly ytdlpCookies?: YtdlpCookiesService,
+    @Optional() private readonly editor?: ClipEditorService,
   ) {}
 
   private async cookiesFor(userId: string): Promise<{ ytdlpCookiesEnc?: string }> {
@@ -308,7 +312,7 @@ export class JobsService {
     };
 
     try {
-      await this.queue.add('clip', { ...data, ...(await this.cookiesFor(userId)) }, {
+      await this.queue.add('clip', { ...data, editorSourceCacheScope: workspaceScopeId(userId), ...(await this.cookiesFor(userId)) }, {
         jobId: job.id,
         attempts: 1,
         removeOnComplete: false,
@@ -375,7 +379,7 @@ export class JobsService {
     });
 
     if (!job) throw new NotFoundException(`Job ${id} tidak ditemukan.`);
-    return withPublicationSummaries(job);
+    return withPublicationSummaries(job, this.editor?.activeRenderByClipId(userId));
   }
 
   async setWorkspace(userId: string, id: string, workspaceId: string | null): Promise<JobSnapshot> {
@@ -395,7 +399,7 @@ export class JobsService {
     });
     const snapshot = toSnapshot(withPublicationSummaries(updated));
     if (updated.status === JobStatus.queued || updated.status === JobStatus.running) {
-      this.jobEvents.publish(snapshot);
+      this.jobEvents.publish(snapshot, userId);
     }
     return snapshot;
   }
@@ -498,7 +502,7 @@ export class JobsService {
 
     const result = withPublicationSummaries(updated);
     if (result.runSeq !== job.runSeq) return result;
-    this.jobEvents.publish(toSnapshot(result));
+    this.jobEvents.publish(toSnapshot(result), userId);
     this.jobEvents.close(id);
 
     return result;
@@ -794,7 +798,7 @@ export class JobsService {
     }
 
     try {
-      await this.queue.add('clip', { ...data, ...(await this.cookiesFor(userId)) }, {
+      await this.queue.add('clip', { ...data, editorSourceCacheScope: workspaceScopeId(userId), ...(await this.cookiesFor(userId)) }, {
         jobId: newBullId,
         attempts: 1,
         removeOnComplete: false,
@@ -810,7 +814,7 @@ export class JobsService {
     const result = withPublicationSummaries(
       updatedBeforeCleanup && existingClips === 'replace' ? { ...updated, clips: [] } : updated,
     );
-    this.jobEvents.publish(toSnapshot(result));
+    this.jobEvents.publish(toSnapshot(result), userId);
     return result;
   }
 
@@ -949,12 +953,13 @@ type JobWithClipPublications = Prisma.JobGetPayload<{
 }>;
 
 /** Ganti daftar publikasi mentah per klip dengan ringkasan terbaru per akun. */
-function withPublicationSummaries(job: JobWithClipPublications) {
+function withPublicationSummaries(job: JobWithClipPublications, active?: Map<string, ClipActiveRenderSummary>) {
   return {
     ...job,
     pendingClipsCount: computePendingClipsCount(job),
-    clips: job.clips.map(({ publications, editorSettings: _editorSettings, editorRevision: _editorRevision, engagement, ...clip }) => ({
+    clips: job.clips.map(({ publications, editorSettings: _editorSettings, engagement, ...clip }) => ({
       ...clip,
+      activeRender: active?.get(clip.id) ?? null,
       ...readClipEngagement(engagement),
       publications: latestPerAccount(publications),
     })),
@@ -1006,6 +1011,8 @@ function toSnapshot(job: JobWithClips | JobWithClipSummaries): JobSnapshot {
     pendingClipsCount: computePendingClipsCount(job),
     clips: job.clips.map((clip) => ({
       id: clip.id,
+      editorRevision: clip.editorRevision,
+      activeRender: 'activeRender' in clip ? clip.activeRender : null,
       workspaceId: clip.workspaceId ?? null,
       title: clip.title,
       startSec: clip.startSec,

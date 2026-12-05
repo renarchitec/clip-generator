@@ -35,6 +35,7 @@ import {
   computeSecondaryPreviewTime,
   firstSplitPreviewVideo,
   sanitizeEditorSplitScreen,
+  WORKSPACE_PREVIEW_SOURCE_PATH,
 } from './clip-editor.ts'
 import {
   SPLIT_SYNC_OFFSET_MIN,
@@ -511,4 +512,48 @@ test('a commit collects every uncovered secondary URL and groups cuts of the sam
     { clipId: 'a', start: 90, end: 103 },
     { clipId: 'b', start: 40, end: 41 },
   ])
+})
+
+test('workspace preview source path and active editor render contract shapes stay stable', () => {
+  assert.equal(WORKSPACE_PREVIEW_SOURCE_PATH, '/editor/preview-source')
+  const prev = {
+    clipIds: ['c1', 'c2'],
+    active: [
+      {
+        renderId: 'r1',
+        clipId: 'c1',
+        jobId: 'j1',
+        title: 'Clip One',
+        mode: 'overwrite',
+        status: 'rendering',
+        progress: { stage: 'render', percent: 42, elapsedSec: 12 },
+      },
+      {
+        renderId: 'r2',
+        clipId: 'c2',
+        jobId: 'j1',
+        title: 'Clip Two',
+        mode: 'new',
+        status: 'rendering',
+        progress: { stage: 'render', percent: 75, elapsedSec: 20 },
+      },
+    ],
+    finished: [],
+  }
+  const next = {
+    clipIds: ['c2'],
+    active: [prev.active[1]],
+    finished: [
+      {
+        renderId: 'r1',
+        clipId: 'c1',
+        sourceClipId: 'c1',
+        jobId: 'j1',
+        mode: 'overwrite',
+        status: 'done',
+      },
+    ],
+  }
+  assert.equal(activeRendersInterval(next), ACTIVE_RENDERS_BUSY_MS)
+  assert.deepEqual(finishedRenderIds(prev, next), ['c1'])
 })

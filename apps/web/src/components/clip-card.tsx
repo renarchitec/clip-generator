@@ -8,7 +8,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { Badge } from "@/components/ui/badge"
-import { api, linkedRemoteClipId, resolveClipWorkspaceId, trackUserEvent, type ApiError, type RecentClip } from "@/lib/api"
+import { api, clipStreamUrl, linkedRemoteClipId, resolveClipWorkspaceId, trackUserEvent, type ApiError, type RecentClip } from "@/lib/api"
 import { useWorkspaceUser } from "@/lib/demo-context"
 import { CaptionRegenerationControls, copyCaptionText, formatSocialCaption, useCaptionRegeneration, withCaptionCta } from "@/components/caption-controls"
 import { Button } from "@/components/ui/button"
@@ -185,10 +185,10 @@ export function ClipCard({
   const clipWorkspaceId = resolveClipWorkspaceId(clip)
   const clipWorkspace = clipWorkspaceId ? workspacesById.get(clipWorkspaceId) ?? null : null
   const clipWorkspaceDot = clipWorkspace ? workspaceColorDotClass(clipWorkspace.color) : null
-  const isMobile = useIsMobile()
   const { language } = useLanguage()
-  const poster = useClipPoster(clip.id)
-  const editRender = useEditorRenderState(clip.id)
+  const poster = useClipPoster(clip.id, clip.editorRevision)
+  const editRender = useEditorRenderState(clip.id) ?? clip.activeRender ?? null
+  const isOverwriting = editRender?.mode === "overwrite"
   const [playerOpen, setPlayerOpen] = useState(false)
   const [actionsOpen, setActionsOpen] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
@@ -220,8 +220,23 @@ export function ClipCard({
   const publications = feed ? feed.publicationsFor(clip) : clip.publications
   const viewsSummary = summarizeClipViews(publications)
   const engagement = summarizeClipEngagement(publications)
-  const engagementLabel = formatEngagementRate(engagement.engagementRate, language, t.statsUnavailable)
-  const showEngagement = publishEnabled && !selectionMode && (engagement.commentRate !== null || engagement.shareSaveRate !== null)
+  const publishBusy = Boolean(publications?.some((item) => isUploadingPublication(item.status)))
+  const publishLive = Boolean(publications?.some((item) => item.status === "published"))
+  const publishScheduled = Boolean(publications?.some((item) => item.status === "scheduled"))
+  const hasPublishStatus = publishBusy || publishLive || publishScheduled
+  const statusPlatforms = (["youtube", "tiktok", "instagram"] as const).filter((platform) =>
+    publications?.some(
+      (item) =>
+        item.platform === platform &&
+        (item.status === "published" || isUploadingPublication(item.status) || item.status === "scheduled"),
+    ),
+  )
+  const hasPositiveViews = viewsSummary.totalViews !== null && viewsSummary.totalViews > 0
+  const showBottomStatusRow = publishEnabled && (hasPublishStatus || hasPositiveViews)
+  const renderPercent =
+    typeof editRender?.progress?.percent === "number" && Number.isFinite(editRender.progress.percent)
+      ? Math.max(0, Math.min(100, Math.round(editRender.progress.percent)))
+      : null
   const isDownloaded = Boolean(downloaded || clip.downloadedAt)
   const hookText = clip.hookText?.trim() ?? ""
   const showHookText = Boolean(hookText && hookText.toLowerCase() !== title.trim().toLowerCase())
@@ -231,7 +246,10 @@ export function ClipCard({
     frame === "uniform" ? "aspect-[9/16]" : clipAspectClass(clip.job.aspectRatio),
     selectionMode && selected && "border-accent ring-2 ring-accent ring-offset-2 ring-offset-background",
   )}>
-    <video poster={poster.url} src={poster.fallback ? apiUrl(`/clips/${clip.id}/stream`) : undefined} preload="metadata" muted playsInline tabIndex={-1} aria-hidden="true" className="absolute inset-0 size-full bg-black object-contain"/>
+    <video key={`${clip.id}:${clip.editorRevision ?? 0}`} poster={poster.url} src={poster.fallback ? clipStreamUrl(clip.id, clip.editorRevision) : undefined} preload="metadata" muted playsInline tabIndex={-1} aria-hidden="true" className="absolute inset-0 size-full bg-black object-contain"/>
+    {isOverwriting && (
+      <div aria-hidden="true" className="pointer-events-none absolute inset-0 z-[1] bg-black/45" />
+    )}
     <button
       type="button"
       onClick={selectionMode ? () => onToggleSelect?.(clip.id) : openPlayer}
@@ -241,11 +259,55 @@ export function ClipCard({
     >
       {selectionMode && selected && <span aria-hidden="true" className="pointer-events-none absolute inset-0 bg-accent/10" />}
       {!selectionMode && (
-        <span className={cn("clip-card-play grid size-11 place-items-center rounded-full border border-accent/60 bg-background/75 text-primary shadow-lg backdrop-blur-sm transition duration-150 group-hover:scale-105 group-hover:ring-4 group-hover:ring-accent/20 motion-reduce:transition-none", showEngagement && "translate-y-7 sm:translate-y-3")}><Play className="ml-0.5 size-[18px] fill-current"/></span>
+        <span className="clip-card-play grid size-11 place-items-center rounded-full border border-accent/60 bg-background/75 text-primary shadow-lg backdrop-blur-sm transition duration-150 group-hover:scale-105 group-hover:ring-4 group-hover:ring-accent/20 motion-reduce:transition-none"><Play className="ml-0.5 size-[18px] fill-current"/></span>
       )}
-      <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black via-black/80 to-transparent px-3 pb-3 pt-16 text-left text-white"><span className="line-clamp-2 block min-h-10 text-xs font-semibold leading-5 sm:text-sm">{title}</span><span className="mt-1 line-clamp-2 block text-[10px] leading-4 text-white/80 sm:text-xs">{meta}</span>{activeWorkspaceId === "all" && clipWorkspace && <span className="mt-1 flex items-center gap-1.5 text-[10px] leading-4 text-white/75">{clipWorkspaceDot && <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", clipWorkspaceDot)} />}<span className="truncate">{clipWorkspace.name}</span></span>}</span>
+      <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black via-black/80 to-transparent px-3 pb-3 pt-16 text-left text-white">
+        <span className="line-clamp-2 block min-h-10 text-xs font-semibold leading-5 sm:text-sm">{title}</span>
+        <span className="mt-1 line-clamp-2 block text-[10px] leading-4 text-white/80 sm:text-xs">{meta}</span>
+        {showBottomStatusRow && (
+          <span className="mt-1 flex items-center gap-1.5 text-[10px] leading-4 text-white/85">
+            {hasPublishStatus && (
+              <span className="inline-flex items-center gap-1">
+                {statusPlatforms.includes("youtube") && <YouTubeMark className="size-3 shrink-0" />}
+                {statusPlatforms.includes("tiktok") && <TikTokMark className="size-3 shrink-0 [&_.fill-foreground]:fill-white" />}
+                {statusPlatforms.includes("instagram") && <InstagramMark className="size-3 shrink-0" />}
+                {publishBusy ? (
+                  <LoaderCircle aria-hidden="true" className="size-3 shrink-0 animate-spin text-white/90 motion-reduce:animate-none" />
+                ) : publishLive ? (
+                  <CircleCheck aria-hidden="true" className="size-3 shrink-0 text-white/90" />
+                ) : (
+                  <Clock aria-hidden="true" className="size-3 shrink-0 text-white/90" />
+                )}
+              </span>
+            )}
+            {hasPublishStatus && hasPositiveViews && <span aria-hidden="true" className="text-white/50">·</span>}
+            {hasPositiveViews && viewsSummary.totalViews !== null && (
+              <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+                <Eye aria-hidden="true" className="size-3 shrink-0 text-white/85" />
+                {formatCompactCount(viewsSummary.totalViews)}
+              </span>
+            )}
+          </span>
+        )}
+        {activeWorkspaceId === "all" && clipWorkspace && <span className="mt-1 flex items-center gap-1.5 text-[10px] leading-4 text-white/75">{clipWorkspaceDot && <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", clipWorkspaceDot)} />}<span className="truncate">{clipWorkspace.name}</span></span>}
+      </span>
     </button>
-    <div className="pointer-events-none absolute left-2 right-12 top-2 z-[2] flex flex-col items-start gap-0.5 sm:right-2 sm:gap-1.5">
+    {isOverwriting && renderPercent !== null && (
+      <div
+        role="progressbar"
+        aria-label={t.renderingEdit}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={renderPercent}
+        className="pointer-events-none absolute inset-x-0 bottom-0 z-[3] h-1 bg-white/15"
+      >
+        <div
+          className="h-full bg-[#5CE1C4] transition-[width] duration-300 motion-reduce:transition-none"
+          style={{ width: `${renderPercent}%` }}
+        />
+      </div>
+    )}
+    <div className="pointer-events-none absolute left-2 right-12 top-2 z-[2] flex flex-col items-start gap-1 sm:right-2">
       <span className="flex flex-wrap items-center gap-1">
         <span className="rounded-full border border-accent/40 bg-accent/90 px-2 py-1 font-mono text-[10px] font-semibold tabular-nums text-accent-foreground shadow-sm">{shortDuration(duration)}</span>
         {typeof clip.viralScore === "number" && <ViralScorePill score={clip.viralScore} />}
@@ -256,73 +318,7 @@ export function ClipCard({
           </span>
         )}
       </span>
-      <PublishBadge publications={publications} onPlay={selectionMode ? undefined : openPlayer} interactive={!selectionMode}/>
-      <RenderingEditBadge render={editRender}/>
-      {publishEnabled && viewsSummary.totalViews !== null && (
-        selectionMode ? (
-          <span
-            aria-hidden="true"
-            className="inline-flex h-[22px] items-center gap-1 rounded-full border border-white/15 bg-black/60 px-2 font-mono text-[10px] font-semibold tabular-nums text-white shadow-sm backdrop-blur-sm"
-          >
-            <Eye aria-hidden="true" className="size-3 text-white/85"/>
-            {formatCompactCount(viewsSummary.totalViews)}
-          </span>
-        ) : (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              onClick={(event) => {
-                event.stopPropagation()
-                if (isMobile) setActionsOpen(true)
-                else setPlayerOpen(true)
-              }}
-              aria-label={`${t.totalViews}: ${formatExactCount(viewsSummary.totalViews, language)}`}
-              className="pointer-events-auto inline-flex h-[22px] items-center gap-1 rounded-full border border-white/15 bg-black/60 px-2 font-mono text-[10px] font-semibold tabular-nums text-white shadow-sm backdrop-blur-sm transition-colors hover:border-white/30 hover:bg-black/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
-            >
-              <Eye aria-hidden="true" className="size-3 text-white/85"/>
-              {formatCompactCount(viewsSummary.totalViews)}
-            </button>
-          </TooltipTrigger>
-          <TooltipContent side="bottom" align="start" className="flex-col items-stretch gap-1.5 p-2.5">
-            <div className="flex items-center justify-between gap-4 border-b border-background/15 pb-1.5">
-              <span className="text-[11px] font-medium opacity-80">{t.totalViews}</span>
-              <span className="font-mono text-xs font-semibold tabular-nums">{formatExactCount(viewsSummary.totalViews, language)}</span>
-            </div>
-            <div className="space-y-1">
-              {viewsSummary.byPlatform.map((entry) => (
-                <div key={entry.platform} className="flex items-center justify-between gap-4 text-[11px]">
-                  <span className="flex items-center gap-1.5">
-                    <PlatformMark platform={entry.platform} className="size-3.5 shrink-0 [&_.fill-foreground]:fill-background"/>
-                    <span>{t.socialPlatforms[entry.platform]}</span>
-                  </span>
-                  <span className="font-mono tabular-nums opacity-90">
-                    {entry.viewCount !== null ? formatExactCount(entry.viewCount, language) : "—"}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </TooltipContent>
-        </Tooltip>
-        )
-      )}
-      {showEngagement && (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              onClick={() => isMobile ? setActionsOpen(true) : openPlayer()}
-              className="pointer-events-auto min-h-11 w-max max-w-[calc(100%+2.5rem)] cursor-pointer rounded-md border border-white/30 bg-black px-2 py-0.5 text-left text-[11px] leading-[1.1] font-medium text-white hover:bg-neutral-800 focus-visible:shadow-[0_0_0_4px_#000] focus-visible:outline-2 focus-visible:outline-white sm:min-h-8 sm:max-w-full sm:py-1 sm:leading-tight"
-            >
-              <span className="block">{t.engagementPerThousand}</span>
-              <span className="font-mono tabular-nums">{engagementLabel}</span>
-            </button>
-          </TooltipTrigger>
-          <TooltipContent side="bottom" align="start" className="max-w-[min(18rem,calc(100vw-2rem))] p-2.5">
-            <EngagementRates engagement={engagement} />
-          </TooltipContent>
-        </Tooltip>
-      )}
+      <RenderingEditBadge render={isOverwriting ? editRender : null}/>
     </div>
     {selectionMode ? (
       <span
@@ -541,8 +537,8 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
   const activeItem = activeIndex >= 0 ? feed[activeIndex] : null
   const activeClip = activeItem?.clip ?? clip
   const publishClip = publishClipId === activeClip?.id ? activeClip : null
-  const poster = useClipPoster(open ? activeClip?.id : undefined)
-  const editRender = useEditorRenderState(activeClip?.id)
+  const poster = useClipPoster(open ? activeClip?.id : undefined, activeClip?.editorRevision)
+  const editRender = useEditorRenderState(activeClip?.id) ?? activeClip?.activeRender ?? null
   const activeMeta = activeItem?.meta ?? meta
   const fallbackDuration = activeClip ? Math.max(0, activeClip.endSec - activeClip.startSec) : 0
   const seekDuration = mediaDuration || fallbackDuration || 1
@@ -803,10 +799,10 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
         className="relative z-10 flex size-full cursor-pointer items-center justify-center focus-visible:outline-none"
       >
         <video
-          key={activeClip.id}
+          key={`${activeClip.id}:${activeClip.editorRevision ?? 0}`}
           ref={videoRef}
           poster={poster.url}
-          src={apiUrl(`/clips/${activeClip.id}/stream`)}
+          src={clipStreamUrl(activeClip.id, activeClip.editorRevision)}
           autoPlay
           loop
           playsInline

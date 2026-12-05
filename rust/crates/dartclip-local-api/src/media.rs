@@ -132,7 +132,7 @@ async fn list(
     let page = requested_page.min(total_pages);
     let offset = (page - 1) * limit;
 
-    let items: Vec<Value> = if total == 0 {
+    let mut items: Vec<Value> = if total == 0 {
         Vec::new()
     } else {
         let mut stmt = db.prepare(&format!(
@@ -143,6 +143,7 @@ async fn list(
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
 
+    editor::attach_active_renders(&state, &mut items);
     Ok(Json(json!({
         "items": items,
         "total": total,
@@ -168,9 +169,10 @@ async fn recent(
         "SELECT c.*, j.url AS job_url, j.aspect_ratio, j.workspace_id AS job_workspace_id FROM clips c JOIN jobs j ON j.id=c.job_id
          WHERE j.status='done' AND {workspace_filter} ORDER BY c.created_at DESC,c.rowid DESC LIMIT ?2"
     ))?;
-    let rows = stmt
+    let mut rows = stmt
         .query_map(params![workspace_id, limit], map_list_clip)?
-        .collect::<rusqlite::Result<_>>()?;
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    editor::attach_active_renders(&state, &mut rows);
     Ok(Json(rows))
 }
 
@@ -591,6 +593,7 @@ pub(crate) async fn serve(
     let size = file.metadata().await?.len();
     let mut response = Response::builder()
         .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CACHE_CONTROL, "private, no-cache")
         .header(header::CONTENT_TYPE, mime)
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     if let Some(name) = attachment {

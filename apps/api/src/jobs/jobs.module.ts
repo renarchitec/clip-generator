@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { BullModule } from '@nestjs/bullmq';
+import { ClipsModule } from '../clips/clips.module';
 import { BriefsModule } from '../briefs/briefs.module';
 import { QUEUE_NAME } from '../queue/queue.constants';
 import { QueueModule } from '../queue/queue.module';
@@ -12,7 +13,7 @@ import { MediaModule } from '../media/media.module';
 
 @Module({
   // registerQueue lokal supaya @InjectQueue tersedia di modul ini; konfigurasi koneksi dari QueueModule.
-  imports: [MediaModule,QueueModule, WatermarksModule, OutrosModule, BriefsModule, BullModule.registerQueue({ name: QUEUE_NAME }, { name: SOURCE_INFO_QUEUE })],
+  imports: [MediaModule, ClipsModule, QueueModule, WatermarksModule, OutrosModule, BriefsModule, BullModule.registerQueue({ name: QUEUE_NAME }, { name: SOURCE_INFO_QUEUE })],
   controllers: [JobsController],
   providers: [JobsService, LiveSourceService],
   exports: [JobsService],

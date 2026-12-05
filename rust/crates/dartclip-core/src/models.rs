@@ -1734,6 +1734,8 @@ impl SourceWindow {
 pub struct JobData {
     pub job_id: String,
     pub url: String,
+    #[serde(skip)]
+    pub editor_source_cache_scope: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_stream_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1797,6 +1799,7 @@ impl Default for JobData {
         Self {
             job_id: String::new(),
             url: String::new(),
+            editor_source_cache_scope: None,
             live_stream_id: None,
             primary_source: None,
             split_screen: None,
@@ -1936,6 +1939,10 @@ impl JobData {
                 ),
                 None => None,
             },
+            editor_source_cache_scope: v["editorSourceCacheScope"]
+                .as_str()
+                .filter(|scope| scope.starts_with("workspace:") && scope.len() > "workspace:".len())
+                .map(str::to_owned),
             primary_source: primary_source(&v),
             split_screen: serde_json::from_value(get(&["splitScreen", "split_screen"]).clone())?,
             mode,

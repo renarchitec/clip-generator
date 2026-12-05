@@ -16,7 +16,7 @@ import {
   normalizeFreeCrop, normalizeSplitSyncOffset, normalizeHookMotion, normalizeHookTemplate, normalizeSourceWatermark, normalizeWorkspaceCaptionContext,
 } from '@clipper/shared';
 import type {
-  ClipEditorActiveRendersResponse, ClipEditorRenderProgress, ClipEditorRenderStatus, ClipEditorResponse, ClipEditorSettings, ClipResult, JobData, JobResult, ManualRange,
+  ClipActiveRenderSummary, ClipEditorActiveRendersResponse, ClipEditorRenderMode, ClipEditorRenderProgress, ClipEditorRenderStatus, ClipEditorResponse, ClipEditorSettings, ClipResult, JobData, JobResult, ManualRange,
   ClipEditorSourcePrep, SplitScreenClipSource, PrimaryMediaSource, SaveClipEditorRequest, SaveClipEditorResponse, SplitScreenConfig, ThreePanelImageSource, UserRole,
 } from '@clipper/shared';
 import { AppConfig } from '../config/app-config.service';
@@ -27,12 +27,13 @@ import { MediaResolverService } from '../media/media-resolver.service';
 import { OutrosService } from '../outros/outros.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { platformCaptionsJson, sanitizeClipSocialMetadata, sanitizeClipTranscript, sanitizePlatformCaptions } from '../queue/clip-social';
+import { JobEventsService } from '../queue/job-events.service';
 import { QUEUE_EVENTS, QUEUE_NAME, abandonedEditorRenderKey, cancelKey, isClipEditorRenderId } from '../queue/queue.constants';
 import { normalizeStoredWatermarks, serializeWatermarkValue, type WatermarkJobPayload } from '../watermarks/watermark-helpers';
 import { WatermarksService } from '../watermarks/watermarks.service';
 import { readClipEngagement, readEngagementSettings, selectionPayload } from '../workspaces/engagement-settings';
 import { parseClipEditorRequest } from './clip-editor-settings';
-import { ClipEditorSourceService, MAX_SECONDARY_EDITOR_SPAN_SEC } from './clip-editor-source.service';
+import { ClipEditorSourceService, MAX_SECONDARY_EDITOR_SPAN_SEC, workspaceScopeId } from './clip-editor-source.service';
 import { hookThumbnailFilePath, resolveClipPath } from './clip-path';
 
 /** Render budget, counted from the moment the worker picks the job up. */
@@ -52,6 +53,11 @@ class RenderCancelled extends Error {}
 type RenderState = ClipEditorRenderStatus & {
   userId: string;
   sourceClipId: string;
+  jobId: string;
+  workspaceId: string | null;
+  title: string;
+  mode: ClipEditorRenderMode;
+  pendingSettings: ClipEditorSettings;
   startedAt: number;
   updatedAt: number;
   cancelled?: boolean;
@@ -84,15 +90,17 @@ export class ClipEditorService {
     @InjectQueue(QUEUE_NAME) private readonly queue: Queue<EditorJob, JobResult>,
     @Inject(QUEUE_EVENTS) private readonly events: QueueEvents,
     @Optional() private readonly ytdlpCookies?: YtdlpCookiesService,
+    @Optional() jobEvents?: JobEventsService,
   ) {
     // Editor renders are not DB jobs, so the queue listener skips them; keep their latest worker progress here.
+    jobEvents?.setEditorRenderLookup((userId) => this.activeRenderByClipId(userId));
     this.events.on?.('progress', ({ jobId, data }) => this.recordProgress(jobId, data));
   }
 
   private recordProgress(renderId: string, data: unknown) {
     const render = this.renders.get(renderId);
     const progress = data as Partial<ClipEditorRenderProgress> | null;
-    if (render?.status !== 'rendering' || typeof progress?.stage !== 'string' || typeof progress.percent !== 'number') return;
+    if (render?.status !== 'rendering' || typeof progress?.stage !== 'string' || typeof progress.percent !== 'number' || !Number.isFinite(progress.percent)) return;
     render.progress = {
       stage: progress.stage,
       percent: Math.min(100, Math.max(0, Math.round(progress.percent))),
@@ -130,7 +138,7 @@ export class ClipEditorService {
       : null);
     const secondarySources = await this.secondarySources(id, userId, settings, range?.splitTimeline, secondaryRange);
     return {
-      clip: { id: clip.id, jobId: clip.jobId, title: clip.title, startSec: clip.startSec, endSec: clip.endSec, ...source },
+      clip: { id: clip.id, jobId: clip.jobId, title: clip.title, startSec: clip.startSec, endSec: clip.endSec, editorRevision: clip.editorRevision, ...source },
       settings,
       sourceUrl,
       ...(sourceTimelineOffset !== undefined ? { sourceTimelineOffset } : {}),
@@ -181,18 +189,22 @@ export class ClipEditorService {
 
   private lastFailure(id: string, userId: string): ClipEditorResponse['lastRender'] {
     this.pruneRenders();
-    const latestTerminal = Array.from(this.renders)
+    const latestTerminal = Array.from(this.renders).reverse()
       .filter(([, render]) => render.status !== 'rendering' && render.userId === userId && render.sourceClipId === id)
       .sort((a, b) => b[1].updatedAt - a[1].updatedAt)[0];
     if (!latestTerminal || latestTerminal[1].status !== 'failed' || latestTerminal[1].cancelled) return null;
-    return { renderId: latestTerminal[0], status: 'failed', error: latestTerminal[1].error ?? GENERIC_FAILURE };
+    const [renderId, { mode, error, pendingSettings }] = latestTerminal;
+    return { renderId, mode, status: 'failed', error: error ?? GENERIC_FAILURE, pendingSettings };
   }
 
   private activeRender(id: string, userId: string): ClipEditorResponse['activeRender'] {
-    // Array.from: the test loader transpiles to ES5, where for-of over a Map is a silent no-op.
     const active = Array.from(this.renders).find(([, render]) =>
       render.status === 'rendering' && render.userId === userId && render.sourceClipId === id);
-    return active ? { renderId: active[0], status: 'rendering' } : null;
+    if (!active) return null;
+    const [renderId, render] = active;
+    const progress = this.progressWithElapsed(render);
+    return { renderId, mode: render.mode, status: 'rendering', pendingSettings: render.pendingSettings,
+      ...(progress ? { progress } : {}) };
   }
 
   private progressWithElapsed(render: RenderState): ClipEditorRenderProgress | undefined {
@@ -205,11 +217,11 @@ export class ClipEditorService {
 
   /** Source clip ids the user is re-rendering right now (status 'rendering' only). */
   activeClipIds(userId: string): string[] {
-    const ids = new Set<string>();
-    Array.from(this.renders.values()).forEach((render) => {
-      if (render.status === 'rendering' && render.userId === userId) ids.add(render.sourceClipId);
-    });
-    return Array.from(ids);
+    return this.activeRenders(userId).map((render) => render.clipId);
+  }
+
+  activeRenderByClipId(userId: string): Map<string, ClipActiveRenderSummary> {
+    return new Map(this.activeRenders(userId).map((render) => [render.clipId, render]));
   }
 
   /** Active render details for progress badges outside the editor page. */
@@ -221,6 +233,7 @@ export class ClipEditorService {
         return {
           renderId,
           clipId: render.sourceClipId,
+          jobId: render.jobId, workspaceId: render.workspaceId, title: render.title, mode: render.mode, status: 'rendering' as const,
           ...(progress ? { progress } : {}),
         };
       });
@@ -232,7 +245,8 @@ export class ClipEditorService {
     return Array.from(this.renders)
       .filter(([, render]) => render.userId === userId && render.status !== 'rendering' && !render.cancelled && render.updatedAt >= cutoff)
       .map(([renderId, render]) => ({
-        renderId, clipId: render.clipId ?? render.sourceClipId, status: render.status as 'done' | 'failed',
+        renderId, clipId: render.clipId ?? render.sourceClipId, sourceClipId: render.sourceClipId,
+        jobId: render.jobId, mode: render.mode, status: render.status as 'done' | 'failed',
         ...(render.error ? { error: render.error } : {}),
       }));
   }
@@ -318,9 +332,9 @@ export class ClipEditorService {
     this.pruneRenders();
     const render = this.renders.get(renderId);
     if (!render || render.userId !== userId || render.sourceClipId !== id) throw new NotFoundException('Status render tidak ditemukan.');
-    const { status, clipId, error } = render;
+    const { status, mode, pendingSettings, clipId, error } = render;
     const progress = this.progressWithElapsed(render);
-    return { status, ...(clipId ? { clipId } : {}), ...(error ? { error } : {}), ...(status === 'rendering' && progress ? { progress } : {}) };
+    return { status, mode, pendingSettings, ...(clipId ? { clipId } : {}), ...(error ? { error } : {}), ...(status === 'rendering' && progress ? { progress } : {}) };
   }
 
   /** Validates and enqueues the render, then finishes it in the background. Responds as soon as the job is queued. */
@@ -343,7 +357,15 @@ export class ClipEditorService {
       const render = await this.enqueue({ ...prepared.data, ...((await this.ytdlpCookies?.payload(userId)) ?? {}) });
       const renderId = prepared.data.jobId;
       this.pruneRenders();
-      this.renders.set(renderId, { status: 'rendering', userId, sourceClipId: id, startedAt: Date.now(), updatedAt: Date.now() });
+      const pendingSettings = JSON.parse(JSON.stringify({
+        ...prepared.settings, splitScreen: publicSplit(prepared.splitScreen),
+      }, (key, value) => key === 'filePath' || key === 'file_path' ? undefined : value)) as ClipEditorSettings;
+      const now = Date.now();
+      this.renders.set(renderId, {
+        status: 'rendering', userId, sourceClipId: id, jobId: clip.jobId,
+        workspaceId: clip.workspaceId ?? clip.job.workspaceId ?? null, title: clip.title, mode,
+        pendingSettings, startedAt: now, updatedAt: now,
+      });
       started = true;
       void this.finish(render, renderId, clip, userId, mode, prepared)
         .then((clipId) => { this.setRender(renderId, { status: 'done', clipId }); })
@@ -458,7 +480,7 @@ export class ClipEditorService {
     const renderId = `clip-editor-${randomUUID()}`;
     const layers = watermarks.map(({ watermarkId: _id, ...layer }) => layer);
     const data: EditorJob = {
-      jobId: renderId, url, primarySource, splitScreen, mode: 'manual',
+      jobId: renderId, editorSourceCacheScope: workspaceScopeId(userId), url, primarySource, splitScreen, mode: 'manual',
       reframe: settings.reframe, freeCrop: settings.freeCrop, captions: settings.captions, captionStyle: settings.captionStyle,
       hookBanner: settings.hookBanner, hookTemplate: settings.hookTemplate,
       ...readEngagementSettings({ ...settings, youtubeCategoryId: clip.job.youtubeCategoryId }),
@@ -754,14 +776,18 @@ function secondaryVideos(settings: ClipEditorSettings): SplitScreenClipSource[] 
   return split?.enabled && split.layout !== 'three_panel' ? split.clips.filter((clip) => clip.mediaType !== 'image') : [];
 }
 
-function clampSecondaryRange(clip: SplitScreenClipSource, requested: { start: number; end: number }) {
+export function clampSecondaryRange(clip: Pick<SplitScreenClipSource, 'startSec' | 'endSec'>, requested: { start: number; end: number }) {
   const start = Math.max(clip.startSec ?? 0, requested.start);
   const end = Math.min(clip.endSec ?? Infinity, requested.end, start + MAX_SECONDARY_EDITOR_SPAN_SEC);
   if (end <= start) throw new BadRequestException('Rentang pratinjau video sekunder di luar sumber.');
   return { start, end };
 }
 
-function secondaryPrepRange(settings: ClipEditorSettings, clip: SplitScreenClipSource, timeline: ManualRange['splitTimeline']) {
+export function secondaryPrepRange(
+  settings: Pick<ClipEditorSettings, 'start' | 'end' | 'primarySegments'> & { splitScreen?: { syncOffsetSec?: number } | null },
+  clip: Pick<SplitScreenClipSource, 'id' | 'startSec' | 'endSec'>,
+  timeline: ManualRange['splitTimeline'],
+) {
   const origin = clip.startSec ?? 0;
   const margin = Math.abs(settings.splitScreen?.syncOffsetSec ?? 0) + 45;
   const maxSourceEnd = (timeline ?? []).reduce((latest, cut) => cut.clipId === clip.id

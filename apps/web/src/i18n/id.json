@@ -156,5 +156,9 @@
   "syncWaiting": "Mulai dalam {sec} dtk",
   "syncSectionTitle": "Sinkronisasi layar terbagi",
   "syncPrimaryPreparing": "Menyiapkan video utama asli untuk pratinjau sinkronisasi…",
-  "syncPrimaryUnavailable": "Pratinjau video utama asli tidak tersedia. Anda tetap bisa atur offset angka lalu render."
+  "syncPrimaryUnavailable": "Pratinjau video utama asli tidak tersedia. Anda tetap bisa atur offset angka lalu render.",
+  "syncAndCut": "Sinkron & Potong",
+  "syncAndCutTitle": "Sinkron & potong layar terbagi",
+  "syncAndCutApply": "Terapkan potongan & sinkronisasi",
+  "syncAndCutMultiRangeNote": "Offset sinkronisasi berlaku untuk Video 2 di seluruh job ini. Potongan hanya berlaku untuk momen ini."
 }

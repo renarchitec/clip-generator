@@ -48,12 +48,14 @@ import { WorkspaceBadge } from "@/components/workspace-switcher"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { useSidebarState } from "@/lib/sidebar"
 import {
+  matchesWorkspaceFilter,
   useWorkspaces,
   WORKSPACE_UNCATEGORIZED,
   workspaceColorDotClass,
   workspaceIconComponent,
 } from "@/lib/workspaces"
 import { invalidatePublicationSummaries, useDesktopClipPublications } from "@/hooks/use-desktop-clip-publications"
+import { useActiveEditorRenders } from "@/hooks/use-editor-renders"
 import {
   api,
   bulkDeleteClips,
@@ -78,6 +80,7 @@ import { relativeAge, sourceLabel } from "@/lib/format"
 import { useLanguage, useT } from "@/lib/i18n"
 import { cn } from "@/lib/utils"
 import { ClipCard, ClipCardGrid, ClipFeedContext, ClipFeedProvider } from "@/components/clip-card"
+import { EditorRenderPlaceholderCard } from "@/components/job-assembly"
 
 type ClipsSearch = { page?: number; sort?: ClipSort }
 
@@ -190,6 +193,19 @@ function ClipsPage() {
   const total = data?.total ?? 0
   const totalPages = data?.totalPages ?? 1
   const currentPage = data?.page ?? page
+  const activeEditorRenders = useActiveEditorRenders()
+  const newCopyRenders = useMemo(() => {
+    if (currentPage !== 1) return []
+    const query = debouncedSearch.trim().toLowerCase()
+    return activeEditorRenders.filter((render) => {
+      if (render.mode !== "new") return false
+      if (query && !(render.title ?? "").toLowerCase().includes(query)) return false
+      if (effectiveWorkspaceId !== "all") {
+        return matchesWorkspaceFilter(render.workspaceId ?? null, effectiveWorkspaceId)
+      }
+      return true
+    })
+  }, [activeEditorRenders, currentPage, debouncedSearch, effectiveWorkspaceId])
 
   const visibleIds = useMemo(() => new Set(items.map((clip) => clip.id)), [items])
   const selectablePageIds = useMemo(() => items.slice(0, CLIP_BULK_MAX).map((clip) => clip.id), [items])
@@ -463,10 +479,19 @@ function ClipsPage() {
           <Button variant="outline" onClick={() => desktopSort ? desktopClips.refetch() : clips.refetch()}>{t.retry}</Button>
         </AlertDescription>
       </Alert>
-    ) : items.length ? (
+    ) : items.length || newCopyRenders.length ? (
       <div className={cn(selectionMode && "pb-28 sm:pb-24")}>
         <div className={cn(isPlaceholder && "opacity-60 transition-opacity")}>
           <ClipCardGrid aspectRatio="9:16">
+            {newCopyRenders.map((render, index) => (
+              <EditorRenderPlaceholderCard
+                key={render.renderId}
+                render={render}
+                aspectRatio="9:16"
+                index={index}
+                t={t}
+              />
+            ))}
             {feedItems.map((item) => (
               <ClipCard
                 key={item.clip.id}

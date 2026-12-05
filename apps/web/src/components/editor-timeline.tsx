@@ -87,6 +87,7 @@ type Props = {
   disabled?: boolean
   validTrim: boolean
   splitCut?: SplitCutTimelineProps
+  showOverlayTracks?: boolean
   onTogglePlay: () => void
   onSeek: (timeSec: number) => void
   onStep: (deltaSec: number) => void
@@ -124,6 +125,7 @@ export function EditorTimeline({
   disabled,
   validTrim,
   splitCut,
+  showOverlayTracks = true,
   onTogglePlay,
   onSeek,
   onStep,
@@ -1253,24 +1255,28 @@ export function EditorTimeline({
             </div>
           )}
 
-          <button
-            type="button"
-            disabled={disabled}
-            onClick={() => onSelectTab("text")}
-            className="flex h-8 items-center gap-1.5 border-b border-border/60 px-3 text-left transition-colors hover:bg-muted/60 hover:text-foreground"
-          >
-            <Subtitles className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-            <span className="truncate">{t.clipEditorTrackText}</span>
-          </button>
-          <button
-            type="button"
-            disabled={disabled}
-            onClick={() => onSelectTab("brand")}
-            className="flex h-8 items-center gap-1.5 px-3 text-left transition-colors hover:bg-muted/60 hover:text-foreground"
-          >
-            <Stamp className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-            <span className="truncate">{t.clipEditorTrackOverlays}</span>
-          </button>
+          {showOverlayTracks && (
+            <>
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => onSelectTab("text")}
+                className="flex h-8 items-center gap-1.5 border-b border-border/60 px-3 text-left transition-colors hover:bg-muted/60 hover:text-foreground"
+              >
+                <Subtitles className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                <span className="truncate">{t.clipEditorTrackText}</span>
+              </button>
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => onSelectTab("brand")}
+                className="flex h-8 items-center gap-1.5 px-3 text-left transition-colors hover:bg-muted/60 hover:text-foreground"
+              >
+                <Stamp className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                <span className="truncate">{t.clipEditorTrackOverlays}</span>
+              </button>
+            </>
+          )}
         </div>
 
         {/* Interactive Timeline Canvas */}
@@ -1411,90 +1417,94 @@ export function EditorTimeline({
             </div>
           )}
 
-          {/* Track T1: Hook & Captions */}
-          <div className="relative h-8 border-b border-border/60">
-            <button
-              type="button"
-              disabled={disabled}
-              onClick={() => onSelectTab("text")}
-              style={{
-                left: `${startPct}%`,
-                width: `${Math.max(2, endPct - startPct)}%`,
-              }}
-              className={cn(
-                "absolute inset-y-1 flex items-center gap-1.5 overflow-hidden rounded-sm border px-2 text-left text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                settings.hookBanner || settings.captions
-                  ? "border-border bg-secondary text-secondary-foreground hover:border-foreground/40"
-                  : "border-dashed border-border/80 bg-transparent text-muted-foreground hover:border-foreground/30",
-              )}
-            >
-              {settings.hookBanner && (
-                <span className="inline-flex shrink-0 items-center gap-1 rounded bg-background px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground ring-1 ring-border">
-                  <Sparkles className="size-2.5" aria-hidden="true" />
-                  Hook
-                </span>
-              )}
-              {settings.captions && (
-                <span className="truncate font-medium">
-                  {t.clipEditorShowCaptions}
-                </span>
-              )}
-              {!settings.hookBanner && !settings.captions && (
-                <span className="truncate text-[10px] opacity-75">
-                  {t.clipEditorTabText}
-                </span>
-              )}
-            </button>
-          </div>
+          {showOverlayTracks && (
+            <>
+              {/* Track T1: Hook & Captions */}
+              <div className="relative h-8 border-b border-border/60">
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => onSelectTab("text")}
+                  style={{
+                    left: `${startPct}%`,
+                    width: `${Math.max(2, endPct - startPct)}%`,
+                  }}
+                  className={cn(
+                    "absolute inset-y-1 flex items-center gap-1.5 overflow-hidden rounded-sm border px-2 text-left text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    settings.hookBanner || settings.captions
+                      ? "border-border bg-secondary text-secondary-foreground hover:border-foreground/40"
+                      : "border-dashed border-border/80 bg-transparent text-muted-foreground hover:border-foreground/30",
+                  )}
+                >
+                  {settings.hookBanner && (
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded bg-background px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground ring-1 ring-border">
+                      <Sparkles className="size-2.5" aria-hidden="true" />
+                      Hook
+                    </span>
+                  )}
+                  {settings.captions && (
+                    <span className="truncate font-medium">
+                      {t.clipEditorShowCaptions}
+                    </span>
+                  )}
+                  {!settings.hookBanner && !settings.captions && (
+                    <span className="truncate text-[10px] opacity-75">
+                      {t.clipEditorTabText}
+                    </span>
+                  )}
+                </button>
+              </div>
 
-          {/* Track FX: Brand & Outro */}
-          <div className="relative h-8">
-            <button
-              type="button"
-              disabled={disabled}
-              onClick={() => onSelectTab("brand")}
-              style={{
-                left: `${startPct}%`,
-                width: `${Math.max(2, endPct - startPct)}%`,
-              }}
-              className={cn(
-                "absolute inset-y-1 flex items-center gap-1.5 overflow-hidden rounded-sm border px-2 text-left text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                hasWatermark || hasSourceWatermark
-                  ? "border-border bg-secondary/80 text-secondary-foreground hover:border-foreground/40"
-                  : "border-dashed border-border/80 bg-transparent text-muted-foreground hover:border-foreground/30",
-              )}
-            >
-              {hasWatermark && (
-                <span className="shrink-0 rounded bg-background px-1.5 py-0.5 font-mono text-[10px] text-foreground ring-1 ring-border">
-                  WM
-                </span>
-              )}
-              {hasSourceWatermark && (
-                <span className="shrink-0 rounded bg-background px-1.5 py-0.5 font-mono text-[10px] text-foreground ring-1 ring-border">
-                  SRC
-                </span>
-              )}
-              {!hasWatermark && !hasSourceWatermark && (
-                <span className="truncate text-[10px] opacity-75">
-                  {t.clipEditorTabBrand}
-                </span>
-              )}
-            </button>
-            {outroSec > 0 && (
-              <button
-                type="button"
-                disabled={disabled}
-                onClick={() => onSelectTab("brand")}
-                style={{
-                  left: `${Math.min(endPct, 88)}%`,
-                  width: `${Math.max(6, Math.min(100 - Math.min(endPct, 88), 12))}%`,
-                }}
-                className="absolute inset-y-1 flex items-center justify-center overflow-hidden rounded-sm border border-border bg-primary/10 px-1.5 font-mono text-[10px] font-medium tabular-nums text-foreground hover:border-foreground/40"
-              >
-                <span className="truncate">+{outroSec.toFixed(1)}s</span>
-              </button>
-            )}
-          </div>
+              {/* Track FX: Brand & Outro */}
+              <div className="relative h-8">
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => onSelectTab("brand")}
+                  style={{
+                    left: `${startPct}%`,
+                    width: `${Math.max(2, endPct - startPct)}%`,
+                  }}
+                  className={cn(
+                    "absolute inset-y-1 flex items-center gap-1.5 overflow-hidden rounded-sm border px-2 text-left text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    hasWatermark || hasSourceWatermark
+                      ? "border-border bg-secondary/80 text-secondary-foreground hover:border-foreground/40"
+                      : "border-dashed border-border/80 bg-transparent text-muted-foreground hover:border-foreground/30",
+                  )}
+                >
+                  {hasWatermark && (
+                    <span className="shrink-0 rounded bg-background px-1.5 py-0.5 font-mono text-[10px] text-foreground ring-1 ring-border">
+                      WM
+                    </span>
+                  )}
+                  {hasSourceWatermark && (
+                    <span className="shrink-0 rounded bg-background px-1.5 py-0.5 font-mono text-[10px] text-foreground ring-1 ring-border">
+                      SRC
+                    </span>
+                  )}
+                  {!hasWatermark && !hasSourceWatermark && (
+                    <span className="truncate text-[10px] opacity-75">
+                      {t.clipEditorTabBrand}
+                    </span>
+                  )}
+                </button>
+                {outroSec > 0 && (
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => onSelectTab("brand")}
+                    style={{
+                      left: `${Math.min(endPct, 88)}%`,
+                      width: `${Math.max(6, Math.min(100 - Math.min(endPct, 88), 12))}%`,
+                    }}
+                    className="absolute inset-y-1 flex items-center justify-center overflow-hidden rounded-sm border border-border bg-primary/10 px-1.5 font-mono text-[10px] font-medium tabular-nums text-foreground hover:border-foreground/40"
+                  >
+                    <span className="truncate">+{outroSec.toFixed(1)}s</span>
+                  </button>
+                )}
+              </div>
+            </>
+          )}
 
           {/* Playhead Needle */}
           <div

@@ -1,7 +1,14 @@
 import { apiUrl } from "./desktop.ts"
 
-export function posterPath(id: string | undefined, owner: string | undefined, demo: boolean) {
-  return id && owner && !demo ? apiUrl(`/clips/${encodeURIComponent(id)}/thumbnail`) : null
+export function posterPath(
+  id: string | undefined,
+  owner: string | undefined,
+  demo: boolean,
+  editorRevision?: number,
+) {
+  if (!id || !owner || demo) return null
+  const suffix = typeof editorRevision === "number" && editorRevision > 0 ? `?v=${editorRevision}` : ""
+  return apiUrl(`/clips/${encodeURIComponent(id)}/thumbnail${suffix}`)
 }
 
 export async function loadPoster(path: string, signal: AbortSignal): Promise<Blob | null> {

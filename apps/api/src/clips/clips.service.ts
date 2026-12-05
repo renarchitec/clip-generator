@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException, Optional, PayloadTooLargeException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException, Optional, PayloadTooLargeException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { chmod, mkdir, open, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
@@ -9,7 +9,7 @@ import { JobMode, JobStatus, Prisma, type Clip } from '@prisma/client';
 import {
   ASPECT_RATIOS, CLIP_IMPORT_CHUNK_BYTES, CLIP_IMPORT_MAX_BYTES, CLIP_IMPORT_SINGLE_MAX_BYTES,
   DEFAULT_ASPECT, normalizeHookMotion, parseClipSort, rankClips,
-  type BulkDeleteClipsResponse, type BulkMoveClipsWorkspaceResponse,
+  type ClipActiveRenderSummary, type BulkDeleteClipsResponse, type BulkMoveClipsWorkspaceResponse,
   type ClipImportChunkResponse, type ClipImportInitResponse, type ClipImportResponse,
 } from '@clipper/shared';
 import { AppConfig } from '../config/app-config.service';
@@ -20,6 +20,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { latestPerAccount } from '../publish/publish-helpers';
 import { platformCaptionsJson, sanitizeClipSocialMetadata, sanitizePlatformCaptions } from '../queue/clip-social';
 import { findHookThumbnail, hookThumbnailFilePath, resolveClipPath } from './clip-path';
+import type { ClipEditorService } from './clip-editor.service';
 import { CLIP_PUBLICATION_SELECT } from './clip-publications';
 import type { BulkDeleteClipsDto, BulkMoveClipsWorkspaceDto } from './dto/bulk-clips.dto';
 import { workspaceFilter } from '../workspaces/workspace-filter';
@@ -39,6 +40,8 @@ interface ResolvedClip {
   mimeType: string;
 }
 
+export const CLIP_EDITOR_RENDER_LOOKUP = Symbol('CLIP_EDITOR_RENDER_LOOKUP');
+
 const CLIP_LIST_SELECT = {
   id: true,
   workspaceId: true,
@@ -52,6 +55,7 @@ const CLIP_LIST_SELECT = {
   hookText: true,
   engagement: true,
   editorSettings: true,
+  editorRevision: true,
   createdAt: true,
   job: { select: { id: true, workspaceId: true, url: true, aspectRatio: true, hookBanner: true, hookMotionEntrance: true, hookMotionExit: true, hookDisplayMode: true, hookOverlayDuration: true, microPrompt: true } },
   publications: CLIP_PUBLICATION_SELECT,
@@ -60,11 +64,12 @@ const NEWEST_CLIP_ORDER: Prisma.ClipOrderByWithRelationInput[] = [{ createdAt: '
 
 type ClipListRow = Prisma.ClipGetPayload<{ select: typeof CLIP_LIST_SELECT }>;
 
-function serializeClipListItem({ publications, editorSettings, engagement, ...clip }: ClipListRow) {
+function serializeClipListItem({ publications, editorSettings, engagement, ...clip }: ClipListRow, activeRender: ClipActiveRenderSummary | null) {
   const { id, url, workspaceId, aspectRatio, hookBanner, hookMotionEntrance, hookMotionExit } = clip.job;
   const settings = (editorSettings as { settings?: { aspectRatio?: string; hookBanner?: boolean; hookMotion?: unknown } & Parameters<typeof readEngagementSettings>[0] } | null)?.settings;
   return {
     ...clip,
+    activeRender,
     ...readEngagementSettings(settings ?? clip.job),
     ...readClipEngagement(engagement),
     job: { id, url, workspaceId, aspectRatio: settings?.aspectRatio ?? aspectRatio },
@@ -140,6 +145,7 @@ export class ClipsService {
     private readonly prisma: PrismaService,
     private readonly config: AppConfig,
     @Optional() private readonly demo?: DemoService,
+    @Optional() @Inject(CLIP_EDITOR_RENDER_LOOKUP) private readonly editor?: Pick<ClipEditorService, 'activeRenderByClipId'>,
   ) {}
 
   async importClip(file: UploadedMedia, body: Record<string, unknown>, userId: string): Promise<ClipImportResponse> {
@@ -329,7 +335,8 @@ export class ClipsService {
         const clips = ids.length ? await clip.findMany({
           where: { id: { in: ids } }, select: CLIP_LIST_SELECT,
         }) : [];
-        const byId = new Map(clips.map((row) => [row.id, serializeClipListItem(row)]));
+        const active = this.editor?.activeRenderByClipId(userId);
+        const byId = new Map(clips.map((row) => [row.id, serializeClipListItem(row, active?.get(row.id) ?? null)]));
         const items = ids.map((id) => byId.get(id)!);
         return { items, total, page, limit, totalPages };
       }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
@@ -351,8 +358,9 @@ export class ClipsService {
       select: CLIP_LIST_SELECT,
     });
 
+    const active = this.editor?.activeRenderByClipId(userId);
     return {
-      items: clips.map(serializeClipListItem),
+      items: clips.map((clip) => serializeClipListItem(clip, active?.get(clip.id) ?? null)),
       total,
       page,
       limit,
@@ -367,7 +375,7 @@ export class ClipsService {
       select: CLIP_LIST_SELECT,
     });
     if (!clip) throw new NotFoundException(`Clip ${id} tidak ditemukan.`);
-    return serializeClipListItem(clip);
+    return serializeClipListItem(clip, this.editor?.activeRenderByClipId(userId).get(id) ?? null);
   }
 
   /**
@@ -382,7 +390,8 @@ export class ClipsService {
       take,
       select: CLIP_LIST_SELECT,
     });
-    return clips.map(serializeClipListItem);
+    const active = this.editor?.activeRenderByClipId(userId);
+    return clips.map((clip) => serializeClipListItem(clip, active?.get(clip.id) ?? null));
   }
 
   async bulkMoveWorkspace(userId: string, dto: BulkMoveClipsWorkspaceDto): Promise<BulkMoveClipsWorkspaceResponse> {

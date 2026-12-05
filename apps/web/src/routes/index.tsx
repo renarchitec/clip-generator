@@ -29,7 +29,7 @@ import {resolveWorkspaceLayout} from "@/lib/workspace-layout"
 import { createFileRoute, Link, redirect, useNavigate, useSearch } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useForm } from "@tanstack/react-form"
-import { ArrowDown, ArrowUp, ArrowUpRight, AudioLines, BookmarkCheck, CalendarClock, Captions, CheckCircle2, ChevronDown, CircleAlert, Image as ImageIcon, Inbox, LayoutPanelTop, ListChecks, LoaderCircle, Lock, PanelTop, Pencil, Play, Plus, Radio, RefreshCw, Scan, Sparkles, Square, Subtitles, Users, Video, X } from "lucide-react"
+import { ArrowDown, ArrowUp, ArrowUpRight, AudioLines, BookmarkCheck, CalendarClock, Captions, CheckCircle2, ChevronDown, CircleAlert, Image as ImageIcon, Inbox, LayoutPanelTop, ListChecks, LoaderCircle, Lock, PanelTop, Pencil, Play, Plus, Radio, RefreshCw, Scan, Scissors, Sparkles, Square, Subtitles, Users, Video, X } from "lucide-react"
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { toast } from "sonner"
 import { Alert, AlertDescription } from "@/components/ui/alert"
@@ -62,6 +62,10 @@ import { BatchScheduleDialog } from "@/components/batch-schedule-dialog"
 import { useSaveWatermarkDefault, useWatermarkDefault, WatermarkManager, watermarkKey } from "@/components/watermark-manager"
 import { WatermarkMedia } from "@/components/watermark-media"
 import { ReviewPanel } from "@/components/review-panel"
+import {
+  WorkspaceSplitCutDialog,
+  countWorkspaceSplitEdits,
+} from "@/components/workspace-split-cut-dialog"
 import {
   activeRunMomentKeys,
   effectiveDemoClipsRemaining,
@@ -250,6 +254,7 @@ function Dashboard() {
   const [selectedCueEnd, setSelectedCueEnd] = useState<number | null>(draft?.selectedCueEnd ?? null)
   const [cueRanges, setCueRanges] = useState<{ start: number; end: number; hookText?: string }[]>(draft?.cueRanges ?? [])
   const [activeManualIndex, setActiveManualIndex] = useState<number | null>(null)
+  const [manualSplitCutIndex, setManualSplitCutIndex] = useState<number | null>(null)
   const [reviewHookPreview, setReviewHookPreview] = useState<string | null>(null)
   const [description, setDescription] = useState(draft?.description ?? "")
   const [previousBrief, setPreviousBrief] = useState<string | null>(null)
@@ -316,7 +321,7 @@ function Dashboard() {
         createPreview.mutate({ ...sourceSettings, ...selectionInput(), splitScreen: threePanel ? null : (splitScreen.enabled && splitScreen.clips.length ? splitScreen : null), url: value.url.trim(), clipCount: isDemo ? 3 : REVIEW_MAX_SELECTABLE, targetDurationSec: value.duration, maxSourceSec: resolvedMaxSource, transcriptSource, ...(description.trim() ? { description: description.trim() } : {}) })
         return
       }
-      const body: JobInput = { ...sourceSettings, ...selectionInput(), url: value.url.trim(), mode, reframe, freeCrop: reframe === "free_crop" ? value.freeCrop ?? DEFAULT_FREE_CROP : null, captions, hookBanner, hookMotion: hookMotionRef.current, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, sourceWatermark: sourceWatermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { ranges: value.ranges.map(({ start, end, title, reason, hookText, splitTimeline, panelImages, ...engagement }) => ({ ...engagement, start: Number(start), end: Number(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText?.trim() ? { hookText: hookText.trim() } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })) }) }
+      const body: JobInput = { ...sourceSettings, ...selectionInput(), url: value.url.trim(), mode, reframe, freeCrop: reframe === "free_crop" ? value.freeCrop ?? DEFAULT_FREE_CROP : null, captions, hookBanner, hookMotion: hookMotionRef.current, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, sourceWatermark: sourceWatermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { ranges: value.ranges.map(({ start, end, title, reason, hookText, primarySegments, splitTimeline, panelImages, ...engagement }) => ({ ...engagement, start: Number(start), end: Number(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText?.trim() ? { hookText: hookText.trim() } : {}), ...(primarySegments?.length ? { primarySegments } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })) }) }
       submitJobPayload(dvrWindow ? { ...body, liveStreamId: dvrWindow.id } : body)
     },
   })
@@ -1265,7 +1270,19 @@ function Dashboard() {
       setSubmittingMomentKeys((current) => current.filter((key) => !keySet.has(key)))
     },
   })
-  const updateRange = (index: number, field: keyof ClipRange, value: string) => form.setFieldValue("ranges", formValues.ranges.map((item, i) => i === index ? { ...item, [field]: value } : item))
+  const updateRange = (index: number, field: keyof ClipRange, value: string) =>
+    form.setFieldValue(
+      "ranges",
+      formValues.ranges.map((item, i) =>
+        i === index
+          ? {
+              ...item,
+              [field]: value,
+              ...(field === "start" || field === "end" ? { primarySegments: undefined } : {}),
+            }
+          : item,
+      ),
+    )
   const changeAspectRatio = (value: string) => {
     const next = value as Job["aspectRatio"]
     setAspectRatio(next)
@@ -1749,6 +1766,11 @@ function Dashboard() {
         </div>
         {mode === "auto" && reviewFirst ? (
           <ReviewPanel
+            primarySource={primarySource}
+            sourceUrl={formValues.url.trim()}
+            onChangeSyncOffset={(syncOffsetSec) =>
+              setSplit((current) => ({ ...current, syncOffsetSec: syncOffsetSec || undefined }))
+            }
             attachImage={(id, mediaId, label) => setSplit((current) => attachReviewImage(current, id, mediaId, label))}
             onUpsertClip={(clip) => setSplit((current) => upsertReviewClip(current, clip))}
             onRemoveClip={(clipId) => setSplit((current) => removeReviewClip(current, clipId))}
@@ -1837,7 +1859,37 @@ function Dashboard() {
                 </div>
               ) : <p className="text-xs leading-relaxed text-muted-foreground">{t.rangeHint}</p>}
               <div className="space-y-2">
-                {formValues.ranges.map((_, index) => (
+                {formValues.ranges.map((rangeRow, index) => {
+                  const showTwoPanelVideoCut =
+                    splitScreen.enabled &&
+                    splitScreen.layout !== "three_panel" &&
+                    splitScreen.clips.some((clip) => clip.mediaType !== "image")
+                  const rowStart = Number(rangeRow?.start)
+                  const rowEnd = Number(rangeRow?.end)
+                  const rowRangeValid = Boolean(
+                    rangeRow?.start?.trim() &&
+                      rangeRow?.end?.trim() &&
+                      Number.isFinite(rowStart) &&
+                      Number.isFinite(rowEnd) &&
+                      rowStart >= 0 &&
+                      rowEnd > rowStart,
+                  )
+                  const primaryValid =
+                    primarySource.kind === "upload"
+                      ? Boolean(primarySource.mediaId)
+                      : primarySource.kind === "clip"
+                        ? Boolean(primarySource.clipId)
+                        : /^https?:\/\//i.test(formValues.url.trim())
+                  const rowEditCount = countWorkspaceSplitEdits(
+                    rangeRow?.primarySegments,
+                    rangeRow?.splitTimeline,
+                  )
+                  const syncCutDisabledReason = !primaryValid
+                    ? t.workspaceSplitCutNeedSource
+                    : !rowRangeValid
+                      ? t.workspaceSplitCutNeedRange
+                      : undefined
+                  return (
                   <div
                     key={index}
                     className="grid grid-cols-[auto_minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-2 rounded-lg border border-border/70 bg-secondary/20 p-2.5"
@@ -1890,11 +1942,45 @@ function Dashboard() {
                       onClick={() => {
                         form.setFieldValue("ranges", formValues.ranges.filter((_, i) => i !== index))
                         setActiveManualIndex((current) => current === null ? null : current === index ? null : current > index ? current - 1 : current)
+                        setManualSplitCutIndex((current) => current === null ? null : current === index ? null : current > index ? current - 1 : current)
                       }}
                       className="mb-0.5 text-muted-foreground hover:text-destructive"
                     >
                       <X className="size-4" />
                     </Button>
+                    {showTwoPanelVideoCut && (
+                      <div className="col-span-full flex items-center justify-between gap-2 pt-0.5">
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <span className="inline-flex">
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                data-testid={`manual-range-sync-cut-${index}`}
+                                disabled={Boolean(syncCutDisabledReason)}
+                                onClick={() => setManualSplitCutIndex(index)}
+                                className="min-h-11 gap-1.5 px-2.5 text-xs sm:min-h-8"
+                              >
+                                <Scissors aria-hidden="true" className="size-3.5" />
+                                <span>{t.workspaceSplitCutAction}</span>
+                                {rowEditCount > 0 && (
+                                  <Badge
+                                    variant="secondary"
+                                    className="h-4 px-1.5 font-mono text-[10px] tabular-nums"
+                                  >
+                                    {rowEditCount}
+                                  </Badge>
+                                )}
+                              </Button>
+                            </span>
+                          </TooltipTrigger>
+                          {syncCutDisabledReason && (
+                            <TooltipContent side="bottom">{syncCutDisabledReason}</TooltipContent>
+                          )}
+                        </Tooltip>
+                      </div>
+                    )}
                     <Field className="col-span-full">
                       <div className="flex items-center justify-between gap-2">
                         <FieldLabel htmlFor={`range-hook-${index}`} className="text-xs">
@@ -1921,7 +2007,8 @@ function Dashboard() {
                       />
                     </Field>
                   </div>
-                ))}
+                  )
+                })}
               </div>
             </div>
             <div className="shrink-0 border-t border-border bg-card/95 px-3.5 py-3 backdrop-blur supports-[backdrop-filter]:bg-card/80">
@@ -3312,5 +3399,52 @@ function Dashboard() {
         </div>
       </DialogContent>
     </Dialog>
+    {manualSplitCutIndex !== null && (() => {
+      const target = formValues.ranges[manualSplitCutIndex]
+      if (!target) return null
+      const startSec = Number(target.start)
+      const endSec = Number(target.end)
+      if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || startSec < 0 || endSec <= startSec) {
+        return null
+      }
+      return (
+        <WorkspaceSplitCutDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setManualSplitCutIndex(null)
+          }}
+          title={`${t.clip} ${String(manualSplitCutIndex + 1).padStart(2, "0")}`}
+          primarySource={primarySource}
+          sourceUrl={formValues.url.trim()}
+          splitScreen={splitScreen}
+          initialStart={startSec}
+          initialEnd={endSec}
+          initialPrimarySegments={target.primarySegments}
+          initialSplitTimeline={target.splitTimeline}
+          multiRangeNote={formValues.ranges.length > 1}
+          onApply={(result) => {
+            const idx = manualSplitCutIndex
+            form.setFieldValue(
+              "ranges",
+              formValues.ranges.map((item, i) =>
+                i === idx
+                  ? {
+                      ...item,
+                      start: String(result.start),
+                      end: String(result.end),
+                      primarySegments: result.primarySegments,
+                      splitTimeline: result.splitTimeline,
+                    }
+                  : item,
+              ),
+            )
+            setSplit((current) => ({
+              ...current,
+              syncOffsetSec: result.syncOffsetSec || undefined,
+            }))
+          }}
+        />
+      )
+    })()}
   </WorkspaceShell>
 }
