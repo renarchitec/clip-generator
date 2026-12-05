@@ -411,6 +411,25 @@ pub(crate) fn clip_caption_cues(cues: &[Cue], start: f64, end: f64) -> Vec<Cue> 
         .collect();
     clip_cues(&clean, start, end)
 }
+
+pub(crate) fn clip_caption_cues_segments(cues: &[Cue], segments: &[(f64, f64)]) -> Vec<Cue> {
+    let mut cursor = 0.;
+    let mut output = Vec::new();
+    for &(start, end) in segments {
+        let duration = crate::models::MediaCutSegment::frames(start, end) as f64 / 30.;
+        for mut cue in clip_caption_cues(cues, start, end.min(start + duration)) {
+            cue.start += cursor;
+            cue.end += cursor;
+            for word in &mut cue.words {
+                word.start += cursor;
+                word.end += cursor;
+            }
+            output.push(cue);
+        }
+        cursor += duration;
+    }
+    output
+}
 fn timestamp(t: f64) -> String {
     let cs = (t.max(0.) * 100.).round_ties_even() as u64;
     format!(

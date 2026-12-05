@@ -269,16 +269,38 @@ test('editor returns owned video sources and retries the chosen secondary URL', 
     ['source-clip', 'owner', url, 10, 20, undefined],
     ['source-clip', 'owner', url, 10, 20, 'url-card'],
   ]);
+  const expanded = await controller.getEditor('source-clip', '11', '18', owner, 'url-card', '13', '19');
+  assert.equal(expanded.settings.start, 10);
+  assert.equal(expanded.secondarySources?.['url-card'].prep?.rangeKey, '13:19');
+  assert.deepEqual(resolved.at(-1), ['source-clip', 'owner', url, 13, 19, 'url-card']);
+  assert.throws(() => controller.getEditor('source-clip', undefined, undefined, owner, 'url-card', '13'),
+    httpStatus(400));
+  await assert.rejects(controller.getEditor('source-clip', undefined, undefined, owner, 'upload-card', '13', '19'),
+    httpStatus(404));
   await controller.retryEditorSource('source-clip', { secondaryClipId: 'url-card' }, owner);
   await controller.retryEditorSource('source-clip', undefined, owner);
   assert.deepEqual(retried, [
     ['source-clip', 'owner', url, 10, 20, 'url-card'],
     ['source-clip', 'owner', url, 10, 20],
   ]);
+  await controller.retryEditorSource('source-clip', { secondaryClipId: 'url-card', start: 13, end: 19 }, owner);
+  assert.deepEqual(retried.at(-1), ['source-clip', 'owner', url, 13, 19, 'url-card']);
+  const clamped = await controller.getEditor('source-clip', undefined, undefined, owner, 'url-card', '0', '50');
+  assert.equal(clamped.secondarySources?.['url-card'].prep?.rangeKey, '10:20');
+  await controller.retryEditorSource('source-clip', { secondaryClipId: 'url-card', start: 0, end: 50 }, owner);
+  assert.deepEqual(retried.at(-1), ['source-clip', 'owner', url, 10, 20, 'url-card']);
+  await assert.rejects(controller.getEditor('source-clip', undefined, undefined, owner, 'url-card', '21', '50'),
+    httpStatus(400));
+  assert.throws(() => controller.retryEditorSource('source-clip', { secondaryClipId: 'url-card', start: 13 }, owner),
+    httpStatus(400));
   await assert.rejects(controller.retryEditorSource('source-clip', { secondaryClipId: 'upload-card' }, owner), httpStatus(404));
   await assert.rejects(controller.retryEditorSource('source-clip', { secondaryClipId: 'url-card' }, { id: 'stranger' }), httpStatus(404));
   const split = f.original.job.splitScreen;
   delete split.clips[2].endSec;
+  const bounded = await controller.getEditor('source-clip', undefined, undefined, owner, 'url-card', '15', '3000');
+  assert.equal(bounded.secondarySources?.['url-card'].prep?.rangeKey, '15:615');
+  await controller.retryEditorSource('source-clip', { secondaryClipId: 'url-card', start: 15, end: 3000 }, owner);
+  assert.deepEqual(retried.at(-1), ['source-clip', 'owner', url, 15, 615, 'url-card']);
   const timeline = [{ atStart: 0, atEnd: 10, clipId: 'url-card', sourceStartSec: 4 }];
   f.original.job.ranges = [{ start: 10, end: 20, splitTimeline: timeline }];
   await writeFile(join(f.clipsDir, 'resolved/source.mkv'), 'unsupported');
@@ -321,6 +343,62 @@ test('offset-only edits preserve the existing split timeline through save and sn
   assert.equal((await saveAndWait(f)).status, 'done');
   assert.equal(f.jobs[1].ranges?.[0].splitTimeline, undefined);
   assert.equal(f.jobs[1].splitScreen?.syncOffsetSec, 1.25);
+});
+
+test('editor persists both cut tracks, computes kept duration, and clears an explicit null timeline', async (t) => {
+  const f = await fixture(t);
+  f.original.job.facecam = false;
+  f.original.job.splitScreen = {
+    enabled: true, ratio: '50:50', swap: false, primaryFit: 'cover', secondaryFit: 'cover',
+    secondaryVolume: 0.5, matchMode: 'sequential',
+    clips: [{ id: 'b1', kind: 'url', url: 'https://www.youtube.com/watch?v=secondary', label: 'Remote' }],
+  };
+  const media = (f.service as unknown as { media: import('../media/media-resolver.service').MediaResolverService }).media;
+  media.resolveSplitScreen = async (_, config) => config as SplitScreenConfig;
+  const primarySegments = [{ startSec: 12, endSec: 13.25 }, { startSec: 19.5, endSec: 22 }];
+  const splitTimeline = [
+    { atStart: 0, atEnd: 0.3, clipId: 'b1', sourceStartSec: 2, sourceEndSec: 2.2 },
+    { atStart: 0.3, atEnd: 3.75, clipId: 'b1', sourceStartSec: 8, sourceEndSec: 9 },
+  ];
+  const settings = { start: 10, end: 20, primarySegments, splitTimeline };
+  assert.equal((await saveAndWait(f, { mode: 'overwrite', settings })).status, 'done');
+  assert.equal(f.jobs[0].params.targetDurationSec, 3.75);
+  assert.deepEqual(f.jobs[0].ranges?.[0].primarySegments, primarySegments);
+  assert.deepEqual(f.jobs[0].ranges?.[0].splitTimeline, splitTimeline);
+  const view = await f.service.get('source-clip', 'owner');
+  assert.equal(view.settings.start, 12);
+  assert.equal(view.settings.end, 22);
+  assert.deepEqual(view.settings.primarySegments, primarySegments);
+  assert.deepEqual(view.settings.splitTimeline, splitTimeline);
+  assert.deepEqual(view.splitTimeline, splitTimeline);
+
+  assert.equal((await saveAndWait(f, {
+    mode: 'overwrite', settings: { start: 12, end: 22, primarySegments: [{ startSec: 12, endSec: 22 }], splitTimeline: null },
+  })).status, 'done');
+  const cleared = await f.service.get('source-clip', 'owner');
+  assert.equal(cleared.settings.primarySegments, null);
+  assert.equal(cleared.settings.splitTimeline, null);
+  assert.equal(cleared.splitTimeline, undefined);
+  assert.equal(f.jobs[1].ranges?.[0].primarySegments, undefined);
+});
+
+test('editor rejects invalid cut timing, duration bounds, and secondary references', async (t) => {
+  const f = await fixture(t);
+  for (const patch of [
+    { primarySegments: [] },
+    { primarySegments: [{ startSec: 12, endSec: 12.18 }] },
+    { primarySegments: [{ startSec: 12, endSec: 18 }, { startSec: 17, endSec: 22 }] },
+    { primarySegments: [{ startSec: 12, endSec: 22 }, { startSec: 55, endSec: 61 }] },
+    { splitTimeline: [{ atStart: 0, atEnd: 1, clipId: 'b1' }] },
+    { splitTimeline: [{ atStart: 0, atEnd: 0.1, clipId: 'b1' }] },
+    { splitTimeline: [{ atStart: 0, atEnd: 1, clipId: 'b1', sourceStartSec: 1, sourceEndSec: 1.04 }] },
+    { splitTimeline: [{ atStart: 0, atEnd: 1, clipId: 'b1' }, { atStart: 0.5, atEnd: 1.5, clipId: 'b1' }] },
+  ]) {
+    await assert.rejects(f.service.save('source-clip', 'owner', undefined, {
+      mode: 'overwrite', settings: { start: 12, end: 22, ...patch },
+    }), httpStatus(400));
+  }
+  assert.equal(f.jobs.length, 0);
 });
 
 test('GET scopes to owner and infers public editor defaults from the source job', async (t) => {

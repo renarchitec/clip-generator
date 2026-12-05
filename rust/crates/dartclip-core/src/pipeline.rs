@@ -147,6 +147,7 @@ pub struct RenderOptions {
     pub source_watermark: Option<(SourceWatermark, PathBuf)>,
     pub normalize_audio: bool,
     pub timeline_offset: f64,
+    pub primary_segments: Option<Vec<MediaCutSegment>>,
     pub split_screen: Option<Arc<PreparedSplitScreen>>,
     pub split_timeline: Option<Vec<SplitScreenSegment>>,
     pub panel_images: Option<[PathBuf; 2]>,
@@ -174,6 +175,7 @@ impl Default for RenderOptions {
             source_watermark: None,
             normalize_audio: false,
             timeline_offset: 0.,
+            primary_segments: None,
             split_screen: None,
             split_timeline: None,
             panel_images: None,
@@ -631,6 +633,67 @@ impl Pipeline {
         .await
         .map(|_| ())
     }
+
+    async fn stitch_primary_segments(
+        &self,
+        video: &Path,
+        segments: &[(f64, f64)],
+        has_audio: bool,
+        out: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<f64> {
+        let mut cmd = tools::ffmpeg(&self.config.tools.ffmpeg);
+        let mut filters = Vec::new();
+        let mut inputs = String::new();
+        let mut total_frames = 0;
+        for (i, &(start, end)) in segments.iter().enumerate() {
+            let frames = MediaCutSegment::frames(start, end);
+            let duration = frames as f64 / 30.;
+            cmd.args([
+                "-ss",
+                &format!("{start:.6}"),
+                "-t",
+                &format!("{:.6}", duration + 0.1),
+                "-i",
+            ])
+            .arg(video);
+            filters.push(format!(
+                "[{i}:v:0]fps=30,setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=0.1,trim=end_frame={frames},setpts=PTS-STARTPTS[v{i}]"
+            ));
+            inputs.push_str(&format!("[v{i}]"));
+            if has_audio {
+                let samples = frames * 1470;
+                filters.push(format!(
+                    "[{i}:a:0]aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,atrim=end_sample={samples},apad=whole_len={samples}[a{i}]"
+                ));
+                inputs.push_str(&format!("[a{i}]"));
+            }
+            total_frames += frames;
+        }
+        let audio = usize::from(has_audio);
+        let output = if has_audio { "[v][a]" } else { "[v]" };
+        filters.push(format!(
+            "{inputs}concat=n={}:v=1:a={audio}{output}",
+            segments.len()
+        ));
+        cmd.args(["-filter_complex", &filters.join(";"), "-map", "[v]"]);
+        tools::video_encoder(&mut cmd, &self.config.video_encoder, "20");
+        if has_audio {
+            cmd.args([
+                "-map",
+                "[a]",
+                "-c:a",
+                "pcm_s16le",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+            ]);
+        }
+        tools::run(cmd.arg(out), self.config.render_timeout, cancel).await?;
+        Ok(total_frames as f64 / 30.)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn render_window(
         &self,
@@ -648,9 +711,60 @@ impl Pipeline {
         if moment.start < 0. || !usable_duration(moment.end - moment.start) {
             bail!("invalid clip range");
         }
-        let video = video.canonicalize()?;
+        let mut video = video.canonicalize()?;
         let out = canonical_destination(out)?;
         let work = self.workdir("render-")?;
+        let abs_start = moment.start + options.timeline_offset;
+        let abs_end = moment.end + options.timeline_offset;
+        let mut stitched_moment = None;
+        let mut stitched_cues = None;
+        if let Some(cuts) = options.primary_segments.as_deref() {
+            if !MediaCutSegment::valid_for(cuts, None)
+                || cuts[0].start_sec < options.timeline_offset - 0.001
+            {
+                bail!("invalid primary cuts");
+            }
+            if cuts.len() > 1 || (cuts[0].start_sec, cuts[0].end_sec) != (abs_start, abs_end) {
+                let info =
+                    tools::probe_media_cancel(&self.config.tools.ffprobe, &video, cancel).await?;
+                let duration_tolerance = if options.timeline_offset > 0. {
+                    0.1
+                } else {
+                    0.
+                };
+                if !MediaCutSegment::valid_for(
+                    cuts,
+                    Some(options.timeline_offset + info.duration + duration_tolerance),
+                ) {
+                    bail!("primary cuts exceed source duration");
+                }
+                let absolute: Vec<_> = cuts
+                    .iter()
+                    .map(|cut| (cut.start_sec, cut.end_sec))
+                    .collect();
+                let local: Vec<_> = absolute
+                    .iter()
+                    .map(|&(start, end)| {
+                        (
+                            (start - options.timeline_offset).max(0.),
+                            (end - options.timeline_offset).max(0.),
+                        )
+                    })
+                    .collect();
+                let path = work.path().join("primary_cut.mov");
+                let duration = self
+                    .stitch_primary_segments(&video, &local, info.has_audio, &path, cancel)
+                    .await?;
+                video = path;
+                stitched_moment = Some(Moment {
+                    start: 0.,
+                    end: duration,
+                    ..moment.clone()
+                });
+                stitched_cues = Some(subtitles::clip_caption_cues_segments(cues, &absolute));
+            }
+        }
+        let moment = stitched_moment.as_ref().unwrap_or(moment);
         let (w, h) = options.aspect_ratio.output_size();
         let portrait = options.aspect_ratio == AspectRatio::Portrait;
         let landscape = options.aspect_ratio == AspectRatio::Landscape;
@@ -675,7 +789,7 @@ impl Pipeline {
         if split.is_some_and(|s| s.config.three_panel()) && panels.is_none() {
             bail!("three-panel layout requires two images");
         }
-        let duration = if split.is_some() || options.exact_range {
+        let duration = if split.is_some() || options.exact_range || stitched_moment.is_some() {
             moment.end - moment.start
         } else {
             (moment.end - moment.start).max(0.5)
@@ -721,10 +835,10 @@ impl Pipeline {
             layout.map(|l| l.seam_y_frac),
         );
         let two = facecam_layout.is_none() && split.is_none() && portrait && options.two_speakers;
-        let abs_start = moment.start + options.timeline_offset;
-        let abs_end = moment.end + options.timeline_offset;
         let clip_cues = if options.captions {
-            subtitles::clip_caption_cues(cues, abs_start, abs_end)
+            stitched_cues
+                .clone()
+                .unwrap_or_else(|| subtitles::clip_caption_cues(cues, abs_start, abs_end))
         } else {
             vec![]
         };
@@ -757,11 +871,16 @@ impl Pipeline {
         };
         let mut broll = None;
         if let (Some(split), Some(layout)) = (split, layout) {
+            let match_start = if stitched_moment.is_some() {
+                0.
+            } else {
+                abs_start
+            };
             let segments = self
                 .split_timeline(
                     split,
-                    (abs_start, abs_start + duration),
-                    cues,
+                    (match_start, match_start + duration),
+                    stitched_cues.as_deref().unwrap_or(cues),
                     options.split_timeline.as_deref(),
                     cancel,
                 )
@@ -1506,10 +1625,12 @@ impl Pipeline {
         cancel: &CancellationToken,
     ) -> Result<Vec<SplitScreenSegment>> {
         if let Some(segments) = manual.filter(|s| !s.is_empty()) {
-            return Ok(llm::normalize_split_timeline(
+            return Ok(llm::normalize_split_timeline_with_options(
                 segments.to_vec(),
                 end - start,
                 &split.catalog,
+                0.2,
+                true,
             ));
         }
         let offset = split.config.sync_offset();
@@ -3124,6 +3245,30 @@ impl Pipeline {
         };
         let exact_range =
             dvr.is_some() || job.hook_text_override.is_some() || job.facecam_layout.is_some();
+        if manual {
+            for range in &job.ranges {
+                if let Some(cuts) = &range.primary_segments {
+                    if !MediaCutSegment::valid_for(cuts, local_info.map(|info| info.duration)) {
+                        bail!("invalid primary cuts");
+                    }
+                }
+                if let Some(timeline) = range
+                    .split_timeline
+                    .as_deref()
+                    .filter(|timeline| timeline.iter().any(|cut| cut.source_end_sec.is_some()))
+                {
+                    let has_sources = split_config.is_some_and(|split| {
+                        !split.three_panel()
+                            && timeline.iter().all(|cut| {
+                                split.clips.iter().any(|source| source.id == cut.clip_id)
+                            })
+                    });
+                    if !has_sources || !SplitScreenSegment::valid_manual_timeline(timeline) {
+                        bail!("invalid secondary cuts");
+                    }
+                }
+            }
+        }
         let mut valid_ranges: Vec<_> = job
             .ranges
             .iter()
@@ -3301,14 +3446,14 @@ impl Pipeline {
             valid_ranges
                 .iter()
                 .map(|(index, r)| Moment {
-                    start: if local_job || exact_range {
+                    start: if local_job || exact_range || r.primary_segments.is_some() {
                         r.start
                     } else {
                         llm::round_time(r.start)
                     },
                     end: if let Some(info) = local_info {
                         r.end.min(info.duration)
-                    } else if exact_range {
+                    } else if exact_range || r.primary_segments.is_some() {
                         r.end
                     } else {
                         llm::round_time(r.end)
@@ -3421,6 +3566,7 @@ impl Pipeline {
                 .collect(),
             source_watermark: prepared_source_wm,
             timeline_offset: 0.,
+            primary_segments: None,
             split_screen: prepared_split,
             split_timeline: None,
             panel_images: None,
@@ -3482,7 +3628,8 @@ impl Pipeline {
                             dir.path(),
                             &prefix,
                             (moment.start, moment.end),
-                            split_config.is_some(),
+                            split_config.is_some()
+                                || (manual && valid_ranges[i].1.primary_segments.is_some()),
                             timeout,
                             attempt_timeout,
                             cancel,
@@ -3539,6 +3686,11 @@ impl Pipeline {
                 .ok_or_else(|| anyhow!("sumber video tidak tersedia untuk render"))?;
             let offset = if section.is_some() { moment.start } else { 0. };
             opts.timeline_offset = offset;
+            opts.primary_segments = if manual {
+                valid_ranges[i].1.primary_segments.clone()
+            } else {
+                None
+            };
             opts.split_timeline = if manual {
                 valid_ranges[i].1.split_timeline.clone()
             } else {
@@ -3628,6 +3780,24 @@ impl Pipeline {
                 None
             };
             let active_cues = range_cues.as_deref().unwrap_or(&cues);
+            let transcript = if let Some(cuts) = &opts.primary_segments {
+                cuts.iter()
+                    .map(|cut| llm::clip_transcript(active_cues, cut.start_sec, cut.end_sec))
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                llm::clip_transcript(active_cues, moment.start, moment.end)
+            };
+            let effective_duration =
+                opts.primary_segments
+                    .as_ref()
+                    .map_or(window.end - window.start, |cuts| {
+                        cuts.iter()
+                            .map(|cut| MediaCutSegment::frames(cut.start_sec, cut.end_sec))
+                            .sum::<u64>() as f64
+                            / 30.
+                    });
             let slot = if manual {
                 job.manual_range_slots
                     .get(valid_ranges[i].0)
@@ -3647,7 +3817,6 @@ impl Pipeline {
                 job.hook_text_override.as_deref(),
             ) {
                 if let Some(llm) = &self.llm {
-                    let transcript = llm::clip_transcript(active_cues, moment.start, moment.end);
                     if let Some(text) = llm.write_hook(&transcript).await {
                         window.hook_text = Some(text);
                     }
@@ -3706,7 +3875,7 @@ impl Pipeline {
                         hook_thumbnail::live_cover_frame(
                             &self.config.tools.ffmpeg,
                             &clip,
-                            window.end - window.start,
+                            effective_duration,
                             cancel,
                         )
                         .await
@@ -3714,9 +3883,18 @@ impl Pipeline {
                     result => result,
                 }
             } else {
+                let cover_window = opts
+                    .primary_segments
+                    .as_ref()
+                    .and_then(|cuts| cuts.first())
+                    .map(|first| Moment {
+                        start: (first.start_sec - offset).max(0.),
+                        end: first.end_sec - offset,
+                        ..window.clone()
+                    });
                 self.add_hook(
                     video,
-                    &window,
+                    cover_window.as_ref().unwrap_or(&window),
                     &clip,
                     cover_path.as_deref(),
                     job.hook_template,
@@ -3739,7 +3917,6 @@ impl Pipeline {
             if let Some(section) = section {
                 let _ = fs::remove_file(section);
             }
-            let transcript = llm::clip_transcript(active_cues, moment.start, moment.end);
             let result = ClipResult {
                 title: moment.title.clone(),
                 start: moment.start,

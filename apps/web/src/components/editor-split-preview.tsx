@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react"
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react"
 import { CircleAlert, LoaderCircle } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { useSplitText } from "@/components/media-source-picker"
@@ -10,23 +10,32 @@ import {
 import { apiUrl } from "@/lib/desktop"
 import { useLanguage } from "@/lib/i18n"
 import {
+  computeSecondaryTrackPreviewTime,
+  primaryOutputDuration,
+  primarySegmentDuration,
+  primarySourceToOutput,
+  resolvePrimarySegments,
+  resolveSecondarySegments,
+} from "@/lib/split-cuts"
+import {
   resolveSplitSyncOffset,
   resolveTwoPanelPcts,
   sourceVideo,
+  type MediaCutSegment,
   type SplitPanelFit,
   type SplitScreenClipSource,
   type SplitScreenConfig,
+  type SplitScreenSegment,
 } from "@/lib/split-screen"
 import { cn } from "@/lib/utils"
 
-const DRIFT_CHECK_MS = 100
+const DRIFT_CHECK_MS = 80
 const DRIFT_TOLERANCE_SEC = 0.08
-
 function clampVideoTargetTime(video: HTMLVideoElement, target: number, ended: boolean): number {
   const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null
   if (ended) return Math.max(0, Math.min(dur ?? Infinity, target) - 0.04)
   if (dur === null) return Math.max(0, target)
-  return Math.max(0, Math.min(dur - 0.04, target))
+  return Math.max(0, Math.min(dur - 0.001, target))
 }
 
 function applySecondaryAudio(
@@ -57,6 +66,10 @@ export function triggerSplitSecondaryPlay(input: {
   syncOffsetSec: number
   secondaryVolume: number
   muted: boolean
+  primarySegments?: MediaCutSegment[]
+  secondarySegments?: SplitScreenSegment[]
+  allClips?: SplitScreenClipSource[]
+  secondarySources?: Record<string, SecondarySourcePreview>
 }) {
   const { primary, secondary } = input
   if (!secondary || secondary.readyState < 1) return
@@ -64,18 +77,39 @@ export function triggerSplitSecondaryPlay(input: {
     Number.isFinite(secondary.duration) && secondary.duration > 0
       ? secondary.duration
       : input.secondaryDurationSec ?? null
-  const target = computeSecondaryPreviewTime({
-    primaryTimeSec: input.primaryOffsetSec + primary.currentTime,
-    trimStartSec: input.trimStartSec,
-    trimEndSec: input.trimEndSec,
-    secondaryKind: input.secondaryKind,
-    secondaryStartSec: input.secondaryStartSec,
-    secondarySegmentStartSec: input.secondarySegmentStartSec,
-    secondaryEndSec: input.secondaryEndSec,
-    secondaryTimelineOffset: input.secondaryTimelineOffset,
-    syncOffsetSec: input.syncOffsetSec,
-    secondaryDurationSec: duration,
-  })
+
+  const absPrimary = input.primaryOffsetSec + primary.currentTime
+  const target =
+    input.primarySegments && input.secondarySegments && input.allClips
+      ? (() => {
+          const totalOut = primaryOutputDuration(input.primarySegments)
+          const mapped = primarySourceToOutput(input.primarySegments, absPrimary)
+          const activeId = secondary.dataset.clipId
+          return computeSecondaryTrackPreviewTime({
+            outTimeSec: mapped.outTime,
+            clipDurationSec: totalOut,
+            segments: input.secondarySegments,
+            clips: input.allClips,
+            syncOffsetSec: input.syncOffsetSec,
+            secondarySources: input.secondarySources,
+            secondaryDurations:
+              activeId && duration != null ? { [activeId]: duration } : undefined,
+          })
+        })()
+      : computeSecondaryPreviewTime({
+          primaryTimeSec: absPrimary,
+          trimStartSec: input.trimStartSec,
+          trimEndSec: input.trimEndSec,
+          secondaryKind: input.secondaryKind,
+          secondaryStartSec: input.secondaryStartSec,
+          secondarySegmentStartSec: input.secondarySegmentStartSec,
+          secondaryEndSec: input.secondaryEndSec,
+          secondaryTimelineOffset: input.secondaryTimelineOffset,
+          syncOffsetSec: input.syncOffsetSec,
+          secondaryDurationSec: duration,
+        })
+
+  if ("clipId" in target && target.clipId !== secondary.dataset.clipId) return
   const silent = target.state !== "playing"
   applySecondaryAudio(secondary, input.secondaryVolume, input.muted, silent, false)
 
@@ -84,7 +118,7 @@ export function triggerSplitSecondaryPlay(input: {
     secondary.currentTime = clampVideoTargetTime(
       secondary,
       target.elementTime,
-      target.state === "ended",
+      target.state === "ended" && !("clipId" in target),
     )
     return
   }
@@ -146,12 +180,16 @@ export function EditorSplitPreview({
   secondaryVideoRef,
   splitScreen,
   secondaryClip,
+  allClips,
+  primarySegments,
+  secondarySegments,
   primarySrc,
   primaryBlocked = false,
   primaryPrep,
   primaryRetryPending = false,
   onRetryPrimary,
   secondarySource,
+  secondarySources,
   secondarySegmentStartSec,
   secondaryRetryPending = false,
   onRetrySecondary,
@@ -171,15 +209,19 @@ export function EditorSplitPreview({
   secondaryVideoRef: RefObject<HTMLVideoElement | null>
   splitScreen: SplitScreenConfig
   secondaryClip: SplitScreenClipSource
+  allClips?: SplitScreenClipSource[]
+  primarySegments?: MediaCutSegment[]
+  secondarySegments?: SplitScreenSegment[]
   primarySrc?: string
   primaryBlocked?: boolean
   primaryPrep?: EditorSourcePrep | null
   primaryRetryPending?: boolean
   onRetryPrimary?: () => void
   secondarySource?: SecondarySourcePreview | null
+  secondarySources?: Record<string, SecondarySourcePreview>
   secondarySegmentStartSec: number
   secondaryRetryPending?: boolean
-  onRetrySecondary?: () => void
+  onRetrySecondary?: (clipId?: string) => void
   trimStartSec: number
   trimEndSec: number
   primaryOffsetSec: number
@@ -189,28 +231,63 @@ export function EditorSplitPreview({
   onPrimaryPlay: () => void
   onPrimaryPause: () => void
   onPrimaryEnded: () => void
-  onPrimaryTimeUpdate: (absoluteSec: number) => void
+  onPrimaryTimeUpdate: (timeSec: number) => void
   className?: string
 }) {
   const st = useSplitText()
   const { language } = useLanguage()
   const { topPct, bottomPct } = resolveTwoPanelPcts(splitScreen)
   const syncOffsetSec = resolveSplitSyncOffset(splitScreen)
-  const isImageSecondary = secondaryClip.mediaType === "image"
-  const secondaryPrep = secondarySource?.prep ?? null
+
+  const useCutSync = Boolean(primarySegments && primarySegments.length > 0)
+  const resolvedPrimary = useMemo(
+    () => resolvePrimarySegments(trimStartSec, trimEndSec, primarySegments),
+    [trimStartSec, trimEndSec, primarySegments],
+  )
+  const totalOutDuration = useMemo(
+    () => primaryOutputDuration(resolvedPrimary),
+    [resolvedPrimary],
+  )
+  const resolvedClips = useMemo(
+    () => (allClips && allClips.length > 0 ? allClips : splitScreen.clips),
+    [allClips, splitScreen.clips],
+  )
+  const resolvedSecondary = useMemo(
+    () => resolveSecondarySegments(secondarySegments, resolvedClips, totalOutDuration),
+    [secondarySegments, resolvedClips, totalOutDuration],
+  )
+  const resolvedSecondarySources = useMemo(() => {
+    if (secondarySources) return secondarySources
+    if (secondarySource) return { [secondaryClip.id]: secondarySource }
+    return undefined
+  }, [secondarySources, secondarySource, secondaryClip.id])
+
+  const [activeSecondaryClipId, setActiveSecondaryClipId] = useState<string>(
+    () => resolvedSecondary[0]?.clipId ?? secondaryClip.id,
+  )
+  useEffect(() => {
+    if (!resolvedClips.some((c) => c.id === activeSecondaryClipId)) {
+      setActiveSecondaryClipId(resolvedSecondary[0]?.clipId ?? secondaryClip.id)
+    }
+  }, [activeSecondaryClipId, resolvedClips, resolvedSecondary, secondaryClip.id])
+
+  const activeClip =
+    resolvedClips.find((c) => c.id === activeSecondaryClipId) ?? secondaryClip
+  const activeSecondarySource = resolvedSecondarySources?.[activeClip.id] ?? null
+  const isImageSecondary = activeClip.mediaType === "image"
+  const secondaryPrep = activeSecondarySource?.prep ?? null
 
   const secondaryUrl = isImageSecondary
-    ? secondaryClip.mediaId
-      ? apiUrl(`/media/${encodeURIComponent(secondaryClip.mediaId)}/file`)
+    ? activeClip.mediaId
+      ? apiUrl(`/media/${encodeURIComponent(activeClip.mediaId)}/file`)
       : undefined
-    : secondarySource?.url
-      ? apiUrl(secondarySource.url)
-      : !secondarySource && (secondaryClip.kind === "upload" || secondaryClip.kind === "clip")
-        ? sourceVideo(secondaryClip)
+    : activeSecondarySource?.url
+      ? apiUrl(activeSecondarySource.url)
+      : !activeSecondarySource &&
+          (activeClip.kind === "upload" || activeClip.kind === "clip")
+        ? sourceVideo(activeClip)
         : undefined
 
-  const secondaryTimelineOffset = secondarySource?.timelineOffset ?? 0
-  const { kind: secondaryKind, startSec: secondaryStartSec, endSec: secondaryEndSec } = secondaryClip
   const secondaryVolume = splitScreen.secondaryVolume ?? 0
 
   const [syncBadge, setSyncBadge] = useState<{
@@ -219,7 +296,12 @@ export function EditorSplitPreview({
   }>({ state: "playing", waitRemainingSec: 0 })
   const autoplayMutedRef = useRef(false)
   const audioRef = useRef({ muted, volume: secondaryVolume, silent: true })
+  const secondaryDurationsRef = useRef<Record<string, number>>({})
+  const lastSecondarySegRef = useRef<number>(-1)
+  const callbacksRef = useRef({ onPrimaryTimeUpdate, onPrimaryEnded })
+  callbacksRef.current = { onPrimaryTimeUpdate, onPrimaryEnded }
 
+  // Keep audio updates isolated so volume drags never restart the sync RAF loop.
   useEffect(() => {
     autoplayMutedRef.current = false
     audioRef.current.muted = muted
@@ -231,13 +313,12 @@ export function EditorSplitPreview({
   }, [muted, secondaryVolume, secondaryUrl, secondaryVideoRef])
 
   useEffect(() => {
-    if (isImageSecondary || primaryBlocked || !secondaryUrl) return
+    if (primaryBlocked) return
     const primary = primaryVideoRef.current
-    const secondary = secondaryVideoRef.current
-    if (!primary || !secondary) return
+    if (!primary) return
 
     let rafId = 0
-    let lastCheck = 0
+    let lastDriftCheck = 0
 
     const updateBadge = (state: "waiting" | "playing" | "ended", waitRemainingSec: number) => {
       const roundedWait = Math.round(waitRemainingSec * 10) / 10
@@ -248,24 +329,58 @@ export function EditorSplitPreview({
       )
     }
 
-    const syncNow = (forceSeek: boolean) => {
-      if (secondary.readyState < 1) return
-      const duration =
+    const syncSecondaryNow = (forceSeek: boolean, overrideOutTime?: number) => {
+      const secondary = secondaryVideoRef.current
+
+      const absPrimary = primaryOffsetSec + primary.currentTime
+      const outTime =
+        overrideOutTime ?? primarySourceToOutput(resolvedPrimary, absPrimary).outTime
+
+      const activeDur =
+        secondary && secondary.readyState >= 1 &&
         Number.isFinite(secondary.duration) && secondary.duration > 0
           ? secondary.duration
-          : secondaryClip.durationSec ?? null
-      const target = computeSecondaryPreviewTime({
-        primaryTimeSec: primaryOffsetSec + primary.currentTime,
-        trimStartSec,
-        trimEndSec,
-        secondaryKind,
-        secondaryStartSec,
-        secondarySegmentStartSec,
-        secondaryEndSec,
-        secondaryTimelineOffset,
-        syncOffsetSec,
-        secondaryDurationSec: duration,
-      })
+          : null
+      if (activeDur != null) {
+        secondaryDurationsRef.current[activeClip.id] = activeDur
+      }
+
+      const target = useCutSync
+        ? computeSecondaryTrackPreviewTime({
+            outTimeSec: outTime,
+            clipDurationSec: totalOutDuration,
+            segments: resolvedSecondary,
+            clips: resolvedClips,
+            syncOffsetSec,
+            secondarySources: resolvedSecondarySources,
+            secondaryDurations: secondaryDurationsRef.current,
+          })
+        : {
+            clipId: activeClip.id,
+            segmentIndex: 0,
+            ...computeSecondaryPreviewTime({
+              primaryTimeSec: absPrimary,
+              trimStartSec,
+              trimEndSec,
+              secondaryKind: activeClip.kind,
+              secondaryStartSec: activeClip.startSec,
+              secondarySegmentStartSec,
+              secondaryEndSec: activeClip.endSec,
+              secondaryTimelineOffset: activeSecondarySource?.timelineOffset ?? 0,
+              syncOffsetSec,
+              secondaryDurationSec: activeDur ?? activeClip.durationSec,
+            }),
+          }
+
+      if (target.clipId && target.clipId !== activeClip.id) {
+        lastSecondarySegRef.current = target.segmentIndex
+        setActiveSecondaryClipId(target.clipId)
+        return
+      }
+      if (isImageSecondary || !secondaryUrl || !secondary || secondary.readyState < 1) return
+
+      const segChanged = target.segmentIndex !== lastSecondarySegRef.current
+      lastSecondarySegRef.current = target.segmentIndex
 
       updateBadge(target.state, target.waitRemainingSec)
       const audio = audioRef.current
@@ -284,16 +399,20 @@ export function EditorSplitPreview({
         const desired = clampVideoTargetTime(
           secondary,
           target.elementTime,
-          target.state === "ended",
+          target.state === "ended" && !useCutSync,
         )
-        if (forceSeek || Math.abs(secondary.currentTime - desired) > 0.03) {
+        if (forceSeek || segChanged || Math.abs(secondary.currentTime - desired) > 0.03) {
           secondary.currentTime = desired
         }
         return
       }
 
       const desired = clampVideoTargetTime(secondary, target.elementTime, false)
-      if (forceSeek || Math.abs(secondary.currentTime - desired) > DRIFT_TOLERANCE_SEC) {
+      if (
+        forceSeek ||
+        segChanged ||
+        Math.abs(secondary.currentTime - desired) > DRIFT_TOLERANCE_SEC
+      ) {
         secondary.currentTime = desired
       }
       if (secondary.paused) {
@@ -308,35 +427,70 @@ export function EditorSplitPreview({
       }
     }
 
+    const checkPrimaryCutBoundary = (): boolean => {
+      if (!useCutSync || resolvedPrimary.length === 0) return false
+      const absPrimary = primaryOffsetSec + primary.currentTime
+      const mapped = primarySourceToOutput(resolvedPrimary, absPrimary)
+      if (mapped.ended) {
+        primary.pause()
+        secondaryVideoRef.current?.pause()
+        callbacksRef.current.onPrimaryTimeUpdate(totalOutDuration)
+        syncSecondaryNow(true, totalOutDuration)
+        callbacksRef.current.onPrimaryEnded()
+        return true
+      }
+
+      if (mapped.inGap && mapped.nextSegmentStartSource != null) {
+        primary.currentTime = Math.max(0, mapped.nextSegmentStartSource - primaryOffsetSec)
+        callbacksRef.current.onPrimaryTimeUpdate(mapped.outTime)
+        syncSecondaryNow(true, mapped.outTime)
+        return false
+      }
+
+      return false
+    }
+
     const tick = (now: number) => {
       if (primary.paused || primary.ended) {
         rafId = 0
         return
       }
-      if (now - lastCheck >= DRIFT_CHECK_MS) {
-        lastCheck = now
-        syncNow(false)
+      if (checkPrimaryCutBoundary()) {
+        rafId = 0
+        return
+      }
+      if (resolvedPrimary.length > 1) {
+        const mapped = primarySourceToOutput(resolvedPrimary, primaryOffsetSec + primary.currentTime)
+        const segment = resolvedPrimary[mapped.segmentIndex]
+        const rate = (segment.endSec - segment.startSec) / primarySegmentDuration(segment, true)
+        if (primary.playbackRate !== rate) primary.playbackRate = rate
+      }
+      if (now - lastDriftCheck >= DRIFT_CHECK_MS) {
+        lastDriftCheck = now
+        syncSecondaryNow(false)
       }
       rafId = window.requestAnimationFrame(tick)
     }
 
     const startLoop = () => {
       window.cancelAnimationFrame(rafId)
-      lastCheck = 0
-      syncNow(false)
-      rafId = window.requestAnimationFrame(tick)
+      lastDriftCheck = 0
+      if (!checkPrimaryCutBoundary()) {
+        syncSecondaryNow(false)
+        rafId = window.requestAnimationFrame(tick)
+      }
     }
 
     const onPauseOrEnded = () => {
       window.cancelAnimationFrame(rafId)
       rafId = 0
-      secondary.pause()
-      syncNow(true)
+      secondaryVideoRef.current?.pause()
+      syncSecondaryNow(true)
     }
 
-    const onForceSync = () => syncNow(true)
+    const onForceSync = () => syncSecondaryNow(true)
 
-    syncNow(true)
+    syncSecondaryNow(true)
     if (!primary.paused && !primary.ended) startLoop()
 
     primary.addEventListener("play", startLoop)
@@ -345,8 +499,9 @@ export function EditorSplitPreview({
     primary.addEventListener("seeked", onForceSync)
     primary.addEventListener("loadedmetadata", onForceSync)
     primary.addEventListener("loadeddata", onForceSync)
-    secondary.addEventListener("loadedmetadata", onForceSync)
-    secondary.addEventListener("loadeddata", onForceSync)
+    const secondary = secondaryVideoRef.current
+    secondary?.addEventListener("loadedmetadata", onForceSync)
+    secondary?.addEventListener("loadeddata", onForceSync)
 
     return () => {
       window.cancelAnimationFrame(rafId)
@@ -356,26 +511,30 @@ export function EditorSplitPreview({
       primary.removeEventListener("seeked", onForceSync)
       primary.removeEventListener("loadedmetadata", onForceSync)
       primary.removeEventListener("loadeddata", onForceSync)
-      secondary.removeEventListener("loadedmetadata", onForceSync)
-      secondary.removeEventListener("loadeddata", onForceSync)
+      primary.playbackRate = 1
+      secondary?.removeEventListener("loadedmetadata", onForceSync)
+      secondary?.removeEventListener("loadeddata", onForceSync)
     }
   }, [
+    activeClip,
+    activeSecondarySource?.timelineOffset,
     isImageSecondary,
     primaryBlocked,
     primaryOffsetSec,
     primarySrc,
     primaryVideoRef,
-    secondaryClip.durationSec,
-    secondaryKind,
-    secondaryStartSec,
+    resolvedClips,
+    resolvedPrimary,
+    resolvedSecondary,
+    resolvedSecondarySources,
     secondarySegmentStartSec,
-    secondaryEndSec,
-    secondaryTimelineOffset,
     secondaryUrl,
     secondaryVideoRef,
     syncOffsetSec,
-    trimStartSec,
+    totalOutDuration,
     trimEndSec,
+    trimStartSec,
+    useCutSync,
   ])
 
   if (primaryBlocked) {
@@ -444,7 +603,12 @@ export function EditorSplitPreview({
         onPause={onPrimaryPause}
         onEnded={onPrimaryEnded}
         onTimeUpdate={(e) => {
-          onPrimaryTimeUpdate(primaryOffsetSec + e.currentTarget.currentTime)
+          const absSec = primaryOffsetSec + e.currentTarget.currentTime
+          if (useCutSync) {
+            onPrimaryTimeUpdate(primarySourceToOutput(resolvedPrimary, absSec).outTime)
+          } else {
+            onPrimaryTimeUpdate(absSec)
+          }
         }}
       />
       <span
@@ -479,7 +643,7 @@ export function EditorSplitPreview({
             )}
             <img
               src={secondaryUrl}
-              alt={secondaryClip.label || st.image}
+              alt={activeClip.label || st.image}
               onClick={onTogglePlay}
               className={cn(
                 "relative z-10 size-full cursor-pointer",
@@ -494,10 +658,16 @@ export function EditorSplitPreview({
             )}
             <video
               ref={secondaryVideoRef}
+              data-clip-id={activeClip.id}
               src={secondaryUrl}
               playsInline
               preload="auto"
               onClick={onTogglePlay}
+              onLoadedMetadata={(e) => {
+                if (Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0) {
+                  secondaryDurationsRef.current[activeClip.id] = e.currentTarget.duration
+                }
+              }}
               className={cn(
                 "relative z-10 size-full cursor-pointer",
                 fit === "contain_blur" ? "object-contain" : "object-cover",
@@ -527,14 +697,14 @@ export function EditorSplitPreview({
               {secondaryPrep?.error ?? st.syncPreviewUnavailable}
             </p>
             {onRetrySecondary &&
-              secondaryClip.kind === "url" &&
+              activeClip.kind === "url" &&
               secondaryPrep?.status !== "unavailable" && (
                 <Button
                   type="button"
                   size="sm"
                   variant="secondary"
                   disabled={secondaryRetryPending}
-                  onClick={onRetrySecondary}
+                  onClick={() => onRetrySecondary(activeClip.id)}
                   className="min-h-11 sm:min-h-7 sm:text-[11px]"
                 >
                   {st.retry}

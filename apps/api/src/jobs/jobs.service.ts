@@ -42,6 +42,7 @@ import {
   normalizeSourceWatermark,
 } from '@clipper/shared';
 import { BriefHistoryService } from '../briefs/brief-history.service';
+import { primarySegmentsSchema, validSecondarySourceEnd } from '../clips/clip-editor-settings';
 import { hookThumbnailFilePath, resolveClipPath } from '../clips/clip-path';
 import { CLIP_PUBLICATION_SELECT } from '../clips/clip-publications';
 import { lockDemoAccount } from '../demo/demo-clip-quota';
@@ -1062,13 +1063,27 @@ function normalizeRanges(dto: CreateJobDto): ManualRange[] {
     if (reason) normalized.reason = reason;
     if (hookText) normalized.hookText = hookText;
     if (typeof range.viralScore === 'number') normalized.viralScore = range.viralScore;
+    if (range.primarySegments) {
+      const parsed = primarySegmentsSchema.safeParse(range.primarySegments);
+      if (!parsed.success) {
+        throw new BadRequestException('Potongan sumber utama tidak valid.');
+      }
+      const cuts = parsed.data;
+      normalized.start = cuts[0].startSec;
+      normalized.end = cuts[cuts.length - 1].endSec;
+      if (cuts.length > 1) normalized.primarySegments = cuts;
+    }
     if (range.splitTimeline) {
       if (range.splitTimeline.some((segment) => segment.atEnd <= segment.atStart)) {
         throw new BadRequestException('atEnd pada timeline split screen harus lebih besar dari atStart.');
       }
-      normalized.splitTimeline = range.splitTimeline.map(({ atStart, atEnd, clipId, sourceStartSec, reason }) => ({
+      if (!range.splitTimeline.every(validSecondarySourceEnd)) {
+        throw new BadRequestException('sourceEndSec pada timeline split screen harus lebih dari 0,05 detik setelah sourceStartSec.');
+      }
+      normalized.splitTimeline = range.splitTimeline.map(({ atStart, atEnd, clipId, sourceStartSec, sourceEndSec, reason }) => ({
         atStart, atEnd, clipId,
         ...(sourceStartSec != null ? { sourceStartSec } : {}),
+        ...(sourceEndSec != null ? { sourceEndSec } : {}),
         ...(reason != null ? { reason } : {}),
       }));
     }

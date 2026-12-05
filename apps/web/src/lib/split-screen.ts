@@ -93,13 +93,7 @@ export interface SplitScreenClipSource {
   durationSec?: number | null
 }
 
-export interface SplitScreenSegment {
-  atStart: number
-  atEnd: number
-  clipId: string
-  sourceStartSec?: number
-  reason?: string
-}
+export type { MediaCutSegment, SplitScreenSegment } from "@clipper/shared"
 
 export interface ThreePanelImageSource {
   kind: "upload"

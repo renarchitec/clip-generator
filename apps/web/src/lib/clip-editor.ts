@@ -1,7 +1,10 @@
 import type { AspectRatio, Clip, JobSnapshot } from "./api"
+import type { ClipEditorSourcePrep } from "@clipper/shared"
+import { MAX_SEGMENTS, MIN_SEGMENT_SEC, hasSecondarySourceEnd } from "./split-cuts.ts"
 import type { SourceWatermarkConfig } from "./source-watermark"
 import {
   clampSplitSyncOffset,
+  type MediaCutSegment,
   type SplitScreenSegment,
   type SplitScreenClipSource,
   type SplitScreenConfig,
@@ -49,6 +52,8 @@ export type Settings = Pick<
   twoSpeakers?: boolean
   reframe?: JobSnapshot["reframe"]
   splitScreen?: SplitScreenConfig | null
+  primarySegments?: MediaCutSegment[] | null
+  splitTimeline?: SplitScreenSegment[] | null
 }
 export type EditorClip = Clip & {
   jobId?: string
@@ -57,10 +62,12 @@ export type EditorClip = Clip & {
 }
 export type ActiveRender = { renderId: string; status: "rendering" }
 export type LastRender = { renderId: string; status: "failed"; error: string }
-export type EditorSourcePrep = {
-  status: "ready" | "preparing" | "failed" | "unavailable"
-  rangeKey: string
-  error?: string
+export type EditorSourcePrep = ClipEditorSourcePrep
+
+export type SecondarySourceRangeParam = {
+  clipId: string
+  start: number
+  end: number
 }
 
 export type SecondarySourcePreview = {
@@ -72,7 +79,7 @@ export type SecondarySourcePreview = {
 export type EditorData = {
   clip: EditorClip
   settings: Settings
-  sourceUrl?: string
+  sourceUrl?: string | null
   sourceTimelineOffset?: number
   sourcePrep?: EditorSourcePrep | null
   secondarySources?: Record<string, SecondarySourcePreview>
@@ -87,6 +94,10 @@ export function editorRangeKey(start: number, end: number) {
   return `${a}:${b}`
 }
 
+export function secondarySourceRangeKey(range?: SecondarySourceRangeParam | null) {
+  return range ? `${range.clipId}:${editorRangeKey(range.start, range.end)}` : ""
+}
+
 export function needsOriginalSourceClip(clip: EditorClip) {
   return (clip.primarySource?.kind ?? "url") === "url"
 }
@@ -95,12 +106,32 @@ export function editorSourceQueryPath(
   clipId: string,
   start: number,
   end: number,
+  secondary?: SecondarySourceRangeParam | null,
 ) {
   const params = new URLSearchParams({
     sourceStart: String(start),
     sourceEnd: String(end),
   })
+  if (
+    secondary &&
+    secondary.clipId.trim() &&
+    validTrim(secondary.start, secondary.end)
+  ) {
+    params.set("secondaryClipId", secondary.clipId)
+    params.set("secondaryStart", String(secondary.start))
+    params.set("secondaryEnd", String(secondary.end))
+  }
   return `/clips/${encodeURIComponent(clipId)}/editor?${params}`
+}
+
+const COVERAGE_EPSILON_SEC = 0.05
+
+function hasCoveredBounds(prep?: EditorSourcePrep | null): prep is EditorSourcePrep & {
+  coveredStartSec: number
+  coveredEndSec: number
+} {
+  return prep?.status === "ready" && Number.isFinite(prep.coveredStartSec) &&
+    Number.isFinite(prep.coveredEndSec)
 }
 
 export function sourcePrepMatchesTrim(
@@ -109,7 +140,53 @@ export function sourcePrepMatchesTrim(
   trimEnd: number,
 ) {
   if (!sourcePrep) return true
+  if (hasCoveredBounds(sourcePrep)) {
+    return (
+      trimStart >= sourcePrep.coveredStartSec - COVERAGE_EPSILON_SEC &&
+      (trimEnd <= sourcePrep.coveredEndSec + COVERAGE_EPSILON_SEC ||
+        Boolean(sourcePrep.reachedEof))
+    )
+  }
   return sourcePrep.rangeKey === editorRangeKey(trimStart, trimEnd)
+}
+
+export function isRangeCoveredBySource(input: {
+  sourceUrl?: string | null
+  sourcePrep?: EditorSourcePrep | null
+  offset: number
+  duration: number
+  trimStart: number
+  trimEnd: number
+}): boolean {
+  if (!input.sourceUrl) return false
+  if (!validTrim(input.trimStart, input.trimEnd)) return false
+  if (input.offset === 0 && input.sourcePrep == null) return true
+  if (
+    input.sourcePrep?.status === "failed" ||
+    input.sourcePrep?.status === "unavailable"
+  ) {
+    return false
+  }
+  if (hasCoveredBounds(input.sourcePrep)) {
+    return sourcePrepMatchesTrim(input.sourcePrep, input.trimStart, input.trimEnd)
+  }
+  if (
+    input.sourcePrep?.status === "ready" &&
+    sourcePrepMatchesTrim(input.sourcePrep, input.trimStart, input.trimEnd)
+  ) {
+    return true
+  }
+  if (
+    Number.isFinite(input.offset) &&
+    Number.isFinite(input.duration) &&
+    input.duration > 0
+  ) {
+    return (
+      input.trimStart >= input.offset - COVERAGE_EPSILON_SEC &&
+      input.trimEnd <= input.offset + input.duration + COVERAGE_EPSILON_SEC
+    )
+  }
+  return false
 }
 
 export function originalPreviewReady(input: {
@@ -117,13 +194,98 @@ export function originalPreviewReady(input: {
   sourcePrep?: EditorSourcePrep | null
   trimStart: number
   trimEnd: number
+  offset?: number
+  duration?: number
 }) {
-  return (
-    Boolean(input.sourceUrl) &&
-    sourcePrepMatchesTrim(input.sourcePrep, input.trimStart, input.trimEnd) &&
-    input.sourcePrep?.status !== "failed" &&
-    input.sourcePrep?.status !== "unavailable"
-  )
+  if (!input.sourceUrl) return false
+  if (
+    input.sourcePrep?.status === "failed" ||
+    input.sourcePrep?.status === "unavailable"
+  ) {
+    return false
+  }
+  if (sourcePrepMatchesTrim(input.sourcePrep, input.trimStart, input.trimEnd)) {
+    return true
+  }
+  if (hasCoveredBounds(input.sourcePrep)) return false
+  if (
+    typeof input.offset === "number" &&
+    typeof input.duration === "number" &&
+    Number.isFinite(input.offset) &&
+    Number.isFinite(input.duration) &&
+    input.duration > 0
+  ) {
+    return (
+      input.trimStart >= input.offset - COVERAGE_EPSILON_SEC &&
+      input.trimEnd <= input.offset + input.duration + COVERAGE_EPSILON_SEC
+    )
+  }
+  return false
+}
+
+export type EditorSourceFields = Pick<EditorData, "sourceUrl" | "sourceTimelineOffset" | "sourcePrep" | "secondarySources">
+
+export function retainEditorSourcePreviews(
+  previous: EditorSourceFields,
+  next: EditorSourceFields,
+  requestedSecondaryId?: string,
+): EditorSourceFields {
+  const primary = next.sourceUrl || !previous.sourceUrl ? next : previous
+  const secondarySources = { ...previous.secondarySources }
+  for (const [id, entry] of Object.entries(next.secondarySources ?? {})) {
+    if (!secondarySources[id]?.url || (entry.url && (!requestedSecondaryId || id === requestedSecondaryId))) {
+      secondarySources[id] = entry
+    }
+  }
+  return {
+    sourceUrl: primary.sourceUrl,
+    sourceTimelineOffset: primary.sourceTimelineOffset,
+    sourcePrep: primary.sourcePrep,
+    secondarySources,
+  }
+}
+
+export function secondaryRangeCovered(
+  range: SecondarySourceRangeParam,
+  source?: SecondarySourcePreview,
+) {
+  return isRangeCoveredBySource({
+    sourceUrl: source?.url,
+    sourcePrep: source?.prep,
+    offset: source?.timelineOffset ?? 0,
+    duration: 0,
+    trimStart: range.start,
+    trimEnd: range.end,
+  })
+}
+
+export function uncoveredSecondarySourceRanges(
+  segments: SplitScreenSegment[],
+  clips: SplitScreenClipSource[],
+  outputDuration: number,
+  sources: Record<string, SecondarySourcePreview>,
+): SecondarySourceRangeParam[] {
+  const byClip = new Map<string, SecondarySourceRangeParam>()
+  for (const [index, segment] of segments.entries()) {
+    const clip = clips.find((clip) => clip.id === segment.clipId)
+    if (clip?.kind !== "url" || clip.mediaType === "image") continue
+    const origin = Math.max(0, clip.startSec ?? 0)
+    const start = origin + Math.max(0, segment.sourceStartSec ?? 0)
+    const renderStart = index === 0 ? 0 : segment.atStart
+    const renderEnd = segments[index + 1]?.atStart ?? outputDuration
+    const requestedEnd = segment.sourceEndSec == null
+      ? start + renderEnd - renderStart
+      : origin + segment.sourceEndSec
+    const end = Math.min(clip.endSec ?? Infinity, requestedEnd)
+    if (!validTrim(start, end)) continue
+    const previous = byClip.get(clip.id)
+    byClip.set(clip.id, {
+      clipId: clip.id,
+      start: Math.min(previous?.start ?? start, start),
+      end: Math.max(previous?.end ?? end, end),
+    })
+  }
+  return Array.from(byClip.values()).filter((range) => !secondaryRangeCovered(range, sources[range.clipId]))
 }
 
 export function cropSourceReadyForSave(input: {
@@ -483,6 +645,99 @@ export function computeSecondaryPreviewTime(input: {
   }
 }
 
+/** Normalizes primary cut segments; a single segment matching [start, end] collapses to null. */
+export function sanitizeEditorPrimarySegments(
+  raw: Settings["primarySegments"],
+  start: number,
+  end: number,
+): MediaCutSegment[] | null | undefined {
+  if (raw === undefined) return undefined
+  if (raw === null) return null
+  const valid = raw
+    .filter(
+      (seg) =>
+        seg &&
+        typeof seg.startSec === "number" &&
+        typeof seg.endSec === "number" &&
+        Number.isFinite(seg.startSec) &&
+        Number.isFinite(seg.endSec) &&
+        seg.startSec >= 0 &&
+        seg.endSec - seg.startSec >= MIN_SEGMENT_SEC - 1e-9,
+    )
+    .map((seg) => ({
+      startSec: round3(Math.max(0, seg.startSec)),
+      endSec: round3(seg.endSec),
+    }))
+    .sort((a, b) => a.startSec - b.startSec)
+
+  const clean: MediaCutSegment[] = []
+  for (const seg of valid) {
+    if (clean.length >= MAX_SEGMENTS) break
+    const prevEnd = clean.length > 0 ? clean[clean.length - 1].endSec : 0
+    const startSec = round3(Math.max(prevEnd, seg.startSec))
+    if (seg.endSec - startSec < MIN_SEGMENT_SEC - 1e-9) continue
+    clean.push({ startSec, endSec: seg.endSec })
+  }
+  if (clean.length === 0) return null
+  if (
+    clean.length === 1 &&
+    Math.abs(clean[0].startSec - round3(start)) <= 0.001 &&
+    Math.abs(clean[0].endSec - round3(end)) <= 0.001
+  ) {
+    return null
+  }
+  return clean
+}
+
+/** Sanitizes manual splitTimeline segments; preserves null when cleared and omits when undefined. */
+export function sanitizeEditorSplitTimeline(
+  raw: Settings["splitTimeline"],
+): SplitScreenSegment[] | null | undefined {
+  if (raw === undefined) return undefined
+  if (raw === null) return null
+  const sorted = raw
+    .filter(
+      (seg) =>
+        seg &&
+        typeof seg.clipId === "string" &&
+        seg.clipId.trim().length > 0 &&
+        typeof seg.atStart === "number" &&
+        typeof seg.atEnd === "number" &&
+        Number.isFinite(seg.atStart) &&
+        Number.isFinite(seg.atEnd) &&
+        seg.atStart >= 0 &&
+        seg.atEnd - seg.atStart >= MIN_SEGMENT_SEC - 1e-9,
+    )
+    .sort((a, b) => a.atStart - b.atStart)
+
+  const clean: SplitScreenSegment[] = []
+  for (const seg of sorted) {
+    if (clean.length >= MAX_SEGMENTS) break
+    const prevEnd = clean.length > 0 ? clean[clean.length - 1].atEnd : 0
+    const atStart = round3(Math.max(prevEnd, Math.max(0, seg.atStart)))
+    const atEnd = round3(seg.atEnd)
+    if (atEnd - atStart < MIN_SEGMENT_SEC - 1e-9) continue
+    const sourceStartSec =
+      typeof seg.sourceStartSec === "number" && Number.isFinite(seg.sourceStartSec)
+        ? Math.max(0, seg.sourceStartSec)
+        : undefined
+    const sourceEndSec = hasSecondarySourceEnd(sourceStartSec ?? 0, seg.sourceEndSec) ? seg.sourceEndSec : undefined
+    const reason =
+      typeof seg.reason === "string" && seg.reason.trim().length > 0
+        ? seg.reason.trim()
+        : undefined
+    clean.push({
+      atStart,
+      atEnd,
+      clipId: seg.clipId.trim(),
+      ...(sourceStartSec !== undefined ? { sourceStartSec } : {}),
+      ...(sourceEndSec !== undefined ? { sourceEndSec } : {}),
+      ...(reason !== undefined ? { reason } : {}),
+    })
+  }
+  return clean.length > 0 ? clean : null
+}
+
 /** Builds the strict payload expected by POST /api/clips/:id/editor on both cloud and desktop APIs. */
 export function prepareEditorSaveSettings(
   settings: Settings,
@@ -493,9 +748,37 @@ export function prepareEditorSaveSettings(
       ? sourceWatermarkOverride
       : settings.sourceWatermark ?? null
   const splitScreen = sanitizeEditorSplitScreen(settings.splitScreen)
+  const primarySegments = sanitizeEditorPrimarySegments(
+    settings.primarySegments,
+    settings.start,
+    settings.end,
+  )
+  let splitTimeline = sanitizeEditorSplitTimeline(settings.splitTimeline)
+  if (splitTimeline && splitScreen !== undefined) {
+    const clips = splitScreen?.enabled && splitScreen.layout !== "three_panel" ? splitScreen.clips : []
+    splitTimeline = splitTimeline.filter((cut) => clips.some((clip) => clip.id === cut.clipId))
+    if (!splitTimeline.length) splitTimeline = null
+  }
+  const {
+    primarySegments: _rawPrimarySegments,
+    splitTimeline: _rawSplitTimeline,
+    ...restSettings
+  } = settings
+  const start =
+    Array.isArray(primarySegments) && primarySegments.length > 0
+      ? primarySegments[0].startSec
+      : restSettings.start
+  const end =
+    Array.isArray(primarySegments) && primarySegments.length > 0
+      ? primarySegments[primarySegments.length - 1].endSec
+      : restSettings.end
   return {
-    ...settings,
+    ...restSettings,
+    start,
+    end,
     ...(splitScreen !== undefined ? { splitScreen } : {}),
+    ...(primarySegments !== undefined ? { primarySegments } : {}),
+    ...(splitTimeline !== undefined ? { splitTimeline } : {}),
     watermark: sanitizeEditorWatermarks(settings.watermark),
     sourceWatermark,
     outro: sanitizeEditorOutro(settings.outro),
@@ -503,10 +786,14 @@ export function prepareEditorSaveSettings(
 }
 
 export function settingsDiffer(initial: Settings, current: Settings): boolean {
-  return (
-    JSON.stringify(prepareEditorSaveSettings(initial)) !==
-    JSON.stringify(prepareEditorSaveSettings(current))
-  )
+  const a = prepareEditorSaveSettings(initial)
+  const b = prepareEditorSaveSettings(current)
+  // Treat omitted and null primarySegments as identical when comparing dirtiness.
+  const norm = (obj: Record<string, unknown>) => ({
+    ...obj,
+    primarySegments: obj.primarySegments ?? null,
+  })
+  return JSON.stringify(norm(a)) !== JSON.stringify(norm(b))
 }
 
 export type RenderProgress = {

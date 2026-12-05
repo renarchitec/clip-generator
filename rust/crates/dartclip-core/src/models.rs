@@ -367,7 +367,54 @@ pub struct SplitScreenSegment {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_start_sec: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_end_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MediaCutSegment {
+    pub start_sec: f64,
+    pub end_sec: f64,
+}
+
+impl MediaCutSegment {
+    pub fn valid_for(cuts: &[Self], duration: Option<f64>) -> bool {
+        (1..=30).contains(&cuts.len())
+            && cuts.iter().enumerate().all(|(i, cut)| {
+                cut.start_sec.is_finite()
+                    && cut.end_sec.is_finite()
+                    && cut.start_sec >= 0.
+                    && cut.end_sec - cut.start_sec >= 0.2 - 1e-9
+                    && (i == 0 || cut.start_sec >= cuts[i - 1].end_sec - 0.001)
+                    && duration.is_none_or(|duration| cut.end_sec <= duration + 0.001)
+            })
+    }
+
+    pub(crate) fn frames(start: f64, end: f64) -> u64 {
+        ((end - start) * 30.).round().max(1.) as u64
+    }
+}
+
+impl SplitScreenSegment {
+    pub fn valid_manual_timeline(cuts: &[Self]) -> bool {
+        (1..=30).contains(&cuts.len())
+            && cuts.iter().enumerate().all(|(i, cut)| {
+                let start = cut.source_start_sec.unwrap_or(0.);
+                !cut.clip_id.is_empty()
+                    && cut.at_start.is_finite()
+                    && cut.at_end.is_finite()
+                    && cut.at_start >= 0.
+                    && cut.at_end - cut.at_start >= 0.2 - 1e-9
+                    && (i == 0 || cut.at_start >= cuts[i - 1].at_end - 0.001)
+                    && start.is_finite()
+                    && start >= 0.
+                    && cut
+                        .source_end_sec
+                        .is_none_or(|end| end.is_finite() && end > start + 0.05)
+            })
+    }
 }
 
 /// Zoom (1..3) and pan (-1..1 of the overflow on each axis) of a banner image
@@ -1507,6 +1554,8 @@ pub struct ManualRange {
     pub start: f64,
     pub end: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_segments: Option<Vec<MediaCutSegment>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -1532,9 +1581,28 @@ pub struct ManualRange {
 impl ManualRange {
     fn from_value(v: &Value) -> Option<Self> {
         v.as_object()?;
+        let primary = first(v, &["primarySegments", "primary_segments"]);
+        let (start, end, primary_segments) = if primary.is_null() {
+            (
+                number(&v["start"]).unwrap_or_default(),
+                number(&v["end"]).unwrap_or_default(),
+                None,
+            )
+        } else {
+            let cuts: Vec<MediaCutSegment> = serde_json::from_value(primary.clone()).ok()?;
+            if !MediaCutSegment::valid_for(&cuts, None) {
+                return None;
+            }
+            (
+                cuts.first()?.start_sec,
+                cuts.last()?.end_sec,
+                (cuts.len() > 1).then_some(cuts),
+            )
+        };
         Some(Self {
-            start: number(&v["start"]).unwrap_or_default(),
-            end: number(&v["end"]).unwrap_or_default(),
+            start,
+            end,
+            primary_segments,
             title: text(&v["title"], 70),
             reason: text(&v["reason"], 200),
             hook_text: text(first(v, &["hookText", "hook_text"]), 80).map(|s| s.trim_end().into()),
@@ -1618,8 +1686,8 @@ impl JobParams {
             clip_count: (number(first(v, &["clipCount", "clip_count"])).unwrap_or(3.) as usize)
                 .max(1),
             target_duration_sec: number(first(v, &["targetDurationSec", "target_duration_sec"]))
-                .unwrap_or(45.)
-                .max(1.),
+                .map(|duration| if duration > 0. { duration } else { 1. })
+                .unwrap_or(45.),
         }
     }
 }
@@ -2403,6 +2471,15 @@ mod tests {
         let old: PreviewJobResult =
             serde_json::from_value(json!({"candidates":[],"cues":[]})).unwrap();
         assert!(old.broll_summaries.is_none());
+    }
+
+    #[test]
+    fn job_params_preserve_fractional_editor_duration() {
+        let params: JobParams = serde_json::from_value(json!({
+            "clipCount": 1, "targetDurationSec": 0.65,
+        }))
+        .unwrap();
+        assert_eq!(params.target_duration_sec, 0.65);
     }
 
     #[test]

@@ -737,7 +737,17 @@ export interface ClipEditorSourcePrep {
   status: ClipEditorSourcePrepStatus;
   /** Trim window this preparation (or cache) belongs to. */
   rangeKey: string;
+  /** Bounds of the ready file in original source seconds. */
+  coveredStartSec?: number;
+  coveredEndSec?: number;
+  reachedEof?: boolean;
   error?: string;
+}
+
+/** Kept range in absolute seconds on the original primary source. */
+export interface MediaCutSegment {
+  startSec: number;
+  endSec: number;
 }
 
 export interface SplitScreenSegment {
@@ -745,6 +755,8 @@ export interface SplitScreenSegment {
   atEnd: number;
   clipId: string;
   sourceStartSec?: number;
+  /** Playback cap relative to the start of the trimmed secondary source. */
+  sourceEndSec?: number;
   reason?: string;
 }
 
@@ -889,6 +901,7 @@ export interface ManualRange extends ClipCandidateEngagement {
   start: number;
   /** detik */
   end: number;
+  primarySegments?: MediaCutSegment[];
   /** judul momen hasil tinjauan LLM; opsional */
   title?: string;
   /** alasan momen hasil tinjauan LLM; opsional */
@@ -924,6 +937,8 @@ export interface ClipEditorSettings extends HookPresentationSettings {
   /** Absolute seconds relative to the original primary source, not the rendered clip. */
   start: number;
   end: number;
+  primarySegments?: MediaCutSegment[] | null;
+  splitTimeline?: SplitScreenSegment[] | null;
   reframe: ReframeMode;
   freeCrop?: FreeCrop | null;
   captions: boolean;

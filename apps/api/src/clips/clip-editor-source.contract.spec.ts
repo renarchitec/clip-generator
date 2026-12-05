@@ -12,6 +12,7 @@ const resolve = createRequire(import.meta.url).resolve;
 const {
   ClipEditorSourceService,
   editorSourceStreamPath,
+  paddedDownloadRange,
   prepStateKey,
   sourceFingerprint,
 } = loadSource<typeof import('./clip-editor-source.service')>(
@@ -82,6 +83,94 @@ test('fingerprint cache reuses prepared section without re-queueing', async (t) 
   assert.equal(stub.calls.length, 0);
 });
 
+test('disk index reuses the narrowest covering download across slots and clips', async (t) => {
+  const clipsDir = await mkdtemp(join(tmpdir(), 'editor-source-'));
+  const { rm } = await import('node:fs/promises');
+  t.after(() => rm(clipsDir, { recursive: true, force: true }));
+  const url = 'https://youtube.test/v';
+  for (const [startSec, endSec] of [[40, 140], [60, 95]]) {
+    const fingerprint = sourceFingerprint(url, startSec, endSec, 'secondary');
+    const dir = join(clipsDir, '.editor-source', 'cache', fingerprint);
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'source.mp4'), 'mp4-bytes');
+    await writeFile(join(dir, 'meta.json'), JSON.stringify({
+      url, startSec, endSec, durationSec: endSec - startSec, reachedEof: endSec === 95,
+    }));
+  }
+  const stub = stubQueue();
+  const service = new ClipEditorSourceService(...[
+    { clipsDir }, stub.queue, stub.events,
+  ] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
+  const ready = await service.resolveForGet('another-clip', 'another-owner', url, 65, 110);
+  assert.equal(ready.sourceUrl, editorSourceStreamPath('another-clip', sourceFingerprint(url, 60, 95, 'secondary')));
+  assert.equal(ready.sourceTimelineOffset, 60);
+  assert.deepEqual(ready.sourcePrep, {
+    status: 'ready', rangeKey: '65:110', coveredStartSec: 60, coveredEndSec: 95, reachedEof: true,
+  });
+  assert.equal(stub.calls.length, 0);
+});
+
+test('global and per-user download caps keep requests pollable and cancel a superseded waiter', async (t) => {
+  const clipsDir = await mkdtemp(join(tmpdir(), 'editor-source-'));
+  const { rm } = await import('node:fs/promises');
+  t.after(() => rm(clipsDir, { recursive: true, force: true }));
+  const pending = new Map<string, { finish: () => void }>();
+  const cancelled = new Set<string>();
+  const queue = {
+    client: Promise.resolve({ set: async (key: string) => { cancelled.add(key); } }),
+    add: async (_name: string, data: { url: string; outPath: string }, { jobId }: { jobId: string }) => {
+      let finish: () => void = () => undefined;
+      let state = 'waiting';
+      const done = new Promise<void>((resolve) => { finish = resolve; });
+      const settle = () => { state = 'completed'; finish(); };
+      pending.set(data.url, { finish: settle });
+      return {
+        id: jobId,
+        getState: async () => state,
+        remove: async () => settle(),
+        waitUntilFinished: async () => {
+          await done;
+          await writeFile(join(clipsDir, data.outPath), 'mp4-bytes').catch(() => undefined);
+          return { file: data.outPath, durationSec: 100, width: 640, height: 360 };
+        },
+      };
+    },
+  };
+  const service = new ClipEditorSourceService(...[
+    { clipsDir }, queue, { close: async () => undefined },
+  ] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
+  const check = async (condition: () => boolean) => {
+    for (let i = 0; i < 100 && !condition(); i++) await new Promise((done) => setTimeout(done, 5));
+    assert.ok(condition());
+  };
+  const urls = Array.from({ length: 7 }, (_, i) => `https://youtube.test/${i}`);
+  for (let i = 0; i < 6; i++) {
+    if (i === 3) {
+      const busy = await service.resolveForGet('new', 'owner', urls[6], 1, 5);
+      assert.deepEqual(busy.sourcePrep, { status: 'preparing', rangeKey: '1:5' });
+      await check(() => pending.size === 3);
+    }
+    const prep = await service.resolveForGet(`clip-${i < 2 ? 0 : i}`, i < 3 ? 'owner' : 'other', urls[i], 1, 5, i % 2 ? 'broll' : undefined);
+    assert.equal(prep.sourcePrep?.status, 'preparing');
+  }
+  await check(() => pending.size === 6);
+  const busy = await service.resolveForGet('new', 'third-owner', urls[6], 1, 5);
+  assert.deepEqual(busy.sourcePrep, { status: 'preparing', rangeKey: '1:5' });
+  const { states, flights } = service as unknown as { states: Map<string, unknown>; flights: Map<string, unknown> };
+  assert.ok(!states.has(prepStateKey('new', sourceFingerprint(urls[6], 1, 5))));
+
+  const superseded = await service.resolveForGet('clip-0', 'owner', urls[0], 100, 110);
+  assert.equal(superseded.sourcePrep?.status, 'preparing');
+  await check(() => cancelled.size === 1);
+  const active = () => flights.size;
+  await check(() => active() === 5);
+  const retried = await service.resolveForGet('new', 'owner', urls[6], 1, 5);
+  assert.equal(retried.sourcePrep?.status, 'preparing');
+  await check(() => pending.size === 7);
+  for (const work of pending.values()) work.finish();
+  await check(() => active() === 0);
+});
+
 test('concurrent prepares for the same fingerprint share one queue job', async (t) => {
   const clipsDir = await mkdtemp(join(tmpdir(), 'editor-source-'));
   t.after(async () => {
@@ -109,13 +198,13 @@ test('concurrent prepares for the same fingerprint share one queue job', async (
   ] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
 
   void service.resolveForGet('clip-a', 'owner', 'https://youtube.test/v', 1, 9);
-  void service.resolveForGet('clip-b', 'owner', 'https://youtube.test/v', 1, 9);
+  void service.resolveForGet('clip-b', 'owner', 'https://youtube.test/v', 2, 8);
   await new Promise((done) => setTimeout(done, 30));
   assert.equal(stub.calls.length, 1);
   release();
   await new Promise((done) => setTimeout(done, 150));
   const a = await service.resolveForGet('clip-a', 'owner', 'https://youtube.test/v', 1, 9);
-  const b = await service.resolveForGet('clip-b', 'owner', 'https://youtube.test/v', 1, 9);
+  const b = await service.resolveForGet('clip-b', 'owner', 'https://youtube.test/v', 2, 8);
   assert.equal(a.sourcePrep?.status, 'ready');
   assert.equal(b.sourcePrep?.status, 'ready');
 });
@@ -221,7 +310,9 @@ test('staged worker file promotes to owner-readable cache after prepare', async 
   const url = 'https://youtube.test/v';
   const start = 3;
   const end = 8;
-  const fp = sourceFingerprint(url, start, end);
+  const [dlStart, dlEnd] = paddedDownloadRange(start, end);
+  assert.deepEqual([dlStart, dlEnd], [0, 38]);
+  const fp = sourceFingerprint(url, dlStart, dlEnd);
   const stub = stubQueue(async (data) => {
     const staged = join(clipsDir, data.outPath);
     await mkdir(join(staged, '..'), { recursive: true });
@@ -242,6 +333,10 @@ test('staged worker file promotes to owner-readable cache after prepare', async 
   await new Promise((done) => setTimeout(done, 200));
   const ready = await service.resolveForGet('clip-promo', 'owner', url, start, end);
   assert.equal(ready.sourcePrep?.status, 'ready');
+  assert.equal(ready.sourceTimelineOffset, 0);
+  assert.deepEqual(ready.sourcePrep, {
+    status: 'ready', rangeKey: '3:8', coveredStartSec: 0, coveredEndSec: 5, reachedEof: true,
+  });
   const cachePath = join(clipsDir, '.editor-source', 'cache', fp, 'source.mp4');
   const { access, constants } = await import('node:fs/promises');
   await access(cachePath, constants.R_OK);

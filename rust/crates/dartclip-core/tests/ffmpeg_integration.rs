@@ -118,17 +118,14 @@ fn ytdlp_fixture_cp(dir: &Path, source: &Path) -> PathBuf {
         &ytdlp,
         format!(
             r#"#!/bin/sh
-for arg in "$@"; do
-  if [ "$arg" = "-j" ] || [ "$arg" = "--skip-download" ]; then
-    printf '%s\n' '{{"protocol":"https"}}'
-    exit 0
-  fi
-done
 ffmpeg=""
 section=""
 out=""
+skip=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    -j) printf '%s\n' '{{"protocol":"https"}}'; exit 0;;
+    --skip-download) skip=1; shift;;
     --ffmpeg-location) ffmpeg="$2"; shift 2;;
     --download-sections) section="$2"; shift 2;;
     -o) out="$2"; shift 2;;
@@ -138,10 +135,16 @@ done
 [ -n "$ffmpeg" ] || ffmpeg=ffmpeg
 dest="${{out%.*}}.mp4"
 src="{}"
+if [ -n "$skip" ]; then
+  if [ -n "$out" ] && [ -f "${{src%.*}}.vtt" ]; then
+    cp "${{src%.*}}.vtt" "${{out%.*}}.en.vtt"
+  fi
+  exit 0
+fi
 if [ -n "$section" ]; then
   start=$(printf '%s' "$section" | sed -E 's/^\*([0-9.]+)-.*/\1/')
   end=$(printf '%s' "$section" | sed -E 's/^\*[0-9.]+-([0-9.]+).*/\1/')
-  "$ffmpeg" -y -ss "$start" -to "$end" -i "$src" -c:v libx264 -pix_fmt yuv420p -an "$dest"
+  "$ffmpeg" -y -ss "$start" -to "$end" -i "$src" -c:v libx264 -pix_fmt yuv420p -c:a aac "$dest"
 else
   cp "$src" "$dest"
 fi
@@ -161,6 +164,145 @@ fn assert_rgb(img: &RgbImage, x: u32, y: u32, want: [u8; 3]) {
         "at ({x}, {y}): wanted {want:?}, got {actual:?}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn split_cut_sections_keep_absolute_captions_and_hold_capped_secondary_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut tools = tools(root).await;
+    let primary = root.join("primary.mp4");
+    let secondary = root.join("secondary.mp4");
+    for (path, colors, audio) in [
+        (
+            &primary,
+            ["red", "lime", "yellow", "blue"],
+            "anullsrc=r=44100:cl=stereo",
+        ),
+        (
+            &secondary,
+            ["red", "lime", "magenta", "cyan"],
+            "sine=frequency=660:sample_rate=44100",
+        ),
+    ] {
+        let mut cmd = ffmpeg(&tools.ffmpeg);
+        for color in colors {
+            cmd.args([
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color={color}:s=320x180:r=30:d=1"),
+            ]);
+        }
+        cmd.args([
+            "-f",
+            "lavfi",
+            "-i",
+            audio,
+            "-filter_complex",
+            "[0:v][1:v][2:v][3:v]concat=n=4:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-map",
+            "4:a",
+            "-t",
+            "4",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+        ])
+        .arg(path);
+        execute(&mut cmd);
+    }
+    std::fs::write(
+        primary.with_extension("vtt"),
+        concat!(
+            "WEBVTT\n\n",
+            "00:01.240 --> 00:01.500\nFirst line\n\n",
+            "00:02.200 --> 00:02.750\nRemoved line\n\n",
+            "00:03.180 --> 00:03.640\nSecond line\n",
+        ),
+    )
+    .unwrap();
+    tools.ytdlp = ytdlp_fixture_cp(root, &primary);
+    let mut config = PipelineConfig::new(tools.clone(), root);
+    config.font_dir = Some(fonts());
+    let pipeline = Pipeline::new(config);
+    let job = JobData::from_json(serde_json::json!({
+        "jobId":"split-independent", "url":"https://example.test/primary.mp4", "mode":"manual",
+        "captions":true, "transcriptSource":"youtube", "hookBanner":true, "hookText":"Split track test",
+        "hookDisplayMode":"live_overlay", "hookOverlayDuration":0.3, "normalizeAudio":false,
+        "captionStyle":{"preset":"custom","positionY":0.32},
+        "splitScreen":{
+            "enabled":true, "ratio":"50:50", "secondaryVolume":1, "matchMode":"sequential",
+            "clips":[{"id":"broll","kind":"upload","mediaId":"secondary","filePath":"secondary.mp4"}],
+        },
+        "ranges":[{
+            "start":1.2, "end":3.8,
+            "primarySegments":[{"startSec":1.2,"endSec":1.8},{"startSec":3.1,"endSec":3.8}],
+            "splitTimeline":[
+                {"atStart":0,"atEnd":0.4,"clipId":"broll","sourceStartSec":0.2,"sourceEndSec":0.45},
+                {"atStart":0.4,"atEnd":1,"clipId":"broll","sourceStartSec":2.75,"sourceEndSec":2.99},
+            ],
+        }],
+    })).unwrap();
+    let result = pipeline
+        .run_job(&job, &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+    let clip = &result.clips[0];
+    assert_eq!((clip.start, clip.end), (1.2, 3.8));
+    assert_eq!(clip.transcript.as_deref(), Some("First line Second line"));
+    let out = root.join(&job.job_id).join(&clip.file);
+    let info = probe_media(&tools.ffprobe, &out).await.unwrap();
+    assert!(
+        info.has_audio && (info.duration - 1.3).abs() < 0.08,
+        "{info:?}"
+    );
+    assert_eq!(sample_rate(&tools, &out), "44100");
+    assert!(dartclip_core::hook_thumbnail::poster_path(&out).is_file());
+
+    let start = frame(&tools, &out, "0.10");
+    assert_rgb(&start, 70, 750, [0, 255, 0]);
+    assert_rgb(&start, 70, 1250, [255, 0, 0]);
+    let second = frame(&tools, &out, "0.90");
+    assert_rgb(&second, 70, 750, [0, 0, 255]);
+    assert_rgb(&second, 70, 1250, [255, 0, 255]);
+    let tail = frame(&tools, &out, "1.20");
+    assert_rgb(&tail, 70, 1250, [255, 0, 255]);
+    let caption_pixels = |img: &RgbImage| {
+        img.enumerate_pixels()
+            .filter(|(x, y, p)| {
+                (200..880).contains(x)
+                    && (500..680).contains(y)
+                    && p.0.iter().all(|&channel| channel > 220)
+            })
+            .count()
+    };
+    assert!(caption_pixels(&second) > 100);
+    assert!(caption_pixels(&tail) < 20);
+
+    let peak = |at| {
+        let output = execute(
+            ffmpeg(&tools.ffmpeg)
+                .args(["-ss", at, "-i"])
+                .arg(&out)
+                .args(["-t", "0.12", "-vn", "-ac", "1", "-f", "s16le", "pipe:1"]),
+        );
+        output
+            .stdout
+            .chunks_exact(2)
+            .map(|sample| i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs())
+            .max()
+            .unwrap()
+    };
+    assert!(peak("0.08") > 300);
+    assert!(peak("0.45") > 300);
+    assert!(peak("0.82") < 10);
+    assert!(peak("1.12") < 10);
+}
+
 fn sample_rate(tools: &ToolPaths, path: &Path) -> String {
     let out = execute(
         Command::new(&tools.ffprobe)

@@ -112,7 +112,7 @@ impl AppState {
             frames: Default::default(),
             editor_renders: Default::default(),
             editor_source: Default::default(),
-            editor_source_slots: Arc::new(Semaphore::new(2)),
+            editor_source_slots: Arc::new(Semaphore::new(4)),
             job_cancel_tokens: Default::default(),
             job_events_tx: Default::default(),
             queue,
