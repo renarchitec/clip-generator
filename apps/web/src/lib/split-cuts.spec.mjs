@@ -1,0 +1,335 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  MAX_SEGMENTS,
+  MIN_SEGMENT_SEC,
+  computeSecondaryTrackPreviewTime,
+  deletePrimarySegment,
+  deleteSecondarySegment,
+  primaryOutputDuration,
+  primaryOutputToSource,
+  primarySourceToOutput,
+  resolvePrimarySegments,
+  resolveSecondarySegments,
+  splitPrimaryAtOutputTime,
+  splitSecondaryAtOutputTime,
+  trimPrimarySegment,
+  trimSecondarySegment,
+} from './split-cuts.ts'
+
+test('primary segment resolution and output/source time mapping handle deleted gaps cleanly', () => {
+  const fallback = resolvePrimarySegments(10, 25, null)
+  assert.deepEqual(fallback, [{ startSec: 10, endSec: 25 }])
+  assert.equal(primaryOutputDuration(fallback), 15)
+
+  // Two kept segments with a deleted 5s gap (15..20)
+  const segs = resolvePrimarySegments(10, 25, [
+    { startSec: 20, endSec: 25 },
+    { startSec: 10, endSec: 15 },
+  ])
+  assert.deepEqual(segs, [
+    { startSec: 10, endSec: 15 },
+    { startSec: 20, endSec: 25 },
+  ])
+  assert.equal(primaryOutputDuration(segs), 10)
+
+  // Output -> Source
+  assert.deepEqual(primaryOutputToSource(segs, 2.5), {
+    sourceTime: 12.5,
+    segmentIndex: 0,
+    segmentEndSource: 15,
+    ended: false,
+  })
+  assert.deepEqual(primaryOutputToSource(segs, 5), {
+    sourceTime: 20,
+    segmentIndex: 1,
+    segmentEndSource: 25,
+    ended: false,
+  })
+  assert.deepEqual(primaryOutputToSource(segs, 7.5), {
+    sourceTime: 22.5,
+    segmentIndex: 1,
+    segmentEndSource: 25,
+    ended: false,
+  })
+  assert.deepEqual(primaryOutputToSource(segs, 10), {
+    sourceTime: 25,
+    segmentIndex: 1,
+    segmentEndSource: 25,
+    ended: true,
+  })
+
+  // Source -> Output including gap detection
+  assert.deepEqual(primarySourceToOutput(segs, 8), {
+    outTime: 0,
+    segmentIndex: 0,
+    inGap: true,
+    nextSegmentStartSource: 10,
+    ended: false,
+  })
+  assert.deepEqual(primarySourceToOutput(segs, 12), {
+    outTime: 2,
+    segmentIndex: 0,
+    inGap: false,
+    nextSegmentStartSource: 20,
+    ended: false,
+  })
+  assert.deepEqual(primarySourceToOutput(segs, 15), {
+    outTime: 5,
+    segmentIndex: 1,
+    inGap: true,
+    nextSegmentStartSource: 20,
+    ended: false,
+  })
+  assert.deepEqual(primarySourceToOutput(segs, 17.5), {
+    outTime: 5,
+    segmentIndex: 1,
+    inGap: true,
+    nextSegmentStartSource: 20,
+    ended: false,
+  })
+  assert.deepEqual(primarySourceToOutput(segs, 20), {
+    outTime: 5,
+    segmentIndex: 1,
+    inGap: false,
+    nextSegmentStartSource: null,
+    ended: false,
+  })
+  assert.deepEqual(primarySourceToOutput(segs, 25), {
+    outTime: 10,
+    segmentIndex: 1,
+    inGap: false,
+    nextSegmentStartSource: null,
+    ended: true,
+  })
+
+  // Adjacent split seam (no gap) reports inGap = false
+  const adjacent = [
+    { startSec: 10, endSec: 15 },
+    { startSec: 15, endSec: 20 },
+  ]
+  assert.deepEqual(primarySourceToOutput(adjacent, 15), {
+    outTime: 5,
+    segmentIndex: 1,
+    inGap: false,
+    nextSegmentStartSource: null,
+    ended: false,
+  })
+})
+
+test('primary split, delete, and trim enforce 0.2s minimum, non-overlap, and 30 segment cap', () => {
+  const initial = [{ startSec: 10, endSec: 20 }]
+  // Too close to edge -> null
+  assert.equal(splitPrimaryAtOutputTime(initial, 0.1), null)
+  assert.equal(splitPrimaryAtOutputTime(initial, 9.9), null)
+
+  const split1 = splitPrimaryAtOutputTime(initial, 4)
+  assert.deepEqual(split1, [
+    { startSec: 10, endSec: 14 },
+    { startSec: 14, endSec: 20 },
+  ])
+  const split2 = splitPrimaryAtOutputTime(split1, 7)
+  assert.deepEqual(split2, [
+    { startSec: 10, endSec: 14 },
+    { startSec: 14, endSec: 17 },
+    { startSec: 17, endSec: 20 },
+  ])
+
+  // Delete middle chunk
+  const deleted = deletePrimarySegment(split2, 1)
+  assert.deepEqual(deleted, {
+    segments: [
+      { startSec: 10, endSec: 14 },
+      { startSec: 17, endSec: 20 },
+    ],
+    start: 10,
+    end: 20,
+  })
+  // Refuses deleting last remaining segment
+  assert.equal(deletePrimarySegment(initial, 0), null)
+
+  // Trim clamping respects neighbor boundaries and MIN_SEGMENT_SEC
+  const trimmedEnd = trimPrimarySegment(deleted.segments, 0, 'end', 19, 30)
+  assert.deepEqual(trimmedEnd.segments[0], { startSec: 10, endSec: 17 })
+
+  const trimmedMin = trimPrimarySegment(deleted.segments, 0, 'end', 5, 30)
+  assert.deepEqual(trimmedMin.segments[0], { startSec: 10, endSec: 10 + MIN_SEGMENT_SEC })
+
+  const trimmedMax = trimPrimarySegment(deleted.segments, 1, 'end', 99, 25)
+  assert.deepEqual(trimmedMax.segments[1], { startSec: 17, endSec: 25 })
+
+  // 30-segment cap
+  const full = Array.from({ length: MAX_SEGMENTS }, (_, i) => ({
+    startSec: i * 2,
+    endSec: i * 2 + 1,
+  }))
+  assert.equal(splitPrimaryAtOutputTime(full, 0.5), null)
+})
+
+test('secondary split, delete with ripple, and trim handle sourceEndSec and syncOffsetSec', () => {
+  const clips = [{ id: 'b1', kind: 'upload', label: 'B1', durationSec: 30 }]
+  const base = resolveSecondarySegments(null, clips, 10)
+  assert.deepEqual(base, [{ atStart: 0, atEnd: 10, clipId: 'b1', sourceStartSec: 0 }])
+
+  // Split at t=3 and t=7 (syncOffsetSec = 0)
+  const s1 = splitSecondaryAtOutputTime(base, 3, 0)
+  assert.deepEqual(s1, [
+    { atStart: 0, atEnd: 3, clipId: 'b1', sourceStartSec: 0, sourceEndSec: 3 },
+    { atStart: 3, atEnd: 10, clipId: 'b1', sourceStartSec: 3 },
+  ])
+  const s2 = splitSecondaryAtOutputTime(s1, 7, 0)
+  assert.deepEqual(s2, [
+    { atStart: 0, atEnd: 3, clipId: 'b1', sourceStartSec: 0, sourceEndSec: 3 },
+    { atStart: 3, atEnd: 7, clipId: 'b1', sourceStartSec: 3, sourceEndSec: 7 },
+    { atStart: 7, atEnd: 10, clipId: 'b1', sourceStartSec: 7 },
+  ])
+
+  // Delete middle chunk -> ripples right segment left and extends uncapped tail to clipDuration
+  const delMid = deleteSecondarySegment(s2, 1, 10, true)
+  assert.deepEqual(delMid, [
+    { atStart: 0, atEnd: 3, clipId: 'b1', sourceStartSec: 0, sourceEndSec: 3 },
+    { atStart: 3, atEnd: 10, clipId: 'b1', sourceStartSec: 7 },
+  ])
+
+  // Delete last chunk -> remaining left chunk keeps explicit sourceEndSec cap (no un-deleting)
+  const delTail = deleteSecondarySegment(s1, 1, 10, true)
+  assert.deepEqual(delTail, [
+    { atStart: 0, atEnd: 3, clipId: 'b1', sourceStartSec: 0, sourceEndSec: 3 },
+  ])
+
+  // Delete intro chunk -> ripples to 0 and extends tail to 10
+  const delIntro = deleteSecondarySegment(s1, 0, 10, true)
+  assert.deepEqual(delIntro, [
+    { atStart: 0, atEnd: 10, clipId: 'b1', sourceStartSec: 3 },
+  ])
+
+  // Refuses deleting last remaining segment
+  assert.equal(deleteSecondarySegment(base, 0, 10, true), null)
+
+  // Split respects positive syncOffsetSec (visual t=5 with +2s delay = trackTime 3)
+  const shiftedSplit = splitSecondaryAtOutputTime(base, 5, 2)
+  assert.deepEqual(shiftedSplit, [
+    { atStart: 0, atEnd: 3, clipId: 'b1', sourceStartSec: 0, sourceEndSec: 3 },
+    { atStart: 3, atEnd: 10, clipId: 'b1', sourceStartSec: 3 },
+  ])
+
+  // Trim right edge shorter caps sourceEndSec; left edge advances sourceStartSec
+  const trimmedEnd = trimSecondarySegment(base, 0, 'end', -2, 10, 30)
+  assert.deepEqual(trimmedEnd, [
+    { atStart: 0, atEnd: 8, clipId: 'b1', sourceStartSec: 0, sourceEndSec: 8 },
+  ])
+  const trimmedStart = trimSecondarySegment(trimmedEnd, 0, 'start', 2, 10, 30)
+  assert.deepEqual(trimmedStart, [
+    { atStart: 0, atEnd: 6, clipId: 'b1', sourceStartSec: 2, sourceEndSec: 8 },
+  ])
+  // Reversible back to sourceStartSec 0
+  const extendedStart = trimSecondarySegment(trimmedStart, 0, 'start', -2, 10, 30)
+  assert.deepEqual(extendedStart, [
+    { atStart: 0, atEnd: 8, clipId: 'b1', sourceStartSec: 0, sourceEndSec: 8 },
+  ])
+})
+
+test('computeSecondaryTrackPreviewTime aligns multi-segment cuts, syncOffsetSec, sourceEndSec hold, and legacy loop', () => {
+  const clips = [
+    { id: 'b1', kind: 'url', label: 'B1', startSec: 10, durationSec: 40 },
+    { id: 'b2', kind: 'upload', label: 'B2', startSec: 5, durationSec: 20 },
+  ]
+  const secondarySources = {
+    b1: { url: '/clips/c1/editor/source?secondaryClipId=b1', timelineOffset: 10 },
+  }
+  const segments = [
+    { atStart: 0, atEnd: 3, clipId: 'b1', sourceStartSec: 0, sourceEndSec: 2 },
+    { atStart: 3, atEnd: 8, clipId: 'b2', sourceStartSec: 4 },
+  ]
+
+  // Positive syncOffsetSec = +1.5s: waiting during lead-in
+  assert.deepEqual(
+    computeSecondaryTrackPreviewTime({
+      outTimeSec: 0.5,
+      clipDurationSec: 10,
+      segments,
+      clips,
+      syncOffsetSec: 1.5,
+      secondarySources,
+    }),
+    { clipId: 'b1', segmentIndex: 0, elementTime: 0, state: 'waiting', waitRemainingSec: 1 },
+  )
+
+  // Inside seg 0 playing (t=2.5 -> local 1.0)
+  assert.deepEqual(
+    computeSecondaryTrackPreviewTime({
+      outTimeSec: 2.5,
+      clipDurationSec: 10,
+      segments,
+      clips,
+      syncOffsetSec: 1.5,
+      secondarySources,
+    }),
+    { clipId: 'b1', segmentIndex: 0, elementTime: 1, state: 'playing', waitRemainingSec: 0 },
+  )
+
+  // Inside seg 0 past sourceEndSec=2 (t=4.0 -> local 2.5 >= cap 2.0): freeze hold + ended
+  assert.deepEqual(
+    computeSecondaryTrackPreviewTime({
+      outTimeSec: 4.0,
+      clipDurationSec: 10,
+      segments,
+      clips,
+      syncOffsetSec: 1.5,
+      secondarySources,
+    }),
+    { clipId: 'b1', segmentIndex: 0, elementTime: 2, state: 'ended', waitRemainingSec: 0 },
+  )
+
+  // Inside seg 1 on clip b2 (upload ignores timelineOffset, uses baseStart=5 + sourceStart=4 + local)
+  // seg 1 shifted span is [4.5..9.5]; at outTime=6.5, local=2.0 -> 5 + 4 + 2 = 11
+  assert.deepEqual(
+    computeSecondaryTrackPreviewTime({
+      outTimeSec: 6.5,
+      clipDurationSec: 10,
+      segments,
+      clips,
+      syncOffsetSec: 1.5,
+      secondarySources,
+    }),
+    { clipId: 'b2', segmentIndex: 1, elementTime: 11, state: 'playing', waitRemainingSec: 0 },
+  )
+
+  // Past last shifted span (t=9.8 >= 9.5): freeze hold at end of last segment
+  assert.deepEqual(
+    computeSecondaryTrackPreviewTime({
+      outTimeSec: 9.8,
+      clipDurationSec: 10,
+      segments,
+      clips,
+      syncOffsetSec: 1.5,
+      secondarySources,
+    }),
+    { clipId: 'b2', segmentIndex: 1, elementTime: 14, state: 'ended', waitRemainingSec: 0 },
+  )
+
+  // Legacy untouched single-segment modulo loop ONLY when untouched
+  const shortClips = [{ id: 's1', kind: 'upload', label: 'Short', durationSec: 4 }]
+  assert.deepEqual(
+    computeSecondaryTrackPreviewTime({
+      outTimeSec: 5.5,
+      clipDurationSec: 10,
+      segments: [{ atStart: 0, atEnd: 10, clipId: 's1', sourceStartSec: 0 }],
+      clips: shortClips,
+      syncOffsetSec: 0,
+    }),
+    { clipId: 's1', segmentIndex: 0, elementTime: 1.5, state: 'playing', waitRemainingSec: 0 },
+  )
+
+  // Explicit sourceEndSec disables modulo loop and holds last frame instead
+  assert.deepEqual(
+    computeSecondaryTrackPreviewTime({
+      outTimeSec: 5.5,
+      clipDurationSec: 10,
+      segments: [{ atStart: 0, atEnd: 10, clipId: 's1', sourceStartSec: 0, sourceEndSec: 4 }],
+      clips: shortClips,
+      syncOffsetSec: 0,
+    }),
+    { clipId: 's1', segmentIndex: 0, elementTime: 4, state: 'ended', waitRemainingSec: 0 },
+  )
+})

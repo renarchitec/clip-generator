@@ -93,11 +93,17 @@ export interface SplitScreenClipSource {
   durationSec?: number | null
 }
 
+export interface MediaCutSegment {
+  startSec: number
+  endSec: number
+}
+
 export interface SplitScreenSegment {
   atStart: number
   atEnd: number
   clipId: string
   sourceStartSec?: number
+  sourceEndSec?: number
   reason?: string
 }
 

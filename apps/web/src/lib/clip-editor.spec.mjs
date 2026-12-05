@@ -29,6 +29,7 @@ import {
   cropSourceReadyForSave,
   sourcePreviewBlocked,
   sourcePrepMatchesTrim,
+  isRangeCoveredBySource,
   computeSecondaryPreviewTime,
   firstSplitPreviewVideo,
   sanitizeEditorSplitScreen,
@@ -335,4 +336,129 @@ test('prepareEditorSaveSettings preserves splitScreen, strips clip filePath, and
   assert.equal('syncOffsetSec' in sanitizeEditorSplitScreen({ ...split, syncOffsetSec: 0 }), false)
   assert.equal('syncOffsetSec' in sanitizeEditorSplitScreen({ ...split, layout: 'three_panel' }), false)
   assert.equal(settingsDiffer(base, { ...base, splitScreen: { ...split, syncOffsetSec: -0.5 } }), true)
+})
+
+test('sourcePrepMatchesTrim and isRangeCoveredBySource use covered bounds, reachedEof, and loaded video span', () => {
+  const prep = {
+    status: 'ready',
+    rangeKey: '10:30',
+    coveredStartSec: 0,
+    coveredEndSec: 60,
+  }
+  assert.equal(sourcePrepMatchesTrim(prep, 12, 28), true)
+  assert.equal(sourcePrepMatchesTrim(prep, 0, 60.04), true)
+  assert.equal(sourcePrepMatchesTrim(prep, 5, 65), false)
+  assert.equal(
+    sourcePrepMatchesTrim({ ...prep, reachedEof: true }, 5, 80),
+    true,
+  )
+  assert.equal(
+    isRangeCoveredBySource({
+      sourceUrl: '/clips/c1/editor/source',
+      sourcePrep: prep,
+      offset: 0,
+      duration: 60,
+      trimStart: 15,
+      trimEnd: 45,
+    }),
+    true,
+  )
+  assert.equal(
+    isRangeCoveredBySource({
+      sourceUrl: '/clips/c1/editor/source',
+      sourcePrep: prep,
+      offset: 0,
+      duration: 60,
+      trimStart: 15,
+      trimEnd: 75,
+    }),
+    false,
+  )
+  // Local upload/clip has offset 0 and no remote sourcePrep
+  assert.equal(
+    isRangeCoveredBySource({
+      sourceUrl: '/media/m1/file',
+      sourcePrep: null,
+      offset: 0,
+      duration: 120,
+      trimStart: 10,
+      trimEnd: 90,
+    }),
+    true,
+  )
+  // Failed prep is never considered covered
+  assert.equal(
+    isRangeCoveredBySource({
+      sourceUrl: '/clips/c1/editor/source',
+      sourcePrep: { status: 'failed', rangeKey: '10:30', error: 'err' },
+      offset: 0,
+      duration: 60,
+      trimStart: 10,
+      trimEnd: 30,
+    }),
+    false,
+  )
+  // Secondary expansion query params are appended together when valid
+  assert.equal(
+    editorSourceQueryPath('clip/1', 10, 30, { clipId: 'b2', start: 5, end: 40 }),
+    '/clips/clip%2F1/editor?sourceStart=10&sourceEnd=30&secondaryClipId=b2&secondaryStart=5&secondaryEnd=40',
+  )
+})
+
+test('prepareEditorSaveSettings normalizes primarySegments and preserves splitTimeline semantics', () => {
+  const base = {
+    start: 10,
+    end: 30,
+    hookText: null,
+    hookBanner: false,
+    hookTemplate: 'editorial',
+    captions: false,
+    captionStyle: null,
+    watermark: null,
+    sourceWatermark: null,
+    outro: null,
+    facecam: false,
+    facecamLayout: null,
+  }
+
+  // Omitted fields stay omitted
+  const untouched = prepareEditorSaveSettings(base)
+  assert.equal('primarySegments' in untouched, false)
+  assert.equal('splitTimeline' in untouched, false)
+
+  // Single primary segment matching [start, end] collapses to null
+  const singlePrimary = prepareEditorSaveSettings({
+    ...base,
+    primarySegments: [{ startSec: 10, endSec: 30 }],
+  })
+  assert.equal(singlePrimary.primarySegments, null)
+  assert.equal(settingsDiffer(base, { ...base, primarySegments: [{ startSec: 10, endSec: 30 }] }), false)
+
+  // Multi-segment primary derives bounding start/end and sanitizes splitTimeline with sourceEndSec
+  const multi = prepareEditorSaveSettings({
+    ...base,
+    primarySegments: [
+      { startSec: 12, endSec: 18 },
+      { startSec: 22, endSec: 28 },
+    ],
+    splitTimeline: [
+      { atStart: 0, atEnd: 6, clipId: 'b1', sourceStartSec: 1, sourceEndSec: 7 },
+      { atStart: 6, atEnd: 12, clipId: 'b1', sourceStartSec: 10, sourceEndSec: 10.02 },
+    ],
+  })
+  assert.equal(multi.start, 12)
+  assert.equal(multi.end, 28)
+  assert.deepEqual(multi.primarySegments, [
+    { startSec: 12, endSec: 18 },
+    { startSec: 22, endSec: 28 },
+  ])
+  // Second segment's invalid sourceEndSec (<= sourceStartSec + 0.05) is stripped cleanly
+  assert.deepEqual(multi.splitTimeline, [
+    { atStart: 0, atEnd: 6, clipId: 'b1', sourceStartSec: 1, sourceEndSec: 7 },
+    { atStart: 6, atEnd: 12, clipId: 'b1', sourceStartSec: 10 },
+  ])
+
+  // Explicit null splitTimeline is preserved
+  const cleared = prepareEditorSaveSettings({ ...base, splitTimeline: null })
+  assert.equal(cleared.splitTimeline, null)
 })
