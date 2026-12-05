@@ -27,8 +27,9 @@ import { DEFAULT_FREE_CROP, normalizeFreeCrop } from "@/lib/free-crop"
 import { useFramePreview } from "@/lib/frame-preview"
 import { getVideoEmbed } from "@/lib/embed"
 import { LlmStatus } from "@/components/llm-status"
-import { JobAssembly } from "@/components/job-assembly"
+import { EditorRenderPlaceholderCard, JobAssembly } from "@/components/job-assembly"
 import { ClipCard, ClipCardGrid } from "@/components/clip-card"
+import { useActiveEditorRenders } from "@/hooks/use-editor-renders"
 import { BatchScheduleDialog } from "@/components/batch-schedule-dialog"
 import { useWatermarkLibrary } from "@/components/watermark-manager"
 import { WatermarkMedia } from "@/components/watermark-media"
@@ -189,6 +190,16 @@ function JobDetail() {
   const clipCount = snapshot?.clipCount ?? snapshot?.ranges?.length ?? 0
   const running = snapshot?.status === "queued" || snapshot?.status === "running"
   const failed = snapshot?.status === "failed" || snapshot?.status === "cancelled"
+  const activeEditorRenders = useActiveEditorRenders()
+  const newCopyRenders = useMemo(
+    () =>
+      snapshot?.status === "done"
+        ? activeEditorRenders.filter(
+            (render) => render.mode === "new" && render.jobId === snapshot.id,
+          )
+        : [],
+    [activeEditorRenders, snapshot?.id, snapshot?.status],
+  )
 
   return (
     <WorkspaceShell user={user}>
@@ -561,7 +572,7 @@ function JobDetail() {
                 </div>
               ) : running ? (
                 <JobAssembly job={snapshot} t={t} />
-              ) : snapshot.status === "done" && activeClips.length > 0 ? (
+              ) : snapshot.status === "done" && (activeClips.length > 0 || newCopyRenders.length > 0) ? (
                 <>
                   <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
                     <div>
@@ -569,7 +580,7 @@ function JobDetail() {
                       <p className="mt-1 text-sm text-muted-foreground" aria-live="polite">{t.complete}</p>
                     </div>
                     <div className="flex flex-wrap items-center gap-3">
-                      {publishEnabled && !isDesktop && <Button type="button" variant="outline" size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={openBatchSchedule}>
+                      {publishEnabled && !isDesktop && activeClips.length > 0 && <Button type="button" variant="outline" size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={openBatchSchedule}>
                         {isDemo ? <Lock aria-hidden="true" className="size-3.5" /> : <CalendarClock aria-hidden="true" className="size-3.5" />}
                         {t.scheduleBatch}
                       </Button>}
@@ -577,6 +588,15 @@ function JobDetail() {
                     </div>
                   </div>
                   <ClipCardGrid aspectRatio={snapshot.aspectRatio} aria-label={t.readyClips}>
+                    {newCopyRenders.map((render, index) => (
+                      <EditorRenderPlaceholderCard
+                        key={render.renderId}
+                        render={render}
+                        aspectRatio={snapshot.aspectRatio}
+                        index={index}
+                        t={t}
+                      />
+                    ))}
                     {activeClips.map((clip, index) => <ClipCard key={clip.id} clip={{ ...clip, job: { id: snapshot.id, url: snapshot.url, aspectRatio: snapshot.aspectRatio, workspaceId: snapshot.workspaceId ?? null } }} index={index} meta={`${formatTime(clip.startSec)}–${formatTime(clip.endSec)}`} downloaded={!!clip.downloadedAt} />)}
                   </ClipCardGrid>
                 </>
