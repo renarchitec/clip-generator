@@ -968,6 +968,7 @@ export interface ClipEditorResponse {
     title: string;
     startSec: number;
     endSec: number;
+    editorRevision: number;
     url: string;
     primarySource: Omit<PrimaryMediaSource, 'filePath'> | null;
   };
@@ -983,15 +984,52 @@ export interface ClipEditorResponse {
   sourcePrep?: ClipEditorSourcePrep | null;
   secondarySources?: Record<string, { url: string | null; timelineOffset?: number; prep?: ClipEditorSourcePrep | null }>;
   splitTimeline?: SplitScreenSegment[];
-  /** Render in progress for this clip (owner-scoped, in-memory); null when none. */
-  activeRender: { renderId: string; status: 'rendering' } | null;
-  /** Most recent failed render of this clip (in-memory, about an hour), so a missed failure is still visible after reopening. */
-  lastRender?: { renderId: string; status: 'failed'; error: string } | null;
+  activeRender: ClipEditorActiveRender | null;
+  lastRender?: ClipEditorLastRender | null;
 }
+
+export interface WorkspacePreviewSourceClipInput {
+  id: string;
+  kind: 'url' | 'upload' | 'clip';
+  mediaType?: 'video' | 'image';
+  url?: string;
+  mediaId?: string;
+  clipId?: string;
+  startSec?: number | null;
+  endSec?: number | null;
+  durationSec?: number | null;
+}
+
+export interface WorkspacePreviewSourceRequest {
+  primarySource: {
+    kind: 'url' | 'upload' | 'clip';
+    url?: string;
+    mediaId?: string;
+    clipId?: string;
+    durationSec?: number | null;
+  };
+  start: number;
+  end: number;
+  secondaryClips?: WorkspacePreviewSourceClipInput[];
+  syncOffsetSec?: number;
+  splitTimeline?: SplitScreenSegment[];
+  secondaryRange?: { clipId: string; start: number; end: number };
+  retry?: boolean;
+  retrySecondaryClipId?: string;
+}
+
+export interface WorkspacePreviewSourceResponse {
+  sourceUrl: string | null;
+  sourceTimelineOffset?: number;
+  sourcePrep?: ClipEditorSourcePrep | null;
+  secondarySources?: ClipEditorResponse['secondarySources'];
+}
+
+export type ClipEditorRenderMode = 'overwrite' | 'new';
 
 export interface SaveClipEditorRequest {
   settings: Partial<ClipEditorSettings> & Pick<ClipEditorSettings, 'start' | 'end'>;
-  mode: 'overwrite' | 'new';
+  mode: ClipEditorRenderMode;
 }
 
 /** Returned (HTTP 202) once the render is queued; the result is delivered through the status endpoint. */
@@ -1009,23 +1047,53 @@ export interface ClipEditorRenderProgress {
   elapsedSec?: number;
 }
 
-export interface ClipEditorRenderStatus {
-  status: 'rendering' | 'done' | 'failed';
-  /** Latest worker progress while rendering. */
+export interface ClipActiveRenderSummary {
+  renderId: string;
+  clipId: string;
+  jobId: string;
+  title: string;
+  mode: ClipEditorRenderMode;
+  status: 'rendering';
   progress?: ClipEditorRenderProgress;
-  /** Resulting clip id (the source clip for overwrite, the new copy for mode 'new'). Present when done. */
-  clipId?: string;
-  /** Present when failed. */
-  error?: string;
 }
 
-/** Source clips of the current user that the editor is re-rendering right now. */
+export interface ClipEditorActiveRender {
+  renderId: string;
+  mode: ClipEditorRenderMode;
+  status: 'rendering';
+  progress?: ClipEditorRenderProgress;
+  pendingSettings?: ClipEditorSettings;
+}
+
+export interface ClipEditorLastRender {
+  renderId: string;
+  mode: ClipEditorRenderMode;
+  status: 'failed';
+  error: string;
+  pendingSettings?: ClipEditorSettings;
+}
+
+export interface ClipEditorRenderStatus {
+  status: 'rendering' | 'done' | 'failed';
+  mode?: ClipEditorRenderMode;
+  progress?: ClipEditorRenderProgress;
+  clipId?: string;
+  error?: string;
+  pendingSettings?: ClipEditorSettings;
+}
+
 export interface ClipEditorActiveRendersResponse {
   clipIds: string[];
-  /** Active render details keyed by source clip id for card-level progress badges. */
-  active?: Array<{ renderId: string; clipId: string; progress?: ClipEditorRenderProgress }>;
-  /** Renders that ended recently, so the UI can report an outcome the user was not watching. */
-  finished: Array<{ renderId: string; clipId: string; status: 'done' | 'failed'; error?: string }>;
+  active: ClipActiveRenderSummary[];
+  finished: Array<{
+    renderId: string;
+    clipId: string;
+    sourceClipId: string;
+    jobId: string;
+    mode: ClipEditorRenderMode;
+    status: 'done' | 'failed';
+    error?: string;
+  }>;
 }
 
 /** 409 body when saving a clip that is already rendering; renderId is present once the render is registered. */

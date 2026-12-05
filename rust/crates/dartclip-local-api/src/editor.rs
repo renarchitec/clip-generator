@@ -1,10 +1,10 @@
 use super::*;
 use axum::{
-    extract::{Path as Param, Query},
+    extract::{rejection::JsonRejection, Path as Param, Query},
     http::HeaderMap,
 };
 use dartclip_core::models::{
-    ClipGoal, HookDisplayMode, HookOverlayDuration, MediaCutSegment, MicroPromptBadge,
+    ClipGoal, HookDisplayMode, HookOverlayDuration, JobProgress, MediaCutSegment, MicroPromptBadge,
     ShareSaveAction, SplitScreenSegment,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 const RENDER_STATE_TTL: Duration = Duration::from_secs(60 * 60);
 const RENDER_STATE_CAP: usize = 500;
+const CANCELLED_FAILURE: &str = "Render cancelled.";
 const GENERIC_FAILURE: &str = "Clip render failed. Original clip was kept.";
 
 #[derive(Default)]
@@ -20,21 +21,76 @@ pub(crate) struct RenderStore {
     active_by_clip: HashMap<String, String>,
 }
 
-#[derive(Clone)]
+struct RenderProgress {
+    stage: String,
+    percent: f64,
+    message: String,
+}
+
 struct RenderEntry {
     source_clip_id: String,
+    job_id: String,
+    title: String,
+    mode: &'static str,
+    progress: Option<RenderProgress>,
+    pending_settings: Value,
+    started_at: Instant,
+    cancelled: bool,
+    committing: bool,
+    cancel: CancellationToken,
     status: &'static str,
     clip_id: Option<String>,
     error: Option<String>,
     updated_at: Instant,
 }
 
+impl RenderEntry {
+    fn is_recent(&self) -> bool {
+        self.status == "rendering" || self.updated_at.elapsed() <= RENDER_STATE_TTL
+    }
+
+    fn with_progress(&self, mut out: Value) -> Value {
+        if let Some(progress) = self
+            .progress
+            .as_ref()
+            .filter(|_| self.status == "rendering")
+        {
+            let mut value = json!({
+                "stage": progress.stage, "percent": progress.percent,
+                "elapsedSec": self.started_at.elapsed().as_secs_f64().round(),
+            });
+            if !progress.message.is_empty() {
+                value["message"] = json!(progress.message);
+            }
+            out["progress"] = value;
+        }
+        out
+    }
+
+    fn summary(&self, render_id: &str) -> Value {
+        self.with_progress(json!({
+            "renderId": render_id, "clipId": self.source_clip_id, "jobId": self.job_id,
+            "title": self.title, "mode": self.mode, "status": "rendering",
+        }))
+    }
+
+    fn status(&self) -> Value {
+        let mut value = self.with_progress(json!({
+            "status": self.status, "mode": self.mode, "pendingSettings": self.pending_settings,
+        }));
+        if let Some(clip_id) = &self.clip_id {
+            value["clipId"] = json!(clip_id);
+        }
+        if let Some(error) = &self.error {
+            value["error"] = json!(error);
+        }
+        value
+    }
+}
+
 impl RenderStore {
     fn prune(&mut self) {
-        let now = Instant::now();
-        self.renders.retain(|_, entry| {
-            entry.status == "rendering" || now.duration_since(entry.updated_at) <= RENDER_STATE_TTL
-        });
+        self.renders.retain(|_, entry| entry.is_recent());
         while self.renders.len() >= RENDER_STATE_CAP {
             let Some(oldest) = self
                 .renders
@@ -49,48 +105,32 @@ impl RenderStore {
         }
     }
 
-    fn active_render(&self, clip_id: &str) -> Option<Value> {
+    fn active_render(&self, clip_id: &str) -> Option<(&str, &RenderEntry)> {
         let render_id = self.active_by_clip.get(clip_id)?;
         let entry = self.renders.get(render_id)?;
-        if entry.status != "rendering" {
-            return None;
-        }
-        Some(json!({ "renderId": render_id, "status": "rendering" }))
+        (entry.status == "rendering").then_some((render_id, entry))
     }
 
-    fn active_clip_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self
-            .active_by_clip
-            .iter()
-            .filter(|(_, render_id)| {
-                self.renders
-                    .get(*render_id)
-                    .is_some_and(|entry| entry.status == "rendering")
-            })
-            .map(|(clip_id, _)| clip_id.clone())
-            .collect();
-        ids.sort();
-        ids
-    }
-
-    fn try_start(&mut self, clip_id: &str, render_id: &str) -> Result<(), Option<String>> {
-        if let Some(existing) = self.active_by_clip.get(clip_id) {
-            return Err(Some(existing.clone()));
+    fn try_start(
+        &mut self,
+        db: &Connection,
+        render_id: &str,
+        entry: RenderEntry,
+    ) -> ApiResult<Option<String>> {
+        if let Some(existing) = self.active_by_clip.get(&entry.source_clip_id) {
+            return Ok(Some(existing.clone()));
         }
         self.prune();
-        self.renders.insert(
-            render_id.to_owned(),
-            RenderEntry {
-                source_clip_id: clip_id.to_owned(),
-                status: "rendering",
-                clip_id: None,
-                error: None,
-                updated_at: Instant::now(),
-            },
-        );
+        db::prune_editor_renders(db)?;
+        db.execute(
+            "INSERT INTO editor_renders(render_id,source_clip_id,job_id,title,mode,status,pending_settings_json,started_at,updated_at)
+             VALUES(?1,?2,?3,?4,?5,'rendering',?6,?7,?7)",
+            params![render_id, entry.source_clip_id, entry.job_id, entry.title, entry.mode, entry.pending_settings.to_string(), now()],
+        )?;
         self.active_by_clip
-            .insert(clip_id.to_owned(), render_id.to_owned());
-        Ok(())
+            .insert(entry.source_clip_id.clone(), render_id.into());
+        self.renders.insert(render_id.into(), entry);
+        Ok(None)
     }
 
     fn finish(
@@ -102,10 +142,13 @@ impl RenderStore {
         error: Option<String>,
     ) {
         if let Some(entry) = self.renders.get_mut(render_id) {
-            entry.status = status;
-            entry.clip_id = output_clip_id;
-            entry.error = error;
-            entry.updated_at = Instant::now();
+            if !entry.cancelled {
+                entry.status = status;
+                entry.clip_id = output_clip_id;
+                entry.error = error;
+                entry.updated_at = Instant::now();
+            }
+            entry.committing = false;
         }
         if self
             .active_by_clip
@@ -116,21 +159,39 @@ impl RenderStore {
         }
     }
 
-    fn status(&mut self, clip_id: &str, render_id: &str) -> Option<Value> {
-        self.prune();
+    fn status(&self, clip_id: &str, render_id: &str) -> Option<Value> {
         let entry = self.renders.get(render_id)?;
-        if entry.source_clip_id != clip_id {
-            return None;
-        }
-        let mut out = json!({ "status": entry.status });
-        if let Some(id) = &entry.clip_id {
-            out["clipId"] = json!(id);
-        }
-        if let Some(err) = &entry.error {
-            out["error"] = json!(err);
-        }
-        Some(out)
+        (entry.source_clip_id == clip_id && entry.is_recent()).then(|| entry.status())
     }
+}
+
+pub(crate) fn attach_active_renders(state: &AppState, clips: &mut [Value]) {
+    let store = state
+        .0
+        .editor_renders
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    for clip in clips {
+        let summary = clip["id"]
+            .as_str()
+            .and_then(|id| store.active_render(id))
+            .map(|(render_id, entry)| entry.summary(render_id));
+        clip["activeRender"] = json!(summary);
+    }
+}
+
+fn save_terminal(
+    db: &Connection,
+    render_id: &str,
+    status: &str,
+    output_clip_id: Option<&str>,
+    error: Option<&str>,
+) -> rusqlite::Result<usize> {
+    db.execute(
+        "UPDATE editor_renders SET status=?2, output_clip_id=?3, error=?4, updated_at=?5
+         WHERE render_id=?1 AND status='rendering'",
+        params![render_id, status, output_clip_id, error, now()],
+    )
 }
 
 /// Ensures an in-flight render lock is released even if the background task is cancelled or panics.
@@ -142,25 +203,18 @@ struct RenderGuard {
 }
 
 impl RenderGuard {
-    fn settle(
-        mut self,
-        status: &'static str,
-        output_clip_id: Option<String>,
-        error: Option<String>,
-    ) {
+    fn fail(&mut self, error: String) {
+        let db = self.state.db();
+        if let Err(err) = save_terminal(&db, &self.render_id, "failed", None, Some(&error)) {
+            eprintln!("Failed to persist editor render {}: {err}", self.render_id);
+        }
         let mut store = self
             .state
             .0
             .editor_renders
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        store.finish(
-            &self.clip_id,
-            &self.render_id,
-            status,
-            output_clip_id,
-            error,
-        );
+        store.finish(&self.clip_id, &self.render_id, "failed", None, Some(error));
         self.settled = true;
     }
 }
@@ -168,19 +222,7 @@ impl RenderGuard {
 impl Drop for RenderGuard {
     fn drop(&mut self) {
         if !self.settled {
-            let mut store = self
-                .state
-                .0
-                .editor_renders
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            store.finish(
-                &self.clip_id,
-                &self.render_id,
-                "failed",
-                None,
-                Some(GENERIC_FAILURE.into()),
-            );
+            self.fail(GENERIC_FAILURE.into());
         }
     }
 }
@@ -192,6 +234,15 @@ pub(crate) fn routes() -> Router<AppState> {
         .route(
             "/api/clips/{id}/editor/renders/{render_id}",
             get(render_status),
+        )
+        .route(
+            "/api/clips/{id}/editor/renders/{render_id}/cancel",
+            post(cancel_render),
+        )
+        .route("/api/editor/preview-source", post(workspace_preview))
+        .route(
+            "/api/editor/preview-source/{fingerprint}",
+            get(workspace_fingerprint),
         )
         .route("/api/clips/{id}/editor/source", get(source))
         .route("/api/clips/{id}/editor/source/retry", post(retry_source))
@@ -396,28 +447,172 @@ fn local_source(state: &AppState, db: &Connection, src: &Value) -> ApiResult<Opt
     ))
 }
 
-async fn active_renders(State(state): State<AppState>) -> Json<Value> {
+async fn active_renders(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let db = state.db();
     let store = state
         .0
         .editor_renders
         .read()
         .unwrap_or_else(|e| e.into_inner());
-    Json(json!({ "clipIds": store.active_clip_ids() }))
+    let mut clip_ids: Vec<_> = store
+        .active_by_clip
+        .keys()
+        .filter(|clip_id| store.active_render(clip_id).is_some())
+        .collect();
+    clip_ids.sort();
+    let active: Vec<_> = clip_ids
+        .iter()
+        .filter_map(|clip_id| {
+            store
+                .active_render(clip_id)
+                .map(|(render_id, entry)| entry.summary(render_id))
+        })
+        .collect();
+    let mut stmt = db.prepare(
+        "SELECT * FROM editor_renders WHERE status IN ('done', 'failed') AND error IS NOT ?1
+         AND updated_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-15 minutes')
+         ORDER BY updated_at, rowid",
+    )?;
+    let finished = stmt.query_map([CANCELLED_FAILURE], |row| {
+        let source = row.get::<_, String>("source_clip_id")?;
+        let mut value = json!({
+            "renderId": row.get::<_, String>("render_id")?,
+            "clipId": row.get::<_, Option<String>>("output_clip_id")?.as_deref().unwrap_or(&source),
+            "sourceClipId": source,
+            "jobId": row.get::<_, String>("job_id")?,
+            "mode": row.get::<_, String>("mode")?,
+            "status": row.get::<_, String>("status")?,
+        });
+        if let Some(error) = row.get::<_, Option<String>>("error")? {
+            value["error"] = json!(error);
+        }
+        Ok(value)
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Json(
+        json!({ "clipIds": clip_ids, "active": active, "finished": finished }),
+    ))
+}
+
+fn public_pending(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let mut value = db::json_field(row, "pending_settings_json", Value::Null)?;
+    public(&mut value);
+    Ok(value)
+}
+
+fn last_failure(db: &Connection, id: &str) -> ApiResult<Option<Value>> {
+    let latest = db
+        .query_row(
+            "SELECT * FROM editor_renders WHERE source_clip_id=?1 AND status IN ('done', 'failed')
+         AND updated_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-24 hours')
+         ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+            [id],
+            |row| {
+                let status: String = row.get("status")?;
+                let error: Option<String> = row.get("error")?;
+                if status != "failed" || error.as_deref() == Some(CANCELLED_FAILURE) {
+                    return Ok(None);
+                }
+                Ok(Some(json!({
+                    "renderId": row.get::<_, String>("render_id")?,
+                    "mode": row.get::<_, String>("mode")?,
+                    "status": status,
+                    "error": error.as_deref().unwrap_or(GENERIC_FAILURE),
+                    "pendingSettings": public_pending(row)?,
+                })))
+            },
+        )
+        .optional()?
+        .flatten();
+    Ok(latest)
+}
+
+fn persisted_status(db: &Connection, id: &str, render_id: &str) -> ApiResult<Value> {
+    Ok(db.query_row(
+        "SELECT * FROM editor_renders WHERE source_clip_id=?1 AND render_id=?2
+         AND updated_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-24 hours')",
+        params![id, render_id],
+        |row| {
+            let mut value = json!({
+                "status": row.get::<_, String>("status")?,
+                "mode": row.get::<_, String>("mode")?,
+                "pendingSettings": public_pending(row)?,
+            });
+            if let Some(clip_id) = row.get::<_, Option<String>>("output_clip_id")? {
+                value["clipId"] = json!(clip_id);
+            }
+            if let Some(error) = row.get::<_, Option<String>>("error")? {
+                value["error"] = json!(error);
+            }
+            Ok(value)
+        },
+    )?)
 }
 
 async fn render_status(
     State(state): State<AppState>,
     Param((id, render_id)): Param<(String, String)>,
 ) -> ApiResult<Json<Value>> {
+    let db = state.db();
+    let store = state
+        .0
+        .editor_renders
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    Ok(Json(match store.status(&id, &render_id) {
+        Some(status) => status,
+        None => persisted_status(&db, &id, &render_id)?,
+    }))
+}
+
+async fn cancel_render(
+    State(state): State<AppState>,
+    Param((id, render_id)): Param<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let conflict = || {
+        ApiError(
+            StatusCode::CONFLICT,
+            "This render is already committing.".into(),
+        )
+    };
+    {
+        let store = state
+            .0
+            .editor_renders
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if store
+            .renders
+            .get(&render_id)
+            .is_some_and(|entry| entry.source_clip_id == id && entry.committing)
+        {
+            return Err(conflict());
+        }
+    }
+    let db = state.db();
     let mut store = state
         .0
         .editor_renders
         .write()
         .unwrap_or_else(|e| e.into_inner());
-    store
-        .status(&id, &render_id)
-        .map(Json)
-        .ok_or_else(ApiError::missing)
+    let Some(entry) = store
+        .renders
+        .get_mut(&render_id)
+        .filter(|entry| entry.source_clip_id == id && entry.is_recent())
+    else {
+        return persisted_status(&db, &id, &render_id).map(Json);
+    };
+    if entry.committing {
+        return Err(conflict());
+    }
+    if entry.status == "rendering" {
+        save_terminal(&db, &render_id, "failed", None, Some(CANCELLED_FAILURE))?;
+        entry.cancelled = true;
+        entry.status = "failed";
+        entry.error = Some(CANCELLED_FAILURE.into());
+        entry.updated_at = Instant::now();
+        entry.cancel.cancel();
+    }
+    Ok(Json(entry.status()))
 }
 
 async fn view(
@@ -445,7 +640,7 @@ async fn view(
             ))
         }
     };
-    let (ctx, local_path, mut secondary_sources, secondary_query) = {
+    let (ctx, local_path, mut secondary_sources, secondary_query, active_render, last_render) = {
         let db = state.db();
         let ctx = load(&db, &id)?;
         let secondary_query = if let Some((id, bounds)) = secondary_query {
@@ -468,23 +663,34 @@ async fn view(
                 );
             }
         }
-        (ctx, local_path, sources, secondary_query)
+        let last_render = last_failure(&db, &id)?;
+        let store = state
+            .0
+            .editor_renders
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let active_render = store.active_render(&id).map(|(render_id, entry)| entry.with_progress(json!({
+            "renderId": render_id, "mode": entry.mode, "status": "rendering", "pendingSettings": entry.pending_settings,
+        })));
+        (
+            ctx,
+            local_path,
+            sources,
+            secondary_query,
+            active_render,
+            last_render,
+        )
     };
     let (start, end) = match range_query {
         Some((start, end)) => (start, end),
         None => editor_source::resolve_prep_range(&ctx.settings, None, None)?,
     };
-    let active_render = state
-        .0
-        .editor_renders
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .active_render(&id);
     let primary = &ctx.job["primarySource"];
     let mut body = json!({
         "clip": ctx.clip,
         "settings": ctx.settings,
         "activeRender": active_render,
+        "lastRender": last_render,
     });
     if local_path.is_some() {
         body["sourceUrl"] = json!(format!("/api/clips/{id}/editor/source"));
@@ -520,7 +726,7 @@ async fn view(
         };
         let (start, end) = match secondary_query.filter(|(id, _)| *id == clip_id) {
             Some((_, bounds)) => bounds,
-            None => secondary_prep_range(&ctx, clip)?,
+            None => secondary_prep_range(&ctx.settings, &ctx.range["splitTimeline"], clip)?,
         };
         let resolved = state
             .0
@@ -543,7 +749,10 @@ async fn view(
     }
     let split = &ctx.settings["splitScreen"];
     if split["enabled"] == true && split["layout"] != "three_panel" {
-        if let Some(segments) = ctx.range["splitTimeline"].as_array().filter(|s| !s.is_empty()) {
+        if let Some(segments) = ctx.range["splitTimeline"]
+            .as_array()
+            .filter(|s| !s.is_empty())
+        {
             body["splitTimeline"] = json!(segments);
         }
     }
@@ -555,12 +764,241 @@ async fn source_fingerprint(
     Param((id, fingerprint)): Param<(String, String)>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let rel = state.0.editor_source.read().await.stream_relative(
-        &state.0.config.clips_dir,
-        &id,
+    stream_prepared(&state, &id, &fingerprint, &headers).await
+}
+
+async fn workspace_fingerprint(
+    State(state): State<AppState>,
+    Param(fingerprint): Param<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    stream_prepared(
+        &state,
+        editor_source::WORKSPACE_SCOPE,
         &fingerprint,
-    )?;
-    media::serve(&state.0.config.clips_dir, &rel, "video/mp4", &headers, None).await
+        &headers,
+    )
+    .await
+}
+
+async fn stream_prepared(
+    state: &AppState,
+    scope: &str,
+    fingerprint: &str,
+    headers: &HeaderMap,
+) -> ApiResult<Response> {
+    let root = &state.0.config.clips_dir;
+    let rel = state
+        .0
+        .editor_source
+        .read()
+        .await
+        .stream_relative(root, scope, fingerprint)?;
+    media::serve(root, &rel, "video/mp4", headers, None).await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspacePreview {
+    primary_source: Value,
+    start: f64,
+    end: f64,
+    #[serde(default)]
+    secondary_clips: Vec<Value>,
+    sync_offset_sec: Option<f64>,
+    #[serde(default)]
+    split_timeline: Vec<Value>,
+    secondary_range: Option<WorkspaceSecondaryRange>,
+    #[serde(default)]
+    retry: bool,
+    retry_secondary_clip_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceSecondaryRange {
+    clip_id: String,
+    start: f64,
+    end: f64,
+}
+
+enum PreviewSource {
+    Local(String),
+    Remote { url: String, range: (f64, f64) },
+}
+
+fn workspace_source(
+    state: &AppState,
+    db: &Connection,
+    source: &Value,
+    range: impl FnOnce() -> ApiResult<(f64, f64)>,
+) -> ApiResult<PreviewSource> {
+    if !source.is_object() {
+        return Err(ApiError::bad("Invalid video source"));
+    }
+    let (url, resolved) = jobs::resolve_primary(db, &Value::Null, source)?;
+    if source["kind"] == "url" {
+        return Ok(PreviewSource::Remote {
+            url,
+            range: range()?,
+        });
+    }
+    let url = local_preview_url(state, db, &resolved)?;
+    Ok(PreviewSource::Local(url))
+}
+
+async fn workspace_preview(
+    State(state): State<AppState>,
+    body: Result<Json<WorkspacePreview>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let Json(request) = body.map_err(ApiError::bad)?;
+    let valid_range =
+        |start: f64, end: f64| start.is_finite() && end.is_finite() && start >= 0. && end > start;
+    if !valid_range(request.start, request.end)
+        || request.secondary_clips.len() > 10
+        || request.split_timeline.len() > 30
+    {
+        return Err(ApiError::bad(
+            "Invalid workspace preview range or source count",
+        ));
+    }
+    let timeline = &request.split_timeline;
+    for cut in timeline {
+        let invalid = || ApiError::bad("Invalid workspace preview splitTimeline");
+        let at_start = cut["atStart"].as_f64().ok_or_else(invalid)?;
+        let at_end = cut["atEnd"].as_f64().ok_or_else(invalid)?;
+        let cut: SplitScreenSegment = serde_json::from_value(cut.clone()).map_err(|_| invalid())?;
+        let source_start = cut.source_start_sec.unwrap_or(0.);
+        if cut.clip_id.trim().is_empty()
+            || !valid_range(at_start, at_end)
+            || source_start < 0.
+            || cut
+                .source_end_sec
+                .is_some_and(|end| end <= source_start + 0.05)
+        {
+            return Err(invalid());
+        }
+    }
+    let mut ids = std::collections::HashSet::new();
+    for clip in &request.secondary_clips {
+        let id = clip["id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty() && id.len() <= 128)
+            .ok_or_else(|| ApiError::bad("Missing secondary source id"))?;
+        if !ids.insert(id)
+            || !matches!(clip["kind"].as_str(), Some("url" | "upload" | "clip"))
+            || (!clip["mediaType"].is_null()
+                && !matches!(clip["mediaType"].as_str(), Some("video" | "image")))
+        {
+            return Err(ApiError::bad("Invalid secondary source"));
+        }
+        for key in ["startSec", "endSec", "durationSec"] {
+            if !clip[key].is_null() && !clip[key].as_f64().is_some_and(|time| time >= 0.) {
+                return Err(ApiError::bad("Invalid secondary source time"));
+            }
+        }
+        let start = clip["startSec"].as_f64().unwrap_or(0.);
+        if clip["endSec"].as_f64().is_some_and(|end| end <= start) {
+            return Err(ApiError::bad("Invalid secondary source range"));
+        }
+    }
+    if let Some(range) = &request.secondary_range {
+        if !valid_range(range.start, range.end) {
+            return Err(ApiError::bad("Invalid secondary preview range"));
+        }
+    }
+    for selection in [
+        request
+            .secondary_range
+            .as_ref()
+            .map(|range| range.clip_id.as_str()),
+        request.retry_secondary_clip_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !request.secondary_clips.iter().any(|clip| {
+            clip["id"] == selection && clip["kind"] == "url" && clip["mediaType"] != "image"
+        }) {
+            return Err(ApiError::missing());
+        }
+    }
+
+    let (primary, secondary) = {
+        let db = state.db();
+        let primary = workspace_source(&state, &db, &request.primary_source, || {
+            Ok((request.start, request.end))
+        })?;
+        let settings = json!({
+            "start": request.start, "end": request.end,
+            "splitScreen": { "syncOffsetSec": request.sync_offset_sec.unwrap_or(0.).clamp(-300., 300.) },
+        });
+        let timeline = json!(timeline);
+        let mut secondary = Vec::new();
+        for clip in request
+            .secondary_clips
+            .iter()
+            .filter(|clip| clip["mediaType"] != "image")
+        {
+            let id = clip["id"].as_str().unwrap();
+            let source = workspace_source(&state, &db, clip, || {
+                if let Some(range) = request
+                    .secondary_range
+                    .as_ref()
+                    .filter(|range| range.clip_id == id)
+                {
+                    clamp_secondary_range(clip, (range.start, range.end))
+                } else {
+                    secondary_prep_range(&settings, &timeline, clip)
+                }
+            })?;
+            secondary.push((id, clip["startSec"].as_f64().unwrap_or(0.), source));
+        }
+        (primary, secondary)
+    };
+
+    let mut store = state.0.editor_source.write().await;
+    let mut resolve = |source, offset, clip_id, retry| match source {
+        PreviewSource::Local(url) => editor_source::ResolvedSource {
+            source_url: Some(url),
+            source_timeline_offset: Some(offset),
+            source_prep: None,
+        },
+        PreviewSource::Remote { url, range } => store.resolve(
+            &state,
+            editor_source::WORKSPACE_SCOPE,
+            &url,
+            range,
+            clip_id,
+            retry,
+        ),
+    };
+    let primary = resolve(
+        primary,
+        0.,
+        None,
+        request.retry && request.retry_secondary_clip_id.is_none(),
+    );
+    let mut result = json!({
+        "sourceUrl": primary.source_url, "sourceTimelineOffset": primary.source_timeline_offset,
+        "sourcePrep": primary.source_prep,
+    });
+    if !secondary.is_empty() {
+        let mut sources = serde_json::Map::new();
+        for (id, offset, source) in secondary {
+            let resolved = resolve(
+                source,
+                offset,
+                Some(id),
+                request.retry_secondary_clip_id.as_deref() == Some(id),
+            );
+            sources.insert(id.into(), json!({
+                "url": resolved.source_url, "timelineOffset": resolved.source_timeline_offset, "prep": resolved.source_prep,
+            }));
+        }
+        result["secondarySources"] = Value::Object(sources);
+    }
+    Ok(Json(result))
 }
 
 fn secondary_videos(settings: &Value) -> impl Iterator<Item = &Value> {
@@ -582,13 +1020,14 @@ fn clamp_secondary_range(clip: &Value, (start, end): (f64, f64)) -> ApiResult<(f
         .min(clip["endSec"].as_f64().unwrap_or(f64::INFINITY))
         .min(start + editor_source::MAX_SECONDARY_EDITOR_SPAN_SEC);
     if end <= start {
-        return Err(ApiError::bad("Rentang pratinjau video sekunder di luar sumber."));
+        return Err(ApiError::bad(
+            "Rentang pratinjau video sekunder di luar sumber.",
+        ));
     }
     Ok((start, end))
 }
 
-fn secondary_prep_range(ctx: &Context, clip: &Value) -> ApiResult<(f64, f64)> {
-    let settings = &ctx.settings;
+fn secondary_prep_range(settings: &Value, timeline: &Value, clip: &Value) -> ApiResult<(f64, f64)> {
     let start = clip["startSec"].as_f64().unwrap_or(0.);
     let margin = settings["splitScreen"]["syncOffsetSec"]
         .as_f64()
@@ -603,7 +1042,7 @@ fn secondary_prep_range(ctx: &Context, clip: &Value) -> ApiResult<(f64, f64)> {
                 .sum()
         },
     );
-    let segment_end = ctx.range["splitTimeline"]
+    let segment_end = timeline
         .as_array()
         .into_iter()
         .flatten()
@@ -627,36 +1066,39 @@ fn local_secondary_url(
     clip: &Value,
     editor_id: &str,
 ) -> ApiResult<Option<String>> {
-    let url = match clip["kind"].as_str() {
-        Some("upload") => clip["mediaId"]
-            .as_str()
-            .map(|id| format!("/api/media/{id}/file")),
-        Some("clip") => clip["clipId"]
-            .as_str()
-            .filter(|id| *id != editor_id)
-            .map(|id| format!("/api/clips/{id}/stream")),
-        _ => None,
-    };
-    if url.is_none() {
+    if clip["clipId"] == editor_id {
         return Ok(None);
     }
-    let result = jobs::resolve_primary(db, &Value::Null, clip)
-        .and_then(|(_, source)| local_source(state, db, &source));
-    match result {
-        Ok(Some(path))
-            if Path::new(&path)
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| {
-                    matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "webm")
-                })
-                && std::fs::metadata(state.0.config.clips_dir.join(&path))?.len() > 0 =>
-        {
-            Ok(url)
-        }
-        Ok(_) | Err(ApiError(StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST, _)) => Ok(None),
+    match jobs::resolve_primary(db, &Value::Null, clip)
+        .and_then(|(_, source)| local_preview_url(state, db, &source))
+    {
+        Ok(url) => Ok(Some(url)),
+        Err(ApiError(StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST, _)) => Ok(None),
         Err(err) => Err(err),
     }
+}
+
+fn local_preview_url(state: &AppState, db: &Connection, source: &Value) -> ApiResult<String> {
+    let url = match source["kind"].as_str() {
+        Some("upload") => source["mediaId"]
+            .as_str()
+            .map(|id| format!("/api/media/{id}/file")),
+        Some("clip") => source["clipId"]
+            .as_str()
+            .map(|id| format!("/api/clips/{id}/stream")),
+        _ => None,
+    }
+    .ok_or_else(ApiError::missing)?;
+    let path = local_source(state, db, source)?.ok_or_else(ApiError::missing)?;
+    if !Path::new(&path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "webm"))
+        || std::fs::metadata(state.0.config.clips_dir.join(&path))?.len() == 0
+    {
+        return Err(ApiError::missing());
+    }
+    Ok(url)
 }
 
 async fn retry_source(
@@ -685,7 +1127,7 @@ async fn retry_source(
         let url = clip["url"].as_str().ok_or_else(ApiError::missing)?;
         let (start, end) = match requested {
             Some(bounds) => clamp_secondary_range(clip, bounds)?,
-            None => secondary_prep_range(&ctx, clip)?,
+            None => secondary_prep_range(&ctx.settings, &ctx.range["splitTimeline"], clip)?,
         };
         (url, start, end, Some(clip_id))
     } else {
@@ -1051,22 +1493,48 @@ async fn save(
         (ctx, s, job)
     };
 
+    let mut pending_settings = settings.clone();
+    pending_settings
+        .as_object_mut()
+        .unwrap()
+        .remove("editorRange");
+    public(&mut pending_settings);
+    let cancel = state.0.stop.child_token();
     {
+        let db = state.db();
         let mut store = state
             .0
             .editor_renders
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        if let Err(existing) = store.try_start(&original, &render_id) {
-            let mut body = json!({
-                "statusCode": 409,
-                "message": "This clip is already rendering. Wait until it finishes.",
-                "error": "Conflict",
-            });
-            if let Some(existing_id) = existing {
-                body["renderId"] = json!(existing_id);
-            }
-            return Ok((StatusCode::CONFLICT, Json(body)).into_response());
+        let started_at = Instant::now();
+        let entry = RenderEntry {
+            source_clip_id: original.clone(),
+            job_id: ctx.clip["jobId"].as_str().unwrap().into(),
+            title: ctx.clip["title"].as_str().unwrap().into(),
+            mode: if overwrite { "overwrite" } else { "new" },
+            progress: None,
+            pending_settings,
+            started_at,
+            updated_at: started_at,
+            cancelled: false,
+            committing: false,
+            cancel: cancel.clone(),
+            status: "rendering",
+            clip_id: None,
+            error: None,
+        };
+        if let Some(existing_id) = store.try_start(&db, &render_id, entry)? {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "statusCode": 409,
+                    "message": "This clip is already rendering. Wait until it finishes.",
+                    "error": "Conflict",
+                    "renderId": existing_id,
+                })),
+            )
+                .into_response());
         }
     }
 
@@ -1074,7 +1542,7 @@ async fn save(
     let bg_original = original.clone();
     let bg_render_id = render_id.clone();
     tokio::spawn(async move {
-        let guard = RenderGuard {
+        let mut guard = RenderGuard {
             state: bg_state.clone(),
             clip_id: bg_original.clone(),
             render_id: bg_render_id.clone(),
@@ -1088,17 +1556,18 @@ async fn save(
             settings,
             job,
             staging,
+            cancel,
         )
         .await
         {
-            Ok(clip_id) => guard.settle("done", Some(clip_id), None),
+            Ok(()) => guard.settled = true,
             Err(ApiError(_, message)) => {
                 let err = if message.trim().is_empty() {
                     GENERIC_FAILURE.to_owned()
                 } else {
                     message
                 };
-                guard.settle("failed", None, Some(err));
+                guard.fail(err);
             }
         }
     });
@@ -1118,11 +1587,31 @@ async fn execute_render(
     settings: Value,
     job: JobData,
     staging: tempfile::TempDir,
-) -> ApiResult<String> {
+    cancel: CancellationToken,
+) -> ApiResult<()> {
     let root = &state.0.config.clips_dir;
     let (pipeline, _llm) = state.pipeline().await?;
     let result = pipeline
-        .run_job(&job, &state.0.stop, |_| std::future::ready(()))
+        .run_job(&job, &cancel, |progress: JobProgress| {
+            let mut store = state
+                .0
+                .editor_renders
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = store
+                .renders
+                .get_mut(&job.job_id)
+                .filter(|entry| entry.status == "rendering")
+            {
+                entry.progress = Some(RenderProgress {
+                    stage: progress.stage,
+                    percent: progress.percent.round().clamp(0., 100.),
+                    message: progress.message,
+                });
+                entry.updated_at = Instant::now();
+            }
+            std::future::ready(())
+        })
         .await?;
     let [c] = result.clips.as_slice() else {
         return Err(ApiError::bad("Expected exactly one rendered clip"));
@@ -1131,10 +1620,29 @@ async fn execute_render(
     if file.metadata()?.len() == 0 {
         return Err(ApiError::bad("Empty rendered clip"));
     }
+    {
+        let mut store = state
+            .0
+            .editor_renders
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = store
+            .renders
+            .get_mut(&job.job_id)
+            .ok_or_else(ApiError::missing)?;
+        if entry.cancelled || cancel.is_cancelled() {
+            return Err(ApiError::bad(CANCELLED_FAILURE));
+        }
+        entry.committing = true;
+    }
     let mut db = state.db();
     let tx = db.transaction()?;
     let current = load(&tx, original)?;
-    if current.path != ctx.path {
+    if current.path != ctx.path
+        || current.clip["editorRevision"] != ctx.clip["editorRevision"]
+        || current.job["status"] != "done"
+        || current.job["runSeq"] != ctx.job["runSeq"]
+    {
         return Err(ApiError(
             StatusCode::CONFLICT,
             "Clip changed while rendering".into(),
@@ -1168,7 +1676,7 @@ async fn execute_render(
     ];
     if overwrite {
         tx.execute(
-            "UPDATE clips SET job_id=?2,title=?3,start_sec=?4,end_sec=?5,file_path=?6,caption=?7,hashtags_json=?8,platform_captions_json=?9,transcript=?10,viral_score=?11,hook_text=?12,engagement_json=?13,downloaded_at=NULL,remote_clip_id=NULL,remote_api_base_url=NULL WHERE id=?1",
+            "UPDATE clips SET job_id=?2,title=?3,start_sec=?4,end_sec=?5,file_path=?6,caption=?7,hashtags_json=?8,platform_captions_json=?9,transcript=?10,viral_score=?11,hook_text=?12,engagement_json=?13,downloaded_at=NULL,remote_clip_id=NULL,remote_api_base_url=NULL,editor_revision=editor_revision+1 WHERE id=?1",
             &args[..13],
         )?;
     } else {
@@ -1181,6 +1689,7 @@ async fn execute_render(
         "INSERT OR REPLACE INTO editor_clips(clip_id,settings) VALUES(?1,?2)",
         params![clip_id, settings.to_string()],
     )?;
+    save_terminal(&tx, &job.job_id, "done", Some(&clip_id), None)?;
     let staged_poster = dartclip_core::hook_thumbnail::poster_path(&file);
     let dest_poster = dartclip_core::hook_thumbnail::poster_path(&dest);
     std::fs::rename(&file, &dest)?;
@@ -1197,5 +1706,12 @@ async fn execute_render(
         let _ = media::remove_file(root, &ctx.path);
         media::remove_thumbnail(root, &clip_id, &ctx.path)
     }
-    Ok(clip_id)
+    state
+        .0
+        .editor_renders
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .finish(original, &job.job_id, "done", Some(clip_id), None);
+    jobs::publish(state, &db, job_id);
+    Ok(())
 }

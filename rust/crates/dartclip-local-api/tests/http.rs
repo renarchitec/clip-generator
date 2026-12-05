@@ -779,6 +779,7 @@ async fn existing_local_database_migrates_transcript_source_and_backfills_clip_w
         "  run_seq INTEGER NOT NULL DEFAULT 1,\n",
         "  remote_clip_id TEXT,\n",
         "  remote_api_base_url TEXT,\n",
+        "  editor_revision INTEGER NOT NULL DEFAULT 0,\n",
     ]
     .into_iter()
     .fold(schema_without_clip_workspace, |schema, column| {
@@ -793,6 +794,7 @@ async fn existing_local_database_migrates_transcript_source_and_backfills_clip_w
     .unwrap();
     assert!(db.prepare("SELECT transcript_source FROM jobs").is_err());
     assert!(db.prepare("SELECT workspace_id FROM clips").is_err());
+    assert!(db.prepare("SELECT editor_revision FROM clips").is_err());
     db.execute("INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,created_at) VALUES ('clip','old','Legacy',0,1,'clip.mp4','2026-01-01')", []).unwrap();
     drop(db);
 
@@ -809,6 +811,7 @@ async fn existing_local_database_migrates_transcript_source_and_backfills_clip_w
         json!({"entrance": "none", "exit": "none"})
     );
     assert_eq!(old["runSeq"], 1);
+    assert_eq!(old["clips"][0]["editorRevision"], 0);
     assert_eq!(old["clips"][0]["remoteClipId"], Value::Null);
     assert_eq!(old["clips"][0]["remoteApiBaseUrl"], Value::Null);
     assert_eq!(old["clips"][0]["workspaceId"], "legacy");
@@ -1153,7 +1156,7 @@ printf 'finished clip bytes' > "$last"
     assert_eq!(initial["activeRender"], Value::Null);
     assert_eq!(
         ok(api.get("/clips/editor/renders/active")).await,
-        json!({"clipIds": []})
+        json!({"clipIds": [], "active": [], "finished": []})
     );
     response(
         api.get(&format!("/clips/{clip}/editor/renders/missing-render")),
@@ -1281,16 +1284,15 @@ printf 'finished clip bytes' > "$last"
     )
     .await;
     let failed_render_id = failed_started["renderId"].as_str().unwrap();
-    // While rendering, activeRender, active clip list, and 409 conflict should all expose the active render.
     let while_busy = ok(api.get(&editor)).await;
-    assert_eq!(
-        while_busy["activeRender"],
-        json!({"renderId": failed_render_id, "status": "rendering"})
-    );
-    assert_eq!(
-        ok(api.get("/clips/editor/renders/active")).await,
-        json!({"clipIds": [clip]})
-    );
+    let active = &while_busy["activeRender"];
+    assert_eq!(active["renderId"], failed_render_id);
+    assert_eq!(active["status"], "rendering");
+    assert_eq!(active["mode"], "overwrite");
+    assert_eq!(active["pendingSettings"]["start"], 2);
+    let visible = ok(api.get("/clips/editor/renders/active")).await;
+    assert_eq!(visible["clipIds"], json!([clip]));
+    assert_eq!(visible["active"][0]["renderId"], failed_render_id);
     let conflict = data(
         api.post(&editor)
             .json(&json!({"mode":"overwrite","settings":{"start":2,"end":5}})),
@@ -1303,13 +1305,19 @@ printf 'finished clip bytes' > "$last"
     assert!(failed_result["error"]
         .as_str()
         .is_some_and(|e| !e.is_empty()));
+    let visible = ok(api.get("/clips/editor/renders/active")).await;
+    assert_eq!(visible["clipIds"], json!([]));
+    assert_eq!(visible["active"], json!([]));
+    assert!(visible["finished"].as_array().unwrap().iter().any(|render|
+        render["renderId"] == failed_render_id && render["status"] == "failed"
+    ));
+    let reopened = ok(api.get(&editor)).await;
+    assert_eq!(reopened["clip"], previous["clip"]);
+    assert_eq!(reopened["settings"], previous["settings"]);
+    assert_eq!(reopened["lastRender"]["renderId"], failed_render_id);
     assert_eq!(
-        ok(api.get("/clips/editor/renders/active")).await,
-        json!({"clipIds": []})
-    );
-    assert_eq!(
-        editor_without_source(ok(api.get(&editor)).await),
-        editor_without_source(previous)
+        reopened["lastRender"]["pendingSettings"],
+        failed_result["pendingSettings"]
     );
     assert_eq!(
         response(api.get(&format!("/clips/{clip}/stream")), StatusCode::OK)
@@ -1749,6 +1757,7 @@ async fn clip_range_download_local_path_and_deletion() {
         )
         .await;
         assert_eq!(res.headers()["accept-ranges"], "bytes");
+        assert_eq!(res.headers()["cache-control"], "private, no-cache");
         assert_eq!(res.headers()["content-range"], expected);
         assert_eq!(res.headers()["content-length"], (end - start).to_string());
         assert_eq!(res.headers()["content-type"], "video/mp4");
@@ -2022,7 +2031,23 @@ async fn split_editor_prepares_secondary_and_saves_sync_with_new_upload() {
     .await;
     let result = poll_editor_render(&api, "clip", render["renderId"].as_str().unwrap()).await;
     assert_eq!(result["status"], "done", "{result}");
+    assert_eq!(result["mode"], "overwrite");
+    assert_eq!(result["clipId"], "clip");
+    assert_eq!(
+        result["pendingSettings"]["splitScreen"]["syncOffsetSec"],
+        -0.988
+    );
+    assert!(!result["pendingSettings"].to_string().contains("filePath"));
+    let renders = ok(api.get("/clips/editor/renders/active")).await;
+    assert_eq!(
+        renders,
+        json!({"clipIds":[],"active":[],"finished":[{
+            "renderId":render["renderId"],"clipId":"clip","sourceClipId":"clip",
+            "jobId":"job","mode":"overwrite","status":"done"
+        }]})
+    );
     let saved = ok(api.get(editor)).await;
+    assert_eq!(saved["clip"]["editorRevision"], 1);
     assert_eq!(saved["settings"]["splitScreen"]["syncOffsetSec"], -0.988);
     assert_eq!(
         saved["secondarySources"]["b1"],
@@ -2095,6 +2120,31 @@ async fn split_editor_prepares_secondary_and_saves_sync_with_new_upload() {
     assert_eq!(saved["settings"]["primarySegments"], primary);
     assert!(saved["settings"]["splitTimeline"].is_null());
     assert!(saved.get("splitTimeline").is_none());
+    let render = accepted(api.post(editor).json(&json!({
+        "mode":"new","settings":{"start":0.2,"end":3.1}
+    })))
+    .await;
+    let result = poll_editor_render(&api, "clip", render["renderId"].as_str().unwrap()).await;
+    assert_eq!(result["status"], "done", "{result}");
+    assert_eq!(result["mode"], "new");
+    let copy = result["clipId"].as_str().unwrap();
+    assert_ne!(copy, "clip");
+    assert_eq!(
+        ok(api.get(&format!("/clips/{copy}/editor"))).await["clip"]["editorRevision"],
+        0
+    );
+    assert_eq!(ok(api.get(editor)).await["clip"]["editorRevision"], 3);
+    let mut events = response(api.get("/jobs/job/events"), StatusCode::OK).await;
+    let snapshot = sse_frame(&mut events, &mut String::new()).await;
+    assert_eq!(
+        snapshot["clips"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|clip| clip["id"] == "clip")
+            .unwrap()["editorRevision"],
+        3
+    );
     api.stop();
 }
 
@@ -2198,5 +2248,373 @@ async fn editor_source_reprimes_to_ready_after_cache_deleted() {
         StatusCode::PARTIAL_CONTENT,
     )
     .await;
+    api.stop();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn active_editor_render_is_visible_and_cancellable_from_http() {
+    let dir = tempfile::tempdir().unwrap();
+    fake_tools(dir.path());
+    std::fs::write(
+        dir.path().join("data/bin/yt-dlp"),
+        r#"#!/bin/sh
+for arg do
+  if [ "$arg" = "--print" ]; then
+    printf "%s\n" "{\"id\":\"12345678901\",\"live_status\":\"not_live\"}"
+    exit 0
+  fi
+done
+exec sleep 60
+"#,
+    )
+    .unwrap();
+    let api = Server::new(&dir).await;
+    let root = dir.path().join("clips");
+    std::fs::write(root.join("clip.mp4"), b"original").unwrap();
+    seed_editor_source_cache(&root, SOURCE, 0., 10., b"preview");
+    let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+    db.execute(
+        "INSERT INTO jobs(id,url,status,captions,created_at,updated_at) VALUES('job',?1,'done',0,'2026-01-01','2026-01-01')",
+        [SOURCE],
+    ).unwrap();
+    db.execute(
+        "INSERT INTO clips(id,job_id,title,start_sec,end_sec,file_path,hook_text,created_at)
+         VALUES('clip','job','Original',0,10,'clip.mp4','Saved','2026-01-01')",
+        [],
+    )
+    .unwrap();
+    let editor = "/clips/clip/editor";
+    let attempt = accepted(api.post(editor).json(&json!({
+        "mode":"new","settings":{"start":1,"end":5,"hookText":"Pending"}
+    })))
+    .await;
+    let render_id = attempt["renderId"].as_str().unwrap();
+    let status_path = format!("{editor}/renders/{render_id}");
+    let status = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = ok(api.get(&status_path)).await;
+            if status["progress"].is_object() {
+                break status;
+            }
+            assert_eq!(status["status"], "rendering", "{status}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(status["mode"], "new");
+    assert!(status["progress"]["stage"]
+        .as_str()
+        .is_some_and(|stage| !stage.is_empty()));
+    assert!(status["progress"]["elapsedSec"].is_number());
+    assert_eq!(status["pendingSettings"]["hookText"], "Pending");
+    assert!(!status["pendingSettings"].to_string().contains("filePath"));
+
+    let editor_view = ok(api.get(editor)).await;
+    assert_eq!(editor_view["settings"]["hookText"], "Saved");
+    assert_eq!(
+        editor_view["activeRender"]["pendingSettings"],
+        status["pendingSettings"]
+    );
+    assert_eq!(editor_view["activeRender"]["mode"], "new");
+    assert!(editor_view["lastRender"].is_null());
+
+    let renders = ok(api.get("/clips/editor/renders/active")).await;
+    assert_eq!(renders["clipIds"], json!(["clip"]));
+    assert_eq!(renders["finished"], json!([]));
+    let active = &renders["active"][0];
+    assert_eq!(active["renderId"], render_id);
+    assert_eq!(active["status"], "rendering");
+    assert_eq!(active["clipId"], "clip");
+    assert_eq!(active["jobId"], "job");
+    assert_eq!(active["title"], "Original");
+    assert_eq!(active["mode"], "new");
+    assert!(active.get("pendingSettings").is_none());
+    for clip in [
+        &ok(api.get("/clips")).await["items"][0],
+        &ok(api.get("/clips/recent")).await[0],
+        &ok(api.get("/jobs")).await[0]["clips"][0],
+        &ok(api.get("/jobs/job")).await["clips"][0],
+    ] {
+        assert_eq!(clip["editorRevision"], 0);
+        assert_eq!(clip["activeRender"]["renderId"], render_id);
+    }
+    let mut events = response(api.get("/jobs/job/events"), StatusCode::OK).await;
+    let snapshot = sse_frame(&mut events, &mut String::new()).await;
+    assert_eq!(snapshot["clips"][0]["activeRender"]["renderId"], render_id);
+
+    response(
+        api.post(&format!("/clips/other/editor/renders/{render_id}/cancel")),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let cancelled = ok(api.post(&format!("{status_path}/cancel"))).await;
+    assert_eq!(cancelled["status"], "failed");
+    assert_eq!(cancelled["mode"], "new");
+    assert_eq!(cancelled["error"], "Render cancelled.");
+    assert_eq!(cancelled["pendingSettings"], status["pendingSettings"]);
+    assert_eq!(ok(api.get(&status_path)).await, cancelled);
+    let renders = ok(api.get("/clips/editor/renders/active")).await;
+    assert_eq!(renders, json!({"clipIds":[],"active":[],"finished":[]}));
+    let view = ok(api.get(editor)).await;
+    assert!(view["activeRender"].is_null());
+    assert!(view["lastRender"].is_null());
+    assert_eq!(std::fs::read(root.join("clip.mp4")).unwrap(), b"original");
+    assert_eq!(
+        ok(api.get("/jobs/job")).await["clips"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let persisted: String = db
+        .query_row(
+            "SELECT status FROM editor_renders WHERE render_id=?1",
+            [render_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(persisted, "failed");
+    api.stop();
+}
+
+#[tokio::test]
+async fn desktop_recovery_restores_failed_editor_settings_and_prunes_expired_renders() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Server::new(&dir).await;
+    let root = dir.path().join("clips");
+    seed_editor_source_cache(&root, SOURCE, 0., 10., b"preview");
+    let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+    db.execute(
+        "INSERT INTO jobs(id,url,status,created_at,updated_at) VALUES('job',?1,'done','2026-01-01','2026-01-01')",
+        [SOURCE],
+    ).unwrap();
+    db.execute(
+        "INSERT INTO clips(id,job_id,title,start_sec,end_sec,file_path,created_at)
+        VALUES('clip','job','Original',0,10,'clip.mp4','2026-01-01')",
+        [],
+    )
+    .unwrap();
+    db.execute("INSERT INTO editor_renders VALUES('interrupted','clip','job','Original','overwrite','rendering',NULL,NULL,?1,
+        strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+        [json!({"start":1,"end":8,"hookText":"Restored","splitScreen":{"clips":[{"id":"second","filePath":"secret.mp4"}]}}).to_string()]
+    ).unwrap();
+    db.execute("INSERT INTO editor_renders VALUES('expired','clip','job','Original','new','failed',NULL,'Expired','{}',
+        strftime('%Y-%m-%dT%H:%M:%fZ','now','-25 hours'),strftime('%Y-%m-%dT%H:%M:%fZ','now','-25 hours'))", []).unwrap();
+    api.stop();
+
+    let api = Server::new(&dir).await;
+    let view = ok(api.get("/clips/clip/editor")).await;
+    let last = &view["lastRender"];
+    assert!(view["activeRender"].is_null());
+    assert_eq!(last["renderId"], "interrupted");
+    assert_eq!(last["mode"], "overwrite");
+    assert_eq!(last["status"], "failed");
+    assert_eq!(
+        last["error"],
+        "The desktop app closed before this render finished"
+    );
+    assert_eq!(last["pendingSettings"]["hookText"], "Restored");
+    assert!(!last["pendingSettings"].to_string().contains("filePath"));
+    let status = ok(api.get("/clips/clip/editor/renders/interrupted")).await;
+    assert_eq!(status["pendingSettings"], last["pendingSettings"]);
+    assert_eq!(status["error"], last["error"]);
+    response(
+        api.get("/clips/clip/editor/renders/expired"),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let renders = ok(api.get("/clips/editor/renders/active")).await;
+    assert_eq!(
+        renders["finished"],
+        json!([{
+            "renderId":"interrupted","clipId":"clip","sourceClipId":"clip","jobId":"job",
+            "mode":"overwrite","status":"failed","error":last["error"]
+        }])
+    );
+    let remaining: i64 = db
+        .query_row("SELECT count(*) FROM editor_renders", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(remaining, 1);
+    api.stop();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_preview_uses_cache_and_validates_sources_before_preparing() {
+    let dir = tempfile::tempdir().unwrap();
+    fake_tools(dir.path());
+    let api = Server::new(&dir).await;
+    let root = dir.path().join("clips");
+    let fp = seed_editor_source_cache(&root, SOURCE, 20., 90., b"workspace-preview");
+    std::fs::write(
+        root.join(".editor-source/cache")
+            .join(&fp)
+            .join("meta.json"),
+        json!({"url":SOURCE,"startSec":20.,"endSec":90.,"durationSec":70.,"reachedEof":false})
+            .to_string(),
+    )
+    .unwrap();
+    let stream = format!("/editor/preview-source/{fp}");
+    response(api.get(&stream), StatusCode::NOT_FOUND).await;
+
+    let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+    db.execute_batch("INSERT INTO jobs(id,url,status,created_at,updated_at) VALUES('job','clip://clip','done','2026-01-01','2026-01-01');
+        INSERT INTO clips(id,job_id,title,start_sec,end_sec,file_path,created_at) VALUES('clip','job','Local',0,10,'clip.mp4','2026-01-01');
+        INSERT INTO media_assets(id,name,file_path,mime_type,duration_sec,width,height,size_bytes,created_at)
+        VALUES('asset','Video','media/asset.mp4','video/mp4',40,640,360,5,'2026-01-01');
+    ").unwrap();
+    std::fs::create_dir_all(root.join("media")).unwrap();
+    std::fs::write(root.join("media/asset.mp4"), b"asset").unwrap();
+    std::fs::write(root.join("clip.mp4"), b"clip").unwrap();
+
+    let endpoint = "/editor/preview-source";
+    let ready = ok(api.post(endpoint).json(&json!({
+        "primarySource":{"kind":"url","url":SOURCE},"start":25,"end":50,
+        "secondaryClips":[{"id":"secondary","kind":"clip","clipId":"clip","startSec":2}]
+    })))
+    .await;
+    assert_eq!(ready["sourceUrl"], format!("/api{stream}"));
+    assert_eq!(ready["sourceTimelineOffset"], 20.);
+    assert_eq!(ready["sourcePrep"]["status"], "ready");
+    assert_eq!(
+        ready["secondarySources"]["secondary"],
+        json!({"url":"/api/clips/clip/stream","timelineOffset":2.,"prep":null})
+    );
+    let range = response(
+        api.get(&stream).header("range", "bytes=0-8"),
+        StatusCode::PARTIAL_CONTENT,
+    )
+    .await;
+    assert_eq!(range.headers()["accept-ranges"], "bytes");
+    assert_eq!(range.headers()["cache-control"], "private, no-cache");
+    assert_eq!(range.headers()["content-type"], "video/mp4");
+    assert_eq!(range.bytes().await.unwrap().as_ref(), b"workspace");
+    let direct = ok(api.post(endpoint).json(&json!({
+        "primarySource":{"kind":"upload","mediaId":"asset","filePath":"/untrusted.mp4"},"start":0,"end":5
+    }))).await;
+    assert_eq!(
+        direct,
+        json!({"sourceUrl":"/api/media/asset/file","sourceTimelineOffset":0.,"sourcePrep":null})
+    );
+    response(
+        api.post(endpoint).json(&json!({
+            "primarySource":{"kind":"upload","mediaId":"missing"},"start":0,"end":5
+        })),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    response(
+        api.post(endpoint).json(&json!({
+            "primarySource":{"kind":"url","url":"https://example.org/video"},"start":0,"end":5
+        })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    response(
+        api.post(endpoint).json(&json!({
+            "primarySource":{"kind":"url","url":SOURCE},"start":6,"end":5
+        })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let bounded = ok(api.post(endpoint).json(&json!({
+        "primarySource":{"kind":"url","url":SOURCE},"start":25,"end":2000,
+        "secondaryClips":[{"id":"primary","kind":"url","url":SOURCE,"startSec":10}],
+        "secondaryRange":{"clipId":"primary","start":20,"end":2000},"retrySecondaryClipId":"primary"
+    })))
+    .await;
+    assert_eq!(bounded["sourcePrep"]["rangeKey"], "25:925");
+    assert_eq!(
+        bounded["secondarySources"]["primary"]["prep"]["rangeKey"],
+        "20:920"
+    );
+    api.stop();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn manual_jobs_reject_invalid_cuts_and_count_pending_clips_for_the_current_run() {
+    let dir = tempfile::tempdir().unwrap();
+    fake_tools(dir.path());
+    let api = Server::new(&dir).await;
+    let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+    db.execute(
+        "INSERT INTO jobs(id,url,status,created_at,updated_at) VALUES('job',?1,'done','2026-01-01','2026-01-01')",
+        [SOURCE],
+    ).unwrap();
+    db.execute_batch("INSERT INTO clips(id,job_id,title,start_sec,end_sec,file_path,created_at)
+        VALUES('old','job','Old clip',0,10,'job/clip-01.mp4','2026-01-01');
+        INSERT INTO media_assets(id,name,file_path,mime_type,duration_sec,width,height,size_bytes,created_at)
+        VALUES('asset','Video','media/asset.mp4','video/mp4',40,640,360,5,'2026-01-01');").unwrap();
+    let mut request = json!({
+        "mode":"manual","captions":false,"primarySource":{"kind":"upload","mediaId":"asset","durationSec":999},
+        "ranges":[{"start":0,"end":4},{"start":5,"end":9}],
+        "splitScreen":{"enabled":true,"ratio":"50:50","swap":false,"primaryFit":"cover","secondaryFit":"cover",
+          "secondaryVolume":0,"matchMode":"sequential","clips":[{"id":"second","kind":"url","url":SOURCE}]}
+    });
+    for (field, cut) in [
+        ("primarySegments", json!([{"startSec":35,"endSec":41}])),
+        ("primarySegments", json!([{"startSec":"0","endSec":3}])),
+        (
+            "splitTimeline",
+            json!([{"atStart":4,"atEnd":2,"clipId":"second"}]),
+        ),
+        (
+            "splitTimeline",
+            json!([{"atStart":0,"atEnd":2,"clipId":"second","sourceStartSec":1,"sourceEndSec":1.05}]),
+        ),
+        (
+            "splitTimeline",
+            json!([{"atStart":0,"atEnd":2,"clipId":"missing"}]),
+        ),
+        ("splitTimeline", json!([{"atEnd":2,"clipId":"second"}])),
+    ] {
+        let mut invalid = request.clone();
+        invalid["ranges"][1][field] = cut;
+        let rejection = data(api.post("/jobs").json(&invalid), StatusCode::BAD_REQUEST).await;
+        assert!(rejection.to_string().contains(field), "{rejection}");
+    }
+    request["primarySource"] = json!({"kind":"url","url":SOURCE,"durationSec":40});
+    request["ranges"][0]["primarySegments"] =
+        json!([{"startSec":0.,"endSec":1.},{"startSec":2.,"endSec":4.}]);
+    request["ranges"][0]["splitTimeline"] =
+        json!([{"atStart":0.,"atEnd":2.,"clipId":"second","sourceStartSec":1.,"sourceEndSec":2.}]);
+    let mut no_split = request.clone();
+    no_split["splitScreen"] = Value::Null;
+    response(api.post("/jobs").json(&no_split), StatusCode::BAD_REQUEST).await;
+    let mut too_long = request.clone();
+    too_long["ranges"][1]["primarySegments"] = json!([{"startSec":38,"endSec":42}]);
+    response(api.post("/jobs").json(&too_long), StatusCode::BAD_REQUEST).await;
+
+    request["existingClips"] = json!("keep");
+    let job = ok(api.patch("/jobs/job").json(&request)).await;
+    assert_eq!(job["runSeq"], 2);
+    assert_eq!(job["pendingClipsCount"], 2);
+    assert_eq!(job["clips"][0]["id"], "old");
+    assert_eq!(
+        job["ranges"][0]["primarySegments"],
+        request["ranges"][0]["primarySegments"]
+    );
+    assert_eq!(
+        job["ranges"][0]["splitTimeline"],
+        request["ranges"][0]["splitTimeline"]
+    );
+    db.execute(
+        "INSERT INTO clips(id,job_id,title,start_sec,end_sec,file_path,created_at)
+        VALUES('current','job','New clip',5,9,'job/r2-clip-01.mp4','2026-01-01')",
+        [],
+    )
+    .unwrap();
+    assert_eq!(ok(api.get("/jobs/job")).await["pendingClipsCount"], 1);
+    assert_eq!(ok(api.get("/jobs")).await[0]["pendingClipsCount"], 1);
+    let mut events = response(api.get("/jobs/job/events"), StatusCode::OK).await;
+    assert_eq!(
+        sse_frame(&mut events, &mut String::new()).await["pendingClipsCount"],
+        1
+    );
+    created(api.post("/jobs/job/cancel")).await;
+    assert_eq!(ok(api.get("/jobs/job")).await["pendingClipsCount"], 0);
     api.stop();
 }

@@ -102,6 +102,12 @@ pub(crate) fn open(dir: &Path) -> anyhow::Result<Connection> {
             db.execute(&format!("ALTER TABLE clips ADD COLUMN {column} TEXT"), [])?;
         }
     }
+    if !columns.iter().any(|name| name == "editor_revision") {
+        db.execute(
+            "ALTER TABLE clips ADD COLUMN editor_revision INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     if !columns.iter().any(|name| name == "workspace_id") {
         let tx = db.transaction()?;
         tx.execute(
@@ -120,7 +126,16 @@ pub(crate) fn open(dir: &Path) -> anyhow::Result<Connection> {
     )?;
     db.execute("UPDATE jobs SET run_seq=1 WHERE run_seq<1", [])?;
     db.execute("UPDATE jobs SET status='failed', error='The desktop app closed before this job finished', finished_at=?1, updated_at=?1 WHERE status IN ('queued','running')", [now()])?;
+    prune_editor_renders(&db)?;
+    db.execute("UPDATE editor_renders SET status='failed', error='The desktop app closed before this render finished', updated_at=?1 WHERE status='rendering'", [now()])?;
     Ok(db)
+}
+
+pub(crate) fn prune_editor_renders(db: &Connection) -> rusqlite::Result<usize> {
+    db.execute(
+        "DELETE FROM editor_renders WHERE status <> 'rendering' AND updated_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-24 hours')",
+        [],
+    )
 }
 
 pub(crate) fn json_field(row: &Row<'_>, name: &str, default: Value) -> rusqlite::Result<Value> {
@@ -171,6 +186,7 @@ pub(crate) fn clip(row: &Row<'_>) -> rusqlite::Result<Value> {
     let value = json!({
         "id":row.get::<_,String>("id")?, "title":row.get::<_,String>("title")?,
         "workspaceId":row.get::<_,Option<String>>("workspace_id")?,
+        "editorRevision":row.get::<_,i64>("editor_revision")?,
         "startSec":row.get::<_,f64>("start_sec")?, "endSec":row.get::<_,f64>("end_sec")?,
         "createdAt":row.get::<_,String>("created_at")?, "downloadedAt":row.get::<_,Option<String>>("downloaded_at")?,
         "deletedAt":null, "caption":row.get::<_,Option<String>>("caption")?,
@@ -203,9 +219,39 @@ pub(crate) fn snapshot(db: &Connection, id: &str) -> ApiResult<Value> {
 }
 pub(crate) fn attach_clips(db: &Connection, job: &mut Value) -> ApiResult<()> {
     let mut query = db.prepare("SELECT * FROM clips WHERE job_id=? ORDER BY start_sec, rowid")?;
-    let clips = query
-        .query_map([job["id"].as_str()], clip)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let rows = query.query_map([job["id"].as_str()], |row| {
+        Ok((clip(row)?, row.get::<_, String>("file_path")?))
+    })?;
+    let pending = matches!(job["status"].as_str(), Some("queued" | "running"));
+    let run_seq = job["runSeq"].as_i64().unwrap_or(1);
+    let prefix = format!("r{run_seq}-");
+    let mut produced = 0;
+    let mut clips = Vec::new();
+    for row in rows {
+        let (clip, path) = row?;
+        let basename = path.rsplit('/').next().unwrap_or(&path);
+        let from_current_run = if run_seq <= 1 {
+            !basename
+                .strip_prefix('r')
+                .and_then(|name| name.split_once('-'))
+                .is_some_and(|(seq, _)| !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit()))
+        } else {
+            basename.starts_with(&prefix)
+        };
+        if pending && from_current_run {
+            produced += 1;
+        }
+        clips.push(clip);
+    }
+    let expected = job["ranges"]
+        .as_array()
+        .filter(|ranges| job["mode"] == "manual" && !ranges.is_empty())
+        .map_or_else(|| job["clipCount"].as_u64().unwrap_or(3) as usize, Vec::len);
+    job["pendingClipsCount"] = json!(if pending {
+        expected.saturating_sub(produced)
+    } else {
+        0
+    });
     job["clipsCount"] = json!(clips.len());
     job["clips"] = json!(clips);
     Ok(())

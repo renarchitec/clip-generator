@@ -57,6 +57,7 @@ type PrepState = {
 };
 
 type CacheMeta = {
+  workspaceScope?: string;
   url: string;
   startSec: number;
   endSec: number;
@@ -64,9 +65,12 @@ type CacheMeta = {
   reachedEof: boolean;
 };
 
+type StreamPathBuilder = (fingerprint: string) => string;
+
 type Waiter = Pick<PrepState, 'clipId' | 'userId' | 'rangeKey' | 'fingerprint'>;
 
 type FingerprintFlight = {
+  workspaceScope?: string;
   userId: string;
   url: string;
   startSec: number;
@@ -104,21 +108,25 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
     startSec: number,
     endSec: number,
     secondaryClipId?: string,
+    streamPathBuilder?: StreamPathBuilder,
   ): Promise<ResolveResult> {
-    return this.resolve(clipId, userId, url, startSec, endSec, secondaryClipId, false);
+    return this.resolve(clipId, userId, url, startSec, endSec, secondaryClipId, false, streamPathBuilder);
   }
 
   private async resolve(
     clipId: string, userId: string, url: string, startSec: number, endSec: number,
     secondaryClipId: string | undefined, retry: boolean,
+    streamPathBuilder: StreamPathBuilder = (fingerprint) => editorSourceStreamPath(clipId, fingerprint),
   ): Promise<ResolveResult> {
-    if (secondaryClipId !== undefined) endSec = Math.min(endSec, startSec + MAX_SECONDARY_EDITOR_SPAN_SEC);
+    // Workspace downloads may use the owner's cookies, so their cache and flights share the stream's scope.
+    const workspaceScope = clipId === workspaceScopeId(userId) ? clipId : undefined;
+    if (workspaceScope || secondaryClipId !== undefined) endSec = Math.min(endSec, startSec + MAX_SECONDARY_EDITOR_SPAN_SEC);
     await this.pruneExpiredCache();
     await (this.cacheHydration ??= this.hydrateCacheIndex());
     this.pruneStates();
     const rangeKey = formatRangeKey(startSec, endSec);
-    const fingerprint = sourceFingerprint(url, startSec, endSec, secondaryClipId);
-    const slot = `${clipId}:${secondaryClipId ?? 'primary'}`;
+    const fingerprint = sourceFingerprint(url, startSec, endSec, secondaryClipId, workspaceScope);
+    const slot = `${clipId}:${secondaryClipId === undefined ? 'primary' : `secondary:${secondaryClipId}`}`;
     const cacheHit = (cacheFingerprint: string, filePath: string, meta?: CacheMeta): ResolveResult => {
       this.detachSlot(slot);
       this.states.set(prepStateKey(clipId, cacheFingerprint), {
@@ -126,7 +134,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
       });
       const offset = meta?.startSec ?? startSec;
       return {
-        sourceUrl: editorSourceStreamPath(clipId, cacheFingerprint),
+        sourceUrl: streamPathBuilder(cacheFingerprint),
         sourceTimelineOffset: offset,
         sourcePrep: {
           status: 'ready', rangeKey, coveredStartSec: offset, coveredEndSec: meta?.endSec ?? endSec,
@@ -138,7 +146,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
     if (exact) return cacheHit(fingerprint, exact, this.cacheIndex.get(fingerprint));
 
     const candidates = Array.from(this.cacheIndex)
-      .filter(([, meta]) => meta.url === url && covers(meta.startSec, meta.endSec, startSec, endSec, meta.reachedEof))
+      .filter(([, meta]) => meta.workspaceScope === workspaceScope && meta.url === url && covers(meta.startSec, meta.endSec, startSec, endSec, meta.reachedEof))
       .sort(([, a], [, b]) => a.endSec - a.startSec - (b.endSec - b.startSec));
     for (const [candidate, meta] of candidates) {
       const cached = await this.readCachedFile(candidate);
@@ -152,7 +160,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
     const waiter = { clipId, userId, fingerprint, rangeKey };
     const pad = secondaryClipId === undefined ? Math.min(30, Math.max(0, 600 - (endSec - startSec))) : 0;
     const [dlStart, dlEnd] = paddedDownloadRange(startSec, endSec, pad);
-    const downloadFingerprint = sourceFingerprint(url, dlStart, dlEnd, secondaryClipId);
+    const downloadFingerprint = sourceFingerprint(url, dlStart, dlEnd, secondaryClipId, workspaceScope);
     // A request wider than the downloader limit can only expose its first section.
     if (endSec - startSec > 1800) {
       const capped = await this.readCachedFile(downloadFingerprint);
@@ -160,7 +168,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
       if (capped && meta) return cacheHit(downloadFingerprint, capped, meta);
     }
     const flight = Array.from(this.flights).find(([key, candidate]) =>
-      !candidate.controller.signal.aborted && candidate.url === url &&
+      !candidate.controller.signal.aborted && candidate.workspaceScope === workspaceScope && candidate.url === url &&
       (key === downloadFingerprint || covers(candidate.startSec, candidate.endSec, startSec, endSec)))?.[1];
     if (flight) {
       if (this.slots.get(slot) !== flight) this.detachSlot(slot);
@@ -181,7 +189,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
 
     this.states.delete(stateKey);
     const next: FingerprintFlight = {
-      userId, url, startSec: dlStart, endSec: dlEnd, runId: randomUUID(),
+      workspaceScope, userId, url, startSec: dlStart, endSec: dlEnd, runId: randomUUID(),
       waiters: new Map([[slot, waiter]]), controller: new AbortController(),
     };
     this.flights.set(downloadFingerprint, next);
@@ -219,7 +227,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
     const stateKey = prepStateKey(clipId, fingerprint);
     const state = this.states.get(stateKey);
     if (!state || state.userId !== userId || state.fingerprint !== fingerprint
-      || state.status !== 'ready' || !state.filePath) {
+      || state.status !== 'ready' || !state.filePath || Date.now() - state.updatedAt > STATE_TTL_MS) {
       throw new NotFoundException('Video sumber editor tidak tersedia.');
     }
     const verified = await this.verifyCacheFile(state.filePath);
@@ -259,15 +267,19 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
   }
 
   async retryPrepare(
-    clipId: string,
-    userId: string,
-    url: string,
-    startSec: number,
-    endSec: number,
+    clipId: string, userId: string, url: string, startSec: number, endSec: number,
     secondaryClipId?: string,
-  ): Promise<ClipEditorSourcePrep> {
-    const result = await this.resolve(clipId, userId, url, startSec, endSec, secondaryClipId, true);
-    return result.sourcePrep!;
+  ): Promise<ClipEditorSourcePrep>;
+  async retryPrepare(
+    clipId: string, userId: string, url: string, startSec: number, endSec: number,
+    secondaryClipId: string | undefined, streamPathBuilder: StreamPathBuilder,
+  ): Promise<ResolveResult>;
+  async retryPrepare(
+    clipId: string, userId: string, url: string, startSec: number, endSec: number,
+    secondaryClipId?: string, streamPathBuilder?: StreamPathBuilder,
+  ): Promise<ClipEditorSourcePrep | ResolveResult> {
+    const result = await this.resolve(clipId, userId, url, startSec, endSec, secondaryClipId, true, streamPathBuilder);
+    return streamPathBuilder ? result : result.sourcePrep!;
   }
 
   /** Exposed for contract tests that assert worker-writable staging modes. */
@@ -281,7 +293,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
   private async runPrepare(
     fingerprint: string, flight: FingerprintFlight,
   ): Promise<boolean> {
-    const { runId, url, startSec, endSec, controller, userId } = flight;
+    const { runId, url, startSec, endSec, controller, userId, workspaceScope } = flight;
     const { signal } = controller;
     let stagingDir: string | undefined;
     let removed = false;
@@ -320,7 +332,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
         const cacheDir = await ensureMediaDirectory(this.config.clipsDir, 0o755, EDITOR_SOURCE_BUCKET, CACHE_DIR, fingerprint);
         const durationSec = result.durationSec;
         const meta: CacheMeta = {
-          url, startSec, durationSec,
+          workspaceScope, url, startSec, durationSec,
           endSec: roundSec(Math.min(endSec, startSec + durationSec)),
           reachedEof: durationSec < endSec - startSec - 1.5,
         };
@@ -395,7 +407,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
     const absolute = await resolveExistingMediaFile(this.config.clipsDir, relative);
     if (!absolute) return null;
     const stats = await stat(absolute).catch(() => null);
-    return stats?.isFile() && stats.size > 0 ? absolute : null;
+    return stats?.isFile() && stats.size > 0 && Date.now() - stats.mtimeMs <= CACHE_TTL_MS ? absolute : null;
   }
 
   private async pruneExpiredCache(): Promise<void> {
@@ -552,15 +564,24 @@ export function editorSourceStreamPath(clipId: string, fingerprint: string): str
   return `/clips/${encodeURIComponent(clipId)}/editor/source/${encodeURIComponent(fingerprint)}`;
 }
 
-export function sourceFingerprint(url: string, startSec: number, endSec: number, secondaryClipId?: string): string {
-  return createHash('sha256')
+export function workspaceScopeId(userId: string): string {
+  return `workspace:${userId}`;
+}
+
+export function workspaceSourceStreamPath(fingerprint: string): string {
+  return `/api/editor/preview-source/${encodeURIComponent(fingerprint)}`;
+}
+
+export function sourceFingerprint(url: string, startSec: number, endSec: number, secondaryClipId?: string, workspaceScope?: string): string {
+  const hash = createHash('sha256')
     .update('exact-cut\0')
     .update(url)
     .update('\0')
     .update(formatRangeKey(startSec, endSec))
     .update('\0')
-    .update(secondaryClipId ?? '')
-    .digest('hex').slice(0, 32);
+    .update(secondaryClipId ?? '');
+  if (workspaceScope) hash.update('\0').update(workspaceScope);
+  return hash.digest('hex').slice(0, 32);
 }
 
 function cacheFilePath(fingerprint: string): string {

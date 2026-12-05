@@ -84,7 +84,7 @@ export function computePendingClipsCount(job: {
   runSeq?: number;
   clipCount?: number;
   ranges?: unknown;
-  clips: ReadonlyArray<{ filePath?: string | null }>;
+  clips: ReadonlyArray<{ filePath?: string | null; deletedAt?: Date | string | null }>;
 }): number {
   if (job.status !== 'queued' && job.status !== 'running') return 0;
   const expected =
@@ -93,7 +93,7 @@ export function computePendingClipsCount(job: {
       : (job.clipCount ?? 3);
   const runSeq = job.runSeq ?? 1;
   const producedInRun = job.clips.filter((clip) =>
-    clipBelongsToRun(clip.filePath, runSeq),
+    !clip.deletedAt && clipBelongsToRun(clip.filePath, runSeq),
   ).length;
   return Math.max(0, expected - producedInRun);
 }

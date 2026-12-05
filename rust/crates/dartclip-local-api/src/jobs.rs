@@ -35,11 +35,12 @@ async fn list(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for job in &mut jobs {
         db::attach_clips(&db, job)?;
+        attach_active_renders(&state, job);
     }
     Ok(Json(jobs))
 }
 async fn detail(State(state): State<AppState>, Param(id): Param<String>) -> ApiResult<Json<Value>> {
-    Ok(Json(db::snapshot(&state.db(), &id)?))
+    Ok(Json(snapshot(&state, &state.db(), &id)?))
 }
 
 async fn set_workspace(
@@ -65,7 +66,7 @@ async fn set_workspace(
     )?;
     tx.commit()?;
     publish(&state, &db, &id);
-    Ok(Json(db::snapshot(&db, &id)?))
+    Ok(Json(snapshot(&state, &db, &id)?))
 }
 
 fn validate_params(raw: &Value) -> ApiResult<()> {
@@ -580,26 +581,88 @@ pub(crate) fn resolve_sources(
 }
 
 /// Job-level resolution: sources, three-panel range images and the source watermark.
-async fn resolve_job_sources(state: &AppState, raw: &mut Value) -> ApiResult<()> {
+async fn resolve_job_sources(state: &AppState, raw: &mut Value) -> ApiResult<Option<f64>> {
     if !raw.is_object() {
         return Err(ApiError::bad("Request body must be a JSON object"));
     }
-    let kind = {
+    let url_duration = raw["primarySource"]["durationSec"].as_f64();
+    let (kind, primary_duration) = {
         let db = state.db();
         let kind = resolve_sources(&db, raw, raw["mode"] == "manual")?;
         raw["ranges"] = resolve_three_panel_ranges(&db, &raw["ranges"], &raw["splitScreen"])?;
-        kind
+        let primary_duration = if kind == "url" {
+            url_duration
+        } else {
+            raw["primarySource"]["durationSec"].as_f64()
+        };
+        (kind, primary_duration)
     };
     let url = raw["url"].as_str().unwrap_or_default().to_owned();
     raw["sourceWatermark"] =
         source_info::resolve_source_watermark(&raw["sourceWatermark"], &url, kind).await;
+    Ok(primary_duration)
+}
+
+fn validate_manual_cuts(raw: &Value, primary_duration: Option<f64>) -> ApiResult<()> {
+    use dartclip_core::models::{MediaCutSegment, SplitScreenSegment};
+
+    let split = &raw["splitScreen"];
+    let ranges = raw["ranges"]
+        .as_array()
+        .ok_or_else(|| ApiError::bad("Missing manual ranges"))?;
+    for (i, range) in ranges.iter().enumerate() {
+        if !range.is_object() {
+            return Err(ApiError::bad(format!("Invalid ranges[{i}]")));
+        }
+        let primary = range
+            .get("primarySegments")
+            .unwrap_or(&range["primary_segments"]);
+        if !primary.is_null() {
+            let invalid = || ApiError::bad(format!("Invalid ranges[{i}].primarySegments"));
+            let cuts: Vec<MediaCutSegment> =
+                serde_json::from_value(primary.clone()).map_err(|_| invalid())?;
+            if !MediaCutSegment::valid_for(&cuts, primary_duration) {
+                return Err(invalid());
+            }
+        }
+        let timeline = range
+            .get("splitTimeline")
+            .unwrap_or(&range["split_timeline"]);
+        if !timeline.is_null() {
+            let invalid = || ApiError::bad(format!("Invalid ranges[{i}].splitTimeline"));
+            let cuts: Vec<SplitScreenSegment> =
+                serde_json::from_value(timeline.clone()).map_err(|_| invalid())?;
+            let has_bounds = timeline
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|cut| cut["atStart"].is_number() && cut["atEnd"].is_number());
+            let valid_sources = split["enabled"] == true
+                && split["layout"] != "three_panel"
+                && split["clips"].as_array().is_some_and(|clips| {
+                    cuts.iter()
+                        .all(|cut| clips.iter().any(|clip| clip["id"] == cut.clip_id))
+                });
+            if !has_bounds || !valid_sources || !SplitScreenSegment::valid_manual_timeline(&cuts) {
+                return Err(invalid());
+            }
+        }
+    }
     Ok(())
 }
 
-/// Validates the request and turns it into the engine's `JobData`.
-fn build_job(mut raw: Value, job_id: &str, watermark: &Value, outro: &Value) -> ApiResult<JobData> {
+fn build_job(
+    mut raw: Value,
+    job_id: &str,
+    watermark: &Value,
+    outro: &Value,
+    primary_duration: Option<f64>,
+) -> ApiResult<JobData> {
     validate_params(&raw)?;
     let source = transcript_source(&raw["transcriptSource"])?;
+    if raw["mode"] == "manual" {
+        validate_manual_cuts(&raw, primary_duration)?;
+    }
     raw["jobId"] = json!(job_id);
     raw["params"] =
         json!({"clipCount":raw["clipCount"],"targetDurationSec":raw["targetDurationSec"]});
@@ -657,7 +720,7 @@ async fn create(
     body: Result<Json<Value>, JsonRejection>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let Json(mut raw) = body.map_err(ApiError::bad)?;
-    resolve_job_sources(&state, &mut raw).await?;
+    let primary_duration = resolve_job_sources(&state, &mut raw).await?;
     let db = state.db();
     let workspace = raw
         .as_object_mut()
@@ -672,7 +735,7 @@ async fn create(
     let outro = assets::resolve_outro(&db, &raw["outro"])?;
     workspaces::apply_engagement_defaults(&db, &mut raw, workspace_id)?;
     workspaces::validate_selection(&raw)?;
-    let job = build_job(raw, &id(), &watermark, &outro)?;
+    let job = build_job(raw, &id(), &watermark, &outro, primary_duration)?;
     let value = enqueue(&state, &db, job, &watermark, &outro, workspace_id)?;
     if let Some(brief) = value["description"].as_str() {
         let _ = db::record_brief(&db, brief);
@@ -749,7 +812,7 @@ fn enqueue(
         "INSERT INTO editor_jobs(job_id, snapshot) VALUES (?1, ?2)",
         params![job.job_id, v.to_string()],
     )?;
-    let initial = db::snapshot(db, &job.job_id)?;
+    let initial = snapshot(state, db, &job.job_id)?;
     state
         .0
         .job_cancel_tokens
@@ -799,7 +862,7 @@ async fn update(
             fields.entry(key.clone()).or_insert_with(|| value.clone());
         }
     }
-    resolve_job_sources(&state, &mut raw).await?;
+    let primary_duration = resolve_job_sources(&state, &mut raw).await?;
     let db = state.db();
     let workspace = raw
         .as_object_mut()
@@ -811,7 +874,7 @@ async fn update(
     let watermark = assets::resolve_watermarks(&db, &raw["watermark"])?;
     let outro = assets::resolve_outro(&db, &raw["outro"])?;
     workspaces::validate_selection(&raw)?;
-    let mut job = build_job(raw, &id, &watermark, &outro)?;
+    let mut job = build_job(raw, &id, &watermark, &outro, primary_duration)?;
     let old_seq = old_seq.max(1);
     let next = old_seq + 1;
     job.clip_file_prefix = Some(format!("r{next}-"));
@@ -908,7 +971,7 @@ fn replace_run(
         return Err(ApiError::unavailable("Local worker unavailable"));
     }
     publish(state, db, &id);
-    db::snapshot(db, &id)
+    snapshot(state, db, &id)
 }
 
 async fn retry(
@@ -923,7 +986,7 @@ async fn retry(
         ));
     }
     // Re-resolve stored sources so ownership/paths are rechecked against the current library.
-    resolve_job_sources(&state, &mut raw).await?;
+    let primary_duration = resolve_job_sources(&state, &mut raw).await?;
     let db = state.db();
     let workspace_id: Option<String> = db.query_row(
         "SELECT workspace_id FROM jobs WHERE id=?1",
@@ -940,7 +1003,7 @@ async fn retry(
         .map_err(|error| missing_asset("watermark", error))?;
     let outro =
         assets::resolve_outro(&db, &raw["outro"]).map_err(|error| missing_asset("outro", error))?;
-    let job = build_job(raw, &id(), &watermark, &outro)?;
+    let job = build_job(raw, &id(), &watermark, &outro, primary_duration)?;
     Ok((
         StatusCode::CREATED,
         Json(enqueue(
@@ -954,9 +1017,21 @@ async fn retry(
     ))
 }
 
+fn attach_active_renders(state: &AppState, job: &mut Value) {
+    if let Some(clips) = job["clips"].as_array_mut() {
+        editor::attach_active_renders(state, clips);
+    }
+}
+
+fn snapshot(state: &AppState, db: &Connection, id: &str) -> ApiResult<Value> {
+    let mut job = db::snapshot(db, id)?;
+    attach_active_renders(state, &mut job);
+    Ok(job)
+}
+
 pub(crate) fn publish(state: &AppState, db: &Connection, id: &str) {
     if let Some(tx) = state.0.job_events_tx.read().unwrap().get(id) {
-        if let Ok(value) = db::snapshot(db, id) {
+        if let Ok(value) = snapshot(state, db, id) {
             let _ = tx.send(value);
         }
     }
@@ -971,7 +1046,7 @@ fn terminal(value: &Value) -> bool {
 async fn events(State(state): State<AppState>, Param(id): Param<String>) -> ApiResult<Response> {
     let (initial, mut rx) = {
         let db = state.db();
-        let initial = db::snapshot(&db, &id)?;
+        let initial = snapshot(&state, &db, &id)?;
         let rx = (!terminal(&initial)).then(|| {
             state
                 .0
@@ -994,7 +1069,7 @@ async fn events(State(state): State<AppState>, Param(id): Param<String>) -> ApiR
                         _ = state.0.stop.cancelled() => break,
                         value = rx.recv() => match value {
                             Ok(v) => v,
-                            Err(broadcast::error::RecvError::Lagged(_)) => match db::snapshot(&state.db(), &id) { Ok(v) => v, Err(_) => break },
+                            Err(broadcast::error::RecvError::Lagged(_)) => match snapshot(&state, &state.db(), &id) { Ok(v) => v, Err(_) => break },
                             Err(broadcast::error::RecvError::Closed) => break,
                         }
                     };
@@ -1049,7 +1124,7 @@ async fn cancel(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let db = state.db();
     set_cancelled(&state, &db, &id)?;
-    Ok((StatusCode::CREATED, Json(db::snapshot(&db, &id)?)))
+    Ok((StatusCode::CREATED, Json(snapshot(&state, &db, &id)?)))
 }
 async fn remove(State(state): State<AppState>, Param(id): Param<String>) -> ApiResult<StatusCode> {
     let db = state.db();

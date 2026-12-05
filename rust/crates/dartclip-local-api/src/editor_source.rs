@@ -109,8 +109,14 @@ fn prep_state_key(clip_id: &str, fingerprint: &str) -> String {
     format!("{clip_id}:{fingerprint}")
 }
 
+pub(crate) const WORKSPACE_SCOPE: &str = "workspace";
+
 pub(crate) fn stream_path(clip_id: &str, fingerprint: &str) -> String {
-    format!("/api/clips/{clip_id}/editor/source/{fingerprint}")
+    if clip_id == WORKSPACE_SCOPE {
+        format!("/api/editor/preview-source/{fingerprint}")
+    } else {
+        format!("/api/clips/{clip_id}/editor/source/{fingerprint}")
+    }
 }
 
 fn cache_relative(fingerprint: &str) -> String {
@@ -252,7 +258,7 @@ impl Store {
         .unwrap_or_default()
     }
 
-    fn resolve(
+    pub(crate) fn resolve(
         &mut self,
         state: &AppState,
         clip_id: &str,
@@ -261,7 +267,8 @@ impl Store {
         secondary_clip_id: Option<&str>,
         retry: bool,
     ) -> ResolvedSource {
-        let end = if secondary_clip_id.is_some() {
+        let workspace = clip_id == WORKSPACE_SCOPE;
+        let end = if workspace || secondary_clip_id.is_some() {
             end.min(start + MAX_SECONDARY_EDITOR_SPAN_SEC)
         } else {
             end
@@ -271,7 +278,10 @@ impl Store {
         self.prune_states();
         let exact = scoped_fingerprint(url, start, end, secondary_clip_id);
         let range_key = format_range_key(start, end);
-        let slot = format!("{clip_id}:{}", secondary_clip_id.unwrap_or("primary"));
+        let slot = match secondary_clip_id {
+            Some(id) => format!("{clip_id}:secondary:{id}"),
+            None => format!("{clip_id}:primary"),
+        };
         let pad = if secondary_clip_id.is_some() {
             0.
         } else {
@@ -280,7 +290,7 @@ impl Store {
         let (dl_start, dl_end) = padded_download_range(start, end, pad, 900.);
         let download_fp = scoped_fingerprint(url, dl_start, dl_end, secondary_clip_id);
         if let Some((fingerprint, relative, meta)) =
-            self.find_cache(root, &exact, &download_fp, url, start, end)
+            self.find_cache(root, &exact, &download_fp, url, (start, end), workspace)
         {
             self.detach_slot(&slot);
             self.states.insert(
@@ -318,6 +328,8 @@ impl Store {
         let covering = self.flights.iter().find_map(|(fp, flight)| {
             (!flight.cancel.is_cancelled()
                 && flight.url == url
+                && (!workspace
+                    || flight.end_sec - flight.start_sec <= MAX_SECONDARY_EDITOR_SPAN_SEC)
                 && (fp == &download_fp
                     || covers(flight.start_sec, flight.end_sec, start, end, false)))
             .then(|| fp.clone())
@@ -430,8 +442,8 @@ impl Store {
         exact: &str,
         download_fp: &str,
         url: &str,
-        start: f64,
-        end: f64,
+        (start, end): (f64, f64),
+        workspace: bool,
     ) -> Option<(String, String, Option<CacheMeta>)> {
         if self.cache_index.is_none() {
             self.cache_index = Some(hydrate_cache_index(root));
@@ -444,6 +456,8 @@ impl Store {
             .iter()
             .filter(|(_, meta)| {
                 meta.url == url
+                    && (!workspace
+                        || meta.end_sec - meta.start_sec <= MAX_SECONDARY_EDITOR_SPAN_SEC)
                     && covers(meta.start_sec, meta.end_sec, start, end, meta.reached_eof)
             })
             .collect();
@@ -500,6 +514,7 @@ impl Store {
         let relative = self
             .states
             .get(&prep_state_key(clip_id, fingerprint))
+            .filter(|state| state.updated_at.elapsed() <= STATE_TTL)
             .and_then(|state| state.file_path.as_deref())
             .ok_or_else(ApiError::missing)?;
         self.verify_cache_file(clips_dir, relative)

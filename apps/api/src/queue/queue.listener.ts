@@ -468,6 +468,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
             viralScore: true,
             hookText: true,
             engagement: true,
+            editorRevision: true,
             downloadedAt: true,
             deletedAt: true,
             publications: CLIP_PUBLICATION_SELECT,
@@ -520,12 +521,13 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
       pendingClipsCount: computePendingClipsCount(job),
       clips: job.clips.map(({ publications, filePath: _filePath, engagement, ...clip }) => ({
         ...clip,
+        activeRender: null,
         ...readClipEngagement(engagement),
         workspaceId: clip.workspaceId ?? null,
         platformCaptions: sanitizePlatformCaptions(clip.platformCaptions),
         publications: latestPerAccount(publications),
       })),
-    });
+    }, job.userId ?? undefined);
   }
 }
 

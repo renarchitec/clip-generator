@@ -12,6 +12,8 @@ const resolve = createRequire(import.meta.url).resolve;
 const { ClipsController } = loadSource<typeof import('./clips.controller')>(resolve('./clips.controller.ts'));
 const { ClipEditorService } = loadSource<typeof import('./clip-editor.service')>(resolve('./clip-editor.service.ts'));
 const { parseClipEditorRequest } = loadSource<typeof import('./clip-editor-settings')>(resolve('./clip-editor-settings.ts'));
+const { JobEventsService } = loadSource<typeof import('../queue/job-events.service')>(resolve('../queue/job-events.service.ts'));
+const { computePendingClipsCount } = loadSource<typeof import('../queue/queue.constants')>(resolve('../queue/queue.constants.ts'));
 const { QueueListener } = loadSource<typeof import('../queue/queue.listener')>(resolve('../queue/queue.listener.ts'));
 const request = (mode: 'new' | 'overwrite' = 'overwrite') => ({ mode, settings: { start: 12, end: 22, hookText: 'New hook' } });
 const result = { clips: [{ file: 'clip-01.mp4', start: 12, end: 22, title: 'Title' }] };
@@ -99,6 +101,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
       return run(prisma);
     },
   };
+  const events = new JobEventsService();
   const service = new ClipEditorService(...([
     prisma, { clipsDir },
     {
@@ -158,10 +161,10 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
       getJob: async (id: string) => queuedJob?.id === id ? queuedJob : undefined,
     }, { on: (event: string, listener: (event: { jobId: string; data: unknown }) => void) => {
       if (event === 'progress') progressListener = listener;
-    } },
+    } }, undefined, events,
   ] as unknown as ConstructorParameters<typeof ClipEditorService>));
   return {
-    service, original, jobs, copies, clipsDir, originalPath, redis,
+    service, original, jobs, copies, clipsDir, originalPath, redis, events,
     setSourcePath: (path: string) => { sourcePath = path; },
     removeSourceAccess: () => { sourceOwned = false; },
     setResult: (fn: typeof beforeRenderReturns) => { beforeRenderReturns = fn; },
@@ -475,7 +478,11 @@ test('overwrite waits for successful staged output and commits only the target c
     return result;
   });
   const body = { ...request(), settings: { ...request().settings, facecamLayout } };
-  assert.deepEqual(await saveAndWait(f, body), { status: 'done', clipId: 'source-clip' });
+  const status = await saveAndWait(f, body);
+  assert.equal(status.status, 'done');
+  assert.equal(status.mode, 'overwrite');
+  assert.equal(status.clipId, 'source-clip');
+  assert.deepEqual(status.pendingSettings?.facecamLayout, facecamLayout);
   const [job] = f.jobs;
   assert.match(job.jobId, /^clip-editor-/);
   assert.equal(job.mode, 'manual');
@@ -492,7 +499,9 @@ test('overwrite waits for successful staged output and commits only the target c
   assert.equal(f.original.workspaceId, 'original-workspace');
   assert.equal(await readFile(join(f.clipsDir, f.original.filePath), 'utf8'), 'after');
   assert.ok(!JSON.stringify(f.original.editorSettings).includes('filePath'));
-  assert.deepEqual((await f.service.get('source-clip', 'owner')).settings.facecamLayout, facecamLayout);
+  const view = await f.service.get('source-clip', 'owner');
+  assert.equal(view.clip.editorRevision, 1);
+  assert.deepEqual(view.settings.facecamLayout, facecamLayout);
 });
 
 test('new mode saves a sibling, retaining the original row and file', async (t) => {
@@ -501,12 +510,20 @@ test('new mode saves a sibling, retaining the original row and file', async (t) 
     f.original.workspaceId = 'new-workspace';
     return undefined;
   });
-  assert.deepEqual(await saveAndWait(f, request('new')), { status: 'done', clipId: 'copy-clip' });
+  const status = await saveAndWait(f, request('new'));
+  assert.equal(status.status, 'done');
+  assert.equal(status.mode, 'new');
+  assert.equal(status.clipId, 'copy-clip');
+  assert.deepEqual(f.service.finishedRenders('owner'), [{
+    renderId: f.jobs[0].jobId, clipId: 'copy-clip', sourceClipId: 'source-clip', jobId: 'parent', mode: 'new', status: 'done',
+  }]);
   assert.equal(f.original.editorRevision, 0);
   assert.equal(f.original.startSec, 10);
   assert.equal(f.copies[0].jobId, f.original.jobId);
   assert.equal(f.copies[0].workspaceId, 'new-workspace');
-  assert.equal((await f.service.get('copy-clip', 'owner')).settings.start, 12);
+  const copy = await f.service.get('copy-clip', 'owner');
+  assert.equal(copy.settings.start, 12);
+  assert.equal(copy.clip.editorRevision, 0);
   assert.equal(await readFile(join(f.clipsDir, f.originalPath), 'utf8'), 'before');
 });
 
@@ -533,13 +550,13 @@ test('a second save for the same clip is rejected while one renders, and allowed
   });
   const first = await f.service.save('source-clip', 'owner', undefined, request());
   await assert.rejects(f.service.save('source-clip', 'owner', undefined, request()), httpStatus(409));
-  assert.deepEqual(await f.service.getRenderStatus('source-clip', 'owner', first.renderId), { status: 'rendering' });
+  assert.equal((await f.service.getRenderStatus('source-clip', 'owner', first.renderId)).status, 'rendering');
   assert.equal(f.jobs.length, 1);
   release();
   for (let i = 0; i < 200 && (await f.service.getRenderStatus('source-clip', 'owner', first.renderId)).status === 'rendering'; i++) {
     await new Promise((done) => setTimeout(done, 5));
   }
-  assert.deepEqual(await f.service.getRenderStatus('source-clip', 'owner', first.renderId), { status: 'done', clipId: 'source-clip' });
+  assert.equal((await f.service.getRenderStatus('source-clip', 'owner', first.renderId)).clipId, 'source-clip');
   assert.equal(f.writes(), 1);
   assert.equal(await readFile(join(f.clipsDir, f.original.filePath), 'utf8'), 'after');
   f.setResult(async () => result);
@@ -609,7 +626,14 @@ test('GET reports the active render only while rendering, owner and clip scoped'
   const gate = new Promise<void>((resolve) => { release = resolve; });
   f.setResult(async () => { await gate; return result; });
   const { renderId } = await f.service.save('source-clip', 'owner', undefined, request());
-  assert.deepEqual((await f.service.get('source-clip', 'owner')).activeRender, { renderId, status: 'rendering' });
+  const view = await f.service.get('source-clip', 'owner');
+  assert.equal(view.clip.editorRevision, 0);
+  assert.equal(view.settings.hookText, 'Old hook');
+  assert.equal(view.activeRender?.renderId, renderId);
+  assert.equal(view.activeRender?.mode, 'overwrite');
+  assert.equal(view.activeRender?.status, 'rendering');
+  assert.equal(view.activeRender?.pendingSettings?.hookText, 'New hook');
+  assert.ok(!JSON.stringify(view.activeRender?.pendingSettings).includes('filePath'));
   assert.equal((await f.service.get('source-clip', 'other-user').catch(() => 'denied')), 'denied');
   release();
   for (let i = 0; i < 200 && (await f.service.getRenderStatus('source-clip', 'owner', renderId)).status === 'rendering'; i++) {
@@ -650,7 +674,24 @@ test('render status and active list include worker progress with elapsed seconds
   const [active] = f.service.activeRenders('owner');
   assert.equal(active?.renderId, renderId);
   assert.equal(active?.clipId, 'source-clip');
+  assert.equal(active?.jobId, 'parent');
+  assert.equal(active?.mode, 'overwrite');
+  assert.equal(active?.status, 'rendering');
+  assert.equal(active?.title, 'Title');
   assert.equal(active?.progress?.stage, 'download');
+  assert.deepEqual(f.service.activeRenderByClipId('owner').get('source-clip'), active);
+  assert.equal(f.service.activeRenderByClipId('other-user').size, 0);
+
+  const snapshot = { id: 'parent', clips: [{ id: 'source-clip', editorRevision: 0 }] } as import('../queue/job-events.service').JobSnapshot;
+  const received: unknown[] = [];
+  const subscription = f.events.watch('parent').subscribe((event) => received.push(event.clips[0]));
+  f.events.publish(snapshot, 'owner');
+  f.events.publish(snapshot, 'other-user');
+  subscription.unsubscribe();
+  assert.deepEqual(received, [
+    { id: 'source-clip', editorRevision: 0, activeRender: active },
+    { id: 'source-clip', editorRevision: 0, activeRender: null },
+  ]);
   release();
   for (let i = 0; i < 200 && (await f.service.getRenderStatus('source-clip', 'owner', renderId)).status === 'rendering'; i++) {
     await new Promise((done) => setTimeout(done, 5));
@@ -785,4 +826,47 @@ test('a stuck finish promise cannot hold the save lock past the wait limit plus 
   assert.equal((await f.service.get('source-clip', 'owner')).activeRender, null);
   f.setResult(async () => result);
   assert.equal((await f.service.save('source-clip', 'owner', undefined, request())).status, 'rendering');
+});
+
+test('failed render restores sanitized pending settings and mode', async (t) => {
+  const f = await fixture(t);
+  f.original.job.facecam = false;
+  const splitScreen: SplitScreenConfig = {
+    enabled: true, ratio: '50:50', swap: false, primaryFit: 'cover', secondaryFit: 'cover',
+    secondaryVolume: 0, matchMode: 'sequential',
+    clips: [{ id: 'secondary', kind: 'upload', mediaId: 'second', label: 'Secondary' }],
+  };
+  const media = (f.service as unknown as { media: import('../media/media-resolver.service').MediaResolverService }).media;
+  media.resolveSplitScreen = async () => ({
+    ...splitScreen, clips: [{ ...splitScreen.clips[0], filePath: 'private/second.mp4' }],
+  });
+  f.fail();
+  const status = await saveAndWait(f, { ...request('new'), settings: { ...request().settings, splitScreen } });
+  assert.equal(status.status, 'failed');
+  assert.equal(status.mode, 'new');
+  assert.equal(status.pendingSettings?.hookText, 'New hook');
+  assert.deepEqual(status.pendingSettings?.splitScreen, splitScreen);
+  assert.ok(!JSON.stringify(status.pendingSettings).includes('filePath'));
+
+  const view = await f.service.get('source-clip', 'owner');
+  assert.equal(view.activeRender, null);
+  assert.deepEqual(view.lastRender, { renderId: f.jobs[0].jobId, ...status });
+  assert.equal(view.settings.hookText, 'Old hook');
+  assert.equal(view.clip.editorRevision, 0);
+  assert.deepEqual(f.service.finishedRenders('owner'), [{
+    renderId: f.jobs[0].jobId, clipId: 'source-clip', sourceClipId: 'source-clip',
+    jobId: 'parent', mode: 'new', status: 'failed', error: status.error,
+  }]);
+});
+
+test('only live clips from the current job run reduce the pending count', () => {
+  const clips = [
+    { filePath: 'job/clip-01.mp4' },
+    { filePath: 'job/r2-clip-01.mp4', deletedAt: '2026-12-06T00:00:00Z' },
+    { filePath: 'job/r2-clip-02.mp4' },
+  ];
+  const job = { mode: 'manual', status: 'running', runSeq: 2, clips, ranges: [{}, {}] };
+  assert.equal(computePendingClipsCount(job), 1);
+  assert.equal(computePendingClipsCount({ ...job, runSeq: 1 }), 1);
+  assert.equal(computePendingClipsCount({ ...job, status: 'done' }), 0);
 });
