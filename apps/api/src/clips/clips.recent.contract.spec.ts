@@ -324,6 +324,45 @@ test('ClipsService.list: paginasi, clamp halaman & limit, pencarian judul/URL', 
   assert.equal(calls.findManyArgs, undefined);
 });
 
+test('ClipsController.list ranks the entire filtered set before pagination and serializes latest metrics', async () => {
+  const publication = (accountId: string, views: number, comments: number | null) => ({
+    socialAccountId: accountId, platform: 'instagram', status: 'published', externalUrl: null,
+    viewCount: views, commentCount: comments, shareCount: 0, saveCount: null, reachCount: 27,
+  });
+  const candidates = [
+    { id: 'missing', publications: [publication('a', 1000, null), publication('a', 10, 99)] },
+    { id: 'zero', publications: [publication('b', 1000, 0)] },
+    { id: 'high', publications: [publication('c', 1000, 10)] },
+    { id: 'tied', publications: [publication('d', 100, 1)] },
+  ];
+  const tx = { clip: { findMany: async (args: Prisma.ClipFindManyArgs) => {
+    if (args.where?.deletedAt === null) {
+      assert.deepEqual(args.where, {
+        deletedAt: null, workspaceId: 'ws', job: { userId: 'owner', status: 'done' },
+        OR: [{ title: { contains: 'story', mode: 'insensitive' } }, { job: { url: { contains: 'story', mode: 'insensitive' } } }],
+      });
+      assert.deepEqual(args.orderBy, [{ createdAt: 'desc' }, { id: 'desc' }]);
+      assert.equal(args.take, undefined);
+      assert.equal(args.skip, undefined);
+      return candidates;
+    }
+    const where = args.where?.id as { in: string[] };
+    return candidates.filter(({ id }) => where.in.includes(id)).reverse().map((row) => ({
+      ...row, createdAt: new Date(), job: { id: 'job' },
+    }));
+  } } };
+  const service = new ClipsService({ $transaction: (run: (client: typeof tx) => unknown) => run(tx) } as never, {} as never);
+  const controller = new ClipsController(service, {} as never, {} as never, {} as never, {} as never);
+  const first = await controller.list('1', '2', 'story', { id: 'owner' }, 'ws', 'comment-rate');
+  const second = await controller.list('2', '2', 'story', { id: 'owner' }, 'ws', 'comment-rate');
+  assert.deepEqual(first.items.map(({ id }) => id), ['high', 'tied']);
+  assert.deepEqual(second.items.map(({ id }) => id), ['zero', 'missing']);
+  const [{ commentCount, shareCount, saveCount, reachCount }] = second.items[0].publications;
+  assert.deepEqual([commentCount, shareCount, saveCount, reachCount], [0, 0, null, 27]);
+  assert.equal(first.total, 4);
+  assert.equal(second.totalPages, 2);
+});
+
 test('ClipsService.list: hookBanner/hookMotion dibawa ke item; override editor menang', async () => {
   const row = (editorSettings: unknown) => ({
     id: 'c-1', workspaceId: null, title: 'T', startSec: 0, endSec: 15, caption: null, hashtags: [], platformCaptions: null,

@@ -817,6 +817,7 @@ async fn clip_remote_link_persists_and_can_be_cleared() {
     let job = ok(api.get("/jobs/job")).await;
     assert_eq!(job["clips"][0]["remoteClipId"], linked["remoteClipId"]);
     let list = ok(api.get("/clips")).await;
+    assert_eq!(list["items"][0]["publications"], json!([]));
     assert_eq!(
         list["items"][0]["remoteApiBaseUrl"],
         linked["remoteApiBaseUrl"]

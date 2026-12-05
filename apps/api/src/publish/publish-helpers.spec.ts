@@ -173,7 +173,7 @@ test('ringkasan publikasi terbaru per akun', () => {
   const summary = latestPerAccount([
     {
       socialAccountId: 'a', platform: 'youtube', status: 'published', externalUrl: 'u2',
-      mode: 'direct', viewCount: 100, likeCount: 0, commentCount: 1,
+      mode: 'direct', viewCount: 100, likeCount: 0, commentCount: 1, shareCount: 0, saveCount: null, reachCount: 85,
       metricsUpdatedAt, metricsError: 'fetch_failed', scheduledAt,
     },
     { socialAccountId: 'b', platform: 'tiktok', status: 'failed', externalUrl: null, mode: 'inbox' },
@@ -183,11 +183,13 @@ test('ringkasan publikasi terbaru per akun', () => {
     {
       platform: 'youtube', status: 'published', externalUrl: 'u2', mode: 'direct', scheduledAt: scheduledAt.toISOString(),
       viewCount: 100, likeCount: 0, commentCount: 1,
+      shareCount: 0, saveCount: null, reachCount: 85,
       metricsUpdatedAt: metricsUpdatedAt.toISOString(), metricsError: 'fetch_failed',
     },
     {
       platform: 'tiktok', status: 'failed', externalUrl: null, mode: 'inbox', scheduledAt: null,
-      viewCount: null, likeCount: null, commentCount: null, metricsUpdatedAt: null, metricsError: null,
+      viewCount: null, likeCount: null, commentCount: null, shareCount: null, saveCount: null, reachCount: null,
+      metricsUpdatedAt: null, metricsError: null,
     },
   ]);
 });

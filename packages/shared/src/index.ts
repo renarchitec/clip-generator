@@ -1333,6 +1333,9 @@ export interface PublicationResponse {
   viewCount: number | null;
   likeCount: number | null;
   commentCount: number | null;
+  shareCount: number | null;
+  saveCount: number | null;
+  reachCount: number | null;
   metricsUpdatedAt: string | null;
   metricsError: string | null;
   coverTimestampMs?: number | null;
@@ -1341,6 +1344,7 @@ export interface PublicationResponse {
 
 /** Ringkasan publikasi untuk badge kartu klip (terbaru per akun). */
 export interface ClipPublicationSummary {
+  id?: string;
   platform: SocialPlatform;
   status: PublicationStatus;
   externalUrl: string | null;
@@ -1349,8 +1353,66 @@ export interface ClipPublicationSummary {
   viewCount?: number | null;
   likeCount?: number | null;
   commentCount?: number | null;
+  shareCount?: number | null;
+  saveCount?: number | null;
+  reachCount?: number | null;
   metricsUpdatedAt?: string | null;
   metricsError?: string | null;
+}
+
+export const CLIP_SORT_OPTIONS = ["newest", "views", "comment-rate", "share-save-rate"] as const;
+export type ClipSort = (typeof CLIP_SORT_OPTIONS)[number];
+
+export function parseClipSort(value: unknown): ClipSort {
+  return CLIP_SORT_OPTIONS.find((option) => option === value) ?? "newest";
+}
+
+type PublicationCounts = Pick<ClipPublicationSummary, "viewCount" | "likeCount" | "commentCount" | "shareCount" | "saveCount">;
+type CountKey = keyof PublicationCounts;
+
+export function isObservedCount(value: number | null | undefined): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+export function summarizeClipEngagement(publications?: readonly ClipPublicationSummary[]) {
+  const published = publications?.filter(({ status }) => status === "published") ?? [];
+  const totalViews = published.reduce<number | null>((total, { viewCount }) =>
+    isObservedCount(viewCount) ? (total ?? 0) + viewCount : total, null);
+
+  const rate = (fields: readonly CountKey[]) => {
+    let views = 0;
+    let interactions = 0;
+    for (const publication of published) {
+      const { viewCount } = publication;
+      if (!isObservedCount(viewCount) || viewCount === 0) continue;
+      const counts = fields.map((field) => publication[field]).filter(isObservedCount);
+      if (counts.length !== fields.length) continue;
+      views += viewCount;
+      interactions += counts.reduce((sum, count) => sum + count, 0);
+    }
+    return views === 0 ? null : (1000 * interactions) / views;
+  };
+
+  return {
+    published,
+    totalViews,
+    commentRate: rate(["commentCount"]),
+    shareSaveRate: rate(["shareCount", "saveCount"]),
+    engagementRate: rate(["likeCount", "commentCount", "shareCount", "saveCount"]),
+  };
+}
+
+export function rankClips<T>(
+  newestFirst: readonly T[],
+  sort: ClipSort,
+  publicationsFor: (clip: T) => readonly ClipPublicationSummary[] | undefined,
+): readonly T[] {
+  if (sort === "newest") return newestFirst;
+  const key = sort === "views" ? "totalViews" : sort === "comment-rate" ? "commentRate" : "shareSaveRate";
+  return newestFirst
+    .map((clip) => ({ clip, value: summarizeClipEngagement(publicationsFor(clip))[key] }))
+    .sort((a, b) => a.value === b.value ? 0 : a.value === null ? 1 : b.value === null ? -1 : b.value - a.value)
+    .map(({ clip }) => clip);
 }
 
 export interface RefreshMetricsResponse {

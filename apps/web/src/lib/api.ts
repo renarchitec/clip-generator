@@ -3,6 +3,7 @@ import {
   CLIP_IMPORT_CHUNK_BYTES, CLIP_IMPORT_MAX_BYTES,
   type BulkDeleteClipsResponse, type BulkMoveClipsWorkspaceResponse,
   type ClipImportChunkResponse, type ClipImportInitResponse, type ClipImportResponse, type ClipRemoteLink,
+  type ClipPublicationSummary, type PublicationResponse,
   type ImageGenSettings, type ImageGenSettingsPatch,
   type PlatformCaptions,
   type WorkspaceCaptionContext, type WorkspaceColor, type WorkspaceIcon, type WorkspacePreset, type WorkspaceResponse,
@@ -94,45 +95,8 @@ export type TiktokPublishOptions = {
   brandContent: boolean
   brandOrganic: boolean
 }
-export interface ClipPublicationSummary {
-  platform: "youtube" | "instagram" | "tiktok"
-  status: PublicationStatus
-  externalUrl: string | null
-  mode?: PublishMode
-  scheduledAt?: string | null
-  viewCount?: number | null
-  likeCount?: number | null
-  commentCount?: number | null
-  metricsUpdatedAt?: string | null
-  metricsError?: string | null
-}
-export interface Publication {
-  id: string
-  clipId: string
-  platform: "youtube" | "instagram" | "tiktok"
-  accountId: string | null
-  accountName: string
-  title: string
-  caption: string
-  privacy: string
-  mode: PublishMode
-  status: PublicationStatus
-  progress: number
-  externalId: string | null
-  externalUrl: string | null
-  error: string | null
-  createdAt: string
-  updatedAt: string
-  publishedAt: string | null
-  scheduledAt?: string | null
-  viewCount: number | null
-  likeCount: number | null
-  commentCount: number | null
-  metricsUpdatedAt: string | null
-  metricsError: string | null
-  coverTimestampMs?: number | null
-  coverError?: string | null
-}
+export type { ClipPublicationSummary }
+export type Publication = PublicationResponse
 export interface ClipCoverUploadResponse {
   coverId: string
 }

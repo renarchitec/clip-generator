@@ -45,6 +45,7 @@ export class ClipsController {
     @Query('search') search: string | undefined,
     @CurrentUser() user: { id: string },
     @Query('workspaceId') workspaceId?: string,
+    @Query('sort') sort?: string,
   ) {
     const parsedPage = Number.parseInt(page ?? '', 10);
     const parsedLimit = Number.parseInt(limit ?? '', 10);
@@ -53,6 +54,7 @@ export class ClipsController {
       limit: Number.isFinite(parsedLimit) ? parsedLimit : 24,
       search,
       workspaceId,
+      sort,
     });
   }
 

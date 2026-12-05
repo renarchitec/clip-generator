@@ -1,8 +1,9 @@
 import { useRuntime } from "@/lib/use-runtime"
+import { CLIP_SORT_OPTIONS, parseClipSort, rankClips, type ClipSort } from "@clipper/shared"
 import { createFileRoute, Link, redirect } from "@tanstack/react-router"
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { ChevronDown, FolderInput, Inbox, ListChecks, LoaderCircle, RefreshCw, Search, Trash2, X } from "lucide-react"
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { toast } from "sonner"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import {
@@ -41,6 +42,7 @@ import {
   PaginationPrevious,
 } from "@/components/ui/pagination"
 import { Skeleton } from "@/components/ui/skeleton"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { WorkspaceShell } from "@/components/chrome"
 import { WorkspaceBadge } from "@/components/workspace-switcher"
 import { useIsMobile } from "@/hooks/use-mobile"
@@ -51,7 +53,7 @@ import {
   workspaceColorDotClass,
   workspaceIconComponent,
 } from "@/lib/workspaces"
-import { invalidatePublicationSummaries } from "@/hooks/use-desktop-clip-publications"
+import { invalidatePublicationSummaries, useDesktopClipPublications } from "@/hooks/use-desktop-clip-publications"
 import {
   api,
   bulkDeleteClips,
@@ -67,21 +69,32 @@ import { getCurrentUser } from "@/lib/auth"
 import {
   CLIPS_PAGE_SIZE,
   clipsPageRange,
+  collectClipPages,
   parseClipsPageParam,
   resolvePageJump,
 } from "@/lib/clips-pagination"
+import { getPublishSession, getPublishSessionRevision, subscribePublishSession } from "@/lib/desktop"
 import { relativeAge, sourceLabel } from "@/lib/format"
 import { useLanguage, useT } from "@/lib/i18n"
 import { cn } from "@/lib/utils"
 import { ClipCard, ClipCardGrid, ClipFeedContext, ClipFeedProvider } from "@/components/clip-card"
 
-type ClipsSearch = { page?: number }
+type ClipsSearch = { page?: number; sort?: ClipSort }
+
+function clipsSearch(page: number, sort: ClipSort): ClipsSearch {
+  return { ...(page > 1 ? { page } : {}), ...(sort !== "newest" ? { sort } : {}) }
+}
+
+function clipsHref(page: number, sort: ClipSort) {
+  const search = new URLSearchParams()
+  if (page > 1) search.set("page", String(page))
+  if (sort !== "newest") search.set("sort", sort)
+  return search.size ? `/clips?${search}` : "/clips"
+}
 
 export const Route = createFileRoute("/clips")({
-  validateSearch: (search: Record<string, unknown>): ClipsSearch => {
-    const page = parseClipsPageParam(search.page)
-    return page ? { page } : {}
-  },
+  validateSearch: (search: Record<string, unknown>): ClipsSearch =>
+    clipsSearch(parseClipsPageParam(search.page) ?? 1, parseClipSort(search.sort)),
   beforeLoad: async ({ location }) => {
     const user = await getCurrentUser()
     if (!user) throw redirect({ to: "/login", search: { redirect: location.href } })
@@ -92,7 +105,7 @@ export const Route = createFileRoute("/clips")({
 
 function ClipsPage() {
   const { user } = Route.useRouteContext() as { user: User }
-  const { page: searchPage } = Route.useSearch()
+  const { page: searchPage, sort = "newest" } = Route.useSearch()
   const navigate = Route.useNavigate()
   const page = searchPage ?? 1
   const t = useT()
@@ -106,6 +119,9 @@ function ClipsPage() {
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false)
   const searchRef = useRef<HTMLInputElement>(null)
   const client = useQueryClient()
+  const { isDesktop, publishEnabled } = useRuntime()
+  useSyncExternalStore(subscribePublishSession, getPublishSessionRevision, () => 0)
+  const desktopSort = isDesktop && sort !== "newest" && publishEnabled && Boolean(getPublishSession())
   const { hydrated, effectiveWorkspaceId, activeWorkspace, setActiveWorkspaceId, workspacesById } = useWorkspaces()
   const prevWorkspaceIdRef = useRef<string | null>(null)
 
@@ -118,9 +134,9 @@ function ClipsPage() {
     if (prevWorkspaceIdRef.current === effectiveWorkspaceId) return
     prevWorkspaceIdRef.current = effectiveWorkspaceId
     if (page !== 1) {
-      void navigate({ search: {}, replace: true })
+      void navigate({ search: clipsSearch(1, sort), replace: true })
     }
-  }, [hydrated, effectiveWorkspaceId, page, navigate])
+  }, [hydrated, effectiveWorkspaceId, page, sort, navigate])
 
   useEffect(() => {
     const trimmed = search.trim()
@@ -128,27 +144,52 @@ function ClipsPage() {
     return () => window.clearTimeout(timer)
   }, [search])
 
+  const fetchPage = (page: number, limit: number, signal: AbortSignal, sort: ClipSort = "newest") => {
+    const qs = new URLSearchParams({ page: String(page), limit: String(limit) })
+    if (debouncedSearch) qs.set("search", debouncedSearch)
+    if (effectiveWorkspaceId !== "all") qs.set("workspaceId", effectiveWorkspaceId)
+    if (sort !== "newest") qs.set("sort", sort)
+    return api<PaginatedClipsResponse>(`/clips?${qs.toString()}`, { signal })
+  }
+  const filters = { search: debouncedSearch, workspaceId: effectiveWorkspaceId }
   const clips = useQuery({
-    queryKey: ["clips", "recent", "list", { page, limit: CLIPS_PAGE_SIZE, search: debouncedSearch, workspaceId: effectiveWorkspaceId }],
-    queryFn: () => {
-      const qs = new URLSearchParams({ page: String(page), limit: String(CLIPS_PAGE_SIZE) })
-      if (debouncedSearch) qs.set("search", debouncedSearch)
-      if (effectiveWorkspaceId !== "all") qs.set("workspaceId", effectiveWorkspaceId)
-      return api<PaginatedClipsResponse>(`/clips?${qs.toString()}`)
-    },
-    enabled: hydrated,
+    queryKey: ["clips", "recent", "list", { ...filters, page, sort: isDesktop ? "newest" : sort }],
+    queryFn: ({ signal }) => fetchPage(page, CLIPS_PAGE_SIZE, signal, isDesktop ? "newest" : sort),
+    enabled: hydrated && !desktopSort,
     placeholderData: keepPreviousData,
   })
-
-  const items = useMemo(() => clips.data?.items ?? [], [clips.data?.items])
+  const desktopClips = useQuery({
+    queryKey: ["clips", "recent", "desktop-ranking", filters],
+    queryFn: ({ signal }) => collectClipPages((page) => fetchPage(page, 48, signal)),
+    enabled: hydrated && desktopSort,
+  })
+  const desktopPublications = useDesktopClipPublications(desktopSort ? desktopClips.data ?? [] : [])
+  const desktopPage = useMemo(() => {
+    if (!desktopSort || !desktopClips.data || desktopPublications.isPending) return undefined
+    const summaries = desktopPublications.data
+    const ranked = rankClips(desktopClips.data, sort, (clip) => {
+      const id = linkedRemoteClipId(clip)
+      return id ? summaries?.[id] : undefined
+    })
+    const total = ranked.length
+    const limit = CLIPS_PAGE_SIZE
+    const totalPages = Math.max(1, Math.ceil(total / limit))
+    const current = Math.min(page, totalPages)
+    return { items: ranked.slice((current - 1) * limit, current * limit), total, page: current, limit, totalPages }
+  }, [desktopSort, desktopClips.data, desktopPublications.data, desktopPublications.isPending, page, sort])
+  const data = desktopSort ? desktopPage : clips.data
+  const isPending = desktopSort ? desktopClips.isPending || desktopPublications.isPending : clips.isPending
+  const isError = desktopSort ? desktopClips.isError || Boolean(desktopPublications.error) : clips.isError
+  const isPlaceholder = !desktopSort && clips.isPlaceholderData
+  const items = useMemo(() => data?.items ?? [], [data?.items])
   const feedItems = items.map((clip, index) => ({
     clip,
     index,
     meta: `${sourceLabel(clip.job.url)} · ${relativeAge(clip.createdAt, locale)}`,
   }))
-  const total = clips.data?.total ?? 0
-  const totalPages = clips.data?.totalPages ?? 1
-  const currentPage = clips.data?.page ?? page
+  const total = data?.total ?? 0
+  const totalPages = data?.totalPages ?? 1
+  const currentPage = data?.page ?? page
 
   const visibleIds = useMemo(() => new Set(items.map((clip) => clip.id)), [items])
   const selectablePageIds = useMemo(() => items.slice(0, CLIP_BULK_MAX).map((clip) => clip.id), [items])
@@ -167,7 +208,7 @@ function ClipsPage() {
 
   useEffect(() => {
     setSelectedIds(new Set())
-  }, [effectiveWorkspaceId, debouncedSearch, currentPage])
+  }, [effectiveWorkspaceId, debouncedSearch, currentPage, sort])
 
   useEffect(() => {
     setSelectedIds((prev) => {
@@ -184,10 +225,10 @@ function ClipsPage() {
 
   useEffect(() => {
     if (!selectionMode) return
-    if (!clips.isPending && !clips.isPlaceholderData && items.length === 0) {
+    if (!isPending && !isPlaceholder && items.length === 0) {
       exitSelectionMode()
     }
-  }, [selectionMode, clips.isPending, clips.isPlaceholderData, items.length, exitSelectionMode])
+  }, [selectionMode, isPending, isPlaceholder, items.length, exitSelectionMode])
 
   const handleToggleSelect = useCallback((clipId: string) => {
     setSelectionMode(true)
@@ -265,11 +306,11 @@ function ClipsPage() {
   }, [currentPage])
 
   useEffect(() => {
-    if (!clips.data || clips.isPlaceholderData) return
-    if (clips.data.page !== page) {
-      void navigate({ search: clips.data.page > 1 ? { page: clips.data.page } : {}, replace: true })
+    if (!data || isPlaceholder || isError) return
+    if (data.page !== page) {
+      void navigate({ search: clipsSearch(data.page, sort), replace: true })
     }
-  }, [clips.data, clips.isPlaceholderData, page, navigate])
+  }, [data, isPlaceholder, isError, page, sort, navigate])
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -301,7 +342,7 @@ function ClipsPage() {
     const clamped = Math.min(Math.max(1, totalPages), Math.max(1, Math.trunc(target)))
     setPageInput(String(clamped))
     if (clamped === page) return
-    void navigate({ search: clamped > 1 ? { page: clamped } : {} })
+    void navigate({ search: clipsSearch(clamped, sort) })
     window.scrollTo({ top: 0, behavior: "smooth" })
   }
 
@@ -317,17 +358,17 @@ function ClipsPage() {
   const handleSearchChange = (value: string) => {
     setSearch(value)
     if (page !== 1) {
-      void navigate({ search: {}, replace: true })
+      void navigate({ search: clipsSearch(1, sort), replace: true })
     }
   }
 
-  const { from, to } = clipsPageRange(currentPage, clips.data?.limit ?? CLIPS_PAGE_SIZE, total)
+  const { from, to } = clipsPageRange(currentPage, data?.limit ?? CLIPS_PAGE_SIZE, total)
   const isFirstPage = currentPage <= 1
   const isLastPage = currentPage >= totalPages
   const prevPage = Math.max(1, currentPage - 1)
   const nextPage = Math.min(totalPages, currentPage + 1)
 
-  return <ClipFeedProvider items={feedItems}><WorkspaceShell user={user}>
+  return <ClipFeedProvider items={feedItems} desktopSummaries={desktopSort ? desktopPublications.data ?? {} : undefined}><WorkspaceShell user={user}>
     <div className="mb-5 flex flex-wrap items-end justify-between gap-4 border-b border-border pb-4 sm:mb-7 sm:gap-5 sm:pb-6">
       <div>
         <div className="flex flex-wrap items-center gap-2.5">
@@ -340,12 +381,22 @@ function ClipsPage() {
           )}
         </div>
         <p className="mt-2 text-sm text-muted-foreground">
-          {t.latestFirst}
-          {total > 0 ? ` · ${total} ${t.clipCountLabel}` : ""}
+          {total > 0 ? `${total} ${t.clipCountLabel}` : ""}
         </p>
       </div>
       <div className="flex w-full min-w-0 flex-wrap items-center gap-2.5 sm:w-auto">
         <RefreshClipStats />
+        <div className="flex w-full items-center gap-2 sm:w-auto">
+          <label htmlFor="clips-sort" className="shrink-0 text-xs font-medium text-muted-foreground">{t.clipSort.label}</label>
+          <Select value={sort} onValueChange={(value) => void navigate({ search: clipsSearch(1, parseClipSort(value)) })}>
+            <SelectTrigger id="clips-sort" className="min-h-11 min-w-0 max-w-full flex-1 cursor-pointer bg-card hover:bg-muted sm:min-h-9">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent position="popper" align="end">
+              {CLIP_SORT_OPTIONS.map((option) => <SelectItem key={option} value={option} className="min-h-11 cursor-pointer sm:min-h-8">{t.clipSort[option]}</SelectItem>)}
+            </SelectContent>
+          </Select>
+        </div>
         <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto">
           {items.length > 0 && (
             <Button
@@ -387,7 +438,7 @@ function ClipsPage() {
         </div>
       </div>
     </div>
-    {clips.isPending ? (
+    {isPending ? (
       <div role="status" aria-label={t.loading} className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 xl:grid-cols-7 2xl:grid-cols-8">
         {[0, 1, 2, 3, 4, 5, 6, 7].map((item) => (
           <div key={item}>
@@ -397,16 +448,18 @@ function ClipsPage() {
           </div>
         ))}
       </div>
-    ) : clips.isError ? (
+    ) : isError ? (
       <Alert variant="destructive">
         <AlertDescription className="flex flex-wrap items-center justify-between gap-3">
           <span>{t.apiError}</span>
-          <Button variant="outline" onClick={() => clips.refetch()}>{t.retry}</Button>
+          <Button variant="outline" onClick={() => desktopSort
+            ? desktopClips.isError ? desktopClips.refetch() : desktopPublications.refetch()
+            : clips.refetch()}>{t.retry}</Button>
         </AlertDescription>
       </Alert>
     ) : items.length ? (
       <div className={cn(selectionMode && "pb-28 sm:pb-24")}>
-        <div className={cn(clips.isPlaceholderData && "opacity-60 transition-opacity")}>
+        <div className={cn(isPlaceholder && "opacity-60 transition-opacity")}>
           <ClipCardGrid aspectRatio="9:16">
             {feedItems.map((item) => (
               <ClipCard
@@ -434,7 +487,7 @@ function ClipsPage() {
               <PaginationContent className="gap-1.5">
                 <PaginationItem>
                   <PaginationPrevious
-                    href={prevPage > 1 ? `/clips?page=${prevPage}` : "/clips"}
+                    href={clipsHref(prevPage, sort)}
                     text={t.paginationPrevious}
                     aria-label={t.previousClips}
                     aria-disabled={isFirstPage}
@@ -488,7 +541,7 @@ function ClipsPage() {
 
                 <PaginationItem>
                   <PaginationNext
-                    href={`/clips?page=${nextPage}`}
+                    href={clipsHref(nextPage, sort)}
                     text={t.paginationNext}
                     aria-label={t.nextClips}
                     aria-disabled={isLastPage}

@@ -5,7 +5,7 @@ import type { Prisma } from '@prisma/client';
  * diringkas menjadi satu entri per akun via latestPerAccount.
  */
 export const CLIP_PUBLICATION_SELECT = {
-  orderBy: { createdAt: 'desc' },
+  orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
   select: {
     id: true,
     socialAccountId: true,
@@ -18,6 +18,9 @@ export const CLIP_PUBLICATION_SELECT = {
     viewCount: true,
     likeCount: true,
     commentCount: true,
+    shareCount: true,
+    saveCount: true,
+    reachCount: true,
     metricsUpdatedAt: true,
     metricsError: true,
   },

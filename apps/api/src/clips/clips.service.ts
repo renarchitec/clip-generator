@@ -8,7 +8,7 @@ import type { Response } from 'express';
 import { JobMode, JobStatus, Prisma, type Clip } from '@prisma/client';
 import {
   ASPECT_RATIOS, CLIP_IMPORT_CHUNK_BYTES, CLIP_IMPORT_MAX_BYTES, CLIP_IMPORT_SINGLE_MAX_BYTES,
-  DEFAULT_ASPECT, normalizeHookMotion,
+  DEFAULT_ASPECT, normalizeHookMotion, parseClipSort, rankClips,
   type BulkDeleteClipsResponse, type BulkMoveClipsWorkspaceResponse,
   type ClipImportChunkResponse, type ClipImportInitResponse, type ClipImportResponse,
 } from '@clipper/shared';
@@ -54,6 +54,7 @@ const CLIP_LIST_SELECT = {
   job: { select: { id: true, workspaceId: true, url: true, aspectRatio: true, hookBanner: true, hookMotionEntrance: true, hookMotionExit: true } },
   publications: CLIP_PUBLICATION_SELECT,
 } as const;
+const NEWEST_CLIP_ORDER: Prisma.ClipOrderByWithRelationInput[] = [{ createdAt: 'desc' }, { id: 'desc' }];
 
 type ClipListRow = Prisma.ClipGetPayload<{ select: typeof CLIP_LIST_SELECT }>;
 
@@ -290,11 +291,12 @@ export class ClipsService {
    */
   async list(
     userId: string,
-    params: { page?: number; limit?: number; search?: string; workspaceId?: string } = {},
+    params: { page?: number; limit?: number; search?: string; workspaceId?: string; sort?: string } = {},
   ) {
     const requestedPage = Math.max(1, Math.trunc(params.page || 1));
     const limit = Math.min(Math.max(Math.trunc(params.limit || 24), 1), 48);
     const search = params.search?.trim() || '';
+    const sort = parseClipSort(params.sort);
 
     const where: Prisma.ClipWhereInput = {
       deletedAt: null,
@@ -310,6 +312,25 @@ export class ClipsService {
         : {}),
     };
 
+    if (sort !== 'newest') {
+      return this.prisma.$transaction(async ({ clip }) => {
+        const candidates = await clip.findMany({
+          where, orderBy: NEWEST_CLIP_ORDER, select: { id: true, publications: CLIP_PUBLICATION_SELECT },
+        });
+        const total = candidates.length;
+        const totalPages = Math.max(1, Math.ceil(total / limit));
+        const page = Math.min(requestedPage, totalPages);
+        const ranked = rankClips(candidates, sort, (candidate) => latestPerAccount(candidate.publications));
+        const ids = ranked.slice((page - 1) * limit, page * limit).map(({ id }) => id);
+        const clips = ids.length ? await clip.findMany({
+          where: { id: { in: ids } }, select: CLIP_LIST_SELECT,
+        }) : [];
+        const byId = new Map(clips.map((row) => [row.id, serializeClipListItem(row)]));
+        const items = ids.map((id) => byId.get(id)!);
+        return { items, total, page, limit, totalPages };
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+    }
+
     const total = await this.prisma.clip.count({ where });
     const totalPages = Math.max(1, Math.ceil(total / limit));
     const page = Math.min(requestedPage, totalPages);
@@ -320,7 +341,7 @@ export class ClipsService {
 
     const clips = await this.prisma.clip.findMany({
       where,
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      orderBy: NEWEST_CLIP_ORDER,
       skip: (page - 1) * limit,
       take: limit,
       select: CLIP_LIST_SELECT,

@@ -246,6 +246,8 @@ test('publish scopes the cover file to the clip and maps cover options per platf
   ]);
   assert.deepEqual(rows.map(({ coverTimestampMs, coverError }) => [coverTimestampMs, coverError]), [[9, null], [9, null], [9, null]]);
   assert.equal(publishService.toPublicationResponse({ ...created[0], options: { coverError: 'refused' } }).coverError, 'refused');
+  const response = publishService.toPublicationResponse({ ...created[0], shareCount: 0, saveCount: null, reachCount: 14 });
+  assert.deepEqual([response.shareCount, response.saveCount, response.reachCount], [0, null, 14]);
   const inbox = await service.publish('clip', { ...dto, targets: [{ accountId: 'tt', caption: '', mode: 'inbox' }] }, 'owner');
   assert.equal(inbox[0].coverTimestampMs, null);
   assert.equal(created[3].options, undefined);

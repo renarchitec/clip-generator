@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
-import { CTA_LINE_MAX, PINNED_COMMENT_MAX, type CaptionJobResult, type ClipRemoteLink } from "@clipper/shared"
+import { CTA_LINE_MAX, PINNED_COMMENT_MAX, isObservedCount, type CaptionJobResult, type ClipRemoteLink } from "@clipper/shared"
 import {
   Ban,
   CalendarClock,
@@ -9,10 +9,8 @@ import {
   Clock,
   ExternalLink,
   Eye,
-  Heart,
   Info,
   LoaderCircle,
-  MessageCircle,
   RefreshCw,
   RotateCcw,
   Send,
@@ -23,6 +21,7 @@ import { useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 import { invalidatePublicationSummaries } from "@/hooks/use-desktop-clip-publications"
 import { CaptionRegenerationControls, copyCaptionText, formatSocialCaption, invalidateClipLists, useCaptionRegeneration, withCaptionCta } from "@/components/caption-controls"
+import { PublicationCounts } from "@/components/publication-counts"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -1481,7 +1480,7 @@ function PublicationRow({ item, clipId, youtubePinnedComment }: { item: Publicat
         : (t.privacyOptions[item.privacy as keyof typeof t.privacyOptions] ?? item.privacy)
   const PlatformMarkIcon = item.platform === "tiktok" ? TikTokMark : item.platform === "instagram" ? InstagramMark : YouTubeMark
   const accountLabel = item.accountName?.trim() || t.socialPlatforms[item.platform]
-  const hasMetrics = item.viewCount !== null || item.likeCount !== null || item.commentCount !== null
+  const hasMetrics = [item.viewCount, item.likeCount, item.commentCount, item.shareCount, item.saveCount].some(isObservedCount)
   const errorHint = item.metricsError ? metricsErrorMessage(item.metricsError, t) : null
   const formattedSchedule = item.scheduledAt ? formatScheduledDateTime(item.scheduledAt, locale) : ""
   const canRetry = (item.status === "failed" || item.status === "cancelled") && item.accountId !== null
@@ -1585,59 +1584,14 @@ function PublicationRow({ item, clipId, youtubePinnedComment }: { item: Publicat
 
       {item.status === "published" && hasMetrics && (
         <div className="mt-2 ml-11 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-          {item.viewCount !== null && (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span tabIndex={0} className="inline-flex items-center gap-1 font-mono font-medium tabular-nums text-foreground">
-                  <Eye aria-hidden="true" className="size-3.5 text-muted-foreground" />
-                  <span className="sm:hidden">{formatExactCount(item.viewCount, language)}</span>
-                  <span className="hidden sm:inline">{formatCompactCount(item.viewCount)}</span>
-                  <span className="font-sans text-[11px] font-normal text-muted-foreground sm:hidden">{t.views}</span>
-                </span>
-              </TooltipTrigger>
-              <TooltipContent side="top">
-                <span className="font-mono tabular-nums">{formatExactCount(item.viewCount, language)}</span>
-                <span>{t.views}</span>
-              </TooltipContent>
-            </Tooltip>
-          )}
-          {item.likeCount !== null && (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span tabIndex={0} className="inline-flex items-center gap-1 font-mono tabular-nums">
-                  <Heart aria-hidden="true" className="size-3.5" />
-                  <span className="sm:hidden">{formatExactCount(item.likeCount, language)}</span>
-                  <span className="hidden sm:inline">{formatCompactCount(item.likeCount)}</span>
-                </span>
-              </TooltipTrigger>
-              <TooltipContent side="top">
-                <span className="font-mono tabular-nums">{formatExactCount(item.likeCount, language)}</span>
-                <span>{t.likes}</span>
-              </TooltipContent>
-            </Tooltip>
-          )}
-          {item.commentCount !== null && (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span tabIndex={0} className="inline-flex items-center gap-1 font-mono tabular-nums">
-                  <MessageCircle aria-hidden="true" className="size-3.5" />
-                  <span className="sm:hidden">{formatExactCount(item.commentCount, language)}</span>
-                  <span className="hidden sm:inline">{formatCompactCount(item.commentCount)}</span>
-                </span>
-              </TooltipTrigger>
-              <TooltipContent side="top">
-                <span className="font-mono tabular-nums">{formatExactCount(item.commentCount, language)}</span>
-                <span>{t.comments}</span>
-              </TooltipContent>
-            </Tooltip>
-          )}
+          <PublicationCounts publication={item} />
           {item.metricsUpdatedAt && (
             <>
               <Separator orientation="vertical" className="hidden h-3 sm:block" />
               <span className="text-[11px] text-muted-foreground/80">{t.statsUpdatedAgo.replace("{age}", relativeAge(item.metricsUpdatedAt, locale))}</span>
             </>
           )}
-          {item.metricsError === "account_disconnected" && item.viewCount !== null && errorHint && (
+          {item.metricsError === "account_disconnected" && errorHint && (
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
@@ -1657,13 +1611,13 @@ function PublicationRow({ item, clipId, youtubePinnedComment }: { item: Publicat
           )}
         </div>
       )}
-      {item.status === "published" && item.metricsError === "account_disconnected" && item.viewCount !== null && errorHint && (
+      {item.status === "published" && item.metricsError === "account_disconnected" && hasMetrics && errorHint && (
         <p className="mt-1.5 ml-11 flex items-start gap-1.5 text-xs leading-5 text-muted-foreground sm:hidden">
           <Info aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/80" />
           <span>{errorHint}</span>
         </p>
       )}
-      {item.status === "published" && item.viewCount === null && errorHint && (
+      {item.status === "published" && !hasMetrics && errorHint && (
         <Tooltip>
           <TooltipTrigger asChild>
             <p className="mt-2 ml-11 flex items-start gap-1.5 text-xs leading-5 text-muted-foreground sm:items-center">
