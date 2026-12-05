@@ -12,7 +12,6 @@ import {
 } from "@/lib/engagement"
 import { createFileRoute, Link, redirect } from "@tanstack/react-router"
 import { apiUrl } from "@/lib/desktop"
-import { useRuntime } from "@/lib/use-runtime"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useForm, useStore } from "@tanstack/react-form"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
@@ -78,7 +77,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { DEFAULT_CAPTION_STYLE } from "@/lib/caption-style"
 import { getCurrentUser } from "@/lib/auth"
-import { api, fetchSourceInfo, type ApiError, type AspectRatio } from "@/lib/api"
+import { api, clipStreamUrl, fetchSourceInfo, type ApiError, type AspectRatio } from "@/lib/api"
 import {
   CROP_PRESETS,
   cancelRenderPath,
@@ -103,6 +102,7 @@ import {
   renderStatusPath,
   settingsDiffer,
   validTrim,
+  type ClipEditorRenderMode,
   type CropPresetId,
   type EditorData,
   type RenderStatus,
@@ -180,13 +180,18 @@ function EditorPage() {
   const query = useQuery({
     queryKey: ["clip-editor", clipId],
     queryFn: ({ signal }) => api<EditorData>(endpoint(clipId), { signal }),
-    staleTime: Infinity,
+    staleTime: 0,
+    refetchOnMount: "always",
   })
+
+  const editorKey = query.data
+    ? `${clipId}:${query.data.clip.editorRevision ?? 0}:${query.data.activeRender?.renderId ?? query.data.lastRender?.renderId ?? "saved"}`
+    : clipId
 
   return (
     <WorkspaceShell user={user}>
       {query.data ? (
-        <Editor key={clipId} data={query.data} />
+        <Editor key={editorKey} data={query.data} />
       ) : query.error ? (
         <div className="mx-auto max-w-2xl py-8">
           <Alert variant="destructive">
@@ -256,8 +261,19 @@ function Editor({ data }: { data: EditorData }) {
     }),
     [data.settings, initialSourceWatermark],
   )
+  const pendingSource = data.activeRender?.pendingSettings ?? data.lastRender?.pendingSettings
+  const hydratedSettings = useMemo<Settings>(
+    () =>
+      pendingSource
+        ? {
+            ...pendingSource,
+            sourceWatermark: normalizeSourceWatermark(pendingSource.sourceWatermark),
+          }
+        : initialSettings,
+    [pendingSource, initialSettings],
+  )
 
-  const form = useForm({ defaultValues: { settings: initialSettings } })
+  const form = useForm({ defaultValues: { settings: hydratedSettings } })
   const s = useStore(form.store, (state) => state.values.settings)
   const patch = useCallback(
     (changes: Partial<Settings>) =>
@@ -314,13 +330,13 @@ function Editor({ data }: { data: EditorData }) {
   const secondaryVideo = useRef<HTMLVideoElement>(null)
   const [cursor, setCursor] = useState(() =>
     Boolean(
-      initialSettings.splitScreen?.enabled &&
-        initialSettings.splitScreen.layout !== "three_panel" &&
-        !initialSettings.facecamLayout &&
-        (initialSettings.splitScreen.clips?.length ?? 0) > 0,
+      hydratedSettings.splitScreen?.enabled &&
+        hydratedSettings.splitScreen.layout !== "three_panel" &&
+        !hydratedSettings.facecamLayout &&
+        (hydratedSettings.splitScreen.clips?.length ?? 0) > 0,
     )
       ? 0
-      : initialSettings.start,
+      : hydratedSettings.start,
   )
   const cursorRef = useRef(cursor)
   cursorRef.current = cursor
@@ -358,7 +374,7 @@ function Editor({ data }: { data: EditorData }) {
   const [confirmOverwrite, setConfirmOverwrite] = useState(false)
 
   const [watermarkLayers, setWatermarkLayers] = useState<WatermarkLayer[]>(() =>
-    normalizeWatermarkSettingsList(data.settings.watermark).map((layer) =>
+    normalizeWatermarkSettingsList(hydratedSettings.watermark).map((layer) =>
       toWatermarkLayer(layer),
     ),
   )
@@ -394,8 +410,6 @@ function Editor({ data }: { data: EditorData }) {
     queryKey: ["editor-outros"],
     queryFn: () => api<Outro[]>("/outros"),
   })
-  const { isDesktop } = useRuntime()
-  const canCancelRender = !isDesktop
 
   const watermarkList = useMemo(() => marks.data ?? [], [marks.data])
   const watermarkMap = useMemo(
@@ -583,13 +597,16 @@ function Editor({ data }: { data: EditorData }) {
   const [render, setRender] = useState<{ id: string } | null>(
     activeRenderId ? { id: activeRenderId } : null,
   )
+  const [lastAttemptMode, setLastAttemptMode] = useState<ClipEditorRenderMode>(
+    () => data.activeRender?.mode ?? data.lastRender?.mode ?? "overwrite",
+  )
   useEffect(() => {
     if (activeRenderId)
       setRender((current) => current ?? { id: activeRenderId })
   }, [activeRenderId])
 
   const mutation = useMutation({
-    mutationFn: (mode: "new" | "overwrite") =>
+    mutationFn: (mode: ClipEditorRenderMode) =>
       api<{ renderId: string; status: "rendering" }>(endpoint(clip.id), {
         method: "POST",
         body: JSON.stringify({
@@ -597,12 +614,22 @@ function Editor({ data }: { data: EditorData }) {
           settings: prepareEditorSaveSettings(s, preparedSourceWatermark),
         }),
       }),
-    onMutate: () => setRender(null),
-    onSuccess: ({ renderId }) => setRender({ id: renderId }),
+    onMutate: (mode) => {
+      setLastAttemptMode(mode)
+      setRender(null)
+    },
+    onSuccess: ({ renderId }) => {
+      setRender({ id: renderId })
+      void client.invalidateQueries({ queryKey: ["clips", "editor-renders"] })
+      void client.invalidateQueries({ queryKey: ["clip-editor", clip.id] })
+    },
     onError: (error) => {
       // Already rendering (e.g. from another tab): follow that render instead of failing.
       const id = conflictRenderId(error)
-      if (id) setRender({ id })
+      if (id) {
+        setRender({ id })
+        void client.invalidateQueries({ queryKey: ["clips", "editor-renders"] })
+      }
     },
   })
 
@@ -621,12 +648,19 @@ function Editor({ data }: { data: EditorData }) {
   const cancelMutation = useMutation({
     mutationFn: () =>
       api<RenderStatus>(cancelRenderPath(clip.id, render!.id), { method: "POST" }),
-    onSuccess: (result) =>
-      client.setQueryData(["clip-editor", clip.id, "render", render?.id], result),
+    onSuccess: (result) => {
+      client.setQueryData(["clip-editor", clip.id, "render", render?.id], result)
+      void client.invalidateQueries({ queryKey: ["clips", "editor-renders"] })
+      void client.invalidateQueries({ queryKey: ["clip-editor", clip.id] })
+    },
   })
 
   const renderState = status.data?.status
-  const renderProgress = status.data?.progress
+  const renderProgress =
+    status.data?.progress ??
+    (render?.id === data.activeRender?.renderId ? data.activeRender?.progress : undefined)
+  const retryMode: ClipEditorRenderMode =
+    status.data?.mode ?? data.lastRender?.mode ?? lastAttemptMode
   const stageText = renderProgress
     ? ((t.stages as Record<string, string>)[renderProgress.stage] ?? renderProgress.stage)
     : ""
@@ -659,8 +693,8 @@ function Editor({ data }: { data: EditorData }) {
   const needsOriginalSource = needsOriginalSourceClip(clip)
   const trimValid = validTrim(s.start, s.end)
   const [committedSourceRange, setCommittedSourceRange] = useState(() => ({
-    start: data.settings.start,
-    end: data.settings.end,
+    start: hydratedSettings.start,
+    end: hydratedSettings.end,
   }))
   const [secondaryQueue, setSecondaryQueue] = useState<SecondarySourceRangeParam[]>([])
   const [lastSecondaryRange, setLastSecondaryRange] = useState<SecondarySourceRangeParam | null>(null)
@@ -735,7 +769,9 @@ function Editor({ data }: { data: EditorData }) {
       ? apiUrl(sourceFields.sourceUrl!)
       : blockRenderedFallback
         ? undefined
-        : apiUrl(sourceFields.sourceUrl || `/clips/${clip.id}/stream`)
+        : sourceFields.sourceUrl
+          ? apiUrl(sourceFields.sourceUrl)
+          : clipStreamUrl(clip.id, clip.editorRevision)
   const isExpandingSource =
     hasPlayableSource &&
     (sourceRangeQuery.isPlaceholderData ||
@@ -1617,31 +1653,48 @@ function Editor({ data }: { data: EditorData }) {
         <div
           role="status"
           aria-live="polite"
-          className="flex shrink-0 items-center gap-2.5 rounded-xl border border-[#087f68]/35 bg-[#087f68]/10 px-3.5 py-2.5 text-xs text-foreground dark:border-[#5CE1C4]/30 dark:bg-[#5CE1C4]/10"
+          className="flex shrink-0 flex-col gap-2 rounded-xl border border-[#087f68]/35 bg-[#087f68]/10 px-3.5 py-2.5 text-xs text-foreground dark:border-[#5CE1C4]/30 dark:bg-[#5CE1C4]/10"
         >
-          <LoaderCircle
-            className="size-4 shrink-0 animate-spin text-[#087f68] motion-reduce:animate-none dark:text-[#5CE1C4]"
-            aria-hidden="true"
-          />
-          <span className="font-medium">
-            {t.clipEditorRenderingNotice}
-            {renderProgress && (
-              <span className="ml-1.5 font-normal text-muted-foreground tabular-nums">
-                {renderProgress.message ?? stageText} · {renderProgress.percent}% · {formatElapsed(renderProgress.elapsedSec)}
-              </span>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <LoaderCircle
+              className="size-4 shrink-0 animate-spin text-[#087f68] motion-reduce:animate-none dark:text-[#5CE1C4]"
+              aria-hidden="true"
+            />
+            <span className="min-w-0 flex-1 font-medium">
+              {t.clipEditorRenderingNotice}
+              {renderProgress && (
+                <span className="ml-1.5 font-normal text-muted-foreground tabular-nums">
+                  {renderProgress.message ?? stageText} · {Math.max(0, Math.min(100, Math.round(renderProgress.percent)))}% · {formatElapsed(renderProgress.elapsedSec)}
+                </span>
+              )}
+            </span>
+            {render && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="ml-auto min-h-11 text-xs sm:min-h-7 sm:h-7"
+                disabled={cancelMutation.isPending}
+                onClick={() => cancelMutation.mutate()}
+              >
+                {t.clipEditorCancelRender}
+              </Button>
             )}
-          </span>
-          {render && canCancelRender && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="ml-auto h-7 text-xs"
-              disabled={cancelMutation.isPending}
-              onClick={() => cancelMutation.mutate()}
+          </div>
+          {renderProgress && (
+            <div
+              role="progressbar"
+              aria-label={t.clipEditorRenderingNotice}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.max(0, Math.min(100, Math.round(renderProgress.percent)))}
+              className="h-1.5 w-full overflow-hidden rounded-full bg-background/60"
             >
-              {t.clipEditorCancelRender}
-            </Button>
+              <div
+                className="h-full bg-[#087f68] transition-[width] duration-300 motion-reduce:transition-none dark:bg-[#5CE1C4]"
+                style={{ width: `${Math.max(0, Math.min(100, Math.round(renderProgress.percent)))}%` }}
+              />
+            </div>
           )}
         </div>
       )}
@@ -1660,20 +1713,39 @@ function Editor({ data }: { data: EditorData }) {
         </Alert>
       )}
 
-      {renderState === "failed" && (
+      {(renderState === "failed" || (!render && data.lastRender)) && (
         <Alert variant="destructive" className="shrink-0 py-2.5">
           <CircleAlert className="size-4" aria-hidden="true" />
-          <AlertDescription>
-            {status.data?.error ?? t.clipEditorRenderFailed}
-          </AlertDescription>
-        </Alert>
-      )}
-
-      {!render && data.lastRender && (
-        <Alert variant="destructive" className="shrink-0 py-2.5">
-          <CircleAlert className="size-4" aria-hidden="true" />
-          <AlertDescription>
-            {t.clipEditorLastFailure} {data.lastRender.error}
+          <AlertDescription className="flex flex-wrap items-center justify-between gap-2.5">
+            <span className="min-w-0 flex-1 break-words">
+              {renderState === "failed"
+                ? (status.data?.error ?? t.clipEditorRenderFailed)
+                : `${t.clipEditorLastFailure} ${data.lastRender!.error}`}
+            </span>
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              {dirty && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="min-h-11 text-xs sm:min-h-7 sm:h-7"
+                  disabled={rendering}
+                  onClick={resetAll}
+                >
+                  {t.clipEditorReset}
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="min-h-11 text-xs sm:min-h-7 sm:h-7"
+                disabled={!canSave || rendering}
+                onClick={() => mutation.mutate(retryMode)}
+              >
+                {t.retry}
+              </Button>
+            </div>
           </AlertDescription>
         </Alert>
       )}

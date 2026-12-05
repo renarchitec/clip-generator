@@ -10,6 +10,7 @@ import {
 } from '@/lib/clip-editor'
 
 const EMPTY: string[] = []
+const EMPTY_ACTIVE: ActiveEditorRender[] = []
 const NOTIFIED_KEY = 'clipper:editor-render-notified'
 const NOTIFIED_TTL_MS = 24 * 60 * 60 * 1000
 const NOTIFIED_MAX = 200
@@ -52,7 +53,7 @@ function useEditorRenders({ poll = false }: { poll?: boolean } = {}): ActiveEdit
     queryFn: async () => {
       const previous = client.getQueryData<ActiveEditorRenders>(key)
       const next = await api<ActiveEditorRenders>(ACTIVE_RENDERS_PATH)
-      const finished = finishedRenderIds(previous, next)
+      const finishedSet = new Set(finishedRenderIds(previous, next))
       if (!firstPollDone.current) {
         firstPollDone.current = true
         for (const render of next.finished ?? []) markNotified(render.renderId)
@@ -70,12 +71,19 @@ function useEditorRenders({ poll = false }: { poll?: boolean } = {}): ActiveEdit
           } else {
             toast.error(render.error ?? t.clipEditorRenderFailed, { id: render.renderId, duration: 10000 })
           }
-          finished.push(render.clipId)
+          finishedSet.add(render.clipId)
+          if (render.sourceClipId) finishedSet.add(render.sourceClipId)
         }
       }
-      if (finished.length) {
+      if (finishedSet.size) {
+        const finished = [...finishedSet]
         void client.invalidateQueries({ queryKey: ['jobs'] })
+        void client.invalidateQueries({ queryKey: ['clips'] })
         void client.invalidateQueries({ queryKey: ['clips', 'recent'] })
+        for (const id of finished) {
+          void client.invalidateQueries({ queryKey: ['clip-editor', id] })
+          void client.invalidateQueries({ queryKey: ['clip-editor-source', id] })
+        }
         void client.invalidateQueries({
           queryKey: ['clip-poster'],
           predicate: ({ queryKey }) => finished.some((id) => String(queryKey[2]).includes(`/clips/${encodeURIComponent(id)}/`)),
@@ -104,6 +112,12 @@ export function useEditorRenderState(clipId: string | undefined): ActiveEditorRe
   const data = useEditorRenders()
   if (!clipId) return null
   return data?.active?.find((render) => render.clipId === clipId) ?? null
+}
+
+/** All active editor renders for the current user, shared from the global poller query cache. */
+export function useActiveEditorRenders(): ActiveEditorRender[] {
+  const data = useEditorRenders()
+  return data?.active ?? EMPTY_ACTIVE
 }
 
 /** Mount once inside the workspace provider so the active-render list stays fresh on every page. */

@@ -14,6 +14,7 @@ import { apiUrl, cachedPublishApiBase, isDesktopBuild, normalizePublishApiBase, 
 import {
   MEDIA_UPLOAD_MAX_BYTES,
   type MediaAssetResponse,
+  type MediaCutSegment,
   type PrimaryMediaSource,
   type SplitScreenConfig,
   type SplitScreenSegment,
@@ -22,6 +23,7 @@ import {
   type WebImageSearchResponse,
   type WebImageSearchSource,
 } from "./split-screen"
+import type { ClipActiveRenderSummary } from "./clip-editor"
 export type SourceSettings = { hookTemplate?: import("./hook-template").HookTemplate; primarySource?: PrimaryMediaSource | null; splitScreen?: SplitScreenConfig | null }
 import type { CaptionStyle } from "@/lib/caption-style"
 import type { SourceChannelInfo, SourceWatermarkConfig } from "@/lib/source-watermark"
@@ -73,7 +75,7 @@ export function formatCustomHashtagsInput(tags: string[] | null | undefined): st
   return parsed.map((tag) => `#${tag}`).join(" ")
 }
 
-export type JobRangePayload = ClipCandidateEngagement & { start: number; end: number; title?: string; reason?: string; hookText?: string; viralScore?: number; microPrompt?: MicroPromptConfig; splitTimeline?: SplitScreenSegment[]; panelImages?: ThreePanelImages }
+export type JobRangePayload = ClipCandidateEngagement & { start: number; end: number; title?: string; reason?: string; hookText?: string; viralScore?: number; microPrompt?: MicroPromptConfig; primarySegments?: MediaCutSegment[]; splitTimeline?: SplitScreenSegment[]; panelImages?: ThreePanelImages }
 export type JobInput = SourceSettings & ClipSelectionInput & { url: string; liveStreamId?: string; mode: "auto" | "manual"; reframe: Reframe; freeCrop?: import("./free-crop").FreeCrop | null; captions: boolean; hookBanner: boolean; hookMotion: import("./hook-motion").HookMotionPair; normalizeAudio: boolean; twoSpeakers: boolean; facecam: boolean; aspectRatio: AspectRatio; captionLanguage: CaptionLanguage; transcriptSource: TranscriptSource; captionStyle?: CaptionStyle | null; customHashtags?: string[]; maxSourceSec?: number | null; clipCount?: number; targetDurationSec: number; description?: string; ranges?: JobRangePayload[]; watermark?: WatermarkDefaultValue; sourceWatermark?: SourceWatermarkConfig | null; outro: { outroId: string } | null }
 export type PreviewInput = Pick<JobInput, keyof SourceSettings | keyof ClipSelectionInput | "url" | "description" | "clipCount" | "maxSourceSec" | "targetDurationSec" | "transcriptSource">
 export type JobPreviewCandidate = ClipCandidateEngagement & { splitTimeline?: SplitScreenSegment[]; start: number; end: number; title: string; reason: string; viralScore?: number | null; hookText?: string | null }
@@ -123,8 +125,13 @@ export interface BulkRefreshMetricsResponse {
   skipped: number
   nextAllowedAt: string | null
 }
-export type Clip = Partial<ClipRemoteLink> & ClipCandidateEngagement & HookPresentationSettings & { id: string; workspaceId?: string | null; title: string; startSec: number; endSec: number; downloadedAt: string | null; deletedAt: string | null; caption?: string | null; hashtags?: string[]; platformCaptions?: PlatformCaptions | null; viralScore?: number | null; hookText?: string | null; hookBanner?: boolean; hookMotion?: import("./hook-motion").HookMotionPair; publications?: ClipPublicationSummary[] }
-export type RecentClip = Partial<ClipRemoteLink> & ClipCandidateEngagement & HookPresentationSettings & { id: string; workspaceId?: string | null; title: string; startSec: number; endSec: number; createdAt: string; caption?: string | null; hashtags?: string[]; platformCaptions?: PlatformCaptions | null; viralScore?: number | null; hookText?: string | null; hookBanner?: boolean; hookMotion?: import("./hook-motion").HookMotionPair; publications?: ClipPublicationSummary[]; job: { id: string; url: string; aspectRatio: AspectRatio; workspaceId?: string | null } }
+export type Clip = Partial<ClipRemoteLink> & ClipCandidateEngagement & HookPresentationSettings & { id: string; workspaceId?: string | null; title: string; startSec: number; endSec: number; downloadedAt: string | null; deletedAt: string | null; editorRevision?: number; activeRender?: ClipActiveRenderSummary | null; caption?: string | null; hashtags?: string[]; platformCaptions?: PlatformCaptions | null; viralScore?: number | null; hookText?: string | null; hookBanner?: boolean; hookMotion?: import("./hook-motion").HookMotionPair; publications?: ClipPublicationSummary[] }
+export type RecentClip = Partial<ClipRemoteLink> & ClipCandidateEngagement & HookPresentationSettings & { id: string; workspaceId?: string | null; title: string; startSec: number; endSec: number; createdAt: string; editorRevision?: number; activeRender?: ClipActiveRenderSummary | null; caption?: string | null; hashtags?: string[]; platformCaptions?: PlatformCaptions | null; viralScore?: number | null; hookText?: string | null; hookBanner?: boolean; hookMotion?: import("./hook-motion").HookMotionPair; publications?: ClipPublicationSummary[]; job: { id: string; url: string; aspectRatio: AspectRatio; workspaceId?: string | null } }
+
+export function clipStreamUrl(clipId: string, editorRevision?: number): string {
+  const revision = typeof editorRevision === "number" && editorRevision > 0 ? `?v=${editorRevision}` : ""
+  return apiUrl(`/clips/${encodeURIComponent(clipId)}/stream${revision}`)
+}
 
 export function resolveClipWorkspaceId(clip: { workspaceId?: string | null; job?: { workspaceId?: string | null } }): string | null {
   return clip.workspaceId !== undefined ? clip.workspaceId : (clip.job?.workspaceId ?? null)
@@ -136,7 +143,7 @@ export interface PaginatedClipsResponse {
   limit: number
   totalPages: number
 }
-export type JobSnapshot = SourceSettings & WorkspaceEngagementSettings & { id: string; url: string; workspaceId?: string | null; clipGoal?: ClipGoal; liveStreamId?: string | null; runSeq?: number; mode: string; reframe: Reframe; freeCrop?: import("./free-crop").FreeCrop | null; captions: boolean; hookBanner?: boolean; hookMotion?: import("./hook-motion").HookMotionPair; normalizeAudio?: boolean; twoSpeakers: boolean; facecam: boolean; aspectRatio: AspectRatio; maxSourceSec: MaxSourceSec; clipCount?: number; targetDurationSec?: number; ranges?: { start: number; end: number; title?: string; reason?: string; hookText?: string; splitTimeline?: SplitScreenSegment[]; panelImages?: ThreePanelImages }[] | null; description: string | null; captionLanguage?: CaptionLanguage; transcriptSource?: TranscriptSource; captionStyle?: CaptionStyle | null; customHashtags?: string[]; watermark?: JobWatermarkValue; sourceWatermark?: SourceWatermarkConfig | null; outro?: JobOutro | null; status: JobStatus; stage: Job["stage"]; progress: number; message: string | null; error: string | null; pendingClipsCount?: number; clips: Clip[] }
+export type JobSnapshot = SourceSettings & WorkspaceEngagementSettings & { id: string; url: string; workspaceId?: string | null; clipGoal?: ClipGoal; liveStreamId?: string | null; runSeq?: number; mode: string; reframe: Reframe; freeCrop?: import("./free-crop").FreeCrop | null; captions: boolean; hookBanner?: boolean; hookMotion?: import("./hook-motion").HookMotionPair; normalizeAudio?: boolean; twoSpeakers: boolean; facecam: boolean; aspectRatio: AspectRatio; maxSourceSec: MaxSourceSec; clipCount?: number; targetDurationSec?: number; ranges?: { start: number; end: number; title?: string; reason?: string; hookText?: string; primarySegments?: MediaCutSegment[]; splitTimeline?: SplitScreenSegment[]; panelImages?: ThreePanelImages }[] | null; description: string | null; captionLanguage?: CaptionLanguage; transcriptSource?: TranscriptSource; captionStyle?: CaptionStyle | null; customHashtags?: string[]; watermark?: JobWatermarkValue; sourceWatermark?: SourceWatermarkConfig | null; outro?: JobOutro | null; status: JobStatus; stage: Job["stage"]; progress: number; message: string | null; error: string | null; pendingClipsCount?: number; clips: Clip[] }
 export type UserRole = "admin" | "member" | "demo"
 export type DemoContentType = "gaming" | "podcast" | "sport" | "comedy" | "education" | "other"
 export const DEMO_CONTENT_TYPES: readonly DemoContentType[] = ["gaming", "podcast", "sport", "comedy", "education", "other"]

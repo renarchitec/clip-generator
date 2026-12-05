@@ -60,9 +60,70 @@ export type EditorClip = Clip & {
   url?: string
   primarySource?: JobSnapshot["primarySource"]
 }
-export type ActiveRender = { renderId: string; status: "rendering" }
-export type LastRender = { renderId: string; status: "failed"; error: string }
+export type ClipEditorRenderMode = "overwrite" | "new"
+export type ClipActiveRenderSummary = {
+  renderId: string
+  clipId: string
+  jobId: string
+  title: string
+  mode: ClipEditorRenderMode
+  status: "rendering"
+  progress?: RenderProgress
+}
+export type ActiveRender = {
+  renderId: string
+  mode?: ClipEditorRenderMode
+  status: "rendering"
+  progress?: RenderProgress
+  pendingSettings?: Settings
+}
+export type LastRender = {
+  renderId: string
+  mode?: ClipEditorRenderMode
+  status: "failed"
+  error: string
+  pendingSettings?: Settings
+}
 export type EditorSourcePrep = ClipEditorSourcePrep
+
+export type WorkspacePreviewSourceClipInput = {
+  id: string
+  kind: "url" | "upload" | "clip"
+  mediaType?: "video" | "image"
+  url?: string
+  mediaId?: string
+  clipId?: string
+  startSec?: number | null
+  endSec?: number | null
+  durationSec?: number | null
+}
+
+export type WorkspacePreviewSourceRequest = {
+  primarySource: {
+    kind: "url" | "upload" | "clip"
+    url?: string
+    mediaId?: string
+    clipId?: string
+    durationSec?: number | null
+  }
+  start: number
+  end: number
+  secondaryClips?: WorkspacePreviewSourceClipInput[]
+  syncOffsetSec?: number
+  splitTimeline?: SplitScreenSegment[]
+  secondaryRange?: { clipId: string; start: number; end: number }
+  retry?: boolean
+  retrySecondaryClipId?: string
+}
+
+export type WorkspacePreviewSourceResponse = {
+  sourceUrl: string | null
+  sourceTimelineOffset?: number
+  sourcePrep?: EditorSourcePrep | null
+  secondarySources?: Record<string, SecondarySourcePreview>
+}
+
+export const WORKSPACE_PREVIEW_SOURCE_PATH = "/editor/preview-source"
 
 export type SecondarySourceRangeParam = {
   clipId: string
@@ -804,9 +865,11 @@ export type RenderProgress = {
 }
 export type RenderStatus = {
   status: "rendering" | "done" | "failed"
+  mode?: ClipEditorRenderMode
   progress?: RenderProgress
   clipId?: string
   error?: string
+  pendingSettings?: Settings
 }
 export const RENDER_POLL_MS = 2000
 export const cancelRenderPath = (clipId: string, renderId: string) =>
@@ -832,12 +895,19 @@ export function conflictRenderId(error: unknown): string | undefined {
 export type FinishedEditorRender = {
   renderId: string
   clipId: string
+  sourceClipId?: string
+  jobId?: string
+  mode?: ClipEditorRenderMode
   status: "done" | "failed"
   error?: string
 }
 export type ActiveEditorRender = {
   renderId: string
   clipId: string
+  jobId?: string
+  title?: string
+  mode?: ClipEditorRenderMode
+  status?: "rendering"
   progress?: RenderProgress
 }
 export type ActiveEditorRenders = {

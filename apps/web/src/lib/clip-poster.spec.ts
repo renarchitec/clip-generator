@@ -2,8 +2,10 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { posterPath, loadPoster } from './clip-poster.ts'
 
-test('only signed-in non-demo clips request their thumbnail', () => {
+test('only signed-in non-demo clips request their thumbnail and append revision cache-buster when positive', () => {
   assert.equal(posterPath('a/b', 'owner', false), '/api/clips/a%2Fb/thumbnail')
+  assert.equal(posterPath('a/b', 'owner', false, 0), '/api/clips/a%2Fb/thumbnail')
+  assert.equal(posterPath('a/b', 'owner', false, 3), '/api/clips/a%2Fb/thumbnail?v=3')
   assert.equal(posterPath('a', 'demo', true), null)
   assert.equal(posterPath('a', undefined, false), null)
   assert.equal(posterPath(undefined, 'owner', false), null)

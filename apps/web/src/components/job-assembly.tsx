@@ -2,6 +2,7 @@ import { DemoResultInvite } from "@/components/feedback"
 import { useWorkspaceUser } from "@/lib/demo-context"
 import { Check, LoaderCircle } from "lucide-react"
 import type { JobSnapshot } from "@/lib/api"
+import type { ActiveEditorRender } from "@/lib/clip-editor"
 import type { useT } from "@/lib/i18n"
 import { ClipCard, ClipCardGrid, clipAspectClass } from "@/components/clip-card"
 import { ClipCardCarousel } from "@/components/clip-card-carousel"
@@ -12,6 +13,95 @@ type Copy = ReturnType<typeof useT>
 function timecode(seconds: number) {
   const safe = Math.max(0, Math.floor(seconds))
   return `${String(Math.floor(safe / 60)).padStart(2, "0")}:${String(safe % 60).padStart(2, "0")}`
+}
+
+function editorStageLabel(t: Copy, stage: string | undefined) {
+  if (!stage) return ""
+  const map = t.stages as Record<string, string>
+  return map[stage] ?? stage
+}
+
+export function EditorRenderPlaceholderCard({
+  render,
+  aspectRatio = "9:16",
+  index = 0,
+  t,
+}: {
+  render: ActiveEditorRender
+  aspectRatio?: JobSnapshot["aspectRatio"]
+  index?: number
+  t: Copy
+}) {
+  const progress = render.progress
+  const percent = typeof progress?.percent === "number" && Number.isFinite(progress.percent)
+    ? Math.max(0, Math.min(100, Math.round(progress.percent)))
+    : null
+  const stage = progress?.stage ?? "render"
+  const stageText = progress?.message || editorStageLabel(t, stage)
+  const title = render.title?.trim() || t.clip
+  const detail = [
+    stageText,
+    percent !== null ? `${percent}%` : null,
+    progress?.elapsedSec !== undefined ? timecode(progress.elapsedSec) : null,
+  ].filter(Boolean).join(" · ")
+  const blur = `${stage === "render" && percent !== null ? Math.max(0.5, 7 - percent * 0.045) : stage === "save" ? 1 : 6}px`
+  const opacity = stage === "render" && percent !== null ? String(Math.min(0.95, 0.68 + percent * 0.0025)) : ".78"
+
+  return (
+    <article
+      role="status"
+      aria-live="polite"
+      aria-label={`${t.renderingNewCopy}: ${title}${detail ? `, ${detail}` : ""}`}
+      data-testid={`editor-render-placeholder-${render.renderId}`}
+      className={`job-assembly__placeholder ${clipAspectClass(aspectRatio)} relative min-w-0 overflow-hidden rounded-lg border border-border bg-card`}
+    >
+      <div
+        className="job-assembly__frame absolute inset-0"
+        style={{ "--card-index": index, "--frame-blur": blur, "--frame-opacity": opacity } as React.CSSProperties}
+        aria-hidden="true"
+      >
+        <div className="job-assembly__art absolute inset-0" />
+        <div className="job-assembly__scan absolute inset-y-0 -left-1/2 w-1/2" />
+        <div className="absolute inset-x-3 bottom-16 space-y-2">
+          <span className="job-assembly__bar block h-1 w-1/3 rounded-full" />
+          <span className="job-assembly__bar block h-1.5 w-4/5 rounded-full" />
+          <span className="flex gap-1 pt-1">
+            {Array.from({ length: 9 }, (_, bar) => (
+              <i
+                key={bar}
+                className="job-assembly__wave h-3 flex-1 rounded-sm bg-primary/35"
+                style={{ "--bar-index": bar } as React.CSSProperties}
+              />
+            ))}
+          </span>
+        </div>
+      </div>
+
+      <div className="pointer-events-none absolute left-2 right-2 top-2 z-[2] flex items-center gap-1.5">
+        <span className="inline-flex min-h-[22px] max-w-full items-center gap-1.5 rounded-full border border-white/20 bg-black/80 px-2 py-0.5 text-[10px] font-semibold leading-none text-white shadow-sm backdrop-blur-sm">
+          <LoaderCircle aria-hidden="true" className="size-3 shrink-0 animate-spin text-[#5CE1C4] motion-reduce:animate-none" />
+          <span className="truncate font-mono tabular-nums">{detail || t.renderingNewCopy}</span>
+        </span>
+      </div>
+
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-[2] bg-gradient-to-t from-black/95 via-black/80 to-transparent px-3 pb-3 pt-14 text-left text-white">
+        <p className="line-clamp-2 text-xs font-semibold leading-5 sm:text-sm">{title}</p>
+        <p className="mt-0.5 text-[10px] leading-4 text-white/85 sm:text-xs">{t.renderingNewCopy}</p>
+      </div>
+
+      {percent !== null && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 bottom-0 z-[3] h-1 bg-white/15"
+        >
+          <div
+            className="h-full bg-[#5CE1C4] transition-[width] duration-300 motion-reduce:transition-none"
+            style={{ width: `${percent}%` }}
+          />
+        </div>
+      )}
+    </article>
+  )
 }
 
 export function JobAssembly({ job, t, layout = "grid" }: { job: JobSnapshot; t: Copy; /** "carousel" = single swipeable row (workspace Results); "grid" = wrapping grid (job details) */ layout?: "grid" | "carousel" }) {

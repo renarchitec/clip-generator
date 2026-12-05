@@ -156,5 +156,9 @@
   "syncWaiting": "Starts in {sec}s",
   "syncSectionTitle": "Split screen sync",
   "syncPrimaryPreparing": "Preparing un-merged main video for sync preview…",
-  "syncPrimaryUnavailable": "Un-merged main video preview is unavailable. You can still adjust offset numerically and render."
+  "syncPrimaryUnavailable": "Un-merged main video preview is unavailable. You can still adjust offset numerically and render.",
+  "syncAndCut": "Sync & Cut",
+  "syncAndCutTitle": "Sync & cut split screen",
+  "syncAndCutApply": "Apply cuts & sync",
+  "syncAndCutMultiRangeNote": "Sync offset applies to Video 2 across this job. Cuts apply only to this moment."
 }
