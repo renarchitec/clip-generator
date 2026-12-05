@@ -5,6 +5,9 @@ export interface MetricCounts {
   viewCount: number | null;
   likeCount: number | null;
   commentCount: number | null;
+  shareCount?: number | null;
+  saveCount?: number | null;
+  reachCount?: number | null;
 }
 
 export function parseMetricCount(value: unknown): number | null {
@@ -69,6 +72,14 @@ export function classifyInstagramMetricsError(status: number, body: unknown): st
   return 'fetch_failed';
 }
 
+export function shouldRetryInstagramInsights(status: number, body: unknown): boolean {
+  const error = asRecord(asRecord(body)?.error);
+  const rejected = status === 400 || status === 403 || (status >= 200 && status < 300 && !!error);
+  const code = parseMetricCount(error?.code);
+  return rejected && (code === null || code === 10 || code === 100 || code === 200)
+    && classifyInstagramMetricsError(status, body) !== 'video_not_found';
+}
+
 export function parseYoutubeStatisticsResponse(json: unknown): Map<string, MetricCounts> {
   const counts = new Map<string, MetricCounts>();
   for (const item of asArray(asRecord(json)?.items)) {
@@ -85,15 +96,20 @@ export function parseYoutubeStatisticsResponse(json: unknown): Map<string, Metri
 }
 
 export function parseInstagramInsightsResponse(insightsJson: unknown, mediaJson: unknown): MetricCounts {
-  const views = asArray(asRecord(insightsJson)?.data)
-    .map(asRecord)
-    .find((metric) => metric?.name === 'views');
+  const insights = asArray(asRecord(insightsJson)?.data).map(asRecord);
+  const count = (name: string) => {
+    const metric = insights.find((entry) => entry?.name === name);
+    return parseMetricCount(asRecord(metric?.total_value)?.value)
+      ?? parseMetricCount(asRecord(asArray(metric?.values)[0])?.value);
+  };
   const media = asRecord(mediaJson);
   return {
-    viewCount: parseMetricCount(asRecord(views?.total_value)?.value)
-      ?? parseMetricCount(asRecord(asArray(views?.values)[0])?.value),
+    viewCount: count('views'),
     likeCount: parseMetricCount(media?.like_count),
     commentCount: parseMetricCount(media?.comments_count),
+    shareCount: count('shares'),
+    saveCount: count('saved'),
+    reachCount: count('reach'),
   };
 }
 
@@ -103,10 +119,12 @@ export function parseTiktokVideoQueryResponse(json: unknown): Map<string, Metric
   for (const item of asArray(data?.videos)) {
     const video = asRecord(item);
     if (typeof video?.id !== 'string' || !isNumericTiktokVideoId(video.id)) continue;
+    const shareCount = parseMetricCount(video.share_count);
     counts.set(video.id, {
       viewCount: parseMetricCount(video.view_count),
       likeCount: parseMetricCount(video.like_count),
       commentCount: parseMetricCount(video.comment_count),
+      ...(shareCount !== null ? { shareCount } : {}),
     });
   }
   return counts;

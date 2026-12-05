@@ -15,6 +15,7 @@ import {
   parseTiktokVideoQueryResponse,
   parseYoutubeStatisticsResponse,
   partitionByCooldown,
+  shouldRetryInstagramInsights,
   type MetricCounts,
 } from './publication-metrics-helpers';
 import { toPublicationResponse } from './publish.service';
@@ -209,24 +210,33 @@ export class PublicationMetricsService {
 
   private async fetchInstagram(id: string, token: string): Promise<MetricsUpdate> {
     const mediaUrl = `${instagramGraphBaseUrl(token)}/${encodeURIComponent(id)}`;
-    const insights = new URL(`${mediaUrl}/insights`);
-    insights.searchParams.set('metric', 'views');
+    const fetchInsights = (metric: string) => {
+      const insights = new URL(`${mediaUrl}/insights`);
+      insights.searchParams.set('metric', metric);
+      return request(insights, token).catch(() => null);
+    };
     const media = new URL(mediaUrl);
     media.searchParams.set('fields', 'like_count,comments_count');
     const [insightsResult, mediaResult] = await Promise.all([
-      request(insights, token).catch(() => null),
+      fetchInsights('views,shares,saved,reach').then((result) =>
+        result && shouldRetryInstagramInsights(result.response.status, result.body)
+          ? fetchInsights('views')
+          : result),
       request(media, token).catch(() => null),
     ]);
     const insightsBody = asRecord(insightsResult?.body);
     const insightsOk = insightsResult?.response.ok && !insightsBody?.error && Array.isArray(insightsBody?.data);
-    const metricCounts = parseInstagramInsightsResponse(
+    const { viewCount, likeCount, commentCount, shareCount, saveCount, reachCount } = parseInstagramInsightsResponse(
       insightsOk ? insightsBody : null,
       mediaResult?.response.ok ? mediaResult.body : null,
     );
     return {
-      ...(metricCounts.viewCount !== null ? { viewCount: metricCounts.viewCount } : {}),
-      ...(metricCounts.likeCount !== null ? { likeCount: metricCounts.likeCount } : {}),
-      ...(metricCounts.commentCount !== null ? { commentCount: metricCounts.commentCount } : {}),
+      ...(viewCount !== null ? { viewCount } : {}),
+      ...(likeCount !== null ? { likeCount } : {}),
+      ...(commentCount !== null ? { commentCount } : {}),
+      ...(shareCount != null ? { shareCount } : {}),
+      ...(saveCount != null ? { saveCount } : {}),
+      ...(reachCount != null ? { reachCount } : {}),
       metricsError: insightsOk ? null : classifyInstagramMetricsError(insightsResult?.response.status ?? 0, insightsBody),
     };
   }

@@ -350,6 +350,9 @@ model Publication {
   viewCount        Int?
   likeCount        Int?
   commentCount     Int?
+  shareCount       Int?
+  saveCount        Int?
+  reachCount       Int?
   metricsUpdatedAt DateTime?
   metricsError     String?
   publishedAt      DateTime?
