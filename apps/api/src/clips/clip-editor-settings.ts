@@ -18,11 +18,36 @@ const unit = z.number().finite().min(0).max(1);
 const rect = z.object({ x: unit, y: unit, w: unit.positive(), h: unit.positive() }).strict()
   .refine(({ x, y, w, h }) => x + w <= 1 + 1e-9 && y + h <= 1 + 1e-9, 'Crop must fit inside the source.');
 
+const time = z.number().finite().nonnegative();
+function validCuts(windows: [number, number][]) {
+  return windows.every(([start, end], i) => end - start >= 0.2 - 1e-9
+    && (i === 0 || start >= windows[i - 1][1] - 0.001));
+}
+
+export const primarySegmentsSchema = z.array(z.object({ startSec: time, endSec: time }).strict())
+  .min(1).max(30).refine((cuts) => validCuts(cuts.map(({ startSec, endSec }) => [startSec, endSec])),
+    'Primary cuts must be sorted, at least 0.2 seconds long, and non-overlapping.');
+
+const splitTimelineSchema = z.array(z.object({
+  clipId: z.string().min(1),
+  atStart: time,
+  atEnd: time,
+  sourceStartSec: time.optional(),
+  sourceEndSec: time.optional(),
+  reason: z.string().optional(),
+}).strict().refine(({ sourceStartSec, sourceEndSec }) =>
+  sourceEndSec === undefined || sourceEndSec > (sourceStartSec ?? 0) + 0.05,
+'The secondary source end must be more than 0.05 seconds after its start.'))
+  .min(1).max(30).refine((cuts) => validCuts(cuts.map(({ atStart, atEnd }) => [atStart, atEnd])),
+    'Secondary cuts must be sorted, at least 0.2 seconds long, and non-overlapping.');
+
 const requestSchema = z.object({
   mode: z.enum(['overwrite', 'new']),
   settings: z.object({
     start: z.number().finite().nonnegative(),
     end: z.number().finite().positive(),
+    primarySegments: primarySegmentsSchema.nullable().optional(),
+    splitTimeline: splitTimelineSchema.nullable().optional(),
     reframe: z.enum(REFRAME_MODES).optional(),
     freeCrop: z.object({ centerX: unit, centerY: unit, scale: z.number().finite().min(1).max(8) }).nullable().optional(),
     captions: z.boolean().optional(),
@@ -50,7 +75,8 @@ const requestSchema = z.object({
     sourceWatermark: z.record(z.unknown()).nullable().optional(),
     outro: z.object({ outroId: z.string().min(1).max(64) }).strict().nullable().optional(),
     splitScreen: z.record(z.unknown()).nullable().optional(),
-  }).strict().refine(({ start, end }) => end > start, { path: ['end'], message: 'End must be after start.' }),
+  }).strict().refine(({ start, end, primarySegments }) => primarySegments != null || end > start,
+    { path: ['end'], message: 'End must be after start.' }),
 }).strict();
 
 export function parseClipEditorRequest(input: unknown): SaveClipEditorRequest {

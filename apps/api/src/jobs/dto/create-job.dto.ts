@@ -61,6 +61,16 @@ import {
 } from '@clipper/shared';
 import { parseWatermarkList } from '../../watermarks/watermark-helpers';
 
+class MediaCutSegmentDto {
+  @IsNumber()
+  @Min(0)
+  startSec: number;
+
+  @IsNumber()
+  @Min(0)
+  endSec: number;
+}
+
 export class ManualRangeDto {
   @IsNumber()
   @Min(0)
@@ -69,6 +79,12 @@ export class ManualRangeDto {
   @IsNumber()
   @Min(0)
   end: number;
+
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => MediaCutSegmentDto)
+  primarySegments?: MediaCutSegmentDto[];
 
   /** Judul hasil tinjauan LLM; opsional agar rentang transkrip tetap valid. */
   @IsOptional()

@@ -145,9 +145,19 @@ export class ClipsController {
     @Query('sourceStart') sourceStart: string | undefined,
     @Query('sourceEnd') sourceEnd: string | undefined,
     @CurrentUser() user: { id: string },
+    @Query('secondaryClipId') secondaryClipId?: string,
+    @Query('secondaryStart') secondaryStart?: string,
+    @Query('secondaryEnd') secondaryEnd?: string,
   ) {
     const range = parseSourceRangeQuery(sourceStart, sourceEnd);
-    return this.editor.get(id, user.id, range);
+    if (secondaryClipId === undefined && secondaryStart === undefined && secondaryEnd === undefined) {
+      return this.editor.get(id, user.id, range);
+    }
+    if (typeof secondaryClipId !== 'string' || !secondaryClipId.trim()
+      || secondaryStart === undefined || secondaryEnd === undefined) {
+      throw new BadRequestException('secondaryClipId, secondaryStart, dan secondaryEnd harus diisi bersamaan.');
+    }
+    return this.editor.get(id, user.id, range, { clipId: secondaryClipId, ...parseSourceRangePair(secondaryStart, secondaryEnd) });
   }
 
   @Get(':id/editor/source/:fingerprint')
@@ -269,7 +279,8 @@ function parseSourceRetryBody(body: unknown): { range?: { start: number; end: nu
 function parseSourceRangePair(rawStart: string, rawEnd: string): { start: number; end: number } {
   const start = Number(rawStart);
   const end = Number(rawEnd);
-  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) {
+  if (typeof rawStart !== 'string' || typeof rawEnd !== 'string' || !rawStart.trim() || !rawEnd.trim()
+    || !Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) {
     throw new BadRequestException('Rentang pratinjau sumber tidak valid.');
   }
   return { start, end };

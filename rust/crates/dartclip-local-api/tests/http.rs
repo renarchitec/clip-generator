@@ -1922,6 +1922,7 @@ async fn split_editor_prepares_secondary_and_saves_sync_with_new_upload() {
     .unwrap();
     assert_eq!(view["settings"]["splitScreen"]["syncOffsetSec"], 1.25);
     assert_eq!(view["splitTimeline"], timeline);
+    assert_eq!(view["settings"]["splitTimeline"], timeline);
     assert_eq!(view["secondarySources"]["b1"]["timelineOffset"], 1.0);
     assert_eq!(
         view["secondarySources"]["b2"],
@@ -1943,15 +1944,46 @@ async fn split_editor_prepares_secondary_and_saves_sync_with_new_upload() {
         StatusCode::NOT_FOUND,
     )
     .await;
+    let explicit =
+        ok(api.get("/clips/clip/editor?secondaryClipId=b1&secondaryStart=2&secondaryEnd=4")).await;
+    assert_eq!(
+        explicit["secondarySources"]["b1"]["url"],
+        view["secondarySources"]["b1"]["url"]
+    );
+    assert_eq!(
+        explicit["secondarySources"]["b1"]["prep"]["rangeKey"],
+        "2:4"
+    );
+    assert_eq!(explicit["secondarySources"]["b1"]["timelineOffset"], 1.);
+    response(
+        api.get("/clips/clip/editor?secondaryClipId=b1&secondaryStart=2"),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    response(
+        api.get("/clips/clip/editor?secondaryClipId=b2&secondaryStart=2&secondaryEnd=4"),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
 
     db.execute_batch("UPDATE clips SET file_path='other.mkv' WHERE id='other';
         UPDATE jobs SET split_screen_json=json_remove(split_screen_json, '$.clips[0].endSec') WHERE id='job';").unwrap();
     let with_headroom = ok(api.get(editor)).await;
     assert!(with_headroom["secondarySources"]["b2"]["url"].is_null());
-    assert_eq!(with_headroom["secondarySources"]["b1"]["prep"]["rangeKey"], "1:52.25");
-    let retry = api.post("/clips/clip/editor/source/retry").json(&json!({"secondaryClipId":"b1"}))
-        .send().await.unwrap().json::<Value>().await.unwrap();
-    assert_eq!(retry["rangeKey"], "1:52.25");
+    assert_eq!(
+        with_headroom["secondarySources"]["b1"]["prep"]["rangeKey"],
+        "1:127.25"
+    );
+    let retry = api
+        .post("/clips/clip/editor/source/retry")
+        .json(&json!({"secondaryClipId":"b1"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(retry["rangeKey"], "1:127.25");
 
     let mut split = config;
     split["clips"] = json!([{"id":"b1","kind":"upload","mediaId":"new-upload","startSec":1}]);
@@ -1991,6 +2023,60 @@ async fn split_editor_prepares_secondary_and_saves_sync_with_new_upload() {
     let persisted: Value = serde_json::from_str(&persisted).unwrap();
     assert_eq!(persisted["editorRange"]["splitTimeline"], timeline);
     assert!(saved["settings"].get("editorRange").is_none());
+
+    let primary = json!([{"startSec":0.2,"endSec":1},{"startSec":2,"endSec":3.1}]);
+    let secondary = json!([
+        {"atStart":0,"atEnd":0.25,"clipId":"b1","sourceStartSec":0.4,"sourceEndSec":0.6},
+        {"atStart":0.25,"atEnd":1.9,"clipId":"b1","sourceStartSec":1.1,"sourceEndSec":1.6}
+    ]);
+    for invalid in [
+        json!({"primarySegments":[{"startSec":1,"endSec":1.1}]}),
+        json!({"primarySegments":[{"startSec":1,"endSec":2},{"startSec":1.9,"endSec":3}]}),
+        json!({"splitTimeline":[{"atStart":0,"atEnd":1,"clipId":"missing"}]}),
+        json!({"splitTimeline":[{"atStart":0,"atEnd":0.1,"clipId":"b1"}]}),
+        json!({"splitTimeline":[{"atStart":0,"atEnd":1,"clipId":"b1","sourceStartSec":1,"sourceEndSec":1.04}]}),
+    ] {
+        let mut settings = json!({"start":0,"end":3});
+        settings
+            .as_object_mut()
+            .unwrap()
+            .extend(invalid.as_object().unwrap().clone());
+        response(
+            api.post(editor)
+                .json(&json!({"mode":"overwrite","settings":settings})),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    let render = accepted(
+        api.post(editor)
+            .json(&json!({"mode":"overwrite","settings":{
+                "start":0,"end":3,"primarySegments":primary,"splitTimeline":secondary
+            }})),
+    )
+    .await;
+    let result = poll_editor_render(&api, "clip", render["renderId"].as_str().unwrap()).await;
+    assert_eq!(result["status"], "done", "{result}");
+    let saved = ok(api.get(editor)).await;
+    assert_eq!(saved["settings"]["start"], 0.2);
+    assert_eq!(saved["settings"]["end"], 3.1);
+    assert_eq!(saved["settings"]["primarySegments"], primary);
+    assert_eq!(saved["settings"]["splitTimeline"], secondary);
+    assert_eq!(saved["splitTimeline"], secondary);
+
+    let render = accepted(
+        api.post(editor)
+            .json(&json!({"mode":"overwrite","settings":{
+                "start":0.2,"end":3.1,"splitTimeline":null
+            }})),
+    )
+    .await;
+    let result = poll_editor_render(&api, "clip", render["renderId"].as_str().unwrap()).await;
+    assert_eq!(result["status"], "done", "{result}");
+    let saved = ok(api.get(editor)).await;
+    assert_eq!(saved["settings"]["primarySegments"], primary);
+    assert!(saved["settings"]["splitTimeline"].is_null());
+    assert!(saved.get("splitTimeline").is_none());
     api.stop();
 }
 
@@ -2057,12 +2143,26 @@ async fn editor_source_reprimes_to_ready_after_cache_deleted() {
     )
     .unwrap();
     let url = "https://youtube.com/watch?v=prepok";
-    seed_editor_source_cache(&root, url, 0., 10., b"\x00\x00\x00\x14ftypisom\x00\x00\x00\x00isomfixture");
+    seed_editor_source_cache(
+        &root,
+        url,
+        0.,
+        10.,
+        b"\x00\x00\x00\x14ftypisom\x00\x00\x00\x00isomfixture",
+    );
     let retry = ok(api.post("/clips/clip/editor/source/retry")).await;
-    assert_eq!(retry, json!({"status":"ready","rangeKey":"0:10"}));
+    assert_eq!(
+        retry,
+        json!({
+            "status":"ready","rangeKey":"0:10","coveredStartSec":0.,"coveredEndSec":10.,
+        })
+    );
     let ready = poll_editor_source_prep(&api, "clip", 0.0, 5.0, "ready").await;
     assert!(ready["sourceUrl"].as_str().is_some());
-    let fp = dartclip_local_api::editor_source::source_fingerprint(url, 0.0, 5.0);
+    let fp = dartclip_local_api::editor_source::source_fingerprint(url, 0.0, 125.0);
+    assert_eq!(ready["sourceTimelineOffset"], 0.);
+    assert_eq!(ready["sourcePrep"]["coveredEndSec"], 4.);
+    assert_eq!(ready["sourcePrep"]["reachedEof"], true);
     assert!(root.join(".editor-source/cache").join(&fp).is_dir());
 
     std::fs::remove_dir_all(root.join(".editor-source/cache").join(&fp)).unwrap();

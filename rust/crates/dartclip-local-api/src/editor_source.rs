@@ -1,16 +1,12 @@
 use super::*;
 use dartclip_core::models::EditorSourceRequest;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-        Arc,
-    },
     time::{Duration, Instant, SystemTime},
 };
-use tokio::sync::watch;
 use uuid::Uuid;
 
 const EDITOR_SOURCE_BUCKET: &str = ".editor-source";
@@ -24,43 +20,48 @@ const WORK_WAIT: Duration = Duration::from_secs(8 * 60);
 const SETTLE_AFTER_CANCEL: Duration = Duration::from_secs(120);
 const GENERIC_PREP_FAIL: &str = "Video sumber asli tidak dapat disiapkan. Coba lagi.";
 const CONCURRENCY_FAIL: &str = "Terlalu banyak unduhan sumber. Coba lagi sebentar.";
-static FLIGHT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 pub(crate) struct Store {
     states: HashMap<String, PrepState>,
     flights: HashMap<String, SharedFlight>,
-    cancel_by_fingerprint: HashMap<String, CancelSlot>,
+    slot_flights: HashMap<String, String>,
+    cache_index: Option<HashMap<String, CacheMeta>>,
 }
 
-#[derive(Clone)]
-struct CancelSlot {
-    token: CancellationToken,
-    generation: u64,
-}
-
-#[derive(Clone)]
 struct PrepState {
-    clip_id: String,
-    fingerprint: String,
-    range_key: String,
-    status: &'static str,
-    error: Option<String>,
     file_path: Option<String>,
-    prep_generation: Option<u64>,
     updated_at: Instant,
 }
 
 struct SharedFlight {
-    result: watch::Receiver<Option<FlightResult>>,
-    generation: u64,
-    binders: Arc<AtomicUsize>,
+    url: String,
+    start_sec: f64,
+    end_sec: f64,
+    cancel: CancellationToken,
+    waiters: HashMap<String, String>,
+    draining_slot: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum FlightResult {
-    Ok { relative: String },
-    Err,
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CacheMeta {
+    url: String,
+    start_sec: f64,
+    end_sec: f64,
+    duration_sec: f64,
+    reached_eof: bool,
+}
+
+impl CacheMeta {
+    fn valid(&self) -> bool {
+        self.start_sec.is_finite()
+            && self.start_sec >= 0.
+            && self.end_sec.is_finite()
+            && self.end_sec > self.start_sec
+            && self.duration_sec.is_finite()
+            && self.duration_sec > 0.
+    }
 }
 
 pub(crate) struct ResolvedSource {
@@ -192,6 +193,25 @@ pub(crate) fn parse_range_body(body: &Value) -> ApiResult<(f64, f64)> {
     Ok((start, end))
 }
 
+fn round_sec(sec: f64) -> f64 {
+    (sec * 1000.).round() / 1000.
+}
+
+fn padded_download_range(start: f64, end: f64, pad: f64, max_span: f64) -> (f64, f64) {
+    if end - start >= max_span {
+        return (round_sec(start), round_sec(end.min(start + 1800.)));
+    }
+    let dl_start = 0_f64.max(start - pad);
+    (
+        round_sec(dl_start),
+        round_sec((dl_start + max_span).min(end + pad)),
+    )
+}
+
+fn covers(start: f64, end: f64, req_start: f64, req_end: f64, reached_eof: bool) -> bool {
+    start <= req_start + 0.05 && (end >= req_end - 0.05 || reached_eof)
+}
+
 impl Store {
     pub(crate) async fn resolve_for_get(
         &mut self,
@@ -202,56 +222,14 @@ impl Store {
         end_sec: f64,
         secondary_clip_id: Option<&str>,
     ) -> ResolvedSource {
-        self.prune_cache(&state.0.config.clips_dir);
-        let range_key = format_range_key(start_sec, end_sec);
-        let fingerprint = scoped_fingerprint(url, start_sec, end_sec, secondary_clip_id);
-        let state_key = prep_state_key(clip_id, &fingerprint);
-        if let Some(rel) = self.read_cached_file(&state.0.config.clips_dir, &fingerprint) {
-            self.states.insert(
-                state_key,
-                PrepState {
-                    clip_id: clip_id.into(),
-                    fingerprint: fingerprint.clone(),
-                    range_key: range_key.clone(),
-                    status: "ready",
-                    error: None,
-                    file_path: Some(rel),
-                    prep_generation: None,
-                    updated_at: Instant::now(),
-                },
-            );
-            return self.ready(clip_id, &range_key, start_sec, &fingerprint);
-        }
-        let current = self.states.get(&state_key).cloned();
-        if let Some(ref current) = current {
-            if current.range_key == range_key && current.status == "ready" {
-                if let Some(ref path) = current.file_path {
-                    if self
-                        .verify_cache_file(&state.0.config.clips_dir, path)
-                        .is_some()
-                    {
-                        return self.ready(clip_id, &range_key, start_sec, &fingerprint);
-                    }
-                }
-                self.states.remove(&state_key);
-            } else if current.range_key == range_key && current.status == "preparing" {
-                return self.preparing(start_sec, &range_key);
-            } else if current.range_key == range_key && current.status == "failed" {
-                return self.failed(start_sec, &range_key, current.error.clone());
-            }
-        }
-        self.ensure_prepare(
+        self.resolve(
             state,
             clip_id,
             url,
-            start_sec,
-            end_sec,
-            &range_key,
-            &fingerprint,
+            (start_sec, end_sec),
+            secondary_clip_id,
             false,
         )
-        .await;
-        self.preparing(start_sec, &range_key)
     }
 
     pub(crate) async fn retry_prepare(
@@ -263,49 +241,253 @@ impl Store {
         end_sec: f64,
         secondary_clip_id: Option<&str>,
     ) -> Value {
-        let range_key = format_range_key(start_sec, end_sec);
-        let fingerprint = scoped_fingerprint(url, start_sec, end_sec, secondary_clip_id);
-        let state_key = prep_state_key(clip_id, &fingerprint);
-        if let Some(rel) = self.read_cached_file(&state.0.config.clips_dir, &fingerprint) {
-            self.finish_flight_record(&fingerprint, None);
-            self.states.insert(
-                state_key,
-                PrepState {
-                    clip_id: clip_id.into(),
-                    fingerprint: fingerprint.clone(),
-                    range_key: range_key.clone(),
-                    status: "ready",
-                    error: None,
-                    file_path: Some(rel),
-                    prep_generation: None,
-                    updated_at: Instant::now(),
-                },
-            );
-            return json!({"status":"ready","rangeKey":range_key});
-        }
-        if let Some(current) = self.states.get(&state_key) {
-            if current.status == "preparing" && current.range_key == range_key {
-                if self
-                    .flights
-                    .get(&fingerprint)
-                    .is_some_and(|flight| flight.result.borrow().is_none())
-                {
-                    return json!({"status":"preparing","rangeKey":range_key});
-                }
-            }
-        }
-        self.ensure_prepare(
+        self.resolve(
             state,
             clip_id,
             url,
-            start_sec,
-            end_sec,
-            &range_key,
-            &fingerprint,
+            (start_sec, end_sec),
+            secondary_clip_id,
             true,
         )
-        .await;
-        json!({"status":"preparing","rangeKey":range_key})
+        .source_prep
+        .unwrap_or_default()
+    }
+
+    fn resolve(
+        &mut self,
+        state: &AppState,
+        clip_id: &str,
+        url: &str,
+        (start, end): (f64, f64),
+        secondary_clip_id: Option<&str>,
+        retry: bool,
+    ) -> ResolvedSource {
+        let root = &state.0.config.clips_dir;
+        self.prune_cache(root);
+        self.prune_states();
+        let exact = scoped_fingerprint(url, start, end, secondary_clip_id);
+        let range_key = format_range_key(start, end);
+        let slot = format!("{clip_id}:{}", secondary_clip_id.unwrap_or("primary"));
+        let pad = if secondary_clip_id.is_some() {
+            0.
+        } else {
+            120_f64.min((900. - (end - start)).max(0.))
+        };
+        let (dl_start, dl_end) = padded_download_range(start, end, pad, 900.);
+        let download_fp = scoped_fingerprint(url, dl_start, dl_end, secondary_clip_id);
+        if let Some((fingerprint, relative, meta)) =
+            self.find_cache(root, &exact, &download_fp, url, start, end)
+        {
+            self.detach_slot(&slot);
+            self.states.insert(
+                prep_state_key(clip_id, &fingerprint),
+                PrepState {
+                    file_path: Some(relative),
+                    updated_at: Instant::now(),
+                },
+            );
+            let offset = meta.as_ref().map_or(start, |meta| meta.start_sec);
+            let mut prep = json!({
+                "status": "ready", "rangeKey": range_key,
+                "coveredStartSec": offset,
+                "coveredEndSec": meta.as_ref().map_or(end, |meta| meta.end_sec),
+            });
+            if meta.is_some_and(|meta| meta.reached_eof) {
+                prep["reachedEof"] = json!(true);
+            }
+            return ResolvedSource {
+                source_url: Some(stream_path(clip_id, &fingerprint)),
+                source_timeline_offset: Some(offset),
+                source_prep: Some(prep),
+            };
+        }
+
+        let response = |error: Option<&str>| ResolvedSource {
+            source_url: None,
+            source_timeline_offset: Some(start),
+            source_prep: Some(match error {
+                Some(error) => json!({"status":"failed","rangeKey":range_key,"error":error}),
+                None => json!({"status":"preparing","rangeKey":range_key}),
+            }),
+        };
+        let state_key = prep_state_key(clip_id, &exact);
+        let covering = self.flights.iter().find_map(|(fp, flight)| {
+            (!flight.cancel.is_cancelled()
+                && flight.url == url
+                && (fp == &download_fp
+                    || covers(flight.start_sec, flight.end_sec, start, end, false)))
+            .then(|| fp.clone())
+        });
+        if let Some(fp) = covering {
+            if self.slot_flights.get(&slot) != Some(&fp) {
+                self.detach_slot(&slot);
+            }
+            self.slot_flights.insert(slot.clone(), fp.clone());
+            self.flights
+                .get_mut(&fp)
+                .unwrap()
+                .waiters
+                .insert(slot, state_key);
+            return response(None);
+        }
+        self.detach_slot(&slot);
+        if !retry
+            && self
+                .states
+                .get(&state_key)
+                .is_some_and(|state| state.file_path.is_none())
+        {
+            return response(Some(GENERIC_PREP_FAIL));
+        }
+        if self.flights.contains_key(&download_fp) {
+            return response(None);
+        }
+        let permit = match state.0.editor_source_slots.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                let draining = self
+                    .flights
+                    .values()
+                    .any(|flight| flight.draining_slot.as_deref() == Some(slot.as_str()));
+                return response((!draining).then_some(CONCURRENCY_FAIL));
+            }
+        };
+        self.states.remove(&state_key);
+        let cancel = CancellationToken::new();
+        self.slot_flights.insert(slot.clone(), download_fp.clone());
+        self.flights.insert(
+            download_fp.clone(),
+            SharedFlight {
+                url: url.to_owned(),
+                start_sec: dl_start,
+                end_sec: dl_end,
+                cancel: cancel.clone(),
+                waiters: HashMap::from([(slot, state_key)]),
+                draining_slot: None,
+            },
+        );
+        let app = state.clone();
+        let request = EditorSourceRequest {
+            url: url.to_owned(),
+            start_sec: dl_start,
+            end_sec: dl_end,
+            out_path: staging_relative(&Uuid::new_v4().to_string()),
+        };
+        tokio::spawn(async move {
+            let result = run_prepare(&app, &request, &cancel).await;
+            let mut store = app.0.editor_source.write().await;
+            let meta = result.and_then(|staged| {
+                if cancel.is_cancelled() {
+                    return None;
+                }
+                store
+                    .promote(&app.0.config.clips_dir, &download_fp, &request, staged)
+                    .ok()
+            });
+            drop(permit);
+            store.finish_flight(&download_fp, meta);
+        });
+        response(None)
+    }
+
+    fn detach_slot(&mut self, slot: &str) {
+        let Some(fp) = self.slot_flights.remove(slot) else {
+            return;
+        };
+        let Some(flight) = self.flights.get_mut(&fp) else {
+            return;
+        };
+        flight.waiters.remove(slot);
+        if flight.waiters.is_empty() {
+            flight.cancel.cancel();
+            flight.draining_slot = Some(slot.to_owned());
+        }
+    }
+
+    fn finish_flight(&mut self, fingerprint: &str, meta: Option<CacheMeta>) {
+        if let Some(flight) = self.flights.remove(fingerprint) {
+            for (slot, state_key) in flight.waiters {
+                self.slot_flights.remove(&slot);
+                if meta.is_none() {
+                    self.states.insert(
+                        state_key,
+                        PrepState {
+                            file_path: None,
+                            updated_at: Instant::now(),
+                        },
+                    );
+                }
+            }
+        }
+        if let Some(meta) = meta {
+            self.cache_index
+                .get_or_insert_with(HashMap::new)
+                .insert(fingerprint.to_owned(), meta);
+        }
+    }
+
+    fn find_cache(
+        &mut self,
+        root: &Path,
+        exact: &str,
+        download_fp: &str,
+        url: &str,
+        start: f64,
+        end: f64,
+    ) -> Option<(String, String, Option<CacheMeta>)> {
+        if self.cache_index.is_none() {
+            self.cache_index = Some(hydrate_cache_index(root));
+        }
+        let index = self.cache_index.as_ref().unwrap();
+        if let Some(relative) = self.read_cached_file(root, exact) {
+            return Some((exact.to_owned(), relative, index.get(exact).cloned()));
+        }
+        let mut candidates: Vec<_> = index
+            .iter()
+            .filter(|(_, meta)| {
+                meta.url == url
+                    && covers(meta.start_sec, meta.end_sec, start, end, meta.reached_eof)
+            })
+            .collect();
+        candidates.sort_by(|(_, a), (_, b)| {
+            (a.end_sec - a.start_sec).total_cmp(&(b.end_sec - b.start_sec))
+        });
+        for (fp, meta) in candidates {
+            if let Some(relative) = self.read_cached_file(root, fp) {
+                return Some((fp.clone(), relative, Some(meta.clone())));
+            }
+        }
+        if end - start > 1800. {
+            // The downloader can only serve the first 1800 seconds of wider requests.
+            let meta = index.get(download_fp)?.clone();
+            return self
+                .read_cached_file(root, download_fp)
+                .map(|relative| (download_fp.to_owned(), relative, Some(meta)));
+        }
+        None
+    }
+
+    fn promote(
+        &self,
+        root: &Path,
+        fingerprint: &str,
+        request: &EditorSourceRequest,
+        staged: StagedSource,
+    ) -> std::io::Result<CacheMeta> {
+        let relative = cache_relative(fingerprint);
+        let cache_abs = root.join(relative);
+        let cache_dir = cache_abs.parent().unwrap();
+        let meta = CacheMeta {
+            url: request.url.clone(),
+            start_sec: request.start_sec,
+            end_sec: round_sec(request.end_sec.min(request.start_sec + staged.duration_sec)),
+            duration_sec: staged.duration_sec,
+            reached_eof: staged.duration_sec < request.end_sec - request.start_sec - 1.5,
+        };
+        std::fs::create_dir_all(cache_dir)?;
+        std::fs::write(cache_dir.join("meta.json"), serde_json::to_vec(&meta)?)?;
+        std::fs::rename(&staged.path, cache_abs)?;
+        Ok(meta)
     }
 
     pub(crate) fn stream_relative(
@@ -317,317 +499,14 @@ impl Store {
         if !valid_fingerprint(fingerprint) {
             return Err(ApiError::missing());
         }
-        let state_key = prep_state_key(clip_id, fingerprint);
-        let state = self.states.get(&state_key).ok_or_else(ApiError::missing)?;
-        if state.fingerprint != fingerprint || state.status != "ready" {
-            return Err(ApiError::missing());
-        }
-        let rel = state.file_path.as_deref().ok_or_else(ApiError::missing)?;
-        self.verify_cache_file(clips_dir, rel)
+        let relative = self
+            .states
+            .get(&prep_state_key(clip_id, fingerprint))
+            .and_then(|state| state.file_path.as_deref())
             .ok_or_else(ApiError::missing)?;
-        Ok(rel.to_owned())
-    }
-
-    fn ready(
-        &self,
-        clip_id: &str,
-        range_key: &str,
-        start_sec: f64,
-        fingerprint: &str,
-    ) -> ResolvedSource {
-        ResolvedSource {
-            source_url: Some(stream_path(clip_id, fingerprint)),
-            source_timeline_offset: Some(start_sec),
-            source_prep: Some(json!({"status":"ready","rangeKey":range_key})),
-        }
-    }
-
-    fn preparing(&self, start_sec: f64, range_key: &str) -> ResolvedSource {
-        ResolvedSource {
-            source_url: None,
-            source_timeline_offset: Some(start_sec),
-            source_prep: Some(json!({"status":"preparing","rangeKey":range_key})),
-        }
-    }
-
-    fn failed(&self, start_sec: f64, range_key: &str, error: Option<String>) -> ResolvedSource {
-        ResolvedSource {
-            source_url: None,
-            source_timeline_offset: Some(start_sec),
-            source_prep: Some(json!({
-                "status":"failed",
-                "rangeKey":range_key,
-                "error":error.unwrap_or_else(|| GENERIC_PREP_FAIL.into())
-            })),
-        }
-    }
-
-    fn finish_flight_record(&mut self, fingerprint: &str, generation: Option<u64>) {
-        let remove = match generation {
-            Some(generation) => self
-                .flights
-                .get(fingerprint)
-                .is_some_and(|flight| flight.generation == generation),
-            None => self.flights.contains_key(fingerprint),
-        };
-        if remove {
-            self.flights.remove(fingerprint);
-        }
-    }
-
-    fn release_cancel_token(&mut self, fingerprint: &str, generation: u64) {
-        if self
-            .cancel_by_fingerprint
-            .get(fingerprint)
-            .is_some_and(|slot| slot.generation == generation)
-        {
-            self.cancel_by_fingerprint.remove(fingerprint);
-        }
-    }
-
-    fn apply_flight_result(
-        &mut self,
-        clips_dir: &Path,
-        clip_id: &str,
-        fingerprint: &str,
-        range_key: &str,
-        generation: u64,
-        flight_result: Option<&FlightResult>,
-    ) {
-        let state_key = prep_state_key(clip_id, fingerprint);
-        let latest = self.states.get(&state_key).cloned();
-        let Some(latest) = latest else {
-            return;
-        };
-        if latest.clip_id != clip_id || latest.prep_generation != Some(generation) {
-            return;
-        }
-        if let Some(FlightResult::Ok { relative }) = flight_result {
-            self.states.insert(
-                state_key,
-                PrepState {
-                    clip_id: clip_id.into(),
-                    fingerprint: fingerprint.into(),
-                    range_key: range_key.into(),
-                    status: "ready",
-                    error: None,
-                    file_path: Some(relative.clone()),
-                    prep_generation: None,
-                    updated_at: Instant::now(),
-                },
-            );
-            return;
-        }
-        if let Some(cached) = self.read_cached_file(clips_dir, fingerprint) {
-            self.states.insert(
-                state_key,
-                PrepState {
-                    clip_id: clip_id.into(),
-                    fingerprint: fingerprint.into(),
-                    range_key: range_key.into(),
-                    status: "ready",
-                    error: None,
-                    file_path: Some(cached),
-                    prep_generation: None,
-                    updated_at: Instant::now(),
-                },
-            );
-            return;
-        }
-        if latest.status == "preparing" && latest.range_key == range_key {
-            self.states.insert(
-                state_key,
-                PrepState {
-                    clip_id: clip_id.into(),
-                    fingerprint: fingerprint.into(),
-                    range_key: range_key.into(),
-                    status: "failed",
-                    error: Some(GENERIC_PREP_FAIL.into()),
-                    file_path: None,
-                    prep_generation: None,
-                    updated_at: Instant::now(),
-                },
-            );
-        }
-    }
-
-    fn release_flight_binder(
-        &mut self,
-        fingerprint: &str,
-        generation: u64,
-        binders: &Arc<AtomicUsize>,
-    ) {
-        if binders.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.finish_flight_record(fingerprint, Some(generation));
-        }
-    }
-
-    fn attach_inflight(
-        &mut self,
-        state: &AppState,
-        clip_id: &str,
-        range_key: &str,
-        fingerprint: &str,
-        generation: u64,
-        rx: watch::Receiver<Option<FlightResult>>,
-        binders: Arc<AtomicUsize>,
-    ) {
-        let state_key = prep_state_key(clip_id, fingerprint);
-        binders.fetch_add(1, Ordering::Relaxed);
-        self.states.insert(
-            state_key,
-            PrepState {
-                clip_id: clip_id.into(),
-                fingerprint: fingerprint.into(),
-                range_key: range_key.into(),
-                status: "preparing",
-                error: None,
-                file_path: None,
-                prep_generation: Some(generation),
-                updated_at: Instant::now(),
-            },
-        );
-        tokio::spawn(bind_flight(
-            state.clone(),
-            clip_id.to_owned(),
-            range_key.to_owned(),
-            fingerprint.to_owned(),
-            rx,
-            generation,
-            binders,
-        ));
-    }
-
-    async fn ensure_prepare(
-        &mut self,
-        state: &AppState,
-        clip_id: &str,
-        url: &str,
-        start_sec: f64,
-        end_sec: f64,
-        range_key: &str,
-        fingerprint: &str,
-        retry: bool,
-    ) {
-        self.prune_states();
-        let state_key = prep_state_key(clip_id, fingerprint);
-
-        if let Some(flight) = self.flights.get(fingerprint) {
-            let terminal = flight.result.borrow().clone();
-            let generation = flight.generation;
-            let binders = flight.binders.clone();
-            let rx = flight.result.clone();
-            if terminal.is_none() {
-                if retry {
-                    if let Some(slot) = self.cancel_by_fingerprint.remove(fingerprint) {
-                        slot.token.cancel();
-                    }
-                    self.flights.remove(fingerprint);
-                } else {
-                    self.attach_inflight(
-                        state,
-                        clip_id,
-                        range_key,
-                        fingerprint,
-                        generation,
-                        rx,
-                        binders,
-                    );
-                    return;
-                }
-            } else if !retry {
-                self.apply_flight_result(
-                    &state.0.config.clips_dir,
-                    clip_id,
-                    fingerprint,
-                    range_key,
-                    generation,
-                    terminal.as_ref(),
-                );
-                return;
-            } else {
-                if let Some(slot) = self.cancel_by_fingerprint.remove(fingerprint) {
-                    slot.token.cancel();
-                }
-                self.flights.remove(fingerprint);
-            }
-        } else if retry {
-            if let Some(slot) = self.cancel_by_fingerprint.remove(fingerprint) {
-                slot.token.cancel();
-            }
-        }
-
-        if !retry {
-            if let Some(current) = self.states.get(&state_key) {
-                if current.status == "preparing" && current.range_key == range_key {
-                    return;
-                }
-            }
-        }
-
-        let permit = match state.0.editor_source_slots.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                self.states.insert(
-                    state_key,
-                    PrepState {
-                        clip_id: clip_id.into(),
-                        fingerprint: fingerprint.into(),
-                        range_key: range_key.into(),
-                        status: "failed",
-                        error: Some(CONCURRENCY_FAIL.into()),
-                        file_path: None,
-                        prep_generation: None,
-                        updated_at: Instant::now(),
-                    },
-                );
-                return;
-            }
-        };
-
-        let run_id = Uuid::new_v4().to_string();
-        let generation = FLIGHT_GENERATION.fetch_add(1, Ordering::Relaxed);
-        let cancel = CancellationToken::new();
-        self.cancel_by_fingerprint.insert(
-            fingerprint.into(),
-            CancelSlot {
-                token: cancel.clone(),
-                generation,
-            },
-        );
-        let binders = Arc::new(AtomicUsize::new(0));
-        let (tx, done_rx) = watch::channel(None);
-        let fp = fingerprint.to_owned();
-        let clips_dir = state.0.config.clips_dir.clone();
-        let app = state.clone();
-        let url = url.to_owned();
-        tokio::spawn(async move {
-            let result = run_prepare(
-                &app, &clips_dir, &url, start_sec, end_sec, &run_id, generation, &fp, &cancel,
-            )
-            .await;
-            drop(permit);
-            let _ = tx.send(Some(result));
-            let mut store = app.0.editor_source.write().await;
-            store.release_cancel_token(&fp, generation);
-        });
-        self.flights.insert(
-            fingerprint.into(),
-            SharedFlight {
-                result: done_rx.clone(),
-                generation,
-                binders: binders.clone(),
-            },
-        );
-        self.attach_inflight(
-            state,
-            clip_id,
-            range_key,
-            fingerprint,
-            generation,
-            done_rx,
-            binders,
-        );
+        self.verify_cache_file(clips_dir, relative)
+            .ok_or_else(ApiError::missing)?;
+        Ok(relative.to_owned())
     }
 
     fn read_cached_file(&self, clips_dir: &Path, fingerprint: &str) -> Option<String> {
@@ -652,7 +531,7 @@ impl Store {
         Some(path)
     }
 
-    fn prune_cache(&self, clips_dir: &Path) {
+    fn prune_cache(&mut self, clips_dir: &Path) {
         let cache_root = clips_dir.join(EDITOR_SOURCE_BUCKET).join(CACHE_DIR);
         let Ok(entries) = std::fs::read_dir(&cache_root) else {
             return;
@@ -661,13 +540,27 @@ impl Store {
         for entry in entries.flatten() {
             let path = entry.path().join("source.mp4");
             let Ok(meta) = std::fs::metadata(&path) else {
-                let _ = std::fs::remove_dir_all(entry.path());
+                if let Some(index) = &mut self.cache_index {
+                    index.remove(entry.file_name().to_string_lossy().as_ref());
+                }
+                if entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|mtime| mtime.elapsed().ok())
+                    .is_some_and(|age| age > CACHE_TTL)
+                {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
                 continue;
             };
             if SystemTime::now()
                 .duration_since(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH))
                 .is_ok_and(|age| age > CACHE_TTL)
             {
+                if let Some(index) = &mut self.cache_index {
+                    index.remove(entry.file_name().to_string_lossy().as_ref());
+                }
                 let _ = std::fs::remove_dir_all(entry.path());
                 continue;
             }
@@ -676,6 +569,9 @@ impl Store {
         ranked.sort_by_key(|(_, mtime)| *mtime);
         while ranked.len() > CACHE_CAP {
             if let Some((name, _)) = ranked.first() {
+                if let Some(index) = &mut self.cache_index {
+                    index.remove(name.to_string_lossy().as_ref());
+                }
                 let _ = std::fs::remove_dir_all(cache_root.join(name));
             }
             ranked.remove(0);
@@ -697,180 +593,98 @@ impl Store {
 
     fn prune_states(&mut self) {
         let now = Instant::now();
-        self.states.retain(|_, state| {
-            state.status == "preparing" || now.duration_since(state.updated_at) <= STATE_TTL
-        });
-        while self.states.len() > STATE_CAP {
-            if let Some(key) = self
+        self.states
+            .retain(|_, state| now.duration_since(state.updated_at) <= STATE_TTL);
+        while self.states.len() >= STATE_CAP {
+            let Some(key) = self
                 .states
                 .iter()
-                .find(|(_, s)| s.status != "preparing")
-                .map(|(k, _)| k.clone())
-            {
-                self.states.remove(&key);
-            } else {
+                .min_by_key(|(_, state)| state.updated_at)
+                .map(|(key, _)| key.clone())
+            else {
                 break;
-            }
+            };
+            self.states.remove(&key);
         }
     }
 }
 
-async fn wait_flight_result(
-    done: &mut watch::Receiver<Option<FlightResult>>,
-) -> Option<FlightResult> {
-    if let Some(value) = done.borrow().clone() {
-        return Some(value);
-    }
-    tokio::time::timeout(WORK_WAIT, async {
-        loop {
-            if done.changed().await.is_err() {
+fn hydrate_cache_index(root: &Path) -> HashMap<String, CacheMeta> {
+    let Ok(entries) = std::fs::read_dir(root.join(EDITOR_SOURCE_BUCKET).join(CACHE_DIR)) else {
+        return HashMap::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let fingerprint = entry.file_name().into_string().ok()?;
+            if !valid_fingerprint(&fingerprint) || !entry.path().join("source.mp4").is_file() {
                 return None;
             }
-            if let Some(value) = done.borrow().clone() {
-                return Some(value);
-            }
-        }
-    })
-    .await
-    .ok()
-    .flatten()
+            let meta: CacheMeta =
+                serde_json::from_slice(&std::fs::read(entry.path().join("meta.json")).ok()?)
+                    .ok()?;
+            meta.valid().then_some((fingerprint, meta))
+        })
+        .collect()
 }
 
-async fn bind_flight(
-    state: AppState,
-    clip_id: String,
-    range_key: String,
-    fingerprint: String,
-    mut done: watch::Receiver<Option<FlightResult>>,
-    expected_generation: u64,
-    binders: Arc<AtomicUsize>,
-) {
-    let flight_result = wait_flight_result(&mut done).await;
-    let mut store = state.0.editor_source.write().await;
-    store.apply_flight_result(
-        &state.0.config.clips_dir,
-        &clip_id,
-        &fingerprint,
-        &range_key,
-        expected_generation,
-        flight_result.as_ref(),
-    );
-    store.release_flight_binder(&fingerprint, expected_generation, &binders);
+struct StagedSource {
+    path: PathBuf,
+    duration_sec: f64,
+    _dir: StagingDir,
+}
+
+struct StagingDir(PathBuf);
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 async fn run_prepare(
     state: &AppState,
-    clips_dir: &Path,
-    url: &str,
-    start_sec: f64,
-    end_sec: f64,
-    run_id: &str,
-    generation: u64,
-    fingerprint: &str,
+    request: &EditorSourceRequest,
     cancel: &CancellationToken,
-) -> FlightResult {
-    if let Some(rel) = state
-        .0
-        .editor_source
-        .read()
-        .await
-        .read_cached_file(clips_dir, fingerprint)
-    {
-        return FlightResult::Ok { relative: rel };
-    }
-    let staged_rel = staging_relative(run_id);
-    let staging_dir = clips_dir
-        .join(EDITOR_SOURCE_BUCKET)
-        .join(STAGING_DIR)
-        .join(run_id);
-    if std::fs::create_dir_all(&staging_dir).is_err() {
-        return FlightResult::Err;
-    }
-    let request = EditorSourceRequest {
-        url: url.into(),
-        start_sec,
-        end_sec,
-        out_path: staged_rel.clone(),
+) -> Option<StagedSource> {
+    let root = &state.0.config.clips_dir;
+    let staging_dir = root.join(&request.out_path).parent()?.to_owned();
+    std::fs::create_dir_all(&staging_dir).ok()?;
+    let dir = StagingDir(staging_dir);
+    let (pipeline, _) = tokio::select! {
+        _ = cancel.cancelled() => return None,
+        result = state.pipeline() => result.ok()?,
     };
-    let pipeline = match state.pipeline().await {
-        Ok((pipeline, _)) => pipeline,
-        Err(_) => {
-            let _ = std::fs::remove_dir_all(&staging_dir);
-            return FlightResult::Err;
-        }
-    };
-    let mut work = Box::pin(pipeline.run_editor_source(&request, cancel));
-    let editor_result = match tokio::time::timeout(WORK_WAIT, work.as_mut()).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(_)) => {
-            let _ = std::fs::remove_dir_all(&staging_dir);
-            return FlightResult::Err;
-        }
+    let mut work = Box::pin(pipeline.run_editor_source(request, cancel));
+    let result = match tokio::time::timeout(WORK_WAIT, work.as_mut()).await {
+        Ok(result) => result.ok()?,
         Err(_) => {
             cancel.cancel();
             let _ = tokio::time::timeout(SETTLE_AFTER_CANCEL, work).await;
-            let _ = std::fs::remove_dir_all(&staging_dir);
-            return FlightResult::Err;
+            return None;
         }
     };
-    if editor_result.file != staged_rel
-        || editor_result.width == 0
-        || editor_result.height == 0
-        || editor_result.width > 1280
-        || editor_result.height > 720
-        || editor_result.width % 2 != 0
-        || editor_result.height % 2 != 0
+    if result.file != request.out_path
+        || !result.duration_sec.is_finite()
+        || result.duration_sec <= 0.
+        || result.width == 0
+        || result.height == 0
+        || result.width > 1280
+        || result.height > 720
+        || result.width % 2 != 0
+        || result.height % 2 != 0
     {
-        let _ = std::fs::remove_dir_all(&staging_dir);
-        return FlightResult::Err;
+        return None;
     }
-    let staged_abs = match media::checked_path(clips_dir, &staged_rel) {
-        Ok(path) => path,
-        Err(_) => {
-            let _ = std::fs::remove_dir_all(&staging_dir);
-            return FlightResult::Err;
-        }
-    };
-    let cache_dir = clips_dir
-        .join(EDITOR_SOURCE_BUCKET)
-        .join(CACHE_DIR)
-        .join(fingerprint);
-    if std::fs::create_dir_all(&cache_dir).is_err() {
-        let _ = std::fs::remove_dir_all(&staging_dir);
-        return FlightResult::Err;
+    let path = media::checked_path(root, &request.out_path).ok()?;
+    if path.metadata().ok()?.len() == 0 {
+        return None;
     }
-    let cache_abs = cache_dir.join("source.mp4");
-    let flight_active = state
-        .0
-        .editor_source
-        .read()
-        .await
-        .flights
-        .get(fingerprint)
-        .is_some_and(|f| f.generation == generation);
-    if !flight_active {
-        let _ = std::fs::remove_dir_all(&staging_dir);
-        return FlightResult::Err;
-    }
-    if !cache_abs.is_file() {
-        if std::fs::copy(&staged_abs, &cache_abs).is_err() {
-            let _ = std::fs::remove_dir_all(&staging_dir);
-            return FlightResult::Err;
-        }
-    }
-    let _ = std::fs::remove_dir_all(&staging_dir);
-    let rel = cache_relative(fingerprint);
-    if state
-        .0
-        .editor_source
-        .read()
-        .await
-        .verify_cache_file(clips_dir, &rel)
-        .is_none()
-    {
-        return FlightResult::Err;
-    }
-    FlightResult::Ok { relative: rel }
+    Some(StagedSource {
+        path,
+        duration_sec: result.duration_sec,
+        _dir: dir,
+    })
 }
 
 #[cfg(test)]
@@ -885,190 +699,130 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn wait_flight_reads_completed_value_without_changed() {
-        let (_tx, rx) = watch::channel(Some(FlightResult::Err));
+    fn app(root: &Path) -> AppState {
+        AppState::new(LocalApiConfig {
+            data_dir: root.join("data"),
+            clips_dir: root.join("clips"),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn desktop_padding_respects_section_limits() {
+        assert_eq!(padded_download_range(200., 220., 120., 900.), (80., 340.));
+        assert_eq!(padded_download_range(20., 40., 120., 900.), (0., 160.));
+        assert_eq!(padded_download_range(200., 1090., 120., 900.), (80., 980.));
         assert_eq!(
-            wait_flight_result(&mut rx.clone()).await,
-            Some(FlightResult::Err)
+            padded_download_range(200., 3000., 120., 900.),
+            (200., 2000.)
         );
     }
 
     #[tokio::test]
-    async fn stale_terminal_flight_does_not_block_retry() {
-        let fp = "a".repeat(32);
+    async fn disk_superset_chooses_narrowest_section_and_uses_actual_offset() {
+        let root = tempfile::tempdir().unwrap();
+        let state = app(root.path());
+        let url = "https://example.test/video";
         let mut store = Store::default();
-        let (_tx, rx) = watch::channel(Some(FlightResult::Err));
+        for (start, end) in [(50., 240.), (90., 170.)] {
+            let fp = source_fingerprint(url, start, end);
+            let file = state.0.config.clips_dir.join(cache_relative(&fp));
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, b"mp4").unwrap();
+            std::fs::write(
+                file.with_file_name("meta.json"),
+                serde_json::to_vec(&CacheMeta {
+                    url: url.to_owned(),
+                    start_sec: start,
+                    end_sec: end,
+                    duration_sec: end - start,
+                    reached_eof: false,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        let ready = store
+            .resolve_for_get(&state, "clip-a", url, 110., 140., Some("secondary"))
+            .await;
+        assert_eq!(
+            ready.source_url,
+            Some(stream_path("clip-a", &source_fingerprint(url, 90., 170.)))
+        );
+        assert_eq!(ready.source_timeline_offset, Some(90.));
+        assert_eq!(
+            ready.source_prep.unwrap(),
+            json!({
+                "status":"ready","rangeKey":"110:140","coveredStartSec":90.,"coveredEndSec":170.,
+            })
+        );
+        assert!(store.flights.is_empty());
+        assert!(store
+            .stream_relative(
+                &state.0.config.clips_dir,
+                "other",
+                &source_fingerprint(url, 90., 170.)
+            )
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn superseding_keeps_shared_waiters_and_concurrency_failure_is_transient() {
+        let root = tempfile::tempdir().unwrap();
+        let state = app(root.path());
+        let mut store = Store::default();
+        let url = "https://example.test/video";
+        let token = CancellationToken::new();
+        let permit = state
+            .0
+            .editor_source_slots
+            .clone()
+            .try_acquire_many_owned(4)
+            .unwrap();
+        let fp = source_fingerprint(url, 0., 200.);
         store.flights.insert(
             fp.clone(),
             SharedFlight {
-                result: rx,
-                generation: 1,
-                binders: Arc::new(AtomicUsize::new(0)),
+                url: url.to_owned(),
+                start_sec: 0.,
+                end_sec: 200.,
+                cancel: token.clone(),
+                waiters: HashMap::new(),
+                draining_slot: None,
             },
         );
-        store.cancel_by_fingerprint.insert(
-            fp.clone(),
-            CancelSlot {
-                token: CancellationToken::new(),
-                generation: 1,
-            },
-        );
-
-        let root = tempfile::tempdir().unwrap();
-        let state = AppState::new(LocalApiConfig {
-            data_dir: root.path().join("data"),
-            clips_dir: root.path().join("clips"),
-            ..Default::default()
-        })
-        .unwrap();
-
-        store
-            .ensure_prepare(
-                &state,
-                "clip-a",
-                "https://example.test/v",
-                1.0,
-                5.0,
-                "1:5",
-                &fp,
-                true,
-            )
-            .await;
-
-        let flight = store
-            .flights
-            .get(&fp)
-            .expect("retry must register a fresh in-flight prepare");
-        assert!(
-            flight.result.borrow().is_none(),
-            "stale terminal flight must not be reused"
-        );
-        let _root = root;
-    }
-
-    #[tokio::test]
-    async fn concurrent_prepare_dedupes_inflight_flight() {
-        let fp = "b".repeat(32);
-        let mut store = Store::default();
-        let (_tx, rx) = watch::channel(None);
-        store.flights.insert(
-            fp.clone(),
-            SharedFlight {
-                result: rx.clone(),
-                generation: 9,
-                binders: Arc::new(AtomicUsize::new(0)),
-            },
-        );
-        let root = tempfile::tempdir().unwrap();
-        let state = AppState::new(LocalApiConfig {
-            data_dir: root.path().join("data"),
-            clips_dir: root.path().join("clips"),
-            ..Default::default()
-        })
-        .unwrap();
-        let before = store.flights.len();
-        store
-            .ensure_prepare(
-                &state,
-                "clip-b",
-                "https://example.test/v",
-                0.0,
-                5.0,
-                "0:5",
-                &fp,
-                false,
-            )
-            .await;
-        assert_eq!(store.flights.len(), before);
-        assert!(store.states.contains_key(&prep_state_key("clip-b", &fp)));
-        let _root = root;
-    }
-
-    #[tokio::test]
-    async fn two_clips_receive_failed_flight_and_retry_isolation() {
-        let fp = "c".repeat(32);
-        let root = tempfile::tempdir().unwrap();
-        let state = AppState::new(LocalApiConfig {
-            data_dir: root.path().join("data"),
-            clips_dir: root.path().join("clips"),
-            ..Default::default()
-        })
-        .unwrap();
-        let (tx, rx) = watch::channel(None);
-        let binders = Arc::new(AtomicUsize::new(0));
-        {
-            let mut store = state.0.editor_source.write().await;
-            store.flights.insert(
-                fp.clone(),
-                SharedFlight {
-                    result: rx.clone(),
-                    generation: 42,
-                    binders: binders.clone(),
-                },
-            );
-            store
-                .ensure_prepare(
-                    &state,
-                    "clip-a",
-                    "https://example.test/v",
-                    1.0,
-                    5.0,
-                    "1:5",
-                    &fp,
-                    false,
-                )
-                .await;
-            store
-                .ensure_prepare(
-                    &state,
-                    "clip-b",
-                    "https://example.test/v",
-                    1.0,
-                    5.0,
-                    "1:5",
-                    &fp,
-                    false,
-                )
-                .await;
+        for clip in ["a", "b"] {
+            let prep = store
+                .resolve_for_get(&state, clip, url, 10., 20., None)
+                .await
+                .source_prep
+                .unwrap();
+            assert_eq!(prep["status"], "preparing");
         }
-        let _ = tx.send(Some(FlightResult::Err));
-        let key_a = prep_state_key("clip-a", &fp);
-        let key_b = prep_state_key("clip-b", &fp);
-        for _ in 0..50 {
-            let store = state.0.editor_source.read().await;
-            if store.states[&key_a].status == "failed" && store.states[&key_b].status == "failed" {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let store = state.0.editor_source.read().await;
-        assert_eq!(store.states[&key_a].status, "failed");
-        assert_eq!(store.states[&key_b].status, "failed");
-        drop(store);
-
-        {
-            let mut store = state.0.editor_source.write().await;
-            store
-                .ensure_prepare(
-                    &state,
-                    "clip-a",
-                    "https://example.test/v",
-                    1.0,
-                    5.0,
-                    "1:5",
-                    &fp,
-                    true,
-                )
-                .await;
-            assert!(
-                store
-                    .flights
-                    .get(&fp)
-                    .is_some_and(|flight| flight.generation != 42),
-                "retry must start a new generation"
-            );
-        }
-        let _root = root;
+        let prep = store
+            .resolve_for_get(&state, "a", url, 300., 310., None)
+            .await
+            .source_prep
+            .unwrap();
+        assert_eq!(prep["error"], CONCURRENCY_FAIL);
+        assert!(!token.is_cancelled());
+        let prep = store
+            .resolve_for_get(&state, "b", url, 300., 310., None)
+            .await
+            .source_prep
+            .unwrap();
+        assert_eq!(prep["status"], "preparing");
+        assert!(token.is_cancelled());
+        assert!(store.states.is_empty());
+        store.finish_flight(&fp, None);
+        drop(permit);
+        let prep = store
+            .resolve_for_get(&state, "a", url, 300., 310., None)
+            .await
+            .source_prep
+            .unwrap();
+        assert_eq!(prep["status"], "preparing");
+        assert_eq!(state.0.editor_source_slots.available_permits(), 3);
     }
 }

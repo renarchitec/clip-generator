@@ -361,6 +361,11 @@ export class SplitScreenSegmentDto implements SplitScreenSegment {
   sourceStartSec?: number;
 
   @IsOptional()
+  @IsNumber()
+  @Min(0)
+  sourceEndSec?: number;
+
+  @IsOptional()
   @IsString()
   reason?: string;
 }

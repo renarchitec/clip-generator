@@ -523,6 +523,7 @@ struct BrollSpan<'a> {
     clip_id: &'a str,
     end: f64,
     source_start: f64,
+    source_end: Option<f64>,
     hold: bool,
 }
 
@@ -538,6 +539,7 @@ fn shifted_broll_spans(
             clip_id: &first.clip_id,
             end: offset.min(duration),
             source_start: first.source_start_sec.unwrap_or(0.),
+            source_end: first.source_end_sec,
             hold: true,
         });
     }
@@ -551,17 +553,22 @@ fn shifted_broll_spans(
             clip_id: &segment.clip_id,
             end,
             source_start: segment.source_start_sec.unwrap_or(0.) + (-start).max(0.),
+            source_end: segment.source_end_sec,
             hold: false,
         });
     }
-    if offset < 0. {
-        let last = segments.last().unwrap();
+    let last = segments.last().unwrap();
+    if last.at_end + offset < duration - 1e-3 {
         let source_start = last.source_start_sec.unwrap_or(0.);
-        let source_end = source_start + last.at_end - last.at_start;
+        let natural_end = source_start + last.at_end - last.at_start;
+        let source_end = last
+            .source_end_sec
+            .map_or(natural_end, |end| end.min(natural_end));
         spans.push(BrollSpan {
             clip_id: &last.clip_id,
             end: duration,
             source_start: (source_end - 1. / 30.).max(source_start),
+            source_end: last.source_end_sec,
             hold: true,
         });
     }
@@ -590,7 +597,7 @@ pub async fn render_broll_track(
     let piece_dir = tempfile::tempdir_in(out_path.parent().context("no B-roll output directory")?)?;
     let mut list = String::from("ffconcat version 1.0\n");
     let mut prev_frame = 0;
-    let total_frames = (clip_dur * 30.).ceil() as u64;
+    let total_frames = (clip_dur * 30. - 1e-6).ceil() as u64;
     let spans = shifted_broll_spans(segments, clip_dur, sync_offset_sec);
     for (i, span) in spans.iter().enumerate() {
         let end_frame = if i + 1 == spans.len() {
@@ -623,27 +630,44 @@ pub async fn render_broll_track(
                 graph.push_str(&tools::audio_filter("1:a:0", "a", duration, ""));
             }
         } else {
-            let seek_start = secondary_seek(span.source_start, clip);
-            if sync_offset_sec == 0. && seek_start == 0. && duration > clip.duration_sec + 1e-6 {
+            let hold = span.hold || span.source_end.is_some_and(|end| span.source_start >= end);
+            let last_frame = span
+                .source_end
+                .map_or(clip.duration_sec, |end| end - 1. / 30.);
+            let seek_start = secondary_seek(span.source_start.min(last_frame.max(0.)), clip);
+            let cap = span
+                .source_end
+                .map(|end| (end - span.source_start).max(1. / 30.))
+                .filter(|&cap| cap < duration - 1e-3);
+            if sync_offset_sec == 0.
+                && seek_start == 0.
+                && span.source_end.is_none()
+                && segments.len() == 1
+                && duration > clip.duration_sec + 1e-6
+            {
                 cmd.args(["-stream_loop", "-1"]);
             }
             cmd.args(["-ss", &format!("{seek_start:.6}"), "-i"])
                 .arg(&clip.path);
             graph.push_str(";[fit]");
-            if span.hold {
+            if hold {
                 graph.push_str("trim=end_frame=1,");
+            } else if let Some(cap) = cap {
+                graph.push_str(&format!("trim=duration={cap:.6},"));
             }
             graph.push_str(&format!("tpad=stop_mode=clone:stop_duration={duration:.6},trim=end_frame={frames},setpts=PTS-STARTPTS[v]"));
             if need_audio {
                 graph.push(';');
-                if !span.hold
+                if !hold
                     && span.source_start < clip.duration_sec
                     && tools::probe_media_cancel(&tools.ffprobe, &clip.path, cancel)
                         .await?
                         .has_audio
                 {
-                    graph.push_str(&tools::audio_filter(
-                        "0:a:0", "a", duration, "asetpts=PTS-STARTPTS,",
+                    let trim = cap.map_or_else(String::new, |cap| format!("atrim=0:{cap:.6},"));
+                    graph.push_str(&format!(
+                        "[0:a:0]aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,{trim}apad=whole_dur={duration:.6},atrim=end_sample={}[a]",
+                        frames * 1470
                     ));
                 } else {
                     tools::silence(&mut cmd, duration);
@@ -1013,6 +1037,7 @@ mod tests {
             at_end: 3.,
             clip_id: "colors".into(),
             source_start_sec: None,
+            source_end_sec: None,
             reason: None,
         }];
         let repeated = [
