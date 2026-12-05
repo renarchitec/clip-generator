@@ -154,7 +154,9 @@ pub(crate) async fn run(
         apply_system_ca_bundle(cmd, env::var_os, SYSTEM_CA_BUNDLES);
     }
     cmd.kill_on_drop(true);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let child = cmd.spawn().with_context(|| format!("could not run {name}"))?;
     let pid = child.id();
     let wait = child.wait_with_output();
