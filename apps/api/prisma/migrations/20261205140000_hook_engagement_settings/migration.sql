@@ -20,4 +20,6 @@ ADD COLUMN "clipGoal" TEXT,
 ADD COLUMN "workspaceContext" JSONB,
 ADD COLUMN "youtubeCategoryId" TEXT;
 
+ALTER TABLE "clips" ADD COLUMN "engagement" JSONB;
+
 COMMIT;

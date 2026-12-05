@@ -12,13 +12,13 @@ import type {
   PreviewStatus,
   UserRole,
 } from '@clipper/shared';
-import { DEFAULT_ASPECT, DEFAULT_TRANSCRIPT_SOURCE } from '@clipper/shared';
+import { DEFAULT_ASPECT, DEFAULT_HOOK_DISPLAY_MODE, DEFAULT_HOOK_OVERLAY_DURATION, DEFAULT_TRANSCRIPT_SOURCE } from '@clipper/shared';
 import { DemoService } from '../demo/demo.service';
 import { PREVIEW_QUEUE_NAME } from '../queue/queue.constants';
 import { normalizeDescription } from '../jobs/validation';
 import { MediaResolverService } from '../media/media-resolver.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { selectionContext, selectionPayload } from '../workspaces/engagement-settings';
+import { readEngagementSettings, selectionContext, selectionPayload } from '../workspaces/engagement-settings';
 import { CreatePreviewDto } from './dto/create-preview.dto';
 
 /** Hasil preview tidak disimpan di DB: job BullMQ dibuang otomatis setelah 1 jam. */
@@ -41,10 +41,17 @@ export class PreviewsService {
 
   async create(dto: CreatePreviewDto, userId: string, role?: UserRole) {
     const workspace = dto.workspaceId ? await this.prisma.workspace.findUnique({
-      where: { id: dto.workspaceId, userId }, select: { preset: true },
+      where: { id: dto.workspaceId, userId },
     }) : null;
     if (dto.workspaceId && !workspace) throw new NotFoundException(`Workspace ${dto.workspaceId} tidak ditemukan.`);
     const workspaceContext = selectionContext(dto, workspace?.preset);
+    const defaults = readEngagementSettings(workspace ?? {});
+    const engagement = readEngagementSettings({
+      hookDisplayMode: dto.hookDisplayMode ?? defaults.hookDisplayMode ?? DEFAULT_HOOK_DISPLAY_MODE,
+      hookOverlayDuration: dto.hookOverlayDuration ?? defaults.hookOverlayDuration ?? DEFAULT_HOOK_OVERLAY_DURATION,
+      microPrompt: dto.microPrompt === undefined ? defaults.microPrompt : dto.microPrompt,
+      youtubeCategoryId: dto.youtubeCategoryId === undefined ? defaults.youtubeCategoryId : dto.youtubeCategoryId,
+    });
     const transcriptSource = dto.transcriptSource ?? DEFAULT_TRANSCRIPT_SOURCE;
     const allowed = this.demo
       ? await this.demo.assertPreviewAllowed(userId, role, {
@@ -66,6 +73,7 @@ export class PreviewsService {
       splitScreen,
       transcriptSource,
       ...selectionPayload(workspaceContext, dto.clipGoal),
+      ...engagement,
       userId,
       description: normalizeDescription(dto.description),
       clipCount: dto.clipCount,

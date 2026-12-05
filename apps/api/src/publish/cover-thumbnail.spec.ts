@@ -17,6 +17,7 @@ import * as mediaHelpers from '../media/media-helpers.ts';
 import * as outroHelpers from '../outros/outro-helpers.ts';
 import * as clipSocial from '../queue/clip-social.ts';
 import * as queueConstants from '../queue/queue.constants.ts';
+import * as engagementSettings from '../workspaces/engagement-settings.ts';
 import * as workspaceFilter from '../workspaces/workspace-filter.ts';
 import * as instagramHelpers from './instagram-helpers.ts';
 import * as helpers from './publish-helpers.ts';
@@ -69,6 +70,7 @@ const { ClipsService } = load<typeof import('../clips/clips.service')>('../clips
   '../outros/outro-helpers': outroHelpers,
   '../queue/clip-social': clipSocial,
   '../workspaces/workspace-filter': workspaceFilter,
+  '../workspaces/engagement-settings': engagementSettings,
 });
 const { PublishProcessor } = load<typeof import('./publish.processor')>('publish.processor', {
   './publish-helpers': helpers,

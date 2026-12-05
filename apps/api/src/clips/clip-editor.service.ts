@@ -30,7 +30,7 @@ import { platformCaptionsJson, sanitizeClipSocialMetadata, sanitizeClipTranscrip
 import { QUEUE_EVENTS, QUEUE_NAME, abandonedEditorRenderKey, cancelKey, isClipEditorRenderId } from '../queue/queue.constants';
 import { normalizeStoredWatermarks, serializeWatermarkValue, type WatermarkJobPayload } from '../watermarks/watermark-helpers';
 import { WatermarksService } from '../watermarks/watermarks.service';
-import { readEngagementSettings, selectionPayload } from '../workspaces/engagement-settings';
+import { readClipEngagement, readEngagementSettings, selectionPayload } from '../workspaces/engagement-settings';
 import { parseClipEditorRequest } from './clip-editor-settings';
 import { ClipEditorSourceService } from './clip-editor-source.service';
 import { hookThumbnailFilePath, resolveClipPath } from './clip-path';
@@ -540,6 +540,7 @@ export class ClipEditorService {
       platformCaptions: platformCaptionsJson(sanitizePlatformCaptions(rendered.platformCaptions)) ?? Prisma.DbNull,
       transcript: sanitizeClipTranscript(rendered.transcript),
       viralScore: clip.viralScore, hookText: persisted.settings.hookText,
+      engagement: clip.engagement ?? Prisma.DbNull,
       editorSettings: persisted as unknown as Prisma.InputJsonValue,
     };
     // All writes compare-and-set the source clip revision + job run observed before rendering.
@@ -589,7 +590,8 @@ function snapshot(clip: EditorClip): EditorSnapshot {
     };
   }
   const job = clip.job;
-  const { hookDisplayMode, hookOverlayDuration, microPrompt } = readEngagementSettings(job);
+  const { hookDisplayMode, hookOverlayDuration, microPrompt: jobPrompt } = readEngagementSettings(job);
+  const microPrompt = readClipEngagement(clip.engagement).microPrompt ?? jobPrompt;
   const primarySource = publicSource(job.primarySource as unknown as PrimaryMediaSource | null);
   const ranges = Array.isArray(job.ranges) ? job.ranges as unknown as ManualRange[] : [];
   const originalRange = ranges.find((range) => Math.abs(range.start - clip.startSec) < 0.01 &&

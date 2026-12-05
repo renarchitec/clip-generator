@@ -4,8 +4,10 @@ import type { StoredOutro } from '../outros/outro-helpers';
 import { Observable, Subject } from 'rxjs';
 import type {
   CaptionStyle,
+  ClipCandidateEngagement,
   ClipGoal,
   ClipPublicationSummary,
+  HookPresentationSettings,
   PlatformCaptions,
   SourceWatermarkConfig,
   TranscriptSource,
@@ -60,7 +62,7 @@ export interface JobSnapshot extends WorkspaceEngagementSettings {
   clips: ClipSnapshot[];
 }
 
-export interface ClipSnapshot {
+export interface ClipSnapshot extends ClipCandidateEngagement, HookPresentationSettings {
   id: string;
   workspaceId: string | null;
   title: string;

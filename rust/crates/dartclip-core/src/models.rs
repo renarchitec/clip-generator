@@ -202,14 +202,14 @@ pub enum MicroPromptPreset {
 impl MicroPromptPreset {
     fn default_text(self, english: bool) -> &'static str {
         match (self, english) {
-            (Self::Debate, false) => "Setuju atau nggak?",
-            (Self::Debate, true) => "Agree or disagree?",
-            (Self::Rating, false) => "Kasih nilai 1–10",
-            (Self::Rating, true) => "Rate it 1–10",
-            (Self::Sides, false) => "Kamu di pihak mana?",
-            (Self::Sides, true) => "Whose side are you on?",
-            (Self::Follow, false) => "Follow {{handle}} buat lanjutannya",
-            (Self::Follow, true) => "Follow {{handle}} for the next one",
+            (Self::Debate, false) => "Skill atau Luck? Komen ↓",
+            (Self::Debate, true) => "Skill or luck? Comment ↓",
+            (Self::Rating, false) => "Rate momen ini 1–10 ↓",
+            (Self::Rating, true) => "Rate this play 1–10 ↓",
+            (Self::Sides, false) => "Setuju atau nggak? ↓",
+            (Self::Sides, true) => "Agree or disagree? ↓",
+            (Self::Follow, false) => "Klip {{niche}} harian → Follow {{handle}}",
+            (Self::Follow, true) => "Daily {{niche}} clips → Follow {{handle}}",
         }
     }
 }
@@ -220,6 +220,7 @@ pub struct MicroPromptBadge {
     pub preset_id: MicroPromptPreset,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(default)]
     pub enabled: bool,
 }
 
@@ -228,9 +229,16 @@ impl MicroPromptBadge {
         Some(Self {
             preset_id: serde_json::from_value(first(value, &["presetId", "preset_id"]).clone())
                 .ok()?,
-            text: single_line(&value["text"], 80),
-            enabled: value["enabled"].as_bool()?,
+            text: single_line(&value["text"], 160),
+            enabled: value["enabled"].as_bool().unwrap_or(false),
         })
+    }
+
+    pub fn from_payload(value: &Value) -> Option<Self> {
+        Self::from_value(first(
+            value,
+            &["microPrompt", "microPromptBadge", "micro_prompt_badge"],
+        ))
     }
 
     pub fn resolve_text(
@@ -241,25 +249,22 @@ impl MicroPromptBadge {
         let english = language == "en";
         let niche = context.and_then(|context| context.niche.as_deref());
         let handle = context.and_then(|context| context.channel_handle.as_deref());
-        let default = match (self.preset_id, english, handle) {
-            (MicroPromptPreset::Follow, true, None) => "Follow for the next one",
-            (MicroPromptPreset::Follow, false, None) => "Follow buat lanjutannya",
-            _ => self.preset_id.default_text(english),
-        };
         let template = self
             .text
             .as_deref()
-            .filter(|text| {
-                (niche.is_some() || !text.contains("{{niche}}"))
-                    && (handle.is_some() || !text.contains("{{handle}}"))
-            })
-            .unwrap_or(default);
-        cut(
-            &template
-                .replace("{{niche}}", niche.unwrap_or_default())
-                .replace("{{handle}}", handle.unwrap_or_default()),
-            80,
-        )
+            .unwrap_or_else(|| self.preset_id.default_text(english));
+        let resolved = template
+            .replace(
+                " {{niche}}",
+                &niche.map(|value| format!(" {value}")).unwrap_or_default(),
+            )
+            .replace(
+                " {{handle}}",
+                &handle.map(|value| format!(" {value}")).unwrap_or_default(),
+            )
+            .replace("{{niche}}", niche.unwrap_or_default())
+            .replace("{{handle}}", handle.unwrap_or_default());
+        cut(resolved.trim(), 160)
     }
 }
 
@@ -787,6 +792,12 @@ pub(crate) fn single_line(value: &Value, limit: usize) -> Option<String> {
     (!value.is_empty()).then(|| value.trim_end().to_owned())
 }
 
+fn youtube_category(value: &Value) -> Option<String> {
+    let category = value.as_str()?.trim();
+    (!category.is_empty() && category.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| category.to_owned())
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceCaptionContext {
@@ -800,7 +811,7 @@ pub struct WorkspaceCaptionContext {
     pub default_clip_goal: Option<ClipGoal>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caption_credit_template: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "microPrompt", skip_serializing_if = "Option::is_none")]
     pub micro_prompt_badge: Option<MicroPromptBadge>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub youtube_category_id: Option<String>,
@@ -814,8 +825,8 @@ impl WorkspaceCaptionContext {
             brand_voice: single_line(&value["brandVoice"], 300),
             default_clip_goal: ClipGoal::from_value(&value["defaultClipGoal"]),
             caption_credit_template: single_line(&value["captionCreditTemplate"], 200),
-            micro_prompt_badge: MicroPromptBadge::from_value(&value["microPromptBadge"]),
-            youtube_category_id: single_line(&value["youtubeCategoryId"], 32),
+            micro_prompt_badge: MicroPromptBadge::from_payload(value),
+            youtube_category_id: youtube_category(&value["youtubeCategoryId"]),
         };
         (context != Self::default()).then_some(context)
     }
@@ -834,10 +845,18 @@ pub struct CaptionOptions {
 
 impl CaptionOptions {
     pub fn from_value(value: &Value) -> Self {
+        let mut workspace_context =
+            WorkspaceCaptionContext::from_value(&value["workspaceContext"]).unwrap_or_default();
+        workspace_context.niche = single_line(&value["niche"], 100).or(workspace_context.niche);
+        workspace_context.brand_voice =
+            single_line(&value["brandVoice"], 300).or(workspace_context.brand_voice);
+        workspace_context.channel_handle =
+            single_line(&value["channelHandle"], 100).or(workspace_context.channel_handle);
         Self {
             clip_goal: ClipGoal::from_value(&value["clipGoal"]),
             share_save_action: ShareSaveAction::from_value(&value["shareSaveAction"]),
-            workspace_context: WorkspaceCaptionContext::from_value(&value["workspaceContext"]),
+            workspace_context: (workspace_context != WorkspaceCaptionContext::default())
+                .then_some(workspace_context),
         }
     }
 
@@ -1491,7 +1510,7 @@ pub struct ManualRange {
     pub selection_reason: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hook_variants: Vec<HookVariant>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "microPrompt", skip_serializing_if = "Option::is_none")]
     pub micro_prompt_badge: Option<MicroPromptBadge>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub split_timeline: Option<Vec<SplitScreenSegment>>,
@@ -1518,10 +1537,7 @@ impl ManualRange {
                 v,
                 &["hookVariants", "hook_variants"],
             )),
-            micro_prompt_badge: MicroPromptBadge::from_value(first(
-                v,
-                &["microPromptBadge", "micro_prompt_badge"],
-            )),
+            micro_prompt_badge: MicroPromptBadge::from_payload(v),
             split_timeline: serde_json::from_value(
                 first(v, &["splitTimeline", "split_timeline"]).clone(),
             )
@@ -1679,7 +1695,7 @@ pub struct JobData {
     pub hook_display_mode: Option<HookDisplayMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hook_overlay_duration: Option<HookOverlayDuration>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "microPrompt", skip_serializing_if = "Option::is_none")]
     pub micro_prompt_badge: Option<MicroPromptBadge>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub youtube_category_id: Option<String>,
@@ -1896,14 +1912,11 @@ impl JobData {
                 "hookOverlayDuration",
                 "hook_overlay_duration",
             ])),
-            micro_prompt_badge: MicroPromptBadge::from_value(get(&[
-                "microPromptBadge",
-                "micro_prompt_badge",
+            micro_prompt_badge: MicroPromptBadge::from_payload(&v),
+            youtube_category_id: youtube_category(get(&[
+                "youtubeCategoryId",
+                "youtube_category_id",
             ])),
-            youtube_category_id: single_line(
-                get(&["youtubeCategoryId", "youtube_category_id"]),
-                32,
-            ),
             hook_text_override,
             facecam_layout,
             normalize_audio: boolean(get(&["normalizeAudio", "normalize_audio"]), true),
@@ -2049,7 +2062,11 @@ pub struct ClipResult {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub hook_variants: Vec<HookVariant>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "microPrompt",
+        alias = "microPromptBadge",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub micro_prompt_badge: Option<MicroPromptBadge>,
     #[serde(alias = "platform_captions", skip_serializing_if = "Option::is_none")]
     pub platform_captions: Option<PlatformCaptions>,
@@ -2169,7 +2186,7 @@ pub struct PreviewRequest {
     pub hook_display_mode: Option<HookDisplayMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hook_overlay_duration: Option<HookOverlayDuration>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "microPrompt", skip_serializing_if = "Option::is_none")]
     pub micro_prompt_badge: Option<MicroPromptBadge>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub youtube_category_id: Option<String>,
@@ -2196,11 +2213,8 @@ tolerant!(PreviewRequest, |v: &Value| Some(Self {
         v,
         &["hookOverlayDuration", "hook_overlay_duration"]
     )),
-    micro_prompt_badge: MicroPromptBadge::from_value(first(
-        v,
-        &["microPromptBadge", "micro_prompt_badge"]
-    )),
-    youtube_category_id: single_line(first(v, &["youtubeCategoryId", "youtube_category_id"]), 32),
+    micro_prompt_badge: MicroPromptBadge::from_payload(v),
+    youtube_category_id: youtube_category(first(v, &["youtubeCategoryId", "youtube_category_id"])),
 }));
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2582,8 +2596,9 @@ mod transcript_source_tests {
             badge.resolve_text("en", Some(&context)),
             "futsal tips from @taktik"
         );
-        assert_eq!(badge.resolve_text("en", None), "Follow for the next one");
-        assert_eq!(badge.resolve_text("id", None), "Follow buat lanjutannya");
+        assert_eq!(badge.resolve_text("en", None), "tips from");
+        assert_eq!(badge.resolve_text("id", None), "tips from");
+        assert_eq!(json!(context)["microPrompt"]["presetId"], "follow");
         assert_eq!(json!(context)["youtubeCategoryId"], "17");
     }
 

@@ -23,6 +23,7 @@ import { findHookThumbnail, hookThumbnailFilePath, resolveClipPath } from './cli
 import { CLIP_PUBLICATION_SELECT } from './clip-publications';
 import type { BulkDeleteClipsDto, BulkMoveClipsWorkspaceDto } from './dto/bulk-clips.dto';
 import { workspaceFilter } from '../workspaces/workspace-filter';
+import { readClipEngagement, readEngagementSettings } from '../workspaces/engagement-settings';
 
 const MIME_BY_EXT: Record<string, string> = {
   '.mp4': 'video/mp4',
@@ -49,21 +50,24 @@ const CLIP_LIST_SELECT = {
   platformCaptions: true,
   viralScore: true,
   hookText: true,
+  engagement: true,
   editorSettings: true,
   createdAt: true,
-  job: { select: { id: true, workspaceId: true, url: true, aspectRatio: true, hookBanner: true, hookMotionEntrance: true, hookMotionExit: true } },
+  job: { select: { id: true, workspaceId: true, url: true, aspectRatio: true, hookBanner: true, hookMotionEntrance: true, hookMotionExit: true, hookDisplayMode: true, hookOverlayDuration: true, microPrompt: true } },
   publications: CLIP_PUBLICATION_SELECT,
 } as const;
 const NEWEST_CLIP_ORDER: Prisma.ClipOrderByWithRelationInput[] = [{ createdAt: 'desc' }, { id: 'desc' }];
 
 type ClipListRow = Prisma.ClipGetPayload<{ select: typeof CLIP_LIST_SELECT }>;
 
-function serializeClipListItem({ publications, editorSettings, ...clip }: ClipListRow) {
-  const { hookBanner, hookMotionEntrance, hookMotionExit, ...job } = clip.job;
-  const settings = (editorSettings as { settings?: { aspectRatio?: string; hookBanner?: boolean; hookMotion?: unknown } } | null)?.settings;
+function serializeClipListItem({ publications, editorSettings, engagement, ...clip }: ClipListRow) {
+  const { id, url, workspaceId, aspectRatio, hookBanner, hookMotionEntrance, hookMotionExit } = clip.job;
+  const settings = (editorSettings as { settings?: { aspectRatio?: string; hookBanner?: boolean; hookMotion?: unknown } & Parameters<typeof readEngagementSettings>[0] } | null)?.settings;
   return {
     ...clip,
-    job: { ...job, aspectRatio: settings?.aspectRatio ?? job.aspectRatio },
+    ...readEngagementSettings(settings ?? clip.job),
+    ...readClipEngagement(engagement),
+    job: { id, url, workspaceId, aspectRatio: settings?.aspectRatio ?? aspectRatio },
     hookBanner: settings?.hookBanner ?? hookBanner,
     hookMotion: normalizeHookMotion(settings?.hookMotion ?? { entrance: hookMotionEntrance, exit: hookMotionExit }),
     platformCaptions: sanitizePlatformCaptions(clip.platformCaptions),

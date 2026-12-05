@@ -4,7 +4,7 @@ import { IsOptional, IsString, Matches, registerDecorator } from 'class-validato
 import type { z } from 'zod';
 import { hookDisplayModeSchema, hookOverlayDurationSchema, microPromptSchema } from '../engagement-settings';
 
-function IsSetting(schema: z.ZodTypeAny) {
+export function IsSetting(schema: z.ZodTypeAny) {
   return (object: object, propertyName: string) => registerDecorator({
     name: 'isEngagementSetting',
     target: object.constructor,

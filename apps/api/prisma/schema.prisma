@@ -285,6 +285,7 @@ model Clip {
   transcript   String?
   viralScore   Int?
   hookText     String?
+  engagement   Json?
   /// Clip-specific render settings and original source reference; null inherits the parent job.
   editorSettings Json?
   editorRevision Int   @default(0)

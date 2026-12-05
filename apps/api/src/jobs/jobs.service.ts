@@ -64,7 +64,7 @@ import { UpdateJobDto } from './dto/update-job.dto';
 import { fetchSourceChannelInfo, parseSourceInfoFromUrl, resolveSourceWatermarkForJob } from './source-info';
 import { normalizeDescription } from './validation';
 import { workspaceFilter } from '../workspaces/workspace-filter';
-import { readEngagementSettings, readJobEngagement, selectionContext, selectionPayload } from '../workspaces/engagement-settings';
+import { readClipEngagement, readEngagementSettings, readJobEngagement, selectionContext, selectionPayload } from '../workspaces/engagement-settings';
 import { WatermarksService } from '../watermarks/watermarks.service';
 import { OutrosService } from '../outros/outros.service';
 import type { OutroJobPayload, StoredOutro } from '../outros/outro-helpers';
@@ -952,8 +952,9 @@ function withPublicationSummaries(job: JobWithClipPublications) {
   return {
     ...job,
     pendingClipsCount: computePendingClipsCount(job),
-    clips: job.clips.map(({ publications, editorSettings: _editorSettings, editorRevision: _editorRevision, ...clip }) => ({
+    clips: job.clips.map(({ publications, editorSettings: _editorSettings, editorRevision: _editorRevision, engagement, ...clip }) => ({
       ...clip,
+      ...readClipEngagement(engagement),
       publications: latestPerAccount(publications),
     })),
   };
@@ -1013,6 +1014,7 @@ function toSnapshot(job: JobWithClips | JobWithClipSummaries): JobSnapshot {
       platformCaptions: sanitizePlatformCaptions(clip.platformCaptions),
       viralScore: clip.viralScore,
       hookText: clip.hookText,
+      ...readClipEngagement('engagement' in clip ? clip.engagement : clip),
       downloadedAt: clip.downloadedAt,
       deletedAt: clip.deletedAt,
       publications: 'publications' in clip ? clip.publications : [],
@@ -1052,13 +1054,14 @@ function normalizeRanges(dto: CreateJobDto): ManualRange[] {
   }
 
   return ranges.map((range) => {
-    const normalized: ManualRange = { start: range.start, end: range.end };
+    const normalized: ManualRange = { start: range.start, end: range.end, ...readClipEngagement(range) };
     const title = sanitizeMomentText(range.title, 70);
     const reason = sanitizeMomentText(range.reason, 200);
     const hookText = sanitizeMomentText(range.hookText, 80);
     if (title) normalized.title = title;
     if (reason) normalized.reason = reason;
     if (hookText) normalized.hookText = hookText;
+    if (typeof range.viralScore === 'number') normalized.viralScore = range.viralScore;
     if (range.splitTimeline) {
       if (range.splitTimeline.some((segment) => segment.atEnd <= segment.atStart)) {
         throw new BadRequestException('atEnd pada timeline split screen harus lebih besar dari atStart.');

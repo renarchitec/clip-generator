@@ -878,6 +878,11 @@ export function ReviewPanel({
       end: candidate.end,
       title: candidate.title,
       reason: candidate.reason,
+      viralScore: candidate.viralScore ?? undefined,
+      scores: candidate.scores,
+      primaryGoalFit: candidate.primaryGoalFit,
+      selectionReason: candidate.selectionReason,
+      hookVariants: candidate.hookVariants,
       ...(hookText ? { hookText } : {}),
     }
   }

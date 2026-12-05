@@ -270,7 +270,7 @@ export function WorkspaceFormDialog({
         name: trimmedName,
         color,
         icon,
-        ...(presetTouched || captionForm.state.isDirty ? { preset, ...engagement } : {}),
+        ...(presetTouched || captionForm.state.isDirty ? { preset, ...engagement, youtubeCategoryId: engagement.youtubeCategoryId ?? null } : {}),
       }
       updateMutation.mutate({ id: workspace.id, payload })
     } else {

@@ -1,10 +1,11 @@
-import { HOOK_MOTION_PRESETS, HOOK_TEMPLATES, type HookMotionPreset, type HookTemplate } from '@clipper/shared';
+import { CLIP_GOALS, HOOK_MOTION_PRESETS, HOOK_TEMPLATES, type ClipCandidateScores, type ClipGoal, type HookMotionPreset, type HookTemplate, type HookVariant, type MicroPromptConfig } from '@clipper/shared';
 import { SplitScreenSegmentDto, ThreePanelImagesDto } from '../../media/media.dto';
 import { registerDecorator, ValidationArguments, ValidationOptions } from 'class-validator';
 import { Type } from 'class-transformer';
-import { ApiExtraModels, ApiPropertyOptional, IntersectionType } from '@nestjs/swagger';
+import { ApiExtraModels, ApiPropertyOptional } from '@nestjs/swagger';
 import { ClipSelectionDto } from './clip-selection.dto';
-import { WorkspaceEngagementSettingsDto } from '../../workspaces/dto/engagement-settings.dto';
+import { IsSetting } from '../../workspaces/dto/engagement-settings.dto';
+import { clipScoresSchema, hookVariantsSchema, microPromptSchema } from '../../workspaces/engagement-settings';
 import {
   IsArray,
   IsBoolean,
@@ -85,6 +86,33 @@ export class ManualRangeDto {
   @IsString()
   @MaxLength(80)
   hookText?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(100)
+  viralScore?: number;
+
+  @IsOptional()
+  @IsSetting(clipScoresSchema)
+  scores?: ClipCandidateScores;
+
+  @IsOptional()
+  @IsIn(CLIP_GOALS)
+  primaryGoalFit?: ClipGoal;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  selectionReason?: string;
+
+  @IsOptional()
+  @IsSetting(hookVariantsSchema)
+  hookVariants?: HookVariant[];
+
+  @IsOptional()
+  @IsSetting(microPromptSchema)
+  microPrompt?: MicroPromptConfig;
 
   @IsOptional()
   @IsArray()
@@ -181,7 +209,7 @@ export class HookMotionDto {
 }
 
 @ApiExtraModels(WatermarkSettingsDto, WatermarkChromaKeyDto, SourceWatermarkDto, HookMotionDto)
-export class CreateJobDto extends IntersectionType(ClipSelectionDto, WorkspaceEngagementSettingsDto) {
+export class CreateJobDto extends ClipSelectionDto {
   @IsIn(['auto', 'manual'])
   mode: JobMode;
 

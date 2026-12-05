@@ -217,7 +217,7 @@ const KEYS: &[&str] = &[
     "hookMotion",
     "hookDisplayMode",
     "hookOverlayDuration",
-    "microPromptBadge",
+    "microPrompt",
     "youtubeCategoryId",
     "clipGoal",
     "shareSaveAction",
@@ -285,8 +285,8 @@ fn load(db: &Connection, id: &str) -> ApiResult<Context> {
     for &key in KEYS {
         settings[key] = job[key].clone()
     }
-    if let Some(badge) = clip.get("microPromptBadge") {
-        settings["microPromptBadge"] = badge.clone();
+    if let Some(badge) = clip.get("microPrompt") {
+        settings["microPrompt"] = badge.clone();
     }
     if settings["hookTemplate"].is_null() {
         settings["hookTemplate"] = json!("editorial")
@@ -639,7 +639,7 @@ async fn save(
                 "hookOverlayDuration" => {
                     val.is_null() || HookOverlayDuration::from_value(val).is_some()
                 }
-                "microPromptBadge" => val.is_null() || MicroPromptBadge::from_value(val).is_some(),
+                "microPrompt" => val.is_null() || MicroPromptBadge::from_value(val).is_some(),
                 "youtubeCategoryId" => {
                     val.is_null() || val.as_str().is_some_and(|id| id.len() <= 32)
                 }

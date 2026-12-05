@@ -90,26 +90,21 @@ async fn create_preview(
     body: Result<Json<Value>, JsonRejection>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let Json(mut raw) = body.map_err(ApiError::bad)?;
-    let workspace = {
+    let (req, workspace_id) = {
         let db = state.db();
         jobs::resolve_sources(&db, &mut raw, true)?;
-        let workspace_id = workspaces::resolve_id(&db, &raw["workspaceId"])?;
-        workspaces::caption_context(&db, workspace_id)?
+        let workspace_id = workspaces::resolve_id(&db, &raw["workspaceId"])?.map(String::from);
+        workspaces::apply_engagement_defaults(&db, &mut raw, workspace_id.as_deref())?;
+        let transcript_source = jobs::validate_preview(&raw)?;
+        let mut req: PreviewRequest = serde_json::from_value(raw).map_err(ApiError::bad)?;
+        req.transcript_source = transcript_source;
+        workspaces::apply_caption_context(&db, &mut req.caption_options, workspace_id.as_deref())?;
+        (req, workspace_id)
     };
-    if raw.get("hookDisplayMode").is_none() && raw.get("hook_display_mode").is_none() {
-        raw["hookDisplayMode"] = json!("live_overlay");
-    }
-    let transcript_source = jobs::validate_preview(&raw)?;
-    let mut req: PreviewRequest = serde_json::from_value(raw).map_err(ApiError::bad)?;
-    req.transcript_source = transcript_source;
-    req.youtube_category_id = req
-        .youtube_category_id
-        .or_else(|| workspace.as_ref()?.youtube_category_id.clone());
-    req.caption_options.workspace_context = workspace;
     let permit = slot(&state.0.preview_slots, "Preview queue is busy")?;
     let id = id();
     let payload = json!(req);
-    let mut initial = json!({"id":id,"url":req.url,"primarySource":req.primary_source,"splitScreen":req.split_screen,"transcriptSource":req.transcript_source,"status":"queued","description":req.description,"error":null,"candidates":null,"cues":null});
+    let mut initial = json!({"id":id,"url":req.url,"primarySource":req.primary_source,"splitScreen":req.split_screen,"workspaceId":workspace_id,"transcriptSource":req.transcript_source,"status":"queued","description":req.description,"error":null,"candidates":null,"cues":null});
     for &key in db::JOB_ENGAGEMENT_FIELDS {
         if let Some(value) = payload.get(key) {
             initial[key] = value.clone();

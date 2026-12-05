@@ -1,4 +1,4 @@
-import { CLIP_GOALS, isClipGoal, resolveMicroPromptText, type ClipGoal } from "@clipper/shared"
+import { CLIP_GOALS, isClipGoal, LEGACY_HOOK_DISPLAY_MODE, resolveMicroPromptText, type ClipGoal, type ClipSelectionInput } from "@clipper/shared"
 import { HookMotionControls, useHookMotion } from "@/components/hook-motion"
 import {
   DEFAULT_HOOK_DISPLAY_MODE,
@@ -19,7 +19,7 @@ import {attachReviewImage, removeReviewClip, upsertReviewClip} from "@/lib/revie
 import {hookTemplates, parseHookTemplate} from "@/lib/hook-template"
 import {parseHookMotion, type HookMotionPair} from "@/lib/hook-motion"
 import {SplitChoice} from "@/components/split-choice"
-import {defaultSplit,resolveThreePanelPcts,resolveTwoPanelPcts,sourceVideo,type PrimaryMediaSource,type SplitScreenSegment,type ThreePanelImages} from '@/lib/split-screen'
+import {defaultSplit,resolveThreePanelPcts,resolveTwoPanelPcts,sourceVideo,type PrimaryMediaSource,type ThreePanelImages} from '@/lib/split-screen'
 import {SplitScreenPanel} from '@/components/split-screen-panel'
 import {MediaSourcePicker,useSplitText} from '@/components/media-source-picker'
 import { FreeCropSource } from "@/components/free-crop-monitor"
@@ -142,7 +142,7 @@ export const Route = createFileRoute("/")({
   component: Dashboard,
 })
 
-type ClipRange = { start: string; end: string; title?: string; reason?: string; hookText?: string; splitTimeline?: SplitScreenSegment[]; panelImages?: ThreePanelImages }
+type ClipRange = Omit<JobRangePayload, "start" | "end"> & { start: string; end: string }
 type RangePayload = JobRangePayload
 
 const REVIEW_MAX_SELECTABLE = 10
@@ -313,11 +313,10 @@ function Dashboard() {
           ? Math.min(maxCustomMinutes, Number(value.customMinutes)) * 60
           : Number(maxSourceChoice)
       if (mode === "auto" && reviewFirst) {
-        createPreview.mutate({ ...sourceSettings, splitScreen: threePanel ? null : (splitScreen.enabled && splitScreen.clips.length ? splitScreen : null), url: value.url.trim(), clipGoal, clipCount: isDemo ? 3 : REVIEW_MAX_SELECTABLE, targetDurationSec: value.duration, maxSourceSec: resolvedMaxSource, transcriptSource, ...(description.trim() ? { description: description.trim() } : {}) })
+        createPreview.mutate({ ...sourceSettings, ...selectionInput(), splitScreen: threePanel ? null : (splitScreen.enabled && splitScreen.clips.length ? splitScreen : null), url: value.url.trim(), clipCount: isDemo ? 3 : REVIEW_MAX_SELECTABLE, targetDurationSec: value.duration, maxSourceSec: resolvedMaxSource, transcriptSource, ...(description.trim() ? { description: description.trim() } : {}) })
         return
       }
-      const submitWorkspaceId = resolveSubmitWorkspaceId()
-      const body: JobInput = { ...sourceSettings, ...(submitWorkspaceId !== undefined ? { workspaceId: submitWorkspaceId } : {}), clipGoal, hookDisplayMode, hookOverlayDuration, ...(microPrompt ? { microPrompt } : {}), url: value.url.trim(), mode, reframe, freeCrop: reframe === "free_crop" ? value.freeCrop ?? DEFAULT_FREE_CROP : null, captions, hookBanner, hookMotion: hookMotionRef.current, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, sourceWatermark: sourceWatermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { ranges: value.ranges.map(({ start, end, title, reason, hookText, splitTimeline, panelImages }) => ({ start: Number(start), end: Number(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText?.trim() ? { hookText: hookText.trim() } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })) }) }
+      const body: JobInput = { ...sourceSettings, ...selectionInput(), url: value.url.trim(), mode, reframe, freeCrop: reframe === "free_crop" ? value.freeCrop ?? DEFAULT_FREE_CROP : null, captions, hookBanner, hookMotion: hookMotionRef.current, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, sourceWatermark: sourceWatermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { ranges: value.ranges.map(({ start, end, title, reason, hookText, splitTimeline, panelImages, ...engagement }) => ({ ...engagement, start: Number(start), end: Number(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText?.trim() ? { hookText: hookText.trim() } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })) }) }
       submitJobPayload(dvrWindow ? { ...body, liveStreamId: dvrWindow.id } : body)
     },
   })
@@ -466,8 +465,8 @@ function Dashboard() {
     setHookTemplate(parseHookTemplate(job.hookTemplate))
     setHookBanner(Boolean(job.hookBanner))
     setHookMotionPair(parseHookMotion(job.hookMotion))
-    if (job.hookDisplayMode) setHookDisplayMode(normalizeHookDisplayMode(job.hookDisplayMode, DEFAULT_HOOK_DISPLAY_MODE))
-    if (job.hookOverlayDuration !== undefined) setHookOverlayDuration(normalizeHookOverlayDuration(job.hookOverlayDuration))
+    setHookDisplayMode(normalizeHookDisplayMode(job.hookDisplayMode, editJobId ? LEGACY_HOOK_DISPLAY_MODE : DEFAULT_HOOK_DISPLAY_MODE))
+    setHookOverlayDuration(normalizeHookOverlayDuration(job.hookOverlayDuration))
     setMicroPrompt(normalizeMicroPrompt(job.microPrompt))
     if (isClipGoal(job.clipGoal)) {
       clipGoalTouchedRef.current = true
@@ -502,7 +501,7 @@ function Dashboard() {
     setSourceWatermark(normalizeSourceWatermark(job.sourceWatermark, { stripResolved: true }))
     outroPrefilled.current = true
     setOutroId(job.outro?.outroId ?? null)
-    if (job.ranges?.length) form.setFieldValue("ranges", job.ranges.map(({ start, end, title, reason, hookText, splitTimeline, panelImages }) => ({ start: String(start), end: String(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText?.trim() ? { hookText: hookText.trim() } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })))
+    if (job.ranges?.length) form.setFieldValue("ranges", job.ranges.map(({ start, end, ...range }) => ({ ...range, start: String(start), end: String(end) })))
   }, [prefillKey, prefillJobId, editJobId, isDemo, source.data, form])
   const outroDefaults = useOutroDefault()
   const outros = useOutroLibrary()
@@ -795,6 +794,16 @@ function Dashboard() {
     }
     return activeWorkspaceUuidOrNull
   }
+  const selectionInput = (): ClipSelectionInput => {
+    const workspaceId = resolveSubmitWorkspaceId()
+    const workspace = workspaceId ? workspacesById.get(workspaceId) : undefined
+    const { niche, brandVoice, channelHandle } = workspace?.captionContext ?? workspace?.preset ?? {}
+    return {
+      workspaceId, clipGoal, niche, brandVoice, channelHandle,
+      hookDisplayMode, hookOverlayDuration, microPrompt,
+      youtubeCategoryId: extractWorkspaceEngagement(workspace).youtubeCategoryId,
+    }
+  }
   const applyPresetSettings = (
     settings: WorkspacePreset,
     opts?: {
@@ -966,10 +975,8 @@ function Dashboard() {
     clipGoalTouchedRef.current = false
     setClipGoal(targetGoal)
     const targetEngagement = extractWorkspaceEngagement(target)
-    if (targetEngagement.hookDisplayMode) setHookDisplayMode(targetEngagement.hookDisplayMode)
-    if (targetEngagement.hookOverlayDuration !== undefined) {
-      setHookOverlayDuration(targetEngagement.hookOverlayDuration)
-    }
+    setHookDisplayMode(targetEngagement.hookDisplayMode ?? DEFAULT_HOOK_DISPLAY_MODE)
+    setHookOverlayDuration(normalizeHookOverlayDuration(targetEngagement.hookOverlayDuration))
     setMicroPrompt(targetEngagement.microPrompt)
     if (!target?.preset) return
     const modified = appliedBaselineRef.current
@@ -1082,7 +1089,7 @@ function Dashboard() {
     .slice(0, 2)
   useEffect(() => { if (hasTerminalJob) { void client.invalidateQueries({ queryKey: ["system", "llm-status"] }); void client.invalidateQueries({ queryKey: ["clips", "recent"] }) } }, [hasTerminalJob, client])
   const createPreview = useMutation({
-    mutationFn: (body: import("@/lib/api").SourceSettings & { url: string; clipGoal?: ClipGoal; description?: string; clipCount?: number; targetDurationSec?: number; maxSourceSec?: number | null; transcriptSource?: TranscriptSource }) => api<{ id: string }>("/previews", { method: "POST", body: JSON.stringify(body) }),
+    mutationFn: (body: import("@/lib/api").PreviewInput) => api<{ id: string }>("/previews", { method: "POST", body: JSON.stringify(body) }),
     onSuccess: ({ id }) => {
       setPreviewExpired(false)
       setReviewJobId(null)
@@ -1162,14 +1169,9 @@ function Dashboard() {
     },
   })
   const buildManualJobInput = (ranges: RangePayload[]): JobInput => {
-    const submitWorkspaceId = resolveSubmitWorkspaceId()
     return {
     ...sourceSettings,
-    ...(submitWorkspaceId !== undefined ? { workspaceId: submitWorkspaceId } : {}),
-    clipGoal,
-    hookDisplayMode,
-    hookOverlayDuration,
-    ...(microPrompt ? { microPrompt } : {}),
+    ...selectionInput(),
     url: formValues.url.trim(),
     mode: "manual",
     ranges,
@@ -1623,9 +1625,9 @@ function Dashboard() {
     if (!validCustomMinutes) { setError(isDemo ? t.demoScanHint : t.customMinutesInvalid); return }
     createPreview.mutate({
       ...sourceSettings,
+      ...selectionInput(),
       splitScreen: threePanel ? null : (splitScreen.enabled && splitScreen.clips.length ? splitScreen : null),
       url: formValues.url.trim(),
-      clipGoal,
       clipCount: isDemo ? 3 : REVIEW_MAX_SELECTABLE,
       targetDurationSec: formValues.duration,
       maxSourceSec: selectedMaxSourceSec(),

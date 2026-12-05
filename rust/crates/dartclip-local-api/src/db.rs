@@ -3,10 +3,11 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 pub(crate) const JOB_ENGAGEMENT_FIELDS: &[&str] = &[
     "clipGoal",
+    "workspaceContext",
     "shareSaveAction",
     "hookDisplayMode",
     "hookOverlayDuration",
-    "microPromptBadge",
+    "microPrompt",
     "youtubeCategoryId",
 ];
 pub(crate) const CLIP_ENGAGEMENT_FIELDS: &[&str] = &[
@@ -14,7 +15,7 @@ pub(crate) const CLIP_ENGAGEMENT_FIELDS: &[&str] = &[
     "primaryGoalFit",
     "selectionReason",
     "hookVariants",
-    "microPromptBadge",
+    "microPrompt",
 ];
 
 pub(crate) fn engagement_json(value: &Value, keys: &[&str]) -> Option<String> {
@@ -184,7 +185,11 @@ pub(crate) fn clip(row: &Row<'_>) -> rusqlite::Result<Value> {
 fn with_engagement(row: &Row<'_>, mut value: Value, keys: &[&str]) -> rusqlite::Result<Value> {
     let engagement = json_field(row, "engagement_json", Value::Null)?;
     for &key in keys {
-        if let Some(field) = engagement.get(key) {
+        if let Some(field) = engagement.get(key).or_else(|| {
+            (key == "microPrompt")
+                .then(|| engagement.get("microPromptBadge"))
+                .flatten()
+        }) {
             value[key] = field.clone();
         }
     }

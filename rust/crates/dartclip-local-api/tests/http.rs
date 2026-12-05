@@ -681,13 +681,16 @@ async fn transcript_source_is_validated_and_preserved() {
     let badge = json!({"presetId":"follow","enabled":false,"text":"More from {{handle}}"});
     let workspace = created(api.post("/workspaces").json(&json!({
         "name": "Series",
-        "preset": {"youtubeCategoryId":"17","microPromptBadge":badge,"channelHandle":"@taktik"}
+        "youtubeCategoryId":"17", "microPrompt":badge, "preset": {"channelHandle":"@taktik"}
     })))
     .await;
-    assert_eq!(workspace["preset"]["microPromptBadge"], badge);
+    assert_eq!(workspace["microPrompt"], badge);
+    assert_eq!(workspace["hookOverlayDuration"], 3.2);
+    assert_eq!(workspace["captionContext"]["channelHandle"], "@taktik");
+    assert!(workspace["preset"].is_null());
     let preview = created(
         api.post("/previews")
-            .json(&json!({"url":SOURCE,"transcriptSource":"auto","workspaceId":workspace["id"],"clipGoal":"follow_series","hookOverlayDuration":"full_clip"})),
+            .json(&json!({"url":SOURCE,"transcriptSource":"auto","workspaceId":workspace["id"],"clipGoal":"follow_series","hookOverlayDuration":"full_clip","niche":"futsal","brandVoice":"dry"})),
     )
     .await;
     let preview_path = format!("/previews/{}", preview["id"].as_str().unwrap());
@@ -697,6 +700,11 @@ async fn transcript_source_is_validated_and_preserved() {
     assert_eq!(preview["hookDisplayMode"], "live_overlay");
     assert_eq!(preview["hookOverlayDuration"], "full_clip");
     assert_eq!(preview["youtubeCategoryId"], "17");
+    assert_eq!(preview["microPrompt"], badge);
+    assert_eq!(
+        preview["workspaceContext"],
+        json!({"niche":"futsal","brandVoice":"dry","channelHandle":"@taktik"})
+    );
 
     let job = created(
         api.post("/jobs")
@@ -710,6 +718,7 @@ async fn transcript_source_is_validated_and_preserved() {
     assert_eq!(job["hookDisplayMode"], "live_overlay");
     assert_eq!(job["hookOverlayDuration"], 2.5);
     assert_eq!(job["youtubeCategoryId"], "17");
+    assert_eq!(job["microPrompt"], badge);
     assert_eq!(
         ok(api.get(&path)).await["transcriptSource"],
         "live_chat_stt"
@@ -730,6 +739,7 @@ async fn transcript_source_is_validated_and_preserved() {
         "clipGoal",
         "hookDisplayMode",
         "hookOverlayDuration",
+        "microPrompt",
         "youtubeCategoryId",
     ] {
         assert_eq!(retry[key], job[key]);
@@ -1112,7 +1122,7 @@ printf 'finished clip bytes' > "$last"
             assert_eq!(established, clip);
             assert_eq!(snapshot["clips"][0]["workspaceId"], workspace["id"]);
             assert_eq!(snapshot["clips"][0]["scores"], scores);
-            assert_eq!(snapshot["clips"][0]["microPromptBadge"], badge);
+            assert_eq!(snapshot["clips"][0]["microPrompt"], badge);
         }
         if snapshot["status"] == "done" {
             assert_eq!(snapshot["clipsCount"], 1);
@@ -1149,7 +1159,7 @@ printf 'finished clip bytes' > "$last"
     )
     .await;
     let mut settings = initial["settings"].clone();
-    assert_eq!(settings["microPromptBadge"], badge);
+    assert_eq!(settings["microPrompt"], badge);
     settings["start"] = json!(1.0);
     settings["hookText"] = json!("Edited hook");
     settings["hookOverlayDuration"] = json!("full_clip");

@@ -3,9 +3,7 @@ use axum::{
     extract::{rejection::JsonRejection, Path as Param, Query},
     response::sse::{Event, KeepAlive, Sse},
 };
-use dartclip_core::models::{
-    AspectRatio, ClipResult, HookDisplayMode, JobMode, MediaSourceKind, TranscriptSource,
-};
+use dartclip_core::models::{AspectRatio, ClipResult, JobMode, MediaSourceKind, TranscriptSource};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::convert::Infallible;
 
@@ -97,6 +95,7 @@ fn validate_params(raw: &Value) -> ApiResult<()> {
 }
 pub(crate) fn validate_preview(raw: &Value) -> ApiResult<TranscriptSource> {
     validate_params(raw)?;
+    workspaces::validate_selection(raw)?;
     transcript_source(&raw["transcriptSource"])
 }
 
@@ -628,9 +627,8 @@ async fn create(
     // Only library IDs are accepted; never use a client-supplied path for rendering.
     let watermark = assets::resolve_watermarks(&db, &raw["watermark"])?;
     let outro = assets::resolve_outro(&db, &raw["outro"])?;
-    if raw.get("hookDisplayMode").is_none() && raw.get("hook_display_mode").is_none() {
-        raw["hookDisplayMode"] = json!(HookDisplayMode::LiveOverlay);
-    }
+    workspaces::apply_engagement_defaults(&db, &mut raw, workspace_id)?;
+    workspaces::validate_selection(&raw)?;
     let job = build_job(raw, &id(), &watermark, &outro)?;
     let value = enqueue(&state, &db, job, &watermark, &outro, workspace_id)?;
     if let Some(brief) = value["description"].as_str() {
@@ -685,14 +683,7 @@ pub(crate) fn apply_workspace(
     job: &mut JobData,
     workspace_id: Option<&str>,
 ) -> ApiResult<()> {
-    let context = workspaces::caption_context(db, workspace_id)?;
-    if job.youtube_category_id.is_none() {
-        job.youtube_category_id = context
-            .as_ref()
-            .and_then(|context| context.youtube_category_id.clone());
-    }
-    job.caption_options.workspace_context = context;
-    Ok(())
+    workspaces::apply_caption_context(db, &mut job.caption_options, workspace_id)
 }
 
 fn enqueue(
@@ -776,6 +767,7 @@ async fn update(
         .transpose()?;
     let watermark = assets::resolve_watermarks(&db, &raw["watermark"])?;
     let outro = assets::resolve_outro(&db, &raw["outro"])?;
+    workspaces::validate_selection(&raw)?;
     let mut job = build_job(raw, &id, &watermark, &outro)?;
     let old_seq = old_seq.max(1);
     let next = old_seq + 1;

@@ -1,22 +1,52 @@
 import {
   HOOK_DISPLAY_MODES,
+  HOOK_OVERLAY_DURATION_PRESETS,
+  CLIP_GOALS,
   MICRO_PROMPT_PRESET_IDS,
   isClipGoal,
   normalizeWorkspaceCaptionContext,
   normalizeYoutubeCategoryId,
   type ClipGoal,
+  type HookOverlayDuration,
   type WorkspaceCaptionContext,
   type WorkspaceEngagementSettings,
 } from '@clipper/shared';
 import { z } from 'zod';
 
 export const hookDisplayModeSchema = z.enum(HOOK_DISPLAY_MODES);
-export const hookOverlayDurationSchema = z.union([z.number().finite().positive(), z.literal('full_clip')]);
+export const hookOverlayDurationSchema = z.custom<HookOverlayDuration>(
+  (value) => value === 'full_clip' || HOOK_OVERLAY_DURATION_PRESETS.some((seconds) => value === seconds),
+);
 export const microPromptSchema = z.object({
   presetId: z.enum(MICRO_PROMPT_PRESET_IDS),
   text: z.string().trim().max(160).refine((text) => !text.includes('\u0000')).optional(),
   enabled: z.boolean().optional(),
 });
+
+const score = z.number().int().min(0).max(100);
+export const clipScoresSchema = z.object({
+  hookStrength: score,
+  debatePotential: score,
+  shareSavePotential: score,
+  followWorthiness: score,
+});
+export const hookVariantsSchema = z.array(z.object({
+  archetype: z.enum(['hot_take', 'breakdown', 'relate', 'series']),
+  text: z.string().trim().min(1).max(80),
+})).max(3);
+
+const clipEngagementSchema = z.object({
+  scores: clipScoresSchema.optional(),
+  primaryGoalFit: z.enum(CLIP_GOALS).optional(),
+  selectionReason: z.string().trim().max(200).optional(),
+  hookVariants: hookVariantsSchema.optional(),
+  microPrompt: microPromptSchema.optional(),
+});
+
+export function readClipEngagement(raw: unknown) {
+  const parsed = clipEngagementSchema.safeParse(raw);
+  return parsed.success ? parsed.data : {};
+}
 
 export const engagementSettingsKeys = [
   'hookDisplayMode', 'hookOverlayDuration', 'microPrompt', 'youtubeCategoryId',

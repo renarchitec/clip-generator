@@ -307,6 +307,14 @@ export interface WorkspaceEngagementSettings extends HookPresentationSettings {
   youtubeCategoryId?: string;
 }
 
+export interface ClipSelectionInput extends WorkspaceEngagementSettings {
+  workspaceId?: string | null;
+  clipGoal?: ClipGoal;
+  niche?: string;
+  brandVoice?: string;
+  channelHandle?: string;
+}
+
 export const YOUTUBE_CATEGORY_ID_PATTERN = /^\d*$/;
 
 export function normalizeYoutubeCategoryId(value: unknown): string | undefined {
@@ -866,7 +874,7 @@ export interface ThreePanelImages {
   bottom?: ThreePanelImageSource;
 }
 
-export interface ManualRange {
+export interface ManualRange extends ClipCandidateEngagement {
   /** detik */
   start: number;
   /** detik */
@@ -876,6 +884,8 @@ export interface ManualRange {
   /** alasan momen hasil tinjauan LLM; opsional */
   reason?: string;
   hookText?: string;
+  viralScore?: number;
+  microPrompt?: MicroPromptConfig;
   splitTimeline?: SplitScreenSegment[];
   /** Override gambar panel atas/bawah per momen untuk layout three_panel. */
   panelImages?: ThreePanelImages;
@@ -1093,6 +1103,7 @@ export interface ClipResult extends ClipCandidateEngagement {
   /** 0–100 when available. */
   viralScore?: number | null;
   hookText?: string | null;
+  microPrompt?: MicroPromptConfig;
 }
 
 /** Payload job BullMQ antrean `captions` (regenerasi caption satu klip). */
@@ -1157,7 +1168,7 @@ export interface PreviewCue {
 
 export type PreviewStatus = 'queued' | 'running' | 'done' | 'failed';
 
-export interface PreviewJobData {
+export interface PreviewJobData extends WorkspaceEngagementSettings {
   /** AES-GCM cookies.txt for yt-dlp; the worker bridge decrypts it per task. */
   ytdlpCookiesEnc?: string;
   url: string;

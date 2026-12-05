@@ -335,6 +335,10 @@ test('workspace selection defaults survive retries and legacy retries keep intro
   await assert.rejects(previews.create(preview, 'other-user'), NotFoundException);
   await previews.create(preview, userId);
   assert.equal(queued.clipGoal, 'share_save');
+  assert.equal(queued.hookDisplayMode, 'live_overlay');
+  assert.equal(queued.hookOverlayDuration, 'full_clip');
+  assert.equal(queued.youtubeCategoryId, '20');
+  assert.deepEqual(queued.microPrompt, { presetId: 'rating' });
   assert.deepEqual(queued.workspaceContext, { niche: 'esports', channelHandle: '@channel', defaultClipGoal: 'share_save' });
 
   const deps = [prisma, {}, {}, { resolveSettings: async () => [] }, { resolveSettings: async () => null }, {}, queue, resolver];
@@ -342,6 +346,7 @@ test('workspace selection defaults survive retries and legacy retries keep intro
   const create = { ...preview, mode: 'auto', clipGoal: 'debate_comment', brandVoice: 'dry' };
   const meta = { type: 'body' as const, metatype: CreateJobDto };
   await assert.rejects(pipe.transform({ ...create, hookOverlayDuration: '3.2' }, meta), BadRequestException);
+  await assert.rejects(pipe.transform({ ...create, hookOverlayDuration: 3 }, meta), BadRequestException);
   const dto = await pipe.transform({ ...create, microPrompt: { presetId: 'debate', enabled: false } }, meta);
   await jobs.create(dto, userId);
   assert.equal(queued.hookOverlayDuration, 'full_clip');
