@@ -2,6 +2,7 @@ import type { AspectRatio, Clip, JobSnapshot } from "./api"
 import type { SourceWatermarkConfig } from "./source-watermark"
 import {
   clampSplitSyncOffset,
+  type MediaCutSegment,
   type SplitScreenSegment,
   type SplitScreenClipSource,
   type SplitScreenConfig,
@@ -49,6 +50,8 @@ export type Settings = Pick<
   twoSpeakers?: boolean
   reframe?: JobSnapshot["reframe"]
   splitScreen?: SplitScreenConfig | null
+  primarySegments?: MediaCutSegment[] | null
+  splitTimeline?: SplitScreenSegment[] | null
 }
 export type EditorClip = Clip & {
   jobId?: string
@@ -60,7 +63,16 @@ export type LastRender = { renderId: string; status: "failed"; error: string }
 export type EditorSourcePrep = {
   status: "ready" | "preparing" | "failed" | "unavailable"
   rangeKey: string
+  coveredStartSec?: number
+  coveredEndSec?: number
+  reachedEof?: boolean
   error?: string
+}
+
+export type SecondarySourceRangeParam = {
+  clipId: string
+  start: number
+  end: number
 }
 
 export type SecondarySourcePreview = {
@@ -95,13 +107,27 @@ export function editorSourceQueryPath(
   clipId: string,
   start: number,
   end: number,
+  secondary?: SecondarySourceRangeParam | null,
 ) {
   const params = new URLSearchParams({
     sourceStart: String(start),
     sourceEnd: String(end),
   })
+  if (
+    secondary &&
+    secondary.clipId &&
+    Number.isFinite(secondary.start) &&
+    Number.isFinite(secondary.end) &&
+    secondary.end > secondary.start
+  ) {
+    params.set("secondaryClipId", secondary.clipId)
+    params.set("secondaryStart", String(secondary.start))
+    params.set("secondaryEnd", String(secondary.end))
+  }
   return `/clips/${encodeURIComponent(clipId)}/editor?${params}`
 }
+
+const COVERAGE_EPSILON_SEC = 0.05
 
 export function sourcePrepMatchesTrim(
   sourcePrep: EditorSourcePrep | null | undefined,
@@ -109,7 +135,56 @@ export function sourcePrepMatchesTrim(
   trimEnd: number,
 ) {
   if (!sourcePrep) return true
+  if (
+    sourcePrep.status === "ready" &&
+    typeof sourcePrep.coveredStartSec === "number" &&
+    Number.isFinite(sourcePrep.coveredStartSec) &&
+    typeof sourcePrep.coveredEndSec === "number" &&
+    Number.isFinite(sourcePrep.coveredEndSec)
+  ) {
+    return (
+      trimStart >= sourcePrep.coveredStartSec - COVERAGE_EPSILON_SEC &&
+      (trimEnd <= sourcePrep.coveredEndSec + COVERAGE_EPSILON_SEC ||
+        Boolean(sourcePrep.reachedEof))
+    )
+  }
   return sourcePrep.rangeKey === editorRangeKey(trimStart, trimEnd)
+}
+
+export function isRangeCoveredBySource(input: {
+  sourceUrl?: string | null
+  sourcePrep?: EditorSourcePrep | null
+  offset: number
+  duration: number
+  trimStart: number
+  trimEnd: number
+}): boolean {
+  if (!input.sourceUrl) return false
+  if (!validTrim(input.trimStart, input.trimEnd)) return false
+  if (input.offset === 0 && input.sourcePrep == null) return true
+  if (
+    input.sourcePrep?.status === "failed" ||
+    input.sourcePrep?.status === "unavailable"
+  ) {
+    return false
+  }
+  if (
+    input.sourcePrep?.status === "ready" &&
+    sourcePrepMatchesTrim(input.sourcePrep, input.trimStart, input.trimEnd)
+  ) {
+    return true
+  }
+  if (
+    Number.isFinite(input.offset) &&
+    Number.isFinite(input.duration) &&
+    input.duration > 0
+  ) {
+    return (
+      input.trimStart >= input.offset - COVERAGE_EPSILON_SEC &&
+      input.trimEnd <= input.offset + input.duration + COVERAGE_EPSILON_SEC
+    )
+  }
+  return false
 }
 
 export function originalPreviewReady(input: {
@@ -117,13 +192,32 @@ export function originalPreviewReady(input: {
   sourcePrep?: EditorSourcePrep | null
   trimStart: number
   trimEnd: number
+  offset?: number
+  duration?: number
 }) {
-  return (
-    Boolean(input.sourceUrl) &&
-    sourcePrepMatchesTrim(input.sourcePrep, input.trimStart, input.trimEnd) &&
-    input.sourcePrep?.status !== "failed" &&
-    input.sourcePrep?.status !== "unavailable"
-  )
+  if (!input.sourceUrl) return false
+  if (
+    input.sourcePrep?.status === "failed" ||
+    input.sourcePrep?.status === "unavailable"
+  ) {
+    return false
+  }
+  if (sourcePrepMatchesTrim(input.sourcePrep, input.trimStart, input.trimEnd)) {
+    return true
+  }
+  if (
+    typeof input.offset === "number" &&
+    typeof input.duration === "number" &&
+    Number.isFinite(input.offset) &&
+    Number.isFinite(input.duration) &&
+    input.duration > 0
+  ) {
+    return (
+      input.trimStart >= input.offset - COVERAGE_EPSILON_SEC &&
+      input.trimEnd <= input.offset + input.duration + COVERAGE_EPSILON_SEC
+    )
+  }
+  return false
 }
 
 export function cropSourceReadyForSave(input: {
@@ -483,6 +577,109 @@ export function computeSecondaryPreviewTime(input: {
   }
 }
 
+const CUT_MIN_SEGMENT_SEC = 0.2
+const CUT_MAX_SEGMENTS = 30
+const CUT_MIN_SOURCE_SPAN_SEC = 0.05
+
+/** Normalizes primary cut segments; a single segment matching [start, end] collapses to null. */
+export function sanitizeEditorPrimarySegments(
+  raw: Settings["primarySegments"],
+  start: number,
+  end: number,
+): MediaCutSegment[] | null | undefined {
+  if (raw === undefined) return undefined
+  if (raw === null) return null
+  const valid = raw
+    .filter(
+      (seg) =>
+        seg &&
+        typeof seg.startSec === "number" &&
+        typeof seg.endSec === "number" &&
+        Number.isFinite(seg.startSec) &&
+        Number.isFinite(seg.endSec) &&
+        seg.startSec >= 0 &&
+        seg.endSec - seg.startSec >= CUT_MIN_SEGMENT_SEC - 1e-6,
+    )
+    .map((seg) => ({
+      startSec: round3(Math.max(0, seg.startSec)),
+      endSec: round3(seg.endSec),
+    }))
+    .sort((a, b) => a.startSec - b.startSec)
+
+  const clean: MediaCutSegment[] = []
+  for (const seg of valid) {
+    if (clean.length >= CUT_MAX_SEGMENTS) break
+    const prevEnd = clean.length > 0 ? clean[clean.length - 1].endSec : 0
+    const startSec = round3(Math.max(prevEnd, seg.startSec))
+    if (seg.endSec - startSec < CUT_MIN_SEGMENT_SEC - 1e-6) continue
+    clean.push({ startSec, endSec: seg.endSec })
+  }
+  if (clean.length === 0) return null
+  if (
+    clean.length === 1 &&
+    Math.abs(clean[0].startSec - round3(start)) <= 0.001 &&
+    Math.abs(clean[0].endSec - round3(end)) <= 0.001
+  ) {
+    return null
+  }
+  return clean
+}
+
+/** Sanitizes manual splitTimeline segments; preserves null when cleared and omits when undefined. */
+export function sanitizeEditorSplitTimeline(
+  raw: Settings["splitTimeline"],
+): SplitScreenSegment[] | null | undefined {
+  if (raw === undefined) return undefined
+  if (raw === null) return null
+  const sorted = raw
+    .filter(
+      (seg) =>
+        seg &&
+        typeof seg.clipId === "string" &&
+        seg.clipId.trim().length > 0 &&
+        typeof seg.atStart === "number" &&
+        typeof seg.atEnd === "number" &&
+        Number.isFinite(seg.atStart) &&
+        Number.isFinite(seg.atEnd) &&
+        seg.atStart >= 0 &&
+        seg.atEnd - seg.atStart >= CUT_MIN_SEGMENT_SEC - 1e-6,
+    )
+    .sort((a, b) => a.atStart - b.atStart)
+
+  const clean: SplitScreenSegment[] = []
+  for (const seg of sorted) {
+    if (clean.length >= CUT_MAX_SEGMENTS) break
+    const prevEnd = clean.length > 0 ? clean[clean.length - 1].atEnd : 0
+    const atStart = round3(Math.max(prevEnd, Math.max(0, seg.atStart)))
+    const atEnd = round3(seg.atEnd)
+    if (atEnd - atStart < CUT_MIN_SEGMENT_SEC - 1e-6) continue
+    const sourceStartSec =
+      typeof seg.sourceStartSec === "number" && Number.isFinite(seg.sourceStartSec)
+        ? round3(Math.max(0, seg.sourceStartSec))
+        : undefined
+    const minEnd = (sourceStartSec ?? 0) + CUT_MIN_SOURCE_SPAN_SEC
+    const sourceEndSec =
+      typeof seg.sourceEndSec === "number" &&
+      Number.isFinite(seg.sourceEndSec) &&
+      seg.sourceEndSec > minEnd
+        ? round3(seg.sourceEndSec)
+        : undefined
+    const reason =
+      typeof seg.reason === "string" && seg.reason.trim().length > 0
+        ? seg.reason.trim()
+        : undefined
+    clean.push({
+      atStart,
+      atEnd,
+      clipId: seg.clipId.trim(),
+      ...(sourceStartSec !== undefined ? { sourceStartSec } : {}),
+      ...(sourceEndSec !== undefined ? { sourceEndSec } : {}),
+      ...(reason !== undefined ? { reason } : {}),
+    })
+  }
+  return clean.length > 0 ? clean : null
+}
+
 /** Builds the strict payload expected by POST /api/clips/:id/editor on both cloud and desktop APIs. */
 export function prepareEditorSaveSettings(
   settings: Settings,
@@ -493,9 +690,32 @@ export function prepareEditorSaveSettings(
       ? sourceWatermarkOverride
       : settings.sourceWatermark ?? null
   const splitScreen = sanitizeEditorSplitScreen(settings.splitScreen)
+  const primarySegments = sanitizeEditorPrimarySegments(
+    settings.primarySegments,
+    settings.start,
+    settings.end,
+  )
+  const splitTimeline = sanitizeEditorSplitTimeline(settings.splitTimeline)
+  const {
+    primarySegments: _rawPrimarySegments,
+    splitTimeline: _rawSplitTimeline,
+    ...restSettings
+  } = settings
+  const start =
+    Array.isArray(primarySegments) && primarySegments.length > 0
+      ? primarySegments[0].startSec
+      : restSettings.start
+  const end =
+    Array.isArray(primarySegments) && primarySegments.length > 0
+      ? primarySegments[primarySegments.length - 1].endSec
+      : restSettings.end
   return {
-    ...settings,
+    ...restSettings,
+    start,
+    end,
     ...(splitScreen !== undefined ? { splitScreen } : {}),
+    ...(primarySegments !== undefined ? { primarySegments } : {}),
+    ...(splitTimeline !== undefined ? { splitTimeline } : {}),
     watermark: sanitizeEditorWatermarks(settings.watermark),
     sourceWatermark,
     outro: sanitizeEditorOutro(settings.outro),
@@ -503,10 +723,14 @@ export function prepareEditorSaveSettings(
 }
 
 export function settingsDiffer(initial: Settings, current: Settings): boolean {
-  return (
-    JSON.stringify(prepareEditorSaveSettings(initial)) !==
-    JSON.stringify(prepareEditorSaveSettings(current))
-  )
+  const a = prepareEditorSaveSettings(initial)
+  const b = prepareEditorSaveSettings(current)
+  // Treat omitted and null primarySegments as identical when comparing dirtiness.
+  const norm = (obj: Record<string, unknown>) => ({
+    ...obj,
+    primarySegments: obj.primarySegments ?? null,
+  })
+  return JSON.stringify(norm(a)) !== JSON.stringify(norm(b))
 }
 
 export type RenderProgress = {

@@ -47,6 +47,8 @@ import {
 import {
   EditorTimeline,
   type InspectorTab,
+  type SplitCutTimelineProps,
+  type SplitTrackId,
 } from "@/components/editor-timeline"
 import { useSplitText } from "@/components/media-source-picker"
 import { SplitSyncOffsetControl } from "@/components/split-sync-offset-control"
@@ -87,10 +89,10 @@ import {
   cropSourceReadyForSave,
   editorSourceQueryPath,
   firstSplitPreviewVideo,
+  isRangeCoveredBySource,
   needsOriginalSourceClip,
   originalPreviewReady,
   sourcePreviewBlocked as isSourcePreviewBlocked,
-  sourcePrepMatchesTrim,
   prepareEditorSaveSettings,
   renderPollInterval,
   renderStatusPath,
@@ -99,8 +101,20 @@ import {
   type CropPresetId,
   type EditorData,
   type RenderStatus,
+  type SecondarySourceRangeParam,
   type Settings,
 } from "@/lib/clip-editor"
+import {
+  deletePrimarySegment,
+  deleteSecondarySegment,
+  primaryOutputDuration,
+  primaryOutputToSource,
+  primarySourceToOutput,
+  resolvePrimarySegments,
+  resolveSecondarySegments,
+  splitPrimaryAtOutputTime,
+  splitSecondaryAtOutputTime,
+} from "@/lib/split-cuts"
 import { hookTemplates, parseHookTemplate } from "@/lib/hook-template"
 import { useLanguage, useT } from "@/lib/i18n"
 import {
@@ -114,6 +128,8 @@ import { cn } from "@/lib/utils"
 import {
   formatSplitProportions,
   resolveSplitSyncOffset,
+  type MediaCutSegment,
+  type SplitScreenSegment,
 } from "@/lib/split-screen"
 import {
   WATERMARK_MAX_PER_JOB,
@@ -209,6 +225,16 @@ function EditorPage() {
 
 type MonitorView = "split" | "source" | "output"
 
+type CutHistoryEntry = {
+  start: number
+  end: number
+  primarySegments: MediaCutSegment[] | null | undefined
+  splitTimeline: SplitScreenSegment[] | null | undefined
+}
+
+const MAX_CUT_HISTORY = 20
+const SHORTCUT_COMMIT_DEBOUNCE_MS = 350
+
 function Editor({ data }: { data: EditorData }) {
   const { clip } = data
   const t = useT()
@@ -239,12 +265,19 @@ function Editor({ data }: { data: EditorData }) {
   const isTwoPanelSplit = Boolean(
     splitScreen?.enabled && splitScreen.layout !== "three_panel",
   )
-  const splitTimeline = s.start === data.settings.start && s.end === data.settings.end
-    ? data.splitTimeline
-    : undefined
+  const effectiveSplitTimeline =
+    s.splitTimeline !== undefined
+      ? s.splitTimeline
+      : s.start === data.settings.start && s.end === data.settings.end
+        ? data.splitTimeline
+        : undefined
   const firstVideo = useMemo(
-    () => firstSplitPreviewVideo(splitScreen?.clips ?? [], splitTimeline),
-    [splitScreen?.clips, splitTimeline],
+    () =>
+      firstSplitPreviewVideo(
+        splitScreen?.clips ?? [],
+        effectiveSplitTimeline ?? undefined,
+      ),
+    [splitScreen?.clips, effectiveSplitTimeline],
   )
   const firstVideoClip = firstVideo?.clip ?? null
   const secondarySegmentStartSec = firstVideo?.sourceStartSec ?? 0
@@ -252,11 +285,61 @@ function Editor({ data }: { data: EditorData }) {
   const showSplitPreview = Boolean(
     isTwoPanelSplit && activeSecondaryClip && !layout,
   )
+  const resolvedPrimarySegments = useMemo(
+    () => resolvePrimarySegments(s.start, s.end, s.primarySegments),
+    [s.start, s.end, s.primarySegments],
+  )
+  const totalOutDuration = useMemo(
+    () => primaryOutputDuration(resolvedPrimarySegments),
+    [resolvedPrimarySegments],
+  )
+  const resolvedSecondarySegments = useMemo(
+    () =>
+      showSplitPreview && splitScreen
+        ? resolveSecondarySegments(
+            effectiveSplitTimeline,
+            splitScreen.clips,
+            totalOutDuration,
+          )
+        : [],
+    [showSplitPreview, splitScreen, effectiveSplitTimeline, totalOutDuration],
+  )
+
   const video = useRef<HTMLVideoElement>(null)
   const secondaryVideo = useRef<HTMLVideoElement>(null)
-  const [cursor, setCursor] = useState(s.start)
+  const [cursor, setCursor] = useState(() =>
+    Boolean(
+      initialSettings.splitScreen?.enabled &&
+        initialSettings.splitScreen.layout !== "three_panel" &&
+        !initialSettings.facecamLayout &&
+        (initialSettings.splitScreen.clips?.length ?? 0) > 0,
+    )
+      ? 0
+      : initialSettings.start,
+  )
   const cursorRef = useRef(cursor)
   cursorRef.current = cursor
+  const prevSplitCutRef = useRef(showSplitPreview)
+  useEffect(() => {
+    if (prevSplitCutRef.current === showSplitPreview) return
+    prevSplitCutRef.current = showSplitPreview
+    if (showSplitPreview) {
+      setCursor(primarySourceToOutput(resolvedPrimarySegments, cursorRef.current).outTime)
+    } else {
+      setCursor(primaryOutputToSource(resolvedPrimarySegments, cursorRef.current).sourceTime)
+    }
+  }, [showSplitPreview, resolvedPrimarySegments])
+
+  const [selectedTrack, setSelectedTrack] = useState<SplitTrackId>("primary")
+  const [selectedSegmentIndex, setSelectedSegmentIndex] = useState(0)
+  const [cutHistory, setCutHistory] = useState<CutHistoryEntry[]>([])
+  const shortcutCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(
+    () => () => {
+      if (shortcutCommitTimerRef.current) clearTimeout(shortcutCommitTimerRef.current)
+    },
+    [],
+  )
   const [duration, setDuration] = useState(0)
   const [playing, setPlaying] = useState(false)
   const [muted, setMuted] = useState(false)
@@ -570,15 +653,44 @@ function Editor({ data }: { data: EditorData }) {
 
   const needsOriginalSource = needsOriginalSourceClip(clip)
   const trimValid = validTrim(s.start, s.end)
-  const trimRangeKey = useMemo(
-    () => editorRangeKey(s.start, s.end),
-    [s.start, s.end],
+  const [committedSourceRange, setCommittedSourceRange] = useState(() => ({
+    start: data.settings.start,
+    end: data.settings.end,
+  }))
+  const [committedSecondaryRange, setCommittedSecondaryRange] =
+    useState<SecondarySourceRangeParam | null>(null)
+  const committedRangeKey = useMemo(
+    () => editorRangeKey(committedSourceRange.start, committedSourceRange.end),
+    [committedSourceRange.start, committedSourceRange.end],
+  )
+  const committedSecondaryKey = useMemo(
+    () =>
+      committedSecondaryRange
+        ? `${committedSecondaryRange.clipId}:${editorRangeKey(committedSecondaryRange.start, committedSecondaryRange.end)}`
+        : "",
+    [committedSecondaryRange],
   )
   const sourceRangeQuery = useQuery({
-    queryKey: ["clip-editor-source", clip.id, trimRangeKey],
+    queryKey: [
+      "clip-editor-source",
+      clip.id,
+      committedRangeKey,
+      committedSecondaryKey,
+    ],
     queryFn: () =>
-      api<EditorData>(editorSourceQueryPath(clip.id, s.start, s.end)),
-    enabled: needsOriginalSource && (Boolean(layout) || isTwoPanelSplit) && trimValid,
+      api<EditorData>(
+        editorSourceQueryPath(
+          clip.id,
+          committedSourceRange.start,
+          committedSourceRange.end,
+          committedSecondaryRange,
+        ),
+      ),
+    enabled:
+      ((needsOriginalSource && (Boolean(layout) || isTwoPanelSplit)) ||
+        Boolean(committedSecondaryRange)) &&
+      validTrim(committedSourceRange.start, committedSourceRange.end),
+    placeholderData: (prev) => prev,
     refetchInterval: (state) =>
       state.state.data?.sourcePrep?.status === "preparing" ||
       hasPreparingSecondary(state.state.data)
@@ -586,33 +698,50 @@ function Editor({ data }: { data: EditorData }) {
         : false,
   })
   const sourceFields =
-    needsOriginalSource &&
-    (Boolean(layout) || isTwoPanelSplit) &&
+    ((needsOriginalSource && (Boolean(layout) || isTwoPanelSplit)) ||
+      Boolean(committedSecondaryRange)) &&
     sourceRangeQuery.data
       ? sourceRangeQuery.data
       : data
   const sourcePrep = sourceFields.sourcePrep
-  const previewReady = originalPreviewReady({
-    sourceUrl: sourceFields.sourceUrl,
-    sourcePrep,
-    trimStart: s.start,
-    trimEnd: s.end,
-  })
-  const prepMatchesTrim = sourcePrepMatchesTrim(sourcePrep, s.start, s.end)
-  const blockRenderedFallback = (Boolean(layout) || showSplitPreview) && !previewReady
-  const sourceVideoSrc = previewReady
-    ? apiUrl(sourceFields.sourceUrl!)
-    : blockRenderedFallback
-      ? undefined
-      : apiUrl(sourceFields.sourceUrl || `/clips/${clip.id}/stream`)
-  const secondarySource = activeSecondaryClip
-    ? (sourceFields.secondarySources?.[activeSecondaryClip.id] ??
-      data.secondarySources?.[activeSecondaryClip.id] ??
-      null)
-    : null
   const offset =
     sourceFields.sourceTimelineOffset ??
     (sourceFields.sourceUrl ? 0 : clip.startSec)
+  const previewReady = originalPreviewReady({
+    sourceUrl: sourceFields.sourceUrl,
+    sourcePrep,
+    trimStart: committedSourceRange.start,
+    trimEnd: committedSourceRange.end,
+    offset,
+    duration,
+  })
+  const hasPlayableSource =
+    Boolean(sourceFields.sourceUrl) &&
+    sourcePrep?.status !== "failed" &&
+    sourcePrep?.status !== "unavailable"
+  const blockRenderedFallback =
+    (Boolean(layout) || showSplitPreview) && !previewReady && !hasPlayableSource
+  const sourceVideoSrc =
+    previewReady || hasPlayableSource
+      ? apiUrl(sourceFields.sourceUrl!)
+      : blockRenderedFallback
+        ? undefined
+        : apiUrl(sourceFields.sourceUrl || `/clips/${clip.id}/stream`)
+  const isExpandingSource =
+    hasPlayableSource &&
+    (sourceRangeQuery.isPlaceholderData ||
+      sourcePrep?.status === "preparing" ||
+      hasPreparingSecondary(sourceFields))
+  const mergedSecondarySources = useMemo(
+    () => ({
+      ...(data.secondarySources ?? {}),
+      ...(sourceFields.secondarySources ?? {}),
+    }),
+    [data.secondarySources, sourceFields.secondarySources],
+  )
+  const secondarySource = activeSecondaryClip
+    ? (mergedSecondarySources[activeSecondaryClip.id] ?? null)
+    : null
   const hookDisplayMode = resolveEditorHookDisplayMode(s.hookDisplayMode)
   const hookOverlayDuration = normalizeHookOverlayDuration(s.hookOverlayDuration)
   const [hookPlaybackMs, setHookPlaybackMs] = useState(0)
@@ -620,24 +749,33 @@ function Editor({ data }: { data: EditorData }) {
     if (!showHookPreview || !playing) return
     const media = video.current
     if (!media) return
-    setHookPlaybackMs(Math.max(0, (offset + media.currentTime - s.start) * 1000))
+    const readMs = () => {
+      const absSec = offset + media.currentTime
+      const rel = showSplitPreview
+        ? primarySourceToOutput(resolvedPrimarySegments, absSec).outTime
+        : Math.max(0, absSec - s.start)
+      return Math.max(0, rel * 1000)
+    }
+    setHookPlaybackMs(readMs())
     let frame = 0
     let last = 0
     const tick = (now: number) => {
       if (now - last >= 33) {
         last = now
-        setHookPlaybackMs(Math.max(0, (offset + media.currentTime - s.start) * 1000))
+        setHookPlaybackMs(readMs())
       }
       frame = requestAnimationFrame(tick)
     }
     frame = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(frame)
-  }, [offset, playing, s.start, showHookPreview])
+  }, [offset, playing, resolvedPrimarySegments, s.start, showHookPreview, showSplitPreview])
   const hookMotion = useHookMotion(
     parseHookMotion(s.hookMotion),
     showHookPreview && Boolean(s.hookBanner),
     (next) => patch({ hookMotion: next }),
-    playing ? hookPlaybackMs : Math.max(0, (cursor - s.start) * 1000),
+    playing
+      ? hookPlaybackMs
+      : Math.max(0, (showSplitPreview ? cursor : cursor - s.start) * 1000),
     { displayMode: hookDisplayMode, overlayDuration: hookOverlayDuration },
   )
   const microPromptPreviewText = s.microPrompt?.enabled
@@ -677,41 +815,125 @@ function Editor({ data }: { data: EditorData }) {
     },
   })
 
-  useEffect(() => {
-    if (!needsOriginalSource || (!layout && !isTwoPanelSplit) || !trimValid) return
-    if (prepMatchesTrim && sourceFields.sourceUrl) return
-    const timer = setTimeout(() => {
-      void client.invalidateQueries({
-        queryKey: ["clip-editor-source", clip.id],
-      })
-    }, 400)
-    return () => clearTimeout(timer)
-  }, [
-    trimRangeKey,
-    needsOriginalSource,
-    layout,
-    isTwoPanelSplit,
-    trimValid,
-    prepMatchesTrim,
-    sourceFields.sourceUrl,
-    clip.id,
-    client,
-  ])
+  const commitSourceRange = useCallback(
+    (nextStart: number, nextEnd: number) => {
+      if (!needsOriginalSource || (!layout && !isTwoPanelSplit)) return
+      if (!validTrim(nextStart, nextEnd)) return
+      if (
+        isRangeCoveredBySource({
+          sourceUrl: sourceFields.sourceUrl,
+          sourcePrep,
+          offset,
+          duration,
+          trimStart: nextStart,
+          trimEnd: nextEnd,
+        })
+      ) {
+        return
+      }
+      setCommittedSourceRange((prev) =>
+        editorRangeKey(prev.start, prev.end) === editorRangeKey(nextStart, nextEnd)
+          ? prev
+          : { start: nextStart, end: nextEnd },
+      )
+    },
+    [
+      needsOriginalSource,
+      layout,
+      isTwoPanelSplit,
+      sourceFields.sourceUrl,
+      sourcePrep,
+      offset,
+      duration,
+    ],
+  )
+
+  const commitSecondaryCoverage = useCallback(
+    (segments: SplitScreenSegment[]) => {
+      if (!splitScreen || segments.length === 0) return
+      const rangesByClip = new Map<string, { minStart: number; maxEnd: number }>()
+      for (const seg of segments) {
+        const secClip = splitScreen.clips.find((c) => c.id === seg.clipId)
+        if (!secClip || secClip.kind !== "url" || secClip.mediaType === "image") continue
+        const baseStart =
+          typeof secClip.startSec === "number" && Number.isFinite(secClip.startSec)
+            ? Math.max(0, secClip.startSec)
+            : 0
+        const segStart = baseStart + Math.max(0, seg.sourceStartSec ?? 0)
+        const segSpan =
+          seg.sourceEndSec != null
+            ? Math.max(0.2, seg.sourceEndSec - (seg.sourceStartSec ?? 0))
+            : Math.max(0.2, seg.atEnd - seg.atStart)
+        const segEnd = segStart + segSpan
+        const prev = rangesByClip.get(secClip.id)
+        if (!prev) {
+          rangesByClip.set(secClip.id, { minStart: segStart, maxEnd: segEnd })
+        } else {
+          prev.minStart = Math.min(prev.minStart, segStart)
+          prev.maxEnd = Math.max(prev.maxEnd, segEnd)
+        }
+      }
+      for (const [secClipId, bounds] of rangesByClip) {
+        const secSource = mergedSecondarySources[secClipId]
+        const secPrep = secSource?.prep
+        if (
+          secPrep?.status === "ready" &&
+          typeof secPrep.coveredStartSec === "number" &&
+          typeof secPrep.coveredEndSec === "number" &&
+          bounds.minStart >= secPrep.coveredStartSec - 0.05 &&
+          (bounds.maxEnd <= secPrep.coveredEndSec + 0.05 || Boolean(secPrep.reachedEof))
+        ) {
+          continue
+        }
+        if (
+          secPrep?.status === "ready" &&
+          secPrep.coveredEndSec != null &&
+          (bounds.maxEnd > secPrep.coveredEndSec + 0.05 ||
+            bounds.minStart < (secPrep.coveredStartSec ?? 0) - 0.05)
+        ) {
+          const nextStart = Math.round(bounds.minStart * 1000) / 1000
+          const nextEnd = Math.round(bounds.maxEnd * 1000) / 1000
+          setCommittedSecondaryRange((prev) =>
+            prev &&
+            prev.clipId === secClipId &&
+            editorRangeKey(prev.start, prev.end) === editorRangeKey(nextStart, nextEnd)
+              ? prev
+              : { clipId: secClipId, start: nextStart, end: nextEnd },
+          )
+          return
+        }
+      }
+    },
+    [splitScreen, mergedSecondarySources],
+  )
+
   const seek = useCallback(
-    (absolute: number) => {
-      const clamped = Math.max(offset, absolute)
+    (targetSec: number) => {
+      if (showSplitPreview) {
+        const clampedOut = Math.max(0, Math.min(totalOutDuration, targetSec))
+        const mapped = primaryOutputToSource(resolvedPrimarySegments, clampedOut)
+        if (video.current) {
+          video.current.currentTime = Math.max(0, mapped.sourceTime - offset)
+        }
+        setCursor(clampedOut)
+        return
+      }
+      const clamped = Math.max(offset, targetSec)
       if (video.current) {
         video.current.currentTime = Math.max(0, clamped - offset)
       }
       setCursor(clamped)
     },
-    [offset],
+    [offset, resolvedPrimarySegments, showSplitPreview, totalOutDuration],
   )
 
   const togglePlay = useCallback(() => {
     const media = video.current
     if (!media || rendering) return
     if (media.paused || media.ended) {
+      if (showSplitPreview && cursorRef.current >= totalOutDuration - 0.05) {
+        seek(0)
+      }
       void media.play().catch(() => {})
       if (showSplitPreview && splitScreen && firstVideoClip) {
         triggerSplitSecondaryPlay({
@@ -729,6 +951,10 @@ function Editor({ data }: { data: EditorData }) {
           syncOffsetSec: resolveSplitSyncOffset(splitScreen),
           secondaryVolume: splitScreen.secondaryVolume,
           muted,
+          primarySegments: resolvedPrimarySegments,
+          secondarySegments: resolvedSecondarySegments,
+          allClips: splitScreen.clips,
+          secondarySources: mergedSecondarySources,
         })
       }
     } else {
@@ -737,15 +963,20 @@ function Editor({ data }: { data: EditorData }) {
     }
   }, [
     firstVideoClip,
+    mergedSecondarySources,
     muted,
     offset,
     rendering,
+    resolvedPrimarySegments,
+    resolvedSecondarySegments,
     s.start,
     s.end,
     secondarySegmentStartSec,
     secondarySource?.timelineOffset,
+    seek,
     showSplitPreview,
     splitScreen,
+    totalOutDuration,
   ])
 
   useEffect(() => {
@@ -756,15 +987,212 @@ function Editor({ data }: { data: EditorData }) {
 
   const stepPlayhead = useCallback(
     (delta: number) => {
+      if (showSplitPreview) {
+        const next = Math.max(0, Math.min(totalOutDuration, cursorRef.current + delta))
+        seek(Math.round(next * 10) / 10)
+        return
+      }
       const maxBound = offset + Math.max(duration, 0)
       const next = Math.max(
         offset,
-        Math.min(maxBound > offset ? maxBound : Infinity, cursor + delta),
+        Math.min(maxBound > offset ? maxBound : Infinity, cursorRef.current + delta),
       )
       seek(Math.round(next * 10) / 10)
     },
-    [cursor, duration, offset, seek],
+    [duration, offset, seek, showSplitPreview, totalOutDuration],
   )
+
+  const pushCutHistory = useCallback(() => {
+    const snapshot: CutHistoryEntry = {
+      start: s.start,
+      end: s.end,
+      primarySegments: s.primarySegments,
+      splitTimeline: s.splitTimeline,
+    }
+    setCutHistory((prev) => [...prev.slice(-(MAX_CUT_HISTORY - 1)), snapshot])
+  }, [s.start, s.end, s.primarySegments, s.splitTimeline])
+
+  const applyPrimarySegments = useCallback(
+    (
+      next: { segments: MediaCutSegment[]; start: number; end: number },
+      commit: boolean,
+    ) => {
+      const normalized =
+        next.segments.length === 1
+          ? initialSettings.primarySegments
+            ? null
+            : undefined
+          : next.segments
+      patch({
+        start: next.start,
+        end: next.end,
+        primarySegments: normalized,
+      })
+      if (commit) {
+        commitSourceRange(next.start, next.end)
+      }
+    },
+    [commitSourceRange, initialSettings.primarySegments, patch],
+  )
+
+  const applySecondarySegments = useCallback(
+    (next: SplitScreenSegment[], commit: boolean) => {
+      patch({ splitTimeline: next })
+      if (commit) {
+        commitSecondaryCoverage(next)
+      }
+    },
+    [commitSecondaryCoverage, patch],
+  )
+
+  const syncOffsetSec = resolveSplitSyncOffset(splitScreen)
+  const canSplitAtPlayhead = useMemo(() => {
+    if (!showSplitPreview) return false
+    if (selectedTrack === "primary") {
+      return splitPrimaryAtOutputTime(resolvedPrimarySegments, cursor) !== null
+    }
+    return (
+      splitSecondaryAtOutputTime(resolvedSecondarySegments, cursor, syncOffsetSec) !==
+      null
+    )
+  }, [
+    cursor,
+    resolvedPrimarySegments,
+    resolvedSecondarySegments,
+    selectedTrack,
+    showSplitPreview,
+    syncOffsetSec,
+  ])
+
+  const canDeleteSelected =
+    showSplitPreview &&
+    (selectedTrack === "primary"
+      ? resolvedPrimarySegments.length > 1
+      : resolvedSecondarySegments.length > 1)
+
+  const hasCuts = useMemo(() => {
+    if (!showSplitPreview) return false
+    if (resolvedPrimarySegments.length > 1) return true
+    if (Array.isArray(s.splitTimeline) && s.splitTimeline.length > 0) {
+      if (s.splitTimeline.length > 1) return true
+      const only = s.splitTimeline[0]
+      if (only.sourceEndSec != null || (only.sourceStartSec ?? 0) > 0) return true
+    }
+    return false
+  }, [resolvedPrimarySegments.length, s.splitTimeline, showSplitPreview])
+
+  const handleSplitAtPlayhead = useCallback(() => {
+    if (!showSplitPreview) return
+    if (selectedTrack === "primary") {
+      const next = splitPrimaryAtOutputTime(resolvedPrimarySegments, cursorRef.current)
+      if (!next) return
+      pushCutHistory()
+      applyPrimarySegments(
+        {
+          segments: next,
+          start: next[0].startSec,
+          end: next[next.length - 1].endSec,
+        },
+        false,
+      )
+      return
+    }
+    const next = splitSecondaryAtOutputTime(
+      resolvedSecondarySegments,
+      cursorRef.current,
+      syncOffsetSec,
+    )
+    if (!next) return
+    pushCutHistory()
+    applySecondarySegments(next, false)
+  }, [
+    applyPrimarySegments,
+    applySecondarySegments,
+    pushCutHistory,
+    resolvedPrimarySegments,
+    resolvedSecondarySegments,
+    selectedTrack,
+    showSplitPreview,
+    syncOffsetSec,
+  ])
+
+  const handleDeleteSelected = useCallback(() => {
+    if (!showSplitPreview) return
+    if (selectedTrack === "primary") {
+      const res = deletePrimarySegment(resolvedPrimarySegments, selectedSegmentIndex)
+      if (!res) return
+      pushCutHistory()
+      applyPrimarySegments(res, true)
+      const nextIdx = Math.min(selectedSegmentIndex, res.segments.length - 1)
+      setSelectedSegmentIndex(nextIdx)
+      const nextDur = primaryOutputDuration(res.segments)
+      if (cursorRef.current > nextDur) seek(nextDur)
+      return
+    }
+    const next = deleteSecondarySegment(
+      resolvedSecondarySegments,
+      selectedSegmentIndex,
+      totalOutDuration,
+      true,
+    )
+    if (!next) return
+    pushCutHistory()
+    applySecondarySegments(next, true)
+    setSelectedSegmentIndex(Math.min(selectedSegmentIndex, next.length - 1))
+  }, [
+    applyPrimarySegments,
+    applySecondarySegments,
+    pushCutHistory,
+    resolvedPrimarySegments,
+    resolvedSecondarySegments,
+    seek,
+    selectedSegmentIndex,
+    selectedTrack,
+    showSplitPreview,
+    totalOutDuration,
+  ])
+
+  const handleUndoCut = useCallback(() => {
+    if (cutHistory.length === 0) return
+    const prevEntry = cutHistory[cutHistory.length - 1]
+    setCutHistory((list) => list.slice(0, -1))
+    patch({
+      start: prevEntry.start,
+      end: prevEntry.end,
+      primarySegments: prevEntry.primarySegments,
+      splitTimeline: prevEntry.splitTimeline,
+    })
+    commitSourceRange(prevEntry.start, prevEntry.end)
+    if (Array.isArray(prevEntry.splitTimeline)) {
+      commitSecondaryCoverage(prevEntry.splitTimeline)
+    }
+    setSelectedSegmentIndex(0)
+  }, [commitSecondaryCoverage, commitSourceRange, cutHistory, patch])
+
+  const handleResetCuts = useCallback(() => {
+    pushCutHistory()
+    const startedUncut =
+      initialSettings.primarySegments == null && initialSettings.splitTimeline == null
+    patch({
+      start: initialSettings.start,
+      end: initialSettings.end,
+      primarySegments: startedUncut ? undefined : null,
+      splitTimeline: startedUncut ? undefined : null,
+    })
+    setSelectedSegmentIndex(0)
+    setCommittedSecondaryRange(null)
+    commitSourceRange(initialSettings.start, initialSettings.end)
+    seek(0)
+  }, [
+    commitSourceRange,
+    initialSettings.end,
+    initialSettings.primarySegments,
+    initialSettings.splitTimeline,
+    initialSettings.start,
+    patch,
+    pushCutHistory,
+    seek,
+  ])
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -779,6 +1207,18 @@ function Editor({ data }: { data: EditorData }) {
       ) {
         return
       }
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.shiftKey &&
+        !event.altKey &&
+        event.key.toLowerCase() === "z"
+      ) {
+        if (showSplitPreview && cutHistory.length > 0) {
+          event.preventDefault()
+          handleUndoCut()
+        }
+        return
+      }
       if (event.metaKey || event.ctrlKey || event.altKey) return
       if (event.code === "Space") {
         if (
@@ -790,12 +1230,25 @@ function Editor({ data }: { data: EditorData }) {
         }
         event.preventDefault()
         togglePlay()
-      } else if (event.key === "i" || event.key === "I") {
+      } else if ((event.key === "s" || event.key === "S") && showSplitPreview) {
         event.preventDefault()
-        patch({ start: Math.round(cursor * 10) / 10 })
-      } else if (event.key === "o" || event.key === "O") {
+        handleSplitAtPlayhead()
+      } else if ((event.key === "i" || event.key === "I") && !showSplitPreview) {
         event.preventDefault()
-        patch({ end: Math.round(cursor * 10) / 10 })
+        const nextStart = Math.round(cursorRef.current * 10) / 10
+        patch({ start: nextStart })
+        if (shortcutCommitTimerRef.current) clearTimeout(shortcutCommitTimerRef.current)
+        shortcutCommitTimerRef.current = setTimeout(() => {
+          commitSourceRange(nextStart, s.end)
+        }, SHORTCUT_COMMIT_DEBOUNCE_MS)
+      } else if ((event.key === "o" || event.key === "O") && !showSplitPreview) {
+        event.preventDefault()
+        const nextEnd = Math.round(cursorRef.current * 10) / 10
+        patch({ end: nextEnd })
+        if (shortcutCommitTimerRef.current) clearTimeout(shortcutCommitTimerRef.current)
+        shortcutCommitTimerRef.current = setTimeout(() => {
+          commitSourceRange(s.start, nextEnd)
+        }, SHORTCUT_COMMIT_DEBOUNCE_MS)
       } else if (event.key === "ArrowLeft") {
         event.preventDefault()
         stepPlayhead(event.shiftKey ? -2 : -0.5)
@@ -806,7 +1259,20 @@ function Editor({ data }: { data: EditorData }) {
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
-  }, [rendering, confirmOverwrite, togglePlay, patch, cursor, stepPlayhead])
+  }, [
+    commitSourceRange,
+    confirmOverwrite,
+    cutHistory.length,
+    handleSplitAtPlayhead,
+    handleUndoCut,
+    patch,
+    rendering,
+    s.end,
+    s.start,
+    showSplitPreview,
+    stepPlayhead,
+    togglePlay,
+  ])
 
   const valid = trimValid
   const sourceWatermarkValid =
@@ -897,8 +1363,88 @@ function Editor({ data }: { data: EditorData }) {
     watermarkLayersRef.current = restored
     setWatermarkLayers(restored)
     setSelectedLayerId(restored[0]?.layerId ?? null)
-    seek(initialSettings.start)
+    setCutHistory([])
+    setSelectedTrack("primary")
+    setSelectedSegmentIndex(0)
+    setCommittedSecondaryRange(null)
+    commitSourceRange(initialSettings.start, initialSettings.end)
+    seek(showSplitPreview ? 0 : initialSettings.start)
   }
+
+  const maxPrimarySourceSec = useMemo(() => {
+    const metaDur = clip.primarySource?.durationSec
+    if (typeof metaDur === "number" && Number.isFinite(metaDur) && metaDur > 0) {
+      return metaDur
+    }
+    return undefined
+  }, [clip.primarySource?.durationSec])
+
+  const maxSecondaryDurationByClipId = useMemo(() => {
+    const map: Record<string, number> = {}
+    for (const c of splitScreen?.clips ?? []) {
+      const startSec = typeof c.startSec === "number" && Number.isFinite(c.startSec) ? Math.max(0, c.startSec) : 0
+      if (typeof c.endSec === "number" && Number.isFinite(c.endSec) && c.endSec > startSec) {
+        map[c.id] = Math.round((c.endSec - startSec) * 1000) / 1000
+      } else if (typeof c.durationSec === "number" && Number.isFinite(c.durationSec) && c.durationSec > 0) {
+        map[c.id] = c.durationSec
+      }
+    }
+    return map
+  }, [splitScreen?.clips])
+
+  const splitCutTimelineProps = useMemo<SplitCutTimelineProps | undefined>(() => {
+    if (!showSplitPreview || !splitScreen) return undefined
+    return {
+      swap: splitScreen.swap,
+      syncOffsetSec,
+      primarySegments: resolvedPrimarySegments,
+      secondarySegments: resolvedSecondarySegments,
+      totalOutDuration,
+      maxPrimarySourceSec,
+      maxSecondaryDurationByClipId,
+      selectedTrack,
+      selectedSegmentIndex,
+      canSplit: canSplitAtPlayhead,
+      canDelete: canDeleteSelected,
+      canUndo: cutHistory.length > 0,
+      hasCuts,
+      onSelectSegment: (track, index) => {
+        setSelectedTrack(track)
+        setSelectedSegmentIndex(index)
+      },
+      onSplitAtPlayhead: handleSplitAtPlayhead,
+      onDeleteSelected: handleDeleteSelected,
+      onUndo: handleUndoCut,
+      onResetCuts: handleResetCuts,
+      onBeginTrackEdit: pushCutHistory,
+      onChangePrimarySegments: (res) => applyPrimarySegments(res, false),
+      onCommitPrimarySegments: (res) => applyPrimarySegments(res, true),
+      onChangeSecondarySegments: (next) => applySecondarySegments(next, false),
+      onCommitSecondarySegments: (next) => applySecondarySegments(next, true),
+    }
+  }, [
+    applyPrimarySegments,
+    applySecondarySegments,
+    canDeleteSelected,
+    canSplitAtPlayhead,
+    cutHistory.length,
+    handleDeleteSelected,
+    handleResetCuts,
+    handleSplitAtPlayhead,
+    handleUndoCut,
+    hasCuts,
+    maxPrimarySourceSec,
+    maxSecondaryDurationByClipId,
+    pushCutHistory,
+    resolvedPrimarySegments,
+    resolvedSecondarySegments,
+    selectedSegmentIndex,
+    selectedTrack,
+    showSplitPreview,
+    splitScreen,
+    syncOffsetSec,
+    totalOutDuration,
+  ])
 
   const overlayProps = {
     embedded: true,
@@ -1150,6 +1696,18 @@ function Editor({ data }: { data: EditorData }) {
                 <span className="font-mono text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
                   {t.sourceMonitor}
                 </span>
+                {isExpandingSource && (
+                  <span
+                    role="status"
+                    className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground"
+                  >
+                    <LoaderCircle
+                      aria-hidden="true"
+                      className="size-3 animate-spin motion-reduce:animate-none"
+                    />
+                    {t.clipEditorSourceExpanding}
+                  </span>
+                )}
                 {layout && (
                   <div
                     role="group"
@@ -1379,16 +1937,22 @@ function Editor({ data }: { data: EditorData }) {
                         secondaryVideoRef={secondaryVideo}
                         splitScreen={splitScreen}
                         secondaryClip={activeSecondaryClip}
+                        allClips={splitScreen.clips}
+                        primarySegments={resolvedPrimarySegments}
+                        secondarySegments={resolvedSecondarySegments}
                         primarySrc={sourceVideoSrc}
                         primaryBlocked={blockRenderedFallback}
                         primaryPrep={sourcePrep}
                         primaryRetryPending={sourcePrepMutation.isPending}
                         onRetryPrimary={() => sourcePrepMutation.mutate()}
                         secondarySource={secondarySource}
+                        secondarySources={mergedSecondarySources}
                         secondarySegmentStartSec={secondarySegmentStartSec}
                         secondaryRetryPending={secondaryPrepMutation.isPending}
-                        onRetrySecondary={() =>
-                          secondaryPrepMutation.mutate(activeSecondaryClip.id)
+                        onRetrySecondary={(retryClipId) =>
+                          secondaryPrepMutation.mutate(
+                            retryClipId ?? activeSecondaryClip.id,
+                          )
                         }
                         trimStartSec={s.start}
                         trimEndSec={s.end}
@@ -1402,7 +1966,7 @@ function Editor({ data }: { data: EditorData }) {
                         onPrimaryPlay={() => setPlaying(true)}
                         onPrimaryPause={() => setPlaying(false)}
                         onPrimaryEnded={() => setPlaying(false)}
-                        onPrimaryTimeUpdate={(absSec) => setCursor(absSec)}
+                        onPrimaryTimeUpdate={(timeSec) => setCursor(timeSec)}
                       />
                     }
                   />
@@ -1464,10 +2028,12 @@ function Editor({ data }: { data: EditorData }) {
             playing={playing}
             disabled={rendering}
             validTrim={valid}
+            splitCut={splitCutTimelineProps}
             onTogglePlay={togglePlay}
             onSeek={seek}
             onStep={stepPlayhead}
             onChangeTrim={(changes) => patch(changes)}
+            onTrimCommit={({ start, end }) => commitSourceRange(start, end)}
             onSelectTab={setTab}
           />
         </div>
