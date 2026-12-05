@@ -967,6 +967,7 @@ export interface ClipEditorResponse {
   /** Async original-source preparation for remote URL jobs; null when a direct `sourceUrl` is already served. */
   sourcePrep?: ClipEditorSourcePrep | null;
   secondarySources?: Record<string, { url: string | null; timelineOffset?: number; prep?: ClipEditorSourcePrep | null }>;
+  splitTimeline?: SplitScreenSegment[];
   /** Render in progress for this clip (owner-scoped, in-memory); null when none. */
   activeRender: { renderId: string; status: 'rendering' } | null;
   /** Most recent failed render of this clip (in-memory, about an hour), so a missed failure is still visible after reopening. */

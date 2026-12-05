@@ -2,6 +2,7 @@ import type { AspectRatio, Clip, JobSnapshot } from "./api"
 import type { SourceWatermarkConfig } from "./source-watermark"
 import {
   clampSplitSyncOffset,
+  type SplitScreenSegment,
   type SplitScreenClipSource,
   type SplitScreenConfig,
 } from "./split-screen.ts"
@@ -75,6 +76,7 @@ export type EditorData = {
   sourceTimelineOffset?: number
   sourcePrep?: EditorSourcePrep | null
   secondarySources?: Record<string, SecondarySourcePreview>
+  splitTimeline?: SplitScreenSegment[]
   activeRender?: ActiveRender | null
   lastRender?: LastRender | null
 }
@@ -400,6 +402,18 @@ export type SecondaryPreviewTime = {
   waitRemainingSec: number
 }
 
+export function firstSplitPreviewVideo(
+  clips: SplitScreenClipSource[],
+  timeline: SplitScreenSegment[] = [],
+): { clip: SplitScreenClipSource; sourceStartSec: number } | null {
+  const videos = clips.filter((clip) => clip.mediaType !== "image")
+  for (const segment of [...timeline].sort((a, b) => a.atStart - b.atStart)) {
+    const clip = videos.find((video) => video.id === segment.clipId)
+    if (clip) return { clip, sourceStartSec: segment.sourceStartSec ?? 0 }
+  }
+  return videos[0] ? { clip: videos[0], sourceStartSec: 0 } : null
+}
+
 /** Maps primary timeline position onto secondary <video> playback state using t_sec = baseStart - syncOffsetSec + t_clip. */
 export function computeSecondaryPreviewTime(input: {
   primaryTimeSec: number
@@ -407,6 +421,7 @@ export function computeSecondaryPreviewTime(input: {
   trimEndSec?: number
   secondaryKind?: SplitScreenClipSource["kind"]
   secondaryStartSec?: number | null
+  secondarySegmentStartSec?: number
   secondaryEndSec?: number | null
   secondaryTimelineOffset?: number | null
   syncOffsetSec?: number | null
@@ -424,7 +439,8 @@ export function computeSecondaryPreviewTime(input: {
     Number.isFinite(input.secondaryTimelineOffset)
       ? Math.max(0, input.secondaryTimelineOffset)
       : 0
-  const baseElementTime = Math.max(0, baseStart - timelineOffset)
+  const segmentStart = Math.max(0, input.secondarySegmentStartSec ?? 0)
+  const baseElementTime = Math.max(0, baseStart + segmentStart - timelineOffset)
   const sync = clampSplitSyncOffset(input.syncOffsetSec)
   const clipTime = tClip - sync
 
@@ -449,7 +465,7 @@ export function computeSecondaryPreviewTime(input: {
   const end = Math.min(duration, configuredEnd)
   const available = end - baseElementTime
   const trimDuration = (input.trimEndSec ?? input.trimStartSec) - input.trimStartSec
-  if (sync === 0 && available > 0 && trimDuration > available + 1e-6 && clipTime >= available) {
+  if (sync === 0 && segmentStart === 0 && available > 0 && trimDuration > available + 1e-6 && clipTime >= available) {
     return {
       elementTime: round3(baseElementTime + (clipTime % available)),
       state: "playing",

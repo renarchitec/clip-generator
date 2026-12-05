@@ -515,11 +515,60 @@ pub async fn prepare_broll_sources(
     Ok(prepared)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn secondary_seek(raw_start: f64, clip: &PreparedBrollClip) -> f64 {
     raw_start.clamp(0., (clip.duration_sec - 1. / clip.fps.min(30.)).max(0.))
 }
 
+struct BrollSpan<'a> {
+    clip_id: &'a str,
+    end: f64,
+    source_start: f64,
+    hold: bool,
+}
+
+fn shifted_broll_spans(
+    segments: &[SplitScreenSegment],
+    duration: f64,
+    offset: f64,
+) -> Vec<BrollSpan<'_>> {
+    let mut spans = Vec::with_capacity(segments.len() + 1);
+    if offset > 0. {
+        let first = &segments[0];
+        spans.push(BrollSpan {
+            clip_id: &first.clip_id,
+            end: offset.min(duration),
+            source_start: first.source_start_sec.unwrap_or(0.),
+            hold: true,
+        });
+    }
+    for segment in segments {
+        let start = segment.at_start + offset;
+        let end = (segment.at_end + offset).min(duration);
+        if end <= start.max(0.) {
+            continue;
+        }
+        spans.push(BrollSpan {
+            clip_id: &segment.clip_id,
+            end,
+            source_start: segment.source_start_sec.unwrap_or(0.) + (-start).max(0.),
+            hold: false,
+        });
+    }
+    if offset < 0. {
+        let last = segments.last().unwrap();
+        let source_start = last.source_start_sec.unwrap_or(0.);
+        let source_end = source_start + last.at_end - last.at_start;
+        spans.push(BrollSpan {
+            clip_id: &last.clip_id,
+            end: duration,
+            source_start: (source_end - 1. / 30.).max(source_start),
+            hold: true,
+        });
+    }
+    spans
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn render_broll_track(
     segments: &[SplitScreenSegment],
     prepared_map: &HashMap<String, PreparedBrollClip>,
@@ -542,11 +591,12 @@ pub async fn render_broll_track(
     let mut list = String::from("ffconcat version 1.0\n");
     let mut prev_frame = 0;
     let total_frames = (clip_dur * 30.).ceil() as u64;
-    for (i, segment) in segments.iter().enumerate() {
-        let end_frame = if i + 1 == segments.len() {
+    let spans = shifted_broll_spans(segments, clip_dur, sync_offset_sec);
+    for (i, span) in spans.iter().enumerate() {
+        let end_frame = if i + 1 == spans.len() {
             total_frames
         } else {
-            (segment.at_end * 30.).round() as u64
+            (span.end * 30.).round() as u64
         }
         .min(total_frames);
         if end_frame <= prev_frame {
@@ -556,8 +606,8 @@ pub async fn render_broll_track(
         prev_frame = end_frame;
         let duration = frames as f64 / 30.;
         let clip = prepared_map
-            .get(&segment.clip_id)
-            .ok_or_else(|| anyhow!("unknown B-roll clip {}", segment.clip_id))?;
+            .get(span.clip_id)
+            .ok_or_else(|| anyhow!("unknown B-roll clip {}", span.clip_id))?;
         let mut cmd = tools::ffmpeg(&tools.ffmpeg);
         let mut graph = String::from("[0:v:0]setpts=PTS-STARTPTS,fps=30[norm];");
         graph.push_str(&fit_panel_filter("[norm]", w, h, fit, "[fit]"));
@@ -573,26 +623,28 @@ pub async fn render_broll_track(
                 graph.push_str(&tools::audio_filter("1:a:0", "a", duration, ""));
             }
         } else {
-            let raw_start = segment.source_start_sec.unwrap_or(0.) - sync_offset_sec;
-            let lead_pad = (-raw_start).clamp(0., duration);
-            let seek_start = secondary_seek(raw_start, clip);
+            let seek_start = secondary_seek(span.source_start, clip);
             if sync_offset_sec == 0. && seek_start == 0. && duration > clip.duration_sec + 1e-6 {
                 cmd.args(["-stream_loop", "-1"]);
             }
             cmd.args(["-ss", &format!("{seek_start:.6}"), "-i"])
                 .arg(&clip.path);
-            graph.push_str(&format!(";[fit]tpad=start_duration={lead_pad:.6}:start_mode=clone:stop_mode=clone:stop_duration={duration:.6},trim=end_frame={frames},setpts=PTS-STARTPTS[v]"));
+            graph.push_str(";[fit]");
+            if span.hold {
+                graph.push_str("trim=end_frame=1,");
+            }
+            graph.push_str(&format!("tpad=stop_mode=clone:stop_duration={duration:.6},trim=end_frame={frames},setpts=PTS-STARTPTS[v]"));
             if need_audio {
                 graph.push(';');
-                if lead_pad < duration - 1e-4
-                    && raw_start < clip.duration_sec
+                if !span.hold
+                    && span.source_start < clip.duration_sec
                     && tools::probe_media_cancel(&tools.ffprobe, &clip.path, cancel)
                         .await?
                         .has_audio
                 {
-                    let delay_ms = (lead_pad * 1000.).round() as u64;
-                    let delay = format!("asetpts=PTS-STARTPTS,adelay={delay_ms}:all=1,");
-                    graph.push_str(&tools::audio_filter("0:a:0", "a", duration, &delay));
+                    graph.push_str(&tools::audio_filter(
+                        "0:a:0", "a", duration, "asetpts=PTS-STARTPTS,",
+                    ));
                 } else {
                     tools::silence(&mut cmd, duration);
                     graph.push_str(&tools::audio_filter("1:a:0", "a", duration, ""));
@@ -963,16 +1015,28 @@ mod tests {
             source_start_sec: None,
             reason: None,
         }];
-        for (offset, colors, audible) in [
-            (0., [0, 1, 2], [true, true, true]),
-            (1., [0, 0, 1], [false, true, true]),
-            (-1., [1, 2, 2], [true, true, false]),
-            (-300., [2, 2, 2], [false, false, false]),
-            (300., [0, 0, 0], [false, false, false]),
+        let repeated = [
+            SplitScreenSegment {
+                at_end: 1.5,
+                ..segments[0].clone()
+            },
+            SplitScreenSegment {
+                at_start: 1.5,
+                ..segments[0].clone()
+            },
+        ];
+        for (timeline, offset, colors, audible) in [
+            (&segments[..], 0., [0, 1, 1, 2, 2], [true, true, true, true, true]),
+            (&segments[..], 1., [0, 0, 0, 1, 1], [false, true, true, true, true]),
+            (&segments[..], -1., [1, 2, 2, 2, 2], [true, true, true, false, false]),
+            (&segments[..], -300., [2, 2, 2, 2, 2], [false; 5]),
+            (&segments[..], 300., [0, 0, 0, 0, 0], [false; 5]),
+            (&repeated[..], 0.5, [0, 0, 1, 0, 0], [false, true, true, true, true]),
+            (&repeated[..], -0.5, [0, 0, 0, 1, 1], [true, true, true, true, false]),
         ] {
             let out = dir.path().join(format!("offset-{offset}.mp4"));
             render_broll_track(
-                &segments,
+                timeline,
                 &clips,
                 64,
                 64,
@@ -1002,7 +1066,7 @@ mod tests {
             .unwrap()
             .stdout;
             assert!(pcm.len().abs_diff(3 * 44100 * 2) < 2048 * 2);
-            for (i, time) in ["0.25", "1.25", "2.25"].into_iter().enumerate() {
+            for (i, time) in ["0.25", "1.25", "1.75", "2.25", "2.75"].into_iter().enumerate() {
                 let rgb = tools::run(
                     tools::ffmpeg(&tools.ffmpeg)
                         .args(["-ss", time, "-i"])
@@ -1019,7 +1083,7 @@ mod tests {
                     pixel[colors[i]] > 200,
                     "offset {offset} at {time}: {pixel:?}"
                 );
-                let sample = (i * 44100 + 11025) * 2;
+                let sample = (time.parse::<f64>().unwrap() * 44100.) as usize * 2;
                 let has_tone = pcm[sample..sample + 8820]
                     .chunks_exact(2)
                     .any(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]).unsigned_abs() > 500);
@@ -1048,16 +1112,23 @@ mod tests {
         let timeout = Duration::from_secs(60);
         for (filename, color, duration, audio) in [
             ("primary.mp4", "red", "3.2", true),
-            ("blue.mp4", "blue", "0.4", false),
+            ("blue.mp4", "blue", "2.0", false),
             ("green.mp4", "lime", "0.4", true),
         ] {
             let mut cmd = tools::ffmpeg(&tools.ffmpeg);
+            let first_color_duration = if filename == "blue.mp4" { "1.6" } else { duration };
             cmd.args([
                 "-f",
                 "lavfi",
                 "-i",
-                &format!("color=c={color}:s=160x90:r=30"),
+                &format!("color=c={color}:s=160x90:r=30:d={first_color_duration}"),
             ]);
+            if filename == "blue.mp4" {
+                cmd.args([
+                    "-f", "lavfi", "-i", "color=lime:s=160x90:r=30:d=0.4",
+                    "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0",
+                ]);
+            }
             if audio {
                 cmd.args([
                     "-f",
@@ -1077,7 +1148,7 @@ mod tests {
             .await
             .unwrap();
         }
-        let mut payload = json!({"primarySource":{"kind":"upload","filePath":"primary.mp4"},"splitScreen":{"enabled":true,"ratio":"40:60","swap":true,"primaryFit":"contain_blur","secondaryVolume":0.5,"matchMode":"sequential","clips":[{"id":"b","kind":"upload","filePath":"blue.mp4"},{"id":"g","kind":"clip","filePath":"green.mp4"}]},"atSec":1.25,"outPath":".frames/split.jpg","aspectRatio":"9:16","captions":false});
+        let mut payload = json!({"primarySource":{"kind":"upload","filePath":"primary.mp4"},"splitScreen":{"enabled":true,"ratio":"40:60","swap":true,"primaryFit":"contain_blur","secondaryVolume":0.5,"syncOffsetSec":0,"matchMode":"sequential","clips":[{"id":"b","kind":"upload","filePath":"blue.mp4"},{"id":"g","kind":"clip","filePath":"green.mp4"}]},"atSec":2.75,"outPath":".frames/split.jpg","aspectRatio":"9:16","captions":false});
         let pipeline = Pipeline::new(PipelineConfig::new(tools.clone(), dir.path()));
         let frame: FrameRequest = serde_json::from_value(payload.clone()).unwrap();
         let result = pipeline.run_frame(&frame, &cancel).await.unwrap();

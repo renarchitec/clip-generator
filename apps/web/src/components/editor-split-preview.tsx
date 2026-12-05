@@ -50,6 +50,7 @@ export function triggerSplitSecondaryPlay(input: {
   primaryOffsetSec: number
   secondaryKind: SplitScreenClipSource["kind"]
   secondaryStartSec?: number | null
+  secondarySegmentStartSec: number
   secondaryEndSec?: number | null
   secondaryTimelineOffset?: number | null
   secondaryDurationSec?: number | null
@@ -69,6 +70,7 @@ export function triggerSplitSecondaryPlay(input: {
     trimEndSec: input.trimEndSec,
     secondaryKind: input.secondaryKind,
     secondaryStartSec: input.secondaryStartSec,
+    secondarySegmentStartSec: input.secondarySegmentStartSec,
     secondaryEndSec: input.secondaryEndSec,
     secondaryTimelineOffset: input.secondaryTimelineOffset,
     syncOffsetSec: input.syncOffsetSec,
@@ -150,6 +152,7 @@ export function EditorSplitPreview({
   primaryRetryPending = false,
   onRetryPrimary,
   secondarySource,
+  secondarySegmentStartSec,
   secondaryRetryPending = false,
   onRetrySecondary,
   trimStartSec,
@@ -174,6 +177,7 @@ export function EditorSplitPreview({
   primaryRetryPending?: boolean
   onRetryPrimary?: () => void
   secondarySource?: SecondarySourcePreview | null
+  secondarySegmentStartSec: number
   secondaryRetryPending?: boolean
   onRetrySecondary?: () => void
   trimStartSec: number
@@ -214,11 +218,17 @@ export function EditorSplitPreview({
     waitRemainingSec: number
   }>({ state: "playing", waitRemainingSec: 0 })
   const autoplayMutedRef = useRef(false)
+  const audioRef = useRef({ muted, volume: secondaryVolume, silent: true })
 
-  // Clear autoplay muted fallback whenever user explicitly adjusts audio settings.
   useEffect(() => {
     autoplayMutedRef.current = false
-  }, [muted, secondaryVolume])
+    audioRef.current.muted = muted
+    audioRef.current.volume = secondaryVolume
+    const secondary = secondaryVideoRef.current
+    if (secondary) {
+      applySecondaryAudio(secondary, secondaryVolume, muted, audioRef.current.silent, false)
+    }
+  }, [muted, secondaryVolume, secondaryUrl, secondaryVideoRef])
 
   useEffect(() => {
     if (isImageSecondary || primaryBlocked || !secondaryUrl) return
@@ -250,6 +260,7 @@ export function EditorSplitPreview({
         trimEndSec,
         secondaryKind,
         secondaryStartSec,
+        secondarySegmentStartSec,
         secondaryEndSec,
         secondaryTimelineOffset,
         syncOffsetSec,
@@ -257,11 +268,13 @@ export function EditorSplitPreview({
       })
 
       updateBadge(target.state, target.waitRemainingSec)
+      const audio = audioRef.current
+      audio.silent = target.state !== "playing"
       applySecondaryAudio(
         secondary,
-        secondaryVolume,
-        muted,
-        target.state !== "playing",
+        audio.volume,
+        audio.muted,
+        audio.silent,
         autoplayMutedRef.current,
       )
 
@@ -348,7 +361,6 @@ export function EditorSplitPreview({
     }
   }, [
     isImageSecondary,
-    muted,
     primaryBlocked,
     primaryOffsetSec,
     primarySrc,
@@ -356,11 +368,11 @@ export function EditorSplitPreview({
     secondaryClip.durationSec,
     secondaryKind,
     secondaryStartSec,
+    secondarySegmentStartSec,
     secondaryEndSec,
     secondaryTimelineOffset,
     secondaryUrl,
     secondaryVideoRef,
-    secondaryVolume,
     syncOffsetSec,
     trimStartSec,
     trimEndSec,
@@ -389,7 +401,7 @@ export function EditorSplitPreview({
             <p className="max-w-[220px] leading-relaxed">
               {primaryPrep?.error ?? st.syncPrimaryUnavailable}
             </p>
-            {onRetryPrimary && primaryPrep?.status !== "unavailable" && (
+            {onRetryPrimary && primaryPrep?.status === "failed" && (
               <Button
                 type="button"
                 size="sm"

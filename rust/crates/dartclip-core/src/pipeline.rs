@@ -785,35 +785,22 @@ impl Pipeline {
             )
             .await?;
             if let Some(dest) = hook_cover {
-                if let Some(first) = segments
-                    .first()
-                    .and_then(|s| split.clips.get(&s.clip_id).map(|clip| (s, clip)))
+                if split_screen::extract_split_cover_frame(
+                    &self.config.tools.ffmpeg,
+                    (&video, moment.start),
+                    (&path, 0., false),
+                    None,
+                    &split.config,
+                    None,
+                    dest,
+                    cancel,
+                )
+                .await
+                .is_err()
                 {
-                    let (segment, clip) = first;
-                    if split_screen::extract_split_cover_frame(
-                        &self.config.tools.ffmpeg,
-                        (&video, moment.start),
-                        (
-                            &clip.path,
-                            split_screen::secondary_seek(
-                                segment.source_start_sec.unwrap_or(0.) - split.config.sync_offset(),
-                                clip,
-                            ),
-                            clip.is_image,
-                        ),
-                        None,
-                        &split.config,
-                        None,
-                        dest,
-                        cancel,
-                    )
-                    .await
-                    .is_err()
-                    {
-                        let _ = fs::remove_file(dest);
-                    }
-                    check_cancel(cancel)?;
+                    let _ = fs::remove_file(dest);
                 }
+                check_cancel(cancel)?;
             }
             broll = Some((path, vol));
         }
@@ -1525,6 +1512,12 @@ impl Pipeline {
                 &split.catalog,
             ));
         }
+        let offset = split.config.sync_offset();
+        if offset.abs() > 1e-4 && split.catalog.len() == 1 && !split.catalog[0].is_image {
+            return Ok(llm::build_sequential_timeline(
+                end - start, &split.catalog, offset,
+            ));
+        }
         if let Some(llm) = self
             .llm
             .as_ref()
@@ -1535,7 +1528,9 @@ impl Pipeline {
                 return Ok(timeline);
             }
         }
-        Ok(llm::build_sequential_timeline(end - start, &split.catalog))
+        Ok(llm::build_sequential_timeline(
+            end - start, &split.catalog, offset,
+        ))
     }
 
     pub(crate) async fn download_broll(
@@ -2831,7 +2826,7 @@ impl Pipeline {
                             .get(&split.catalog[0].id)
                             .context("missing B-roll source")?;
                         let secondary_seek = split_screen::secondary_seek(
-                            request.at_sec - split.config.sync_offset(),
+                            -split.config.sync_offset(),
                             first,
                         );
                         (first.path.clone(), None, secondary_seek, first.is_image)

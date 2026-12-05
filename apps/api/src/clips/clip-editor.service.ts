@@ -105,7 +105,7 @@ export class ClipEditorService {
     sourceRange?: { start: number; end: number },
   ): Promise<ClipEditorResponse> {
     const clip = await this.findOwned(id, userId);
-    const { source, settings } = snapshot(clip);
+    const { source, settings, range } = snapshot(clip);
     const directSourceUrl = await this.browserSourceUrl(source, userId);
     const needsOriginal = needsPreparedOriginalSource(source);
     const prepRange = resolveSourcePrepRange(settings, sourceRange);
@@ -119,7 +119,7 @@ export class ClipEditorService {
     const sourcePrep = directSourceUrl ? null : prepared?.sourcePrep ?? (needsOriginal
       ? { status: 'unavailable' as const, rangeKey: formatEditorRangeKey(prepRange.start, prepRange.end) }
       : null);
-    const secondarySources = await this.secondarySources(id, userId, settings);
+    const secondarySources = await this.secondarySources(id, userId, settings, range?.splitTimeline);
     return {
       clip: { id: clip.id, jobId: clip.jobId, title: clip.title, startSec: clip.startSec, endSec: clip.endSec, ...source },
       settings,
@@ -127,17 +127,21 @@ export class ClipEditorService {
       ...(sourceTimelineOffset !== undefined ? { sourceTimelineOffset } : {}),
       ...(sourcePrep ? { sourcePrep } : {}),
       ...(secondarySources ? { secondarySources } : {}),
+      ...(settings.splitScreen?.enabled && settings.splitScreen.layout !== 'three_panel' && range?.splitTimeline?.length
+        ? { splitTimeline: range.splitTimeline } : {}),
       activeRender: this.activeRender(id, userId),
       lastRender: this.lastFailure(id, userId),
     };
   }
 
-  private async secondarySources(id: string, userId: string, settings: ClipEditorSettings): Promise<ClipEditorResponse['secondarySources']> {
+  private async secondarySources(
+    id: string, userId: string, settings: ClipEditorSettings, timeline: ManualRange['splitTimeline'],
+  ): Promise<ClipEditorResponse['secondarySources']> {
     const clips = secondaryVideos(settings);
     if (!clips.length) return undefined;
     const entries = await Promise.all(clips.map(async (clip) => {
       if (clip.kind === 'url' && clip.url) {
-        const { start, end } = secondaryPrepRange(settings, clip);
+        const { start, end } = secondaryPrepRange(settings, clip, timeline);
         const prepared = await this.editorSource.resolveForGet(id, userId, clip.url, start, end, clip.id);
         return [clip.id, {
           url: prepared.sourceUrl ? `/api${prepared.sourceUrl}` : null,
@@ -146,18 +150,18 @@ export class ClipEditorService {
         }] as const;
       }
       const url = clip.kind === 'url' || clip.clipId === id
-        ? null : await this.browserSourceUrl({ url: '', primarySource: clip }, userId, true);
+        ? null : await this.browserSourceUrl({ url: '', primarySource: clip }, userId);
       return [clip.id, { url, timelineOffset: clip.startSec ?? 0, prep: null }] as const;
     }));
     return Object.fromEntries(entries);
   }
 
   async retrySource(id: string, userId: string, range?: { start: number; end: number }, secondaryClipId?: string): Promise<ClipEditorSourcePrep> {
-    const { settings, source } = snapshot(await this.findOwned(id, userId));
+    const { settings, source, range: savedRange } = snapshot(await this.findOwned(id, userId));
     if (secondaryClipId !== undefined) {
       const clip = secondaryVideos(settings).find((clip) => clip.id === secondaryClipId);
       if (clip?.kind !== 'url' || !clip.url) throw new NotFoundException('Video sekunder editor tidak tersedia.');
-      const { start, end } = secondaryPrepRange(settings, clip);
+      const { start, end } = secondaryPrepRange(settings, clip, savedRange?.splitTimeline);
       return this.editorSource.retryPrepare(id, userId, clip.url, start, end, clip.id);
     }
     if (!needsPreparedOriginalSource(source)) throw new NotFoundException('Video sumber editor tidak tersedia.');
@@ -281,7 +285,7 @@ export class ClipEditorService {
     };
   }
 
-  private async browserSourceUrl(source: EditorSource, userId: string, secondary = false): Promise<string | null> {
+  private async browserSourceUrl(source: EditorSource, userId: string): Promise<string | null> {
     const primary = source.primarySource;
     if (!primary || primary.kind === 'url') return null;
     const route = primary.kind === 'upload' && primary.mediaId ? `/api/media/${encodeURIComponent(primary.mediaId)}/file`
@@ -290,7 +294,7 @@ export class ClipEditorService {
     try {
       const { primarySource } = await this.media.resolvePrimarySource(userId, source.url, primary);
       const filePath = primarySource?.filePath;
-      if (!filePath || (!secondary && !['.mp4', '.m4v', '.webm'].includes(extname(filePath).toLowerCase()))) return null;
+      if (!filePath || !['.mp4', '.m4v', '.webm'].includes(extname(filePath).toLowerCase())) return null;
       const existing = await resolveExistingMediaFile(this.config.clipsDir, filePath);
       return existing && (await lstat(existing)).size > 0 ? route : null;
     } catch (error) {
@@ -706,10 +710,12 @@ function secondaryVideos(settings: ClipEditorSettings): SplitScreenClipSource[] 
   return split?.enabled && split.layout !== 'three_panel' ? split.clips.filter((clip) => clip.mediaType !== 'image') : [];
 }
 
-function secondaryPrepRange(settings: ClipEditorSettings, clip: SplitScreenClipSource) {
+function secondaryPrepRange(settings: ClipEditorSettings, clip: SplitScreenClipSource, timeline: ManualRange['splitTimeline']) {
   const start = clip.startSec ?? 0;
-  const margin = Math.abs(settings.splitScreen?.syncOffsetSec ?? 0) + 10;
-  const duration = Math.max(15, settings.end - settings.start + margin);
+  const margin = Math.abs(settings.splitScreen?.syncOffsetSec ?? 0) + 45;
+  const segmentStart = (timeline ?? []).reduce((latest, segment) =>
+    segment.clipId === clip.id ? Math.max(latest, segment.sourceStartSec ?? 0) : latest, 0);
+  const duration = Math.max(15, settings.end - settings.start + margin + segmentStart);
   const end = Math.min(clip.endSec ?? Infinity, start + Math.min(1800, duration));
   return { start, end };
 }

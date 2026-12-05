@@ -42,6 +42,7 @@ fn effective_broll_duration(item: &BrollCatalogItem) -> f64 {
 pub fn build_sequential_timeline(
     clip_dur: f64,
     catalog: &[BrollCatalogItem],
+    sync_offset_sec: f64,
 ) -> Vec<SplitScreenSegment> {
     let items: Vec<_> = catalog.iter().filter(|item| usable_broll(item)).collect();
     if items.is_empty() || !clip_dur.is_finite() || clip_dur <= 0. {
@@ -51,7 +52,8 @@ pub fn build_sequential_timeline(
         .iter()
         .map(|item| effective_broll_duration(item))
         .sum();
-    let equal = total > clip_dur;
+    let equal = total > clip_dur
+        || (sync_offset_sec.abs() > 1e-4 && items.len() == 1 && !items[0].is_image);
     let mut segments = Vec::new();
     let mut start = 0.;
     for (i, item) in items.iter().cycle().enumerate() {
@@ -119,7 +121,7 @@ pub fn normalize_split_timeline(
         segments.push(seg);
     }
     if segments.is_empty() {
-        return build_sequential_timeline(clip_dur, catalog);
+        return build_sequential_timeline(clip_dur, catalog, 0.);
     }
     let longest = segments
         .iter()
@@ -216,7 +218,7 @@ mod split_timeline_tests {
     #[test]
     fn sequential_distributes_preserves_natural_lengths_and_cycles() {
         let catalog = [item("a", 2.), item("b", 4.), item("bad", f64::NAN)];
-        let sequential = build_sequential_timeline(9., &catalog);
+        let sequential = build_sequential_timeline(9., &catalog, 0.);
         continuous(&sequential, 9.);
         assert_eq!(
             sequential,
@@ -228,15 +230,21 @@ mod split_timeline_tests {
             ]
         );
         assert_eq!(
-            build_sequential_timeline(3., &catalog),
+            build_sequential_timeline(3., &catalog, 0.),
             vec![segment("a", 0., 1.5, 0.), segment("b", 1.5, 3., 0.)]
         );
         assert_eq!(
             normalize_split_timeline(vec![segment("unknown", 0., 9., 0.)], 9., &catalog),
             sequential
         );
-        assert!(build_sequential_timeline(9., &[]).is_empty());
-        assert!(build_sequential_timeline(f64::INFINITY, &catalog).is_empty());
+        assert!(build_sequential_timeline(9., &[], 0.).is_empty());
+        assert!(build_sequential_timeline(f64::INFINITY, &catalog, 0.).is_empty());
+        for offset in [-1., 1.] {
+            assert_eq!(
+                build_sequential_timeline(9., &catalog[..1], offset),
+                vec![segment("a", 0., 9., 0.)]
+            );
+        }
     }
 }
 

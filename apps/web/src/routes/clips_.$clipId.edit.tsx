@@ -86,6 +86,7 @@ import {
   editorRangeKey,
   cropSourceReadyForSave,
   editorSourceQueryPath,
+  firstSplitPreviewVideo,
   needsOriginalSourceClip,
   originalPreviewReady,
   sourcePreviewBlocked as isSourcePreviewBlocked,
@@ -238,10 +239,15 @@ function Editor({ data }: { data: EditorData }) {
   const isTwoPanelSplit = Boolean(
     splitScreen?.enabled && splitScreen.layout !== "three_panel",
   )
-  const firstVideoClip = useMemo(
-    () => splitScreen?.clips.find((c) => c.mediaType !== "image") ?? null,
-    [splitScreen?.clips],
+  const splitTimeline = s.start === data.settings.start && s.end === data.settings.end
+    ? data.splitTimeline
+    : undefined
+  const firstVideo = useMemo(
+    () => firstSplitPreviewVideo(splitScreen?.clips ?? [], splitTimeline),
+    [splitScreen?.clips, splitTimeline],
   )
+  const firstVideoClip = firstVideo?.clip ?? null
+  const secondarySegmentStartSec = firstVideo?.sourceStartSec ?? 0
   const activeSecondaryClip = firstVideoClip ?? splitScreen?.clips[0] ?? null
   const showSplitPreview = Boolean(
     isTwoPanelSplit && activeSecondaryClip && !layout,
@@ -716,6 +722,7 @@ function Editor({ data }: { data: EditorData }) {
           primaryOffsetSec: offset,
           secondaryKind: firstVideoClip.kind,
           secondaryStartSec: firstVideoClip.startSec,
+          secondarySegmentStartSec,
           secondaryEndSec: firstVideoClip.endSec,
           secondaryTimelineOffset: secondarySource?.timelineOffset,
           secondaryDurationSec: firstVideoClip.durationSec,
@@ -735,6 +742,7 @@ function Editor({ data }: { data: EditorData }) {
     rendering,
     s.start,
     s.end,
+    secondarySegmentStartSec,
     secondarySource?.timelineOffset,
     showSplitPreview,
     splitScreen,
@@ -1377,6 +1385,7 @@ function Editor({ data }: { data: EditorData }) {
                         primaryRetryPending={sourcePrepMutation.isPending}
                         onRetryPrimary={() => sourcePrepMutation.mutate()}
                         secondarySource={secondarySource}
+                        secondarySegmentStartSec={secondarySegmentStartSec}
                         secondaryRetryPending={secondaryPrepMutation.isPending}
                         onRetrySecondary={() =>
                           secondaryPrepMutation.mutate(activeSecondaryClip.id)

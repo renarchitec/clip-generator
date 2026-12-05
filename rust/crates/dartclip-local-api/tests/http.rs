@@ -1875,6 +1875,7 @@ async fn split_editor_prepares_secondary_and_saves_sync_with_new_upload() {
         "media/secondary.mp4",
         "clip.mp4",
         "other.mp4",
+        "other.mkv",
     ] {
         std::fs::write(root.join(path), b"fixture").unwrap();
     }
@@ -1889,7 +1890,7 @@ async fn split_editor_prepares_secondary_and_saves_sync_with_new_upload() {
             {"id":"b2","kind":"clip","clipId":"other","startSec":1,"label":"Clip"}
         ]
     });
-    let timeline = json!([{"atStart":0,"atEnd":3,"clipId":"b1"}]);
+    let timeline = json!([{"atStart":0,"atEnd":3,"clipId":"b1","sourceStartSec":2}]);
     db.execute(
         "INSERT INTO jobs (id,url,status,mode,captions,normalize_audio,primary_source_json,split_screen_json,ranges_json,created_at,updated_at)
          VALUES ('job','media://primary','done','manual',0,0,?1,?2,?3,'2026-01-01','2026-01-01')",
@@ -1920,6 +1921,7 @@ async fn split_editor_prepares_secondary_and_saves_sync_with_new_upload() {
     .await
     .unwrap();
     assert_eq!(view["settings"]["splitScreen"]["syncOffsetSec"], 1.25);
+    assert_eq!(view["splitTimeline"], timeline);
     assert_eq!(view["secondarySources"]["b1"]["timelineOffset"], 1.0);
     assert_eq!(
         view["secondarySources"]["b2"],
@@ -1941,6 +1943,15 @@ async fn split_editor_prepares_secondary_and_saves_sync_with_new_upload() {
         StatusCode::NOT_FOUND,
     )
     .await;
+
+    db.execute_batch("UPDATE clips SET file_path='other.mkv' WHERE id='other';
+        UPDATE jobs SET split_screen_json=json_remove(split_screen_json, '$.clips[0].endSec') WHERE id='job';").unwrap();
+    let with_headroom = ok(api.get(editor)).await;
+    assert!(with_headroom["secondarySources"]["b2"]["url"].is_null());
+    assert_eq!(with_headroom["secondarySources"]["b1"]["prep"]["rangeKey"], "1:52.25");
+    let retry = api.post("/clips/clip/editor/source/retry").json(&json!({"secondaryClipId":"b1"}))
+        .send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(retry["rangeKey"], "1:52.25");
 
     let mut split = config;
     split["clips"] = json!([{"id":"b1","kind":"upload","mediaId":"new-upload","startSec":1}]);

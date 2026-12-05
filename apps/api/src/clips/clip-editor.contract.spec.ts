@@ -277,6 +277,18 @@ test('editor returns owned video sources and retries the chosen secondary URL', 
   ]);
   await assert.rejects(controller.retryEditorSource('source-clip', { secondaryClipId: 'upload-card' }, owner), httpStatus(404));
   await assert.rejects(controller.retryEditorSource('source-clip', { secondaryClipId: 'url-card' }, { id: 'stranger' }), httpStatus(404));
+  const split = f.original.job.splitScreen;
+  delete split.clips[2].endSec;
+  const timeline = [{ atStart: 0, atEnd: 10, clipId: 'url-card', sourceStartSec: 4 }];
+  f.original.job.ranges = [{ start: 10, end: 20, splitTimeline: timeline }];
+  await writeFile(join(f.clipsDir, 'resolved/source.mkv'), 'unsupported');
+  f.setSourcePath('resolved/source.mkv');
+  const withTimeline = await controller.getEditor('source-clip', undefined, undefined, owner);
+  assert.deepEqual(withTimeline.splitTimeline, timeline);
+  assert.equal(withTimeline.secondarySources?.['clip-card'].url, null);
+  assert.equal(withTimeline.secondarySources?.['url-card'].prep?.rangeKey, '10:71');
+  await controller.retryEditorSource('source-clip', { secondaryClipId: 'url-card' }, owner);
+  assert.deepEqual(retried.at(-1), ['source-clip', 'owner', url, 10, 71, 'url-card']);
   f.removeSourceAccess();
   assert.equal((await controller.getEditor('source-clip', undefined, undefined, owner)).secondarySources?.['upload-card'].url, null);
   f.original.job.splitScreen.layout = 'three_panel';

@@ -30,6 +30,7 @@ import {
   sourcePreviewBlocked,
   sourcePrepMatchesTrim,
   computeSecondaryPreviewTime,
+  firstSplitPreviewVideo,
   sanitizeEditorSplitScreen,
 } from './clip-editor.ts'
 import {
@@ -282,6 +283,21 @@ test('secondary timing follows source trims in full files and prepared sections'
     assert.deepEqual(computeSecondaryPreviewTime({ ...input, trimEndSec: 15, primaryTimeSec: 15, syncOffsetSec: 0 }),
       { elementTime: firstFrame + 5, state: 'ended', waitRemainingSec: 0 })
   }
+})
+
+test('editor uses the first video segment in timeline order and includes its source start', () => {
+  const clips = [{ id: 'a', kind: 'upload' }, { id: 'image', mediaType: 'image' }, { id: 'b', kind: 'url' }]
+  const timeline = [
+    { clipId: 'a', atStart: 5, sourceStartSec: 3 },
+    { clipId: 'b', atStart: 2, sourceStartSec: 7 },
+    { clipId: 'image', atStart: 0 },
+  ]
+  assert.deepEqual(firstSplitPreviewVideo(clips, timeline), { clip: clips[2], sourceStartSec: 7 })
+  assert.deepEqual(firstSplitPreviewVideo(clips), { clip: clips[0], sourceStartSec: 0 })
+  assert.deepEqual(computeSecondaryPreviewTime({
+    primaryTimeSec: 30, trimStartSec: 30, secondaryKind: 'url', secondaryStartSec: 10,
+    secondarySegmentStartSec: 7, secondaryTimelineOffset: 10, syncOffsetSec: 1,
+  }), { elementTime: 7, state: 'waiting', waitRemainingSec: 1 })
 })
 
 test('prepareEditorSaveSettings preserves splitScreen, strips clip filePath, and omits zero or three-panel syncOffsetSec', () => {

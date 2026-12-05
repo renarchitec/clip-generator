@@ -473,7 +473,7 @@ async fn view(
         let (Some(clip_id), Some(url)) = (clip["id"].as_str(), clip["url"].as_str()) else {
             continue;
         };
-        let (start, end) = secondary_prep_range(&ctx.settings, clip);
+        let (start, end) = secondary_prep_range(&ctx, clip);
         let resolved = state
             .0
             .editor_source
@@ -492,6 +492,12 @@ async fn view(
     }
     if !secondary_sources.is_empty() {
         body["secondarySources"] = Value::Object(secondary_sources);
+    }
+    let split = &ctx.settings["splitScreen"];
+    if split["enabled"] == true && split["layout"] != "three_panel" {
+        if let Some(segments) = ctx.range["splitTimeline"].as_array().filter(|s| !s.is_empty()) {
+            body["splitTimeline"] = json!(segments);
+        }
     }
     Ok(Json(body))
 }
@@ -522,19 +528,27 @@ fn secondary_videos(settings: &Value) -> impl Iterator<Item = &Value> {
         })
 }
 
-fn secondary_prep_range(settings: &Value, clip: &Value) -> (f64, f64) {
+fn secondary_prep_range(ctx: &Context, clip: &Value) -> (f64, f64) {
+    let settings = &ctx.settings;
     let start = clip["startSec"].as_f64().unwrap_or(0.);
     let margin = settings["splitScreen"]["syncOffsetSec"]
         .as_f64()
         .unwrap_or(0.)
         .abs()
-        + 10.;
+        + 45.;
     let duration =
         settings["end"].as_f64().unwrap_or(0.) - settings["start"].as_f64().unwrap_or(0.);
+    let segment_start = ctx.range["splitTimeline"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|segment| segment["clipId"] == clip["id"])
+        .filter_map(|segment| segment["sourceStartSec"].as_f64())
+        .fold(0., f64::max);
     let end = clip["endSec"]
         .as_f64()
         .unwrap_or(f64::INFINITY)
-        .min(start + (duration + margin).clamp(15., 1800.));
+        .min(start + (duration + margin + segment_start).clamp(15., 1800.));
     (start, end)
 }
 
@@ -560,7 +574,15 @@ fn local_secondary_url(
     let result = jobs::resolve_primary(db, &Value::Null, clip)
         .and_then(|(_, source)| local_source(state, db, &source));
     match result {
-        Ok(Some(path)) if std::fs::metadata(state.0.config.clips_dir.join(&path))?.len() > 0 => {
+        Ok(Some(path))
+            if Path::new(&path)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "webm")
+                })
+                && std::fs::metadata(state.0.config.clips_dir.join(&path))?.len() > 0 =>
+        {
             Ok(url)
         }
         Ok(_) | Err(ApiError(StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST, _)) => Ok(None),
@@ -587,7 +609,7 @@ async fn retry_source(
             .find(|clip| clip["id"] == clip_id && clip["kind"] == "url")
             .ok_or_else(ApiError::missing)?;
         let url = clip["url"].as_str().ok_or_else(ApiError::missing)?;
-        let (start, end) = secondary_prep_range(&ctx.settings, clip);
+        let (start, end) = secondary_prep_range(&ctx, clip);
         (url, start, end, Some(clip_id))
     } else {
         if !editor_source::needs_prepared_primary(&ctx.job["primarySource"]) {
