@@ -42,6 +42,7 @@ import {
   type SplitMatchMode,
   type SplitPanelFit,
   type SplitScreenClipSource,
+  normalizeSplitSyncOffset,
   type SplitScreenConfig,
   type SplitScreenRatio,
   type TranscriptSource,
@@ -277,8 +278,10 @@ export function sanitizeTemplateSplitScreen(
     topPct = clamp(Math.round(obj.topPct), SPLIT_TWO_PANEL_MIN_PCT, SPLIT_TWO_PANEL_MAX_PCT);
   }
 
+  const syncOffsetSec = layout ? undefined : normalizeSplitSyncOffset(obj.syncOffsetSec);
   return {
     ...(layout ? { layout } : {}),
+    ...(syncOffsetSec !== undefined ? { syncOffsetSec } : {}),
     enabled,
     ratio,
     ...(topPct !== undefined ? { topPct } : {}),

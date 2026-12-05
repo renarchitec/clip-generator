@@ -163,23 +163,13 @@ export class ClipsController {
 
   @Post(':id/editor/source/retry')
   @HttpCode(202)
-  async retryEditorSource(
+  retryEditorSource(
     @Param('id') id: string,
     @Body() body: unknown,
     @CurrentUser() user: { id: string },
   ) {
-    const range = parseSourceRangeBody(body);
-    const editor = await this.editor.get(id, user.id, range);
-    if (editor.sourceUrl && editor.sourcePrep?.status === 'ready') {
-      return editor.sourcePrep;
-    }
-    return this.editorSource.retryPrepare(
-      id,
-      user.id,
-      editor.clip.url,
-      range.start,
-      range.end,
-    );
+    const { range, secondaryClipId } = parseSourceRetryBody(body);
+    return this.editor.retrySource(id, user.id, range, secondaryClipId);
   }
 
   @Post(':id/editor')
@@ -259,15 +249,21 @@ function parseSourceRangeQuery(
   return parseSourceRangePair(sourceStart, sourceEnd);
 }
 
-function parseSourceRangeBody(body: unknown): { start: number; end: number } {
+function parseSourceRetryBody(body: unknown): { range?: { start: number; end: number }; secondaryClipId?: string } {
+  if (body === undefined) return {};
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
-    throw new BadRequestException('Body retry membutuhkan start dan end.');
+    throw new BadRequestException('Body retry tidak valid.');
   }
-  const { start, end } = body as { start?: unknown; end?: unknown };
+  const { start, end, secondaryClipId } = body as { start?: unknown; end?: unknown; secondaryClipId?: unknown };
+  if (secondaryClipId !== undefined) {
+    if (typeof secondaryClipId !== 'string' || !secondaryClipId) throw new BadRequestException('ID video sekunder tidak valid.');
+    return { secondaryClipId };
+  }
+  if (start === undefined && end === undefined) return {};
   if (typeof start !== 'number' || typeof end !== 'number') {
     throw new BadRequestException('Body retry membutuhkan start dan end numerik.');
   }
-  return parseSourceRangePair(String(start), String(end));
+  return { range: parseSourceRangePair(String(start), String(end)) };
 }
 
 function parseSourceRangePair(rawStart: string, rawEnd: string): { start: number; end: number } {

@@ -13,11 +13,11 @@ import { extname } from 'node:path';
 import {
   ASPECT_RATIOS, CAPTION_LANGUAGES, DEFAULT_ASPECT, DEFAULT_CAPTION_LANGUAGE, DEFAULT_REFRAME,
   DEFAULT_TRANSCRIPT_SOURCE, REFRAME_MODES, TRANSCRIPT_SOURCES, normalizeCaptionStyle,
-  normalizeFreeCrop, normalizeHookMotion, normalizeHookTemplate, normalizeSourceWatermark, normalizeWorkspaceCaptionContext,
+  normalizeFreeCrop, normalizeSplitSyncOffset, normalizeHookMotion, normalizeHookTemplate, normalizeSourceWatermark, normalizeWorkspaceCaptionContext,
 } from '@clipper/shared';
 import type {
   ClipEditorActiveRendersResponse, ClipEditorRenderProgress, ClipEditorRenderStatus, ClipEditorResponse, ClipEditorSettings, ClipResult, JobData, JobResult, ManualRange,
-  PrimaryMediaSource, SaveClipEditorRequest, SaveClipEditorResponse, SplitScreenConfig, ThreePanelImageSource, UserRole,
+  ClipEditorSourcePrep, SplitScreenClipSource, PrimaryMediaSource, SaveClipEditorRequest, SaveClipEditorResponse, SplitScreenConfig, ThreePanelImageSource, UserRole,
 } from '@clipper/shared';
 import { AppConfig } from '../config/app-config.service';
 import { DemoService } from '../demo/demo.service';
@@ -119,15 +119,50 @@ export class ClipEditorService {
     const sourcePrep = directSourceUrl ? null : prepared?.sourcePrep ?? (needsOriginal
       ? { status: 'unavailable' as const, rangeKey: formatEditorRangeKey(prepRange.start, prepRange.end) }
       : null);
+    const secondarySources = await this.secondarySources(id, userId, settings);
     return {
       clip: { id: clip.id, jobId: clip.jobId, title: clip.title, startSec: clip.startSec, endSec: clip.endSec, ...source },
       settings,
       sourceUrl,
       ...(sourceTimelineOffset !== undefined ? { sourceTimelineOffset } : {}),
       ...(sourcePrep ? { sourcePrep } : {}),
+      ...(secondarySources ? { secondarySources } : {}),
       activeRender: this.activeRender(id, userId),
       lastRender: this.lastFailure(id, userId),
     };
+  }
+
+  private async secondarySources(id: string, userId: string, settings: ClipEditorSettings): Promise<ClipEditorResponse['secondarySources']> {
+    const clips = secondaryVideos(settings);
+    if (!clips.length) return undefined;
+    const entries = await Promise.all(clips.map(async (clip) => {
+      if (clip.kind === 'url' && clip.url) {
+        const { start, end } = secondaryPrepRange(settings, clip);
+        const prepared = await this.editorSource.resolveForGet(id, userId, clip.url, start, end, clip.id);
+        return [clip.id, {
+          url: prepared.sourceUrl ? `/api${prepared.sourceUrl}` : null,
+          timelineOffset: prepared.sourceTimelineOffset,
+          prep: prepared.sourcePrep,
+        }] as const;
+      }
+      const url = clip.kind === 'url' || clip.clipId === id
+        ? null : await this.browserSourceUrl({ url: '', primarySource: clip }, userId, true);
+      return [clip.id, { url, timelineOffset: clip.startSec ?? 0, prep: null }] as const;
+    }));
+    return Object.fromEntries(entries);
+  }
+
+  async retrySource(id: string, userId: string, range?: { start: number; end: number }, secondaryClipId?: string): Promise<ClipEditorSourcePrep> {
+    const { settings, source } = snapshot(await this.findOwned(id, userId));
+    if (secondaryClipId !== undefined) {
+      const clip = secondaryVideos(settings).find((clip) => clip.id === secondaryClipId);
+      if (clip?.kind !== 'url' || !clip.url) throw new NotFoundException('Video sekunder editor tidak tersedia.');
+      const { start, end } = secondaryPrepRange(settings, clip);
+      return this.editorSource.retryPrepare(id, userId, clip.url, start, end, clip.id);
+    }
+    if (!needsPreparedOriginalSource(source)) throw new NotFoundException('Video sumber editor tidak tersedia.');
+    const { start, end } = resolveSourcePrepRange(settings, range);
+    return this.editorSource.retryPrepare(id, userId, source.url, start, end);
   }
 
   private lastFailure(id: string, userId: string): ClipEditorResponse['lastRender'] {
@@ -246,7 +281,7 @@ export class ClipEditorService {
     };
   }
 
-  private async browserSourceUrl(source: EditorSource, userId: string): Promise<string | null> {
+  private async browserSourceUrl(source: EditorSource, userId: string, secondary = false): Promise<string | null> {
     const primary = source.primarySource;
     if (!primary || primary.kind === 'url') return null;
     const route = primary.kind === 'upload' && primary.mediaId ? `/api/media/${encodeURIComponent(primary.mediaId)}/file`
@@ -255,7 +290,7 @@ export class ClipEditorService {
     try {
       const { primarySource } = await this.media.resolvePrimarySource(userId, source.url, primary);
       const filePath = primarySource?.filePath;
-      if (!filePath || !['.mp4', '.m4v', '.webm'].includes(extname(filePath).toLowerCase())) return null;
+      if (!filePath || (!secondary && !['.mp4', '.m4v', '.webm'].includes(extname(filePath).toLowerCase()))) return null;
       const existing = await resolveExistingMediaFile(this.config.clipsDir, filePath);
       return existing && (await lstat(existing)).size > 0 ? route : null;
     } catch (error) {
@@ -374,7 +409,9 @@ export class ClipEditorService {
         start: settings.start, end: settings.end, title: Array.from(clip.title).slice(0, 70).join(''),
         ...(settings.hookText ? { hookText: settings.hookText } : {}),
         ...(splitScreen?.layout === 'three_panel' && preserved.panelImages ? { panelImages: preserved.panelImages } : {}),
-        ...(splitScreen && sameTrim && preserved.splitTimeline ? { splitTimeline: preserved.splitTimeline } : {}),
+        ...(splitScreen && splitScreen.layout !== 'three_panel' && sameTrim && preserved.splitTimeline?.length &&
+          preserved.splitTimeline.every((segment) => splitScreen.clips.some((source) => source.id === segment.clipId))
+          ? { splitTimeline: preserved.splitTimeline } : {}),
       }], splitScreen),
       this.watermarks.resolveSettings(settings.watermark, userId),
       this.outros.resolveSettings(settings.outro, userId),
@@ -586,6 +623,7 @@ function snapshot(clip: EditorClip): EditorSnapshot {
       settings: {
         ...persisted.settings,
         hookMotion: normalizeHookMotion(persisted.settings?.hookMotion),
+        splitScreen: publicSplit(persisted.settings?.splitScreen ?? null),
       },
     };
   }
@@ -632,7 +670,14 @@ function publicSource(source: PrimaryMediaSource | null): EditorSource['primaryS
 }
 
 function publicSplit(split: SplitScreenConfig | null): ClipEditorSettings['splitScreen'] {
-  return split && { ...split, clips: split.clips.map(({ filePath: _path, ...reference }) => reference) };
+  if (!split) return null;
+  const { syncOffsetSec: offset, clips, ...settings } = split;
+  const syncOffsetSec = split.layout === 'three_panel' ? undefined : normalizeSplitSyncOffset(offset);
+  return {
+    ...settings,
+    ...(syncOffsetSec !== undefined ? { syncOffsetSec } : {}),
+    clips: clips.map(({ filePath: _path, ...reference }) => reference),
+  };
 }
 
 function publicRange(input?: ManualRange): EditorSnapshot['range'] {
@@ -654,6 +699,19 @@ function known<T extends string>(options: readonly T[], value: string, fallback:
 function needsPreparedOriginalSource(source: EditorSource): boolean {
   const kind = source.primarySource?.kind ?? 'url';
   return kind === 'url';
+}
+
+function secondaryVideos(settings: ClipEditorSettings): SplitScreenClipSource[] {
+  const split = settings.splitScreen;
+  return split?.enabled && split.layout !== 'three_panel' ? split.clips.filter((clip) => clip.mediaType !== 'image') : [];
+}
+
+function secondaryPrepRange(settings: ClipEditorSettings, clip: SplitScreenClipSource) {
+  const start = clip.startSec ?? 0;
+  const margin = Math.abs(settings.splitScreen?.syncOffsetSec ?? 0) + 10;
+  const duration = Math.max(15, settings.end - settings.start + margin);
+  const end = Math.min(clip.endSec ?? Infinity, start + Math.min(1800, duration));
+  return { start, end };
 }
 
 function formatEditorRangeKey(startSec: number, endSec: number): string {

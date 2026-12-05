@@ -3,7 +3,7 @@ import {
   DEFAULT_THREE_PANEL_BOTTOM_PCT, DEFAULT_THREE_PANEL_TOP_PCT, SPLIT_MATCH_MODES, SPLIT_PANEL_FITS,
   SPLIT_PANEL_PAN_LIMIT, SPLIT_PANEL_ZOOM_MAX, SPLIT_PANEL_ZOOM_MIN,
   SPLIT_SCREEN_MAX_CLIPS, SPLIT_SCREEN_RATIOS, SPLIT_THREE_PANEL_MAX_SIDE_PCT, SPLIT_THREE_PANEL_MIN_CENTER_PCT,
-  SPLIT_THREE_PANEL_MIN_SIDE_PCT, SPLIT_TWO_PANEL_MAX_PCT, SPLIT_TWO_PANEL_MIN_PCT,
+  normalizeSplitSyncOffset, SPLIT_SYNC_OFFSET_MIN, SPLIT_SYNC_OFFSET_MAX, SPLIT_THREE_PANEL_MIN_SIDE_PCT, SPLIT_TWO_PANEL_MAX_PCT, SPLIT_TWO_PANEL_MIN_PCT,
 } from '@clipper/shared';
 import type {
   AspectRatio,
@@ -83,6 +83,11 @@ export class MediaResolverService {
     const panelFits: Pick<SplitScreenConfig, 'topFit' | 'bottomFit'> = {};
     const panelFrames: Pick<SplitScreenConfig, PanelFrameKey> = {};
     const isThreePanel = config.layout === 'three_panel';
+    const offset = config.syncOffsetSec;
+    if (!isThreePanel && offset != null && (!Number.isFinite(offset) || offset < SPLIT_SYNC_OFFSET_MIN || offset > SPLIT_SYNC_OFFSET_MAX)) {
+      throw new BadRequestException('Offset sinkronisasi split screen tidak valid.');
+    }
+    const syncOffsetSec = isThreePanel ? undefined : normalizeSplitSyncOffset(offset);
     if (isThreePanel) {
       if ((topPct !== undefined && (!Number.isInteger(topPct) || topPct < SPLIT_THREE_PANEL_MIN_SIDE_PCT || topPct > SPLIT_THREE_PANEL_MAX_SIDE_PCT)) ||
           (bottomPct !== undefined && (!Number.isInteger(bottomPct) || bottomPct < SPLIT_THREE_PANEL_MIN_SIDE_PCT || bottomPct > SPLIT_THREE_PANEL_MAX_SIDE_PCT))) {
@@ -142,6 +147,7 @@ export class MediaResolverService {
       ...proportions,
       enabled: true, ratio, swap, primaryFit, secondaryFit, ...panelFits, ...panelFrames, matchMode,
       secondaryVolume: Math.max(0, Math.min(1, secondaryVolume)),
+      ...(syncOffsetSec !== undefined ? { syncOffsetSec } : {}),
       clips: resolved,
     };
   }

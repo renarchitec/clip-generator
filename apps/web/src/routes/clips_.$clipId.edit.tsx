@@ -41,9 +41,15 @@ import {
   EditorSourceCropOverlay,
 } from "@/components/editor-crop-preview"
 import {
+  EditorSplitPreview,
+  triggerSplitSecondaryPlay,
+} from "@/components/editor-split-preview"
+import {
   EditorTimeline,
   type InspectorTab,
 } from "@/components/editor-timeline"
+import { useSplitText } from "@/components/media-source-picker"
+import { SplitSyncOffsetControl } from "@/components/split-sync-offset-control"
 import { useWatermarkLibrary } from "@/components/watermark-manager"
 import {
   WatermarkOverlay,
@@ -105,6 +111,10 @@ import {
 } from "@/lib/source-watermark"
 import { cn } from "@/lib/utils"
 import {
+  formatSplitProportions,
+  resolveSplitSyncOffset,
+} from "@/lib/split-screen"
+import {
   WATERMARK_MAX_PER_JOB,
   defaultWatermarkSettings,
   isVideoWatermark,
@@ -135,6 +145,12 @@ function formatElapsed(seconds: number | undefined) {
   return `${Math.floor(total / 60).toString().padStart(2, "0")}:${(total % 60).toString().padStart(2, "0")}`
 }
 
+function hasPreparingSecondary(data?: EditorData): boolean {
+  return Object.values(data?.secondarySources ?? {}).some(
+    (entry) => entry?.prep?.status === "preparing",
+  )
+}
+
 function EditorPage() {
   const { clipId } = Route.useParams()
   const { user } = Route.useRouteContext()
@@ -143,7 +159,10 @@ function EditorPage() {
     queryKey: ["clip-editor", clipId],
     queryFn: () => api<EditorData>(endpoint(clipId)),
     refetchInterval: (state) =>
-      state.state.data?.sourcePrep?.status === "preparing" ? 2000 : false,
+      state.state.data?.sourcePrep?.status === "preparing" ||
+      hasPreparingSecondary(state.state.data)
+        ? 2000
+        : false,
   })
 
   return (
@@ -192,6 +211,7 @@ type MonitorView = "split" | "source" | "output"
 function Editor({ data }: { data: EditorData }) {
   const { clip } = data
   const t = useT()
+  const st = useSplitText()
   const { language } = useLanguage()
   const initialSourceWatermark = useMemo(
     () => normalizeSourceWatermark(data.settings.sourceWatermark),
@@ -214,7 +234,20 @@ function Editor({ data }: { data: EditorData }) {
   )
 
   const layout = s.facecamLayout
+  const splitScreen = s.splitScreen
+  const isTwoPanelSplit = Boolean(
+    splitScreen?.enabled && splitScreen.layout !== "three_panel",
+  )
+  const firstVideoClip = useMemo(
+    () => splitScreen?.clips.find((c) => c.mediaType !== "image") ?? null,
+    [splitScreen?.clips],
+  )
+  const activeSecondaryClip = firstVideoClip ?? splitScreen?.clips[0] ?? null
+  const showSplitPreview = Boolean(
+    isTwoPanelSplit && activeSecondaryClip && !layout,
+  )
   const video = useRef<HTMLVideoElement>(null)
+  const secondaryVideo = useRef<HTMLVideoElement>(null)
   const [cursor, setCursor] = useState(s.start)
   const cursorRef = useRef(cursor)
   cursorRef.current = cursor
@@ -539,12 +572,17 @@ function Editor({ data }: { data: EditorData }) {
     queryKey: ["clip-editor-source", clip.id, trimRangeKey],
     queryFn: () =>
       api<EditorData>(editorSourceQueryPath(clip.id, s.start, s.end)),
-    enabled: needsOriginalSource && Boolean(layout) && trimValid,
+    enabled: needsOriginalSource && (Boolean(layout) || isTwoPanelSplit) && trimValid,
     refetchInterval: (state) =>
-      state.state.data?.sourcePrep?.status === "preparing" ? 2000 : false,
+      state.state.data?.sourcePrep?.status === "preparing" ||
+      hasPreparingSecondary(state.state.data)
+        ? 2000
+        : false,
   })
   const sourceFields =
-    needsOriginalSource && layout && sourceRangeQuery.data
+    needsOriginalSource &&
+    (Boolean(layout) || isTwoPanelSplit) &&
+    sourceRangeQuery.data
       ? sourceRangeQuery.data
       : data
   const sourcePrep = sourceFields.sourcePrep
@@ -555,12 +593,17 @@ function Editor({ data }: { data: EditorData }) {
     trimEnd: s.end,
   })
   const prepMatchesTrim = sourcePrepMatchesTrim(sourcePrep, s.start, s.end)
-  const blockRenderedFallback = Boolean(layout) && !previewReady
+  const blockRenderedFallback = (Boolean(layout) || showSplitPreview) && !previewReady
   const sourceVideoSrc = previewReady
     ? apiUrl(sourceFields.sourceUrl!)
     : blockRenderedFallback
       ? undefined
       : apiUrl(sourceFields.sourceUrl || `/clips/${clip.id}/stream`)
+  const secondarySource = activeSecondaryClip
+    ? (sourceFields.secondarySources?.[activeSecondaryClip.id] ??
+      data.secondarySources?.[activeSecondaryClip.id] ??
+      null)
+    : null
   const offset =
     sourceFields.sourceTimelineOffset ??
     (sourceFields.sourceUrl ? 0 : clip.startSec)
@@ -604,6 +647,24 @@ function Editor({ data }: { data: EditorData }) {
         },
       ),
     onSuccess: () => {
+      void client.invalidateQueries({ queryKey: ["clip-editor", clip.id] })
+      void client.invalidateQueries({
+        queryKey: ["clip-editor-source", clip.id],
+      })
+    },
+  })
+
+  const secondaryPrepMutation = useMutation({
+    mutationFn: (secondaryClipId: string) =>
+      api<{ status: string; rangeKey?: string; error?: string }>(
+        `/clips/${encodeURIComponent(clip.id)}/editor/source/retry`,
+        {
+          method: "POST",
+          body: JSON.stringify({ secondaryClipId }),
+        },
+      ),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: ["clip-editor", clip.id] })
       void client.invalidateQueries({
         queryKey: ["clip-editor-source", clip.id],
       })
@@ -611,7 +672,7 @@ function Editor({ data }: { data: EditorData }) {
   })
 
   useEffect(() => {
-    if (!needsOriginalSource || !layout || !trimValid) return
+    if (!needsOriginalSource || (!layout && !isTwoPanelSplit) || !trimValid) return
     if (prepMatchesTrim && sourceFields.sourceUrl) return
     const timer = setTimeout(() => {
       void client.invalidateQueries({
@@ -623,6 +684,7 @@ function Editor({ data }: { data: EditorData }) {
     trimRangeKey,
     needsOriginalSource,
     layout,
+    isTwoPanelSplit,
     trimValid,
     prepMatchesTrim,
     sourceFields.sourceUrl,
@@ -645,10 +707,44 @@ function Editor({ data }: { data: EditorData }) {
     if (!media || rendering) return
     if (media.paused || media.ended) {
       void media.play().catch(() => {})
+      if (showSplitPreview && splitScreen && firstVideoClip) {
+        triggerSplitSecondaryPlay({
+          primary: media,
+          secondary: secondaryVideo.current,
+          trimStartSec: s.start,
+          trimEndSec: s.end,
+          primaryOffsetSec: offset,
+          secondaryKind: firstVideoClip.kind,
+          secondaryStartSec: firstVideoClip.startSec,
+          secondaryEndSec: firstVideoClip.endSec,
+          secondaryTimelineOffset: secondarySource?.timelineOffset,
+          secondaryDurationSec: firstVideoClip.durationSec,
+          syncOffsetSec: resolveSplitSyncOffset(splitScreen),
+          secondaryVolume: splitScreen.secondaryVolume,
+          muted,
+        })
+      }
     } else {
       media.pause()
+      secondaryVideo.current?.pause()
     }
-  }, [rendering])
+  }, [
+    firstVideoClip,
+    muted,
+    offset,
+    rendering,
+    s.start,
+    s.end,
+    secondarySource?.timelineOffset,
+    showSplitPreview,
+    splitScreen,
+  ])
+
+  useEffect(() => {
+    if (video.current) {
+      video.current.muted = muted
+    }
+  }, [muted, sourceVideoSrc, showSplitPreview])
 
   const stepPlayhead = useCallback(
     (delta: number) => {
@@ -719,9 +815,8 @@ function Editor({ data }: { data: EditorData }) {
   const canSave = valid && sourceWatermarkValid && saveCropReady
   const dirty = settingsDiffer(initialSettings, s)
   const hookCharCount = (s.hookText ?? "").length
-  const outputAspectRatio: AspectRatio = layout
-    ? "9:16"
-    : (s.aspectRatio ?? "9:16")
+  const outputAspectRatio: AspectRatio =
+    layout || showSplitPreview ? "9:16" : (s.aspectRatio ?? "9:16")
 
   const timelineSettings = useMemo<Settings>(() => {
     if (!s.outro || s.outro.durationSec != null) return s
@@ -768,7 +863,7 @@ function Editor({ data }: { data: EditorData }) {
       id: "framing",
       label: t.clipEditorTabFraming,
       icon: Crop,
-      active: Boolean(layout),
+      active: Boolean(layout || (isTwoPanelSplit && firstVideoClip)),
     },
     {
       id: "text",
@@ -1136,10 +1231,9 @@ function Editor({ data }: { data: EditorData }) {
                   variant="ghost"
                   size="icon-xs"
                   onClick={() => {
-                    const media = video.current
-                    if (!media) return
-                    media.muted = !media.muted
-                    setMuted(media.muted)
+                    const nextMuted = !muted
+                    if (video.current) video.current.muted = nextMuted
+                    setMuted(nextMuted)
                   }}
                   aria-label={muted ? t.unmuteClip : t.muteClip}
                   className="size-7 text-muted-foreground hover:text-foreground"
@@ -1261,6 +1355,49 @@ function Editor({ data }: { data: EditorData }) {
                     </div>
                   )}
                 </>
+              ) : showSplitPreview && splitScreen && activeSecondaryClip ? (
+                /* Live Two-Panel Split Screen Sync Monitor */
+                <div
+                  className={cn(
+                    "relative flex h-full min-w-0 flex-1 items-center justify-center",
+                    rendering && "pointer-events-none",
+                  )}
+                >
+                  <WatermarkOverlay
+                    {...overlayProps}
+                    background={
+                      <EditorSplitPreview
+                        primaryVideoRef={video}
+                        secondaryVideoRef={secondaryVideo}
+                        splitScreen={splitScreen}
+                        secondaryClip={activeSecondaryClip}
+                        primarySrc={sourceVideoSrc}
+                        primaryBlocked={blockRenderedFallback}
+                        primaryPrep={sourcePrep}
+                        primaryRetryPending={sourcePrepMutation.isPending}
+                        onRetryPrimary={() => sourcePrepMutation.mutate()}
+                        secondarySource={secondarySource}
+                        secondaryRetryPending={secondaryPrepMutation.isPending}
+                        onRetrySecondary={() =>
+                          secondaryPrepMutation.mutate(activeSecondaryClip.id)
+                        }
+                        trimStartSec={s.start}
+                        trimEndSec={s.end}
+                        primaryOffsetSec={offset}
+                        muted={muted}
+                        onTogglePlay={togglePlay}
+                        onPrimaryLoadedMetadata={(nextDur) => {
+                          setDuration(nextDur)
+                          seek(cursorRef.current)
+                        }}
+                        onPrimaryPlay={() => setPlaying(true)}
+                        onPrimaryPause={() => setPlaying(false)}
+                        onPrimaryEnded={() => setPlaying(false)}
+                        onPrimaryTimeUpdate={(absSec) => setCursor(absSec)}
+                      />
+                    }
+                  />
+                </div>
               ) : (
                 /* Standard Output Monitor + Draggable Watermarks / Source / Subtitle */
                 <div
@@ -1373,6 +1510,124 @@ function Editor({ data }: { data: EditorData }) {
           >
             {tab === "framing" && (
               <div className="space-y-4">
+                {isTwoPanelSplit && splitScreen && !layout && (
+                  <section
+                    aria-label={t.clipEditorSplitSyncTitle}
+                    className="space-y-3.5 rounded-lg border border-border bg-background/60 p-3"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 space-y-0.5">
+                        <h2 className="text-sm font-medium text-foreground">
+                          {t.clipEditorSplitSyncTitle}
+                        </h2>
+                        <p className="text-xs text-muted-foreground">
+                          {t.clipEditorSplitSyncHint}
+                        </p>
+                      </div>
+                      <Badge
+                        variant="secondary"
+                        className="shrink-0 font-mono text-[11px] tabular-nums"
+                      >
+                        {formatSplitProportions(splitScreen)}
+                      </Badge>
+                    </div>
+
+                    {firstVideoClip && (
+                      <>
+                        <SplitSyncOffsetControl
+                          value={resolveSplitSyncOffset(splitScreen)}
+                          disabled={rendering}
+                          onChange={(nextOffset) =>
+                            patch({
+                              splitScreen: {
+                                ...splitScreen,
+                                syncOffsetSec:
+                                  nextOffset === 0 ? undefined : nextOffset,
+                              },
+                            })
+                          }
+                        />
+
+                        <Separator />
+
+                        <div className="space-y-2.5">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="font-medium text-foreground">
+                              {t.clipEditorSplitSyncAudio}
+                            </span>
+                            <span className="font-mono tabular-nums text-muted-foreground">
+                              {Math.round((splitScreen.secondaryVolume ?? 0) * 100)}%
+                            </span>
+                          </div>
+                          <Slider
+                            aria-label={t.clipEditorSplitSyncAudio}
+                            min={0}
+                            max={100}
+                            step={1}
+                            disabled={rendering}
+                            value={[Math.round((splitScreen.secondaryVolume ?? 0) * 100)]}
+                            onValueChange={([pct]) =>
+                              patch({
+                                splitScreen: {
+                                  ...splitScreen,
+                                  secondaryVolume: Math.round(pct) / 100,
+                                },
+                              })
+                            }
+                          />
+                          <div className="grid grid-cols-4 gap-1.5 sm:gap-1">
+                            {[0, 15, 50, 100].map((pct) => {
+                              const selected =
+                                Math.round((splitScreen.secondaryVolume ?? 0) * 100) === pct
+                              return (
+                                <Button
+                                  key={pct}
+                                  type="button"
+                                  size="sm"
+                                  variant={selected ? "secondary" : "outline"}
+                                  aria-pressed={selected}
+                                  disabled={rendering}
+                                  onClick={() =>
+                                    patch({
+                                      splitScreen: {
+                                        ...splitScreen,
+                                        secondaryVolume: pct / 100,
+                                      },
+                                    })
+                                  }
+                                  className="min-h-11 px-1.5 font-mono text-xs tabular-nums sm:min-h-8 sm:text-[11px]"
+                                >
+                                  {pct === 0 ? `${st.mute} 0%` : `${pct}%`}
+                                </Button>
+                              )
+                            })}
+                          </div>
+                        </div>
+                      </>
+                    )}
+
+                    <Button
+                      type="button"
+                      variant={splitScreen.swap ? "secondary" : "outline"}
+                      size="sm"
+                      aria-pressed={splitScreen.swap}
+                      disabled={rendering}
+                      onClick={() =>
+                        patch({
+                          splitScreen: {
+                            ...splitScreen,
+                            swap: !splitScreen.swap,
+                          },
+                        })
+                      }
+                      className="min-h-11 w-full justify-center gap-2 text-xs sm:min-h-8"
+                    >
+                      <ArrowUpDown className="size-3.5" aria-hidden="true" />
+                      {t.clipEditorSplitSyncSwap}
+                    </Button>
+                  </section>
+                )}
+
                 <div className="flex items-start justify-between gap-3 rounded-lg border border-border bg-background/60 p-3">
                   <div className="min-w-0 space-y-0.5">
                     <label
@@ -1382,7 +1637,9 @@ function Editor({ data }: { data: EditorData }) {
                       {t.clipEditorCustomFraming}
                     </label>
                     <p className="text-xs text-muted-foreground">
-                      {t.clipEditorCustomFramingHint}
+                      {isTwoPanelSplit
+                        ? t.clipEditorSplitSyncDisableNotice
+                        : t.clipEditorCustomFramingHint}
                     </p>
                   </div>
                   <Switch
@@ -1392,6 +1649,9 @@ function Editor({ data }: { data: EditorData }) {
                       patch({
                         facecam: checked,
                         facecamLayout: checked ? defaultLayout : null,
+                        ...(checked && splitScreen?.enabled
+                          ? { splitScreen: { ...splitScreen, enabled: false } }
+                          : {}),
                       })
                     }
                   />

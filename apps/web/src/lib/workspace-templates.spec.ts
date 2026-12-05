@@ -89,6 +89,32 @@ test("areTemplateSettingsEqual ignores benign normalization differences and dete
   assert.equal(applied.splitScreen.topZoom, 1.5)
   assert.equal(applied.splitScreen.topPanX, -40)
   assert.equal(applied.splitScreen.bottomPanY, 25)
+  assert.equal(
+    areTemplateSettingsEqual(threeA, { ...threeA, splitScreen: { ...threeA.splitScreen!, syncOffsetSec: 2 } }),
+    true,
+  )
+
+  const twoPanel: WorkspaceTemplateSettings = {
+    ...baseSettings,
+    facecam: false,
+    splitScreen: {
+      enabled: true,
+      ratio: "50:50",
+      swap: false,
+      primaryFit: "cover",
+      secondaryFit: "contain_blur",
+      secondaryVolume: 0,
+      syncOffsetSec: 1.5,
+      matchMode: "sequential",
+      clips: [{ id: "b1", kind: "upload", mediaId: "m1", label: "Clip 2" }],
+    },
+  }
+  assert.equal(
+    areTemplateSettingsEqual(twoPanel, { ...twoPanel, splitScreen: { ...twoPanel.splitScreen!, syncOffsetSec: 0 } }),
+    false,
+  )
+  const appliedTwo = resolveTemplateForWorkspace(twoPanel, { isDemo: false, maxTargetDurationSec: 180, maxCustomMinutes: 600 })
+  assert.equal(appliedTwo.splitScreen.syncOffsetSec, 1.5)
 })
 
 test("resolveTemplateForWorkspace enforces demo limits and skips deleted assets gracefully", () => {

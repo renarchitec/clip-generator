@@ -6,7 +6,7 @@ import {
 import {
   IMAGE_GEN_MODEL_MAX_LENGTH, MEDIA_SOURCE_KINDS, MEDIA_TYPES, MEDIA_UPLOAD_MAX_DURATION_SEC, SPLIT_MATCH_MODES, SPLIT_PANEL_FITS,
   SPLIT_PANEL_PAN_LIMIT, SPLIT_PANEL_ZOOM_MAX, SPLIT_PANEL_ZOOM_MIN, SPLIT_SCREEN_MAX_CLIPS, SPLIT_SCREEN_RATIOS, SPLIT_THREE_PANEL_MAX_SIDE_PCT, SPLIT_THREE_PANEL_MIN_SIDE_PCT,
-  SPLIT_TWO_PANEL_MAX_PCT,
+  SPLIT_SYNC_OFFSET_MIN, SPLIT_SYNC_OFFSET_MAX, SPLIT_TWO_PANEL_MAX_PCT,
 } from '@clipper/shared';
 import type {
   GenerateImageJobData, ImageGenSettingsPatch, MediaSourceKind, MediaType, SplitMatchMode, SplitPanelFit, SplitScreenRatio,
@@ -268,6 +268,13 @@ export class SplitScreenDto {
   @ValidateIf((config: SplitScreenDto) => config.enabled)
   @IsNumber()
   secondaryVolume: number;
+
+  @ValidateIf((config: SplitScreenDto) => config.layout !== 'three_panel')
+  @IsOptional()
+  @IsNumber()
+  @Min(SPLIT_SYNC_OFFSET_MIN)
+  @Max(SPLIT_SYNC_OFFSET_MAX)
+  syncOffsetSec?: number;
 
   @ValidateIf((config: SplitScreenDto) => config.enabled)
   @IsIn(SPLIT_MATCH_MODES)

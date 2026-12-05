@@ -85,10 +85,11 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
     url: string,
     startSec: number,
     endSec: number,
+    secondaryClipId?: string,
   ): Promise<ResolveResult> {
     await this.pruneExpiredCache();
     const rangeKey = formatRangeKey(startSec, endSec);
-    const fingerprint = sourceFingerprint(url, startSec, endSec);
+    const fingerprint = sourceFingerprint(url, startSec, endSec, secondaryClipId);
     const cached = await this.readCachedFile(fingerprint);
     const stateKey = prepStateKey(clipId, fingerprint);
     if (cached) {
@@ -183,9 +184,10 @@ export class ClipEditorSourceService implements OnApplicationShutdown {
     url: string,
     startSec: number,
     endSec: number,
+    secondaryClipId?: string,
   ): Promise<ClipEditorSourcePrep> {
     const rangeKey = formatRangeKey(startSec, endSec);
-    const fingerprint = sourceFingerprint(url, startSec, endSec);
+    const fingerprint = sourceFingerprint(url, startSec, endSec, secondaryClipId);
     const stateKey = prepStateKey(clipId, fingerprint);
     const cached = await this.readCachedFile(fingerprint);
     if (cached) {
@@ -587,13 +589,15 @@ export function editorSourceStreamPath(clipId: string, fingerprint: string): str
   return `/clips/${encodeURIComponent(clipId)}/editor/source/${encodeURIComponent(fingerprint)}`;
 }
 
-export function sourceFingerprint(url: string, startSec: number, endSec: number): string {
-  const digest = createHash('sha256')
+export function sourceFingerprint(url: string, startSec: number, endSec: number, secondaryClipId?: string): string {
+  return createHash('sha256')
+    .update('exact-cut\0')
     .update(url)
     .update('\0')
     .update(formatRangeKey(startSec, endSec))
-    .digest('hex');
-  return digest.slice(0, 32);
+    .update('\0')
+    .update(secondaryClipId ?? '')
+    .digest('hex').slice(0, 32);
 }
 
 function cacheFilePath(fingerprint: string): string {
