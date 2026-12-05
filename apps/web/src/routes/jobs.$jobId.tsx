@@ -1,7 +1,8 @@
 import { useRuntime } from "@/lib/use-runtime"
 import { apiUrl, isDesktopBuild } from "@/lib/desktop"
-import { formatSplitProportions, resolveThreePanelFits, sourceVideo } from '@/lib/split-screen'
+import { formatSplitProportions, resolveSplitSyncOffset, resolveThreePanelFits, sourceVideo } from '@/lib/split-screen'
 import { useSplitText } from '@/components/media-source-picker'
+import { formatSplitSyncReadout } from '@/components/split-sync-offset-control'
 import { createFileRoute, Link, redirect, useNavigate } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowLeft, AudioLines, CalendarClock, Captions, CheckCircle2, CircleAlert, LoaderCircle, Lock, PanelTop, Pencil, Play, Radio, Sparkles, Square, Subtitles, Trash2, Users, Video } from "lucide-react"
@@ -18,7 +19,7 @@ import { DEFAULT_CAPTION_STYLE, detectCaptionPreset, normalizeCaptionStyle } fro
 import { WorkspaceShell } from "@/components/chrome"
 import { MoveJobWorkspaceMenu } from "@/components/workspace-switcher"
 import { PostGenerateFeedback } from "@/components/feedback"
-import { useT } from "@/lib/i18n"
+import { useLanguage, useT } from "@/lib/i18n"
 import { getCurrentUser } from "@/lib/auth"
 import { sourceLabel } from "@/lib/format"
 import { FreeCropSource } from "@/components/free-crop-monitor"
@@ -81,6 +82,7 @@ function JobDetail() {
   const { jobId } = Route.useParams()
   const { user } = Route.useRouteContext() as { user: User }
   const t = useT()
+  const { language } = useLanguage()
   const { publishEnabled, isDesktop } = useRuntime()
   const client = useQueryClient()
   const navigate = useNavigate()
@@ -249,7 +251,7 @@ function JobDetail() {
                   <span className="min-w-0 break-all">{sourceName??snapshot.url}</span>
                 </div>
               </Field>
-              {split?.enabled&&<section className="mt-3 space-y-1 text-sm"><h3 className="font-medium">{st.split} · {split.layout === 'three_panel' ? `${st.threePanels} · ${formatSplitProportions(split)}` : formatSplitProportions(split)}</h3>{split.layout === 'three_panel' ? (() => { const fits = resolveThreePanelFits(split); return <p>{st.topImage}: {st[fits.topFit]} · {st.mainVideo}: {st[fits.centerFit]} · {st.bottomImage}: {st[fits.bottomFit]}</p> })() : <><p>{st.top}: {split.swap?st.broll:st.pundit} · {st.bottom}: {split.swap?st.pundit:st.broll}</p><p>{st[split.matchMode]} · {st.volume}: {Math.round(split.secondaryVolume*100)}%</p></>}<ol className="list-decimal pl-5">{split.clips.map(c=><li key={c.id}>{c.label||t.sourceUrl} · {st[c.kind]}</li>)}</ol></section>}
+              {split?.enabled&&(()=>{const syncOffset=resolveSplitSyncOffset(split);return <section className="mt-3 space-y-1 text-sm"><h3 className="font-medium">{st.split} · {split.layout === 'three_panel' ? `${st.threePanels} · ${formatSplitProportions(split)}` : formatSplitProportions(split)}</h3>{split.layout === 'three_panel' ? (() => { const fits = resolveThreePanelFits(split); return <p>{st.topImage}: {st[fits.topFit]} · {st.mainVideo}: {st[fits.centerFit]} · {st.bottomImage}: {st[fits.bottomFit]}</p> })() : <><p>{st.top}: {split.swap?st.broll:st.pundit} · {st.bottom}: {split.swap?st.pundit:st.broll}</p><p className="tabular-nums">{st[split.matchMode]} · {st.volume}: {Math.round(split.secondaryVolume*100)}%{syncOffset!==0?` · ${formatSplitSyncReadout(syncOffset,st,language)}`:""}</p></>}<ol className="list-decimal pl-5">{split.clips.map(c=><li key={c.id}>{c.label||t.sourceUrl} · {st[c.kind]}</li>)}</ol></section>})()}
             </div>
           </section>
 

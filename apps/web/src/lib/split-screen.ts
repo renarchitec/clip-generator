@@ -75,6 +75,8 @@ export type SplitMatchMode = (typeof SPLIT_MATCH_MODES)[number]
 export const DEFAULT_SPLIT_MATCH_MODE: SplitMatchMode = "auto"
 
 export const SPLIT_SCREEN_MAX_CLIPS = 10
+export const SPLIT_SYNC_OFFSET_MIN = -300
+export const SPLIT_SYNC_OFFSET_MAX = 300
 
 export interface SplitScreenClipSource {
   id: string
@@ -132,8 +134,24 @@ export interface SplitScreenConfig {
   bottomPanY?: number
   /** 0..1 (0 = mute default) */
   secondaryVolume: number
+  /** Secondary shift in seconds (-300..300; positive starts later, negative earlier). */
+  syncOffsetSec?: number
   matchMode: SplitMatchMode
   clips: SplitScreenClipSource[]
+}
+
+export function clampSplitSyncOffset(value: number | null | undefined): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return 0
+  const clamped = Math.min(SPLIT_SYNC_OFFSET_MAX, Math.max(SPLIT_SYNC_OFFSET_MIN, value))
+  const rounded = Math.round(clamped * 1000) / 1000
+  return Object.is(rounded, -0) ? 0 : rounded
+}
+
+export function resolveSplitSyncOffset(
+  config?: Pick<SplitScreenConfig, "layout" | "syncOffsetSec"> | null,
+): number {
+  if (!config || config.layout === "three_panel") return 0
+  return clampSplitSyncOffset(config.syncOffsetSec)
 }
 
 export function splitScreenRatioTopFraction(ratio: SplitScreenRatio): number {

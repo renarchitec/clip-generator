@@ -6,6 +6,7 @@ import {
   applyTwoPanelTopPct,
   defaultSplit,
   isDefaultThreePanelFrame,
+  resolveSplitSyncOffset,
   resolveThreePanelFits,
   resolveThreePanelFrames,
   resolveThreePanelPcts,
@@ -23,6 +24,7 @@ import { RotateCcw } from "lucide-react"
 import { BrollImagePreview } from "./broll-image-preview"
 import { BrollTools } from "./broll-tools"
 import { SplitChoice } from "./split-choice"
+import { SplitSyncOffsetControl } from "./split-sync-offset-control"
 import { useState, type ReactNode } from "react"
 import { Button } from "./ui/button"
 import { Switch } from "./ui/switch"
@@ -594,6 +596,15 @@ export function SplitScreenPanel({
               ))}
             </div>
           </div>
+          {clips.some((c) => c.mediaType !== "image") && (
+            <SplitSyncOffsetControl
+              compact
+              value={resolveSplitSyncOffset(v)}
+              onChange={(nextOffset) =>
+                patch({ syncOffsetSec: nextOffset === 0 ? undefined : nextOffset })
+              }
+            />
+          )}
           </>}
         </>
       )}

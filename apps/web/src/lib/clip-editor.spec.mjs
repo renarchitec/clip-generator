@@ -29,7 +29,15 @@ import {
   cropSourceReadyForSave,
   sourcePreviewBlocked,
   sourcePrepMatchesTrim,
+  computeSecondaryPreviewTime,
+  sanitizeEditorSplitScreen,
 } from './clip-editor.ts'
+import {
+  SPLIT_SYNC_OFFSET_MIN,
+  SPLIT_SYNC_OFFSET_MAX,
+  clampSplitSyncOffset,
+  resolveSplitSyncOffset,
+} from './split-screen.ts'
 
 test('trim accepts absolute source seconds and rejects empty, reversed and unbounded ranges', () => {
   assert.equal(validTrim(102.2, 140), true)
@@ -151,4 +159,139 @@ test('trim-scoped editor source query path and preview readiness follow current 
     }),
     true,
   )
+})
+
+test('split sync offset clamps bounds, rounds to 3 decimals, and zeroes three_panel', () => {
+  assert.equal(SPLIT_SYNC_OFFSET_MIN, -300)
+  assert.equal(SPLIT_SYNC_OFFSET_MAX, 300)
+  assert.equal(clampSplitSyncOffset(1.23456), 1.235)
+  assert.equal(clampSplitSyncOffset(-999), -300)
+  assert.equal(clampSplitSyncOffset(420), 300)
+  assert.equal(clampSplitSyncOffset(-0), 0)
+  assert.equal(clampSplitSyncOffset(NaN), 0)
+  assert.equal(resolveSplitSyncOffset({ syncOffsetSec: 2.5 }), 2.5)
+  assert.equal(resolveSplitSyncOffset({ layout: 'three_panel', syncOffsetSec: 2.5 }), 0)
+})
+
+test('computeSecondaryPreviewTime maps zero, positive delay, negative advance, and timelineOffset', () => {
+  assert.deepEqual(
+    computeSecondaryPreviewTime({
+      primaryTimeSec: 12.5,
+      trimStartSec: 10,
+      secondaryStartSec: 0,
+      secondaryTimelineOffset: 0,
+      syncOffsetSec: 0,
+      secondaryDurationSec: 20,
+    }),
+    { elementTime: 2.5, state: 'playing', waitRemainingSec: 0 },
+  )
+
+  // Positive syncOffsetSec delays secondary: waiting during lead-in, then playing.
+  assert.deepEqual(
+    computeSecondaryPreviewTime({
+      primaryTimeSec: 11,
+      trimStartSec: 10,
+      secondaryStartSec: 0,
+      secondaryTimelineOffset: 0,
+      syncOffsetSec: 2.5,
+      secondaryDurationSec: 20,
+    }),
+    { elementTime: 0, state: 'waiting', waitRemainingSec: 1.5 },
+  )
+  assert.deepEqual(
+    computeSecondaryPreviewTime({
+      primaryTimeSec: 14,
+      trimStartSec: 10,
+      secondaryStartSec: 0,
+      secondaryTimelineOffset: 0,
+      syncOffsetSec: 2.5,
+      secondaryDurationSec: 20,
+    }),
+    { elementTime: 1.5, state: 'playing', waitRemainingSec: 0 },
+  )
+
+  // Negative syncOffsetSec advances secondary: starts further in, holds ended past duration.
+  assert.deepEqual(
+    computeSecondaryPreviewTime({
+      primaryTimeSec: 10,
+      trimStartSec: 10,
+      secondaryStartSec: 0,
+      secondaryTimelineOffset: 0,
+      syncOffsetSec: -3,
+      secondaryDurationSec: 10,
+    }),
+    { elementTime: 3, state: 'playing', waitRemainingSec: 0 },
+  )
+  assert.deepEqual(
+    computeSecondaryPreviewTime({
+      primaryTimeSec: 18,
+      trimStartSec: 10,
+      secondaryStartSec: 0,
+      secondaryTimelineOffset: 0,
+      syncOffsetSec: -3,
+      secondaryDurationSec: 10,
+    }),
+    { elementTime: 10, state: 'ended', waitRemainingSec: 0 },
+  )
+
+  // Subtracts secondaryTimelineOffset for trimmed remote preview files.
+  assert.deepEqual(
+    computeSecondaryPreviewTime({
+      primaryTimeSec: 12,
+      trimStartSec: 10,
+      secondaryStartSec: 30,
+      secondaryTimelineOffset: 28,
+      syncOffsetSec: 0,
+      secondaryDurationSec: 15,
+    }),
+    { elementTime: 4, state: 'playing', waitRemainingSec: 0 },
+  )
+  assert.deepEqual(
+    computeSecondaryPreviewTime({
+      primaryTimeSec: 10.5,
+      trimStartSec: 10,
+      secondaryStartSec: 30,
+      secondaryTimelineOffset: 30,
+      syncOffsetSec: 1.5,
+      secondaryDurationSec: 15,
+    }),
+    { elementTime: 0, state: 'waiting', waitRemainingSec: 1 },
+  )
+})
+
+test('prepareEditorSaveSettings preserves splitScreen, strips clip filePath, and omits zero or three-panel syncOffsetSec', () => {
+  const split = {
+    enabled: true,
+    ratio: '50:50',
+    swap: false,
+    primaryFit: 'cover',
+    secondaryFit: 'contain_blur',
+    secondaryVolume: 0.4,
+    syncOffsetSec: 1.25,
+    matchMode: 'sequential',
+    clips: [{ id: 'b1', kind: 'upload', mediaId: 'm1', filePath: 'secret/b1.mp4', label: 'Cam 2' }],
+  }
+  const base = {
+    start: 1,
+    end: 15,
+    hookText: null,
+    hookBanner: false,
+    hookTemplate: 'editorial',
+    captions: false,
+    captionStyle: null,
+    watermark: null,
+    sourceWatermark: null,
+    outro: null,
+    facecam: false,
+    facecamLayout: null,
+    splitScreen: split,
+  }
+  const prepared = prepareEditorSaveSettings(base)
+  assert.deepEqual(prepared.splitScreen, {
+    ...split,
+    clips: [{ id: 'b1', kind: 'upload', mediaId: 'm1', label: 'Cam 2' }],
+  })
+  assert.equal('syncOffsetSec' in sanitizeEditorSplitScreen({ ...split, syncOffsetSec: 0 }), false)
+  assert.equal('syncOffsetSec' in sanitizeEditorSplitScreen({ ...split, layout: 'three_panel' }), false)
+  assert.equal(settingsDiffer(base, { ...base, splitScreen: { ...split, syncOffsetSec: -0.5 } }), true)
 })
