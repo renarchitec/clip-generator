@@ -267,13 +267,12 @@ function parseSourceRetryBody(body: unknown): { range?: { start: number; end: nu
   const { start, end, secondaryClipId } = body as { start?: unknown; end?: unknown; secondaryClipId?: unknown };
   if (secondaryClipId !== undefined) {
     if (typeof secondaryClipId !== 'string' || !secondaryClipId) throw new BadRequestException('ID video sekunder tidak valid.');
-    return { secondaryClipId };
   }
-  if (start === undefined && end === undefined) return {};
+  if (start === undefined && end === undefined) return { secondaryClipId };
   if (typeof start !== 'number' || typeof end !== 'number') {
     throw new BadRequestException('Body retry membutuhkan start dan end numerik.');
   }
-  return { range: parseSourceRangePair(String(start), String(end)) };
+  return { secondaryClipId, range: parseSourceRangePair(String(start), String(end)) };
 }
 
 function parseSourceRangePair(rawStart: string, rawEnd: string): { start: number; end: number } {

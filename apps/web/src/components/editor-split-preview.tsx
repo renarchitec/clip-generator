@@ -12,6 +12,7 @@ import { useLanguage } from "@/lib/i18n"
 import {
   computeSecondaryTrackPreviewTime,
   primaryOutputDuration,
+  primarySegmentDuration,
   primarySourceToOutput,
   resolvePrimarySegments,
   resolveSecondarySegments,
@@ -30,13 +31,11 @@ import { cn } from "@/lib/utils"
 
 const DRIFT_CHECK_MS = 80
 const DRIFT_TOLERANCE_SEC = 0.08
-const GAP_LOOKAHEAD_SEC = 0.03
-
 function clampVideoTargetTime(video: HTMLVideoElement, target: number, ended: boolean): number {
   const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null
   if (ended) return Math.max(0, Math.min(dur ?? Infinity, target) - 0.04)
   if (dur === null) return Math.max(0, target)
-  return Math.max(0, Math.min(dur - 0.04, target))
+  return Math.max(0, Math.min(dur - 0.001, target))
 }
 
 function applySecondaryAudio(
@@ -85,7 +84,7 @@ export function triggerSplitSecondaryPlay(input: {
       ? (() => {
           const totalOut = primaryOutputDuration(input.primarySegments)
           const mapped = primarySourceToOutput(input.primarySegments, absPrimary)
-          const activeId = input.secondarySegments[0]?.clipId ?? input.allClips[0]?.id
+          const activeId = secondary.dataset.clipId
           return computeSecondaryTrackPreviewTime({
             outTimeSec: mapped.outTime,
             clipDurationSec: totalOut,
@@ -110,6 +109,7 @@ export function triggerSplitSecondaryPlay(input: {
           secondaryDurationSec: duration,
         })
 
+  if ("clipId" in target && target.clipId !== secondary.dataset.clipId) return
   const silent = target.state !== "playing"
   applySecondaryAudio(secondary, input.secondaryVolume, input.muted, silent, false)
 
@@ -118,7 +118,7 @@ export function triggerSplitSecondaryPlay(input: {
     secondary.currentTime = clampVideoTargetTime(
       secondary,
       target.elementTime,
-      target.state === "ended",
+      target.state === "ended" && !("clipId" in target),
     )
     return
   }
@@ -273,8 +273,7 @@ export function EditorSplitPreview({
 
   const activeClip =
     resolvedClips.find((c) => c.id === activeSecondaryClipId) ?? secondaryClip
-  const activeSecondarySource =
-    resolvedSecondarySources?.[activeClip.id] ?? secondarySource ?? null
+  const activeSecondarySource = resolvedSecondarySources?.[activeClip.id] ?? null
   const isImageSecondary = activeClip.mediaType === "image"
   const secondaryPrep = activeSecondarySource?.prep ?? null
 
@@ -331,18 +330,17 @@ export function EditorSplitPreview({
     }
 
     const syncSecondaryNow = (forceSeek: boolean, overrideOutTime?: number) => {
-      if (isImageSecondary || !secondaryUrl) return
       const secondary = secondaryVideoRef.current
-      if (!secondary || secondary.readyState < 1) return
 
       const absPrimary = primaryOffsetSec + primary.currentTime
       const outTime =
         overrideOutTime ?? primarySourceToOutput(resolvedPrimary, absPrimary).outTime
 
       const activeDur =
+        secondary && secondary.readyState >= 1 &&
         Number.isFinite(secondary.duration) && secondary.duration > 0
           ? secondary.duration
-          : activeClip.durationSec ?? null
+          : null
       if (activeDur != null) {
         secondaryDurationsRef.current[activeClip.id] = activeDur
       }
@@ -370,7 +368,7 @@ export function EditorSplitPreview({
               secondaryEndSec: activeClip.endSec,
               secondaryTimelineOffset: activeSecondarySource?.timelineOffset ?? 0,
               syncOffsetSec,
-              secondaryDurationSec: activeDur,
+              secondaryDurationSec: activeDur ?? activeClip.durationSec,
             }),
           }
 
@@ -379,6 +377,7 @@ export function EditorSplitPreview({
         setActiveSecondaryClipId(target.clipId)
         return
       }
+      if (isImageSecondary || !secondaryUrl || !secondary || secondary.readyState < 1) return
 
       const segChanged = target.segmentIndex !== lastSecondarySegRef.current
       lastSecondarySegRef.current = target.segmentIndex
@@ -400,7 +399,7 @@ export function EditorSplitPreview({
         const desired = clampVideoTargetTime(
           secondary,
           target.elementTime,
-          target.state === "ended",
+          target.state === "ended" && !useCutSync,
         )
         if (forceSeek || segChanged || Math.abs(secondary.currentTime - desired) > 0.03) {
           secondary.currentTime = desired
@@ -432,12 +431,9 @@ export function EditorSplitPreview({
       if (!useCutSync || resolvedPrimary.length === 0) return false
       const absPrimary = primaryOffsetSec + primary.currentTime
       const mapped = primarySourceToOutput(resolvedPrimary, absPrimary)
-      const lastSeg = resolvedPrimary[resolvedPrimary.length - 1]
-
-      if (mapped.ended || absPrimary >= lastSeg.endSec - GAP_LOOKAHEAD_SEC) {
+      if (mapped.ended) {
         primary.pause()
         secondaryVideoRef.current?.pause()
-        primary.currentTime = Math.max(0, lastSeg.endSec - primaryOffsetSec - 0.02)
         callbacksRef.current.onPrimaryTimeUpdate(totalOutDuration)
         syncSecondaryNow(true, totalOutDuration)
         callbacksRef.current.onPrimaryEnded()
@@ -451,18 +447,6 @@ export function EditorSplitPreview({
         return false
       }
 
-      const curSeg = resolvedPrimary[mapped.segmentIndex]
-      const nextSeg = resolvedPrimary[mapped.segmentIndex + 1]
-      if (
-        nextSeg &&
-        nextSeg.startSec - curSeg.endSec > 0.05 &&
-        absPrimary >= curSeg.endSec - GAP_LOOKAHEAD_SEC
-      ) {
-        primary.currentTime = Math.max(0, nextSeg.startSec - primaryOffsetSec)
-        const nextOut = primarySourceToOutput(resolvedPrimary, nextSeg.startSec).outTime
-        callbacksRef.current.onPrimaryTimeUpdate(nextOut)
-        syncSecondaryNow(true, nextOut)
-      }
       return false
     }
 
@@ -474,6 +458,12 @@ export function EditorSplitPreview({
       if (checkPrimaryCutBoundary()) {
         rafId = 0
         return
+      }
+      if (resolvedPrimary.length > 1) {
+        const mapped = primarySourceToOutput(resolvedPrimary, primaryOffsetSec + primary.currentTime)
+        const segment = resolvedPrimary[mapped.segmentIndex]
+        const rate = (segment.endSec - segment.startSec) / primarySegmentDuration(segment, true)
+        if (primary.playbackRate !== rate) primary.playbackRate = rate
       }
       if (now - lastDriftCheck >= DRIFT_CHECK_MS) {
         lastDriftCheck = now
@@ -521,6 +511,7 @@ export function EditorSplitPreview({
       primary.removeEventListener("seeked", onForceSync)
       primary.removeEventListener("loadedmetadata", onForceSync)
       primary.removeEventListener("loadeddata", onForceSync)
+      primary.playbackRate = 1
       secondary?.removeEventListener("loadedmetadata", onForceSync)
       secondary?.removeEventListener("loadeddata", onForceSync)
     }
@@ -667,6 +658,7 @@ export function EditorSplitPreview({
             )}
             <video
               ref={secondaryVideoRef}
+              data-clip-id={activeClip.id}
               src={secondaryUrl}
               playsInline
               preload="auto"

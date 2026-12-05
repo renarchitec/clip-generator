@@ -659,6 +659,11 @@ async fn retry_source(
         return Err(ApiError::bad("Invalid editor source retry body"));
     }
     let ctx = load(&state.db(), &id)?;
+    let requested = if body.get("start").is_some() || body.get("end").is_some() {
+        Some(editor_source::parse_range_body(&body)?)
+    } else {
+        None
+    };
     let (url, start, end, secondary_clip_id) = if let Some(value) = body.get("secondaryClipId") {
         let clip_id = value
             .as_str()
@@ -668,16 +673,15 @@ async fn retry_source(
             .find(|clip| clip["id"] == clip_id && clip["kind"] == "url")
             .ok_or_else(ApiError::missing)?;
         let url = clip["url"].as_str().ok_or_else(ApiError::missing)?;
-        let (start, end) = secondary_prep_range(&ctx, clip);
+        let (start, end) = requested.unwrap_or_else(|| secondary_prep_range(&ctx, clip));
         (url, start, end, Some(clip_id))
     } else {
         if !editor_source::needs_prepared_primary(&ctx.job["primarySource"]) {
             return Err(ApiError::missing());
         }
-        let (start, end) = if body.get("start").is_some() || body.get("end").is_some() {
-            editor_source::parse_range_body(&body)?
-        } else {
-            editor_source::resolve_prep_range(&ctx.settings, None, None)?
+        let (start, end) = match requested {
+            Some(bounds) => bounds,
+            None => editor_source::resolve_prep_range(&ctx.settings, None, None)?,
         };
         let url = ctx.job["url"].as_str().ok_or_else(ApiError::missing)?;
         (url, start, end, None)
@@ -726,6 +730,9 @@ fn prepare(
     let (Some(mut start), Some(mut end)) = (s["start"].as_f64(), s["end"].as_f64()) else {
         return Err(ApiError::bad("Missing trim range"));
     };
+    if start < 0. || end <= 0. {
+        return Err(ApiError::bad("Invalid trim range"));
+    }
     let known_duration = ctx.job["primarySource"]["durationSec"].as_f64();
     let mut primary_duration = None;
     if !s["primarySegments"].is_null() {
@@ -748,7 +755,7 @@ fn prepare(
             );
         }
     }
-    if start < 0. || end <= start {
+    if end <= start {
         return Err(ApiError::bad("Invalid trim range"));
     }
     if known_duration.is_some_and(|duration| end > duration + 0.001) {

@@ -283,6 +283,10 @@ test('editor returns owned video sources and retries the chosen secondary URL', 
     ['source-clip', 'owner', url, 10, 20, 'url-card'],
     ['source-clip', 'owner', url, 10, 20],
   ]);
+  await controller.retryEditorSource('source-clip', { secondaryClipId: 'url-card', start: 13, end: 19 }, owner);
+  assert.deepEqual(retried.at(-1), ['source-clip', 'owner', url, 13, 19, 'url-card']);
+  assert.throws(() => controller.retryEditorSource('source-clip', { secondaryClipId: 'url-card', start: 13 }, owner),
+    httpStatus(400));
   await assert.rejects(controller.retryEditorSource('source-clip', { secondaryClipId: 'upload-card' }, owner), httpStatus(404));
   await assert.rejects(controller.retryEditorSource('source-clip', { secondaryClipId: 'url-card' }, { id: 'stranger' }), httpStatus(404));
   const split = f.original.job.splitScreen;

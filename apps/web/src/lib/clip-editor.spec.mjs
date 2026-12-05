@@ -30,6 +30,7 @@ import {
   sourcePreviewBlocked,
   sourcePrepMatchesTrim,
   isRangeCoveredBySource,
+  retainEditorSourcePreviews,
   computeSecondaryPreviewTime,
   firstSplitPreviewVideo,
   sanitizeEditorSplitScreen,
@@ -461,4 +462,29 @@ test('prepareEditorSaveSettings normalizes primarySegments and preserves splitTi
   // Explicit null splitTimeline is preserved
   const cleared = prepareEditorSaveSettings({ ...base, splitTimeline: null })
   assert.equal(cleared.splitTimeline, null)
+  const nearBoundary = [{ atStart: 0, atEnd: 1, clipId: 'b1', sourceStartSec: 1, sourceEndSec: 1.0501 }]
+  const split = { enabled: true, clips: [{ id: 'b1' }] }
+  assert.deepEqual(prepareEditorSaveSettings({ ...base, splitScreen: split, splitTimeline: nearBoundary }).splitTimeline, nearBoundary)
+  assert.equal(prepareEditorSaveSettings({ ...base, splitScreen: { ...split, enabled: false }, splitTimeline: nearBoundary }).splitTimeline, null)
+  assert.equal(prepareEditorSaveSettings({ ...base, splitScreen: { ...split, clips: [{ id: 'b2' }] }, splitTimeline: nearBoundary }).splitTimeline, null)
+})
+
+test('source expansion keeps the last playable file and its own offset through polling and other secondary lookups', () => {
+  const ready = {
+    sourceUrl: '/primary', sourceTimelineOffset: 3,
+    sourcePrep: { status: 'ready', rangeKey: '5:10', coveredStartSec: 3, coveredEndSec: 15 },
+    secondarySources: { a: { url: '/expanded-a', timelineOffset: 40 } },
+  }
+  const preparing = { url: null, timelineOffset: 70, prep: { status: 'preparing', rangeKey: '70:80' } }
+  const next = retainEditorSourcePreviews(ready, {
+    sourceUrl: null, sourceTimelineOffset: 20,
+    secondarySources: { a: { url: '/default-a', timelineOffset: 0 }, b: preparing },
+  }, 'b')
+  assert.equal(next.sourceUrl, '/primary')
+  assert.equal(next.sourceTimelineOffset, 3)
+  assert.equal(next.secondarySources.a.timelineOffset, 40)
+  assert.equal(next.secondarySources.b, preparing)
+  assert.equal(isRangeCoveredBySource({
+    ...next, offset: 3, duration: 60, trimStart: 5, trimEnd: 20,
+  }), false)
 })

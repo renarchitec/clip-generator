@@ -168,7 +168,7 @@ export class ClipEditorService {
     if (secondaryClipId !== undefined) {
       const clip = secondaryVideos(settings).find((clip) => clip.id === secondaryClipId);
       if (clip?.kind !== 'url' || !clip.url) throw new NotFoundException('Video sekunder editor tidak tersedia.');
-      const { start, end } = secondaryPrepRange(settings, clip, savedRange?.splitTimeline);
+      const { start, end } = range ?? secondaryPrepRange(settings, clip, savedRange?.splitTimeline);
       return this.editorSource.retryPrepare(id, userId, clip.url, start, end, clip.id);
     }
     if (!needsPreparedOriginalSource(source)) throw new NotFoundException('Video sumber editor tidak tersedia.');

@@ -33,6 +33,7 @@ import {
 import { useT } from "@/lib/i18n"
 import {
   MIN_SEGMENT_SEC,
+  primarySegmentDuration,
   trimPrimarySegment,
   trimSecondarySegment,
 } from "@/lib/split-cuts"
@@ -541,7 +542,7 @@ export function EditorTimeline({
       let outCursor = 0
       for (let i = 0; i < splitCut.primarySegments.length; i++) {
         const seg = splitCut.primarySegments[i]
-        const durSec = Math.max(0, seg.endSec - seg.startSec)
+        const durSec = primarySegmentDuration(seg, splitCut.primarySegments.length > 1)
         const leftPct = timelinePercent(outCursor, 0, totalOut)
         const rightPct = timelinePercent(outCursor + durSec, 0, totalOut)
         primaryBoxes.push({

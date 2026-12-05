@@ -1955,6 +1955,11 @@ async fn split_editor_prepares_secondary_and_saves_sync_with_new_upload() {
         "2:4"
     );
     assert_eq!(explicit["secondarySources"]["b1"]["timelineOffset"], 1.);
+    let retried = ok(api.post("/clips/clip/editor/source/retry")
+        .json(&json!({"secondaryClipId":"b1","start":2,"end":4}))).await;
+    assert_eq!(retried["rangeKey"], "2:4");
+    response(api.post("/clips/clip/editor/source/retry")
+        .json(&json!({"secondaryClipId":"b1","start":2})), StatusCode::BAD_REQUEST).await;
     response(
         api.get("/clips/clip/editor?secondaryClipId=b1&secondaryStart=2"),
         StatusCode::BAD_REQUEST,

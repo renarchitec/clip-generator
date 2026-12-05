@@ -90,6 +90,8 @@ import {
   editorSourceQueryPath,
   firstSplitPreviewVideo,
   isRangeCoveredBySource,
+  retainEditorSourcePreviews,
+  type EditorSourceFields,
   needsOriginalSourceClip,
   originalPreviewReady,
   sourcePreviewBlocked as isSourcePreviewBlocked,
@@ -174,12 +176,8 @@ function EditorPage() {
   const t = useT()
   const query = useQuery({
     queryKey: ["clip-editor", clipId],
-    queryFn: () => api<EditorData>(endpoint(clipId)),
-    refetchInterval: (state) =>
-      state.state.data?.sourcePrep?.status === "preparing" ||
-      hasPreparingSecondary(state.state.data)
-        ? 2000
-        : false,
+    queryFn: ({ signal }) => api<EditorData>(endpoint(clipId), { signal }),
+    staleTime: Infinity,
   })
 
   return (
@@ -670,6 +668,7 @@ function Editor({ data }: { data: EditorData }) {
         : "",
     [committedSecondaryRange],
   )
+  const hasRemoteSecondary = Object.values(data.secondarySources ?? {}).some((source) => source.prep)
   const sourceRangeQuery = useQuery({
     queryKey: [
       "clip-editor-source",
@@ -677,7 +676,7 @@ function Editor({ data }: { data: EditorData }) {
       committedRangeKey,
       committedSecondaryKey,
     ],
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       api<EditorData>(
         editorSourceQueryPath(
           clip.id,
@@ -685,11 +684,15 @@ function Editor({ data }: { data: EditorData }) {
           committedSourceRange.end,
           committedSecondaryRange,
         ),
+        { signal },
       ),
     enabled:
-      ((needsOriginalSource && (Boolean(layout) || isTwoPanelSplit)) ||
-        Boolean(committedSecondaryRange)) &&
+      (needsOriginalSource || hasRemoteSecondary || Boolean(committedSecondaryRange)) &&
       validTrim(committedSourceRange.start, committedSourceRange.end),
+    initialData: !committedSecondaryRange &&
+      committedRangeKey === editorRangeKey(data.settings.start, data.settings.end)
+        ? data : undefined,
+    staleTime: Infinity,
     placeholderData: (prev) => prev,
     refetchInterval: (state) =>
       state.state.data?.sourcePrep?.status === "preparing" ||
@@ -697,19 +700,27 @@ function Editor({ data }: { data: EditorData }) {
         ? 2000
         : false,
   })
-  const sourceFields =
-    ((needsOriginalSource && (Boolean(layout) || isTwoPanelSplit)) ||
-      Boolean(committedSecondaryRange)) &&
-    sourceRangeQuery.data
-      ? sourceRangeQuery.data
-      : data
-  const sourcePrep = sourceFields.sourcePrep
+  const latestSourceFields = sourceRangeQuery.data ?? data
+  const [retainedSources, setRetainedSources] = useState<EditorSourceFields>(() =>
+    retainEditorSourcePreviews({}, data),
+  )
+  const requestedSecondaryId = committedSecondaryRange?.clipId
+  useEffect(() => {
+    if (!sourceRangeQuery.isPlaceholderData) {
+      setRetainedSources((previous) => retainEditorSourcePreviews(previous, latestSourceFields, requestedSecondaryId))
+    }
+  }, [latestSourceFields, requestedSecondaryId, sourceRangeQuery.isPlaceholderData])
+  const sourceFields = useMemo(() => sourceRangeQuery.isPlaceholderData
+    ? retainedSources
+    : retainEditorSourcePreviews(retainedSources, latestSourceFields, requestedSecondaryId),
+  [latestSourceFields, requestedSecondaryId, retainedSources, sourceRangeQuery.isPlaceholderData])
+  const sourcePrep = latestSourceFields.sourcePrep
   const offset =
     sourceFields.sourceTimelineOffset ??
     (sourceFields.sourceUrl ? 0 : clip.startSec)
   const previewReady = originalPreviewReady({
     sourceUrl: sourceFields.sourceUrl,
-    sourcePrep,
+    sourcePrep: sourceFields.sourcePrep,
     trimStart: committedSourceRange.start,
     trimEnd: committedSourceRange.end,
     offset,
@@ -717,8 +728,8 @@ function Editor({ data }: { data: EditorData }) {
   })
   const hasPlayableSource =
     Boolean(sourceFields.sourceUrl) &&
-    sourcePrep?.status !== "failed" &&
-    sourcePrep?.status !== "unavailable"
+    sourceFields.sourcePrep?.status !== "failed" &&
+    sourceFields.sourcePrep?.status !== "unavailable"
   const blockRenderedFallback =
     (Boolean(layout) || showSplitPreview) && !previewReady && !hasPlayableSource
   const sourceVideoSrc =
@@ -731,17 +742,14 @@ function Editor({ data }: { data: EditorData }) {
     hasPlayableSource &&
     (sourceRangeQuery.isPlaceholderData ||
       sourcePrep?.status === "preparing" ||
-      hasPreparingSecondary(sourceFields))
-  const mergedSecondarySources = useMemo(
-    () => ({
-      ...(data.secondarySources ?? {}),
-      ...(sourceFields.secondarySources ?? {}),
-    }),
-    [data.secondarySources, sourceFields.secondarySources],
-  )
+      hasPreparingSecondary(latestSourceFields))
+  const mergedSecondarySources = sourceFields.secondarySources ?? {}
   const secondarySource = activeSecondaryClip
     ? (mergedSecondarySources[activeSecondaryClip.id] ?? null)
     : null
+  const secondaryExpansion = requestedSecondaryId
+    ? latestSourceFields.secondarySources?.[requestedSecondaryId]?.prep
+    : undefined
   const hookDisplayMode = resolveEditorHookDisplayMode(s.hookDisplayMode)
   const hookOverlayDuration = normalizeHookOverlayDuration(s.hookOverlayDuration)
   const [hookPlaybackMs, setHookPlaybackMs] = useState(0)
@@ -787,14 +795,11 @@ function Editor({ data }: { data: EditorData }) {
         `/clips/${encodeURIComponent(clip.id)}/editor/source/retry`,
         {
           method: "POST",
-          body: JSON.stringify({ start: s.start, end: s.end }),
+          body: JSON.stringify(committedSourceRange),
         },
       ),
     onSuccess: () => {
-      void client.invalidateQueries({ queryKey: ["clip-editor", clip.id] })
-      void client.invalidateQueries({
-        queryKey: ["clip-editor-source", clip.id],
-      })
+      void sourceRangeQuery.refetch()
     },
   })
 
@@ -804,14 +809,16 @@ function Editor({ data }: { data: EditorData }) {
         `/clips/${encodeURIComponent(clip.id)}/editor/source/retry`,
         {
           method: "POST",
-          body: JSON.stringify({ secondaryClipId }),
+          body: JSON.stringify({
+            secondaryClipId,
+            ...(committedSecondaryRange?.clipId === secondaryClipId
+              ? { start: committedSecondaryRange.start, end: committedSecondaryRange.end }
+              : {}),
+          }),
         },
       ),
     onSuccess: () => {
-      void client.invalidateQueries({ queryKey: ["clip-editor", clip.id] })
-      void client.invalidateQueries({
-        queryKey: ["clip-editor-source", clip.id],
-      })
+      void sourceRangeQuery.refetch()
     },
   })
 
@@ -822,7 +829,7 @@ function Editor({ data }: { data: EditorData }) {
       if (
         isRangeCoveredBySource({
           sourceUrl: sourceFields.sourceUrl,
-          sourcePrep,
+          sourcePrep: sourceFields.sourcePrep,
           offset,
           duration,
           trimStart: nextStart,
@@ -842,17 +849,17 @@ function Editor({ data }: { data: EditorData }) {
       layout,
       isTwoPanelSplit,
       sourceFields.sourceUrl,
-      sourcePrep,
+      sourceFields.sourcePrep,
       offset,
       duration,
     ],
   )
 
   const commitSecondaryCoverage = useCallback(
-    (segments: SplitScreenSegment[]) => {
+    (segments: SplitScreenSegment[], outputDuration = totalOutDuration) => {
       if (!splitScreen || segments.length === 0) return
       const rangesByClip = new Map<string, { minStart: number; maxEnd: number }>()
-      for (const seg of segments) {
+      for (const [index, seg] of segments.entries()) {
         const secClip = splitScreen.clips.find((c) => c.id === seg.clipId)
         if (!secClip || secClip.kind !== "url" || secClip.mediaType === "image") continue
         const baseStart =
@@ -860,11 +867,13 @@ function Editor({ data }: { data: EditorData }) {
             ? Math.max(0, secClip.startSec)
             : 0
         const segStart = baseStart + Math.max(0, seg.sourceStartSec ?? 0)
-        const segSpan =
-          seg.sourceEndSec != null
-            ? Math.max(0.2, seg.sourceEndSec - (seg.sourceStartSec ?? 0))
-            : Math.max(0.2, seg.atEnd - seg.atStart)
-        const segEnd = segStart + segSpan
+        const renderStart = index === 0 ? 0 : seg.atStart
+        const renderEnd = segments[index + 1]?.atStart ?? outputDuration
+        const requestedEnd = seg.sourceEndSec == null
+          ? segStart + renderEnd - renderStart
+          : baseStart + seg.sourceEndSec
+        const segEnd = Math.min(secClip.endSec ?? Infinity, requestedEnd)
+        if (segEnd <= segStart) continue
         const prev = rangesByClip.get(secClip.id)
         if (!prev) {
           rangesByClip.set(secClip.id, { minStart: segStart, maxEnd: segEnd })
@@ -876,35 +885,29 @@ function Editor({ data }: { data: EditorData }) {
       for (const [secClipId, bounds] of rangesByClip) {
         const secSource = mergedSecondarySources[secClipId]
         const secPrep = secSource?.prep
-        if (
-          secPrep?.status === "ready" &&
-          typeof secPrep.coveredStartSec === "number" &&
-          typeof secPrep.coveredEndSec === "number" &&
-          bounds.minStart >= secPrep.coveredStartSec - 0.05 &&
-          (bounds.maxEnd <= secPrep.coveredEndSec + 0.05 || Boolean(secPrep.reachedEof))
-        ) {
+        if (isRangeCoveredBySource({
+          sourceUrl: secSource?.url,
+          sourcePrep: secPrep,
+          offset: secSource?.timelineOffset ?? 0,
+          duration: 0,
+          trimStart: bounds.minStart,
+          trimEnd: bounds.maxEnd,
+        })) {
           continue
         }
-        if (
-          secPrep?.status === "ready" &&
-          secPrep.coveredEndSec != null &&
-          (bounds.maxEnd > secPrep.coveredEndSec + 0.05 ||
-            bounds.minStart < (secPrep.coveredStartSec ?? 0) - 0.05)
-        ) {
-          const nextStart = Math.round(bounds.minStart * 1000) / 1000
-          const nextEnd = Math.round(bounds.maxEnd * 1000) / 1000
-          setCommittedSecondaryRange((prev) =>
-            prev &&
-            prev.clipId === secClipId &&
-            editorRangeKey(prev.start, prev.end) === editorRangeKey(nextStart, nextEnd)
-              ? prev
-              : { clipId: secClipId, start: nextStart, end: nextEnd },
-          )
-          return
-        }
+        const nextStart = Math.round(bounds.minStart * 1000) / 1000
+        const nextEnd = Math.round(bounds.maxEnd * 1000) / 1000
+        setCommittedSecondaryRange((prev) =>
+          prev &&
+          prev.clipId === secClipId &&
+          editorRangeKey(prev.start, prev.end) === editorRangeKey(nextStart, nextEnd)
+            ? prev
+            : { clipId: secClipId, start: nextStart, end: nextEnd },
+        )
+        return
       }
     },
-    [splitScreen, mergedSecondarySources],
+    [splitScreen, mergedSecondarySources, totalOutDuration],
   )
 
   const seek = useCallback(
@@ -1030,9 +1033,16 @@ function Editor({ data }: { data: EditorData }) {
       })
       if (commit) {
         commitSourceRange(next.start, next.end)
+        if (showSplitPreview && splitScreen) {
+          const outputDuration = primaryOutputDuration(next.segments)
+          commitSecondaryCoverage(
+            resolveSecondarySegments(effectiveSplitTimeline, splitScreen.clips, outputDuration),
+            outputDuration,
+          )
+        }
       }
     },
-    [commitSourceRange, initialSettings.primarySegments, patch],
+    [commitSecondaryCoverage, commitSourceRange, effectiveSplitTimeline, initialSettings.primarySegments, patch, showSplitPreview, splitScreen],
   )
 
   const applySecondarySegments = useCallback(
@@ -1282,7 +1292,7 @@ function Editor({ data }: { data: EditorData }) {
   const saveCropReady = cropSourceReadyForSave({
     layout,
     sourceUrl: sourceFields.sourceUrl,
-    sourcePrep,
+    sourcePrep: sourceFields.sourcePrep,
     trimStart: s.start,
     trimEnd: s.end,
   })
@@ -1708,6 +1718,21 @@ function Editor({ data }: { data: EditorData }) {
                     {t.clipEditorSourceExpanding}
                   </span>
                 )}
+                {hasPlayableSource && sourcePrep?.status === "failed" && (
+                  <Button size="sm" variant="outline" className="min-h-11 sm:min-h-8"
+                    title={sourcePrep.error} disabled={sourcePrepMutation.isPending}
+                    onClick={() => sourcePrepMutation.mutate()}>
+                    {st.syncPrimaryUnavailable} · {t.retry}
+                  </Button>
+                )}
+                {requestedSecondaryId && mergedSecondarySources[requestedSecondaryId]?.url &&
+                  secondaryExpansion?.status === "failed" && (
+                    <Button size="sm" variant="outline" className="min-h-11 sm:min-h-8"
+                      title={secondaryExpansion.error} disabled={secondaryPrepMutation.isPending}
+                      onClick={() => secondaryPrepMutation.mutate(requestedSecondaryId)}>
+                      {st.syncPreviewUnavailable} · {t.retry}
+                    </Button>
+                  )}
                 {layout && (
                   <div
                     role="group"

@@ -278,11 +278,11 @@ test('computeSecondaryTrackPreviewTime aligns multi-segment cuts, syncOffsetSec,
       syncOffsetSec: 1.5,
       secondarySources,
     }),
-    { clipId: 'b1', segmentIndex: 0, elementTime: 2, state: 'ended', waitRemainingSec: 0 },
+    { clipId: 'b1', segmentIndex: 0, elementTime: 1.967, state: 'ended', waitRemainingSec: 0 },
   )
 
   // Inside seg 1 on clip b2 (upload ignores timelineOffset, uses baseStart=5 + sourceStart=4 + local)
-  // seg 1 shifted span is [4.5..9.5]; at outTime=6.5, local=2.0 -> 5 + 4 + 2 = 11
+  // The uncapped final span extends to the end of the output.
   assert.deepEqual(
     computeSecondaryTrackPreviewTime({
       outTimeSec: 6.5,
@@ -295,7 +295,6 @@ test('computeSecondaryTrackPreviewTime aligns multi-segment cuts, syncOffsetSec,
     { clipId: 'b2', segmentIndex: 1, elementTime: 11, state: 'playing', waitRemainingSec: 0 },
   )
 
-  // Past last shifted span (t=9.8 >= 9.5): freeze hold at end of last segment
   assert.deepEqual(
     computeSecondaryTrackPreviewTime({
       outTimeSec: 9.8,
@@ -305,7 +304,7 @@ test('computeSecondaryTrackPreviewTime aligns multi-segment cuts, syncOffsetSec,
       syncOffsetSec: 1.5,
       secondarySources,
     }),
-    { clipId: 'b2', segmentIndex: 1, elementTime: 14, state: 'ended', waitRemainingSec: 0 },
+    { clipId: 'b2', segmentIndex: 1, elementTime: 14.3, state: 'playing', waitRemainingSec: 0 },
   )
 
   // Legacy untouched single-segment modulo loop ONLY when untouched
@@ -330,6 +329,33 @@ test('computeSecondaryTrackPreviewTime aligns multi-segment cuts, syncOffsetSec,
       clips: shortClips,
       syncOffsetSec: 0,
     }),
-    { clipId: 's1', segmentIndex: 0, elementTime: 4, state: 'ended', waitRemainingSec: 0 },
+    { clipId: 's1', segmentIndex: 0, elementTime: 3.967, state: 'ended', waitRemainingSec: 0 },
+  )
+})
+
+test('multi-cut primary mapping rounds each kept span to 30 fps before advancing the output clock', () => {
+  const cuts = [
+    { startSec: 10, endSec: 10.218 },
+    { startSec: 20, endSec: 20.218 },
+  ]
+  assert.ok(Math.abs(primaryOutputDuration(cuts) - 14 / 30) < 1e-9)
+  assert.equal(primaryOutputToSource(cuts, 7 / 30).sourceTime, 20)
+  assert.equal(primarySourceToOutput(cuts, 20).outTime, 0.233)
+})
+
+test('secondary gaps follow the normalized export spans and capped tails stay on an in-range frame', () => {
+  const clips = [{ id: 'b', kind: 'url', startSec: 10, endSec: 30 }]
+  const segments = [
+    { atStart: 0.5, atEnd: 1, clipId: 'b', sourceStartSec: 0.5 },
+    { atStart: 2, atEnd: 3, clipId: 'b', sourceStartSec: 5, sourceEndSec: 7 },
+  ]
+  const input = {
+    clipDurationSec: 4, segments, clips,
+    secondarySources: { b: { url: '/source', timelineOffset: 10 } },
+  }
+  assert.equal(computeSecondaryTrackPreviewTime({ ...input, outTimeSec: 1.5 }).elementTime, 2)
+  assert.deepEqual(
+    computeSecondaryTrackPreviewTime({ ...input, outTimeSec: 3.5 }),
+    { clipId: 'b', segmentIndex: 1, elementTime: 5.967, state: 'ended', waitRemainingSec: 0 },
   )
 })

@@ -1,4 +1,6 @@
 import type { AspectRatio, Clip, JobSnapshot } from "./api"
+import type { ClipEditorSourcePrep } from "@clipper/shared"
+import { MAX_SEGMENTS, MIN_SEGMENT_SEC, hasSecondarySourceEnd } from "./split-cuts.ts"
 import type { SourceWatermarkConfig } from "./source-watermark"
 import {
   clampSplitSyncOffset,
@@ -60,14 +62,7 @@ export type EditorClip = Clip & {
 }
 export type ActiveRender = { renderId: string; status: "rendering" }
 export type LastRender = { renderId: string; status: "failed"; error: string }
-export type EditorSourcePrep = {
-  status: "ready" | "preparing" | "failed" | "unavailable"
-  rangeKey: string
-  coveredStartSec?: number
-  coveredEndSec?: number
-  reachedEof?: boolean
-  error?: string
-}
+export type EditorSourcePrep = ClipEditorSourcePrep
 
 export type SecondarySourceRangeParam = {
   clipId: string
@@ -84,7 +79,7 @@ export type SecondarySourcePreview = {
 export type EditorData = {
   clip: EditorClip
   settings: Settings
-  sourceUrl?: string
+  sourceUrl?: string | null
   sourceTimelineOffset?: number
   sourcePrep?: EditorSourcePrep | null
   secondarySources?: Record<string, SecondarySourcePreview>
@@ -115,10 +110,8 @@ export function editorSourceQueryPath(
   })
   if (
     secondary &&
-    secondary.clipId &&
-    Number.isFinite(secondary.start) &&
-    Number.isFinite(secondary.end) &&
-    secondary.end > secondary.start
+    secondary.clipId.trim() &&
+    validTrim(secondary.start, secondary.end)
   ) {
     params.set("secondaryClipId", secondary.clipId)
     params.set("secondaryStart", String(secondary.start))
@@ -129,19 +122,21 @@ export function editorSourceQueryPath(
 
 const COVERAGE_EPSILON_SEC = 0.05
 
+function hasCoveredBounds(prep?: EditorSourcePrep | null): prep is EditorSourcePrep & {
+  coveredStartSec: number
+  coveredEndSec: number
+} {
+  return prep?.status === "ready" && Number.isFinite(prep.coveredStartSec) &&
+    Number.isFinite(prep.coveredEndSec)
+}
+
 export function sourcePrepMatchesTrim(
   sourcePrep: EditorSourcePrep | null | undefined,
   trimStart: number,
   trimEnd: number,
 ) {
   if (!sourcePrep) return true
-  if (
-    sourcePrep.status === "ready" &&
-    typeof sourcePrep.coveredStartSec === "number" &&
-    Number.isFinite(sourcePrep.coveredStartSec) &&
-    typeof sourcePrep.coveredEndSec === "number" &&
-    Number.isFinite(sourcePrep.coveredEndSec)
-  ) {
+  if (hasCoveredBounds(sourcePrep)) {
     return (
       trimStart >= sourcePrep.coveredStartSec - COVERAGE_EPSILON_SEC &&
       (trimEnd <= sourcePrep.coveredEndSec + COVERAGE_EPSILON_SEC ||
@@ -167,6 +162,9 @@ export function isRangeCoveredBySource(input: {
     input.sourcePrep?.status === "unavailable"
   ) {
     return false
+  }
+  if (hasCoveredBounds(input.sourcePrep)) {
+    return sourcePrepMatchesTrim(input.sourcePrep, input.trimStart, input.trimEnd)
   }
   if (
     input.sourcePrep?.status === "ready" &&
@@ -205,6 +203,7 @@ export function originalPreviewReady(input: {
   if (sourcePrepMatchesTrim(input.sourcePrep, input.trimStart, input.trimEnd)) {
     return true
   }
+  if (hasCoveredBounds(input.sourcePrep)) return false
   if (
     typeof input.offset === "number" &&
     typeof input.duration === "number" &&
@@ -218,6 +217,28 @@ export function originalPreviewReady(input: {
     )
   }
   return false
+}
+
+export type EditorSourceFields = Pick<EditorData, "sourceUrl" | "sourceTimelineOffset" | "sourcePrep" | "secondarySources">
+
+export function retainEditorSourcePreviews(
+  previous: EditorSourceFields,
+  next: EditorSourceFields,
+  requestedSecondaryId?: string,
+): EditorSourceFields {
+  const primary = next.sourceUrl || !previous.sourceUrl ? next : previous
+  const secondarySources = { ...previous.secondarySources }
+  for (const [id, entry] of Object.entries(next.secondarySources ?? {})) {
+    if (!secondarySources[id]?.url || (entry.url && (!requestedSecondaryId || id === requestedSecondaryId))) {
+      secondarySources[id] = entry
+    }
+  }
+  return {
+    sourceUrl: primary.sourceUrl,
+    sourceTimelineOffset: primary.sourceTimelineOffset,
+    sourcePrep: primary.sourcePrep,
+    secondarySources,
+  }
 }
 
 export function cropSourceReadyForSave(input: {
@@ -577,10 +598,6 @@ export function computeSecondaryPreviewTime(input: {
   }
 }
 
-const CUT_MIN_SEGMENT_SEC = 0.2
-const CUT_MAX_SEGMENTS = 30
-const CUT_MIN_SOURCE_SPAN_SEC = 0.05
-
 /** Normalizes primary cut segments; a single segment matching [start, end] collapses to null. */
 export function sanitizeEditorPrimarySegments(
   raw: Settings["primarySegments"],
@@ -598,7 +615,7 @@ export function sanitizeEditorPrimarySegments(
         Number.isFinite(seg.startSec) &&
         Number.isFinite(seg.endSec) &&
         seg.startSec >= 0 &&
-        seg.endSec - seg.startSec >= CUT_MIN_SEGMENT_SEC - 1e-6,
+        seg.endSec - seg.startSec >= MIN_SEGMENT_SEC - 1e-9,
     )
     .map((seg) => ({
       startSec: round3(Math.max(0, seg.startSec)),
@@ -608,10 +625,10 @@ export function sanitizeEditorPrimarySegments(
 
   const clean: MediaCutSegment[] = []
   for (const seg of valid) {
-    if (clean.length >= CUT_MAX_SEGMENTS) break
+    if (clean.length >= MAX_SEGMENTS) break
     const prevEnd = clean.length > 0 ? clean[clean.length - 1].endSec : 0
     const startSec = round3(Math.max(prevEnd, seg.startSec))
-    if (seg.endSec - startSec < CUT_MIN_SEGMENT_SEC - 1e-6) continue
+    if (seg.endSec - startSec < MIN_SEGMENT_SEC - 1e-9) continue
     clean.push({ startSec, endSec: seg.endSec })
   }
   if (clean.length === 0) return null
@@ -642,28 +659,22 @@ export function sanitizeEditorSplitTimeline(
         Number.isFinite(seg.atStart) &&
         Number.isFinite(seg.atEnd) &&
         seg.atStart >= 0 &&
-        seg.atEnd - seg.atStart >= CUT_MIN_SEGMENT_SEC - 1e-6,
+        seg.atEnd - seg.atStart >= MIN_SEGMENT_SEC - 1e-9,
     )
     .sort((a, b) => a.atStart - b.atStart)
 
   const clean: SplitScreenSegment[] = []
   for (const seg of sorted) {
-    if (clean.length >= CUT_MAX_SEGMENTS) break
+    if (clean.length >= MAX_SEGMENTS) break
     const prevEnd = clean.length > 0 ? clean[clean.length - 1].atEnd : 0
     const atStart = round3(Math.max(prevEnd, Math.max(0, seg.atStart)))
     const atEnd = round3(seg.atEnd)
-    if (atEnd - atStart < CUT_MIN_SEGMENT_SEC - 1e-6) continue
+    if (atEnd - atStart < MIN_SEGMENT_SEC - 1e-9) continue
     const sourceStartSec =
       typeof seg.sourceStartSec === "number" && Number.isFinite(seg.sourceStartSec)
-        ? round3(Math.max(0, seg.sourceStartSec))
+        ? Math.max(0, seg.sourceStartSec)
         : undefined
-    const minEnd = (sourceStartSec ?? 0) + CUT_MIN_SOURCE_SPAN_SEC
-    const sourceEndSec =
-      typeof seg.sourceEndSec === "number" &&
-      Number.isFinite(seg.sourceEndSec) &&
-      seg.sourceEndSec > minEnd
-        ? round3(seg.sourceEndSec)
-        : undefined
+    const sourceEndSec = hasSecondarySourceEnd(sourceStartSec ?? 0, seg.sourceEndSec) ? seg.sourceEndSec : undefined
     const reason =
       typeof seg.reason === "string" && seg.reason.trim().length > 0
         ? seg.reason.trim()
@@ -695,7 +706,12 @@ export function prepareEditorSaveSettings(
     settings.start,
     settings.end,
   )
-  const splitTimeline = sanitizeEditorSplitTimeline(settings.splitTimeline)
+  let splitTimeline = sanitizeEditorSplitTimeline(settings.splitTimeline)
+  if (splitTimeline && splitScreen !== undefined) {
+    const clips = splitScreen?.enabled && splitScreen.layout !== "three_panel" ? splitScreen.clips : []
+    splitTimeline = splitTimeline.filter((cut) => clips.some((clip) => clip.id === cut.clipId))
+    if (!splitTimeline.length) splitTimeline = null
+  }
   const {
     primarySegments: _rawPrimarySegments,
     splitTimeline: _rawSplitTimeline,

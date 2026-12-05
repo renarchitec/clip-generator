@@ -10,6 +10,16 @@ export const MIN_SEGMENT_SEC = 0.2
 export const MAX_SEGMENTS = 30
 const MIN_SOURCE_SPAN_SEC = 0.05
 const EPS = 1e-6
+const FRAME_SEC = 1 / 30
+
+export function hasSecondarySourceEnd(start: number, end?: number): end is number {
+  return end !== undefined && Number.isFinite(end) && end > start + MIN_SOURCE_SPAN_SEC
+}
+
+export function primarySegmentDuration(segment: MediaCutSegment, stitched: boolean): number {
+  const duration = Math.max(0, segment.endSec - segment.startSec)
+  return stitched ? Math.max(1, Math.round(duration * 30)) / 30 : duration
+}
 
 const round3 = (n: number) => {
   const rounded = Math.round(n * 1000) / 1000
@@ -57,11 +67,7 @@ export function resolvePrimarySegments(
 }
 
 export function primaryOutputDuration(segments: MediaCutSegment[]): number {
-  let total = 0
-  for (const seg of segments) {
-    total += Math.max(0, seg.endSec - seg.startSec)
-  }
-  return round3(total)
+  return segments.reduce((total, seg) => total + primarySegmentDuration(seg, segments.length > 1), 0)
 }
 
 export interface PrimaryOutputToSourceResult {
@@ -82,11 +88,11 @@ export function primaryOutputToSource(
   let cursor = 0
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]
-    const dur = Math.max(0, seg.endSec - seg.startSec)
+    const dur = primarySegmentDuration(seg, segments.length > 1)
     if (t < cursor + dur - EPS) {
       const local = Math.min(dur, Math.max(0, t - cursor))
       return {
-        sourceTime: round3(seg.startSec + local),
+        sourceTime: round3(seg.startSec + local * ((seg.endSec - seg.startSec) / dur)),
         segmentIndex: i,
         segmentEndSource: seg.endSec,
         ended: false,
@@ -137,12 +143,13 @@ export function primarySourceToOutput(
   let outCursor = 0
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]
-    const dur = Math.max(0, seg.endSec - seg.startSec)
+    const dur = primarySegmentDuration(seg, segments.length > 1)
     const isLast = i === segments.length - 1
     if (t < seg.endSec - EPS || (isLast && t <= seg.endSec + EPS)) {
-      const local = Math.min(dur, Math.max(0, t - seg.startSec))
+      const sourceDur = seg.endSec - seg.startSec
+      const fraction = sourceDur > 0 ? Math.min(1, Math.max(0, (t - seg.startSec) / sourceDur)) : 0
       return {
-        outTime: round3(outCursor + local),
+        outTime: round3(outCursor + fraction * dur),
         segmentIndex: i,
         inGap: false,
         nextSegmentStartSource: isLast ? null : segments[i + 1].startSec,
@@ -200,17 +207,12 @@ export function resolveSecondarySegments(
       if (clean.length >= MAX_SEGMENTS) break
       const prevEnd = clean.length > 0 ? clean[clean.length - 1].atEnd : 0
       const atStart = round3(Math.max(prevEnd, seg.atStart))
-      const atEnd = round3(Math.min(dur, seg.atEnd))
+      const clippedEnd = round3(Math.min(dur, seg.atEnd))
+      const atEnd = clippedEnd - atStart >= MIN_SEGMENT_SEC - EPS ? clippedEnd : round3(seg.atEnd)
+      if (clippedEnd - atStart < MIN_SEGMENT_SEC - FRAME_SEC / 2 - 0.001) continue
       if (atEnd - atStart < MIN_SEGMENT_SEC - EPS) continue
-      const sourceStartSec = round3(
-        Math.max(0, Number.isFinite(seg.sourceStartSec) ? seg.sourceStartSec! : 0),
-      )
-      const sourceEndSec =
-        typeof seg.sourceEndSec === "number" &&
-        Number.isFinite(seg.sourceEndSec) &&
-        seg.sourceEndSec > sourceStartSec + MIN_SOURCE_SPAN_SEC
-          ? round3(seg.sourceEndSec)
-          : undefined
+      const sourceStartSec = Math.max(0, Number.isFinite(seg.sourceStartSec) ? seg.sourceStartSec! : 0)
+      const sourceEndSec = hasSecondarySourceEnd(sourceStartSec, seg.sourceEndSec) ? seg.sourceEndSec : undefined
       clean.push({
         atStart,
         atEnd,
@@ -250,13 +252,12 @@ export interface SecondaryTrackPreviewTime {
 export function computeSecondaryTrackPreviewTime(
   input: SecondaryTrackPreviewInput,
 ): SecondaryTrackPreviewTime {
-  const clipDur = Math.max(
-    MIN_SEGMENT_SEC,
-    Number.isFinite(input.clipDurationSec) && input.clipDurationSec > 0
-      ? input.clipDurationSec
-      : MIN_SEGMENT_SEC,
-  )
-  const outTime = Number.isFinite(input.outTimeSec) ? Math.max(0, input.outTimeSec) : 0
+  const clipDur = Number.isFinite(input.clipDurationSec) && input.clipDurationSec > 0
+    ? input.clipDurationSec
+    : MIN_SEGMENT_SEC
+  const requestedTime = Number.isFinite(input.outTimeSec) ? Math.max(0, input.outTimeSec) : 0
+  const outputEnded = requestedTime >= clipDur
+  const outTime = outputEnded ? Math.max(0, clipDur - FRAME_SEC) : requestedTime
   const sync = clampSplitSyncOffset(input.syncOffsetSec)
   const segs = resolveSecondarySegments(input.segments, input.clips, clipDur)
   if (segs.length === 0) {
@@ -286,11 +287,16 @@ export function computeSecondaryTrackPreviewTime(
         : 0
     const loadedDur = input.secondaryDurations?.[clipId]
     const clipMetaDur = clip?.durationSec
+    const preparedDur = source?.prep?.status === "ready" && source.prep.coveredEndSec != null
+      ? source.prep.coveredEndSec - timelineOffset
+      : undefined
     const mediaDur =
-      typeof loadedDur === "number" && Number.isFinite(loadedDur) && loadedDur > 0
+      preparedDur != null && Number.isFinite(preparedDur) && preparedDur > 0
+        ? preparedDur
+        : typeof loadedDur === "number" && Number.isFinite(loadedDur) && loadedDur > 0
         ? loadedDur
         : typeof clipMetaDur === "number" && Number.isFinite(clipMetaDur) && clipMetaDur > 0
-          ? clipMetaDur
+          ? Math.max(0, clipMetaDur - timelineOffset)
           : Infinity
     const configuredEnd =
       typeof clip?.endSec === "number" && Number.isFinite(clip.endSec) && clip.endSec > baseStart
@@ -303,33 +309,42 @@ export function computeSecondaryTrackPreviewTime(
     }
   }
 
-  if (sync > 0 && outTime < sync - EPS) {
-    const first = segs[0]
-    const m = resolveMedia(first.clipId)
-    const elemStart = Math.max(
-      0,
-      m.baseStart + Math.max(0, first.sourceStartSec ?? 0) - m.timelineOffset,
+  const first = segs[0]
+  const lastIndex = segs.length - 1
+  const usableStart = (seg: SplitScreenSegment, media: ReturnType<typeof resolveMedia>) =>
+    Math.min(
+      Math.max(0, media.mediaEndElem - media.baseStart + media.timelineOffset - 0.05),
+      Math.max(0, seg.sourceStartSec ?? 0),
     )
+  const elementTime = (sourceTime: number, media: ReturnType<typeof resolveMedia>) =>
+    Math.max(0, media.baseStart + sourceTime - media.timelineOffset)
+
+  if (sync > 0 && outTime < sync - EPS) {
+    const m = resolveMedia(first.clipId)
+    const elemStart = elementTime(usableStart(first, m), m)
     return {
       clipId: first.clipId,
       segmentIndex: 0,
       elementTime: round3(elemStart),
-      state: "waiting",
-      waitRemainingSec: round3(sync - outTime),
+      state: outputEnded ? "ended" : "waiting",
+      waitRemainingSec: outputEnded ? 0 : round3(sync - outTime),
     }
   }
 
   for (let i = 0; i < segs.length; i++) {
     const seg = segs[i]
-    const spanStart = seg.atStart + sync
-    const spanEnd = Math.min(clipDur, seg.atEnd + sync)
+    const spanStart = (i === 0 ? 0 : seg.atStart) + sync
+    const renderEnd = i < lastIndex
+      ? segs[i + 1].atStart
+      : seg.sourceEndSec == null ? clipDur : seg.atEnd
+    const spanEnd = Math.min(clipDur, renderEnd + sync)
     const visStart = Math.max(0, spanStart)
     if (spanEnd <= visStart + EPS) continue
 
     const m = resolveMedia(seg.clipId)
-    const segSourceStart = Math.max(0, seg.sourceStartSec ?? 0)
+    const segSourceStart = usableStart(seg, m)
     const sourceStart = segSourceStart + Math.max(0, -spanStart)
-    const baseElem = Math.max(0, m.baseStart + sourceStart - m.timelineOffset)
+    const baseElem = elementTime(sourceStart, m)
 
     if (outTime < visStart - EPS) {
       return {
@@ -343,10 +358,7 @@ export function computeSecondaryTrackPreviewTime(
 
     if (outTime < spanEnd - EPS) {
       const localTime = Math.max(0, outTime - visStart)
-      const explicitEndElem =
-        typeof seg.sourceEndSec === "number" && Number.isFinite(seg.sourceEndSec)
-          ? Math.max(0, m.baseStart + seg.sourceEndSec - m.timelineOffset)
-          : Infinity
+      const explicitEndElem = seg.sourceEndSec != null ? elementTime(seg.sourceEndSec, m) : Infinity
       const endElem = Math.min(m.mediaEndElem, explicitEndElem)
       const available = endElem - baseElem
       const spanDuration = spanEnd - visStart
@@ -365,7 +377,7 @@ export function computeSecondaryTrackPreviewTime(
           clipId: seg.clipId,
           segmentIndex: i,
           elementTime: round3(baseElem + (localTime % available)),
-          state: "playing",
+          state: outputEnded ? "ended" : "playing",
           waitRemainingSec: 0,
         }
       }
@@ -373,7 +385,7 @@ export function computeSecondaryTrackPreviewTime(
         return {
           clipId: seg.clipId,
           segmentIndex: i,
-          elementTime: round3(Math.max(baseElem, endElem)),
+          elementTime: round3(Math.max(0, endElem - FRAME_SEC)),
           state: "ended",
           waitRemainingSec: 0,
         }
@@ -382,27 +394,26 @@ export function computeSecondaryTrackPreviewTime(
         clipId: seg.clipId,
         segmentIndex: i,
         elementTime: round3(baseElem + localTime),
-        state: "playing",
+        state: outputEnded ? "ended" : "playing",
         waitRemainingSec: 0,
       }
     }
   }
 
-  const last = segs[segs.length - 1]
+  const last = segs[lastIndex]
   const m = resolveMedia(last.clipId)
-  const lastSourceStart = Math.max(0, last.sourceStartSec ?? 0)
-  const lastSourceEnd =
-    typeof last.sourceEndSec === "number" && Number.isFinite(last.sourceEndSec)
-      ? last.sourceEndSec
-      : lastSourceStart + Math.max(0, last.atEnd - last.atStart)
+  const lastSourceStart = usableStart(last, m)
+  const lastRenderStart = lastIndex === 0 ? 0 : last.atStart
+  const lastRenderEnd = last.sourceEndSec == null ? clipDur : last.atEnd
+  const lastSourceEnd = Math.min(last.sourceEndSec ?? Infinity, lastSourceStart + lastRenderEnd - lastRenderStart)
   const endElem = Math.min(
     m.mediaEndElem,
-    Math.max(0, m.baseStart + lastSourceEnd - m.timelineOffset),
+    elementTime(lastSourceEnd, m),
   )
   return {
     clipId: last.clipId,
-    segmentIndex: segs.length - 1,
-    elementTime: round3(Math.max(0, endElem)),
+    segmentIndex: lastIndex,
+    elementTime: round3(Math.max(0, endElem - FRAME_SEC)),
     state: "ended",
     waitRemainingSec: 0,
   }
@@ -418,12 +429,9 @@ export function splitPrimaryAtOutputTime(
   let cursor = 0
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]
-    const dur = seg.endSec - seg.startSec
-    if (
-      outTime >= cursor + MIN_SEGMENT_SEC - EPS &&
-      outTime <= cursor + dur - MIN_SEGMENT_SEC + EPS
-    ) {
-      const splitSource = round3(seg.startSec + (outTime - cursor))
+    const dur = primarySegmentDuration(seg, segments.length > 1)
+    if (outTime >= cursor && outTime < cursor + dur && dur > 0) {
+      const splitSource = round3(seg.startSec + (outTime - cursor) * (seg.endSec - seg.startSec) / dur)
       if (
         splitSource - seg.startSec < MIN_SEGMENT_SEC - EPS ||
         seg.endSec - splitSource < MIN_SEGMENT_SEC - EPS
@@ -629,7 +637,7 @@ export function trimSecondarySegment(
     const maxPosByDur = segDur - MIN_SEGMENT_SEC
     const maxPosBySource =
       seg.sourceEndSec != null
-        ? seg.sourceEndSec - origSourceStart - MIN_SOURCE_SPAN_SEC
+        ? Math.floor((seg.sourceEndSec - origSourceStart - MIN_SOURCE_SPAN_SEC - 1e-9) * 1000) / 1000
         : maxPosByDur
     const maxPos = Math.max(0, Math.min(maxPosByDur, maxPosBySource))
     const minNeg = -origSourceStart
