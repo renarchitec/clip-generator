@@ -2,6 +2,7 @@ import type { AspectRatio, Clip, JobSnapshot } from "./api"
 import type { SourceWatermarkConfig } from "./source-watermark"
 import {
   clampSplitSyncOffset,
+  type SplitScreenClipSource,
   type SplitScreenConfig,
 } from "./split-screen.ts"
 import type {
@@ -403,7 +404,10 @@ export type SecondaryPreviewTime = {
 export function computeSecondaryPreviewTime(input: {
   primaryTimeSec: number
   trimStartSec: number
+  trimEndSec?: number
+  secondaryKind?: SplitScreenClipSource["kind"]
   secondaryStartSec?: number | null
+  secondaryEndSec?: number | null
   secondaryTimelineOffset?: number | null
   syncOffsetSec?: number | null
   secondaryDurationSec?: number | null
@@ -413,19 +417,22 @@ export function computeSecondaryPreviewTime(input: {
     typeof input.secondaryStartSec === "number" && Number.isFinite(input.secondaryStartSec)
       ? Math.max(0, input.secondaryStartSec)
       : 0
+  // Upload and clip routes serve the full file even when the clip has a trim start.
   const timelineOffset =
+    input.secondaryKind !== "upload" && input.secondaryKind !== "clip" &&
     typeof input.secondaryTimelineOffset === "number" &&
     Number.isFinite(input.secondaryTimelineOffset)
       ? Math.max(0, input.secondaryTimelineOffset)
       : 0
+  const baseElementTime = Math.max(0, baseStart - timelineOffset)
   const sync = clampSplitSyncOffset(input.syncOffsetSec)
-  const rawElementTime = baseStart - sync + tClip - timelineOffset
+  const clipTime = tClip - sync
 
-  if (rawElementTime < 0) {
+  if (clipTime < 0) {
     return {
-      elementTime: 0,
+      elementTime: round3(baseElementTime),
       state: "waiting",
-      waitRemainingSec: round3(-rawElementTime),
+      waitRemainingSec: round3(-clipTime),
     }
   }
 
@@ -434,18 +441,27 @@ export function computeSecondaryPreviewTime(input: {
     Number.isFinite(input.secondaryDurationSec) &&
     input.secondaryDurationSec > 0
       ? input.secondaryDurationSec
-      : null
-
-  if (duration !== null && rawElementTime >= duration) {
+      : Infinity
+  const configuredEnd =
+    typeof input.secondaryEndSec === "number" && input.secondaryEndSec > baseStart
+      ? input.secondaryEndSec - timelineOffset
+      : Infinity
+  const end = Math.min(duration, configuredEnd)
+  const available = end - baseElementTime
+  const trimDuration = (input.trimEndSec ?? input.trimStartSec) - input.trimStartSec
+  if (sync === 0 && available > 0 && trimDuration > available + 1e-6 && clipTime >= available) {
     return {
-      elementTime: round3(duration),
-      state: "ended",
+      elementTime: round3(baseElementTime + (clipTime % available)),
+      state: "playing",
       waitRemainingSec: 0,
     }
   }
+  if (clipTime >= available) {
+    return { elementTime: round3(end), state: "ended", waitRemainingSec: 0 }
+  }
 
   return {
-    elementTime: round3(rawElementTime),
+    elementTime: round3(baseElementTime + clipTime),
     state: "playing",
     waitRemainingSec: 0,
   }

@@ -24,8 +24,8 @@ const DRIFT_TOLERANCE_SEC = 0.08
 
 function clampVideoTargetTime(video: HTMLVideoElement, target: number, ended: boolean): number {
   const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null
+  if (ended) return Math.max(0, Math.min(dur ?? Infinity, target) - 0.04)
   if (dur === null) return Math.max(0, target)
-  if (ended) return Math.max(0, dur - 0.04)
   return Math.max(0, Math.min(dur - 0.04, target))
 }
 
@@ -46,8 +46,11 @@ export function triggerSplitSecondaryPlay(input: {
   primary: HTMLVideoElement
   secondary: HTMLVideoElement | null
   trimStartSec: number
+  trimEndSec: number
   primaryOffsetSec: number
+  secondaryKind: SplitScreenClipSource["kind"]
   secondaryStartSec?: number | null
+  secondaryEndSec?: number | null
   secondaryTimelineOffset?: number | null
   secondaryDurationSec?: number | null
   syncOffsetSec: number
@@ -63,7 +66,10 @@ export function triggerSplitSecondaryPlay(input: {
   const target = computeSecondaryPreviewTime({
     primaryTimeSec: input.primaryOffsetSec + primary.currentTime,
     trimStartSec: input.trimStartSec,
+    trimEndSec: input.trimEndSec,
+    secondaryKind: input.secondaryKind,
     secondaryStartSec: input.secondaryStartSec,
+    secondaryEndSec: input.secondaryEndSec,
     secondaryTimelineOffset: input.secondaryTimelineOffset,
     syncOffsetSec: input.syncOffsetSec,
     secondaryDurationSec: duration,
@@ -147,6 +153,7 @@ export function EditorSplitPreview({
   secondaryRetryPending = false,
   onRetrySecondary,
   trimStartSec,
+  trimEndSec,
   primaryOffsetSec,
   muted,
   onTogglePlay,
@@ -170,6 +177,7 @@ export function EditorSplitPreview({
   secondaryRetryPending?: boolean
   onRetrySecondary?: () => void
   trimStartSec: number
+  trimEndSec: number
   primaryOffsetSec: number
   muted: boolean
   onTogglePlay: () => void
@@ -193,12 +201,12 @@ export function EditorSplitPreview({
       : undefined
     : secondarySource?.url
       ? apiUrl(secondarySource.url)
-      : !secondaryPrep && (secondaryClip.kind === "upload" || secondaryClip.kind === "clip")
+      : !secondarySource && (secondaryClip.kind === "upload" || secondaryClip.kind === "clip")
         ? sourceVideo(secondaryClip)
         : undefined
 
   const secondaryTimelineOffset = secondarySource?.timelineOffset ?? 0
-  const secondaryStartSec = secondaryClip.startSec ?? 0
+  const { kind: secondaryKind, startSec: secondaryStartSec, endSec: secondaryEndSec } = secondaryClip
   const secondaryVolume = splitScreen.secondaryVolume ?? 0
 
   const [syncBadge, setSyncBadge] = useState<{
@@ -239,7 +247,10 @@ export function EditorSplitPreview({
       const target = computeSecondaryPreviewTime({
         primaryTimeSec: primaryOffsetSec + primary.currentTime,
         trimStartSec,
+        trimEndSec,
+        secondaryKind,
         secondaryStartSec,
+        secondaryEndSec,
         secondaryTimelineOffset,
         syncOffsetSec,
         secondaryDurationSec: duration,
@@ -343,13 +354,16 @@ export function EditorSplitPreview({
     primarySrc,
     primaryVideoRef,
     secondaryClip.durationSec,
+    secondaryKind,
     secondaryStartSec,
+    secondaryEndSec,
     secondaryTimelineOffset,
     secondaryUrl,
     secondaryVideoRef,
     secondaryVolume,
     syncOffsetSec,
     trimStartSec,
+    trimEndSec,
   ])
 
   if (primaryBlocked) {

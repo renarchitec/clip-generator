@@ -712,8 +712,11 @@ function Editor({ data }: { data: EditorData }) {
           primary: media,
           secondary: secondaryVideo.current,
           trimStartSec: s.start,
+          trimEndSec: s.end,
           primaryOffsetSec: offset,
+          secondaryKind: firstVideoClip.kind,
           secondaryStartSec: firstVideoClip.startSec,
+          secondaryEndSec: firstVideoClip.endSec,
           secondaryTimelineOffset: secondarySource?.timelineOffset,
           secondaryDurationSec: firstVideoClip.durationSec,
           syncOffsetSec: resolveSplitSyncOffset(splitScreen),
@@ -731,6 +734,7 @@ function Editor({ data }: { data: EditorData }) {
     offset,
     rendering,
     s.start,
+    s.end,
     secondarySource?.timelineOffset,
     showSplitPreview,
     splitScreen,
@@ -1378,6 +1382,7 @@ function Editor({ data }: { data: EditorData }) {
                           secondaryPrepMutation.mutate(activeSecondaryClip.id)
                         }
                         trimStartSec={s.start}
+                        trimEndSec={s.end}
                         primaryOffsetSec={offset}
                         muted={muted}
                         onTogglePlay={togglePlay}

@@ -259,6 +259,31 @@ test('computeSecondaryPreviewTime maps zero, positive delay, negative advance, a
   )
 })
 
+test('secondary timing follows source trims in full files and prepared sections', () => {
+  const section = {
+    trimStartSec: 10,
+    trimEndSec: 18,
+    secondaryStartSec: 30,
+    secondaryEndSec: 35,
+    secondaryTimelineOffset: 30,
+    secondaryDurationSec: 120,
+    syncOffsetSec: 2,
+  }
+  for (const [secondaryKind, firstFrame] of [['url', 0], ['upload', 30], ['clip', 30]]) {
+    const input = { ...section, secondaryKind }
+    assert.deepEqual(computeSecondaryPreviewTime({ ...input, primaryTimeSec: 11 }),
+      { elementTime: firstFrame, state: 'waiting', waitRemainingSec: 1 })
+    assert.deepEqual(computeSecondaryPreviewTime({ ...input, primaryTimeSec: 13 }),
+      { elementTime: firstFrame + 1, state: 'playing', waitRemainingSec: 0 })
+    assert.deepEqual(computeSecondaryPreviewTime({ ...input, primaryTimeSec: 15, syncOffsetSec: -1 }),
+      { elementTime: firstFrame + 5, state: 'ended', waitRemainingSec: 0 })
+    assert.deepEqual(computeSecondaryPreviewTime({ ...input, primaryTimeSec: 16, syncOffsetSec: 0 }),
+      { elementTime: firstFrame + 1, state: 'playing', waitRemainingSec: 0 })
+    assert.deepEqual(computeSecondaryPreviewTime({ ...input, trimEndSec: 15, primaryTimeSec: 15, syncOffsetSec: 0 }),
+      { elementTime: firstFrame + 5, state: 'ended', waitRemainingSec: 0 })
+  }
+})
+
 test('prepareEditorSaveSettings preserves splitScreen, strips clip filePath, and omits zero or three-panel syncOffsetSec', () => {
   const split = {
     enabled: true,
