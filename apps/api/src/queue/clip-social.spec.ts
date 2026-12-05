@@ -33,6 +33,29 @@ test('regeneration replaces both generic and platform hashtags without creating 
   });
 });
 
+test('caption engagement fields survive JSON sanitization', () => {
+  assert.deepEqual(sanitizePlatformCaptions({
+    youtube: {
+      caption: 'Video editing',
+      ctaLine: ' Save this\nfor practice. ',
+      pinnedComment: 'é'.repeat(161),
+      ctaGoal: 'share_save',
+      tags: ['#video editing', 'Video Editing', '<beat cuts>', {}, ''],
+    },
+    instagram: { caption: 'Edited reel', ctaGoal: 'other', tags: ['ignored'] },
+  }), {
+    youtube: {
+      caption: 'Video editing',
+      hashtags: [],
+      ctaLine: 'Save this for practice.',
+      pinnedComment: 'é'.repeat(160),
+      ctaGoal: 'share_save',
+      tags: ['video editing', 'beat cuts'],
+    },
+    instagram: { caption: 'Edited reel', hashtags: [] },
+  });
+});
+
 test('caption di-trim, dibatasi 2200 karakter, dan kosong menjadi null', () => {
   assert.deepEqual(
     sanitizeClipSocialMetadata({ caption: '  Caption menarik\n' }),

@@ -76,7 +76,7 @@ test('service menormalisasi, menyimpan, mengantrekan, dan retry mempertahankan c
 
 test('regenerasi caption mengirim customHashtags ke worker dan menimpa hashtag hasil', async () => {
   const service = await read('apps/api/src/clips/clip-captions.service.ts');
-  assert.match(service, /job: \{ select: \{ description: true, customHashtags: true \} \}/);
+  assert.match(service, /job: \{ select: \{ description: true, customHashtags: true,/);
   assert.match(service, /const customHashtags = normalizeCustomHashtags\(clip\.job\.customHashtags\);/);
   assert.match(service, /\n\s+customHashtags,\n/);
   assert.match(

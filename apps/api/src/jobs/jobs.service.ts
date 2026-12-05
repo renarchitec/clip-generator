@@ -37,6 +37,7 @@ import {
   normalizeFreeCrop,
   normalizeHookMotion,
   normalizeSourceWatermark,
+  normalizeWorkspaceCaptionContext,
 } from '@clipper/shared';
 import { BriefHistoryService } from '../briefs/brief-history.service';
 import { hookThumbnailFilePath, resolveClipPath } from '../clips/clip-path';
@@ -109,7 +110,9 @@ export class JobsService {
 
   async create(dto: CreateJobDto, userId: string, role?: UserRole) {
     const workspaceId = dto.workspaceId || null;
-    if (workspaceId !== null) await this.assertWorkspaceOwned(userId, workspaceId);
+    const workspaceContext = workspaceId === null
+      ? undefined
+      : normalizeWorkspaceCaptionContext((await this.assertWorkspaceOwned(userId, workspaceId)).preset);
     const rawRanges = normalizeRanges(dto);
     const transcriptSource = dto.transcriptSource ?? DEFAULT_TRANSCRIPT_SOURCE;
     const renderClipCount = role === 'demo' ? rawRanges.length : dto.clipCount;
@@ -249,6 +252,7 @@ export class JobsService {
       description,
       captionLanguage,
       transcriptSource,
+      ...(workspaceContext && Object.keys(workspaceContext).length ? { workspaceContext } : {}),
       customHashtags,
       captionStyle,
       maxSourceSec,
@@ -360,9 +364,10 @@ export class JobsService {
     return snapshot;
   }
 
-  private async assertWorkspaceOwned(userId: string, id: string): Promise<void> {
-    const workspace = await this.prisma.workspace.findUnique({ where: { id, userId }, select: { id: true } });
+  private async assertWorkspaceOwned(userId: string, id: string) {
+    const workspace = await this.prisma.workspace.findUnique({ where: { id, userId }, select: { preset: true } });
     if (!workspace) throw new NotFoundException(`Workspace ${id} tidak ditemukan.`);
+    return workspace;
   }
 
   private handleWorkspaceWriteError(error: unknown, workspaceId: string | null | undefined): never {
@@ -469,7 +474,12 @@ export class JobsService {
   async update(id: string, dto: UpdateJobDto, userId: string, role?: UserRole) {
     const old = await this.findOne(id, userId);
     const { workspaceId } = dto;
-    if (workspaceId != null) await this.assertWorkspaceOwned(userId, workspaceId);
+    const workspace = workspaceId != null
+      ? await this.assertWorkspaceOwned(userId, workspaceId)
+      : workspaceId === undefined && old.workspaceId
+        ? await this.prisma.workspace.findUnique({ where: { id: old.workspaceId, userId }, select: { preset: true } })
+        : null;
+    const workspaceContext = normalizeWorkspaceCaptionContext(workspace?.preset);
     const existingClips = dto.existingClips ?? 'replace';
     const rawRanges = normalizeRanges(dto);
     const transcriptSource = dto.transcriptSource ?? DEFAULT_TRANSCRIPT_SOURCE;
@@ -706,6 +716,7 @@ export class JobsService {
       description,
       captionLanguage,
       transcriptSource,
+      ...(Object.keys(workspaceContext).length ? { workspaceContext } : {}),
       customHashtags,
       captionStyle,
       maxSourceSec,

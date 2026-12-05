@@ -9,6 +9,7 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Badge } from "@/components/ui/badge"
 import { api, linkedRemoteClipId, resolveClipWorkspaceId, trackUserEvent, type ApiError, type RecentClip } from "@/lib/api"
 import { useWorkspaceUser } from "@/lib/demo-context"
+import { CaptionRegenerationControls, copyCaptionText, formatSocialCaption, useCaptionRegeneration, withCaptionCta } from "@/components/caption-controls"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { Drawer, DrawerContent, DrawerDescription, DrawerHeader, DrawerTitle } from "@/components/ui/drawer"
@@ -78,11 +79,6 @@ function stageLabel(t: ReturnType<typeof useT>, stage: string | undefined) {
   if (!stage) return ""
   const stages = t.stages as Record<string, string>
   return stages[stage] ?? stage
-}
-
-function formatCaption(caption: string | null | undefined, hashtags: string[] | undefined) {
-  const tags = (hashtags ?? []).map((tag) => tag.trim().replace(/^#+/, "")).filter(Boolean).map((tag) => `#${tag}`).join(" ")
-  return [caption?.trim(), tags].filter(Boolean).join("\n\n")
 }
 
 export function clipAspectClass(aspectRatio: ClipCardData["job"]["aspectRatio"]) {
@@ -527,13 +523,16 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
   const timeRange = activeClip ? `${formatTimecode(activeClip.startSec)}–${formatTimecode(activeClip.endSec)}` : ""
   const metaLabel = activeMeta && activeMeta !== timeRange ? activeMeta : activeClip ? sourceLabel(activeClip.job.url) : ""
   const showTimeRange = Boolean(timeRange && !metaLabel.includes(timeRange))
-  const captionText = activeClip?.caption?.trim() ?? ""
+  const tiktokCopy = activeClip?.platformCaptions?.tiktok
+  const tiktokPinnedComment = tiktokCopy?.pinnedComment?.trim()
+  const captionText = withCaptionCta(tiktokCopy?.caption?.trim() || activeClip?.caption?.trim() || "", tiktokCopy?.ctaLine)
   const hookText = activeClip?.hookText?.trim() ?? ""
   const showHookText = Boolean(hookText && hookText.toLowerCase() !== title.trim().toLowerCase())
-  const tags = (activeClip?.hashtags ?? []).map((tag) => tag.trim().replace(/^#+/, "")).filter(Boolean)
+  const tags = (tiktokCopy?.hashtags ?? activeClip?.hashtags ?? []).map((tag) => tag.trim().replace(/^#+/, "")).filter(Boolean)
   const hasCaption = Boolean(captionText || tags.length)
 
   const localClipId = activeClip?.id
+  const regenerate = useCaptionRegeneration(localClipId ?? "")
   const remoteClipId = isDesktop ? linkedRemoteClipId(activeClip ?? {}) : localClipId ?? null
   const cachedPublications = useQuery({
     queryKey: publicationsKey(remoteClipId ?? ""),
@@ -663,7 +662,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
 
   function copyCaption() {
     if (!activeClip) return
-    const text = formatCaption(activeClip.caption, activeClip.hashtags) || title
+    const text = formatSocialCaption(captionText, tags) || title
     if (!navigator.clipboard?.writeText) { toast.error(t.tiktokCopyFailed); return }
     void navigator.clipboard.writeText(text).then(() => {
       setCopied(true)
@@ -733,6 +732,20 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
   }
 
   if (!activeClip) return null
+
+  const clipCaptionControls = !isDemo && (
+    <div className="space-y-3">
+      <CaptionRegenerationControls key={activeClip.id} clip={activeClip} regenerate={regenerate} />
+      {tiktokPinnedComment && (
+        <div className="space-y-1.5">
+          <p className="text-xs font-medium">{t.captionTikTokPinned}</p>
+          <p className="text-sm break-words">{tiktokPinnedComment}</p>
+          <Button type="button" variant="outline" className="min-h-11 cursor-pointer border-ring focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:min-h-9 dark:border-ring"
+            onClick={() => void copyCaptionText(tiktokPinnedComment, t.captionPinnedCopied, t.captionCopyFailed)}>{t.captionCopyPinned}</Button>
+        </div>
+      )}
+    </div>
+  )
 
   const stage = (
     <>
@@ -1128,6 +1141,13 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
           ) : (
             <p className="text-xs text-white/45">{t.noCaptionYet}</p>
           )}
+          {clipCaptionControls && (
+            <div className="dark rounded-lg bg-card p-3 text-card-foreground" onKeyDown={(event) => {
+              if (event.key !== "Escape") event.stopPropagation()
+            }}>
+              {clipCaptionControls}
+            </div>
+          )}
         </div>
 
         {/* Horizontal TikTok-style action strip */}
@@ -1204,7 +1224,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
         {/* Performance & publication stats */}
         {viewsSummary.hasPublished && (
           <div className="space-y-3 border-t border-white/10 pt-4">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-white/45">{t.viewStats}</p>
                 {viewsSummary.totalViews !== null && (
@@ -1318,13 +1338,13 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
           {/* Full caption + hashtags + copy */}
           <div className="space-y-2.5 rounded-xl border border-border bg-muted/20 p-3.5">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium uppercase tracking-[.06em] text-muted-foreground">{t.publishCaptionLabelTikTok}</span>
+              <span className="text-xs font-medium text-foreground">{tiktokCopy ? t.captionTikTok : t.publishCaptionLabelTikTok}</span>
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
                 onClick={copyCaption}
-                className="min-h-10 gap-1.5 px-3 text-xs"
+                className="min-h-11 cursor-pointer gap-1.5 px-3 text-xs"
               >
                 {copied ? <Check aria-hidden="true" className="size-3.5 text-accent"/> : <Copy aria-hidden="true" className="size-3.5"/>}
                 {t.tiktokCopyCaption}
@@ -1344,6 +1364,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
             ) : (
               <p className="text-sm text-muted-foreground">{t.noCaptionYet}</p>
             )}
+            {clipCaptionControls}
           </div>
 
           {/* Per-platform performance stats + refresh */}

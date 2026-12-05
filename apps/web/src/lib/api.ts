@@ -4,7 +4,8 @@ import {
   type BulkDeleteClipsResponse, type BulkMoveClipsWorkspaceResponse,
   type ClipImportChunkResponse, type ClipImportInitResponse, type ClipImportResponse, type ClipRemoteLink,
   type ImageGenSettings, type ImageGenSettingsPatch,
-  type WorkspaceColor, type WorkspaceIcon, type WorkspacePreset, type WorkspaceResponse,
+  type PlatformCaptions,
+  type WorkspaceCaptionContext, type WorkspaceColor, type WorkspaceIcon, type WorkspacePreset, type WorkspaceResponse,
 } from "@clipper/shared"
 export { CLIP_BULK_MAX, type BulkDeleteClipsResponse, type BulkMoveClipsWorkspaceResponse }
 import { apiUrl, cachedPublishApiBase, isDesktopBuild, normalizePublishApiBase, publishApiUrl, publishAuthHeaders, publishSetupMessage } from "@/lib/desktop"
@@ -82,12 +83,7 @@ export const isUploadingPublication = (status: PublicationStatus) => UPLOADING_P
 export const isScheduledPublication = (status: PublicationStatus) => status === "scheduled"
 export const isActivePublication = (status: PublicationStatus) => ACTIVE_PUBLICATION_STATUSES.includes(status)
 
-export type PlatformCaptionVariant = {
-  title?: string
-  caption: string
-  hashtags: string[]
-}
-export type PlatformCaptions = Partial<Record<"youtube" | "tiktok" | "instagram", PlatformCaptionVariant>>
+export type { PlatformCaptions, PlatformCaptionVariant } from "@clipper/shared"
 
 export type TikTokCreatorInfo = { nickname: string; username: string; avatarUrl: string | null; privacyLevelOptions: string[]; commentDisabled: boolean; duetDisabled: boolean; stitchDisabled: boolean; maxVideoPostDurationSec: number }
 export type TiktokPublishOptions = {
@@ -525,7 +521,7 @@ export interface CreateWorkspacePayload {
   name: string
   color?: WorkspaceColor | null
   icon?: WorkspaceIcon | null
-  preset?: WorkspacePreset | null
+  preset?: WorkspacePreset | WorkspaceCaptionContext | null
 }
 
 export type UpdateWorkspacePayload = Partial<CreateWorkspacePayload>

@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
-import type { ClipRemoteLink } from "@clipper/shared"
+import { CTA_LINE_MAX, PINNED_COMMENT_MAX, type CaptionJobResult, type ClipRemoteLink } from "@clipper/shared"
 import {
   Ban,
   CalendarClock,
@@ -16,13 +16,13 @@ import {
   RefreshCw,
   RotateCcw,
   Send,
-  Sparkles,
   TriangleAlert,
   X,
 } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 import { invalidatePublicationSummaries } from "@/hooks/use-desktop-clip-publications"
+import { CaptionRegenerationControls, copyCaptionText, formatSocialCaption, invalidateClipLists, useCaptionRegeneration, withCaptionCta } from "@/components/caption-controls"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -47,10 +47,8 @@ import { PublishCoverPicker, type PublishCoverPickerHandle } from "@/components/
 import { InstagramMark, TikTokMark, YouTubeMark, type SocialAccount, type SocialPlatform } from "@/components/social-accounts"
 import {
   api,
-  CAPTION_LANGUAGES,
   importDesktopClipToRemote,
   isActivePublication,
-  isCaptionLanguage,
   isScheduledPublication,
   isUploadingPublication,
   linkedRemoteClipId,
@@ -58,7 +56,6 @@ import {
   uploadClipCover,
   type ApiError,
   type AspectRatio,
-  type CaptionLanguage,
   type ClipPublicationSummary,
   type PlatformCaptions,
   type PlatformCaptionVariant,
@@ -99,6 +96,7 @@ export function metricsErrorMessage(code: string | null | undefined, t: ReturnTy
 
 export type PublishableClip = Partial<ClipRemoteLink> & {
   id: string
+  workspaceId?: string | null
   title: string
   caption?: string | null
   hashtags?: string[]
@@ -108,10 +106,12 @@ export type PublishableClip = Partial<ClipRemoteLink> & {
   hookText?: string | null
   hookBanner?: boolean
   hookMotion?: HookMotionPair
-  job?: { aspectRatio?: AspectRatio }
+  job?: { aspectRatio?: AspectRatio; workspaceId?: string | null }
 }
 
 const TITLE_MAX = 100
+const CAPTION_FIELD_CLASS = "min-h-11 border-ring bg-background focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:min-h-9"
+const CAPTION_COPY_CLASS = "min-h-11 cursor-pointer border-ring focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:min-h-9 dark:border-ring"
 const CAPTION_MAX = 5000
 const TIKTOK_CAPTION_MAX = 2200
 const INSTAGRAM_CAPTION_MAX = 2200
@@ -124,12 +124,6 @@ const TIKTOK_PRIVACY = ["PUBLIC_TO_EVERYONE", "MUTUAL_FOLLOW_FRIENDS", "FOLLOWER
 export const publicationsKey = (clipId: string) => ["clips", clipId, "publications"] as const
 
 const emptyRemoteLink: ClipRemoteLink = { remoteClipId: null, remoteApiBaseUrl: null }
-
-function invalidateClipLists(client: QueryClient) {
-  void client.invalidateQueries({ queryKey: ["jobs"] })
-  void client.invalidateQueries({ queryKey: ["job"] })
-  void client.invalidateQueries({ queryKey: ["clips"], predicate: (query) => query.queryKey[2] !== "publications" })
-}
 
 function invalidatePublicationLists(client: QueryClient) {
   void client.invalidateQueries({ queryKey: ["clips", "recent"] })
@@ -152,28 +146,13 @@ function publishApiError(error: unknown) {
   return (error instanceof PublishStepError ? error.cause : error) as Partial<ApiError> | undefined
 }
 
-type CaptionResponse = {
-  caption: string
-  hashtags: string[]
-  platformCaptions?: PlatformCaptions | null
-}
-
-function formatCaption(caption: string | null | undefined, hashtags: string[] | undefined) {
-  const tags = (hashtags ?? [])
-    .map((tag) => tag.trim().replace(/^#+/, ""))
-    .filter(Boolean)
-    .map((tag) => `#${tag}`)
-    .join(" ")
-  return [caption?.trim(), tags].filter(Boolean).join("\n\n")
-}
-
 function defaultCaption(clip: PublishableClip) {
-  return formatCaption(clip.caption, clip.hashtags)
+  return formatSocialCaption(clip.caption, clip.hashtags)
 }
 
 function composeVariantCaption(variant: PlatformCaptionVariant | undefined, fallback: string) {
   if (!variant) return fallback
-  const composed = formatCaption(variant.caption, variant.hashtags)
+  const composed = formatSocialCaption(variant.caption, variant.hashtags)
   return composed || fallback
 }
 
@@ -259,6 +238,7 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
   const fallbackCaption = defaultCaption(clip)
   const [view, setView] = useState<"form" | "progress">("form")
   const [submittedIds, setSubmittedIds] = useState<string[]>([])
+  const [submittedPinnedComment, setSubmittedPinnedComment] = useState("")
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [accountError, setAccountError] = useState("")
 
@@ -270,6 +250,7 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
     tiktok: composeVariantCaption(clip.platformCaptions?.tiktok, fallbackCaption),
     instagram: composeVariantCaption(clip.platformCaptions?.instagram, fallbackCaption),
   }))
+  const [platformExtras, setPlatformExtras] = useState<PlatformCaptions>(() => clip.platformCaptions ?? {})
   const [activePlatformTab, setActivePlatformTab] = useState<SocialPlatform>("youtube")
 
   // Platform settings
@@ -350,17 +331,21 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
     refetchOnMount: "always",
   })
 
-  // Per-platform validation
+  const composedCopy = {
+    youtube: withCaptionCta(platformCopy.youtube, platformExtras.youtube?.ctaLine),
+    tiktok: withCaptionCta(platformCopy.tiktok, platformExtras.tiktok?.ctaLine),
+    instagram: withCaptionCta(platformCopy.instagram, platformExtras.instagram?.ctaLine),
+  }
   const youtubeTitleEmpty = selectedYouTube.length > 0 && !youtubeTitle.trim()
   const youtubeTitleTooLong = selectedYouTube.length > 0 && youtubeTitle.length > TITLE_MAX
-  const youtubeCaptionTooLong = selectedYouTube.length > 0 && platformCopy.youtube.length > CAPTION_MAX
+  const youtubeCaptionTooLong = selectedYouTube.length > 0 && composedCopy.youtube.length > CAPTION_MAX
   const youtubeHasError = youtubeTitleEmpty || youtubeTitleTooLong || youtubeCaptionTooLong
 
-  const tiktokCaptionTooLong = selectedTikTok.length > 0 && platformCopy.tiktok.length > TIKTOK_CAPTION_MAX
+  const tiktokCaptionTooLong = selectedTikTok.length > 0 && composedCopy.tiktok.length > TIKTOK_CAPTION_MAX
   const tiktokHasError = tiktokCaptionTooLong
 
-  const instagramCaptionTooLong = selectedInstagram.length > 0 && platformCopy.instagram.length > INSTAGRAM_CAPTION_MAX
-  const instagramHashtagCount = countHashtags(platformCopy.instagram)
+  const instagramCaptionTooLong = selectedInstagram.length > 0 && composedCopy.instagram.length > INSTAGRAM_CAPTION_MAX
+  const instagramHashtagCount = countHashtags(composedCopy.instagram)
   const tooManyInstagramHashtags = selectedInstagram.length > 0 && instagramHashtagCount > INSTAGRAM_HASHTAG_MAX
   const instagramHasError = instagramCaptionTooLong || tooManyInstagramHashtags
 
@@ -396,6 +381,7 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
 
   const publish = useMutation({
     mutationFn: async () => {
+      const pinnedComment = platformExtras.youtube?.pinnedComment?.trim() ?? ""
       const hasYoutube = selectedYouTube.length > 0
       const includeCover = coverTimestampMs !== null && hasCoverSupportingTarget
       let jpegBlob: Blob | undefined
@@ -415,24 +401,24 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
         targets: selectedIds.map((accountId) => {
           const account = available.find((item) => item.id === accountId)!
           if (account.platform === "instagram") {
-            return { accountId, title: "", caption: platformCopy.instagram.trim() }
+            return { accountId, title: "", caption: composedCopy.instagram }
           }
           if (account.platform === "youtube") {
             return {
               accountId,
               title: youtubeTitle.trim(),
-              caption: platformCopy.youtube.trim(),
+              caption: composedCopy.youtube,
               privacy,
               madeForKids,
             }
           }
           return mode === "inbox"
-            ? { accountId, mode: "inbox", title: "", caption: platformCopy.tiktok.trim() }
+            ? { accountId, mode: "inbox", title: "", caption: composedCopy.tiktok }
             : {
                 accountId,
                 mode: "direct",
                 title: "",
-                caption: platformCopy.tiktok.trim(),
+                caption: composedCopy.tiktok,
                 tiktok: {
                   privacyLevel,
                   disableComment: !allowComment,
@@ -474,7 +460,7 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
           method: "POST",
           body: JSON.stringify({ ...payload, ...(coverId ? { coverId } : {}) }),
         })
-        return { targetId, created }
+        return { targetId, created, pinnedComment }
       }
 
       const targetId = remoteClipId ?? await syncClip()
@@ -488,11 +474,12 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
         return uploadAndPublish(await syncClip())
       }
     },
-    onSuccess: async ({ targetId, created }) => {
+    onSuccess: async ({ targetId, created, pinnedComment }) => {
       const key = publicationsKey(targetId)
       await client.cancelQueries({ queryKey: key })
       setSubmitError("")
       setSubmittedIds(created.map((item) => item.id))
+      setSubmittedPinnedComment(pinnedComment)
       client.setQueryData<PublicationResponse[]>(key, (previous = []) => [
         ...created,
         ...previous.filter((item) => !created.some((next) => next.id === item.id)),
@@ -519,45 +506,25 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
     },
   })
 
-  const [captionLanguage, setCaptionLanguage] = useState<CaptionLanguage>("auto")
-  const regenerate = useMutation({
-    mutationFn: (lang: CaptionLanguage) =>
-      api<CaptionResponse>(`/clips/${clip.id}/caption`, {
-        method: "POST",
-        body: JSON.stringify({ language: lang }),
-      }),
-    onSuccess: (result) => {
-      const prevTitle = youtubeTitle
-      const prevCopy = { ...platformCopy }
-      const baseNext = formatCaption(result.caption, result.hashtags)
-      const nextTitle = (result.platformCaptions?.youtube?.title?.trim() || youtubeTitle || clip.title || "").slice(0, TITLE_MAX)
-      const nextCopy: Record<SocialPlatform, string> = {
-        youtube: composeVariantCaption(result.platformCaptions?.youtube, baseNext),
-        tiktok: composeVariantCaption(result.platformCaptions?.tiktok, baseNext),
-        instagram: composeVariantCaption(result.platformCaptions?.instagram, baseNext),
-      }
-      setYoutubeTitle(nextTitle)
-      setPlatformCopy(nextCopy)
-      void client.invalidateQueries({ queryKey: ["clips"] })
-      void client.invalidateQueries({ queryKey: ["jobs"] })
-      const changed =
-        prevTitle !== nextTitle ||
-        prevCopy.youtube !== nextCopy.youtube ||
-        prevCopy.tiktok !== nextCopy.tiktok ||
-        prevCopy.instagram !== nextCopy.instagram
-      if (changed) {
-        toast.success(selectedPlatforms.length > 1 ? t.captionRegeneratedAll : t.captionRegenerated, {
-          action: {
-            label: t.captionUndo,
-            onClick: () => {
-              setYoutubeTitle(prevTitle)
-              setPlatformCopy(prevCopy)
-            },
-          },
-        })
-      }
-    },
-    onError: (error) => toast.error((error as Error & { status?: number }).status === 503 ? t.captionUnavailable : t.captionFailed),
+  const regenerate = useCaptionRegeneration(clip.id, (result: CaptionJobResult) => {
+    const base = formatSocialCaption(result.caption, result.hashtags)
+    setYoutubeTitle((result.platformCaptions?.youtube?.title?.trim() || youtubeTitle || clip.title || "").slice(0, TITLE_MAX))
+    setPlatformCopy({
+      youtube: composeVariantCaption(result.platformCaptions?.youtube, base),
+      tiktok: composeVariantCaption(result.platformCaptions?.tiktok, base),
+      instagram: composeVariantCaption(result.platformCaptions?.instagram, base),
+    })
+    setPlatformExtras(result.platformCaptions ?? {})
+    toast.success(t.captionRegeneratedAll, {
+      action: {
+        label: t.captionUndo,
+        onClick: () => {
+          setYoutubeTitle(youtubeTitle)
+          setPlatformCopy(platformCopy)
+          setPlatformExtras(platformExtras)
+        },
+      },
+    })
   })
 
   const prefilled = useRef(false)
@@ -621,7 +588,7 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
         </Button>
         {remoteClipId && history.length > 0 && (
           <div className="mt-8 text-left">
-            <PublicationList title={t.publishHistory} items={history} clipId={remoteClipId} />
+            <PublicationList title={t.publishHistory} items={history} clipId={remoteClipId} youtubePinnedComment={clip.platformCaptions?.youtube?.pinnedComment} />
           </div>
         )}
       </div>
@@ -632,9 +599,9 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
     return (
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
         <div className="min-h-0 flex-1 space-y-6 overflow-y-auto overscroll-contain px-4 py-5 sm:px-6">
-          {remoteClipId && <PublicationList title={t.publishProgress} items={current} clipId={remoteClipId} live />}
+          {remoteClipId && <PublicationList title={t.publishProgress} items={current} clipId={remoteClipId} youtubePinnedComment={submittedPinnedComment} live />}
           {(!remoteClipId || publications.isError) && <p role="alert" className="text-sm text-destructive">{t.publishLoadError}</p>}
-          {remoteClipId && history.length > 0 && <PublicationList title={t.publishHistory} items={history} clipId={remoteClipId} />}
+          {remoteClipId && history.length > 0 && <PublicationList title={t.publishHistory} items={history} clipId={remoteClipId} youtubePinnedComment={clip.platformCaptions?.youtube?.pinnedComment} />}
         </div>
         <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-border bg-card px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-6 sm:py-3">
           <Button
@@ -687,7 +654,7 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
 
   function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (publish.isPending) return
+    if (publish.isPending || regenerate.isPending) return
     if (!selectedIds.length) {
       setAccountError(t.publishChooseAccount)
       return
@@ -703,6 +670,16 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
   }
 
   const currentCaptionValue = platformCopy[currentPlatform]
+  const currentExtras = platformExtras[currentPlatform]
+  const currentPinnedComment = currentExtras?.pinnedComment?.trim()
+  const tiktokPinnedComment = platformExtras.tiktok?.pinnedComment?.trim()
+  const editingLocked = regenerate.isPending || publish.isPending
+  function editPlatformExtra(field: "ctaLine" | "pinnedComment", value: string) {
+    setPlatformExtras((previous) => ({
+      ...previous,
+      [currentPlatform]: { caption: "", hashtags: [], ...previous[currentPlatform], [field]: value },
+    }))
+  }
   const currentCaptionMax = currentPlatform === "youtube" ? CAPTION_MAX : currentPlatform === "tiktok" ? TIKTOK_CAPTION_MAX : INSTAGRAM_CAPTION_MAX
   const currentCaptionInvalid =
     currentPlatform === "youtube"
@@ -789,37 +766,8 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
                   )}
                 </div>
 
-                {/* AI Regenerate controls */}
-                <div className="relative flex flex-wrap items-center gap-1.5">
-                  <Select value={captionLanguage} onValueChange={(value) => { if (isCaptionLanguage(value)) setCaptionLanguage(value) }}>
-                    <SelectTrigger aria-label={t.captionLanguage} className="min-h-10 w-auto min-w-24 gap-1.5 rounded-md bg-background px-2.5 text-xs sm:h-8 sm:min-h-0">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent position="popper">
-                      {CAPTION_LANGUAGES.map((option) => (
-                        <SelectItem key={option} value={option}>
-                          {t.captionLanguageShort[option]}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="min-h-10 gap-1.5 rounded-md bg-background px-3 text-xs sm:h-8 sm:min-h-0 sm:px-2.5"
-                    disabled={regenerate.isPending}
-                    onClick={() => regenerate.mutate(captionLanguage)}
-                  >
-                    {regenerate.isPending ? (
-                      <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" />
-                    ) : (
-                      <Sparkles aria-hidden="true" className="size-3.5" />
-                    )}
-                    {regenerate.isPending ? t.captionWriting : t.regenerateCaptionAction}
-                  </Button>
-                </div>
               </div>
+              <CaptionRegenerationControls clip={clip} regenerate={regenerate} disabled={publish.isPending} />
 
               {selectedPlatforms.length > 1 && (
                 <ToggleGroup
@@ -868,6 +816,7 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
                     name="title"
                     className="h-10 bg-background"
                     value={youtubeTitle}
+                    readOnly={editingLocked}
                     onChange={(event) => setYoutubeTitle(event.target.value)}
                     onBlur={() => setYoutubeTitleTouched(true)}
                     aria-invalid={(youtubeTitleTouched && youtubeTitleEmpty) || youtubeTitleTooLong}
@@ -905,7 +854,7 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
                   )}
                   <Counter
                     id={`publish-caption-count-${currentPlatform}`}
-                    value={currentCaptionValue.length}
+                    value={composedCopy[currentPlatform].length}
                     max={currentCaptionMax}
                     className={currentPlatform === "instagram" ? "ml-0" : undefined}
                   />
@@ -926,7 +875,7 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
                       ? `publish-caption-count-${currentPlatform} publish-hashtag-count`
                       : `publish-caption-count-${currentPlatform}`
                   }
-                  readOnly={regenerate.isPending}
+                  readOnly={editingLocked}
                   className="field-sizing-content max-h-64 min-h-28 w-full resize-y rounded-lg border border-input bg-background px-3 py-2.5 text-sm leading-6 outline-none transition-colors focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20 read-only:opacity-60"
                 />
                 {currentPlatform === "youtube" && youtubeCaptionTooLong && (
@@ -942,6 +891,39 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
                   <FieldDescription className="text-destructive">{t.publishHashtagsInstagramLimit}</FieldDescription>
                 )}
               </Field>
+              <Field>
+                <FieldLabel htmlFor="publish-cta-line">{t.captionCtaLine}</FieldLabel>
+                <Input id="publish-cta-line" value={currentExtras?.ctaLine ?? ""} maxLength={CTA_LINE_MAX}
+                  readOnly={editingLocked} onChange={(event) => editPlatformExtra("ctaLine", event.target.value)} className={CAPTION_FIELD_CLASS} />
+              </Field>
+              <Field>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <FieldLabel htmlFor="publish-pinned-comment">{t.captionPinnedComment}</FieldLabel>
+                  <Counter id="publish-pinned-comment-count" value={(currentExtras?.pinnedComment ?? "").length} max={PINNED_COMMENT_MAX} />
+                </div>
+                <Input id="publish-pinned-comment" value={currentExtras?.pinnedComment ?? ""} maxLength={PINNED_COMMENT_MAX}
+                  aria-describedby="publish-pinned-comment-count" readOnly={editingLocked}
+                  onChange={(event) => editPlatformExtra("pinnedComment", event.target.value)} className={CAPTION_FIELD_CLASS} />
+                <FieldDescription>{t.captionPinnedManual}</FieldDescription>
+              </Field>
+              <div className="flex flex-wrap gap-2">
+                {currentPlatform === "tiktok" && mode === "direct" && (
+                  <Button type="button" variant="outline" className={CAPTION_COPY_CLASS} disabled={!composedCopy.tiktok}
+                    onClick={() => void copyCaptionText(composedCopy.tiktok, t.tiktokCaptionCopied, t.captionCopyFailed)}>{t.captionCopyWithHashtags}</Button>
+                )}
+                {currentPinnedComment && (
+                  <Button type="button" variant="outline" className={CAPTION_COPY_CLASS}
+                    onClick={() => void copyCaptionText(currentPinnedComment, t.captionPinnedCopied, t.captionCopyFailed)}>{t.captionCopyPinned}</Button>
+                )}
+              </div>
+              {currentPlatform === "youtube" && Boolean(currentExtras?.tags?.length) && (
+                <Field>
+                  <p className="text-sm font-medium">{t.captionYoutubeTags}</p>
+                  <p className="text-sm break-words text-foreground">{currentExtras?.tags?.join(", ")}</p>
+                  <Button type="button" variant="outline" className={cn(CAPTION_COPY_CLASS, "w-fit")}
+                    onClick={() => void copyCaptionText(currentExtras?.tags?.join(", ") ?? "", t.captionYoutubeTagsCopied, t.captionCopyFailed)}>{t.captionCopyYoutubeTags}</Button>
+                </Field>
+              )}
             </section>
           )}
 
@@ -991,19 +973,14 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
               {mode === "inbox" ? (
                 <div className="space-y-3 rounded-lg bg-background p-3">
                   <p className="text-sm leading-5 text-muted-foreground">{t.tiktokInboxNote}</p>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    className="min-h-10 sm:h-9 sm:min-h-0"
-                    onClick={() => {
-                      void navigator.clipboard
-                        .writeText(platformCopy.tiktok)
-                        .then(() => toast.success(t.tiktokCaptionCopied))
-                        .catch(() => toast.error(t.tiktokCopyFailed))
-                    }}
-                  >
-                    {t.tiktokCopyCaption}
-                  </Button>
+                  <div className="flex flex-wrap gap-2">
+                    <Button type="button" variant="outline" className={CAPTION_COPY_CLASS} disabled={!composedCopy.tiktok}
+                      onClick={() => void copyCaptionText(composedCopy.tiktok, t.tiktokCaptionCopied, t.captionCopyFailed)}>{t.captionCopyWithHashtags}</Button>
+                    {tiktokPinnedComment && currentPlatform !== "tiktok" && (
+                      <Button type="button" variant="outline" className={CAPTION_COPY_CLASS}
+                        onClick={() => void copyCaptionText(tiktokPinnedComment, t.captionPinnedCopied, t.captionCopyFailed)}>{t.captionCopyPinned}</Button>
+                    )}
+                  </div>
                 </div>
               ) : (
                 <>
@@ -1320,7 +1297,7 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
 
           {remoteClipId && publications.isLoading && <p role="status" className="text-sm text-muted-foreground">{t.loading}</p>}
           {remoteClipId && publications.isError && <p role="alert" className="text-sm text-destructive">{t.publishLoadError}</p>}
-          {remoteClipId && history.length > 0 && <PublicationList title={t.publishHistory} items={history} clipId={remoteClipId} />}
+          {remoteClipId && history.length > 0 && <PublicationList title={t.publishHistory} items={history} clipId={remoteClipId} youtubePinnedComment={clip.platformCaptions?.youtube?.pinnedComment} />}
         </FieldGroup>
       </div>
 
@@ -1332,7 +1309,7 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
         <Button
           type="submit"
           className="min-h-11 min-w-0 flex-1 whitespace-normal px-4 disabled:aria-busy:opacity-100 sm:h-10 sm:min-h-10 sm:flex-none sm:min-w-36"
-          disabled={publish.isPending || submitBlocked}
+          disabled={publish.isPending || regenerate.isPending || submitBlocked}
           aria-busy={publish.isPending}
         >
           {publish.isPending ? (
@@ -1378,7 +1355,9 @@ export function AccountAvatar({ account }: { account: SocialAccount }) {
   )
 }
 
-function PublicationList({ title, items, clipId, live = false }: { title: string; items: PublicationResponse[]; clipId: string; live?: boolean }) {
+function PublicationList({ title, items, clipId, live = false, youtubePinnedComment }: {
+  title: string; items: PublicationResponse[]; clipId: string; live?: boolean; youtubePinnedComment?: string
+}) {
   const t = useT()
   const { language } = useLanguage()
   const client = useQueryClient()
@@ -1434,7 +1413,7 @@ function PublicationList({ title, items, clipId, live = false }: { title: string
       {items.length ? (
         <ul aria-live={live ? "polite" : undefined} className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-background">
           {items.map((item) => (
-            <PublicationRow key={item.id} item={item} clipId={clipId} />
+            <PublicationRow key={item.id} item={item} clipId={clipId} youtubePinnedComment={youtubePinnedComment} />
           ))}
         </ul>
       ) : live ? (
@@ -1449,7 +1428,7 @@ function PublicationList({ title, items, clipId, live = false }: { title: string
   )
 }
 
-function PublicationRow({ item, clipId }: { item: PublicationResponse; clipId: string }) {
+function PublicationRow({ item, clipId, youtubePinnedComment }: { item: PublicationResponse; clipId: string; youtubePinnedComment?: string }) {
   const t = useT()
   const { language } = useLanguage()
   const locale = language === "id" ? "id-ID" : "en-US"
@@ -1507,7 +1486,8 @@ function PublicationRow({ item, clipId }: { item: PublicationResponse; clipId: s
   const formattedSchedule = item.scheduledAt ? formatScheduledDateTime(item.scheduledAt, locale) : ""
   const canRetry = (item.status === "failed" || item.status === "cancelled") && item.accountId !== null
 
-  const hasAction = (item.status === "published" && Boolean(item.externalUrl)) || item.status === "scheduled" || canRetry
+  const pinnedComment = item.platform === "youtube" && item.status === "published" ? youtubePinnedComment?.trim() : undefined
+  const hasAction = (item.status === "published" && Boolean(item.externalUrl || pinnedComment)) || item.status === "scheduled" || canRetry
 
   return (
     <li className="px-3 py-3">
@@ -1558,7 +1538,11 @@ function PublicationRow({ item, clipId }: { item: PublicationResponse; clipId: s
           </div>
         </div>
         {hasAction && (
-          <div className="ml-11 flex w-full flex-wrap items-center gap-2 sm:ml-0 sm:w-auto sm:shrink-0">
+          <div className="flex w-full flex-wrap items-center gap-2 pl-11 sm:w-auto sm:shrink-0 sm:pl-0">
+            {pinnedComment && (
+              <Button type="button" variant="outline" className={cn(CAPTION_COPY_CLASS, "text-xs")}
+                onClick={() => void copyCaptionText(pinnedComment, t.captionPinnedCopied, t.captionCopyFailed)}>{t.captionCopyPinned}</Button>
+            )}
             {item.status === "published" && item.externalUrl && (
               <a
                 href={item.externalUrl}

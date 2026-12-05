@@ -53,6 +53,47 @@ export const CAPTION_LANGUAGES = ['auto', 'id', 'en'] as const;
 export type CaptionLanguage = (typeof CAPTION_LANGUAGES)[number];
 export const DEFAULT_CAPTION_LANGUAGE: CaptionLanguage = 'auto';
 
+export const CLIP_GOALS = ['reach', 'debate_comment', 'share_save', 'follow_series'] as const;
+export type ClipGoal = (typeof CLIP_GOALS)[number];
+export const SHARE_SAVE_ACTIONS = ['share', 'save'] as const;
+export type ShareSaveAction = (typeof SHARE_SAVE_ACTIONS)[number];
+export const PINNED_COMMENT_MAX = 160;
+export const CTA_LINE_MAX = 160;
+export const GENERATED_YOUTUBE_TITLE_MAX = 65;
+
+export const WORKSPACE_CAPTION_TEXT_LIMITS = {
+  niche: 100,
+  channelHandle: 100,
+  brandVoice: 300,
+  captionCreditTemplate: 200,
+} as const;
+
+export interface WorkspaceCaptionContext {
+  niche?: string;
+  channelHandle?: string;
+  brandVoice?: string;
+  defaultClipGoal?: ClipGoal;
+  captionCreditTemplate?: string;
+}
+
+export function isClipGoal(value: unknown): value is ClipGoal {
+  return CLIP_GOALS.some((goal) => goal === value);
+}
+
+export function normalizeWorkspaceCaptionContext(raw: unknown): WorkspaceCaptionContext {
+  if (!raw || typeof raw !== 'object') return {};
+  const fields = raw as Record<string, unknown>;
+  const context: WorkspaceCaptionContext = {};
+  for (const key of Object.keys(WORKSPACE_CAPTION_TEXT_LIMITS) as (keyof typeof WORKSPACE_CAPTION_TEXT_LIMITS)[]) {
+    const value = fields[key];
+    if (typeof value !== 'string') continue;
+    const clean = value.replace(/[\p{White_Space}\u0000-\u001f\u007f-\u009f\uFEFF]+/gu, ' ').trim();
+    if (clean) context[key] = [...clean].slice(0, WORKSPACE_CAPTION_TEXT_LIMITS[key]).join('').trimEnd();
+  }
+  if (isClipGoal(fields.defaultClipGoal)) context.defaultClipGoal = fields.defaultClipGoal;
+  return context;
+}
+
 export const TRANSCRIPT_SOURCES = ['youtube', 'auto', 'live_chat_stt'] as const;
 export type TranscriptSource = (typeof TRANSCRIPT_SOURCES)[number];
 export const DEFAULT_TRANSCRIPT_SOURCE: TranscriptSource = 'youtube';
@@ -911,6 +952,9 @@ export interface JobData {
   /** bahasa caption sosial; default 'auto' (worker memakai 'auto' bila absent) */
   captionLanguage: CaptionLanguage;
   transcriptSource?: TranscriptSource;
+  clipGoal?: ClipGoal;
+  shareSaveAction?: ShareSaveAction;
+  workspaceContext?: WorkspaceCaptionContext;
   /** hashtag kustom per job; bila diisi, worker tidak membuat hashtag otomatis */
   customHashtags?: string[];
   captionStyle?: CaptionStyle | null;
@@ -977,6 +1021,9 @@ export interface CaptionJobData {
   currentCaption: string | null;
   description: string | null;
   language: CaptionLanguage;
+  clipGoal?: ClipGoal;
+  shareSaveAction?: ShareSaveAction;
+  workspaceContext?: WorkspaceCaptionContext;
   /** hashtag kustom job; bila diisi, worker tidak membuat hashtag otomatis */
   customHashtags?: string[];
 }
@@ -1001,6 +1048,9 @@ export interface BriefJobResult {
 /** Body POST /api/clips/:id/caption. */
 export interface RegenerateCaptionRequest {
   language: CaptionLanguage;
+  clipGoal?: ClipGoal;
+  shareSaveAction?: ShareSaveAction;
+  workspaceId?: string;
 }
 
 export interface JobResult {
@@ -1089,6 +1139,10 @@ export interface PlatformCaptionVariant {
   title?: string;
   caption: string;
   hashtags: string[];
+  ctaLine?: string;
+  pinnedComment?: string;
+  ctaGoal?: ClipGoal;
+  tags?: string[];
 }
 
 export type PlatformCaptions = Partial<Record<SocialPlatform, PlatformCaptionVariant>>;
@@ -1583,7 +1637,7 @@ export type WorkspaceColor = (typeof WORKSPACE_COLORS)[number];
 export const WORKSPACE_ICONS = ['folder', 'gamepad', 'mic', 'graduation', 'trophy', 'laugh', 'film', 'music', 'code', 'tv'] as const;
 export type WorkspaceIcon = (typeof WORKSPACE_ICONS)[number];
 
-export type WorkspacePreset = WorkspaceTemplateSettings;
+export type WorkspacePreset = WorkspaceTemplateSettings & WorkspaceCaptionContext;
 
 export interface WorkspaceResponse {
   id: string;
@@ -1591,6 +1645,7 @@ export interface WorkspaceResponse {
   color: WorkspaceColor | null;
   icon: WorkspaceIcon | null;
   preset: WorkspacePreset | null;
+  captionContext?: WorkspaceCaptionContext;
   jobsCount: number;
   createdAt: string;
   updatedAt: string;

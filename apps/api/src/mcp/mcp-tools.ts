@@ -376,7 +376,7 @@ export function buildMcpServer(deps: McpDeps, user: AuthUser): McpServer {
     ({ clipId, language }) =>
       run(async () => {
         const dto = await toDto(RegenerateCaptionDto, { language });
-        return deps.captions.regenerate(clipId, dto.language, userId);
+        return deps.captions.regenerate(clipId, dto, userId);
       }),
   );
 

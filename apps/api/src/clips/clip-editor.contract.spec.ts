@@ -60,6 +60,14 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
   let sourcePath = 'resolved/source.mp4';
   let sourceOwned = true;
   const prisma = {
+    workspace: {
+      findUnique: async ({ where }: { where: { id: string; userId: string } }) => {
+        assert.equal(where.userId, 'owner');
+        return where.id === original.workspaceId
+          ? { preset: { channelHandle: '@editlab', defaultClipGoal: 'follow_series' } }
+          : null;
+      },
+    },
     clip: {
       findFirst: async ({ where }: { where: { id: string; deletedAt: null; job: { userId: string } } }) => {
         assert.equal(where.deletedAt, null);
@@ -297,6 +305,7 @@ test('overwrite waits for successful staged output and commits only the target c
   assert.equal(job.mode, 'manual');
   assert.deepEqual(job.ranges.map(({ start, end }) => [start, end]), [[12, 22]]);
   assert.equal(job.hookText, 'New hook');
+  assert.deepEqual(job.workspaceContext, { channelHandle: '@editlab', defaultClipGoal: 'follow_series' });
   assert.deepEqual(job.facecamLayout, facecamLayout);
   assert.equal(job.primarySource?.filePath, 'resolved/source.mp4');
   assert.equal(job.renderBudgetMs, 10 * 60 * 1000);

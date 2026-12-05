@@ -1,7 +1,10 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import {
+  normalizeWorkspaceCaptionContext,
+  WORKSPACE_CAPTION_TEXT_LIMITS,
   WORKSPACE_MAX_PER_USER,
   WORKSPACE_NAME_MAX,
+  type WorkspaceCaptionContext,
   type WorkspaceColor,
   type WorkspaceIcon,
   type WorkspacePreset,
@@ -24,17 +27,36 @@ function workspaceName(raw: string): string {
   return name;
 }
 
-function toResponse(row: WorkspaceRow, preset: WorkspacePreset | null): WorkspaceResponse {
+function captionContextKey(key: string): boolean {
+  return key === 'defaultClipGoal' || Object.hasOwn(WORKSPACE_CAPTION_TEXT_LIMITS, key);
+}
+
+function readPreset(raw: unknown) {
+  const captionContext = normalizeWorkspaceCaptionContext(raw);
+  const keys = raw && typeof raw === 'object' && !Array.isArray(raw) ? Object.keys(raw) : undefined;
+  const hasRenderSettings = keys && (!keys.length || keys.some((key) => !captionContextKey(key)));
+  return {
+    preset: hasRenderSettings ? { ...sanitizeTemplateSettings(raw), ...captionContext } : null,
+    captionContext: Object.keys(captionContext).length ? captionContext : undefined,
+  };
+}
+
+function toResponse(row: WorkspaceRow, preset: WorkspacePreset | null, captionContext?: WorkspaceCaptionContext): WorkspaceResponse {
   return {
     id: row.id,
     name: row.name,
     color: row.color as WorkspaceColor | null,
     icon: row.icon as WorkspaceIcon | null,
     preset,
+    ...(!preset && captionContext ? { captionContext } : {}),
     jobsCount: row._count.jobs,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };
+}
+
+function presetJson({ preset, captionContext }: ReturnType<typeof readPreset>) {
+  return ((preset ?? captionContext) as unknown as Prisma.InputJsonObject | undefined) ?? Prisma.DbNull;
 }
 
 @Injectable()
@@ -47,17 +69,17 @@ export class WorkspacesService {
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
       include: includeJobsCount,
     });
-    const presets = rows.map(({ preset }) => preset === null ? null : sanitizeTemplateSettings(preset));
-    const assets = await this.templates.resolveOwnedAssets(userId, presets.filter((preset) => preset !== null));
+    const presets = rows.map(({ preset }) => readPreset(preset));
+    const assets = await this.templates.resolveOwnedAssets(userId, presets.flatMap(({ preset }) => preset ? [preset] : []));
     return rows.map((row, index) => {
-      const preset = presets[index];
-      return toResponse(row, preset ? pruneTemplateAssets(preset, assets) : null);
+      const { preset, captionContext } = presets[index];
+      return toResponse(row, preset ? pruneTemplateAssets(preset, assets) : null, captionContext);
     });
   }
 
   async create(userId: string, dto: CreateWorkspaceDto): Promise<WorkspaceResponse> {
     const name = workspaceName(dto.name);
-    const preset = await this.cleanPreset(userId, dto.preset ?? null);
+    const settings = await this.cleanPreset(userId, dto.preset ?? null);
     const row = await this.prisma.$transaction(async (tx) => {
       // Serialize the cap check across API replicas for the same account.
       await tx.$queryRaw`SELECT id FROM "users" WHERE id = ${userId} FOR NO KEY UPDATE`;
@@ -71,35 +93,51 @@ export class WorkspacesService {
           name,
           color: dto.color,
           icon: dto.icon,
-          preset: preset ? (preset as unknown as Prisma.InputJsonValue) : Prisma.DbNull,
+          preset: presetJson(settings),
         },
         include: includeJobsCount,
       });
     });
-    return toResponse(row, preset);
+    return toResponse(row, settings.preset, settings.captionContext);
   }
 
   async update(userId: string, id: string, dto: UpdateWorkspaceDto): Promise<WorkspaceResponse> {
     const name = dto.name === undefined ? undefined : workspaceName(dto.name);
-    const preset = dto.preset === undefined ? undefined : await this.cleanPreset(userId, dto.preset);
-    const row = await this.prisma.workspace.update({
+    const next = dto.preset === undefined ? undefined : await this.cleanPreset(userId, dto.preset);
+    const args = {
       where: { id, userId },
       data: {
         name,
         color: dto.color,
         icon: dto.icon,
-        ...(preset !== undefined && {
-          preset: preset ? (preset as unknown as Prisma.InputJsonValue) : Prisma.DbNull,
+        ...(next && {
+          preset: presetJson(next),
         }),
       },
       include: includeJobsCount,
-    }).catch((error: unknown) => {
+    };
+    const renderOnly = next?.preset && !Object.keys(dto.preset ?? {}).some(captionContextKey)
+      ? next.preset
+      : null;
+    const update = renderOnly ? this.prisma.$transaction(async (tx) => {
+      // A render preset saved from the dashboard must retain the latest caption defaults.
+      const [current] = await tx.$queryRaw<{ preset: Prisma.JsonValue }[]>`
+        SELECT preset FROM "workspaces" WHERE id = ${id} AND "userId" = ${userId} FOR UPDATE
+      `;
+      if (!current) throw new NotFoundException(`Workspace ${id} tidak ditemukan.`);
+      return tx.workspace.update({
+        ...args,
+        data: { ...args.data, preset: presetJson(readPreset({ ...renderOnly, ...normalizeWorkspaceCaptionContext(current.preset) })) },
+      });
+    }) : this.prisma.workspace.update(args);
+    const row = await update.catch((error: unknown) => {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
         throw new NotFoundException(`Workspace ${id} tidak ditemukan.`);
       }
       throw error;
     });
-    return toResponse(row, preset === undefined ? await this.cleanPreset(userId, row.preset) : preset);
+    const { preset, captionContext } = next ? readPreset(row.preset) : await this.cleanPreset(userId, row.preset);
+    return toResponse(row, preset, captionContext);
   }
 
   async remove(userId: string, id: string): Promise<void> {
@@ -107,10 +145,10 @@ export class WorkspacesService {
     if (!count) throw new NotFoundException(`Workspace ${id} tidak ditemukan.`);
   }
 
-  private async cleanPreset(userId: string, preset: unknown): Promise<WorkspacePreset | null> {
-    if (preset === null) return null;
-    const settings = sanitizeTemplateSettings(preset);
-    const assets = await this.templates.resolveOwnedAssets(userId, [settings]);
-    return pruneTemplateAssets(settings, assets);
+  private async cleanPreset(userId: string, raw: unknown) {
+    const { preset, captionContext } = readPreset(raw);
+    if (!preset) return { preset, captionContext };
+    const assets = await this.templates.resolveOwnedAssets(userId, [preset]);
+    return { preset: { ...pruneTemplateAssets(preset, assets), ...captionContext }, captionContext };
   }
 }

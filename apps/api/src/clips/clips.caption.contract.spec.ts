@@ -31,10 +31,13 @@ test('rute POST clips/:id/caption owner-scoped dengan DTO IsIn CAPTION_LANGUAGES
   const controller = await read('apps/api/src/clips/clips.controller.ts');
   assert.match(controller, /@Post\(':id\/caption'\)\s*\n\s*@HttpCode\(200\)/);
   assert.match(controller, /@Body\(\) dto: RegenerateCaptionDto/);
-  assert.match(controller, /this\.captions\.regenerate\(id, dto\.language, user\.id\)/);
+  assert.match(controller, /this\.captions\.regenerate\(id, dto, user\.id\)/);
 
   const dto = await read('apps/api/src/clips/dto/regenerate-caption.dto.ts');
-  assert.match(dto, /@IsIn\(CAPTION_LANGUAGES\)\s*\n\s*language: CaptionLanguage;/);
+  assert.match(dto, /@IsIn\(CAPTION_LANGUAGES\)\s*\n\s*language\?: CaptionLanguage;/);
+  assert.match(dto, /@IsIn\(CLIP_GOALS\)\s*\n\s*clipGoal\?: ClipGoal;/);
+  assert.match(dto, /@IsIn\(SHARE_SAVE_ACTIONS\)\s*\n\s*shareSaveAction\?: ShareSaveAction;/);
+  assert.match(dto, /@IsUUID\('4'\)\s*\n\s*workspaceId\?: string;/);
 });
 
 test('service: 404 klip asing/terhapus, antre + tunggu 60s, 503 caption_unavailable, persist', async () => {
@@ -51,6 +54,9 @@ test('service: 404 klip asing/terhapus, antre + tunggu 60s, 503 caption_unavaila
   assert.match(service, /transcript: clip\.transcript \?\? null,/);
   assert.match(service, /currentCaption: clip\.caption \?\? null,/);
   assert.match(service, /description: clip\.job\.description \?\? null,/);
+  assert.match(service, /contextId = workspaceId \?\? clip\.workspaceId/);
+  assert.match(service, /where: \{ id: contextId, userId \}/);
+  assert.match(service, /workspaceContext \} : \{\}\)/);
   assert.match(service, /data: \{\s*caption: result\.caption,\s*hashtags: result\.hashtags,\s*platformCaptions: platformCaptionsJson\(result\.platformCaptions\) \?\? Prisma\.DbNull,/);
 
   const shared = await read('packages/shared/src/index.ts');

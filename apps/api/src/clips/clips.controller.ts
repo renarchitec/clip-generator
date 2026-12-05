@@ -233,7 +233,7 @@ export class ClipsController {
     @Body() dto: RegenerateCaptionDto,
     @CurrentUser() user: { id: string },
   ) {
-    return this.captions.regenerate(id, dto.language, user.id);
+    return this.captions.regenerate(id, dto, user.id);
   }
 
   @Delete(':id')

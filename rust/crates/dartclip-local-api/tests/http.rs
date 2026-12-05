@@ -1322,6 +1322,20 @@ async fn llm_ping_brief_and_clip_caption_use_saved_endpoint() {
                         json!({"ok":true})
                     } else if prompt.contains("<brief>") {
                         json!({"brief":"Start before the key play and end after the payoff."})
+                    } else if prompt.contains("@editlab") {
+                        assert!(
+                            prompt.contains("share_save (save)") && prompt.contains("Practical")
+                        );
+                        json!([{
+                            "caption": "Cut on the beat.",
+                            "platforms": {"youtube":{
+                                "title":"Timing your cuts",
+                                "caption":"Cut on the beat.",
+                                "ctaLine":"Save this to practice the timing.",
+                                "pinnedComment":"The beat sets the pace. Early cut or on-beat cut?",
+                                "tags":["video editing","timing cuts"],
+                            }}
+                        }])
                     } else {
                         json!([{"caption":"Fixture caption.","hashtags":["clip"]}])
                     };
@@ -1363,6 +1377,64 @@ async fn llm_ping_brief_and_clip_caption_use_saved_endpoint() {
     assert_eq!(
         ok(api.get("/jobs/job")).await["clips"][0]["caption"],
         caption["caption"]
+    );
+    let workspace = created(api.post("/workspaces").json(&json!({
+        "name":"Edit lab",
+        "preset":{
+            "niche": "Video editing",
+            "channelHandle": " @editlab ",
+            "brandVoice": "Practical",
+            "defaultClipGoal": "follow_series",
+            "captionCreditTemplate": "Clip by {channelHandle}"
+        }
+    })))
+    .await;
+    assert!(workspace["preset"].is_null());
+    assert_eq!(workspace["captionContext"]["channelHandle"], "@editlab");
+    let workspace_id = workspace["id"].as_str().unwrap();
+    let path = format!("/workspaces/{workspace_id}");
+    let with_render_preset = ok(api
+        .patch(&path)
+        .json(&json!({"preset":{"mode":"manual","watermarks":[]}})))
+    .await;
+    assert_eq!(
+        with_render_preset["preset"]["defaultClipGoal"],
+        "follow_series"
+    );
+    for invalid in [
+        json!({"language":"fr"}),
+        json!({"clipGoal":"clickbait"}),
+        json!({"clipGoal":null}),
+        json!({"shareSaveAction":"bookmark"}),
+        json!({"workspaceId":null}),
+    ] {
+        response(
+            api.post("/clips/clip/caption").json(&invalid),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    response(
+        api.post("/clips/clip/caption").json(&json!({
+            "workspaceId":"00000000-0000-4000-8000-000000000000"
+        })),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let caption = ok(api.post("/clips/clip/caption").json(&json!({
+        "language":"en", "clipGoal":"share_save", "shareSaveAction":"save", "workspaceId":workspace_id,
+    }))).await;
+    let youtube = &caption["platformCaptions"]["youtube"];
+    assert_eq!(youtube["caption"], "Cut on the beat.\n\nClip by @editlab");
+    assert_eq!(youtube["ctaGoal"], "share_save");
+    assert_eq!(
+        youtube["pinnedComment"],
+        "The beat sets the pace. Early cut or on-beat cut?"
+    );
+    assert_eq!(youtube["tags"], json!(["video editing", "timing cuts"]));
+    assert_eq!(
+        ok(api.get("/jobs/job")).await["clips"][0]["platformCaptions"],
+        caption["platformCaptions"]
     );
     ok(api
         .patch("/system/desktop-settings")

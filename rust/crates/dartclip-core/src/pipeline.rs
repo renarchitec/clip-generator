@@ -3518,7 +3518,18 @@ impl Pipeline {
             c.hashtags = job.custom_hashtags.clone();
         }
         if let Some(llm) = &self.llm {
-            let caps = tokio::select! {biased;_=cancel.cancelled()=>bail!("job cancelled"),r=llm.generate_captions(&moments,&cues,&job.caption_language,&job.custom_hashtags,job.description.as_deref())=>r};
+            let caps = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => bail!("job cancelled"),
+                result = llm.generate_captions(
+                    &moments,
+                    &cues,
+                    &job.caption_language,
+                    &job.custom_hashtags,
+                    job.description.as_deref(),
+                    &job.caption_options,
+                ) => result,
+            };
             for (clip, cap) in clips.iter_mut().zip(caps) {
                 if let Some(cap) = cap {
                     clip.caption = Some(cap.caption);

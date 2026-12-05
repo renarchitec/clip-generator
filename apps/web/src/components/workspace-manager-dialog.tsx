@@ -1,3 +1,5 @@
+import { CLIP_GOALS, isClipGoal, normalizeWorkspaceCaptionContext, WORKSPACE_CAPTION_TEXT_LIMITS, type WorkspaceCaptionContext } from "@clipper/shared"
+import { useForm } from "@tanstack/react-form"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { Ban, BookmarkCheck, Folder, LoaderCircle, Pencil, Plus, Trash2, X } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
@@ -17,6 +19,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import {
   ResponsiveDialog,
   ResponsiveDialogContent,
@@ -62,6 +65,15 @@ export interface WorkspaceFormDialogProps {
   activateOnCreate?: boolean
 }
 
+const emptyCaptionContext: WorkspaceCaptionContext = {
+  niche: "",
+  channelHandle: "",
+  brandVoice: "",
+  captionCreditTemplate: "",
+  defaultClipGoal: undefined,
+}
+const captionContextFieldClass = "min-h-11 border-ring focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:min-h-9"
+
 export function WorkspaceFormDialog({
   open,
   onOpenChange,
@@ -80,6 +92,11 @@ export function WorkspaceFormDialog({
   const [draftPreset, setDraftPreset] = useState<WorkspacePreset | null>(null)
   const [presetTouched, setPresetTouched] = useState(false)
   const [formError, setFormError] = useState("")
+  const captionDefaults = useMemo(() => ({
+    ...emptyCaptionContext,
+    ...normalizeWorkspaceCaptionContext(workspace?.captionContext ?? workspace?.preset),
+  }), [workspace])
+  const captionForm = useForm({ defaultValues: captionDefaults })
 
   useEffect(() => {
     if (!open) return
@@ -89,7 +106,8 @@ export function WorkspaceFormDialog({
     setDraftPreset(workspace?.preset ?? null)
     setPresetTouched(false)
     setFormError("")
-  }, [open, workspace])
+    captionForm.reset(captionDefaults)
+  }, [open, workspace, captionForm, captionDefaults])
 
   const summaryLabels = useMemo(() => buildWorkspaceSummaryLabels(t), [t])
   const presetChips = useMemo(
@@ -153,13 +171,17 @@ export function WorkspaceFormDialog({
       return
     }
     setFormError("")
+    const context = normalizeWorkspaceCaptionContext(captionForm.state.values)
+    const preset = draftPreset
+      ? { ...draftPreset, ...emptyCaptionContext, ...context }
+      : Object.keys(context).length ? context : null
 
     if (workspace) {
       const payload: UpdateWorkspacePayload = {
         name: trimmedName,
         color,
         icon,
-        ...(presetTouched ? { preset: draftPreset } : {}),
+        ...(presetTouched || captionForm.state.isDirty ? { preset } : {}),
       }
       updateMutation.mutate({ id: workspace.id, payload })
     } else {
@@ -167,7 +189,7 @@ export function WorkspaceFormDialog({
         name: trimmedName,
         color,
         icon,
-        ...(draftPreset ? { preset: draftPreset } : {}),
+        ...(preset ? { preset } : {}),
       }
       createMutation.mutate(payload)
     }
@@ -180,9 +202,9 @@ export function WorkspaceFormDialog({
         if (!pending) onOpenChange(next)
       }}
     >
-      <ResponsiveDialogContent className="sm:max-w-lg">
-        <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
-          <ResponsiveDialogHeader className="px-4 pt-4 pb-2 sm:px-0 sm:pt-0">
+      <ResponsiveDialogContent className="flex flex-col overflow-clip sm:max-w-lg" mobileClassName="overflow-clip">
+        <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col overflow-clip">
+          <ResponsiveDialogHeader className="z-10 bg-card px-4 pt-4 pb-2 sm:px-0 sm:pt-0">
             <ResponsiveDialogTitle>{isEdit ? w.editTitle : w.createTitle}</ResponsiveDialogTitle>
             <ResponsiveDialogDescription>
               {isEdit ? w.editDescription : w.createDescription}
@@ -365,9 +387,53 @@ export function WorkspaceFormDialog({
                 </div>
               </div>
             </Field>
+
+            <fieldset disabled={pending} className="min-w-0 space-y-3 border-t border-border pt-4">
+              <legend className="pr-2 text-sm font-medium">{w.captionContextLabel}</legend>
+              <p className="text-xs text-muted-foreground">{w.captionContextHint}</p>
+              <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+                {(["niche", "channelHandle", "brandVoice", "captionCreditTemplate"] as const).map((key) => (
+                  <captionForm.Field key={key} name={key}>
+                    {(field) => (
+                      <Field className={key === "brandVoice" || key === "captionCreditTemplate" ? "sm:col-span-2" : undefined}>
+                        <FieldLabel htmlFor={`workspace-${key}`}>{w.captionContextFields[key]}</FieldLabel>
+                        <Input
+                          id={`workspace-${key}`}
+                          value={field.state.value ?? ""}
+                          maxLength={WORKSPACE_CAPTION_TEXT_LIMITS[key]}
+                          onChange={(event) => field.handleChange(event.target.value)}
+                          onBlur={field.handleBlur}
+                          aria-describedby={key === "captionCreditTemplate" ? "workspace-caption-credit-hint" : undefined}
+                          className={captionContextFieldClass}
+                        />
+                        {key === "captionCreditTemplate" && <FieldDescription id="workspace-caption-credit-hint">{w.captionCreditHint}</FieldDescription>}
+                      </Field>
+                    )}
+                  </captionForm.Field>
+                ))}
+                <captionForm.Field name="defaultClipGoal">
+                  {(field) => (
+                    <Field>
+                      <FieldLabel htmlFor="workspace-defaultClipGoal">{w.captionContextFields.defaultClipGoal}</FieldLabel>
+                      <Select disabled={pending} value={field.state.value ?? "reach"}
+                        onValueChange={(value) => field.handleChange(isClipGoal(value) ? value : undefined)}>
+                        <SelectTrigger id="workspace-defaultClipGoal" className={cn(captionContextFieldClass, "w-full cursor-pointer")}>
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent position="popper">
+                          {CLIP_GOALS.map((goal) => (
+                            <SelectItem key={goal} value={goal}>{t.captionGoals[goal]}</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </Field>
+                  )}
+                </captionForm.Field>
+              </div>
+            </fieldset>
           </div>
 
-          <ResponsiveDialogFooter className="border-t border-border/60 px-4 pt-3 sm:border-0 sm:px-0 sm:pt-3">
+          <ResponsiveDialogFooter className="z-10 border-t border-border/60 bg-card px-4 pt-3 sm:border-0 sm:px-0 sm:pt-3">
             <Button
               type="button"
               variant="outline"

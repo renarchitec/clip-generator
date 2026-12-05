@@ -9,10 +9,11 @@ import {
 import { InjectQueue } from '@nestjs/bullmq';
 import { Prisma } from '@prisma/client';
 import { Queue, QueueEvents } from 'bullmq';
-import type { CaptionJobData, CaptionLanguage } from '@clipper/shared';
-import { normalizeCustomHashtags } from '@clipper/shared';
+import type { CaptionJobData } from '@clipper/shared';
+import { CAPTION_LANGUAGES, DEFAULT_CAPTION_LANGUAGE, normalizeCustomHashtags, normalizeWorkspaceCaptionContext } from '@clipper/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { parseCaptionResult, platformCaptionsJson, RegeneratedCaption } from '../queue/clip-social';
+import type { RegenerateCaptionDto } from './dto/regenerate-caption.dto';
 import {
   CAPTION_QUEUE_NAME,
   CAPTION_WAIT_TIMEOUT_MS,
@@ -41,7 +42,7 @@ export class ClipCaptionsService implements OnApplicationShutdown {
 
   async regenerate(
     id: string,
-    language: CaptionLanguage,
+    { language, clipGoal, shareSaveAction, workspaceId }: RegenerateCaptionDto,
     userId: string,
   ): Promise<RegeneratedCaption> {
     const clip = await this.prisma.clip.findFirst({
@@ -51,12 +52,21 @@ export class ClipCaptionsService implements OnApplicationShutdown {
         title: true,
         caption: true,
         transcript: true,
-        job: { select: { description: true, customHashtags: true } },
+        workspaceId: true,
+        job: { select: { description: true, customHashtags: true, captionLanguage: true } },
       },
     });
     if (!clip) throw new NotFoundException(`Clip ${id} tidak ditemukan.`);
 
+    const contextId = workspaceId ?? clip.workspaceId;
+    const workspace = contextId ? await this.prisma.workspace.findUnique({
+      where: { id: contextId, userId },
+      select: { preset: true },
+    }) : null;
+    if (workspaceId && !workspace) throw new NotFoundException(`Workspace ${workspaceId} tidak ditemukan.`);
+    const workspaceContext = normalizeWorkspaceCaptionContext(workspace?.preset);
     const customHashtags = normalizeCustomHashtags(clip.job.customHashtags);
+    const storedLanguage = CAPTION_LANGUAGES.find((option) => option === clip.job.captionLanguage);
 
     const data: CaptionJobData = {
       clipId: clip.id,
@@ -64,7 +74,10 @@ export class ClipCaptionsService implements OnApplicationShutdown {
       transcript: clip.transcript ?? null,
       currentCaption: clip.caption ?? null,
       description: clip.job.description ?? null,
-      language,
+      language: language ?? storedLanguage ?? DEFAULT_CAPTION_LANGUAGE,
+      ...(clipGoal ? { clipGoal } : {}),
+      ...(shareSaveAction ? { shareSaveAction } : {}),
+      ...(Object.keys(workspaceContext).length ? { workspaceContext } : {}),
       customHashtags,
     };
 

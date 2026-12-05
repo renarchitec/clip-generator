@@ -1,4 +1,4 @@
-import type { PlatformCaptions } from '@clipper/shared';
+import { CTA_LINE_MAX, isClipGoal, PINNED_COMMENT_MAX, type PlatformCaptions } from '@clipper/shared';
 import type { Prisma } from '@prisma/client';
 
 const MAX_CAPTION_CHARS = 2200;
@@ -6,6 +6,12 @@ const MAX_HASHTAGS = 15;
 
 function trimToLimit(value: string, limit: number): string {
   return value.trim().slice(0, limit).replace(/[\uD800-\uDFFF]/gu, '').trimEnd();
+}
+
+function singleLine(value: unknown, limit: number): string {
+  if (typeof value !== 'string') return '';
+  const clean = value.replace(/[\p{White_Space}\u0000-\u001f\u007f-\u009f\uFEFF]+/gu, ' ').trim();
+  return [...clean].slice(0, limit).join('').trimEnd();
 }
 
 export interface ClipSocialMetadata {
@@ -58,7 +64,7 @@ export function sanitizePlatformCaptions(
     if (!Object.hasOwn(records, platform)) continue;
     const entry = records[platform];
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
-    const variant = entry as { title?: unknown; caption?: unknown; hashtags?: unknown };
+    const variant = entry as Record<string, unknown>;
     const title = typeof variant.title === 'string'
       ? trimToLimit(variant.title.replace(/[<>\u0000-\u001f\u007f]/g, ''), 100)
       : '';
@@ -66,12 +72,28 @@ export function sanitizePlatformCaptions(
       caption: typeof variant.caption === 'string' ? variant.caption.replace(/\u0000/g, '') : variant.caption,
       hashtags: variant.hashtags,
     });
+    const ctaLine = singleLine(variant.ctaLine, CTA_LINE_MAX);
+    const pinnedComment = singleLine(variant.pinnedComment, PINNED_COMMENT_MAX);
+    const tags = new Map<string, string>();
+    if (platform === 'youtube' && Array.isArray(variant.tags)) {
+      for (const item of variant.tags) {
+        const tag = singleLine(item, 50).replace(/^#+|[<>,]/g, '').trim();
+        const key = tag.toLowerCase();
+        if (!/[\p{L}\p{N}]/u.test(tag) || tags.has(key)) continue;
+        tags.set(key, tag);
+        if (tags.size === 10) break;
+      }
+    }
     // Overrides replace metadata on existing variants; they don't create blank ones.
-    if (!title && !caption && hashtags.length === 0) continue;
+    if (!title && !caption && !ctaLine && !pinnedComment && !tags.size && !hashtags.length) continue;
     result[platform] = {
       ...(title ? { title } : {}),
       caption: caption ?? '',
       hashtags: custom ?? hashtags,
+      ...(ctaLine ? { ctaLine } : {}),
+      ...(pinnedComment ? { pinnedComment } : {}),
+      ...(isClipGoal(variant.ctaGoal) ? { ctaGoal: variant.ctaGoal } : {}),
+      ...(tags.size ? { tags: [...tags.values()] } : {}),
     };
   }
   return Object.keys(result).length ? result : null;

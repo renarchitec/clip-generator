@@ -534,6 +534,10 @@ fn prepare(
     }
     raw["watermark"] = assets::resolve_watermarks(db, &s["watermark"])?;
     raw["outro"] = assets::resolve_outro(db, &s["outro"])?;
+    raw["workspaceContext"] = json!(workspaces::caption_context(
+        db,
+        ctx.clip["workspaceId"].as_str()
+    )?);
     JobData::from_json(raw).map_err(ApiError::bad)
 }
 

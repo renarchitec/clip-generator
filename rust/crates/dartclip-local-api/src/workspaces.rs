@@ -1,6 +1,7 @@
 use super::*;
 use axum::extract::{rejection::JsonRejection, Path as Param};
-use rusqlite::{params, Connection, Row};
+use dartclip_core::models::WorkspaceCaptionContext;
+use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::Map;
 
 const MAX_WORKSPACES: i64 = 30;
@@ -21,6 +22,13 @@ const ICONS: &[&str] = &[
     "tv",
 ];
 const SELECT_WORKSPACE: &str = "SELECT w.*, (SELECT COUNT(*) FROM jobs WHERE workspace_id=w.id) AS jobs_count FROM workspaces w";
+const CAPTION_CONTEXT_FIELDS: &[&str] = &[
+    "niche",
+    "channelHandle",
+    "brandVoice",
+    "defaultClipGoal",
+    "captionCreditTemplate",
+];
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
@@ -62,6 +70,25 @@ pub(crate) fn resolve_id<'a>(db: &Connection, value: &'a Value) -> ApiResult<Opt
     Ok(Some(workspace_id))
 }
 
+pub(crate) fn caption_context(
+    db: &Connection,
+    workspace_id: Option<&str>,
+) -> ApiResult<Option<WorkspaceCaptionContext>> {
+    let Some(id) = workspace_id else {
+        return Ok(None);
+    };
+    let preset = db
+        .query_row(
+            "SELECT preset_json FROM workspaces WHERE id=?1",
+            [id],
+            |row| db::json_field(row, "preset_json", Value::Null),
+        )
+        .optional()?;
+    Ok(preset
+        .as_ref()
+        .and_then(WorkspaceCaptionContext::from_value))
+}
+
 fn name(raw: &Value) -> ApiResult<String> {
     let value = raw
         .as_str()
@@ -90,6 +117,18 @@ fn option<'a>(value: &'a Value, field: &str, allowed: &[&str]) -> ApiResult<Opti
 fn clean_preset(db: &Connection, mut preset: Value) -> ApiResult<Value> {
     if !preset.is_null() {
         preset = templates::sanitize_settings(preset)?;
+        let context = WorkspaceCaptionContext::from_value(&preset);
+        let fields = preset.as_object_mut().unwrap();
+        let has_fields = !fields.is_empty();
+        for key in CAPTION_CONTEXT_FIELDS {
+            fields.remove(*key);
+        }
+        if let Some(Value::Object(context)) = context.map(|value| json!(value)) {
+            fields.extend(context);
+        }
+        if has_fields && fields.is_empty() {
+            return Ok(Value::Null);
+        }
         templates::prune_assets(db, &mut preset)?;
     }
     Ok(preset)
@@ -113,7 +152,17 @@ fn map_workspace(row: &Row<'_>) -> rusqlite::Result<Value> {
 }
 
 fn view(db: &Connection, mut workspace: Value) -> ApiResult<Value> {
-    workspace["preset"] = clean_preset(db, workspace["preset"].take())?;
+    let preset = clean_preset(db, workspace["preset"].take())?;
+    if let Some(fields) = preset.as_object().filter(|fields| {
+        !fields.is_empty()
+            && fields
+                .keys()
+                .all(|key| CAPTION_CONTEXT_FIELDS.contains(&key.as_str()))
+    }) {
+        workspace["captionContext"] = json!(fields);
+    } else {
+        workspace["preset"] = preset;
+    }
     Ok(workspace)
 }
 
@@ -169,7 +218,7 @@ async fn create(
     }
     Ok((
         StatusCode::CREATED,
-        Json(get_workspace(&db, &workspace_id)?),
+        Json(view(&db, get_workspace(&db, &workspace_id)?)?),
     ))
 }
 
@@ -183,7 +232,22 @@ async fn update(
     let existing = get_workspace(&db, &workspace_id)?;
     let preset_provided = raw.contains_key("preset");
     let preset = match raw.remove("preset") {
-        Some(value) => clean_preset(&db, value)?,
+        Some(mut value) => {
+            if let Some(fields) = value.as_object_mut() {
+                if !CAPTION_CONTEXT_FIELDS
+                    .iter()
+                    .any(|key| fields.contains_key(*key))
+                {
+                    if let Some(Value::Object(context)) =
+                        WorkspaceCaptionContext::from_value(&existing["preset"])
+                            .map(|value| json!(value))
+                    {
+                        fields.extend(context);
+                    }
+                }
+            }
+            clean_preset(&db, value)?
+        }
         None => existing["preset"].clone(),
     };
     let name = raw.get("name").map(name).transpose()?;
