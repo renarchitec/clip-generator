@@ -23,6 +23,7 @@ const {
   parseTiktokVideoQueryResponse,
   parseYoutubeStatisticsResponse,
   partitionByCooldown,
+  shouldRetryInstagramInsights,
 } = helpers;
 
 // The existing strip-types runner cannot evaluate Nest decorators or parameter properties.
@@ -95,11 +96,14 @@ test('YouTube parser reads statistics keyed by video ID', () => {
 
 test('Instagram parser supports total_value and values and tolerates empty insights', () => {
   const media = { like_count: '0', comments_count: 3 };
-  assert.deepEqual(parseInstagramInsightsResponse({ data: [{ name: 'views', total_value: { value: '9' } }] }, media),
-    { viewCount: 9, likeCount: 0, commentCount: 3 });
-  assert.equal(parseInstagramInsightsResponse({ data: [{ name: 'views', values: [{ value: 2 }] }] }, null).viewCount, 2);
+  assert.deepEqual(parseInstagramInsightsResponse({ data: [
+    { name: 'views', total_value: { value: '9' } },
+    { name: 'shares', total_value: { value: 0 }, values: [{ value: 2 }] },
+    { name: 'saved', values: [{ value: '3' }] },
+    { name: 'reach', total_value: { value: null }, values: [{ value: 5 }] },
+  ] }, media), { viewCount: 9, likeCount: 0, commentCount: 3, shareCount: 0, saveCount: 3, reachCount: 5 });
   assert.deepEqual(parseInstagramInsightsResponse({ data: [] }, media),
-    { viewCount: null, likeCount: 0, commentCount: 3 });
+    { viewCount: null, likeCount: 0, commentCount: 3, shareCount: null, saveCount: null, reachCount: null });
 });
 
 test('Instagram classifies provider errors', () => {
@@ -113,6 +117,18 @@ test('Instagram classifies provider errors', () => {
   assert.equal(classifyInstagramMetricsError(500, null), 'fetch_failed');
 });
 
+test('Instagram retries metric rejections and avoids retrying auth, missing media, and throttling errors', () => {
+  assert.equal(shouldRetryInstagramInsights(400, { error: { code: 100 } }), true);
+  assert.equal(shouldRetryInstagramInsights(403, { error: { code: 10 } }), true);
+  assert.equal(shouldRetryInstagramInsights(200, { error: { code: 100 } }), true);
+  assert.equal(shouldRetryInstagramInsights(200, { data: [] }), false);
+  assert.equal(shouldRetryInstagramInsights(400, { error: { code: 190 } }), false);
+  assert.equal(shouldRetryInstagramInsights(400, { error: { code: 100, message: 'Object does not exist' } }), false);
+  assert.equal(shouldRetryInstagramInsights(400, { error: { code: 80002 } }), false);
+  assert.equal(shouldRetryInstagramInsights(429, null), false);
+  assert.equal(shouldRetryInstagramInsights(500, null), false);
+});
+
 test('TikTok parser preserves large string IDs and rejects non-numeric publish IDs', () => {
   const id = '7234123456789012345';
   assert.ok(isNumericTiktokVideoId(id));
@@ -120,8 +136,8 @@ test('TikTok parser preserves large string IDs and rejects non-numeric publish I
     assert.equal(isNumericTiktokVideoId(invalid), false);
   }
   assert.deepEqual(parseTiktokVideoQueryResponse({ data: { videos: [
-    { id, view_count: 20, like_count: '0', comment_count: '3' }, { id: 'publish_id', view_count: 1 },
-  ] } }), new Map([[id, { viewCount: 20, likeCount: 0, commentCount: 3 }]]));
+    { id, view_count: 20, like_count: '0', comment_count: '3', share_count: '4' }, { id: 'publish_id', view_count: 1 },
+  ] } }), new Map([[id, { viewCount: 20, likeCount: 0, commentCount: 3, shareCount: 4 }]]));
 });
 
 const publishedAt = new Date('2026-02-02T12:00:00Z');
@@ -131,7 +147,8 @@ function publication(id: string, platform: string, externalId: string | null, mo
     socialAccountId: `account-${platform}`, socialAccount: { displayName: platform, scopes },
     title: '', caption: '', privacy: 'public', progress: 100, error: null, externalUrl: null,
     createdAt: publishedAt, updatedAt: publishedAt, publishedAt,
-    viewCount: 11, likeCount: null, commentCount: null, metricsUpdatedAt: null, metricsError: null,
+    viewCount: 11, likeCount: null, commentCount: null,
+    shareCount: null, saveCount: null, reachCount: null, metricsUpdatedAt: null, metricsError: null,
   };
 }
 
@@ -177,7 +194,7 @@ function fixture(rows: FixturePublication[]) {
 
 test('metrics service batches YouTube, preserves missing stats, and skips refreshed rows on cooldown', async (t) => {
   const rows = Array.from({ length: 51 }, (_, i) => publication(`pub-${i}`, 'youtube', `video-${i}`));
-  const { service, lookups } = fixture(rows);
+  const { service, records, lookups } = fixture(rows);
   const batches: string[][] = [];
   t.mock.method(globalThis, 'fetch', async (url: URL, init: RequestInit) => {
     assert.equal(url.host, 'www.googleapis.com');
@@ -197,6 +214,8 @@ test('metrics service batches YouTube, preserves missing stats, and skips refres
   assert.equal(result.publications[0].viewCount, 42);
   assert.equal(result.publications[0].likeCount, 0);
   assert.equal(result.publications[0].commentCount, 5);
+  const { shareCount, saveCount, reachCount } = records.get('pub-0')!;
+  assert.deepEqual([shareCount, saveCount, reachCount], [null, null, null]);
   assert.equal(result.publications[50].viewCount, 11);
   assert.equal(result.publications[50].metricsError, 'video_not_found');
   assert.ok(result.publications[50].metricsUpdatedAt);
@@ -259,27 +278,102 @@ test('clip metrics refresh returns disconnected publications with their saved ac
   ]);
 });
 
-test('metrics service preserves Instagram views when permission is missing or insights are empty', async (t) => {
-  const { service } = fixture([
-    publication('denied', 'instagram', 'media-denied'),
-    publication('empty', 'instagram', 'media-empty'),
-  ]);
+test('metrics service persists Instagram views, shares, saves, and reach from a combined request', async (t) => {
+  const { service, records } = fixture([publication('combined', 'instagram', 'media-combined')]);
   const fetch = t.mock.method(globalThis, 'fetch', async (url: URL, init: RequestInit) => {
     assert.deepEqual(init.headers, { Authorization: 'Bearer mock-token' });
     if (url.pathname.endsWith('/insights')) {
-      assert.equal(url.searchParams.get('metric'), 'views');
-      return url.pathname.includes('media-denied')
-        ? Response.json({ error: { code: 10 } }, { status: 403 })
-        : Response.json({ data: [] });
+      assert.equal(url.searchParams.get('metric'), 'views,shares,saved,reach');
+      return Response.json({ data: [
+        { name: 'views', values: [{ value: 50 }] },
+        { name: 'shares', values: [{ value: 7 }] },
+        { name: 'saved', values: [{ value: 0 }] },
+        { name: 'reach', total_value: { value: 42 } },
+      ] });
+    }
+    assert.equal(url.searchParams.get('fields'), 'like_count,comments_count');
+    return Response.json({ like_count: 2, comments_count: 4 });
+  });
+
+  await service.refreshClipMetrics('user-1', 'clip-1');
+
+  assert.equal(fetch.mock.callCount(), 2);
+  const { viewCount, shareCount, saveCount, reachCount, likeCount, commentCount, metricsError } = records.get('combined')!;
+  assert.deepEqual([viewCount, shareCount, saveCount, reachCount, likeCount, commentCount, metricsError],
+    [50, 7, 0, 42, 2, 4, null]);
+});
+
+test('metrics service keeps known Instagram counts when combined insights fail or omit metrics', async (t) => {
+  const knownCounts = { shareCount: 3, saveCount: 4, reachCount: 5 };
+  const { service, records } = fixture([
+    { ...publication('fallback', 'instagram', 'media-fallback'), ...knownCounts },
+    { ...publication('denied', 'instagram', 'media-denied'), ...knownCounts },
+    { ...publication('partial', 'instagram', 'media-partial'), ...knownCounts },
+  ]);
+  const requests = new Map<string, Array<string | null>>();
+  const fetch = t.mock.method(globalThis, 'fetch', async (url: URL, init: RequestInit) => {
+    assert.deepEqual(init.headers, { Authorization: 'Bearer mock-token' });
+    if (url.pathname.endsWith('/insights')) {
+      const metric = url.searchParams.get('metric');
+      requests.set(url.pathname, [...(requests.get(url.pathname) ?? []), metric]);
+      if (url.pathname.includes('media-denied')) return Response.json({ error: { code: 10 } }, { status: 403 });
+      if (url.pathname.includes('media-fallback')) {
+        return metric === 'views'
+          ? Response.json({ data: [{ name: 'views', values: [{ value: 19 }] }] })
+          : Response.json({ error: { code: 100, message: 'Unsupported metric' } }, { status: 400 });
+      }
+      return Response.json({ data: [
+        { name: 'shares', values: [{ value: null }] },
+        { name: 'saved', values: [] },
+      ] });
     }
     assert.equal(url.searchParams.get('fields'), 'like_count,comments_count');
     return Response.json({ like_count: 0, comments_count: 4 });
   });
   const { publications } = await service.refreshClipMetrics('user-1', 'clip-1');
-  assert.equal(fetch.mock.callCount(), 4);
-  assert.deepEqual(publications.map(({ viewCount, likeCount, commentCount, metricsError }) =>
-    [viewCount, likeCount, commentCount, metricsError]), [[11, 0, 4, 'missing_insights_permission'], [11, 0, 4, null]]);
+  assert.equal(fetch.mock.callCount(), 8);
+  assert.deepEqual([...requests.entries()].map(([path, metrics]) => [path.split('/').at(-2), metrics]), [
+    ['media-fallback', ['views,shares,saved,reach', 'views']],
+    ['media-denied', ['views,shares,saved,reach', 'views']],
+    ['media-partial', ['views,shares,saved,reach']],
+  ]);
+  assert.deepEqual([...records.values()].map(({ viewCount, likeCount, commentCount, shareCount, saveCount, reachCount, metricsError }) =>
+    [viewCount, likeCount, commentCount, shareCount, saveCount, reachCount, metricsError]), [
+    [19, 0, 4, 3, 4, 5, null],
+    [11, 0, 4, 3, 4, 5, 'missing_insights_permission'],
+    [11, 0, 4, 3, 4, 5, null],
+  ]);
   assert.ok(publications.every((row) => row.metricsUpdatedAt));
+});
+
+test('metrics service saves TikTok shares and preserves known values when shares are unavailable', async (t) => {
+  const { service, records } = fixture([
+    publication('new-shares', 'tiktok', '123', 'direct', ['video.list']),
+    { ...publication('zero', 'tiktok', '456', 'direct', ['video.list']), shareCount: 8 },
+    { ...publication('missing', 'tiktok', '789', 'direct', ['video.list']), shareCount: 3 },
+    { ...publication('null', 'tiktok', '101', 'direct', ['video.list']), shareCount: 4 },
+  ]);
+  const fetch = t.mock.method(globalThis, 'fetch', async (url: URL, init: RequestInit) => {
+    assert.equal(url.host, 'open.tiktokapis.com');
+    assert.ok(url.searchParams.get('fields')?.split(',').includes('share_count'));
+    assert.equal(init.method, 'POST');
+    assert.deepEqual(JSON.parse(String(init.body)), { filters: { video_ids: ['123', '456', '789', '101'] } });
+    return Response.json({ data: { videos: [
+      { id: '123', view_count: 20, like_count: 3, comment_count: 2, share_count: 4 },
+      { id: '456', share_count: 0 },
+      { id: '789' },
+      { id: '101', share_count: null },
+    ] }, error: { code: 'ok' } });
+  });
+
+  await service.refreshClipMetrics('user-1', 'clip-1');
+
+  assert.equal(fetch.mock.callCount(), 1);
+  const { viewCount, likeCount, commentCount, metricsError } = records.get('new-shares')!;
+  assert.deepEqual([viewCount, likeCount, commentCount, metricsError], [20, 3, 2, null]);
+  assert.deepEqual([...records.values()].map(({ shareCount, saveCount, reachCount }) => [shareCount, saveCount, reachCount]), [
+    [4, null, null], [0, null, null], [3, null, null], [4, null, null],
+  ]);
 });
 
 test('metrics service records unusable TikTok IDs and missing scope without calling TikTok', async (t) => {

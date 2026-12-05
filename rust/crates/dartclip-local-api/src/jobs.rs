@@ -676,7 +676,7 @@ fn run_key(id: &str, seq: i64) -> String {
 fn enqueue(
     state: &AppState,
     db: &Connection,
-    job: JobData,
+    mut job: JobData,
     watermark: &Value,
     outro: &Value,
     workspace_id: Option<&str>,
@@ -684,6 +684,8 @@ fn enqueue(
     if state.0.stop.is_cancelled() {
         return Err(ApiError::unavailable("Local API is shutting down"));
     }
+    job.caption_options = Default::default();
+    job.caption_options.workspace_context = workspaces::caption_context(db, workspace_id)?;
     let c = Columns::of(&job)?;
     let v = &c.value;
     let at = now();
@@ -765,7 +767,7 @@ async fn update(
 fn replace_run(
     state: &AppState,
     db: &Connection,
-    job: JobData,
+    mut job: JobData,
     watermark: &Value,
     outro: &Value,
     old_seq: i64,
@@ -776,6 +778,14 @@ fn replace_run(
         return Err(ApiError::unavailable("Local API is shutting down"));
     }
     let id = job.job_id.clone();
+    let context_id = match workspace_id {
+        Some(id) => id.map(str::to_owned),
+        None => db.query_row("SELECT workspace_id FROM jobs WHERE id=?1", [&id], |row| {
+            row.get(0)
+        })?,
+    };
+    job.caption_options = Default::default();
+    job.caption_options.workspace_context = workspaces::caption_context(db, context_id.as_deref())?;
     let next = run_seq_of(&job);
     let c = Columns::of(&job)?;
     let v = &c.value;

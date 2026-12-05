@@ -563,6 +563,9 @@ export function toPublicationResponse(
     viewCount: row.viewCount,
     likeCount: row.likeCount,
     commentCount: row.commentCount,
+    shareCount: row.shareCount ?? null,
+    saveCount: row.saveCount ?? null,
+    reachCount: row.reachCount ?? null,
     metricsUpdatedAt: row.metricsUpdatedAt?.toISOString() ?? null,
     metricsError: row.metricsError,
   };

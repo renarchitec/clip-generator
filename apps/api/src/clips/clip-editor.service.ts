@@ -13,7 +13,7 @@ import { extname } from 'node:path';
 import {
   ASPECT_RATIOS, CAPTION_LANGUAGES, DEFAULT_ASPECT, DEFAULT_CAPTION_LANGUAGE, DEFAULT_REFRAME,
   DEFAULT_TRANSCRIPT_SOURCE, REFRAME_MODES, TRANSCRIPT_SOURCES, normalizeCaptionStyle,
-  normalizeFreeCrop, normalizeHookMotion, normalizeHookTemplate, normalizeSourceWatermark,
+  normalizeFreeCrop, normalizeHookMotion, normalizeHookTemplate, normalizeSourceWatermark, normalizeWorkspaceCaptionContext,
 } from '@clipper/shared';
 import type {
   ClipEditorActiveRendersResponse, ClipEditorRenderProgress, ClipEditorRenderStatus, ClipEditorResponse, ClipEditorSettings, ClipResult, JobData, JobResult, ManualRange,
@@ -368,7 +368,7 @@ export class ClipEditorService {
     }
     const preserved = current.range;
     const sameTrim = current.settings.start === settings.start && current.settings.end === settings.end;
-    const [ranges, watermarks, outro, sourceWatermark] = await Promise.all([
+    const [ranges, watermarks, outro, sourceWatermark, workspace] = await Promise.all([
       this.media.resolveThreePanelRanges(userId, [{
         start: settings.start, end: settings.end, title: Array.from(clip.title).slice(0, 70).join(''),
         ...(settings.hookText ? { hookText: settings.hookText } : {}),
@@ -378,7 +378,11 @@ export class ClipEditorService {
       this.watermarks.resolveSettings(settings.watermark, userId),
       this.outros.resolveSettings(settings.outro, userId),
       resolveSourceWatermarkForJob(settings.sourceWatermark, url, primarySource?.kind ?? 'url'),
+      clip.workspaceId ? this.prisma.workspace.findUnique({
+        where: { id: clip.workspaceId, userId }, select: { preset: true },
+      }) : null,
     ]);
+    const workspaceContext = normalizeWorkspaceCaptionContext(workspace?.preset);
     const renderId = `clip-editor-${randomUUID()}`;
     const layers = watermarks.map(({ watermarkId: _id, ...layer }) => layer);
     const data: EditorJob = {
@@ -389,6 +393,7 @@ export class ClipEditorService {
       normalizeAudio: settings.normalizeAudio,
       twoSpeakers: settings.twoSpeakers, facecam: settings.facecam, facecamLayout: settings.facecamLayout,
       aspectRatio: settings.aspectRatio, captionLanguage: settings.captionLanguage,
+      ...(Object.keys(workspaceContext).length ? { workspaceContext } : {}),
       transcriptSource: settings.transcriptSource, customHashtags: settings.customHashtags,
       sourceWatermark, watermarks: layers, watermark: layers[0] ?? null,
       outro: outro && { filePath: outro.filePath, durationSec: outro.durationSec },

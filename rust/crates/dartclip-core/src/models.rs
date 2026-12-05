@@ -531,6 +531,111 @@ pub fn to_caption_language(v: &Value) -> String {
     }
     .into()
 }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipGoal {
+    #[default]
+    Reach,
+    DebateComment,
+    ShareSave,
+    FollowSeries,
+}
+
+impl ClipGoal {
+    pub fn from_value(value: &Value) -> Option<Self> {
+        match value.as_str()? {
+            "reach" => Some(Self::Reach),
+            "debate_comment" => Some(Self::DebateComment),
+            "share_save" => Some(Self::ShareSave),
+            "follow_series" => Some(Self::FollowSeries),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareSaveAction {
+    Share,
+    Save,
+}
+
+impl ShareSaveAction {
+    pub fn from_value(value: &Value) -> Option<Self> {
+        match value.as_str()? {
+            "share" => Some(Self::Share),
+            "save" => Some(Self::Save),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn single_line(value: &Value, limit: usize) -> Option<String> {
+    let value = value
+        .as_str()?
+        .replace(|c: char| c.is_control() || c == '\u{feff}', " ");
+    let value = cut(
+        &value.split_whitespace().collect::<Vec<_>>().join(" "),
+        limit,
+    );
+    (!value.is_empty()).then(|| value.trim_end().to_owned())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceCaptionContext {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub niche: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_handle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brand_voice: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_clip_goal: Option<ClipGoal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caption_credit_template: Option<String>,
+}
+
+impl WorkspaceCaptionContext {
+    pub fn from_value(value: &Value) -> Option<Self> {
+        let context = Self {
+            niche: single_line(&value["niche"], 100),
+            channel_handle: single_line(&value["channelHandle"], 100),
+            brand_voice: single_line(&value["brandVoice"], 300),
+            default_clip_goal: ClipGoal::from_value(&value["defaultClipGoal"]),
+            caption_credit_template: single_line(&value["captionCreditTemplate"], 200),
+        };
+        (context != Self::default()).then_some(context)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptionOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_goal: Option<ClipGoal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share_save_action: Option<ShareSaveAction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_context: Option<WorkspaceCaptionContext>,
+}
+
+impl CaptionOptions {
+    pub fn from_value(value: &Value) -> Self {
+        Self {
+            clip_goal: ClipGoal::from_value(&value["clipGoal"]),
+            share_save_action: ShareSaveAction::from_value(&value["shareSaveAction"]),
+            workspace_context: WorkspaceCaptionContext::from_value(&value["workspaceContext"]),
+        }
+    }
+
+    pub(crate) fn goal(&self) -> ClipGoal {
+        self.clip_goal
+            .or_else(|| self.workspace_context.as_ref()?.default_clip_goal)
+            .unwrap_or_default()
+    }
+}
 pub fn to_custom_hashtags(v: &Value) -> Vec<String> {
     let items = if let Some(s) = v.as_str() {
         vec![s]
@@ -1276,6 +1381,8 @@ pub struct JobData {
     pub facecam: bool,
     pub aspect_ratio: AspectRatio,
     pub caption_language: String,
+    #[serde(flatten)]
+    pub caption_options: CaptionOptions,
     pub transcript_source: TranscriptSource,
     pub custom_hashtags: Vec<String>,
     pub max_source_sec: Option<u32>,
@@ -1325,6 +1432,7 @@ impl Default for JobData {
             facecam: false,
             aspect_ratio: AspectRatio::Portrait,
             caption_language: "auto".into(),
+            caption_options: CaptionOptions::default(),
             transcript_source: TranscriptSource::default(),
             custom_hashtags: vec![],
             max_source_sec: None,
@@ -1469,6 +1577,7 @@ impl JobData {
             ))
             .unwrap_or_default(),
             caption_language: to_caption_language(get(&["captionLanguage", "caption_language"])),
+            caption_options: CaptionOptions::from_value(&v),
             transcript_source: TranscriptSource::from_value(get(&[
                 "transcriptSource",
                 "transcript_source",
@@ -1573,12 +1682,20 @@ pub struct Moment {
     pub hook_text: Option<String>,
 }
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 pub struct PlatformCaption {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub caption: String,
     pub hashtags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cta_line: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned_comment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cta_goal: Option<ClipGoal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
 }
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PlatformCaptions {
@@ -1765,6 +1882,8 @@ pub struct CaptionRequest {
     pub description: Option<String>,
     pub language: String,
     pub custom_hashtags: Vec<String>,
+    #[serde(flatten)]
+    pub caption_options: CaptionOptions,
 }
 impl Default for CaptionRequest {
     fn default() -> Self {
@@ -1781,6 +1900,7 @@ impl CaptionRequest {
             description: clean(&["description"], 500),
             language: to_caption_language(&v["language"]),
             custom_hashtags: to_custom_hashtags(first(v, &["customHashtags", "custom_hashtags"])),
+            caption_options: CaptionOptions::from_value(v),
         }
     }
 }

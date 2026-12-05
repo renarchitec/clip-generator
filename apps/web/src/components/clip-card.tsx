@@ -1,4 +1,5 @@
-import { ArrowDownToLine, Check, ChevronDown, ChevronUp, CircleCheck, Clock, Copy, ExternalLink, Eye, Film, Flame, FolderOpen, Heart, Info, LoaderCircle, Lock, MessageCircle, MoreVertical, Pencil, Play, RefreshCw, Send, Trash2, Volume2, VolumeX, X } from "lucide-react"
+import { ArrowDownToLine, Check, ChevronDown, ChevronUp, CircleCheck, Clock, Copy, ExternalLink, Eye, Film, Flame, FolderOpen, Info, LoaderCircle, Lock, MoreVertical, Pencil, Play, RefreshCw, Send, Trash2, Volume2, VolumeX, X } from "lucide-react"
+import { summarizeClipEngagement } from "@clipper/shared"
 import { useRuntime } from "@/lib/use-runtime"
 import { apiUrl, isDesktopBuild, revealClipInFinder } from "@/lib/desktop"
 import { Link } from "@tanstack/react-router"
@@ -9,12 +10,14 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Badge } from "@/components/ui/badge"
 import { api, linkedRemoteClipId, resolveClipWorkspaceId, trackUserEvent, type ApiError, type RecentClip } from "@/lib/api"
 import { useWorkspaceUser } from "@/lib/demo-context"
+import { CaptionRegenerationControls, copyCaptionText, formatSocialCaption, useCaptionRegeneration, withCaptionCta } from "@/components/caption-controls"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
+import { PublicationCounts } from "@/components/publication-counts"
 import { Drawer, DrawerContent, DrawerDescription, DrawerHeader, DrawerTitle } from "@/components/ui/drawer"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useClipPoster } from '@/hooks/use-clip-poster'
-import { invalidatePublicationSummaries, useDesktopClipPublications } from "@/hooks/use-desktop-clip-publications"
+import { invalidatePublicationSummaries, useDesktopClipPublications, type PublicationSummaries } from "@/hooks/use-desktop-clip-publications"
 import { useEditorRenderState } from '@/hooks/use-editor-renders'
 import { PreviewFrame } from './preview-frame'
 import { useIsMobile } from "@/hooks/use-mobile"
@@ -38,14 +41,51 @@ export const ClipFeedContext = createContext<{
   publicationsFor: (clip: ClipCardData) => ClipPublication[] | undefined
 } | null>(null)
 
-export function ClipFeedProvider({ items, children }: { items: ClipFeedItem[]; children: React.ReactNode }) {
-  const summaries = useDesktopClipPublications(items.map(({ clip }) => clip))
+export function ClipFeedProvider({ items, children, desktopSummaries }: { items: ClipFeedItem[]; children: React.ReactNode; desktopSummaries?: PublicationSummaries }) {
+  const { data } = useDesktopClipPublications(items.map(({ clip }) => clip), desktopSummaries !== undefined)
+  const summaries = desktopSummaries ?? data
   const publicationsFor = (clip: ClipCardData) => {
     if (!isDesktopBuild()) return clip.publications
     const remoteId = linkedRemoteClipId(clip)
     return remoteId && summaries && Object.hasOwn(summaries, remoteId) ? summaries[remoteId] : undefined
   }
   return <ClipFeedContext.Provider value={{ items, publicationsFor }}>{children}</ClipFeedContext.Provider>
+}
+
+type ClipEngagement = ReturnType<typeof summarizeClipEngagement>
+
+function formatEngagementRate(value: number | null, language: "en" | "id", unavailable: string) {
+  if (value === null) return unavailable
+  if (value > 0 && value < 0.1) return language === "id" ? "<0,1" : "<0.1"
+  return new Intl.NumberFormat(language, { maximumFractionDigits: 1 }).format(value)
+}
+
+function EngagementRates({ engagement }: { engagement: ClipEngagement }) {
+  const t = useT()
+  const { language } = useLanguage()
+  if (engagement.engagementRate === null && engagement.commentRate === null && engagement.shareSaveRate === null) return null
+
+  return (
+    <dl className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1.5 text-xs">
+      <dt>{t.engagementPerThousand}</dt><dd className="text-right font-mono tabular-nums">{formatEngagementRate(engagement.engagementRate, language, t.statsUnavailable)}</dd>
+      <dt>{t.commentRatePerThousand}</dt><dd className="text-right font-mono tabular-nums">{formatEngagementRate(engagement.commentRate, language, t.statsUnavailable)}</dd>
+      <dt>{t.shareSaveRatePerThousand}</dt><dd className="text-right font-mono tabular-nums">{formatEngagementRate(engagement.shareSaveRate, language, t.statsUnavailable)}</dd>
+    </dl>
+  )
+}
+
+function ClipPublicationStats({ publications, darkSurface = false }: { publications: ClipPublication[]; darkSurface?: boolean }) {
+  const t = useT()
+  return publications.map((entry, index) => (
+    <div key={entry.id ?? index} className="space-y-1.5 py-2 first:pt-1 last:pb-0">
+      <div className={cn("flex items-center gap-2 text-xs font-medium", darkSurface ? "text-white" : "text-foreground")}>
+        <PlatformMark platform={entry.platform} className={cn("size-4 shrink-0", darkSurface && "[&_.fill-foreground]:fill-white")} />
+        {t.socialPlatforms[entry.platform]}
+      </div>
+      <PublicationCounts publication={entry} />
+      {entry.metricsError && <p className="text-xs leading-5">{metricsErrorMessage(entry.metricsError, t)}</p>}
+    </div>
+  ))
 }
 
 function feedItemsFromChildren(children: React.ReactNode): ClipFeedItem[] {
@@ -78,11 +118,6 @@ function stageLabel(t: ReturnType<typeof useT>, stage: string | undefined) {
   if (!stage) return ""
   const stages = t.stages as Record<string, string>
   return stages[stage] ?? stage
-}
-
-function formatCaption(caption: string | null | undefined, hashtags: string[] | undefined) {
-  const tags = (hashtags ?? []).map((tag) => tag.trim().replace(/^#+/, "")).filter(Boolean).map((tag) => `#${tag}`).join(" ")
-  return [caption?.trim(), tags].filter(Boolean).join("\n\n")
 }
 
 export function clipAspectClass(aspectRatio: ClipCardData["job"]["aspectRatio"]) {
@@ -184,6 +219,9 @@ export function ClipCard({
   const duration = Math.max(0, clip.endSec - clip.startSec)
   const publications = feed ? feed.publicationsFor(clip) : clip.publications
   const viewsSummary = summarizeClipViews(publications)
+  const engagement = summarizeClipEngagement(publications)
+  const engagementLabel = formatEngagementRate(engagement.engagementRate, language, t.statsUnavailable)
+  const showEngagement = publishEnabled && !selectionMode && (engagement.commentRate !== null || engagement.shareSaveRate !== null)
   const isDownloaded = Boolean(downloaded || clip.downloadedAt)
   const hookText = clip.hookText?.trim() ?? ""
   const showHookText = Boolean(hookText && hookText.toLowerCase() !== title.trim().toLowerCase())
@@ -203,11 +241,11 @@ export function ClipCard({
     >
       {selectionMode && selected && <span aria-hidden="true" className="pointer-events-none absolute inset-0 bg-accent/10" />}
       {!selectionMode && (
-        <span className="clip-card-play grid size-11 place-items-center rounded-full border border-accent/60 bg-background/75 text-primary shadow-lg backdrop-blur-sm transition duration-150 group-hover:scale-105 group-hover:ring-4 group-hover:ring-accent/20"><Play className="ml-0.5 size-[18px] fill-current"/></span>
+        <span className={cn("clip-card-play grid size-11 place-items-center rounded-full border border-accent/60 bg-background/75 text-primary shadow-lg backdrop-blur-sm transition duration-150 group-hover:scale-105 group-hover:ring-4 group-hover:ring-accent/20 motion-reduce:transition-none", showEngagement && "translate-y-7 sm:translate-y-3")}><Play className="ml-0.5 size-[18px] fill-current"/></span>
       )}
       <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black via-black/80 to-transparent px-3 pb-3 pt-16 text-left text-white"><span className="line-clamp-2 block min-h-10 text-xs font-semibold leading-5 sm:text-sm">{title}</span><span className="mt-1 line-clamp-2 block text-[10px] leading-4 text-white/80 sm:text-xs">{meta}</span>{activeWorkspaceId === "all" && clipWorkspace && <span className="mt-1 flex items-center gap-1.5 text-[10px] leading-4 text-white/75">{clipWorkspaceDot && <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", clipWorkspaceDot)} />}<span className="truncate">{clipWorkspace.name}</span></span>}</span>
     </button>
-    <div className="pointer-events-none absolute left-2 right-12 top-2 z-[2] flex flex-col items-start gap-1.5 sm:right-2">
+    <div className="pointer-events-none absolute left-2 right-12 top-2 z-[2] flex flex-col items-start gap-0.5 sm:right-2 sm:gap-1.5">
       <span className="flex flex-wrap items-center gap-1">
         <span className="rounded-full border border-accent/40 bg-accent/90 px-2 py-1 font-mono text-[10px] font-semibold tabular-nums text-accent-foreground shadow-sm">{shortDuration(duration)}</span>
         {typeof clip.viralScore === "number" && <ViralScorePill score={clip.viralScore} />}
@@ -267,6 +305,23 @@ export function ClipCard({
           </TooltipContent>
         </Tooltip>
         )
+      )}
+      {showEngagement && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              onClick={() => isMobile ? setActionsOpen(true) : openPlayer()}
+              className="pointer-events-auto min-h-11 w-max max-w-[calc(100%+2.5rem)] cursor-pointer rounded-md border border-white/30 bg-black px-2 py-0.5 text-left text-[11px] leading-[1.1] font-medium text-white hover:bg-neutral-800 focus-visible:shadow-[0_0_0_4px_#000] focus-visible:outline-2 focus-visible:outline-white sm:min-h-8 sm:max-w-full sm:py-1 sm:leading-tight"
+            >
+              <span className="block">{t.engagementPerThousand}</span>
+              <span className="font-mono tabular-nums">{engagementLabel}</span>
+            </button>
+          </TooltipTrigger>
+          <TooltipContent side="bottom" align="start" className="max-w-[min(18rem,calc(100vw-2rem))] p-2.5">
+            <EngagementRates engagement={engagement} />
+          </TooltipContent>
+        </Tooltip>
       )}
     </div>
     {selectionMode ? (
@@ -359,37 +414,9 @@ export function ClipCard({
                   </span>
                 )}
               </div>
-              <div className="divide-y divide-border/70">
-                {viewsSummary.byPlatform.map((entry) => (
-                  <div key={entry.platform} className="flex flex-wrap items-center justify-between gap-2 py-2 first:pt-1 last:pb-0 text-xs">
-                    <span className="flex items-center gap-2 font-medium text-foreground">
-                      <PlatformMark platform={entry.platform} className="size-4 shrink-0"/>
-                      {t.socialPlatforms[entry.platform]}
-                    </span>
-                    {entry.viewCount !== null ? (
-                      <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums text-muted-foreground">
-                        <span className="inline-flex items-center gap-1 text-foreground">
-                          <Eye aria-hidden="true" className="size-3 text-muted-foreground"/>
-                          {formatExactCount(entry.viewCount, language)}
-                        </span>
-                        {entry.likeCount !== null && (
-                          <span className="inline-flex items-center gap-1">
-                            <Heart aria-hidden="true" className="size-3"/>
-                            {formatExactCount(entry.likeCount, language)}
-                          </span>
-                        )}
-                        {entry.commentCount !== null && (
-                          <span className="inline-flex items-center gap-1">
-                            <MessageCircle aria-hidden="true" className="size-3"/>
-                            {formatExactCount(entry.commentCount, language)}
-                          </span>
-                        )}
-                      </div>
-                    ) : (
-                      <span className="text-muted-foreground">{entry.metricsError ? metricsErrorMessage(entry.metricsError, t) : t.statsPending}</span>
-                    )}
-                  </div>
-                ))}
+              <EngagementRates engagement={engagement} />
+              <div className="divide-y divide-border/70 text-xs text-muted-foreground">
+                <ClipPublicationStats publications={engagement.published} />
               </div>
             </div>
           )}
@@ -445,7 +472,7 @@ export function ClipCard({
             <Button asChild variant="outline" className="min-h-11 w-full justify-start gap-3 px-4 text-sm">
               <Link to="/clips/$clipId/edit" params={{ clipId: clip.id }} onClick={() => setActionsOpen(false)}>
                 <Pencil aria-hidden="true" className="size-4"/>
-                Edit clip
+                {t.editClip}
               </Link>
             </Button>
             <Button asChild variant="outline" className="min-h-11 w-full justify-start gap-3 px-4 text-sm">
@@ -494,7 +521,8 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
   const isMobile = useIsMobile()
   const { language } = useLanguage()
   const client = useQueryClient()
-  const feed = useContext(ClipFeedContext)?.items ?? []
+  const feedContext = useContext(ClipFeedContext)
+  const feed = feedContext?.items ?? []
   const [activeClipId, setActiveClipId] = useState(clip?.id ?? "")
   const [muted, setMuted] = useState(false)
   const [playing, setPlaying] = useState(true)
@@ -527,13 +555,16 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
   const timeRange = activeClip ? `${formatTimecode(activeClip.startSec)}–${formatTimecode(activeClip.endSec)}` : ""
   const metaLabel = activeMeta && activeMeta !== timeRange ? activeMeta : activeClip ? sourceLabel(activeClip.job.url) : ""
   const showTimeRange = Boolean(timeRange && !metaLabel.includes(timeRange))
-  const captionText = activeClip?.caption?.trim() ?? ""
+  const tiktokCopy = activeClip?.platformCaptions?.tiktok
+  const tiktokPinnedComment = tiktokCopy?.pinnedComment?.trim()
+  const captionText = withCaptionCta(tiktokCopy?.caption?.trim() || activeClip?.caption?.trim() || "", tiktokCopy?.ctaLine)
   const hookText = activeClip?.hookText?.trim() ?? ""
   const showHookText = Boolean(hookText && hookText.toLowerCase() !== title.trim().toLowerCase())
-  const tags = (activeClip?.hashtags ?? []).map((tag) => tag.trim().replace(/^#+/, "")).filter(Boolean)
+  const tags = (tiktokCopy?.hashtags ?? activeClip?.hashtags ?? []).map((tag) => tag.trim().replace(/^#+/, "")).filter(Boolean)
   const hasCaption = Boolean(captionText || tags.length)
 
   const localClipId = activeClip?.id
+  const regenerate = useCaptionRegeneration(localClipId ?? "")
   const remoteClipId = isDesktop ? linkedRemoteClipId(activeClip ?? {}) : localClipId ?? null
   const cachedPublications = useQuery({
     queryKey: publicationsKey(remoteClipId ?? ""),
@@ -548,8 +579,9 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
     },
     enabled: isDesktop && publishEnabled && open && Boolean(remoteClipId),
   })
-  const activePublications = remoteClipId ? cachedPublications.data ?? activeClip?.publications : undefined
-  const viewsSummary = summarizeClipViews(activePublications)
+  const summaryPublications = activeClip ? (feedContext ? feedContext.publicationsFor(activeClip) : activeClip.publications) : undefined
+  const activePublications = remoteClipId ? cachedPublications.data ?? summaryPublications : undefined
+  const engagement = summarizeClipEngagement(summaryPublications)
 
   const refreshMetrics = useMutation({
     mutationFn: (id: string) => refreshClipPublicationMetrics(id),
@@ -663,7 +695,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
 
   function copyCaption() {
     if (!activeClip) return
-    const text = formatCaption(activeClip.caption, activeClip.hashtags) || title
+    const text = formatSocialCaption(captionText, tags) || title
     if (!navigator.clipboard?.writeText) { toast.error(t.tiktokCopyFailed); return }
     void navigator.clipboard.writeText(text).then(() => {
       setCopied(true)
@@ -733,6 +765,20 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
   }
 
   if (!activeClip) return null
+
+  const clipCaptionControls = !isDemo && (
+    <div className="space-y-3">
+      <CaptionRegenerationControls key={activeClip.id} clip={activeClip} regenerate={regenerate} />
+      {tiktokPinnedComment && (
+        <div className="space-y-1.5">
+          <p className="text-xs font-medium">{t.captionTikTokPinned}</p>
+          <p className="text-sm break-words">{tiktokPinnedComment}</p>
+          <Button type="button" variant="outline" className="min-h-11 cursor-pointer border-ring focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:min-h-9 dark:border-ring"
+            onClick={() => void copyCaptionText(tiktokPinnedComment, t.captionPinnedCopied, t.captionCopyFailed)}>{t.captionCopyPinned}</Button>
+        </div>
+      )}
+    </div>
+  )
 
   const stage = (
     <>
@@ -871,7 +917,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
               )}
             </span>
             <RenderingEditBadge render={editRender} className="h-7"/>
-            {viewsSummary.hasPublished && (
+            {engagement.published.length > 0 && (
               <button
                 type="button"
                 onClick={() => setDetailsOpen(true)}
@@ -880,7 +926,7 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
                 className="pointer-events-auto inline-flex h-7 items-center gap-1 rounded-full border border-white/15 bg-black/55 px-2.5 font-mono text-[11px] font-medium tabular-nums text-white backdrop-blur-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
               >
                 <Eye aria-hidden="true" className="size-3.5" />
-                {viewsSummary.totalViews !== null ? formatCompactCount(viewsSummary.totalViews) : t.clipDetails}
+                {engagement.totalViews !== null ? formatCompactCount(engagement.totalViews) : t.clipDetails}
               </button>
             )}
           </div>
@@ -1128,6 +1174,13 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
           ) : (
             <p className="text-xs text-white/45">{t.noCaptionYet}</p>
           )}
+          {clipCaptionControls && (
+            <div className="dark rounded-lg bg-card p-3 text-card-foreground" onKeyDown={(event) => {
+              if (event.key !== "Escape") event.stopPropagation()
+            }}>
+              {clipCaptionControls}
+            </div>
+          )}
         </div>
 
         {/* Horizontal TikTok-style action strip */}
@@ -1162,14 +1215,14 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
             to="/clips/$clipId/edit"
             params={{ clipId: activeClip.id }}
             onClick={() => onOpenChange(false)}
-            aria-label={`Edit clip: ${title}`}
-            title="Edit clip"
+            aria-label={`${t.editClip}: ${title}`}
+            title={t.editClip}
             className="group/action flex flex-col items-center gap-1.5 rounded-xl py-1.5 text-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
           >
             <span className="grid size-10 place-items-center rounded-full border border-white/10 bg-white/[0.06] text-white/90 transition-colors group-hover/action:bg-white/[0.14]">
               <Pencil className="size-4" />
             </span>
-            <span className="line-clamp-1 w-full text-[11px] font-medium text-white/65 transition-colors group-hover/action:text-white">Edit clip</span>
+            <span className="line-clamp-1 w-full text-[11px] font-medium text-white/65 transition-colors group-hover/action:text-white">{t.editClip}</span>
           </Link>
 
           <Link
@@ -1202,15 +1255,15 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
         </div>
 
         {/* Performance & publication stats */}
-        {viewsSummary.hasPublished && (
+        {engagement.published.length > 0 && (
           <div className="space-y-3 border-t border-white/10 pt-4">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-white/45">{t.viewStats}</p>
-                {viewsSummary.totalViews !== null && (
+                {engagement.totalViews !== null && (
                   <p className="mt-1 flex items-center gap-1.5 font-mono text-sm font-semibold tabular-nums text-white">
                     <Eye aria-hidden="true" className="size-4 text-white/55" />
-                    {formatExactCount(viewsSummary.totalViews, language)}
+                    {formatExactCount(engagement.totalViews, language)}
                     <span className="font-sans text-xs font-normal text-white/50">{t.views}</span>
                   </p>
                 )}
@@ -1228,44 +1281,9 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
               </Button>
             </div>
 
-            <div className="divide-y divide-white/[0.08] rounded-xl border border-white/[0.08] bg-white/[0.03] px-3.5">
-              {viewsSummary.byPlatform.map((entry) => (
-                <div key={entry.platform} className="space-y-1 py-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="flex items-center gap-2 font-medium text-white/90">
-                      <PlatformMark platform={entry.platform} className="size-4 shrink-0 [&_.fill-foreground]:fill-white" />
-                      {t.socialPlatforms[entry.platform]}
-                    </span>
-                    {entry.viewCount !== null ? (
-                      <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums text-white/60">
-                        <span className="inline-flex items-center gap-1 text-white">
-                          <Eye aria-hidden="true" className="size-3.5 text-white/50" />
-                          {formatExactCount(entry.viewCount, language)}
-                        </span>
-                        {entry.likeCount !== null && (
-                          <span className="inline-flex items-center gap-1">
-                            <Heart aria-hidden="true" className="size-3.5" />
-                            {formatExactCount(entry.likeCount, language)}
-                          </span>
-                        )}
-                        {entry.commentCount !== null && (
-                          <span className="inline-flex items-center gap-1">
-                            <MessageCircle aria-hidden="true" className="size-3.5" />
-                            {formatExactCount(entry.commentCount, language)}
-                          </span>
-                        )}
-                      </div>
-                    ) : (
-                      <span className="text-white/45">{t.statsPending}</span>
-                    )}
-                  </div>
-                  {entry.metricsError && (
-                    <p className="text-xs leading-5 text-white/50">
-                      {metricsErrorMessage(entry.metricsError, t)}
-                    </p>
-                  )}
-                </div>
-              ))}
+            <div className="text-white/80"><EngagementRates engagement={engagement} /></div>
+            <div className="divide-y divide-white/[0.08] rounded-xl border border-white/[0.08] bg-white/[0.03] p-3.5 text-xs text-white/80">
+              <ClipPublicationStats publications={engagement.published} darkSurface />
             </div>
           </div>
         )}
@@ -1318,13 +1336,13 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
           {/* Full caption + hashtags + copy */}
           <div className="space-y-2.5 rounded-xl border border-border bg-muted/20 p-3.5">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium uppercase tracking-[.06em] text-muted-foreground">{t.publishCaptionLabelTikTok}</span>
+              <span className="text-xs font-medium text-foreground">{tiktokCopy ? t.captionTikTok : t.publishCaptionLabelTikTok}</span>
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
                 onClick={copyCaption}
-                className="min-h-10 gap-1.5 px-3 text-xs"
+                className="min-h-11 cursor-pointer gap-1.5 px-3 text-xs"
               >
                 {copied ? <Check aria-hidden="true" className="size-3.5 text-accent"/> : <Copy aria-hidden="true" className="size-3.5"/>}
                 {t.tiktokCopyCaption}
@@ -1344,18 +1362,18 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
             ) : (
               <p className="text-sm text-muted-foreground">{t.noCaptionYet}</p>
             )}
+            {clipCaptionControls}
           </div>
 
-          {/* Per-platform performance stats + refresh */}
-          {viewsSummary.hasPublished && (
+          {engagement.published.length > 0 && (
             <div className="space-y-3 rounded-xl border border-border bg-muted/20 p-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <span className="text-xs font-medium uppercase tracking-[.06em] text-muted-foreground">{t.viewStats}</span>
-                  {viewsSummary.totalViews !== null && (
+                  {engagement.totalViews !== null && (
                     <p className="mt-0.5 flex items-center gap-1.5 font-mono text-sm font-semibold tabular-nums text-foreground">
                       <Eye aria-hidden="true" className="size-4 text-muted-foreground"/>
-                      {formatExactCount(viewsSummary.totalViews, language)}
+                      {formatExactCount(engagement.totalViews, language)}
                       <span className="font-sans text-xs font-normal text-muted-foreground">{t.views}</span>
                     </p>
                   )}
@@ -1372,44 +1390,9 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
                   {refreshMetrics.isPending ? t.refreshingStats : t.refreshStats}
                 </Button>
               </div>
-              <div className="divide-y divide-border/70">
-                {viewsSummary.byPlatform.map((entry) => (
-                  <div key={entry.platform} className="space-y-1 py-2.5 first:pt-1 last:pb-0">
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span className="flex items-center gap-2 font-medium text-foreground">
-                        <PlatformMark platform={entry.platform} className="size-4 shrink-0"/>
-                        {t.socialPlatforms[entry.platform]}
-                      </span>
-                      {entry.viewCount !== null ? (
-                        <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums text-muted-foreground">
-                          <span className="inline-flex items-center gap-1 text-foreground">
-                            <Eye aria-hidden="true" className="size-3.5 text-muted-foreground"/>
-                            {formatExactCount(entry.viewCount, language)}
-                          </span>
-                          {entry.likeCount !== null && (
-                            <span className="inline-flex items-center gap-1">
-                              <Heart aria-hidden="true" className="size-3.5"/>
-                              {formatExactCount(entry.likeCount, language)}
-                            </span>
-                          )}
-                          {entry.commentCount !== null && (
-                            <span className="inline-flex items-center gap-1">
-                              <MessageCircle aria-hidden="true" className="size-3.5"/>
-                              {formatExactCount(entry.commentCount, language)}
-                            </span>
-                          )}
-                        </div>
-                      ) : (
-                        <span className="text-muted-foreground">{t.statsPending}</span>
-                      )}
-                    </div>
-                    {entry.metricsError && (
-                      <p className="text-xs leading-5 text-muted-foreground">
-                        {metricsErrorMessage(entry.metricsError, t)}
-                      </p>
-                    )}
-                  </div>
-                ))}
+              <EngagementRates engagement={engagement} />
+              <div className="divide-y divide-border/70 text-xs text-muted-foreground">
+                <ClipPublicationStats publications={engagement.published} />
               </div>
             </div>
           )}

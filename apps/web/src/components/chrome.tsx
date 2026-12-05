@@ -43,8 +43,8 @@ export function BrandMark({ className }: { className?: string }) {
   </svg>
 }
 
-export function Brand({ compact = false }: { compact?: boolean }) {
-  return <Link to="/" className="group inline-flex min-h-11 items-center gap-2 font-display md:min-h-10 text-lg font-semibold tracking-[-0.06em]" aria-label="DartClip home"><span className="grid size-8 place-items-center rounded-md bg-primary text-primary-foreground"><BrandMark className="size-5" /></span>{!compact && <span>DartClip</span>}</Link>
+export function Brand({ compact = false, compactOnNarrow = false }: { compact?: boolean; compactOnNarrow?: boolean }) {
+  return <Link to="/" className="group inline-flex min-h-11 items-center gap-2 font-display md:min-h-10 text-lg font-semibold tracking-[-0.06em]" aria-label="DartClip home"><span className="grid size-8 place-items-center rounded-md bg-primary text-primary-foreground"><BrandMark className="size-5" /></span>{!compact && <span className={compactOnNarrow ? "max-[359px]:hidden" : undefined}>DartClip</span>}</Link>
 }
 
 export function Preferences() {
@@ -89,7 +89,7 @@ export function Topbar({
     >
       <div className="flex min-h-13 items-center justify-between gap-2 px-3 sm:px-4">
         <div className="flex min-w-0 items-center gap-2.5">
-          <span className="md:hidden"><Brand/></span>
+          <span className="md:hidden"><Brand compactOnNarrow /></span>
           {showMobileWorkspaceSwitcher && (
             <div className="hidden min-w-0 sm:flex md:hidden">
               <WorkspaceSwitcher

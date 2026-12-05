@@ -7,7 +7,7 @@ use axum::{
 };
 use dartclip_core::{
     hook_thumbnail::poster_path,
-    models::{CaptionRequest, CLIP_TRANSCRIPT_MAX},
+    models::{CaptionRequest, ClipGoal, ShareSaveAction},
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use std::collections::HashSet;
@@ -468,16 +468,35 @@ async fn caption(
     body: Result<Json<Value>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
     let Json(raw) = body.map_err(ApiError::bad)?;
-    if !raw["language"].is_null() && !matches!(raw["language"].as_str(), Some("auto" | "id" | "en"))
-    {
-        return Err(ApiError::bad("Unknown caption language"));
-    }
-    let (job, request) = state.db().query_row("SELECT c.job_id,c.title,c.transcript,c.caption,j.caption_language,j.description,j.custom_hashtags_json FROM clips c JOIN jobs j ON c.job_id=j.id WHERE c.id=?", [&id], |r| {
-        let tags: String = r.get(6)?;
-        let lang: String = r.get(4)?;
-        let transcript: Option<String> = r.get(2)?;
-        Ok((r.get::<_,String>(0)?, CaptionRequest::from_value(&json!({"title":r.get::<_,String>(1)?, "transcript":transcript.map(|s| s.chars().take(CLIP_TRANSCRIPT_MAX).collect::<String>()),"currentCaption":r.get::<_,Option<String>>(3)?, "language":raw["language"].as_str().unwrap_or(&lang),"description":r.get::<_,Option<String>>(5)?,"customHashtags":serde_json::from_str::<Value>(&tags).unwrap_or_default()}))))
-    })?;
+    validate_caption_input(&raw)?;
+    let (job, request) = {
+        let db = state.db();
+        let (job, clip_workspace, input) = db.query_row(
+            "SELECT c.job_id,c.workspace_id,c.title,c.transcript,c.caption,j.caption_language,j.description,j.custom_hashtags_json FROM clips c JOIN jobs j ON c.job_id=j.id WHERE c.id=?1",
+            [&id],
+            |row| {
+                let lang: String = row.get(5)?;
+                let tags: String = row.get(7)?;
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, json!({
+                    "title": row.get::<_, String>(2)?,
+                    "transcript": row.get::<_, Option<String>>(3)?,
+                    "currentCaption": row.get::<_, Option<String>>(4)?,
+                    "language": raw["language"].as_str().unwrap_or(&lang),
+                    "description": row.get::<_, Option<String>>(6)?,
+                    "customHashtags": serde_json::from_str::<Value>(&tags).unwrap_or_default(),
+                    "clipGoal": raw["clipGoal"],
+                    "shareSaveAction": raw["shareSaveAction"],
+                })))
+            },
+        )?;
+        let workspace_id = match raw.get("workspaceId") {
+            Some(value) => workspaces::resolve_id(&db, value)?,
+            None => clip_workspace.as_deref(),
+        };
+        let mut request = CaptionRequest::from_value(&input);
+        request.caption_options.workspace_context = workspaces::caption_context(&db, workspace_id)?;
+        (job, request)
+    };
     let result = settings::caption(&state, &request).await?;
     let db = state.db();
     let tags = serde_json::to_string(&result.hashtags).map_err(anyhow::Error::from)?;
@@ -494,6 +513,39 @@ async fn caption(
     Ok(Json(
         json!({"caption":result.caption,"hashtags":result.hashtags,"platformCaptions":result.platform_captions}),
     ))
+}
+
+fn validate_caption_input(raw: &Value) -> ApiResult<()> {
+    if !raw.is_object() {
+        return Err(ApiError::bad("Expected an object"));
+    }
+    if !raw["language"].is_null() && !matches!(raw["language"].as_str(), Some("auto" | "id" | "en"))
+    {
+        return Err(ApiError::bad("Unknown caption language"));
+    }
+    if raw
+        .get("clipGoal")
+        .is_some_and(|value| ClipGoal::from_value(value).is_none())
+    {
+        return Err(ApiError::bad("Unknown clip goal"));
+    }
+    if raw
+        .get("shareSaveAction")
+        .is_some_and(|value| ShareSaveAction::from_value(value).is_none())
+    {
+        return Err(ApiError::bad("Unknown share or save action"));
+    }
+    if raw.get("workspaceId").is_some_and(|value| {
+        !value.as_str().is_some_and(|id| {
+            id.len() == 36
+                && uuid::Uuid::parse_str(id).is_ok_and(|uuid| {
+                    uuid.get_version_num() == 4 && uuid.get_variant() == uuid::Variant::RFC4122
+                })
+        })
+    }) {
+        return Err(ApiError::bad("Invalid workspaceId"));
+    }
+    Ok(())
 }
 
 fn byte_range(raw: &str, size: u64) -> Option<Result<(u64, u64), ()>> {

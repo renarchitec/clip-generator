@@ -3,8 +3,10 @@ import {
   CLIP_IMPORT_CHUNK_BYTES, CLIP_IMPORT_MAX_BYTES,
   type BulkDeleteClipsResponse, type BulkMoveClipsWorkspaceResponse,
   type ClipImportChunkResponse, type ClipImportInitResponse, type ClipImportResponse, type ClipRemoteLink,
+  type ClipPublicationSummary, type PublicationResponse,
   type ImageGenSettings, type ImageGenSettingsPatch,
-  type WorkspaceColor, type WorkspaceIcon, type WorkspacePreset, type WorkspaceResponse,
+  type PlatformCaptions,
+  type WorkspaceCaptionContext, type WorkspaceColor, type WorkspaceIcon, type WorkspacePreset, type WorkspaceResponse,
 } from "@clipper/shared"
 export { CLIP_BULK_MAX, type BulkDeleteClipsResponse, type BulkMoveClipsWorkspaceResponse }
 import { apiUrl, cachedPublishApiBase, isDesktopBuild, normalizePublishApiBase, publishApiUrl, publishAuthHeaders, publishSetupMessage } from "@/lib/desktop"
@@ -82,12 +84,7 @@ export const isUploadingPublication = (status: PublicationStatus) => UPLOADING_P
 export const isScheduledPublication = (status: PublicationStatus) => status === "scheduled"
 export const isActivePublication = (status: PublicationStatus) => ACTIVE_PUBLICATION_STATUSES.includes(status)
 
-export type PlatformCaptionVariant = {
-  title?: string
-  caption: string
-  hashtags: string[]
-}
-export type PlatformCaptions = Partial<Record<"youtube" | "tiktok" | "instagram", PlatformCaptionVariant>>
+export type { PlatformCaptions, PlatformCaptionVariant } from "@clipper/shared"
 
 export type TikTokCreatorInfo = { nickname: string; username: string; avatarUrl: string | null; privacyLevelOptions: string[]; commentDisabled: boolean; duetDisabled: boolean; stitchDisabled: boolean; maxVideoPostDurationSec: number }
 export type TiktokPublishOptions = {
@@ -98,45 +95,8 @@ export type TiktokPublishOptions = {
   brandContent: boolean
   brandOrganic: boolean
 }
-export interface ClipPublicationSummary {
-  platform: "youtube" | "instagram" | "tiktok"
-  status: PublicationStatus
-  externalUrl: string | null
-  mode?: PublishMode
-  scheduledAt?: string | null
-  viewCount?: number | null
-  likeCount?: number | null
-  commentCount?: number | null
-  metricsUpdatedAt?: string | null
-  metricsError?: string | null
-}
-export interface Publication {
-  id: string
-  clipId: string
-  platform: "youtube" | "instagram" | "tiktok"
-  accountId: string | null
-  accountName: string
-  title: string
-  caption: string
-  privacy: string
-  mode: PublishMode
-  status: PublicationStatus
-  progress: number
-  externalId: string | null
-  externalUrl: string | null
-  error: string | null
-  createdAt: string
-  updatedAt: string
-  publishedAt: string | null
-  scheduledAt?: string | null
-  viewCount: number | null
-  likeCount: number | null
-  commentCount: number | null
-  metricsUpdatedAt: string | null
-  metricsError: string | null
-  coverTimestampMs?: number | null
-  coverError?: string | null
-}
+export type { ClipPublicationSummary }
+export type Publication = PublicationResponse
 export interface ClipCoverUploadResponse {
   coverId: string
 }
@@ -525,7 +485,7 @@ export interface CreateWorkspacePayload {
   name: string
   color?: WorkspaceColor | null
   icon?: WorkspaceIcon | null
-  preset?: WorkspacePreset | null
+  preset?: WorkspacePreset | WorkspaceCaptionContext | null
 }
 
 export type UpdateWorkspacePayload = Partial<CreateWorkspacePayload>

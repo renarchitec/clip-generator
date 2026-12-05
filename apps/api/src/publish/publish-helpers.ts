@@ -462,11 +462,15 @@ type PublicationBadgeRow = {
   viewCount?: number | null;
   likeCount?: number | null;
   commentCount?: number | null;
+  shareCount?: number | null;
+  saveCount?: number | null;
+  reachCount?: number | null;
   metricsUpdatedAt?: Date | null;
   metricsError?: string | null;
 };
 
 type PublicationBadge<T extends PublicationBadgeRow> = {
+  id?: string;
   platform: T['platform'];
   status: T['status'];
   externalUrl: string | null;
@@ -475,6 +479,9 @@ type PublicationBadge<T extends PublicationBadgeRow> = {
   viewCount: number | null;
   likeCount: number | null;
   commentCount: number | null;
+  shareCount: number | null;
+  saveCount: number | null;
+  reachCount: number | null;
   metricsUpdatedAt: string | null;
   metricsError: string | null;
 };
@@ -490,6 +497,7 @@ export function latestPerAccount<T extends PublicationBadgeRow>(publications: T[
     if (seen.has(key)) continue;
     seen.add(key);
     result.push({
+      ...(publication.id ? { id: publication.id } : {}),
       platform: publication.platform,
       status: publication.status,
       externalUrl: publication.externalUrl,
@@ -498,6 +506,9 @@ export function latestPerAccount<T extends PublicationBadgeRow>(publications: T[
       viewCount: publication.viewCount ?? null,
       likeCount: publication.likeCount ?? null,
       commentCount: publication.commentCount ?? null,
+      shareCount: publication.shareCount ?? null,
+      saveCount: publication.saveCount ?? null,
+      reachCount: publication.reachCount ?? null,
       metricsUpdatedAt: publication.metricsUpdatedAt?.toISOString() ?? null,
       metricsError: publication.metricsError ?? null,
     });

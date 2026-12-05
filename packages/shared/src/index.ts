@@ -53,6 +53,47 @@ export const CAPTION_LANGUAGES = ['auto', 'id', 'en'] as const;
 export type CaptionLanguage = (typeof CAPTION_LANGUAGES)[number];
 export const DEFAULT_CAPTION_LANGUAGE: CaptionLanguage = 'auto';
 
+export const CLIP_GOALS = ['reach', 'debate_comment', 'share_save', 'follow_series'] as const;
+export type ClipGoal = (typeof CLIP_GOALS)[number];
+export const SHARE_SAVE_ACTIONS = ['share', 'save'] as const;
+export type ShareSaveAction = (typeof SHARE_SAVE_ACTIONS)[number];
+export const PINNED_COMMENT_MAX = 160;
+export const CTA_LINE_MAX = 160;
+export const GENERATED_YOUTUBE_TITLE_MAX = 65;
+
+export const WORKSPACE_CAPTION_TEXT_LIMITS = {
+  niche: 100,
+  channelHandle: 100,
+  brandVoice: 300,
+  captionCreditTemplate: 200,
+} as const;
+
+export interface WorkspaceCaptionContext {
+  niche?: string;
+  channelHandle?: string;
+  brandVoice?: string;
+  defaultClipGoal?: ClipGoal;
+  captionCreditTemplate?: string;
+}
+
+export function isClipGoal(value: unknown): value is ClipGoal {
+  return CLIP_GOALS.some((goal) => goal === value);
+}
+
+export function normalizeWorkspaceCaptionContext(raw: unknown): WorkspaceCaptionContext {
+  if (!raw || typeof raw !== 'object') return {};
+  const fields = raw as Record<string, unknown>;
+  const context: WorkspaceCaptionContext = {};
+  for (const key of Object.keys(WORKSPACE_CAPTION_TEXT_LIMITS) as (keyof typeof WORKSPACE_CAPTION_TEXT_LIMITS)[]) {
+    const value = fields[key];
+    if (typeof value !== 'string') continue;
+    const clean = value.replace(/[\p{White_Space}\u0000-\u001f\u007f-\u009f\uFEFF]+/gu, ' ').trim();
+    if (clean) context[key] = [...clean].slice(0, WORKSPACE_CAPTION_TEXT_LIMITS[key]).join('').trimEnd();
+  }
+  if (isClipGoal(fields.defaultClipGoal)) context.defaultClipGoal = fields.defaultClipGoal;
+  return context;
+}
+
 export const TRANSCRIPT_SOURCES = ['youtube', 'auto', 'live_chat_stt'] as const;
 export type TranscriptSource = (typeof TRANSCRIPT_SOURCES)[number];
 export const DEFAULT_TRANSCRIPT_SOURCE: TranscriptSource = 'youtube';
@@ -911,6 +952,9 @@ export interface JobData {
   /** bahasa caption sosial; default 'auto' (worker memakai 'auto' bila absent) */
   captionLanguage: CaptionLanguage;
   transcriptSource?: TranscriptSource;
+  clipGoal?: ClipGoal;
+  shareSaveAction?: ShareSaveAction;
+  workspaceContext?: WorkspaceCaptionContext;
   /** hashtag kustom per job; bila diisi, worker tidak membuat hashtag otomatis */
   customHashtags?: string[];
   captionStyle?: CaptionStyle | null;
@@ -977,6 +1021,9 @@ export interface CaptionJobData {
   currentCaption: string | null;
   description: string | null;
   language: CaptionLanguage;
+  clipGoal?: ClipGoal;
+  shareSaveAction?: ShareSaveAction;
+  workspaceContext?: WorkspaceCaptionContext;
   /** hashtag kustom job; bila diisi, worker tidak membuat hashtag otomatis */
   customHashtags?: string[];
 }
@@ -1001,6 +1048,9 @@ export interface BriefJobResult {
 /** Body POST /api/clips/:id/caption. */
 export interface RegenerateCaptionRequest {
   language: CaptionLanguage;
+  clipGoal?: ClipGoal;
+  shareSaveAction?: ShareSaveAction;
+  workspaceId?: string;
 }
 
 export interface JobResult {
@@ -1089,6 +1139,10 @@ export interface PlatformCaptionVariant {
   title?: string;
   caption: string;
   hashtags: string[];
+  ctaLine?: string;
+  pinnedComment?: string;
+  ctaGoal?: ClipGoal;
+  tags?: string[];
 }
 
 export type PlatformCaptions = Partial<Record<SocialPlatform, PlatformCaptionVariant>>;
@@ -1279,6 +1333,9 @@ export interface PublicationResponse {
   viewCount: number | null;
   likeCount: number | null;
   commentCount: number | null;
+  shareCount: number | null;
+  saveCount: number | null;
+  reachCount: number | null;
   metricsUpdatedAt: string | null;
   metricsError: string | null;
   coverTimestampMs?: number | null;
@@ -1287,6 +1344,7 @@ export interface PublicationResponse {
 
 /** Ringkasan publikasi untuk badge kartu klip (terbaru per akun). */
 export interface ClipPublicationSummary {
+  id?: string;
   platform: SocialPlatform;
   status: PublicationStatus;
   externalUrl: string | null;
@@ -1295,8 +1353,66 @@ export interface ClipPublicationSummary {
   viewCount?: number | null;
   likeCount?: number | null;
   commentCount?: number | null;
+  shareCount?: number | null;
+  saveCount?: number | null;
+  reachCount?: number | null;
   metricsUpdatedAt?: string | null;
   metricsError?: string | null;
+}
+
+export const CLIP_SORT_OPTIONS = ["newest", "views", "comment-rate", "share-save-rate"] as const;
+export type ClipSort = (typeof CLIP_SORT_OPTIONS)[number];
+
+export function parseClipSort(value: unknown): ClipSort {
+  return CLIP_SORT_OPTIONS.find((option) => option === value) ?? "newest";
+}
+
+type PublicationCounts = Pick<ClipPublicationSummary, "viewCount" | "likeCount" | "commentCount" | "shareCount" | "saveCount">;
+type CountKey = keyof PublicationCounts;
+
+export function isObservedCount(value: number | null | undefined): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+export function summarizeClipEngagement(publications?: readonly ClipPublicationSummary[]) {
+  const published = publications?.filter(({ status }) => status === "published") ?? [];
+  const totalViews = published.reduce<number | null>((total, { viewCount }) =>
+    isObservedCount(viewCount) ? (total ?? 0) + viewCount : total, null);
+
+  const rate = (fields: readonly CountKey[]) => {
+    let views = 0;
+    let interactions = 0;
+    for (const publication of published) {
+      const { viewCount } = publication;
+      if (!isObservedCount(viewCount) || viewCount === 0) continue;
+      const counts = fields.map((field) => publication[field]).filter(isObservedCount);
+      if (counts.length !== fields.length) continue;
+      views += viewCount;
+      interactions += counts.reduce((sum, count) => sum + count, 0);
+    }
+    return views === 0 ? null : (1000 * interactions) / views;
+  };
+
+  return {
+    published,
+    totalViews,
+    commentRate: rate(["commentCount"]),
+    shareSaveRate: rate(["shareCount", "saveCount"]),
+    engagementRate: rate(["likeCount", "commentCount", "shareCount", "saveCount"]),
+  };
+}
+
+export function rankClips<T>(
+  newestFirst: readonly T[],
+  sort: ClipSort,
+  publicationsFor: (clip: T) => readonly ClipPublicationSummary[] | undefined,
+): readonly T[] {
+  if (sort === "newest") return newestFirst;
+  const key = sort === "views" ? "totalViews" : sort === "comment-rate" ? "commentRate" : "shareSaveRate";
+  return newestFirst
+    .map((clip) => ({ clip, value: summarizeClipEngagement(publicationsFor(clip))[key] }))
+    .sort((a, b) => a.value === b.value ? 0 : a.value === null ? 1 : b.value === null ? -1 : b.value - a.value)
+    .map(({ clip }) => clip);
 }
 
 export interface RefreshMetricsResponse {
@@ -1583,7 +1699,7 @@ export type WorkspaceColor = (typeof WORKSPACE_COLORS)[number];
 export const WORKSPACE_ICONS = ['folder', 'gamepad', 'mic', 'graduation', 'trophy', 'laugh', 'film', 'music', 'code', 'tv'] as const;
 export type WorkspaceIcon = (typeof WORKSPACE_ICONS)[number];
 
-export type WorkspacePreset = WorkspaceTemplateSettings;
+export type WorkspacePreset = WorkspaceTemplateSettings & WorkspaceCaptionContext;
 
 export interface WorkspaceResponse {
   id: string;
@@ -1591,6 +1707,7 @@ export interface WorkspaceResponse {
   color: WorkspaceColor | null;
   icon: WorkspaceIcon | null;
   preset: WorkspacePreset | null;
+  captionContext?: WorkspaceCaptionContext;
   jobsCount: number;
   createdAt: string;
   updatedAt: string;

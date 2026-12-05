@@ -45,6 +45,7 @@ export class ClipsController {
     @Query('search') search: string | undefined,
     @CurrentUser() user: { id: string },
     @Query('workspaceId') workspaceId?: string,
+    @Query('sort') sort?: string,
   ) {
     const parsedPage = Number.parseInt(page ?? '', 10);
     const parsedLimit = Number.parseInt(limit ?? '', 10);
@@ -53,6 +54,7 @@ export class ClipsController {
       limit: Number.isFinite(parsedLimit) ? parsedLimit : 24,
       search,
       workspaceId,
+      sort,
     });
   }
 
@@ -233,7 +235,7 @@ export class ClipsController {
     @Body() dto: RegenerateCaptionDto,
     @CurrentUser() user: { id: string },
   ) {
-    return this.captions.regenerate(id, dto.language, user.id);
+    return this.captions.regenerate(id, dto, user.id);
   }
 
   @Delete(':id')
