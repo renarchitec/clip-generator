@@ -84,10 +84,22 @@ pub(crate) fn format_range_key(start_sec: f64, end_sec: f64) -> String {
 }
 
 pub fn source_fingerprint(url: &str, start_sec: f64, end_sec: f64) -> String {
+    scoped_fingerprint(url, start_sec, end_sec, None)
+}
+
+fn scoped_fingerprint(
+    url: &str,
+    start_sec: f64,
+    end_sec: f64,
+    secondary_clip_id: Option<&str>,
+) -> String {
     let digest = Sha256::new()
+        .chain_update(b"exact-cut\0")
         .chain_update(url.as_bytes())
         .chain_update([0u8])
         .chain_update(format_range_key(start_sec, end_sec).as_bytes())
+        .chain_update([0u8])
+        .chain_update(secondary_clip_id.unwrap_or_default().as_bytes())
         .finalize();
     let hex = format!("{digest:x}");
     hex[..32].to_string()
@@ -188,10 +200,11 @@ impl Store {
         url: &str,
         start_sec: f64,
         end_sec: f64,
+        secondary_clip_id: Option<&str>,
     ) -> ResolvedSource {
         self.prune_cache(&state.0.config.clips_dir);
         let range_key = format_range_key(start_sec, end_sec);
-        let fingerprint = source_fingerprint(url, start_sec, end_sec);
+        let fingerprint = scoped_fingerprint(url, start_sec, end_sec, secondary_clip_id);
         let state_key = prep_state_key(clip_id, &fingerprint);
         if let Some(rel) = self.read_cached_file(&state.0.config.clips_dir, &fingerprint) {
             self.states.insert(
@@ -248,9 +261,10 @@ impl Store {
         url: &str,
         start_sec: f64,
         end_sec: f64,
+        secondary_clip_id: Option<&str>,
     ) -> Value {
         let range_key = format_range_key(start_sec, end_sec);
-        let fingerprint = source_fingerprint(url, start_sec, end_sec);
+        let fingerprint = scoped_fingerprint(url, start_sec, end_sec, secondary_clip_id);
         let state_key = prep_state_key(clip_id, &fingerprint);
         if let Some(rel) = self.read_cached_file(&state.0.config.clips_dir, &fingerprint) {
             self.finish_flight_record(&fingerprint, None);
@@ -867,7 +881,7 @@ mod tests {
     fn fingerprint_matches_cloud_contract() {
         assert_eq!(
             source_fingerprint("https://youtube.test/v", 1.0, 9.0),
-            "9e0936cd7e300f1b8deac12ea888ddb5"
+            "e0fb479fbe85d727c043d4ac5aadf7be"
         );
     }
 

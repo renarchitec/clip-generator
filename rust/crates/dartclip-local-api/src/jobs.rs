@@ -253,7 +253,12 @@ fn optional_sec(v: &Value, key: &str) -> ApiResult<Option<f64>> {
         .ok_or_else(|| ApiError::bad("Invalid split screen clip range"))
 }
 
-fn resolve_secondary(db: &Connection, src: &Value, id: &str) -> ApiResult<Value> {
+fn resolve_secondary(
+    db: &Connection,
+    src: &Value,
+    id: &str,
+    original_split: Option<&Value>,
+) -> ApiResult<Value> {
     let (start, end) = (optional_sec(src, "startSec")?, optional_sec(src, "endSec")?);
     if start.zip(end).is_some_and(|(s, e)| e <= s) {
         return Err(ApiError::bad("Invalid split screen clip range"));
@@ -286,7 +291,33 @@ fn resolve_secondary(db: &Connection, src: &Value, id: &str) -> ApiResult<Value>
             }
         }
         Some("upload") => {
-            let asset = find_media(db, &required_id(src, "mediaId")?)?;
+            let media_id = required_id(src, "mediaId")?;
+            if let Some(original) = original_split
+                .and_then(|split| split["clips"].as_array())
+                .and_then(|clips| {
+                    clips.iter().find(|clip| {
+                        clip["kind"] == "upload"
+                            && clip["mediaId"] == media_id
+                            && clip["filePath"].is_string()
+                    })
+                })
+            {
+                out["kind"] = json!("upload");
+                for key in ["mediaId", "filePath", "mediaType", "durationSec"] {
+                    if let Some(value) = original.get(key) {
+                        out[key] = value.clone();
+                    }
+                }
+                out["label"] = json!(label
+                    .or_else(|| original["label"].as_str())
+                    .unwrap_or(&media_id));
+                out["description"] = json!(description);
+                if out["mediaType"] != "image" {
+                    timing(&mut out);
+                }
+                return Ok(out);
+            }
+            let asset = find_media(db, &media_id)?;
             out["kind"] = json!("upload");
             out["mediaId"] = json!(asset.id);
             out["filePath"] = json!(asset.file_path);
@@ -320,6 +351,7 @@ pub(crate) struct SplitOpts<'a> {
     pub two_speakers: bool,
     pub facecam: bool,
     pub allow_partial_three_panel: bool,
+    pub original_split: Option<&'a Value>,
 }
 
 /// Validates and resolves a client split-screen config into a server-built one (or `null`).
@@ -352,6 +384,16 @@ pub(crate) fn resolve_split(db: &Connection, config: &Value, opts: &SplitOpts) -
         "primaryFit":config["primaryFit"],"secondaryFit":config["secondaryFit"],
         "matchMode":config["matchMode"],"secondaryVolume":volume.unwrap().clamp(0.,1.),
     });
+    if !three && !config["syncOffsetSec"].is_null() {
+        let offset = config["syncOffsetSec"]
+            .as_f64()
+            .filter(|v| v.is_finite() && (-300. ..=300.).contains(v))
+            .ok_or_else(|| ApiError::bad("Invalid split screen sync offset"))?;
+        let rounded = (offset * 1000. + 0.5).floor() / 1000.;
+        if rounded != 0. {
+            out["syncOffsetSec"] = json!(rounded);
+        }
+    }
     if let Some(layout) = config["layout"].as_str() {
         out["layout"] = json!(layout);
     }
@@ -418,7 +460,7 @@ pub(crate) fn resolve_split(db: &Connection, config: &Value, opts: &SplitOpts) -
     let resolved = clips
         .iter()
         .zip(&ids)
-        .map(|(clip, id)| resolve_secondary(db, clip, id))
+        .map(|(clip, id)| resolve_secondary(db, clip, id, opts.original_split))
         .collect::<ApiResult<Vec<_>>>()?;
     if three {
         let image_upload = |c: &Value| c["kind"] == "upload" && c["mediaType"] == "image";
@@ -528,6 +570,7 @@ pub(crate) fn resolve_sources(
             two_speakers: raw["twoSpeakers"].as_bool().unwrap_or(false),
             facecam: raw["facecam"].as_bool().unwrap_or(false),
             allow_partial_three_panel,
+            original_split: None,
         },
     )?;
     raw["url"] = json!(url);

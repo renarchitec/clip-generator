@@ -63,6 +63,7 @@ test('fingerprint cache reuses prepared section without re-queueing', async (t) 
     await rm(clipsDir, { recursive: true, force: true });
   });
   const fingerprint = sourceFingerprint('https://youtube.test/v', 1, 9);
+  assert.notEqual(fingerprint, sourceFingerprint('https://youtube.test/v', 1, 9, 'secondary'));
   const rel = `.editor-source/cache/${fingerprint}/source.mp4`;
   await mkdir(join(clipsDir, '.editor-source', 'cache', fingerprint), { recursive: true });
   await writeFile(join(clipsDir, rel), 'mp4-bytes');

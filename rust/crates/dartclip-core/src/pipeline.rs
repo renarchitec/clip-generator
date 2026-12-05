@@ -775,6 +775,7 @@ impl Pipeline {
                 layout.secondary_h,
                 split.config.secondary_fit,
                 duration,
+                split.config.sync_offset(),
                 vol > 0.001,
                 &path,
                 &self.config.tools,
@@ -784,32 +785,22 @@ impl Pipeline {
             )
             .await?;
             if let Some(dest) = hook_cover {
-                if let Some(first) = segments
-                    .first()
-                    .and_then(|s| split.clips.get(&s.clip_id).map(|clip| (s, clip)))
+                if split_screen::extract_split_cover_frame(
+                    &self.config.tools.ffmpeg,
+                    (&video, moment.start),
+                    (&path, 0., false),
+                    None,
+                    &split.config,
+                    None,
+                    dest,
+                    cancel,
+                )
+                .await
+                .is_err()
                 {
-                    let (segment, clip) = first;
-                    if split_screen::extract_split_cover_frame(
-                        &self.config.tools.ffmpeg,
-                        (&video, moment.start),
-                        (
-                            &clip.path,
-                            segment.source_start_sec.unwrap_or(0.),
-                            clip.is_image,
-                        ),
-                        None,
-                        &split.config,
-                        None,
-                        dest,
-                        cancel,
-                    )
-                    .await
-                    .is_err()
-                    {
-                        let _ = fs::remove_file(dest);
-                    }
-                    check_cancel(cancel)?;
+                    let _ = fs::remove_file(dest);
                 }
+                check_cancel(cancel)?;
             }
             broll = Some((path, vol));
         }
@@ -894,7 +885,7 @@ impl Pipeline {
                         split.config.primary_fit,
                         "[primary]",
                     ),
-                    "[1:v:0]setpts=PTS-STARTPTS[secondary]".into(),
+                    "[1:v:0]setpts=PTS-STARTPTS,fps=30[secondary]".into(),
                     split_screen::stack_panels(layout),
                 ];
                 let (graph, base) = add_subtitles(graph, "[stacked]", subtitle);
@@ -953,35 +944,34 @@ impl Pipeline {
             check_cancel(cancel)?;
         }
         let (graph, base, simple) = reframe_graph(subtitle.as_deref(), reframe);
-        let has_audio =
-            if options.normalize_audio || broll.as_ref().is_some_and(|(_, vol)| *vol > 0.001) {
-                !tools::run(
-                    Command::new(&self.config.tools.ffprobe)
-                        .args([
-                            "-v",
-                            "error",
-                            "-select_streams",
-                            "a:0",
-                            "-show_entries",
-                            "stream=index",
-                            "-of",
-                            "csv=p=0",
-                        ])
-                        .arg(&video),
-                    Duration::from_secs(20),
-                    cancel,
-                )
-                .await?
-                .stdout
-                .is_empty()
-            } else {
-                false
-            };
+        let has_audio = if options.normalize_audio || broll.is_some() {
+            !tools::run(
+                Command::new(&self.config.tools.ffprobe)
+                    .args([
+                        "-v",
+                        "error",
+                        "-select_streams",
+                        "a:0",
+                        "-show_entries",
+                        "stream=index",
+                        "-of",
+                        "csv=p=0",
+                    ])
+                    .arg(&video),
+                Duration::from_secs(20),
+                cancel,
+            )
+            .await?
+            .stdout
+            .is_empty()
+        } else {
+            false
+        };
         let loudnorm = options.normalize_audio && has_audio;
         let mix_vol = broll
             .as_ref()
             .map(|(_, vol)| *vol)
-            .filter(|vol| has_audio && *vol > 0.001);
+            .filter(|vol| *vol > 0.001);
         let mut layers = Vec::new();
         let mut wm_args = Vec::new();
         for (wm, path) in options.watermarks.iter().take(WATERMARK_MAX_PER_JOB) {
@@ -1107,7 +1097,13 @@ impl Pipeline {
                 } else {
                     ""
                 };
-                chain.push(format!("[0:a:0]aformat=sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS,volume=1.0[a0];[1:a:0]aformat=sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS,volume={vol:.6}[a1];[a0][a1]amix=inputs=2:duration=first:dropout_transition=0:normalize=0{norm}[mixed]"));
+                if has_audio {
+                    chain.push(format!("[0:a:0]aformat=sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS[a0];[1:a:0]aformat=sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS,volume={vol:.6}[a1];[a0][a1]amix=inputs=2:duration=first:dropout_transition=0:normalize=0{norm}[mixed]"));
+                } else {
+                    chain.push(format!(
+                        "[1:a:0]asetpts=PTS-STARTPTS,volume={vol:.6}[mixed]"
+                    ));
+                }
             }
             if let Some(vf) = simple
                 .as_ref()
@@ -1132,8 +1128,18 @@ impl Pipeline {
                 "-b:a",
                 if loudnorm { "160k" } else { "128k" },
             ]);
-            if loudnorm && mix_vol.is_none() {
-                cmd.args(["-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-ar", "44100"]);
+            if mix_vol.is_none() {
+                let reset_pts = broll.is_some() && has_audio;
+                if loudnorm {
+                    let norm = if reset_pts {
+                        "asetpts=PTS-STARTPTS,loudnorm=I=-14:TP=-1.5:LRA=11"
+                    } else {
+                        "loudnorm=I=-14:TP=-1.5:LRA=11"
+                    };
+                    cmd.args(["-af", norm, "-ar", "44100"]);
+                } else if reset_pts {
+                    cmd.args(["-af", "asetpts=PTS-STARTPTS"]);
+                }
             }
             // Also bound the output: some image demuxers loop forever on a corrupt
             // watermark even with an input-side duration.
@@ -1506,6 +1512,12 @@ impl Pipeline {
                 &split.catalog,
             ));
         }
+        let offset = split.config.sync_offset();
+        if offset.abs() > 1e-4 && split.catalog.len() == 1 && !split.catalog[0].is_image {
+            return Ok(llm::build_sequential_timeline(
+                end - start, &split.catalog, offset,
+            ));
+        }
         if let Some(llm) = self
             .llm
             .as_ref()
@@ -1516,7 +1528,9 @@ impl Pipeline {
                 return Ok(timeline);
             }
         }
-        Ok(llm::build_sequential_timeline(end - start, &split.catalog))
+        Ok(llm::build_sequential_timeline(
+            end - start, &split.catalog, offset,
+        ))
     }
 
     pub(crate) async fn download_broll(
@@ -1550,6 +1564,7 @@ impl Pipeline {
                         dir,
                         prefix,
                         (start, end),
+                        true,
                         Duration::from_secs(600),
                         None,
                         cancel,
@@ -1701,6 +1716,7 @@ impl Pipeline {
                 dir.path(),
                 "editor-src",
                 (start, end),
+                true,
                 Duration::from_secs(240),
                 Some(Duration::from_secs(150)),
                 cancel,
@@ -1784,6 +1800,7 @@ impl Pipeline {
                     dir.path(),
                     "capture-src",
                     (off, request.at_sec + 3.),
+                    false,
                     Duration::from_secs(120),
                     None,
                     cancel,
@@ -2465,13 +2482,13 @@ impl Pipeline {
         dir: &Path,
         prefix: &str,
         window: (f64, f64),
+        exact_cut: bool,
         timeout: Duration,
         attempt_timeout: Option<Duration>,
         cancel: &CancellationToken,
     ) -> Result<PathBuf> {
-        // Stream-copy sections first: --force-keyframes-at-cuts re-encodes the entire clip on CPU
-        // before render_clip encodes it again. Fall back to forced keyframes only if A/V starts desynced.
-        let mut force_keyframes = false;
+        // Single-video sections can stream-copy unless their A/V start times diverge.
+        let mut force_keyframes = exact_cut;
         let mut retried_403 = false;
         let mut retried_stall = false;
         let attempt_timeout = attempt_timeout.unwrap_or(timeout);
@@ -2513,7 +2530,7 @@ impl Pipeline {
                 }
             }
         }
-        self.native_section(url, dir, prefix, window, attempt_timeout, cancel)
+        self.native_section(url, dir, prefix, window, exact_cut, attempt_timeout, cancel)
             .await
     }
     async fn native_section(
@@ -2522,6 +2539,7 @@ impl Pipeline {
         dir: &Path,
         prefix: &str,
         window: (f64, f64),
+        exact_cut: bool,
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<PathBuf> {
@@ -2531,11 +2549,20 @@ impl Pipeline {
             with_section_artifacts(err, &artifacts)
         };
         match self
-            .download_source_inner(url, dir, prefix, Some(window), false, true, timeout, cancel)
+            .download_source_inner(
+                url,
+                dir,
+                prefix,
+                Some(window),
+                exact_cut,
+                true,
+                timeout,
+                cancel,
+            )
             .await
         {
             Ok(path) => Ok(path),
-            Err(err) if err.to_string().contains("section A/V tidak sinkron") => {
+            Err(err) if !exact_cut && err.to_string().contains("section A/V tidak sinkron") => {
                 remove_prefix_files(dir, prefix);
                 self.download_source_inner(
                     url,
@@ -2739,6 +2766,10 @@ impl Pipeline {
                 dir.path(),
                 "frame-source",
                 (offset, request.at_sec + 3.),
+                request
+                    .split_screen
+                    .as_ref()
+                    .is_some_and(SplitScreenConfig::is_active),
                 Duration::from_secs(100),
                 None,
                 cancel,
@@ -2785,24 +2816,21 @@ impl Pipeline {
                 .prepare_split(frame_split.as_ref(), dir.path(), false, true, cancel)
                 .await?
             {
-                let (top_panel, bottom_panel) = if split.config.three_panel() {
-                    let [top, bottom] = self.resolve_three_panel_images(&split, None)?;
-                    (top, Some(bottom))
-                } else {
-                    let first = split
-                        .clips
-                        .get(&split.catalog[0].id)
-                        .context("missing B-roll source")?;
-                    (first.path.clone(), None)
-                };
-                let first_is_image = if split.config.three_panel() {
-                    true
-                } else {
-                    split
-                        .clips
-                        .get(&split.catalog[0].id)
-                        .is_some_and(|c| c.is_image)
-                };
+                let (top_panel, bottom_panel, secondary_seek, first_is_image) =
+                    if split.config.three_panel() {
+                        let [top, bottom] = self.resolve_three_panel_images(&split, None)?;
+                        (top, Some(bottom), 0., true)
+                    } else {
+                        let first = split
+                            .clips
+                            .get(&split.catalog[0].id)
+                            .context("missing B-roll source")?;
+                        let secondary_seek = split_screen::secondary_seek(
+                            -split.config.sync_offset(),
+                            first,
+                        );
+                        (first.path.clone(), None, secondary_seek, first.is_image)
+                    };
                 let layout = split_screen::split_panel_dims_for(&split.config);
                 let subtitle = if request.captions {
                     let style = subtitles::with_split_seam(
@@ -2831,7 +2859,7 @@ impl Pipeline {
                 split_screen::extract_split_cover_frame(
                     &self.config.tools.ffmpeg,
                     (&source, seek),
-                    (&top_panel, 0., first_is_image),
+                    (&top_panel, secondary_seek, first_is_image),
                     bottom_panel.as_deref(),
                     &split.config,
                     subtitle.as_deref(),
@@ -3157,6 +3185,7 @@ impl Pipeline {
                         dir.path(),
                         "source",
                         (0., limit.into()),
+                        split_config.is_some(),
                         timeout,
                         None,
                         cancel,
@@ -3453,6 +3482,7 @@ impl Pipeline {
                             dir.path(),
                             &prefix,
                             (moment.start, moment.end),
+                            split_config.is_some(),
                             timeout,
                             attempt_timeout,
                             cancel,
@@ -4226,7 +4256,7 @@ esac
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn section_uses_stream_copy_first_and_retries_with_keyframes_on_av_desync() {
+    async fn sections_stream_copy_first_except_for_split_broll() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
@@ -4287,6 +4317,7 @@ esac
                 dir.path(),
                 "section-01",
                 (100., 110.),
+                false,
                 Duration::from_secs(30),
                 None,
                 &CancellationToken::new(),
@@ -4312,6 +4343,23 @@ esac
             assert!(call.contains("-N 8"), "{call}");
             assert!(call.contains("--http-chunk-size 10M"), "{call}");
         }
+
+        fs::write(&log, "").unwrap();
+        let (_, downloaded_section) = pipeline
+            .download_broll(
+                "https://example.test/vod",
+                dir.path(),
+                "broll",
+                Some(100.),
+                Some(110.),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(downloaded_section);
+        let calls = fs::read_to_string(&log).unwrap();
+        assert_eq!(calls.lines().count(), 1);
+        assert!(calls.contains("--force-keyframes-at-cuts"));
     }
 
     #[cfg(unix)]
@@ -4381,6 +4429,7 @@ esac
                 dir.path(),
                 "section-01",
                 (10., 20.),
+                false,
                 Duration::from_secs(1),
                 None,
                 &CancellationToken::new(),
@@ -4474,6 +4523,7 @@ esac
                 dir.path(),
                 "section-01",
                 (840., 960.),
+                false,
                 Duration::from_secs(30),
                 None,
                 &CancellationToken::new(),
@@ -4558,6 +4608,7 @@ esac
                 dir.path(),
                 "section-01",
                 (840., 960.),
+                false,
                 Duration::from_secs(30),
                 None,
                 &CancellationToken::new(),

@@ -5,10 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { NotFoundException } from '@nestjs/common';
-import type { JobData } from '@clipper/shared';
+import type { JobData, ManualRange, SplitScreenConfig } from '@clipper/shared';
 import { loadSource } from '../testing/load-source.ts';
 
 const resolve = createRequire(import.meta.url).resolve;
+const { ClipsController } = loadSource<typeof import('./clips.controller')>(resolve('./clips.controller.ts'));
 const { ClipEditorService } = loadSource<typeof import('./clip-editor.service')>(resolve('./clip-editor.service.ts'));
 const { parseClipEditorRequest } = loadSource<typeof import('./clip-editor-settings')>(resolve('./clip-editor-settings.ts'));
 const { QueueListener } = loadSource<typeof import('../queue/queue.listener')>(resolve('../queue/queue.listener.ts'));
@@ -35,7 +36,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
       primarySource: { kind: 'upload', mediaId: 'original', filePath: 'stored/source.mp4' },
       watermark: { watermarkId: 'wm', filePath: 'stored/wm.png', x: 0.5, y: 0.5, scale: 0.2, opacity: 1 },
       outro: { outroId: 'outro', filePath: 'stored/outro.mp4' }, captionStyle: null, sourceWatermark: null,
-      splitScreen: null, reframe: 'center_crop', captions: true, normalizeAudio: true,
+      splitScreen: null as SplitScreenConfig | null, ranges: undefined as ManualRange[] | undefined, reframe: 'center_crop', captions: true, normalizeAudio: true,
       hookBanner: true, twoSpeakers: false, facecam: true, aspectRatio: '9:16', customHashtags: [],
     },
   };
@@ -223,6 +224,103 @@ test('GET accepts optional sourceStart/sourceEnd for prep without changing persi
   assert.equal(editor.sourceTimelineOffset, 11.5);
   assert.equal(editor.sourcePrep?.rangeKey, '11.5:18');
   editorSource.resolveForGet = prior;
+});
+
+test('editor returns owned video sources and retries the chosen secondary URL', async (t) => {
+  const f = await fixture(t);
+  const url = 'https://www.youtube.com/watch?v=shared';
+  f.original.job.url = url;
+  f.original.job.primarySource = { kind: 'url', mediaId: '', filePath: '' };
+  f.original.job.splitScreen = {
+    enabled: true, ratio: '50:50', swap: false, primaryFit: 'cover', secondaryFit: 'cover',
+    secondaryVolume: 0.5, syncOffsetSec: -2, matchMode: 'sequential',
+    clips: [
+      { id: 'upload-card', kind: 'upload', mediaId: 'asset', startSec: 1, label: 'Upload' },
+      { id: 'clip-card', kind: 'clip', clipId: 'other-clip', startSec: 2, label: 'Clip' },
+      { id: 'url-card', kind: 'url', url, startSec: 10, endSec: 20, label: 'Remote' },
+      { id: 'image-card', kind: 'upload', mediaType: 'image', mediaId: 'image', label: 'Image' },
+    ],
+  };
+  const source = (f.service as unknown as { editorSource: import('./clip-editor-source.service').ClipEditorSourceService }).editorSource;
+  const resolved: unknown[][] = [];
+  const retried: unknown[][] = [];
+  source.resolveForGet = async (id, owner, url, start, end, secondaryId) => {
+    resolved.push([id, owner, url, start, end, secondaryId]);
+    return {
+      sourceUrl: secondaryId ? '/clips/source-clip/editor/source/secondary-fingerprint' : null,
+      sourceTimelineOffset: start,
+      sourcePrep: { status: secondaryId ? 'ready' : 'preparing', rangeKey: `${start}:${end}` },
+    };
+  };
+  source.retryPrepare = async (...args) => {
+    retried.push(args);
+    return { status: 'preparing', rangeKey: '10:20' };
+  };
+  const controller = new ClipsController(...[{}, {}, f.service, source, {}] as ConstructorParameters<typeof ClipsController>);
+  const owner = { id: 'owner' };
+  const view = await controller.getEditor('source-clip', undefined, undefined, owner);
+  assert.deepEqual(view.secondarySources, {
+    'upload-card': { url: '/api/media/asset/file', timelineOffset: 1, prep: null },
+    'clip-card': { url: '/api/clips/other-clip/stream', timelineOffset: 2, prep: null },
+    'url-card': { url: '/api/clips/source-clip/editor/source/secondary-fingerprint',
+      timelineOffset: 10, prep: { status: 'ready', rangeKey: '10:20' } },
+  });
+  assert.deepEqual(resolved, [
+    ['source-clip', 'owner', url, 10, 20, undefined],
+    ['source-clip', 'owner', url, 10, 20, 'url-card'],
+  ]);
+  await controller.retryEditorSource('source-clip', { secondaryClipId: 'url-card' }, owner);
+  await controller.retryEditorSource('source-clip', undefined, owner);
+  assert.deepEqual(retried, [
+    ['source-clip', 'owner', url, 10, 20, 'url-card'],
+    ['source-clip', 'owner', url, 10, 20],
+  ]);
+  await assert.rejects(controller.retryEditorSource('source-clip', { secondaryClipId: 'upload-card' }, owner), httpStatus(404));
+  await assert.rejects(controller.retryEditorSource('source-clip', { secondaryClipId: 'url-card' }, { id: 'stranger' }), httpStatus(404));
+  const split = f.original.job.splitScreen;
+  delete split.clips[2].endSec;
+  const timeline = [{ atStart: 0, atEnd: 10, clipId: 'url-card', sourceStartSec: 4 }];
+  f.original.job.ranges = [{ start: 10, end: 20, splitTimeline: timeline }];
+  await writeFile(join(f.clipsDir, 'resolved/source.mkv'), 'unsupported');
+  f.setSourcePath('resolved/source.mkv');
+  const withTimeline = await controller.getEditor('source-clip', undefined, undefined, owner);
+  assert.deepEqual(withTimeline.splitTimeline, timeline);
+  assert.equal(withTimeline.secondarySources?.['clip-card'].url, null);
+  assert.equal(withTimeline.secondarySources?.['url-card'].prep?.rangeKey, '10:71');
+  await controller.retryEditorSource('source-clip', { secondaryClipId: 'url-card' }, owner);
+  assert.deepEqual(retried.at(-1), ['source-clip', 'owner', url, 10, 71, 'url-card']);
+  f.removeSourceAccess();
+  assert.equal((await controller.getEditor('source-clip', undefined, undefined, owner)).secondarySources?.['upload-card'].url, null);
+  f.original.job.splitScreen.layout = 'three_panel';
+  const threePanel = await controller.getEditor('source-clip', undefined, undefined, owner);
+  assert.equal(threePanel.settings.splitScreen?.syncOffsetSec, undefined);
+  assert.equal(threePanel.secondarySources, undefined);
+});
+
+test('offset-only edits preserve the existing split timeline through save and snapshot', async (t) => {
+  const f = await fixture(t);
+  const split: SplitScreenConfig = {
+    enabled: true, ratio: '50:50', swap: false, primaryFit: 'cover', secondaryFit: 'cover',
+    secondaryVolume: 0.5, matchMode: 'sequential',
+    clips: [{ id: 'b1', kind: 'url', url: 'https://www.youtube.com/watch?v=secondary', label: 'Remote' }],
+  };
+  const timeline = [{ atStart: 0, atEnd: 10, clipId: 'b1', sourceStartSec: 3 }];
+  f.original.job.facecam = false;
+  f.original.job.splitScreen = split;
+  f.original.job.ranges = [{ start: 10, end: 20, splitTimeline: timeline }];
+  const media = (f.service as unknown as { media: import('../media/media-resolver.service').MediaResolverService }).media;
+  media.resolveSplitScreen = async (_, config) => config as SplitScreenConfig;
+  f.setResult(async () => ({ clips: [{ ...result.clips[0], start: 10, end: 20 }] }));
+  assert.equal((await saveAndWait(f, {
+    mode: 'overwrite', settings: { start: 10, end: 20, splitScreen: { ...split, syncOffsetSec: 1.25 } },
+  })).status, 'done');
+  assert.deepEqual(f.jobs[0].ranges?.[0].splitTimeline, timeline);
+  assert.equal((await f.service.get('source-clip', 'owner')).settings.splitScreen?.syncOffsetSec, 1.25);
+
+  f.setResult(async () => result);
+  assert.equal((await saveAndWait(f)).status, 'done');
+  assert.equal(f.jobs[1].ranges?.[0].splitTimeline, undefined);
+  assert.equal(f.jobs[1].splitScreen?.syncOffsetSec, 1.25);
 });
 
 test('GET scopes to owner and infers public editor defaults from the source job', async (t) => {

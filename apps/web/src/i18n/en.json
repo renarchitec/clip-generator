@@ -142,5 +142,19 @@
   "webSearchHint": "Pick a clean photo from the results, or paste a direct image URL.",
   "webImageUrlPlaceholder": "Or paste direct image URL (https://…)",
   "importImageUrl": "Use URL",
-  "importingImage": "Downloading…"
+  "importingImage": "Downloading…",
+  "syncOffset": "Video 2 sync offset",
+  "syncOffsetHint": "Shift the second video earlier (-) or later (+) to match the main video.",
+  "syncOffsetInputLabel": "Exact offset (s)",
+  "syncOffsetRange": "Fine offset slider",
+  "syncInSync": "In sync (0.00s)",
+  "syncLater": "Video 2 +{sec}s later",
+  "syncEarlier": "Video 2 {sec}s earlier",
+  "syncReset": "Reset",
+  "syncPreparing": "Preparing second video for sync preview…",
+  "syncPreviewUnavailable": "Second video preview unavailable. You can still adjust offset numerically and render.",
+  "syncWaiting": "Starts in {sec}s",
+  "syncSectionTitle": "Split screen sync",
+  "syncPrimaryPreparing": "Preparing un-merged main video for sync preview…",
+  "syncPrimaryUnavailable": "Un-merged main video preview is unavailable. You can still adjust offset numerically and render."
 }

@@ -254,6 +254,7 @@ struct Context {
     clip: Value,
     job: Value,
     settings: Value,
+    range: Value,
     path: String,
 }
 
@@ -297,6 +298,7 @@ fn load(db: &Connection, id: &str) -> ApiResult<Context> {
     if job["watermarks"].as_array().is_some_and(|a| !a.is_empty()) {
         settings["watermark"] = job["watermarks"].clone()
     }
+    let mut has_snapshot = false;
     if let Some(saved) = db
         .query_row(
             "SELECT settings FROM editor_clips WHERE clip_id=?1",
@@ -305,18 +307,48 @@ fn load(db: &Connection, id: &str) -> ApiResult<Context> {
         )
         .optional()?
     {
-        settings = serde_json::from_str(&saved).map_err(anyhow::Error::from)?
+        settings = serde_json::from_str(&saved).map_err(anyhow::Error::from)?;
+        has_snapshot = true;
     }
     if !settings["hookMotion"].is_object() {
         settings["hookMotion"] = json!({"entrance": "none", "exit": "none"});
     }
+    let range = settings
+        .as_object_mut()
+        .and_then(|obj| obj.remove("editorRange"))
+        .unwrap_or_else(|| original_range(&job, &clip, has_snapshot));
     public(&mut settings);
     Ok(Context {
         job,
         clip,
         settings,
+        range,
         path,
     })
+}
+
+fn original_range(job: &Value, clip: &Value, has_snapshot: bool) -> Value {
+    let Some(ranges) = job["ranges"].as_array() else {
+        return Value::Null;
+    };
+    let close = |value: &Value, time: &Value| {
+        value
+            .as_f64()
+            .zip(time.as_f64())
+            .is_some_and(|(a, b)| (a - b).abs() < 0.01)
+    };
+    ranges
+        .iter()
+        .find(|range| {
+            close(&range["start"], &clip["startSec"])
+                && (close(&range["end"], &clip["endSec"])
+                    || (!has_snapshot && range["title"] == clip["title"]))
+        })
+        .or_else(|| {
+            (!has_snapshot && ranges.len() == 1 && job["mode"] == "manual").then(|| &ranges[0])
+        })
+        .cloned()
+        .unwrap_or_default()
 }
 
 fn local_source(state: &AppState, db: &Connection, src: &Value) -> ApiResult<Option<String>> {
@@ -376,11 +408,22 @@ async fn view(
         query.source_start.as_deref(),
         query.source_end.as_deref(),
     )?;
-    let (ctx, local_path) = {
+    let (ctx, local_path, mut secondary_sources) = {
         let db = state.db();
         let ctx = load(&db, &id)?;
         let local_path = local_source(&state, &db, &ctx.job["primarySource"])?;
-        (ctx, local_path)
+        let mut sources = serde_json::Map::new();
+        for clip in secondary_videos(&ctx.settings).filter(|clip| clip["kind"] != "url") {
+            if let Some(clip_id) = clip["id"].as_str() {
+                let url = local_secondary_url(&state, &db, clip, &id)?;
+                let offset = clip["startSec"].as_f64().unwrap_or(0.);
+                sources.insert(
+                    clip_id.to_owned(),
+                    json!({"url":url,"timelineOffset":offset,"prep":null}),
+                );
+            }
+        }
+        (ctx, local_path, sources)
     };
     let (start, end) = match range_query {
         Some((start, end)) => (start, end),
@@ -398,13 +441,15 @@ async fn view(
         "settings": ctx.settings,
         "activeRender": active_render,
     });
-    if let Some(_) = local_path {
+    if local_path.is_some() {
         body["sourceUrl"] = json!(format!("/api/clips/{id}/editor/source"));
         body["sourceTimelineOffset"] = json!(0);
     } else if editor_source::needs_prepared_primary(primary) {
         let url = ctx.job["url"].as_str().unwrap_or_default();
         let mut store = state.0.editor_source.write().await;
-        let resolved = store.resolve_for_get(&state, &id, url, start, end).await;
+        let resolved = store
+            .resolve_for_get(&state, &id, url, start, end, None)
+            .await;
         if let Some(source_url) = resolved.source_url {
             body["sourceUrl"] = json!(source_url);
         } else {
@@ -424,6 +469,36 @@ async fn view(
         });
         body["sourceTimelineOffset"] = json!(start);
     }
+    for clip in secondary_videos(&ctx.settings).filter(|clip| clip["kind"] == "url") {
+        let (Some(clip_id), Some(url)) = (clip["id"].as_str(), clip["url"].as_str()) else {
+            continue;
+        };
+        let (start, end) = secondary_prep_range(&ctx, clip);
+        let resolved = state
+            .0
+            .editor_source
+            .write()
+            .await
+            .resolve_for_get(&state, &id, url, start, end, Some(clip_id))
+            .await;
+        secondary_sources.insert(
+            clip_id.to_owned(),
+            json!({
+                "url":resolved.source_url,
+                "timelineOffset":resolved.source_timeline_offset,
+                "prep":resolved.source_prep,
+            }),
+        );
+    }
+    if !secondary_sources.is_empty() {
+        body["secondarySources"] = Value::Object(secondary_sources);
+    }
+    let split = &ctx.settings["splitScreen"];
+    if split["enabled"] == true && split["layout"] != "three_panel" {
+        if let Some(segments) = ctx.range["splitTimeline"].as_array().filter(|s| !s.is_empty()) {
+            body["splitTimeline"] = json!(segments);
+        }
+    }
     Ok(Json(body))
 }
 
@@ -440,36 +515,127 @@ async fn source_fingerprint(
     media::serve(&state.0.config.clips_dir, &rel, "video/mp4", &headers, None).await
 }
 
+fn secondary_videos(settings: &Value) -> impl Iterator<Item = &Value> {
+    let split = &settings["splitScreen"];
+    split["clips"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|clip| {
+            split["enabled"] == true
+                && split["layout"] != "three_panel"
+                && clip["mediaType"] != "image"
+        })
+}
+
+fn secondary_prep_range(ctx: &Context, clip: &Value) -> (f64, f64) {
+    let settings = &ctx.settings;
+    let start = clip["startSec"].as_f64().unwrap_or(0.);
+    let margin = settings["splitScreen"]["syncOffsetSec"]
+        .as_f64()
+        .unwrap_or(0.)
+        .abs()
+        + 45.;
+    let duration =
+        settings["end"].as_f64().unwrap_or(0.) - settings["start"].as_f64().unwrap_or(0.);
+    let segment_start = ctx.range["splitTimeline"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|segment| segment["clipId"] == clip["id"])
+        .filter_map(|segment| segment["sourceStartSec"].as_f64())
+        .fold(0., f64::max);
+    let end = clip["endSec"]
+        .as_f64()
+        .unwrap_or(f64::INFINITY)
+        .min(start + (duration + margin + segment_start).clamp(15., 1800.));
+    (start, end)
+}
+
+fn local_secondary_url(
+    state: &AppState,
+    db: &Connection,
+    clip: &Value,
+    editor_id: &str,
+) -> ApiResult<Option<String>> {
+    let url = match clip["kind"].as_str() {
+        Some("upload") => clip["mediaId"]
+            .as_str()
+            .map(|id| format!("/api/media/{id}/file")),
+        Some("clip") => clip["clipId"]
+            .as_str()
+            .filter(|id| *id != editor_id)
+            .map(|id| format!("/api/clips/{id}/stream")),
+        _ => None,
+    };
+    if url.is_none() {
+        return Ok(None);
+    }
+    let result = jobs::resolve_primary(db, &Value::Null, clip)
+        .and_then(|(_, source)| local_source(state, db, &source));
+    match result {
+        Ok(Some(path))
+            if Path::new(&path)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "webm")
+                })
+                && std::fs::metadata(state.0.config.clips_dir.join(&path))?.len() > 0 =>
+        {
+            Ok(url)
+        }
+        Ok(_) | Err(ApiError(StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST, _)) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 async fn retry_source(
     State(state): State<AppState>,
     Param(id): Param<String>,
-    Json(body): Json<Value>,
+    body: Option<Json<Value>>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let (start, end) = editor_source::parse_range_body(&body)?;
-    let url = {
-        let db = state.db();
-        load(&db, &id)?.job["url"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let prep = {
-        let mut store = state.0.editor_source.write().await;
-        store.retry_prepare(&state, &id, &url, start, end).await
-    };
-    let editor = view(
-        State(state.clone()),
-        Param(id.clone()),
-        Query(SourceRangeQuery {
-            source_start: Some(start.to_string()),
-            source_end: Some(end.to_string()),
-        }),
-    )
-    .await?;
-    if editor.0.get("sourceUrl").is_some_and(|u| !u.is_null()) && prep["status"] == "ready" {
-        return Ok((StatusCode::OK, Json(prep)));
+    let body = body.map_or_else(|| json!({}), |Json(body)| body);
+    if !body.is_object() {
+        return Err(ApiError::bad("Invalid editor source retry body"));
     }
-    Ok((StatusCode::ACCEPTED, Json(prep)))
+    let ctx = load(&state.db(), &id)?;
+    let (url, start, end, secondary_clip_id) = if let Some(value) = body.get("secondaryClipId") {
+        let clip_id = value
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| ApiError::bad("Invalid secondary clip ID"))?;
+        let clip = secondary_videos(&ctx.settings)
+            .find(|clip| clip["id"] == clip_id && clip["kind"] == "url")
+            .ok_or_else(ApiError::missing)?;
+        let url = clip["url"].as_str().ok_or_else(ApiError::missing)?;
+        let (start, end) = secondary_prep_range(&ctx, clip);
+        (url, start, end, Some(clip_id))
+    } else {
+        if !editor_source::needs_prepared_primary(&ctx.job["primarySource"]) {
+            return Err(ApiError::missing());
+        }
+        let (start, end) = if body.get("start").is_some() || body.get("end").is_some() {
+            editor_source::parse_range_body(&body)?
+        } else {
+            editor_source::resolve_prep_range(&ctx.settings, None, None)?
+        };
+        let url = ctx.job["url"].as_str().ok_or_else(ApiError::missing)?;
+        (url, start, end, None)
+    };
+    let prep = state
+        .0
+        .editor_source
+        .write()
+        .await
+        .retry_prepare(&state, &id, url, start, end, secondary_clip_id)
+        .await;
+    let status = if prep["status"] == "ready" {
+        StatusCode::OK
+    } else {
+        StatusCode::ACCEPTED
+    };
+    Ok((status, Json(prep)))
 }
 
 async fn source(
@@ -494,7 +660,7 @@ fn prepare(
     state: &AppState,
     db: &Connection,
     ctx: &Context,
-    s: &Value,
+    s: &mut Value,
     render_id: &str,
 ) -> ApiResult<JobData> {
     let (Some(start), Some(end)) = (s["start"].as_f64(), s["end"].as_f64()) else {
@@ -526,35 +692,54 @@ fn prepare(
         source_url(&raw["url"])?;
         raw["primarySource"] = Value::Null
     }
-    if let Some(clips) = raw["splitScreen"]
-        .get_mut("clips")
-        .and_then(Value::as_array_mut)
-    {
-        for c in clips {
-            match c["kind"].as_str() {
-                Some("url") => {
-                    source_url(&c["url"])?;
+    let mut split = jobs::resolve_split(
+        db,
+        &raw["splitScreen"],
+        &jobs::SplitOpts {
+            aspect_ratio: raw["aspectRatio"].as_str().unwrap_or("9:16"),
+            facecam: raw["facecam"] == true,
+            two_speakers: raw["twoSpeakers"] == true,
+            allow_partial_three_panel: true,
+            original_split: Some(&ctx.job["splitScreen"]),
+        },
+    )?;
+    let three_panel = split["layout"] == "three_panel";
+    if let Some(clips) = split.get_mut("clips").and_then(Value::as_array_mut) {
+        for c in clips.iter_mut() {
+            if c["kind"] != "url" {
+                if c["kind"] == "clip" && c["clipId"] == ctx.clip["id"] {
+                    return Err(ApiError::bad(
+                        "A clip cannot use its own render as a source",
+                    ));
                 }
-                Some("clip") => {
-                    c["filePath"] = json!(local_source(state, db, c)?);
-                }
-                Some("upload") => {
-                    let orig = ctx.job["splitScreen"]["clips"]
-                        .as_array()
-                        .and_then(|a| {
-                            a.iter().find(|x| {
-                                x["kind"] == "upload"
-                                    && !x["mediaId"].is_null()
-                                    && x["mediaId"] == c["mediaId"]
-                            })
-                        })
-                        .ok_or_else(ApiError::missing)?;
-                    c["filePath"] = json!(local_source(state, db, orig)?);
-                }
-                _ => return Err(ApiError::bad("Invalid split-screen source")),
+                c["filePath"] = json!(local_source(state, db, c)?);
+            }
+        }
+        if three_panel {
+            if let Some(images) = ctx.range.get("panelImages") {
+                raw["ranges"][0]["panelImages"] = images.clone();
+            }
+            raw["ranges"] = jobs::resolve_three_panel_ranges(db, &raw["ranges"], &split)?;
+        } else if Some(start) == ctx.settings["start"].as_f64()
+            && Some(end) == ctx.settings["end"].as_f64()
+        {
+            if let Some(timeline) = ctx.range["splitTimeline"].as_array().filter(|segments| {
+                !segments.is_empty()
+                    && segments
+                        .iter()
+                        .all(|segment| clips.iter().any(|c| c["id"] == segment["clipId"]))
+            }) {
+                raw["ranges"][0]["splitTimeline"] = json!(timeline);
             }
         }
     }
+    raw["splitScreen"] = split;
+    s["splitScreen"] = raw["splitScreen"].clone();
+    public(&mut s["splitScreen"]);
+    let range = &raw["ranges"][0];
+    s["editorRange"] =
+        json!({"splitTimeline":range["splitTimeline"],"panelImages":range["panelImages"]});
+    public(&mut s["editorRange"]);
     raw["watermark"] = assets::resolve_watermarks(db, &s["watermark"])?;
     raw["outro"] = assets::resolve_outro(db, &s["outro"])?;
     let mut job = JobData::from_json(raw).map_err(ApiError::bad)?;
@@ -686,7 +871,12 @@ async fn save(
             }
             s[key] = val.clone();
         }
-        let job = prepare(&state, &db, &ctx, &s, &render_id)?;
+        if !fields.contains_key("splitScreen")
+            && (s["aspectRatio"] != "9:16" || s["facecam"] == true || s["twoSpeakers"] == true)
+        {
+            s["splitScreen"] = Value::Null;
+        }
+        let job = prepare(&state, &db, &ctx, &mut s, &render_id)?;
         (ctx, s, job)
     };
 

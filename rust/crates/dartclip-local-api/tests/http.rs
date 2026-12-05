@@ -619,6 +619,7 @@ while [ "$#" -gt 0 ]; do
   fi
   shift
 done
+[ -n "$output" ] || exit 0
 prefix=${output%.*}
 printf 'test-video' > "$prefix.mp4"
 "#,
@@ -1089,6 +1090,7 @@ while [ "$#" -gt 0 ]; do
   fi
   shift
  done
+[ -n "$output" ] || exit 0
 case "$output" in
   */source.*) printf 'WEBVTT\n\n00:00:00.000 --> 00:00:08.000\nA fixture subtitle.\n' > "${output%.*}.en.vtt" ;;
   *) prefix=${output%.*}; printf 'test-video' > "$prefix.mp4" ;;
@@ -1862,6 +1864,138 @@ fn seed_editor_source_cache(root: &Path, url: &str, start: f64, end: f64, body: 
 
 #[cfg(unix)]
 #[tokio::test]
+async fn split_editor_prepares_secondary_and_saves_sync_with_new_upload() {
+    let dir = tempfile::tempdir().unwrap();
+    fake_editor_source_tools(dir.path());
+    let api = Server::new(&dir).await;
+    let root = dir.path().join("clips");
+    std::fs::create_dir_all(root.join("media")).unwrap();
+    for path in [
+        "media/primary.mp4",
+        "media/secondary.mp4",
+        "clip.mp4",
+        "other.mp4",
+        "other.mkv",
+    ] {
+        std::fs::write(root.join(path), b"fixture").unwrap();
+    }
+    let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+    db.execute_batch("INSERT INTO media_assets (id,name,file_path,mime_type,duration_sec,width,height,size_bytes,created_at)
+         VALUES ('new-upload','New upload','media/secondary.mp4','video/mp4',4,640,360,7,'2026-01-01');").unwrap();
+    let config = json!({
+        "enabled":true,"ratio":"50:50","primaryFit":"cover","secondaryFit":"cover",
+        "swap":false,"matchMode":"sequential","secondaryVolume":0,"syncOffsetSec":1.25,
+        "clips":[
+            {"id":"b1","kind":"url","url":SOURCE,"startSec":1,"endSec":5,"label":"URL"},
+            {"id":"b2","kind":"clip","clipId":"other","startSec":1,"label":"Clip"}
+        ]
+    });
+    let timeline = json!([{"atStart":0,"atEnd":3,"clipId":"b1","sourceStartSec":2}]);
+    db.execute(
+        "INSERT INTO jobs (id,url,status,mode,captions,normalize_audio,primary_source_json,split_screen_json,ranges_json,created_at,updated_at)
+         VALUES ('job','media://primary','done','manual',0,0,?1,?2,?3,'2026-01-01','2026-01-01')",
+        rusqlite::params![
+            json!({"kind":"upload","mediaId":"primary","filePath":"media/primary.mp4"}).to_string(),
+            config.to_string(), json!([{"start":0,"end":3,"splitTimeline":timeline}]).to_string(),
+        ],
+    ).unwrap();
+    db.execute_batch("INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,created_at)
+         VALUES ('clip','job','Src',0,3,'clip.mp4','2026-01-01'), ('other','job','Other',0,4,'other.mp4','2026-01-01');").unwrap();
+
+    let editor = "/clips/clip/editor";
+    let retry = accepted(
+        api.post("/clips/clip/editor/source/retry")
+            .json(&json!({"secondaryClipId":"b1"})),
+    )
+    .await;
+    assert_eq!(retry["rangeKey"], "1:5");
+    let view = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let view = ok(api.get(editor)).await;
+            if view["secondarySources"]["b1"]["prep"]["status"] == "ready" {
+                break view;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(view["settings"]["splitScreen"]["syncOffsetSec"], 1.25);
+    assert_eq!(view["splitTimeline"], timeline);
+    assert_eq!(view["secondarySources"]["b1"]["timelineOffset"], 1.0);
+    assert_eq!(
+        view["secondarySources"]["b2"],
+        json!({"url":"/api/clips/other/stream","timelineOffset":1.0,"prep":null})
+    );
+    let remote_url = view["secondarySources"]["b1"]["url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("/api")
+        .unwrap();
+    response(
+        api.get(remote_url).header("range", "bytes=0-7"),
+        StatusCode::PARTIAL_CONTENT,
+    )
+    .await;
+    response(
+        api.post("/clips/clip/editor/source/retry")
+            .json(&json!({"secondaryClipId":"b2"})),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+
+    db.execute_batch("UPDATE clips SET file_path='other.mkv' WHERE id='other';
+        UPDATE jobs SET split_screen_json=json_remove(split_screen_json, '$.clips[0].endSec') WHERE id='job';").unwrap();
+    let with_headroom = ok(api.get(editor)).await;
+    assert!(with_headroom["secondarySources"]["b2"]["url"].is_null());
+    assert_eq!(with_headroom["secondarySources"]["b1"]["prep"]["rangeKey"], "1:52.25");
+    let retry = api.post("/clips/clip/editor/source/retry").json(&json!({"secondaryClipId":"b1"}))
+        .send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(retry["rangeKey"], "1:52.25");
+
+    let mut split = config;
+    split["clips"] = json!([{"id":"b1","kind":"upload","mediaId":"new-upload","startSec":1}]);
+    split["syncOffsetSec"] = json!(-300.001);
+    response(
+        api.post(editor)
+            .json(&json!({"mode":"overwrite","settings":{"start":0,"end":3,"splitScreen":split}})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    split["syncOffsetSec"] = json!(-0.9876);
+    let render = accepted(
+        api.post(editor)
+            .json(&json!({"mode":"overwrite","settings":{
+                "start":0,"end":3,"splitScreen":split,
+            }})),
+    )
+    .await;
+    let result = poll_editor_render(&api, "clip", render["renderId"].as_str().unwrap()).await;
+    assert_eq!(result["status"], "done", "{result}");
+    let saved = ok(api.get(editor)).await;
+    assert_eq!(saved["settings"]["splitScreen"]["syncOffsetSec"], -0.988);
+    assert_eq!(
+        saved["secondarySources"]["b1"],
+        json!({"url":"/api/media/new-upload/file","timelineOffset":1.0,"prep":null})
+    );
+    assert!(saved["settings"]["splitScreen"]["clips"][0]
+        .get("filePath")
+        .is_none());
+    let persisted: String = db
+        .query_row(
+            "SELECT settings FROM editor_clips WHERE clip_id='clip'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let persisted: Value = serde_json::from_str(&persisted).unwrap();
+    assert_eq!(persisted["editorRange"]["splitTimeline"], timeline);
+    assert!(saved["settings"].get("editorRange").is_none());
+    api.stop();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn editor_source_uncached_retry_prepares_success() {
     let dir = tempfile::tempdir().unwrap();
     fake_editor_source_tools(dir.path());
@@ -1923,6 +2057,9 @@ async fn editor_source_reprimes_to_ready_after_cache_deleted() {
     )
     .unwrap();
     let url = "https://youtube.com/watch?v=prepok";
+    seed_editor_source_cache(&root, url, 0., 10., b"\x00\x00\x00\x14ftypisom\x00\x00\x00\x00isomfixture");
+    let retry = ok(api.post("/clips/clip/editor/source/retry")).await;
+    assert_eq!(retry, json!({"status":"ready","rangeKey":"0:10"}));
     let ready = poll_editor_source_prep(&api, "clip", 0.0, 5.0, "ready").await;
     assert!(ready["sourceUrl"].as_str().is_some());
     let fp = dartclip_local_api::editor_source::source_fingerprint(url, 0.0, 5.0);

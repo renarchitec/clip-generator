@@ -2,6 +2,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -17,10 +18,12 @@ use dartclip_face::{
 struct FixtureDir(PathBuf);
 impl FixtureDir {
     fn new() -> Result<Self> {
+        static NEXT_FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
+        let fixture_id = NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
-            .join(format!("fixture-{}-{stamp}", std::process::id()));
+            .join(format!("fixture-{}-{stamp}-{fixture_id}", std::process::id()));
         fs::create_dir_all(&dir)?;
         Ok(Self(dir))
     }

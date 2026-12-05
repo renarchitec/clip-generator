@@ -20,6 +20,7 @@ const { CaptureMediaFrameDto, FindMediaMomentDto, GenerateMediaImageDto } =
 const ffmpegAvailable = ['ffmpeg', 'ffprobe'].every((binary) => {
   try { execFileSync(binary, ['-version'], { stdio: 'ignore' }); return true; } catch { return false; }
 });
+const { sanitizeTemplateSplitScreen } = loadSource<typeof import('../templates/template-helpers')>(resolve('../templates/template-helpers.ts'));
 const { MediaResolverService } = loadSource<typeof import('./media-resolver.service')>(resolve('./media-resolver.service.ts'));
 const { JobsService } = loadSource<typeof import('../jobs/jobs.service')>(resolve('../jobs/jobs.service.ts'));
 const { CreateJobDto } = loadSource<typeof import('../jobs/dto/create-job.dto')>(resolve('../jobs/dto/create-job.dto.ts'));
@@ -86,6 +87,29 @@ test('resolver enforces split-screen layout, unique IDs, URL and bounds', async 
     { id: 'b1', label: 'Clip' }, { id: 'custom', label: url }, { id: 'b3', label: 'Upload' },
   ]);
   assert.equal(result?.clips[0].description, clip.transcript);
+});
+
+test('sync offset validates for two-panel jobs, rounds to milliseconds, and strips for three panels', async () => {
+  const { resolver } = fixture();
+  const validate = (patch: Record<string, unknown>) => pipe.transform({
+    mode: 'manual', primarySource: primary, splitScreen: { ...split, ...patch },
+  }, { type: 'body', metatype: CreateJobDto });
+  for (const syncOffsetSec of [NaN, Infinity, -300.001, 300.001, '1']) {
+    await assert.rejects(validate({ syncOffsetSec }), BadRequestException);
+    await assert.rejects(resolver.resolveSplitScreen(userId, { ...split, syncOffsetSec: syncOffsetSec as number }, opts), BadRequestException);
+  }
+  for (const [syncOffsetSec, expected] of [[-300, -300], [300, 300], [-1.2346, -1.235], [1.2346, 1.235], [0.00001, undefined]]) {
+    const dto = await validate({ syncOffsetSec });
+    const resolved = await resolver.resolveSplitScreen(userId, dto.splitScreen, opts);
+    assert.equal(resolved?.syncOffsetSec, expected);
+    assert.equal(Object.hasOwn(resolved!, 'syncOffsetSec'), expected !== undefined);
+  }
+  const dto = await validate({ layout: 'three_panel', clips: [], syncOffsetSec: 301 });
+  const resolved = await resolver.resolveSplitScreen(userId, dto.splitScreen, { ...opts, allowPartialThreePanel: true });
+  assert.equal(resolved?.layout, 'three_panel');
+  assert.ok(!Object.hasOwn(resolved!, 'syncOffsetSec'));
+  assert.equal(sanitizeTemplateSplitScreen({ ...split, syncOffsetSec: -1.2346 }, '9:16')?.syncOffsetSec, -1.235);
+  assert.equal(sanitizeTemplateSplitScreen({ ...split, layout: 'three_panel', syncOffsetSec: -1 }, '9:16')?.syncOffsetSec, undefined);
 });
 
 test('MediaService rejects size/quota violations and removes temp files', async () => {
