@@ -1,5 +1,5 @@
 import { isDesktopBuild } from "@/lib/desktop"
-import { createContext, useContext, useState, type ReactNode } from "react"
+import { createContext, useContext, useEffect, useState, type ReactNode } from "react"
 
 export type Language = "en" | "id"
 const messages = {
@@ -526,6 +526,7 @@ const messages = {
     downloaded: "Downloaded",
     renderingEdit: "Rendering edit",
     clipEditorTitle: "Clip editor",
+    editClip: "Edit clip",
     clipEditorBack: "Clips",
     clipEditorLoading: "Loading clip editor…",
     clipEditorUnsaved: "Unsaved",
@@ -916,6 +917,7 @@ const messages = {
     statsUnavailable: "Unavailable",
     clipSort: {
       label: "Sort by",
+      syncError: "Couldn’t load publication stats. Showing newest clips first.",
       newest: "Newest",
       views: "Most Views",
       "comment-rate": "Highest Comment Rate",
@@ -2041,6 +2043,7 @@ const messages = {
     downloaded: "Diunduh",
     renderingEdit: "Merender edit",
     clipEditorTitle: "Editor klip",
+    editClip: "Edit klip",
     clipEditorBack: "Klip",
     clipEditorLoading: "Memuat editor klip…",
     clipEditorUnsaved: "Belum disimpan",
@@ -2249,7 +2252,7 @@ const messages = {
     captionGoalLabel: "Tujuan CTA",
     captionDefaultGoal: "Bawaan ({goal})",
     captionGoals: { reach: "Jangkauan", debate_comment: "Komentar", share_save: "Bagikan atau simpan", follow_series: "Ikuti" },
-    captionGoalChips: { debate: "Debat / Komentar", share: "Relate / Bagikan", save: "Breakdown / Simpan", follow: "Seri / Ikuti" },
+    captionGoalChips: { debate: "Debat / Komentar", share: "Pengalaman / Bagikan", save: "Rincian / Simpan", follow: "Seri / Ikuti" },
     captionCtaLine: "Kalimat ajakan",
     captionPinnedComment: "Komentar sematan",
     captionPinnedManual: "Salin komentar ini untuk diposting dan disematkan sendiri.",
@@ -2431,6 +2434,7 @@ const messages = {
     statsUnavailable: "Tidak tersedia",
     clipSort: {
       label: "Urutkan",
+      syncError: "Statistik publikasi gagal dimuat. Klip terbaru ditampilkan lebih dulu.",
       newest: "Terbaru",
       views: "Tayangan terbanyak",
       "comment-rate": "Rasio komentar tertinggi",
@@ -3041,6 +3045,7 @@ const I18nContext = createContext<I18nContextValue | null>(null)
 
 export function I18nProvider({ initialLanguage, children }: { initialLanguage: Language; children: ReactNode }) {
   const [language, setLanguageState] = useState(initialLanguage)
+  useEffect(() => { document.documentElement.lang = language }, [language])
   const setLanguage = (next: Language) => {
     setLanguageState(next)
     if (isDesktopBuild()) {

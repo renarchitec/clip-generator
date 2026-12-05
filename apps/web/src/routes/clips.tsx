@@ -179,7 +179,7 @@ function ClipsPage() {
   }, [desktopSort, desktopClips.data, desktopPublications.data, desktopPublications.isPending, page, sort])
   const data = desktopSort ? desktopPage : clips.data
   const isPending = desktopSort ? desktopClips.isPending || desktopPublications.isPending : clips.isPending
-  const isError = desktopSort ? desktopClips.isError || Boolean(desktopPublications.error) : clips.isError
+  const isError = desktopSort ? desktopClips.isError : clips.isError
   const isPlaceholder = !desktopSort && clips.isPlaceholderData
   const items = useMemo(() => data?.items ?? [], [data?.items])
   const feedItems = items.map((clip, index) => ({
@@ -438,6 +438,14 @@ function ClipsPage() {
         </div>
       </div>
     </div>
+    {desktopSort && desktopPublications.error && !desktopPublications.data && (
+      <Alert variant="destructive" className="mb-4">
+        <AlertDescription className="flex flex-wrap items-center justify-between gap-3">
+          <span>{t.clipSort.syncError}</span>
+          <Button variant="outline" onClick={() => desktopPublications.refetch()}>{t.retry}</Button>
+        </AlertDescription>
+      </Alert>
+    )}
     {isPending ? (
       <div role="status" aria-label={t.loading} className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 xl:grid-cols-7 2xl:grid-cols-8">
         {[0, 1, 2, 3, 4, 5, 6, 7].map((item) => (
@@ -452,9 +460,7 @@ function ClipsPage() {
       <Alert variant="destructive">
         <AlertDescription className="flex flex-wrap items-center justify-between gap-3">
           <span>{t.apiError}</span>
-          <Button variant="outline" onClick={() => desktopSort
-            ? desktopClips.isError ? desktopClips.refetch() : desktopPublications.refetch()
-            : clips.refetch()}>{t.retry}</Button>
+          <Button variant="outline" onClick={() => desktopSort ? desktopClips.refetch() : clips.refetch()}>{t.retry}</Button>
         </AlertDescription>
       </Alert>
     ) : items.length ? (

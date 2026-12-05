@@ -221,6 +221,7 @@ export function ClipCard({
   const viewsSummary = summarizeClipViews(publications)
   const engagement = summarizeClipEngagement(publications)
   const engagementLabel = formatEngagementRate(engagement.engagementRate, language, t.statsUnavailable)
+  const showEngagement = publishEnabled && !selectionMode && (engagement.commentRate !== null || engagement.shareSaveRate !== null)
   const isDownloaded = Boolean(downloaded || clip.downloadedAt)
   const hookText = clip.hookText?.trim() ?? ""
   const showHookText = Boolean(hookText && hookText.toLowerCase() !== title.trim().toLowerCase())
@@ -240,11 +241,11 @@ export function ClipCard({
     >
       {selectionMode && selected && <span aria-hidden="true" className="pointer-events-none absolute inset-0 bg-accent/10" />}
       {!selectionMode && (
-        <span className="clip-card-play grid size-11 place-items-center rounded-full border border-accent/60 bg-background/75 text-primary shadow-lg backdrop-blur-sm transition duration-150 group-hover:scale-105 group-hover:ring-4 group-hover:ring-accent/20"><Play className="ml-0.5 size-[18px] fill-current"/></span>
+        <span className={cn("clip-card-play grid size-11 place-items-center rounded-full border border-accent/60 bg-background/75 text-primary shadow-lg backdrop-blur-sm transition duration-150 group-hover:scale-105 group-hover:ring-4 group-hover:ring-accent/20 motion-reduce:transition-none", showEngagement && "translate-y-7 sm:translate-y-3")}><Play className="ml-0.5 size-[18px] fill-current"/></span>
       )}
       <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black via-black/80 to-transparent px-3 pb-3 pt-16 text-left text-white"><span className="line-clamp-2 block min-h-10 text-xs font-semibold leading-5 sm:text-sm">{title}</span><span className="mt-1 line-clamp-2 block text-[10px] leading-4 text-white/80 sm:text-xs">{meta}</span>{activeWorkspaceId === "all" && clipWorkspace && <span className="mt-1 flex items-center gap-1.5 text-[10px] leading-4 text-white/75">{clipWorkspaceDot && <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", clipWorkspaceDot)} />}<span className="truncate">{clipWorkspace.name}</span></span>}</span>
     </button>
-    <div className="pointer-events-none absolute left-2 right-12 top-2 z-[2] flex flex-col items-start gap-1.5 sm:right-2">
+    <div className="pointer-events-none absolute left-2 right-12 top-2 z-[2] flex flex-col items-start gap-0.5 sm:right-2 sm:gap-1.5">
       <span className="flex flex-wrap items-center gap-1">
         <span className="rounded-full border border-accent/40 bg-accent/90 px-2 py-1 font-mono text-[10px] font-semibold tabular-nums text-accent-foreground shadow-sm">{shortDuration(duration)}</span>
         {typeof clip.viralScore === "number" && <ViralScorePill score={clip.viralScore} />}
@@ -305,13 +306,13 @@ export function ClipCard({
         </Tooltip>
         )
       )}
-      {publishEnabled && !selectionMode && (engagement.commentRate !== null || engagement.shareSaveRate !== null) && (
+      {showEngagement && (
         <Tooltip>
           <TooltipTrigger asChild>
             <button
               type="button"
               onClick={() => isMobile ? setActionsOpen(true) : openPlayer()}
-              className="pointer-events-auto min-h-11 max-w-full cursor-pointer rounded-md border border-white/30 bg-black px-2 py-1 text-left text-[11px] leading-tight font-medium text-white hover:bg-neutral-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:min-h-8"
+              className="pointer-events-auto min-h-11 w-max max-w-[calc(100%+2.5rem)] cursor-pointer rounded-md border border-white/30 bg-black px-2 py-0.5 text-left text-[11px] leading-[1.1] font-medium text-white hover:bg-neutral-800 focus-visible:shadow-[0_0_0_4px_#000] focus-visible:outline-2 focus-visible:outline-white sm:min-h-8 sm:max-w-full sm:py-1 sm:leading-tight"
             >
               <span className="block">{t.engagementPerThousand}</span>
               <span className="font-mono tabular-nums">{engagementLabel}</span>
@@ -471,7 +472,7 @@ export function ClipCard({
             <Button asChild variant="outline" className="min-h-11 w-full justify-start gap-3 px-4 text-sm">
               <Link to="/clips/$clipId/edit" params={{ clipId: clip.id }} onClick={() => setActionsOpen(false)}>
                 <Pencil aria-hidden="true" className="size-4"/>
-                Edit clip
+                {t.editClip}
               </Link>
             </Button>
             <Button asChild variant="outline" className="min-h-11 w-full justify-start gap-3 px-4 text-sm">
@@ -1214,14 +1215,14 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
             to="/clips/$clipId/edit"
             params={{ clipId: activeClip.id }}
             onClick={() => onOpenChange(false)}
-            aria-label={`Edit clip: ${title}`}
-            title="Edit clip"
+            aria-label={`${t.editClip}: ${title}`}
+            title={t.editClip}
             className="group/action flex flex-col items-center gap-1.5 rounded-xl py-1.5 text-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
           >
             <span className="grid size-10 place-items-center rounded-full border border-white/10 bg-white/[0.06] text-white/90 transition-colors group-hover/action:bg-white/[0.14]">
               <Pencil className="size-4" />
             </span>
-            <span className="line-clamp-1 w-full text-[11px] font-medium text-white/65 transition-colors group-hover/action:text-white">Edit clip</span>
+            <span className="line-clamp-1 w-full text-[11px] font-medium text-white/65 transition-colors group-hover/action:text-white">{t.editClip}</span>
           </Link>
 
           <Link
