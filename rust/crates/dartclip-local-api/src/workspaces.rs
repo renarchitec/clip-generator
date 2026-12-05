@@ -29,6 +29,7 @@ const CAPTION_CONTEXT_FIELDS: &[&str] = &[
     "defaultClipGoal",
     "captionCreditTemplate",
 ];
+const ENGAGEMENT_FIELDS: &[&str] = &["microPromptBadge", "youtubeCategoryId"];
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
@@ -120,7 +121,7 @@ fn clean_preset(db: &Connection, mut preset: Value) -> ApiResult<Value> {
         let context = WorkspaceCaptionContext::from_value(&preset);
         let fields = preset.as_object_mut().unwrap();
         let has_fields = !fields.is_empty();
-        for key in CAPTION_CONTEXT_FIELDS {
+        for key in CAPTION_CONTEXT_FIELDS.iter().chain(ENGAGEMENT_FIELDS) {
             fields.remove(*key);
         }
         if let Some(Value::Object(context)) = context.map(|value| json!(value)) {
@@ -234,15 +235,19 @@ async fn update(
     let preset = match raw.remove("preset") {
         Some(mut value) => {
             if let Some(fields) = value.as_object_mut() {
+                for &key in ENGAGEMENT_FIELDS {
+                    if let Some(saved) = existing["preset"].get(key) {
+                        fields.entry(key).or_insert_with(|| saved.clone());
+                    }
+                }
                 if !CAPTION_CONTEXT_FIELDS
                     .iter()
                     .any(|key| fields.contains_key(*key))
                 {
-                    if let Some(Value::Object(context)) =
-                        WorkspaceCaptionContext::from_value(&existing["preset"])
-                            .map(|value| json!(value))
-                    {
-                        fields.extend(context);
+                    for &key in CAPTION_CONTEXT_FIELDS {
+                        if let Some(saved) = existing["preset"].get(key) {
+                            fields.insert(key.to_owned(), saved.clone());
+                        }
                     }
                 }
             }

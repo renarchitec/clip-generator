@@ -1,6 +1,30 @@
 use super::*;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
+pub(crate) const JOB_ENGAGEMENT_FIELDS: &[&str] = &[
+    "clipGoal",
+    "shareSaveAction",
+    "hookDisplayMode",
+    "hookOverlayDuration",
+    "microPromptBadge",
+    "youtubeCategoryId",
+];
+pub(crate) const CLIP_ENGAGEMENT_FIELDS: &[&str] = &[
+    "scores",
+    "primaryGoalFit",
+    "selectionReason",
+    "hookVariants",
+    "microPromptBadge",
+];
+
+pub(crate) fn engagement_json(value: &Value, keys: &[&str]) -> Option<String> {
+    let fields: serde_json::Map<String, Value> = keys
+        .iter()
+        .filter_map(|&key| value.get(key).map(|value| (key.to_owned(), value.clone())))
+        .collect();
+    (!fields.is_empty()).then(|| Value::Object(fields).to_string())
+}
+
 fn is_legacy_prisma_db(path: &Path) -> bool {
     if !path.is_file() {
         return false;
@@ -44,6 +68,7 @@ pub(crate) fn open(dir: &Path) -> anyhow::Result<Connection> {
         ("split_screen_json", "split_screen_json TEXT"),
         ("free_crop_json", "free_crop_json TEXT"),
         ("hook_template", "hook_template TEXT"),
+        ("engagement_json", "engagement_json TEXT"),
         (
             "hook_motion_entrance",
             "hook_motion_entrance TEXT NOT NULL DEFAULT 'none'",
@@ -71,7 +96,7 @@ pub(crate) fn open(dir: &Path) -> anyhow::Result<Connection> {
         .prepare("PRAGMA table_info(clips)")?
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for column in ["remote_clip_id", "remote_api_base_url"] {
+    for column in ["remote_clip_id", "remote_api_base_url", "engagement_json"] {
         if !columns.iter().any(|name| name == column) {
             db.execute(&format!("ALTER TABLE clips ADD COLUMN {column} TEXT"), [])?;
         }
@@ -111,7 +136,7 @@ pub(crate) fn json_field(row: &Row<'_>, name: &str, default: Value) -> rusqlite:
 }
 
 pub(crate) fn job(row: &Row<'_>) -> rusqlite::Result<Value> {
-    Ok(json!({
+    let value = json!({
         "id":row.get::<_,String>("id")?, "url":row.get::<_,String>("url")?,
         "workspaceId":row.get::<_,Option<String>>("workspace_id")?,
         "transcriptSource": row.get::<_, String>("transcript_source")?,
@@ -137,11 +162,12 @@ pub(crate) fn job(row: &Row<'_>) -> rusqlite::Result<Value> {
         "message":row.get::<_,Option<String>>("message")?, "createdAt":row.get::<_,String>("created_at")?,
         "updatedAt":row.get::<_,String>("updated_at")?, "startedAt":row.get::<_,Option<String>>("started_at")?,
         "finishedAt":row.get::<_,Option<String>>("finished_at")?,
-    }))
+    });
+    with_engagement(row, value, JOB_ENGAGEMENT_FIELDS)
 }
 
 pub(crate) fn clip(row: &Row<'_>) -> rusqlite::Result<Value> {
-    Ok(json!({
+    let value = json!({
         "id":row.get::<_,String>("id")?, "title":row.get::<_,String>("title")?,
         "workspaceId":row.get::<_,Option<String>>("workspace_id")?,
         "startSec":row.get::<_,f64>("start_sec")?, "endSec":row.get::<_,f64>("end_sec")?,
@@ -151,7 +177,18 @@ pub(crate) fn clip(row: &Row<'_>) -> rusqlite::Result<Value> {
         "remoteClipId":row.get::<_,Option<String>>("remote_clip_id")?,
         "remoteApiBaseUrl":row.get::<_,Option<String>>("remote_api_base_url")?,
         "viralScore":row.get::<_,Option<i64>>("viral_score")?, "hookText":row.get::<_,Option<String>>("hook_text")?, "publications":[],
-    }))
+    });
+    with_engagement(row, value, CLIP_ENGAGEMENT_FIELDS)
+}
+
+fn with_engagement(row: &Row<'_>, mut value: Value, keys: &[&str]) -> rusqlite::Result<Value> {
+    let engagement = json_field(row, "engagement_json", Value::Null)?;
+    for &key in keys {
+        if let Some(field) = engagement.get(key) {
+            value[key] = field.clone();
+        }
+    }
+    Ok(value)
 }
 
 pub(crate) fn snapshot(db: &Connection, id: &str) -> ApiResult<Value> {

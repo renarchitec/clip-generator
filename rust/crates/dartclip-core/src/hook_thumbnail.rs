@@ -88,6 +88,34 @@ pub(crate) async fn cover_frame(
     .await
 }
 
+pub(crate) async fn live_cover_frame(
+    ffmpeg: &Path,
+    clip: &Path,
+    duration: f64,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let sidecar = poster_path(clip);
+    let tmp = tempfile::Builder::new()
+        .suffix(".png")
+        .tempfile_in(sidecar.parent().unwrap())?;
+    let seek = 0.5_f64.min(duration / 2.);
+    tools::run(
+        tools::ffmpeg(ffmpeg)
+            .args(["-ss", &format!("{seek:.3}"), "-i"])
+            .arg(clip)
+            .args(["-map", "0:v:0", "-frames:v", "1", "-update", "1"])
+            .arg(tmp.path()),
+        Duration::from_secs(20),
+        cancel,
+    )
+    .await?;
+    if tmp.as_file().metadata()?.len() == 0 {
+        bail!("live hook cover is empty");
+    }
+    tmp.persist(sidecar)?;
+    Ok(())
+}
+
 pub(crate) async fn cover_frame_filtered(
     ffmpeg: &Path,
     video: &Path,
@@ -933,6 +961,73 @@ pub fn render_hook_layers(
     Ok(())
 }
 
+pub(crate) fn render_live_banner(
+    text: &str,
+    width: u32,
+    height: u32,
+    font_dir: &Path,
+    template: HookTemplate,
+    out: &Path,
+) -> Result<()> {
+    let layer = text_layer(width, height, |canvas| {
+        paint_hook_text(canvas, text, font_dir, template)
+    })?;
+    let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
+    for (x, y, _) in layer.enumerate_pixels().filter(|(_, _, p)| p[3] > 1) {
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(x + 1);
+        bottom = bottom.max(y + 1);
+    }
+    if right <= left || bottom <= top {
+        bail!("empty live hook text");
+    }
+    let cropped = imageops::crop_imm(&layer, left, top, right - left, bottom - top).to_image();
+    let max_h = (f64::from(height) * 0.13) as u32;
+    let scale = (f64::from(max_h - 4) / f64::from(cropped.height()))
+        .min(f64::from(width) * 0.86 / f64::from(cropped.width()))
+        .min(1.);
+    let (w, h) = (
+        (f64::from(cropped.width()) * scale).round().max(1.) as u32,
+        (f64::from(cropped.height()) * scale).round().max(1.) as u32,
+    );
+    let mut banner = RgbaImage::new(width, h + 4);
+    let resized = imageops::resize(&cropped, w, h, FilterType::Lanczos3);
+    imageops::overlay(&mut banner, &resized, i64::from((width - w) / 2), 2);
+    banner.save(out)?;
+    Ok(())
+}
+
+pub(crate) fn render_micro_prompt(text: &str, width: u32, height: u32, out: &Path) -> Result<()> {
+    let font =
+        FontRef::try_from_slice(FONT_JAKARTA).map_err(|_| anyhow!("invalid bundled badge font"))?;
+    let size = height as f32 * 0.023;
+    let max_width = width as f32 * 0.72;
+    let scaled = (&font).into_scaled(size);
+    let measured = bounds(&scaled, text, 0, 0.).width().max(1) as f32;
+    let scaled = (&font).into_scaled(size * (max_width / measured).min(1.));
+    let ink = bounds(&scaled, text, 0, 0.);
+    let pad_x = (size * 0.55).ceil() as i32;
+    let pad_y = (size * 0.32).ceil() as i32;
+    let (w, h) = (ink.width() + pad_x * 2, ink.height() + pad_y * 2);
+    let card = rounded_rect_mask(w as u32, h as u32, 0, 0, w, h, f64::from(pad_y));
+    let mut glyphs = GrayImage::new(w as u32, h as u32);
+    glyph_mask(
+        &mut glyphs,
+        &scaled,
+        text,
+        (pad_x - ink.l) as f32,
+        pad_y - ink.t,
+    );
+    text_layer(w as u32, h as u32, |canvas| {
+        composite(canvas, &card, STROKE, 0.94, 0);
+        composite(canvas, &glyphs, WHITE, 1., 0);
+        Ok(())
+    })?
+    .save(out)?;
+    Ok(())
+}
+
 /// Every paint step is `p * (1 - a) + c * a`, so painting over black and over
 /// white recovers the layer's straight alpha and color exactly (up to rounding).
 fn text_layer(
@@ -1500,9 +1595,18 @@ pub(crate) fn intro_video_filter(
     let last = (frames.max(1) - 1) as f64 / fps;
     let exit_start = (last - HOOK_EXIT_SEC).max(HOOK_ENTRANCE_SEC);
     let exit_len = (last - exit_start).max(1. / fps);
+    let motion_filter = hook_motion_filter(motion, HOOK_ENTRANCE_SEC, exit_start, exit_len);
+    format!(
+        "{bg},format=rgb24[ibg];{fg},{motion_filter}[ifg];[ibg][ifg]overlay=format=auto:alpha=premultiplied,format=yuv420p,setpts=PTS-STARTPTS[iv]",
+        bg = hold("0", "rgb24"),
+        fg = hold(&text.to_string(), "rgba"),
+    )
+}
+
+fn hook_motion_filter(motion: HookMotion, entrance: f64, exit_start: f64, exit_len: f64) -> String {
     // Progress away from rest. Fade: cubic ease-out in / ease-in out on opacity.
     // Entrance zoom/slide: quintic ease-out, slide also fades in from the left; exit: smoothstep.
-    let enter_p = format!("(1-clip(T/{HOOK_ENTRANCE_SEC:.2},0,1))");
+    let enter_p = format!("(1-clip(T/{entrance},0,1))");
     let leave_p = format!("clip((T-{exit_start:.4})/{exit_len:.4},0,1)");
     let cubic = |p: &str| format!("pow({p},3)");
     let smooth = |p: &str| format!("({p}*{p}*(3-2*{p}))");
@@ -1537,14 +1641,46 @@ pub(crate) fn intro_video_filter(
     let sy = format!("H/2+(Y-H/2)/{scale}");
     let channel = |c: &str| format!("{c}({sx},{sy})*{opacity}");
     format!(
-        "{bg},format=rgb24[ibg];{fg},premultiply=inplace=1,geq=r='{r}':g='{g}':b='{b}':a='{a}'[ifg];[ibg][ifg]overlay=format=auto:alpha=premultiplied,format=yuv420p,setpts=PTS-STARTPTS[iv]",
-        bg = hold("0", "rgb24"),
-        fg = hold(&text.to_string(), "rgba"),
+        "premultiply=inplace=1,geq=r='{r}':g='{g}':b='{b}':a='{a}'",
         r = channel("r"),
         g = channel("g"),
         b = channel("b"),
         a = channel("alpha"),
     )
+}
+
+pub(crate) fn live_banner_filter(
+    input: usize,
+    base: &str,
+    duration: f64,
+    end: f64,
+    mut motion: HookMotion,
+) -> [String; 2] {
+    let exit_len = HOOK_EXIT_SEC.min(end / 2.);
+    let exit_start = end - exit_len;
+    let exit = end < duration;
+    if !exit {
+        motion.exit = HookMotionPreset::None;
+    }
+    let mut filter = format!("[{input}:v]format=rgba");
+    if exit && matches!(motion.exit, HookMotionPreset::None | HookMotionPreset::Zoom) {
+        filter.push_str(&format!(
+            ",fade=t=out:st={exit_start:.4}:d={exit_len:.4}:alpha=1"
+        ));
+    }
+    let alpha = if motion.is_none() {
+        "straight"
+    } else {
+        let entrance = HOOK_ENTRANCE_SEC.min(exit_start).max(0.001);
+        filter.push(',');
+        filter.push_str(&hook_motion_filter(motion, entrance, exit_start, exit_len));
+        "premultiplied"
+    };
+    filter.push_str("[livehook]");
+    [
+        filter,
+        format!("{base}[livehook]overlay=x=(main_w-overlay_w)/2:y=main_h*0.15:format=auto:alpha={alpha}:enable='between(t,0,{end:.3})'[livehookout]"),
+    ]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1624,6 +1760,21 @@ pub(crate) async fn intro(
 mod tests {
     use super::*;
     use image::Rgb;
+    #[test]
+    fn live_banner_filter_honors_the_duration_and_does_not_extend_the_clip() {
+        let filter = live_banner_filter(1, "[base]", 10., 3.2, HookMotion::default()).join(";");
+        assert!(filter.contains("y=main_h*0.15"));
+        assert!(filter.contains("enable='between(t,0,3.200)'"));
+        assert!(filter.contains("fade=t=out:st=2.9400:d=0.2600:alpha=1"));
+        for forbidden in ["tpad", "loop", "anullsrc", "concat", "zoompan"] {
+            assert!(!filter.contains(forbidden), "{forbidden}");
+        }
+        let full = live_banner_filter(1, "[base]", 10., 10., HookMotion::default()).join(";");
+        assert!(full.contains("enable='between(t,0,10.000)'"));
+        assert!(!full.contains("fade=t=out"));
+        assert_eq!(HOOK_INTRO_DURATION_SEC, 0.9);
+    }
+
     #[test]
     fn none_motion_keeps_the_legacy_zoompan_filter() {
         let legacy = "[0:v]scale=360:640,setsar=1,zoompan=z='1.06-0.06*(1-pow(1-on/27,2))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=27:s=360x640:fps=30.000,format=yuv420p,setpts=PTS-STARTPTS[iv]";
