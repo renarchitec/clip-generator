@@ -1,4 +1,5 @@
 import type { SecondarySourcePreview } from "./clip-editor.ts"
+import { isValidClipSource } from "./review-image.ts"
 import {
   clampSplitSyncOffset,
   type MediaCutSegment,
@@ -225,9 +226,32 @@ export function resolveSecondarySegments(
     if (clean.length > 0) return clean
   }
 
-  const first = clips.find((c) => c.mediaType !== "image") ?? clips[0]
-  if (!first) return []
-  return [{ atStart: 0, atEnd: dur, clipId: first.id, sourceStartSec: 0 }]
+  const validClips = clips.filter((c) => isValidClipSource(c))
+  const fallbackClips = validClips.length > 0 ? validClips : clips
+  if (fallbackClips.length === 0) return []
+  if (fallbackClips.length === 1) {
+    return [{ atStart: 0, atEnd: dur, clipId: fallbackClips[0].id, sourceStartSec: 0 }]
+  }
+
+  const maxSlots = Math.max(
+    1,
+    Math.min(fallbackClips.length, MAX_SEGMENTS, Math.floor(dur / MIN_SEGMENT_SEC)),
+  )
+  const chosen = fallbackClips.slice(0, maxSlots)
+  const sequential: SplitScreenSegment[] = []
+  for (let i = 0; i < chosen.length; i++) {
+    const atStart = i === 0 ? 0 : sequential[i - 1].atEnd
+    const atEnd = i === chosen.length - 1 ? dur : round3((dur * (i + 1)) / chosen.length)
+    if (atEnd - atStart < MIN_SEGMENT_SEC - EPS) continue
+    sequential.push({
+      atStart,
+      atEnd,
+      clipId: chosen[i].id,
+      sourceStartSec: 0,
+    })
+  }
+  if (sequential.length > 0) return sequential
+  return [{ atStart: 0, atEnd: dur, clipId: fallbackClips[0].id, sourceStartSec: 0 }]
 }
 
 export interface SecondaryTrackPreviewInput {

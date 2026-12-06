@@ -359,3 +359,36 @@ test('secondary gaps follow the normalized export spans and capped tails stay on
     { clipId: 'b', segmentIndex: 1, elementTime: 5.967, state: 'ended', waitRemainingSec: 0 },
   )
 })
+
+test('resolveSecondarySegments distributes multiple clips sequentially when splitTimeline is absent', () => {
+  const twoClips = [
+    { id: 'b1', kind: 'upload', mediaId: 'm1', label: 'Clip 1', durationSec: 20 },
+    { id: 'b2', kind: 'url', url: 'https://youtu.be/abc', label: 'Clip 2', durationSec: 25 },
+  ]
+  assert.deepEqual(resolveSecondarySegments(undefined, twoClips, 10), [
+    { atStart: 0, atEnd: 5, clipId: 'b1', sourceStartSec: 0 },
+    { atStart: 5, atEnd: 10, clipId: 'b2', sourceStartSec: 0 },
+  ])
+
+  // Three clips split cleanly into contiguous segments ending at clipDuration
+  const threeClips = [
+    ...twoClips,
+    { id: 'b3', kind: 'clip', clipId: 'c3', label: 'Clip 3', durationSec: 15 },
+  ]
+  assert.deepEqual(resolveSecondarySegments([], threeClips, 10), [
+    { atStart: 0, atEnd: 3.333, clipId: 'b1', sourceStartSec: 0 },
+    { atStart: 3.333, atEnd: 6.667, clipId: 'b2', sourceStartSec: 0 },
+    { atStart: 6.667, atEnd: 10, clipId: 'b3', sourceStartSec: 0 },
+  ])
+
+  // Ignores incomplete draft clips when at least one valid clip exists
+  const mixedValidity = [
+    twoClips[0],
+    { id: 'draft', kind: 'upload', label: '' },
+    twoClips[1],
+  ]
+  assert.deepEqual(resolveSecondarySegments(null, mixedValidity, 12), [
+    { atStart: 0, atEnd: 6, clipId: 'b1', sourceStartSec: 0 },
+    { atStart: 6, atEnd: 12, clipId: 'b2', sourceStartSec: 0 },
+  ])
+})

@@ -12,7 +12,7 @@ import {
   ResponsiveDialogFooter,
   ResponsiveDialogTitle,
 } from "@/components/ui/responsive-dialog"
-import { isValidClipSource } from "@/lib/review-image"
+import { isValidClipSource, mergeClipSource } from "@/lib/review-image"
 import type { SplitScreenClipSource } from "@/lib/split-screen"
 
 type Props = {
@@ -50,11 +50,7 @@ function ReviewClipForm({
           allowImages
           value={draft}
           onChange={(src) =>
-            setDraft((prev) => ({
-              ...prev,
-              ...src,
-              label: customLabel ? prev.label : src.label || "",
-            }))
+            setDraft((prev) => mergeClipSource(prev, src, { keepLabel: customLabel }))
           }
         />
         <label className="block space-y-1 text-xs font-medium text-muted-foreground">
@@ -107,11 +103,7 @@ function ReviewClipForm({
           source={draft}
           duration={durationSec}
           select={(src) =>
-            setDraft((prev) => ({
-              ...prev,
-              ...src,
-              label: customLabel ? prev.label : src.label || prev.label || "",
-            }))
+            setDraft((prev) => mergeClipSource(prev, src, { keepLabel: customLabel }))
           }
         />
       </div>
@@ -120,7 +112,7 @@ function ReviewClipForm({
           <Button
             type="button"
             variant="ghost"
-            className="text-destructive hover:text-destructive sm:mr-auto"
+            className="min-h-11 text-destructive hover:text-destructive sm:mr-auto sm:min-h-9"
             onClick={() => {
               onDelete()
               onClose()
@@ -129,12 +121,13 @@ function ReviewClipForm({
             {st.remove}
           </Button>
         )}
-        <Button type="button" variant="outline" onClick={onClose}>
+        <Button type="button" variant="outline" className="min-h-11 sm:min-h-9" onClick={onClose}>
           {st.reviewCancel}
         </Button>
         <Button
           type="button"
           data-testid="review-clip-save"
+          className="min-h-11 sm:min-h-9"
           disabled={!valid}
           onClick={() => {
             onSave({

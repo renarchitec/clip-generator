@@ -5,7 +5,9 @@ import {
   attachReviewImage,
   imageSegment,
   isValidClipSource,
+  mergeClipSource,
   nextReviewClipId,
+  pruneSplitTimeline,
   upsertReviewClip,
   removeReviewClip,
   appendClipToTimeline,
@@ -62,4 +64,92 @@ assert.deepEqual(tlGap, [
   { clipId: 'r2', atStart: 8, atEnd: 20 },
 ])
 assert.deepEqual(removeClipFromTimeline(tl2, 'r1'), [{ clipId: 'r2', atStart: 10, atEnd: 20 }])
+
+// mergeClipSource clears stale fields across kind switches and respects keepLabel
+const uploadedImage = {
+  id: 'b1',
+  kind: 'upload' as const,
+  mediaId: 'img-1',
+  mediaType: 'image' as const,
+  filePath: 'media/img-1.png',
+  label: 'Stadium photo',
+  durationSec: 0,
+  description: 'Wide shot',
+}
+const switchedToUrl = mergeClipSource(uploadedImage, { kind: 'url' })
+assert.deepEqual(switchedToUrl, { id: 'b1', kind: 'url', label: '' })
+assert.equal('mediaId' in switchedToUrl, false)
+assert.equal('mediaType' in switchedToUrl, false)
+assert.equal('filePath' in switchedToUrl, false)
+assert.equal('description' in switchedToUrl, false)
+
+const typedUrl = mergeClipSource(
+  { id: 'b1', kind: 'url', label: 'Match highlight' },
+  { kind: 'url', url: 'https://youtu.be/abc' },
+)
+assert.deepEqual(typedUrl, {
+  id: 'b1',
+  kind: 'url',
+  url: 'https://youtu.be/abc',
+  label: 'Match highlight',
+})
+
+const withMomentTrim = mergeClipSource(typedUrl, {
+  ...typedUrl,
+  startSec: 12,
+  endSec: 28,
+})
+assert.deepEqual(withMomentTrim, {
+  id: 'b1',
+  kind: 'url',
+  url: 'https://youtu.be/abc',
+  label: 'Match highlight',
+  startSec: 12,
+  endSec: 28,
+})
+
+const replacedWithUploadKeepLabel = mergeClipSource(
+  withMomentTrim,
+  { kind: 'upload', mediaId: 'vid-2', mediaType: 'video', label: 'raw.mp4', durationSec: 40 },
+  { keepLabel: true },
+)
+assert.deepEqual(replacedWithUploadKeepLabel, {
+  id: 'b1',
+  kind: 'upload',
+  mediaId: 'vid-2',
+  mediaType: 'video',
+  label: 'Match highlight',
+  durationSec: 40,
+})
+assert.equal('url' in replacedWithUploadKeepLabel, false)
+assert.equal('startSec' in replacedWithUploadKeepLabel, false)
+
+const replacedWithClipFreshLabel = mergeClipSource(replacedWithUploadKeepLabel, {
+  kind: 'clip',
+  clipId: 'c-99',
+  label: 'Goal replay',
+  durationSec: 18,
+})
+assert.deepEqual(replacedWithClipFreshLabel, {
+  id: 'b1',
+  kind: 'clip',
+  clipId: 'c-99',
+  label: 'Goal replay',
+  durationSec: 18,
+})
+assert.equal('mediaId' in replacedWithClipFreshLabel, false)
+assert.equal('mediaType' in replacedWithClipFreshLabel, false)
+
+// pruneSplitTimeline strips segments referencing deleted clip IDs
+assert.deepEqual(
+  pruneSplitTimeline(
+    [
+      { clipId: 'b1', atStart: 0, atEnd: 10 },
+      { clipId: 'b2', atStart: 10, atEnd: 20 },
+    ],
+    [{ id: 'b2' }],
+  ),
+  [{ clipId: 'b2', atStart: 10, atEnd: 20 }],
+)
+assert.deepEqual(pruneSplitTimeline(undefined, [{ id: 'b1' }]), [])
 console.log('review-image self-check passed')

@@ -160,5 +160,8 @@
   "syncAndCut": "Sync & Cut",
   "syncAndCutTitle": "Sync & cut split screen",
   "syncAndCutApply": "Apply cuts & sync",
-  "syncAndCutMultiRangeNote": "Sync offset applies to Video 2 across this job. Cuts apply only to this moment."
+  "syncAndCutMultiRangeNote": "Sync offset applies to Video 2 across this job. Cuts apply only to this moment.",
+  "segmentClip": "Segment clip",
+  "segmentClipHint": "Choose which B-roll clip plays in this segment.",
+  "newClip": "New clip"
 }

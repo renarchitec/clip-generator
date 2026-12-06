@@ -18,8 +18,13 @@ import {
   type SplitTrackId,
 } from "@/components/editor-timeline"
 import { useSplitText } from "@/components/media-source-picker"
-import { SplitSyncOffsetControl } from "@/components/split-sync-offset-control"
+import {
+  SplitSegmentClipControl,
+  SplitSyncOffsetControl,
+} from "@/components/split-sync-offset-control"
+import { Separator } from "@/components/ui/separator"
 import { api } from "@/lib/api"
+import { isValidClipSource } from "@/lib/review-image"
 import {
   WORKSPACE_PREVIEW_SOURCE_PATH,
   editorRangeKey,
@@ -196,9 +201,13 @@ function WorkspaceSplitCutSession({
   const primaryVideoRef = useRef<HTMLVideoElement>(null)
   const secondaryVideoRef = useRef<HTMLVideoElement>(null)
 
+  const validSecondaryClips = useMemo(
+    () => splitScreen.clips.filter(isValidClipSource),
+    [splitScreen.clips],
+  )
   const effectiveSplitScreen = useMemo<SplitScreenConfig>(
-    () => ({ ...splitScreen, syncOffsetSec }),
-    [splitScreen, syncOffsetSec],
+    () => ({ ...splitScreen, clips: validSecondaryClips, syncOffsetSec }),
+    [splitScreen, syncOffsetSec, validSecondaryClips],
   )
   const resolvedPrimarySegments = useMemo(
     () => resolvePrimarySegments(start, end, primarySegments),
@@ -209,16 +218,16 @@ function WorkspaceSplitCutSession({
     [resolvedPrimarySegments],
   )
   const resolvedSecondarySegments = useMemo(
-    () => resolveSecondarySegments(splitTimeline, splitScreen.clips, totalOutDuration),
-    [splitTimeline, splitScreen.clips, totalOutDuration],
+    () => resolveSecondarySegments(splitTimeline, validSecondaryClips, totalOutDuration),
+    [splitTimeline, validSecondaryClips, totalOutDuration],
   )
   const firstVideo = useMemo(
-    () => firstSplitPreviewVideo(splitScreen.clips, resolvedSecondarySegments),
-    [splitScreen.clips, resolvedSecondarySegments],
+    () => firstSplitPreviewVideo(validSecondaryClips, resolvedSecondarySegments),
+    [validSecondaryClips, resolvedSecondarySegments],
   )
   const firstVideoClip = firstVideo?.clip ?? null
   const secondarySegmentStartSec = firstVideo?.sourceStartSec ?? 0
-  const activeSecondaryClip = firstVideoClip ?? splitScreen.clips[0] ?? null
+  const activeSecondaryClip = firstVideoClip ?? validSecondaryClips[0] ?? null
 
   const normalizedPrimary = useMemo<WorkspacePreviewSourceRequest["primarySource"]>(() => {
     if (primarySource.kind === "upload") {
@@ -243,8 +252,8 @@ function WorkspaceSplitCutSession({
   }, [primarySource, sourceUrl])
 
   const previewSecondaryClips = useMemo(
-    () => splitScreen.clips.map(toPreviewClipInput),
-    [splitScreen.clips],
+    () => validSecondaryClips.map(toPreviewClipInput),
+    [validSecondaryClips],
   )
 
   const [committedSourceRange, setCommittedSourceRange] = useState(() => ({
@@ -490,7 +499,7 @@ function WorkspaceSplitCutSession({
     (segments: SplitScreenSegment[], outputDuration = totalOutDuration) => {
       const ranges = uncoveredSecondarySourceRanges(
         segments,
-        splitScreen.clips,
+        validSecondaryClips,
         outputDuration,
         mergedSecondarySources,
       )
@@ -504,7 +513,7 @@ function WorkspaceSplitCutSession({
       )
       setSecondaryQueue(ranges.filter((range) => !failed(range)))
     },
-    [mergedSecondarySources, secondaryFailures, splitScreen.clips, totalOutDuration],
+    [mergedSecondarySources, secondaryFailures, totalOutDuration, validSecondaryClips],
   )
 
   const seek = useCallback(
@@ -545,7 +554,7 @@ function WorkspaceSplitCutSession({
           muted,
           primarySegments: resolvedPrimarySegments,
           secondarySegments: resolvedSecondarySegments,
-          allClips: splitScreen.clips,
+          allClips: validSecondaryClips,
           secondarySources: mergedSecondarySources,
         })
       }
@@ -564,11 +573,11 @@ function WorkspaceSplitCutSession({
     secondarySegmentStartSec,
     secondarySource?.timelineOffset,
     seek,
-    splitScreen.clips,
     splitScreen.secondaryVolume,
     start,
     syncOffsetSec,
     totalOutDuration,
+    validSecondaryClips,
   ])
 
   useEffect(() => {
@@ -601,12 +610,12 @@ function WorkspaceSplitCutSession({
         commitSourceRange(next.start, next.end)
         const outputDuration = primaryOutputDuration(next.segments)
         commitSecondaryCoverage(
-          resolveSecondarySegments(splitTimeline, splitScreen.clips, outputDuration),
+          resolveSecondarySegments(splitTimeline, validSecondaryClips, outputDuration),
           outputDuration,
         )
       }
     },
-    [commitSecondaryCoverage, commitSourceRange, splitScreen.clips, splitTimeline],
+    [commitSecondaryCoverage, commitSourceRange, splitTimeline, validSecondaryClips],
   )
 
   const applySecondarySegments = useCallback(
@@ -713,6 +722,41 @@ function WorkspaceSplitCutSession({
     setSelectedSegmentIndex(0)
   }, [commitSecondaryCoverage, commitSourceRange, cutHistory])
 
+  const activeSecondarySegmentIndex = useMemo(() => {
+    if (resolvedSecondarySegments.length === 0) return -1
+    if (selectedTrack === "secondary") {
+      return Math.min(Math.max(0, selectedSegmentIndex), resolvedSecondarySegments.length - 1)
+    }
+    const trackTime = Math.max(0, cursor - syncOffsetSec)
+    const covering = resolvedSecondarySegments.findIndex(
+      (seg) => trackTime >= seg.atStart && trackTime <= seg.atEnd,
+    )
+    return covering >= 0 ? covering : 0
+  }, [cursor, resolvedSecondarySegments, selectedSegmentIndex, selectedTrack, syncOffsetSec])
+
+  const activeSecondarySegment =
+    activeSecondarySegmentIndex >= 0
+      ? resolvedSecondarySegments[activeSecondarySegmentIndex]
+      : null
+
+  const handleChangeSecondarySegmentClip = useCallback(
+    (nextClipId: string) => {
+      if (activeSecondarySegmentIndex < 0) return
+      const current = resolvedSecondarySegments[activeSecondarySegmentIndex]
+      if (!current || current.clipId === nextClipId) return
+      pushCutHistory()
+      const next = resolvedSecondarySegments.map((seg, idx) => {
+        if (idx !== activeSecondarySegmentIndex) return seg
+        const { sourceEndSec: _prevEnd, ...rest } = seg
+        return { ...rest, clipId: nextClipId, sourceStartSec: 0 }
+      })
+      setSelectedTrack("secondary")
+      setSelectedSegmentIndex(activeSecondarySegmentIndex)
+      applySecondarySegments(next, true)
+    },
+    [activeSecondarySegmentIndex, applySecondarySegments, pushCutHistory, resolvedSecondarySegments],
+  )
+
   const handleResetCuts = useCallback(() => {
     pushCutHistory()
     setStart(safeInitStart)
@@ -787,7 +831,7 @@ function WorkspaceSplitCutSession({
 
   const maxSecondaryDurationByClipId = useMemo(() => {
     const map: Record<string, number> = {}
-    for (const c of splitScreen.clips) {
+    for (const c of validSecondaryClips) {
       const startSec =
         typeof c.startSec === "number" && Number.isFinite(c.startSec) ? Math.max(0, c.startSec) : 0
       if (typeof c.endSec === "number" && Number.isFinite(c.endSec) && c.endSec > startSec) {
@@ -801,7 +845,7 @@ function WorkspaceSplitCutSession({
       }
     }
     return map
-  }, [splitScreen.clips])
+  }, [validSecondaryClips])
 
   const timelineSettings = useMemo<Settings>(
     () => ({
@@ -1015,7 +1059,7 @@ function WorkspaceSplitCutSession({
                     secondaryVideoRef={secondaryVideoRef}
                     splitScreen={effectiveSplitScreen}
                     secondaryClip={activeSecondaryClip}
-                    allClips={splitScreen.clips}
+                    allClips={validSecondaryClips}
                     primarySegments={resolvedPrimarySegments}
                     secondarySegments={resolvedSecondarySegments}
                     primarySrc={primarySrc}
@@ -1053,6 +1097,17 @@ function WorkspaceSplitCutSession({
 
           {/* Sync Offset Control Panel */}
           <aside className="flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-3.5">
+            {validSecondaryClips.length > 1 && activeSecondarySegment && (
+              <>
+                <SplitSegmentClipControl
+                  clips={validSecondaryClips}
+                  segment={activeSecondarySegment}
+                  segmentIndex={activeSecondarySegmentIndex}
+                  onChangeClipId={handleChangeSecondarySegmentClip}
+                />
+                <Separator />
+              </>
+            )}
             <SplitSyncOffsetControl value={syncOffsetSec} onChange={setSyncOffsetSec} />
             {multiRangeNote && (
               <p className="rounded-md border border-border/70 bg-muted/40 px-2.5 py-2 text-[11px] leading-relaxed text-muted-foreground">

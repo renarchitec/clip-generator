@@ -15,12 +15,39 @@ import {
 import { useRuntime } from "@/lib/use-runtime"
 import { isDesktopBuild } from "@/lib/desktop"
 import {hasCompleteThreePanelImages, setPanelImage} from "@/lib/panel-images"
-import {attachReviewImage, removeReviewClip, upsertReviewClip} from "@/lib/review-image"
+import {
+  appendClipToTimeline,
+  attachReviewImage,
+  isValidClipSource,
+  nextReviewClipId,
+  pruneSplitTimeline,
+  removeClipFromTimeline,
+  removeReviewClip,
+  upsertReviewClip,
+} from "@/lib/review-image"
+import {
+  primaryOutputDuration,
+  resolvePrimarySegments,
+  resolveSecondarySegments,
+} from "@/lib/split-cuts"
 import {hookTemplates, parseHookTemplate} from "@/lib/hook-template"
 import {parseHookMotion, type HookMotionPair} from "@/lib/hook-motion"
 import {SplitChoice} from "@/components/split-choice"
-import {defaultSplit,resolveThreePanelPcts,resolveTwoPanelPcts,sourceVideo,type PrimaryMediaSource,type ThreePanelImages} from '@/lib/split-screen'
+import {
+  SPLIT_SCREEN_MAX_CLIPS,
+  clipColor,
+  defaultSplit,
+  resolveThreePanelPcts,
+  resolveTwoPanelPcts,
+  sourceVideo,
+  type PrimaryMediaSource,
+  type SplitScreenClipSource,
+  type SplitScreenSegment,
+  type ThreePanelImages,
+} from '@/lib/split-screen'
 import {SplitScreenPanel} from '@/components/split-screen-panel'
+import {SplitTimelineEditor} from '@/components/split-timeline-editor'
+import {ReviewClipDialog} from '@/components/review-clip-dialog'
 import {MediaSourcePicker,useSplitText} from '@/components/media-source-picker'
 import { FreeCropSource } from "@/components/free-crop-monitor"
 import { DEFAULT_FREE_CROP, normalizeFreeCrop } from "@/lib/free-crop"
@@ -43,7 +70,7 @@ import { Field, FieldDescription, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { api, CAPTION_LANGUAGES, CUSTOM_HASHTAGS_MAX, DEFAULT_TRANSCRIPT_SOURCE, fetchSourceInfo, formatCustomHashtagsInput, isCaptionLanguage, isTranscriptSource, parseCustomHashtags, trackUserEvent, TRANSCRIPT_SOURCES, updateWorkspace, workspacesKey, type ApiError, type CaptionLanguage, type Job, type JobInput, type JobPreview, type JobRangePayload, type JobSnapshot, type MeResponse, type TranscriptSource, type User } from "@/lib/api"
+import { api, CAPTION_LANGUAGES, CUSTOM_HASHTAGS_MAX, DEFAULT_TRANSCRIPT_SOURCE, fetchSourceInfo, formatCustomHashtagsInput, isCaptionLanguage, isTranscriptSource, mediaFileUrl, parseCustomHashtags, trackUserEvent, TRANSCRIPT_SOURCES, updateWorkspace, workspacesKey, type ApiError, type CaptionLanguage, type Job, type JobInput, type JobPreview, type JobRangePayload, type JobSnapshot, type MeResponse, type TranscriptSource, type User } from "@/lib/api"
 import { DEFAULT_CAPTION_STYLE, detectCaptionPreset, normalizeCaptionStyle, type CaptionStyle } from "@/lib/caption-style"
 import { CaptionStyleEditor } from "@/components/caption-style-editor"
 import { WorkspaceShell } from "@/components/chrome"
@@ -216,6 +243,7 @@ function Dashboard() {
   function sourceError(url: string, opts?: { requireGlobalPanels?: boolean; ranges?: ReadonlyArray<{ panelImages?: ThreePanelImages }> }) {
     if (opts?.requireGlobalPanels && missingGlobalPanel) return st.needPanelImages
     if (opts?.ranges && threePanel && !hasCompleteThreePanelImages(splitScreen, opts.ranges)) return st.needPanelImages
+    if (splitScreen.enabled && !threePanel && splitScreen.clips.some((clip) => !isValidClipSource(clip))) return st.need
     if (primarySource.kind === "upload") return primarySource.mediaId ? undefined : st.select
     if (primarySource.kind === "clip") return primarySource.clipId ? undefined : st.select
     if (!url.trim()) return t.urlRequired
@@ -255,6 +283,14 @@ function Dashboard() {
   const [cueRanges, setCueRanges] = useState<{ start: number; end: number; hookText?: string }[]>(draft?.cueRanges ?? [])
   const [activeManualIndex, setActiveManualIndex] = useState<number | null>(null)
   const [manualSplitCutIndex, setManualSplitCutIndex] = useState<number | null>(null)
+  const [manualClipDialog, setManualClipDialog] = useState<{
+    index: number
+    title: string
+    fallbackLabel: string
+    durationSec: number
+    initialClip: SplitScreenClipSource
+    isEditing: boolean
+  } | null>(null)
   const [reviewHookPreview, setReviewHookPreview] = useState<string | null>(null)
   const [description, setDescription] = useState(draft?.description ?? "")
   const [previousBrief, setPreviousBrief] = useState<string | null>(null)
@@ -1283,6 +1319,81 @@ function Dashboard() {
           : item,
       ),
     )
+  const updateRangeTimeline = (index: number, nextSegments: SplitScreenSegment[]) =>
+    form.setFieldValue(
+      "ranges",
+      form.state.values.ranges.map((item, i) =>
+        i === index
+          ? { ...item, splitTimeline: nextSegments.length ? nextSegments : undefined }
+          : item,
+      ),
+    )
+  const openManualAddClipDialog = (index: number, title: string, durationSec: number) => {
+    if (!splitScreen.enabled || threePanel || splitScreen.clips.length >= SPLIT_SCREEN_MAX_CLIPS) return
+    setManualClipDialog({
+      index,
+      title,
+      fallbackLabel: title,
+      durationSec,
+      initialClip: {
+        id: nextReviewClipId(splitScreen.clips),
+        kind: "upload",
+        label: "",
+      },
+      isEditing: false,
+    })
+  }
+  const openManualEditClipDialog = (
+    index: number,
+    title: string,
+    durationSec: number,
+    clip: SplitScreenClipSource,
+  ) => {
+    setManualClipDialog({
+      index,
+      title,
+      fallbackLabel: clip.label || title,
+      durationSec,
+      initialClip: clip,
+      isEditing: true,
+    })
+  }
+  const handleSaveManualClip = (savedClip: SplitScreenClipSource) => {
+    if (!manualClipDialog) return
+    const { index, durationSec, isEditing } = manualClipDialog
+    const existingValidClips = splitScreen.clips.filter(isValidClipSource)
+    setSplit((current) => upsertReviewClip(current, savedClip))
+    if (!isEditing) {
+      const targetRow = form.state.values.ranges[index]
+      const currentTimeline = pruneSplitTimeline(targetRow?.splitTimeline, existingValidClips)
+      const baseTimeline =
+        currentTimeline.length > 0
+          ? currentTimeline
+          : existingValidClips.length > 0
+            ? resolveSecondarySegments(undefined, existingValidClips, durationSec)
+            : []
+      updateRangeTimeline(index, appendClipToTimeline(baseTimeline, savedClip.id, durationSec))
+    }
+  }
+  const removeManualClipFromMoment = (index: number, clipId: string) => {
+    const targetRow = form.state.values.ranges[index]
+    const currentTimeline = pruneSplitTimeline(targetRow?.splitTimeline, splitScreen.clips)
+    updateRangeTimeline(index, removeClipFromTimeline(currentTimeline, clipId))
+  }
+  useEffect(() => {
+    const ranges = form.state.values.ranges
+    let changed = false
+    const nextRanges = ranges.map((row) => {
+      if (!row.splitTimeline?.length) return row
+      const pruned = pruneSplitTimeline(row.splitTimeline, splitScreen.clips)
+      if (pruned.length === row.splitTimeline.length) return row
+      changed = true
+      return { ...row, splitTimeline: pruned.length ? pruned : undefined }
+    })
+    if (changed) {
+      form.setFieldValue("ranges", nextRanges)
+    }
+  }, [form, splitScreen.clips])
   const changeAspectRatio = (value: string) => {
     const next = value as Job["aspectRatio"]
     setAspectRatio(next)
@@ -1344,7 +1455,8 @@ function Dashboard() {
   const editLoading = isEditing && !editingJob
   const submitting = create.isPending || updateJob.isPending || createPreview.isPending || appendOrCreateReviewJob.isPending
   const missingPanel = threePanel && (mode === "auto" ? !reviewFirst && missingGlobalPanel : !hasCompleteThreePanelImages(splitScreen, formValues.ranges))
-  const needsBroll = missingPanel || (splitScreen.enabled && !threePanel && !splitScreen.clips.length && !(reviewFirst && mode === "auto"))
+  const hasInvalidBrollClip = splitScreen.enabled && !threePanel && splitScreen.clips.some((clip) => !isValidClipSource(clip))
+  const needsBroll = missingPanel || (splitScreen.enabled && !threePanel && ((!splitScreen.clips.length && !(reviewFirst && mode === "auto")) || hasInvalidBrollClip))
   const locked = needsBroll || submitting || editLoading || !!blockingJob
   generationLocked.current = locked
   const activeJobMomentKeys = useMemo(() => activeRunMomentKeys(reviewJobData), [reviewJobData])
@@ -1860,10 +1972,11 @@ function Dashboard() {
               ) : <p className="text-xs leading-relaxed text-muted-foreground">{t.rangeHint}</p>}
               <div className="space-y-2">
                 {formValues.ranges.map((rangeRow, index) => {
+                  const isTwoPanelSplit = splitScreen.enabled && !threePanel
+                  const validBrollClips = splitScreen.clips.filter(isValidClipSource)
                   const showTwoPanelVideoCut =
-                    splitScreen.enabled &&
-                    splitScreen.layout !== "three_panel" &&
-                    splitScreen.clips.some((clip) => clip.mediaType !== "image")
+                    isTwoPanelSplit &&
+                    validBrollClips.some((clip) => clip.mediaType !== "image")
                   const rowStart = Number(rangeRow?.start)
                   const rowEnd = Number(rangeRow?.end)
                   const rowRangeValid = Boolean(
@@ -1874,6 +1987,28 @@ function Dashboard() {
                       rowStart >= 0 &&
                       rowEnd > rowStart,
                   )
+                  const effectiveRowDuration = rowRangeValid
+                    ? primaryOutputDuration(
+                        resolvePrimarySegments(rowStart, rowEnd, rangeRow?.primarySegments),
+                      )
+                    : Math.max(1, formValues.duration)
+                  const rowTimeline = isTwoPanelSplit
+                    ? pruneSplitTimeline(rangeRow?.splitTimeline, splitScreen.clips)
+                    : []
+                  const rowClips: SplitScreenClipSource[] = []
+                  if (rowTimeline.length) {
+                    const seenIds = new Set<string>()
+                    for (const seg of rowTimeline) {
+                      if (seenIds.has(seg.clipId)) continue
+                      const found = splitScreen.clips.find((c) => c.id === seg.clipId)
+                      if (found) {
+                        seenIds.add(seg.clipId)
+                        rowClips.push(found)
+                      }
+                    }
+                  }
+                  const clipsFull = splitScreen.clips.length >= SPLIT_SCREEN_MAX_CLIPS
+                  const rowTitle = `${t.clip} ${String(index + 1).padStart(2, "0")}`
                   const primaryValid =
                     primarySource.kind === "upload"
                       ? Boolean(primarySource.mediaId)
@@ -1943,44 +2078,12 @@ function Dashboard() {
                         form.setFieldValue("ranges", formValues.ranges.filter((_, i) => i !== index))
                         setActiveManualIndex((current) => current === null ? null : current === index ? null : current > index ? current - 1 : current)
                         setManualSplitCutIndex((current) => current === null ? null : current === index ? null : current > index ? current - 1 : current)
+                        setManualClipDialog((current) => current === null ? null : current.index === index ? null : current.index > index ? { ...current, index: current.index - 1 } : current)
                       }}
                       className="mb-0.5 text-muted-foreground hover:text-destructive"
                     >
                       <X className="size-4" />
                     </Button>
-                    {showTwoPanelVideoCut && (
-                      <div className="col-span-full flex items-center justify-between gap-2 pt-0.5">
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <span className="inline-flex">
-                              <Button
-                                type="button"
-                                variant="outline"
-                                size="sm"
-                                data-testid={`manual-range-sync-cut-${index}`}
-                                disabled={Boolean(syncCutDisabledReason)}
-                                onClick={() => setManualSplitCutIndex(index)}
-                                className="min-h-11 gap-1.5 px-2.5 text-xs sm:min-h-8"
-                              >
-                                <Scissors aria-hidden="true" className="size-3.5" />
-                                <span>{t.workspaceSplitCutAction}</span>
-                                {rowEditCount > 0 && (
-                                  <Badge
-                                    variant="secondary"
-                                    className="h-4 px-1.5 font-mono text-[10px] tabular-nums"
-                                  >
-                                    {rowEditCount}
-                                  </Badge>
-                                )}
-                              </Button>
-                            </span>
-                          </TooltipTrigger>
-                          {syncCutDisabledReason && (
-                            <TooltipContent side="bottom">{syncCutDisabledReason}</TooltipContent>
-                          )}
-                        </Tooltip>
-                      </div>
-                    )}
                     <Field className="col-span-full">
                       <div className="flex items-center justify-between gap-2">
                         <FieldLabel htmlFor={`range-hook-${index}`} className="text-xs">
@@ -2006,6 +2109,113 @@ function Dashboard() {
                         className="h-9 min-h-10 rounded-md bg-background text-xs sm:min-h-9"
                       />
                     </Field>
+                    {isTwoPanelSplit && (
+                      <div className="col-span-full flex flex-wrap items-center gap-1.5 pt-0.5">
+                        {rowClips.map((clip) => (
+                          <span
+                            key={clip.id}
+                            data-testid={`manual-moment-clip-chip-${index}-${clip.id}`}
+                            className="inline-flex max-w-full items-center gap-1 rounded-md border border-border/80 bg-secondary/50 py-0.5 pl-1.5 pr-1 text-xs"
+                          >
+                            <button
+                              type="button"
+                              title={st.reviewEditClip}
+                              onClick={() =>
+                                openManualEditClipDialog(index, rowTitle, effectiveRowDuration, clip)
+                              }
+                              className="inline-flex min-h-11 min-w-0 items-center gap-1.5 text-left outline-none hover:text-foreground focus-visible:underline sm:min-h-0"
+                            >
+                              <span
+                                aria-hidden="true"
+                                className="size-2 shrink-0 rounded-full"
+                                style={{ backgroundColor: clipColor(clip.id) }}
+                              />
+                              {clip.mediaType === "image" && clip.mediaId && (
+                                <img
+                                  src={mediaFileUrl(clip.mediaId)}
+                                  alt=""
+                                  width={16}
+                                  height={16}
+                                  className="size-4 shrink-0 rounded-[2px] object-cover"
+                                />
+                              )}
+                              <span className="max-w-[140px] truncate font-medium">
+                                {clip.label || st.broll}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={st.reviewRemoveClip}
+                              title={st.reviewRemoveClip}
+                              onClick={() => removeManualClipFromMoment(index, clip.id)}
+                              className="grid size-11 shrink-0 place-items-center rounded text-muted-foreground outline-none transition-colors hover:bg-destructive/15 hover:text-destructive focus-visible:ring-1 focus-visible:ring-accent sm:size-4"
+                            >
+                              <X aria-hidden="true" className="size-3" />
+                            </button>
+                          </span>
+                        ))}
+                        {showTwoPanelVideoCut && (
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <span className="inline-flex">
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  data-testid={`manual-range-sync-cut-${index}`}
+                                  disabled={Boolean(syncCutDisabledReason)}
+                                  onClick={() => setManualSplitCutIndex(index)}
+                                  className="min-h-11 gap-1.5 px-2.5 text-xs sm:min-h-8"
+                                >
+                                  <Scissors aria-hidden="true" className="size-3.5" />
+                                  <span>{t.workspaceSplitCutAction}</span>
+                                  {rowEditCount > 0 && (
+                                    <Badge
+                                      variant="secondary"
+                                      className="h-4 px-1.5 font-mono text-[10px] tabular-nums"
+                                    >
+                                      {rowEditCount}
+                                    </Badge>
+                                  )}
+                                </Button>
+                              </span>
+                            </TooltipTrigger>
+                            {syncCutDisabledReason && (
+                              <TooltipContent side="bottom">{syncCutDisabledReason}</TooltipContent>
+                            )}
+                          </Tooltip>
+                        )}
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          data-testid={`manual-add-clip-${index}`}
+                          disabled={clipsFull}
+                          onClick={() =>
+                            openManualAddClipDialog(index, rowTitle, effectiveRowDuration)
+                          }
+                          className="min-h-11 gap-1 px-2.5 text-xs sm:min-h-8"
+                        >
+                          <Plus aria-hidden="true" className="size-3.5" />
+                          <span>{st.reviewAddClip}</span>
+                        </Button>
+                        {clipsFull && (
+                          <span className="text-[11px] text-muted-foreground">
+                            {st.clipImageFull}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {isTwoPanelSplit && splitScreen.clips.length > 0 && (
+                      <div className="col-span-full -mx-2.5 -mb-2.5 mt-0.5">
+                        <SplitTimelineEditor
+                          clips={splitScreen.clips}
+                          duration={effectiveRowDuration}
+                          value={rowTimeline}
+                          onChange={(next) => updateRangeTimeline(index, next)}
+                        />
+                      </div>
+                    )}
                   </div>
                   )
                 })}
@@ -3399,6 +3609,25 @@ function Dashboard() {
         </div>
       </DialogContent>
     </Dialog>
+    {manualClipDialog && (
+      <ReviewClipDialog
+        open
+        onOpenChange={(open) => {
+          if (!open) setManualClipDialog(null)
+        }}
+        title={`${manualClipDialog.isEditing ? st.reviewEditClip : st.reviewAddClip} · ${manualClipDialog.title}`}
+        fallbackLabel={manualClipDialog.fallbackLabel}
+        durationSec={manualClipDialog.durationSec}
+        initialClip={manualClipDialog.initialClip}
+        isEditing={manualClipDialog.isEditing}
+        onSave={handleSaveManualClip}
+        onDelete={
+          manualClipDialog.isEditing
+            ? () => removeManualClipFromMoment(manualClipDialog.index, manualClipDialog.initialClip.id)
+            : undefined
+        }
+      />
+    )}
     {manualSplitCutIndex !== null && (() => {
       const target = formValues.ranges[manualSplitCutIndex]
       if (!target) return null
