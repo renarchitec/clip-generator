@@ -1,106 +1,219 @@
-# DartClip
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.png">
+    <img src="docs/assets/banner-light.png" alt="DartClip" width="100%" />
+  </picture>
+</p>
+<div align="center">
 
-[English](#english) · [Bahasa Indonesia](#bahasa-indonesia)
+### Long Videos to Short Clips · Web & Local Desktop
 
-[MIT License](LICENSE) · Copyright (c) 2026 Rizky Alfiansyah (renarchitec)
+**English** · [Bahasa Indonesia](README.id.md)
 
-## English
+---
 
-DartClip turns long videos into short, captioned clips for vertical feeds. Use the macOS or Windows desktop app to process video on your computer, or self-host the web app to process video on a server and work from your browser.
+[Install](#install) · [Features](#features) · [Self-Hosting](#self-hosting) · [MCP & Bot](#ai-agents-mcp--telegram-bot) · [Development](#development--tests) · [FAQ](#faq)
 
-### Features
+[![Rust](https://img.shields.io/badge/Rust-media%20engine-000000?style=flat-square&logo=rust)](rust/Cargo.toml) [![Tauri v2](https://img.shields.io/badge/Tauri-v2-24C8D8?style=flat-square&logo=tauri)](apps/desktop-tauri/src-tauri/Cargo.toml) [![TanStack Start](https://img.shields.io/badge/TanStack-Start-FF4154?style=flat-square)](apps/web/package.json) [![NestJS](https://img.shields.io/badge/NestJS-API-E0234E?style=flat-square&logo=nestjs)](apps/api/package.json) [![FFmpeg](https://img.shields.io/badge/FFmpeg-auto--setup-007808?style=flat-square&logo=ffmpeg)](#desktop-app) [![Desktop release](https://img.shields.io/github/v/release/renarchitec/clip-generator?style=flat-square&label=desktop)](https://github.com/renarchitec/clip-generator/releases/latest) [![MIT License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
-- **Video sources.** Use a YouTube VOD URL or upload a local video. For a live YouTube stream with DVR, pick a manual range or clip the last 30, 60, or 90 seconds. Add Netscape-format cookies for login-gated YouTube downloads in desktop Settings or in your own web account settings.
-- **Moment detection and transcripts.** Use Auto to pick and render moments, Review to choose candidates before rendering, or Manual to mark time ranges. Choose YouTube subtitles, Auto, or Live Chat + STT, which uses chat spikes to find moments in VODs and Whisper to transcribe audio. Guide selection with a clip brief, refine it with AI Enhance, and reuse briefs from history. Set the caption language and custom hashtags per job.
-- **Reframing and Clip Editor.** Choose `center_crop` (default), `face_tracking`, `blurred_fill`, `black_bars`, or Free crop to pan and zoom the output frame. Trim on the editor timeline and adjust panel framing by hand. Position custom watermarks by dragging them in the frame preview, add an outro, and check the safe zone for TikTok's collapsed caption.
-- **Hooks and covers.** Choose a hook template and edit each clip's hook text before rendering. Entrance and exit motion animate the headline and its accent rule where the template has one. For supported publishing targets, the cover defaults to the frame at 450 ms when the hook has an entrance animation.
-- **Publishing and integrations.** Publish to YouTube and Instagram or send a draft to TikTok. Desktop signs in once to the web API address saved in Settings, syncs clips on first publish or schedule with chunked uploads, and shows publication status on clip cards. Set or change the password in web Settings, including after signing up with Google. Save reusable workspace templates. Create a per-user API token to connect a generic MCP client or the Telegram bot to the web API at `/api/mcp`.
+</div>
 
-### Install with an AI assistant
+---
 
-Paste this prompt into an AI assistant. The manual steps are below.
+**DartClip** is an open-source video clipper for YouTube VODs and live streams with DVR, TikTok, Instagram, and local video files. Make `9:16`, `1:1`, and `16:9` clips with word-level karaoke captions, live hook overlays, YuNet ONNX face tracking, and Split Screen layouts. Publish directly to YouTube, Instagram, and TikTok through the web app. Run DartClip locally on macOS or Windows with Rust and bundled SQLite, with no database setup, or self-host TanStack Start, NestJS, and a Rust worker.
 
-```text
-Help me install DartClip from https://github.com/renarchitec/clip-generator. Ask whether I want macOS desktop, Windows x64 desktop, or self-hosted web. Check my OS, CPU architecture, shell, and which prerequisites are installed.
+<p align="center">
+  <img src="docs/assets/screenshots/dartclip-workspace.png" alt="DartClip workspace with Review Moments, a vertical frame and hook preview, and Tools and Settings" width="100%" />
+</p>
 
-For desktop, find the newest desktop-v* tag at https://github.com/renarchitec/clip-generator/releases (for example desktop-v0.1.18). Clone that tag into a new folder. Check the commands below against the tagged files, including apps/desktop-tauri/build-macos.sh on macOS. Use the platform's local bundle command and show me where it puts the app or installer.
+<details>
+<summary><strong>Click here to see more previews</strong></summary>
 
-For self-hosting, ask for the intended web URL. Check the root .env.example and the API, web, and worker-rust Dockerfiles on main. Use the Rust worker image or build worker-rust/Dockerfile from the repo root. Set up private PostgreSQL and Redis services and a persistent clips volume shared by the API and worker. Tell me which settings to fill in locally and keep credentials out of chat.
+### Clip Editor
 
-Show commands with their working directories. Ask before using administrator privileges or exposing services publicly. Keep OS protections enabled. After setup, help me render and play one short clip using a video I choose.
-```
+Trim or split a clip on the timeline while previewing its crop, hook, and captions.
 
-### Build Desktop from source
+<p align="center">
+  <img src="docs/assets/screenshots/dartclip-editor.png" alt="Clip Editor with a vertical preview, word-level captions, timeline, and Hook and Text controls" width="100%" />
+</p>
 
-Pick the newest `desktop-v*` tag. The commands use `desktop-v0.1.18`. [GitHub Releases](https://github.com/renarchitec/clip-generator/releases)
+### Clips Library & Workspaces
 
-Install Git, Node.js 22, pnpm 10.8.0, and stable Rust. On macOS, install Xcode Command Line Tools with `xcode-select --install`. On Windows x64, use the Rust MSVC toolchain, Visual Studio Build Tools with **Desktop development with C++** and a Windows SDK, and Microsoft Edge WebView2 Runtime.
+Search clips, switch workspaces, and check publish status from the grid.
+
+<p align="center">
+  <img src="docs/assets/screenshots/dartclip-clips.png" alt="Clips Library grid with a workspace switcher, search, viral scores, and platform badges" width="100%" />
+</p>
+
+### Multi-Platform Publishing
+
+Select connected accounts, draft captions, and publish now or schedule a post.
+
+<p align="center">
+  <img src="docs/assets/screenshots/dartclip-publish.png" alt="Publish dialog with YouTube, Instagram, and TikTok accounts, caption goals, and scheduling" width="100%" />
+</p>
+
+</details>
+
+## Install
+
+<a name="desktop-app"></a>
+
+### Desktop App (Recommended)
+
+Download the installer for your system from [GitHub Releases](https://github.com/renarchitec/clip-generator/releases/latest).
+
+| System | Installer |
+| --- | --- |
+| macOS (Apple Silicon) | `DartClip_<version>_aarch64.dmg` |
+| macOS (Intel) | `DartClip_<version>_x64.dmg` |
+| Windows (64-bit) | `DartClip_<version>_x64-setup.exe` |
+
+On first launch, DartClip downloads FFmpeg and yt-dlp to `~/DartClip/bin` (`%USERPROFILE%\DartClip\bin` on Windows). Set `DARTCLIP_DATA_DIR` to change the data directory. The built-in updater checks the release's `latest.json` and verifies update signatures.
+
+If your OS flags the unsigned beta installer, use the steps below after confirming you downloaded it from the official release.
+
+| You see | What to do |
+| --- | --- |
+| macOS Gatekeeper warning | Move DartClip to Applications, try opening it, then choose **System Settings > Privacy & Security > Open Anyway**. From Terminal, you can run `xattr -cr /Applications/DartClip.app`. |
+| Windows SmartScreen warning | Select **More info > Run anyway**. |
+
+### Build Desktop from Source
+
+Clone the repository and check out a `desktop-v*` release tag. Install Node.js 22, `pnpm@10.8.0`, and stable Rust. On macOS, install Xcode Command Line Tools with `xcode-select --install`. On Windows, use the Rust MSVC toolchain, Visual Studio Build Tools with **Desktop development with C++** and a Windows SDK, and Microsoft Edge WebView2 Runtime.
+
+From the repository root, install dependencies and build the frontend.
 
 ```sh
-git clone --branch desktop-v0.1.18 --depth 1 https://github.com/renarchitec/clip-generator.git
-cd clip-generator
 pnpm install --frozen-lockfile
 pnpm --filter web build:desktop
 ```
 
-**macOS.** Use the Tauri build from the [macOS build script](apps/desktop-tauri/build-macos.sh) with updater artifacts disabled for a local build.
+**macOS.** Build the app and DMG with updater artifacts disabled. Copy `DartClip.app` from the printed `bundle/macos` path to Applications.
 
 ```sh
 cd apps/desktop-tauri/src-tauri
 pnpm dlx @tauri-apps/cli@2 build --bundles app,dmg --config '{"bundle":{"createUpdaterArtifacts":false}}'
 ```
 
-Copy `DartClip.app` from the printed `bundle/macos` path to Applications.
-
-**Windows x64 (PowerShell).** From the repository root, build the NSIS installer and run the resulting `*-setup.exe` from the printed `bundle/nsis` path.
+**Windows x64 (PowerShell).** From the root, build the NSIS installer and run the `*-setup.exe` from the printed `bundle/nsis` path.
 
 ```powershell
 cd apps/desktop-tauri/src-tauri
 pnpm dlx @tauri-apps/cli@2 build --bundles nsis --no-sign
 ```
 
-DartClip downloads FFmpeg and yt-dlp on first launch. Configure your model and transcription providers in desktop Settings for the workflows that use them.
+## Self-Hosting
 
-### Self-host the web app
+Run PostgreSQL, Redis, `apps/api`, `apps/web`, and the Rust worker on a private network. Mount the same persistent volume at `CLIPS_DIR` in the API and worker containers. The worker needs write access as UID/GID `10001:10001`. Add `apps/telegram-bot` if you want Telegram access.
 
-1. Set up Docker with PostgreSQL and Redis on a private network and give both data volumes. Clone `main` and build the web and API images from the repository root.
+The repo ships Dockerfiles. Supply your own deployment configuration because there is no committed `docker-compose.yml`. Build or pull the images from the repository root.
 
-   ```sh
-   git clone --branch main --depth 1 https://github.com/renarchitec/clip-generator.git
-   cd clip-generator
-   docker build -f apps/web/Dockerfile -t dartclip-web .
-   docker build -f apps/api/Dockerfile -t dartclip-api .
-   docker pull ghcr.io/renarchitec/dartclip-worker-rust:latest
-   ```
+```sh
+docker build -f apps/web/Dockerfile -t dartclip-web .
+docker build -f apps/api/Dockerfile -t dartclip-api .
+docker pull ghcr.io/renarchitec/dartclip-worker-rust:latest
+```
 
-   To build the worker from the same checkout, run `docker build -f worker-rust/Dockerfile -t dartclip-worker-rust .`.
-2. Use the [environment template](.env.example) to configure each service. Set `DATABASE_URL` on the API and the same `REDIS_URL` on the API and worker using internal service addresses. Mount the same writable clips volume at `CLIPS_DIR` in both containers (default `/data/clips`). If using a bind mount, grant the Rust worker's UID/GID `10001:10001` write access.
-3. Set the API's `PUBLIC_WEB_URL` to the browser-facing URL. Point the web container at the API's internal origin, such as `http://dartclip-api:3000`, using the upstream setting in the [web app README](apps/web/README.md). Expose the web service over HTTPS. Its server proxies `/api/*` to the API.
-4. Set the worker's `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL` for model-backed workflows, and the `STT_*` settings in the template for your transcription provider. For social publishing or per-user YouTube cookies, set `SOCIAL_TOKEN_KEY` on the API. Give the Rust worker the same key to decrypt per-user cookies.
-5. Start one API, web, and Rust worker container using your Docker deployment setup. The API applies migrations on startup. Register the first account to become admin, then submit a short video, render a clip, and download it to check the shared volume.
+To build the worker from your checkout or build the optional bot, use the corresponding Dockerfile.
 
-### Repository and local development
+```sh
+docker build -f worker-rust/Dockerfile -t dartclip-worker-rust .
+docker build -f apps/telegram-bot/Dockerfile -t dartclip-telegram-bot .
+```
 
-| Path | Contents |
+Use the [environment template](.env.example) to configure each service.
+
+| Service or feature | Variables | Purpose |
+| --- | --- | --- |
+| API and worker | `DATABASE_URL` (API), `REDIS_URL`, `CLIPS_DIR`, `PORT` (API) | Point to private Postgres and Redis. Use the same Redis and clips volume on both services. The default clips path is `/data/clips`. |
+| Web | `API_INTERNAL_URL`, `PORT` | Point the web server at the API's private origin, e.g. `http://dartclip-api:3000`. The web server proxies `/api/*`. |
+| Registration and login | `ALLOW_REGISTRATION`, `REGISTRATION_DEFAULT_ROLE`, `GOOGLE_AUTH_CLIENT_ID`, `GOOGLE_AUTH_CLIENT_SECRET` | Control signups and optional Google sign-in. |
+| Publishing and cookies | `PUBLIC_WEB_URL`, `SOCIAL_TOKEN_KEY` | Set the public origin and encryption key on the API. Share the key with the worker for YouTube cookies. |
+| Social OAuth | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `INSTAGRAM_CLIENT_ID`, `INSTAGRAM_CLIENT_SECRET`, `INSTAGRAM_CONFIG_ID`, `TIKTOK_CLIENT_KEY`, `TIKTOK_CLIENT_SECRET` | Set server defaults for YouTube, Instagram, and TikTok. Users can also configure their own app credentials in web Settings. |
+| Model and media providers | `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `STT_*`, `IMAGE_GEN_*`, `SEARXNG_BASE_URL`, `SERPER_API_KEY`, `YTDLP_COOKIES_FILE` | Configure the LLM where used and set up transcription, optional image generation and search, or a worker-wide cookies file. |
+| Telegram bot | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_IDS`, `DARTCLIP_MCP_URL`, `DARTCLIP_API_TOKEN`, `BOT_LANGUAGE`, `LLM_*` | Set bot access, endpoint, language, and the model for free-text requests. |
+
+Once PostgreSQL and Redis are up, start the API, web app, and worker. The API applies database migrations at startup. Register the first user in the web app, then render and download a short clip to verify the shared volume.
+
+## Features
+
+| Feature | Requirements | What it does |
+| --- | --- | --- |
+| Video Sources & Live DVR | FFmpeg and yt-dlp. Cookies for login-gated YouTube videos. | Import YouTube VOD or live DVR, TikTok, Instagram, or a local MP4, MOV, or WebM. For live DVR, mark a manual range of up to 30 minutes or take the last 30, 60, or 90 seconds. |
+| Clipping Modes & Goal-Aware AI | LLM for Auto and Review Moments. | Let Auto choose and render moments, approve scored candidates in Review Moments, or mark time ranges in Manual. Guide selection with a brief and a goal for reach, comments, shares and saves, or follows. |
+| Transcripts & STT | YouTube subtitles or a Whisper STT endpoint. | Use existing subtitles, fall back to speech-to-text, or use live chat replay spikes with STT for YouTube VODs. Word timestamps drive karaoke highlighting. |
+| Reframing & Split Screen | Local media engine or Rust server worker. | Render `9:16`, `1:1`, or `16:9` with center crop, face tracking, blur, black bars, or free crop. Vertical layouts include Two Speakers, Streamer/Facecam, and Split Screen with B-roll or three panels. |
+| Clip Editor & Overlays | Local media engine or Rust server worker. | Trim or cut on a timeline, adjust panel framing, and preview animated hooks, karaoke subtitles, and the TikTok safe zone. Add watermarks and outros, then overwrite the clip or save a copy. |
+| Workspaces & Clips Library | DartClip workspace. | Reuse workspace templates, search and filter clips, move or delete clips in bulk, and track job progress and publication status. |
+| Publishing & Desktop Sync | Web API and connected social accounts. LLM for generated captions. | Publish or schedule to YouTube, Instagram, and TikTok, including TikTok inbox drafts. Desktop syncs a clip to the server in chunks when first publishing or scheduling it. |
+| Local-First Desktop App | macOS or Windows. Internet for the first tool download. | Render on your machine with a loopback Rust API, bundled SQLite, and the OS keyring for secrets. |
+| Interface & Localization | Desktop or web. | Switch between English and Bahasa Indonesia, choose light, dark, or system theme, and use the web workspace on mobile. |
+
+Manual clipping, editing, and reframing need no LLM key. Auto, Review Moments, and generated post captions use an OpenAI-compatible LLM. For on-video subtitles, use source captions where available or configure a Whisper STT endpoint for transcription.
+
+## AI Agents (MCP) & Telegram Bot
+
+The web API serves stateless Streamable HTTP at `POST /api/mcp`. Create a personal API token in **Settings > API Tokens** (up to 20 active tokens per user). Send the `dc_...` token as a Bearer credential. Replace the domain and token in your client's config.
+
+```json
+{
+  "mcpServers": {
+    "dartclip": {
+      "type": "http",
+      "url": "https://<your-domain>/api/mcp",
+      "headers": {
+        "Authorization": "Bearer dc_..."
+      }
+    }
+  }
+}
+```
+
+<details>
+<summary><strong>16 MCP tools</strong></summary>
+
+| Workflow | Tools |
 | --- | --- |
-| `apps/api` | NestJS API, Prisma and PostgreSQL, and BullMQ queues |
-| `apps/web` | TanStack Start web app and the desktop frontend |
-| `apps/desktop-tauri` | Tauri shell for macOS and Windows |
-| `apps/telegram-bot` | grammY bot that uses the DartClip MCP server |
-| `packages/shared` | Shared TypeScript job and clip contracts |
-| `rust/` | Media engine, face tracking, local Axum API, and worker binary |
-| `worker-rust/` | BullMQ bridge and Rust worker container |
-| `worker/` | Legacy Python worker and fonts shared by the Rust image |
-| `apps/landing` | Public landing page |
+| Accounts and templates | `list_social_accounts`, `list_templates` |
+| Jobs | `create_job`, `list_jobs`, `get_job`, `cancel_job`, `retry_job` |
+| Clips | `list_clips`, `get_clip`, `regenerate_caption` |
+| Publishing | `publish_clip`, `schedule_job_publish`, `list_publications`, `cancel_publication`, `retry_publication`, `refresh_metrics` |
 
-For API and web development, start PostgreSQL and Redis locally. Use Node.js 22 and pnpm 10.8.0. From the root of a fresh checkout, install dependencies and create the local API configuration.
+</details>
+
+### Telegram Bot
+
+`apps/telegram-bot` is a grammY client that calls `/api/mcp` using `DARTCLIP_API_TOKEN`. Set `TELEGRAM_ALLOWED_USER_IDS` to restrict access. Use `/clip`, `/templates`, `/jobs`, `/clips`, `/accounts`, or `/cancel`, or configure an LLM to call tools from free-text messages. For free-text requests, the bot asks for inline confirmation before publishing, scheduling, cancelling a job or publication, or retrying a publication. Finished clips carry **Publish**, **Caption**, and **Jadwalkan** (Schedule) buttons.
+
+## Development & Tests
+
+```text
+apps/
+├── api/                   NestJS API, Prisma, BullMQ, and MCP
+├── web/                   TanStack Start web app and desktop frontend
+├── desktop-tauri/         Tauri v2 desktop shell
+├── telegram-bot/          grammY client for DartClip MCP
+└── landing/               Public landing page
+packages/shared/           Shared TypeScript contracts
+rust/crates/
+├── dartclip-core/         Media pipeline, LLM, and STT
+├── dartclip-face/         YuNet ONNX face tracking
+├── dartclip-local-api/    Desktop Axum API and SQLite
+└── dartclip-worker/       Rust worker executable
+worker-rust/               Active server worker and BullMQ bridge
+worker/                    Legacy Python worker and bundled OFL fonts
+```
+
+The Rust worker image uses the [OFL fonts](worker/fonts/OFL.txt) in `worker/fonts/`. For local API and web development, run PostgreSQL and Redis and use Node.js 22 and `pnpm@10.8.0`.
 
 ```sh
 pnpm install --frozen-lockfile
 cp .env.example apps/api/.env
 ```
 
-In `apps/api/.env`, set `DATABASE_URL`, `REDIS_URL`, an absolute writable `CLIPS_DIR`, `PORT=3001`, and `PUBLIC_WEB_URL=http://localhost:3000`. Then run the API and web app in separate terminals from the repository root.
+In `apps/api/.env`, set `DATABASE_URL`, `REDIS_URL`, an absolute writable `CLIPS_DIR`, `PORT=3001`, and `PUBLIC_WEB_URL=http://localhost:3000`. From the repo root, prepare the database and start the API.
 
 ```sh
 pnpm --filter api exec prisma migrate deploy
@@ -108,118 +221,73 @@ pnpm --filter api prisma:generate
 pnpm --filter api dev
 ```
 
-```sh
-API_INTERNAL_URL=http://localhost:3001 pnpm --filter web dev
-```
-
-Open `http://localhost:3000`. For rendering, run the Rust worker with access to the same Redis and clips directory. To check the Rust workspace locally with stable Rust, run `cargo check --workspace --manifest-path rust/Cargo.toml`.
-
-## Bahasa Indonesia
-
-DartClip mengubah video panjang menjadi klip pendek bertakarir untuk feed vertikal. Gunakan aplikasi desktop macOS atau Windows untuk memproses video di komputer sendiri, atau jalankan aplikasi web di server sendiri dan akses lewat browser.
-
-### Fitur
-
-- **Sumber video.** Gunakan URL VOD YouTube atau unggah video lokal. Untuk siaran YouTube yang masih live dan memiliki DVR, pilih rentang manual atau potong 30, 60, atau 90 detik terakhir. Tambahkan cookie berformat Netscape untuk unduhan YouTube yang memerlukan login di Pengaturan desktop atau di pengaturan akun web masing-masing.
-- **Deteksi momen dan transkrip.** Pakai Otomatis untuk memilih dan merender momen, Tinjau Momen untuk memilih kandidat sebelum render, atau Manual untuk menandai rentang waktu. Pilih subtitle YouTube, Otomatis, atau Live Chat + STT, yang mencari lonjakan chat di VOD dan memakai Whisper untuk mentranskripsi audio. Arahkan pemilihan momen lewat brief klip, rapikan dengan tombol Perjelas yang memakai AI, dan gunakan kembali brief dari riwayat. Atur bahasa takarir dan tagar kustom per job.
-- **Pembingkaian dan Editor Klip.** Pilih `center_crop` (bawaan), `face_tracking`, `blurred_fill`, `black_bars`, atau Potong bebas (Free crop) untuk menggeser dan memperbesar bingkai. Pangkas durasi di timeline editor dan atur bingkai panel secara manual. Seret watermark kustom di pratinjau frame, tambahkan outro, dan periksa zona aman untuk tampilan caption TikTok yang ringkas.
-- **Hook dan sampul.** Pilih template hook dan edit teks hook tiap klip sebelum render. Animasi masuk dan keluar menggerakkan judul dan garis aksen pada template yang memilikinya. Untuk tujuan publikasi yang mendukung sampul, frame pada 450 ms menjadi pilihan bawaan saat animasi masuk hook aktif.
-- **Publikasi dan integrasi.** Publikasikan ke YouTube dan Instagram atau kirim draf ke TikTok. Masuk sekali ke API web yang alamatnya tersimpan di Pengaturan desktop. Desktop menyinkronkan klip saat pertama kali dipublikasikan atau dijadwalkan dengan unggahan per bagian dan menampilkan status publikasi di kartu klip. Buat atau ubah kata sandi di Pengaturan web, termasuk setelah mendaftar lewat Google. Simpan template workspace untuk dipakai lagi. Buat token API per pengguna untuk menghubungkan klien MCP umum atau bot Telegram ke API web di `/api/mcp`.
-
-### Instalasi dengan bantuan AI
-
-Salin prompt ini ke asisten AI. Langkah manual ada di bawah.
-
-```text
-Bantu saya memasang DartClip dari https://github.com/renarchitec/clip-generator. Tanyakan apakah saya ingin desktop macOS, desktop Windows x64, atau web di server sendiri. Periksa OS, arsitektur prosesor, shell, dan prasyarat yang sudah terpasang.
-
-Untuk desktop, cari tag desktop-v* terbaru di https://github.com/renarchitec/clip-generator/releases (contohnya desktop-v0.1.18). Clone tag itu ke folder baru. Cocokkan perintah di bawah dengan file pada tag tersebut, termasuk apps/desktop-tauri/build-macos.sh untuk macOS. Pakai perintah build lokal sesuai platform dan tunjukkan lokasi aplikasi atau installer.
-
-Untuk self-host, tanyakan URL web yang akan dipakai. Periksa .env.example di root serta Dockerfile API, web, dan worker-rust pada branch main. Pakai image worker Rust atau build worker-rust/Dockerfile dari root repo. Siapkan PostgreSQL dan Redis di jaringan privat serta volume klip persisten yang dipakai bersama oleh API dan worker. Jelaskan pengaturan yang perlu saya isi secara lokal dan jaga agar kredensial tidak masuk ke chat.
-
-Sertakan folder kerja untuk tiap perintah. Minta persetujuan sebelum memakai hak administrator atau membuka layanan ke publik. Biarkan proteksi OS tetap aktif. Setelah instalasi, bantu saya merender dan memutar satu klip pendek dari video pilihan saya.
-```
-
-### Build Desktop dari kode sumber
-
-Pilih tag `desktop-v*` terbaru. Contoh perintah ini memakai `desktop-v0.1.18`. [GitHub Releases](https://github.com/renarchitec/clip-generator/releases)
-
-Siapkan Git, Node.js 22, pnpm 10.8.0, dan Rust stable. Di macOS, pasang Xcode Command Line Tools dengan `xcode-select --install`. Di Windows x64, pakai toolchain Rust MSVC, Visual Studio Build Tools dengan **Desktop development with C++** dan Windows SDK, serta Microsoft Edge WebView2 Runtime.
-
-```sh
-git clone --branch desktop-v0.1.18 --depth 1 https://github.com/renarchitec/clip-generator.git
-cd clip-generator
-pnpm install --frozen-lockfile
-pnpm --filter web build:desktop
-```
-
-**macOS.** Jalankan langkah build Tauri dari [skrip build macOS](apps/desktop-tauri/build-macos.sh) dengan artefak updater dinonaktifkan untuk build lokal.
-
-```sh
-cd apps/desktop-tauri/src-tauri
-pnpm dlx @tauri-apps/cli@2 build --bundles app,dmg --config '{"bundle":{"createUpdaterArtifacts":false}}'
-```
-
-Salin `DartClip.app` dari lokasi `bundle/macos` yang ditampilkan ke Applications.
-
-**Windows x64 (PowerShell).** Dari root repo, build installer NSIS, lalu jalankan `*-setup.exe` dari lokasi `bundle/nsis` yang ditampilkan.
-
-```powershell
-cd apps/desktop-tauri/src-tauri
-pnpm dlx @tauri-apps/cli@2 build --bundles nsis --no-sign
-```
-
-DartClip mengunduh FFmpeg dan yt-dlp saat pertama dibuka. Atur penyedia model dan transkripsi di Pengaturan desktop untuk alur kerja yang memakainya.
-
-### Self-host aplikasi web
-
-1. Siapkan Docker dengan PostgreSQL dan Redis di jaringan privat serta volume data untuk keduanya. Clone branch `main` dan build image web dan API dari root repo.
-
-   ```sh
-   git clone --branch main --depth 1 https://github.com/renarchitec/clip-generator.git
-   cd clip-generator
-   docker build -f apps/web/Dockerfile -t dartclip-web .
-   docker build -f apps/api/Dockerfile -t dartclip-api .
-   docker pull ghcr.io/renarchitec/dartclip-worker-rust:latest
-   ```
-
-   Untuk membuat image worker dari checkout yang sama, jalankan `docker build -f worker-rust/Dockerfile -t dartclip-worker-rust .`.
-2. Gunakan [template konfigurasi](.env.example) untuk mengatur tiap layanan. Isi `DATABASE_URL` pada API dan `REDIS_URL` yang sama pada API dan worker dengan alamat layanan internal. Pasang volume klip yang bisa ditulis pada `CLIPS_DIR` di kedua container (bawaan `/data/clips`). Jika memakai bind mount, beri akses tulis ke UID/GID worker Rust `10001:10001`.
-3. Isi `PUBLIC_WEB_URL` pada API dengan URL yang dibuka di browser. Arahkan container web ke alamat internal API, misalnya `http://dartclip-api:3000`, lewat pengaturan upstream di [README aplikasi web](apps/web/README.md). Sajikan aplikasi web lewat HTTPS. Server web meneruskan `/api/*` ke API.
-4. Isi `LLM_BASE_URL`, `LLM_API_KEY`, dan `LLM_MODEL` pada worker untuk fitur yang memakai model, serta pengaturan `STT_*` di template untuk penyedia transkripsi. Untuk publikasi sosial atau cookie YouTube per pengguna, isi `SOCIAL_TOKEN_KEY` pada API. Berikan kunci yang sama ke worker Rust agar bisa mendekripsi cookie per pengguna.
-5. Jalankan satu container API, web, dan worker Rust lewat pengaturan deployment Docker Anda. API menerapkan migrasi saat mulai. Daftarkan akun pertama untuk menjadi admin, lalu kirim satu video pendek, render satu klip, dan unduh untuk memeriksa volume bersama.
-
-### Struktur repo dan pengembangan lokal
-
-| Path | Isi |
-| --- | --- |
-| `apps/api` | API NestJS, Prisma dan PostgreSQL, serta antrean BullMQ |
-| `apps/web` | Aplikasi web TanStack Start dan frontend desktop |
-| `apps/desktop-tauri` | Shell Tauri untuk macOS dan Windows |
-| `apps/telegram-bot` | Bot grammY yang memakai server MCP DartClip |
-| `packages/shared` | Kontrak job dan klip dalam TypeScript |
-| `rust/` | Mesin media, pelacakan wajah, API lokal Axum, dan biner worker |
-| `worker-rust/` | Penghubung BullMQ dan container worker Rust |
-| `worker/` | Worker Python lama dan font yang dipakai oleh image Rust |
-| `apps/landing` | Halaman publik DartClip |
-
-Untuk pengembangan API dan web, jalankan PostgreSQL dan Redis secara lokal. Gunakan Node.js 22 dan pnpm 10.8.0. Dari root repo yang baru di-clone, pasang dependensi dan buat konfigurasi API lokal.
-
-```sh
-pnpm install --frozen-lockfile
-cp .env.example apps/api/.env
-```
-
-Di `apps/api/.env`, isi `DATABASE_URL`, `REDIS_URL`, path absolut `CLIPS_DIR` yang bisa ditulis, `PORT=3001`, dan `PUBLIC_WEB_URL=http://localhost:3000`. Jalankan API dan web di terminal terpisah dari root repo.
-
-```sh
-pnpm --filter api exec prisma migrate deploy
-pnpm --filter api prisma:generate
-pnpm --filter api dev
-```
+Start web in a separate terminal and open [http://localhost:3000](http://localhost:3000). For local rendering, run the [Rust worker](worker-rust/README.md) with the same Redis and clips directory.
 
 ```sh
 API_INTERNAL_URL=http://localhost:3001 pnpm --filter web dev
 ```
 
-Buka `http://localhost:3000`. Untuk merender, jalankan worker Rust dengan akses ke Redis dan direktori klip yang sama. Untuk memeriksa workspace Rust secara lokal dengan Rust stable, jalankan `cargo check --workspace --manifest-path rust/Cargo.toml`.
+Run the workspace checks from the repo root.
+
+```sh
+cargo check --workspace --manifest-path rust/Cargo.toml
+pnpm lint
+pnpm test
+pnpm build
+```
+
+## Production & Security
+
+- The first registered user becomes admin. Further registration closes unless `ALLOW_REGISTRATION=true`.
+- The API hashes passwords with `scrypt`. It stores SHA-256 hashes of session tokens and `dc_` API tokens. The session cookie is HttpOnly.
+- Set `SOCIAL_TOKEN_KEY` to the same 32-byte key on the API and `worker-rust`. The API encrypts social credentials and per-user YouTube cookies. The worker uses the key to decrypt those cookies.
+- Run the worker as its default non-root UID/GID `10001:10001` and grant it write access to the clips volume. Expose only `apps/web` over HTTPS.
+- Use your own cookies for permitted downloads and follow platform terms and content rights.
+
+## FAQ
+
+**Desktop app or self-hosted server?**
+
+Desktop stores and renders clips locally without PostgreSQL or Redis. Self-hosting runs the pipeline on a server and provides browser access, web accounts, publishing, and MCP.
+
+**Do I need API keys to cut clips?**
+
+Manual cuts, editing, and reframing work without a model API key. Configure an LLM for automatic selection or generated post captions, and STT when you need to transcribe audio.
+
+**Which LLM, STT, and image providers are supported?**
+
+Use an OpenAI-compatible LLM, a Whisper endpoint such as Groq or OpenAI, and an optional Gemini audio fallback. Image generation supports OpenAI-compatible endpoints and models such as `gpt-image-1`, with a Gemini image fallback on desktop. Image search supports SearXNG, Serper, and Wikimedia.
+
+**How does publishing work from the desktop app?**
+
+Save your web API URL in Settings, sign in once, and connect the social accounts on the web app. DartClip uploads the clip in chunks on first publish or schedule. The web API handles posting and returns the status to desktop.
+
+**Where are desktop files and binaries stored?**
+
+DartClip uses `~/DartClip` on macOS and `%USERPROFILE%\DartClip` on Windows. FFmpeg and yt-dlp live in its `bin` subdirectory. Use `DARTCLIP_DATA_DIR` to point to a different location.
+
+**What about cookies and copyright?**
+
+For login-gated YouTube downloads, import your own Netscape-format cookies in Settings. Keep cookie files private and download, edit, and publish only material you have permission to use.
+
+## Maintainer
+
+<div align="center">
+  <table align="center">
+    <tr>
+      <td align="center">
+        <a href="https://github.com/renarchitec">
+          <img src="https://avatars.githubusercontent.com/u/209021788?v=4&s=128" width="64" height="64" alt="renarchitec" /><br />
+          <sub><b>Rizky Alfiansyah</b></sub>
+        </a><br />
+        <sub><code>@renarchitec</code></sub>
+      </td>
+    </tr>
+  </table>
+</div>
+
+Report bugs or suggest changes in the [issue tracker](https://github.com/renarchitec/clip-generator/issues).
+
+## License
+
+[MIT License](LICENSE). Copyright (c) 2026 Rizky Alfiansyah (renarchitec).
