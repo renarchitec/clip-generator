@@ -6,7 +6,8 @@ import { api } from '@/lib/api'
 import { useT } from '@/lib/i18n'
 import { useWorkspaceUser } from '@/lib/demo-context'
 import {
-  ACTIVE_RENDERS_PATH, activeRendersInterval, finishedRenderIds, type ActiveEditorRender, type ActiveEditorRenders,
+  ACTIVE_RENDERS_PATH, activeRendersInterval, editorRendersQueryKey, finishedRenderIds,
+  invalidateEditorRenderResults, type ActiveEditorRender, type ActiveEditorRenders,
 } from '@/lib/clip-editor'
 
 const EMPTY: string[] = []
@@ -42,7 +43,7 @@ function useEditorRenders({ poll = false }: { poll?: boolean } = {}): ActiveEdit
   const navigate = useNavigate()
   const t = useT()
   const firstPollDone = useRef(false)
-  const key = ['clips', 'editor-renders', user?.id] as const
+  const key = editorRendersQueryKey(user?.id)
   const { data } = useQuery({
     queryKey: key,
     enabled: poll && Boolean(user) && !isDemo,
@@ -75,20 +76,7 @@ function useEditorRenders({ poll = false }: { poll?: boolean } = {}): ActiveEdit
           if (render.sourceClipId) finishedSet.add(render.sourceClipId)
         }
       }
-      if (finishedSet.size) {
-        const finished = [...finishedSet]
-        void client.invalidateQueries({ queryKey: ['jobs'] })
-        void client.invalidateQueries({ queryKey: ['clips'] })
-        void client.invalidateQueries({ queryKey: ['clips', 'recent'] })
-        for (const id of finished) {
-          void client.invalidateQueries({ queryKey: ['clip-editor', id] })
-          void client.invalidateQueries({ queryKey: ['clip-editor-source', id] })
-        }
-        void client.invalidateQueries({
-          queryKey: ['clip-poster'],
-          predicate: ({ queryKey }) => finished.some((id) => String(queryKey[2]).includes(`/clips/${encodeURIComponent(id)}/`)),
-        })
-      }
+      if (finishedSet.size) invalidateEditorRenderResults(client, [...finishedSet])
       return next
     },
   })
