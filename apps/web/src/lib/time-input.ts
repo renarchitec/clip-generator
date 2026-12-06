@@ -1,6 +1,9 @@
 const INTEGER_PART = /^\d+$/
 const DECIMAL_PART = /^\d+(\.\d+)?$/
 
+/** Upper bound (~1000 hours) that keeps centiseconds inside safe integers. */
+export const MAX_TIME_INPUT_SEC = 3_599_999
+
 /** Parses "90", "90.5", "01:30", "1:30.5", or "1:02:03.25" into seconds. */
 export function parseTimeInput(text: string, options?: { maxSec?: number }): number | null {
   const value = text.trim()
@@ -12,13 +15,13 @@ export function parseTimeInput(text: string, options?: { maxSec?: number }): num
     if (!pattern.test(parts[i])) return null
   }
   const seconds = parts.reduce((total, part) => total * 60 + Number(part), 0)
-  const maxSec = options?.maxSec ?? Number.POSITIVE_INFINITY
+  const maxSec = options?.maxSec ?? MAX_TIME_INPUT_SEC
   return Number.isFinite(seconds) && seconds >= 0 && seconds <= maxSec ? seconds : null
 }
 
 /** Formats seconds as mm:ss or h:mm:ss, optionally preserving up to 2 decimal places. */
 export function formatTimeInput(seconds: number, options?: { preserveDecimals?: boolean }): string {
-  const safe = Number.isFinite(seconds) ? Math.max(0, seconds) : 0
+  const safe = Number.isFinite(seconds) ? Math.min(Math.max(0, seconds), MAX_TIME_INPUT_SEC) : 0
   if (options?.preserveDecimals) {
     // Round in integer centiseconds so 59.999 rolls over cleanly to 01:00 without float noise.
     const totalCentis = Math.round(safe * 100)
