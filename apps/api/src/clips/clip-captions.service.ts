@@ -5,6 +5,7 @@ import {
   NotFoundException,
   OnApplicationShutdown,
   ServiceUnavailableException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Prisma } from '@prisma/client';
@@ -12,7 +13,13 @@ import { Queue, QueueEvents } from 'bullmq';
 import type { CaptionJobData } from '@clipper/shared';
 import { CAPTION_LANGUAGES, DEFAULT_CAPTION_LANGUAGE, normalizeCustomHashtags, normalizeWorkspaceCaptionContext } from '@clipper/shared';
 import { PrismaService } from '../prisma/prisma.service';
-import { parseCaptionResult, platformCaptionsJson, RegeneratedCaption } from '../queue/clip-social';
+import {
+  captionLacksSource,
+  NO_CAPTION_SOURCE_MESSAGE,
+  parseCaptionResult,
+  platformCaptionsJson,
+  RegeneratedCaption,
+} from '../queue/clip-social';
 import type { RegenerateCaptionDto } from './dto/regenerate-caption.dto';
 import {
   CAPTION_QUEUE_NAME,
@@ -57,6 +64,10 @@ export class ClipCaptionsService implements OnApplicationShutdown {
       },
     });
     if (!clip) throw new NotFoundException(`Clip ${id} tidak ditemukan.`);
+    // The worker has no clip file to transcribe here; refuse rather than invent copy.
+    if (captionLacksSource(clip.title, clip.transcript, clip.job.description)) {
+      throw new UnprocessableEntityException({ message: NO_CAPTION_SOURCE_MESSAGE });
+    }
 
     const contextId = workspaceId ?? clip.workspaceId;
     const workspace = contextId ? await this.prisma.workspace.findUnique({

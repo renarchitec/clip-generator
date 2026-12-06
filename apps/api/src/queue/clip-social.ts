@@ -119,6 +119,22 @@ export interface RegeneratedCaption {
   platformCaptions: PlatformCaptions | null;
 }
 
+/** Same text as NO_CAPTION_SOURCE_ERROR in rust/crates/dartclip-core/src/llm.rs. */
+export const NO_CAPTION_SOURCE_MESSAGE =
+  'This clip has no transcript, so a caption would only be guessed from its timestamp. Set up speech-to-text, or add a clip title or brief, then try again.';
+
+/** Default render titles ("Clip 108:16–110:16") say nothing about the content. */
+const PLACEHOLDER_TITLE = /^Clip \d+:\d{2}\s*[–-]\s*\d+:\d{2}$/;
+
+/** True when the LLM would only have a timestamp title to write a caption from. */
+export function captionLacksSource(
+  title: string,
+  transcript: string | null | undefined,
+  description: string | null | undefined,
+): boolean {
+  return !transcript?.trim() && !description?.trim() && PLACEHOLDER_TITLE.test(title.trim());
+}
+
 /**
  * Validasi + sanitasi hasil worker antrean `captions` (sanitizer sama dengan
  * hasil job render). Caption kosong/rusak -> null (API membalas 503).

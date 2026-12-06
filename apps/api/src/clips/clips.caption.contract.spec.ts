@@ -7,6 +7,8 @@ import test from 'node:test';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
+  captionLacksSource,
+  NO_CAPTION_SOURCE_MESSAGE,
   parseCaptionResult,
   sanitizeClipTranscript,
 } from '../queue/clip-social.ts';
@@ -87,4 +89,21 @@ test('sanitizeClipTranscript: trim, maksimal 2000, kosong -> null', () => {
   assert.equal(sanitizeClipTranscript('   '), null);
   assert.equal(sanitizeClipTranscript(undefined), null);
   assert.equal(sanitizeClipTranscript(42), null);
+});
+
+test('timestamp-only clips without a transcript get 422 instead of an invented caption', async () => {
+  assert.equal(captionLacksSource('Clip 108:16–110:16', null, null), true);
+  assert.equal(captionLacksSource(' Clip 00:05-00:20 ', '  ', ''), true);
+  assert.equal(captionLacksSource('Clip 108:16–110:16', 'Kickoff starts now', null), false);
+  assert.equal(captionLacksSource('Clip 108:16–110:16', null, 'Derby highlights'), false);
+  assert.equal(captionLacksSource('Clip of the goal', null, null), false);
+
+  const service = await read('apps/api/src/clips/clip-captions.service.ts');
+  assert.match(
+    service,
+    /captionLacksSource\(clip\.title, clip\.transcript, clip\.job\.description\)\) \{\s*throw new UnprocessableEntityException\(\{ message: NO_CAPTION_SOURCE_MESSAGE \}\);/,
+  );
+  // Desktop and worker return the same sentence from dartclip-core.
+  const core = await read('rust/crates/dartclip-core/src/llm.rs');
+  assert.ok(core.includes(`NO_CAPTION_SOURCE_ERROR: &str = "${NO_CAPTION_SOURCE_MESSAGE}"`));
 });

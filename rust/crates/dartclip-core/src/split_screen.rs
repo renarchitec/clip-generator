@@ -75,6 +75,16 @@ pub fn three_panel_dims(top_pct: Option<u8>, bottom_pct: Option<u8>) -> (u32, u3
     (top_h, center_h, bottom_h)
 }
 
+/// Blurred cover backdrop. Blurring at quarter resolution then upscaling looks
+/// the same as a full-size `gblur=sigma=24` at a sixteenth of the pixels.
+fn blur_cover_filter(w: u32, h: u32) -> String {
+    let (bw, bh) = (
+        crate::pipeline::quarter_even(w),
+        crate::pipeline::quarter_even(h),
+    );
+    format!("scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},gblur=sigma=6,scale={w}:{h}:flags=bilinear")
+}
+
 pub fn fit_panel_filter(
     input_label: &str,
     w: u32,
@@ -87,7 +97,8 @@ pub fn fit_panel_filter(
         SplitPanelFit::Cover => format!("{input_label}{cover},setsar=1{out_label}"),
         SplitPanelFit::ContainBlur => {
             let id = out_label.trim_matches(['[', ']']);
-            format!("{input_label}split=2[{id}_bg][{id}_fg];[{id}_bg]{cover},gblur=sigma=24[{id}_blur];[{id}_fg]scale={w}:{h}:force_original_aspect_ratio=decrease[{id}_sharp];[{id}_blur][{id}_sharp]overlay=(W-w)/2:(H-h)/2,setsar=1{out_label}")
+            let blur = blur_cover_filter(w, h);
+            format!("{input_label}split=2[{id}_bg][{id}_fg];[{id}_bg]{blur}[{id}_blur];[{id}_fg]scale={w}:{h}:force_original_aspect_ratio=decrease[{id}_sharp];[{id}_blur][{id}_sharp]overlay=(W-w)/2:(H-h)/2,setsar=1{out_label}")
         }
     }
 }
@@ -116,16 +127,17 @@ pub fn framed_panel_filter(
         }
         SplitPanelFit::ContainBlur => {
             let id = out_label.trim_matches(['[', ']']);
-            let cover = format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}");
+            let blur = blur_cover_filter(w, h);
             let x = format!("(W-w)/2{:+.4}*abs(W-w)", frame.pan_x / 2.);
             let y = format!("(H-h)/2{:+.4}*abs(H-h)", frame.pan_y / 2.);
-            format!("{input_label}split=2[{id}_bg][{id}_fg];[{id}_bg]{cover},gblur=sigma=24[{id}_blur];[{id}_fg]scale={sw}:{sh}:force_original_aspect_ratio=decrease[{id}_sharp];[{id}_blur][{id}_sharp]overlay={x}:{y},setsar=1{out_label}")
+            format!("{input_label}split=2[{id}_bg][{id}_fg];[{id}_bg]{blur}[{id}_blur];[{id}_fg]scale={sw}:{sh}:force_original_aspect_ratio=decrease[{id}_sharp];[{id}_blur][{id}_sharp]overlay={x}:{y},setsar=1{out_label}")
         }
     }
 }
 
 /// The center video sets the time base. Darken its top and bottom 4% edge strips
 /// with a vertical gradient; unlike an overlay image this survives every encoder.
+/// Top and bottom are still images: fit and blur them once, then repeat the frame.
 pub(crate) fn three_panel_graph(config: &SplitScreenConfig) -> Vec<String> {
     let (top_h, center_h, bottom_h) = three_panel_dims(config.top_pct, config.bottom_pct);
     let (top_fit, center_fit, bottom_fit) = config.three_panel_fits();
@@ -138,11 +150,21 @@ pub(crate) fn three_panel_graph(config: &SplitScreenConfig) -> Vec<String> {
     ] {
         let src = format!("[{name}_src]");
         let fitted = format!("[{name}_fit]");
-        filters.push(format!("[{index}:v]setpts=PTS-STARTPTS,fps=30{src}"));
+        let (head, tail) = if index == 0 {
+            ("setpts=PTS-STARTPTS,fps=30", "")
+        } else {
+            (
+                "trim=end_frame=1,setpts=PTS-STARTPTS",
+                ",loop=loop=-1:size=1:start=0,settb=1/30,setpts=N",
+            )
+        };
+        filters.push(format!("[{index}:v]{head}{src}"));
         filters.push(framed_panel_filter(&src, 1080, height, fit, frame, &fitted));
-        filters.push(format!("{fitted}format=yuv420p[{name}]"));
+        filters.push(format!("{fitted}format=yuv420p{tail}[{name}]"));
     }
-    filters.push(format!("color=black:s=1080x{center_h}:r=30[black];[center][black]blend=all_expr='A+(B-A)*0.65*max(0,1-min(Y,H-1-Y)/(H*0.04))':shortest=1[shaded];[top][shaded][bottom]vstack=inputs=3:shortest=1[stacked]"));
+    // One 2px-wide gradient frame, stretched and held: the old per-pixel blend
+    // evaluated this expression on every pixel of every frame.
+    filters.push(format!("color=black:s=2x{center_h}:r=30,trim=end_frame=1,format=yuva420p,geq=lum='16':cb='128':cr='128':a='255*0.65*max(0,1-min(Y,H-1-Y)/(H*0.04))',scale=1080:{center_h}:flags=neighbor[shade];[center][shade]overlay=0:0:eof_action=repeat:format=auto[shaded];[top][shaded][bottom]vstack=inputs=3:shortest=1[stacked]"));
     filters
 }
 
@@ -450,7 +472,7 @@ pub async fn prepare_broll_sources(
             }
             if start > 0. || end < info.duration {
                 let trimmed = work_dir.join(format!("broll_trim_{i}.mp4"));
-                let mut cmd = tools::ffmpeg(&tools.ffmpeg);
+                let mut cmd = tools::ffmpeg_threaded(&tools.ffmpeg, pipeline.config.filter_threads);
                 cmd.args(["-ss", &format!("{start:.6}"), "-i"])
                     .arg(&path)
                     .args([
@@ -463,7 +485,7 @@ pub async fn prepare_broll_sources(
                         "-c:a",
                         "aac",
                     ]);
-                tools::video_encoder(&mut cmd, &pipeline.config.video_encoder, "23");
+                tools::video_encoder_intermediate(&mut cmd);
                 tools::run(cmd.arg(&trimmed), pipeline.config.render_timeout, cancel).await?;
                 info = tools::probe_media_cancel(&tools.ffprobe, &trimmed, cancel).await?;
                 path = trimmed;
@@ -590,7 +612,7 @@ pub async fn render_broll_track(
     need_audio: bool,
     out_path: &Path,
     tools: &ToolPaths,
-    encoder: &str,
+    filter_threads: Option<u32>,
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<()> {
@@ -618,14 +640,20 @@ pub async fn render_broll_track(
         let clip = prepared_map
             .get(span.clip_id)
             .ok_or_else(|| anyhow!("unknown B-roll clip {}", span.clip_id))?;
-        let mut cmd = tools::ffmpeg(&tools.ffmpeg);
-        let mut graph = String::from("[0:v:0]setpts=PTS-STARTPTS,fps=30[norm];");
+        let mut cmd = tools::ffmpeg_threaded(&tools.ffmpeg, filter_threads);
+        // Still images: fit and blur the single frame once, then repeat it.
+        let norm = if clip.is_image {
+            "trim=end_frame=1,setpts=PTS-STARTPTS"
+        } else {
+            "setpts=PTS-STARTPTS,fps=30"
+        };
+        let mut graph = format!("[0:v:0]{norm}[norm];");
         graph.push_str(&fit_panel_filter("[norm]", w, h, fit, "[fit]"));
         if clip.is_image {
-            cmd.args(["-loop", "1", "-framerate", "30", "-i"])
-                .arg(&clip.path);
+            cmd.arg("-i").arg(&clip.path);
             graph.push_str(&format!(
-                ";[fit]trim=end_frame={frames},setpts=PTS-STARTPTS[v]"
+                ";[fit]format=yuv420p,loop=loop={}:size=1:start=0,settb=1/30,setpts=N[v]",
+                frames - 1
             ));
             if need_audio {
                 tools::silence(&mut cmd, duration);
@@ -679,7 +707,11 @@ pub async fn render_broll_track(
             }
         }
         cmd.args(["-filter_complex", &graph, "-map", "[v]"]);
-        tools::video_encoder(&mut cmd, encoder, "23");
+        if clip.is_image {
+            // image2 defaults to 25fps; pin 30fps so pieces concat-copy cleanly.
+            cmd.args(["-r", "30"]);
+        }
+        tools::video_encoder_intermediate(&mut cmd);
         if need_audio {
             cmd.args([
                 "-map",
@@ -762,16 +794,13 @@ pub async fn extract_split_cover_frame(
     cmd.args(["-ss", &format!("{:.6}", primary.1), "-i"])
         .arg(primary.0);
     if secondary.2 {
-        if bottom.is_some() {
-            cmd.args(["-loop", "1", "-framerate", "30"]);
-        }
         cmd.arg("-i").arg(secondary.0);
     } else {
         cmd.args(["-ss", &format!("{:.6}", secondary.1), "-i"])
             .arg(secondary.0);
     }
     if let Some(path) = bottom {
-        cmd.args(["-loop", "1", "-framerate", "30", "-i"]).arg(path);
+        cmd.arg("-i").arg(path);
     }
     tools::run(
         cmd.args([
@@ -834,7 +863,7 @@ mod tests {
             "[in]scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960,setsar=1[out]"
         );
         let graph = fit_panel_filter("[in]", 1080, 960, SplitPanelFit::ContainBlur, "[out]");
-        assert!(graph.contains("gblur=sigma=24[out_blur]"));
+        assert!(graph.contains("[out_bg]scale=270:240:force_original_aspect_ratio=increase,crop=270:240,gblur=sigma=6,scale=1080:960:flags=bilinear[out_blur]"));
         assert!(graph.contains("force_original_aspect_ratio=decrease[out_sharp]"));
         assert!(graph.ends_with("overlay=(W-w)/2:(H-h)/2,setsar=1[out]"));
         for fit in [SplitPanelFit::Cover, SplitPanelFit::ContainBlur] {
@@ -851,6 +880,22 @@ mod tests {
         let graph = framed_panel_filter("[in]", 1080, 480, SplitPanelFit::ContainBlur, frame, "[out]");
         assert!(graph.contains("scale=1620:720:force_original_aspect_ratio=decrease[out_sharp]"));
         assert!(graph.ends_with("overlay=(W-w)/2+0.2500*abs(W-w):(H-h)/2-0.5000*abs(H-h),setsar=1[out]"));
+    }
+
+    #[test]
+    fn three_panel_holds_still_panels_and_shades_with_one_frame() {
+        let config: SplitScreenConfig = serde_json::from_value(
+            json!({"enabled": true, "layout": "three_panel", "topFit": "contain_blur"}),
+        )
+        .unwrap();
+        let graph = three_panel_graph(&config).join(";");
+        assert!(!graph.contains("blend="));
+        assert!(graph.contains("[1:v]trim=end_frame=1,setpts=PTS-STARTPTS[top_src]"));
+        assert!(graph.contains("[2:v]trim=end_frame=1,setpts=PTS-STARTPTS[bottom_src]"));
+        assert!(graph
+            .contains("[top_fit]format=yuv420p,loop=loop=-1:size=1:start=0,settb=1/30,setpts=N[top]"));
+        assert!(graph.contains("color=black:s=2x960:r=30,trim=end_frame=1,"));
+        assert!(graph.contains("[center][shade]overlay=0:0:eof_action=repeat:format=auto[shaded]"));
     }
 
     #[tokio::test]
@@ -1075,7 +1120,7 @@ mod tests {
                 true,
                 &out,
                 &tools,
-                "libx264",
+                Some(1),
                 timeout,
                 &cancel,
             )
@@ -1119,6 +1164,110 @@ mod tests {
                 assert_eq!(has_tone, audible[i], "offset {offset} at {time}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn broll_track_mixes_image_and_video_pieces_at_30fps() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = ToolPaths {
+            ffmpeg: "ffmpeg".into(),
+            ffprobe: "ffprobe".into(),
+            ytdlp: "unused".into(),
+        };
+        if [&tools.ffmpeg, &tools.ffprobe].iter().any(|path| {
+            !std::process::Command::new(path)
+                .arg("-version")
+                .output()
+                .is_ok_and(|output| output.status.success())
+        }) {
+            return;
+        }
+        let cancel = CancellationToken::new();
+        let timeout = Duration::from_secs(30);
+        let image = dir.path().join("still.png");
+        let video = dir.path().join("video.mov");
+        for (args, out) in [
+            (
+                &["-f", "lavfi", "-i", "color=red:s=64x64", "-frames:v", "1"][..],
+                &image,
+            ),
+            (
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=blue:s=64x64:r=30:d=2",
+                    "-c:v",
+                    "libx264",
+                ][..],
+                &video,
+            ),
+        ] {
+            tools::run(tools::ffmpeg(&tools.ffmpeg).args(args).arg(out), timeout, &cancel)
+                .await
+                .unwrap();
+        }
+        let clip = |id: &str, path: &Path, is_image| PreparedBrollClip {
+            id: id.into(),
+            label: id.into(),
+            description: None,
+            path: path.into(),
+            duration_sec: 2.,
+            source_start_sec: 0.,
+            fps: 30.,
+            is_image,
+        };
+        let clips = HashMap::from([
+            ("img".into(), clip("img", &image, true)),
+            ("vid".into(), clip("vid", &video, false)),
+        ]);
+        let segment = |at_start, at_end, id: &str| SplitScreenSegment {
+            at_start,
+            at_end,
+            clip_id: id.into(),
+            source_start_sec: None,
+            source_end_sec: None,
+            reason: None,
+        };
+        let segments = [segment(0., 2., "img"), segment(2., 4., "vid")];
+        let out = dir.path().join("mixed.mp4");
+        render_broll_track(
+            &segments,
+            &clips,
+            64,
+            64,
+            SplitPanelFit::Cover,
+            4.,
+            0.,
+            true,
+            &out,
+            &tools,
+            Some(1),
+            timeout,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let meta = tools::probe_media(&tools.ffprobe, &out).await.unwrap();
+        assert!((meta.duration - 4.).abs() < 1. / 30., "{}", meta.duration);
+        assert!((meta.fps - 30.).abs() < 1e-3, "{}", meta.fps);
+        // Full decode: exactly 120 frames, no errors.
+        let probe = tools::run(
+            tokio::process::Command::new(&tools.ffprobe)
+                .args(["-v", "error", "-count_frames", "-select_streams", "v:0"])
+                .args(["-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"])
+                .arg(&out),
+            timeout,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "120");
+        assert!(
+            probe.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
     }
 
     #[tokio::test]

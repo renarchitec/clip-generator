@@ -373,19 +373,41 @@ mod terminate_tests {
     }
 }
 pub(crate) fn ffmpeg(program: &Path) -> Command {
+    ffmpeg_threaded(program, Some(1))
+}
+/// `None` lets FFmpeg size filter threads to the host; `Some(n)` caps them (RAM-bound hosts).
+pub(crate) fn ffmpeg_threaded(program: &Path, filter_threads: Option<u32>) -> Command {
     let mut c = Command::new(program);
-    c.args([
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-nostdin",
-        "-filter_threads",
-        "1",
-        "-filter_complex_threads",
-        "1",
-    ]);
+    c.args(["-y", "-hide_banner", "-loglevel", "error", "-nostdin"]);
+    if let Some(n) = filter_threads.filter(|n| *n > 0) {
+        let n = n.to_string();
+        c.args(["-filter_threads", &n, "-filter_complex_threads", &n]);
+    }
     c
+}
+/// `FFMPEG_FILTER_THREADS`: unset/invalid keeps `default`, `0`/`auto` means FFmpeg auto, `N` caps at N.
+pub fn filter_threads_from_env(default: Option<u32>) -> Option<u32> {
+    parse_filter_threads(env::var("FFMPEG_FILTER_THREADS").ok().as_deref(), default)
+}
+fn parse_filter_threads(value: Option<&str>, default: Option<u32>) -> Option<u32> {
+    match value.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("auto") => None,
+        Some(v) => v.parse::<u32>().ok().map_or(default, Some),
+        None => default,
+    }
+}
+/// Temporary files that are decoded again right away: speed over size.
+pub(crate) fn video_encoder_intermediate(cmd: &mut Command) {
+    cmd.args([
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "18",
+    ]);
 }
 pub(crate) fn video_encoder(cmd: &mut Command, encoder: &str, crf: &str) {
     cmd.args(["-c:v", encoder, "-pix_fmt", "yuv420p"]);
@@ -394,6 +416,185 @@ pub(crate) fn video_encoder(cmd: &mut Command, encoder: &str, crf: &str) {
     } else if encoder == "h264_videotoolbox" {
         cmd.args(["-b:v", "6M", "-allow_sw", "1"]);
     }
+}
+/// H.264 stream parameters a short segment must match to be stream-copy concatenated.
+/// `headers` is the avcC hash: equal hashes mean one SPS/PPS decodes both files.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CopyableVideo {
+    pub width: u32,
+    pub height: u32,
+    pub profile: Option<String>,
+    pub frame_rate: String,
+    pub timescale: u32,
+    pub color: Vec<(&'static str, String)>,
+    pub headers: String,
+}
+/// `None` when the clip is not CFR yuv420p H.264 with square pixels, so callers re-encode.
+pub(crate) async fn probe_copyable_video(
+    program: &Path,
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<Option<CopyableVideo>> {
+    let output = run(
+        Command::new(program)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_data_hash",
+                "md5",
+                "-show_entries",
+                "stream=codec_name,profile,pix_fmt,width,height,time_base,r_frame_rate,avg_frame_rate,sample_aspect_ratio,color_range,color_space,color_transfer,color_primaries,extradata_hash",
+                "-of",
+                "json",
+            ])
+            .arg(path),
+        Duration::from_secs(20),
+        cancel,
+    )
+    .await?;
+    let info: Value = serde_json::from_slice(&output.stdout)?;
+    Ok(copyable_video(&info["streams"][0]))
+}
+fn copyable_video(v: &Value) -> Option<CopyableVideo> {
+    let rate = |key: &str| {
+        let (a, b) = v[key].as_str()?.split_once('/')?;
+        let (a, b) = (a.parse::<f64>().ok()?, b.parse::<f64>().ok()?);
+        (b > 0.).then(|| a / b).filter(|n| (1. ..=240.).contains(n))
+    };
+    let (r, avg) = (rate("r_frame_rate")?, rate("avg_frame_rate")?);
+    let timescale = v["time_base"]
+        .as_str()?
+        .strip_prefix("1/")?
+        .parse::<u32>()
+        .ok()
+        .filter(|n| *n > 0)?;
+    let sar = v["sample_aspect_ratio"].as_str().unwrap_or("1:1");
+    let dim = |key: &str| {
+        v[key]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+    };
+    (v["codec_name"] == "h264"
+        && v["pix_fmt"] == "yuv420p"
+        && (avg - r).abs() / r < 0.01
+        && matches!(sar, "1:1" | "0:1"))
+    .then(|| {
+        Some(CopyableVideo {
+            width: dim("width")?,
+            height: dim("height")?,
+            profile: v["profile"]
+                .as_str()
+                .and_then(|p| match p {
+                    "Constrained Baseline" | "Baseline" => Some("baseline"),
+                    "Main" => Some("main"),
+                    "High" => Some("high"),
+                    _ => None,
+                })
+                .map(Into::into),
+            frame_rate: v["r_frame_rate"].as_str()?.to_owned(),
+            timescale,
+            color: [
+                ("-color_range", "color_range"),
+                ("-colorspace", "color_space"),
+                ("-color_trc", "color_transfer"),
+                ("-color_primaries", "color_primaries"),
+            ]
+            .into_iter()
+            .filter_map(|(flag, key)| Some((flag, v[key].as_str()?.to_owned())))
+            .filter(|(_, value)| value != "unknown")
+            .collect(),
+            headers: v["extradata_hash"].as_str()?.to_owned(),
+        })
+    })
+    .flatten()
+}
+/// Encode settings for a short segment that will be stream-copied next to `target`.
+/// CRF 23 matches `render_window`: x264 writes the CRF into the PPS.
+pub(crate) fn video_encoder_matching(cmd: &mut Command, encoder: &str, target: &CopyableVideo) {
+    video_encoder(cmd, encoder, "23");
+    if let Some(profile) = &target.profile {
+        cmd.args(["-profile:v", profile]);
+    }
+    for (flag, value) in &target.color {
+        cmd.args([*flag, value.as_str()]);
+    }
+    cmd.args(["-r", &target.frame_rate])
+        .args(["-video_track_timescale", &target.timescale.to_string()]);
+}
+/// Joins two header-identical H.264 files with `-c:v copy`. `audio` adds inputs
+/// (from index 1) and returns a graph ending in `[a]`; the result is probed
+/// against `expect` = (width, height, duration) so callers can fall back to a re-encode.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn concat_video_copy(
+    program: &Path,
+    ffprobe: &Path,
+    files: [&Path; 2],
+    audio: impl FnOnce(&mut Command) -> String,
+    audio_bitrate: &str,
+    expect: (u32, u32, f64),
+    out: &Path,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let mut list = String::from("ffconcat version 1.0\n");
+    for file in files {
+        // Same Windows normalization as `pipeline::escape_filter_option`;
+        // a line break would end the ffconcat directive early.
+        let file = file.canonicalize()?.to_string_lossy().into_owned();
+        let file = if cfg!(windows) {
+            file.replace('\\', "/")
+        } else {
+            file
+        };
+        let file = file.strip_prefix("//?/").unwrap_or(&file);
+        if file.contains(['\r', '\n']) {
+            bail!("concat input path contains a line break: {file:?}");
+        }
+        list.push_str(&format!("file '{}'\n", file.replace('\'', r"'\''")));
+    }
+    let dir = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let list_file = tempfile::Builder::new()
+        .prefix(".concat-")
+        .suffix(".ffconcat")
+        .tempfile_in(dir)?;
+    std::fs::write(list_file.path(), list)?;
+    let mut cmd = ffmpeg(program);
+    cmd.args(["-f", "concat", "-safe", "0", "-i"])
+        .arg(list_file.path());
+    let graph = audio(&mut cmd);
+    cmd.args([
+        "-filter_complex",
+        &graph,
+        "-map",
+        "0:v:0",
+        "-map",
+        "[a]",
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-b:a",
+        audio_bitrate,
+        "-movflags",
+        "+faststart",
+        "-sn",
+        "-f",
+        "mp4",
+    ])
+    .arg(out);
+    run(&mut cmd, Duration::from_secs(300), cancel).await?;
+    let got = probe_media_cancel(ffprobe, out, cancel).await?;
+    let (w, h, duration) = expect;
+    if !got.has_audio || (got.width, got.height) != (w, h) || (got.duration - duration).abs() > 0.15
+    {
+        bail!("stream copy produced {got:?}, expected {w}x{h} for {duration:.3}s");
+    }
+    Ok(())
 }
 pub(crate) fn silence(cmd: &mut Command, duration: f64) {
     cmd.args([
@@ -469,6 +670,70 @@ pub(crate) async fn probe_media_cancel(
 mod tests {
     use super::allow_http_chunk;
     use serde_json::json;
+
+    fn args(cmd: &super::Command) -> Vec<String> {
+        cmd.as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn filter_threads_flags_follow_the_setting() {
+        let p = std::path::Path::new("ffmpeg");
+        let auto = args(&super::ffmpeg_threaded(p, None));
+        assert!(!auto.iter().any(|a| a.contains("filter")));
+        assert_eq!(auto, args(&super::ffmpeg_threaded(p, Some(0))));
+        let one = args(&super::ffmpeg(p)).join(" ");
+        assert!(one.ends_with("-filter_threads 1 -filter_complex_threads 1"));
+        let four = args(&super::ffmpeg_threaded(p, Some(4))).join(" ");
+        assert!(four.ends_with("-filter_threads 4 -filter_complex_threads 4"));
+    }
+
+    #[test]
+    fn filter_threads_env_parsing() {
+        use super::parse_filter_threads as parse;
+        assert_eq!(parse(None, Some(1)), Some(1));
+        assert_eq!(parse(None, None), None);
+        assert_eq!(parse(Some("0"), Some(1)), None);
+        assert_eq!(parse(Some(" Auto "), Some(1)), None);
+        assert_eq!(parse(Some("4"), None), Some(4));
+        assert_eq!(parse(Some("lots"), Some(1)), Some(1));
+        assert_eq!(parse(Some("-2"), None), None);
+    }
+
+    #[test]
+    fn copyable_video_requires_cfr_h264_yuv420p() {
+        let ok = json!({"codec_name":"h264","profile":"High","pix_fmt":"yuv420p","width":1080,"height":1920,
+            "time_base":"1/15360","r_frame_rate":"30/1","avg_frame_rate":"30/1","sample_aspect_ratio":"1:1",
+            "color_space":"bt709","color_range":"unknown","extradata_hash":"MD5:ab"});
+        let info = super::copyable_video(&ok).unwrap();
+        assert_eq!(
+            (info.width, info.timescale, info.profile.as_deref()),
+            (1080, 15360, Some("high"))
+        );
+        assert_eq!(info.color, vec![("-colorspace", "bt709".to_owned())]);
+        let mut no_sar = ok.clone();
+        no_sar
+            .as_object_mut()
+            .unwrap()
+            .remove("sample_aspect_ratio");
+        assert!(super::copyable_video(&no_sar).is_some());
+        for (key, bad) in [
+            ("codec_name", json!("hevc")),
+            ("pix_fmt", json!("yuv444p")),
+            ("avg_frame_rate", json!("24/1")),
+            ("time_base", json!("1001/30000")),
+            ("sample_aspect_ratio", json!("4:3")),
+        ] {
+            let mut v = ok.clone();
+            v[key] = bad;
+            assert!(
+                super::copyable_video(&v).is_none(),
+                "{key} should block stream copy"
+            );
+        }
+    }
 
     #[cfg(unix)]
     use super::{apply_system_ca_bundle, Command};

@@ -1535,7 +1535,7 @@ pub async fn prepend_hook_intro(
     motion: HookMotion,
     layers: Option<IntroLayers<'_>>,
 ) -> Result<()> {
-    let media = tools::probe_media(ffprobe, clip_path.as_ref()).await?;
+    let media = tools::probe_media(ffprobe.as_ref(), clip_path.as_ref()).await?;
     let dest = out_path.as_ref();
     let parent = dest
         .parent()
@@ -1547,6 +1547,7 @@ pub async fn prepend_hook_intro(
         .tempfile_in(parent)?;
     intro(
         ffmpeg.as_ref(),
+        ffprobe.as_ref(),
         clip_path.as_ref(),
         thumb_png.as_ref(),
         layers,
@@ -1557,6 +1558,7 @@ pub async fn prepend_hook_intro(
             ..media
         },
         "libx264",
+        None,
         &CancellationToken::new(),
         motion,
     )
@@ -1568,7 +1570,7 @@ pub async fn prepend_hook_intro(
 /// flat poster. Any other pair holds the background (media, scrim, template
 /// artwork) still and animates only the text layer (input `[{text}:v]`): an
 /// eased entrance over the first 0.45s and an eased exit that ends on the last
-/// intro frame. Keep the curves in sync with `apps/web/src/components/hook-motion.tsx`.
+/// intro frame. Keep the curves in sync with `apps/web/src/lib/hook-motion.ts`.
 pub(crate) fn intro_video_filter(
     w: u32,
     h: u32,
@@ -1578,8 +1580,12 @@ pub(crate) fn intro_video_filter(
     text_input: Option<usize>,
 ) -> String {
     let fps_text = format!("{fps:.3}");
+    // One decoded PNG repeated `frames` times: no per-frame decode, scale or zoompan.
     let hold = |input: &str, fmt: &str| {
-        format!("[{input}:v]scale={w}:{h},setsar=1,format={fmt},zoompan=z=1:x=0:y=0:d={frames}:s={w}x{h}:fps={fps_text}")
+        format!(
+            "[{input}:v]scale={w}:{h},setsar=1,format={fmt},loop=loop={}:size=1:start=0,settb=AVTB,setpts=N/({fps_text}*TB)",
+            frames.max(1) - 1
+        )
     };
     let Some(text) = text_input.filter(|_| !motion.is_none()) else {
         if motion.is_none() {
@@ -1589,150 +1595,248 @@ pub(crate) fn intro_video_filter(
         }
         return format!(
             "{},format=yuv420p,setpts=PTS-STARTPTS[iv]",
-            hold("0", "rgb24")
+            hold("0", "yuv420p")
         );
     };
     let last = (frames.max(1) - 1) as f64 / fps;
     let exit_start = (last - HOOK_EXIT_SEC).max(HOOK_ENTRANCE_SEC);
     let exit_len = (last - exit_start).max(1. / fps);
-    let motion_filter = hook_motion_filter(motion, HOOK_ENTRANCE_SEC, exit_start, exit_len);
+    let fade_out = matches!(
+        motion.exit,
+        HookMotionPreset::Fade | HookMotionPreset::Slide
+    );
+    let m = MotionLayer::new(motion, HOOK_ENTRANCE_SEC, exit_start, exit_len, fade_out);
     format!(
-        "{bg},format=rgb24[ibg];{fg},{motion_filter}[ifg];[ibg][ifg]overlay=format=auto:alpha=premultiplied,format=yuv420p,setpts=PTS-STARTPTS[iv]",
-        bg = hold("0", "rgb24"),
-        fg = hold(&text.to_string(), "rgba"),
+        "{bg}[ibg];{fg}{layer}[ifg];[ibg][ifg]overlay=x='(main_w-overlay_w)/2{x}':y='(main_h-overlay_h)/2':format=auto,format=yuv420p,setpts=PTS-STARTPTS[iv]",
+        bg = hold("0", "yuv420p"),
+        fg = hold(&text.to_string(), "yuva420p"),
+        layer = m.filters,
+        x = m.x,
     )
 }
 
-fn hook_motion_filter(motion: HookMotion, entrance: f64, exit_start: f64, exit_len: f64) -> String {
-    // Progress away from rest. Fade: cubic ease-out in / ease-in out on opacity.
-    // Entrance zoom/slide: quintic ease-out, slide also fades in from the left; exit: smoothstep.
-    let enter_p = format!("(1-clip(T/{entrance},0,1))");
-    let leave_p = format!("clip((T-{exit_start:.4})/{exit_len:.4},0,1)");
-    let cubic = |p: &str| format!("pow({p},3)");
-    let smooth = |p: &str| format!("({p}*{p}*(3-2*{p}))");
-    let quint = |p: &str| format!("pow({p},5)");
-    let only = |want: HookMotionPreset, preset: HookMotionPreset, amount: String| {
-        if preset == want {
-            amount
-        } else {
-            "0".to_owned()
+/// Text-layer motion with native filters instead of a per-pixel `geq`:
+/// `fade` drives opacity, an eval=frame `scale` drives zoom, and the overlay
+/// x position drives slide. The layer must be straight-alpha `yuva420p`.
+struct MotionLayer {
+    filters: String,
+    x: String,
+    zoom: bool,
+}
+
+impl MotionLayer {
+    fn new(
+        motion: HookMotion,
+        entrance: f64,
+        exit_start: f64,
+        exit_len: f64,
+        fade_out: bool,
+    ) -> Self {
+        use HookMotionPreset::{Fade, Slide, Zoom};
+        let (e, x) = (motion.entrance, motion.exit);
+        // Progress away from rest. Entrance: quintic ease-out; exit: smoothstep.
+        let enter = format!("pow(1-clip(t/{entrance:.4},0,1),5)");
+        let p = format!("clip((t-{exit_start:.4})/{exit_len:.4},0,1)");
+        let leave = format!("({p}*{p}*(3-2*{p}))");
+        let mut filters = String::new();
+        if matches!(e, Fade | Slide) {
+            filters.push_str(&format!(",fade=t=in:st=0:d={entrance:.4}:alpha=1"));
         }
-    };
-    let (e, x) = (motion.entrance, motion.exit);
-    let opacity = format!(
-        "(1-{}-{}-{}-{})",
-        only(HookMotionPreset::Fade, e, cubic(&enter_p)),
-        only(HookMotionPreset::Fade, x, cubic(&leave_p)),
-        only(HookMotionPreset::Slide, e, enter_p.clone()),
-        only(HookMotionPreset::Slide, x, leave_p.clone())
-    );
-    let scale = format!(
-        "(1-{HOOK_ZOOM_TRAVEL}*({}+{}))",
-        only(HookMotionPreset::Zoom, e, quint(&enter_p)),
-        only(HookMotionPreset::Zoom, x, smooth(&leave_p))
-    );
-    // Slide in from the left, leave to the right: sample the source offset the other way.
-    let dx = format!(
-        "W*{HOOK_SLIDE_TRAVEL}*({}-{})",
-        only(HookMotionPreset::Slide, e, quint(&enter_p)),
-        only(HookMotionPreset::Slide, x, smooth(&leave_p))
-    );
-    let sx = format!("W/2+(X-W/2)/{scale}+{dx}");
-    let sy = format!("H/2+(Y-H/2)/{scale}");
-    let channel = |c: &str| format!("{c}({sx},{sy})*{opacity}");
-    format!(
-        "premultiply=inplace=1,geq=r='{r}':g='{g}':b='{b}':a='{a}'",
-        r = channel("r"),
-        g = channel("g"),
-        b = channel("b"),
-        a = channel("alpha"),
-    )
+        if fade_out {
+            filters.push_str(&format!(
+                ",fade=t=out:st={exit_start:.4}:d={exit_len:.4}:alpha=1"
+            ));
+        }
+        let zoom = e == Zoom || x == Zoom;
+        if zoom {
+            let travel = |on: bool, curve: &str| if on { curve.to_owned() } else { "0".into() };
+            let s = format!(
+                "(1-{HOOK_ZOOM_TRAVEL}*({}+{}))",
+                travel(e == Zoom, &enter),
+                travel(x == Zoom, &leave)
+            );
+            filters.push_str(&format!(
+                ",scale=w='max(2,trunc(iw*{s}/2)*2)':h='max(2,trunc(ih*{s}/2)*2)':eval=frame"
+            ));
+        }
+        // Slide in from the left, leave to the right.
+        let mut dx = String::new();
+        if e == Slide {
+            dx.push_str(&format!("-main_w*{HOOK_SLIDE_TRAVEL}*{enter}"));
+        }
+        if x == Slide {
+            dx.push_str(&format!("+main_w*{HOOK_SLIDE_TRAVEL}*{leave}"));
+        }
+        Self {
+            filters,
+            x: dx,
+            zoom,
+        }
+    }
 }
 
+/// Live banner over the clip from t=0 to `end`. `banner_h` is the PNG height,
+/// used to keep a zooming banner centered on its resting row.
 pub(crate) fn live_banner_filter(
     input: usize,
     base: &str,
     duration: f64,
     end: f64,
+    banner_h: u32,
     mut motion: HookMotion,
 ) -> [String; 2] {
-    let exit_len = HOOK_EXIT_SEC.min(end / 2.);
+    let exit_len = HOOK_EXIT_SEC.min(end / 2.).max(0.001);
     let exit_start = end - exit_len;
     let exit = end < duration;
     if !exit {
         motion.exit = HookMotionPreset::None;
     }
-    let mut filter = format!("[{input}:v]format=rgba");
-    if exit && matches!(motion.exit, HookMotionPreset::None | HookMotionPreset::Zoom) {
-        filter.push_str(&format!(
-            ",fade=t=out:st={exit_start:.4}:d={exit_len:.4}:alpha=1"
-        ));
-    }
-    let alpha = if motion.is_none() {
-        "straight"
-    } else {
-        let entrance = HOOK_ENTRANCE_SEC.min(exit_start).max(0.001);
-        filter.push(',');
-        filter.push_str(&hook_motion_filter(motion, entrance, exit_start, exit_len));
-        "premultiplied"
+    let overlay = |x: &str, y: &str| {
+        format!("{base}[livehook]overlay=x='(main_w-overlay_w)/2{x}':y='{y}':format=auto:enable='between(t,0,{end:.3})'[livehookout]")
     };
-    filter.push_str("[livehook]");
+    if motion.is_none() && !exit {
+        // A single still frame; overlay repeats it until `enable` turns it off.
+        return [
+            format!("[{input}:v]format=yuva420p[livehook]"),
+            overlay("", "main_h*0.15"),
+        ];
+    }
+    let entrance = HOOK_ENTRANCE_SEC.min(exit_start).max(0.001);
+    let m = MotionLayer::new(motion, entrance, exit_start, exit_len, exit);
+    // Timed frames only while something changes: through the exit, or just the entrance.
+    let window = if exit { end } else { entrance + 1. / 30. };
+    // One extra frame on exit so the frame held at t=end is fully faded out.
+    let frames = (window * 30.).ceil().max(1.) as u32 + u32::from(exit);
+    let y = if m.zoom {
+        format!("main_h*0.15+({banner_h}-overlay_h)/2")
+    } else {
+        "main_h*0.15".into()
+    };
     [
-        filter,
-        format!("{base}[livehook]overlay=x=(main_w-overlay_w)/2:y=main_h*0.15:format=auto:alpha={alpha}:enable='between(t,0,{end:.3})'[livehookout]"),
+        format!(
+            "[{input}:v]format=yuva420p,loop=loop={}:size=1:start=0,settb=1/30,setpts=N{}[livehook]",
+            frames - 1,
+            m.filters
+        ),
+        overlay(&m.x, &y),
     ]
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn intro(
     ffmpeg: &Path,
+    ffprobe: &Path,
     clip: &Path,
     thumb: &Path,
     layers: Option<IntroLayers<'_>>,
     out: &Path,
     meta: tools::MediaInfo,
     encoder: &str,
+    filter_threads: Option<u32>,
     cancel: &CancellationToken,
     motion: HookMotion,
 ) -> Result<()> {
     let (w, h, fps, d) = (meta.width, meta.height, meta.fps, meta.duration);
-    let intro_d = HOOK_INTRO_DURATION_SEC;
-    let frames = (intro_d * fps).round_ties_even().max(1.) as u32;
+    let frames = (HOOK_INTRO_DURATION_SEC * fps).round_ties_even().max(1.) as u32;
+    let intro_d = f64::from(frames) / fps;
     let layers = layers.filter(|_| !motion.is_none());
-    let mut cmd = tools::ffmpeg(ffmpeg);
-    cmd.arg("-i")
-        .arg(layers.map_or(thumb, |l| l.background))
-        .arg("-i")
-        .arg(clip);
-    tools::silence(&mut cmd, intro_d);
-    let mut next = 3;
+    let target = match tools::probe_copyable_video(ffprobe, clip, cancel).await {
+        Ok(target) => target.filter(|v| (v.width, v.height) == (w, h)),
+        Err(e) if cancel.is_cancelled() => return Err(e),
+        Err(_) => None,
+    };
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let dir = tempfile::Builder::new()
+        .prefix(".intro-part-")
+        .tempdir_in(parent)?;
+    // Render the intro frames on their own first: a looped still image stalls
+    // inside a `concat` graph, and a separate part can be stream-copied.
+    let part = dir.path().join("intro.mp4");
+    let mut cmd = tools::ffmpeg_threaded(ffmpeg, filter_threads);
+    cmd.arg("-i").arg(layers.map_or(thumb, |l| l.background));
     let text_input = layers.map(|l| {
         cmd.arg("-i").arg(l.text);
-        next += 1;
-        next - 1
+        1
     });
-    let clip_audio;
-    let audio = if meta.has_audio {
-        "1:a:0"
+    let graph = intro_video_filter(w, h, fps, frames, motion, text_input);
+    cmd.args(["-filter_complex", &graph, "-map", "[iv]", "-an"]);
+    match &target {
+        Some(target) => tools::video_encoder_matching(&mut cmd, encoder, target),
+        None => {
+            cmd.args(["-r", &format!("{fps:.3}")]);
+            tools::video_encoder_intermediate(&mut cmd);
+        }
+    }
+    tools::run(
+        cmd.args(["-f", "mp4"]).arg(&part),
+        Duration::from_secs(120),
+        cancel,
+    )
+    .await?;
+    let clip_audio = |cmd: &mut Command, input: usize| {
+        if meta.has_audio {
+            cmd.arg("-i").arg(clip);
+        } else {
+            tools::silence(cmd, d);
+        }
+        let fade = if meta.has_audio {
+            "afade=t=in:st=0:d=0.04,"
+        } else {
+            ""
+        };
+        tools::audio_filter(&format!("{input}:a:0"), "ca", d, fade)
+    };
+    if let Some(target) = &target {
+        let copy = async {
+            if tools::probe_copyable_video(ffprobe, &part, cancel)
+                .await?
+                .as_ref()
+                != Some(target)
+            {
+                bail!("intro H.264 headers differ from the clip");
+            }
+            tools::concat_video_copy(
+                ffmpeg,
+                ffprobe,
+                [&part, clip],
+                |cmd| {
+                    tools::silence(cmd, intro_d);
+                    [
+                        tools::audio_filter("1:a:0", "ia", intro_d, ""),
+                        clip_audio(cmd, 2),
+                        "[ia][ca]concat=n=2:v=0:a=1[a]".into(),
+                    ]
+                    .join(";")
+                },
+                "160k",
+                (w, h, intro_d + d),
+                out,
+                cancel,
+            )
+            .await
+        };
+        match copy.await {
+            Ok(()) => return Ok(()),
+            Err(e) if cancel.is_cancelled() => return Err(e),
+            Err(e) => log::warn!("hook intro re-encodes the whole clip: {e:#}"),
+        }
+    }
+    let mut cmd = tools::ffmpeg_threaded(ffmpeg, filter_threads);
+    cmd.arg("-i").arg(&part).arg("-i").arg(clip);
+    tools::silence(&mut cmd, intro_d);
+    let ca = if meta.has_audio {
+        tools::audio_filter("1:a:0", "ca", d, "afade=t=in:st=0:d=0.04,")
     } else {
-        tools::silence(&mut cmd, d);
-        clip_audio = format!("{next}:a:0");
-        &clip_audio
+        clip_audio(&mut cmd, 3)
     };
     let graph = [
-        intro_video_filter(w, h, fps, frames, motion, text_input),
+        format!("[0:v]scale={w}:{h},setsar=1,fps={fps:.3},format=yuv420p,setpts=PTS-STARTPTS[iv]"),
         format!("[1:v]scale={w}:{h},setsar=1,fps={fps:.3},format=yuv420p,setpts=PTS-STARTPTS[cv]"),
         tools::audio_filter("2:a:0", "ia", intro_d, ""),
-        tools::audio_filter(
-            audio,
-            "ca",
-            d,
-            if meta.has_audio {
-                "afade=t=in:st=0:d=0.04,"
-            } else {
-                ""
-            },
-        ),
+        ca,
         "[iv][ia][cv][ca]concat=n=2:v=1:a=1[v][a]".into(),
     ]
     .join(";");
@@ -1756,23 +1860,87 @@ pub(crate) async fn intro(
     }
     Ok(())
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use image::Rgb;
     #[test]
     fn live_banner_filter_honors_the_duration_and_does_not_extend_the_clip() {
-        let filter = live_banner_filter(1, "[base]", 10., 3.2, HookMotion::default()).join(";");
-        assert!(filter.contains("y=main_h*0.15"));
+        let filter =
+            live_banner_filter(1, "[base]", 10., 3.2, 250, HookMotion::default()).join(";");
+        assert!(filter.contains("y='main_h*0.15'"));
         assert!(filter.contains("enable='between(t,0,3.200)'"));
         assert!(filter.contains("fade=t=out:st=2.9400:d=0.2600:alpha=1"));
-        for forbidden in ["tpad", "loop", "anullsrc", "concat", "zoompan"] {
+        // The fade needs timed frames, but only a bounded run (96 = 3.2s at 30fps, +1 exit frame).
+        assert!(filter.contains("loop=loop=96:size=1:start=0,settb=1/30,setpts=N"));
+        for forbidden in [
+            "tpad", "loop=-1", "anullsrc", "concat", "zoompan", "geq", "rgba",
+        ] {
             assert!(!filter.contains(forbidden), "{forbidden}");
         }
-        let full = live_banner_filter(1, "[base]", 10., 10., HookMotion::default()).join(";");
+        let full = live_banner_filter(1, "[base]", 10., 10., 250, HookMotion::default()).join(";");
         assert!(full.contains("enable='between(t,0,10.000)'"));
         assert!(!full.contains("fade=t=out"));
+        // A still banner is one decoded frame held by the overlay.
+        assert!(!full.contains("loop"));
+        assert!(full.starts_with("[1:v]format=yuva420p[livehook]"));
         assert_eq!(HOOK_INTRO_DURATION_SEC, 0.9);
+    }
+
+    #[test]
+    fn live_banner_motion_uses_native_filters_for_every_preset() {
+        use HookMotionPreset::{Fade, None as Still, Slide, Zoom};
+        let enter = "pow(1-clip(t/0.4500,0,1),5)";
+        let p = "clip((t-2.9400)/0.2600,0,1)";
+        let leave = format!("({p}*{p}*(3-2*{p}))");
+        for entrance in [Still, Fade, Slide, Zoom] {
+            for exit in [Still, Fade, Slide, Zoom] {
+                let motion = HookMotion { entrance, exit };
+                let [layer, overlay] = live_banner_filter(2, "[b]", 10., 3.2, 251, motion);
+                assert!(
+                    !layer.contains("geq") && !layer.contains("premultiply"),
+                    "{motion:?}"
+                );
+                assert!(layer.starts_with("[2:v]format=yuva420p,"), "{motion:?}");
+                // Exit always fades out when the banner ends before the clip.
+                assert!(
+                    layer.contains("fade=t=out:st=2.9400:d=0.2600:alpha=1"),
+                    "{motion:?}"
+                );
+                assert_eq!(
+                    layer.contains("fade=t=in:st=0:d=0.4500:alpha=1"),
+                    matches!(entrance, Fade | Slide)
+                );
+                let zoom = entrance == Zoom || exit == Zoom;
+                assert_eq!(layer.contains(":eval=frame"), zoom, "{motion:?}");
+                assert_eq!(overlay.contains("y='main_h*0.15+(251-overlay_h)/2'"), zoom);
+                assert_eq!(
+                    overlay.contains(&format!("-main_w*0.25*{enter}")),
+                    entrance == Slide
+                );
+                assert_eq!(
+                    overlay.contains(&format!("+main_w*0.25*{leave}")),
+                    exit == Slide
+                );
+            }
+        }
+        let zoom = live_banner_filter(
+            2,
+            "[b]",
+            10.,
+            10.,
+            250,
+            HookMotion {
+                entrance: Zoom,
+                exit: Zoom,
+            },
+        )
+        .join(";");
+        // Full-clip banner: exit is ignored and only the 0.45s entrance gets timed frames.
+        assert!(zoom.contains("loop=loop=14:size=1"));
+        assert!(zoom.contains(&format!("(1-0.12*({enter}+0))")));
+        assert!(!zoom.contains("fade=t=out"));
     }
 
     #[test]
@@ -1801,16 +1969,19 @@ mod tests {
             Some(3),
         );
         let (background, text) = filter.split_once("[ibg];").unwrap();
-        // The background holds still: no zoom, no offset, no fade.
-        assert!(background.contains("zoompan=z=1:x=0:y=0:d=27"));
-        assert!(!background.contains("geq"));
-        assert!(text.starts_with("[3:v]"));
-        let enter = "(1-clip(T/0.45,0,1))";
-        let leave = "clip((T-0.6067)/0.2600,0,1)";
-        // Slide fades in/out linearly with its travel; zoom keeps opacity at 1.
-        assert!(text.contains(&format!("*(1-0-0-{enter}-0)")));
-        assert!(text.contains(&format!("(1-0.12*(0+({leave}*{leave}*(3-2*{leave}))))")));
-        assert!(text.contains(&format!("W*0.25*(pow({enter},5)-0)")));
+        // The background holds still: one frame repeated, no zoom, offset or fade.
+        assert_eq!(background, "[0:v]scale=360:640,setsar=1,format=yuv420p,loop=loop=26:size=1:start=0,settb=AVTB,setpts=N/(30.000*TB)");
+        assert!(text.starts_with("[3:v]scale=360:640,setsar=1,format=yuva420p,loop=loop=26:size=1"));
+        assert!(!filter.contains("geq") && !filter.contains("zoompan"));
+        let enter = "pow(1-clip(t/0.4500,0,1),5)";
+        let p = "clip((t-0.6067)/0.2600,0,1)";
+        // Slide fades in linearly with its travel; a zoom exit keeps opacity at 1.
+        assert!(text.contains("fade=t=in:st=0:d=0.4500:alpha=1"));
+        assert!(!text.contains("fade=t=out"));
+        assert!(text.contains(&format!("(1-0.12*(0+({p}*{p}*(3-2*{p}))))")));
+        assert!(text.contains(&format!(
+            "overlay=x='(main_w-overlay_w)/2-main_w*0.25*{enter}':y='(main_h-overlay_h)/2'"
+        )));
         let fade = intro_video_filter(
             360,
             640,
@@ -1818,12 +1989,14 @@ mod tests {
             27,
             HookMotion {
                 entrance: HookMotionPreset::Fade,
-                exit: HookMotionPreset::None,
+                exit: HookMotionPreset::Fade,
             },
             Some(3),
         );
-        assert!(fade.contains(&format!("(1-pow({enter},3)-0-0-0)")));
-        assert!(fade.contains("(1-0.12*(0+0))") && fade.contains("W*0.25*(0-0)"));
+        assert!(fade.contains(
+            "fade=t=in:st=0:d=0.4500:alpha=1,fade=t=out:st=0.6067:d=0.2600:alpha=1[ifg]"
+        ));
+        assert!(!fade.contains("eval=frame") && !fade.contains("main_w*0.25"));
         assert!(filter.ends_with("format=yuv420p,setpts=PTS-STARTPTS[iv]"));
     }
     #[test]
