@@ -1,3 +1,4 @@
+import type { QueryClient } from "@tanstack/react-query"
 import type { AspectRatio, Clip, JobSnapshot } from "./api"
 import type {
   ClipActiveRenderSummary,
@@ -848,6 +849,10 @@ export type ActiveEditorRenders = ClipEditorActiveRendersResponse
 export const ACTIVE_RENDERS_PATH = "/clips/editor/renders/active"
 export const ACTIVE_RENDERS_BUSY_MS = 3000
 export const ACTIVE_RENDERS_IDLE_MS = 15000
+
+// Keep the poller outside the clips prefix so its own invalidation cannot cancel it.
+export const editorRendersQueryKey = (userId: string | undefined) => ["editor-renders", userId] as const
+
 /** Poll fast only while something renders; otherwise stay cheap (the query also refetches on window focus). */
 export function activeRendersInterval(data: ActiveEditorRenders | undefined) {
   return data?.clipIds.length ? ACTIVE_RENDERS_BUSY_MS : ACTIVE_RENDERS_IDLE_MS
@@ -859,4 +864,17 @@ export function finishedRenderIds(
 ) {
   const now = new Set(next.clipIds)
   return (previous?.clipIds ?? []).filter((id) => !now.has(id))
+}
+
+export function invalidateEditorRenderResults(client: QueryClient, finished: string[]) {
+  void client.invalidateQueries({ queryKey: ["jobs"] })
+  void client.invalidateQueries({ queryKey: ["clips"] })
+  for (const id of finished) {
+    void client.invalidateQueries({ queryKey: ["clip-editor", id] })
+    void client.invalidateQueries({ queryKey: ["clip-editor-source", id] })
+  }
+  void client.invalidateQueries({
+    queryKey: ["clip-poster"],
+    predicate: ({ queryKey }) => finished.some((id) => String(queryKey[2]).includes(`/clips/${encodeURIComponent(id)}/`)),
+  })
 }

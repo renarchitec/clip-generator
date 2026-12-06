@@ -88,6 +88,7 @@ import {
   cropMax,
   defaultLayout,
   editorRangeKey,
+  editorRendersQueryKey,
   cropSourceReadyForSave,
   editorSourceQueryPath,
   firstSplitPreviewVideo,
@@ -112,6 +113,7 @@ import {
   type SecondarySourceRangeParam,
   type Settings,
 } from "@/lib/clip-editor"
+import { useWorkspaceUser } from "@/lib/demo-context"
 import {
   deletePrimarySegment,
   deleteSecondarySegment,
@@ -250,6 +252,8 @@ const SHORTCUT_COMMIT_DEBOUNCE_MS = 350
 
 function Editor({ data }: { data: EditorData }) {
   const { clip } = data
+  const { user } = useWorkspaceUser()
+  const editorRendersKey = editorRendersQueryKey(user?.id)
   const t = useT()
   const st = useSplitText()
   const { language } = useLanguage()
@@ -631,7 +635,7 @@ function Editor({ data }: { data: EditorData }) {
     onSuccess: ({ renderId }) => {
       lastHydratedRenderIdRef.current = renderId
       setRender({ id: renderId })
-      void client.invalidateQueries({ queryKey: ["clips", "editor-renders"] })
+      void client.invalidateQueries({ queryKey: editorRendersKey })
       void client.invalidateQueries({ queryKey: ["clip-editor", clip.id] })
     },
     onError: (error) => {
@@ -639,7 +643,7 @@ function Editor({ data }: { data: EditorData }) {
       const id = conflictRenderId(error)
       if (id) {
         setRender({ id })
-        void client.invalidateQueries({ queryKey: ["clips", "editor-renders"] })
+        void client.invalidateQueries({ queryKey: editorRendersKey })
       }
     },
   })
@@ -661,7 +665,7 @@ function Editor({ data }: { data: EditorData }) {
       api<RenderStatus>(cancelRenderPath(clip.id, render!.id), { method: "POST" }),
     onSuccess: (result) => {
       client.setQueryData(["clip-editor", clip.id, "render", render?.id], result)
-      void client.invalidateQueries({ queryKey: ["clips", "editor-renders"] })
+      void client.invalidateQueries({ queryKey: editorRendersKey })
       void client.invalidateQueries({ queryKey: ["clip-editor", clip.id] })
     },
   })

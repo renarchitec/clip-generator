@@ -645,7 +645,6 @@ export function ClipPlayerDialog({ clip, onOpenChange, open, meta, onDelete, onP
     onSuccess: (_data, id) => {
       setDeleteOpen(false)
       void client.invalidateQueries({ queryKey: ["jobs"] })
-      void client.invalidateQueries({ queryKey: ["clips", "recent"] })
       void client.invalidateQueries({ queryKey: ["clips"] })
       toast.success(t.clipDeleted)
       const deletedIndex = feed.findIndex((item) => item.clip.id === id)
