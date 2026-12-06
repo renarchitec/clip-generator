@@ -503,7 +503,22 @@ async fn editor_source_preview_matches_trimmed_manual_facecam_render() {
     t.ytdlp = ytdlp_fixture_cp(p, &source);
     let preview_rel = "editor-preview/source.mp4";
     std::fs::create_dir_all(p.join("editor-preview")).unwrap();
-    let config = PipelineConfig::new(t.clone(), p);
+    // Direct path fails (fixture `-j` has no URL), so this exercises the section fallback.
+    let ff_log = p.join("ffmpeg.log");
+    let ff_wrap = p.join("ffmpeg-logged");
+    std::fs::write(
+        &ff_wrap,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexec \"{}\" \"$@\"\n",
+            ff_log.display(),
+            t.ffmpeg.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ff_wrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut logged = t.clone();
+    logged.ffmpeg = ff_wrap;
+    let config = PipelineConfig::new(logged, p);
     let pipe = Pipeline::new(config);
     let cancel = CancellationToken::new();
     let editor_result = pipe
@@ -525,7 +540,40 @@ async fn editor_source_preview_matches_trimmed_manual_facecam_render() {
         editor_result.duration_sec
     );
     assert!(editor_result.width <= 1280 && editor_result.height <= 720);
+    // One encode total (the fixture's section cut); the fallback remuxes it instead of re-encoding.
+    let ff_calls = std::fs::read_to_string(&ff_log).unwrap();
+    assert_eq!(
+        ff_calls.lines().filter(|l| l.contains("libx264")).count(),
+        1,
+        "{ff_calls}"
+    );
+    assert!(!ff_calls.contains("medium"), "{ff_calls}");
+    assert!(
+        ff_calls
+            .lines()
+            .any(|l| l.contains("-c copy") && l.contains("+faststart")),
+        "{ff_calls}"
+    );
     let preview_abs = p.join(preview_rel);
+    let v_start = execute(
+        Command::new(&t.ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=start_time",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&preview_abs),
+    );
+    let v_start: f64 = String::from_utf8_lossy(&v_start.stdout)
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(v_start.abs() <= 0.05, "video start {v_start}");
     let golden = p.join("editor-preview/golden.mp4");
     execute(
         ffmpeg(&t.ffmpeg)

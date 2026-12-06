@@ -311,9 +311,9 @@ test('editor returns owned video sources and retries the chosen secondary URL', 
   const withTimeline = await controller.getEditor('source-clip', undefined, undefined, owner);
   assert.deepEqual(withTimeline.splitTimeline, timeline);
   assert.equal(withTimeline.secondarySources?.['clip-card'].url, null);
-  assert.equal(withTimeline.secondarySources?.['url-card'].prep?.rangeKey, '10:71');
+  assert.equal(withTimeline.secondarySources?.['url-card'].prep?.rangeKey, '10:41');
   await controller.retryEditorSource('source-clip', { secondaryClipId: 'url-card' }, owner);
-  assert.deepEqual(retried.at(-1), ['source-clip', 'owner', url, 10, 71, 'url-card']);
+  assert.deepEqual(retried.at(-1), ['source-clip', 'owner', url, 10, 41, 'url-card']);
   f.removeSourceAccess();
   assert.equal((await controller.getEditor('source-clip', undefined, undefined, owner)).secondarySources?.['upload-card'].url, null);
   f.original.job.splitScreen.layout = 'three_panel';

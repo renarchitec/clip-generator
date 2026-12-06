@@ -1034,7 +1034,7 @@ fn secondary_prep_range(settings: &Value, timeline: &Value, clip: &Value) -> Api
         .as_f64()
         .unwrap_or(0.)
         .abs()
-        + 120.;
+        + 15.;
     let duration = settings["primarySegments"].as_array().map_or_else(
         || settings["end"].as_f64().unwrap_or(0.) - settings["start"].as_f64().unwrap_or(0.),
         |cuts| {

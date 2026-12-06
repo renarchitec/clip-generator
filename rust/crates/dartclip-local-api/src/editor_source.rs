@@ -180,6 +180,9 @@ fn round_sec(sec: f64) -> f64 {
     (sec * 1000.).round() / 1000.
 }
 
+/// Nudge headroom around the requested range; each extra second is downloaded and encoded.
+const PRIMARY_PREVIEW_PAD_SEC: f64 = 15.;
+
 fn padded_download_range(start: f64, end: f64, pad: f64, max_span: f64) -> (f64, f64) {
     if end - start >= max_span {
         return (round_sec(start), round_sec(end.min(start + 1800.)));
@@ -263,7 +266,7 @@ impl Store {
         let pad = if secondary_clip_id.is_some() {
             0.
         } else {
-            120_f64.min((900. - (end - start)).max(0.))
+            PRIMARY_PREVIEW_PAD_SEC.min((900. - (end - start)).max(0.))
         };
         let (dl_start, dl_end) = padded_download_range(start, end, pad, 900.);
         let download_fp = fingerprint(url, dl_start, dl_end, secondary_clip_id, None);
@@ -739,6 +742,14 @@ mod tests {
 
     #[test]
     fn desktop_padding_respects_section_limits() {
+        assert_eq!(
+            padded_download_range(7330., 7390., PRIMARY_PREVIEW_PAD_SEC, 900.),
+            (7315., 7405.)
+        );
+        assert_eq!(
+            padded_download_range(5., 65., PRIMARY_PREVIEW_PAD_SEC, 900.),
+            (0., 80.)
+        );
         assert_eq!(padded_download_range(200., 220., 120., 900.), (80., 340.));
         assert_eq!(padded_download_range(20., 40., 120., 900.), (0., 160.));
         assert_eq!(padded_download_range(200., 1090., 120., 900.), (80., 980.));

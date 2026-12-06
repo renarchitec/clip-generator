@@ -176,7 +176,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
       ({ sourceUrl: null, sourceTimelineOffset: startSec, sourcePrep: { status: 'failed', rangeKey, error } });
     const stateKey = prepStateKey(clipId, fingerprint);
     const waiter = { clipId, userId, fingerprint, rangeKey };
-    const pad = secondaryClipId === undefined ? Math.min(30, Math.max(0, 600 - (endSec - startSec))) : 0;
+    const pad = secondaryClipId === undefined ? Math.min(15, Math.max(0, 600 - (endSec - startSec))) : 0;
     const [dlStart, dlEnd] = paddedDownloadRange(startSec, endSec, pad);
     const downloadFingerprint = sourceFingerprint(url, dlStart, dlEnd, secondaryClipId, workspaceScope);
     // A request wider than the downloader limit can only expose its first section.
@@ -604,7 +604,7 @@ function covers(start: number, end: number, reqStart: number, reqEnd: number, re
   return start <= reqStart + 0.05 && (end >= reqEnd - 0.05 || reachedEof);
 }
 
-export function paddedDownloadRange(start: number, end: number, pad = 30, maxSpan = 600): [number, number] {
+export function paddedDownloadRange(start: number, end: number, pad = 15, maxSpan = 600): [number, number] {
   if (end - start >= maxSpan) return [roundSec(start), roundSec(Math.min(start + 1800, end))];
   const dlStart = Math.max(0, start - pad);
   return [roundSec(dlStart), roundSec(Math.min(dlStart + maxSpan, end + pad))];

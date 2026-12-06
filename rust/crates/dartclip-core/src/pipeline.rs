@@ -1472,8 +1472,19 @@ const NO_LIVE_CHAT_LONG_VIDEO_ERROR: &str = "Live chat dan heatmap YouTube tidak
 const NO_STT_CUES_ERROR: &str = "Transkripsi audio tidak menemukan dialog yang bisa digunakan.";
 const NO_SUBTITLE_ERROR: &str = "Subtitle YouTube tidak tersedia untuk video ini.";
 const EDITOR_SECTION_TIMEOUT_ERROR: &str = "Unduhan bagian klip melebihi batas waktu render editor. Coba pendekkan rentang klip lalu ulangi.";
-const EDITOR_SECTION_FORMAT: &str = "bv*[height<=720][vcodec^=avc1][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/b[height<=720][ext=mp4][protocol^=http]/bv*[height<=720][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[height<=720][protocol^=http]+ba[protocol^=http]/b[height<=720][protocol^=http]/bv*[ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*+ba/b";
+// Monitor-only preview: <=480p first (about a third of 720p bytes on long VODs), then <=720p, then anything.
+const EDITOR_SECTION_FORMAT: &str = "bv*[height<=480][vcodec^=avc1][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/b[height<=480][ext=mp4][protocol^=http]/bv*[height<=480][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[height<=720][vcodec^=avc1][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/b[height<=720][ext=mp4][protocol^=http]/bv*[height<=720][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[height<=720][protocol^=http]+ba[protocol^=http]/b[height<=720][protocol^=http]/bv*[ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*+ba/b";
 const EDITOR_PREVIEW_FILTER: &str = "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p,setsar=1";
+const EDITOR_PREVIEW_VIDEO: [&str; 8] = [
+    "-c:v",
+    "libx264",
+    "-pix_fmt",
+    "yuv420p",
+    "-preset",
+    "ultrafast",
+    "-crf",
+    "28",
+];
 const EDITOR_PREVIEW_SEED_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct PreviewSeed<'a> {
@@ -1984,21 +1995,31 @@ impl Pipeline {
                         dir.path(),
                         "editor-src",
                         (start, end),
+                        // Keyframe-forced cut starts exactly at `start`; yt-dlp encodes it ultrafast.
                         true,
                         Duration::from_secs(240),
                         Some(Duration::from_secs(150)),
                         cancel,
                     )
                     .await?;
-                self.encode_local_preview(
-                    &source,
-                    0.,
-                    end - start,
-                    tmp.path(),
-                    Duration::from_secs(240),
-                    cancel,
-                )
-                .await?
+                match self
+                    .remux_editor_preview(&source, end - start, tmp.path(), cancel)
+                    .await
+                {
+                    Ok(info) => info,
+                    Err(_) => {
+                        check_cancel(cancel)?;
+                        self.encode_local_preview(
+                            &source,
+                            0.,
+                            end - start,
+                            tmp.path(),
+                            Duration::from_secs(240),
+                            cancel,
+                        )
+                        .await?
+                    }
+                }
             }
         };
         tmp.persist(&dest)?;
@@ -2084,10 +2105,21 @@ impl Pipeline {
             cmd.args([
                 "-protocol_whitelist",
                 "http,https,tcp,tls",
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_on_network_error",
+                "1",
+                "-reconnect_delay_max",
+                "5",
                 "-rw_timeout",
-                "15000000",
+                "30000000",
                 "-ss",
                 &format!("{start:.6}"),
+                // Input-side cap so FFmpeg stops reading a long VOD right after the window.
+                "-t",
+                &format!("{:.6}", end - start + 2.),
                 "-i",
                 direct,
             ]);
@@ -2103,10 +2135,21 @@ impl Pipeline {
                 audio,
                 end - start,
                 dest,
-                Duration::from_secs(90),
+                Duration::from_secs(150),
                 cancel,
             )
             .await?;
+        self.check_preview_starts(dest, result.has_audio, cancel)
+            .await?;
+        Ok(result)
+    }
+
+    async fn check_preview_starts(
+        &self,
+        dest: &Path,
+        has_audio: bool,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         let video_start = self
             .stream_start(dest, "v:0", cancel)
             .await?
@@ -2114,7 +2157,7 @@ impl Pipeline {
         if video_start.abs() > 0.05 {
             bail!("editor preview video does not start at zero");
         }
-        if result.has_audio {
+        if has_audio {
             let audio_start = self
                 .stream_start(dest, "a:0", cancel)
                 .await?
@@ -2123,7 +2166,79 @@ impl Pipeline {
                 bail!("editor preview audio is out of sync");
             }
         }
-        Ok(result)
+        Ok(())
+    }
+
+    /// Stream-copies an already browser-ready section (H.264 yuv420p <=720p, AAC) so the
+    /// fallback encodes once. Errors mean the caller must re-encode.
+    async fn remux_editor_preview(
+        &self,
+        path: &Path,
+        duration: f64,
+        dest: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<tools::MediaInfo> {
+        let out = tools::run(
+            Command::new(&self.config.tools.ffprobe)
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=codec_type,codec_name,pix_fmt,width,height",
+                    "-of",
+                    "json",
+                ])
+                .arg(path),
+            Duration::from_secs(20),
+            cancel,
+        )
+        .await?;
+        let probe: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        let streams = probe["streams"].as_array().context("no streams")?;
+        let ready = streams.iter().all(|s| match s["codec_type"].as_str() {
+            Some("video") => {
+                let dim = |k: &str, max: u64| {
+                    s[k].as_u64()
+                        .is_some_and(|n| n > 0 && n <= max && n % 2 == 0)
+                };
+                s["codec_name"] == "h264"
+                    && s["pix_fmt"] == "yuv420p"
+                    && dim("width", 1280)
+                    && dim("height", 720)
+            }
+            Some("audio") => s["codec_name"] == "aac",
+            _ => true,
+        });
+        if !ready {
+            bail!("editor section needs a browser re-encode");
+        }
+        let mut cmd = tools::ffmpeg_threaded(&self.config.tools.ffmpeg, self.config.filter_threads);
+        cmd.arg("-i")
+            .arg(path)
+            .args([
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0?",
+                "-c",
+                "copy",
+                "-t",
+                &format!("{duration:.6}"),
+                "-movflags",
+                "+faststart",
+                "-sn",
+                "-f",
+                "mp4",
+            ])
+            .arg(dest);
+        tools::run(&mut cmd, Duration::from_secs(60), cancel).await?;
+        let info = tools::probe_media_cancel(&self.config.tools.ffprobe, dest, cancel).await?;
+        if info.duration <= 0. {
+            bail!("empty editor preview remux");
+        }
+        self.check_preview_starts(dest, info.has_audio, cancel)
+            .await?;
+        Ok(info)
     }
 
     async fn encode_local_preview(
@@ -2160,19 +2275,19 @@ impl Pipeline {
             "-t",
             &format!("{duration:.6}"),
         ]);
-        tools::video_encoder(&mut cmd, "libx264", "28");
-        cmd.args([
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-movflags",
-            "+faststart",
-            "-sn",
-            "-f",
-            "mp4",
-        ])
-        .arg(dest);
+        cmd.args(EDITOR_PREVIEW_VIDEO)
+            .args([
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-movflags",
+                "+faststart",
+                "-sn",
+                "-f",
+                "mp4",
+            ])
+            .arg(dest);
         tools::run(&mut cmd, timeout, cancel).await?;
         let info = tools::probe_media_cancel(&self.config.tools.ffprobe, dest, cancel).await?;
         if info.duration <= 0.
@@ -2873,10 +2988,13 @@ impl Pipeline {
                 ]);
             }
             if force_keyframes {
-                cmd.args(["--force-keyframes-at-cuts"]);
-                if !native {
-                    cmd.args(["--downloader-args", "ffmpeg_o:-preset veryfast"]);
-                }
+                // yt-dlp's cut re-encode otherwise defaults to libx264 `-preset medium`, native or not.
+                let preset = if prefix == "editor-src" {
+                    "ffmpeg_o:-preset ultrafast -crf 28"
+                } else {
+                    "ffmpeg_o:-preset veryfast"
+                };
+                cmd.args(["--force-keyframes-at-cuts", "--downloader-args", preset]);
             }
         }
         cmd.arg("-o")
@@ -5017,6 +5135,62 @@ esac
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn editor_preview_prefers_480p_reconnects_and_encodes_ultrafast() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(EDITOR_SECTION_FORMAT.starts_with("bv*[height<=480][vcodec^=avc1]"));
+        assert!(
+            EDITOR_SECTION_FORMAT.find("height<=480").unwrap()
+                < EDITOR_SECTION_FORMAT.find("height<=720").unwrap()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("ffmpeg.log");
+        let ytdlp = dir.path().join("yt-dlp");
+        let ffmpeg = dir.path().join("ffmpeg");
+        fs::write(
+            &ytdlp,
+            r#"#!/bin/sh
+printf '%s\n' '{"requested_formats":[{"url":"https://cdn.test/v","protocol":"https"},{"url":"https://cdn.test/a","protocol":"https"}]}'
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &ffmpeg,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 1\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        for tool in [&ytdlp, &ffmpeg] {
+            fs::set_permissions(tool, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let pipeline = Pipeline::new(PipelineConfig::new(
+            ToolPaths {
+                ytdlp,
+                ffprobe: "unused".into(),
+                ffmpeg,
+            },
+            dir.path(),
+        ));
+        assert!(pipeline
+            .direct_editor_preview(
+                "https://example.test/vod",
+                (7315., 7405.),
+                &dir.path().join("out.mp4"),
+                &CancellationToken::new(),
+            )
+            .await
+            .is_err());
+        let call = fs::read_to_string(&log).unwrap();
+        let input = "-reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_delay_max 5 -rw_timeout 30000000 -ss 7315.000000 -t 92.000000 -i https://cdn.test/";
+        assert_eq!(call.matches(input).count(), 2, "{call}");
+        assert!(call.contains("-preset ultrafast -crf 28"), "{call}");
+        assert!(call.contains("-t 90.000000"), "{call}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn section_retries_once_after_timeout_instead_of_hanging() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -5293,7 +5467,12 @@ esac
             "{}",
             calls[2]
         );
-        assert!(!calls[2].contains("--downloader"), "{}", calls[2]);
+        assert!(!calls[2].contains("--downloader "), "{}", calls[2]);
+        assert!(
+            calls[2].contains("ffmpeg_o:-preset veryfast"),
+            "{}",
+            calls[2]
+        );
         for call in &calls {
             assert!(call.contains("-N 8"), "{call}");
             assert!(call.contains("--http-chunk-size 10M"), "{call}");
