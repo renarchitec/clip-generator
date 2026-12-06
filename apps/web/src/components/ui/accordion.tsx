@@ -16,7 +16,7 @@ function AccordionItem({
   return (
     <AccordionPrimitive.Item
       data-slot="accordion-item"
-      className={cn("border-b last:border-b-0", className)}
+      className={className}
       {...props}
     />
   )
@@ -24,14 +24,11 @@ function AccordionItem({
 
 function AccordionTrigger({
   className,
-  headerClassName,
   children,
   ...props
-}: React.ComponentProps<typeof AccordionPrimitive.Trigger> & {
-  headerClassName?: string
-}) {
+}: React.ComponentProps<typeof AccordionPrimitive.Trigger>) {
   return (
-    <AccordionPrimitive.Header className={cn("flex min-w-0 flex-1", headerClassName)}>
+    <AccordionPrimitive.Header className="flex min-w-0 flex-1">
       <AccordionPrimitive.Trigger
         data-slot="accordion-trigger"
         className={cn(

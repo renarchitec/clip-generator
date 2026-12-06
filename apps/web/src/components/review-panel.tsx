@@ -845,7 +845,11 @@ export function ReviewPanel({
     if (!first || !last) return
     const range = { start: Math.min(first.start, last.start), end: Math.max(first.end, last.end) }
     if (range.start >= range.end) return
-    setCueRanges((ranges) => [...ranges, range])
+    setCueRanges((ranges) =>
+      ranges.some((item) => item.start === range.start && item.end === range.end)
+        ? ranges
+        : [...ranges, range],
+    )
     setSelectedCueStart(null)
     setSelectedCueEnd(null)
   }
@@ -1109,7 +1113,7 @@ export function ReviewPanel({
           <Badge
             variant="outline"
             data-testid={`moment-status-${testIdSuffix}`}
-            className="h-7 gap-1 border-emerald-500/35 bg-emerald-500/10 px-2 text-xs font-medium text-emerald-700 dark:text-emerald-300"
+            className="h-7 gap-1 border-emerald-500/35 bg-emerald-500/10 px-2 text-xs font-medium text-emerald-800 dark:text-emerald-300"
           >
             <Check aria-hidden="true" className="size-3" />
             {t.momentGenerated}
@@ -1179,9 +1183,10 @@ export function ReviewPanel({
   const renderMomentHeaderStatus = (
     momentState: MomentState,
     missingMedia: boolean,
-  ) => {
-    const statusBadge =
-      momentState.status === "generating" ? (
+    mediaGenStatus?: "pending" | "failed",
+  ) => (
+    <>
+      {momentState.status === "generating" ? (
         <span className="inline-flex h-5 items-center gap-1 rounded-full border border-accent/40 bg-accent/15 px-1.5 text-[10px] font-medium text-foreground">
           <LoaderCircle
             aria-hidden="true"
@@ -1199,7 +1204,7 @@ export function ReviewPanel({
           </span>
         </span>
       ) : momentState.status === "generated" ? (
-        <span className="inline-flex h-5 items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-1.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+        <span className="inline-flex h-5 items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-1.5 text-[10px] font-medium text-emerald-800 dark:text-emerald-300">
           <Check aria-hidden="true" className="size-2.5 shrink-0" />
           <span>{t.momentGenerated}</span>
         </span>
@@ -1208,26 +1213,36 @@ export function ReviewPanel({
           <CircleAlert aria-hidden="true" className="size-2.5 shrink-0" />
           <span>{t.momentFailed}</span>
         </span>
-      ) : null
-
-    const missingMediaBadge = missingMedia ? (
-      <span
-        title={isThreePanel ? st.needMomentPanelImages : st.need}
-        className="inline-flex h-5 items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-1.5 text-[10px] font-medium text-amber-800 dark:text-amber-300"
-      >
-        <CircleAlert aria-hidden="true" className="size-2.5 shrink-0" />
-        <span>{t.momentMediaNeeded}</span>
-      </span>
-    ) : null
-
-    if (!statusBadge && !missingMediaBadge) return null
-    return (
-      <>
-        {statusBadge}
-        {missingMediaBadge}
-      </>
-    )
-  }
+      ) : null}
+      {mediaGenStatus === "pending" ? (
+        <span className="inline-flex h-5 items-center gap-1 rounded-full border border-accent/40 bg-accent/15 px-1.5 text-[10px] font-medium text-foreground">
+          <LoaderCircle
+            aria-hidden="true"
+            className="size-2.5 shrink-0 animate-spin motion-reduce:animate-none"
+          />
+          <span>{st.working}</span>
+        </span>
+      ) : mediaGenStatus === "failed" ? (
+        <span
+          role="alert"
+          title={st.failed}
+          className="inline-flex h-5 items-center gap-1 rounded-full border border-destructive/40 bg-destructive/10 px-1.5 text-[10px] font-medium text-destructive"
+        >
+          <CircleAlert aria-hidden="true" className="size-2.5 shrink-0" />
+          <span>{`${st.image}: ${t.momentFailed}`}</span>
+        </span>
+      ) : null}
+      {missingMedia ? (
+        <span
+          title={isThreePanel ? st.needMomentPanelImages : st.need}
+          className="inline-flex h-5 items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-1.5 text-[10px] font-medium text-amber-800 dark:text-amber-300"
+        >
+          <CircleAlert aria-hidden="true" className="size-2.5 shrink-0" />
+          <span>{t.momentMediaNeeded}</span>
+        </span>
+      ) : null}
+    </>
+  )
 
   const showSessionBar = sessionClipsCount > 0 || queuedCount > 0 || sessionJobActive
 
@@ -1434,7 +1449,6 @@ export function ReviewPanel({
               <Accordion
                 key={preview?.id ?? "review-candidates"}
                 type="multiple"
-                defaultValue={[]}
                 className="space-y-2"
               >
                 {orderedCandidates.map(({ candidate, originalIndex: index }) => {
@@ -1447,7 +1461,7 @@ export function ReviewPanel({
                   const subScore = primarySubScoreForGoal(candidate, activeGoal)
                   const scoreToneFor = (value: number) =>
                     value >= 80
-                      ? "border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                      ? "border-emerald-500/30 bg-emerald-500/12 text-emerald-800 dark:text-emerald-300"
                       : value >= 60
                         ? "border-amber-500/30 bg-amber-500/12 text-amber-800 dark:text-amber-300"
                         : "border-zinc-500/30 bg-zinc-500/12 text-zinc-700 dark:text-zinc-300"
@@ -1482,6 +1496,23 @@ export function ReviewPanel({
                     segments,
                   )
                   const missingMedia = checked && !isMomentMediaReady(candidateRange.panelImages)
+                  const candPanelTarget: PanelTarget = { kind: "candidate", index }
+                  const candidateMediaGenStatus =
+                    (isTwoPanel && pending === keyFor(candidate)) ||
+                    (isThreePanel &&
+                      Boolean(
+                        panelPending[panelSlotKey(candPanelTarget, "top")] ||
+                          panelPending[panelSlotKey(candPanelTarget, "bottom")],
+                      ))
+                      ? "pending"
+                      : (isTwoPanel && failed === keyFor(candidate)) ||
+                          (isThreePanel &&
+                            Boolean(
+                              panelErrors[panelSlotKey(candPanelTarget, "top")] ||
+                                panelErrors[panelSlotKey(candPanelTarget, "bottom")],
+                            ))
+                        ? "failed"
+                        : undefined
                   const checkboxId = `review-candidate-check-${index}`
 
                   return (
@@ -1489,7 +1520,7 @@ export function ReviewPanel({
                       key={`${candidate.start}-${candidate.end}-${index}`}
                       value={`candidate-${index}`}
                       data-testid={`review-candidate-item-${index}`}
-                      className={`overflow-hidden rounded-lg border transition-colors last:border-b ${
+                      className={`overflow-hidden rounded-lg border transition-colors ${
                         checked
                           ? "border-accent bg-accent/10"
                           : momentState.status === "generating"
@@ -1529,7 +1560,7 @@ export function ReviewPanel({
                           <span className="min-w-0 flex-1">
                             <span
                               title={candidate.title}
-                              className="line-clamp-1 block break-words text-sm font-medium leading-snug text-foreground group-data-[state=open]:line-clamp-none"
+                              className="line-clamp-1 break-words text-sm font-medium leading-snug text-foreground group-data-[state=open]:line-clamp-none"
                             >
                               {candidate.title}
                             </span>
@@ -1558,7 +1589,7 @@ export function ReviewPanel({
                                   <span>{score}/100</span>
                                 </span>
                               )}
-                              {renderMomentHeaderStatus(momentState, missingMedia)}
+                              {renderMomentHeaderStatus(momentState, missingMedia, candidateMediaGenStatus)}
                             </span>
                           </span>
                         </AccordionTrigger>
@@ -1802,11 +1833,14 @@ export function ReviewPanel({
                 <Accordion
                   key={`cue-ranges-${preview?.id ?? "custom"}`}
                   type="multiple"
-                  defaultValue={[]}
                   className="space-y-2"
                 >
                   {cueRanges.map((range, index) => {
                     const cueKey = cueRangeKey(range)
+                    const duplicateCount = cueRanges
+                      .slice(0, index)
+                      .filter((item) => cueRangeKey(item) === cueKey).length
+                    const cueItemId = duplicateCount === 0 ? cueKey : `${cueKey}-${duplicateCount}`
                     const cuePayload = buildCueRange(range)
                     const duration = Math.max(0.1, cuePayload.end - cuePayload.start)
                     const segments = cueTimeline(range)
@@ -1819,13 +1853,28 @@ export function ReviewPanel({
                     const cueState: MomentState = getMomentState ? getMomentState(cuePayload) : { status: "idle" }
                     const cueCutCount = countWorkspaceSplitEdits(cuePayload.primarySegments, segments)
                     const missingMedia = !isMomentMediaReady(cuePayload.panelImages)
+                    const cuePanelTarget: PanelTarget = { kind: "cue", cueKey }
+                    const cueMediaGenStatus =
+                      isThreePanel &&
+                      Boolean(
+                        panelPending[panelSlotKey(cuePanelTarget, "top")] ||
+                          panelPending[panelSlotKey(cuePanelTarget, "bottom")],
+                      )
+                        ? "pending"
+                        : isThreePanel &&
+                            Boolean(
+                              panelErrors[panelSlotKey(cuePanelTarget, "top")] ||
+                                panelErrors[panelSlotKey(cuePanelTarget, "bottom")],
+                            )
+                          ? "failed"
+                          : undefined
 
                     return (
                       <AccordionItem
-                        key={`cue-range-${cueKey}-${index}`}
-                        value={`cue-${cueKey}-${index}`}
+                        key={`cue-range-${cueItemId}`}
+                        value={`cue-${cueItemId}`}
                         data-testid={`review-cue-item-${index}`}
-                        className="overflow-hidden rounded-lg border border-border/70 bg-card last:border-b"
+                        className="overflow-hidden rounded-lg border border-border/70 bg-card"
                       >
                         <div className="flex items-stretch">
                           <AccordionTrigger
@@ -1836,7 +1885,7 @@ export function ReviewPanel({
                               <span className="font-mono font-medium tabular-nums text-foreground">
                                 {rangeLabel}
                               </span>
-                              {renderMomentHeaderStatus(cueState, missingMedia)}
+                              {renderMomentHeaderStatus(cueState, missingMedia, cueMediaGenStatus)}
                             </span>
                           </AccordionTrigger>
                           <div className="flex shrink-0 items-center border-l border-border/50 px-1">
