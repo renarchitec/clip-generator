@@ -1,3 +1,9 @@
+import {
+  defaultHookCoverTimestampMs,
+  type HookDisplayMode,
+  type HookOverlayDuration,
+} from "@clipper/shared"
+
 export const hookMotionPresets = ["none", "fade", "zoom", "slide"] as const
 export type HookMotionPreset = (typeof hookMotionPresets)[number]
 export type HookMotionPair = { entrance: HookMotionPreset; exit: HookMotionPreset }
@@ -62,8 +68,34 @@ export function resolveHookMotion(pair: HookMotionPair, ms: number): HookTextMot
   }
 }
 
-/** Default publish cover: the first frame where an animated hook headline has fully landed. */
-export function hookCoverDefaultMs(clip: { hookText?: string | null; hookBanner?: boolean; hookMotion?: HookMotionPair }): number | null {
-  const animated = clip.hookMotion !== undefined && clip.hookMotion.entrance !== "none"
-  return clip.hookBanner && clip.hookText?.trim() && animated ? ENTRANCE_MS : null
+/** Default publish and fallback cover timestamp where the hook headline is settled. */
+export function hookCoverDefaultMs(clip: {
+  hookText?: string | null
+  hookBanner?: boolean | null
+  hookMotion?: HookMotionPair | null
+  hookDisplayMode?: HookDisplayMode | null
+  hookOverlayDuration?: HookOverlayDuration | null
+  startSec?: number | null
+  endSec?: number | null
+  durationSec?: number | null
+}): number | null {
+  const durationSec =
+    typeof clip.durationSec === "number" && Number.isFinite(clip.durationSec) && clip.durationSec > 0
+      ? clip.durationSec
+      : typeof clip.startSec === "number" &&
+          typeof clip.endSec === "number" &&
+          Number.isFinite(clip.startSec) &&
+          Number.isFinite(clip.endSec) &&
+          clip.endSec > clip.startSec
+        ? clip.endSec - clip.startSec
+        : null
+
+  return defaultHookCoverTimestampMs({
+    hookBanner: clip.hookBanner,
+    hookText: clip.hookText,
+    hookMotion: clip.hookMotion,
+    hookDisplayMode: clip.hookDisplayMode,
+    hookOverlayDuration: clip.hookOverlayDuration,
+    durationSec,
+  })
 }

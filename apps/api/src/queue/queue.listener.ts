@@ -20,6 +20,7 @@ import {
   normalizeSourceWatermark,
 } from '@clipper/shared';
 import { CLIP_PUBLICATION_SELECT } from '../clips/clip-publications';
+import { readClipHookSettings } from '../clips/clip-hook-settings';
 import { demoClipReceipt, lockDemoAccount } from '../demo/demo-clip-quota';
 import { DEMO_CLIP_QUOTA_EXHAUSTED } from '../demo/demo-policy';
 import { PrismaService } from '../prisma/prisma.service';
@@ -467,6 +468,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
             platformCaptions: true,
             viralScore: true,
             hookText: true,
+            editorSettings: true,
             engagement: true,
             editorRevision: true,
             downloadedAt: true,
@@ -519,10 +521,11 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
       message: job.message,
       error: job.error,
       pendingClipsCount: computePendingClipsCount(job),
-      clips: job.clips.map(({ publications, filePath: _filePath, engagement, ...clip }) => ({
+      clips: job.clips.map(({ publications, filePath: _filePath, engagement, editorSettings, ...clip }) => ({
         ...clip,
         activeRender: null,
         ...readClipEngagement(engagement),
+        ...readClipHookSettings(editorSettings, job),
         workspaceId: clip.workspaceId ?? null,
         platformCaptions: sanitizePlatformCaptions(clip.platformCaptions),
         publications: latestPerAccount(publications),

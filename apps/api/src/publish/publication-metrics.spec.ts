@@ -8,6 +8,7 @@ import ts from 'typescript';
 import * as clipPath from '../clips/clip-path.ts';
 import * as clipPublications from '../clips/clip-publications.ts';
 import * as clipSocial from '../queue/clip-social.ts';
+import { loadSource } from '../testing/load-source.ts';
 import * as instagramHelpers from './instagram-helpers.ts';
 import * as helpers from './publication-metrics-helpers.ts';
 import * as publishHelpers from './publish-helpers.ts';
@@ -45,6 +46,7 @@ function loadDecorated<T>(name: string, dependencies: Record<string, unknown>): 
 
 const serviceExports = loadDecorated<typeof import('./publish.service')>('./publish.service.ts', {
   '../clips/clip-path': clipPath,
+  '../clips/clip-hook-settings': loadSource(createRequire(import.meta.url).resolve('../clips/clip-hook-settings.ts')),
   '../clips/clip-publications': clipPublications,
   '../queue/queue.constants': { PUBLISH_QUEUE_NAME: 'publish' },
   '../queue/clip-social': clipSocial,

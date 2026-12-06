@@ -4,8 +4,9 @@ use dartclip_core::models::{
     CaptionOptions, ClipGoal, HookDisplayMode, HookOverlayDuration, MicroPromptBadge,
     WorkspaceCaptionContext,
 };
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde_json::Map;
+use std::collections::HashSet;
 
 const MAX_WORKSPACES: i64 = 30;
 const MAX_NAME: usize = 40;
@@ -269,6 +270,38 @@ fn stored_preset(value: &Value) -> Option<String> {
     (!value.is_null()).then(|| value.to_string())
 }
 
+fn take_social_account_ids(raw: &mut Map<String, Value>) -> ApiResult<Option<String>> {
+    let Some(value) = raw.remove("socialAccountIds") else {
+        return Ok(None);
+    };
+    let ids = serde_json::from_value::<Option<Vec<String>>>(value).map_err(ApiError::bad)?;
+    Ok(ids.map(|mut ids| {
+        let mut seen = HashSet::new();
+        ids.retain(|id| seen.insert(id.clone()));
+        json!(ids).to_string()
+    }))
+}
+
+fn clear_other_assignments(
+    db: &Connection,
+    workspace_id: &str,
+    account_ids: &str,
+) -> ApiResult<()> {
+    db.execute(
+        "UPDATE workspaces
+         SET social_account_ids_json = (
+             SELECT json_group_array(value) FROM json_each(social_account_ids_json)
+             WHERE value NOT IN (SELECT value FROM json_each(?2))
+         ), updated_at=?3
+         WHERE id<>?1 AND EXISTS (
+             SELECT 1 FROM json_each(social_account_ids_json)
+             WHERE value IN (SELECT value FROM json_each(?2))
+         )",
+        params![workspace_id, account_ids, now()],
+    )?;
+    Ok(())
+}
+
 fn map_workspace(row: &Row<'_>) -> rusqlite::Result<Value> {
     Ok(json!({
         "id": row.get::<_, String>("id")?,
@@ -276,6 +309,7 @@ fn map_workspace(row: &Row<'_>) -> rusqlite::Result<Value> {
         "color": row.get::<_, Option<String>>("color")?,
         "icon": row.get::<_, Option<String>>("icon")?,
         "preset": db::json_field(row, "preset_json", Value::Null)?,
+        "socialAccountIds": db::json_field(row, "social_account_ids_json", json!([]))?,
         "jobsCount": row.get::<_, i64>("jobs_count")?,
         "createdAt": row.get::<_, String>("created_at")?,
         "updatedAt": row.get::<_, String>("updated_at")?,
@@ -335,11 +369,13 @@ async fn create(
     body: Result<Json<Map<String, Value>>, JsonRejection>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let Json(mut raw) = body.map_err(ApiError::bad)?;
+    let social_account_ids = take_social_account_ids(&mut raw)?.unwrap_or_else(|| "[]".to_owned());
     let name = name(raw.get("name").unwrap_or(&Value::Null))?;
     let mut preset = raw.remove("preset").unwrap_or(Value::Null);
     let color = option(raw.get("color").unwrap_or(&Value::Null), "color", COLORS)?;
     let icon = option(raw.get("icon").unwrap_or(&Value::Null), "icon", ICONS)?;
-    let db = state.db();
+    let mut db = state.db();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut engagement = engagement_fields(&preset)?;
     engagement.extend(engagement_fields(&Value::Object(raw.clone()))?);
     for (key, default) in [
@@ -351,17 +387,18 @@ async fn create(
         }
     }
     set_engagement(&mut preset, engagement)?;
-    let preset = clean_preset(&db, preset)?;
+    let preset = clean_preset(&tx, preset)?;
     let workspace_id = id();
-    let inserted = db.execute(
-        "INSERT INTO workspaces (id,name,color,icon,preset_json,created_at,updated_at)
-         SELECT ?1,?2,?3,?4,?5,?6,?6 WHERE (SELECT COUNT(*) FROM workspaces) < ?7",
+    let inserted = tx.execute(
+        "INSERT INTO workspaces (id,name,color,icon,preset_json,social_account_ids_json,created_at,updated_at)
+         SELECT ?1,?2,?3,?4,?5,?6,?7,?7 WHERE (SELECT COUNT(*) FROM workspaces) < ?8",
         params![
             workspace_id,
             name,
             color,
             icon,
             stored_preset(&preset),
+            social_account_ids,
             now(),
             MAX_WORKSPACES
         ],
@@ -371,10 +408,10 @@ async fn create(
             "The workspace library is limited to 30 items",
         ));
     }
-    Ok((
-        StatusCode::CREATED,
-        Json(view(&db, get_workspace(&db, &workspace_id)?)?),
-    ))
+    clear_other_assignments(&tx, &workspace_id, &social_account_ids)?;
+    let workspace = view(&tx, get_workspace(&tx, &workspace_id)?)?;
+    tx.commit()?;
+    Ok((StatusCode::CREATED, Json(workspace)))
 }
 
 fn set_engagement(preset: &mut Value, engagement: Map<String, Value>) -> ApiResult<()> {
@@ -397,8 +434,10 @@ async fn update(
     body: Result<Json<Map<String, Value>>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
     let Json(mut raw) = body.map_err(ApiError::bad)?;
-    let db = state.db();
-    let existing = get_workspace(&db, &workspace_id)?;
+    let social_account_ids = take_social_account_ids(&mut raw)?;
+    let mut db = state.db();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let existing = get_workspace(&tx, &workspace_id)?;
     let preset_provided = raw.contains_key("preset");
     let mut engagement = engagement_fields(&existing["preset"])?;
     let mut preset = match raw.remove("preset") {
@@ -433,11 +472,17 @@ async fn update(
     let engagement_provided = !patch.is_empty();
     engagement.extend(patch);
     set_engagement(&mut preset, engagement)?;
-    let preset = clean_preset(&db, preset)?;
-    if name.is_some() || color.is_some() || icon.is_some() || preset_provided || engagement_provided
+    let preset = clean_preset(&tx, preset)?;
+    if name.is_some()
+        || color.is_some()
+        || icon.is_some()
+        || preset_provided
+        || engagement_provided
+        || social_account_ids.is_some()
     {
-        db.execute(
-            "UPDATE workspaces SET name=?2,color=?3,icon=?4,preset_json=?5,updated_at=?6 WHERE id=?1",
+        tx.execute(
+            "UPDATE workspaces SET name=?2,color=?3,icon=?4,preset_json=?5,updated_at=?6,
+                 social_account_ids_json=COALESCE(?7,social_account_ids_json) WHERE id=?1",
             params![
                 workspace_id,
                 name.as_deref().or_else(|| existing["name"].as_str()),
@@ -445,10 +490,16 @@ async fn update(
                 icon.unwrap_or_else(|| existing["icon"].as_str()),
                 stored_preset(&preset),
                 now(),
+                social_account_ids,
             ],
         )?;
     }
-    Ok(Json(view(&db, get_workspace(&db, &workspace_id)?)?))
+    if let Some(ids) = social_account_ids {
+        clear_other_assignments(&tx, &workspace_id, &ids)?;
+    }
+    let workspace = view(&tx, get_workspace(&tx, &workspace_id)?)?;
+    tx.commit()?;
+    Ok(Json(workspace))
 }
 
 async fn remove(

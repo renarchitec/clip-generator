@@ -1,43 +1,16 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { runInThisContext } from 'node:vm';
-import ts from 'typescript';
-import * as clipPath from '../clips/clip-path.ts';
-import * as clipPublications from '../clips/clip-publications.ts';
-import * as clipSocial from '../queue/clip-social.ts';
-import * as instagramHelpers from './instagram-helpers.ts';
-import * as publishHelpers from './publish-helpers.ts';
+import { ValidationPipe } from '@nestjs/common';
+import { loadSource } from '../testing/load-source.ts';
 import type { PublishService as Service } from './publish.service';
 
-// Match the API suite's strip-types runner while exercising the real Nest service.
-const file = fileURLToPath(new URL('./publish.service.ts', import.meta.url));
-const { outputText } = ts.transpileModule(readFileSync(file, 'utf8'), {
-  compilerOptions: {
-    module: ts.ModuleKind.CommonJS,
-    target: ts.ScriptTarget.ES2022,
-    experimentalDecorators: true,
-  },
-});
-const require = createRequire(file);
-const dependencies: Record<string, unknown> = {
-  '../clips/clip-path': clipPath,
-  '../clips/clip-publications': clipPublications,
-  '../queue/clip-social': clipSocial,
-  '../queue/queue.constants': { PUBLISH_QUEUE_NAME: 'publish' },
-  './publish-helpers': publishHelpers,
-  './instagram-helpers': instagramHelpers,
-};
-const exports = {} as typeof import('./publish.service');
-runInThisContext(`(function (exports, require) { ${outputText}\n})`, { filename: file })(
-  exports, (id: string) => Object.hasOwn(dependencies, id) ? dependencies[id] : require(id),
-);
-const { PublishService, publishJobId } = exports;
+const resolve = createRequire(import.meta.url).resolve;
+const { PublishService, publishJobId } = loadSource<typeof import('./publish.service')>(resolve('./publish.service.ts'));
+const { PublishClipDto } = loadSource<typeof import('./dto/publish-clip.dto')>(resolve('./dto/publish-clip.dto.ts'));
 
 function service(prisma: object, queue: object, clipsDir = process.cwd()) {
   return new PublishService(
@@ -125,8 +98,8 @@ test('batch respects clip order, spaces slots, skips active/published pairs and 
     } },
   ];
   const accounts = [
-    { id: 'yt', platform: 'youtube', displayName: 'YouTube', externalId: 'yt-channel' },
-    { id: 'tt', platform: 'tiktok', displayName: 'TikTok', externalId: 'tt-channel' },
+    { id: 'yt', platform: 'youtube', displayName: 'YouTube', externalId: 'yt-channel', workspaceId: 'workspace' },
+    { id: 'tt', platform: 'tiktok', displayName: 'TikTok', externalId: 'tt-channel', workspaceId: 'workspace' },
   ];
   const created = new Map();
   const enqueued = [];
@@ -135,7 +108,7 @@ test('batch respects clip order, spaces slots, skips active/published pairs and 
       assert.deepEqual(where, { id: 'job', userId: 'owner' });
       assert.deepEqual(select.clips.where, { deletedAt: null, id: { in: ['second', 'best'] } });
       assert.deepEqual(select.clips.orderBy, [{ viralScore: { sort: 'desc', nulls: 'last' } }, { createdAt: 'asc' }]);
-      return { clips };
+      return { clips, workspaceId: 'workspace' };
     } },
     socialAccount: { findMany: async ({ where }) => {
       assert.deepEqual(where, { userId: 'owner', id: { in: ['yt', 'tt'] } });
@@ -185,11 +158,13 @@ test('single-clip publish applies target schedules and YouTube category override
   t.mock.timers.enable({ apis: ['Date'], now: start });
   const defaultAt = new Date(start.getTime() + 120_000).toISOString();
   const targetAt = new Date(start.getTime() + 60_000).toISOString();
-  const accounts = ['default', 'override', 'immediate'].map((id) => ({ id, platform: 'youtube' }));
+  const accounts = ['default', 'override', 'immediate'].map((id) => ({ id, platform: 'youtube', workspaceId: 'workspace' }));
   const rows = [];
   const delays = [];
   const prisma = {
-    clip: { findFirst: async () => ({ id: 'clip', filePath: 'clip.mp4', workspace: { youtubeCategoryId: '20' } }) },
+    clip: { findFirst: async () => ({
+      id: 'clip', filePath: 'clip.mp4', workspaceId: 'workspace', workspace: { youtubeCategoryId: '20' }, job: {},
+    }) },
     socialAccount: { findMany: async () => accounts },
     publication: {
       findFirst: async () => null,
@@ -231,4 +206,176 @@ test('batch rejects invalid TikTok direct options before creating publications',
     status: 400,
     message: 'tiktok wajib diisi untuk mode direct.',
   });
+});
+
+test('single and batch publish both validate workspace scope and resolve the target category and cover', async (t) => {
+  const clipsDir = await mkdtemp(join(tmpdir(), 'publish-workspace-'));
+  t.after(() => rm(clipsDir, { recursive: true, force: true }));
+  await writeFile(join(clipsDir, 'clip.mp4.hook.png'), Buffer.from('89504e470d0a1a0a00', 'hex'));
+  const id = '331be617-86be-4dfa-9eab-75220c41bf52';
+  const other = '1a214768-6316-4a55-9dac-980b2fd05b69';
+  const targets = [
+    { accountId: 'yt', title: 'Clip', caption: '', privacy: 'private' as const },
+    { accountId: 'ig', caption: '' },
+    { accountId: 'tt', caption: '', mode: 'direct' as const, tiktok: {
+      privacyLevel: 'SELF_ONLY', disableComment: false, disableDuet: false,
+      disableStitch: false, brandContent: false, brandOrganic: false,
+    } },
+  ];
+  const cases = [
+    { name: 'single publish uses a clip workspace over the active workspace', scope: 'single', clipId: id, clipCategory: '20', jobId: other, jobCategory: '24', requestedId: other, expectedCategory: '20' },
+    { name: 'uncategorized clip can publish to the active workspace despite its job workspace', scope: 'single', jobId: other, jobCategory: '24', requestedId: id, requestedCategory: '27', expectedCategory: '27' },
+    { name: 'uncategorized clip needs an active workspace even when its job is assigned', scope: 'single', jobId: other, accountWorkspaceId: null, error: { status: 400, message: 'workspace_required' } },
+    { name: 'batch publish uses the job workspace', scope: 'batch', jobId: id, jobCategory: '24', expectedCategory: '24' },
+    { name: 'active workspace fallback', requestedId: id, requestedCategory: '27', expectedCategory: '27' },
+    { name: 'unset clip category cannot inherit from parent workspace', scope: 'single', clipId: id, jobId: other, jobCategory: '24' },
+    { name: 'unset parent workspace category cannot inherit from job', scope: 'batch', jobId: id },
+    { name: 'unset active workspace category cannot inherit from job', requestedId: id },
+    { name: 'desktop import can use the stored job category', url: 'Desktop upload', accountWorkspaceId: null, expectedCategory: '19' },
+    { name: 'tagged desktop import can publish to a locally assigned account', url: 'Desktop upload', clipId: other, jobId: other, accountWorkspaceId: null, override: ' 28 ', expectedCategory: '28' },
+    { name: 'request category override', clipId: id, jobId: id, jobCategory: '24', override: ' 28 ', expectedCategory: '28' },
+    { name: 'missing workspace', accountWorkspaceId: null, error: { status: 400, message: 'workspace_required' } },
+    { name: 'unassigned account', clipId: id, jobId: id, accountWorkspaceId: null, error: { status: 400, message: 'social_account_workspace_mismatch' } },
+    { name: 'account in another workspace', clipId: id, jobId: id, accountWorkspaceId: other, error: { status: 400, message: 'social_account_workspace_mismatch' } },
+    { name: 'foreign requested workspace is rejected even when the clip has one', clipId: id, requestedId: other, foreign: true, error: { status: 404 } },
+  ];
+  for (const scenario of cases) {
+    await t.test(scenario.name, async () => {
+      const job = {
+        url: scenario.url ?? 'https://example.test/video',
+        workspaceId: scenario.jobId ?? null,
+        workspace: scenario.jobId ? { youtubeCategoryId: scenario.jobCategory ?? null } : null,
+        youtubeCategoryId: '19',
+        hookBanner: false,
+        hookMotionEntrance: 'none',
+        hookMotionExit: 'none',
+        hookDisplayMode: 'live_overlay',
+        hookOverlayDuration: 'full_clip',
+      };
+      const clip = {
+        id: 'clip', title: 'Clip', hashtags: [], filePath: 'clip.mp4', startSec: 0, endSec: 0.5, hookText: 'Hook',
+        workspaceId: scenario.clipId ?? null,
+        workspace: scenario.clipId ? { youtubeCategoryId: scenario.clipCategory ?? null } : null,
+        editorSettings: { settings: { hookBanner: true, hookMotion: { entrance: 'fade', exit: 'none' } } },
+      };
+      const accounts = ['youtube', 'instagram', 'tiktok'].map((platform, i) => ({
+        id: targets[i].accountId, platform,
+        workspaceId: scenario.accountWorkspaceId === undefined ? id : scenario.accountWorkspaceId,
+      }));
+      const created = new Map();
+      const prisma = {
+        workspace: { findUnique: async ({ where }) => {
+          assert.deepEqual(where, { id: scenario.requestedId, userId: 'owner' });
+          return scenario.foreign ? null : { youtubeCategoryId: scenario.requestedCategory ?? null };
+        } },
+        job: { findFirst: async () => ({ ...job, clips: [clip] }) },
+        clip: { findFirst: async () => ({ ...clip, job }) },
+        socialAccount: { findMany: async () => accounts },
+        publication: {
+          findFirst: async () => null,
+          findMany: async ({ where }) => where.id ? [...created.values()] : [],
+          findUnique: async ({ where }) => created.get(where.id),
+          create: async ({ data }) => {
+            const row = { ...timestampFields, ...data, id: data.socialAccountId };
+            created.set(row.id, row);
+            return row;
+          },
+        },
+        $transaction: async (fn) => fn(prisma),
+      };
+      const api = service(prisma, { getJob: async () => null, add: async () => {} }, clipsDir);
+      const common = { workspaceId: scenario.requestedId, youtubeCategoryId: scenario.override };
+      const publishByScope = {
+        single: () => api.publish('clip', { ...common, targets }, 'owner'),
+        batch: () => api.batchSchedule('job', {
+          ...common, accountIds: targets.map((target) => target.accountId), intervalHours: 1,
+          tiktokMode: 'direct', tiktok: targets[2].tiktok,
+        }, 'owner'),
+      };
+      for (const [scope, publish] of Object.entries(publishByScope)) {
+        if (scenario.scope && scenario.scope !== scope) continue;
+        created.clear();
+        if (scenario.error) {
+          await assert.rejects(publish, scenario.error);
+          assert.equal(created.size, 0);
+        } else {
+          await publish();
+          assert.equal(created.get('yt').options.youtubeCategoryId, scenario.expectedCategory);
+          assert.equal(created.get('yt').options.coverFilePath, 'clip.mp4.hook.png');
+          assert.equal(created.get('yt').options.coverTimestampMs, undefined);
+          assert.equal(created.get('ig').options.coverTimestampMs, 400);
+          assert.equal(created.get('tt').options.coverTimestampMs, 400);
+        }
+      }
+    });
+  }
+});
+
+test('publish defaults an omitted cover timestamp and honors an explicit null', async () => {
+  const clip = {
+    id: 'clip', workspaceId: 'workspace', startSec: 0, endSec: 4, hookText: 'Hook',
+    job: { hookBanner: true, hookMotionEntrance: 'fade', hookDisplayMode: 'live_overlay' },
+  };
+  let created;
+  const prisma = {
+    clip: { findFirst: async () => clip },
+    socialAccount: { findMany: async () => [{ id: 'ig', platform: 'instagram', workspaceId: 'workspace' }] },
+    publication: {
+      findFirst: async () => null,
+      findMany: async () => [created],
+      create: async ({ data }) => (created = { ...timestampFields, ...data, id: 'pub' }),
+    },
+    $transaction: async (fn) => fn(prisma),
+  };
+  const api = service(prisma, { getJob: async () => null, add: async () => {} });
+  const pipe = new ValidationPipe({ whitelist: true, transform: true });
+  for (const [body, expected] of [
+    [{}, 500],
+    [{ coverTimestampMs: null }, null],
+    [{ coverTimestampMs: 0 }, 0],
+  ] as const) {
+    const dto = await pipe.transform({ targets: [{ accountId: 'ig', caption: '' }], ...body }, {
+      type: 'body', metatype: PublishClipDto,
+    });
+    const [row] = await api.publish('clip', dto, 'owner');
+    assert.equal(row.coverTimestampMs, expected);
+  }
+});
+
+test('batch skips clips moved to another workspace and schedules the eligible clips', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+  const clips = [
+    { id: 'moved', workspaceId: 'other' },
+    { id: 'stayed', workspaceId: 'workspace', title: 'Clip', hashtags: [] },
+    { id: 'uncategorized', workspaceId: null, title: 'Clip', hashtags: [] },
+  ];
+  const accountIds = ['ig', 'ig-2'];
+  const created = new Map();
+  const prisma = {
+    job: { findFirst: async () => ({ workspaceId: 'workspace', clips }) },
+    socialAccount: { findMany: async () => accountIds.map((id) => ({ id, platform: 'instagram', workspaceId: 'workspace' })) },
+    publication: {
+      findMany: async ({ where }) => {
+        assert.deepEqual(where.clipId.in, ['stayed', 'uncategorized']);
+        return [];
+      },
+      findUnique: async ({ where }) => created.get(where.id),
+      create: async ({ data }) => {
+        const row = { ...timestampFields, ...data, id: `publication-${created.size}` };
+        created.set(row.id, row);
+        return row;
+      },
+    },
+    $transaction: async (fn) => fn(prisma),
+  };
+  const api = service(prisma, { getJob: async () => null, add: async () => {} });
+  const dto = { accountIds, intervalHours: 1 };
+  const skipped = accountIds.map((accountId) => ({ clipId: 'moved', accountId, reason: 'clip_workspace_mismatch' }));
+  const result = await api.batchSchedule('job', dto, 'owner');
+  assert.deepEqual(result.skipped, skipped);
+  assert.deepEqual(result.scheduled.map(({ clipId, scheduledAt }) => [clipId, scheduledAt]), [
+    ['stayed', null], ['stayed', null],
+    ['uncategorized', '2026-06-01T13:00:00.000Z'], ['uncategorized', '2026-06-01T13:00:00.000Z'],
+  ]);
+  assert.deepEqual(await api.batchSchedule('job', { ...dto, clipIds: ['moved'] }, 'owner'), { scheduled: [], skipped });
 });

@@ -6,10 +6,10 @@ import {
   type ClipImportChunkResponse, type ClipImportInitResponse, type ClipImportResponse, type ClipRemoteLink,
   type ClipPublicationSummary, type HookPresentationSettings, type PublicationResponse,
   type ImageGenSettings, type ImageGenSettingsPatch,
-  type MicroPromptConfig, type PlatformCaptions,
-  type WorkspaceCaptionContext, type WorkspaceColor, type WorkspaceEngagementSettings, type WorkspaceIcon, type WorkspacePreset, type WorkspaceResponse,
+  type MicroPromptConfig, type PlatformCaptions, type SocialAccountResponse,
+  type CreateWorkspacePayload, type UpdateWorkspacePayload, type WorkspaceEngagementSettings, type WorkspaceResponse,
 } from "@clipper/shared"
-export { CLIP_BULK_MAX, type BulkDeleteClipsResponse, type BulkMoveClipsWorkspaceResponse }
+export { CLIP_BULK_MAX, type BulkDeleteClipsResponse, type BulkMoveClipsWorkspaceResponse, type CreateWorkspacePayload, type UpdateWorkspacePayload }
 import { apiUrl, cachedPublishApiBase, isDesktopBuild, normalizePublishApiBase, publishApiUrl, publishAuthHeaders, publishSetupMessage } from "@/lib/desktop"
 import {
   MEDIA_UPLOAD_MAX_BYTES,
@@ -108,6 +108,7 @@ export interface ClipCoverUploadResponse {
 export interface BatchSchedulePublishRequest {
   clipIds?: string[]
   accountIds: string[]
+  workspaceId?: string | null
   startAt?: string
   intervalHours: number
   privacy?: "public" | "unlisted" | "private"
@@ -492,16 +493,6 @@ export const fetchSourceInfo = (url: string, live = false, signal?: AbortSignal)
 export const listMedia = () => api<MediaAssetResponse[]>("/media")
 export const workspacesKey = ["workspaces"] as const
 
-export interface CreateWorkspacePayload extends Omit<WorkspaceEngagementSettings, "youtubeCategoryId"> {
-  name: string
-  color?: WorkspaceColor | null
-  icon?: WorkspaceIcon | null
-  youtubeCategoryId?: string | null
-  preset?: WorkspacePreset | (WorkspaceCaptionContext & WorkspaceEngagementSettings) | null
-}
-
-export type UpdateWorkspacePayload = Partial<CreateWorkspacePayload>
-
 export const fetchWorkspaces = () => api<WorkspaceResponse[]>("/workspaces")
 
 export const createWorkspace = (payload: CreateWorkspacePayload) =>
@@ -519,6 +510,12 @@ export const updateWorkspace = (id: string, payload: UpdateWorkspacePayload) =>
 export const deleteWorkspace = (id: string) =>
   api<void>(`/workspaces/${encodeURIComponent(id)}`, {
     method: "DELETE",
+  })
+
+export const assignSocialAccountWorkspace = (accountId: string, workspaceId: string | null) =>
+  api<SocialAccountResponse>(`/social/accounts/${encodeURIComponent(accountId)}/workspace`, {
+    method: "PATCH",
+    body: JSON.stringify({ workspaceId }),
   })
 
 export const setJobWorkspace = (jobId: string, workspaceId: string | null) =>

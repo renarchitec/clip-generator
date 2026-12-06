@@ -769,6 +769,7 @@ async fn existing_local_database_migrates_transcript_source_and_backfills_clip_w
         "job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,",
     );
     let legacy_schema = [
+        "  social_account_ids_json TEXT NOT NULL DEFAULT '[]',\n",
         "  transcript_source TEXT NOT NULL DEFAULT 'youtube',\n",
         "  primary_source_json TEXT,\n",
         "  split_screen_json TEXT,\n",
@@ -816,6 +817,10 @@ async fn existing_local_database_migrates_transcript_source_and_backfills_clip_w
     assert_eq!(old["clips"][0]["remoteApiBaseUrl"], Value::Null);
     assert_eq!(old["clips"][0]["workspaceId"], "legacy");
     assert_eq!(
+        ok(api.get("/workspaces")).await[0]["socialAccountIds"],
+        json!([])
+    );
+    assert_eq!(
         ok(api
             .patch("/clips/bulk-workspace")
             .json(&json!({"clipIds":["clip"],"workspaceId":null})))
@@ -828,6 +833,115 @@ async fn existing_local_database_migrates_transcript_source_and_backfills_clip_w
     let old = ok(api.get("/jobs/old")).await;
     assert_eq!(old["workspaceId"], "legacy");
     assert_eq!(old["clips"][0]["workspaceId"], Value::Null);
+    api.stop();
+}
+
+#[tokio::test]
+async fn local_workspace_assignments_are_exclusive_and_persist_across_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Server::new(&dir).await;
+    let first = created(api.post("/workspaces").json(&json!({
+        "name": "First", "socialAccountIds": ["youtube", "instagram", "youtube"]
+    })))
+    .await;
+    assert_eq!(first["socialAccountIds"], json!(["youtube", "instagram"]));
+    let second = created(api.post("/workspaces").json(&json!({
+        "name": "Second", "socialAccountIds": ["youtube"]
+    })))
+    .await;
+    assert_eq!(second["socialAccountIds"], json!(["youtube"]));
+
+    let first_path = format!("/workspaces/{}", first["id"].as_str().unwrap());
+    let second_path = format!("/workspaces/{}", second["id"].as_str().unwrap());
+    let first = ok(api.patch(&first_path).json(&json!({"name": "Renamed"}))).await;
+    assert_eq!(first["socialAccountIds"], json!(["instagram"]));
+    let second = ok(api.patch(&second_path).json(&json!({
+        "socialAccountIds": ["tiktok", "instagram", "tiktok"]
+    })))
+    .await;
+    assert_eq!(second["socialAccountIds"], json!(["tiktok", "instagram"]));
+    response(
+        api.patch(&first_path)
+            .json(&json!({"socialAccountIds": [123]})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    api.stop();
+
+    let api = Server::new(&dir).await;
+    let workspaces = ok(api.get("/workspaces")).await;
+    let workspaces = workspaces.as_array().unwrap();
+    let ids = |name| {
+        &workspaces
+            .iter()
+            .find(|workspace| workspace["name"] == name)
+            .unwrap()["socialAccountIds"]
+    };
+    assert_eq!(ids("Renamed"), &json!([]));
+    assert_eq!(ids("Second"), &json!(["tiktok", "instagram"]));
+    let second = ok(api
+        .patch(&second_path)
+        .json(&json!({"socialAccountIds": []})))
+    .await;
+    assert_eq!(second["socialAccountIds"], json!([]));
+    api.stop();
+}
+
+#[tokio::test]
+async fn local_job_and_media_clips_merge_editor_hook_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Server::new(&dir).await;
+    {
+        let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+        db.execute(
+            "INSERT INTO jobs (id,url,status,hook_banner,hook_motion_entrance,engagement_json,created_at,updated_at)
+             VALUES ('job',?1,'done',1,'fade',?2,'2026-01-01','2026-01-01')",
+            [SOURCE, r#"{"hookDisplayMode":"live_overlay","hookOverlayDuration":2.5}"#],
+        ).unwrap();
+        for id in ["inherits", "edited", "reset"] {
+            db.execute(
+                "INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,hook_text,created_at)
+                 VALUES (?1,'job',?1,0,10,?1,'Hook','2026-01-01')",
+                [id],
+            ).unwrap();
+        }
+        db.execute(
+            "INSERT INTO editor_clips (clip_id, settings) VALUES ('edited', ?1)",
+            [r#"{"hookBanner":false,"hookMotion":{"entrance":"zoom","exit":"none"},"hookOverlayDuration":"full_clip"}"#],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO editor_clips (clip_id, settings) VALUES ('reset', ?1)",
+            [r#"{"hookDisplayMode":null,"hookOverlayDuration":null}"#],
+        )
+        .unwrap();
+    }
+
+    let job = ok(api.get("/jobs/job")).await;
+    let list = ok(api.get("/clips")).await;
+    let recent = ok(api.get("/clips/recent")).await;
+    for clips in [&job["clips"], &list["items"], &recent] {
+        let clips = clips.as_array().unwrap();
+        let inherited = clips.iter().find(|clip| clip["id"] == "inherits").unwrap();
+        assert_eq!(inherited["hookBanner"], true);
+        assert_eq!(
+            inherited["hookMotion"],
+            json!({"entrance":"fade","exit":"none"})
+        );
+        assert_eq!(inherited["hookDisplayMode"], "live_overlay");
+        assert_eq!(inherited["hookOverlayDuration"], 2.5);
+        let edited = clips.iter().find(|clip| clip["id"] == "edited").unwrap();
+        assert_eq!(edited["hookBanner"], false);
+        assert_eq!(
+            edited["hookMotion"],
+            json!({"entrance":"zoom","exit":"none"})
+        );
+        assert_eq!(edited["hookDisplayMode"], "live_overlay");
+        assert_eq!(edited["hookOverlayDuration"], "full_clip");
+        assert!(edited.get("clip_editor_settings").is_none());
+        let reset = clips.iter().find(|clip| clip["id"] == "reset").unwrap();
+        assert_eq!(reset["hookDisplayMode"], "intro_card");
+        assert_eq!(reset["hookOverlayDuration"], 3.2);
+    }
     api.stop();
 }
 

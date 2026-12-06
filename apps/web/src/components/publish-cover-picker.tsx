@@ -22,6 +22,7 @@ interface PublishCoverPickerProps {
   ref?: Ref<PublishCoverPickerHandle>
   clipId: string
   fallbackDurationSec?: number | null
+  defaultCoverMs?: number | null
   value: number | null
   onChange: (nextMs: number | null) => void
   hasCoverSupportingTarget: boolean
@@ -81,6 +82,7 @@ export function PublishCoverPicker({
   ref,
   clipId,
   fallbackDurationSec = null,
+  defaultCoverMs = null,
   value,
   onChange,
   hasCoverSupportingTarget,
@@ -89,7 +91,7 @@ export function PublishCoverPicker({
 }: PublishCoverPickerProps) {
   const t = useT()
   const videoRef = useRef<HTMLVideoElement | null>(null)
-  const lastCustomMsRef = useRef<number>(0)
+  const lastCustomMsRef = useRef<number>(defaultCoverMs ?? 0)
 
   const [videoDurationSec, setVideoDurationSec] = useState<number | null>(null)
   const [frameReady, setFrameReady] = useState(false)
@@ -99,6 +101,10 @@ export function PublishCoverPicker({
   const effectiveDuration = videoDurationSec ?? (fallbackDurationSec && fallbackDurationSec > 0 ? fallbackDurationSec : null)
   const maxSec = computeMaxSec(effectiveDuration)
   const currentSec = value !== null ? Math.min(maxSec > 0 ? maxSec : value / 1000, Math.max(0, value / 1000)) : 0
+
+  useEffect(() => {
+    lastCustomMsRef.current = defaultCoverMs ?? 0
+  }, [clipId, defaultCoverMs])
 
   useEffect(() => {
     if (value !== null) {
@@ -119,7 +125,7 @@ export function PublishCoverPicker({
     if (!enabled) return
     const video = videoRef.current
     if (!video || video.readyState < 1) return
-    const clampedSec = Math.min(maxSec, Math.max(0, currentSec))
+    const clampedSec = maxSec > 0 ? Math.min(maxSec, Math.max(0, currentSec)) : Math.max(0, currentSec)
     const seekTarget = clampedSec === 0 && effectiveDuration && effectiveDuration > 0.05 ? 0.01 : clampedSec
     if (Math.abs(video.currentTime - seekTarget) > 0.03) {
       video.currentTime = seekTarget
@@ -187,6 +193,11 @@ export function PublishCoverPicker({
     [effectiveDuration, value],
   )
 
+  function clampCoverMs(ms: number): number {
+    const safeMs = Math.max(0, Math.round(ms))
+    return maxSec > 0 ? Math.min(Math.round(maxSec * 1000), safeMs) : safeMs
+  }
+
   function commitSec(nextSec: number) {
     const clamped = Math.min(maxSec, Math.max(0, roundTenth(nextSec)))
     onChange(Math.round(clamped * 1000))
@@ -195,11 +206,20 @@ export function PublishCoverPicker({
   function handleToggle(checked: boolean) {
     if (!hasCoverSupportingTarget) return
     if (checked) {
-      const restoredSec = Math.min(maxSec, Math.max(0, lastCustomMsRef.current / 1000))
-      onChange(Math.round(roundTenth(restoredSec) * 1000))
+      onChange(clampCoverMs(lastCustomMsRef.current))
     } else {
       onChange(null)
     }
+  }
+
+  function handleReset() {
+    const fallbackMs = defaultCoverMs ?? 0
+    lastCustomMsRef.current = fallbackMs
+    if (defaultCoverMs !== null && value !== defaultCoverMs) {
+      onChange(clampCoverMs(defaultCoverMs))
+      return
+    }
+    onChange(null)
   }
 
   const presets =
@@ -315,7 +335,7 @@ export function PublishCoverPicker({
                   variant="ghost"
                   size="xs"
                   className="min-h-9 gap-1 px-2.5 text-xs text-muted-foreground hover:text-foreground sm:h-7 sm:min-h-0 sm:px-2"
-                  onClick={() => onChange(null)}
+                  onClick={handleReset}
                 >
                   <RotateCcw aria-hidden="true" className="size-3" />
                   {t.publishCoverReset}

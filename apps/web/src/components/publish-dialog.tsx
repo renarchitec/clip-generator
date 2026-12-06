@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
-import { CTA_LINE_MAX, PINNED_COMMENT_MAX, isObservedCount, type CaptionJobResult, type ClipRemoteLink } from "@clipper/shared"
+import { CTA_LINE_MAX, PINNED_COMMENT_MAX, isObservedCount, type CaptionJobResult, type ClipRemoteLink, type HookDisplayMode, type HookOverlayDuration } from "@clipper/shared"
 import {
   Ban,
   CalendarClock,
@@ -9,6 +9,7 @@ import {
   Clock,
   ExternalLink,
   Eye,
+  Folder,
   Info,
   LoaderCircle,
   RefreshCw,
@@ -17,7 +18,7 @@ import {
   TriangleAlert,
   X,
 } from "lucide-react"
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { toast } from "sonner"
 import { invalidatePublicationSummaries } from "@/hooks/use-desktop-clip-publications"
 import { CaptionRegenerationControls, copyCaptionText, formatSocialCaption, invalidateClipLists, useCaptionRegeneration, withCaptionCta } from "@/components/caption-controls"
@@ -64,12 +65,13 @@ import {
   type TikTokCreatorInfo,
 } from "@/lib/api"
 import { cachedPublishApiBase, isDesktopBuild, publishSetupMessage } from "@/lib/desktop"
-import { extractWorkspaceEngagement, isYoutubeCategoryId, YOUTUBE_CATEGORIES } from "@/lib/engagement"
+import { DEFAULT_YOUTUBE_CATEGORY_ID, extractWorkspaceEngagement, isYoutubeCategoryId, YOUTUBE_CATEGORIES } from "@/lib/engagement"
 import { formatScheduledDateTime, relativeAge, toDatetimeLocalValue } from "@/lib/format"
 import { formatCompactCount, formatExactCount, summarizeClipViews } from "@/lib/format-views"
 import { useLanguage, useT } from "@/lib/i18n"
 import { cn } from "@/lib/utils"
-import { useWorkspaces } from "@/lib/workspaces"
+import { WorkspaceBadge } from "@/components/workspace-switcher"
+import { resolvePublishWorkspace, useWorkspaces } from "@/lib/workspaces"
 
 export type Privacy = "public" | "unlisted" | "private"
 export type { PublicationStatus }
@@ -108,6 +110,8 @@ export type PublishableClip = Partial<ClipRemoteLink> & {
   hookText?: string | null
   hookBanner?: boolean
   hookMotion?: HookMotionPair
+  hookDisplayMode?: HookDisplayMode
+  hookOverlayDuration?: HookOverlayDuration
   job?: { aspectRatio?: AspectRatio; workspaceId?: string | null }
 }
 
@@ -257,16 +261,18 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
   const [activePlatformTab, setActivePlatformTab] = useState<SocialPlatform>("youtube")
 
   // Platform settings
-  const { activeWorkspace, workspacesById } = useWorkspaces()
+  const {
+    workspaces,
+    workspacesById,
+    activeWorkspaceUuidOrNull,
+    isPending: workspacesPending,
+    isError: workspacesError,
+    refetch: refetchWorkspaces,
+  } = useWorkspaces()
   const clipWorkspaceId = resolveClipWorkspaceId(clip)
-  const clipWorkspace = (clipWorkspaceId ? workspacesById.get(clipWorkspaceId) : undefined) ?? activeWorkspace
-  const workspaceYoutubeCategoryId = extractWorkspaceEngagement(clipWorkspace).youtubeCategoryId
   const [privacy, setPrivacy] = useState<Privacy>("public")
   const [madeForKids, setMadeForKids] = useState(false)
   const [youtubeCategoryOverride, setYoutubeCategoryOverride] = useState<string>("")
-  const effectiveYoutubeCategoryId = isYoutubeCategoryId(youtubeCategoryOverride)
-    ? youtubeCategoryOverride
-    : workspaceYoutubeCategoryId
   const [mode, setMode] = useState<"direct" | "inbox">("direct")
   const [privacyLevel, setPrivacyLevel] = useState("")
   const [allowComment, setAllowComment] = useState(false)
@@ -279,13 +285,19 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
   // Schedule controls
   const [publishTiming, setPublishTiming] = useState<"now" | "schedule">("now")
   const [scheduledLocal, setScheduledLocal] = useState(() => toDatetimeLocalValue(defaultScheduleDate(3)))
-  const [coverTimestampMs, setCoverTimestampMs] = useState<number | null>(() => hookCoverDefaultMs(clip))
+  const defaultCoverMs = hookCoverDefaultMs(clip)
+  const coverTouchedRef = useRef(false)
+  const [coverTimestampMs, setCoverTimestampMs] = useState<number | null>(() => defaultCoverMs)
   const coverPickerRef = useRef<PublishCoverPickerHandle>(null)
   const [submitError, setSubmitError] = useState("")
   const submitErrorRef = useRef<HTMLDivElement>(null)
   const [syncProgress, setSyncProgress] = useState<number | null>(null)
   const [syncedLink, setSyncedLink] = useState<ClipRemoteLink>()
   const remoteClipId = desktop ? linkedRemoteClipId(syncedLink ?? clip) : clip.id
+
+  useEffect(() => {
+    if (!coverTouchedRef.current) setCoverTimestampMs(defaultCoverMs)
+  }, [defaultCoverMs])
 
   useEffect(() => {
     if (submitError) submitErrorRef.current?.scrollIntoView({ block: "nearest" })
@@ -316,8 +328,23 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
     wasUploading.current = anyUploading
   }, [anyUploading, client])
 
-  const available = accounts.data ?? []
-  const usable = available.filter((account) => !account.needsReconnect)
+  const allAccounts = accounts.data ?? []
+  const { targetWorkspaceId, targetWorkspace, accounts: available } = useMemo(
+    () =>
+      resolvePublishWorkspace({
+        clipOrJobWorkspaceId: clipWorkspaceId,
+        activeWorkspaceUuidOrNull,
+        workspacesById,
+        accounts: allAccounts,
+        desktop,
+      }),
+    [clipWorkspaceId, activeWorkspaceUuidOrNull, workspacesById, allAccounts, desktop],
+  )
+  const workspaceYoutubeCategoryId = extractWorkspaceEngagement(targetWorkspace).youtubeCategoryId
+  const effectiveYoutubeCategoryId =
+    (isYoutubeCategoryId(youtubeCategoryOverride) ? youtubeCategoryOverride : workspaceYoutubeCategoryId) ??
+    DEFAULT_YOUTUBE_CATEGORY_ID
+  const usable = useMemo(() => available.filter((account) => !account.needsReconnect), [available])
   const selected = available.filter((item) => selectedIds.includes(item.id))
   const selectedTikTok = selected.filter((item) => item.platform === "tiktok")
   const selectedYouTube = selected.filter((item) => item.platform === "youtube")
@@ -394,10 +421,10 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
     mutationFn: async () => {
       const pinnedComment = platformExtras.youtube?.pinnedComment?.trim() ?? ""
       const hasYoutube = selectedYouTube.length > 0
-      const includeCover = coverTimestampMs !== null && hasCoverSupportingTarget
+      const sendCoverTimestamp = hasCoverSupportingTarget && (coverTimestampMs !== null || coverTouchedRef.current)
       let jpegBlob: Blob | undefined
 
-      if (includeCover && hasYoutube) {
+      if (sendCoverTimestamp && coverTimestampMs !== null && hasYoutube) {
         try {
           if (!coverPickerRef.current) throw new Error("Cover picker unavailable")
           jpegBlob = await coverPickerRef.current.captureJpeg()
@@ -407,9 +434,10 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
       }
 
       const payload = {
+        ...(!desktop && targetWorkspaceId ? { workspaceId: targetWorkspaceId } : {}),
         ...(scheduledIso ? { scheduledAt: scheduledIso } : {}),
-        ...(includeCover ? { coverTimestampMs } : {}),
-        ...(hasYoutube && effectiveYoutubeCategoryId ? { youtubeCategoryId: effectiveYoutubeCategoryId } : {}),
+        ...(sendCoverTimestamp ? { coverTimestampMs } : {}),
+        ...(hasYoutube ? { youtubeCategoryId: effectiveYoutubeCategoryId } : {}),
         targets: selectedIds.map((accountId) => {
           const account = available.find((item) => item.id === accountId)!
           if (account.platform === "instagram") {
@@ -422,7 +450,7 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
               caption: composedCopy.youtube,
               privacy,
               madeForKids,
-              ...(effectiveYoutubeCategoryId ? { youtubeCategoryId: effectiveYoutubeCategoryId } : {}),
+              youtubeCategoryId: effectiveYoutubeCategoryId,
             }
           }
           return mode === "inbox"
@@ -515,6 +543,8 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
         setSubmitError(detail || t.publishSyncFailed)
       }
       else if (step === "cover") setSubmitError(t.publishCoverUploadFailed)
+      else if (typed?.status === 400 && typed?.serverMessage === "workspace_required") setSubmitError(t.publishWorkspaceRequiredBody)
+      else if (typed?.status === 400 && typed?.serverMessage === "social_account_workspace_mismatch") setSubmitError(t.publishWorkspaceAccountMismatch)
       else setSubmitError(typed?.status === 409 ? t.publishConflict : typed?.status === 400 ? t.publishInvalid : t.publishFailedGeneric)
     },
   })
@@ -540,13 +570,29 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
     })
   })
 
-  const prefilled = useRef(false)
+  const lastWorkspaceScopeRef = useRef<string | null>(null)
+  const prefilledScopeRef = useRef<string | null>(null)
   useEffect(() => {
-    if (prefilled.current || !usable.length) return
-    prefilled.current = true
-    setSelectedIds([usable[0].id])
-    setActivePlatformTab(usable[0].platform)
-  }, [usable])
+    const scopeKey = `${clip.id}:${targetWorkspaceId ?? ""}`
+    if (lastWorkspaceScopeRef.current !== scopeKey) {
+      lastWorkspaceScopeRef.current = scopeKey
+      prefilledScopeRef.current = null
+      setYoutubeCategoryOverride("")
+      setAccountError("")
+    }
+    const usableIds = new Set(usable.map((account) => account.id))
+    const shouldPrefill = Boolean(targetWorkspaceId && prefilledScopeRef.current !== scopeKey && usable.length > 0)
+    if (shouldPrefill) {
+      prefilledScopeRef.current = scopeKey
+      setActivePlatformTab(usable[0].platform)
+    }
+    setSelectedIds((prev) => {
+      const kept = prev.filter((id) => usableIds.has(id))
+      if (kept.length > 0) return kept.length === prev.length ? prev : kept
+      if (shouldPrefill) return [usable[0].id]
+      return prev.length === 0 ? prev : []
+    })
+  }, [clip.id, targetWorkspaceId, usable])
 
   useEffect(() => {
     setPrivacyLevel("")
@@ -558,7 +604,7 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
     setDisclose(false)
   }, [tiktokAccount?.id])
 
-  if (accounts.isPending) {
+  if (accounts.isPending || workspacesPending) {
     return (
       <div role="status" aria-label={t.loading} className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-4 py-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-6">
         <Skeleton className="h-14 w-full rounded-lg" />
@@ -568,13 +614,20 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
     )
   }
 
-  if (accounts.isError) {
+  if (accounts.isError || workspacesError) {
     return (
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-6">
         <Alert variant="destructive">
           <AlertDescription className="flex flex-wrap items-center justify-between gap-3">
             <span>{t.socialLoadError}</span>
-            <Button variant="outline" className="min-h-9 sm:min-h-0" onClick={() => void accounts.refetch()}>
+            <Button
+              variant="outline"
+              className="min-h-11 sm:min-h-9"
+              onClick={() => {
+                void accounts.refetch()
+                void refetchWorkspaces()
+              }}
+            >
               {t.retry}
             </Button>
           </AlertDescription>
@@ -586,7 +639,7 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
   const history = (publications.data ?? []).filter((item) => !submittedIds.includes(item.id))
   const current = (publications.data ?? []).filter((item) => submittedIds.includes(item.id))
 
-  if (!available.length) {
+  if (!allAccounts.length) {
     return (
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-8 pb-[max(1.5rem,env(safe-area-inset-bottom))] text-center sm:px-6">
         <span className="mx-auto grid size-12 place-items-center rounded-xl border border-border bg-background">
@@ -595,8 +648,63 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
         <p className="mt-4 font-medium">{t.publishNoAccounts}</p>
         <p className="mx-auto mt-1 max-w-sm text-sm text-muted-foreground">{t.publishNoAccountsBody}</p>
         <Button asChild className="mt-5 min-h-11 px-4 sm:h-10 sm:min-h-10">
-          <Link to="/settings" onClick={onClose}>
+          <Link to="/settings" hash="accounts" onClick={onClose}>
             {t.publishGoToSettings}
+          </Link>
+        </Button>
+        {remoteClipId && history.length > 0 && (
+          <div className="mt-8 text-left">
+            <PublicationList title={t.publishHistory} items={history} clipId={remoteClipId} youtubePinnedComment={clip.platformCaptions?.youtube?.pinnedComment} />
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  if (!targetWorkspaceId) {
+    return (
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-8 pb-[max(1.5rem,env(safe-area-inset-bottom))] text-center sm:px-6">
+        <span className="mx-auto grid size-12 place-items-center rounded-xl border border-border bg-background">
+          <Folder aria-hidden="true" className="size-5 text-muted-foreground" />
+        </span>
+        <p className="mt-4 font-medium">{t.publishWorkspaceRequiredTitle}</p>
+        <p className="mx-auto mt-1 max-w-sm text-sm text-muted-foreground">{t.publishWorkspaceRequiredBody}</p>
+        {workspaces.length === 0 ? (
+          <Button asChild className="mt-5 min-h-11 px-4 sm:h-10 sm:min-h-10">
+            <Link to="/settings" hash="workspaces" onClick={onClose}>
+              {t.publishCreateWorkspaceCta}
+            </Link>
+          </Button>
+        ) : (
+          <Button type="button" variant="outline" className="mt-5 min-h-11 px-4 sm:h-10 sm:min-h-10" onClick={onClose}>
+            {t.publishDone}
+          </Button>
+        )}
+        {remoteClipId && history.length > 0 && (
+          <div className="mt-8 text-left">
+            <PublicationList title={t.publishHistory} items={history} clipId={remoteClipId} youtubePinnedComment={clip.platformCaptions?.youtube?.pinnedComment} />
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  if (!available.length) {
+    return (
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-8 pb-[max(1.5rem,env(safe-area-inset-bottom))] text-center sm:px-6">
+        <span className="mx-auto grid size-12 place-items-center rounded-xl border border-border bg-background">
+          <Send aria-hidden="true" className="size-5 text-muted-foreground" />
+        </span>
+        <div className="mt-4 flex justify-center">
+          <WorkspaceBadge workspaceId={targetWorkspaceId} />
+        </div>
+        <p className="mt-3 font-medium">
+          {t.publishWorkspaceNoAccountsTitle.replace("{workspace}", targetWorkspace?.name ?? t.workspaces.uncategorized)}
+        </p>
+        <p className="mx-auto mt-1 max-w-sm text-sm text-muted-foreground">{t.publishWorkspaceNoAccountsBody}</p>
+        <Button asChild className="mt-5 min-h-11 px-4 sm:h-10 sm:min-h-10">
+          <Link to="/settings" hash="accounts" onClick={onClose}>
+            {t.publishAssignAccountsCta}
           </Link>
         </Button>
         {remoteClipId && history.length > 0 && (
@@ -724,7 +832,10 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
         <FieldGroup className="gap-5">
           {/* Account selector */}
           <fieldset className="space-y-2">
-            <legend className="mb-2 text-sm font-medium">{t.publishTo}</legend>
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <legend className="text-sm font-medium">{t.publishTo}</legend>
+              <WorkspaceBadge workspaceId={targetWorkspaceId} />
+            </div>
             <div className="grid gap-2">
               {available.map((account) => {
                 const checked = selectedIds.includes(account.id)
@@ -946,8 +1057,12 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
               ref={coverPickerRef}
               clipId={clip.id}
               fallbackDurationSec={duration}
+              defaultCoverMs={defaultCoverMs}
               value={coverTimestampMs}
-              onChange={setCoverTimestampMs}
+              onChange={(nextMs) => {
+                coverTouchedRef.current = true
+                setCoverTimestampMs(nextMs)
+              }}
               hasCoverSupportingTarget={hasCoverSupportingTarget}
               hasYouTube={selectedYouTube.length > 0}
               hasTikTokInbox={hasTikTokInbox}

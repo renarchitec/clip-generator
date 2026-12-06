@@ -8,6 +8,7 @@ import type {
   ClipCandidateEngagement,
   ClipGoal,
   ClipPublicationSummary,
+  HookMotionPair,
   HookPresentationSettings,
   PlatformCaptions,
   SourceWatermarkConfig,
@@ -74,6 +75,8 @@ export interface ClipSnapshot extends ClipCandidateEngagement, HookPresentationS
   platformCaptions: PlatformCaptions | null;
   viralScore?: number | null;
   hookText?: string | null;
+  hookBanner?: boolean;
+  hookMotion?: HookMotionPair;
   editorRevision?: number;
   activeRender?: ClipActiveRenderSummary | null;
   downloadedAt: Date | null;

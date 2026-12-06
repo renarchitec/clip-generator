@@ -23,14 +23,38 @@ assert.deepEqual(resolveHookMotion({ entrance: "zoom", exit: "fade" }, 0), { opa
 assert.deepEqual(resolveHookMotion({ entrance: "zoom", exit: "fade" }, 900), { opacity: 0, scale: 1, offsetX: 0 })
 assert.deepEqual(resolveHookMotion({ entrance: "fade", exit: "zoom" }, 0), { opacity: 0, scale: 1, offsetX: 0 })
 assert.deepEqual(resolveHookMotion({ entrance: "fade", exit: "zoom" }, 900), { opacity: 1, scale: 0.88, offsetX: 0 })
-// Publish cover defaults to the landed headline only when hook + entrance animation are on.
-const on = { hookText: "Hi", hookBanner: true, hookMotion: { entrance: "slide", exit: "none" } } as const
-assert.equal(hookCoverDefaultMs(on), ENTRANCE_MS)
-assert.equal(hookCoverDefaultMs({ ...on, hookMotion: { entrance: "none", exit: "fade" } }), null)
-assert.equal(hookCoverDefaultMs({ ...on, hookBanner: false }), null)
-assert.equal(hookCoverDefaultMs({ ...on, hookText: "  " }), null)
-assert.equal(hookCoverDefaultMs({ hookText: "Hi", hookBanner: true }), null)
-// The default frame is inside the held phase: entrance done, exit not started.
+
+// Live overlay animated hook lands at 500ms (450ms entrance + 50ms settle buffer).
+const liveAnimated = {
+  hookText: "Wait for the clutch",
+  hookBanner: true,
+  hookMotion: { entrance: "slide", exit: "none" },
+  hookDisplayMode: "live_overlay",
+  hookOverlayDuration: 3.2,
+  startSec: 10,
+  endSec: 40,
+} as const
+assert.equal(hookCoverDefaultMs(liveAnimated), 500)
+assert.equal(hookCoverDefaultMs({ ...liveAnimated, hookOverlayDuration: "full_clip" }), 500)
+
+// Intro card animated hook also lands at 500ms.
+assert.equal(hookCoverDefaultMs({ ...liveAnimated, hookDisplayMode: "intro_card" }), 500)
+
+// Static entrance lands immediately at 0ms.
+assert.equal(hookCoverDefaultMs({ ...liveAnimated, hookMotion: { entrance: "none", exit: "fade" } }), 0)
+assert.equal(hookCoverDefaultMs({ hookText: "Hi", hookBanner: true, startSec: 0, endSec: 15 }), 0)
+
+// Short overlay duration and short clip duration clamp before exit / end buffer.
+assert.equal(hookCoverDefaultMs({ ...liveAnimated, hookOverlayDuration: 0.5 }), 250)
+assert.equal(hookCoverDefaultMs({ ...liveAnimated, startSec: 10, endSec: 10.5 }), 400)
+assert.equal(hookCoverDefaultMs({ ...liveAnimated, startSec: 10, endSec: 10.08 }), 0)
+
+// Disabled or blank hook returns null.
+assert.equal(hookCoverDefaultMs({ ...liveAnimated, hookBanner: false }), null)
+assert.equal(hookCoverDefaultMs({ ...liveAnimated, hookText: "   " }), null)
+assert.equal(hookCoverDefaultMs({ ...liveAnimated, hookText: null }), null)
+
+// The landed frame is inside the held phase: entrance done, exit not started.
 const landed = resolveHookMotion({ entrance: "slide", exit: "slide" }, ENTRANCE_MS)!
 assert.deepEqual(landed, { opacity: 1, scale: 1, offsetX: 0 })
 console.log("hook-motion ok")

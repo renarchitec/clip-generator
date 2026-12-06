@@ -12,6 +12,7 @@ import type {
   SocialProviderResponse,
   TiktokCreatorInfoResponse,
 } from '@clipper/shared';
+import type { SocialAccount } from '@prisma/client';
 import { AppConfig } from '../config/app-config.service';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -44,6 +45,21 @@ import { TiktokApiError, fetchTiktokCreatorInfo } from './tiktok-api';
 import { decryptSocialToken, encryptSocialToken } from './token-crypto';
 
 const ACCESS_TOKEN_REFRESH_SKEW_MS = 60_000;
+
+function toAccountResponse(account: SocialAccount, now: number): SocialAccountResponse {
+  return {
+    id: account.id,
+    workspaceId: account.workspaceId ?? null,
+    platform: account.platform,
+    displayName: account.displayName,
+    avatarUrl: account.avatarUrl,
+    connectedAt: account.createdAt.toISOString(),
+    expiresAt: account.expiresAt?.toISOString() ?? null,
+    needsReconnect: Boolean(
+      !account.refreshTokenEnc && account.expiresAt && account.expiresAt.getTime() <= now,
+    ),
+  };
+}
 
 @Injectable()
 export class SocialService {
@@ -80,26 +96,27 @@ export class SocialService {
     });
   }
 
-  async listAccounts(userId: string): Promise<SocialAccountResponse[]> {
+  async listAccounts(userId: string, workspaceId?: string): Promise<SocialAccountResponse[]> {
     const accounts = await this.prisma.socialAccount.findMany({
-      where: { userId },
+      where: { userId, ...(workspaceId !== undefined && { workspaceId }) },
       orderBy: { createdAt: 'desc' },
     });
     const now = Date.now();
+    return accounts.map((account) => toAccountResponse(account, now));
+  }
 
-    return accounts.map((account) => ({
-      id: account.id,
-      platform: account.platform,
-      displayName: account.displayName,
-      avatarUrl: account.avatarUrl,
-      connectedAt: account.createdAt.toISOString(),
-      expiresAt: account.expiresAt?.toISOString() ?? null,
-      needsReconnect: Boolean(
-        !account.refreshTokenEnc &&
-          account.expiresAt &&
-          account.expiresAt.getTime() <= now,
-      ),
-    }));
+  private async requireWorkspace(id: string, userId: string): Promise<void> {
+    const workspace = await this.prisma.workspace.findUnique({ where: { id, userId }, select: { id: true } });
+    if (!workspace) throw new NotFoundException('Workspace tidak ditemukan.');
+  }
+
+  async setAccountWorkspace(id: string, userId: string, workspaceId: string | null): Promise<SocialAccountResponse> {
+    const where = { id, userId };
+    const account = await this.prisma.socialAccount.findUnique({ where, select: { id: true } });
+    if (!account) throw new NotFoundException('Akun sosial tidak ditemukan.');
+    if (workspaceId !== null) await this.requireWorkspace(workspaceId, userId);
+    const updated = await this.prisma.socialAccount.update({ where, data: { workspaceId } });
+    return toAccountResponse(updated, Date.now());
   }
 
   async removeAccount(id: string, userId: string): Promise<void> {
@@ -127,7 +144,8 @@ export class SocialService {
     await this.prisma.socialAccount.deleteMany({ where: { id, userId } });
   }
 
-  async connectUrl(userId: string, platform: SocialPlatform): Promise<string> {
+  async connectUrl(userId: string, platform: SocialPlatform, workspaceId?: string): Promise<string> {
+    if (workspaceId !== undefined) await this.requireWorkspace(workspaceId, userId);
     const provider = this.providers.get(platform);
     if (!provider || !provider.available) {
       throw new SocialProviderError('provider_unavailable');
@@ -137,7 +155,7 @@ export class SocialService {
       throw new SocialProviderError('not_configured');
     }
 
-    const pending = createOAuthState(userId, platform);
+    const pending = createOAuthState(userId, platform, workspaceId);
     await this.oauthStates.save(pending);
     const redirectUri = socialCallbackUrl(this.config.publicWebUrl, platform);
 
@@ -223,6 +241,10 @@ export class SocialService {
           : YOUTUBE_SCOPES)];
 
     await this.prisma.$transaction(async (tx) => {
+      const workspace = pending.workspaceId === undefined ? null : await tx.workspace.findUnique({
+        where: { id: pending.workspaceId, userId },
+        select: { id: true },
+      });
       const saved = await tx.socialAccount.upsert({
         where: {
           userId_platform_externalId: {
@@ -233,6 +255,7 @@ export class SocialService {
         },
         create: {
           userId,
+          workspaceId: workspace?.id,
           platform,
           externalId: external.externalId,
           displayName: external.displayName,
@@ -253,6 +276,12 @@ export class SocialService {
         },
         select: { id: true },
       });
+      if (workspace) {
+        await tx.socialAccount.updateMany({
+          where: { id: saved.id, workspaceId: null },
+          data: { workspaceId: workspace.id },
+        });
+      }
 
       const disconnected = {
         socialAccountId: null,

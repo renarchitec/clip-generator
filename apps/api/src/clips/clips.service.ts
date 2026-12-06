@@ -8,7 +8,7 @@ import type { Response } from 'express';
 import { JobMode, JobStatus, Prisma, type Clip } from '@prisma/client';
 import {
   ASPECT_RATIOS, CLIP_IMPORT_CHUNK_BYTES, CLIP_IMPORT_MAX_BYTES, CLIP_IMPORT_SINGLE_MAX_BYTES,
-  DEFAULT_ASPECT, normalizeHookMotion, parseClipSort, rankClips,
+  DEFAULT_ASPECT, parseClipSort, rankClips,
   type ClipActiveRenderSummary, type BulkDeleteClipsResponse, type BulkMoveClipsWorkspaceResponse,
   type ClipImportChunkResponse, type ClipImportInitResponse, type ClipImportResponse,
 } from '@clipper/shared';
@@ -20,6 +20,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { latestPerAccount } from '../publish/publish-helpers';
 import { platformCaptionsJson, sanitizeClipSocialMetadata, sanitizePlatformCaptions } from '../queue/clip-social';
 import { findHookThumbnail, hookThumbnailFilePath, resolveClipPath } from './clip-path';
+import { readClipHookSettings } from './clip-hook-settings';
 import type { ClipEditorService } from './clip-editor.service';
 import { CLIP_PUBLICATION_SELECT } from './clip-publications';
 import type { BulkDeleteClipsDto, BulkMoveClipsWorkspaceDto } from './dto/bulk-clips.dto';
@@ -65,16 +66,15 @@ const NEWEST_CLIP_ORDER: Prisma.ClipOrderByWithRelationInput[] = [{ createdAt: '
 type ClipListRow = Prisma.ClipGetPayload<{ select: typeof CLIP_LIST_SELECT }>;
 
 function serializeClipListItem({ publications, editorSettings, engagement, ...clip }: ClipListRow, activeRender: ClipActiveRenderSummary | null) {
-  const { id, url, workspaceId, aspectRatio, hookBanner, hookMotionEntrance, hookMotionExit } = clip.job;
-  const settings = (editorSettings as { settings?: { aspectRatio?: string; hookBanner?: boolean; hookMotion?: unknown } & Parameters<typeof readEngagementSettings>[0] } | null)?.settings;
+  const { id, url, workspaceId, aspectRatio } = clip.job;
+  const settings = (editorSettings as { settings?: { aspectRatio?: string } & Parameters<typeof readEngagementSettings>[0] } | null)?.settings;
   return {
     ...clip,
     activeRender,
     ...readEngagementSettings(settings ?? clip.job),
     ...readClipEngagement(engagement),
     job: { id, url, workspaceId, aspectRatio: settings?.aspectRatio ?? aspectRatio },
-    hookBanner: settings?.hookBanner ?? hookBanner,
-    hookMotion: normalizeHookMotion(settings?.hookMotion ?? { entrance: hookMotionEntrance, exit: hookMotionExit }),
+    ...readClipHookSettings(editorSettings, clip.job),
     platformCaptions: sanitizePlatformCaptions(clip.platformCaptions),
     publications: latestPerAccount(publications),
   };

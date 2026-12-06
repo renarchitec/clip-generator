@@ -15,7 +15,7 @@ import { isUUID } from 'class-validator';
 import { randomUUID } from 'node:crypto';
 import { mkdir, stat, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { normalizeYoutubeCategoryId } from '@clipper/shared';
+import { defaultHookCoverTimestampMs, normalizeYoutubeCategoryId } from '@clipper/shared';
 import type {
   BatchSchedulePublishResponse,
   ClipCoverUploadResponse,
@@ -25,6 +25,7 @@ import type {
   PublishJobData,
 } from '@clipper/shared';
 import { findHookThumbnail, resolveClipPath } from '../clips/clip-path';
+import { readClipHookSettings } from '../clips/clip-hook-settings';
 import { CLIP_PUBLICATION_SELECT } from '../clips/clip-publications';
 import { AppConfig } from '../config/app-config.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -62,6 +63,7 @@ type PublicationWithAccount = Prisma.PublicationGetPayload<{
 
 const PUBLISH_ACCOUNT_SELECT = {
   id: true,
+  workspaceId: true,
   platform: true,
   displayName: true,
   externalId: true,
@@ -71,15 +73,60 @@ type PublishAccount = Prisma.SocialAccountGetPayload<{ select: typeof PUBLISH_AC
 const CANCELLABLE_STATUSES: PublicationStatus[] = [PublicationStatus.scheduled, PublicationStatus.queued];
 const RETRYABLE_STATUSES: PublicationStatus[] = [PublicationStatus.failed, PublicationStatus.cancelled];
 const CLIP_WORKSPACE_CATEGORY_SELECT = { select: { youtubeCategoryId: true } } as const;
+const PUBLISH_JOB_SELECT = {
+  url: true,
+  workspaceId: true,
+  workspace: CLIP_WORKSPACE_CATEGORY_SELECT,
+  youtubeCategoryId: true,
+  hookBanner: true,
+  hookMotionEntrance: true,
+  hookMotionExit: true,
+  hookDisplayMode: true,
+  hookOverlayDuration: true,
+} as const satisfies Prisma.JobSelect;
+const PUBLISH_CLIP_SELECT = {
+  id: true,
+  filePath: true,
+  workspaceId: true,
+  workspace: CLIP_WORKSPACE_CATEGORY_SELECT,
+  startSec: true,
+  endSec: true,
+  hookText: true,
+  editorSettings: true,
+} as const satisfies Prisma.ClipSelect;
+
+type PublishJob = Prisma.JobGetPayload<{ select: typeof PUBLISH_JOB_SELECT }>;
+type PublishClip = Prisma.ClipGetPayload<{ select: typeof PUBLISH_CLIP_SELECT }>;
+type WorkspaceCategory = NonNullable<PublishJob['workspace']>;
+
+function validatePublishWorkspace(
+  job: PublishJob,
+  effectiveWorkspaceId: string | null,
+  accounts: PublishAccount[],
+) {
+  if (job.url === 'Desktop upload') return;
+  if (effectiveWorkspaceId === null) throw new BadRequestException('workspace_required');
+  if (accounts.some((account) => account.workspaceId !== effectiveWorkspaceId)) {
+    throw new BadRequestException('social_account_workspace_mismatch');
+  }
+}
 
 function publishCategory(
   override: string | null | undefined,
-  clip: { workspace: { youtubeCategoryId: string | null } | null },
-  job: { workspaceId: string | null; youtubeCategoryId: string | null },
+  targetWorkspace: WorkspaceCategory | null,
+  job: PublishJob,
 ) {
   return normalizeYoutubeCategoryId(override) ?? normalizeYoutubeCategoryId(
-    clip.workspace ? clip.workspace.youtubeCategoryId : job?.workspaceId === null ? job.youtubeCategoryId : undefined,
+    targetWorkspace ? targetWorkspace.youtubeCategoryId : job.workspaceId === null ? job.youtubeCategoryId : undefined,
   );
+}
+
+function hookCoverTimestamp(clip: PublishClip, job: PublishJob) {
+  return defaultHookCoverTimestampMs({
+    ...readClipHookSettings(clip.editorSettings, job),
+    hookText: clip.hookText,
+    durationSec: clip.endSec - clip.startSec,
+  });
 }
 
 /** Id job BullMQ deterministik; ':' dilarang BullMQ sehingga dipakai '-'. */
@@ -140,6 +187,13 @@ export class PublishService {
     return thumbnail && thumbnail.size <= MAX_COVER_IMAGE_BYTES ? thumbnail.filePath : null;
   }
 
+  private async requestedWorkspace(id: string | null | undefined, userId: string): Promise<WorkspaceCategory | null> {
+    if (id == null) return null;
+    const workspace = await this.prisma.workspace.findUnique({ where: { id, userId }, ...CLIP_WORKSPACE_CATEGORY_SELECT });
+    if (!workspace) throw new NotFoundException('Workspace tidak ditemukan.');
+    return workspace;
+  }
+
   async publish(
     clipId: string,
     dto: PublishClipDto,
@@ -152,14 +206,15 @@ export class PublishService {
     const clip = await this.prisma.clip.findFirst({
       where: { id: clipId, job: { userId } },
       select: {
-        id: true, filePath: true, deletedAt: true,
-        workspace: CLIP_WORKSPACE_CATEGORY_SELECT,
-        job: { select: { workspaceId: true, youtubeCategoryId: true } },
+        ...PUBLISH_CLIP_SELECT,
+        deletedAt: true,
+        job: { select: PUBLISH_JOB_SELECT },
       },
     });
     if (!clip || clip.deletedAt) {
       throw new NotFoundException(`Clip ${clipId} tidak ditemukan.`);
     }
+    const requestedWorkspace = await this.requestedWorkspace(dto.workspaceId, userId);
     // Baris clip hanya dibuat setelah file-nya selesai dirender (progress
     // worker atau hasil akhir), jadi clip dari job yang masih berjalan atau
     // gagal di tengah sudah bisa dipublikasikan; status job tidak dicek.
@@ -188,14 +243,18 @@ export class PublishService {
       }
     }
 
-    const coverTimestampMs = typeof dto.coverTimestampMs === 'number' ? Math.round(dto.coverTimestampMs) : null;
+    validatePublishWorkspace(clip.job, clip.workspaceId ?? dto.workspaceId ?? null, accounts);
+    const coverTimestampMs = dto.coverTimestampMs == null ? null : Math.round(dto.coverTimestampMs);
+    const autoCoverTimestampMs = dto.coverTimestampMs === undefined && dto.coverId == null
+      ? hookCoverTimestamp(clip, clip.job)
+      : null;
     const coverFilePath = dto.coverId != null
       ? await this.findCoverFilePath(clip.id, dto.coverId)
-      : coverTimestampMs === null && accounts.some(({ platform }) => platform === 'youtube')
+      : accounts.some(({ platform }) => platform === 'youtube')
         ? await this.automaticYoutubeCover(clip.filePath)
         : null;
     const schedules = dto.targets.map((target) => parseScheduledAt(target.scheduledAt ?? dto.scheduledAt));
-    const category = publishCategory(dto.youtubeCategoryId, clip, clip.job);
+    const category = publishCategory(dto.youtubeCategoryId, clip.workspace ?? requestedWorkspace, clip.job);
     const created = await this.prisma.$transaction(async (tx) => {
       const active = await tx.publication.findFirst({
         where: {
@@ -210,8 +269,9 @@ export class PublishService {
       const rows: PublicationWithAccount[] = [];
       for (const [i, target] of dto.targets.entries()) {
         const account = byId.get(target.accountId)!;
+        const timestamp = coverTimestampMs ?? (account.platform === 'youtube' ? null : autoCoverTimestampMs);
         rows.push(await tx.publication.create({
-          data: publicationData(clipId, account, target, schedules[i], coverTimestampMs, coverFilePath, category),
+          data: publicationData(clipId, account, target, schedules[i], timestamp, coverFilePath, category),
           include: PUBLICATION_INCLUDE,
         }));
       }
@@ -239,19 +299,19 @@ export class PublishService {
     const job = await this.prisma.job.findFirst({
       where: { id: jobId, userId },
       select: {
-        workspaceId: true,
-        youtubeCategoryId: true,
+        ...PUBLISH_JOB_SELECT,
         clips: {
           where: { deletedAt: null, ...(clipIds ? { id: { in: clipIds } } : {}) },
           orderBy: [{ viralScore: { sort: 'desc', nulls: 'last' } }, { createdAt: 'asc' }],
           select: {
-            id: true, title: true, caption: true, hashtags: true, platformCaptions: true, filePath: true,
-            workspace: CLIP_WORKSPACE_CATEGORY_SELECT,
+            ...PUBLISH_CLIP_SELECT,
+            title: true, caption: true, hashtags: true, platformCaptions: true,
           },
         },
       },
     });
     if (!job) throw new NotFoundException(`Job ${jobId} tidak ditemukan.`);
+    const requestedWorkspace = await this.requestedWorkspace(dto.workspaceId, userId);
     const clipsById = new Map(job.clips.map((clip) => [clip.id, clip]));
     const clips = clipIds ? clipIds.flatMap((id) => clipsById.get(id) ?? []) : job.clips;
 
@@ -277,15 +337,23 @@ export class PublishService {
       const invalid = validateTiktokTarget({ mode: 'direct', caption: '', tiktok: dto.tiktok });
       if (invalid) throw new BadRequestException(invalid);
     }
-
-    const baseTime = parseScheduledAt(dto.startAt, now) ?? now;
+    const effectiveWorkspaceId = job.workspaceId ?? dto.workspaceId ?? null;
     const skipped: BatchSchedulePublishResponse['skipped'] = [];
-    if (!clips.length) return { scheduled: [], skipped };
+    const eligibleClips = clips.filter((clip) => {
+      if (job.url === 'Desktop upload' || clip.workspaceId == null || clip.workspaceId === effectiveWorkspaceId) return true;
+      for (const accountId of accountIds) {
+        skipped.push({ clipId: clip.id, accountId, reason: 'clip_workspace_mismatch' });
+      }
+      return false;
+    });
+    if (eligibleClips.length) validatePublishWorkspace(job, effectiveWorkspaceId, accounts);
+    const baseTime = parseScheduledAt(dto.startAt, now) ?? now;
+    if (!eligibleClips.length) return { scheduled: [], skipped };
 
     const created = await this.prisma.$transaction(async (tx) => {
       const existing = await tx.publication.findMany({
         where: {
-          clipId: { in: clips.map((clip) => clip.id) },
+          clipId: { in: eligibleClips.map((clip) => clip.id) },
           socialAccountId: { in: accountIds },
           status: { in: [...ACTIVE_PUBLICATION_STATUSES, PublicationStatus.published] },
         },
@@ -293,11 +361,12 @@ export class PublishService {
       });
       const blocked = new Set(existing.map((row) => JSON.stringify([row.clipId, row.socialAccountId])));
       const publications: PublicationWithAccount[] = [];
-      for (const [i, clip] of clips.entries()) {
+      for (const [i, clip] of eligibleClips.entries()) {
         const slotDate = new Date(baseTime.getTime() + Math.round(i * dto.intervalHours * 3_600_000));
         const scheduledAt = uploadDelay(slotDate) > 15_000 ? slotDate : null;
         const variants = sanitizePlatformCaptions(clip.platformCaptions);
-        const category = publishCategory(dto.youtubeCategoryId, clip, job);
+        const category = publishCategory(dto.youtubeCategoryId, clip.workspace ?? job.workspace ?? requestedWorkspace, job);
+        const coverTimestampMs = hookCoverTimestamp(clip, job);
         let automaticCover: string | null | undefined;
         for (const account of accounts) {
           if (blocked.has(JSON.stringify([clip.id, account.id]))) {
@@ -321,7 +390,10 @@ export class PublishService {
             automaticCover = await this.automaticYoutubeCover(clip.filePath);
           }
           publications.push(await tx.publication.create({
-            data: publicationData(clip.id, account, target, scheduledAt, null, automaticCover ?? null, category),
+            data: publicationData(
+              clip.id, account, target, scheduledAt,
+              account.platform === 'youtube' ? null : coverTimestampMs, automaticCover ?? null, category,
+            ),
             include: PUBLICATION_INCLUDE,
           }));
         }

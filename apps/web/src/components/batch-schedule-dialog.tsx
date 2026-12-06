@@ -7,6 +7,7 @@ import {
   CircleAlert,
   Clock,
   Flame,
+  Folder,
   Info,
   LoaderCircle,
   Send,
@@ -35,19 +36,27 @@ import { TikTokMark, YouTubeMark, type SocialAccount } from "@/components/social
 import type { ClipCardData } from "@/components/clip-card"
 import {
   api,
+  type ApiError,
   type BatchSchedulePublishRequest,
   type BatchSchedulePublishResponse,
   type PublishMode,
   type TikTokCreatorInfo,
 } from "@/lib/api"
+import { isDesktopBuild } from "@/lib/desktop"
 import {
   clipEngagementBucket,
+  DEFAULT_YOUTUBE_CATEGORY_ID,
+  extractWorkspaceEngagement,
+  isYoutubeCategoryId,
   orderClipsForBatch,
+  YOUTUBE_CATEGORIES,
   type BatchScheduleOrder,
 } from "@/lib/engagement"
 import { formatScheduledDateTime, formatScheduleSlot, toDatetimeLocalValue } from "@/lib/format"
 import { useLanguage, useT } from "@/lib/i18n"
 import { cn } from "@/lib/utils"
+import { WorkspaceBadge } from "@/components/workspace-switcher"
+import { resolvePublishWorkspace, useWorkspaces } from "@/lib/workspaces"
 
 const MAX_ACCOUNTS = 5
 const MAX_CLIPS = 20
@@ -56,6 +65,7 @@ const MAX_INTERVAL_HOURS = 168
 const SCHEDULE_MAX_DAYS = 90
 const INTERVAL_PRESETS = [3, 6, 12, 24] as const
 const PRIVACY: Privacy[] = ["public", "unlisted", "private"]
+const DEFAULT_YOUTUBE_CATEGORY_VALUE = "__default__"
 const TIKTOK_PRIVACY = ["PUBLIC_TO_EVERYONE", "MUTUAL_FOLLOW_FRIENDS", "FOLLOWER_OF_CREATOR", "SELF_ONLY"]
 
 function roundUpFiveMinutes(date: Date): Date {
@@ -90,11 +100,13 @@ function sortClipsForBatch(clips: ClipCardData[], order: BatchScheduleOrder): Cl
 
 export function BatchScheduleDialog({
   jobId,
+  workspaceId = null,
   clips,
   open,
   onOpenChange,
 }: {
   jobId: string
+  workspaceId?: string | null
   clips: ClipCardData[]
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -128,7 +140,7 @@ export function BatchScheduleDialog({
             </Button>
           </ResponsiveDialogClose>
         </div>
-        {open && <BatchScheduleBody key={jobId} jobId={jobId} clips={clips} onClose={() => onOpenChange(false)} />}
+        {open && <BatchScheduleBody key={jobId} jobId={jobId} workspaceId={workspaceId} clips={clips} onClose={() => onOpenChange(false)} />}
       </ResponsiveDialogContent>
     </ResponsiveDialog>
   )
@@ -136,10 +148,12 @@ export function BatchScheduleDialog({
 
 function BatchScheduleBody({
   jobId,
+  workspaceId = null,
   clips,
   onClose,
 }: {
   jobId: string
+  workspaceId?: string | null
   clips: ClipCardData[]
   onClose: () => void
 }) {
@@ -147,6 +161,15 @@ function BatchScheduleBody({
   const { language } = useLanguage()
   const locale = language === "id" ? "id-ID" : "en-US"
   const client = useQueryClient()
+  const desktop = isDesktopBuild()
+  const {
+    workspaces,
+    workspacesById,
+    activeWorkspaceUuidOrNull,
+    isPending: workspacesPending,
+    isError: workspacesError,
+    refetch: refetchWorkspaces,
+  } = useWorkspaces()
 
   const [scheduleOrder, setScheduleOrder] = useState<BatchScheduleOrder>("viral")
   const sortedClips = useMemo(() => sortClipsForBatch(clips, scheduleOrder), [clips, scheduleOrder])
@@ -163,6 +186,7 @@ function BatchScheduleBody({
   // Platform options
   const [privacy, setPrivacy] = useState<Privacy>("public")
   const [madeForKids, setMadeForKids] = useState(false)
+  const [youtubeCategoryOverride, setYoutubeCategoryOverride] = useState<string>("")
   const [tiktokMode, setTiktokMode] = useState<PublishMode>("inbox")
   const [privacyLevel, setPrivacyLevel] = useState("")
   const [allowComment, setAllowComment] = useState(false)
@@ -180,14 +204,44 @@ function BatchScheduleBody({
     queryFn: () => api<SocialAccount[]>("/social/accounts"),
   })
 
-  const available = accounts.data ?? []
-  const usable = available.filter((account) => !account.needsReconnect)
-  const prefilled = useRef(false)
+  const allAccounts = accounts.data ?? []
+  const { targetWorkspaceId, targetWorkspace, accounts: available } = useMemo(
+    () =>
+      resolvePublishWorkspace({
+        clipOrJobWorkspaceId: workspaceId,
+        activeWorkspaceUuidOrNull,
+        workspacesById,
+        accounts: allAccounts,
+        desktop,
+      }),
+    [workspaceId, activeWorkspaceUuidOrNull, workspacesById, allAccounts, desktop],
+  )
+  const workspaceYoutubeCategoryId = extractWorkspaceEngagement(targetWorkspace).youtubeCategoryId
+  const effectiveYoutubeCategoryId =
+    (isYoutubeCategoryId(youtubeCategoryOverride) ? youtubeCategoryOverride : workspaceYoutubeCategoryId) ??
+    DEFAULT_YOUTUBE_CATEGORY_ID
+  const usable = useMemo(() => available.filter((account) => !account.needsReconnect), [available])
+  const lastWorkspaceScopeRef = useRef<string | null>(null)
+  const prefilledScopeRef = useRef<string | null>(null)
   useEffect(() => {
-    if (prefilled.current || !usable.length) return
-    prefilled.current = true
-    setSelectedAccountIds([usable[0].id])
-  }, [usable])
+    const scopeKey = `${jobId}:${targetWorkspaceId ?? ""}`
+    if (lastWorkspaceScopeRef.current !== scopeKey) {
+      lastWorkspaceScopeRef.current = scopeKey
+      prefilledScopeRef.current = null
+      setYoutubeCategoryOverride("")
+    }
+    const usableIds = new Set(usable.map((account) => account.id))
+    const shouldPrefill = Boolean(targetWorkspaceId && prefilledScopeRef.current !== scopeKey && usable.length > 0)
+    if (shouldPrefill) {
+      prefilledScopeRef.current = scopeKey
+    }
+    setSelectedAccountIds((prev) => {
+      const kept = prev.filter((id) => usableIds.has(id))
+      if (kept.length > 0) return kept.length === prev.length ? prev : kept
+      if (shouldPrefill) return [usable[0].id]
+      return prev.length === 0 ? prev : []
+    })
+  }, [jobId, targetWorkspaceId, usable])
 
   const selectedAccounts = available.filter((item) => selectedAccountIds.includes(item.id))
   const selectedYouTube = selectedAccounts.filter((item) => item.platform === "youtube")
@@ -275,12 +329,19 @@ function BatchScheduleBody({
         toast.info(t.batchResultNone)
       }
     },
-    onError: () => {
-      setSubmitError(t.batchErrorGeneric)
+    onError: (error) => {
+      const typed = error as Partial<ApiError> | undefined
+      if (typed?.status === 400 && typed?.serverMessage === "workspace_required") {
+        setSubmitError(t.publishBatchWorkspaceRequiredBody)
+      } else if (typed?.status === 400 && typed?.serverMessage === "social_account_workspace_mismatch") {
+        setSubmitError(t.publishWorkspaceAccountMismatch)
+      } else {
+        setSubmitError(t.batchErrorGeneric)
+      }
     },
   })
 
-  if (accounts.isPending) {
+  if (accounts.isPending || workspacesPending) {
     return (
       <div role="status" aria-label={t.loading} className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-4 py-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-6">
         <Skeleton className="h-14 w-full rounded-lg" />
@@ -290,17 +351,64 @@ function BatchScheduleBody({
     )
   }
 
-  if (accounts.isError) {
+  if (accounts.isError || workspacesError) {
     return (
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-6">
         <Alert variant="destructive">
           <AlertDescription className="flex flex-wrap items-center justify-between gap-3">
             <span>{t.socialLoadError}</span>
-            <Button variant="outline" className="min-h-9 sm:min-h-0" onClick={() => void accounts.refetch()}>
+            <Button
+              variant="outline"
+              className="min-h-11 sm:min-h-9"
+              onClick={() => {
+                void accounts.refetch()
+                void refetchWorkspaces()
+              }}
+            >
               {t.retry}
             </Button>
           </AlertDescription>
         </Alert>
+      </div>
+    )
+  }
+
+  if (!allAccounts.length) {
+    return (
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-8 pb-[max(1.5rem,env(safe-area-inset-bottom))] text-center sm:px-6">
+        <span className="mx-auto grid size-12 place-items-center rounded-xl border border-border bg-background">
+          <Send aria-hidden="true" className="size-5 text-muted-foreground" />
+        </span>
+        <p className="mt-4 font-medium">{t.publishNoAccounts}</p>
+        <p className="mx-auto mt-1 max-w-sm text-sm text-muted-foreground">{t.publishNoAccountsBody}</p>
+        <Button asChild className="mt-5 min-h-11 px-4 sm:h-10 sm:min-h-10">
+          <Link to="/settings" hash="accounts" onClick={onClose}>
+            {t.publishGoToSettings}
+          </Link>
+        </Button>
+      </div>
+    )
+  }
+
+  if (!targetWorkspaceId) {
+    return (
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-8 pb-[max(1.5rem,env(safe-area-inset-bottom))] text-center sm:px-6">
+        <span className="mx-auto grid size-12 place-items-center rounded-xl border border-border bg-background">
+          <Folder aria-hidden="true" className="size-5 text-muted-foreground" />
+        </span>
+        <p className="mt-4 font-medium">{t.publishWorkspaceRequiredTitle}</p>
+        <p className="mx-auto mt-1 max-w-sm text-sm text-muted-foreground">{t.publishBatchWorkspaceRequiredBody}</p>
+        {workspaces.length === 0 ? (
+          <Button asChild className="mt-5 min-h-11 px-4 sm:h-10 sm:min-h-10">
+            <Link to="/settings" hash="workspaces" onClick={onClose}>
+              {t.publishCreateWorkspaceCta}
+            </Link>
+          </Button>
+        ) : (
+          <Button type="button" variant="outline" className="mt-5 min-h-11 px-4 sm:h-10 sm:min-h-10" onClick={onClose}>
+            {t.publishDone}
+          </Button>
+        )}
       </div>
     )
   }
@@ -311,11 +419,16 @@ function BatchScheduleBody({
         <span className="mx-auto grid size-12 place-items-center rounded-xl border border-border bg-background">
           <Send aria-hidden="true" className="size-5 text-muted-foreground" />
         </span>
-        <p className="mt-4 font-medium">{t.publishNoAccounts}</p>
-        <p className="mx-auto mt-1 max-w-sm text-sm text-muted-foreground">{t.publishNoAccountsBody}</p>
+        <div className="mt-4 flex justify-center">
+          <WorkspaceBadge workspaceId={targetWorkspaceId} />
+        </div>
+        <p className="mt-3 font-medium">
+          {t.publishWorkspaceNoAccountsTitle.replace("{workspace}", targetWorkspace?.name ?? t.workspaces.uncategorized)}
+        </p>
+        <p className="mx-auto mt-1 max-w-sm text-sm text-muted-foreground">{t.publishWorkspaceNoAccountsBody}</p>
         <Button asChild className="mt-5 min-h-11 px-4 sm:h-10 sm:min-h-10">
-          <Link to="/settings" onClick={onClose}>
-            {t.publishGoToSettings}
+          <Link to="/settings" hash="accounts" onClick={onClose}>
+            {t.publishAssignAccountsCta}
           </Link>
         </Button>
       </div>
@@ -324,7 +437,8 @@ function BatchScheduleBody({
 
   if (result) {
     const scheduledCount = result.scheduled.length
-    const skippedCount = result.skipped.length
+    const outsideWorkspaceCount = result.skipped.filter(({ reason }) => reason === "clip_workspace_mismatch").length
+    const duplicateCount = result.skipped.length - outsideWorkspaceCount
     return (
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
         <div className="min-h-0 flex-1 space-y-5 overflow-y-auto overscroll-contain px-4 py-5 sm:px-6">
@@ -339,9 +453,14 @@ function BatchScheduleBody({
                       ? t.batchResultScheduledOne
                       : t.batchResultScheduled.replace("{count}", String(scheduledCount))}
                 </p>
-                {skippedCount > 0 && (
+                {duplicateCount > 0 && (
                   <p className="text-xs text-muted-foreground">
-                    {t.batchResultSkipped.replace("{count}", String(skippedCount))}
+                    {t.batchResultSkipped.replace("{count}", String(duplicateCount))}
+                  </p>
+                )}
+                {outsideWorkspaceCount > 0 && (
+                  <p className="text-xs text-muted-foreground">
+                    {t.batchResultWorkspaceSkipped.replace("{count}", String(outsideWorkspaceCount))}
                   </p>
                 )}
               </div>
@@ -423,9 +542,10 @@ function BatchScheduleBody({
     const payload: BatchSchedulePublishRequest = {
       clipIds: orderedSelectedClips.map((clip) => clip.id),
       accountIds: selectedAccountIds,
+      ...(!desktop && targetWorkspaceId ? { workspaceId: targetWorkspaceId } : {}),
       ...(startMode === "custom" && parsedStart ? { startAt: parsedStart.toISOString() } : {}),
       intervalHours,
-      ...(selectedYouTube.length > 0 ? { privacy, madeForKids } : {}),
+      ...(selectedYouTube.length > 0 ? { privacy, madeForKids, youtubeCategoryId: effectiveYoutubeCategoryId } : {}),
       ...(selectedTikTok.length > 0
         ? tiktokMode === "direct"
           ? {
@@ -461,7 +581,10 @@ function BatchScheduleBody({
           {/* 1. Accounts */}
           <fieldset className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <legend className="text-sm font-medium">{t.publishTo}</legend>
+              <div className="flex flex-wrap items-center gap-2">
+                <legend className="text-sm font-medium">{t.publishTo}</legend>
+                <WorkspaceBadge workspaceId={targetWorkspaceId} />
+              </div>
               <span className="font-mono text-xs tabular-nums text-muted-foreground">
                 {selectedAccountIds.length}/{Math.min(MAX_ACCOUNTS, usable.length || MAX_ACCOUNTS)} · {t.batchAccountsLimit}
               </span>
@@ -534,6 +657,50 @@ function BatchScheduleBody({
                     <Switch id="batch-yt-kids" checked={madeForKids} onCheckedChange={setMadeForKids} />
                   </div>
                   <FieldDescription className="text-[11px]">{t.publishMadeForKidsHint}</FieldDescription>
+                </Field>
+                <Field className="relative sm:col-span-2">
+                  <FieldLabel htmlFor="batch-yt-category">{t.youtubeCategoryLabel}</FieldLabel>
+                  <Select
+                    value={youtubeCategoryOverride || DEFAULT_YOUTUBE_CATEGORY_VALUE}
+                    onValueChange={(value) =>
+                      setYoutubeCategoryOverride(
+                        value === DEFAULT_YOUTUBE_CATEGORY_VALUE
+                          ? ""
+                          : isYoutubeCategoryId(value)
+                            ? value
+                            : "",
+                      )
+                    }
+                  >
+                    <SelectTrigger
+                      id="batch-yt-category"
+                      data-testid="batch-youtube-category"
+                      className="min-h-11 w-full bg-background sm:h-9 sm:min-h-9"
+                      aria-describedby="batch-yt-category-hint"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent position="popper">
+                      <SelectItem value={DEFAULT_YOUTUBE_CATEGORY_VALUE}>
+                        {workspaceYoutubeCategoryId
+                          ? t.youtubeCategoryPublishDefault.replace(
+                              "{category}",
+                              t.youtubeCategories[
+                                YOUTUBE_CATEGORIES.find((item) => item.id === workspaceYoutubeCategoryId)?.key ?? "peopleBlogs"
+                              ],
+                            )
+                          : t.youtubeCategoryWorkspaceDefault}
+                      </SelectItem>
+                      {YOUTUBE_CATEGORIES.map((category) => (
+                        <SelectItem key={category.id} value={category.id}>
+                          {t.youtubeCategories[category.key]}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <FieldDescription id="batch-yt-category-hint" className="text-[11px]">
+                    {t.youtubeCategoryHint}
+                  </FieldDescription>
                 </Field>
               </div>
             </section>

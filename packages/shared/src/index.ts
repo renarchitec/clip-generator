@@ -365,6 +365,45 @@ export function isNoHookMotion(pair: HookMotionPair): boolean {
   return pair.entrance === 'none' && pair.exit === 'none';
 }
 
+export const HOOK_INTRO_DURATION_MS = 900;
+export const HOOK_ENTRANCE_MS = 450;
+export const HOOK_EXIT_MS = 260;
+export const HOOK_SETTLE_BUFFER_MS = 50;
+export const FRAME_END_BUFFER_MS = 100;
+
+export function defaultHookCoverTimestampMs({
+  hookBanner, hookText, hookMotion, hookDisplayMode, hookOverlayDuration, durationSec,
+}: {
+  hookBanner?: boolean | null;
+  hookText?: string | null;
+  hookMotion?: HookMotionPair | null;
+  hookDisplayMode?: HookDisplayMode | null;
+  hookOverlayDuration?: HookOverlayDuration | null;
+  durationSec?: number | null;
+}): number | null {
+  if (hookBanner !== true || !hookText?.trim()) return null;
+
+  const clipDurMs = durationSec && durationSec > 0 ? Math.floor(durationSec * 1000) : null;
+  const maxCoverMs = clipDurMs === null ? Infinity : Math.max(0, clipDurMs - FRAME_END_BUFFER_MS);
+  if ((hookMotion?.entrance ?? 'none') === 'none') return 0;
+  if (hookDisplayMode === 'intro_card') {
+    return Math.min(maxCoverMs, 550, HOOK_ENTRANCE_MS + HOOK_SETTLE_BUFFER_MS);
+  }
+
+  const endMs = hookOverlayDuration === 'full_clip'
+    ? clipDurMs ?? 4000
+    : Math.min(
+      Math.max(500, Math.round((typeof hookOverlayDuration === 'number' ? hookOverlayDuration : DEFAULT_HOOK_OVERLAY_DURATION) * 1000)),
+      clipDurMs ?? Infinity,
+    );
+  const hasExit = clipDurMs !== null ? endMs < clipDurMs : hookOverlayDuration !== 'full_clip';
+  const exitLenMs = hasExit ? Math.min(HOOK_EXIT_MS, Math.floor(endMs / 2)) : 0;
+  const exitStartMs = endMs - exitLenMs;
+  const entranceMs = Math.min(HOOK_ENTRANCE_MS, exitStartMs);
+  const plateauCap = hasExit ? Math.max(entranceMs, exitStartMs - HOOK_SETTLE_BUFFER_MS) : endMs;
+  return Math.min(maxCoverMs, entranceMs + HOOK_SETTLE_BUFFER_MS, plateauCap);
+}
+
 export const SOURCE_WATERMARK_STYLES = ['pill_dark', 'pill_light', 'text_shadow'] as const;
 export type SourceWatermarkStyle = (typeof SOURCE_WATERMARK_STYLES)[number];
 export const DEFAULT_SOURCE_WATERMARK_STYLE: SourceWatermarkStyle = 'pill_dark';
@@ -1349,6 +1388,7 @@ export interface SocialProviderResponse {
 
 export interface SocialAccountResponse {
   id: string;
+  workspaceId: string | null;
   platform: SocialPlatform;
   displayName: string;
   avatarUrl: string | null;
@@ -1437,6 +1477,7 @@ export interface TiktokCreatorInfoResponse {
 /** Body POST /api/clips/:id/publish (1..5 target). */
 export interface PublishRequest {
   targets: PublishTarget[];
+  workspaceId?: string | null;
   youtubeCategoryId?: string;
   scheduledAt?: string | null;
   /** Posisi frame cover bersama dalam milidetik (opsional; dipakai IG thumb_offset, TikTok Direct video_cover_timestamp_ms, dan YouTube bila coverId dikirim). */
@@ -1492,6 +1533,7 @@ export interface ClipCoverUploadResponse {
 export interface BatchSchedulePublishRequest {
   clipIds?: string[];
   accountIds: string[];
+  workspaceId?: string | null;
   startAt?: string;
   intervalHours: number;
   privacy?: PublicationPrivacy;
@@ -1898,6 +1940,17 @@ export type WorkspaceIcon = (typeof WORKSPACE_ICONS)[number];
 
 export type WorkspacePreset = WorkspaceTemplateSettings & WorkspaceCaptionContext;
 
+export interface CreateWorkspacePayload extends Omit<WorkspaceEngagementSettings, 'youtubeCategoryId'> {
+  name: string;
+  color?: WorkspaceColor | null;
+  icon?: WorkspaceIcon | null;
+  preset?: WorkspacePreset | (WorkspaceCaptionContext & WorkspaceEngagementSettings) | null;
+  youtubeCategoryId?: string | null;
+  socialAccountIds?: string[];
+}
+
+export type UpdateWorkspacePayload = Partial<CreateWorkspacePayload>;
+
 export interface WorkspaceResponse extends WorkspaceEngagementSettings {
   id: string;
   name: string;
@@ -1905,6 +1958,7 @@ export interface WorkspaceResponse extends WorkspaceEngagementSettings {
   icon: WorkspaceIcon | null;
   preset: WorkspacePreset | null;
   captionContext?: WorkspaceCaptionContext;
+  socialAccountIds?: string[];
   jobsCount: number;
   createdAt: string;
   updatedAt: string;

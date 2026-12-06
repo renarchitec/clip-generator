@@ -309,6 +309,8 @@ model SocialAccount {
   id              String         @id @default(uuid())
   userId          String
   user            User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspaceId     String?
+  workspace       Workspace?     @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
   platform        SocialPlatform
   externalId      String
   displayName     String
@@ -324,6 +326,7 @@ model SocialAccount {
 
   @@unique([userId, platform, externalId])
   @@index([userId])
+  @@index([userId, workspaceId])
   @@map("social_accounts")
 }
 
@@ -424,6 +427,7 @@ model Workspace {
 
   jobs      Job[]
   clips     Clip[]
+  socialAccounts SocialAccount[]
 
   @@index([userId, updatedAt])
   @@map("workspaces")

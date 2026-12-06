@@ -1,4 +1,5 @@
 use super::*;
+use dartclip_core::models::{HookDisplayMode, HookOverlayDuration};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 pub(crate) const JOB_ENGAGEMENT_FIELDS: &[&str] = &[
@@ -55,6 +56,17 @@ pub(crate) fn open(dir: &Path) -> anyhow::Result<Connection> {
     let mut db = Connection::open(db_path)?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
     db.execute_batch(include_str!("schema.sql"))?;
+    let has_social_account_ids: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('workspaces') WHERE name='social_account_ids_json')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_social_account_ids {
+        db.execute(
+            "ALTER TABLE workspaces ADD COLUMN social_account_ids_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        )?;
+    }
     let columns = db
         .prepare("PRAGMA table_info(jobs)")?
         .query_map([], |row| row.get::<_, String>(1))?
@@ -198,6 +210,25 @@ pub(crate) fn clip(row: &Row<'_>) -> rusqlite::Result<Value> {
     with_engagement(row, value, CLIP_ENGAGEMENT_FIELDS)
 }
 
+pub(crate) fn clip_with_hooks(row: &Row<'_>, job: &Value) -> rusqlite::Result<Value> {
+    let mut clip = clip(row)?;
+    let settings = json_field(row, "clip_editor_settings", Value::Null)?;
+    for (key, default) in [
+        ("hookBanner", json!(false)),
+        ("hookMotion", json!({"entrance": "none", "exit": "none"})),
+        ("hookDisplayMode", json!(HookDisplayMode::default())),
+        ("hookOverlayDuration", json!(HookOverlayDuration::default())),
+    ] {
+        clip[key] = settings
+            .get(key)
+            .or_else(|| job.get(key))
+            .filter(|value| !value.is_null())
+            .cloned()
+            .unwrap_or(default);
+    }
+    Ok(clip)
+}
+
 fn with_engagement(row: &Row<'_>, mut value: Value, keys: &[&str]) -> rusqlite::Result<Value> {
     let engagement = json_field(row, "engagement_json", Value::Null)?;
     for &key in keys {
@@ -218,9 +249,15 @@ pub(crate) fn snapshot(db: &Connection, id: &str) -> ApiResult<Value> {
     Ok(value)
 }
 pub(crate) fn attach_clips(db: &Connection, job: &mut Value) -> ApiResult<()> {
-    let mut query = db.prepare("SELECT * FROM clips WHERE job_id=? ORDER BY start_sec, rowid")?;
+    let mut query = db.prepare(
+        "SELECT c.*, e.settings AS clip_editor_settings FROM clips c
+         LEFT JOIN editor_clips e ON e.clip_id=c.id WHERE c.job_id=? ORDER BY c.start_sec, c.rowid",
+    )?;
     let rows = query.query_map([job["id"].as_str()], |row| {
-        Ok((clip(row)?, row.get::<_, String>("file_path")?))
+        Ok((
+            clip_with_hooks(row, job)?,
+            row.get::<_, String>("file_path")?,
+        ))
     })?;
     let pending = matches!(job["status"].as_str(), Some("queued" | "running"));
     let run_seq = job["runSeq"].as_i64().unwrap_or(1);

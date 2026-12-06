@@ -1,5 +1,6 @@
 import { Injectable, OnModuleDestroy } from '@nestjs/common';
 import { RedisConnection, type RedisClient } from 'bullmq';
+import { isUUID } from 'class-validator';
 import { AppConfig } from '../config/app-config.service';
 import { redisConnection } from '../queue/redis';
 import {
@@ -41,6 +42,7 @@ export class OAuthStateStore implements OnModuleDestroy {
       if (
         typeof parsed.userId !== 'string' ||
         typeof parsed.codeVerifier !== 'string' ||
+        (parsed.workspaceId !== undefined && !isUUID(parsed.workspaceId)) ||
         typeof parsed.platform !== 'string' ||
         !SOCIAL_PLATFORM_LIST.includes(
           parsed.platform as (typeof SOCIAL_PLATFORM_LIST)[number],

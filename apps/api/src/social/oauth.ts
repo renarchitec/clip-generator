@@ -28,6 +28,7 @@ export const INSTAGRAM_UNIFIED_SCOPES = [
 
 export interface OAuthStatePayload {
   userId: string;
+  workspaceId?: string;
   platform: SocialPlatform;
   codeVerifier: string;
 }
@@ -44,11 +45,13 @@ export function socialOAuthStateKey(state: string): string {
 export function createOAuthState(
   userId: string,
   platform: SocialPlatform,
+  workspaceId?: string,
 ): PendingOAuthState {
   return {
     state: randomBytes(32).toString('base64url'),
     payload: {
       userId,
+      ...(workspaceId !== undefined && { workspaceId }),
       platform,
       codeVerifier: randomBytes(48).toString('base64url'),
     },

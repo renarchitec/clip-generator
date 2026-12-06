@@ -300,11 +300,12 @@ export async function installDesktopUpdate(): Promise<void> {
   assertNativeResult(await invoke<{ ok: boolean; error?: string | null }>("install_update"))
 }
 
-export async function startSocialConnect(platform: string): Promise<void> {
+export async function startSocialConnect(platform: string, workspaceId?: string | null): Promise<void> {
   const path = `/social/${platform}/connect`
   const remote = publishApiUrl(path)
   if (remote === null) {
-    window.location.assign(apiUrl(path))
+    const query = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : ""
+    window.location.assign(apiUrl(`${path}${query}`))
     return
   }
   if (!remote) throw new Error(publishSetupMessage("url"))

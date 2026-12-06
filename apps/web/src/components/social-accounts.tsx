@@ -7,20 +7,23 @@ import { Alert, AlertDescription } from "@/components/ui/alert"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { api, trackUserEvent } from "@/lib/api"
+import { api, assignSocialAccountWorkspace, trackUserEvent, updateWorkspace, workspacesKey } from "@/lib/api"
 import { DESKTOP_DOWNLOAD_URL, useWorkspaceUser } from "@/lib/demo-context"
 import { useLanguage, useT } from "@/lib/i18n"
 import { cn } from "@/lib/utils"
+import { resolveSocialAccountWorkspaceId, useWorkspaces, workspaceColorDotClass } from "@/lib/workspaces"
 
 export type SocialPlatform = "youtube" | "instagram" | "tiktok"
 export type SocialProvider = { platform: SocialPlatform; configured: boolean; available: boolean }
-export type SocialAccount = { id: string; platform: SocialPlatform; displayName: string; avatarUrl: string | null; connectedAt: string; expiresAt: string | null; needsReconnect: boolean }
+export type SocialAccount = { id: string; workspaceId: string | null; platform: SocialPlatform; displayName: string; avatarUrl: string | null; connectedAt: string; expiresAt: string | null; needsReconnect: boolean }
 
 const ORDER: SocialPlatform[] = ["youtube", "instagram", "tiktok"]
-const connect = (platform: SocialPlatform) => {
-  void startSocialConnect(platform).catch((error: unknown) => {
+const UNASSIGNED_WORKSPACE_VALUE = "__unassigned__"
+const connect = (platform: SocialPlatform, workspaceId?: string | null) => {
+  void startSocialConnect(platform, workspaceId).catch((error: unknown) => {
     toast.error(error instanceof Error ? error.message : "Connect failed")
   })
 }
@@ -39,6 +42,7 @@ const MARKS: Record<SocialPlatform, (props: { className?: string }) => ReactNode
 export function SocialAccounts() {
   const t = useT()
   const { isDemo } = useWorkspaceUser()
+  const { activeWorkspaceUuidOrNull } = useWorkspaces()
   const [watchConnect, setWatchConnect] = useState(false)
   useEffect(() => {
     if (!watchConnect) return
@@ -62,6 +66,7 @@ export function SocialAccounts() {
           {isDemo && <Badge variant="secondary" className="gap-1 font-mono text-[10px]"><Lock className="size-3" aria-hidden="true"/>{t.demoLockedBadge}</Badge>}
         </div>
         <p className="mt-1 text-sm text-muted-foreground">{t.connectedAccountsIntro}</p>
+        {!isDemo && <p className="mt-1 text-xs text-muted-foreground">{t.socialWorkspaceHint}</p>}
       </div>
     </div>
     {isDemo && (
@@ -86,7 +91,7 @@ export function SocialAccounts() {
     </div> : failed ? <Alert variant="destructive"><AlertDescription className="flex flex-wrap items-center justify-between gap-3"><span>{t.socialLoadError}</span><Button variant="outline" onClick={() => { void providers.refetch(); void accounts.refetch() }}>{t.retry}</Button></AlertDescription></Alert> : <ul className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
       {ORDER.map((platform) => {
         const provider = providers.data?.find((item) => item.platform === platform) ?? { platform, configured: false, available: false }
-        return <PlatformBlock key={platform} provider={provider} accounts={accounts.data?.filter((item) => item.platform === platform) ?? []} lockedForDemo={isDemo} onConnect={() => { if (isDesktopBuild()) setWatchConnect(true); connect(provider.platform) }}/>
+        return <PlatformBlock key={platform} provider={provider} accounts={accounts.data?.filter((item) => item.platform === platform) ?? []} lockedForDemo={isDemo} onConnect={() => { if (isDesktopBuild()) setWatchConnect(true); connect(provider.platform, isDesktopBuild() ? null : activeWorkspaceUuidOrNull) }}/>
       })}
     </ul>}
   </section>
@@ -140,8 +145,51 @@ function AccountRow({ account, platformName, configured = true, onConnect }: { a
   const t = useT()
   const locale = useLanguage().language === "id" ? "id-ID" : "en-US"
   const client = useQueryClient()
+  const desktop = isDesktopBuild()
+  const { workspaces, workspacesById, isPending: workspacesPending } = useWorkspaces()
   const [open, setOpen] = useState(false)
   const [imageFailed, setImageFailed] = useState(false)
+  const assignedWorkspaceId = resolveSocialAccountWorkspaceId(account, workspaces, desktop)
+  const workspaceSelectValue = assignedWorkspaceId && workspacesById.has(assignedWorkspaceId)
+    ? assignedWorkspaceId
+    : UNASSIGNED_WORKSPACE_VALUE
+  const assignWorkspace = useMutation({
+    mutationFn: async (nextWorkspaceId: string | null) => {
+      if (!desktop) {
+        await assignSocialAccountWorkspace(account.id, nextWorkspaceId)
+        return nextWorkspaceId
+      }
+      if (nextWorkspaceId) {
+        const target = workspacesById.get(nextWorkspaceId)
+        if (!target) throw new Error("Workspace not found")
+        const nextIds = Array.from(new Set([...(target.socialAccountIds ?? []), account.id]))
+        await updateWorkspace(nextWorkspaceId, { socialAccountIds: nextIds })
+        return nextWorkspaceId
+      }
+      const holders = workspaces.filter((workspace) => workspace.socialAccountIds?.includes(account.id))
+      for (const workspace of holders) {
+        const nextIds = (workspace.socialAccountIds ?? []).filter((id) => id !== account.id)
+        await updateWorkspace(workspace.id, { socialAccountIds: nextIds })
+      }
+      return null
+    },
+    onSuccess: async (nextWorkspaceId) => {
+      if (desktop) {
+        await client.invalidateQueries({ queryKey: workspacesKey })
+      } else {
+        await client.invalidateQueries({ queryKey: ["social", "accounts"] })
+      }
+      const workspaceName = nextWorkspaceId ? workspacesById.get(nextWorkspaceId)?.name : null
+      toast.success(
+        workspaceName
+          ? t.socialWorkspaceSaved.replace("{name}", account.displayName).replace("{workspace}", workspaceName)
+          : t.socialWorkspaceCleared.replace("{name}", account.displayName),
+      )
+    },
+    onError: () => {
+      toast.error(t.socialWorkspaceSaveFailed.replace("{name}", account.displayName))
+    },
+  })
   const disconnect = useMutation({
     mutationFn: () => api<void>(`/social/accounts/${account.id}`, { method: "DELETE" }),
     onSuccess: async () => { setOpen(false); toast.success(t.socialDisconnected.replace("{name}", account.displayName)); await client.invalidateQueries({ queryKey: ["social", "accounts"] }) },
@@ -155,7 +203,7 @@ function AccountRow({ account, platformName, configured = true, onConnect }: { a
     size="sm"
     disabled={!configured}
     className={cn(
-      "min-h-10 max-w-full gap-1.5 whitespace-normal px-3 text-sm sm:min-h-9",
+      "min-h-11 max-w-full gap-1.5 whitespace-normal px-3 text-sm sm:min-h-9",
       account.needsReconnect && "border-amber-500/50 bg-amber-500/10 text-amber-800 hover:bg-amber-500/20 hover:text-amber-900 dark:border-amber-400/40 dark:bg-amber-400/10 dark:text-amber-300 dark:hover:bg-amber-400/20 dark:hover:text-amber-200",
     )}
     onClick={onConnect}
@@ -175,13 +223,47 @@ function AccountRow({ account, platformName, configured = true, onConnect }: { a
           : <p className="text-xs text-muted-foreground">{t.socialConnectedOn.replace("{date}", date)}</p>}
       </div>
     </div>
-    <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2 sm:gap-1.5">
+    <div className="flex w-full flex-wrap items-center justify-end gap-2 sm:ml-auto sm:w-auto sm:gap-1.5">
+      <div className="relative min-w-0 flex-1 sm:w-44 sm:flex-none">
+        <Select
+          value={workspaceSelectValue}
+          disabled={assignWorkspace.isPending || workspacesPending || (workspaces.length === 0 && !assignedWorkspaceId)}
+          onValueChange={(value) => {
+            const next = value === UNASSIGNED_WORKSPACE_VALUE ? null : value
+            if (next === assignedWorkspaceId) return
+            assignWorkspace.mutate(next)
+          }}
+        >
+          <SelectTrigger
+            aria-label={t.socialWorkspaceLabel.replace("{name}", account.displayName)}
+            className="h-11 w-full bg-background text-xs sm:h-9"
+          >
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent position="popper">
+            <SelectItem value={UNASSIGNED_WORKSPACE_VALUE}>
+              <span className="text-muted-foreground">{t.socialWorkspaceUnassigned}</span>
+            </SelectItem>
+            {workspaces.map((workspace) => {
+              const dot = workspaceColorDotClass(workspace.color)
+              return (
+                <SelectItem key={workspace.id} value={workspace.id}>
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", dot ?? "bg-muted-foreground/40")} />
+                    <span className="truncate">{workspace.name}</span>
+                  </span>
+                </SelectItem>
+              )
+            })}
+          </SelectContent>
+        </Select>
+      </div>
       {configured ? <Tooltip>
         <TooltipTrigger asChild>{reconnectButton}</TooltipTrigger>
         <TooltipContent side="top" className="hidden sm:block [@media(hover:none)]:hidden">{t.socialReconnectHint}</TooltipContent>
       </Tooltip> : reconnectButton}
       <AlertDialog open={open} onOpenChange={(next) => { if (!disconnect.isPending) setOpen(next) }}>
-        <Button type="button" variant="ghost" size="sm" className="min-h-10 max-w-full gap-1.5 whitespace-normal px-3 text-sm text-muted-foreground hover:text-destructive sm:min-h-9" onClick={() => setOpen(true)}><Unplug aria-hidden="true"/>{t.socialDisconnect}<span className="sr-only"> {account.displayName}</span></Button>
+        <Button type="button" variant="ghost" size="sm" className="min-h-11 max-w-full gap-1.5 whitespace-normal px-3 text-sm text-muted-foreground hover:text-destructive sm:min-h-9" onClick={() => setOpen(true)}><Unplug aria-hidden="true"/>{t.socialDisconnect}<span className="sr-only"> {account.displayName}</span></Button>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t.socialDisconnectTitle.replace("{name}", account.displayName)}</AlertDialogTitle>
