@@ -1583,7 +1583,7 @@ pub(crate) fn intro_video_filter(
     // One decoded PNG repeated `frames` times: no per-frame decode, scale or zoompan.
     let hold = |input: &str, fmt: &str| {
         format!(
-            "[{input}:v]scale={w}:{h},setsar=1,format={fmt},loop=loop={}:size=1:start=0,setpts=N/({fps_text}*TB)",
+            "[{input}:v]scale={w}:{h},setsar=1,format={fmt},loop=loop={}:size=1:start=0,settb=AVTB,setpts=N/({fps_text}*TB)",
             frames.max(1) - 1
         )
     };
@@ -1685,7 +1685,7 @@ pub(crate) fn live_banner_filter(
     banner_h: u32,
     mut motion: HookMotion,
 ) -> [String; 2] {
-    let exit_len = HOOK_EXIT_SEC.min(end / 2.);
+    let exit_len = HOOK_EXIT_SEC.min(end / 2.).max(0.001);
     let exit_start = end - exit_len;
     let exit = end < duration;
     if !exit {
@@ -1705,7 +1705,8 @@ pub(crate) fn live_banner_filter(
     let m = MotionLayer::new(motion, entrance, exit_start, exit_len, exit);
     // Timed frames only while something changes: through the exit, or just the entrance.
     let window = if exit { end } else { entrance + 1. / 30. };
-    let frames = (window * 30.).ceil().max(1.) as u32;
+    // One extra frame on exit so the frame held at t=end is fully faded out.
+    let frames = (window * 30.).ceil().max(1.) as u32 + u32::from(exit);
     let y = if m.zoom {
         format!("main_h*0.15+({banner_h}-overlay_h)/2")
     } else {
@@ -1713,7 +1714,7 @@ pub(crate) fn live_banner_filter(
     };
     [
         format!(
-            "[{input}:v]format=yuva420p,loop=loop={}:size=1:start=0,setpts=N/(30*TB){}[livehook]",
+            "[{input}:v]format=yuva420p,loop=loop={}:size=1:start=0,settb=1/30,setpts=N{}[livehook]",
             frames - 1,
             m.filters
         ),
@@ -1764,7 +1765,10 @@ pub(crate) async fn intro(
     cmd.args(["-filter_complex", &graph, "-map", "[iv]", "-an"]);
     match &target {
         Some(target) => tools::video_encoder_matching(&mut cmd, encoder, target),
-        None => tools::video_encoder_intermediate(&mut cmd),
+        None => {
+            cmd.args(["-r", &format!("{fps:.3}")]);
+            tools::video_encoder_intermediate(&mut cmd);
+        }
     }
     tools::run(
         cmd.args(["-f", "mp4"]).arg(&part),
@@ -1868,8 +1872,8 @@ mod tests {
         assert!(filter.contains("y='main_h*0.15'"));
         assert!(filter.contains("enable='between(t,0,3.200)'"));
         assert!(filter.contains("fade=t=out:st=2.9400:d=0.2600:alpha=1"));
-        // The fade needs timed frames, but only a bounded run of them (96 = 3.2s at 30fps).
-        assert!(filter.contains("loop=loop=95:size=1:start=0,setpts=N/(30*TB)"));
+        // The fade needs timed frames, but only a bounded run (96 = 3.2s at 30fps, +1 exit frame).
+        assert!(filter.contains("loop=loop=96:size=1:start=0,settb=1/30,setpts=N"));
         for forbidden in [
             "tpad", "loop=-1", "anullsrc", "concat", "zoompan", "geq", "rgba",
         ] {
@@ -1966,7 +1970,7 @@ mod tests {
         );
         let (background, text) = filter.split_once("[ibg];").unwrap();
         // The background holds still: one frame repeated, no zoom, offset or fade.
-        assert_eq!(background, "[0:v]scale=360:640,setsar=1,format=yuv420p,loop=loop=26:size=1:start=0,setpts=N/(30.000*TB)");
+        assert_eq!(background, "[0:v]scale=360:640,setsar=1,format=yuv420p,loop=loop=26:size=1:start=0,settb=AVTB,setpts=N/(30.000*TB)");
         assert!(text.starts_with("[3:v]scale=360:640,setsar=1,format=yuva420p,loop=loop=26:size=1"));
         assert!(!filter.contains("geq") && !filter.contains("zoompan"));
         let enter = "pow(1-clip(t/0.4500,0,1),5)";

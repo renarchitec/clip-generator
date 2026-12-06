@@ -65,7 +65,10 @@ export function useCaptionRegeneration(clipId: string, onRegenerated?: (result: 
       if (onRegenerated) onRegenerated(result)
       else toast.success(t.captionRegenerated)
     },
-    onError: (error) => toast.error((error as { status?: number }).status === 503 ? t.captionUnavailable : t.captionFailed),
+    onError: (error) => {
+      const { status } = error as { status?: number }
+      toast.error(status === 422 ? t.captionNoSource : status === 503 ? t.captionUnavailable : t.captionFailed)
+    },
   })
 }
 

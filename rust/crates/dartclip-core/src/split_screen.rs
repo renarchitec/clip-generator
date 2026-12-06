@@ -155,7 +155,7 @@ pub(crate) fn three_panel_graph(config: &SplitScreenConfig) -> Vec<String> {
         } else {
             (
                 "trim=end_frame=1,setpts=PTS-STARTPTS",
-                ",loop=loop=-1:size=1:start=0,setpts=N/(30*TB)",
+                ",loop=loop=-1:size=1:start=0,settb=1/30,setpts=N",
             )
         };
         filters.push(format!("[{index}:v]{head}{src}"));
@@ -652,7 +652,7 @@ pub async fn render_broll_track(
         if clip.is_image {
             cmd.arg("-i").arg(&clip.path);
             graph.push_str(&format!(
-                ";[fit]format=yuv420p,loop=loop={}:size=1:start=0,setpts=N/(30*TB)[v]",
+                ";[fit]format=yuv420p,loop=loop={}:size=1:start=0,settb=1/30,setpts=N[v]",
                 frames - 1
             ));
             if need_audio {
@@ -707,6 +707,10 @@ pub async fn render_broll_track(
             }
         }
         cmd.args(["-filter_complex", &graph, "-map", "[v]"]);
+        if clip.is_image {
+            // image2 defaults to 25fps; pin 30fps so pieces concat-copy cleanly.
+            cmd.args(["-r", "30"]);
+        }
         tools::video_encoder_intermediate(&mut cmd);
         if need_audio {
             cmd.args([
@@ -889,7 +893,7 @@ mod tests {
         assert!(graph.contains("[1:v]trim=end_frame=1,setpts=PTS-STARTPTS[top_src]"));
         assert!(graph.contains("[2:v]trim=end_frame=1,setpts=PTS-STARTPTS[bottom_src]"));
         assert!(graph
-            .contains("[top_fit]format=yuv420p,loop=loop=-1:size=1:start=0,setpts=N/(30*TB)[top]"));
+            .contains("[top_fit]format=yuv420p,loop=loop=-1:size=1:start=0,settb=1/30,setpts=N[top]"));
         assert!(graph.contains("color=black:s=2x960:r=30,trim=end_frame=1,"));
         assert!(graph.contains("[center][shade]overlay=0:0:eof_action=repeat:format=auto[shaded]"));
     }
@@ -1160,6 +1164,110 @@ mod tests {
                 assert_eq!(has_tone, audible[i], "offset {offset} at {time}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn broll_track_mixes_image_and_video_pieces_at_30fps() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = ToolPaths {
+            ffmpeg: "ffmpeg".into(),
+            ffprobe: "ffprobe".into(),
+            ytdlp: "unused".into(),
+        };
+        if [&tools.ffmpeg, &tools.ffprobe].iter().any(|path| {
+            !std::process::Command::new(path)
+                .arg("-version")
+                .output()
+                .is_ok_and(|output| output.status.success())
+        }) {
+            return;
+        }
+        let cancel = CancellationToken::new();
+        let timeout = Duration::from_secs(30);
+        let image = dir.path().join("still.png");
+        let video = dir.path().join("video.mov");
+        for (args, out) in [
+            (
+                &["-f", "lavfi", "-i", "color=red:s=64x64", "-frames:v", "1"][..],
+                &image,
+            ),
+            (
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=blue:s=64x64:r=30:d=2",
+                    "-c:v",
+                    "libx264",
+                ][..],
+                &video,
+            ),
+        ] {
+            tools::run(tools::ffmpeg(&tools.ffmpeg).args(args).arg(out), timeout, &cancel)
+                .await
+                .unwrap();
+        }
+        let clip = |id: &str, path: &Path, is_image| PreparedBrollClip {
+            id: id.into(),
+            label: id.into(),
+            description: None,
+            path: path.into(),
+            duration_sec: 2.,
+            source_start_sec: 0.,
+            fps: 30.,
+            is_image,
+        };
+        let clips = HashMap::from([
+            ("img".into(), clip("img", &image, true)),
+            ("vid".into(), clip("vid", &video, false)),
+        ]);
+        let segment = |at_start, at_end, id: &str| SplitScreenSegment {
+            at_start,
+            at_end,
+            clip_id: id.into(),
+            source_start_sec: None,
+            source_end_sec: None,
+            reason: None,
+        };
+        let segments = [segment(0., 2., "img"), segment(2., 4., "vid")];
+        let out = dir.path().join("mixed.mp4");
+        render_broll_track(
+            &segments,
+            &clips,
+            64,
+            64,
+            SplitPanelFit::Cover,
+            4.,
+            0.,
+            true,
+            &out,
+            &tools,
+            Some(1),
+            timeout,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let meta = tools::probe_media(&tools.ffprobe, &out).await.unwrap();
+        assert!((meta.duration - 4.).abs() < 1. / 30., "{}", meta.duration);
+        assert!((meta.fps - 30.).abs() < 1e-3, "{}", meta.fps);
+        // Full decode: exactly 120 frames, no errors.
+        let probe = tools::run(
+            tokio::process::Command::new(&tools.ffprobe)
+                .args(["-v", "error", "-count_frames", "-select_streams", "v:0"])
+                .args(["-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"])
+                .arg(&out),
+            timeout,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "120");
+        assert!(
+            probe.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
     }
 
     #[tokio::test]

@@ -540,11 +540,19 @@ pub(crate) async fn concat_video_copy(
 ) -> Result<()> {
     let mut list = String::from("ffconcat version 1.0\n");
     for file in files {
-        let file = file.canonicalize()?;
-        list.push_str(&format!(
-            "file '{}'\n",
-            file.to_string_lossy().replace('\'', r"'\''")
-        ));
+        // Same Windows normalization as `pipeline::escape_filter_option`;
+        // a line break would end the ffconcat directive early.
+        let file = file.canonicalize()?.to_string_lossy().into_owned();
+        let file = if cfg!(windows) {
+            file.replace('\\', "/")
+        } else {
+            file
+        };
+        let file = file.strip_prefix("//?/").unwrap_or(&file);
+        if file.contains(['\r', '\n']) {
+            bail!("concat input path contains a line break: {file:?}");
+        }
+        list.push_str(&format!("file '{}'\n", file.replace('\'', r"'\''")));
     }
     let dir = out
         .parent()

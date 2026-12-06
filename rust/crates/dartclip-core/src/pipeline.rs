@@ -243,7 +243,7 @@ fn micro_prompt_filter(input: usize, base: &str, timing: OverlayTiming) -> [Stri
     let frames = ((timing.end - timing.start) * 30.).ceil().max(0.) as u32 + 1;
     [
         format!(
-            "[{input}:v]format=yuva420p,loop=loop={}:size=1:start=0,setpts=N/(30*TB)+{:.3}/TB,{}[microprompt]",
+            "[{input}:v]format=yuva420p,loop=loop={}:size=1:start=0,settb=AVTB,setpts=N/(30*TB)+{:.3}/TB,{}[microprompt]",
             frames - 1,
             timing.start,
             timing.fade_in()
@@ -4545,7 +4545,7 @@ mod tests {
         assert!(filters[0].contains("fade=t=in:st=8.800:d=0.200:alpha=1"));
         // One badge frame repeated only over the 3.2s window, starting at 8.8s.
         assert!(filters[0].starts_with(
-            "[3:v]format=yuva420p,loop=loop=96:size=1:start=0,setpts=N/(30*TB)+8.800/TB,"
+            "[3:v]format=yuva420p,loop=loop=96:size=1:start=0,settb=AVTB,setpts=N/(30*TB)+8.800/TB,"
         ));
         assert!(filters[1].contains("eof_action=pass"));
         assert!(filters[1].contains("enable='between(t,8.800,12.000)'"));
