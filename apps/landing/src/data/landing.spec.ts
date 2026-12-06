@@ -4,7 +4,12 @@ import { test } from 'node:test'
 import { SITE_CONFIG } from './site-config.ts'
 import * as studioPresets from './studio-presets.ts'
 import { TRANSLATIONS } from './translations.ts'
-import { DEFAULT_FEATURE_FLAGS, parseBooleanFlag, resolveFeatureFlags } from '../lib/feature-flags.ts'
+import {
+  DEFAULT_FEATURE_FLAGS,
+  getDistributionMode,
+  parseBooleanFlag,
+  resolveFeatureFlags,
+} from '../lib/feature-flags.ts'
 
 function* collectStrings(value: unknown, path: string): Generator<[path: string, text: string]> {
   if (typeof value === 'string') {
@@ -160,9 +165,10 @@ function assertPublicHttpsLink(link: string) {
   assert.equal(url.username + url.password, '', link)
 }
 
-test('site config supplies valid HTTPS fallback links', () => {
+test('site config supplies valid HTTPS fallback links and localized repo guide anchors', () => {
   const {
     repoUrl,
+    repoGuides,
     webAppUrl,
     webDemoHeroUrl,
     webDemoNavUrl,
@@ -174,6 +180,10 @@ test('site config supplies valid HTTPS fallback links', () => {
   } = SITE_CONFIG
   for (const link of [
     repoUrl,
+    repoGuides.desktopBuild.id,
+    repoGuides.desktopBuild.en,
+    repoGuides.selfHosted.id,
+    repoGuides.selfHosted.en,
     webAppUrl,
     webDemoHeroUrl,
     webDemoNavUrl,
@@ -185,17 +195,43 @@ test('site config supplies valid HTTPS fallback links', () => {
   ]) {
     assertPublicHttpsLink(link)
   }
+  assert.equal(new URL(repoGuides.desktopBuild.en).hash, '#build-desktop-from-source')
+  assert.equal(new URL(repoGuides.desktopBuild.id).hash, '#build-desktop-dari-kode-sumber')
+  assert.equal(new URL(repoGuides.selfHosted.en).hash, '#self-hosting')
+  assert.equal(new URL(repoGuides.selfHosted.id).hash, '#self-hosting')
+  assert.match(repoGuides.desktopBuild.id, /\/blob\/main\/README\.id\.md#/)
+  assert.match(repoGuides.selfHosted.id, /\/blob\/main\/README\.id\.md#/)
 })
 
-test('feature flags default to demo-only mode and honor runtime over env overrides', () => {
-  assert.deepEqual(DEFAULT_FEATURE_FLAGS, { appDownloads: false, selfHosted: false })
-  assert.deepEqual(resolveFeatureFlags(), { appDownloads: false, selfHosted: false })
-  assert.deepEqual(
-    resolveFeatureFlags({
-      env: { VITE_ENABLE_APP_DOWNLOADS: 'true', VITE_ENABLE_SELF_HOSTED: '1' },
-    }),
-    { appDownloads: true, selfHosted: true },
-  )
+test('feature flags default to open repo access and honor runtime over env overrides across all combinations', () => {
+  assert.deepEqual(DEFAULT_FEATURE_FLAGS, { appDownloads: false, selfHosted: true })
+  assert.deepEqual(resolveFeatureFlags(), { appDownloads: false, selfHosted: true })
+  assert.equal(getDistributionMode(DEFAULT_FEATURE_FLAGS), 'repo-open')
+
+  // Runtime and env false overrides cleanly disable selfHosted back to demo-only mode.
+  const runtimeDisabled = resolveFeatureFlags({
+    runtime: { enableSelfHosted: 'false' },
+    env: { VITE_ENABLE_SELF_HOSTED: 'true' },
+  })
+  assert.deepEqual(runtimeDisabled, { appDownloads: false, selfHosted: false })
+  assert.equal(getDistributionMode(runtimeDisabled), 'demo-only')
+
+  const envDisabled = resolveFeatureFlags({
+    runtime: { enableSelfHosted: '' },
+    env: { VITE_ENABLE_SELF_HOSTED: 'false' },
+  })
+  assert.deepEqual(envDisabled, { appDownloads: false, selfHosted: false })
+  assert.equal(getDistributionMode(envDisabled), 'demo-only')
+
+  // Enabling appDownloads activates prebuilt installer mode with or without selfHosted.
+  const bothEnabled = resolveFeatureFlags({
+    env: { VITE_ENABLE_APP_DOWNLOADS: 'true', VITE_ENABLE_SELF_HOSTED: '1' },
+  })
+  assert.deepEqual(bothEnabled, { appDownloads: true, selfHosted: true })
+  assert.equal(getDistributionMode(bothEnabled), 'installers')
+
+  assert.equal(getDistributionMode({ appDownloads: true, selfHosted: false }), 'installers')
+
   assert.deepEqual(
     resolveFeatureFlags({
       runtime: { enableAppDownloads: 'false', enableSelfHosted: true },
@@ -239,6 +275,16 @@ test('web demo CTA, self-hosted option, system requirements, and FAQ copy are co
     assert.ok(copy.webDemo.primaryCta.trim(), `${locale}: webDemo CTA`)
     assert.ok(copy.webDemo.highlights.length >= 2, `${locale}: webDemo highlights`)
     assert.ok(copy.download.selfHostedCard.cta.trim(), `${locale}: selfHostedCard CTA`)
+    assert.ok(copy.download.localBuildBadge.trim(), `${locale}: localBuildBadge`)
+    assert.ok(copy.download.repoOpenNotice.trim(), `${locale}: repoOpenNotice`)
+    assert.ok(copy.download.repoOpenSubheading.trim(), `${locale}: repoOpenSubheading`)
+    assert.ok(copy.download.macosCard.localDescription.trim(), `${locale}: macosCard localDescription`)
+    assert.ok(copy.download.macosCard.localCta.trim(), `${locale}: macosCard localCta`)
+    assert.ok(copy.download.windowsCard.localDescription.trim(), `${locale}: windowsCard localDescription`)
+    assert.ok(copy.download.windowsCard.localCta.trim(), `${locale}: windowsCard localCta`)
+    assert.ok(copy.hero.repoAccessCta.trim(), `${locale}: hero repoAccessCta`)
+    assert.ok(copy.hero.repoMetaLine.trim(), `${locale}: hero repoMetaLine`)
+    assert.ok(copy.closing.repoSubheading.trim(), `${locale}: closing repoSubheading`)
     for (const os of ['macos', 'windows'] as const) {
       assert.equal(copy.systemRequirements.platforms[os].minimum.length, 5, `${locale}: ${os} minimum specs`)
       assert.equal(copy.systemRequirements.platforms[os].recommended.length, 5, `${locale}: ${os} recommended specs`)

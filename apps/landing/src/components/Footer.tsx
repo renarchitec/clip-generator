@@ -36,7 +36,11 @@ export function Footer({ copy, theme, flags, onOpenDonate }: FooterProps) {
                   </em>
                 </h2>
                 <p className="mt-3.5 text-base leading-relaxed text-[var(--ink-muted)]">
-                  {flags.appDownloads ? closing.subheading : closing.demoSubheading}
+                  {flags.appDownloads
+                    ? closing.subheading
+                    : flags.selfHosted
+                      ? closing.repoSubheading
+                      : closing.demoSubheading}
                 </p>
               </div>
 
@@ -67,6 +71,7 @@ export function Footer({ copy, theme, flags, onOpenDonate }: FooterProps) {
                     href={SITE_CONFIG.repoUrl}
                     target="_blank"
                     rel="noopener noreferrer"
+                    data-umami-event="cta_github_closing"
                     className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-[10px] bg-[var(--surface-2)] px-5 text-sm font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
                   >
                     <GithubIcon size={16} />

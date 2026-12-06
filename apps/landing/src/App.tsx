@@ -26,7 +26,7 @@ import { FaqSection } from "./components/FaqSection.tsx"
 import { Footer } from "./components/Footer.tsx"
 import { HeroMonitor } from "./components/HeroMonitor.tsx"
 import type { HeroMonitorLabels } from "./components/HeroMonitor.tsx"
-import { ExternalLinkIcon, GlobeIcon, PlayIcon } from "./components/Icons.tsx"
+import { ExternalLinkIcon, GithubIcon, GlobeIcon, PlayIcon } from "./components/Icons.tsx"
 import { MarqueeShowcaseSection } from "./components/MarqueeShowcaseSection.tsx"
 import { Navbar } from "./components/Navbar.tsx"
 import type { ThemeMode } from "./components/Navbar.tsx"
@@ -303,8 +303,21 @@ export function App() {
                       </a>
                     </div>
 
-                    <p className="hero-stagger-4 font-mono-spec mt-4 text-xs text-[var(--ink-muted)]">
-                      {copy.hero.demoMetaLine}
+                    {flags.selfHosted && (
+                      <div className="hero-stagger-4 mt-3.5">
+                        <a
+                          href="#download"
+                          data-umami-event="cta_repo_access_hero"
+                          className="inline-flex min-h-[44px] items-center gap-1.5 text-xs font-medium text-[var(--ink-subtle)] underline-offset-4 transition-colors hover:text-[var(--ink)] hover:underline sm:min-h-[32px]"
+                        >
+                          <GithubIcon size={13} className="text-[var(--accent)]" />
+                          <span>{copy.hero.repoAccessCta}</span>
+                        </a>
+                      </div>
+                    )}
+
+                    <p className="hero-stagger-4 font-mono-spec mt-3 text-xs text-[var(--ink-muted)]">
+                      {flags.selfHosted ? copy.hero.repoMetaLine : copy.hero.demoMetaLine}
                     </p>
                   </>
                 )}
@@ -380,6 +393,7 @@ export function App() {
 
         {/* FOCUSED FREE DOWNLOAD + SELF-HOSTED + CALM OPTIONAL DONATE STRIP */}
         <DownloadDonateSection
+          locale={locale}
           download={copy.download}
           donate={copy.donate}
           flags={flags}

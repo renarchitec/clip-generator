@@ -10,7 +10,14 @@ export interface LandingFeatureFlags {
 
 export const DEFAULT_FEATURE_FLAGS: Readonly<LandingFeatureFlags> = {
   appDownloads: false,
-  selfHosted: false,
+  selfHosted: true,
+}
+
+export type DistributionMode = "installers" | "repo-open" | "demo-only"
+
+export function getDistributionMode(flags: LandingFeatureFlags): DistributionMode {
+  if (flags.appDownloads) return "installers"
+  return flags.selfHosted ? "repo-open" : "demo-only"
 }
 
 export function parseBooleanFlag(value: unknown): boolean | undefined {

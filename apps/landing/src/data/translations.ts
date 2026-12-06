@@ -11,7 +11,13 @@ type DemoChapter = {
   summary: string
 }
 
-type DownloadCard = { title: string; description: string; cta: string }
+type DownloadCard = {
+  title: string
+  description: string
+  cta: string
+  localDescription: string
+  localCta: string
+}
 type SelfHostedCard = { title: string; badge: string; arch: string; description: string; cta: string }
 type SystemSpecRow = { label: string; value: string }
 type SystemRequirementsPlatform = {
@@ -30,7 +36,8 @@ export type LandingCopy = {
   }
   hero: {
     headlineBefore: string; headlineAccent: string; headlineAfter: string
-    subheadline: string; primaryCta: string; secondaryCta: string; watchDemoCta: string; metaLine: string; demoMetaLine: string
+    subheadline: string; primaryCta: string; secondaryCta: string; watchDemoCta: string; repoAccessCta: string
+    metaLine: string; demoMetaLine: string; repoMetaLine: string
     monitorLabels: Record<'scene' | 'source' | 'output' | 'realRenderBadge' | 'play' | 'pause' | 'mute' | 'unmute' | 'mode' | 'sourceMode' | 'outputMode' | 'platformView' | 'platformSwitcherAria', string>
   }
   studio: {
@@ -86,8 +93,9 @@ export type LandingCopy = {
     rows: Comparison[]
   }
   download: {
-    kicker: string; heading: string; subheading: string; freeNote: string; demoNotice: string
-    comingSoonBadge: string; comingSoonCta: string
+    kicker: string; heading: string; subheading: string; repoOpenSubheading: string
+    freeNote: string; demoNotice: string; repoOpenNotice: string
+    comingSoonBadge: string; comingSoonCta: string; localBuildBadge: string
     macosCard: DownloadCard; windowsCard: DownloadCard; selfHostedCard: SelfHostedCard
     requirementsJumpLabel: string
     dialog: Record<'title' | 'subtitleNotReady' | 'subtitleReady' | 'repoCta' | 'copyCommandLabel' | 'copiedLabel' | 'closeLabel', string>
@@ -109,7 +117,7 @@ export type LandingCopy = {
     dialog: Record<'title' | 'subtitleNotReady' | 'subtitleReady' | 'channelNotReadyBadge' | 'openChannelCta' | 'qrAlt' | 'qrHint' | 'repoCta' | 'closeLabel', string>
   }
   faq: { kicker: string; heading: string; items: { question: string; answer: string }[] }
-  closing: { headingBefore: string; headingAccent: string; subheading: string; demoSubheading: string; downloadCta: string; webDemoCta: string; repoCta: string }
+  closing: { headingBefore: string; headingAccent: string; subheading: string; demoSubheading: string; repoSubheading: string; downloadCta: string; webDemoCta: string; repoCta: string }
   footer: { tagline: string; productLinksHeading: string; projectLinksHeading: string; webDemoLabel: string; privacyLabel: string; termsLabel: string; donateLabel: string; copyright: string }
 }
 
@@ -127,8 +135,11 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
     hero: {
       headlineBefore: 'Dari video panjang', headlineAccent: 'jadi klip pendek', headlineAfter: 'di komputermu.',
       subheadline: 'Tempel URL YouTube, TikTok, atau Instagram. Pilih momennya, atur framing dan caption, lalu render di komputer sendiri tanpa langganan bulanan.',
-      primaryCta: 'Unduh Gratis', secondaryCta: 'Coba Demo Web', watchDemoCta: 'Tonton video demo', metaLine: 'Gratis diunduh · Mac Apple Silicon · Windows 64-bit',
+      primaryCta: 'Unduh Gratis', secondaryCta: 'Coba Demo Web', watchDemoCta: 'Tonton video demo',
+      repoAccessCta: 'Jalankan desktop lokal atau self-hosted dari GitHub',
+      metaLine: 'Gratis diunduh · Mac Apple Silicon · Windows 64-bit',
       demoMetaLine: 'Demo web aktif sekarang · Aplikasi desktop & self-hosted segera hadir',
+      repoMetaLine: 'Demo web aktif · Repo GitHub terbuka untuk self-hosted & desktop lokal',
       monitorLabels: {
         scene: 'Klip contoh', source: 'Sumber', output: 'Hasil', realRenderBadge: 'Hasil render DartClip',
         play: 'Putar klip', pause: 'Jeda klip', mute: 'Matikan suara', unmute: 'Nyalakan suara',
@@ -217,7 +228,7 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
       highlights: [
         'Bisa langsung dicoba di browser tanpa instalasi lokal.',
         'Jumlah klip demo dibatasi. Akun demo tidak bisa menghubungkan akun media sosial.',
-        'Untuk akses penuh tanpa batas paket, unduh aplikasi desktop atau deploy self-hosted di server sendiri.',
+        'Untuk akses penuh tanpa batas paket, jalankan aplikasi desktop lokal atau deploy self-hosted di server sendiri.',
       ],
       panelTitle: 'Akses Demo Web',
       metaRows: [
@@ -245,12 +256,27 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
     download: {
       kicker: 'Desktop & Self-hosted', heading: 'Unduh DartClip atau jalankan sendiri',
       subheading: 'Pilih installer desktop untuk render lokal, atau jalankan versi web secara self-hosted di server milikmu sendiri.',
+      repoOpenSubheading: 'Clone repositori GitHub untuk menjalankan aplikasi desktop di komputermu atau deploy versi web secara self-hosted di server sendiri.',
       freeNote: 'Gratis diunduh dan dipakai saat ini. Tanpa paywall atau kredit bulanan yang hangus.',
       demoNotice: 'Akses saat ini dibuka lewat Demo Platform Web terlebih dahulu. Aplikasi desktop dan opsi self-hosted sedang disiapkan untuk rilis berikutnya.',
+      repoOpenNotice: 'Repositori GitHub sudah terbuka dengan lisensi MIT. Clone untuk menjalankan aplikasi desktop secara lokal atau pasang self-hosted sekarang. Installer siap pakai menyusul.',
       comingSoonBadge: 'Segera hadir',
       comingSoonCta: 'Segera hadir',
-      macosCard: { title: 'macOS', description: 'Installer desktop untuk Mac dengan chip Apple Silicon.', cta: 'Unduh untuk macOS' },
-      windowsCard: { title: 'Windows', description: 'Installer desktop untuk Windows 10 atau 11, 64-bit.', cta: 'Unduh untuk Windows' },
+      localBuildBadge: 'Dari repo',
+      macosCard: {
+        title: 'macOS',
+        description: 'Installer desktop untuk Mac dengan chip Apple Silicon.',
+        cta: 'Unduh untuk macOS',
+        localDescription: 'Clone repositori GitHub untuk build dan jalankan aplikasi desktop lokal di Mac. Installer siap pakai menyusul.',
+        localCta: 'Panduan lokal macOS',
+      },
+      windowsCard: {
+        title: 'Windows',
+        description: 'Installer desktop untuk Windows 10 atau 11, 64-bit.',
+        cta: 'Unduh untuk Windows',
+        localDescription: 'Clone repositori GitHub untuk build dan jalankan aplikasi desktop lokal di Windows 64-bit. Installer siap pakai menyusul.',
+        localCta: 'Panduan lokal Windows',
+      },
       selfHostedCard: {
         title: 'Self-hosted',
         badge: 'Server sendiri',
@@ -330,8 +356,8 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
         { question: 'Gimana kalau stream panjang tidak punya subtitle YouTube?', answer: 'Pilih mode Live Chat + Transkripsi. Kalau replay chat tersedia, DartClip mencari lonjakan aktivitas untuk menentukan bagian yang perlu ditranskrip otomatis. Kalau tidak ada replay chat atau petunjuk momen lain, DartClip tidak menjamin bisa memindai seluruh stream panjang.' },
         { question: 'Apa bedanya aplikasi desktop dan opsi self-hosted?', answer: 'Aplikasi desktop memotong, mengatur framing, caption, dan render di komputermu. Untuk mempublikasikan, isi alamat aplikasi web di Pengaturan desktop lalu masuk. Kredensial developer YouTube, Instagram, dan TikTok disimpan di Pengaturan aplikasi web itu. Versi web self-hosted di server sendiri tetap dipakai bila kamu butuh sinkronisasi jumlah tayangan.' },
         { question: 'Apakah ada versi web yang bisa dicoba langsung tanpa instalasi?', answer: 'Ya, tersedia Demo Platform Web yang bisa dibuka langsung di browser untuk mencoba alur kerja sebelum mengunduh desktop atau memasang self-hosted. Akun demo tidak bisa menghubungkan akun media sosial. Demi kestabilan server publik, mode demo menerapkan batas fitur dan batas jumlah klip yang bisa digenerate.' },
-        { question: 'Apa saja batasan di Demo Platform Web?', answer: 'Di mode demo web, jumlah klip yang bisa digenerate dibatasi dan sebagian fitur dibatasi demi menjaga kestabilan server publik. Selain itu, akun demo tidak bisa menghubungkan akun media sosial (YouTube, Instagram, atau TikTok) untuk publikasi langsung. Untuk akses penuh tanpa batas demo, kamu bisa menggunakan aplikasi desktop atau versi self-hosted saat tautannya dibuka.' },
-        { question: 'Kapan tautan unduhan desktop dan URL repositori self-hosted dibuka?', answer: 'Saat ini akses dibuka melalui Demo Platform Web terlebih dahulu. Jika setelah mencoba demo web ada banyak permintaan dari pengguna yang ingin memakai DartClip di komputer atau server sendiri, kami akan membuka URL repositori secara publik agar kamu bisa mengunduh installer desktop maupun melakukan clone untuk menjalankan versi desktop dan self-hosted.' },
+        { question: 'Apa saja batasan di Demo Platform Web?', answer: 'Di mode demo web, jumlah klip yang bisa digenerate dibatasi dan sebagian fitur dibatasi demi menjaga kestabilan server publik. Selain itu, akun demo tidak bisa menghubungkan akun media sosial (YouTube, Instagram, atau TikTok) untuk publikasi langsung. Untuk akses penuh tanpa batas demo, kamu bisa clone repositori GitHub untuk menjalankan aplikasi desktop di komputermu atau pasang versi self-hosted di server sendiri.' },
+        { question: 'Bagaimana cara mengakses repositori self-hosted dan menjalankan aplikasi desktop secara lokal?', answer: 'Repositori GitHub DartClip sudah terbuka untuk publik dengan lisensi MIT. Kamu bisa clone repositorinya untuk memasang versi self-hosted di server sendiri atau mem-build dan menjalankan aplikasi desktop langsung di macOS dan Windows. Installer desktop siap pakai akan menyusul di rilis berikutnya.' },
         { question: 'Komputer mana yang didukung aplikasi desktop?', answer: 'Target installer desktop adalah macOS di Apple Silicon (arm64, minimal macOS 13) dan Windows 10 atau 11 64-bit (x64), minimal RAM 8 GB (disarankan 16 GB). Mac Intel dan Windows 32-bit tidak termasuk target installer ini. Cek detail lengkapnya di bagian Kebutuhan sistem.' },
         { question: 'Proyek desktop disimpan di mana?', answer: 'DartClip menyimpan proyek desktop dan riwayatnya di komputermu, di ~/DartClip (folder DartClip di direktori home kamu). Render berjalan lokal, tapi pengambilan video dan layanan model atau transkrip yang kamu pilih tetap bisa memerlukan koneksi jaringan.' },
       ],
@@ -340,6 +366,7 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
       headingBefore: 'Sudah nemu momennya?', headingAccent: 'Bikin klipnya.',
       subheading: 'Coba satu bagian dari stream atau podcast berikutnya. Pilih rentangnya dan render di komputermu.',
       demoSubheading: 'Coba langsung ruang kerja DartClip di browser. Tempel URL, pilih momennya, dan lihat hasil klipmu.',
+      repoSubheading: 'Coba ruang kerja DartClip di browser, atau buka repositori GitHub untuk menjalankan desktop lokal dan self-hosted.',
       downloadCta: 'Unduh DartClip', webDemoCta: 'Coba Demo Web', repoCta: 'Lihat di GitHub',
     },
     footer: {
@@ -360,8 +387,11 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
     hero: {
       headlineBefore: 'Turn long videos into', headlineAccent: 'short clips', headlineAfter: 'on your own computer.',
       subheadline: 'Paste a YouTube, TikTok, or Instagram URL. Pick the moment, set the framing and captions, then render locally with no monthly subscription.',
-      primaryCta: 'Download Free', secondaryCta: 'Try Web Demo', watchDemoCta: 'Watch demo video', metaLine: 'Free to download · Apple Silicon Mac · 64-bit Windows',
+      primaryCta: 'Download Free', secondaryCta: 'Try Web Demo', watchDemoCta: 'Watch demo video',
+      repoAccessCta: 'Run desktop locally or self-host from GitHub',
+      metaLine: 'Free to download · Apple Silicon Mac · 64-bit Windows',
       demoMetaLine: 'Web demo live now · Desktop app & self-hosted coming soon',
+      repoMetaLine: 'Web demo live · Public GitHub repo open for self-hosting & local desktop',
       monitorLabels: {
         scene: 'Sample clip', source: 'Source', output: 'Output', realRenderBadge: 'Rendered with DartClip',
         play: 'Play clip', pause: 'Pause clip', mute: 'Mute', unmute: 'Unmute',
@@ -450,7 +480,7 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
       highlights: [
         'Runs directly in your browser with no local install required.',
         'Demo clip count is limited. Demo accounts cannot connect social media accounts.',
-        'For full unrestricted workflows, download the desktop app or self-host on your own server.',
+        'For full unrestricted workflows, run the desktop app locally or self-host on your own server.',
       ],
       panelTitle: 'Web Demo Access',
       metaRows: [
@@ -478,12 +508,27 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
     download: {
       kicker: 'Desktop & Self-hosted', heading: 'Download DartClip or host it yourself',
       subheading: 'Pick a desktop installer for local rendering, or run the full web workspace self-hosted on your own server.',
+      repoOpenSubheading: 'Clone the GitHub repository to run the desktop app on your own computer or deploy the full web workspace on your own server.',
       freeNote: 'Free to download and use right now. No paywall or expiring monthly credits.',
       demoNotice: 'Access is currently open through the Web Platform Demo first. Desktop installers and self-hosting are being prepared for an upcoming release.',
+      repoOpenNotice: 'The GitHub repository is open under the MIT license. Clone it to run the desktop app locally or deploy self-hosted now. Prebuilt installers will follow.',
       comingSoonBadge: 'Coming soon',
       comingSoonCta: 'Coming soon',
-      macosCard: { title: 'macOS', description: 'Desktop installer for Apple Silicon Macs.', cta: 'Download for macOS' },
-      windowsCard: { title: 'Windows', description: 'Desktop installer for 64-bit Windows 10 or 11.', cta: 'Download for Windows' },
+      localBuildBadge: 'From repo',
+      macosCard: {
+        title: 'macOS',
+        description: 'Desktop installer for Apple Silicon Macs.',
+        cta: 'Download for macOS',
+        localDescription: 'Clone the GitHub repo to build and run the desktop app locally on Mac. Prebuilt installers will follow.',
+        localCta: 'Local macOS guide',
+      },
+      windowsCard: {
+        title: 'Windows',
+        description: 'Desktop installer for 64-bit Windows 10 or 11.',
+        cta: 'Download for Windows',
+        localDescription: 'Clone the GitHub repo to build and run the desktop app locally on 64-bit Windows. Prebuilt installers will follow.',
+        localCta: 'Local Windows guide',
+      },
       selfHostedCard: {
         title: 'Self-hosted',
         badge: 'Your server',
@@ -563,8 +608,8 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
         { question: 'What if a long stream has no YouTube subtitles?', answer: 'Choose Live Chat + Transcription mode. When a chat replay is available, DartClip looks for spikes in activity to decide which parts to transcribe automatically. Without a chat replay or other signals, DartClip may not be able to scan the full stream.' },
         { question: 'How do the desktop app and self-hosted option differ?', answer: 'The desktop app cuts, frames, captions, and renders on your computer. To publish, enter your web app address in Desktop settings and sign in. Developer credentials for YouTube, Instagram, and TikTok are saved in that web app\'s Settings. Self-host the web app on your own server when you need view-count sync.' },
         { question: 'Can I try the web workspace before installing?', answer: 'Yes, the Web Platform Demo lets you test the workspace directly in your browser before downloading desktop or deploying self-hosted. Demo accounts cannot connect social accounts. To keep the public demo server stable, demo mode applies feature limits and caps how many clips can be generated.' },
-        { question: 'What are the limits on the Web Platform Demo?', answer: 'In web demo mode, the number of clips you can generate is capped and select features are restricted to keep the public server stable. Demo accounts also cannot connect social media accounts (YouTube, Instagram, or TikTok) for direct publishing. For full access without demo limits, use the desktop app or self-hosted version once links are published.' },
-        { question: 'When will desktop download links and the self-hosted repository URL be opened?', answer: 'Access is currently open through the Web Platform Demo first. If there is strong demand from users who want to run DartClip on their own computer or server after trying the web demo, we will open the repository URL publicly so you can download the desktop installers or clone the repo to run the desktop and self-hosted versions.' },
+        { question: 'What are the limits on the Web Platform Demo?', answer: 'In web demo mode, the number of clips you can generate is capped and select features are restricted to keep the public server stable. Demo accounts also cannot connect social media accounts (YouTube, Instagram, or TikTok) for direct publishing. For full access without demo limits, clone the GitHub repository to run the desktop app on your computer or deploy the self-hosted version on your own server.' },
+        { question: 'How do I access the self-hosted repository and run the desktop app locally?', answer: 'The DartClip GitHub repository is open to the public under the MIT license. You can clone it to deploy the self-hosted web app on your own server or build and run the desktop app locally on macOS and Windows. Prebuilt desktop installers will follow in an upcoming release.' },
         { question: 'Which computers are supported for the desktop app?', answer: 'Desktop installers target Apple Silicon Macs (arm64, macOS 13 or later) and 64-bit Windows 10 or 11 (x64) with at least 8 GB RAM (16 GB recommended). Intel Macs and 32-bit Windows are not supported. See the System requirements section for full specs.' },
         { question: 'Where are desktop projects stored?', answer: 'DartClip stores desktop projects and their history on your computer in ~/DartClip (the DartClip folder in your home directory). Rendering runs locally, but fetching video and using your chosen model or transcript service can still require a network connection.' },
       ],
@@ -573,6 +618,7 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
       headingBefore: 'Found the moment?', headingAccent: 'Make it a clip.',
       subheading: 'Try a cut from your next stream or podcast. Pick the time range and render it on your computer.',
       demoSubheading: 'Try the DartClip workspace right in your browser. Paste a URL, pick the moment, and preview your clips.',
+      repoSubheading: 'Try the DartClip workspace in your browser, or open the GitHub repository to run desktop locally and self-host.',
       downloadCta: 'Download DartClip', webDemoCta: 'Try Web Demo', repoCta: 'View on GitHub',
     },
     footer: {

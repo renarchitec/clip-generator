@@ -1,6 +1,7 @@
 import { SITE_CONFIG } from "../data/site-config.ts"
 import type { DownloadPlatform } from "../data/site-config.ts"
-import type { LandingCopy } from "../data/translations.ts"
+import type { LandingCopy, Locale } from "../data/translations.ts"
+import { getDistributionMode } from "../lib/feature-flags.ts"
 import type { LandingFeatureFlags } from "../lib/feature-flags.ts"
 import {
   AppleIcon,
@@ -13,6 +14,7 @@ import {
 import { Reveal } from "./Reveal.tsx"
 
 export interface DownloadDonateSectionProps {
+  locale: Locale
   download: LandingCopy["download"]
   donate: LandingCopy["donate"]
   flags: LandingFeatureFlags
@@ -21,13 +23,25 @@ export interface DownloadDonateSectionProps {
 }
 
 export function DownloadDonateSection({
+  locale,
   download,
   donate,
   flags,
   onDownload,
   onOpenDonate,
 }: DownloadDonateSectionProps) {
-  const isDemoOnly = !flags.appDownloads && !flags.selfHosted
+  const mode = getDistributionMode(flags)
+  const isRepoOpen = mode === "repo-open"
+  const desktopBuildUrl = SITE_CONFIG.repoGuides.desktopBuild[locale]
+  const selfHostedGuideUrl = SITE_CONFIG.repoGuides.selfHosted[locale]
+  const noticeText =
+    mode === "installers"
+      ? download.freeNote
+      : isRepoOpen
+        ? download.repoOpenNotice
+        : download.demoNotice
+  const repoCtaClass =
+    "mt-6 inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface-2)]/85 px-4 text-sm font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--accent-solid)] hover:text-[var(--accent-ink)] active:opacity-90"
 
   return (
     <section
@@ -36,7 +50,6 @@ export function DownloadDonateSection({
       className="scroll-mt-16 py-20 sm:py-24"
     >
       <div className="mx-auto max-w-[1200px] px-4 sm:px-6 lg:px-8">
-        {/* Section Header + Honest Free Note */}
         <Reveal>
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-end lg:gap-10">
             <div className="lg:col-span-7">
@@ -50,20 +63,19 @@ export function DownloadDonateSection({
                 {download.heading}
               </h2>
               <p className="mt-3 max-w-xl text-base leading-relaxed text-[var(--ink-muted)]">
-                {download.subheading}
+                {isRepoOpen ? download.repoOpenSubheading : download.subheading}
               </p>
             </div>
 
             <div className="lg:col-span-5">
               <div className="flex items-start gap-2.5 rounded-[12px] bg-[var(--accent-soft)] px-4 py-3.5 text-sm leading-relaxed text-[var(--ink-subtle)]">
                 <CheckIcon size={16} className="mt-0.5 shrink-0 text-[var(--accent)]" />
-                <span>{isDemoOnly ? download.demoNotice : download.freeNote}</span>
+                <span>{noticeText}</span>
               </div>
             </div>
           </div>
         </Reveal>
 
-        {/* 3-Card Distribution Grid: macOS + Windows + Self-hosted */}
         <div className="mt-8 grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3 lg:items-stretch">
           {/* macOS Card */}
           <Reveal delayMs={40} className="h-full">
@@ -73,8 +85,18 @@ export function DownloadDonateSection({
                   <span className="inline-flex h-10 w-10 items-center justify-center rounded-[10px] bg-[var(--surface-2)] text-[var(--ink)]">
                     <AppleIcon size={20} />
                   </span>
-                  <span className="font-mono-spec rounded-[6px] bg-[var(--surface-2)] px-2 py-0.5 text-[11px] text-[var(--ink-muted)]">
-                    {flags.appDownloads ? SITE_CONFIG.version : download.comingSoonBadge}
+                  <span
+                    className={`font-mono-spec rounded-[6px] px-2 py-0.5 text-[11px] ${
+                      isRepoOpen
+                        ? "bg-[var(--accent-soft)] font-medium text-[var(--ink-subtle)]"
+                        : "bg-[var(--surface-2)] text-[var(--ink-muted)]"
+                    }`}
+                  >
+                    {flags.appDownloads
+                      ? SITE_CONFIG.version
+                      : isRepoOpen
+                        ? download.localBuildBadge
+                        : download.comingSoonBadge}
                   </span>
                 </div>
 
@@ -85,7 +107,9 @@ export function DownloadDonateSection({
                   {SITE_CONFIG.downloads.macos.arch}
                 </p>
                 <p className="mt-2.5 text-sm leading-relaxed text-[var(--ink-muted)]">
-                  {download.macosCard.description}
+                  {isRepoOpen
+                    ? download.macosCard.localDescription
+                    : download.macosCard.description}
                 </p>
               </div>
 
@@ -99,6 +123,18 @@ export function DownloadDonateSection({
                   <AppleIcon size={16} />
                   <span>{download.macosCard.cta}</span>
                 </button>
+              ) : isRepoOpen ? (
+                <a
+                  href={desktopBuildUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-umami-event="cta_local_desktop_macos"
+                  className={repoCtaClass}
+                >
+                  <AppleIcon size={16} />
+                  <span>{download.macosCard.localCta}</span>
+                  <ExternalLinkIcon size={14} />
+                </a>
               ) : (
                 <button
                   type="button"
@@ -121,8 +157,18 @@ export function DownloadDonateSection({
                   <span className="inline-flex h-10 w-10 items-center justify-center rounded-[10px] bg-[var(--surface-2)] text-[var(--ink)]">
                     <WindowsIcon size={18} />
                   </span>
-                  <span className="font-mono-spec rounded-[6px] bg-[var(--surface-2)] px-2 py-0.5 text-[11px] text-[var(--ink-muted)]">
-                    {flags.appDownloads ? SITE_CONFIG.version : download.comingSoonBadge}
+                  <span
+                    className={`font-mono-spec rounded-[6px] px-2 py-0.5 text-[11px] ${
+                      isRepoOpen
+                        ? "bg-[var(--accent-soft)] font-medium text-[var(--ink-subtle)]"
+                        : "bg-[var(--surface-2)] text-[var(--ink-muted)]"
+                    }`}
+                  >
+                    {flags.appDownloads
+                      ? SITE_CONFIG.version
+                      : isRepoOpen
+                        ? download.localBuildBadge
+                        : download.comingSoonBadge}
                   </span>
                 </div>
 
@@ -133,7 +179,9 @@ export function DownloadDonateSection({
                   {SITE_CONFIG.downloads.windows.arch}
                 </p>
                 <p className="mt-2.5 text-sm leading-relaxed text-[var(--ink-muted)]">
-                  {download.windowsCard.description}
+                  {isRepoOpen
+                    ? download.windowsCard.localDescription
+                    : download.windowsCard.description}
                 </p>
               </div>
 
@@ -147,6 +195,18 @@ export function DownloadDonateSection({
                   <WindowsIcon size={15} />
                   <span>{download.windowsCard.cta}</span>
                 </button>
+              ) : isRepoOpen ? (
+                <a
+                  href={desktopBuildUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-umami-event="cta_local_desktop_windows"
+                  className={repoCtaClass}
+                >
+                  <WindowsIcon size={15} />
+                  <span>{download.windowsCard.localCta}</span>
+                  <ExternalLinkIcon size={14} />
+                </a>
               ) : (
                 <button
                   type="button"
@@ -193,11 +253,11 @@ export function DownloadDonateSection({
 
               {flags.selfHosted ? (
                 <a
-                  href={SITE_CONFIG.repoUrl}
+                  href={selfHostedGuideUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                   data-umami-event="cta_self_host_github"
-                  className="mt-6 inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface-2)]/70 px-4 text-sm font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--surface-2)]"
+                  className={repoCtaClass}
                 >
                   <span>{download.selfHostedCard.cta}</span>
                   <ExternalLinkIcon size={14} />
