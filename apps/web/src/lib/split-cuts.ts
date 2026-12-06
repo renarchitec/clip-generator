@@ -1,4 +1,5 @@
 import type { SecondarySourcePreview } from "./clip-editor.ts"
+import { isValidClipSource } from "./review-image.ts"
 import {
   clampSplitSyncOffset,
   type MediaCutSegment,
@@ -9,8 +10,35 @@ import {
 export const MIN_SEGMENT_SEC = 0.2
 export const MAX_SEGMENTS = 30
 const MIN_SOURCE_SPAN_SEC = 0.05
+const DEFAULT_IMAGE_SEGMENT_SEC = 5
 const EPS = 1e-6
 const FRAME_SEC = 1 / 30
+
+function effectiveClipDuration(clip: SplitScreenClipSource): number | null {
+  const startSec =
+    typeof clip.startSec === "number" && Number.isFinite(clip.startSec) && clip.startSec > 0
+      ? clip.startSec
+      : 0
+  if (
+    typeof clip.endSec === "number" &&
+    Number.isFinite(clip.endSec) &&
+    clip.endSec > startSec
+  ) {
+    return clip.endSec - startSec
+  }
+  if (
+    typeof clip.durationSec === "number" &&
+    Number.isFinite(clip.durationSec) &&
+    clip.durationSec > 0
+  ) {
+    const remaining = clip.durationSec - startSec
+    return remaining > 0 ? remaining : clip.durationSec
+  }
+  if (clip.mediaType === "image") {
+    return DEFAULT_IMAGE_SEGMENT_SEC
+  }
+  return null
+}
 
 export function hasSecondarySourceEnd(start: number, end?: number): end is number {
   return end !== undefined && Number.isFinite(end) && end > start + MIN_SOURCE_SPAN_SEC
@@ -225,9 +253,67 @@ export function resolveSecondarySegments(
     if (clean.length > 0) return clean
   }
 
-  const first = clips.find((c) => c.mediaType !== "image") ?? clips[0]
-  if (!first) return []
-  return [{ atStart: 0, atEnd: dur, clipId: first.id, sourceStartSec: 0 }]
+  const validClips = clips.filter((c) => isValidClipSource(c))
+  const fallbackClips = validClips.length > 0 ? validClips : clips
+  if (fallbackClips.length === 0) return []
+  if (fallbackClips.length === 1) {
+    return [{ atStart: 0, atEnd: dur, clipId: fallbackClips[0].id, sourceStartSec: 0 }]
+  }
+
+  // Mirror Rust build_sequential_timeline: play each clip for its duration and cycle;
+  // fall back to equal slots only when total B-roll exceeds clipDuration or any duration is unknown.
+  const durations = fallbackClips.map(effectiveClipDuration)
+  const allDurationsKnown = durations.every((d): d is number => d !== null && d > 0)
+  const totalKnownDur = allDurationsKnown
+    ? durations.reduce((sum, d) => sum + d, 0)
+    : Infinity
+
+  if (allDurationsKnown && totalKnownDur <= dur + EPS) {
+    const cycled: SplitScreenSegment[] = []
+    let cursor = 0
+    let idx = 0
+    while (cursor < dur - EPS && cycled.length < MAX_SEGMENTS) {
+      const clipIdx = idx % fallbackClips.length
+      const span = Math.max(FRAME_SEC, durations[clipIdx])
+      const nextEnd =
+        cycled.length === MAX_SEGMENTS - 1 ? dur : round3(Math.min(dur, cursor + span))
+      if (nextEnd - cursor < MIN_SEGMENT_SEC - EPS) {
+        if (cycled.length > 0) {
+          cycled[cycled.length - 1] = { ...cycled[cycled.length - 1], atEnd: dur }
+        }
+        break
+      }
+      cycled.push({
+        atStart: cursor,
+        atEnd: nextEnd,
+        clipId: fallbackClips[clipIdx].id,
+        sourceStartSec: 0,
+      })
+      cursor = nextEnd
+      idx += 1
+    }
+    if (cycled.length > 0) return cycled
+  }
+
+  const maxSlots = Math.max(
+    1,
+    Math.min(fallbackClips.length, MAX_SEGMENTS, Math.floor(dur / MIN_SEGMENT_SEC)),
+  )
+  const chosen = fallbackClips.slice(0, maxSlots)
+  const sequential: SplitScreenSegment[] = []
+  for (let i = 0; i < chosen.length; i++) {
+    const atStart = i === 0 ? 0 : sequential[i - 1].atEnd
+    const atEnd = i === chosen.length - 1 ? dur : round3((dur * (i + 1)) / chosen.length)
+    if (atEnd - atStart < MIN_SEGMENT_SEC - EPS) continue
+    sequential.push({
+      atStart,
+      atEnd,
+      clipId: chosen[i].id,
+      sourceStartSec: 0,
+    })
+  }
+  if (sequential.length > 0) return sequential
+  return [{ atStart: 0, atEnd: dur, clipId: fallbackClips[0].id, sourceStartSec: 0 }]
 }
 
 export interface SecondaryTrackPreviewInput {

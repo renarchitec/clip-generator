@@ -50,7 +50,10 @@ import {
   type SplitTrackId,
 } from "@/components/editor-timeline"
 import { useSplitText } from "@/components/media-source-picker"
-import { SplitSyncOffsetControl } from "@/components/split-sync-offset-control"
+import {
+  SplitSegmentClipControl,
+  SplitSyncOffsetControl,
+} from "@/components/split-sync-offset-control"
 import { useWatermarkLibrary } from "@/components/watermark-manager"
 import {
   WatermarkOverlay,
@@ -1225,6 +1228,41 @@ function Editor({ data }: { data: EditorData }) {
     setSelectedSegmentIndex(0)
   }, [commitSecondaryCoverage, commitSourceRange, cutHistory, patch])
 
+  const activeSecondarySegmentIndex = useMemo(() => {
+    if (resolvedSecondarySegments.length === 0) return -1
+    if (selectedTrack === "secondary") {
+      return Math.min(Math.max(0, selectedSegmentIndex), resolvedSecondarySegments.length - 1)
+    }
+    const trackTime = Math.max(0, cursor - syncOffsetSec)
+    const covering = resolvedSecondarySegments.findIndex(
+      (seg) => trackTime >= seg.atStart && trackTime <= seg.atEnd,
+    )
+    return covering >= 0 ? covering : 0
+  }, [cursor, resolvedSecondarySegments, selectedSegmentIndex, selectedTrack, syncOffsetSec])
+
+  const activeSecondarySegment =
+    activeSecondarySegmentIndex >= 0
+      ? resolvedSecondarySegments[activeSecondarySegmentIndex]
+      : null
+
+  const handleChangeSecondarySegmentClip = useCallback(
+    (nextClipId: string) => {
+      if (activeSecondarySegmentIndex < 0) return
+      const current = resolvedSecondarySegments[activeSecondarySegmentIndex]
+      if (!current || current.clipId === nextClipId) return
+      pushCutHistory()
+      const next = resolvedSecondarySegments.map((seg, idx) => {
+        if (idx !== activeSecondarySegmentIndex) return seg
+        const { sourceEndSec: _prevEnd, ...rest } = seg
+        return { ...rest, clipId: nextClipId, sourceStartSec: 0 }
+      })
+      setSelectedTrack("secondary")
+      setSelectedSegmentIndex(activeSecondarySegmentIndex)
+      applySecondarySegments(next, true)
+    },
+    [activeSecondarySegmentIndex, applySecondarySegments, pushCutHistory, resolvedSecondarySegments],
+  )
+
   const handleResetCuts = useCallback(() => {
     pushCutHistory()
     const startedUncut =
@@ -1261,7 +1299,8 @@ function Editor({ data }: { data: EditorData }) {
         (target.tagName === "INPUT" ||
           target.tagName === "TEXTAREA" ||
           target.tagName === "SELECT" ||
-          target.isContentEditable)
+          target.isContentEditable ||
+          Boolean(target.closest("[role='combobox'], [role='listbox'], [role='option']")))
       ) {
         return
       }
@@ -2235,6 +2274,19 @@ function Editor({ data }: { data: EditorData }) {
                         {formatSplitProportions(splitScreen)}
                       </Badge>
                     </div>
+
+                    {splitScreen.clips.length > 1 && activeSecondarySegment && (
+                      <>
+                        <SplitSegmentClipControl
+                          clips={splitScreen.clips}
+                          segment={activeSecondarySegment}
+                          segmentIndex={activeSecondarySegmentIndex}
+                          disabled={rendering}
+                          onChangeClipId={handleChangeSecondarySegmentClip}
+                        />
+                        <Separator />
+                      </>
+                    )}
 
                     {firstVideoClip && (
                       <>

@@ -2,6 +2,13 @@ import { useEffect, useId, useState } from "react"
 import { RotateCcw } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
 import { Slider } from "@/components/ui/slider"
 import { useSplitText } from "@/components/media-source-picker"
 import { useLanguage } from "@/lib/i18n"
@@ -9,6 +16,9 @@ import {
   SPLIT_SYNC_OFFSET_MAX,
   SPLIT_SYNC_OFFSET_MIN,
   clampSplitSyncOffset,
+  clipColor,
+  type SplitScreenClipSource,
+  type SplitScreenSegment,
 } from "@/lib/split-screen"
 import { cn } from "@/lib/utils"
 
@@ -209,5 +219,69 @@ export function SplitSyncOffsetControl({
         />
       </div>
     </fieldset>
+  )
+}
+
+export function SplitSegmentClipControl({
+  clips,
+  segment,
+  segmentIndex,
+  disabled = false,
+  onChangeClipId,
+}: {
+  clips: SplitScreenClipSource[]
+  segment: SplitScreenSegment
+  segmentIndex: number
+  disabled?: boolean
+  onChangeClipId: (clipId: string) => void
+}) {
+  const st = useSplitText()
+  const selectId = useId()
+  if (clips.length <= 1) return null
+  const labelOf = (clip: SplitScreenClipSource, idx: number) =>
+    clip.label.trim() ? `#${idx + 1} · ${clip.label.trim()}` : `#${idx + 1} · ${st.broll}`
+
+  return (
+    <div className="min-w-0 space-y-1.5">
+      <div className="flex items-baseline justify-between gap-2">
+        <label htmlFor={selectId} className="text-xs font-medium text-foreground">
+          {st.segmentClip}
+        </label>
+        <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+          #{segmentIndex + 1} · {segment.atStart.toFixed(1)}s–{segment.atEnd.toFixed(1)}s
+        </span>
+      </div>
+      <p className="text-[11px] leading-relaxed text-muted-foreground">
+        {st.segmentClipHint}
+      </p>
+      <Select
+        value={segment.clipId}
+        disabled={disabled}
+        onValueChange={onChangeClipId}
+      >
+        <SelectTrigger
+          id={selectId}
+          data-testid="split-segment-clip-select"
+          aria-label={`${st.segmentClip} #${segmentIndex + 1}`}
+          className="h-11 w-full text-xs sm:h-9"
+        >
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {clips.map((clip, idx) => (
+            <SelectItem key={clip.id} value={clip.id}>
+              <span className="inline-flex min-w-0 items-center gap-2">
+                <span
+                  aria-hidden="true"
+                  className="size-2 shrink-0 rounded-full"
+                  style={{ backgroundColor: clipColor(clip.id) }}
+                />
+                <span className="truncate">{labelOf(clip, idx)}</span>
+              </span>
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </div>
   )
 }

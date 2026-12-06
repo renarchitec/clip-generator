@@ -160,5 +160,12 @@
   "syncAndCut": "Sinkron & Potong",
   "syncAndCutTitle": "Sinkron & potong layar terbagi",
   "syncAndCutApply": "Terapkan potongan & sinkronisasi",
-  "syncAndCutMultiRangeNote": "Offset sinkronisasi berlaku untuk Video 2 di seluruh job ini. Potongan hanya berlaku untuk momen ini."
+  "syncAndCutMultiRangeNote": "Offset sinkronisasi berlaku untuk Video 2 di seluruh job ini. Potongan hanya berlaku untuk momen ini.",
+  "syncAutoMatchHint": "AI otomatis mencocokkan klip dengan transkrip saat render, kecuali Anda ubah linimasanya di sini.",
+  "segmentClip": "Klip segmen",
+  "segmentClipHint": "Pilih klip B-roll yang diputar pada segmen ini.",
+  "newClip": "Klip baru",
+  "invalidBroll": "Lengkapi atau hapus klip B-roll yang belum lengkap.",
+  "allBrollDefault": "Semua B-roll (bawaan)",
+  "allBrollDefaultHint": "Memakai semua klip B-roll secara otomatis sampai momen ini disesuaikan."
 }

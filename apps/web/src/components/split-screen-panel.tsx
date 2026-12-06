@@ -32,6 +32,7 @@ import { Slider } from "./ui/slider"
 import { Input } from "./ui/input"
 import { Badge } from "./ui/badge"
 import { MediaSourcePicker, useSplitText } from "./media-source-picker"
+import { createSplitClipId, isValidClipSource } from "@/lib/review-image"
 import {
   clipColor,
   type PrimaryMediaSource,
@@ -398,18 +399,14 @@ export function SplitScreenPanel({
               <Button
                 type="button"
                 size="sm"
-                disabled={
-                  !(source.kind === "url"
-                    ? /^https?:\/\//i.test(source.url ?? "")
-                    : source.mediaId || source.clipId)
-                }
+                disabled={!isValidClipSource(source)}
                 onClick={() => {
                   patch({
                     clips: [
                       ...clips,
                       {
                         ...source,
-                        id: crypto.randomUUID(),
+                        id: createSplitClipId(),
                         label: source.label ?? "",
                       },
                     ],

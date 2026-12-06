@@ -15,12 +15,39 @@ import {
 import { useRuntime } from "@/lib/use-runtime"
 import { isDesktopBuild } from "@/lib/desktop"
 import {hasCompleteThreePanelImages, setPanelImage} from "@/lib/panel-images"
-import {attachReviewImage, removeReviewClip, upsertReviewClip} from "@/lib/review-image"
+import {
+  appendClipToTimeline,
+  attachReviewImage,
+  createSplitClipId,
+  isValidClipSource,
+  pruneSplitTimeline,
+  removeClipFromTimeline,
+  removeReviewClip,
+  upsertReviewClip,
+} from "@/lib/review-image"
+import {
+  primaryOutputDuration,
+  resolvePrimarySegments,
+  resolveSecondarySegments,
+} from "@/lib/split-cuts"
 import {hookTemplates, parseHookTemplate} from "@/lib/hook-template"
 import {parseHookMotion, type HookMotionPair} from "@/lib/hook-motion"
 import {SplitChoice} from "@/components/split-choice"
-import {defaultSplit,resolveThreePanelPcts,resolveTwoPanelPcts,sourceVideo,type PrimaryMediaSource,type ThreePanelImages} from '@/lib/split-screen'
+import {
+  SPLIT_SCREEN_MAX_CLIPS,
+  clipColor,
+  defaultSplit,
+  resolveThreePanelPcts,
+  resolveTwoPanelPcts,
+  sourceVideo,
+  type PrimaryMediaSource,
+  type SplitScreenClipSource,
+  type SplitScreenSegment,
+  type ThreePanelImages,
+} from '@/lib/split-screen'
 import {SplitScreenPanel} from '@/components/split-screen-panel'
+import {SplitTimelineEditor} from '@/components/split-timeline-editor'
+import {ReviewClipDialog} from '@/components/review-clip-dialog'
 import {MediaSourcePicker,useSplitText} from '@/components/media-source-picker'
 import { FreeCropSource } from "@/components/free-crop-monitor"
 import { DEFAULT_FREE_CROP, normalizeFreeCrop } from "@/lib/free-crop"
@@ -43,7 +70,7 @@ import { Field, FieldDescription, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { api, CAPTION_LANGUAGES, CUSTOM_HASHTAGS_MAX, DEFAULT_TRANSCRIPT_SOURCE, fetchSourceInfo, formatCustomHashtagsInput, isCaptionLanguage, isTranscriptSource, parseCustomHashtags, trackUserEvent, TRANSCRIPT_SOURCES, updateWorkspace, workspacesKey, type ApiError, type CaptionLanguage, type Job, type JobInput, type JobPreview, type JobRangePayload, type JobSnapshot, type MeResponse, type TranscriptSource, type User } from "@/lib/api"
+import { api, CAPTION_LANGUAGES, CUSTOM_HASHTAGS_MAX, DEFAULT_TRANSCRIPT_SOURCE, fetchSourceInfo, formatCustomHashtagsInput, isCaptionLanguage, isTranscriptSource, mediaFileUrl, parseCustomHashtags, trackUserEvent, TRANSCRIPT_SOURCES, updateWorkspace, workspacesKey, type ApiError, type CaptionLanguage, type Job, type JobInput, type JobPreview, type JobRangePayload, type JobSnapshot, type MeResponse, type TranscriptSource, type User } from "@/lib/api"
 import { DEFAULT_CAPTION_STYLE, detectCaptionPreset, normalizeCaptionStyle, type CaptionStyle } from "@/lib/caption-style"
 import { CaptionStyleEditor } from "@/components/caption-style-editor"
 import { WorkspaceShell } from "@/components/chrome"
@@ -216,6 +243,7 @@ function Dashboard() {
   function sourceError(url: string, opts?: { requireGlobalPanels?: boolean; ranges?: ReadonlyArray<{ panelImages?: ThreePanelImages }> }) {
     if (opts?.requireGlobalPanels && missingGlobalPanel) return st.needPanelImages
     if (opts?.ranges && threePanel && !hasCompleteThreePanelImages(splitScreen, opts.ranges)) return st.needPanelImages
+    if (splitScreen.enabled && !threePanel && splitScreen.clips.some((clip) => !isValidClipSource(clip))) return st.invalidBroll
     if (primarySource.kind === "upload") return primarySource.mediaId ? undefined : st.select
     if (primarySource.kind === "clip") return primarySource.clipId ? undefined : st.select
     if (!url.trim()) return t.urlRequired
@@ -255,6 +283,14 @@ function Dashboard() {
   const [cueRanges, setCueRanges] = useState<{ start: number; end: number; hookText?: string }[]>(draft?.cueRanges ?? [])
   const [activeManualIndex, setActiveManualIndex] = useState<number | null>(null)
   const [manualSplitCutIndex, setManualSplitCutIndex] = useState<number | null>(null)
+  const [manualClipDialog, setManualClipDialog] = useState<{
+    index: number
+    title: string
+    fallbackLabel: string
+    durationSec: number
+    initialClip: SplitScreenClipSource
+    isEditing: boolean
+  } | null>(null)
   const [reviewHookPreview, setReviewHookPreview] = useState<string | null>(null)
   const [description, setDescription] = useState(draft?.description ?? "")
   const [previousBrief, setPreviousBrief] = useState<string | null>(null)
@@ -1283,6 +1319,81 @@ function Dashboard() {
           : item,
       ),
     )
+  const updateRangeTimeline = (index: number, nextSegments: SplitScreenSegment[]) =>
+    form.setFieldValue(
+      "ranges",
+      form.state.values.ranges.map((item, i) =>
+        i === index
+          ? { ...item, splitTimeline: nextSegments.length ? nextSegments : undefined }
+          : item,
+      ),
+    )
+  const openManualAddClipDialog = (index: number, title: string, durationSec: number) => {
+    if (!splitScreen.enabled || threePanel || splitScreen.clips.length >= SPLIT_SCREEN_MAX_CLIPS) return
+    setManualClipDialog({
+      index,
+      title,
+      fallbackLabel: title,
+      durationSec,
+      initialClip: {
+        id: createSplitClipId(),
+        kind: "upload",
+        label: "",
+      },
+      isEditing: false,
+    })
+  }
+  const openManualEditClipDialog = (
+    index: number,
+    title: string,
+    durationSec: number,
+    clip: SplitScreenClipSource,
+  ) => {
+    setManualClipDialog({
+      index,
+      title,
+      fallbackLabel: clip.label || title,
+      durationSec,
+      initialClip: clip,
+      isEditing: true,
+    })
+  }
+  const handleSaveManualClip = (savedClip: SplitScreenClipSource) => {
+    if (!manualClipDialog) return
+    const { index, durationSec, isEditing } = manualClipDialog
+    const existingValidClips = splitScreen.clips.filter(isValidClipSource)
+    setSplit((current) => upsertReviewClip(current, savedClip))
+    if (!isEditing) {
+      const targetRow = form.state.values.ranges[index]
+      const currentTimeline = pruneSplitTimeline(targetRow?.splitTimeline, existingValidClips)
+      const baseTimeline =
+        currentTimeline.length > 0
+          ? currentTimeline
+          : existingValidClips.length > 0
+            ? resolveSecondarySegments(undefined, existingValidClips, durationSec)
+            : []
+      updateRangeTimeline(index, appendClipToTimeline(baseTimeline, savedClip.id, durationSec))
+    }
+  }
+  const removeManualClipFromMoment = (index: number, clipId: string) => {
+    const targetRow = form.state.values.ranges[index]
+    const currentTimeline = pruneSplitTimeline(targetRow?.splitTimeline, splitScreen.clips)
+    updateRangeTimeline(index, removeClipFromTimeline(currentTimeline, clipId))
+  }
+  useEffect(() => {
+    const ranges = form.state.values.ranges
+    let changed = false
+    const nextRanges = ranges.map((row) => {
+      if (!row.splitTimeline?.length) return row
+      const pruned = pruneSplitTimeline(row.splitTimeline, splitScreen.clips)
+      if (pruned.length === row.splitTimeline.length) return row
+      changed = true
+      return { ...row, splitTimeline: pruned.length ? pruned : undefined }
+    })
+    if (changed) {
+      form.setFieldValue("ranges", nextRanges)
+    }
+  }, [form, splitScreen.clips])
   const changeAspectRatio = (value: string) => {
     const next = value as Job["aspectRatio"]
     setAspectRatio(next)
@@ -1344,7 +1455,8 @@ function Dashboard() {
   const editLoading = isEditing && !editingJob
   const submitting = create.isPending || updateJob.isPending || createPreview.isPending || appendOrCreateReviewJob.isPending
   const missingPanel = threePanel && (mode === "auto" ? !reviewFirst && missingGlobalPanel : !hasCompleteThreePanelImages(splitScreen, formValues.ranges))
-  const needsBroll = missingPanel || (splitScreen.enabled && !threePanel && !splitScreen.clips.length && !(reviewFirst && mode === "auto"))
+  const hasInvalidBrollClip = splitScreen.enabled && !threePanel && splitScreen.clips.some((clip) => !isValidClipSource(clip))
+  const needsBroll = missingPanel || (splitScreen.enabled && !threePanel && ((!splitScreen.clips.length && !(reviewFirst && mode === "auto")) || hasInvalidBrollClip))
   const locked = needsBroll || submitting || editLoading || !!blockingJob
   generationLocked.current = locked
   const activeJobMomentKeys = useMemo(() => activeRunMomentKeys(reviewJobData), [reviewJobData])
@@ -1860,10 +1972,11 @@ function Dashboard() {
               ) : <p className="text-xs leading-relaxed text-muted-foreground">{t.rangeHint}</p>}
               <div className="space-y-2">
                 {formValues.ranges.map((rangeRow, index) => {
+                  const isTwoPanelSplit = splitScreen.enabled && !threePanel
+                  const validBrollClips = splitScreen.clips.filter(isValidClipSource)
                   const showTwoPanelVideoCut =
-                    splitScreen.enabled &&
-                    splitScreen.layout !== "three_panel" &&
-                    splitScreen.clips.some((clip) => clip.mediaType !== "image")
+                    isTwoPanelSplit &&
+                    validBrollClips.some((clip) => clip.mediaType !== "image")
                   const rowStart = Number(rangeRow?.start)
                   const rowEnd = Number(rangeRow?.end)
                   const rowRangeValid = Boolean(
@@ -1874,6 +1987,28 @@ function Dashboard() {
                       rowStart >= 0 &&
                       rowEnd > rowStart,
                   )
+                  const effectiveRowDuration = rowRangeValid
+                    ? primaryOutputDuration(
+                        resolvePrimarySegments(rowStart, rowEnd, rangeRow?.primarySegments),
+                      )
+                    : Math.max(1, formValues.duration)
+                  const rowTimeline = isTwoPanelSplit
+                    ? pruneSplitTimeline(rangeRow?.splitTimeline, splitScreen.clips)
+                    : []
+                  const rowClips: SplitScreenClipSource[] = []
+                  if (rowTimeline.length) {
+                    const seenIds = new Set<string>()
+                    for (const seg of rowTimeline) {
+                      if (seenIds.has(seg.clipId)) continue
+                      const found = splitScreen.clips.find((c) => c.id === seg.clipId)
+                      if (found) {
+                        seenIds.add(seg.clipId)
+                        rowClips.push(found)
+                      }
+                    }
+                  }
+                  const clipsFull = splitScreen.clips.length >= SPLIT_SCREEN_MAX_CLIPS
+                  const rowTitle = `${t.clip} ${String(index + 1).padStart(2, "0")}`
                   const primaryValid =
                     primarySource.kind === "upload"
                       ? Boolean(primarySource.mediaId)
@@ -1943,44 +2078,12 @@ function Dashboard() {
                         form.setFieldValue("ranges", formValues.ranges.filter((_, i) => i !== index))
                         setActiveManualIndex((current) => current === null ? null : current === index ? null : current > index ? current - 1 : current)
                         setManualSplitCutIndex((current) => current === null ? null : current === index ? null : current > index ? current - 1 : current)
+                        setManualClipDialog((current) => current === null ? null : current.index === index ? null : current.index > index ? { ...current, index: current.index - 1 } : current)
                       }}
                       className="mb-0.5 text-muted-foreground hover:text-destructive"
                     >
                       <X className="size-4" />
                     </Button>
-                    {showTwoPanelVideoCut && (
-                      <div className="col-span-full flex items-center justify-between gap-2 pt-0.5">
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <span className="inline-flex">
-                              <Button
-                                type="button"
-                                variant="outline"
-                                size="sm"
-                                data-testid={`manual-range-sync-cut-${index}`}
-                                disabled={Boolean(syncCutDisabledReason)}
-                                onClick={() => setManualSplitCutIndex(index)}
-                                className="min-h-11 gap-1.5 px-2.5 text-xs sm:min-h-8"
-                              >
-                                <Scissors aria-hidden="true" className="size-3.5" />
-                                <span>{t.workspaceSplitCutAction}</span>
-                                {rowEditCount > 0 && (
-                                  <Badge
-                                    variant="secondary"
-                                    className="h-4 px-1.5 font-mono text-[10px] tabular-nums"
-                                  >
-                                    {rowEditCount}
-                                  </Badge>
-                                )}
-                              </Button>
-                            </span>
-                          </TooltipTrigger>
-                          {syncCutDisabledReason && (
-                            <TooltipContent side="bottom">{syncCutDisabledReason}</TooltipContent>
-                          )}
-                        </Tooltip>
-                      </div>
-                    )}
                     <Field className="col-span-full">
                       <div className="flex items-center justify-between gap-2">
                         <FieldLabel htmlFor={`range-hook-${index}`} className="text-xs">
@@ -2006,6 +2109,134 @@ function Dashboard() {
                         className="h-9 min-h-10 rounded-md bg-background text-xs sm:min-h-9"
                       />
                     </Field>
+                    {isTwoPanelSplit && (
+                      <div className="col-span-full flex flex-wrap items-center gap-1.5 pt-0.5">
+                        {rowClips.length > 0 ? (
+                          rowClips.map((clip) => (
+                            <span
+                              key={clip.id}
+                              data-testid={`manual-moment-clip-chip-${index}-${clip.id}`}
+                              className="inline-flex max-w-full items-center gap-1 rounded-md border border-border/80 bg-secondary/50 py-0.5 pl-1.5 pr-1 text-xs"
+                            >
+                              <button
+                                type="button"
+                                title={st.reviewEditClip}
+                                onClick={() =>
+                                  openManualEditClipDialog(index, rowTitle, effectiveRowDuration, clip)
+                                }
+                                className="inline-flex min-h-11 min-w-0 items-center gap-1.5 text-left outline-none hover:text-foreground focus-visible:underline sm:min-h-0"
+                              >
+                                <span
+                                  aria-hidden="true"
+                                  className="size-2 shrink-0 rounded-full"
+                                  style={{ backgroundColor: clipColor(clip.id) }}
+                                />
+                                {clip.mediaType === "image" && clip.mediaId && (
+                                  <img
+                                    src={mediaFileUrl(clip.mediaId)}
+                                    alt=""
+                                    width={16}
+                                    height={16}
+                                    className="size-4 shrink-0 rounded-[2px] object-cover"
+                                  />
+                                )}
+                                <span className="max-w-[140px] truncate font-medium">
+                                  {clip.label || st.broll}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={st.reviewRemoveClip}
+                                title={st.reviewRemoveClip}
+                                onClick={() => removeManualClipFromMoment(index, clip.id)}
+                                className="grid size-11 shrink-0 place-items-center rounded text-muted-foreground outline-none transition-colors hover:bg-destructive/15 hover:text-destructive focus-visible:ring-1 focus-visible:ring-accent sm:size-4"
+                              >
+                                <X aria-hidden="true" className="size-3" />
+                              </button>
+                            </span>
+                          ))
+                        ) : validBrollClips.length > 0 ? (
+                          <span
+                            data-testid={`manual-moment-default-broll-${index}`}
+                            title={st.allBrollDefaultHint}
+                            className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-dashed border-border/80 bg-muted/40 px-2 py-1 text-[11px] text-muted-foreground"
+                          >
+                            <span aria-hidden="true" className="inline-flex items-center gap-0.5">
+                              {validBrollClips.slice(0, 4).map((clip) => (
+                                <span
+                                  key={clip.id}
+                                  className="size-1.5 rounded-full"
+                                  style={{ backgroundColor: clipColor(clip.id) }}
+                                />
+                              ))}
+                            </span>
+                            <span className="truncate">
+                              {st.allBrollDefault} · {validBrollClips.length}
+                            </span>
+                          </span>
+                        ) : null}
+                        {showTwoPanelVideoCut && (
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <span className="inline-flex">
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  data-testid={`manual-range-sync-cut-${index}`}
+                                  disabled={Boolean(syncCutDisabledReason)}
+                                  onClick={() => setManualSplitCutIndex(index)}
+                                  className="min-h-11 gap-1.5 px-2.5 text-xs sm:min-h-8"
+                                >
+                                  <Scissors aria-hidden="true" className="size-3.5" />
+                                  <span>{t.workspaceSplitCutAction}</span>
+                                  {rowEditCount > 0 && (
+                                    <Badge
+                                      variant="secondary"
+                                      className="h-4 px-1.5 font-mono text-[10px] tabular-nums"
+                                    >
+                                      {rowEditCount}
+                                    </Badge>
+                                  )}
+                                </Button>
+                              </span>
+                            </TooltipTrigger>
+                            {syncCutDisabledReason && (
+                              <TooltipContent side="bottom">{syncCutDisabledReason}</TooltipContent>
+                            )}
+                          </Tooltip>
+                        )}
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          data-testid={`manual-add-clip-${index}`}
+                          disabled={clipsFull}
+                          onClick={() =>
+                            openManualAddClipDialog(index, rowTitle, effectiveRowDuration)
+                          }
+                          className="min-h-11 gap-1 px-2.5 text-xs sm:min-h-8"
+                        >
+                          <Plus aria-hidden="true" className="size-3.5" />
+                          <span>{st.reviewAddClip}</span>
+                        </Button>
+                        {clipsFull && (
+                          <span className="text-[11px] text-muted-foreground">
+                            {st.clipImageFull}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {isTwoPanelSplit && splitScreen.clips.length > 0 && (
+                      <div className="col-span-full -mx-2.5 -mb-2.5 mt-0.5">
+                        <SplitTimelineEditor
+                          clips={splitScreen.clips}
+                          duration={effectiveRowDuration}
+                          value={rowTimeline}
+                          onChange={(next) => updateRangeTimeline(index, next)}
+                        />
+                      </div>
+                    )}
                   </div>
                   )
                 })}
@@ -3311,7 +3542,7 @@ function Dashboard() {
            </Field>
            {mode === "auto" ? <div className="grid gap-4 sm:grid-cols-2">{!reviewFirst && <Field><FieldLabel htmlFor="clip-count">{t.clipCount}</FieldLabel><Input id="clip-count" type="number" min={1} max={10} step={1} required value={Number.isNaN(formValues.clipCount) ? "" : formValues.clipCount} onChange={(e) => form.setFieldValue("clipCount", e.target.value === "" ? Number.NaN : Number(e.target.value))} className="h-11 rounded-md tabular-nums" /></Field>}<Field className={reviewFirst ? "sm:col-span-2" : undefined}><FieldLabel htmlFor="target-duration">{t.duration}</FieldLabel><div className="relative"><Input id="target-duration" type="number" min={15} max={maxTargetDurationSec} step={1} required value={Number.isNaN(formValues.duration) ? "" : formValues.duration} onChange={(e) => form.setFieldValue("duration", e.target.value === "" ? Number.NaN : Number(e.target.value))} className="h-11 rounded-md pr-14 tabular-nums" /><span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">{t.seconds}</span></div>{isDemo && <FieldDescription>{t.demoDurationHint}</FieldDescription>}</Field><Field className="sm:col-span-2"><div className="flex flex-wrap items-center justify-between gap-2"><FieldLabel htmlFor="clip-description">{t.description}</FieldLabel><div className="flex flex-wrap items-center gap-1.5 sm:gap-2"><span className="text-xs tabular-nums text-muted-foreground">{description.length}/500</span><BriefHistoryMenu brief={description} disabled={locked} onPick={(text) => { setDescription(text.slice(0, 500)); setPreviousBrief(null); setEnhanceError("") }}/><Button type="button" variant="outline" size="sm" className="min-h-9 gap-1 rounded-md px-2 text-xs sm:min-h-7" aria-label={t.enhanceBrief} disabled={description.trim().length < 2 || enhanceBrief.isPending || locked} onClick={() => { setEnhanceError(""); setPreviousBrief(null); enhanceBrief.mutate(description.trim()) }}>{enhanceBrief.isPending ? <LoaderCircle aria-hidden="true" className="size-3 animate-spin motion-reduce:animate-none" /> : <Sparkles aria-hidden="true" className="size-3" />}{enhanceBrief.isPending ? t.enhancingBrief : t.enhanceBrief}</Button></div></div><textarea id="clip-description" maxLength={500} rows={3} value={description} onChange={(e) => { setDescription(e.target.value); setPreviousBrief(null); setEnhanceError("") }} readOnly={enhanceBrief.isPending} placeholder={t.descriptionHint} className="w-full resize-y rounded-md border border-input bg-background px-3 py-2.5 text-sm outline-none transition read-only:opacity-70 focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50" />{previousBrief !== null && <div className="mt-1 flex justify-end"><Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground" onClick={() => { setDescription(previousBrief); setPreviousBrief(null) }}>{t.undoEnhance}</Button></div>}{enhanceError && <FieldDescription role="alert" className="text-destructive">{enhanceError}</FieldDescription>}</Field></div> : <Field><FieldLabel htmlFor="target-duration-manual">{t.duration}</FieldLabel><div className="relative"><Input id="target-duration-manual" type="number" min={15} max={maxTargetDurationSec} step={1} required value={Number.isNaN(formValues.duration) ? "" : formValues.duration} onChange={(e) => form.setFieldValue("duration", e.target.value === "" ? Number.NaN : Number(e.target.value))} className="h-11 rounded-md pr-14 tabular-nums" /><span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">{t.seconds}</span></div>{isDemo && <FieldDescription>{t.demoDurationHint}</FieldDescription>}</Field>}
       </div></div>
-        <div className="shrink-0 border-t border-border bg-card/95 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur lg:sticky lg:bottom-0 lg:pb-3 supports-[backdrop-filter]:bg-card/80">{error && <Alert variant="destructive" className="mb-3"><AlertDescription>{error}</AlertDescription></Alert>}<div className="flex flex-col items-stretch gap-3"><div className="min-w-0">{!isLive && <p className="text-xs leading-5 text-muted-foreground">{mode === "auto" ? (reviewFirst ? t.reviewSummary.replace("{duration}", Number.isFinite(formValues.duration) ? String(formValues.duration) : "—").replace("{max}", String(REVIEW_MAX_SELECTABLE)) : t.autoSummary.replace("{count}", String(formValues.clipCount)).replace("{duration}", String(formValues.duration))) : t.manualSummary.replace("{count}", String(formValues.ranges.length))}</p>}{mode === "auto" && <LlmStatus compact prominent jobStatus={jobs.data?.find((job) => ["done", "failed", "cancelled"].includes(job.status))?.status}/>}</div>{blockingJob && <div role="status" className="flex items-start gap-2 rounded-md border border-accent/30 bg-accent/10 px-3 py-2 text-xs leading-5 text-foreground"><LoaderCircle aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 animate-spin text-accent motion-reduce:animate-none"/><span className="min-w-0">{blockingHint}{blockingJob.id !== selectedJobId && <> <Link to="/" search={(previous) => ({ ...previous, job: blockingJob.id })} className="font-medium text-accent underline-offset-2 hover:underline">{t.viewProgress}</Link></>}</span></div>}{needsBroll && <p role="status" className="text-xs text-muted-foreground">{missingPanel ? st.needPanelImages : st.need}</p>}<Button data-guide-submit type="submit" className="h-11 w-full shrink-0 rounded-md px-4" aria-busy={submitting} disabled={locked || Boolean(liveSourceBlock) || (isLive && mode === "auto")}>{submitting || blockingJob ? <LoaderCircle aria-hidden="true" className="mr-2 size-4 animate-spin motion-reduce:animate-none"/> : isEditing && !(reviewFirst && mode === "auto") ? <Pencil aria-hidden="true" className="mr-2 size-4"/> : <ArrowUpRight className="mr-2 size-4"/>}{updateJob.isPending ? t.savingJob : create.isPending || blockingJob ? t.generatingClips : reviewFirst && mode === "auto" ? t.startReview : isEditing ? t.saveAndRerun : mode === "auto" ? t.generateClips.replace("{count}", String(formValues.clipCount)) : isLive && formValues.ranges.length === 1 ? t.liveCreateClip : t.generateManualClips.replace("{count}", String(formValues.ranges.length))}</Button>{blockingJob && <Button type="button" variant={blockingActiveClipsCount > 0 ? "secondary" : "outline"} data-testid="settings-footer-cancel" className={blockingActiveClipsCount > 0 ? "h-11 w-full shrink-0 gap-2 rounded-md px-4" : "h-11 w-full shrink-0 gap-2 rounded-md border-destructive/35 px-4 text-destructive hover:bg-destructive/10 hover:text-destructive"} disabled={stopResultJob.isPending} onClick={() => stopResultJob.mutate(blockingJob.id)}>{cancellingJobId === blockingJob.id ? <LoaderCircle aria-hidden="true" className="size-4 animate-spin"/> : blockingActiveClipsCount > 0 ? <CheckCircle2 aria-hidden="true" className="size-4 shrink-0"/> : <Square aria-hidden="true" className="size-4 shrink-0"/>}{cancellingJobId === blockingJob.id ? t.cancelling : blockingActiveClipsCount > 0 ? t.finishJobWithCount.replace("{count}", String(blockingActiveClipsCount)) : t.cancelGenerate}</Button>}</div></div>
+        <div className="shrink-0 border-t border-border bg-card/95 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur lg:sticky lg:bottom-0 lg:pb-3 supports-[backdrop-filter]:bg-card/80">{error && <Alert variant="destructive" className="mb-3"><AlertDescription>{error}</AlertDescription></Alert>}<div className="flex flex-col items-stretch gap-3"><div className="min-w-0">{!isLive && <p className="text-xs leading-5 text-muted-foreground">{mode === "auto" ? (reviewFirst ? t.reviewSummary.replace("{duration}", Number.isFinite(formValues.duration) ? String(formValues.duration) : "—").replace("{max}", String(REVIEW_MAX_SELECTABLE)) : t.autoSummary.replace("{count}", String(formValues.clipCount)).replace("{duration}", String(formValues.duration))) : t.manualSummary.replace("{count}", String(formValues.ranges.length))}</p>}{mode === "auto" && <LlmStatus compact prominent jobStatus={jobs.data?.find((job) => ["done", "failed", "cancelled"].includes(job.status))?.status}/>}</div>{blockingJob && <div role="status" className="flex items-start gap-2 rounded-md border border-accent/30 bg-accent/10 px-3 py-2 text-xs leading-5 text-foreground"><LoaderCircle aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 animate-spin text-accent motion-reduce:animate-none"/><span className="min-w-0">{blockingHint}{blockingJob.id !== selectedJobId && <> <Link to="/" search={(previous) => ({ ...previous, job: blockingJob.id })} className="font-medium text-accent underline-offset-2 hover:underline">{t.viewProgress}</Link></>}</span></div>}{needsBroll && <p role="status" className="text-xs text-muted-foreground">{missingPanel ? st.needPanelImages : hasInvalidBrollClip ? st.invalidBroll : st.need}</p>}<Button data-guide-submit type="submit" className="h-11 w-full shrink-0 rounded-md px-4" aria-busy={submitting} disabled={locked || Boolean(liveSourceBlock) || (isLive && mode === "auto")}>{submitting || blockingJob ? <LoaderCircle aria-hidden="true" className="mr-2 size-4 animate-spin motion-reduce:animate-none"/> : isEditing && !(reviewFirst && mode === "auto") ? <Pencil aria-hidden="true" className="mr-2 size-4"/> : <ArrowUpRight className="mr-2 size-4"/>}{updateJob.isPending ? t.savingJob : create.isPending || blockingJob ? t.generatingClips : reviewFirst && mode === "auto" ? t.startReview : isEditing ? t.saveAndRerun : mode === "auto" ? t.generateClips.replace("{count}", String(formValues.clipCount)) : isLive && formValues.ranges.length === 1 ? t.liveCreateClip : t.generateManualClips.replace("{count}", String(formValues.ranges.length))}</Button>{blockingJob && <Button type="button" variant={blockingActiveClipsCount > 0 ? "secondary" : "outline"} data-testid="settings-footer-cancel" className={blockingActiveClipsCount > 0 ? "h-11 w-full shrink-0 gap-2 rounded-md px-4" : "h-11 w-full shrink-0 gap-2 rounded-md border-destructive/35 px-4 text-destructive hover:bg-destructive/10 hover:text-destructive"} disabled={stopResultJob.isPending} onClick={() => stopResultJob.mutate(blockingJob.id)}>{cancellingJobId === blockingJob.id ? <LoaderCircle aria-hidden="true" className="size-4 animate-spin"/> : blockingActiveClipsCount > 0 ? <CheckCircle2 aria-hidden="true" className="size-4 shrink-0"/> : <Square aria-hidden="true" className="size-4 shrink-0"/>}{cancellingJobId === blockingJob.id ? t.cancelling : blockingActiveClipsCount > 0 ? t.finishJobWithCount.replace("{count}", String(blockingActiveClipsCount)) : t.cancelGenerate}</Button>}</div></div>
       </aside>
     </form>
     <section aria-labelledby="results-heading" className="order-4 mt-0 min-w-0 overflow-hidden rounded-xl border border-border bg-card shadow-sm lg:order-none lg:col-span-3 lg:row-start-2"><div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3"><div><h3 id="results-heading" className="font-display text-lg font-medium">{t.results}</h3></div>{resultJob && <div className="flex flex-wrap items-center gap-2">{isActive(resultJob) && <Button type="button" variant={resultActiveClips.length > 0 ? "secondary" : "outline"} size="sm" data-testid="results-header-cancel" className={resultActiveClips.length > 0 ? "min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" : "min-h-9 gap-1.5 border-destructive/35 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive sm:h-8 sm:min-h-0"} disabled={stopResultJob.isPending} onClick={() => stopResultJob.mutate(resultJob.id)}>{cancellingJobId === resultJob.id ? <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" /> : resultActiveClips.length > 0 ? <CheckCircle2 aria-hidden="true" className="size-3.5" /> : <Square aria-hidden="true" className="size-3.5" />}{cancellingJobId === resultJob.id ? t.cancelling : resultActiveClips.length > 0 ? t.finishJobWithCount.replace("{count}", String(resultActiveClips.length)) : t.cancelGenerate}</Button>}<Button type="button" variant="outline" size="sm" asChild className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0"><Link to="/" search={{ edit: resultJob.id, job: resultJob.id }}><Pencil aria-hidden="true" className="size-3.5" />{t.editJob}</Link></Button><Button type="button" variant="outline" size="sm" asChild className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0"><Link to="/" search={{ from: resultJob.id }}><RefreshCw aria-hidden="true" className="size-3.5" />{t.regenerate}</Link></Button>{publishEnabled && !isDesktop && resultActiveClips.length > 0 && <Button type="button" variant="outline" size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={() => { if (isDemo) { trackUserEvent("locked_feature_clicked", { feature: "batch_schedule", source: "studio_results" }); toast.info(t.demoPublishLocked); return } setBatchScheduleOpen(true) }}>{isDemo ? <Lock aria-hidden="true" className="size-3.5" /> : <CalendarClock aria-hidden="true" className="size-3.5" />}{t.scheduleBatch}</Button>}<Link to="/jobs/$jobId" params={{ jobId: resultJob.id }} className="inline-flex min-h-10 items-center gap-2 text-xs text-muted-foreground hover:text-foreground">{t.openFullJob}<ArrowUpRight className="size-4"/></Link></div>}</div><div className="space-y-4 p-4">
@@ -3399,6 +3630,25 @@ function Dashboard() {
         </div>
       </DialogContent>
     </Dialog>
+    {manualClipDialog && (
+      <ReviewClipDialog
+        open
+        onOpenChange={(open) => {
+          if (!open) setManualClipDialog(null)
+        }}
+        title={`${manualClipDialog.isEditing ? st.reviewEditClip : st.reviewAddClip} · ${manualClipDialog.title}`}
+        fallbackLabel={manualClipDialog.fallbackLabel}
+        durationSec={manualClipDialog.durationSec}
+        initialClip={manualClipDialog.initialClip}
+        isEditing={manualClipDialog.isEditing}
+        onSave={handleSaveManualClip}
+        onDelete={
+          manualClipDialog.isEditing
+            ? () => removeManualClipFromMoment(manualClipDialog.index, manualClipDialog.initialClip.id)
+            : undefined
+        }
+      />
+    )}
     {manualSplitCutIndex !== null && (() => {
       const target = formValues.ranges[manualSplitCutIndex]
       if (!target) return null

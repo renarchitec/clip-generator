@@ -37,7 +37,7 @@ import {
   trimPrimarySegment,
   trimSecondarySegment,
 } from "@/lib/split-cuts"
-import type { MediaCutSegment, SplitScreenSegment } from "@/lib/split-screen"
+import { clipColor, type MediaCutSegment, type SplitScreenSegment } from "@/lib/split-screen"
 import { cn } from "@/lib/utils"
 import { normalizeWatermarkSettingsList } from "@/lib/watermark"
 
@@ -745,6 +745,9 @@ export function EditorTimeline({
                   .replace("{index}", String(index + 1))
                 const srcStart = Math.max(0, seg.sourceStartSec ?? 0)
                 const srcEnd = seg.sourceEndSec ?? round1(srcStart + durSec)
+                const clipsList = settings.splitScreen?.clips ?? []
+                const clipOrder = clipsList.findIndex((c) => c.id === seg.clipId)
+                const showClipTag = clipsList.length > 1 && clipOrder >= 0
 
                 return (
                   <div key={`s-${index}-${seg.clipId}-${seg.atStart}`}>
@@ -763,14 +766,21 @@ export function EditorTimeline({
                         width: `${widthPct}%`,
                       }}
                       className={cn(
-                        "absolute inset-y-1 flex items-center justify-center overflow-hidden rounded-sm border px-2 text-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        "absolute inset-y-1 flex items-center justify-center gap-1 overflow-hidden rounded-sm border px-2 text-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                         isSelected
                           ? "z-10 border-amber-700 bg-amber-500/22 ring-1 ring-amber-700 dark:border-amber-400 dark:bg-amber-400/25 dark:ring-amber-400"
                           : "border-amber-600/55 bg-amber-500/12 hover:bg-amber-500/18 dark:border-amber-400/55 dark:bg-amber-400/15 dark:hover:bg-amber-400/22",
                       )}
                     >
+                      {showClipTag && (
+                        <span
+                          aria-hidden="true"
+                          className="size-1.5 shrink-0 rounded-full"
+                          style={{ backgroundColor: clipColor(seg.clipId) }}
+                        />
+                      )}
                       <span className="truncate font-mono text-[11px] font-medium tabular-nums text-foreground">
-                        {durSec.toFixed(1)}s
+                        {showClipTag ? `#${clipOrder + 1} · ${durSec.toFixed(1)}s` : `${durSec.toFixed(1)}s`}
                       </span>
                     </button>
 

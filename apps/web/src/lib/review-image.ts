@@ -1,5 +1,6 @@
 import {
   SPLIT_SCREEN_MAX_CLIPS,
+  type PrimaryMediaSource,
   type SplitScreenClipSource,
   type SplitScreenConfig,
   type SplitScreenSegment,
@@ -60,6 +61,79 @@ export function isValidClipSource(
   if (clip.kind === 'upload') return Boolean(clip.mediaId?.trim())
   if (clip.kind === 'clip') return Boolean(clip.clipId?.trim())
   return false
+}
+
+export function mergeClipSource(
+  prev: SplitScreenClipSource,
+  next: PrimaryMediaSource & Partial<Pick<SplitScreenClipSource, 'startSec' | 'endSec'>>,
+  opts?: { keepLabel?: boolean },
+): SplitScreenClipSource {
+  const kindChanged = next.kind !== prev.kind
+  const sameSource =
+    !kindChanged &&
+    (next.kind === 'url'
+      ? (next.url ?? '') === (prev.url ?? '')
+      : next.kind === 'upload'
+        ? next.mediaId !== undefined && next.mediaId === prev.mediaId
+        : next.clipId !== undefined && next.clipId === prev.clipId)
+
+  const label = opts?.keepLabel
+    ? prev.label
+    : next.label !== undefined
+      ? next.label
+      : kindChanged
+        ? ''
+        : next.kind === 'url' || sameSource
+          ? prev.label
+          : ''
+
+  const merged: SplitScreenClipSource = {
+    id: prev.id,
+    kind: next.kind,
+    label,
+  }
+
+  if (next.kind === 'url') {
+    if (next.url !== undefined) merged.url = next.url
+  } else if (next.kind === 'upload') {
+    if (next.mediaId !== undefined) merged.mediaId = next.mediaId
+    if (next.mediaType !== undefined) merged.mediaType = next.mediaType
+  } else if (next.kind === 'clip') {
+    if (next.clipId !== undefined) merged.clipId = next.clipId
+  }
+
+  if (next.filePath !== undefined) merged.filePath = next.filePath
+  if (next.durationSec !== undefined) merged.durationSec = next.durationSec
+
+  if (next.mediaType !== 'image') {
+    const startSec = next.startSec !== undefined ? next.startSec : sameSource ? prev.startSec : undefined
+    const endSec = next.endSec !== undefined ? next.endSec : sameSource ? prev.endSec : undefined
+    if (startSec !== undefined) merged.startSec = startSec
+    if (endSec !== undefined) merged.endSec = endSec
+  }
+
+  if (sameSource && prev.description !== undefined) {
+    merged.description = prev.description
+  }
+
+  return merged
+}
+
+export function pruneSplitTimeline(
+  segments: SplitScreenSegment[] | null | undefined,
+  clips: ReadonlyArray<Pick<SplitScreenClipSource, 'id'>>,
+): SplitScreenSegment[] {
+  if (!segments?.length) return []
+  const validIds = new Set(clips.map((c) => c.id))
+  return segments.filter((s) => validIds.has(s.clipId))
+}
+
+let fallbackClipIdCounter = 0
+
+export function createSplitClipId(): string {
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `clip-${Date.now()}-${++fallbackClipIdCounter}`
 }
 
 export function nextReviewClipId(clips: SplitScreenClipSource[]): string {

@@ -160,5 +160,12 @@
   "syncAndCut": "Sync & Cut",
   "syncAndCutTitle": "Sync & cut split screen",
   "syncAndCutApply": "Apply cuts & sync",
-  "syncAndCutMultiRangeNote": "Sync offset applies to Video 2 across this job. Cuts apply only to this moment."
+  "syncAndCutMultiRangeNote": "Sync offset applies to Video 2 across this job. Cuts apply only to this moment.",
+  "syncAutoMatchHint": "Auto AI matches clips to speech at render unless you customize the timeline here.",
+  "segmentClip": "Segment clip",
+  "segmentClipHint": "Choose which B-roll clip plays in this segment.",
+  "newClip": "New clip",
+  "invalidBroll": "Finish or remove the incomplete B-roll clip.",
+  "allBrollDefault": "All B-roll (default)",
+  "allBrollDefaultHint": "Uses all B-roll clips automatically until you customize this moment."
 }
