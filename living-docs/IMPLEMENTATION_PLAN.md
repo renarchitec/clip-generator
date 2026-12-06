@@ -379,7 +379,7 @@ Aplikasi web berada di `apps/web`:
   - `/register`: Pendaftaran akun (hanya aktif jika belum ada user atau `ALLOW_REGISTRATION=true`).
   - `/` (`apps/web/src/routes/index.tsx`): Workspace untuk sumber utama, opsi render, monitor/seam Split Screen, dan Tinjau Momen. `/?from=<jobId>` memulihkan sumber dan pengaturan Split Screen bersama opsi render lainnya.
   - `apps/web/src/components/media-source-picker.tsx` dipakai untuk Video A dan B: URL, unggah/pilih/hapus aset lokal, atau pilih klip terbaru milik pengguna. `split-screen-panel.tsx` mengatur urutan/label/trim B-roll, panel, fit, volume, dan mode pencocokan.
-  - `apps/web/src/components/review-panel.tsx` menampilkan `split-timeline-editor.tsx` pada kartu kandidat; edit untuk kandidat terpilih dikirim sebagai `ranges[].splitTimeline` saat render.
+  - `apps/web/src/components/review-panel.tsx` membungkus tiap kandidat dan rentang transkrip kustom dengan `components/ui/accordion.tsx` (Radix Accordion `type="multiple"`, tertutup default, reset saat `previewId` berubah; kotak pilih dan tombol hapus berada di luar trigger `<button>` agar HTML valid) serta menampilkan alasan, `ClipHookField`, aksi render per momen, `split-timeline-editor.tsx`, dan kontrol tiga panel di dalam konten yang dapat dibuka; edit untuk kandidat terpilih dikirim sebagai `ranges[].splitTimeline` saat render.
   - `/jobs/`: Daftar seluruh job pengguna dari `GET /api/jobs`, status/tahap, progres job aktif, jumlah klip, usia relatif; diakses dari sidebar dan navigasi header mobile.
   - `/jobs/$jobId` (`apps/web/src/routes/jobs.$jobId.tsx`): detail progres SSE, pemutar hasil dan sumber lokal, ringkasan rasio/urutan panel/mode/volume serta daftar B-roll, pembatalan, unduh, buat ulang, dan hapus klip.
 
