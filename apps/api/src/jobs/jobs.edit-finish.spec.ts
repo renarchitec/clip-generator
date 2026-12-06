@@ -38,6 +38,43 @@ const mediaResolver = new MediaResolverService(
 const url = 'https://www.youtube.com/watch?v=example';
 const userId = 'user-1';
 
+test('job details and snapshots include effective hook settings on every clip', async () => {
+  const editedHook = {
+    hookBanner: false,
+    hookMotion: { entrance: 'zoom', exit: 'slide' },
+    hookDisplayMode: 'intro_card',
+    hookOverlayDuration: 'full_clip',
+  };
+  const inheritedHook = {
+    hookBanner: true,
+    hookMotion: { entrance: 'fade', exit: 'none' },
+    hookDisplayMode: 'live_overlay',
+    hookOverlayDuration: 2.5,
+  };
+  const job = {
+    id: 'job-1', url, status: 'done', hookBanner: true, hookMotionEntrance: 'fade', hookMotionExit: 'none',
+    hookDisplayMode: 'live_overlay', hookOverlayDuration: 2.5,
+    clips: [
+      { id: 'original', editorSettings: null, publications: [] },
+      { id: 'edited', editorSettings: { settings: editedHook }, publications: [] },
+      { id: 'partial', editorSettings: { settings: { hookBanner: false } }, publications: [] },
+    ],
+  };
+  const service = new JobsService(...[
+    { job: { findUnique: async ({ where }) => {
+      assert.deepEqual(where, { id: job.id, userId });
+      return job;
+    } } }, {}, {}, {}, {}, {}, {},
+  ] as unknown as ConstructorParameters<typeof JobsService>);
+  for (const result of [await service.findOne(job.id, userId), await service.snapshot(job.id, userId)]) {
+    assert.deepEqual(result.clips.map(({ hookBanner, hookMotion, hookDisplayMode, hookOverlayDuration }) =>
+      ({ hookBanner, hookMotion, hookDisplayMode, hookOverlayDuration })), [
+      inheritedHook, editedHook, { ...inheritedHook, hookBanner: false },
+    ]);
+    assert.equal('editorSettings' in result.clips[1], false);
+  }
+});
+
 test('queue helpers: runSeq 1 uses raw jobId, runSeq >= 2 namespaces BullMQ ID without colon and clip prefix', () => {
   assert.equal(bullJobIdForRun('job-abc', 1), 'job-abc');
   assert.equal(bullJobIdForRun('job-abc', 2), 'job-abc_r2');

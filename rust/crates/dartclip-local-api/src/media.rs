@@ -70,8 +70,25 @@ pub(crate) fn remove_file(root: &Path, path: &str) -> ApiResult<()> {
     }
 }
 
+const LIST_CLIP_COLUMNS: &str =
+    "c.*, j.url AS job_url, j.aspect_ratio, j.workspace_id AS job_workspace_id,
+    j.hook_banner, j.hook_motion_entrance, j.hook_motion_exit, j.engagement_json AS job_engagement,
+    e.settings AS clip_editor_settings";
+const LIST_CLIP_FROM: &str =
+    "FROM clips c JOIN jobs j ON j.id=c.job_id LEFT JOIN editor_clips e ON e.clip_id=c.id";
+
 fn map_list_clip(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-    let mut clip = db::clip(row)?;
+    let engagement = db::json_field(row, "job_engagement", Value::Null)?;
+    let hooks = json!({
+        "hookBanner": row.get::<_, bool>("hook_banner")?,
+        "hookMotion": {
+            "entrance": row.get::<_, String>("hook_motion_entrance")?,
+            "exit": row.get::<_, String>("hook_motion_exit")?,
+        },
+        "hookDisplayMode": engagement["hookDisplayMode"],
+        "hookOverlayDuration": engagement["hookOverlayDuration"],
+    });
+    let mut clip = db::clip_with_hooks(row, &hooks)?;
     clip["job"] = json!({
         "id": row.get::<_, String>("job_id")?,
         "workspaceId": row.get::<_, Option<String>>("job_workspace_id")?,
@@ -119,7 +136,7 @@ async fn list(
     let db = state.db();
     let (workspace_filter, workspace_id) = workspaces::clip_filter(&query);
     let from = format!(
-        "FROM clips c JOIN jobs j ON j.id=c.job_id WHERE j.status='done' AND {workspace_filter}
+        "{LIST_CLIP_FROM} WHERE j.status='done' AND {workspace_filter}
          AND (?2 IS NULL OR LOWER(c.title) LIKE ?2 ESCAPE '\\' OR LOWER(j.url) LIKE ?2 ESCAPE '\\')"
     );
     let total: i64 = db.query_row(
@@ -136,7 +153,7 @@ async fn list(
         Vec::new()
     } else {
         let mut stmt = db.prepare(&format!(
-            "SELECT c.*, j.url AS job_url, j.aspect_ratio, j.workspace_id AS job_workspace_id {from}
+            "SELECT {LIST_CLIP_COLUMNS} {from}
              ORDER BY c.created_at DESC, c.rowid DESC LIMIT ?3 OFFSET ?4"
         ))?;
         let rows = stmt.query_map(params![workspace_id, search, limit, offset], map_list_clip)?;
@@ -166,7 +183,7 @@ async fn recent(
     let db = state.db();
     let (workspace_filter, workspace_id) = workspaces::clip_filter(&query);
     let mut stmt = db.prepare(&format!(
-        "SELECT c.*, j.url AS job_url, j.aspect_ratio, j.workspace_id AS job_workspace_id FROM clips c JOIN jobs j ON j.id=c.job_id
+        "SELECT {LIST_CLIP_COLUMNS} {LIST_CLIP_FROM}
          WHERE j.status='done' AND {workspace_filter} ORDER BY c.created_at DESC,c.rowid DESC LIMIT ?2"
     ))?;
     let mut rows = stmt

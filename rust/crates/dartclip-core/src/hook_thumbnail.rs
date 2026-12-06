@@ -25,6 +25,8 @@ use tokio_util::sync::CancellationToken;
 pub const HOOK_INTRO_DURATION_SEC: f64 = 0.9;
 const HOOK_ENTRANCE_SEC: f64 = 0.45;
 const HOOK_EXIT_SEC: f64 = 0.26;
+const HOOK_SETTLE_BUFFER_MS: u64 = 50;
+const FRAME_END_BUFFER_MS: u64 = 100;
 /// Text-only motion: zoom starts at 88% size, slide travels 25% of the frame width.
 const HOOK_ZOOM_TRAVEL: f64 = 0.12;
 const HOOK_SLIDE_TRAVEL: f64 = 0.25;
@@ -92,13 +94,15 @@ pub(crate) async fn live_cover_frame(
     ffmpeg: &Path,
     clip: &Path,
     duration: f64,
+    hook_end: f64,
+    motion: &HookMotion,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let sidecar = poster_path(clip);
     let tmp = tempfile::Builder::new()
         .suffix(".png")
         .tempfile_in(sidecar.parent().unwrap())?;
-    let seek = 0.5_f64.min(duration / 2.);
+    let seek = live_cover_timestamp_ms(duration, hook_end, motion) as f64 / 1000.;
     tools::run(
         tools::ffmpeg(ffmpeg)
             .args(["-ss", &format!("{seek:.3}"), "-i"])
@@ -114,6 +118,31 @@ pub(crate) async fn live_cover_frame(
     }
     tmp.persist(sidecar)?;
     Ok(())
+}
+
+fn live_cover_timestamp_ms(duration: f64, hook_end: f64, motion: &HookMotion) -> u64 {
+    if motion.entrance == HookMotionPreset::None {
+        return 0;
+    }
+    let duration_ms = (duration * 1000.).floor() as u64;
+    let max_cover_ms = duration_ms.saturating_sub(FRAME_END_BUFFER_MS);
+    let end_ms = ((hook_end * 1000.).round() as u64)
+        .max(500)
+        .min(duration_ms);
+    let has_exit = end_ms < duration_ms;
+    let exit_len_ms = if has_exit {
+        ((HOOK_EXIT_SEC * 1000.) as u64).min(end_ms / 2)
+    } else {
+        0
+    };
+    let exit_start_ms = end_ms - exit_len_ms;
+    let entrance_ms = ((HOOK_ENTRANCE_SEC * 1000.) as u64).min(exit_start_ms);
+    let plateau_cap = if has_exit {
+        entrance_ms.max(exit_start_ms.saturating_sub(HOOK_SETTLE_BUFFER_MS))
+    } else {
+        end_ms
+    };
+    max_cover_ms.min((entrance_ms + HOOK_SETTLE_BUFFER_MS).min(plateau_cap))
 }
 
 pub(crate) async fn cover_frame_filtered(
@@ -1865,6 +1894,29 @@ pub(crate) async fn intro(
 mod tests {
     use super::*;
     use image::Rgb;
+
+    #[test]
+    fn live_cover_timestamp_lands_after_the_entrance_and_before_the_exit() {
+        assert_eq!(live_cover_timestamp_ms(8., 3.2, &HookMotion::default()), 0);
+
+        for entrance in [
+            HookMotionPreset::Fade,
+            HookMotionPreset::Slide,
+            HookMotionPreset::Zoom,
+        ] {
+            let motion = HookMotion {
+                entrance,
+                exit: HookMotionPreset::Fade,
+            };
+            for end in [2.5, 3.2, 4., 8.] {
+                assert_eq!(live_cover_timestamp_ms(8., end, &motion), 500);
+            }
+            assert_eq!(live_cover_timestamp_ms(8., 0.5, &motion), 250);
+            assert_eq!(live_cover_timestamp_ms(0.5, 0.5, &motion), 400);
+            assert_eq!(live_cover_timestamp_ms(0.08, 0.08, &motion), 0);
+        }
+    }
+
     #[test]
     fn live_banner_filter_honors_the_duration_and_does_not_extend_the_clip() {
         let filter =

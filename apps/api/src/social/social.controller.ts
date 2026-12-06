@@ -1,15 +1,20 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
   Get,
   HttpCode,
+  NotFoundException,
   Param,
+  ParseUUIDPipe,
+  Patch,
   Put,
   Query,
   Req,
   Res,
 } from '@nestjs/common';
+import { IsUUID, ValidateIf } from 'class-validator';
 import type { Request, Response } from 'express';
 import type { SocialPlatform } from '@clipper/shared';
 import type { AuthUser } from '../auth/auth.types';
@@ -20,6 +25,12 @@ import { SocialAppCredentialsService } from './app-credentials.service';
 import { buildSettingsRedirect } from './oauth';
 import { SocialProviderError } from './social-provider';
 import { SocialService } from './social.service';
+
+class SocialAccountWorkspaceDto {
+  @ValidateIf((_, value) => value !== null)
+  @IsUUID()
+  workspaceId!: string | null;
+}
 
 @Controller('social')
 export class SocialController {
@@ -47,9 +58,22 @@ export class SocialController {
   }
 
   @Get('accounts')
-  accounts(@CurrentUser() user: AuthUser) {
+  accounts(
+    @CurrentUser() user: AuthUser,
+    @Query('workspaceId', new ParseUUIDPipe({ optional: true })) workspaceId?: string,
+  ) {
     if (user.role === 'demo') return [];
-    return this.social.listAccounts(user.id);
+    return this.social.listAccounts(user.id, workspaceId);
+  }
+
+  @Patch('accounts/:id/workspace')
+  setAccountWorkspace(
+    @Param('id') id: string,
+    @CurrentUser() user: AuthUser,
+    @Body() dto: SocialAccountWorkspaceDto,
+  ) {
+    this.demo.assertPublishOrSocialAllowed(user.role);
+    return this.social.setAccountWorkspace(id, user.id, dto.workspaceId);
   }
 
   @Delete('accounts/:id')
@@ -76,9 +100,10 @@ export class SocialController {
     @Req() req: Request,
     @Res() res: Response,
     @CurrentUser() user: AuthUser,
+    @Query('workspaceId', new ParseUUIDPipe({ optional: true })) workspaceId?: string,
   ): Promise<void> {
     this.demo.assertPublishOrSocialAllowed(user.role);
-    return this.connect(req, res, user.id, 'youtube');
+    return this.connect(req, res, user.id, 'youtube', workspaceId);
   }
 
   @Get('youtube/callback')
@@ -97,9 +122,10 @@ export class SocialController {
     @Req() req: Request,
     @Res() res: Response,
     @CurrentUser() user: AuthUser,
+    @Query('workspaceId', new ParseUUIDPipe({ optional: true })) workspaceId?: string,
   ): Promise<void> {
     this.demo.assertPublishOrSocialAllowed(user.role);
-    return this.connect(req, res, user.id, 'tiktok');
+    return this.connect(req, res, user.id, 'tiktok', workspaceId);
   }
 
   @Get('tiktok/callback')
@@ -124,9 +150,10 @@ export class SocialController {
     @Req() req: Request,
     @Res() res: Response,
     @CurrentUser() user: AuthUser,
+    @Query('workspaceId', new ParseUUIDPipe({ optional: true })) workspaceId?: string,
   ): Promise<void> {
     this.demo.assertPublishOrSocialAllowed(user.role);
-    return this.connect(req, res, user.id, 'instagram');
+    return this.connect(req, res, user.id, 'instagram', workspaceId);
   }
 
   @Get('instagram/callback')
@@ -153,17 +180,19 @@ export class SocialController {
     res: Response,
     userId: string,
     platform: SocialPlatform,
+    workspaceId?: string,
   ): Promise<void> {
     const accept = req.headers.accept;
     const json = (Array.isArray(accept) ? accept.join(',') : accept ?? '').includes('application/json');
     try {
-      const url = await this.social.connectUrl(userId, platform);
+      const url = await this.social.connectUrl(userId, platform, workspaceId);
       if (json) {
         res.status(200).json({ url });
         return;
       }
       res.redirect(302, url);
     } catch (error) {
+      if (error instanceof BadRequestException || error instanceof NotFoundException) throw error;
       if (json) {
         const candidate = error instanceof SocialProviderError ? error.code : 'oauth_start';
         const code = /^[a-z_]{1,40}$/.test(candidate) ? candidate : 'oauth_start';

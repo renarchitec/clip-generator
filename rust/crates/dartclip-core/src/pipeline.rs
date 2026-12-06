@@ -210,6 +210,15 @@ struct LiveHook<'a> {
     duration: HookOverlayDuration,
 }
 
+impl LiveHook<'_> {
+    fn end(self, clip_duration: f64) -> f64 {
+        match self.duration {
+            HookOverlayDuration::Seconds(seconds) => seconds.min(clip_duration),
+            HookOverlayDuration::FullClip => clip_duration,
+        }
+    }
+}
+
 #[derive(Default)]
 struct EngagementOverlays<'a> {
     hook: Option<LiveHook<'a>>,
@@ -826,10 +835,7 @@ impl Pipeline {
         };
         let hook_path = work.path().join("live-hook.png");
         let badge_path = work.path().join("micro-prompt.png");
-        let hook_end = overlays.hook.map(|hook| match hook.duration {
-            HookOverlayDuration::Seconds(seconds) => seconds.min(duration),
-            HookOverlayDuration::FullClip => duration,
-        });
+        let hook_end = overlays.hook.map(|hook| hook.end(duration));
         let badge_timing = overlays
             .badge
             .and_then(|_| BADGE_WINDOW.start(duration))
@@ -4393,17 +4399,27 @@ impl Pipeline {
             }
             let poster = if live_overlay {
                 let sidecar = hook_thumbnail::poster_path(&clip);
-                match remove_hook_poster(&sidecar) {
-                    Ok(()) if live_hook.is_some() => {
+                match (remove_hook_poster(&sidecar), live_hook) {
+                    (Ok(()), Some(hook)) => {
+                        let duration = if opts.split_screen.is_some()
+                            || opts.exact_range
+                            || opts.primary_segments.is_some()
+                        {
+                            effective_duration
+                        } else {
+                            effective_duration.max(0.5)
+                        };
                         hook_thumbnail::live_cover_frame(
                             &self.config.tools.ffmpeg,
                             &clip,
-                            effective_duration,
+                            duration,
+                            hook.end(duration),
+                            &hook.motion,
                             cancel,
                         )
                         .await
                     }
-                    result => result,
+                    (result, _) => result,
                 }
             } else {
                 let cover_window = opts

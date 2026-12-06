@@ -3,7 +3,11 @@
  * Jalankan dari apps/api: node --experimental-strip-types src/social/oauth.spec.ts
  */
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import test from 'node:test';
+import { Module, ValidationPipe } from '@nestjs/common';
+import { NestFactory, Reflector } from '@nestjs/core';
+import { loadSource } from '../testing/load-source.ts';
 import {
   applySocialAppPatch,
   EMPTY_SOCIAL_APPS,
@@ -19,9 +23,140 @@ import {
   socialCallbackUrl,
   socialOAuthStateKey,
   TIKTOK_SCOPES,
+  type OAuthStatePayload,
   YOUTUBE_SCOPES,
   youtubeCallbackUrl,
 } from './oauth.ts';
+
+const resolve = createRequire(import.meta.url).resolve;
+const { SocialController } = loadSource<typeof import('./social.controller')>(resolve('./social.controller.ts'));
+const { SocialService } = loadSource<typeof import('./social.service')>(resolve('./social.service.ts'));
+const { AuthGuard } = loadSource<typeof import('../auth/auth.guard')>(resolve('../auth/auth.guard.ts'));
+const workspaceId = '331be617-86be-4dfa-9eab-75220c41bf52';
+const foreignId = 'a16ebf51-92f7-4461-82a7-45e3e8505208';
+
+test('social account routes filter exact workspaces and allow owners to assign or unassign', async (t) => {
+  const account = {
+    id: 'account', userId: 'owner', workspaceId, platform: 'youtube', displayName: 'Channel',
+    avatarUrl: null, createdAt: new Date(), expiresAt: null, accessTokenEnc: 'encrypted',
+  };
+  const rows = [account, { ...account, id: 'unassigned', workspaceId: null },
+    { ...account, id: 'foreign', userId: 'other' }];
+  const prisma = {
+    session: { findUnique: async () => ({ expiresAt: new Date(Date.now() + 60_000), user: { id: 'owner', role: 'member' } }) },
+    workspace: { findUnique: async ({ where }) => where.id === workspaceId && where.userId === 'owner' ? { id: workspaceId } : null },
+    socialAccount: {
+      findMany: async ({ where }) => rows.filter((row) =>
+        row.userId === where.userId && (where.workspaceId === undefined || row.workspaceId === where.workspaceId)),
+      findUnique: async ({ where }) => rows.find((row) => row.id === where.id && row.userId === where.userId),
+      update: async ({ where, data }) => Object.assign(rows.find((row) => row.id === where.id && row.userId === where.userId)!, data),
+    },
+  };
+  const [, credentials, config, demo] = Reflect.getMetadata('design:paramtypes', SocialController);
+  const social = new SocialService(prisma as never, {} as never, { platform: 'youtube' } as never,
+    { platform: 'tiktok' } as never, { platform: 'instagram' } as never, {} as never, {} as never);
+  class SocialTestModule {}
+  Module({
+    controllers: [SocialController],
+    providers: [
+      { provide: SocialService, useValue: social },
+      { provide: credentials, useValue: {} },
+      { provide: config, useValue: {} },
+      { provide: demo, useValue: { assertPublishOrSocialAllowed() {} } },
+    ],
+  })(SocialTestModule);
+  const app = await NestFactory.create(SocialTestModule, { logger: false, abortOnError: false });
+  t.after(() => app.close());
+  app.useGlobalGuards(new AuthGuard(new Reflector(), prisma as never));
+  app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
+  await app.listen(0, '127.0.0.1');
+  const url = `${await app.getUrl()}/social`;
+  const headers = { authorization: 'Bearer token' };
+  const get = (path: string) => fetch(`${url}${path}`, { headers });
+  const patch = (id: string, body: object) => fetch(`${url}/accounts/${id}/workspace`, {
+    method: 'PATCH',
+    headers: { ...headers, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  assert.deepEqual((await (await get('/accounts')).json()).map(({ id, workspaceId }) => [id, workspaceId]), [
+    ['account', workspaceId], ['unassigned', null],
+  ]);
+  const matched = await (await get(`/accounts?workspaceId=${workspaceId}`)).json();
+  assert.deepEqual(matched.map(({ id, workspaceId }) => [id, workspaceId]), [['account', workspaceId]]);
+  assert.equal('accessTokenEnc' in matched[0], false);
+  assert.deepEqual(await (await get(`/accounts?workspaceId=${foreignId}`)).json(), []);
+  assert.equal((await get('/accounts?workspaceId=uncategorized')).status, 400);
+  for (const body of [{}, { workspaceId: 'uncategorized' }, { workspaceId: 123 }]) {
+    assert.equal((await patch('account', body)).status, 400);
+  }
+  assert.equal((await patch('account', { workspaceId: foreignId })).status, 404);
+  assert.equal((await patch('foreign', { workspaceId })).status, 404);
+  assert.equal((await patch('missing', { workspaceId: null })).status, 404);
+  assert.equal((await (await patch('account', { workspaceId: null })).json()).workspaceId, null);
+  assert.deepEqual(await (await get(`/accounts?workspaceId=${workspaceId}`)).json(), []);
+  assert.equal((await (await patch('unassigned', { workspaceId })).json()).workspaceId, workspaceId);
+});
+
+test('OAuth scopes pending workspace assignments to the user and preserves assigned reconnects', async () => {
+  let account: { id: string; workspaceId: string | null } | undefined;
+  const pending = new Map<string, OAuthStatePayload>();
+  const workspace = { findUnique: async ({ where }) => where.id !== foreignId && where.userId === 'owner' ? { id: where.id } : null };
+  const prisma = {
+    workspace,
+    $transaction: async (fn) => fn({
+      workspace,
+      socialAccount: {
+        upsert: async ({ create, update }) => {
+          assert.equal('workspaceId' in update, false);
+          account ??= { id: 'account', workspaceId: create.workspaceId ?? null };
+          return account;
+        },
+        updateMany: async ({ where, data }) => {
+          assert.deepEqual(where, { id: 'account', workspaceId: null });
+          if (account?.workspaceId === null) account.workspaceId = data.workspaceId;
+        },
+      },
+      publication: { updateMany: async () => {} },
+    }),
+  };
+  const social = new SocialService(
+    prisma as never,
+    { socialTokenKey: '01'.repeat(32), publicWebUrl: 'https://clipper.test' } as never,
+    {
+      platform: 'youtube', available: true,
+      exchangeCode: async () => ({ accessToken: 'token' }),
+      fetchAccount: async () => ({ externalId: 'channel', displayName: 'Channel' }),
+    } as never,
+    { platform: 'tiktok' } as never,
+    { platform: 'instagram' } as never,
+    {
+      save: async ({ state, payload }) => pending.set(state, payload),
+      consume: async (state: string) => {
+        const payload = pending.get(state);
+        pending.delete(state);
+        return payload;
+      },
+    } as never,
+    { resolve: async () => ({ youtube: { clientId: 'client', clientSecret: 'secret' } }) } as never,
+  );
+  const reconnect = async (id?: string) => {
+    const url = new URL(await social.connectUrl('owner', 'youtube', id));
+    const state = url.searchParams.get('state')!;
+    assert.equal(pending.get(state)?.workspaceId, id);
+    await social.completeCallback('owner', 'youtube', 'code', state);
+  };
+  await assert.rejects(social.connectUrl('owner', 'youtube', foreignId), { status: 404 });
+  assert.equal(pending.size, 0);
+  await reconnect(workspaceId);
+  assert.equal(account?.workspaceId, workspaceId);
+  await reconnect('1a214768-6316-4a55-9dac-980b2fd05b69');
+  assert.equal(account?.workspaceId, workspaceId);
+  account!.workspaceId = null;
+  await reconnect(workspaceId);
+  assert.equal(account?.workspaceId, workspaceId);
+  await reconnect();
+  assert.equal(account?.workspaceId, workspaceId);
+});
 
 test('state acak membawa user/platform/verifier dan key Redis ber-namespace', () => {
   const pending = createOAuthState('user-1', 'youtube');

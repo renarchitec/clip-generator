@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
   color TEXT,
   icon TEXT,
   preset_json TEXT,
+  social_account_ids_json TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );

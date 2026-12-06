@@ -95,6 +95,10 @@ export class PublishTargetDto extends YoutubeCategoryDto {
 
 export class PublishClipDto extends YoutubeCategoryDto {
   @IsOptional()
+  @IsUUID()
+  workspaceId?: string | null;
+
+  @IsOptional()
   @IsInt()
   @Min(0)
   @Max(86_400_000)
@@ -117,6 +121,10 @@ export class PublishClipDto extends YoutubeCategoryDto {
 }
 
 export class BatchSchedulePublishDto extends YoutubeCategoryDto {
+  @IsOptional()
+  @IsUUID()
+  workspaceId?: string | null;
+
   @IsOptional()
   @IsArray()
   @ArrayMaxSize(20)

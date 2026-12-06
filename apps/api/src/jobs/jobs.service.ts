@@ -45,6 +45,7 @@ import {
 import { BriefHistoryService } from '../briefs/brief-history.service';
 import { ClipEditorService } from '../clips/clip-editor.service';
 import { workspaceScopeId } from '../clips/clip-editor-source.service';
+import { readClipHookSettings } from '../clips/clip-hook-settings';
 import { primarySegmentsSchema, validSecondarySourceEnd } from '../clips/clip-editor-settings';
 import { hookThumbnailFilePath, resolveClipPath } from '../clips/clip-path';
 import { CLIP_PUBLICATION_SELECT } from '../clips/clip-publications';
@@ -946,8 +947,6 @@ export class JobsService {
   }
 }
 
-type JobWithClips = Prisma.JobGetPayload<{ include: { clips: true } }>;
-
 type JobWithClipPublications = Prisma.JobGetPayload<{
   include: { clips: { include: { publications: typeof CLIP_PUBLICATION_SELECT } } };
 }>;
@@ -957,10 +956,11 @@ function withPublicationSummaries(job: JobWithClipPublications, active?: Map<str
   return {
     ...job,
     pendingClipsCount: computePendingClipsCount(job),
-    clips: job.clips.map(({ publications, editorSettings: _editorSettings, engagement, ...clip }) => ({
+    clips: job.clips.map(({ publications, editorSettings, engagement, ...clip }) => ({
       ...clip,
       activeRender: active?.get(clip.id) ?? null,
       ...readClipEngagement(engagement),
+      ...readClipHookSettings(editorSettings, job),
       publications: latestPerAccount(publications),
     })),
   };
@@ -968,7 +968,7 @@ function withPublicationSummaries(job: JobWithClipPublications, active?: Map<str
 
 type JobWithClipSummaries = ReturnType<typeof withPublicationSummaries>;
 
-function toSnapshot(job: JobWithClips | JobWithClipSummaries): JobSnapshot {
+function toSnapshot(job: JobWithClipSummaries): JobSnapshot {
   return {
     id: job.id,
     workspaceId: job.workspaceId ?? null,
@@ -1012,7 +1012,7 @@ function toSnapshot(job: JobWithClips | JobWithClipSummaries): JobSnapshot {
     clips: job.clips.map((clip) => ({
       id: clip.id,
       editorRevision: clip.editorRevision,
-      activeRender: 'activeRender' in clip ? clip.activeRender : null,
+      activeRender: clip.activeRender,
       workspaceId: clip.workspaceId ?? null,
       title: clip.title,
       startSec: clip.startSec,
@@ -1022,10 +1022,14 @@ function toSnapshot(job: JobWithClips | JobWithClipSummaries): JobSnapshot {
       platformCaptions: sanitizePlatformCaptions(clip.platformCaptions),
       viralScore: clip.viralScore,
       hookText: clip.hookText,
-      ...readClipEngagement('engagement' in clip ? clip.engagement : clip),
+      ...readClipEngagement(clip),
+      hookBanner: clip.hookBanner,
+      hookMotion: clip.hookMotion,
+      hookDisplayMode: clip.hookDisplayMode,
+      hookOverlayDuration: clip.hookOverlayDuration,
       downloadedAt: clip.downloadedAt,
       deletedAt: clip.deletedAt,
-      publications: 'publications' in clip ? clip.publications : [],
+      publications: clip.publications,
     })),
   };
 }

@@ -10,6 +10,7 @@ import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInThisContext } from 'node:vm';
 import ts from 'typescript';
+import { defaultHookCoverTimestampMs, type HookMotionPair } from '@clipper/shared';
 import * as clipPath from '../clips/clip-path.ts';
 import * as clipPublications from '../clips/clip-publications.ts';
 import * as publicMedia from '../clips/public-media.ts';
@@ -42,6 +43,9 @@ function load<T>(name: string, dependencies: Record<string, unknown>): T {
 }
 
 const tiktokApi = load<typeof import('../social/tiktok-api')>('../social/tiktok-api', {});
+const clipHookSettings = load<typeof import('../clips/clip-hook-settings')>('../clips/clip-hook-settings', {
+  '../workspaces/engagement-settings': engagementSettings,
+});
 const { InstagramUploader } = load<typeof import('./instagram-uploader')>('instagram-uploader', {
   './publish-helpers': helpers,
   './instagram-helpers': instagramHelpers,
@@ -58,12 +62,14 @@ const publishService = load<typeof import('./publish.service')>('publish.service
   './publish-helpers': helpers,
   './instagram-helpers': instagramHelpers,
   '../clips/clip-path': clipPath,
+  '../clips/clip-hook-settings': clipHookSettings,
   '../clips/clip-publications': clipPublications,
   '../queue/clip-social': clipSocial,
   '../queue/queue.constants': queueConstants,
 });
 const { ClipsService } = load<typeof import('../clips/clips.service')>('../clips/clips.service', {
   './clip-path': clipPath,
+  './clip-hook-settings': clipHookSettings,
   './clip-publications': clipPublications,
   '../publish/publish-helpers': helpers,
   '../media/media-helpers': mediaHelpers,
@@ -87,6 +93,26 @@ const { PublishProcessor } = load<typeof import('./publish.processor')>('publish
 const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0]);
 const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
 const pngPath = 'covers/clip/cover.png';
+
+test('the hook cover timestamp lands inside the visible hook window', () => {
+  const hookBanner = true;
+  const hookText = 'Clutch';
+  const animated: HookMotionPair = { entrance: 'slide', exit: 'fade' };
+  const still: HookMotionPair = { entrance: 'none', exit: 'fade' };
+  const hook = { hookBanner, hookText, hookMotion: animated };
+  assert.equal(defaultHookCoverTimestampMs({ ...hook, hookBanner: false }), null);
+  assert.equal(defaultHookCoverTimestampMs({ ...hook, hookText: '  ' }), null);
+  assert.equal(defaultHookCoverTimestampMs({ ...hook, hookDisplayMode: 'intro_card' }), 500);
+  assert.equal(defaultHookCoverTimestampMs({ ...hook, hookDisplayMode: 'intro_card', hookMotion: still }), 0);
+  assert.equal(defaultHookCoverTimestampMs({ ...hook, hookDisplayMode: 'live_overlay', hookMotion: still }), 0);
+  for (const hookOverlayDuration of [2.5, 3.2, 4, 'full_clip'] as const) {
+    assert.equal(defaultHookCoverTimestampMs({ ...hook, hookOverlayDuration, durationSec: 8 }), 500);
+  }
+  assert.equal(defaultHookCoverTimestampMs({ ...hook, hookOverlayDuration: 'full_clip' }), 500);
+  assert.equal(defaultHookCoverTimestampMs({ ...hook, hookOverlayDuration: 0.5, durationSec: 8 }), 250);
+  assert.equal(defaultHookCoverTimestampMs({ ...hook, durationSec: 0.5 }), 400);
+  assert.equal(defaultHookCoverTimestampMs({ ...hook, durationSec: 0.08 }), 0);
+});
 
 test('YouTube upload uses the selected category and defaults blank categories to 22', async (t) => {
   const categories: string[] = [];
@@ -242,7 +268,9 @@ test('publish scopes the cover file to the clip and maps cover options per platf
     findMany: async ({ where }) => created.filter(({ id }) => where.id.in.includes(id)),
   };
   const service = makeService(root, {
-    clip: { findFirst: async ({ where }) => ({ id: where.id, deletedAt: null }) },
+    clip: { findFirst: async ({ where }) => ({
+      id: where.id, filePath: 'clip.mp4', deletedAt: null, job: { url: 'Desktop upload', workspaceId: null },
+    }) },
     socialAccount: { findMany: async ({ where }) => where.id.in.map((id: string) => ({ id, platform: platforms[id] })) },
     publication,
     $transaction: async (fn: (tx: object) => Promise<unknown>) => fn({ publication }),
@@ -320,7 +348,7 @@ test('YouTube uses the rendered hook preview when no cover was selected and fall
     findMany: async ({ where }) => created.filter(({ id }) => where.id.in.includes(id)),
   };
   const service = makeService(root, {
-    clip: { findFirst: async () => ({ id: 'clip', filePath, deletedAt: null }) },
+    clip: { findFirst: async () => ({ id: 'clip', filePath, deletedAt: null, job: { url: 'Desktop upload', workspaceId: null } }) },
     socialAccount: { findMany: async () => [{ id: 'yt', platform: 'youtube' }] },
     publication,
     $transaction: async (fn: (tx: object) => Promise<unknown>) => fn({ publication }),
@@ -331,7 +359,7 @@ test('YouTube uses the rendered hook preview when no cover was selected and fall
   assert.deepEqual(created[0].options, { coverFilePath: `${filePath}.hook.png` });
 
   await service.publish('clip', { coverTimestampMs: 1200, targets: [target] }, 'owner');
-  assert.deepEqual(created[1].options, { coverTimestampMs: 1200 });
+  assert.deepEqual(created[1].options, { coverTimestampMs: 1200, coverFilePath: `${filePath}.hook.png` });
 
   await writeFile(join(root, `${filePath}.hook.png`), Buffer.alloc(helpers.MAX_COVER_IMAGE_BYTES + 1));
   await service.publish('clip', { targets: [target] }, 'owner');
