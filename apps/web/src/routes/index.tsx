@@ -138,6 +138,7 @@ import {
   type WatermarkSettings,
 } from "@/lib/watermark"
 import { formatFrameTime, FRAME_DEFAULT_SEC, useFramePreview, type FrameErrorKind } from "@/lib/frame-preview"
+import { formatTimeInput, parseTimeInput } from "@/lib/time-input"
 import {
   DEFAULT_SOURCE_WATERMARK,
   DEFAULT_SOURCE_WATERMARK_ICON,
@@ -283,6 +284,8 @@ function Dashboard() {
   const [cueRanges, setCueRanges] = useState<{ start: number; end: number; hookText?: string }[]>(draft?.cueRanges ?? [])
   const [activeManualIndex, setActiveManualIndex] = useState<number | null>(null)
   const [manualSplitCutIndex, setManualSplitCutIndex] = useState<number | null>(null)
+  const [manualTouched, setManualTouched] = useState<Record<string, boolean>>({})
+  const [manualSubmitted, setManualSubmitted] = useState(false)
   const [manualClipDialog, setManualClipDialog] = useState<{
     index: number
     title: string
@@ -338,10 +341,21 @@ function Dashboard() {
       if (mode === "manual") {
         const manualLimit = isDemo ? (demoRemainingClips ?? 3) : 10
         if (isDemo && manualLimit <= 0) return t.demoClipsExhausted
-        if (!value.ranges.length || value.ranges.length > manualLimit || value.ranges.some(({ start, end }) => !start.trim() || !end.trim() || !Number.isFinite(Number(start)) || !Number.isFinite(Number(end)) || Number(start) < 0 || Number(end) <= Number(start))) return t.rangesInvalid
-        if (dvrWindow && value.ranges.some(({ start, end }) =>
-          Number(start) < dvrWindow.startSec || Number(end) > dvrWindow.endSec || Number(end) - Number(start) > 1800
-        )) return t.liveRangeInvalid
+        const parsedRanges = value.ranges.map(({ start, end }) => ({
+          start: parseTimeInput(start),
+          end: parseTimeInput(end),
+        }))
+        if (
+          !value.ranges.length ||
+          value.ranges.length > manualLimit ||
+          parsedRanges.some(({ start, end }) => start === null || end === null || end <= start)
+        ) return t.rangesInvalid
+        if (
+          dvrWindow &&
+          parsedRanges.some(({ start, end }) =>
+            start === null || end === null || start < dvrWindow.startSec || end > dvrWindow.endSec || end - start > 1800,
+          )
+        ) return t.liveRangeInvalid
       }
       return undefined
     } },
@@ -357,7 +371,7 @@ function Dashboard() {
         createPreview.mutate({ ...sourceSettings, ...selectionInput(), splitScreen: threePanel ? null : (splitScreen.enabled && splitScreen.clips.length ? splitScreen : null), url: value.url.trim(), clipCount: isDemo ? 3 : REVIEW_MAX_SELECTABLE, targetDurationSec: value.duration, maxSourceSec: resolvedMaxSource, transcriptSource, ...(description.trim() ? { description: description.trim() } : {}) })
         return
       }
-      const body: JobInput = { ...sourceSettings, ...selectionInput(), url: value.url.trim(), mode, reframe, freeCrop: reframe === "free_crop" ? value.freeCrop ?? DEFAULT_FREE_CROP : null, captions, hookBanner, hookMotion: hookMotionRef.current, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, sourceWatermark: sourceWatermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { ranges: value.ranges.map(({ start, end, title, reason, hookText, primarySegments, splitTimeline, panelImages, ...engagement }) => ({ ...engagement, start: Number(start), end: Number(end), ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText?.trim() ? { hookText: hookText.trim() } : {}), ...(primarySegments?.length ? { primarySegments } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })) }) }
+      const body: JobInput = { ...sourceSettings, ...selectionInput(), url: value.url.trim(), mode, reframe, freeCrop: reframe === "free_crop" ? value.freeCrop ?? DEFAULT_FREE_CROP : null, captions, hookBanner, hookMotion: hookMotionRef.current, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, sourceWatermark: sourceWatermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { ranges: value.ranges.map(({ start, end, title, reason, hookText, primarySegments, splitTimeline, panelImages, ...engagement }) => ({ ...engagement, start: parseTimeInput(start) ?? 0, end: parseTimeInput(end) ?? 0, ...(title ? { title } : {}), ...(reason ? { reason } : {}), ...(hookText?.trim() ? { hookText: hookText.trim() } : {}), ...(primarySegments?.length ? { primarySegments } : {}), ...(splitTimeline?.length ? { splitTimeline } : {}), ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}) })) }) }
       submitJobPayload(dvrWindow ? { ...body, liveStreamId: dvrWindow.id } : body)
     },
   })
@@ -451,7 +465,9 @@ function Dashboard() {
     },
   })
   const firstReviewedStart = (preview.data?.candidates ?? []).reduce<number | null>((first, candidate) => first === null ? candidate.start : Math.min(first, candidate.start), null)
-  const firstManualStart = formValues.ranges.map(({ start }) => Number(start)).find((start) => Number.isFinite(start) && start >= 0)
+  const firstManualStart = formValues.ranges
+    .map(({ start }) => parseTimeInput(start))
+    .find((start): start is number => start !== null)
   const freeCropLiveId = reframe === "free_crop" ? dvrWindow?.id : undefined
   const suggestedFrameSec = freeCropLiveId && dvrWindow
     ? (firstManualStart !== undefined && firstManualStart >= dvrWindow.startSec && firstManualStart < dvrWindow.endSec
@@ -542,7 +558,18 @@ function Dashboard() {
     setSourceWatermark(normalizeSourceWatermark(job.sourceWatermark, { stripResolved: true }))
     outroPrefilled.current = true
     setOutroId(job.outro?.outroId ?? null)
-    if (job.ranges?.length) form.setFieldValue("ranges", job.ranges.map(({ start, end, ...range }) => ({ ...range, start: String(start), end: String(end) })))
+    if (job.ranges?.length) {
+      form.setFieldValue(
+        "ranges",
+        job.ranges.map(({ start, end, ...range }) => ({
+          ...range,
+          start: job.liveStreamId ? String(start) : formatTimeInput(start, { preserveDecimals: true }),
+          end: job.liveStreamId ? String(end) : formatTimeInput(end, { preserveDecimals: true }),
+        })),
+      )
+      setManualTouched({})
+      setManualSubmitted(false)
+    }
   }, [prefillKey, prefillJobId, editJobId, isDemo, source.data, form])
   const outroDefaults = useOutroDefault()
   const outros = useOutroLibrary()
@@ -1167,6 +1194,8 @@ function Dashboard() {
       }),
     onSuccess: (updated) => {
       clearReviewDraft()
+      setManualTouched({})
+      setManualSubmitted(false)
       setPendingEditBody(null)
       client.setQueryData(["jobs", updated.id], updated)
       void client.invalidateQueries({ queryKey: ["jobs"] })
@@ -1198,6 +1227,8 @@ function Dashboard() {
     mutationFn: (body: JobInput) => api<Job>("/jobs", { method: "POST", body: JSON.stringify(body) }),
     onSuccess: (job) => {
       clearReviewDraft()
+      setManualTouched({})
+      setManualSubmitted(false)
       void client.invalidateQueries({ queryKey: ["jobs"] })
       void client.invalidateQueries({ queryKey: workspacesKey })
       void client.invalidateQueries({ queryKey: ["auth", "me"] })
@@ -1306,7 +1337,7 @@ function Dashboard() {
       setSubmittingMomentKeys((current) => current.filter((key) => !keySet.has(key)))
     },
   })
-  const updateRange = (index: number, field: keyof ClipRange, value: string) =>
+  const updateRange = (index: number, field: keyof ClipRange, value: string, opts?: { preserveSegments?: boolean }) =>
     form.setFieldValue(
       "ranges",
       formValues.ranges.map((item, i) =>
@@ -1314,11 +1345,24 @@ function Dashboard() {
           ? {
               ...item,
               [field]: value,
-              ...(field === "start" || field === "end" ? { primarySegments: undefined } : {}),
+              ...(!opts?.preserveSegments && (field === "start" || field === "end") ? { primarySegments: undefined } : {}),
             }
           : item,
       ),
     )
+  const markManualTouched = (index: number, field: "start" | "end") =>
+    setManualTouched((current) => {
+      const key = `${index}:${field}`
+      return current[key] ? current : { ...current, [key]: true }
+    })
+  const handleManualTimeBlur = (index: number, field: "start" | "end", rawValue: string) => {
+    markManualTouched(index, field)
+    if (dvrWindow || !rawValue.trim()) return
+    const parsed = parseTimeInput(rawValue)
+    if (parsed === null) return
+    const formatted = formatTimeInput(parsed, { preserveDecimals: true })
+    if (formatted !== rawValue) updateRange(index, field, formatted, { preserveSegments: true })
+  }
   const updateRangeTimeline = (index: number, nextSegments: SplitScreenSegment[]) =>
     form.setFieldValue(
       "ranges",
@@ -1433,6 +1477,7 @@ function Dashboard() {
   const submit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (generationLocked.current) return
+    if (mode === "manual") setManualSubmitted(true)
     setError("")
     // Error validator level-form (mis. jumlah klip > 10) tidak punya field
     // sendiri, jadi tampilkan di alert supaya tombol tidak terlihat diam.
@@ -1772,9 +1817,12 @@ function Dashboard() {
         : "h-[240px] shrink-0 sm:h-[280px] lg:h-auto lg:min-h-0 lg:flex-1"
   const reviewSelectedTotal = selectedCandidates.length + cueRanges.length
   const dvrSpan = dvrWindow ? dvrWindow.endSec - dvrWindow.startSec : 0
-  const liveOffset = (value: string) => dvrWindow && value !== ""
-    ? String(Math.round((dvrWindow.endSec - Number(value)) * 1000) / 1000)
-    : value
+  const liveOffset = (value: string) => {
+    if (!dvrWindow || !value.trim()) return value
+    const parsed = parseTimeInput(value) ?? (Number.isFinite(Number(value)) ? Number(value) : null)
+    if (parsed === null) return ""
+    return String(Math.round((dvrWindow.endSec - parsed) * 1000) / 1000)
+  }
   const chooseLastSeconds = async (seconds: number) => {
     const { data, isError } = await sourceInfoQuery.refetch()
     if (form.state.values.url.trim() !== rawSourceUrl) return
@@ -1783,6 +1831,8 @@ function Dashboard() {
     const window = data.dvrWindow
     if (!window || window.id !== dvrWindow?.id || window.endSec - window.startSec < seconds) return
     form.setFieldValue("ranges", [{ ...form.state.values.ranges[0], start: String(window.endSec - seconds), end: String(window.endSec) }])
+    setManualTouched({})
+    setManualSubmitted(false)
     setError("")
   }
 
@@ -1977,17 +2027,43 @@ function Dashboard() {
                   const showTwoPanelVideoCut =
                     isTwoPanelSplit &&
                     validBrollClips.some((clip) => clip.mediaType !== "image")
-                  const rowStart = Number(rangeRow?.start)
-                  const rowEnd = Number(rangeRow?.end)
-                  const rowRangeValid = Boolean(
-                    rangeRow?.start?.trim() &&
-                      rangeRow?.end?.trim() &&
-                      Number.isFinite(rowStart) &&
-                      Number.isFinite(rowEnd) &&
-                      rowStart >= 0 &&
-                      rowEnd > rowStart,
+                  const rawStart = rangeRow?.start ?? ""
+                  const rawEnd = rangeRow?.end ?? ""
+                  const rowStart = parseTimeInput(rawStart)
+                  const rowEnd = parseTimeInput(rawEnd)
+                  const rowRangeValid = rowStart !== null && rowEnd !== null && rowEnd > rowStart
+                  const startTouched = Boolean(manualTouched[`${index}:start`])
+                  const endTouched = Boolean(manualTouched[`${index}:end`])
+                  const orderInvalid = rowStart !== null && rowEnd !== null && rowEnd <= rowStart
+                  const startMissing = !rawStart.trim() && manualSubmitted
+                  const endMissing = !rawEnd.trim() && manualSubmitted
+                  const startFormatInvalid = !dvrWindow && Boolean(rawStart.trim()) && rowStart === null && (startTouched || manualSubmitted)
+                  const endFormatInvalid = !dvrWindow && Boolean(rawEnd.trim()) && rowEnd === null && (endTouched || manualSubmitted)
+                  const dvrBoundsInvalid = Boolean(
+                    dvrWindow &&
+                      rowRangeValid &&
+                      (rowStart < dvrWindow.startSec || rowEnd > dvrWindow.endSec || rowEnd - rowStart > 1800),
                   )
-                  const effectiveRowDuration = rowRangeValid
+                  const startInvalid = dvrWindow
+                    ? startMissing || orderInvalid || dvrBoundsInvalid || (manualSubmitted && rowStart === null)
+                    : startFormatInvalid || startMissing || orderInvalid
+                  const endInvalid = dvrWindow
+                    ? endMissing || orderInvalid || dvrBoundsInvalid || (manualSubmitted && rowEnd === null)
+                    : endFormatInvalid || endMissing || orderInvalid
+                  const rowError = dvrWindow
+                    ? orderInvalid || dvrBoundsInvalid
+                      ? t.liveRangeInvalid
+                      : startMissing || endMissing
+                        ? t.rangeRequired
+                        : ""
+                    : startFormatInvalid || endFormatInvalid
+                      ? t.rangeTimeInvalid
+                      : orderInvalid
+                        ? t.rangeEndBeforeStart
+                        : startMissing || endMissing
+                          ? t.rangeRequired
+                          : ""
+                  const effectiveRowDuration = rowStart !== null && rowEnd !== null && rowEnd > rowStart
                     ? primaryOutputDuration(
                         resolvePrimarySegments(rowStart, rowEnd, rangeRow?.primarySegments),
                       )
@@ -2029,7 +2105,7 @@ function Dashboard() {
                     key={index}
                     className="grid grid-cols-[auto_minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-2 rounded-lg border border-border/70 bg-secondary/20 p-2.5"
                   >
-                    <span className="pb-2.5 font-mono text-xs font-medium tabular-nums text-muted-foreground">
+                    <span className="pb-3 font-mono text-xs font-medium tabular-nums text-muted-foreground sm:pb-2.5">
                       {String(index + 1).padStart(2, "0")}
                     </span>
                     <Field>
@@ -2038,16 +2114,21 @@ function Dashboard() {
                       </FieldLabel>
                       <Input
                         id={`range-start-${index}`}
-                        type="number"
-                        min="0"
-                        step="any"
+                        type={dvrWindow ? "number" : "text"}
+                        min={dvrWindow ? "0" : undefined}
+                        step={dvrWindow ? "any" : undefined}
+                        autoComplete={dvrWindow ? undefined : "off"}
+                        spellCheck={dvrWindow ? undefined : false}
                         required
                         aria-label={`${dvrWindow ? t.liveStartBack : t.startSec} ${index + 1}`}
+                        aria-invalid={startInvalid || undefined}
+                        aria-describedby={startInvalid && rowError ? `range-error-${index}` : undefined}
                         max={dvrWindow ? dvrSpan : undefined}
-                        placeholder={dvrWindow ? "30" : "0"}
-                        value={liveOffset(formValues.ranges[index]?.start ?? "")}
-                        onChange={(e) => updateRange(index, "start", liveOffset(e.target.value))}
-                        className="h-9 rounded-md bg-background tabular-nums"
+                        placeholder={dvrWindow ? "30" : "00:00"}
+                        value={dvrWindow ? liveOffset(rawStart) : rawStart}
+                        onChange={(e) => updateRange(index, "start", dvrWindow ? liveOffset(e.target.value) : e.target.value)}
+                        onBlur={() => handleManualTimeBlur(index, "start", rawStart)}
+                        className="min-h-11 rounded-md bg-background font-mono tabular-nums sm:h-9 sm:min-h-9"
                       />
                     </Field>
                     <Field>
@@ -2056,16 +2137,21 @@ function Dashboard() {
                       </FieldLabel>
                       <Input
                         id={`range-end-${index}`}
-                        type="number"
-                        min="0"
-                        step="any"
+                        type={dvrWindow ? "number" : "text"}
+                        min={dvrWindow ? "0" : undefined}
+                        step={dvrWindow ? "any" : undefined}
+                        autoComplete={dvrWindow ? undefined : "off"}
+                        spellCheck={dvrWindow ? undefined : false}
                         required
                         aria-label={`${dvrWindow ? t.liveEndBack : t.endSec} ${index + 1}`}
+                        aria-invalid={endInvalid || undefined}
+                        aria-describedby={endInvalid && rowError ? `range-error-${index}` : undefined}
                         max={dvrWindow ? dvrSpan : undefined}
-                        placeholder={dvrWindow ? "0" : "30"}
-                        value={liveOffset(formValues.ranges[index]?.end ?? "")}
-                        onChange={(e) => updateRange(index, "end", liveOffset(e.target.value))}
-                        className="h-9 rounded-md bg-background tabular-nums"
+                        placeholder={dvrWindow ? "0" : "00:30"}
+                        value={dvrWindow ? liveOffset(rawEnd) : rawEnd}
+                        onChange={(e) => updateRange(index, "end", dvrWindow ? liveOffset(e.target.value) : e.target.value)}
+                        onBlur={() => handleManualTimeBlur(index, "end", rawEnd)}
+                        className="min-h-11 rounded-md bg-background font-mono tabular-nums sm:h-9 sm:min-h-9"
                       />
                     </Field>
                     <Button
@@ -2076,14 +2162,33 @@ function Dashboard() {
                       disabled={formValues.ranges.length === 1}
                       onClick={() => {
                         form.setFieldValue("ranges", formValues.ranges.filter((_, i) => i !== index))
+                        setManualTouched((current) => {
+                          const next: Record<string, boolean> = {}
+                          for (const [key, touched] of Object.entries(current)) {
+                            const [rowIdxStr, field] = key.split(":")
+                            const rowIdx = Number(rowIdxStr)
+                            if (rowIdx === index) continue
+                            next[`${rowIdx > index ? rowIdx - 1 : rowIdx}:${field}`] = touched
+                          }
+                          return next
+                        })
                         setActiveManualIndex((current) => current === null ? null : current === index ? null : current > index ? current - 1 : current)
                         setManualSplitCutIndex((current) => current === null ? null : current === index ? null : current > index ? current - 1 : current)
                         setManualClipDialog((current) => current === null ? null : current.index === index ? null : current.index > index ? { ...current, index: current.index - 1 } : current)
                       }}
-                      className="mb-0.5 text-muted-foreground hover:text-destructive"
+                      className="size-11 text-muted-foreground hover:text-destructive sm:mb-0.5 sm:size-8"
                     >
-                      <X className="size-4" />
+                      <X aria-hidden="true" className="size-4" />
                     </Button>
+                    {rowError && (
+                      <p
+                        id={`range-error-${index}`}
+                        role="alert"
+                        className="col-span-full text-xs leading-snug text-destructive"
+                      >
+                        {rowError}
+                      </p>
+                    )}
                     <Field className="col-span-full">
                       <div className="flex items-center justify-between gap-2">
                         <FieldLabel htmlFor={`range-hook-${index}`} className="text-xs">
@@ -2498,7 +2603,11 @@ function Dashboard() {
             onChange={(src) => {
               if (rawSourceUrl !== (src.url ?? "").trim()) {
                 setKnownLiveSource(null)
-                if (isLive || previousLiveId) form.setFieldValue("ranges", [{ start: "", end: "" }])
+                if (isLive || previousLiveId) {
+                  form.setFieldValue("ranges", [{ start: "", end: "" }])
+                  setManualTouched({})
+                  setManualSubmitted(false)
+                }
               }
               setPrimary(src)
               form.setFieldValue("url", src.kind === "url" ? src.url ?? "" : src.mediaId ? "media://" + src.mediaId : src.clipId ? "clip://" + src.clipId : "")
@@ -3652,9 +3761,9 @@ function Dashboard() {
     {manualSplitCutIndex !== null && (() => {
       const target = formValues.ranges[manualSplitCutIndex]
       if (!target) return null
-      const startSec = Number(target.start)
-      const endSec = Number(target.end)
-      if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || startSec < 0 || endSec <= startSec) {
+      const startSec = parseTimeInput(target.start)
+      const endSec = parseTimeInput(target.end)
+      if (startSec === null || endSec === null || endSec <= startSec) {
         return null
       }
       return (
@@ -3680,8 +3789,8 @@ function Dashboard() {
                 i === idx
                   ? {
                       ...item,
-                      start: String(result.start),
-                      end: String(result.end),
+                      start: dvrWindow ? String(result.start) : formatTimeInput(result.start, { preserveDecimals: true }),
+                      end: dvrWindow ? String(result.end) : formatTimeInput(result.end, { preserveDecimals: true }),
                       primarySegments: result.primarySegments,
                       splitTimeline: result.splitTimeline,
                     }

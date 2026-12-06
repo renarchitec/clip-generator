@@ -3,6 +3,7 @@ import { useMutation, useQuery } from "@tanstack/react-query"
 import { useEffect, useState } from "react"
 import type { FreeCrop } from "./free-crop"
 import { api, type AspectRatio, type Reframe } from "@/lib/api"
+import { formatTimeInput, parseTimeInput } from "./time-input"
 
 export const FRAME_DEFAULT_SEC = 30
 export const FRAME_STEP_SEC = 15
@@ -17,20 +18,11 @@ export type FrameErrorKind = "busy" | "invalid" | "failed" | "network" | "expire
 
 /** Accepts "90", "90.5", "1:30" or "1:02:03". Returns null when the text is not a usable time. */
 export function parseFrameTime(text: string): number | null {
-  const value = text.trim()
-  if (!value) return null
-  const parts = value.split(":")
-  if (parts.length > 3 || parts.some((part) => !/^\d+(\.\d+)?$/.test(part.trim()))) return null
-  const seconds = parts.map((part) => Number(part.trim())).reduce((total, part) => total * 60 + part, 0)
-  return Number.isFinite(seconds) && seconds >= 0 && seconds <= FRAME_MAX_SEC ? seconds : null
+  return parseTimeInput(text, { maxSec: FRAME_MAX_SEC })
 }
 
 export function formatFrameTime(seconds: number): string {
-  const total = Math.max(0, Math.round(seconds))
-  const hours = Math.floor(total / 3600)
-  const minutes = Math.floor((total % 3600) / 60)
-  const rest = String(total % 60).padStart(2, "0")
-  return hours > 0 ? `${hours}:${String(minutes).padStart(2, "0")}:${rest}` : `${String(minutes).padStart(2, "0")}:${rest}`
+  return formatTimeInput(seconds)
 }
 
 const frameKey = (params: FrameParams) => JSON.stringify(
