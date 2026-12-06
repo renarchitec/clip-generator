@@ -437,7 +437,8 @@ function BatchScheduleBody({
 
   if (result) {
     const scheduledCount = result.scheduled.length
-    const skippedCount = result.skipped.length
+    const outsideWorkspaceCount = result.skipped.filter(({ reason }) => reason === "clip_workspace_mismatch").length
+    const duplicateCount = result.skipped.length - outsideWorkspaceCount
     return (
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
         <div className="min-h-0 flex-1 space-y-5 overflow-y-auto overscroll-contain px-4 py-5 sm:px-6">
@@ -452,9 +453,14 @@ function BatchScheduleBody({
                       ? t.batchResultScheduledOne
                       : t.batchResultScheduled.replace("{count}", String(scheduledCount))}
                 </p>
-                {skippedCount > 0 && (
+                {duplicateCount > 0 && (
                   <p className="text-xs text-muted-foreground">
-                    {t.batchResultSkipped.replace("{count}", String(skippedCount))}
+                    {t.batchResultSkipped.replace("{count}", String(duplicateCount))}
+                  </p>
+                )}
+                {outsideWorkspaceCount > 0 && (
+                  <p className="text-xs text-muted-foreground">
+                    {t.batchResultWorkspaceSkipped.replace("{count}", String(outsideWorkspaceCount))}
                   </p>
                 )}
               </div>

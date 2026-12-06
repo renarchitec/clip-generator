@@ -102,7 +102,7 @@ export class PublishClipDto extends YoutubeCategoryDto {
   @IsInt()
   @Min(0)
   @Max(86_400_000)
-  coverTimestampMs?: number;
+  coverTimestampMs?: number | null;
 
   @IsOptional()
   @IsUUID()

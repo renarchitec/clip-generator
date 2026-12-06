@@ -7,9 +7,9 @@ import {
   type ClipPublicationSummary, type HookPresentationSettings, type PublicationResponse,
   type ImageGenSettings, type ImageGenSettingsPatch,
   type MicroPromptConfig, type PlatformCaptions, type SocialAccountResponse,
-  type WorkspaceCaptionContext, type WorkspaceColor, type WorkspaceEngagementSettings, type WorkspaceIcon, type WorkspacePreset, type WorkspaceResponse,
+  type CreateWorkspacePayload, type UpdateWorkspacePayload, type WorkspaceEngagementSettings, type WorkspaceResponse,
 } from "@clipper/shared"
-export { CLIP_BULK_MAX, type BulkDeleteClipsResponse, type BulkMoveClipsWorkspaceResponse }
+export { CLIP_BULK_MAX, type BulkDeleteClipsResponse, type BulkMoveClipsWorkspaceResponse, type CreateWorkspacePayload, type UpdateWorkspacePayload }
 import { apiUrl, cachedPublishApiBase, isDesktopBuild, normalizePublishApiBase, publishApiUrl, publishAuthHeaders, publishSetupMessage } from "@/lib/desktop"
 import {
   MEDIA_UPLOAD_MAX_BYTES,
@@ -492,17 +492,6 @@ export const fetchSourceInfo = (url: string, live = false, signal?: AbortSignal)
   api<SourceChannelInfo>(`/jobs/source-info?url=${encodeURIComponent(url)}${live ? "&live=1" : ""}`, { signal })
 export const listMedia = () => api<MediaAssetResponse[]>("/media")
 export const workspacesKey = ["workspaces"] as const
-
-export interface CreateWorkspacePayload extends Omit<WorkspaceEngagementSettings, "youtubeCategoryId"> {
-  name: string
-  color?: WorkspaceColor | null
-  icon?: WorkspaceIcon | null
-  youtubeCategoryId?: string | null
-  socialAccountIds?: string[]
-  preset?: WorkspacePreset | (WorkspaceCaptionContext & WorkspaceEngagementSettings) | null
-}
-
-export type UpdateWorkspacePayload = Partial<CreateWorkspacePayload>
 
 export const fetchWorkspaces = () => api<WorkspaceResponse[]>("/workspaces")
 

@@ -421,10 +421,10 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
     mutationFn: async () => {
       const pinnedComment = platformExtras.youtube?.pinnedComment?.trim() ?? ""
       const hasYoutube = selectedYouTube.length > 0
-      const includeCover = coverTimestampMs !== null && hasCoverSupportingTarget
+      const sendCoverTimestamp = hasCoverSupportingTarget && (coverTimestampMs !== null || coverTouchedRef.current)
       let jpegBlob: Blob | undefined
 
-      if (includeCover && hasYoutube) {
+      if (sendCoverTimestamp && coverTimestampMs !== null && hasYoutube) {
         try {
           if (!coverPickerRef.current) throw new Error("Cover picker unavailable")
           jpegBlob = await coverPickerRef.current.captureJpeg()
@@ -436,7 +436,7 @@ function PublishBody({ clip, onClose }: { clip: PublishableClip; onClose: () => 
       const payload = {
         ...(!desktop && targetWorkspaceId ? { workspaceId: targetWorkspaceId } : {}),
         ...(scheduledIso ? { scheduledAt: scheduledIso } : {}),
-        ...(includeCover ? { coverTimestampMs } : {}),
+        ...(sendCoverTimestamp ? { coverTimestampMs } : {}),
         ...(hasYoutube ? { youtubeCategoryId: effectiveYoutubeCategoryId } : {}),
         targets: selectedIds.map((accountId) => {
           const account = available.find((item) => item.id === accountId)!
