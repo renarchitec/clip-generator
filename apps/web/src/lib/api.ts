@@ -6,7 +6,7 @@ import {
   type ClipImportChunkResponse, type ClipImportInitResponse, type ClipImportResponse, type ClipRemoteLink,
   type ClipPublicationSummary, type HookPresentationSettings, type PublicationResponse,
   type ImageGenSettings, type ImageGenSettingsPatch,
-  type MicroPromptConfig, type PlatformCaptions,
+  type MicroPromptConfig, type PlatformCaptions, type SocialAccountResponse,
   type WorkspaceCaptionContext, type WorkspaceColor, type WorkspaceEngagementSettings, type WorkspaceIcon, type WorkspacePreset, type WorkspaceResponse,
 } from "@clipper/shared"
 export { CLIP_BULK_MAX, type BulkDeleteClipsResponse, type BulkMoveClipsWorkspaceResponse }
@@ -108,6 +108,7 @@ export interface ClipCoverUploadResponse {
 export interface BatchSchedulePublishRequest {
   clipIds?: string[]
   accountIds: string[]
+  workspaceId?: string | null
   startAt?: string
   intervalHours: number
   privacy?: "public" | "unlisted" | "private"
@@ -497,6 +498,7 @@ export interface CreateWorkspacePayload extends Omit<WorkspaceEngagementSettings
   color?: WorkspaceColor | null
   icon?: WorkspaceIcon | null
   youtubeCategoryId?: string | null
+  socialAccountIds?: string[]
   preset?: WorkspacePreset | (WorkspaceCaptionContext & WorkspaceEngagementSettings) | null
 }
 
@@ -519,6 +521,12 @@ export const updateWorkspace = (id: string, payload: UpdateWorkspacePayload) =>
 export const deleteWorkspace = (id: string) =>
   api<void>(`/workspaces/${encodeURIComponent(id)}`, {
     method: "DELETE",
+  })
+
+export const assignSocialAccountWorkspace = (accountId: string, workspaceId: string | null) =>
+  api<SocialAccountResponse>(`/social/accounts/${encodeURIComponent(accountId)}/workspace`, {
+    method: "PATCH",
+    body: JSON.stringify({ workspaceId }),
   })
 
 export const setJobWorkspace = (jobId: string, workspaceId: string | null) =>

@@ -29,6 +29,13 @@ import type { TemplateSummaryLabels } from "@/lib/workspace-templates"
 import type { useT } from "@/lib/i18n"
 
 export {
+  resolvePublishWorkspace,
+  resolveSocialAccountWorkspaceId,
+  type PublishAccountLike,
+  type ResolvedPublishWorkspace,
+} from "@/lib/publish-workspace"
+
+export {
   WORKSPACE_COLORS,
   WORKSPACE_ICONS,
   WORKSPACE_MAX_PER_USER,

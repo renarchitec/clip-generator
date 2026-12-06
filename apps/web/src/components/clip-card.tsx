@@ -24,6 +24,7 @@ import { useIsMobile } from "@/hooks/use-mobile"
 import type { ActiveEditorRender } from "@/lib/clip-editor"
 import { formatScheduledDateTime, sourceLabel } from "@/lib/format"
 import { formatCompactCount, formatExactCount, summarizeClipViews } from "@/lib/format-views"
+import { hookCoverDefaultMs } from "@/lib/hook-motion"
 import { useLanguage, useT } from "@/lib/i18n"
 import { cn } from "@/lib/utils"
 import { clearDesktopClipRemoteLink, isUploadingPublication, metricsErrorMessage, publicationsKey, PublishDialog, refreshClipPublicationMetrics, type ClipPublication, type PublicationResponse } from "@/components/publish-dialog"
@@ -240,13 +241,37 @@ export function ClipCard({
   const isDownloaded = Boolean(downloaded || clip.downloadedAt)
   const hookText = clip.hookText?.trim() ?? ""
   const showHookText = Boolean(hookText && hookText.toLowerCase() !== title.trim().toLowerCase())
+  const fallbackCoverMs = poster.fallback ? hookCoverDefaultMs(clip) : null
 
   return <article className={cn(
     "clip-card group relative isolate min-w-0 overflow-hidden rounded-lg border border-border bg-card",
     frame === "uniform" ? "aspect-[9/16]" : clipAspectClass(clip.job.aspectRatio),
     selectionMode && selected && "border-accent ring-2 ring-accent ring-offset-2 ring-offset-background",
   )}>
-    <video key={`${clip.id}:${clip.editorRevision ?? 0}`} poster={poster.url} src={poster.fallback ? clipStreamUrl(clip.id, clip.editorRevision) : undefined} preload="metadata" muted playsInline tabIndex={-1} aria-hidden="true" className="absolute inset-0 size-full bg-black object-contain"/>
+    <video
+      key={`${clip.id}:${clip.editorRevision ?? 0}`}
+      poster={poster.url}
+      src={poster.fallback ? clipStreamUrl(clip.id, clip.editorRevision) : undefined}
+      preload="metadata"
+      muted
+      playsInline
+      tabIndex={-1}
+      aria-hidden="true"
+      onLoadedMetadata={
+        fallbackCoverMs !== null && fallbackCoverMs > 0
+          ? (event) => {
+              const video = event.currentTarget
+              const targetSec = fallbackCoverMs / 1000
+              const maxSec =
+                Number.isFinite(video.duration) && video.duration > 0.1
+                  ? Math.max(0, video.duration - 0.1)
+                  : targetSec
+              video.currentTime = Math.min(maxSec, targetSec)
+            }
+          : undefined
+      }
+      className="absolute inset-0 size-full bg-black object-contain"
+    />
     {isOverwriting && (
       <div aria-hidden="true" className="pointer-events-none absolute inset-0 z-[1] bg-black/45" />
     )}

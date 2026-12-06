@@ -27,7 +27,7 @@ import { DEFAULT_FREE_CROP, normalizeFreeCrop } from "@/lib/free-crop"
 import { useFramePreview } from "@/lib/frame-preview"
 import { getVideoEmbed } from "@/lib/embed"
 import { LlmStatus } from "@/components/llm-status"
-import { EditorRenderPlaceholderCard, JobAssembly } from "@/components/job-assembly"
+import { clipCardFromJob, EditorRenderPlaceholderCard, JobAssembly } from "@/components/job-assembly"
 import { ClipCard, ClipCardGrid } from "@/components/clip-card"
 import { useActiveEditorRenders } from "@/hooks/use-editor-renders"
 import { BatchScheduleDialog } from "@/components/batch-schedule-dialog"
@@ -184,7 +184,7 @@ function JobDetail() {
   const embed = snapshot ? getVideoEmbed(snapshot.url) : null
   const activeClips = useMemo(() => snapshot?.clips.filter((clip) => !clip.deletedAt) ?? [], [snapshot])
   const batchClips = useMemo(
-    () => (snapshot ? activeClips.map((clip) => ({ ...clip, job: { id: snapshot.id, url: snapshot.url, aspectRatio: snapshot.aspectRatio } })) : []),
+    () => (snapshot ? activeClips.map((clip) => clipCardFromJob(snapshot, clip)) : []),
     [snapshot, activeClips],
   )
   const clipCount = snapshot?.clipCount ?? snapshot?.ranges?.length ?? 0
@@ -565,7 +565,7 @@ function JobDetail() {
                         </Button>}
                       </div>
                       <ClipCardGrid aspectRatio={snapshot.aspectRatio} aria-label={t.readyClips}>
-                        {activeClips.map((clip, index) => <ClipCard key={clip.id} clip={{ ...clip, job: { id: snapshot.id, url: snapshot.url, aspectRatio: snapshot.aspectRatio, workspaceId: snapshot.workspaceId ?? null } }} index={index} meta={`${formatTime(clip.startSec)}–${formatTime(clip.endSec)}`} downloaded={!!clip.downloadedAt} />)}
+                        {activeClips.map((clip, index) => <ClipCard key={clip.id} clip={clipCardFromJob(snapshot, clip)} index={index} meta={`${formatTime(clip.startSec)}–${formatTime(clip.endSec)}`} downloaded={!!clip.downloadedAt} />)}
                       </ClipCardGrid>
                     </>
                   )}
@@ -597,7 +597,7 @@ function JobDetail() {
                         t={t}
                       />
                     ))}
-                    {activeClips.map((clip, index) => <ClipCard key={clip.id} clip={{ ...clip, job: { id: snapshot.id, url: snapshot.url, aspectRatio: snapshot.aspectRatio, workspaceId: snapshot.workspaceId ?? null } }} index={index} meta={`${formatTime(clip.startSec)}–${formatTime(clip.endSec)}`} downloaded={!!clip.downloadedAt} />)}
+                    {activeClips.map((clip, index) => <ClipCard key={clip.id} clip={clipCardFromJob(snapshot, clip)} index={index} meta={`${formatTime(clip.startSec)}–${formatTime(clip.endSec)}`} downloaded={!!clip.downloadedAt} />)}
                   </ClipCardGrid>
                 </>
               ) : (
@@ -617,6 +617,7 @@ function JobDetail() {
       {publishEnabled && !isDesktop && snapshot && activeClips.length > 0 && (
         <BatchScheduleDialog
           jobId={snapshot.id}
+          workspaceId={snapshot.workspaceId ?? null}
           clips={batchClips}
           open={batchScheduleOpen}
           onOpenChange={setBatchScheduleOpen}
