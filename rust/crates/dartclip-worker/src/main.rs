@@ -165,6 +165,8 @@ impl Args {
         let mut config = PipelineConfig::new(ToolPaths::resolve(&self.clips_dir)?, &self.clips_dir);
         config.temp_root = env_path("TEMP_ROOT");
         config.font_dir = Some(self.fonts_dir.clone());
+        // One filter thread keeps peak RAM inside the 4.3 GB render VM.
+        config.filter_threads = dartclip_core::tools::filter_threads_from_env(Some(1));
         if let Ok(encoder) = env::var("VIDEO_ENCODER") {
             if !encoder.trim().is_empty() {
                 config.video_encoder = encoder.trim().into();

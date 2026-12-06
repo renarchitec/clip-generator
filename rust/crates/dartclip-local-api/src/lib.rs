@@ -10,8 +10,8 @@ mod settings;
 mod source_info;
 mod tasks;
 mod templates;
-mod workspaces;
 mod tools_api;
+mod workspaces;
 
 use axum::{
     extract::{Request, State},
@@ -135,6 +135,8 @@ impl AppState {
         let mut config = PipelineConfig::new(tools, &self.0.config.clips_dir);
         config.temp_root = Some(self.0.config.data_dir.join("work"));
         config.font_dir = self.0.config.fonts_dir.clone();
+        // Desktop has the RAM for FFmpeg's automatic filter threading.
+        config.filter_threads = dartclip_core::tools::filter_threads_from_env(None);
         let (providers, image_endpoint, stt_config) = {
             let store = self.settings();
             config.video_encoder = store.encoder().to_owned();
@@ -308,6 +310,9 @@ impl ApiError {
     }
     fn unavailable(message: impl ToString) -> Self {
         Self(StatusCode::SERVICE_UNAVAILABLE, message.to_string())
+    }
+    fn unprocessable(message: impl ToString) -> Self {
+        Self(StatusCode::UNPROCESSABLE_ENTITY, message.to_string())
     }
 }
 impl IntoResponse for ApiError {

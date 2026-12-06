@@ -76,6 +76,8 @@ pub struct PipelineConfig {
     pub font_dir: Option<PathBuf>,
     pub video_encoder: String,
     pub render_timeout: Duration,
+    /// FFmpeg filter threads for multi-frame renders; `None` = FFmpeg auto.
+    pub filter_threads: Option<u32>,
 }
 impl PipelineConfig {
     pub fn new(tools: ToolPaths, clips_dir: impl Into<PathBuf>) -> Self {
@@ -86,6 +88,7 @@ impl PipelineConfig {
             font_dir: None,
             video_encoder: "libx264".into(),
             render_timeout: Duration::from_secs(900),
+            filter_threads: Some(1),
         }
     }
 }
@@ -122,6 +125,20 @@ impl Pipeline {
             anyhow!("Transkripsi audio belum dikonfigurasi. Atur provider STT atau STT_BASE_URL dan STT_API_KEY.")
         })?;
         Transcriber::new(cfg.clone(), self.config.tools.clone())
+    }
+    /// Speech-to-text of a rendered clip, for clips saved without a transcript.
+    pub async fn transcribe_clip(
+        &self,
+        clip: &Path,
+        language: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String> {
+        let stt = self.transcriber()?;
+        let dir = self.workdir("caption-stt-")?;
+        let cues = stt
+            .media(clip, None, 0., language, dir.path(), cancel)
+            .await?;
+        Ok(llm::clip_transcript(&cues, 0., f64::INFINITY))
     }
     fn workdir(&self, prefix: &str) -> Result<tempfile::TempDir> {
         let mut b = tempfile::Builder::new();
@@ -222,9 +239,16 @@ impl OverlayTiming {
 }
 
 fn micro_prompt_filter(input: usize, base: &str, timing: OverlayTiming) -> [String; 2] {
+    // Repeat the single badge frame only across its visible window.
+    let frames = ((timing.end - timing.start) * 30.).ceil().max(0.) as u32 + 1;
     [
-        format!("[{input}:v]format=rgba,{}[microprompt]", timing.fade_in()),
-        format!("{base}[microprompt]overlay=x=(main_w-overlay_w)/2:y=main_h*0.72-overlay_h:format=auto{}[badgeout]", timing.enable()),
+        format!(
+            "[{input}:v]format=yuva420p,loop=loop={}:size=1:start=0,setpts=N/(30*TB)+{:.3}/TB,{}[microprompt]",
+            frames - 1,
+            timing.start,
+            timing.fade_in()
+        ),
+        format!("{base}[microprompt]overlay=x=(main_w-overlay_w)/2:y=main_h*0.72-overlay_h:eof_action=pass:format=auto{}[badgeout]", timing.enable()),
     ]
 }
 
@@ -249,7 +273,12 @@ pub fn black_bars(w: u32, h: u32) -> String {
     format!("scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1")
 }
 pub fn blurred_fill(w: u32, h: u32) -> String {
-    format!("split=2[fg][bg];[bg]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},boxblur=luma_radius=min(h\\,w)/10:luma_power=2[blurred];[fg]scale={w}:{h}:force_original_aspect_ratio=decrease[sharp];[blurred][sharp]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2,setsar=1")
+    // Blur at quarter resolution: same look after upscale, 16x fewer pixels.
+    let (bw, bh) = (quarter_even(w), quarter_even(h));
+    format!("split=2[fg][bg];[bg]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},boxblur=luma_radius=min(h\\,w)/10:luma_power=2,scale={w}:{h}:flags=bilinear[blurred];[fg]scale={w}:{h}:force_original_aspect_ratio=decrease[sharp];[blurred][sharp]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2,setsar=1")
+}
+pub(crate) fn quarter_even(n: u32) -> u32 {
+    ((f64::from(n) / 8.).round() as u32 * 2).max(2)
 }
 fn center(cx: f64) -> f64 {
     if cx.is_finite() {
@@ -643,7 +672,7 @@ impl Pipeline {
         out: &Path,
         cancel: &CancellationToken,
     ) -> Result<f64> {
-        let mut cmd = tools::ffmpeg(&self.config.tools.ffmpeg);
+        let mut cmd = tools::ffmpeg_threaded(&self.config.tools.ffmpeg, self.config.filter_threads);
         let mut filters = Vec::new();
         let mut inputs = String::new();
         let mut total_frames = 0;
@@ -678,7 +707,7 @@ impl Pipeline {
             segments.len()
         ));
         cmd.args(["-filter_complex", &filters.join(";"), "-map", "[v]"]);
-        tools::video_encoder(&mut cmd, &self.config.video_encoder, "20");
+        tools::video_encoder_intermediate(&mut cmd);
         if has_audio {
             cmd.args([
                 "-map",
@@ -828,6 +857,11 @@ impl Pipeline {
             .await??;
             check_cancel(cancel)?;
         }
+        let banner_h = if hook_end.is_some() {
+            image::image_dimensions(&hook_path)?.1
+        } else {
+            0
+        };
         let layout = split
             .filter(|_| panels.is_none())
             .map(|split| split_screen::split_panel_dims_for(&split.config));
@@ -899,7 +933,7 @@ impl Pipeline {
                 vol > 0.001,
                 &path,
                 &self.config.tools,
-                &self.config.video_encoder,
+                self.config.filter_threads,
                 self.config.render_timeout,
                 cancel,
             )
@@ -1132,7 +1166,8 @@ impl Pipeline {
             .suffix(".mp4")
             .tempfile_in(out.parent().unwrap())?;
         let build = |with_marks: bool| {
-            let mut cmd = tools::ffmpeg(&self.config.tools.ffmpeg);
+            let mut cmd =
+                tools::ffmpeg_threaded(&self.config.tools.ffmpeg, self.config.filter_threads);
             cmd.current_dir(work.path())
                 .args([
                     "-ss",
@@ -1144,7 +1179,7 @@ impl Pipeline {
                 .arg(&video);
             if let Some(paths) = panels {
                 for path in paths {
-                    cmd.args(["-loop", "1", "-framerate", "30", "-i"]).arg(path);
+                    cmd.arg("-i").arg(path);
                 }
             }
             if let Some((path, _)) = &broll {
@@ -1178,34 +1213,27 @@ impl Pipeline {
             if with_marks {
                 input += layers.len() + usize::from(src_wm.is_some());
             }
-            let mut image_input = |path: &Path, seconds: f64| {
-                cmd.args([
-                    "-loop",
-                    "1",
-                    "-framerate",
-                    "30",
-                    "-t",
-                    &format!("{seconds:.3}"),
-                    "-i",
-                ])
-                .arg(path);
+            let mut image_input = |path: &Path| {
+                // One decoded frame; the filters repeat it only where it changes.
+                cmd.arg("-i").arg(path);
                 let idx = input;
                 input += 1;
                 idx
             };
             if let Some((hook, end)) = overlays.hook.zip(hook_end) {
                 chain.extend(hook_thumbnail::live_banner_filter(
-                    image_input(&hook_path, end),
+                    image_input(&hook_path),
                     &label,
                     duration,
                     end,
+                    banner_h,
                     hook.motion,
                 ));
                 label = "[livehookout]".into();
             }
             if let Some(timing) = badge_timing {
                 chain.extend(micro_prompt_filter(
-                    image_input(&badge_path, duration),
+                    image_input(&badge_path),
                     &label,
                     timing,
                 ));
@@ -1307,7 +1335,15 @@ impl Pipeline {
             .prefix(".outro-")
             .suffix(".mp4")
             .tempfile_in(out.parent().unwrap())?;
-        let mut cmd = tools::ffmpeg(&self.config.tools.ffmpeg);
+        match self.outro_copy(clip, outro, c, o, tmp.path(), cancel).await {
+            Ok(()) => {
+                tmp.persist(out)?;
+                return Ok(());
+            }
+            Err(e) if cancel.is_cancelled() => return Err(e),
+            Err(e) => log::warn!("outro re-encodes the whole clip: {e:#}"),
+        }
+        let mut cmd = tools::ffmpeg_threaded(&self.config.tools.ffmpeg, self.config.filter_threads);
         cmd.arg("-i").arg(clip).arg("-i").arg(outro);
         let mut next = 2;
         let mut audio = |i: u32, m: tools::MediaInfo| {
@@ -1355,6 +1391,80 @@ impl Pipeline {
         }
         tmp.persist(out)?;
         Ok(())
+    }
+
+    /// Fast path: encode only the outro with the clip's H.264 headers and
+    /// stream-copy the clip video in front of it. Errors mean "re-encode instead".
+    async fn outro_copy(
+        &self,
+        clip: &Path,
+        outro: &Path,
+        c: tools::MediaInfo,
+        o: tools::MediaInfo,
+        out: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let t = &self.config.tools;
+        let target = tools::probe_copyable_video(&t.ffprobe, clip, cancel)
+            .await?
+            .ok_or_else(|| anyhow!("clip video cannot be stream-copied"))?;
+        let dir = self.workdir("outro-part-")?;
+        let part = dir.path().join("outro.mp4");
+        let (w, h, fps) = (c.width, c.height, c.fps);
+        let mut cmd = tools::ffmpeg_threaded(&t.ffmpeg, self.config.filter_threads);
+        cmd.arg("-i").arg(outro).args([
+            "-filter_complex",
+            &format!(
+                "[0:v]{},fps={fps:.3},format=yuv420p,setpts=PTS-STARTPTS[ov]",
+                blurred_fill(w, h)
+            ),
+            "-map",
+            "[ov]",
+            "-an",
+        ]);
+        tools::video_encoder_matching(&mut cmd, &self.config.video_encoder, &target);
+        tools::run(
+            cmd.args(["-f", "mp4"]).arg(&part),
+            self.config.render_timeout,
+            cancel,
+        )
+        .await?;
+        if tools::probe_copyable_video(&t.ffprobe, &part, cancel)
+            .await?
+            .as_ref()
+            != Some(&target)
+        {
+            bail!("outro H.264 headers differ from the clip");
+        }
+        tools::concat_video_copy(
+            &t.ffmpeg,
+            &t.ffprobe,
+            [clip, &part],
+            |cmd| {
+                let mut next = 1;
+                let mut audio = |path: &Path, m: tools::MediaInfo| {
+                    if m.has_audio {
+                        cmd.arg("-i").arg(path);
+                    } else {
+                        tools::silence(cmd, m.duration);
+                    }
+                    next += 1;
+                    format!("{}:a:0", next - 1)
+                };
+                let (ca, oa) = (audio(clip, c), audio(outro, o));
+                [
+                    tools::audio_filter(&ca, "ca", c.duration, ""),
+                    tools::audio_filter(&oa, "oa", o.duration, ""),
+                    "[ca][oa]concat=n=2:v=0:a=1[a]".into(),
+                ]
+                .join(";")
+            },
+            "128k",
+            (w, h, c.duration + o.duration),
+            out,
+            cancel,
+        )
+        .await
     }
 }
 
@@ -1940,7 +2050,7 @@ impl Pipeline {
         if !(1..=2).contains(&formats.len()) {
             bail!("unexpected editor source format selection");
         }
-        let mut cmd = tools::ffmpeg(&self.config.tools.ffmpeg);
+        let mut cmd = tools::ffmpeg_threaded(&self.config.tools.ffmpeg, self.config.filter_threads);
         cmd.arg("-xerror");
         for format in formats {
             let direct = format["url"]
@@ -2025,7 +2135,7 @@ impl Pipeline {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<tools::MediaInfo> {
-        let mut cmd = tools::ffmpeg(&self.config.tools.ffmpeg);
+        let mut cmd = tools::ffmpeg_threaded(&self.config.tools.ffmpeg, self.config.filter_threads);
         cmd.args(["-ss", &format!("{start:.6}"), "-i"]).arg(path);
         self.encode_editor_preview(cmd, "0:a:0?", duration, dest, timeout, cancel)
             .await
@@ -3181,7 +3291,8 @@ impl Pipeline {
             let tmp = tempfile::Builder::new()
                 .suffix(".mp4")
                 .tempfile_in(dest.parent().unwrap())?;
-            let mut cmd = tools::ffmpeg(&self.config.tools.ffmpeg);
+            let mut cmd =
+                tools::ffmpeg_threaded(&self.config.tools.ffmpeg, self.config.filter_threads);
             cmd.args(["-ss", &format!("{seek:.6}"), "-i"]).arg(&source);
             cmd.args([
                 "-t", "3", "-map", "0:v:0", "-an",
@@ -3423,6 +3534,7 @@ impl Pipeline {
             .tempfile_in(parent)?;
         hook_thumbnail::intro(
             &self.config.tools.ffmpeg,
+            &self.config.tools.ffprobe,
             clip,
             &sidecar,
             // `intro` ignores the layers for none/none and uses the flat poster.
@@ -3433,6 +3545,7 @@ impl Pipeline {
             tmp.path(),
             meta,
             &self.config.video_encoder,
+            self.config.filter_threads,
             cancel,
             motion,
         )
@@ -3626,10 +3739,18 @@ impl Pipeline {
                 );
             }
         }
-        let mut cues = if local_job || dvr.is_some() || !needs_transcript {
+        // Social captions need the clip's words even when nothing else does:
+        // subtitles are fetched best effort, STT only when it is configured.
+        let caption_cues = self.llm.is_some() && manual && !local_job && dvr.is_none();
+        let caption_stt = self.llm.is_some()
+            && manual
+            && dvr.is_none()
+            && job.transcript_source != TranscriptSource::Youtube
+            && self.transcriber().is_ok();
+        let mut cues = if local_job || dvr.is_some() || (!needs_transcript && !caption_cues) {
             vec![]
-        } else if manual && !job.captions && split_config.is_some() {
-            if split_config.is_some_and(SplitScreenConfig::auto_match) {
+        } else if manual && !job.captions && (split_config.is_some() || !needs_transcript) {
+            if split_config.is_some_and(SplitScreenConfig::auto_match) || caption_cues {
                 self.optional_cues(TranscriptSource::Auto, &job.url, dir.path(), cancel)
                     .await?
             } else {
@@ -3658,17 +3779,19 @@ impl Pipeline {
                 .any(|(_, range)| range.split_timeline.as_ref().is_none_or(Vec::is_empty));
         let requires_manual_stt = job.captions
             || (dvr.is_none() && split_config.is_none() && job.hook_text_override.is_none());
-        let manual_stt =
-            if cues.is_empty() && manual && !local_job && (requires_manual_stt || needs_split_cues)
-            {
-                if requires_manual_stt {
-                    Some(self.transcriber()?)
-                } else {
-                    self.transcriber().ok()
-                }
+        let manual_stt = if cues.is_empty()
+            && manual
+            && !local_job
+            && (requires_manual_stt || needs_split_cues || caption_stt)
+        {
+            if requires_manual_stt {
+                Some(self.transcriber()?)
             } else {
-                None
-            };
+                self.transcriber().ok()
+            }
+        } else {
+            None
+        };
         if let Some(info) = local_info.filter(|_| !manual) {
             on_progress(stage(
                 "transcribe",
@@ -3987,7 +4110,7 @@ impl Pipeline {
                 ..moment.clone()
             };
             let range_cues = if let Some(info) =
-                local_info.filter(|_| manual && (job.captions || match_needs_cues))
+                local_info.filter(|_| manual && (job.captions || match_needs_cues || caption_stt))
             {
                 on_progress(stage(
                     "transcribe",
@@ -4023,7 +4146,7 @@ impl Pipeline {
                 Some(speech)
             } else if let Some(stt) = manual_stt
                 .as_ref()
-                .filter(|_| requires_manual_stt || match_needs_cues)
+                .filter(|_| requires_manual_stt || match_needs_cues || caption_stt)
             {
                 on_progress(stage(
                     "transcribe",
@@ -4044,7 +4167,7 @@ impl Pipeline {
                     )
                     .await;
                 check_cancel(cancel)?;
-                let speech = if job.captions || split_config.is_none() {
+                let speech = if job.captions || (split_config.is_none() && requires_manual_stt) {
                     speech?
                 } else {
                     speech.unwrap_or_default()
@@ -4420,6 +4543,11 @@ mod tests {
         let start = BADGE_WINDOW.start(end).unwrap();
         let filters = micro_prompt_filter(3, "[base]", OverlayTiming { start, end });
         assert!(filters[0].contains("fade=t=in:st=8.800:d=0.200:alpha=1"));
+        // One badge frame repeated only over the 3.2s window, starting at 8.8s.
+        assert!(filters[0].starts_with(
+            "[3:v]format=yuva420p,loop=loop=96:size=1:start=0,setpts=N/(30*TB)+8.800/TB,"
+        ));
+        assert!(filters[1].contains("eof_action=pass"));
         assert!(filters[1].contains("enable='between(t,8.800,12.000)'"));
         assert!(filters[1].contains("y=main_h*0.72-overlay_h"));
         assert_eq!(BADGE_WINDOW.start(1.5), Some(0.));
@@ -4685,8 +4813,16 @@ esac
     #[test]
     fn reframe_graphs_match_worker_dimensions() {
         assert_eq!(black_bars(1080,1920),"scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,setsar=1");
-        assert!(blurred_fill(1920, 1080)
-            .contains(r"boxblur=luma_radius=min(h\,w)/10:luma_power=2[blurred]"));
+        assert!(blurred_fill(1920, 1080).contains(r"[bg]scale=480:270:force_original_aspect_ratio=increase,crop=480:270,boxblur=luma_radius=min(h\,w)/10:luma_power=2,scale=1920:1080:flags=bilinear[blurred]"));
+        assert_eq!(
+            (
+                quarter_even(1080),
+                quarter_even(1920),
+                quarter_even(960),
+                quarter_even(3)
+            ),
+            (270, 480, 240, 2)
+        );
         let filter = free_crop_filter(
             FreeCrop {
                 center_x: 1.,

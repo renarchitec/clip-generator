@@ -471,15 +471,15 @@ async fn caption(
 ) -> ApiResult<Json<Value>> {
     let Json(raw) = body.map_err(ApiError::bad)?;
     validate_caption_input(&raw)?;
-    let (job, request) = {
+    let (job, mut request, file_path) = {
         let db = state.db();
-        let (job, clip_workspace, input) = db.query_row(
-            "SELECT c.job_id,c.workspace_id,c.title,c.transcript,c.caption,j.caption_language,j.description,j.custom_hashtags_json FROM clips c JOIN jobs j ON c.job_id=j.id WHERE c.id=?1",
+        let (job, clip_workspace, file_path, input) = db.query_row(
+            "SELECT c.job_id,c.workspace_id,c.title,c.transcript,c.caption,j.caption_language,j.description,j.custom_hashtags_json,c.file_path FROM clips c JOIN jobs j ON c.job_id=j.id WHERE c.id=?1",
             [&id],
             |row| {
                 let lang: String = row.get(5)?;
                 let tags: String = row.get(7)?;
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, json!({
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, String>(8)?, json!({
                     "title": row.get::<_, String>(2)?,
                     "transcript": row.get::<_, Option<String>>(3)?,
                     "currentCaption": row.get::<_, Option<String>>(4)?,
@@ -497,8 +497,20 @@ async fn caption(
         };
         let mut request = CaptionRequest::from_value(&input);
         request.caption_options.workspace_context = workspaces::caption_context(&db, workspace_id)?;
-        (job, request)
+        (job, request, file_path)
     };
+    if request.transcript.is_none() {
+        request.transcript = backfill_transcript(&state, &id, &file_path, &request.language).await;
+    }
+    if dartclip_core::llm::caption_lacks_source(
+        &request.title,
+        request.transcript.as_deref(),
+        request.description.as_deref(),
+    ) {
+        return Err(ApiError::unprocessable(
+            dartclip_core::llm::NO_CAPTION_SOURCE_ERROR,
+        ));
+    }
     let result = settings::caption(&state, &request).await?;
     let db = state.db();
     let tags = serde_json::to_string(&result.hashtags).map_err(anyhow::Error::from)?;
@@ -515,6 +527,36 @@ async fn caption(
     Ok(Json(
         json!({"caption":result.caption,"hashtags":result.hashtags,"platformCaptions":result.platform_captions}),
     ))
+}
+
+/// Clips rendered without captions can lack a transcript; transcribe the file
+/// once (when STT is set up) and keep the text so captions use real words.
+async fn backfill_transcript(
+    state: &AppState,
+    id: &str,
+    file_path: &str,
+    language: &str,
+) -> Option<String> {
+    let stt = state.settings().stt_config()?;
+    let config = &state.0.config;
+    let path = checked_path(&config.clips_dir, file_path).ok()?;
+    let tools = dartclip_core::tools::ToolPaths::resolve(&config.data_dir).ok()?;
+    let mut pipeline_config = PipelineConfig::new(tools, &config.clips_dir);
+    pipeline_config.temp_root = Some(config.data_dir.join("work"));
+    let transcript = Pipeline::new(pipeline_config)
+        .with_stt(stt)
+        .transcribe_clip(&path, language, &CancellationToken::new())
+        .await
+        .inspect_err(|err| eprintln!("Caption transcript for clip {id} failed: {err:#}"))
+        .ok()
+        .filter(|text| !text.is_empty())?;
+    if let Err(err) = state.db().execute(
+        "UPDATE clips SET transcript=?2 WHERE id=?1",
+        params![id, transcript],
+    ) {
+        eprintln!("Failed to save transcript for clip {id}: {err}");
+    }
+    Some(transcript)
 }
 
 fn validate_caption_input(raw: &Value) -> ApiResult<()> {

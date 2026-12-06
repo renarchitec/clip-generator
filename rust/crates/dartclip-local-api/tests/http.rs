@@ -2732,3 +2732,122 @@ async fn manual_jobs_reject_invalid_cuts_and_count_pending_clips_for_the_current
     assert_eq!(ok(api.get("/jobs/job")).await["pendingClipsCount"], 0);
     api.stop();
 }
+
+#[tokio::test]
+async fn caption_backfills_a_missing_transcript_or_refuses_a_timestamp_only_clip() {
+    use axum::{routing::post, Json, Router};
+    if std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let llm = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stt = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_base = format!("http://{}/v1", llm.local_addr().unwrap());
+    let stt_base = format!("http://{}/v1", stt.local_addr().unwrap());
+    tokio::spawn(async move {
+        let router = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let prompt = body["messages"][1]["content"].as_str().unwrap_or_default();
+                let caption = if prompt.contains("Spoken words from the clip") {
+                    "Caption from what was said."
+                } else {
+                    "Clip minute caption."
+                };
+                let content = json!([{"caption": caption, "hashtags": ["clip"]}]);
+                Json(json!({"choices":[{"message":{"content":content.to_string()}}]}))
+            }),
+        );
+        axum::serve(llm, router).await.unwrap();
+    });
+    tokio::spawn(async move {
+        let router = Router::new().route(
+            "/v1/audio/transcriptions",
+            post(|_: axum::body::Bytes| async {
+                Json(json!({"segments":[{"start":0.0,"end":0.8,"text":"Spoken words from the clip"}]}))
+            }),
+        );
+        axum::serve(stt, router).await.unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    // Tool resolution wants yt-dlp too; only ffmpeg and ffprobe run here.
+    let bin = dir.path().join("data/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("yt-dlp"), "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("yt-dlp"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    let clips = dir.path().join("clips/job");
+    std::fs::create_dir_all(&clips).unwrap();
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=64x64:r=10:d=1",
+        ])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-shortest",
+        ])
+        .args(["-c:v", "libx264", "-c:a", "aac"])
+        .arg(clips.join("clip.mp4"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let api = Server::new(&dir).await;
+    ok(api.patch("/system/desktop-settings").json(&json!({
+        "nineRouterUrl": llm_base, "nineRouterModel": "fixture-model", "nineRouterApiKey": "sk-example-key",
+        "sttBaseUrl": stt_base, "sttApiKey": "stt-example-key",
+    })))
+    .await;
+    {
+        let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+        db.execute("INSERT INTO jobs (id,url,status,created_at,updated_at) VALUES ('job',?1,'done','2026-01-01','2026-01-01')", [SOURCE]).unwrap();
+        for id in ["spoken", "silent"] {
+            db.execute(
+                "INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,created_at) VALUES (?1,'job','Clip 108:16–110:16',6496,6616,?2,'2026-01-01')",
+                [id, if id == "spoken" { "job/clip.mp4" } else { "job/missing.mp4" }],
+            )
+            .unwrap();
+        }
+    }
+    let caption = ok(api
+        .post("/clips/spoken/caption")
+        .json(&json!({"language":"en"})))
+    .await;
+    assert_eq!(caption["caption"], "Caption from what was said.");
+    let saved: Option<String> = rusqlite::Connection::open(dir.path().join("data/dartclip.db"))
+        .unwrap()
+        .query_row(
+            "SELECT transcript FROM clips WHERE id='spoken'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(saved.as_deref(), Some("Spoken words from the clip"));
+
+    // No file to transcribe and only a timestamp title: refuse instead of inventing copy.
+    let refused = data(
+        api.post("/clips/silent/caption").json(&json!({})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    assert_eq!(
+        refused["message"],
+        dartclip_core::llm::NO_CAPTION_SOURCE_ERROR
+    );
+    api.stop();
+}

@@ -1258,3 +1258,367 @@ async fn rendered_url_job_seeds_owner_scoped_primary_and_broll_previews() {
         );
     }
 }
+
+fn packet_hashes(tools: &ToolPaths, path: &Path) -> Vec<String> {
+    let out = execute(
+        Command::new(&tools.ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_data_hash",
+                "md5",
+                "-show_entries",
+                "packet=data_hash",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path),
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn decode_errors(tools: &ToolPaths, path: &Path) -> String {
+    let out = execute(
+        ffmpeg(&tools.ffmpeg)
+            .arg("-i")
+            .arg(path)
+            .args(["-f", "null", "-"]),
+    );
+    String::from_utf8_lossy(&out.stderr).trim().to_owned()
+}
+
+#[tokio::test]
+async fn hook_intro_and_outro_stream_copy_the_clip_or_fall_back_to_a_re_encode() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let t = tools(p).await;
+    let outro = p.join("outro.mp4");
+    execute(
+        ffmpeg(&t.ffmpeg)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=100x150:rate=10:duration=0.6",
+            ])
+            .args(["-c:v", "libx264", "-an"])
+            .arg(&outro),
+    );
+    let pipe = Pipeline::new(PipelineConfig::new(t.clone(), p));
+    let cancel = CancellationToken::new();
+    // `copyable` matches render_window's encoder settings; yuv444p can never be stream-copied.
+    for (name, copyable, pix_fmt) in [("copy", true, "yuv420p"), ("fallback", false, "yuv444p")] {
+        let clip = p.join(format!("{name}.mp4"));
+        execute(
+            ffmpeg(&t.ffmpeg)
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=480x270:rate=10:duration=2.4",
+                ])
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=660:sample_rate=48000:duration=2.4",
+                ])
+                .args([
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", pix_fmt,
+                ])
+                .args(["-c:a", "aac", "-shortest"])
+                .arg(&clip),
+        );
+        let clip_packets = packet_hashes(&t, &clip);
+        let before = probe_media(&t.ffprobe, &clip).await.unwrap();
+
+        let cover = p.join(format!("{name}-cover.png"));
+        let thumb = p.join(format!("{name}-hook.png"));
+        extract_cover_frame(&t.ffmpeg, &clip, 0., 2.4, &cover)
+            .await
+            .unwrap();
+        render_hook_thumbnail(&cover, "Wait for it", 480, 270, None, fonts(), &thumb).unwrap();
+        let intro = p.join(format!("{name}-intro.mp4"));
+        prepend_hook_intro(
+            &t.ffmpeg,
+            &t.ffprobe,
+            &clip,
+            &thumb,
+            480,
+            270,
+            &intro,
+            HookMotion::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let outroed = p.join(format!("{name}-outro.mp4"));
+        pipe.append_outro(&clip, &outro, &outroed, &cancel)
+            .await
+            .unwrap();
+
+        for (out, extra) in [(&intro, 0.9), (&outroed, 0.6)] {
+            assert_eq!(decode_errors(&t, out), "", "{name} {out:?} decodes cleanly");
+            let after = probe_media(&t.ffprobe, out).await.unwrap();
+            assert!(after.has_audio, "{name} {out:?}");
+            assert_eq!((after.width, after.height), (480, 270));
+            assert!(
+                (after.duration - before.duration - extra).abs() < 0.15,
+                "{name} {out:?}: {before:?} -> {after:?}"
+            );
+        }
+        // Stream copy keeps the clip packets bit for bit; a re-encode cannot. The
+        // first packet of each joined file gains in-band SPS/PPS from the concat demuxer.
+        let intro_packets = packet_hashes(&t, &intro);
+        let outro_packets = packet_hashes(&t, &outroed);
+        let n = clip_packets.len();
+        assert_eq!(
+            intro_packets.ends_with(&clip_packets[1..]),
+            copyable,
+            "{name} intro copy"
+        );
+        assert_eq!(
+            outro_packets.get(1..n) == Some(&clip_packets[1..]),
+            copyable,
+            "{name} outro copy"
+        );
+        // The intro keeps the 40ms fade-in on the clip audio and silence before it.
+        let pcm = execute(
+            ffmpeg(&t.ffmpeg)
+                .arg("-i")
+                .arg(&intro)
+                .args(["-t", "0.8", "-vn", "-ac", "1", "-f", "s16le", "pipe:1"]),
+        )
+        .stdout;
+        assert!(pcm
+            .chunks_exact(2)
+            .all(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() < 10));
+    }
+}
+
+#[tokio::test]
+async fn live_banner_zoom_entrance_and_slide_exit_animate_then_settle() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let tools = tools(root).await;
+    std::fs::create_dir(root.join("media")).unwrap();
+    execute(
+        ffmpeg(&tools.ffmpeg)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "color=green:size=180x320:rate=30:duration=3",
+            ])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=3"])
+            .args(["-c:v", "libx264", "-c:a", "aac", "-shortest"])
+            .arg(root.join("media/input.mp4")),
+    );
+    let mut config = PipelineConfig::new(tools.clone(), root);
+    config.font_dir = Some(fonts());
+    let job = JobData::from_json(serde_json::json!({
+        "jobId": "motion", "mode": "manual",
+        "primarySource": {"kind": "upload", "filePath": "media/input.mp4"},
+        "ranges": [{"start": 0, "end": 3, "hookText": "Watch the left foot"}],
+        "hookBanner": true, "hookTemplate": "paper_cut", "captions": false, "normalizeAudio": false,
+        "hookDisplayMode": "live_overlay", "hookOverlayDuration": 2.5,
+        "hookMotion": {"entrance": "zoom", "exit": "slide"},
+    }))
+    .unwrap();
+    Pipeline::new(config)
+        .run_job(&job, &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+    let clip = root.join("motion/clip-01.mp4");
+    // Banner pixels: anything that is not the green background, in the banner rows.
+    let banner = |at: &str| {
+        let img = frame(&tools, &clip, at);
+        let (w, h) = img.dimensions();
+        let pixels: Vec<u32> = img
+            .enumerate_pixels()
+            .filter(|(_, y, p)| {
+                (0.12..0.32).contains(&(*y as f64 / f64::from(h)))
+                    && (p[0] > 60 || p[1].abs_diff(128) > 40 || p[2] > 60)
+            })
+            .map(|(x, _, _)| x)
+            .collect();
+        let centroid =
+            pixels.iter().map(|&x| f64::from(x)).sum::<f64>() / pixels.len().max(1) as f64;
+        (pixels.len(), centroid / f64::from(w))
+    };
+    let (early, _) = banner("0.050");
+    let (settled, rest_x) = banner("0.600");
+    let (leaving, leave_x) = banner("2.400");
+    let (gone, _) = banner("2.800");
+    assert!(settled > 500, "banner missing: {settled}");
+    // Zoom starts at ~93% scale: visibly fewer banner pixels than at rest.
+    assert!(
+        (early as f64) < settled as f64 * 0.97,
+        "zoom did not grow: {early} vs {settled}"
+    );
+    // Slide exit moves right while fading.
+    assert!(
+        leave_x > rest_x + 0.03,
+        "slide did not move: {rest_x} -> {leave_x}"
+    );
+    assert!(leaving < settled);
+    assert_eq!(gone, 0);
+}
+
+/// Minimal OpenAI-style chat endpoint; returns every prompt it saw.
+#[cfg(unix)]
+async fn llm_fixture(
+    reply: fn(&str) -> String,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = prompts.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(stream);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).await.unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+                let prompt = body["messages"]
+                    .as_array()
+                    .and_then(|m| m.last())
+                    .map(|m| m["content"].to_string())
+                    .unwrap_or_default();
+                let content = reply(&prompt);
+                seen.lock().unwrap().push(prompt);
+                let payload =
+                    serde_json::json!({"choices":[{"message":{"content":content}}]}).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.get_mut().write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (base, prompts)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn manual_split_without_captions_keeps_the_transcript_for_social_captions() {
+    use dartclip_core::llm::{LlmClient, LlmConfig, LlmEndpoint};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut tools = tools(root).await;
+    let (primary, secondary) = (root.join("primary.mp4"), root.join("secondary.mp4"));
+    for (path, color) in [(&primary, "red"), (&secondary, "blue")] {
+        execute(
+            ffmpeg(&tools.ffmpeg)
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color={color}:s=320x180:r=30:d=3"),
+                ])
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=44100:duration=3",
+                ])
+                .args(["-c:v", "libx264", "-c:a", "aac", "-shortest"])
+                .arg(path),
+        );
+    }
+    tools.ytdlp = ytdlp_fixture_cp(root, &primary);
+    let (base, prompts) = llm_fixture(|prompt| {
+        if !prompt.contains("Tulis caption sosial") {
+            return "[]".into();
+        }
+        // Echo whether the clip's words reached the prompt.
+        let caption = if prompt.contains("Kickoff starts now") {
+            "Kickoff starts now."
+        } else {
+            "Klip Menit 00:00, Dua Menit Penuh"
+        };
+        serde_json::json!([{"index": 0, "caption": caption, "hashtags": ["clip"]}]).to_string()
+    })
+    .await;
+    let llm = LlmClient::new(LlmConfig {
+        primary: LlmEndpoint {
+            base_url: base,
+            api_key: "test-key".into(),
+            model: "fixture".into(),
+        },
+        refine: false,
+        ..LlmConfig::default()
+    })
+    .unwrap();
+    let mut config = PipelineConfig::new(tools.clone(), root);
+    config.font_dir = Some(fonts());
+    let pipeline = Pipeline::new(config).with_llm(llm);
+    let job = |id: &str| {
+        JobData::from_json(serde_json::json!({
+            "jobId": id, "url": "https://example.test/primary.mp4", "mode": "manual",
+            "captions": false, "transcriptSource": "youtube", "normalizeAudio": false,
+            "splitScreen": {
+                "enabled": true, "ratio": "50:50", "matchMode": "sequential",
+                "clips": [{"id": "broll", "kind": "upload", "label": "Crowd reaction", "filePath": "secondary.mp4"}],
+            },
+            "ranges": [{
+                "start": 0.5, "end": 2.5,
+                "splitTimeline": [{"atStart": 0, "atEnd": 2, "clipId": "broll", "sourceStartSec": 0}],
+            }],
+        }))
+        .unwrap()
+    };
+    std::fs::write(
+        primary.with_extension("vtt"),
+        "WEBVTT\n\n00:00.800 --> 00:02.000\nKickoff starts now\n",
+    )
+    .unwrap();
+    let with_subs = pipeline
+        .run_job(&job("subs"), &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+    let clip = &with_subs.clips[0];
+    assert_eq!(clip.transcript.as_deref(), Some("Kickoff starts now"));
+    assert_eq!(clip.caption.as_deref(), Some("Kickoff starts now."));
+
+    // No subtitles, no STT: the placeholder title alone must not reach the LLM.
+    std::fs::remove_file(primary.with_extension("vtt")).unwrap();
+    let asked = prompts.lock().unwrap().len();
+    let bare = pipeline
+        .run_job(&job("bare"), &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+    let clip = &bare.clips[0];
+    assert!(
+        dartclip_core::llm::is_placeholder_title(&clip.title),
+        "{}",
+        clip.title
+    );
+    assert_eq!(clip.transcript, None);
+    assert_eq!(clip.caption, None);
+    assert!(!prompts.lock().unwrap()[asked..]
+        .iter()
+        .any(|p| p.contains("Tulis caption sosial")));
+}
