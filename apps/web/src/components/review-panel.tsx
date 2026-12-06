@@ -59,6 +59,12 @@ import {
   Square,
   X,
 } from "lucide-react"
+import {
+  Accordion,
+  AccordionContent,
+  AccordionItem,
+  AccordionTrigger,
+} from "@/components/ui/accordion"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
@@ -1170,6 +1176,59 @@ export function ReviewPanel({
     )
   }
 
+  const renderMomentHeaderStatus = (
+    momentState: MomentState,
+    missingMedia: boolean,
+  ) => {
+    const statusBadge =
+      momentState.status === "generating" ? (
+        <span className="inline-flex h-5 items-center gap-1 rounded-full border border-accent/40 bg-accent/15 px-1.5 text-[10px] font-medium text-foreground">
+          <LoaderCircle
+            aria-hidden="true"
+            className="size-2.5 shrink-0 animate-spin motion-reduce:animate-none"
+          />
+          <span>{t.momentGenerating}</span>
+        </span>
+      ) : momentState.status === "queued" ? (
+        <span className="inline-flex h-5 items-center gap-1 rounded-full bg-secondary px-1.5 text-[10px] font-medium tabular-nums text-secondary-foreground">
+          <Clock aria-hidden="true" className="size-2.5 shrink-0 text-muted-foreground" />
+          <span>
+            {momentState.queuePosition
+              ? `${t.momentQueued} #${momentState.queuePosition}`
+              : t.momentQueued}
+          </span>
+        </span>
+      ) : momentState.status === "generated" ? (
+        <span className="inline-flex h-5 items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-1.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+          <Check aria-hidden="true" className="size-2.5 shrink-0" />
+          <span>{t.momentGenerated}</span>
+        </span>
+      ) : momentState.status === "failed" ? (
+        <span className="inline-flex h-5 items-center gap-1 rounded-full border border-destructive/40 bg-destructive/10 px-1.5 text-[10px] font-medium text-destructive">
+          <CircleAlert aria-hidden="true" className="size-2.5 shrink-0" />
+          <span>{t.momentFailed}</span>
+        </span>
+      ) : null
+
+    const missingMediaBadge = missingMedia ? (
+      <span
+        title={isThreePanel ? st.needMomentPanelImages : st.need}
+        className="inline-flex h-5 items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-1.5 text-[10px] font-medium text-amber-800 dark:text-amber-300"
+      >
+        <CircleAlert aria-hidden="true" className="size-2.5 shrink-0" />
+        <span>{t.momentMediaNeeded}</span>
+      </span>
+    ) : null
+
+    if (!statusBadge && !missingMediaBadge) return null
+    return (
+      <>
+        {statusBadge}
+        {missingMediaBadge}
+      </>
+    )
+  }
+
   const showSessionBar = sessionClipsCount > 0 || queuedCount > 0 || sessionJobActive
 
   return (
@@ -1372,7 +1431,12 @@ export function ReviewPanel({
                   </Select>
                 )}
               </div>
-              <div className="space-y-2">
+              <Accordion
+                key={preview?.id ?? "review-candidates"}
+                type="multiple"
+                defaultValue={[]}
+                className="space-y-2"
+              >
                 {orderedCandidates.map(({ candidate, originalIndex: index }) => {
                   const checked = selectedCandidates.includes(index)
                   const disabled = !checked && selectedCount >= maxSelectable
@@ -1385,7 +1449,7 @@ export function ReviewPanel({
                     value >= 80
                       ? "border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
                       : value >= 60
-                        ? "border-amber-500/30 bg-amber-500/12 text-amber-700 dark:text-amber-300"
+                        ? "border-amber-500/30 bg-amber-500/12 text-amber-800 dark:text-amber-300"
                         : "border-zinc-500/30 bg-zinc-500/12 text-zinc-700 dark:text-zinc-300"
                   const scoreTone = score === null ? "" : scoreToneFor(score)
                   const scoreTooltip =
@@ -1417,41 +1481,62 @@ export function ReviewPanel({
                     candidateRange.primarySegments,
                     segments,
                   )
+                  const missingMedia = checked && !isMomentMediaReady(candidateRange.panelImages)
+                  const checkboxId = `review-candidate-check-${index}`
 
                   return (
-                    <div
-                      className={`overflow-hidden rounded-lg border transition-colors ${
+                    <AccordionItem
+                      key={`${candidate.start}-${candidate.end}-${index}`}
+                      value={`candidate-${index}`}
+                      data-testid={`review-candidate-item-${index}`}
+                      className={`overflow-hidden rounded-lg border transition-colors last:border-b ${
                         checked
                           ? "border-accent bg-accent/10"
                           : momentState.status === "generating"
                             ? "border-accent/60 bg-card"
                             : "border-border/80 bg-card hover:border-border"
                       }`}
-                      key={`${candidate.start}-${candidate.end}-${index}`}
                     >
-                      <label
-                        className={`flex gap-2.5 p-2.5 transition-colors has-[:checked]:bg-accent/10 ${disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer hover:bg-secondary/35"}`}
-                      >
-                        <input
-                          type="checkbox"
-                          className="mt-1 size-4 shrink-0 accent-primary"
-                          checked={checked}
-                          disabled={disabled}
-                          onChange={(event) =>
-                            setSelectedCandidates((current) =>
-                              event.target.checked
-                                ? [...current, index]
-                                : current.filter((item) => item !== index),
-                            )
-                          }
-                          aria-label={`${candidate.title}, ${formatMomentTime(candidate.start)}–${formatMomentTime(candidate.end)}`}
-                        />
-                        <span className="min-w-0 flex-1">
-                          <span className="flex flex-wrap items-center justify-between gap-1.5">
-                            <span className="line-clamp-2 min-w-0 break-words text-sm font-medium">
+                      <div className="flex items-stretch">
+                        <label
+                          htmlFor={checkboxId}
+                          className={`flex min-h-11 min-w-11 shrink-0 items-start justify-center pt-3 transition-colors sm:min-h-0 sm:min-w-0 sm:pl-2.5 sm:pr-1.5 sm:pt-3 ${
+                            disabled
+                              ? "cursor-not-allowed opacity-60"
+                              : "cursor-pointer hover:bg-secondary/35"
+                          }`}
+                        >
+                          <input
+                            id={checkboxId}
+                            type="checkbox"
+                            className="size-4 shrink-0 cursor-pointer rounded accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-card disabled:cursor-not-allowed"
+                            checked={checked}
+                            disabled={disabled}
+                            onChange={(event) =>
+                              setSelectedCandidates((current) =>
+                                event.target.checked
+                                  ? [...current, index]
+                                  : current.filter((item) => item !== index),
+                              )
+                            }
+                            aria-label={`${candidate.title}, ${formatMomentTime(candidateRange.start)}–${formatMomentTime(candidateRange.end)}`}
+                          />
+                        </label>
+                        <AccordionTrigger
+                          data-testid={`review-candidate-trigger-${index}`}
+                          className="min-h-11 rounded-none py-2.5 pl-1 pr-2.5 hover:bg-secondary/35 sm:min-h-0 [&>svg]:mt-0.5"
+                        >
+                          <span className="min-w-0 flex-1">
+                            <span
+                              title={candidate.title}
+                              className="line-clamp-1 block break-words text-sm font-medium leading-snug text-foreground group-data-[state=open]:line-clamp-none"
+                            >
                               {candidate.title}
                             </span>
-                            <span className="inline-flex shrink-0 flex-wrap items-center gap-1.5">
+                            <span className="mt-1 flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono text-[11px] font-normal tabular-nums text-muted-foreground">
+                                {formatMomentTime(candidateRange.start)}–{formatMomentTime(candidateRange.end)}
+                              </span>
                               {subScore && subScoreLabel && (
                                 <span
                                   data-testid={`candidate-subscore-${index}`}
@@ -1473,135 +1558,138 @@ export function ReviewPanel({
                                   <span>{score}/100</span>
                                 </span>
                               )}
-                              <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
-                                {formatMomentTime(candidateRange.start)}–{formatMomentTime(candidateRange.end)}
-                              </span>
+                              {renderMomentHeaderStatus(momentState, missingMedia)}
                             </span>
                           </span>
-                          {selectionReason && (
-                            <span
-                              data-testid={`candidate-selection-reason-${index}`}
-                              title={selectionReason}
-                              className="mt-1 line-clamp-1 block text-xs font-medium text-foreground/85"
-                            >
-                              {selectionReason}
-                            </span>
-                          )}
-                          {showLegacyReason && (
-                            <span className="mt-1 block break-words text-xs leading-relaxed text-muted-foreground">
-                              {candidate.reason}
-                            </span>
-                          )}
-                        </span>
-                      </label>
-                      <ClipHookField
-                        id={`clip-hook-candidate-${index}`}
-                        label={t.clipHookLabel}
-                        placeholder={t.clipHookPlaceholder}
-                        value={hookEdits[index] ?? candidate.hookText ?? ""}
-                        variants={candidate.hookVariants}
-                        variantsLabel={t.hookVariantsLabel}
-                        archetypeLabels={t.hookVariantArchetypes}
-                        onFocus={() => setActiveHook(hookEdits[index] ?? candidate.hookText ?? "")}
-                        onChange={(value) => {
-                          setHookEdits((current) => ({ ...current, [index]: value }))
-                          setActiveHook(value)
-                        }}
-                      />
-                      {renderMoment && (
-                        <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-border/50 bg-secondary/15 px-2.5 py-1.5">
-                          {renderMomentActions(candidateRange, momentState, `candidate-${index}`, { kind: "candidate", index })}
-                        </div>
-                      )}
-                      {isTwoPanel && splitScreen && (
-                        <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 bg-card/40 px-3 py-2 text-xs">
-                          {renderMomentClipChips(segments, target, dialogTitle)}
-                          {hasTwoPanelVideo && (
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              data-testid={`review-sync-cut-${index}`}
-                              disabled={!canOpenSplitCut}
-                              title={!hasValidPrimarySource ? t.workspaceSplitCutNeedSource : undefined}
-                              onClick={() =>
-                                setSplitCutTarget({
-                                  kind: "candidate",
-                                  index,
-                                  title: candidate.title,
-                                })
-                              }
-                              className="min-h-11 gap-1 px-2 text-xs sm:h-7"
-                            >
-                              <Scissors aria-hidden="true" className="size-3" />
-                              <span>{t.workspaceSplitCutAction}</span>
-                              {cutEditCount > 0 && (
-                                <Badge variant="secondary" className="h-4 px-1 font-mono text-[10px] tabular-nums">
-                                  {cutEditCount}
-                                </Badge>
-                              )}
-                            </Button>
-                          )}
-                          {onUpsertClip && (
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              data-testid={`review-add-clip-${index}`}
-                              disabled={clipsFull}
-                              onClick={() => openAddClipDialog(target, dialogTitle, candidate.title)}
-                              className="h-7 gap-1 px-2 text-xs"
-                            >
-                              <Plus aria-hidden="true" className="size-3" />
-                              {st.reviewAddClip}
-                            </Button>
-                          )}
-                          {!image && (
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="ghost"
-                              disabled={!prompt || !!pending || clipsFull}
-                              onClick={() => prompt && void generate(candidate, index, prompt)}
-                              className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
-                            >
-                              <Sparkles aria-hidden="true" className="size-3" />
-                              {pending === keyFor(candidate) ? st.working : st.clipImageGenerate}
-                            </Button>
-                          )}
-                          {!image && !prompt && (
-                            <span className="text-muted-foreground">{st.clipImageNoCues}</span>
-                          )}
-                          {clipsFull && (
-                            <span className="text-muted-foreground">{st.clipImageFull}</span>
-                          )}
-                          {failed === keyFor(candidate) && (
-                            <span role="alert" className="text-destructive">
-                              {st.failed}
-                            </span>
-                          )}
-                        </div>
-                      )}
-                      {isTwoPanel && splitScreen && (
-                        <SplitTimelineEditor
-                          clips={splitScreen.clips}
-                          duration={effectiveDuration}
-                          value={segments}
-                          original={candidate.splitTimeline}
-                          onChange={(v) => setEdits((prev) => ({ ...prev, [index]: v }))}
-                        />
-                      )}
-                      {isThreePanel &&
-                        renderThreePanelControls(
-                          { kind: "candidate", index },
-                          candidate,
-                          dialogTitle,
-                          checked,
+                        </AccordionTrigger>
+                      </div>
+                      <AccordionContent className="pb-0">
+                        {(selectionReason || showLegacyReason) && (
+                          <div className="space-y-1 border-t border-border/60 px-2.5 py-2">
+                            {selectionReason && (
+                              <p
+                                data-testid={`candidate-selection-reason-${index}`}
+                                className="break-words text-xs font-medium leading-relaxed text-foreground/90"
+                              >
+                                {selectionReason}
+                              </p>
+                            )}
+                            {showLegacyReason && (
+                              <p className="break-words text-xs leading-relaxed text-muted-foreground">
+                                {candidate.reason}
+                              </p>
+                            )}
+                          </div>
                         )}
-                    </div>
+                        <ClipHookField
+                          id={`clip-hook-candidate-${index}`}
+                          label={t.clipHookLabel}
+                          placeholder={t.clipHookPlaceholder}
+                          value={hookEdits[index] ?? candidate.hookText ?? ""}
+                          variants={candidate.hookVariants}
+                          variantsLabel={t.hookVariantsLabel}
+                          archetypeLabels={t.hookVariantArchetypes}
+                          onFocus={() => setActiveHook(hookEdits[index] ?? candidate.hookText ?? "")}
+                          onChange={(value) => {
+                            setHookEdits((current) => ({ ...current, [index]: value }))
+                            setActiveHook(value)
+                          }}
+                        />
+                        {renderMoment && (
+                          <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-border/50 bg-secondary/15 px-2.5 py-1.5">
+                            {renderMomentActions(candidateRange, momentState, `candidate-${index}`, { kind: "candidate", index })}
+                          </div>
+                        )}
+                        {isTwoPanel && splitScreen && (
+                          <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 bg-card/40 px-3 py-2 text-xs">
+                            {renderMomentClipChips(segments, target, dialogTitle)}
+                            {hasTwoPanelVideo && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                data-testid={`review-sync-cut-${index}`}
+                                disabled={!canOpenSplitCut}
+                                title={!hasValidPrimarySource ? t.workspaceSplitCutNeedSource : undefined}
+                                onClick={() =>
+                                  setSplitCutTarget({
+                                    kind: "candidate",
+                                    index,
+                                    title: candidate.title,
+                                  })
+                                }
+                                className="min-h-11 gap-1 px-2 text-xs sm:h-7"
+                              >
+                                <Scissors aria-hidden="true" className="size-3" />
+                                <span>{t.workspaceSplitCutAction}</span>
+                                {cutEditCount > 0 && (
+                                  <Badge variant="secondary" className="h-4 px-1 font-mono text-[10px] tabular-nums">
+                                    {cutEditCount}
+                                  </Badge>
+                                )}
+                              </Button>
+                            )}
+                            {onUpsertClip && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                data-testid={`review-add-clip-${index}`}
+                                disabled={clipsFull}
+                                onClick={() => openAddClipDialog(target, dialogTitle, candidate.title)}
+                                className="h-7 gap-1 px-2 text-xs"
+                              >
+                                <Plus aria-hidden="true" className="size-3" />
+                                {st.reviewAddClip}
+                              </Button>
+                            )}
+                            {!image && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                disabled={!prompt || !!pending || clipsFull}
+                                onClick={() => prompt && void generate(candidate, index, prompt)}
+                                className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                              >
+                                <Sparkles aria-hidden="true" className="size-3" />
+                                {pending === keyFor(candidate) ? st.working : st.clipImageGenerate}
+                              </Button>
+                            )}
+                            {!image && !prompt && (
+                              <span className="text-muted-foreground">{st.clipImageNoCues}</span>
+                            )}
+                            {clipsFull && (
+                              <span className="text-muted-foreground">{st.clipImageFull}</span>
+                            )}
+                            {failed === keyFor(candidate) && (
+                              <span role="alert" className="text-destructive">
+                                {st.failed}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                        {isTwoPanel && splitScreen && (
+                          <SplitTimelineEditor
+                            clips={splitScreen.clips}
+                            duration={effectiveDuration}
+                            value={segments}
+                            original={candidate.splitTimeline}
+                            onChange={(v) => setEdits((prev) => ({ ...prev, [index]: v }))}
+                          />
+                        )}
+                        {isThreePanel &&
+                          renderThreePanelControls(
+                            { kind: "candidate", index },
+                            candidate,
+                            dialogTitle,
+                            checked,
+                          )}
+                      </AccordionContent>
+                    </AccordionItem>
                   )
                 })}
-              </div>
+              </Accordion>
             </div>
             <div>
               <p className="mb-1 text-xs font-medium text-muted-foreground">{t.transcript}</p>
@@ -1710,122 +1798,150 @@ export function ReviewPanel({
                   </div>
                 ) : null
               })}
-              {cueRanges.map((range, index) => {
-                const cueKey = cueRangeKey(range)
-                const cuePayload = buildCueRange(range)
-                const duration = Math.max(0.1, cuePayload.end - cuePayload.start)
-                const segments = cueTimeline(range)
-                const target: ClipDialogState["target"] = {
-                  kind: "cue",
-                  cueKey,
-                  duration,
-                }
-                const rangeLabel = `${formatMomentTime(cuePayload.start)}–${formatMomentTime(cuePayload.end)}`
-                const cueState: MomentState = getMomentState ? getMomentState(cuePayload) : { status: "idle" }
-                const cueCutCount = countWorkspaceSplitEdits(cuePayload.primarySegments, segments)
+              {cueRanges.length > 0 && (
+                <Accordion
+                  key={`cue-ranges-${preview?.id ?? "custom"}`}
+                  type="multiple"
+                  defaultValue={[]}
+                  className="space-y-2"
+                >
+                  {cueRanges.map((range, index) => {
+                    const cueKey = cueRangeKey(range)
+                    const cuePayload = buildCueRange(range)
+                    const duration = Math.max(0.1, cuePayload.end - cuePayload.start)
+                    const segments = cueTimeline(range)
+                    const target: ClipDialogState["target"] = {
+                      kind: "cue",
+                      cueKey,
+                      duration,
+                    }
+                    const rangeLabel = `${formatMomentTime(cuePayload.start)}–${formatMomentTime(cuePayload.end)}`
+                    const cueState: MomentState = getMomentState ? getMomentState(cuePayload) : { status: "idle" }
+                    const cueCutCount = countWorkspaceSplitEdits(cuePayload.primarySegments, segments)
+                    const missingMedia = !isMomentMediaReady(cuePayload.panelImages)
 
-                return (
-                  <div
-                    key={`cue-range-${cueKey}-${index}`}
-                    className="overflow-hidden rounded-lg border border-border/70 bg-card"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-2 text-xs">
-                      <span className="font-mono font-medium tabular-nums">{rangeLabel}</span>
-                      <div className="flex flex-wrap items-center gap-1">
-                        {renderMoment && renderMomentActions(cuePayload, cueState, `cue-${index}`, { kind: "cue", cueKey })}
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-xs"
-                          aria-label={t.removeRange}
-                          title={t.removeRange}
-                          className="size-7 shrink-0 text-muted-foreground hover:text-destructive"
-                          onClick={() =>
-                            setCueRanges((current) => current.filter((_, item) => item !== index))
-                          }
-                        >
-                          <X aria-hidden="true" className="size-3.5" />
-                        </Button>
-                      </div>
-                    </div>
-                    <ClipHookField
-                      id={`clip-hook-cue-${index}`}
-                      label={t.clipHookLabel}
-                      placeholder={t.clipHookPlaceholder}
-                      value={range.hookText ?? ""}
-                      onFocus={() => setActiveHook(range.hookText ?? "")}
-                      onChange={(value) => {
-                        setCueRanges((current) =>
-                          current.map((item, itemIndex) =>
-                            itemIndex === index ? { ...item, hookText: value } : item,
-                          ),
-                        )
-                        setActiveHook(value)
-                      }}
-                    />
-                    {isTwoPanel && splitScreen && (
-                      <>
-                        <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 bg-card/40 px-3 py-2 text-xs">
-                          {renderMomentClipChips(segments, target, rangeLabel)}
-                          {hasTwoPanelVideo && (
+                    return (
+                      <AccordionItem
+                        key={`cue-range-${cueKey}-${index}`}
+                        value={`cue-${cueKey}-${index}`}
+                        data-testid={`review-cue-item-${index}`}
+                        className="overflow-hidden rounded-lg border border-border/70 bg-card last:border-b"
+                      >
+                        <div className="flex items-stretch">
+                          <AccordionTrigger
+                            data-testid={`review-cue-trigger-${index}`}
+                            className="min-h-11 items-center rounded-none px-2.5 py-2 text-xs hover:bg-secondary/35 sm:min-h-0"
+                          >
+                            <span className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                              <span className="font-mono font-medium tabular-nums text-foreground">
+                                {rangeLabel}
+                              </span>
+                              {renderMomentHeaderStatus(cueState, missingMedia)}
+                            </span>
+                          </AccordionTrigger>
+                          <div className="flex shrink-0 items-center border-l border-border/50 px-1">
                             <Button
                               type="button"
-                              size="sm"
-                              variant="outline"
-                              data-testid={`review-cue-sync-cut-${index}`}
-                              disabled={!canOpenSplitCut}
-                              title={!hasValidPrimarySource ? t.workspaceSplitCutNeedSource : undefined}
+                              variant="ghost"
+                              size="icon-xs"
+                              aria-label={t.removeRange}
+                              title={t.removeRange}
+                              className="size-11 shrink-0 text-muted-foreground hover:text-destructive sm:size-7"
                               onClick={() =>
-                                setSplitCutTarget({
-                                  kind: "cue",
-                                  cueKey,
-                                  title: rangeLabel,
-                                })
+                                setCueRanges((current) => current.filter((_, item) => item !== index))
                               }
-                              className="min-h-11 gap-1 px-2 text-xs sm:h-7"
                             >
-                              <Scissors aria-hidden="true" className="size-3" />
-                              <span>{t.workspaceSplitCutAction}</span>
-                              {cueCutCount > 0 && (
-                                <Badge variant="secondary" className="h-4 px-1 font-mono text-[10px] tabular-nums">
-                                  {cueCutCount}
-                                </Badge>
-                              )}
+                              <X aria-hidden="true" className="size-3.5" />
                             </Button>
-                          )}
-                          {onUpsertClip && (
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              data-testid={`review-cue-add-clip-${index}`}
-                              disabled={clipsFull}
-                              onClick={() => openAddClipDialog(target, rangeLabel, rangeLabel)}
-                              className="h-7 gap-1 px-2 text-xs"
-                            >
-                              <Plus aria-hidden="true" className="size-3" />
-                              {st.reviewAddClip}
-                            </Button>
-                          )}
+                          </div>
                         </div>
-                        <SplitTimelineEditor
-                          clips={splitScreen.clips}
-                          duration={duration}
-                          value={segments}
-                          onChange={(v) => setCueEdits((prev) => ({ ...prev, [cueKey]: v }))}
-                        />
-                      </>
-                    )}
-                    {isThreePanel &&
-                      renderThreePanelControls(
-                        { kind: "cue", cueKey },
-                        range,
-                        rangeLabel,
-                        true,
-                      )}
-                  </div>
-                )
-              })}
+                        <AccordionContent className="pb-0">
+                          <ClipHookField
+                            id={`clip-hook-cue-${index}`}
+                            label={t.clipHookLabel}
+                            placeholder={t.clipHookPlaceholder}
+                            value={range.hookText ?? ""}
+                            onFocus={() => setActiveHook(range.hookText ?? "")}
+                            onChange={(value) => {
+                              setCueRanges((current) =>
+                                current.map((item, itemIndex) =>
+                                  itemIndex === index ? { ...item, hookText: value } : item,
+                                ),
+                              )
+                              setActiveHook(value)
+                            }}
+                          />
+                          {renderMoment && (
+                            <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-border/50 bg-secondary/15 px-2.5 py-1.5">
+                              {renderMomentActions(cuePayload, cueState, `cue-${index}`, { kind: "cue", cueKey })}
+                            </div>
+                          )}
+                          {isTwoPanel && splitScreen && (
+                            <>
+                              <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 bg-card/40 px-3 py-2 text-xs">
+                                {renderMomentClipChips(segments, target, rangeLabel)}
+                                {hasTwoPanelVideo && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    data-testid={`review-cue-sync-cut-${index}`}
+                                    disabled={!canOpenSplitCut}
+                                    title={!hasValidPrimarySource ? t.workspaceSplitCutNeedSource : undefined}
+                                    onClick={() =>
+                                      setSplitCutTarget({
+                                        kind: "cue",
+                                        cueKey,
+                                        title: rangeLabel,
+                                      })
+                                    }
+                                    className="min-h-11 gap-1 px-2 text-xs sm:h-7"
+                                  >
+                                    <Scissors aria-hidden="true" className="size-3" />
+                                    <span>{t.workspaceSplitCutAction}</span>
+                                    {cueCutCount > 0 && (
+                                      <Badge variant="secondary" className="h-4 px-1 font-mono text-[10px] tabular-nums">
+                                        {cueCutCount}
+                                      </Badge>
+                                    )}
+                                  </Button>
+                                )}
+                                {onUpsertClip && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    data-testid={`review-cue-add-clip-${index}`}
+                                    disabled={clipsFull}
+                                    onClick={() => openAddClipDialog(target, rangeLabel, rangeLabel)}
+                                    className="h-7 gap-1 px-2 text-xs"
+                                  >
+                                    <Plus aria-hidden="true" className="size-3" />
+                                    {st.reviewAddClip}
+                                  </Button>
+                                )}
+                              </div>
+                              <SplitTimelineEditor
+                                clips={splitScreen.clips}
+                                duration={duration}
+                                value={segments}
+                                onChange={(v) => setCueEdits((prev) => ({ ...prev, [cueKey]: v }))}
+                              />
+                            </>
+                          )}
+                          {isThreePanel &&
+                            renderThreePanelControls(
+                              { kind: "cue", cueKey },
+                              range,
+                              rangeLabel,
+                              true,
+                            )}
+                        </AccordionContent>
+                      </AccordionItem>
+                    )
+                  })}
+                </Accordion>
+              )}
             </div>
           </>
         )}
