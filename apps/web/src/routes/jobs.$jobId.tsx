@@ -25,6 +25,7 @@ import { sourceLabel } from "@/lib/format"
 import { FreeCropSource } from "@/components/free-crop-monitor"
 import { DEFAULT_FREE_CROP, normalizeFreeCrop } from "@/lib/free-crop"
 import { useFramePreview } from "@/lib/frame-preview"
+import { formatTimeInput } from "@/lib/time-input"
 import { getVideoEmbed } from "@/lib/embed"
 import { LlmStatus } from "@/components/llm-status"
 import { clipCardFromJob, EditorRenderPlaceholderCard, JobAssembly } from "@/components/job-assembly"
@@ -57,10 +58,8 @@ const transcriptSourceIcons: Record<TranscriptSource, typeof Subtitles> = {
   live_chat_stt: Radio,
 }
 
-function formatTime(seconds: number) {
-  const safeSeconds = Math.max(0, Math.floor(seconds))
-  const minutes = Math.floor(safeSeconds / 60)
-  return `${String(minutes).padStart(2, "0")}:${String(safeSeconds % 60).padStart(2, "0")}`
+function formatTime(seconds: number, preserveDecimals = false) {
+  return formatTimeInput(seconds, { preserveDecimals })
 }
 
 function scanDurationLabel(maxSourceSec: Job["maxSourceSec"], t: Copy) {
@@ -467,7 +466,7 @@ function JobDetail() {
                 {snapshot.mode === "manual" && !!snapshot.ranges?.length && <Field>
                   <FieldTitle>{t.manualRanges}</FieldTitle>
                   <ul className="mt-2 space-y-2">
-                    {snapshot.ranges.map((range, index) => <li key={`${range.start}-${range.end}-${index}`} className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-card px-3 py-2 text-sm"><span className="min-w-0 flex-1"><span className="font-mono tabular-nums">{formatTime(range.start)}–{formatTime(range.end)}</span>{(range.panelImages?.top || range.panelImages?.bottom) && <span className="mt-1 flex items-center gap-1.5">{([["top", range.panelImages.top], ["bottom", range.panelImages.bottom]] as const).map(([side, img]) => img?.mediaId ? <img key={side} src={mediaFileUrl(img.mediaId)} alt={img.label || (side === "top" ? st.topImage : st.bottomImage)} title={`${side === "top" ? st.topImage : st.bottomImage}: ${img.label || st.image}`} className="size-6 rounded border border-border/70 object-cover" /> : null)}</span>}</span><Badge variant="secondary" className="rounded-full font-normal">{index + 1}</Badge></li>)}
+                    {snapshot.ranges.map((range, index) => <li key={`${range.start}-${range.end}-${index}`} className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-card px-3 py-2 text-sm"><span className="min-w-0 flex-1"><span className="font-mono tabular-nums">{formatTime(range.start, true)}–{formatTime(range.end, true)}</span>{(range.panelImages?.top || range.panelImages?.bottom) && <span className="mt-1 flex items-center gap-1.5">{([["top", range.panelImages.top], ["bottom", range.panelImages.bottom]] as const).map(([side, img]) => img?.mediaId ? <img key={side} src={mediaFileUrl(img.mediaId)} alt={img.label || (side === "top" ? st.topImage : st.bottomImage)} title={`${side === "top" ? st.topImage : st.bottomImage}: ${img.label || st.image}`} className="size-6 rounded border border-border/70 object-cover" /> : null)}</span>}</span><Badge variant="secondary" className="rounded-full font-normal">{index + 1}</Badge></li>)}
                   </ul>
                 </Field>}
               </div>
