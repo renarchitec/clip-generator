@@ -128,6 +128,14 @@ export function pruneSplitTimeline(
   return segments.filter((s) => validIds.has(s.clipId))
 }
 
+let fallbackClipIdCounter = 0
+
+export function createSplitClipId(): string {
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `clip-${Date.now()}-${++fallbackClipIdCounter}`
+}
+
 export function nextReviewClipId(clips: SplitScreenClipSource[]): string {
   const used = new Set(clips.map((c) => c.id))
   let n = 1

@@ -19,9 +19,9 @@ import {
 } from "@/lib/panel-images"
 import {
   appendClipToTimeline,
+  createSplitClipId,
   discussionPrompt,
   imageSegment,
-  nextReviewClipId,
   removeClipFromTimeline,
   reviewImageId,
 } from "@/lib/review-image"
@@ -423,7 +423,7 @@ export function ReviewPanel({
       title,
       fallbackLabel: defaultLabel.slice(0, 80),
       initialClip: {
-        id: nextReviewClipId(splitScreen.clips),
+        id: createSplitClipId(),
         kind: "upload",
         label: "",
       },

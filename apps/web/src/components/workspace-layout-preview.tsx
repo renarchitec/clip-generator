@@ -38,9 +38,9 @@ import {
 import { useT } from "@/lib/i18n"
 import { panelImage, type PanelSide } from "@/lib/panel-images"
 import {
+  createSplitClipId,
   isValidClipSource,
   mergeClipSource,
-  nextReviewClipId,
   removeReviewClip,
   upsertReviewClip,
 } from "@/lib/review-image"
@@ -610,52 +610,108 @@ function BrollEditorDialogBody({
 }) {
   const st = useSplitText()
   const initialExisting = splitScreen.clips[0] ?? null
-  const [selectedId, setSelectedId] = useState<string | null>(initialExisting?.id ?? null)
-  const [draft, setDraft] = useState<SplitScreenClipSource>(() =>
+  const [initialNewId] = useState(() => (initialExisting ? null : createSplitClipId()))
+  const [newDraftId, setNewDraftId] = useState<string | null>(initialNewId)
+  const [selectedId, setSelectedId] = useState<string>(initialExisting?.id ?? initialNewId!)
+  const [draftsById, setDraftsById] = useState<Record<string, SplitScreenClipSource>>(() =>
     initialExisting
-      ? { ...initialExisting }
-      : { id: nextReviewClipId(splitScreen.clips), kind: "upload", label: "" },
+      ? {}
+      : { [initialNewId!]: { id: initialNewId!, kind: "upload", label: "" } },
   )
-  const [customLabel, setCustomLabel] = useState(() => Boolean(initialExisting?.label.trim()))
+  const [customLabelsById, setCustomLabelsById] = useState<Record<string, boolean>>(() =>
+    Object.fromEntries(splitScreen.clips.map((clip) => [clip.id, Boolean(clip.label.trim())])),
+  )
 
-  const isAddingNew = selectedId === null || !splitScreen.clips.some((c) => c.id === selectedId)
+  const existingClip = splitScreen.clips.find((c) => c.id === selectedId)
+  const isAddingNew = !existingClip
+  const draft: SplitScreenClipSource =
+    draftsById[selectedId] ??
+    existingClip ?? { id: selectedId, kind: "upload", label: "" }
+  const customLabel = customLabelsById[selectedId] ?? Boolean(draft.label.trim())
   const valid = isValidClipSource(draft)
 
+  const updateCurrentDraft = (
+    updater: (prev: SplitScreenClipSource) => SplitScreenClipSource,
+  ) => {
+    setDraftsById((prev) => {
+      const base =
+        prev[selectedId] ??
+        splitScreen.clips.find((c) => c.id === selectedId) ?? {
+          id: selectedId,
+          kind: "upload",
+          label: "",
+        }
+      return { ...prev, [selectedId]: updater(base) }
+    })
+  }
+
   const selectExisting = (clip: SplitScreenClipSource) => {
+    if (clip.id === selectedId) return
     setSelectedId(clip.id)
-    setDraft({ ...clip })
-    setCustomLabel(Boolean(clip.label.trim()))
   }
 
   const startNewDraft = () => {
     if (splitScreen.clips.length >= SPLIT_SCREEN_MAX_CLIPS) return
-    setSelectedId(null)
-    setDraft({ id: nextReviewClipId(splitScreen.clips), kind: "upload", label: "" })
-    setCustomLabel(false)
+    if (newDraftId && selectedId === newDraftId) return
+    if (newDraftId && draftsById[newDraftId]) {
+      setSelectedId(newDraftId)
+      return
+    }
+    const id = createSplitClipId()
+    setNewDraftId(id)
+    setSelectedId(id)
+    setDraftsById((prev) => ({
+      ...prev,
+      [id]: { id, kind: "upload", label: "" },
+    }))
+    setCustomLabelsById((prev) => ({ ...prev, [id]: false }))
   }
 
   const handleRemove = () => {
     if (isAddingNew) return
-    const nextConfig = removeReviewClip(splitScreen, draft.id)
+    const removedId = draft.id
+    const nextConfig = removeReviewClip(splitScreen, removedId)
     onChangeSplitScreen(nextConfig)
+    setDraftsById((prev) => {
+      const next = { ...prev }
+      delete next[removedId]
+      return next
+    })
     const fallback = nextConfig.clips[0] ?? null
     if (fallback) {
-      selectExisting(fallback)
+      setSelectedId(fallback.id)
+    } else if (newDraftId && draftsById[newDraftId]) {
+      setSelectedId(newDraftId)
     } else {
-      setSelectedId(null)
-      setDraft({ id: nextReviewClipId(nextConfig.clips), kind: "upload", label: "" })
-      setCustomLabel(false)
+      const id = createSplitClipId()
+      setNewDraftId(id)
+      setSelectedId(id)
+      setDraftsById((prev) => ({ ...prev, [id]: { id, kind: "upload", label: "" } }))
+      setCustomLabelsById((prev) => ({ ...prev, [id]: false }))
     }
   }
 
   const handleSave = () => {
     if (!valid) return
-    onChangeSplitScreen(
-      upsertReviewClip(splitScreen, {
-        ...draft,
-        label: draft.label.trim(),
-      }),
-    )
+    let nextConfig = splitScreen
+    // Commit every valid dirty existing clip first, then any valid new draft
+    for (const clip of splitScreen.clips) {
+      const dirty = draftsById[clip.id]
+      if (dirty && isValidClipSource(dirty)) {
+        nextConfig = upsertReviewClip(nextConfig, {
+          ...dirty,
+          label: dirty.label.trim(),
+        })
+      }
+    }
+    if (newDraftId && draftsById[newDraftId] && isValidClipSource(draftsById[newDraftId])) {
+      const created = draftsById[newDraftId]
+      nextConfig = upsertReviewClip(nextConfig, {
+        ...created,
+        label: created.label.trim(),
+      })
+    }
+    onChangeSplitScreen(nextConfig)
     onClose()
   }
 
@@ -664,18 +720,21 @@ function BrollEditorDialogBody({
       <div className="min-h-0 min-w-0 flex-1 space-y-3.5 overflow-x-hidden overflow-y-auto px-4 py-4 sm:px-5">
         {splitScreen.clips.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5">
-            {splitScreen.clips.map((clip, index) => (
-              <Button
-                key={clip.id}
-                type="button"
-                size="sm"
-                variant={!isAddingNew && clip.id === selectedId ? "secondary" : "outline"}
-                className="min-h-11 px-2.5 text-xs sm:h-7 sm:min-h-0"
-                onClick={() => selectExisting(clip)}
-              >
-                #{index + 1} {clip.label ? `· ${clip.label.slice(0, 14)}` : ""}
-              </Button>
-            ))}
+            {splitScreen.clips.map((clip, index) => {
+              const displayLabel = draftsById[clip.id]?.label ?? clip.label
+              return (
+                <Button
+                  key={clip.id}
+                  type="button"
+                  size="sm"
+                  variant={!isAddingNew && clip.id === selectedId ? "secondary" : "outline"}
+                  className="min-h-11 px-2.5 text-xs sm:h-7 sm:min-h-0"
+                  onClick={() => selectExisting(clip)}
+                >
+                  #{index + 1} {displayLabel ? `· ${displayLabel.slice(0, 14)}` : ""}
+                </Button>
+              )
+            })}
             {splitScreen.clips.length < SPLIT_SCREEN_MAX_CLIPS && (
               <Button
                 type="button"
@@ -695,7 +754,7 @@ function BrollEditorDialogBody({
           allowImages
           value={draft}
           onChange={(src) =>
-            setDraft((prev) => mergeClipSource(prev, src, { keepLabel: customLabel }))
+            updateCurrentDraft((prev) => mergeClipSource(prev, src, { keepLabel: customLabel }))
           }
         />
         <label className="block space-y-1 text-xs font-medium text-muted-foreground">
@@ -705,8 +764,12 @@ function BrollEditorDialogBody({
             maxLength={120}
             placeholder={st.example}
             onChange={(event) => {
-              setCustomLabel(Boolean(event.target.value.trim()))
-              setDraft((prev) => ({ ...prev, label: event.target.value }))
+              const nextLabel = event.target.value
+              setCustomLabelsById((prev) => ({
+                ...prev,
+                [selectedId]: Boolean(nextLabel.trim()),
+              }))
+              updateCurrentDraft((prev) => ({ ...prev, label: nextLabel }))
             }}
           />
         </label>
@@ -731,7 +794,7 @@ function BrollEditorDialogBody({
                   step="any"
                   value={draft[field] ?? ""}
                   onChange={(event) =>
-                    setDraft((prev) => ({
+                    updateCurrentDraft((prev) => ({
                       ...prev,
                       [field]:
                         event.target.value === ""
@@ -748,7 +811,7 @@ function BrollEditorDialogBody({
           source={draft}
           duration={targetDurationSec}
           select={(src) =>
-            setDraft((prev) => mergeClipSource(prev, src, { keepLabel: customLabel }))
+            updateCurrentDraft((prev) => mergeClipSource(prev, src, { keepLabel: customLabel }))
           }
         />
       </div>
@@ -797,6 +860,11 @@ export function WorkspaceLayoutPreview({
   const [editingPanelSide, setEditingPanelSide] = useState<PanelSide | null>(null)
   const [touchAdjustSide, setTouchAdjustSide] = useState<PanelSide | null>(null)
   const [brollDialogOpen, setBrollDialogOpen] = useState(false)
+  const [brollDialogSession, setBrollDialogSession] = useState(0)
+  const handleBrollDialogOpenChange = (open: boolean) => {
+    if (open) setBrollDialogSession((n) => n + 1)
+    setBrollDialogOpen(open)
+  }
 
   if (layout.kind === "three_panel") {
     const topImage = panelImage(splitScreen, "top")
@@ -1208,7 +1276,7 @@ export function WorkspaceLayoutPreview({
     const brollAction = onChangeSplitScreen
       ? {
           label: splitScreen.clips.length > 0 ? st.editBroll : st.chooseBroll,
-          onClick: () => setBrollDialogOpen(true),
+          onClick: () => handleBrollDialogOpenChange(true),
         }
       : undefined
 
@@ -1295,7 +1363,7 @@ export function WorkspaceLayoutPreview({
           )}
         </div>
 
-        <ResponsiveDialog open={brollDialogOpen} onOpenChange={setBrollDialogOpen}>
+        <ResponsiveDialog open={brollDialogOpen} onOpenChange={handleBrollDialogOpenChange}>
           <ResponsiveDialogContent
             className="flex max-h-[90dvh] w-[calc(100%-2rem)] max-w-lg flex-col gap-0 overflow-hidden p-0 sm:p-0"
             mobileClassName="pb-0"
@@ -1318,12 +1386,13 @@ export function WorkspaceLayoutPreview({
                 </Button>
               </ResponsiveDialogClose>
             </div>
-            {brollDialogOpen && onChangeSplitScreen && (
+            {onChangeSplitScreen && (
               <BrollEditorDialogBody
+                key={brollDialogSession}
                 splitScreen={splitScreen}
                 targetDurationSec={targetDurationSec}
                 onChangeSplitScreen={onChangeSplitScreen}
-                onClose={() => setBrollDialogOpen(false)}
+                onClose={() => handleBrollDialogOpenChange(false)}
               />
             )}
           </ResponsiveDialogContent>

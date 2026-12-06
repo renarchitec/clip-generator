@@ -32,21 +32,13 @@ import { Slider } from "./ui/slider"
 import { Input } from "./ui/input"
 import { Badge } from "./ui/badge"
 import { MediaSourcePicker, useSplitText } from "./media-source-picker"
-import { isValidClipSource } from "@/lib/review-image"
+import { createSplitClipId, isValidClipSource } from "@/lib/review-image"
 import {
   clipColor,
   type PrimaryMediaSource,
   type SplitScreenConfig,
   type SplitScreenClipSource,
 } from "@/lib/split-screen"
-
-let fallbackClipCounter = 0
-
-function nextSplitClipId(): string {
-  return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-    ? crypto.randomUUID()
-    : `b-${Date.now()}-${++fallbackClipCounter}`
-}
 /** Tiny portrait preview of a layout, drawn in the choice's inherited text color. */
 function SplitLayoutDiagram({
   variant,
@@ -414,7 +406,7 @@ export function SplitScreenPanel({
                       ...clips,
                       {
                         ...source,
-                        id: nextSplitClipId(),
+                        id: createSplitClipId(),
                         label: source.label ?? "",
                       },
                     ],

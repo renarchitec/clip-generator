@@ -360,22 +360,50 @@ test('secondary gaps follow the normalized export spans and capped tails stay on
   )
 })
 
-test('resolveSecondarySegments distributes multiple clips sequentially when splitTimeline is absent', () => {
-  const twoClips = [
+test('resolveSecondarySegments mirrors Rust build_sequential_timeline (duration cycling and equal-slot fallback)', () => {
+  // Duration-based cycling when total B-roll duration <= moment duration (20s with two 3s clips)
+  const shortClips = [
+    { id: 'a', kind: 'upload', mediaId: 'm1', label: 'A', durationSec: 3 },
+    { id: 'b', kind: 'upload', mediaId: 'm2', label: 'B', durationSec: 3 },
+  ]
+  assert.deepEqual(resolveSecondarySegments(undefined, shortClips, 20), [
+    { atStart: 0, atEnd: 3, clipId: 'a', sourceStartSec: 0 },
+    { atStart: 3, atEnd: 6, clipId: 'b', sourceStartSec: 0 },
+    { atStart: 6, atEnd: 9, clipId: 'a', sourceStartSec: 0 },
+    { atStart: 9, atEnd: 12, clipId: 'b', sourceStartSec: 0 },
+    { atStart: 12, atEnd: 15, clipId: 'a', sourceStartSec: 0 },
+    { atStart: 15, atEnd: 18, clipId: 'b', sourceStartSec: 0 },
+    { atStart: 18, atEnd: 20, clipId: 'a', sourceStartSec: 0 },
+  ])
+
+  // Respects clip trim (endSec - startSec) and image default 5s duration when cycling
+  const trimmedAndImage = [
+    { id: 'v1', kind: 'upload', mediaId: 'm1', label: 'Trimmed', startSec: 10, endSec: 14, durationSec: 30 },
+    { id: 'img1', kind: 'upload', mediaId: 'm2', mediaType: 'image', label: 'Photo' },
+  ]
+  assert.deepEqual(resolveSecondarySegments(null, trimmedAndImage, 11), [
+    { atStart: 0, atEnd: 4, clipId: 'v1', sourceStartSec: 0 },
+    { atStart: 4, atEnd: 9, clipId: 'img1', sourceStartSec: 0 },
+    { atStart: 9, atEnd: 11, clipId: 'v1', sourceStartSec: 0 },
+  ])
+
+  // Equal-slot fallback when total B-roll duration exceeds moment duration
+  const longClips = [
     { id: 'b1', kind: 'upload', mediaId: 'm1', label: 'Clip 1', durationSec: 20 },
     { id: 'b2', kind: 'url', url: 'https://youtu.be/abc', label: 'Clip 2', durationSec: 25 },
   ]
-  assert.deepEqual(resolveSecondarySegments(undefined, twoClips, 10), [
+  assert.deepEqual(resolveSecondarySegments(undefined, longClips, 10), [
     { atStart: 0, atEnd: 5, clipId: 'b1', sourceStartSec: 0 },
     { atStart: 5, atEnd: 10, clipId: 'b2', sourceStartSec: 0 },
   ])
 
-  // Three clips split cleanly into contiguous segments ending at clipDuration
-  const threeClips = [
-    ...twoClips,
-    { id: 'b3', kind: 'clip', clipId: 'c3', label: 'Clip 3', durationSec: 15 },
+  // Equal-slot fallback when any clip has unknown duration (e.g. unprobed URL)
+  const unknownDurClips = [
+    { id: 'b1', kind: 'upload', mediaId: 'm1', label: 'Clip 1', durationSec: 4 },
+    { id: 'b2', kind: 'url', url: 'https://youtu.be/abc', label: 'Clip 2' },
+    { id: 'b3', kind: 'clip', clipId: 'c3', label: 'Clip 3', durationSec: 4 },
   ]
-  assert.deepEqual(resolveSecondarySegments([], threeClips, 10), [
+  assert.deepEqual(resolveSecondarySegments([], unknownDurClips, 10), [
     { atStart: 0, atEnd: 3.333, clipId: 'b1', sourceStartSec: 0 },
     { atStart: 3.333, atEnd: 6.667, clipId: 'b2', sourceStartSec: 0 },
     { atStart: 6.667, atEnd: 10, clipId: 'b3', sourceStartSec: 0 },
@@ -383,9 +411,9 @@ test('resolveSecondarySegments distributes multiple clips sequentially when spli
 
   // Ignores incomplete draft clips when at least one valid clip exists
   const mixedValidity = [
-    twoClips[0],
+    longClips[0],
     { id: 'draft', kind: 'upload', label: '' },
-    twoClips[1],
+    longClips[1],
   ]
   assert.deepEqual(resolveSecondarySegments(null, mixedValidity, 12), [
     { atStart: 0, atEnd: 6, clipId: 'b1', sourceStartSec: 0 },

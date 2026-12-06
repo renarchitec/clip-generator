@@ -4,6 +4,7 @@ import {
   reviewImageId,
   attachReviewImage,
   imageSegment,
+  createSplitClipId,
   isValidClipSource,
   mergeClipSource,
   nextReviewClipId,
@@ -40,6 +41,9 @@ assert.equal(isValidClipSource({ kind: 'clip' }), false)
 
 assert.equal(nextReviewClipId([]), 'r1')
 assert.equal(nextReviewClipId([{ id: 'r1', kind: 'upload', mediaId: 'm1', label: 'A' }]), 'r2')
+const idA = createSplitClipId()
+const idB = createSplitClipId()
+assert.ok(idA.length > 0 && idB.length > 0 && idA !== idB)
 
 const withReviewClip = upsertReviewClip(defaultSplit, { id: 'r1', kind: 'upload', mediaId: 'm1', label: '  Clip A  ' })
 assert.equal(withReviewClip.clips.length, 1)

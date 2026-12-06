@@ -1299,7 +1299,8 @@ function Editor({ data }: { data: EditorData }) {
         (target.tagName === "INPUT" ||
           target.tagName === "TEXTAREA" ||
           target.tagName === "SELECT" ||
-          target.isContentEditable)
+          target.isContentEditable ||
+          Boolean(target.closest("[role='combobox'], [role='listbox'], [role='option']")))
       ) {
         return
       }

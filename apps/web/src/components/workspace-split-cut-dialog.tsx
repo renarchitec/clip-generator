@@ -780,7 +780,8 @@ function WorkspaceSplitCutSession({
         (target.tagName === "INPUT" ||
           target.tagName === "TEXTAREA" ||
           target.tagName === "SELECT" ||
-          target.isContentEditable)
+          target.isContentEditable ||
+          Boolean(target.closest("[role='combobox'], [role='listbox'], [role='option']")))
       ) {
         return
       }
@@ -1105,6 +1106,11 @@ function WorkspaceSplitCutSession({
                   segmentIndex={activeSecondarySegmentIndex}
                   onChangeClipId={handleChangeSecondarySegmentClip}
                 />
+                {splitScreen.matchMode === "auto" && !splitTimeline && (
+                  <p className="rounded-md border border-border/70 bg-muted/40 px-2.5 py-2 text-[11px] leading-relaxed text-muted-foreground">
+                    {st.syncAutoMatchHint}
+                  </p>
+                )}
                 <Separator />
               </>
             )}
