@@ -1122,7 +1122,8 @@ printf 'finished clip bytes' > "$last"
     seed_editor_source_cache(&dir.path().join("clips"), warm_url, 0., 3., b"warm preview");
     let warm = ok(api.post("/editor/preview-source").json(&json!({
         "primarySource":{"kind":"url","url":warm_url},"start":0,"end":3
-    }))).await;
+    })))
+    .await;
     assert_eq!(warm["sourcePrep"]["status"], "ready");
     let workspace = created(api.post("/workspaces").json(&json!({"name":"Source"}))).await;
     let badge = json!({"presetId":"sides","enabled":false});
@@ -1151,11 +1152,15 @@ printf 'finished clip bytes' > "$last"
     let downloads = std::fs::read_to_string(bin.join("downloads")).unwrap();
     let source = ok(api.post("/editor/preview-source").json(&json!({
         "primarySource":{"kind":"url","url":SOURCE},"start":1,"end":4
-    }))).await;
+    })))
+    .await;
     assert_eq!(source["sourcePrep"]["status"], "ready");
     assert_eq!(source["sourceTimelineOffset"], 0.);
     assert_eq!(source["sourcePrep"]["coveredEndSec"], 5.);
-    assert_eq!(std::fs::read_to_string(bin.join("downloads")).unwrap(), downloads);
+    assert_eq!(
+        std::fs::read_to_string(bin.join("downloads")).unwrap(),
+        downloads
+    );
     let clip = clip_id.unwrap();
     assert_eq!(
         response(api.get(&format!("/clips/{clip}/stream")), StatusCode::OK)
@@ -1329,9 +1334,11 @@ printf 'finished clip bytes' > "$last"
     let visible = ok(api.get("/clips/editor/renders/active")).await;
     assert_eq!(visible["clipIds"], json!([]));
     assert_eq!(visible["active"], json!([]));
-    assert!(visible["finished"].as_array().unwrap().iter().any(|render|
-        render["renderId"] == failed_render_id && render["status"] == "failed"
-    ));
+    assert!(visible["finished"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|render| render["renderId"] == failed_render_id && render["status"] == "failed"));
     let reopened = ok(api.get(&editor)).await;
     assert_eq!(reopened["clip"], previous["clip"]);
     assert_eq!(reopened["settings"], previous["settings"]);
@@ -1985,18 +1992,30 @@ async fn split_editor_prepares_secondary_and_saves_sync_with_new_upload() {
         "2:4"
     );
     assert_eq!(explicit["secondarySources"]["b1"]["timelineOffset"], 1.);
-    let retried = ok(api.post("/clips/clip/editor/source/retry")
-        .json(&json!({"secondaryClipId":"b1","start":2,"end":4}))).await;
+    let retried = ok(api
+        .post("/clips/clip/editor/source/retry")
+        .json(&json!({"secondaryClipId":"b1","start":2,"end":4})))
+    .await;
     assert_eq!(retried["rangeKey"], "2:4");
-    let clamped = ok(api.get("/clips/clip/editor?secondaryClipId=b1&secondaryStart=0&secondaryEnd=50")).await;
+    let clamped =
+        ok(api.get("/clips/clip/editor?secondaryClipId=b1&secondaryStart=0&secondaryEnd=50")).await;
     assert_eq!(clamped["secondarySources"]["b1"]["prep"]["rangeKey"], "1:5");
-    let retried = ok(api.post("/clips/clip/editor/source/retry")
-        .json(&json!({"secondaryClipId":"b1","start":0,"end":50}))).await;
+    let retried = ok(api
+        .post("/clips/clip/editor/source/retry")
+        .json(&json!({"secondaryClipId":"b1","start":0,"end":50})))
+    .await;
     assert_eq!(retried["rangeKey"], "1:5");
-    response(api.get("/clips/clip/editor?secondaryClipId=b1&secondaryStart=6&secondaryEnd=50"),
-        StatusCode::BAD_REQUEST).await;
-    response(api.post("/clips/clip/editor/source/retry")
-        .json(&json!({"secondaryClipId":"b1","start":2})), StatusCode::BAD_REQUEST).await;
+    response(
+        api.get("/clips/clip/editor?secondaryClipId=b1&secondaryStart=6&secondaryEnd=50"),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    response(
+        api.post("/clips/clip/editor/source/retry")
+            .json(&json!({"secondaryClipId":"b1","start":2})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
     response(
         api.get("/clips/clip/editor?secondaryClipId=b1&secondaryStart=2"),
         StatusCode::BAD_REQUEST,
@@ -2014,7 +2033,7 @@ async fn split_editor_prepares_secondary_and_saves_sync_with_new_upload() {
     assert!(with_headroom["secondarySources"]["b2"]["url"].is_null());
     assert_eq!(
         with_headroom["secondarySources"]["b1"]["prep"]["rangeKey"],
-        "1:127.25"
+        "1:22.25"
     );
     let retry = api
         .post("/clips/clip/editor/source/retry")
@@ -2025,12 +2044,23 @@ async fn split_editor_prepares_secondary_and_saves_sync_with_new_upload() {
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(retry["rangeKey"], "1:127.25");
-    let bounded = ok(api.get("/clips/clip/editor?secondaryClipId=b1&secondaryStart=2&secondaryEnd=3000")).await;
-    assert_eq!(bounded["secondarySources"]["b1"]["prep"]["rangeKey"], "2:902");
-    let retried = api.post("/clips/clip/editor/source/retry")
+    assert_eq!(retry["rangeKey"], "1:22.25");
+    let bounded =
+        ok(api.get("/clips/clip/editor?secondaryClipId=b1&secondaryStart=2&secondaryEnd=3000"))
+            .await;
+    assert_eq!(
+        bounded["secondarySources"]["b1"]["prep"]["rangeKey"],
+        "2:902"
+    );
+    let retried = api
+        .post("/clips/clip/editor/source/retry")
         .json(&json!({"secondaryClipId":"b1","start":2,"end":3000}))
-        .send().await.unwrap().json::<Value>().await.unwrap();
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
     assert_eq!(retried["rangeKey"], "2:902");
 
     let mut split = config;
@@ -2248,7 +2278,7 @@ async fn editor_source_reprimes_to_ready_after_cache_deleted() {
     );
     let ready = poll_editor_source_prep(&api, "clip", 0.0, 5.0, "ready").await;
     assert!(ready["sourceUrl"].as_str().is_some());
-    let fp = dartclip_local_api::editor_source::source_fingerprint(url, 0.0, 125.0);
+    let fp = dartclip_local_api::editor_source::source_fingerprint(url, 0.0, 20.0);
     assert_eq!(ready["sourceTimelineOffset"], 0.);
     assert_eq!(ready["sourcePrep"]["coveredEndSec"], 4.);
     assert_eq!(ready["sourcePrep"]["reachedEof"], true);

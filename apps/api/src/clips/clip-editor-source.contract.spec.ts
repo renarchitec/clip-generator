@@ -311,7 +311,7 @@ test('staged worker file promotes to owner-readable cache after prepare', async 
   const start = 3;
   const end = 8;
   const [dlStart, dlEnd] = paddedDownloadRange(start, end);
-  assert.deepEqual([dlStart, dlEnd], [0, 38]);
+  assert.deepEqual([dlStart, dlEnd], [0, 23]);
   const fp = sourceFingerprint(url, dlStart, dlEnd);
   const stub = stubQueue(async (data) => {
     const staged = join(clipsDir, data.outPath);

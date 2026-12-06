@@ -789,7 +789,7 @@ export function secondaryPrepRange(
   timeline: ManualRange['splitTimeline'],
 ) {
   const origin = clip.startSec ?? 0;
-  const margin = Math.abs(settings.splitScreen?.syncOffsetSec ?? 0) + 45;
+  const margin = Math.abs(settings.splitScreen?.syncOffsetSec ?? 0) + 15;
   const maxSourceEnd = (timeline ?? []).reduce((latest, cut) => cut.clipId === clip.id
     ? Math.max(latest, cut.sourceEndSec ?? (cut.sourceStartSec ?? 0) + cut.atEnd - cut.atStart)
     : latest, 0);
