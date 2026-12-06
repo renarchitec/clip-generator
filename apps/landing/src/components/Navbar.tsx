@@ -76,7 +76,7 @@ export function Navbar({
           </a>
 
           {/* Desktop Primary Navigation */}
-          <nav aria-label="Primary" className="hidden items-center gap-1 md:flex">
+          <nav aria-label="Primary" className="hidden items-center gap-1 lg:flex">
             {NAV_ITEMS.map((item) => (
               <a
                 key={item.key}
@@ -89,7 +89,7 @@ export function Navbar({
           </nav>
 
           {/* Desktop Utilities + CTA */}
-          <div className="hidden items-center gap-1.5 md:flex">
+          <div className="hidden items-center gap-1.5 lg:flex">
             <button
               type="button"
               onClick={onToggleLocale}
@@ -146,7 +146,7 @@ export function Navbar({
           </div>
 
           {/* Mobile Controls: Labeled Menu Button */}
-          <div className="flex items-center gap-2 md:hidden">
+          <div className="flex items-center gap-2 lg:hidden">
             <button
               type="button"
               onClick={onToggleTheme}
@@ -174,7 +174,7 @@ export function Navbar({
         {mobileOpen && (
           <div
             id="mobile-nav-drawer"
-            className="bg-[var(--surface)] px-4 pb-5 pt-3 shadow-[var(--card-shadow)] md:hidden"
+            className="bg-[var(--surface)] px-4 pb-5 pt-3 shadow-[var(--card-shadow)] lg:hidden"
           >
             <nav aria-label="Mobile" className="flex flex-col gap-1">
               {NAV_ITEMS.map((item) => (

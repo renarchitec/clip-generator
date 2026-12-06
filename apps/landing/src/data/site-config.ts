@@ -23,6 +23,16 @@ export const SITE_CONFIG = {
   version: 'v0.1.0',
   // Public project and policy links remain available when installers are unpublished.
   repoUrl: 'https://github.com/renarchitec/clip-generator',
+  repoGuides: {
+    desktopBuild: {
+      id: 'https://github.com/renarchitec/clip-generator/blob/main/README.id.md#build-desktop-dari-kode-sumber',
+      en: 'https://github.com/renarchitec/clip-generator#build-desktop-from-source',
+    },
+    selfHosted: {
+      id: 'https://github.com/renarchitec/clip-generator/blob/main/README.id.md#self-hosting',
+      en: 'https://github.com/renarchitec/clip-generator#self-hosting',
+    },
+  },
   webAppUrl: 'https://clipper.rencraft.site',
   webDemoHeroUrl: 'https://clipper.rencraft.site/register?src=landing_hero',
   webDemoNavUrl: 'https://clipper.rencraft.site/register?src=landing_nav',
