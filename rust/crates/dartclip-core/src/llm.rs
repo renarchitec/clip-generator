@@ -957,7 +957,7 @@ impl LlmClient {
             r#"Kamu penulis thumbnail video pendek.
 Tulis SATU kalimat hook untuk 3 detik pertama klip ini.
 Aturan: 3-6 kata, maksimal 48 karakter, sebahasa dengan transkrip, tanpa tanda kutip, tanpa emoji, memancing penasaran.
-Balas HANYA dengan kalimat itu, tanpa penjelasan.
+Balas HANYA dengan objek JSON: {{"hook": "..."}}
 
 Transkrip:
 {transcript}"#
@@ -1290,6 +1290,8 @@ Aturan:
 
 static FENCE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)```(?:json|JSON)?\s*(.*?)```").unwrap());
+static HOOK_JSON_START: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\A\[|\{|\[\s*(?:\\?"|\{|\[|\])"#).unwrap());
 static INLINE_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"#[\p{L}\p{N}_]+").unwrap());
 fn candidates(raw: &str, open: char, close: char) -> Vec<&str> {
     let mut c: Vec<_> = FENCE
@@ -1438,11 +1440,69 @@ fn normalize(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 fn hook_sentence(raw: &str) -> Option<String> {
-    hook_text(&Value::String(raw.to_owned()))
+    let raw = raw.trim();
+    let raw = if raw.starts_with("```") {
+        FENCE.captures(raw)?.get(1)?.as_str().trim()
+    } else {
+        raw
+    };
+    let value = match load(raw) {
+        Some(Value::String(text)) if text.trim_start().starts_with(['{', '[']) => {
+            load(text.trim())?
+        }
+        Some(value) => value,
+        None => {
+            let Some(marker) = HOOK_JSON_START.find(raw) else {
+                return clean_hook_text(raw, true).filter(|text| !text.starts_with('['));
+            };
+            let (open, close) = if marker.as_str().starts_with('{') {
+                ('{', '}')
+            } else {
+                ('[', ']')
+            };
+            candidates(&raw[marker.start()..], open, close)
+                .into_iter()
+                .find_map(load)?
+        }
+    };
+    let value = match &value {
+        Value::Array(items) => match items.as_slice() {
+            [item] => item,
+            _ => return None,
+        },
+        value => value,
+    };
+    let text = match value {
+        Value::Object(fields) => ["hook", "hooktext", "hook_text", "text", "title"]
+            .iter()
+            .find_map(|key| {
+                fields
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(key))
+                    .map(|(_, value)| value)
+            })
+            .or_else(|| {
+                let mut strings = fields.values().filter(|value| value.is_string());
+                strings.next().filter(|_| strings.next().is_none())
+            })?
+            .as_str()?,
+        value => value.as_str()?,
+    };
+    if text.trim_start().starts_with(['{', '[']) || HOOK_JSON_START.is_match(text) {
+        return None;
+    }
+    clean_hook_text(text, false)
 }
 fn hook_text(v: &Value) -> Option<String> {
-    let t = normalize(v.as_str()?);
-    let t = t.trim_matches([' ', '"', '\'', '“', '”', '‘', '’', '«', '»', '`']);
+    clean_hook_text(v.as_str()?, true)
+}
+fn clean_hook_text(text: &str, trim_quotes: bool) -> Option<String> {
+    let t = normalize(text);
+    let t = if trim_quotes {
+        t.trim_matches([' ', '"', '\'', '“', '”', '‘', '’', '«', '»', '`'])
+    } else {
+        t.as_str()
+    };
     let t = if t.chars().count() > 60 {
         let head = cut(t, 61);
         head.rsplit_once(' ')
@@ -2864,11 +2924,75 @@ mod tests {
             [Some(100), Some(80)]
         );
         assert_eq!(m[1].hook_text.as_deref(), Some("A hook"));
+    }
+
+    #[test]
+    fn hook_sentence_accepts_plain_text_and_json_wrappers() {
+        for raw in [
+            "  ‘Keep   this hook’  ",
+            "```\nKeep this hook\n```",
+            r#""Keep this hook""#,
+            r#"{"hook":"Keep this hook"}"#,
+            r#"{"HOOK":"Keep this hook"}"#,
+            r#"{"hookText":"Keep this hook"}"#,
+            r#"{"hook_text":"Keep this hook"}"#,
+            r#"{"text":"Keep this hook"}"#,
+            r#"{"title":"Keep this hook"}"#,
+            r#"{"caption":"Keep this hook"}"#,
+            r#"{"caption":"Keep this hook","score":1}"#,
+            r#"{"hook":"Keep this hook","hookText":"Other","title":"Other"}"#,
+            r#"["Keep this hook"]"#,
+            r#"[{"hook":"Keep this hook"}]"#,
+            r#""{\"hook\":\"Keep this hook\"}""#,
+            "```json\n{\"hook\":\"Keep this hook\"}\n```",
+            "```\n{\"hook\":\"Keep this hook\"}\n```",
+            "Ini hooknya:\n{\"hook\":\"Keep this hook\"}\nSemoga cocok.",
+            "{\"hook\":\"Keep this hook\"}\nSemoga cocok.",
+        ] {
+            assert_eq!(
+                hook_sentence(raw).as_deref(),
+                Some("Keep this hook"),
+                "{raw:?}"
+            );
+        }
         assert_eq!(
-            hook_sentence("  Keep this hook  ").as_deref(),
-            Some("Keep this hook")
+            hook_sentence(r#"{"hook":"Cuma enam steward pisahin dua kubu fans"}"#).as_deref(),
+            Some("Cuma enam steward pisahin dua kubu fans")
         );
-        assert_eq!(hook_sentence("   "), None);
+        assert_eq!(
+            hook_sentence(r#"{"hook":"Dia bilang \"gila\""}"#).as_deref(),
+            Some(r#"Dia bilang "gila""#)
+        );
+    }
+
+    #[test]
+    fn hook_sentence_rejects_empty_ambiguous_and_malformed_json() {
+        for raw in [
+            "",
+            "   ",
+            "null",
+            "{}",
+            "[]",
+            r#""""#,
+            r#"{"hook":""}"#,
+            r#"{"hook":null}"#,
+            r#"{"hook":null,"caption":"Unrelated"}"#,
+            r#"{"caption":"Unrelated","reason":"Also unrelated"}"#,
+            r#"{"hook":"{\"hook\":\"Cuma enam"}"#,
+            r#"[{"hook":"One"},{"hook":"Two"}]"#,
+            r#"{"hook":"Cuma enam"#,
+            "{broken",
+            r#"["unclosed"#,
+            r#"[{"hook":"Cuma enam"}"#,
+            r#"[1,{"hook":"Cuma enam"}"#,
+            r#""{\"hook\":\"Cuma enam""#,
+            "```json\n{\"hook\":\"Cuma enam\n```",
+            "```json\n[broken",
+            "Ini hooknya:\n{ \"hook\":\"Cuma enam",
+            "Ini hooknya:\n[\"Cuma enam",
+        ] {
+            assert_eq!(hook_sentence(raw), None, "{raw:?}");
+        }
     }
 
     #[test]
