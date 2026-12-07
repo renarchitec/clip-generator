@@ -1095,7 +1095,7 @@ test('ordinary primary allows >600s and >1800s capped hits while workspace and s
   assert.deepEqual([queued[2].startSec, queued[2].endSec], [100, 150]);
 });
 
-test('cache scan and prune ignore .locks, .seed-*, and .tmp-* while capping hex entries including legacy unscoped', async (t) => {
+test('cache scan and prune preserve .locks, .seed-*, and fresh .tmp-* while sweeping expired .tmp-* and capping hex entries', async (t) => {
   const { rm } = await import('node:fs/promises');
   const clipsDir = await mkdtemp(join(tmpdir(), 'dot-dir-prune-'));
   t.after(() => rm(clipsDir, { recursive: true, force: true }));
@@ -1103,14 +1103,17 @@ test('cache scan and prune ignore .locks, .seed-*, and .tmp-* while capping hex 
   await mkdir(cacheRoot, { recursive: true });
 
   const oldDate = new Date(Date.now() - 48 * 60 * 60 * 1000);
-  for (const dotDir of ['.locks', '.seed-inflight', '.tmp-staging']) {
+  for (const dotDir of ['.locks', '.seed-inflight', '.tmp-expired']) {
     const dir = join(cacheRoot, dotDir);
     await mkdir(dir, { recursive: true });
-    const inner = join(dir, dotDir === '.locks' ? '6155acea5690c8b25423b7723349505c' : 'source.mp4');
+    const inner = join(dir, dotDir === '.locks' ? 'ab.lock' : 'source.mp4');
     await writeFile(inner, 'internal');
     await utimes(inner, oldDate, oldDate);
     await utimes(dir, oldDate, oldDate);
   }
+  const freshTmp = join(cacheRoot, '.tmp-fresh');
+  await mkdir(freshTmp, { recursive: true });
+  await writeFile(join(freshTmp, 'source.mp4'), 'active-staging');
 
   const baseTime = Date.now() - 10_000;
   const legacyFp = await writeScopedCacheEntry(clipsDir, {
@@ -1146,15 +1149,16 @@ test('cache scan and prune ignore .locks, .seed-*, and .tmp-* while capping hex 
   assert.equal(hit.sourcePrep?.status, 'ready');
 
   const remaining = await readdir(cacheRoot);
-  for (const dotDir of ['.locks', '.seed-inflight', '.tmp-staging']) {
+  for (const dotDir of ['.locks', '.seed-inflight', '.tmp-fresh']) {
     assert.ok(remaining.includes(dotDir), `${dotDir} must never be deleted by pruning`);
   }
+  assert.ok(!remaining.includes('.tmp-expired'), 'expired .tmp-* orphan directory must be swept');
   assert.ok(!remaining.includes(legacyFp), 'oldest hex entry (legacy unscoped) must be evicted at 64-entry cap');
   const hexRemaining = remaining.filter((name) => /^[a-f0-9]{32}$/.test(name)).sort();
   assert.deepEqual(hexRemaining, retainedHex.sort());
 
   const cacheIndex = (service as unknown as { cacheIndex: Map<string, unknown> }).cacheIndex;
-  for (const dotDir of ['.locks', '.seed-inflight', '.tmp-staging']) {
+  for (const dotDir of ['.locks', '.seed-inflight', '.tmp-fresh', '.tmp-expired']) {
     assert.equal(cacheIndex.has(dotDir), false);
   }
 });
@@ -1233,6 +1237,185 @@ test('atomic directory publish adopts pre-existing valid same-owner winner and f
     'foreign-collision-bytes',
   );
 
+  const cacheEntries = await readdir(join(clipsDir, '.editor-source', 'cache'));
+  assert.equal(cacheEntries.some((entry) => entry.startsWith('.tmp-')), false);
+});
+
+test('warm-index lookups and previously-ready streams revalidate on-disk meta.json and invalidate stale bindings', async (t) => {
+  const { rm, unlink } = await import('node:fs/promises');
+  const clipsDir = await mkdtemp(join(tmpdir(), 'warm-revalidate-'));
+  t.after(() => rm(clipsDir, { recursive: true, force: true }));
+  const scope = workspaceScopeId('owner');
+  const otherScope = workspaceScopeId('other');
+
+  const exactUrl = 'https://youtube.test/warm-exact';
+  const exactFp = await writeScopedCacheEntry(clipsDir, {
+    url: exactUrl, startSec: 1, endSec: 9, workspaceScope: scope, bytes: 'exact-bytes',
+  });
+
+  const coverUrl = 'https://youtube.test/warm-cover';
+  const coverFp = await writeScopedCacheEntry(clipsDir, {
+    url: coverUrl, startSec: 0, endSec: 30, workspaceScope: scope, bytes: 'cover-bytes',
+  });
+
+  const cappedUrl = 'https://youtube.test/warm-capped';
+  const cappedFp = await writeScopedCacheEntry(clipsDir, {
+    url: cappedUrl, startSec: 0, endSec: 1800, workspaceScope: scope, bytes: 'capped-bytes',
+  });
+
+  const streamDeleteUrl = 'https://youtube.test/stream-delete';
+  const streamDeleteFp = await writeScopedCacheEntry(clipsDir, {
+    url: streamDeleteUrl, startSec: 2, endSec: 8, workspaceScope: scope, bytes: 'stream-delete-bytes',
+  });
+
+  const streamTamperUrl = 'https://youtube.test/stream-tamper';
+  const streamTamperFp = await writeScopedCacheEntry(clipsDir, {
+    url: streamTamperUrl, startSec: 2, endSec: 8, workspaceScope: scope, bytes: 'stream-tamper-bytes',
+  });
+
+  const queued: { url: string }[] = [];
+  const queue = {
+    add: async (_name: string, data: { url: string }) => {
+      queued.push(data);
+      return {
+        waitUntilFinished: () => new Promise(() => undefined),
+        getState: async () => 'active',
+        remove: async () => undefined,
+      };
+    },
+  };
+  const service = new ClipEditorSourceService(...[
+    { clipsDir }, queue, { close: async () => undefined },
+  ] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
+
+  assert.equal((await service.resolveForGet('c-exact', 'owner', exactUrl, 1, 9)).sourcePrep?.status, 'ready');
+  assert.equal((await service.resolveForGet('c-cover', 'owner', coverUrl, 5, 15)).sourcePrep?.status, 'ready');
+  assert.equal((await service.resolveForGet('c-capped', 'owner', cappedUrl, 0, 2400)).sourcePrep?.status, 'ready');
+  assert.equal((await service.resolveForGet('c-sdel', 'owner', streamDeleteUrl, 2, 8)).sourcePrep?.status, 'ready');
+  assert.equal((await service.resolveForGet('c-stamp', 'owner', streamTamperUrl, 2, 8)).sourcePrep?.status, 'ready');
+  assert.equal(queued.length, 0);
+
+  await unlink(join(clipsDir, '.editor-source', 'cache', exactFp, 'meta.json'));
+  await writeFile(join(clipsDir, '.editor-source', 'cache', coverFp, 'meta.json'), JSON.stringify({
+    workspaceScope: otherScope, url: coverUrl, startSec: 0, endSec: 30, durationSec: 30, reachedEof: false,
+  }));
+  await writeFile(join(clipsDir, '.editor-source', 'cache', cappedFp, 'meta.json'), JSON.stringify({
+    workspaceScope: scope, url: 'https://youtube.test/replaced-url', startSec: 0, endSec: 1800, durationSec: 1800, reachedEof: false,
+  }));
+
+  const missExact = await service.resolveForGet('c-exact-2', 'owner', exactUrl, 1, 9);
+  assert.equal(missExact.sourceUrl, null);
+  assert.equal(missExact.sourcePrep?.status, 'preparing');
+
+  const missCover = await service.resolveForGet('c-cover-2', 'owner', coverUrl, 5, 15);
+  assert.equal(missCover.sourceUrl, null);
+  assert.equal(missCover.sourcePrep?.status, 'preparing');
+
+  const missCapped = await service.resolveForGet('c-capped-2', 'owner', cappedUrl, 0, 2400);
+  assert.equal(missCapped.sourceUrl, null);
+  assert.equal(missCapped.sourcePrep?.status, 'preparing');
+
+  await unlink(join(clipsDir, '.editor-source', 'cache', streamDeleteFp, 'meta.json'));
+  await writeFile(join(clipsDir, '.editor-source', 'cache', streamTamperFp, 'meta.json'), JSON.stringify({
+    workspaceScope: otherScope, url: streamTamperUrl, startSec: 2, endSec: 8, durationSec: 6, reachedEof: false,
+  }));
+
+  await assert.rejects(
+    service.stream('c-sdel', streamDeleteFp, 'owner', undefined, {} as never),
+    NotFoundException,
+  );
+  await assert.rejects(
+    service.stream('c-stamp', streamTamperFp, 'owner', undefined, {} as never),
+    NotFoundException,
+  );
+
+  const states = (service as unknown as { states: Map<string, { status: string }> }).states;
+  assert.equal(states.has(prepStateKey('c-sdel', streamDeleteFp)), false);
+  assert.equal(states.has(prepStateKey('c-stamp', streamTamperFp)), false);
+
+  const afterDelResolve = await service.resolveForGet('c-sdel', 'owner', streamDeleteUrl, 2, 8);
+  assert.equal(afterDelResolve.sourceUrl, null);
+  assert.equal(afterDelResolve.sourcePrep?.status, 'preparing');
+
+  const afterTamperResolve = await service.resolveForGet('c-stamp', 'owner', streamTamperUrl, 2, 8);
+  assert.equal(afterTamperResolve.sourceUrl, null);
+  assert.equal(afterTamperResolve.sourcePrep?.status, 'preparing');
+});
+
+test('bounded prepares settle terminally as failed on oversized worker output or oversized rename-conflict winner without loop-downloading', async (t) => {
+  const { rm } = await import('node:fs/promises');
+  const clipsDir = await mkdtemp(join(tmpdir(), 'bounded-oversized-'));
+  t.after(() => rm(clipsDir, { recursive: true, force: true }));
+  const scope = workspaceScopeId('owner');
+
+  const oversizedWorkerUrl = 'https://youtube.test/oversized-worker';
+  const oversizedWinnerUrl = 'https://youtube.test/oversized-winner';
+  const winnerFp = sourceFingerprint(oversizedWinnerUrl, 0, 600, 'b1', scope);
+
+  const jobCounts = new Map<string, number>();
+  const queue = {
+    add: async (_name: string, data: { url: string; outPath: string }) => {
+      jobCounts.set(data.url, (jobCounts.get(data.url) ?? 0) + 1);
+      return {
+        waitUntilFinished: async () => {
+          const staged = join(clipsDir, data.outPath);
+          await mkdir(join(staged, '..'), { recursive: true });
+          if (data.url === oversizedWorkerUrl) {
+            await writeFile(staged, 'oversized-worker-mp4');
+            return { file: data.outPath, durationSec: 605, width: 1280, height: 720 };
+          }
+          await writeScopedCacheEntry(clipsDir, {
+            url: oversizedWinnerUrl,
+            startSec: 0,
+            endSec: 600,
+            secondaryClipId: 'b1',
+            workspaceScope: scope,
+            durationSec: 620,
+            bytes: 'existing-oversized-winner-mp4',
+            fingerprintOverride: winnerFp,
+          });
+          await writeFile(staged, 'compliant-staged-mp4');
+          return { file: data.outPath, durationSec: 600, width: 1280, height: 720 };
+        },
+        getState: async () => 'completed',
+        remove: async () => undefined,
+      };
+    },
+  };
+
+  const service = new ClipEditorSourceService(...[
+    { clipsDir }, queue, { close: async () => undefined },
+  ] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
+
+  await service.resolveForGet(scope, 'owner', oversizedWorkerUrl, 0, 600, undefined, workspaceSourceStreamPath);
+  let wsPoll = await service.resolveForGet(scope, 'owner', oversizedWorkerUrl, 0, 600, undefined, workspaceSourceStreamPath);
+  for (let i = 0; i < 100 && wsPoll.sourcePrep?.status === 'preparing'; i++) {
+    await new Promise((done) => setTimeout(done, 10));
+    wsPoll = await service.resolveForGet(scope, 'owner', oversizedWorkerUrl, 0, 600, undefined, workspaceSourceStreamPath);
+  }
+  assert.equal(wsPoll.sourcePrep?.status, 'failed');
+  assert.equal(wsPoll.sourceUrl, null);
+  const wsRepeatPoll = await service.resolveForGet(scope, 'owner', oversizedWorkerUrl, 0, 600, undefined, workspaceSourceStreamPath);
+  assert.equal(wsRepeatPoll.sourcePrep?.status, 'failed');
+  assert.equal(jobCounts.get(oversizedWorkerUrl), 1, 'subsequent polling must not re-enqueue oversized bounded prepare');
+  const workerFp = sourceFingerprint(oversizedWorkerUrl, 0, 600, undefined, scope);
+  await assert.rejects(stat(join(clipsDir, '.editor-source', 'cache', workerFp)), { code: 'ENOENT' });
+
+  await service.resolveForGet('clip-sec', 'owner', oversizedWinnerUrl, 0, 600, 'b1');
+  let secPoll = await service.resolveForGet('clip-sec', 'owner', oversizedWinnerUrl, 0, 600, 'b1');
+  for (let i = 0; i < 100 && secPoll.sourcePrep?.status === 'preparing'; i++) {
+    await new Promise((done) => setTimeout(done, 10));
+    secPoll = await service.resolveForGet('clip-sec', 'owner', oversizedWinnerUrl, 0, 600, 'b1');
+  }
+  assert.equal(secPoll.sourcePrep?.status, 'failed');
+  assert.equal(secPoll.sourceUrl, null);
+  const secRepeatPoll = await service.resolveForGet('clip-sec', 'owner', oversizedWinnerUrl, 0, 600, 'b1');
+  assert.equal(secRepeatPoll.sourcePrep?.status, 'failed');
+  assert.equal(jobCounts.get(oversizedWinnerUrl), 1, 'subsequent polling must not loop-download on oversized winner');
+  assert.equal(
+    await readFile(join(clipsDir, '.editor-source', 'cache', winnerFp, 'source.mp4'), 'utf8'),
+    'existing-oversized-winner-mp4',
+  );
   const cacheEntries = await readdir(join(clipsDir, '.editor-source', 'cache'));
   assert.equal(cacheEntries.some((entry) => entry.startsWith('.tmp-')), false);
 });

@@ -17,8 +17,7 @@ import type {
 } from '@clipper/shared';
 import type { Job, Queue, QueueEvents } from 'bullmq';
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { chmod, copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, lstat, mkdir, open, readFile, readdir, rename, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
 import * as path from 'node:path';
 import type { Response } from 'express';
 import { AppConfig } from '../config/app-config.service';
@@ -34,6 +33,7 @@ const STAGING_DIR = 'staging';
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const CACHE_CAP = 64;
 const CACHE_PRUNE_INTERVAL_MS = 60 * 1000;
+const PUBLISH_TEMP_TTL_MS = 60 * 60 * 1000;
 const STATE_TTL_MS = 60 * 60 * 1000;
 const STATE_CAP = 200;
 const MAX_CONCURRENT = 6;
@@ -57,6 +57,8 @@ type PrepState = {
   status: ClipEditorSourcePrep['status'];
   error?: string;
   filePath?: string;
+  url?: string;
+  boundedSpan?: boolean;
   updatedAt: number;
 };
 
@@ -71,7 +73,9 @@ type CacheMeta = {
 
 type StreamPathBuilder = (fingerprint: string) => string;
 
-type Waiter = Pick<PrepState, 'clipId' | 'userId' | 'rangeKey' | 'fingerprint'>;
+type Waiter = Pick<PrepState, 'clipId' | 'userId' | 'rangeKey' | 'fingerprint'> & {
+  boundedSpan: boolean;
+};
 
 type FingerprintFlight = {
   workspaceScope: string;
@@ -79,6 +83,7 @@ type FingerprintFlight = {
   url: string;
   startSec: number;
   endSec: number;
+  boundedSpan: boolean;
   runId: string;
   job?: Job<EditorSourceJobData>;
   waiters: Map<string, Waiter>;
@@ -144,7 +149,15 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     const cacheHit = (cacheFingerprint: string, filePath: string, meta: CacheMeta): ResolveResult => {
       this.detachSlot(slot);
       this.states.set(prepStateKey(clipId, cacheFingerprint), {
-        clipId, userId, fingerprint: cacheFingerprint, rangeKey, status: 'ready', filePath, updatedAt: Date.now(),
+        clipId,
+        userId,
+        fingerprint: cacheFingerprint,
+        rangeKey,
+        status: 'ready',
+        filePath,
+        url,
+        boundedSpan,
+        updatedAt: Date.now(),
       });
       return {
         sourceUrl: streamPathBuilder(cacheFingerprint),
@@ -156,28 +169,26 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
       };
     };
     const lookupCache = async (): Promise<ResolveResult | null> => {
-      const exactMeta = this.getMatchingMeta(fingerprint, workspaceScope, url, boundedSpan);
-      if (exactMeta) {
-        const exact = await this.readCachedFile(fingerprint);
-        if (exact) return cacheHit(fingerprint, exact, exactMeta);
+      if (this.getMatchingMeta(fingerprint, workspaceScope, url, boundedSpan)) {
+        const exact = await this.revalidateCachedEntry(fingerprint, workspaceScope, url, boundedSpan);
+        if (exact) return cacheHit(fingerprint, exact.filePath, exact.meta);
       }
 
       const candidates = Array.from(this.cacheIndex)
         .filter(([, meta]) => this.matchesScopedMeta(meta, workspaceScope, url, boundedSpan)
           && covers(meta.startSec, meta.endSec, startSec, endSec, meta.reachedEof))
         .sort(([, a], [, b]) => a.endSec - a.startSec - (b.endSec - b.startSec));
-      for (const [candidate, meta] of candidates) {
-        const cached = await this.readCachedFile(candidate);
-        if (cached) return cacheHit(candidate, cached, meta);
+      for (const [candidate] of candidates) {
+        const verified = await this.revalidateCachedEntry(candidate, workspaceScope, url, boundedSpan);
+        if (verified && covers(verified.meta.startSec, verified.meta.endSec, startSec, endSec, verified.meta.reachedEof)) {
+          return cacheHit(candidate, verified.filePath, verified.meta);
+        }
       }
 
       // A request wider than the downloader limit can only expose its first section.
-      if (endSec - startSec > 1800) {
-        const cappedMeta = this.getMatchingMeta(downloadFingerprint, workspaceScope, url, boundedSpan);
-        if (cappedMeta) {
-          const capped = await this.readCachedFile(downloadFingerprint);
-          if (capped) return cacheHit(downloadFingerprint, capped, cappedMeta);
-        }
+      if (endSec - startSec > 1800 && this.getMatchingMeta(downloadFingerprint, workspaceScope, url, boundedSpan)) {
+        const capped = await this.revalidateCachedEntry(downloadFingerprint, workspaceScope, url, boundedSpan);
+        if (capped) return cacheHit(downloadFingerprint, capped.filePath, capped.meta);
       }
       return null;
     };
@@ -193,7 +204,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     const failed = (error: string | undefined): ResolveResult =>
       ({ sourceUrl: null, sourceTimelineOffset: startSec, sourcePrep: { status: 'failed', rangeKey, error } });
     const stateKey = prepStateKey(clipId, fingerprint);
-    const waiter = { clipId, userId, fingerprint, rangeKey };
+    const waiter: Waiter = { clipId, userId, fingerprint, rangeKey, boundedSpan };
     const flight = Array.from(this.flights).find(([key, candidate]) =>
       !candidate.controller.signal.aborted
       && candidate.workspaceScope === workspaceScope
@@ -219,18 +230,26 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
 
     this.states.delete(stateKey);
     const next: FingerprintFlight = {
-      workspaceScope, userId, url, startSec: dlStart, endSec: dlEnd, runId: randomUUID(),
+      workspaceScope, userId, url, startSec: dlStart, endSec: dlEnd, boundedSpan, runId: randomUUID(),
       waiters: new Map([[slot, waiter]]), controller: new AbortController(),
     };
     this.flights.set(downloadFingerprint, next);
     this.slots.set(slot, next);
-    void this.runPrepare(downloadFingerprint, next).then((ok) => {
+    void this.runPrepare(downloadFingerprint, next).then((publishedMeta) => {
       this.flights.delete(downloadFingerprint);
       for (const [key, bound] of Array.from(next.waiters)) {
         this.slots.delete(key);
-        if (!ok) this.states.set(prepStateKey(bound.clipId, bound.fingerprint), {
-          ...bound, status: 'failed', error: PREP_FAIL, updatedAt: Date.now(),
-        });
+        if (!publishedMeta || (bound.boundedSpan && !withinBoundedCacheSpan(publishedMeta))) {
+          this.states.set(prepStateKey(bound.clipId, bound.fingerprint), {
+            clipId: bound.clipId,
+            userId: bound.userId,
+            fingerprint: bound.fingerprint,
+            rangeKey: bound.rangeKey,
+            status: 'failed',
+            error: PREP_FAIL,
+            updatedAt: Date.now(),
+          });
+        }
       }
     });
     return preparing;
@@ -251,49 +270,52 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     rangeHeader: string | undefined,
     res: Response,
   ): Promise<void> {
-    if (!FINGERPRINT_RE.test(fingerprint)) {
+    if (!userId.trim() || !FINGERPRINT_RE.test(fingerprint)) {
       throw new NotFoundException('Video sumber editor tidak tersedia.');
     }
     const stateKey = prepStateKey(clipId, fingerprint);
     const state = this.states.get(stateKey);
+    const expectedRel = cacheFilePath(fingerprint);
     if (!state || state.userId !== userId || state.fingerprint !== fingerprint
-      || state.status !== 'ready' || !state.filePath || Date.now() - state.updatedAt > STATE_TTL_MS) {
+      || state.status !== 'ready' || !state.url || state.filePath !== expectedRel
+      || Date.now() - state.updatedAt > STATE_TTL_MS) {
       throw new NotFoundException('Video sumber editor tidak tersedia.');
     }
-    const verified = await this.verifyCacheFile(state.filePath);
-    if (!verified) {
+    const workspaceScope = workspaceScopeId(userId);
+    const boundedSpan = state.boundedSpan ?? (clipId === workspaceScope);
+    const opened = await this.openValidatedCacheStream(fingerprint, workspaceScope, state.url, boundedSpan);
+    if (!opened) {
       this.states.delete(stateKey);
       throw new NotFoundException('Video sumber editor tidak tersedia.');
     }
-    const absolute = verified;
-    const stats = await stat(absolute);
+    const { handle, size } = opened;
 
-    const size = stats.size;
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'private, no-cache');
     res.setHeader('Content-Type', 'video/mp4');
 
     if (!rangeHeader) {
       res.setHeader('Content-Length', size);
-      this.send(absolute, res);
+      this.sendHandle(handle, res);
       return;
     }
 
     const range = parseRange(rangeHeader, size);
     if (range === 'invalid') {
+      await handle.close().catch(() => undefined);
       res.setHeader('Content-Range', `bytes */${size}`);
       res.status(416).end();
       return;
     }
     if (!range) {
       res.setHeader('Content-Length', size);
-      this.send(absolute, res);
+      this.sendHandle(handle, res);
       return;
     }
     res.status(206);
     res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${size}`);
     res.setHeader('Content-Length', range.end - range.start + 1);
-    this.send(absolute, res, range.start, range.end);
+    this.sendHandle(handle, res, range.start, range.end);
   }
 
   async retryPrepare(
@@ -322,8 +344,8 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
 
   private async runPrepare(
     fingerprint: string, flight: FingerprintFlight,
-  ): Promise<boolean> {
-    const { runId, url, startSec, endSec, controller, userId, workspaceScope } = flight;
+  ): Promise<CacheMeta | null> {
+    const { runId, url, startSec, endSec, boundedSpan, controller, userId, workspaceScope } = flight;
     const { signal } = controller;
     let stagingDir: string | undefined;
     let removed = false;
@@ -331,7 +353,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
       const staging = await this.prepareStagingDirectory(runId);
       stagingDir = staging.absolute;
       const cookies = await this.ytdlpCookies?.payload(userId);
-      if (signal.aborted) return false;
+      if (signal.aborted) return null;
       const job = await this.queue.add('editor-source', {
         url, startSec, endSec, outPath: staging.outPath, ...cookies,
       }, {
@@ -349,7 +371,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
           if (signal.aborted) cancelWait();
         });
         const result = await Promise.race([cancelled, this.waitEditorSourceResult(job, staging.outPath)]);
-        if (signal.aborted) return false;
+        if (signal.aborted) return null;
         if (!result) throw new ServiceUnavailableException('editor_source_timeout');
         if (!validEditorDimensions(result.width, result.height)) {
           throw new ServiceUnavailableException('editor_source_invalid_dimensions');
@@ -369,13 +391,16 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
         if (meta.endSec <= meta.startSec) {
           throw new ServiceUnavailableException('editor_source_empty_range');
         }
-        return await this.publishCacheEntry(cacheRoot, fingerprint, stagedAbsolute, meta, signal);
+        if (boundedSpan && !withinBoundedCacheSpan(meta)) {
+          throw new ServiceUnavailableException('editor_source_duration_exceeded');
+        }
+        return await this.publishCacheEntry(cacheRoot, fingerprint, stagedAbsolute, meta, boundedSpan, signal);
       } finally {
         signal.removeEventListener('abort', cancelWait);
       }
     } catch (error) {
       this.logger.warn(`Editor source ${fingerprint} gagal: ${String(error)}`);
-      return false;
+      return null;
     } finally {
       const job = flight.job;
       if (job) {
@@ -397,8 +422,9 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     fingerprint: string,
     stagedAbsolute: string,
     meta: CacheMeta,
+    boundedSpan: boolean,
     signal: AbortSignal,
-  ): Promise<boolean> {
+  ): Promise<CacheMeta | null> {
     const tempDir = path.join(cacheRoot, `.tmp-${randomUUID()}`);
     let cleanupTemp = true;
     try {
@@ -410,7 +436,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
       await chmod(tempVideo, 0o644);
       await writeFile(tempMeta, JSON.stringify(meta), { mode: 0o644 });
       await chmod(tempMeta, 0o644);
-      if (signal.aborted) return false;
+      if (signal.aborted) return null;
 
       const targetDir = path.join(cacheRoot, fingerprint);
       try {
@@ -420,13 +446,17 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
         const code = (error as NodeJS.ErrnoException)?.code;
         if (code === 'EEXIST' || code === 'ENOTEMPTY') {
           const adopted = await this.readDiskCacheMeta(fingerprint);
-          const verified = adopted && this.matchesScopedMeta(adopted, meta.workspaceScope!, meta.url)
-            ? await this.verifyCacheFile(cacheFilePath(fingerprint))
-            : null;
-          if (adopted && verified) {
-            this.cacheIndex.set(fingerprint, adopted);
-            await this.recordCacheRootMtime(cacheRoot);
-            return true;
+          if (adopted) this.cacheIndex.set(fingerprint, adopted);
+          else this.cacheIndex.delete(fingerprint);
+          if (adopted && this.matchesScopedMeta(adopted, meta.workspaceScope!, meta.url, false)) {
+            if (boundedSpan && !withinBoundedCacheSpan(adopted)) {
+              throw new ServiceUnavailableException('editor_source_duration_exceeded');
+            }
+            const verified = await this.verifyCacheFile(cacheFilePath(fingerprint));
+            if (verified) {
+              await this.recordCacheRootMtime(cacheRoot);
+              return adopted;
+            }
           }
           throw new ServiceUnavailableException('editor_source_publish_conflict');
         }
@@ -435,7 +465,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
 
       this.cacheIndex.set(fingerprint, meta);
       await this.recordCacheRootMtime(cacheRoot);
-      return true;
+      return meta;
     } finally {
       if (cleanupTemp) {
         await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
@@ -468,6 +498,81 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     return meta.workspaceScope === workspaceScope
       && meta.url === url
       && (!boundedSpan || withinBoundedCacheSpan(meta));
+  }
+
+  private async revalidateCachedEntry(
+    fingerprint: string,
+    workspaceScope: string,
+    url: string,
+    boundedSpan: boolean,
+  ): Promise<{ filePath: string; meta: CacheMeta } | null> {
+    const meta = await this.readDiskCacheMeta(fingerprint);
+    if (!meta) {
+      this.cacheIndex.delete(fingerprint);
+      return null;
+    }
+    this.cacheIndex.set(fingerprint, meta);
+    if (!this.matchesScopedMeta(meta, workspaceScope, url, boundedSpan)) {
+      return null;
+    }
+    const filePath = await this.readCachedFile(fingerprint);
+    if (!filePath) return null;
+    return { filePath, meta };
+  }
+
+  private async openValidatedCacheStream(
+    fingerprint: string,
+    workspaceScope: string,
+    expectedUrl: string,
+    boundedSpan: boolean,
+  ): Promise<{ handle: FileHandle; size: number } | null> {
+    const preMeta = await this.readDiskCacheMeta(fingerprint);
+    if (!preMeta) {
+      this.cacheIndex.delete(fingerprint);
+      return null;
+    }
+    this.cacheIndex.set(fingerprint, preMeta);
+    if (!this.matchesScopedMeta(preMeta, workspaceScope, expectedUrl, boundedSpan)) {
+      return null;
+    }
+    const rel = cacheFilePath(fingerprint);
+    const absolute = await resolveExistingMediaFile(this.config.clipsDir, rel);
+    if (!absolute) {
+      this.cacheIndex.delete(fingerprint);
+      return null;
+    }
+    const handle = await open(absolute, 'r').catch(() => null);
+    if (!handle) {
+      this.cacheIndex.delete(fingerprint);
+      return null;
+    }
+    try {
+      const fileStats = await handle.stat();
+      if (!fileStats.isFile() || fileStats.size === 0 || Date.now() - fileStats.mtimeMs > CACHE_TTL_MS) {
+        await handle.close().catch(() => undefined);
+        this.cacheIndex.delete(fingerprint);
+        return null;
+      }
+      const [pathStats, postMeta] = await Promise.all([
+        resolveExistingMediaFile(this.config.clipsDir, rel).then((resolved) => resolved ? stat(resolved).catch(() => null) : null),
+        this.readDiskCacheMeta(fingerprint),
+      ]);
+      if (!postMeta) {
+        await handle.close().catch(() => undefined);
+        this.cacheIndex.delete(fingerprint);
+        return null;
+      }
+      this.cacheIndex.set(fingerprint, postMeta);
+      if (!pathStats || pathStats.dev !== fileStats.dev || pathStats.ino !== fileStats.ino
+        || !this.matchesScopedMeta(postMeta, workspaceScope, expectedUrl, boundedSpan)) {
+        await handle.close().catch(() => undefined);
+        return null;
+      }
+      return { handle, size: fileStats.size };
+    } catch {
+      await handle.close().catch(() => undefined);
+      return null;
+    }
   }
 
   private async readDiskCacheMeta(fingerprint: string): Promise<CacheMeta | null> {
@@ -531,7 +636,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     }
     await Promise.all(
       Array.from(valid)
-        .filter((name) => !this.cacheIndex.has(name))
+        .filter((name) => force || !this.cacheIndex.has(name))
         .map((name) => this.hydrateCacheEntry(name)),
     );
     return true;
@@ -545,6 +650,15 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
       entries = await readdir(cacheRoot);
     } catch {
       return;
+    }
+    const now = Date.now();
+    for (const name of entries) {
+      if (!name.startsWith('.tmp-')) continue;
+      const dir = path.join(cacheRoot, name);
+      const stats = await lstat(dir).catch(() => null);
+      if (stats?.isDirectory() && now - stats.mtimeMs > PUBLISH_TEMP_TTL_MS) {
+        await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+      }
     }
     const ranked: { name: string; mtimeMs: number }[] = [];
     for (const name of entries.filter(isCacheEntryName)) {
@@ -654,8 +768,8 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     return Boolean(late && JOB_SETTLE_STATES.has(late));
   }
 
-  private send(absolutePath: string, res: Response, start?: number, end?: number): void {
-    const file = createReadStream(absolutePath, start === undefined ? undefined : { start, end });
+  private sendHandle(handle: FileHandle, res: Response, start?: number, end?: number): void {
+    const file = handle.createReadStream(start === undefined ? undefined : { start, end });
     res.on('close', () => file.destroy());
     file.on('error', () => {
       if (!res.headersSent) res.status(404).end();

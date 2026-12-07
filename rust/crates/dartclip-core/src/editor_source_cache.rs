@@ -249,7 +249,9 @@ mod tests {
             .unwrap();
         drop(lock_guard);
         let lock_file = root.path().join(".locks/ab.lock");
-        fs::File::open(&lock_file)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_file)
             .unwrap()
             .set_modified(SystemTime::now() - CACHE_TTL - Duration::from_secs(120))
             .unwrap();

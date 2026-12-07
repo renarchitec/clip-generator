@@ -1905,6 +1905,14 @@ fn parse_duration_print(stdout: &[u8]) -> Option<f64> {
         .find_map(|line| line.parse::<f64>().ok())
         .filter(|seconds| seconds.is_finite() && *seconds > 0.)
 }
+fn parse_metadata_duration(value: &serde_json::Value) -> Option<f64> {
+    match value {
+        serde_json::Value::Number(num) => num.as_f64(),
+        serde_json::Value::String(text) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+    .filter(|seconds| seconds.is_finite() && *seconds > 0.)
+}
 fn now_unix_ms() -> Option<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2203,7 +2211,7 @@ impl Pipeline {
                 }
                 None => {
                     let duration = match self.video_metadata(url, cancel).await {
-                        Ok(meta) => number(&meta["duration"]).filter(|d| d.is_finite() && *d > 0.),
+                        Ok(meta) => parse_metadata_duration(&meta["duration"]),
                         Err(_) => {
                             check_cancel(cancel)?;
                             None
@@ -3001,7 +3009,7 @@ impl Pipeline {
                 .video_metadata(url, cancel)
                 .await
                 .ok()
-                .and_then(|m| number(&m["duration"]));
+                .and_then(|m| parse_metadata_duration(&m["duration"]));
             check_cancel(cancel)?;
             if let Ok(cues) = self.fetch_cues(url, dir.path(), cancel).await {
                 if !cues.is_empty() {
@@ -3812,8 +3820,7 @@ impl Pipeline {
         };
         let duration = meta
             .as_ref()
-            .and_then(|meta| number(&meta["duration"]))
-            .filter(|seconds| *seconds > 0.);
+            .and_then(|meta| parse_metadata_duration(&meta["duration"]));
         let Some(label) = source_watermark::resolve_display_text(sw, meta.as_ref(), &job.url)
         else {
             return (None, duration);
@@ -8718,6 +8725,24 @@ printf '%s\n' '{"streams":[{"codec_type":"video","width":640,"height":360,"r_fra
                 .join("source.mp4")
                 .is_file(),
             "retry after failed + cancelled holders must acquire lock and publish"
+        );
+    }
+
+    #[test]
+    fn metadata_duration_parser_rejects_booleans_and_nonpositive_values() {
+        assert_eq!(parse_metadata_duration(&serde_json::json!(true)), None);
+        assert_eq!(parse_metadata_duration(&serde_json::json!(false)), None);
+        assert_eq!(parse_metadata_duration(&serde_json::json!(null)), None);
+        assert_eq!(parse_metadata_duration(&serde_json::json!(0)), None);
+        assert_eq!(parse_metadata_duration(&serde_json::json!(-12.5)), None);
+        assert_eq!(parse_metadata_duration(&serde_json::json!("NA")), None);
+        assert_eq!(
+            parse_metadata_duration(&serde_json::json!(125.5)),
+            Some(125.5)
+        );
+        assert_eq!(
+            parse_metadata_duration(&serde_json::json!(" 300.25 ")),
+            Some(300.25)
         );
     }
 }
