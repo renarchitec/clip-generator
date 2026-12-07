@@ -1809,9 +1809,10 @@ fi
     // to prove export renders NEVER read .editor-source/cache.
     let url = "https://example.test/scene-vod";
     let scope = "workspace:owner-real";
-    let preview_dir = clips_dir
-        .join(CACHE_DIRECTORY)
-        .join(fingerprint(url, 2.0, 4.0, None, Some(scope)));
+    let preview_dir =
+        clips_dir
+            .join(CACHE_DIRECTORY)
+            .join(fingerprint(url, 2.0, 4.0, None, Some(scope)));
     std::fs::create_dir_all(&preview_dir).unwrap();
     execute(
         ffmpeg(&tools.ffmpeg)
@@ -1902,30 +1903,29 @@ fi
             .join("\n")
     };
     let audio_hash = |video: &Path| -> String {
-        let out = execute(
-            ffmpeg(&tools.ffmpeg)
-                .args(["-i"])
-                .arg(video)
-                .args([
-                    "-map",
-                    "0:a:0",
-                    "-f",
-                    "s16le",
-                    "-acodec",
-                    "pcm_s16le",
-                    "-ar",
-                    "44100",
-                    "-ac",
-                    "2",
-                    "-",
-                ]),
-        );
+        let out = execute(ffmpeg(&tools.ffmpeg).args(["-i"]).arg(video).args([
+            "-map",
+            "0:a:0",
+            "-f",
+            "s16le",
+            "-acodec",
+            "pcm_s16le",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-",
+        ]));
         assert!(!out.stdout.is_empty());
         format!("{:x}", Sha256::digest(&out.stdout))
     };
 
     let cold_res = make_pipeline()
-        .run_job(&build_job("cold-1", 0.05, 0.05), &CancellationToken::new(), |_| async {})
+        .run_job(
+            &build_job("cold-1", 0.05, 0.05),
+            &CancellationToken::new(),
+            |_| async {},
+        )
         .await
         .unwrap();
     assert_eq!(dl_count(), 1);
@@ -1942,22 +1942,42 @@ fi
     assert_rgb(&cold_mid, 920, 1680, [255, 0, 0]);
 
     let warm_same_res = make_pipeline()
-        .run_job(&build_job("warm-same", 0.05, 0.05), &CancellationToken::new(), |_| async {})
+        .run_job(
+            &build_job("warm-same", 0.05, 0.05),
+            &CancellationToken::new(),
+            |_| async {},
+        )
         .await
         .unwrap();
-    assert_eq!(dl_count(), 1, "warm identical render must reuse cached section");
-    let warm_same_clip = clips_dir.join("warm-same").join(&warm_same_res.clips[0].file);
+    assert_eq!(
+        dl_count(),
+        1,
+        "warm identical render must reuse cached section"
+    );
+    let warm_same_clip = clips_dir
+        .join("warm-same")
+        .join(&warm_same_res.clips[0].file);
     let warm_same_info = probe_media(&tools.ffprobe, &warm_same_clip).await.unwrap();
     assert_eq!(warm_same_info, cold_info);
     assert_eq!(framemd5(&warm_same_clip), cold_frames);
     assert_eq!(audio_hash(&warm_same_clip), cold_audio);
 
     let warm_moved_res = make_pipeline()
-        .run_job(&build_job("warm-moved", 0.72, 0.80), &CancellationToken::new(), |_| async {})
+        .run_job(
+            &build_job("warm-moved", 0.72, 0.80),
+            &CancellationToken::new(),
+            |_| async {},
+        )
         .await
         .unwrap();
-    assert_eq!(dl_count(), 1, "moving watermark must reuse cached source with 0 downloads");
-    let warm_moved_clip = clips_dir.join("warm-moved").join(&warm_moved_res.clips[0].file);
+    assert_eq!(
+        dl_count(),
+        1,
+        "moving watermark must reuse cached source with 0 downloads"
+    );
+    let warm_moved_clip = clips_dir
+        .join("warm-moved")
+        .join(&warm_moved_res.clips[0].file);
     let warm_moved_info = probe_media(&tools.ffprobe, &warm_moved_clip).await.unwrap();
     assert_eq!(warm_moved_info, cold_info);
     assert_eq!(audio_hash(&warm_moved_clip), cold_audio);
@@ -1978,11 +1998,819 @@ fi
     std::fs::write(entry_dir.join("media.mp4"), b"CORRUPTED_NOT_PLAYABLE_MP4").unwrap();
 
     let recover_res = make_pipeline()
-        .run_job(&build_job("warm-recover", 0.05, 0.05), &CancellationToken::new(), |_| async {})
+        .run_job(
+            &build_job("warm-recover", 0.05, 0.05),
+            &CancellationToken::new(),
+            |_| async {},
+        )
         .await
         .unwrap();
-    assert_eq!(dl_count(), 2, "corrupt cache entry must self-heal via re-download");
-    let recover_clip = clips_dir.join("warm-recover").join(&recover_res.clips[0].file);
+    assert_eq!(
+        dl_count(),
+        2,
+        "corrupt cache entry must self-heal via re-download"
+    );
+    let recover_clip = clips_dir
+        .join("warm-recover")
+        .join(&recover_res.clips[0].file);
     assert_eq!(framemd5(&recover_clip), cold_frames);
     assert_eq!(audio_hash(&recover_clip), cold_audio);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn manual_multi_range_explicit_broll_renders_disjoint_sources_without_touching_unused_video()
+{
+    use dartclip_core::{
+        editor_source_cache::{fingerprint, CACHE_DIRECTORY},
+        render_source_cache::CookieSource,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let clips_dir = root.join("clips");
+    let work_dir = root.join("work");
+    std::fs::create_dir_all(&clips_dir).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let mut tools = tools(root).await;
+    let primary_media = root.join("primary.mp4");
+    let broll_blue = root.join("broll_blue.mp4");
+    let broll_yellow = root.join("broll_yellow.mp4");
+
+    for (out, color) in [
+        (&primary_media, "red"),
+        (&broll_blue, "blue"),
+        (&broll_yellow, "yellow"),
+    ] {
+        execute(
+            ffmpeg(&tools.ffmpeg)
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color={color}:s=320x180:r=30:d=4"),
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=44100:duration=4",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-g",
+                    "15",
+                    "-c:a",
+                    "aac",
+                    "-shortest",
+                ])
+                .arg(out),
+        );
+    }
+
+    RgbaImage::from_pixel(64, 64, Rgba([0, 255, 255, 255]))
+        .save(clips_dir.join("overlay.png"))
+        .unwrap();
+
+    let downloads_log = root.join("downloads.log");
+    let ytdlp = root.join("yt-dlp-explicit");
+    std::fs::write(
+        &ytdlp,
+        format!(
+            r#"#!/bin/sh
+all_args="$*"
+case "$all_args" in
+  *poison-unused*)
+    echo "POISON_BROLL_TOUCHED" >&2
+    exit 99
+    ;;
+esac
+ffmpeg=""
+section=""
+out=""
+skip=""
+url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -j) printf '%s\n' '{{"protocol":"https","live_status":"not_live","duration":4.0}}'; exit 0;;
+    --skip-download) skip=1; shift;;
+    --ffmpeg-location) ffmpeg="$2"; shift 2;;
+    --download-sections) section="$2"; shift 2;;
+    -o) out="$2"; shift 2;;
+    --) shift; url="$1"; shift;;
+    *) url="$1"; shift;;
+  esac
+done
+[ -n "$ffmpeg" ] || ffmpeg=ffmpeg
+if [ -n "$skip" ]; then
+  printf 'not_live\n'
+  exit 0
+fi
+printf '%s\n' "$all_args" >> "{log}"
+case "$url" in
+  *broll-b1*) src="{b1}" ;;
+  *broll-b3*) src="{b3}" ;;
+  *) src="{pri}" ;;
+esac
+dest="${{out%.*}}.mp4"
+if [ -n "$section" ]; then
+  start=$(printf '%s' "$section" | sed -E 's/^\*([0-9.]+)-.*/\1/')
+  end=$(printf '%s' "$section" | sed -E 's/^\*[0-9.]+-([0-9.]+).*/\1/')
+  "$ffmpeg" -y -ss "$start" -to "$end" -i "$src" -c:v libx264 -pix_fmt yuv420p -g 15 -c:a aac "$dest"
+else
+  cp "$src" "$dest"
+fi
+"#,
+            log = downloads_log.display(),
+            pri = primary_media.display(),
+            b1 = broll_blue.display(),
+            b3 = broll_yellow.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ytdlp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tools.ytdlp = ytdlp;
+
+    let mut cfg = PipelineConfig::new(tools.clone(), &clips_dir);
+    cfg.temp_root = Some(work_dir);
+    cfg.render_source_cache.min_free_bytes_override = Some(0);
+    cfg.render_source_cache.cookie_source = CookieSource::Fixed(None);
+    cfg.render_source_cache.ytdlp_config_paths_override = Some(vec![]);
+    cfg.render_source_cache.external_auth_env_override = Some(false);
+
+    let scope = "workspace:explicit-owner";
+    let job = JobData::from_json(serde_json::json!({
+        "jobId": "multi-explicit",
+        "url": "https://example.test/primary-vod",
+        "editorSourceCacheScope": scope,
+        "mode": "manual",
+        "aspectRatio": "9:16",
+        "captions": false,
+        "normalizeAudio": false,
+        "hookBanner": false,
+        "splitScreen": {
+            "enabled": true,
+            "ratio": "50:50",
+            "syncOffsetSec": 0.2,
+            "clips": [
+                {"id": "b1", "kind": "url", "url": "https://example.test/broll-b1", "startSec": 0.0, "endSec": 3.0},
+                {"id": "b2-unused", "kind": "url", "url": "https://example.test/poison-unused", "momentPrompt": "unused prompt"},
+                {"id": "img", "kind": "upload", "mediaType": "image", "filePath": "overlay.png"},
+                {"id": "b3", "kind": "url", "url": "https://example.test/broll-b3", "startSec": 0.0, "endSec": 3.0}
+            ]
+        },
+        "ranges": [
+            {
+                "start": 0.0,
+                "end": 2.4,
+                "primarySegments": [{"startSec": 0.0, "endSec": 1.0}, {"startSec": 1.4, "endSec": 2.4}],
+                "splitTimeline": [
+                    {"atStart": 0.0, "atEnd": 2.0, "clipId": "b1"}
+                ]
+            },
+            {
+                "start": 2.0,
+                "end": 3.5,
+                "splitTimeline": [
+                    {"atStart": 0.0, "atEnd": 1.5, "clipId": "b3"}
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+
+    let res = Pipeline::new(cfg)
+        .run_job(&job, &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(res.clips.len(), 2);
+
+    let clip1 = clips_dir.join("multi-explicit").join(&res.clips[0].file);
+    let clip2 = clips_dir.join("multi-explicit").join(&res.clips[1].file);
+    // Top panel = primary (red), bottom panel = secondary (blue in clip 1, yellow in clip 2).
+    let f1 = frame(&tools, &clip1, "0.5");
+    assert_rgb(&f1, 540, 480, [255, 0, 0]);
+    assert_rgb(&f1, 540, 1440, [0, 0, 255]);
+
+    let f2 = frame(&tools, &clip2, "0.5");
+    assert_rgb(&f2, 540, 480, [255, 0, 0]);
+    assert_rgb(&f2, 540, 1440, [255, 255, 0]);
+
+    let cache = clips_dir.join(CACHE_DIRECTORY);
+    assert!(cache
+        .join(fingerprint(
+            "https://example.test/broll-b1",
+            0.0,
+            3.0,
+            Some("b1"),
+            Some(scope)
+        ))
+        .join("source.mp4")
+        .is_file());
+    assert!(cache
+        .join(fingerprint(
+            "https://example.test/broll-b3",
+            0.0,
+            3.0,
+            Some("b3"),
+            Some(scope)
+        ))
+        .join("source.mp4")
+        .is_file());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn broll_find_moment_reuses_aligned_download_and_preserves_fallback_contracts() {
+    use dartclip_core::{
+        editor_source_cache::{fingerprint, CACHE_DIRECTORY},
+        llm::{LlmClient, LlmConfig, LlmEndpoint},
+        models::{FindMomentRequest, MediaSourceKind, SplitScreenConfig},
+        render_source_cache::{CookieSource, RenderSourceCacheScope},
+        split_screen::prepare_broll_sources,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let clips_dir = root.join("clips");
+    let work_dir = root.join("work");
+    let state_dir = root.join("state");
+    std::fs::create_dir_all(&clips_dir).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let mut tools = tools(root).await;
+    let primary_media = root.join("primary.mp4");
+    execute(
+        ffmpeg(&tools.ffmpeg)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:s=320x180:r=30:d=4",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=330:sample_rate=44100:duration=4",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "15",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&primary_media),
+    );
+
+    // Aligned B-roll source: 0..2s red, 2..5s blue (chosen moment), 5..6s yellow.
+    let aligned_broll = root.join("aligned_broll.mp4");
+    execute(
+        ffmpeg(&tools.ffmpeg)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:s=320x180:r=30:d=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=blue:s=320x180:r=30:d=3",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=yellow:s=320x180:r=30:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=660:sample_rate=44100:duration=6",
+                "-filter_complex",
+                "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+                "-map",
+                "[v]",
+                "-map",
+                "3:a:0",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "15",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&aligned_broll),
+    );
+
+    // Distinct green source for non-protocol selectors so selector drift shows up in rendered pixels.
+    let primary_full_green = root.join("primary_full_green.mp4");
+    execute(
+        ffmpeg(&tools.ffmpeg)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "color=green:s=320x180:r=30:d=6",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=44100:duration=6",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "15",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&primary_full_green),
+    );
+
+    let truncated_broll = root.join("truncated_broll.mp4");
+    execute(
+        ffmpeg(&tools.ffmpeg)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "color=cyan:s=320x180:r=30:d=1.5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=44100:duration=1.5",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&truncated_broll),
+    );
+
+    std::fs::copy(&aligned_broll, clips_dir.join("local_broll.mp4")).unwrap();
+
+    let downloads_log = root.join("ytdlp_downloads.log");
+    let ytdlp = root.join("yt-dlp-moment");
+    std::fs::write(
+        &ytdlp,
+        format!(
+            r#"#!/bin/sh
+all_args="$*"
+ffmpeg=""
+section=""
+fmt=""
+out=""
+skip=""
+is_json=""
+is_print=""
+is_dur_print=""
+url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -j|--dump-single-json) is_json=1; shift;;
+    --skip-download) skip=1; shift;;
+    --print)
+      is_print=1
+      if [ "$2" = "%(duration)s" ]; then is_dur_print=1; fi
+      shift 2
+      ;;
+    --ffmpeg-location) ffmpeg="$2"; shift 2;;
+    --download-sections) section="$2"; shift 2;;
+    -f) fmt="$2"; shift 2;;
+    -o) out="$2"; shift 2;;
+    --) shift; url="$1"; shift;;
+    *) url="$1"; shift;;
+  esac
+done
+[ -n "$ffmpeg" ] || ffmpeg=ffmpeg
+if [ -n "$is_json" ]; then
+  dur=$(cat "{state}/meta_dur" 2>/dev/null || echo "6.0")
+  printf '{{"protocol":"https","live_status":"not_live","duration":%s}}\n' "$dur"
+  exit 0
+fi
+if [ -n "$skip" ]; then
+  if [ -n "$is_dur_print" ]; then
+    cat "{state}/dur_print" 2>/dev/null || echo "6.0"
+    exit 0
+  fi
+  if [ -n "$is_print" ]; then
+    echo "not_live"
+    exit 0
+  fi
+  if [ -f "{state}/emit_subs" ] && [ -n "$out" ]; then
+    printf 'WEBVTT\n\n00:00:02.000 --> 00:00:05.000\nmatching cue here\n' > "${{out%.*}}.en.vtt"
+  fi
+  exit 0
+fi
+printf 'FMT=%s | SEC=%s | URL=%s\n' "$fmt" "$section" "$url" >> "{log}"
+if [ -f "{state}/sleep_download" ]; then
+  touch "{state}/dl_started"
+  sleep 5
+fi
+dest="${{out%.*}}.mp4"
+case "$url" in
+  *primary-vod*)
+    if [ -n "$section" ]; then
+      start=$(printf '%s' "$section" | sed -E 's/^\*([0-9.]+)-.*/\1/')
+      end=$(printf '%s' "$section" | sed -E 's/^\*[0-9.]+-([0-9.]+).*/\1/')
+      "$ffmpeg" -y -ss "$start" -to "$end" -i "{pri}" -c:v libx264 -pix_fmt yuv420p -g 15 -c:a aac "$dest"
+    else
+      cp "{pri}" "$dest"
+    fi
+    exit 0
+    ;;
+esac
+if [ -n "$section" ] && [ -f "{state}/fail_broll_section" ]; then
+  echo "broll section download failed" >&2
+  exit 1
+fi
+case "$fmt" in
+  *protocol^=http*)
+    if [ -z "$section" ] && [ -f "{state}/fail_aligned_full" ]; then
+      echo "aligned full unavailable" >&2
+      exit 1
+    fi
+    if [ -z "$section" ] && [ -f "{state}/truncate_aligned_full" ]; then
+      cp "{trunc}" "$dest"
+      exit 0
+    fi
+    src="{aligned}"
+    ;;
+  *)
+    src="{green}"
+    ;;
+esac
+if [ -n "$section" ]; then
+  start=$(printf '%s' "$section" | sed -E 's/^\*([0-9.]+)-.*/\1/')
+  end=$(printf '%s' "$section" | sed -E 's/^\*[0-9.]+-([0-9.]+).*/\1/')
+  "$ffmpeg" -y -ss "$start" -to "$end" -i "$src" -c:v libx264 -pix_fmt yuv420p -g 15 -c:a aac "$dest"
+else
+  cp "$src" "$dest"
+fi
+"#,
+            state = state_dir.display(),
+            log = downloads_log.display(),
+            pri = primary_media.display(),
+            aligned = aligned_broll.display(),
+            green = primary_full_green.display(),
+            trunc = truncated_broll.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ytdlp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tools.ytdlp = ytdlp;
+
+    fn moment_llm_reply(prompt: &str) -> String {
+        if prompt.contains("2.0") || prompt.contains("matching") || prompt.contains("Frame at") {
+            r#"{"startSec": 2.0, "endSec": 5.0, "reason": "blue scene"}"#.into()
+        } else {
+            r#"[{"caption": "social", "hashtags": ["clip"]}]"#.into()
+        }
+    }
+    let (llm_base, _) = llm_fixture(moment_llm_reply).await;
+    let llm_client = LlmClient::new(LlmConfig {
+        primary: LlmEndpoint {
+            base_url: llm_base,
+            api_key: "test-key".into(),
+            model: "test-model".into(),
+        },
+        vision_model: "vision-model".into(),
+        refine: false,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let reset_state = || {
+        std::fs::write(&downloads_log, "").unwrap();
+        for f in [
+            "emit_subs",
+            "fail_aligned_full",
+            "truncate_aligned_full",
+            "fail_broll_section",
+            "sleep_download",
+            "dl_started",
+            "meta_dur",
+            "dur_print",
+        ] {
+            let _ = std::fs::remove_file(state_dir.join(f));
+        }
+    };
+
+    let make_pipeline = || {
+        let mut cfg = PipelineConfig::new(tools.clone(), &clips_dir);
+        cfg.temp_root = Some(work_dir.clone());
+        cfg.render_source_cache.scope = Some(RenderSourceCacheScope::DesktopLocal);
+        cfg.render_source_cache.min_free_bytes_override = Some(0);
+        cfg.render_source_cache.cookie_source = CookieSource::Fixed(None);
+        cfg.render_source_cache.ytdlp_config_paths_override = Some(vec![]);
+        cfg.render_source_cache.external_auth_env_override = Some(false);
+        Pipeline::new(cfg).with_llm(llm_client.clone())
+    };
+
+    let count_temp_moment_dirs = || -> usize {
+        std::fs::read_dir(&work_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("find-moment-"))
+            .count()
+    };
+
+    reset_state();
+    let standalone = make_pipeline()
+        .run_find_moment(
+            &FindMomentRequest {
+                kind: MediaSourceKind::Url,
+                url: Some("https://example.test/standalone-broll".into()),
+                file_path: None,
+                prompt: "find blue scene".into(),
+                target_duration_sec: Some(3.0),
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!((standalone.start_sec, standalone.end_sec), (2.0, 5.0));
+    let standalone_log = std::fs::read_to_string(&downloads_log).unwrap();
+    assert!(
+        !standalone_log.contains("protocol^=http"),
+        "standalone run_find_moment must keep Primary FULL_FORMAT: {standalone_log}"
+    );
+    assert_eq!(count_temp_moment_dirs(), 0);
+
+    reset_state();
+    let scope = "workspace:moment-owner";
+    let aligned_job = JobData::from_json(serde_json::json!({
+        "jobId": "moment-aligned",
+        "url": "https://example.test/primary-vod",
+        "editorSourceCacheScope": scope,
+        "mode": "manual",
+        "aspectRatio": "9:16",
+        "captions": false,
+        "normalizeAudio": false,
+        "hookText": "",
+        "ranges": [{"start": 0.5, "end": 3.0}],
+        "splitScreen": {
+            "enabled": true,
+            "ratio": "50:50",
+            "secondaryVolume": 1.0,
+            "clips": [
+                {"id": "b1", "kind": "url", "url": "https://example.test/aligned-vod", "momentPrompt": "find blue scene"}
+            ]
+        }
+    }))
+    .unwrap();
+    let aligned_res = make_pipeline()
+        .run_job(&aligned_job, &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(aligned_res.clips.len(), 1);
+    let dl_lines: Vec<String> = std::fs::read_to_string(&downloads_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let broll_dls: Vec<&String> = dl_lines
+        .iter()
+        .filter(|l| l.contains("aligned-vod"))
+        .collect();
+    assert_eq!(
+        broll_dls.len(),
+        1,
+        "expected 1 aligned full download, 0 section downloads: {dl_lines:?}"
+    );
+    assert!(
+        broll_dls[0].contains("protocol^=http"),
+        "must use BROLL_SECTION_FORMAT: {}",
+        broll_dls[0]
+    );
+    assert!(
+        broll_dls[0].contains("SEC= |"),
+        "must not pass --download-sections: {}",
+        broll_dls[0]
+    );
+
+    let rendered = clips_dir
+        .join("moment-aligned")
+        .join(&aligned_res.clips[0].file);
+    let rendered_info = probe_media(&tools.ffprobe, &rendered).await.unwrap();
+    assert!(rendered_info.has_audio);
+    let mid = frame(&tools, &rendered, "1.0");
+    // Top panel is primary red; bottom panel is the trimmed 2..5s blue B-roll slice.
+    assert_rgb(&mid, 540, 480, [255, 0, 0]);
+    assert_rgb(&mid, 540, 1440, [0, 0, 255]);
+
+    let broll_seed_dir = clips_dir.join(CACHE_DIRECTORY).join(fingerprint(
+        "https://example.test/aligned-vod",
+        2.0,
+        5.0,
+        Some("b1"),
+        Some(scope),
+    ));
+    let seed_meta: Value =
+        serde_json::from_slice(&std::fs::read(broll_seed_dir.join("meta.json")).unwrap()).unwrap();
+    assert_eq!(seed_meta["startSec"].as_f64(), Some(2.0));
+    assert!((seed_meta["endSec"].as_f64().unwrap() - 5.0).abs() < 0.1);
+
+    let cache_entries = clips_dir.join(".render-source-cache/v1/entries");
+    let entry_count = std::fs::read_dir(&cache_entries).unwrap().count();
+    assert_eq!(
+        entry_count, 1,
+        "Find Moment analysis media must NEVER be stored in .render-source-cache/v1"
+    );
+    assert_eq!(count_temp_moment_dirs(), 0);
+
+    reset_state();
+    std::fs::write(state_dir.join("emit_subs"), "1").unwrap();
+    let subs_job = JobData::from_json(serde_json::json!({
+        "jobId": "moment-subs",
+        "url": "https://example.test/primary-vod",
+        "editorSourceCacheScope": scope,
+        "mode": "manual",
+        "aspectRatio": "9:16",
+        "captions": false,
+        "normalizeAudio": false,
+        "hookText": "",
+        "ranges": [{"start": 0.5, "end": 3.0}],
+        "splitScreen": {
+            "enabled": true,
+            "ratio": "50:50",
+            "clips": [
+                {"id": "b1", "kind": "url", "url": "https://example.test/subs-vod", "momentPrompt": "find matching cue"}
+            ]
+        }
+    }))
+    .unwrap();
+    make_pipeline()
+        .run_job(&subs_job, &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+    let subs_dls = std::fs::read_to_string(&downloads_log).unwrap();
+    let subs_broll: Vec<&str> = subs_dls
+        .lines()
+        .filter(|l| l.contains("subs-vod"))
+        .collect();
+    assert_eq!(subs_broll.len(), 1, "{subs_dls}");
+    assert!(subs_broll[0].contains("SEC=*2.000-5.000"), "{subs_broll:?}");
+    assert_eq!(std::fs::read_dir(&cache_entries).unwrap().count(), 2);
+
+    reset_state();
+    std::fs::write(state_dir.join("fail_aligned_full"), "1").unwrap();
+    let compat_work = tempfile::tempdir_in(&work_dir).unwrap();
+    let compat_cfg: SplitScreenConfig = serde_json::from_value(serde_json::json!({
+        "enabled": true,
+        "clips": [{"id": "b1", "kind": "url", "url": "https://example.test/compat-vod", "momentPrompt": "find blue scene"}]
+    }))
+    .unwrap();
+    let compat_prepared = prepare_broll_sources(
+        &make_pipeline(),
+        &compat_cfg,
+        compat_work.path(),
+        false,
+        Some(&llm_client),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(compat_prepared.len(), 1);
+    assert_eq!(compat_prepared[0].source_start_sec, 2.0);
+    let compat_dls: Vec<String> = std::fs::read_to_string(&downloads_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        compat_dls.len(),
+        3,
+        "1 failed aligned full + 1 FULL_FORMAT analysis + 1 normal B-roll section: {compat_dls:?}"
+    );
+    assert!(compat_dls[2].contains("SEC=*2.000-5.000") && compat_dls[2].contains("protocol^=http"));
+    assert_rgb(
+        &frame(&tools, &compat_prepared[0].path, "0.5"),
+        160,
+        90,
+        [0, 0, 255],
+    );
+
+    reset_state();
+    std::fs::write(state_dir.join("truncate_aligned_full"), "1").unwrap();
+    std::fs::write(state_dir.join("meta_dur"), "6.0").unwrap();
+    let trunc_work = tempfile::tempdir_in(&work_dir).unwrap();
+    let trunc_cfg: SplitScreenConfig = serde_json::from_value(serde_json::json!({
+        "enabled": true,
+        "clips": [{"id": "b1", "kind": "url", "url": "https://example.test/trunc-vod", "momentPrompt": "find blue scene"}]
+    }))
+    .unwrap();
+    let trunc_prepared = prepare_broll_sources(
+        &make_pipeline(),
+        &trunc_cfg,
+        trunc_work.path(),
+        false,
+        Some(&llm_client),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(trunc_prepared[0].source_start_sec, 2.0);
+    let trunc_dls: Vec<String> = std::fs::read_to_string(&downloads_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        trunc_dls.len(),
+        2,
+        "1 truncated aligned full + 1 normal section fallback: {trunc_dls:?}"
+    );
+    assert!(trunc_dls[1].contains("SEC=*2.000-5.000"));
+
+    reset_state();
+    std::fs::write(state_dir.join("truncate_aligned_full"), "1").unwrap();
+    std::fs::write(state_dir.join("fail_broll_section"), "1").unwrap();
+    std::fs::write(state_dir.join("meta_dur"), "1800.0").unwrap();
+    std::fs::write(state_dir.join("dur_print"), "1800.0\n").unwrap();
+    let refused_err = prepare_broll_sources(
+        &make_pipeline(),
+        &trunc_cfg,
+        trunc_work.path(),
+        false,
+        Some(&llm_client),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        refused_err.contains("sumber terlalu panjang untuk unduh video penuh"),
+        "{refused_err}"
+    );
+    let refused_full_count = std::fs::read_to_string(&downloads_log)
+        .unwrap()
+        .lines()
+        .filter(|l| l.contains("SEC= |"))
+        .count();
+    assert_eq!(
+        refused_full_count, 1,
+        "refused regular B-roll fallback must never trigger a second full download"
+    );
+
+    reset_state();
+    let local_work = tempfile::tempdir_in(&work_dir).unwrap();
+    let local_cfg: SplitScreenConfig = serde_json::from_value(serde_json::json!({
+        "enabled": true,
+        "clips": [{"id": "b-local", "kind": "upload", "filePath": "local_broll.mp4", "momentPrompt": "find blue scene"}]
+    }))
+    .unwrap();
+    let local_prepared = prepare_broll_sources(
+        &make_pipeline(),
+        &local_cfg,
+        local_work.path(),
+        false,
+        Some(&llm_client),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(local_prepared[0].source_start_sec, 2.0);
+    assert_eq!(std::fs::read_to_string(&downloads_log).unwrap().trim(), "");
+    assert_rgb(
+        &frame(&tools, &local_prepared[0].path, "0.5"),
+        160,
+        90,
+        [0, 0, 255],
+    );
+
+    reset_state();
+    std::fs::write(state_dir.join("sleep_download"), "1").unwrap();
+    let cancel_tok = CancellationToken::new();
+    let cancel_bg = cancel_tok.clone();
+    let started_flag = state_dir.join("dl_started");
+    tokio::spawn(async move {
+        while !started_flag.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        cancel_bg.cancel();
+    });
+    let cancel_err = prepare_broll_sources(
+        &make_pipeline(),
+        &compat_cfg,
+        compat_work.path(),
+        false,
+        Some(&llm_client),
+        &cancel_tok,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(cancel_err.contains("job cancelled"), "{cancel_err}");
+    assert_eq!(
+        count_temp_moment_dirs(),
+        0,
+        "TempDir must clean up on cancellation"
+    );
 }

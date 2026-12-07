@@ -233,7 +233,18 @@ pub fn needs_visual_summary(label: &str) -> bool {
         .filter(|(_, ext)| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v" | "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp"
+                "mp4"
+                    | "mov"
+                    | "mkv"
+                    | "webm"
+                    | "avi"
+                    | "m4v"
+                    | "jpg"
+                    | "jpeg"
+                    | "png"
+                    | "webp"
+                    | "gif"
+                    | "bmp"
             )
         })
         .map_or(label, |(s, _)| s);
@@ -365,6 +376,33 @@ async fn summarize(
     tokio::select! { biased; _ = cancel.cancelled() => None, result = llm.describe_broll_frames(&clip.label, &frames) => result }
 }
 
+async fn trim_broll_clip(
+    pipeline: &Pipeline,
+    src: &Path,
+    start: f64,
+    end: f64,
+    out: &Path,
+    cancel: &CancellationToken,
+) -> Result<tools::MediaInfo> {
+    let tools = &pipeline.config.tools;
+    let mut cmd = tools::ffmpeg_threaded(&tools.ffmpeg, pipeline.config.filter_threads);
+    cmd.args(["-ss", &format!("{start:.6}"), "-i"])
+        .arg(src)
+        .args([
+            "-t",
+            &format!("{:.6}", end - start),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-c:a",
+            "aac",
+        ]);
+    tools::video_encoder_intermediate(&mut cmd);
+    tools::run(cmd.arg(out), pipeline.config.render_timeout, cancel).await?;
+    tools::probe_media_cancel(&tools.ffprobe, out, cancel).await
+}
+
 pub async fn prepare_broll_sources(
     pipeline: &Pipeline,
     config: &SplitScreenConfig,
@@ -373,12 +411,17 @@ pub async fn prepare_broll_sources(
     llm: Option<&LlmClient>,
     cancel: &CancellationToken,
 ) -> Result<Vec<PreparedBrollClip>> {
-    prepare_broll_sources_cached(pipeline, config, work_dir, run_vision, llm, None, cancel).await
+    prepare_broll_sources_cached(
+        pipeline, config, None, work_dir, run_vision, llm, None, cancel,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_broll_sources_cached(
     pipeline: &Pipeline,
     config: &SplitScreenConfig,
+    allowed_video_ids: Option<&std::collections::HashSet<String>>,
     work_dir: &Path,
     run_vision: bool,
     llm: Option<&LlmClient>,
@@ -426,8 +469,12 @@ pub(crate) async fn prepare_broll_sources_cached(
             });
             continue;
         }
+        if allowed_video_ids.is_some_and(|allowed| !allowed.contains(&source.id)) {
+            continue;
+        }
         let mut start_opt = source.start_sec.filter(|v| v.is_finite());
         let mut end = source.end_sec.filter(|v| v.is_finite());
+        let mut reusable_moment = None;
         if start_opt.is_none() && end.is_none() {
             if let Some(prompt) = source
                 .moment_prompt
@@ -443,67 +490,97 @@ pub(crate) async fn prepare_broll_sources_cached(
                         prompt: prompt.to_owned(),
                         target_duration_sec: None,
                     };
-                    if let Ok(found) = pipeline.run_find_moment(&req, cancel).await {
-                        start_opt = Some(found.start_sec);
-                        end = Some(found.end_sec);
+                    match pipeline.find_moment_for_broll(&req, cancel).await {
+                        Ok(found) => {
+                            start_opt = Some(found.result.start_sec);
+                            end = Some(found.result.end_sec);
+                            reusable_moment = found.reusable_media;
+                        }
+                        Err(err)
+                            if cancel.is_cancelled()
+                                || err.to_string().contains("job cancelled") =>
+                        {
+                            return Err(err);
+                        }
+                        Err(_) => {}
                     }
                 }
             }
         }
         let start = start_opt.unwrap_or(0.).max(0.);
-        let (mut path, downloaded_section) = if source.kind == MediaSourceKind::Url {
-            let url = source.url.as_deref().context("missing B-roll URL")?;
-            let prefix = format!("broll_{i}");
-            pipeline
-                .download_broll(
-                    url,
-                    work_dir,
-                    &prefix,
-                    start_opt.map(|_| start),
-                    end,
-                    render_cache,
-                    cancel,
-                )
-                .await?
-        } else {
-            (
-                resolve_local_media_path(
-                    &pipeline.config.clips_dir,
-                    source
-                        .file_path
-                        .as_deref()
-                        .context("missing local B-roll file path")?,
-                )?,
-                false,
-            )
-        };
-        let mut info = tools::probe_media_cancel(&tools.ffprobe, &path, cancel).await?;
-        if !downloaded_section && (start_opt.is_some() || end.is_some()) {
-            let end = end.unwrap_or(info.duration).min(info.duration);
-            if end <= start {
-                bail!("invalid trim for B-roll {}", source.id);
-            }
-            if start > 0. || end < info.duration {
+        let mut reused_clip = None;
+        if let Some(reused) = reusable_moment.filter(|_| source.kind == MediaSourceKind::Url) {
+            let trim_end = end
+                .unwrap_or(reused.info.duration)
+                .min(reused.info.duration);
+            if trim_end > start
+                && end.is_none_or(|e| {
+                    e <= reused.info.duration + crate::pipeline::FIND_MOMENT_MEDIA_TOLERANCE_SEC
+                })
+            {
                 let trimmed = work_dir.join(format!("broll_trim_{i}.mp4"));
-                let mut cmd = tools::ffmpeg_threaded(&tools.ffmpeg, pipeline.config.filter_threads);
-                cmd.args(["-ss", &format!("{start:.6}"), "-i"])
-                    .arg(&path)
-                    .args([
-                        "-t",
-                        &format!("{:.6}", end - start),
-                        "-map",
-                        "0:v:0",
-                        "-map",
-                        "0:a:0?",
-                        "-c:a",
-                        "aac",
-                    ]);
-                tools::video_encoder_intermediate(&mut cmd);
-                tools::run(cmd.arg(&trimmed), pipeline.config.render_timeout, cancel).await?;
-                info = tools::probe_media_cancel(&tools.ffprobe, &trimmed, cancel).await?;
-                path = trimmed;
+                match trim_broll_clip(pipeline, &reused.path, start, trim_end, &trimmed, cancel)
+                    .await
+                {
+                    Ok(trimmed_info) => {
+                        reused_clip = Some((trimmed, trimmed_info));
+                    }
+                    Err(err)
+                        if cancel.is_cancelled() || err.to_string().contains("job cancelled") =>
+                    {
+                        let _ = fs::remove_file(&trimmed);
+                        return Err(err);
+                    }
+                    Err(_) => {
+                        let _ = fs::remove_file(&trimmed);
+                    }
+                }
             }
+            drop(reused);
         }
+        let (path, info) = if let Some(reused) = reused_clip {
+            reused
+        } else {
+            let (mut path, downloaded_section) = if source.kind == MediaSourceKind::Url {
+                let url = source.url.as_deref().context("missing B-roll URL")?;
+                let prefix = format!("broll_{i}");
+                pipeline
+                    .download_broll(
+                        url,
+                        work_dir,
+                        &prefix,
+                        start_opt.map(|_| start),
+                        end,
+                        render_cache,
+                        cancel,
+                    )
+                    .await?
+            } else {
+                (
+                    resolve_local_media_path(
+                        &pipeline.config.clips_dir,
+                        source
+                            .file_path
+                            .as_deref()
+                            .context("missing local B-roll file path")?,
+                    )?,
+                    false,
+                )
+            };
+            let mut info = tools::probe_media_cancel(&tools.ffprobe, &path, cancel).await?;
+            if !downloaded_section && (start_opt.is_some() || end.is_some()) {
+                let end = end.unwrap_or(info.duration).min(info.duration);
+                if end <= start {
+                    bail!("invalid trim for B-roll {}", source.id);
+                }
+                if start > 0. || end < info.duration {
+                    let trimmed = work_dir.join(format!("broll_trim_{i}.mp4"));
+                    info = trim_broll_clip(pipeline, &path, start, end, &trimmed, cancel).await?;
+                    path = trimmed;
+                }
+            }
+            (path, info)
+        };
         prepared.push(PreparedBrollClip {
             id: source.id.clone(),
             label: source.label.clone(),
@@ -881,7 +958,14 @@ mod tests {
         assert!(graph.ends_with("overlay=(W-w)/2:(H-h)/2,setsar=1[out]"));
         for fit in [SplitPanelFit::Cover, SplitPanelFit::ContainBlur] {
             assert_eq!(
-                framed_panel_filter("[in]", 1080, 480, fit, PanelFrame::new(Some(1.), Some(0.), None), "[out]"),
+                framed_panel_filter(
+                    "[in]",
+                    1080,
+                    480,
+                    fit,
+                    PanelFrame::new(Some(1.), Some(0.), None),
+                    "[out]"
+                ),
                 fit_panel_filter("[in]", 1080, 480, fit, "[out]")
             );
         }
@@ -890,9 +974,17 @@ mod tests {
             framed_panel_filter("[in]", 1080, 480, SplitPanelFit::Cover, frame, "[out]"),
             "[in]scale=1620:720:force_original_aspect_ratio=increase,crop=1080:480:(in_w-1080)*0.2500:(in_h-480)*1.0000,setsar=1[out]"
         );
-        let graph = framed_panel_filter("[in]", 1080, 480, SplitPanelFit::ContainBlur, frame, "[out]");
+        let graph = framed_panel_filter(
+            "[in]",
+            1080,
+            480,
+            SplitPanelFit::ContainBlur,
+            frame,
+            "[out]",
+        );
         assert!(graph.contains("scale=1620:720:force_original_aspect_ratio=decrease[out_sharp]"));
-        assert!(graph.ends_with("overlay=(W-w)/2+0.2500*abs(W-w):(H-h)/2-0.5000*abs(H-h),setsar=1[out]"));
+        assert!(graph
+            .ends_with("overlay=(W-w)/2+0.2500*abs(W-w):(H-h)/2-0.5000*abs(H-h),setsar=1[out]"));
     }
 
     #[test]
@@ -905,8 +997,9 @@ mod tests {
         assert!(!graph.contains("blend="));
         assert!(graph.contains("[1:v]trim=end_frame=1,setpts=PTS-STARTPTS[top_src]"));
         assert!(graph.contains("[2:v]trim=end_frame=1,setpts=PTS-STARTPTS[bottom_src]"));
-        assert!(graph
-            .contains("[top_fit]format=yuv420p,loop=loop=-1:size=1:start=0,settb=1/30,setpts=N[top]"));
+        assert!(graph.contains(
+            "[top_fit]format=yuv420p,loop=loop=-1:size=1:start=0,settb=1/30,setpts=N[top]"
+        ));
         assert!(graph.contains("color=black:s=2x960:r=30,trim=end_frame=1,"));
         assert!(graph.contains("[center][shade]overlay=0:0:eof_action=repeat:format=auto[shaded]"));
     }
@@ -914,12 +1007,31 @@ mod tests {
     #[tokio::test]
     async fn three_panel_banner_zoom_and_pan_move_the_image_in_both_fit_modes() {
         let dir = tempfile::tempdir().unwrap();
-        let tools = ToolPaths { ffmpeg: "ffmpeg".into(), ffprobe: "ffprobe".into(), ytdlp: "unused".into() };
-        if std::process::Command::new(&tools.ffmpeg).arg("-version").output().is_err() { return; }
+        let tools = ToolPaths {
+            ffmpeg: "ffmpeg".into(),
+            ffprobe: "ffprobe".into(),
+            ytdlp: "unused".into(),
+        };
+        if std::process::Command::new(&tools.ffmpeg)
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
         let cancel = CancellationToken::new();
         tools::run(
             tools::ffmpeg(&tools.ffmpeg)
-                .args(["-f", "lavfi", "-i", "color=white:s=320x180:r=30", "-t", "1", "-c:v", "libx264"])
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=white:s=320x180:r=30",
+                    "-t",
+                    "1",
+                    "-c:v",
+                    "libx264",
+                ])
                 .arg(dir.path().join("primary.mp4")),
             Duration::from_secs(60),
             &cancel,
@@ -927,9 +1039,15 @@ mod tests {
         .await
         .unwrap();
         // Left half red, right half blue.
-        let two_tone = |w: u32, h: u32| image::RgbImage::from_fn(w, h, |x, _| image::Rgb(if x < w / 2 { [255, 0, 0] } else { [0, 0, 255] }));
+        let two_tone = |w: u32, h: u32| {
+            image::RgbImage::from_fn(w, h, |x, _| {
+                image::Rgb(if x < w / 2 { [255, 0, 0] } else { [0, 0, 255] })
+            })
+        };
         two_tone(200, 100).save(dir.path().join("top.png")).unwrap();
-        two_tone(100, 100).save(dir.path().join("bottom.png")).unwrap();
+        two_tone(100, 100)
+            .save(dir.path().join("bottom.png"))
+            .unwrap();
         let pipeline = Pipeline::new(PipelineConfig::new(tools.clone(), dir.path()));
         let render = |name: &str, frames: serde_json::Value| {
             let mut split = json!({
@@ -939,7 +1057,10 @@ mod tests {
                     {"id": "panel-bottom", "kind": "upload", "mediaType": "image", "filePath": "bottom.png"}
                 ]
             });
-            split.as_object_mut().unwrap().extend(frames.as_object().unwrap().clone());
+            split
+                .as_object_mut()
+                .unwrap()
+                .extend(frames.as_object().unwrap().clone());
             serde_json::from_value::<FrameRequest>(json!({
                 "primarySource": {"kind": "upload", "filePath": "primary.mp4"},
                 "splitScreen": split, "atSec": 0.2, "outPath": format!(".frames/{name}.jpg"),
@@ -954,17 +1075,40 @@ mod tests {
         // Bottom: fit, 480px square centered; x=400 lands on its red half by default.
         for (name, frames, top_red, bottom_red) in [
             ("frame-default", json!({}), None, true),
-            ("frame-right", json!({"topZoom": 2, "topPanX": 100}), Some(true), true),
-            ("frame-left", json!({"topZoom": 2, "topPanX": -100, "bottomPanX": -100}), Some(false), false),
+            (
+                "frame-right",
+                json!({"topZoom": 2, "topPanX": 100}),
+                Some(true),
+                true,
+            ),
+            (
+                "frame-left",
+                json!({"topZoom": 2, "topPanX": -100, "bottomPanX": -100}),
+                Some(false),
+                false,
+            ),
         ] {
-            let res = pipeline.run_frame(&render(name, frames), &cancel).await.unwrap();
+            let res = pipeline
+                .run_frame(&render(name, frames), &cancel)
+                .await
+                .unwrap();
             let img = image::open(dir.path().join(res.file)).unwrap().to_rgb8();
             let top = img.get_pixel(540, 240).0;
             let bottom = img.get_pixel(400, 1680).0;
             if let Some(expect_red) = top_red {
-                assert!(if expect_red { red(top) } else { blue(top) }, "{name} top: {top:?}");
+                assert!(
+                    if expect_red { red(top) } else { blue(top) },
+                    "{name} top: {top:?}"
+                );
             }
-            assert!(if bottom_red { red(bottom) } else { blue(bottom) }, "{name} bottom: {bottom:?}");
+            assert!(
+                if bottom_red {
+                    red(bottom)
+                } else {
+                    blue(bottom)
+                },
+                "{name} bottom: {bottom:?}"
+            );
         }
     }
 
@@ -992,31 +1136,86 @@ mod tests {
     #[tokio::test]
     async fn three_panel_frame_and_export_preserve_panels_gradients_and_audio() {
         let dir = tempfile::tempdir().unwrap();
-        let tools = ToolPaths { ffmpeg: "ffmpeg".into(), ffprobe: "ffprobe".into(), ytdlp: "unused".into() };
-        if std::process::Command::new(&tools.ffmpeg).arg("-version").output().is_err() { return; }
+        let tools = ToolPaths {
+            ffmpeg: "ffmpeg".into(),
+            ffprobe: "ffprobe".into(),
+            ytdlp: "unused".into(),
+        };
+        if std::process::Command::new(&tools.ffmpeg)
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
         let cancel = CancellationToken::new();
         let timeout = Duration::from_secs(60);
-        tools::run(tools::ffmpeg(&tools.ffmpeg).args(["-f","lavfi","-i","color=white:s=320x180:r=30","-f","lavfi","-i","sine=frequency=440","-t","1","-c:v","libx264","-c:a","aac"]).arg(dir.path().join("primary.mp4")), timeout, &cancel).await.unwrap();
-        for (name, color) in [("top.png", [255u8,0,0]), ("bottom.png", [0,0,255])] {
-            image::RgbImage::from_pixel(48,32,image::Rgb(color)).save(dir.path().join(name)).unwrap();
+        tools::run(
+            tools::ffmpeg(&tools.ffmpeg)
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=white:s=320x180:r=30",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440",
+                    "-t",
+                    "1",
+                    "-c:v",
+                    "libx264",
+                    "-c:a",
+                    "aac",
+                ])
+                .arg(dir.path().join("primary.mp4")),
+            timeout,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        for (name, color) in [("top.png", [255u8, 0, 0]), ("bottom.png", [0, 0, 255])] {
+            image::RgbImage::from_pixel(48, 32, image::Rgb(color))
+                .save(dir.path().join(name))
+                .unwrap();
         }
         let mut payload = json!({"primarySource":{"kind":"upload","filePath":"primary.mp4"},"splitScreen":{"enabled":true,"layout":"three_panel","clips":[{"id":"a","kind":"upload","mediaType":"image","filePath":"top.png"},{"id":"b","kind":"upload","mediaType":"image","filePath":"bottom.png"}]},"atSec":0.2,"outPath":".frames/three.jpg","aspectRatio":"9:16","captions":false});
         let pipeline = Pipeline::new(PipelineConfig::new(tools.clone(), dir.path()));
         let frame: FrameRequest = serde_json::from_value(payload.clone()).unwrap();
-        let frame = dir.path().join(pipeline.run_frame(&frame,&cancel).await.unwrap().file);
-        payload["jobId"] = json!("three"); payload["mode"] = json!("manual"); payload["ranges"] = json!([{"start":0,"end":1}]);
-        let result = pipeline.run_job(&JobData::from_json(payload).unwrap(), &cancel, |_| std::future::ready(())).await.unwrap();
+        let frame = dir
+            .path()
+            .join(pipeline.run_frame(&frame, &cancel).await.unwrap().file);
+        payload["jobId"] = json!("three");
+        payload["mode"] = json!("manual");
+        payload["ranges"] = json!([{"start":0,"end":1}]);
+        let result = pipeline
+            .run_job(&JobData::from_json(payload).unwrap(), &cancel, |_| {
+                std::future::ready(())
+            })
+            .await
+            .unwrap();
         let video = dir.path().join("three").join(&result.clips[0].file);
         let info = tools::probe_media(&tools.ffprobe, &video).await.unwrap();
-        assert!(info.has_audio && (info.duration-1.).abs() < 0.08);
+        assert!(info.has_audio && (info.duration - 1.).abs() < 0.08);
         let sample = dir.path().join("sample.png");
-        tools::run(tools::ffmpeg(&tools.ffmpeg).args(["-ss","0.5","-i"]).arg(&video).args(["-frames:v","1"]).arg(&sample),timeout,&cancel).await.unwrap();
-        for file in [&frame,&sample] {
-            let img=image::open(file).unwrap(); assert_eq!(img.dimensions(),(1080,1920));
-            let px=|y| img.get_pixel(540,y).0;
-            assert!(px(240)[0]>200 && px(240)[2]<40 && px(1680)[2]>200 && px(1680)[0]<40);
-            assert!(px(960)[0]>230 && px(482)[0]<px(500)[0] && px(500)[0]<px(520)[0]);
-            assert!(px(1437)[0]<px(1420)[0] && px(1420)[0]<px(1400)[0]);
+        tools::run(
+            tools::ffmpeg(&tools.ffmpeg)
+                .args(["-ss", "0.5", "-i"])
+                .arg(&video)
+                .args(["-frames:v", "1"])
+                .arg(&sample),
+            timeout,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        for file in [&frame, &sample] {
+            let img = image::open(file).unwrap();
+            assert_eq!(img.dimensions(), (1080, 1920));
+            let px = |y| img.get_pixel(540, y).0;
+            assert!(px(240)[0] > 200 && px(240)[2] < 40 && px(1680)[2] > 200 && px(1680)[0] < 40);
+            assert!(px(960)[0] > 230 && px(482)[0] < px(500)[0] && px(500)[0] < px(520)[0]);
+            assert!(px(1437)[0] < px(1420)[0] && px(1420)[0] < px(1400)[0]);
         }
         if let Some(path) = std::env::var_os("THREE_PANEL_TEST_ARTIFACTS") {
             let path = PathBuf::from(path);
@@ -1113,13 +1312,38 @@ mod tests {
             },
         ];
         for (timeline, offset, colors, audible) in [
-            (&segments[..], 0., [0, 1, 1, 2, 2], [true, true, true, true, true]),
-            (&segments[..], 1., [0, 0, 0, 1, 1], [false, true, true, true, true]),
-            (&segments[..], -1., [1, 2, 2, 2, 2], [true, true, true, false, false]),
+            (
+                &segments[..],
+                0.,
+                [0, 1, 1, 2, 2],
+                [true, true, true, true, true],
+            ),
+            (
+                &segments[..],
+                1.,
+                [0, 0, 0, 1, 1],
+                [false, true, true, true, true],
+            ),
+            (
+                &segments[..],
+                -1.,
+                [1, 2, 2, 2, 2],
+                [true, true, true, false, false],
+            ),
             (&segments[..], -300., [2, 2, 2, 2, 2], [false; 5]),
             (&segments[..], 300., [0, 0, 0, 0, 0], [false; 5]),
-            (&repeated[..], 0.5, [0, 0, 1, 0, 0], [false, true, true, true, true]),
-            (&repeated[..], -0.5, [0, 0, 0, 1, 1], [true, true, true, true, false]),
+            (
+                &repeated[..],
+                0.5,
+                [0, 0, 1, 0, 0],
+                [false, true, true, true, true],
+            ),
+            (
+                &repeated[..],
+                -0.5,
+                [0, 0, 0, 1, 1],
+                [true, true, true, true, false],
+            ),
         ] {
             let out = dir.path().join(format!("offset-{offset}.mp4"));
             render_broll_track(
@@ -1153,7 +1377,10 @@ mod tests {
             .unwrap()
             .stdout;
             assert!(pcm.len().abs_diff(3 * 44100 * 2) < 2048 * 2);
-            for (i, time) in ["0.25", "1.25", "1.75", "2.25", "2.75"].into_iter().enumerate() {
+            for (i, time) in ["0.25", "1.25", "1.75", "2.25", "2.75"]
+                .into_iter()
+                .enumerate()
+            {
                 let rgb = tools::run(
                     tools::ffmpeg(&tools.ffmpeg)
                         .args(["-ss", time, "-i"])
@@ -1216,9 +1443,13 @@ mod tests {
                 &video,
             ),
         ] {
-            tools::run(tools::ffmpeg(&tools.ffmpeg).args(args).arg(out), timeout, &cancel)
-                .await
-                .unwrap();
+            tools::run(
+                tools::ffmpeg(&tools.ffmpeg).args(args).arg(out),
+                timeout,
+                &cancel,
+            )
+            .await
+            .unwrap();
         }
         let clip = |id: &str, path: &Path, is_image| PreparedBrollClip {
             id: id.into(),
@@ -1307,7 +1538,11 @@ mod tests {
             ("green.mp4", "lime", "0.4", true),
         ] {
             let mut cmd = tools::ffmpeg(&tools.ffmpeg);
-            let first_color_duration = if filename == "blue.mp4" { "1.6" } else { duration };
+            let first_color_duration = if filename == "blue.mp4" {
+                "1.6"
+            } else {
+                duration
+            };
             cmd.args([
                 "-f",
                 "lavfi",
@@ -1316,8 +1551,12 @@ mod tests {
             ]);
             if filename == "blue.mp4" {
                 cmd.args([
-                    "-f", "lavfi", "-i", "color=lime:s=160x90:r=30:d=0.4",
-                    "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=lime:s=160x90:r=30:d=0.4",
+                    "-filter_complex",
+                    "[0:v][1:v]concat=n=2:v=1:a=0",
                 ]);
             }
             if audio {
@@ -1478,8 +1717,13 @@ mod tests {
             .run_job(&job, &cancel, |_| std::future::ready(()))
             .await
             .unwrap();
-        let clip_path = dir.path().join("split-img-test").join(&result.clips[0].file);
-        let info = tools::probe_media(&tools.ffprobe, &clip_path).await.unwrap();
+        let clip_path = dir
+            .path()
+            .join("split-img-test")
+            .join(&result.clips[0].file);
+        let info = tools::probe_media(&tools.ffprobe, &clip_path)
+            .await
+            .unwrap();
         assert_eq!((info.width, info.height), (1080, 1920));
         assert!((info.duration - 3.0).abs() < 0.1);
         assert!(info.has_audio);
@@ -1498,7 +1742,10 @@ mod tests {
         assert!((d35.seam_y_frac - 0.35).abs() < 1e-6);
 
         let clamped_low = split_panel_dims_with_pct(SplitScreenRatio::FiftyFifty, Some(5), false);
-        assert_eq!((clamped_low.primary_h, clamped_low.secondary_h), (384, 1536));
+        assert_eq!(
+            (clamped_low.primary_h, clamped_low.secondary_h),
+            (384, 1536)
+        );
 
         assert_eq!(three_panel_dims(None, None), (480, 960, 480));
         assert_eq!(three_panel_dims(Some(15), Some(35)), (288, 960, 672));
@@ -1516,13 +1763,38 @@ mod tests {
     #[tokio::test]
     async fn custom_three_panel_and_two_panel_proportions_render_exact_regions() {
         let dir = tempfile::tempdir().unwrap();
-        let tools = ToolPaths { ffmpeg: "ffmpeg".into(), ffprobe: "ffprobe".into(), ytdlp: "unused".into() };
-        if std::process::Command::new(&tools.ffmpeg).arg("-version").output().is_err() { return; }
+        let tools = ToolPaths {
+            ffmpeg: "ffmpeg".into(),
+            ffprobe: "ffprobe".into(),
+            ytdlp: "unused".into(),
+        };
+        if std::process::Command::new(&tools.ffmpeg)
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
         let cancel = CancellationToken::new();
         let timeout = Duration::from_secs(60);
         tools::run(
             tools::ffmpeg(&tools.ffmpeg)
-                .args(["-f", "lavfi", "-i", "color=white:s=320x180:r=30", "-f", "lavfi", "-i", "sine=frequency=440", "-t", "1", "-c:v", "libx264", "-c:a", "aac"])
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=white:s=320x180:r=30",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440",
+                    "-t",
+                    "1",
+                    "-c:v",
+                    "libx264",
+                    "-c:a",
+                    "aac",
+                ])
                 .arg(dir.path().join("primary.mp4")),
             timeout,
             &cancel,
@@ -1530,7 +1802,9 @@ mod tests {
         .await
         .unwrap();
         for (name, color) in [("top.png", [255u8, 0, 0]), ("bottom.png", [0, 0, 255])] {
-            image::RgbImage::from_pixel(48, 32, image::Rgb(color)).save(dir.path().join(name)).unwrap();
+            image::RgbImage::from_pixel(48, 32, image::Rgb(color))
+                .save(dir.path().join(name))
+                .unwrap();
         }
         let pipeline = Pipeline::new(PipelineConfig::new(tools.clone(), dir.path()));
 
@@ -1557,11 +1831,23 @@ mod tests {
         let img = image::open(dir.path().join(res.file)).unwrap();
         assert_eq!(img.dimensions(), (1080, 1920));
         let px = |y| img.get_pixel(540, y).0;
-        assert!(px(140)[0] > 200 && px(140)[2] < 40, "top red: {:?}", px(140));
+        assert!(
+            px(140)[0] > 200 && px(140)[2] < 40,
+            "top red: {:?}",
+            px(140)
+        );
         // y=400 would have been red under old fixed 25% (480px); now it must be center white!
-        assert!(px(400)[0] > 200 && px(400)[1] > 200 && px(400)[2] > 200, "center white at y=400: {:?}", px(400));
+        assert!(
+            px(400)[0] > 200 && px(400)[1] > 200 && px(400)[2] > 200,
+            "center white at y=400: {:?}",
+            px(400)
+        );
         // y=1350 would have been center white under old fixed 25% (1440px); now it must be bottom blue!
-        assert!(px(1350)[2] > 200 && px(1350)[0] < 40, "bottom blue at y=1350: {:?}", px(1350));
+        assert!(
+            px(1350)[2] > 200 && px(1350)[0] < 40,
+            "bottom blue at y=1350: {:?}",
+            px(1350)
+        );
 
         // Two-panel 30:70 => top: 0..576 (white primary), bottom: 576..1920 (blue image)
         let two_payload = json!({
@@ -1588,9 +1874,17 @@ mod tests {
         let res2 = pipeline.run_frame(&frame2, &cancel).await.unwrap();
         let img2 = image::open(dir.path().join(res2.file)).unwrap();
         let px2 = |y| img2.get_pixel(540, y).0;
-        assert!(px2(300)[0] > 200 && px2(300)[1] > 200 && px2(300)[2] > 200, "top white: {:?}", px2(300));
+        assert!(
+            px2(300)[0] > 200 && px2(300)[1] > 200 && px2(300)[2] > 200,
+            "top white: {:?}",
+            px2(300)
+        );
         // y=700 would be top under 50:50; now under 30:70 (seam=576) it must be bottom blue!
-        assert!(px2(700)[2] > 200 && px2(700)[0] < 40, "bottom blue at y=700: {:?}", px2(700));
+        assert!(
+            px2(700)[2] > 200 && px2(700)[0] < 40,
+            "bottom blue at y=700: {:?}",
+            px2(700)
+        );
     }
 
     #[tokio::test]
@@ -1646,7 +1940,20 @@ mod tests {
             tools::ffmpeg(&tools.ffmpeg)
                 .args(["-loop", "1", "-framerate", "30", "-i"])
                 .arg(dir.path().join("wide.png"))
-                .args(["-f", "lavfi", "-i", "sine=frequency=440", "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440",
+                    "-t",
+                    "1",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                ])
                 .arg(dir.path().join("primary.mp4")),
             timeout,
             &cancel,
@@ -1679,35 +1986,65 @@ mod tests {
 
         // Case 1: top=contain_blur, center=cover, bottom=cover
         let res1 = pipeline
-            .run_frame(&make_frame("fit-top-only", "contain_blur", "cover", "cover"), &cancel)
+            .run_frame(
+                &make_frame("fit-top-only", "contain_blur", "cover", "cover"),
+                &cancel,
+            )
             .await
             .unwrap();
         let img1 = image::open(dir.path().join(res1.file)).unwrap();
         // Top panel (0..480) in contain_blur keeps top red strip at x=540, y=30
         let top_px1 = img1.get_pixel(540, 30).0;
-        assert!(top_px1[0] > 180 && top_px1[1] < 80, "top contain_blur should keep red edge: {:?}", top_px1);
+        assert!(
+            top_px1[0] > 180 && top_px1[1] < 80,
+            "top contain_blur should keep red edge: {:?}",
+            top_px1
+        );
         // Center panel (480..1440) in cover crops wide red sides away => x=50, y=960 is green
         let center_px1 = img1.get_pixel(50, 960).0;
-        assert!(center_px1[1] > 180 && center_px1[0] < 80, "center cover should crop red sides: {:?}", center_px1);
+        assert!(
+            center_px1[1] > 180 && center_px1[0] < 80,
+            "center cover should crop red sides: {:?}",
+            center_px1
+        );
         // Bottom panel (1440..1920) in cover crops portrait red top/bottom away => x=540, y=1470 is green
         let bottom_px1 = img1.get_pixel(540, 1470).0;
-        assert!(bottom_px1[1] > 180 && bottom_px1[0] < 80, "bottom cover should crop red edge: {:?}", bottom_px1);
+        assert!(
+            bottom_px1[1] > 180 && bottom_px1[0] < 80,
+            "bottom cover should crop red edge: {:?}",
+            bottom_px1
+        );
 
         // Case 2: top=cover, center=contain_blur, bottom=contain_blur
         let res2 = pipeline
-            .run_frame(&make_frame("fit-center-bottom", "cover", "contain_blur", "contain_blur"), &cancel)
+            .run_frame(
+                &make_frame("fit-center-bottom", "cover", "contain_blur", "contain_blur"),
+                &cancel,
+            )
             .await
             .unwrap();
         let img2 = image::open(dir.path().join(res2.file)).unwrap();
         // Top panel in cover crops red edge away => green
         let top_px2 = img2.get_pixel(540, 30).0;
-        assert!(top_px2[1] > 180 && top_px2[0] < 80, "top cover should crop red edge: {:?}", top_px2);
+        assert!(
+            top_px2[1] > 180 && top_px2[0] < 80,
+            "top cover should crop red edge: {:?}",
+            top_px2
+        );
         // Center panel in contain_blur preserves wide red left side => x=50, y=960 is red
         let center_px2 = img2.get_pixel(50, 960).0;
-        assert!(center_px2[0] > 180 && center_px2[1] < 80, "center contain_blur should keep red side: {:?}", center_px2);
+        assert!(
+            center_px2[0] > 180 && center_px2[1] < 80,
+            "center contain_blur should keep red side: {:?}",
+            center_px2
+        );
         // Bottom panel in contain_blur keeps portrait red top strip => x=540, y=1470 is red
         let bottom_px2 = img2.get_pixel(540, 1470).0;
-        assert!(bottom_px2[0] > 180 && bottom_px2[1] < 80, "bottom contain_blur should keep red edge: {:?}", bottom_px2);
+        assert!(
+            bottom_px2[0] > 180 && bottom_px2[1] < 80,
+            "bottom contain_blur should keep red edge: {:?}",
+            bottom_px2
+        );
     }
 
     #[tokio::test]
@@ -1730,9 +2067,20 @@ mod tests {
         tools::run(
             tools::ffmpeg(&tools.ffmpeg)
                 .args([
-                    "-f", "lavfi", "-i", "color=white:s=320x180:r=30",
-                    "-f", "lavfi", "-i", "sine=frequency=440",
-                    "-t", "2.4", "-c:v", "libx264", "-c:a", "aac",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=white:s=320x180:r=30",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440",
+                    "-t",
+                    "2.4",
+                    "-c:v",
+                    "libx264",
+                    "-c:a",
+                    "aac",
                 ])
                 .arg(dir.path().join("primary.mp4")),
             timeout,
@@ -1818,12 +2166,24 @@ mod tests {
         };
 
         let (c1_top, c1_bot) = sample_px(&result.clips[0].file, "s1.png").await;
-        assert!(c1_top[0] > 200 && c1_top[1] < 40 && c1_top[2] < 40, "clip1 top red: {c1_top:?}");
-        assert!(c1_bot[1] > 200 && c1_bot[0] < 40 && c1_bot[2] < 40, "clip1 bot green: {c1_bot:?}");
+        assert!(
+            c1_top[0] > 200 && c1_top[1] < 40 && c1_top[2] < 40,
+            "clip1 top red: {c1_top:?}"
+        );
+        assert!(
+            c1_bot[1] > 200 && c1_bot[0] < 40 && c1_bot[2] < 40,
+            "clip1 bot green: {c1_bot:?}"
+        );
 
         let (c2_top, c2_bot) = sample_px(&result.clips[1].file, "s2.png").await;
-        assert!(c2_top[0] > 200 && c2_top[1] > 200 && c2_top[2] < 40, "clip2 top yellow: {c2_top:?}");
-        assert!(c2_bot[2] > 200 && c2_bot[0] < 40 && c2_bot[1] < 40, "clip2 bot blue: {c2_bot:?}");
+        assert!(
+            c2_top[0] > 200 && c2_top[1] > 200 && c2_top[2] < 40,
+            "clip2 top yellow: {c2_top:?}"
+        );
+        assert!(
+            c2_bot[2] > 200 && c2_bot[0] < 40 && c2_bot[1] < 40,
+            "clip2 bot blue: {c2_bot:?}"
+        );
 
         // Zero global clips + missing bottom on range must fail fast
         let missing = JobData::from_json(json!({
