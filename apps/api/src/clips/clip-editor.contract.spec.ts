@@ -883,3 +883,114 @@ test('only live clips from the current job run reduce the pending count', () => 
   assert.equal(computePendingClipsCount({ ...job, runSeq: 1 }), 1);
   assert.equal(computePendingClipsCount({ ...job, status: 'done' }), 0);
 });
+
+test('controller and editor service isolate remote primary and secondary previews per user', async (t) => {
+  const { Writable } = await import('node:stream');
+  const {
+    ClipEditorSourceService,
+    paddedDownloadRange,
+    sourceFingerprint,
+    workspaceScopeId,
+  } = loadSource<typeof import('./clip-editor-source.service')>(resolve('./clip-editor-source.service.ts'));
+
+  const f = await fixture(t);
+  const url = 'https://www.youtube.com/watch?v=shared-caller';
+  const splitScreen: SplitScreenConfig = {
+    enabled: true, ratio: '50:50', swap: false, primaryFit: 'cover', secondaryFit: 'cover',
+    secondaryVolume: 0.5, syncOffsetSec: 0, matchMode: 'sequential',
+    clips: [{ id: 'url-card', kind: 'url', url, startSec: 10, endSec: 20, label: 'Remote' }],
+  };
+  f.original.job.url = url;
+  f.original.job.primarySource = { kind: 'url', mediaId: '', filePath: '' };
+  f.original.job.splitScreen = structuredClone(splitScreen);
+  f.copies.push({
+    ...structuredClone(f.original),
+    id: 'other-clip',
+    job: { ...structuredClone(f.original.job), id: 'other-job', userId: 'other' },
+  });
+
+  // Legacy unscoped files on disk must not satisfy either caller.
+  const [dlStart, dlEnd] = paddedDownloadRange(10, 20);
+  for (const fp of [
+    sourceFingerprint(url, 10, 20),
+    sourceFingerprint(url, dlStart, dlEnd),
+    sourceFingerprint(url, 10, 20, 'url-card'),
+  ]) {
+    const dir = join(f.clipsDir, '.editor-source', 'cache', fp);
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'source.mp4'), 'legacy-unscoped');
+    await writeFile(join(dir, 'meta.json'), JSON.stringify({
+      url, startSec: 0, endSec: 35, durationSec: 35, reachedEof: false,
+    }));
+  }
+
+  const queuedCookies: string[] = [];
+  const realSource = new ClipEditorSourceService(...[
+    { clipsDir: f.clipsDir },
+    {
+      add: async (_name: string, data: { outPath: string; ytdlpCookiesEncrypted?: string }) => {
+        queuedCookies.push(data.ytdlpCookiesEncrypted ?? 'none');
+        return {
+          waitUntilFinished: async () => {
+            const staged = join(f.clipsDir, data.outPath);
+            await mkdir(join(staged, '..'), { recursive: true });
+            await writeFile(staged, `bytes-${data.ytdlpCookiesEncrypted}`);
+            return { file: data.outPath, durationSec: 35, width: 1280, height: 720 };
+          },
+          getState: async () => 'completed',
+          remove: async () => undefined,
+        };
+      },
+    },
+    { close: async () => undefined },
+    { payload: async (userId: string) => ({ ytdlpCookiesEncrypted: `cookie-${userId}` }) },
+  ] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
+
+  (f.service as unknown as { editorSource: typeof realSource }).editorSource = realSource;
+  const controller = new ClipsController(...[{}, {}, f.service, realSource, {}, {}] as ConstructorParameters<typeof ClipsController>);
+
+  const ownerFirst = await controller.getEditor('source-clip', undefined, undefined, { id: 'owner' });
+  const otherFirst = await controller.getEditor('other-clip', undefined, undefined, { id: 'other' });
+  assert.equal(ownerFirst.sourceUrl, null);
+  assert.equal(otherFirst.sourceUrl, null);
+  assert.equal(ownerFirst.secondarySources?.['url-card'].url, null);
+  assert.equal(otherFirst.secondarySources?.['url-card'].url, null);
+
+  let ownerReady = ownerFirst;
+  let otherReady = otherFirst;
+  for (let i = 0; i < 100 && (!ownerReady.sourceUrl || !otherReady.sourceUrl
+    || !ownerReady.secondarySources?.['url-card'].url || !otherReady.secondarySources?.['url-card'].url); i++) {
+    await new Promise((done) => setTimeout(done, 10));
+    ownerReady = await controller.getEditor('source-clip', undefined, undefined, { id: 'owner' });
+    otherReady = await controller.getEditor('other-clip', undefined, undefined, { id: 'other' });
+  }
+
+  const ownerPrimaryFp = sourceFingerprint(url, dlStart, dlEnd, undefined, workspaceScopeId('owner'));
+  const otherPrimaryFp = sourceFingerprint(url, dlStart, dlEnd, undefined, workspaceScopeId('other'));
+  assert.equal(ownerReady.sourceUrl, `/clips/source-clip/editor/source/${ownerPrimaryFp}`);
+  assert.equal(otherReady.sourceUrl, `/clips/other-clip/editor/source/${otherPrimaryFp}`);
+  assert.notEqual(ownerPrimaryFp, otherPrimaryFp);
+  assert.ok(queuedCookies.includes('cookie-owner'));
+  assert.ok(queuedCookies.includes('cookie-other'));
+
+  const chunks: Buffer[] = [];
+  await new Promise<void>((resolveStream, rejectStream) => {
+    const res = Object.assign(
+      new Writable({ write(chunk, _enc, cb) { chunks.push(Buffer.from(chunk)); cb(); } }),
+      { setHeader: () => undefined, status: () => res, headersSent: false },
+    );
+    res.on('finish', () => resolveStream());
+    res.on('error', rejectStream);
+    controller.streamEditorSource('source-clip', ownerPrimaryFp, undefined, res as never, { id: 'owner' }).catch(rejectStream);
+  });
+  assert.equal(Buffer.concat(chunks).toString('utf8'), 'bytes-cookie-owner');
+
+  await assert.rejects(
+    controller.streamEditorSource('source-clip', ownerPrimaryFp, undefined, {} as never, { id: 'other' }),
+    NotFoundException,
+  );
+  await assert.rejects(
+    controller.streamEditorSource('other-clip', ownerPrimaryFp, undefined, {} as never, { id: 'other' }),
+    NotFoundException,
+  );
+});

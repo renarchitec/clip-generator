@@ -18,7 +18,7 @@ import type {
 import type { Job, Queue, QueueEvents } from 'bullmq';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { chmod, copyFile, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import type { Response } from 'express';
 import { AppConfig } from '../config/app-config.service';
@@ -39,6 +39,8 @@ const STATE_CAP = 200;
 const MAX_CONCURRENT = 6;
 const MAX_CONCURRENT_PER_USER = 3;
 export const MAX_SECONDARY_EDITOR_SPAN_SEC = 600;
+const BOUNDED_SPAN_ROUNDING_TOLERANCE_SEC = 0.002;
+const BOUNDED_DURATION_TOLERANCE_SEC = 1.5;
 const PREP_FAIL = 'Video sumber asli tidak dapat disiapkan. Coba lagi.';
 const WORKER_WAIT_MS = 8 * 60 * 1000;
 const JOB_SETTLE_MS = 2 * 60 * 1000;
@@ -72,7 +74,7 @@ type StreamPathBuilder = (fingerprint: string) => string;
 type Waiter = Pick<PrepState, 'clipId' | 'userId' | 'rangeKey' | 'fingerprint'>;
 
 type FingerprintFlight = {
-  workspaceScope?: string;
+  workspaceScope: string;
   userId: string;
   url: string;
   startSec: number;
@@ -126,40 +128,56 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     secondaryClipId: string | undefined, retry: boolean,
     streamPathBuilder: StreamPathBuilder = (fingerprint) => editorSourceStreamPath(clipId, fingerprint),
   ): Promise<ResolveResult> {
-    const ownerScope = workspaceScopeId(userId);
-    const workspaceScope = clipId === ownerScope ? ownerScope : undefined;
-    if (workspaceScope || secondaryClipId !== undefined) endSec = Math.min(endSec, startSec + MAX_SECONDARY_EDITOR_SPAN_SEC);
+    if (!userId.trim()) throw new NotFoundException('Video sumber editor tidak tersedia.');
+    const workspaceScope = workspaceScopeId(userId);
+    const isWorkspacePreview = clipId === workspaceScope;
+    const boundedSpan = isWorkspacePreview || secondaryClipId !== undefined;
+    if (boundedSpan) endSec = Math.min(endSec, startSec + MAX_SECONDARY_EDITOR_SPAN_SEC);
     const scanned = await this.refreshCacheState();
     this.pruneStates();
     const rangeKey = formatRangeKey(startSec, endSec);
     const fingerprint = sourceFingerprint(url, startSec, endSec, secondaryClipId, workspaceScope);
+    const pad = secondaryClipId === undefined ? Math.min(15, Math.max(0, 600 - (endSec - startSec))) : 0;
+    const [dlStart, dlEnd] = paddedDownloadRange(startSec, endSec, pad);
+    const downloadFingerprint = sourceFingerprint(url, dlStart, dlEnd, secondaryClipId, workspaceScope);
     const slot = `${clipId}:${secondaryClipId === undefined ? 'primary' : `secondary:${secondaryClipId}`}`;
-    const cacheHit = (cacheFingerprint: string, filePath: string, meta?: CacheMeta): ResolveResult => {
+    const cacheHit = (cacheFingerprint: string, filePath: string, meta: CacheMeta): ResolveResult => {
       this.detachSlot(slot);
       this.states.set(prepStateKey(clipId, cacheFingerprint), {
         clipId, userId, fingerprint: cacheFingerprint, rangeKey, status: 'ready', filePath, updatedAt: Date.now(),
       });
-      const offset = meta?.startSec ?? startSec;
       return {
         sourceUrl: streamPathBuilder(cacheFingerprint),
-        sourceTimelineOffset: offset,
+        sourceTimelineOffset: meta.startSec,
         sourcePrep: {
-          status: 'ready', rangeKey, coveredStartSec: offset, coveredEndSec: meta?.endSec ?? endSec,
-          ...(meta?.reachedEof ? { reachedEof: true } : {}),
+          status: 'ready', rangeKey, coveredStartSec: meta.startSec, coveredEndSec: meta.endSec,
+          ...(meta.reachedEof ? { reachedEof: true } : {}),
         },
       };
     };
     const lookupCache = async (): Promise<ResolveResult | null> => {
-      const exact = await this.readCachedFile(fingerprint);
-      if (exact) return cacheHit(fingerprint, exact, this.cacheIndex.get(fingerprint));
+      const exactMeta = this.getMatchingMeta(fingerprint, workspaceScope, url, boundedSpan);
+      if (exactMeta) {
+        const exact = await this.readCachedFile(fingerprint);
+        if (exact) return cacheHit(fingerprint, exact, exactMeta);
+      }
 
       const candidates = Array.from(this.cacheIndex)
-        .filter(([, meta]) => (meta.workspaceScope === ownerScope || (!workspaceScope && meta.workspaceScope === undefined))
-          && meta.url === url && covers(meta.startSec, meta.endSec, startSec, endSec, meta.reachedEof))
+        .filter(([, meta]) => this.matchesScopedMeta(meta, workspaceScope, url, boundedSpan)
+          && covers(meta.startSec, meta.endSec, startSec, endSec, meta.reachedEof))
         .sort(([, a], [, b]) => a.endSec - a.startSec - (b.endSec - b.startSec));
       for (const [candidate, meta] of candidates) {
         const cached = await this.readCachedFile(candidate);
         if (cached) return cacheHit(candidate, cached, meta);
+      }
+
+      // A request wider than the downloader limit can only expose its first section.
+      if (endSec - startSec > 1800) {
+        const cappedMeta = this.getMatchingMeta(downloadFingerprint, workspaceScope, url, boundedSpan);
+        if (cappedMeta) {
+          const capped = await this.readCachedFile(downloadFingerprint);
+          if (capped) return cacheHit(downloadFingerprint, capped, cappedMeta);
+        }
       }
       return null;
     };
@@ -176,18 +194,12 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
       ({ sourceUrl: null, sourceTimelineOffset: startSec, sourcePrep: { status: 'failed', rangeKey, error } });
     const stateKey = prepStateKey(clipId, fingerprint);
     const waiter = { clipId, userId, fingerprint, rangeKey };
-    const pad = secondaryClipId === undefined ? Math.min(15, Math.max(0, 600 - (endSec - startSec))) : 0;
-    const [dlStart, dlEnd] = paddedDownloadRange(startSec, endSec, pad);
-    const downloadFingerprint = sourceFingerprint(url, dlStart, dlEnd, secondaryClipId, workspaceScope);
-    // A request wider than the downloader limit can only expose its first section.
-    if (endSec - startSec > 1800) {
-      const capped = await this.readCachedFile(downloadFingerprint);
-      const meta = this.cacheIndex.get(downloadFingerprint);
-      if (capped && meta) return cacheHit(downloadFingerprint, capped, meta);
-    }
     const flight = Array.from(this.flights).find(([key, candidate]) =>
-      !candidate.controller.signal.aborted && candidate.workspaceScope === workspaceScope && candidate.url === url &&
-      (key === downloadFingerprint || covers(candidate.startSec, candidate.endSec, startSec, endSec)))?.[1];
+      !candidate.controller.signal.aborted
+      && candidate.workspaceScope === workspaceScope
+      && candidate.url === url
+      && (!boundedSpan || withinBoundedFlightSpan(candidate.startSec, candidate.endSec))
+      && (key === downloadFingerprint || covers(candidate.startSec, candidate.endSec, startSec, endSec)))?.[1];
     if (flight) {
       if (this.slots.get(slot) !== flight) this.detachSlot(slot);
       this.slots.set(slot, flight);
@@ -347,29 +359,17 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
           throw new ServiceUnavailableException('editor_source_missing_or_empty');
         }
 
-        const cacheDir = await ensureMediaDirectory(this.config.clipsDir, 0o755, EDITOR_SOURCE_BUCKET, CACHE_DIR, fingerprint);
+        const cacheRoot = await ensureMediaDirectory(this.config.clipsDir, 0o1777, EDITOR_SOURCE_BUCKET, CACHE_DIR);
         const durationSec = result.durationSec;
         const meta: CacheMeta = {
           workspaceScope, url, startSec, durationSec,
           endSec: roundSec(Math.min(endSec, startSec + durationSec)),
           reachedEof: durationSec < endSec - startSec - 1.5,
         };
-        const temp = path.join(cacheDir, `${runId}.mp4`);
-        try {
-          await copyFile(stagedAbsolute, temp);
-          await chmod(temp, 0o644);
-          if (signal.aborted) return false;
-          await writeFile(path.join(cacheDir, 'meta.json'), JSON.stringify(meta), { mode: 0o644 });
-          await rename(temp, path.join(cacheDir, 'source.mp4'));
-          this.cacheIndex.set(fingerprint, meta);
-          const cacheRoot = resolveClipPath(this.config.clipsDir, `${EDITOR_SOURCE_BUCKET}/${CACHE_DIR}`);
-          if (cacheRoot) {
-            this.cacheRootMtimeMs = await stat(cacheRoot).then((s) => s.mtimeMs).catch(() => this.cacheRootMtimeMs);
-          }
-          return true;
-        } finally {
-          await rm(temp, { force: true }).catch(() => undefined);
+        if (meta.endSec <= meta.startSec) {
+          throw new ServiceUnavailableException('editor_source_empty_range');
         }
+        return await this.publishCacheEntry(cacheRoot, fingerprint, stagedAbsolute, meta, signal);
       } finally {
         signal.removeEventListener('abort', cancelWait);
       }
@@ -392,16 +392,95 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     }
   }
 
-  private async hydrateCacheEntry(fingerprint: string): Promise<void> {
-    const relative = path.join(path.dirname(cacheFilePath(fingerprint)), 'meta.json');
-    const file = await resolveExistingMediaFile(this.config.clipsDir, relative);
-    if (!file) return;
-    const meta = await readFile(file, 'utf8').then((contents) => JSON.parse(contents) as CacheMeta).catch(() => null);
-    if (meta && typeof meta.url === 'string' && Number.isFinite(meta.startSec) && Number.isFinite(meta.endSec)
-      && Number.isFinite(meta.durationSec) && typeof meta.reachedEof === 'boolean'
-      && meta.startSec >= 0 && meta.endSec > meta.startSec && meta.durationSec > 0) {
+  private async publishCacheEntry(
+    cacheRoot: string,
+    fingerprint: string,
+    stagedAbsolute: string,
+    meta: CacheMeta,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const tempDir = path.join(cacheRoot, `.tmp-${randomUUID()}`);
+    let cleanupTemp = true;
+    try {
+      await mkdir(tempDir, { mode: 0o755 });
+      await chmod(tempDir, 0o755);
+      const tempVideo = path.join(tempDir, 'source.mp4');
+      const tempMeta = path.join(tempDir, 'meta.json');
+      await copyFile(stagedAbsolute, tempVideo);
+      await chmod(tempVideo, 0o644);
+      await writeFile(tempMeta, JSON.stringify(meta), { mode: 0o644 });
+      await chmod(tempMeta, 0o644);
+      if (signal.aborted) return false;
+
+      const targetDir = path.join(cacheRoot, fingerprint);
+      try {
+        await rename(tempDir, targetDir);
+        cleanupTemp = false;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (code === 'EEXIST' || code === 'ENOTEMPTY') {
+          const adopted = await this.readDiskCacheMeta(fingerprint);
+          const verified = adopted && this.matchesScopedMeta(adopted, meta.workspaceScope!, meta.url)
+            ? await this.verifyCacheFile(cacheFilePath(fingerprint))
+            : null;
+          if (adopted && verified) {
+            this.cacheIndex.set(fingerprint, adopted);
+            await this.recordCacheRootMtime(cacheRoot);
+            return true;
+          }
+          throw new ServiceUnavailableException('editor_source_publish_conflict');
+        }
+        throw error;
+      }
+
       this.cacheIndex.set(fingerprint, meta);
+      await this.recordCacheRootMtime(cacheRoot);
+      return true;
+    } finally {
+      if (cleanupTemp) {
+        await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+      }
     }
+  }
+
+  private async recordCacheRootMtime(cacheRoot: string): Promise<void> {
+    if (this.cacheRootMtimeMs !== null) {
+      this.cacheRootMtimeMs = await stat(cacheRoot).then((s) => s.mtimeMs).catch(() => this.cacheRootMtimeMs);
+    }
+  }
+
+  private getMatchingMeta(
+    fingerprint: string,
+    workspaceScope: string,
+    url: string,
+    boundedSpan: boolean,
+  ): CacheMeta | null {
+    const meta = this.cacheIndex.get(fingerprint);
+    return meta && this.matchesScopedMeta(meta, workspaceScope, url, boundedSpan) ? meta : null;
+  }
+
+  private matchesScopedMeta(
+    meta: CacheMeta,
+    workspaceScope: string,
+    url: string,
+    boundedSpan = false,
+  ): boolean {
+    return meta.workspaceScope === workspaceScope
+      && meta.url === url
+      && (!boundedSpan || withinBoundedCacheSpan(meta));
+  }
+
+  private async readDiskCacheMeta(fingerprint: string): Promise<CacheMeta | null> {
+    const file = await resolveExistingMediaFile(this.config.clipsDir, cacheMetaPath(fingerprint));
+    if (!file) return null;
+    const raw = await readFile(file, 'utf8').then((contents) => JSON.parse(contents) as unknown).catch(() => null);
+    return parseCacheMeta(raw);
+  }
+
+  private async hydrateCacheEntry(fingerprint: string): Promise<void> {
+    const meta = await this.readDiskCacheMeta(fingerprint);
+    if (meta) this.cacheIndex.set(fingerprint, meta);
+    else this.cacheIndex.delete(fingerprint);
   }
 
   private async readCachedFile(fingerprint: string): Promise<string | null> {
@@ -446,7 +525,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     this.cacheRootMtimeMs = stats.mtimeMs;
     const entries = await readdir(cacheRoot).catch(() => null);
     if (!entries) return false;
-    const valid = new Set(entries.filter((entry) => FINGERPRINT_RE.test(entry)));
+    const valid = new Set(entries.filter(isCacheEntryName));
     for (const cached of Array.from(this.cacheIndex.keys())) {
       if (!valid.has(cached)) this.cacheIndex.delete(cached);
     }
@@ -468,7 +547,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
       return;
     }
     const ranked: { name: string; mtimeMs: number }[] = [];
-    for (const name of entries.filter((entry) => FINGERPRINT_RE.test(entry))) {
+    for (const name of entries.filter(isCacheEntryName)) {
       const dir = path.join(cacheRoot, name);
       const file = path.join(dir, 'source.mp4');
       const stats = await stat(file).catch(() => null);
@@ -640,6 +719,44 @@ export function sourceFingerprint(url: string, startSec: number, endSec: number,
 
 function cacheFilePath(fingerprint: string): string {
   return `${EDITOR_SOURCE_BUCKET}/${CACHE_DIR}/${fingerprint}/source.mp4`;
+}
+
+function cacheMetaPath(fingerprint: string): string {
+  return `${EDITOR_SOURCE_BUCKET}/${CACHE_DIR}/${fingerprint}/meta.json`;
+}
+
+function isCacheEntryName(name: string): boolean {
+  return !name.startsWith('.') && FINGERPRINT_RE.test(name);
+}
+
+function withinBoundedFlightSpan(startSec: number, endSec: number): boolean {
+  return endSec - startSec <= MAX_SECONDARY_EDITOR_SPAN_SEC + BOUNDED_SPAN_ROUNDING_TOLERANCE_SEC;
+}
+
+function withinBoundedCacheSpan(meta: CacheMeta): boolean {
+  return withinBoundedFlightSpan(meta.startSec, meta.endSec)
+    && meta.durationSec <= MAX_SECONDARY_EDITOR_SPAN_SEC + BOUNDED_DURATION_TOLERANCE_SEC;
+}
+
+function parseCacheMeta(raw: unknown): CacheMeta | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const meta = raw as Record<string, unknown>;
+  if (typeof meta.url !== 'string' || !meta.url
+    || (meta.workspaceScope !== undefined && typeof meta.workspaceScope !== 'string')
+    || typeof meta.startSec !== 'number' || typeof meta.endSec !== 'number' || typeof meta.durationSec !== 'number'
+    || !Number.isFinite(meta.startSec) || !Number.isFinite(meta.endSec) || !Number.isFinite(meta.durationSec)
+    || typeof meta.reachedEof !== 'boolean'
+    || meta.startSec < 0 || meta.endSec <= meta.startSec || meta.durationSec <= 0) {
+    return null;
+  }
+  return {
+    ...(meta.workspaceScope !== undefined ? { workspaceScope: meta.workspaceScope } : {}),
+    url: meta.url,
+    startSec: meta.startSec,
+    endSec: meta.endSec,
+    durationSec: meta.durationSec,
+    reachedEof: meta.reachedEof,
+  };
 }
 
 function validEditorDimensions(width: number, height: number): boolean {
