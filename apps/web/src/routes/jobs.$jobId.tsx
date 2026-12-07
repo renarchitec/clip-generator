@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button"
 import { Field, FieldDescription, FieldTitle } from "@/components/ui/field"
 import { toast } from "sonner"
 import { Skeleton } from "@/components/ui/skeleton"
-import { api, CLIP_MERGE_MAX, CLIP_MERGE_MIN, isTranscriptSource, mediaFileUrl, trackUserEvent, workspacesKey, type Job, type JobSnapshot, type TranscriptSource, type User } from "@/lib/api"
+import { api, CLIP_MERGE_MIN, isTranscriptSource, mediaFileUrl, trackUserEvent, workspacesKey, type Job, type JobSnapshot, type TranscriptSource, type User } from "@/lib/api"
 import { DEFAULT_CAPTION_STYLE, detectCaptionPreset, normalizeCaptionStyle } from "@/lib/caption-style"
 import { WorkspaceShell } from "@/components/chrome"
 import { MoveJobWorkspaceMenu } from "@/components/workspace-switcher"
@@ -689,7 +689,7 @@ function JobDetail() {
         <MergeClipsDialog
           open={mergeDialogOpen}
           onOpenChange={setMergeDialogOpen}
-          initialClips={batchClips.slice(0, CLIP_MERGE_MAX)}
+          initialClips={batchClips}
           workspaces={workspaces}
         />
       )}

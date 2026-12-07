@@ -82,6 +82,7 @@ export type MergeClipItem = {
 
 const UNCATEGORIZED_VALUE = "__uncategorized__"
 const POLL_INTERVAL_MS = 1000
+const POLL_TIMEOUT_MS = 630_000
 const HOOK_INTRO_SEC = HOOK_INTRO_DURATION_MS / 1000
 const SHORT_TRIM_GUARD_SEC = 1.0
 
@@ -182,7 +183,7 @@ export function MergeClipsDialog({
               variant="ghost"
               size="icon"
               className="size-11 shrink-0 sm:size-9"
-              aria-label={t.closePlayer}
+              aria-label={m.closeDialog}
             >
               <X aria-hidden="true" className="size-4" />
             </Button>
@@ -236,22 +237,32 @@ function MergeClipsBody({
   const [errorMessage, setErrorMessage] = useState("")
 
   const pollTimerRef = useRef<number | null>(null)
+  const deadlineTimerRef = useRef<number | null>(null)
   const abortRef = useRef<AbortController | null>(null)
   const mountedRef = useRef(true)
+
+  const clearTimers = () => {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current)
+      pollTimerRef.current = null
+    }
+    if (deadlineTimerRef.current !== null) {
+      window.clearTimeout(deadlineTimerRef.current)
+      deadlineTimerRef.current = null
+    }
+  }
 
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
-      if (pollTimerRef.current !== null) {
-        window.clearTimeout(pollTimerRef.current)
-        pollTimerRef.current = null
-      }
+      clearTimers()
       abortRef.current?.abort()
       abortRef.current = null
     }
   }, [])
 
+  const truncatedTotal = initialClips.length > CLIP_MERGE_MAX ? initialClips.length : null
   const trimmedHookText = hookText.trim()
   const hasNewHook = trimmedHookText.length > 0
   const anyIntroCard = useMemo(() => clips.some(hasIntroCardHook), [clips])
@@ -269,11 +280,20 @@ function MergeClipsBody({
     for (let index = 0; index < clips.length; index++) {
       const clip = clips[index]
       const rawDur = Math.max(0, clip.endSec - clip.startSec)
-      const trimsIntro =
-        hasIntroCardHook(clip) &&
-        (effectiveIntroMode === "strip_all" || index > 0) &&
-        rawDur > SHORT_TRIM_GUARD_SEC
-      total += trimsIntro ? Math.max(0, rawDur - HOOK_INTRO_SEC) : rawDur
+      if (hasIntroCardHook(clip)) {
+        const includesIntro = clip.job?.url === "Merged clips"
+        const actualDur = includesIntro ? rawDur : rawDur + HOOK_INTRO_SEC
+        const trimsIntro =
+          (effectiveIntroMode === "strip_all" || index > 0) &&
+          actualDur > SHORT_TRIM_GUARD_SEC
+        total += trimsIntro
+          ? includesIntro
+            ? Math.max(0, rawDur - HOOK_INTRO_SEC)
+            : rawDur
+          : actualDur
+      } else {
+        total += rawDur
+      }
     }
     if (hasNewHook) total += HOOK_INTRO_SEC
     return total
@@ -296,10 +316,7 @@ function MergeClipsBody({
   }
 
   const stopPolling = () => {
-    if (pollTimerRef.current !== null) {
-      window.clearTimeout(pollTimerRef.current)
-      pollTimerRef.current = null
-    }
+    clearTimers()
     abortRef.current?.abort()
     abortRef.current = null
   }
@@ -314,6 +331,16 @@ function MergeClipsBody({
 
     const controller = new AbortController()
     abortRef.current = controller
+    let timedOut = false
+
+    deadlineTimerRef.current = window.setTimeout(() => {
+      timedOut = true
+      clearTimers()
+      controller.abort()
+      if (!mountedRef.current) return
+      setIsMerging(false)
+      setErrorMessage(m.timeoutError)
+    }, POLL_TIMEOUT_MS)
 
     try {
       const started = await mergeClips({
@@ -329,14 +356,16 @@ function MergeClipsBody({
             }
           : {}),
       })
+      if (timedOut || !mountedRef.current || controller.signal.aborted) return
 
       const poll = async () => {
-        if (!mountedRef.current || controller.signal.aborted) return
+        if (timedOut || !mountedRef.current || controller.signal.aborted) return
         try {
           const status = await getMergeClipsStatus(started.mergeId, controller.signal)
-          if (!mountedRef.current || controller.signal.aborted) return
+          if (timedOut || !mountedRef.current || controller.signal.aborted) return
 
           if (status.status === "done") {
+            clearTimers()
             setIsMerging(false)
             void client.invalidateQueries({ queryKey: ["clips"] })
             void client.invalidateQueries({ queryKey: ["jobs"] })
@@ -348,6 +377,7 @@ function MergeClipsBody({
           }
 
           if (status.status === "failed") {
+            clearTimers()
             setIsMerging(false)
             setErrorMessage(status.error || m.errorFallback)
             return
@@ -357,7 +387,8 @@ function MergeClipsBody({
             void poll()
           }, POLL_INTERVAL_MS)
         } catch (err) {
-          if (!mountedRef.current || controller.signal.aborted) return
+          if (timedOut || !mountedRef.current || controller.signal.aborted) return
+          clearTimers()
           const apiErr = err as Partial<ApiError>
           setIsMerging(false)
           setErrorMessage(apiErr.serverMessage || m.errorFallback)
@@ -368,7 +399,8 @@ function MergeClipsBody({
         void poll()
       }, POLL_INTERVAL_MS)
     } catch (err) {
-      if (!mountedRef.current || controller.signal.aborted) return
+      if (timedOut || !mountedRef.current || controller.signal.aborted) return
+      clearTimers()
       const apiErr = err as Partial<ApiError>
       setIsMerging(false)
       setErrorMessage(apiErr.serverMessage || m.errorFallback)
@@ -496,6 +528,17 @@ function MergeClipsBody({
                 )
               })}
             </ol>
+          )}
+
+          {truncatedTotal !== null && (
+            <Alert>
+              <Info aria-hidden="true" className="size-4" />
+              <AlertDescription className="text-xs leading-relaxed">
+                {m.truncatedNotice
+                  .replace("{max}", String(CLIP_MERGE_MAX))
+                  .replace("{total}", String(truncatedTotal))}
+              </AlertDescription>
+            </Alert>
           )}
 
           {hasMixedAspect && (
