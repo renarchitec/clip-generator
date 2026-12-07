@@ -52,20 +52,15 @@ fn source_hook(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<SourceHook>> 
     else {
         return Ok(None);
     };
-    if !row.get::<_, bool>("hook_banner")? {
-        return Ok(None);
-    }
     let editor = db::json_field(row, "clip_editor_settings", Value::Null)?;
-    if editor["hookBanner"] == false {
+    let mut hooks = json!({});
+    db::apply_clip_hooks(&mut hooks, &editor, &media::job_hook_settings(row)?);
+    if hooks["hookBanner"] != true {
         return Ok(None);
     }
-    let job = db::json_field(row, "job_engagement", Value::Null)?;
-    let mode = HookDisplayMode::from_value(&editor["hookDisplayMode"])
-        .or_else(|| HookDisplayMode::from_value(&job["hookDisplayMode"]))
-        .unwrap_or_default();
-    let overlay_duration = HookOverlayDuration::from_value(&editor["hookOverlayDuration"])
-        .or_else(|| HookOverlayDuration::from_value(&job["hookOverlayDuration"]))
-        .unwrap_or_default();
+    let mode = HookDisplayMode::from_value(&hooks["hookDisplayMode"]).unwrap_or_default();
+    let overlay_duration =
+        HookOverlayDuration::from_value(&hooks["hookOverlayDuration"]).unwrap_or_default();
     let job_template: Option<String> = row.get("hook_template")?;
     let template = HookTemplate::from_value(
         editor
@@ -73,16 +68,7 @@ fn source_hook(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<SourceHook>> 
             .filter(|value| !value.is_null())
             .unwrap_or(&json!(job_template)),
     );
-    let job_motion = json!({
-        "entrance": row.get::<_, String>("hook_motion_entrance")?,
-        "exit": row.get::<_, String>("hook_motion_exit")?,
-    });
-    let motion = HookMotion::from_value(
-        editor
-            .get("hookMotion")
-            .filter(|value| !value.is_null())
-            .unwrap_or(&job_motion),
-    );
+    let motion = HookMotion::from_value(&hooks["hookMotion"]);
     Ok(Some(SourceHook {
         style: MergeIntroHook {
             text: text.to_owned(),

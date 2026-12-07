@@ -213,6 +213,11 @@ pub(crate) fn clip(row: &Row<'_>) -> rusqlite::Result<Value> {
 pub(crate) fn clip_with_hooks(row: &Row<'_>, job: &Value) -> rusqlite::Result<Value> {
     let mut clip = clip(row)?;
     let settings = json_field(row, "clip_editor_settings", Value::Null)?;
+    apply_clip_hooks(&mut clip, &settings, job);
+    Ok(clip)
+}
+
+pub(crate) fn apply_clip_hooks(clip: &mut Value, settings: &Value, job: &Value) {
     for (key, default) in [
         ("hookBanner", json!(false)),
         ("hookMotion", json!({"entrance": "none", "exit": "none"})),
@@ -226,7 +231,6 @@ pub(crate) fn clip_with_hooks(row: &Row<'_>, job: &Value) -> rusqlite::Result<Va
             .cloned()
             .unwrap_or(default);
     }
-    Ok(clip)
 }
 
 fn with_engagement(row: &Row<'_>, mut value: Value, keys: &[&str]) -> rusqlite::Result<Value> {

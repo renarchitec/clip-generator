@@ -79,9 +79,9 @@ const LIST_CLIP_COLUMNS: &str =
 const LIST_CLIP_FROM: &str =
     "FROM clips c JOIN jobs j ON j.id=c.job_id LEFT JOIN editor_clips e ON e.clip_id=c.id";
 
-fn map_list_clip(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+pub(crate) fn job_hook_settings(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let engagement = db::json_field(row, "job_engagement", Value::Null)?;
-    let hooks = json!({
+    Ok(json!({
         "hookBanner": row.get::<_, bool>("hook_banner")?,
         "hookMotion": {
             "entrance": row.get::<_, String>("hook_motion_entrance")?,
@@ -89,8 +89,11 @@ fn map_list_clip(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         },
         "hookDisplayMode": engagement["hookDisplayMode"],
         "hookOverlayDuration": engagement["hookOverlayDuration"],
-    });
-    let mut clip = db::clip_with_hooks(row, &hooks)?;
+    }))
+}
+
+fn map_list_clip(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let mut clip = db::clip_with_hooks(row, &job_hook_settings(row)?)?;
     clip["job"] = json!({
         "id": row.get::<_, String>("job_id")?,
         "workspaceId": row.get::<_, Option<String>>("job_workspace_id")?,

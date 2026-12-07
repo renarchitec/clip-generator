@@ -16,13 +16,15 @@ import {
 } from '@clipper/shared';
 import { AppConfig } from '../config/app-config.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { CLIP_MERGE_JOB_PREFIX, QUEUE_EVENTS, QUEUE_NAME } from '../queue/queue.constants';
+import { CLIP_MERGE_JOB_PREFIX, QUEUE_EVENTS, QUEUE_NAME, setCancelFlag } from '../queue/queue.constants';
 import { readClipHookSettings } from './clip-hook-settings';
 import { hookThumbnailFilePath, resolveClipPath } from './clip-path';
 import { CLIP_LIST_SELECT, serializeClipListItem } from './clips.service';
 
 const MERGE_TTL_MS = 30 * 60 * 1000;
+const MERGE_TIMEOUT_MS = 10 * 60 * 1000;
 const MERGE_FAILED = 'Tidak dapat menggabungkan klip.';
+const MERGE_TIMED_OUT = 'Penggabungan klip melewati batas waktu. Coba lagi.';
 const mergeRequest = z.object({
   clipIds: z.array(z.string().trim().min(1)).min(CLIP_MERGE_MIN).max(CLIP_MERGE_MAX)
     .refine((ids) => new Set(ids).size === ids.length, 'clipIds must be unique'),
@@ -102,7 +104,7 @@ export class ClipMergeService {
       const settings = readClipHookSettings(source.editorSettings, source.job);
       const text = source.hookText?.trim();
       const editor = source.editorSettings as { settings?: { hookTemplate?: unknown } } | null;
-      const hook: OutputHook | undefined = source.job.hookBanner && settings.hookBanner && text ? {
+      const hook: OutputHook | undefined = settings.hookBanner && text ? {
         text, template: normalizeHookTemplate(editor?.settings?.hookTemplate ?? source.job.hookTemplate),
         motion: settings.hookMotion, mode: settings.hookDisplayMode, overlayDuration: settings.hookOverlayDuration,
       } : undefined;
@@ -173,7 +175,7 @@ export class ClipMergeService {
     const filePath = job.data.output;
     let completed = false;
     try {
-      const value = await job.waitUntilFinished(this.events);
+      const value = await job.waitUntilFinished(this.events, MERGE_TIMEOUT_MS);
       completed = true;
       const result = mergeResult.parse(value);
       if (result.filePath !== filePath || !await this.clipFile(filePath)) throw new Error('Invalid merge output');
@@ -199,16 +201,23 @@ export class ClipMergeService {
         };
       });
       state.response = { mergeId, status: 'done', clipId, jobId, clip };
+      state.updatedAt = Date.now();
     } catch (error) {
-      if (completed || await job.getState().catch(() => 'unknown') === 'failed') {
+      const timedOut = error instanceof Error && error.message.startsWith('Job wait merge-clips timed out before finishing');
+      state.response = { mergeId, status: 'failed', error: timedOut ? MERGE_TIMED_OUT : MERGE_FAILED };
+      state.updatedAt = Date.now();
+      this.logger.warn(`Merge ${mergeId} failed: ${String(error)}`);
+      if (timedOut && job.id) {
+        const id = job.id;
+        await this.queue.client.then((client) => setCancelFlag(client, id)).catch(() => undefined);
+      }
+      const jobState = completed ? 'completed' : await job.getState().catch(() => 'unknown');
+      if (jobState === 'completed' || jobState === 'failed') {
         await Promise.all([filePath, hookThumbnailFilePath(filePath)].map(async (file) => {
           const output = await this.clipFile(file);
           if (output) await unlink(output).catch(() => undefined);
         }));
       }
-      this.logger.warn(`Merge ${mergeId} failed: ${String(error)}`);
-      state.response = { mergeId, status: 'failed', error: MERGE_FAILED };
     }
-    state.updatedAt = Date.now();
   }
 }

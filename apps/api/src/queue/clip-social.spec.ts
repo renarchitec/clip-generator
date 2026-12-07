@@ -6,7 +6,16 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
-import { parseCaptionResult, sanitizeClipSocialMetadata, sanitizePlatformCaptions } from './clip-social.ts';
+import { captionLacksSource, parseCaptionResult, sanitizeClipSocialMetadata, sanitizePlatformCaptions } from './clip-social.ts';
+
+test('timestamp titles alone supply no caption context for single and combined ranges', () => {
+  for (const title of ['Clip 108:16–110:16', 'Clip 00:10 - 00:30', 'Clip 00:10+45:00', '  Clip  00:10 + 45:00  ']) {
+    assert.equal(captionLacksSource(title, null, null), true);
+    assert.equal(captionLacksSource(title, 'Recorded speech', null), false);
+    assert.equal(captionLacksSource(title, null, 'A set of highlights'), false);
+  }
+  assert.equal(captionLacksSource('Clip 00:10+45:00 highlights', null, null), false);
+});
 
 test('platform captions keep only valid supported variants and enforce limits', () => {
   assert.deepEqual(sanitizePlatformCaptions({
