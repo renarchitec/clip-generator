@@ -24,7 +24,6 @@ import type { Response } from 'express';
 import { AppConfig } from '../config/app-config.service';
 import { CAPTION_QUEUE_NAME, setCancelFlag } from '../queue/queue.constants';
 import { parseRange } from './clips.service';
-import { resolveClipPath } from './clip-path';
 import { CAPTION_QUEUE_EVENTS } from './clip-captions.service';
 import { ensureMediaDirectory, resolveExistingMediaFile } from '../media/media-helpers';
 
@@ -487,18 +486,60 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
         cleanupTemp = false;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException)?.code;
-        if (code === 'EEXIST' || code === 'ENOTEMPTY') {
-          const winner = await this.openValidatedGeneration(fingerprint, false, false);
-          if (winner && this.matchesScopedMeta(winner.meta, meta.workspaceScope!, meta.url, false)) {
-            if (boundedSpan && !withinBoundedCacheSpan(winner.meta)) {
-              throw new ServiceUnavailableException('editor_source_duration_exceeded');
-            }
-            await this.recordCacheRootMtime(cacheRoot);
-            return winner.meta;
-          }
+        if (code !== 'EEXIST' && code !== 'ENOTEMPTY') {
+          throw error;
+        }
+        const winner = await this.adoptValidatedConflictWinner(cacheRoot, fingerprint, meta, boundedSpan);
+        if (winner) return winner;
+
+        const stale = await this.readEvictablePreUpgradeDir(fingerprint, meta);
+        if (!stale) {
           throw new ServiceUnavailableException('editor_source_publish_conflict');
         }
-        throw error;
+        const staleTarget = path.join(stale.cacheRoot, fingerprint);
+        const evictDir = path.join(stale.cacheRoot, `.evict-${randomUUID()}`);
+        let removeEvicted = false;
+        try {
+          const currentStat = await lstat(staleTarget).catch(() => null);
+          if (currentStat && !currentStat.isSymbolicLink()
+            && currentStat.dev === stale.dirStat.dev && currentStat.ino === stale.dirStat.ino) {
+            try {
+              await rename(staleTarget, evictDir);
+              removeEvicted = true;
+              const movedStat = await lstat(evictDir).catch(() => null);
+              if (!movedStat || movedStat.dev !== stale.dirStat.dev || movedStat.ino !== stale.dirStat.ino) {
+                await rename(evictDir, staleTarget).catch(() => undefined);
+                removeEvicted = false;
+                const swappedWinner = await this.adoptValidatedConflictWinner(cacheRoot, fingerprint, meta, boundedSpan);
+                if (swappedWinner) return swappedWinner;
+                throw new ServiceUnavailableException('editor_source_publish_conflict');
+              }
+              this.evictCacheFingerprint(fingerprint);
+            } catch (evictError) {
+              if (evictError instanceof ServiceUnavailableException) throw evictError;
+              const evictCode = (evictError as NodeJS.ErrnoException)?.code;
+              if (evictCode !== 'ENOENT') {
+                throw new ServiceUnavailableException('editor_source_publish_conflict');
+              }
+            }
+          }
+          try {
+            await rename(tempDir, targetDir);
+            cleanupTemp = false;
+          } catch (retryError) {
+            const retryCode = (retryError as NodeJS.ErrnoException)?.code;
+            if (retryCode === 'EEXIST' || retryCode === 'ENOTEMPTY') {
+              const retryWinner = await this.adoptValidatedConflictWinner(cacheRoot, fingerprint, meta, boundedSpan);
+              if (retryWinner) return retryWinner;
+              throw new ServiceUnavailableException('editor_source_publish_conflict');
+            }
+            throw retryError;
+          }
+        } finally {
+          if (removeEvicted) {
+            await rm(evictDir, { recursive: true, force: true }).catch(() => undefined);
+          }
+        }
       }
 
       this.cacheIndex.set(fingerprint, meta);
@@ -547,19 +588,98 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     }
   }
 
-  private async resolveCacheRoot(): Promise<string | null> {
+  private async adoptValidatedConflictWinner(
+    cacheRoot: string,
+    fingerprint: string,
+    meta: CacheMeta,
+    boundedSpan: boolean,
+  ): Promise<CacheMeta | null> {
+    const winner = await this.openValidatedGeneration(fingerprint, false, false);
+    if (winner && this.matchesScopedMeta(winner.meta, meta.workspaceScope!, meta.url, false)) {
+      if (boundedSpan && !withinBoundedCacheSpan(winner.meta)) {
+        throw new ServiceUnavailableException('editor_source_duration_exceeded');
+      }
+      await this.recordCacheRootMtime(cacheRoot);
+      return winner.meta;
+    }
+    return null;
+  }
+
+  private async readEvictablePreUpgradeDir(
+    fingerprint: string,
+    expectedMeta: CacheMeta,
+  ): Promise<{ cacheRoot: string; entryDir: string; dirStat: Awaited<ReturnType<typeof lstat>> } | null> {
+    const before = await this.resolveCacheEntryDir(fingerprint);
+    if (!before) return null;
+
+    const metaPath = path.join(before.entryDir, 'meta.json');
+    const videoPath = path.join(before.entryDir, 'source.mp4');
+    const [metaLstatBefore, videoLstatBefore] = await Promise.all([
+      lstat(metaPath).catch(() => null),
+      lstat(videoPath).catch(() => null),
+    ]);
+    if (!metaLstatBefore || metaLstatBefore.isSymbolicLink() || !metaLstatBefore.isFile()
+      || videoLstatBefore?.isSymbolicLink()) {
+      return null;
+    }
+    const metaHandle = await open(metaPath, OPEN_NOFOLLOW_FLAGS).catch(() => null);
+    if (!metaHandle) return null;
+    let existingMeta: CacheMeta | null = null;
+    let metaDev = 0;
+    let metaIno = 0;
+    try {
+      const metaFstat = await metaHandle.stat();
+      if (!metaFstat.isFile() || metaFstat.dev !== metaLstatBefore.dev || metaFstat.ino !== metaLstatBefore.ino) {
+        return null;
+      }
+      metaDev = metaFstat.dev;
+      metaIno = metaFstat.ino;
+      const rawText = await metaHandle.readFile({ encoding: 'utf8' });
+      existingMeta = parseCacheMeta(JSON.parse(rawText) as unknown);
+    } catch {
+      existingMeta = null;
+    } finally {
+      await metaHandle.close().catch(() => undefined);
+    }
+    if (!existingMeta || !isPreUpgradeSameOwnerMeta(existingMeta, expectedMeta)) {
+      return null;
+    }
+    const [afterDir, metaLstatAfter, videoLstatAfter] = await Promise.all([
+      this.resolveCacheEntryDir(fingerprint),
+      lstat(metaPath).catch(() => null),
+      lstat(videoPath).catch(() => null),
+    ]);
+    if (!afterDir
+      || afterDir.dirStat.dev !== before.dirStat.dev || afterDir.dirStat.ino !== before.dirStat.ino
+      || !metaLstatAfter || metaLstatAfter.isSymbolicLink()
+      || metaLstatAfter.dev !== metaDev || metaLstatAfter.ino !== metaIno
+      || videoLstatAfter?.isSymbolicLink()) {
+      return null;
+    }
+    return afterDir;
+  }
+
+  private async resolveBucketSubdir(subdir: string): Promise<string | null> {
     try {
       const root = await realpath(this.config.clipsDir);
       const bucket = path.join(root, EDITOR_SOURCE_BUCKET);
       const bucketStat = await lstat(bucket);
       if (bucketStat.isSymbolicLink() || !bucketStat.isDirectory()) return null;
-      const cacheRoot = path.join(bucket, CACHE_DIR);
-      const cacheStat = await lstat(cacheRoot);
-      if (cacheStat.isSymbolicLink() || !cacheStat.isDirectory()) return null;
-      return cacheRoot;
+      const target = path.join(bucket, subdir);
+      const targetStat = await lstat(target);
+      if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) return null;
+      return target;
     } catch {
       return null;
     }
+  }
+
+  private async resolveCacheRoot(): Promise<string | null> {
+    return this.resolveBucketSubdir(CACHE_DIR);
+  }
+
+  private async resolveStagingRoot(): Promise<string | null> {
+    return this.resolveBucketSubdir(STAGING_DIR);
   }
 
   private async resolveCacheEntryDir(
@@ -757,7 +877,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     }
     const now = Date.now();
     for (const name of entries) {
-      if (!name.startsWith('.tmp-')) continue;
+      if (!name.startsWith('.tmp-') && !name.startsWith('.evict-')) continue;
       const dir = path.join(cacheRoot, name);
       const stats = await lstat(dir).catch(() => null);
       if (stats && !stats.isSymbolicLink() && stats.isDirectory() && now - stats.mtimeMs > PUBLISH_TEMP_TTL_MS) {
@@ -801,7 +921,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     }
     await Promise.all(ranked.filter(({ name }) => !this.cacheIndex.has(name)).map(({ name }) => this.hydrateCacheEntry(name)));
     this.cacheRootMtimeMs = await stat(cacheRoot).then((s) => s.mtimeMs).catch(() => this.cacheRootMtimeMs);
-    const stagingRoot = resolveClipPath(this.config.clipsDir, `${EDITOR_SOURCE_BUCKET}/${STAGING_DIR}`);
+    const stagingRoot = await this.resolveStagingRoot();
     if (!stagingRoot) return;
     const stagingEntries = await readdir(stagingRoot).catch(() => []);
     for (const name of stagingEntries) {
@@ -970,16 +1090,13 @@ function cacheFilePath(fingerprint: string): string {
 }
 
 function isResponseDisconnected(res: Response): boolean {
-  const req = (res as { req?: { destroyed?: boolean; aborted?: boolean } }).req;
-  const socket = (res as { socket?: { destroyed?: boolean } }).socket;
+  const socket = (res as { socket?: { destroyed?: boolean } | null }).socket;
   return Boolean(
     res.destroyed
     || res.writableEnded
     || (res as { writableFinished?: boolean }).writableFinished
     || (res as { closed?: boolean }).closed
-    || req?.destroyed
-    || req?.aborted
-    || socket?.destroyed,
+    || socket?.destroyed === true,
   );
 }
 
@@ -1001,6 +1118,25 @@ function matchesDirectoryFingerprint(fingerprint: string, meta: CacheMeta): bool
   const keyStart = meta.keyStartSec ?? meta.startSec;
   const keyEnd = meta.keyEndSec ?? meta.endSec;
   return sourceFingerprint(meta.url, keyStart, keyEnd, meta.secondaryClipId, meta.workspaceScope) === fingerprint;
+}
+
+function isPreUpgradeSameOwnerMeta(existing: CacheMeta, expected: CacheMeta): boolean {
+  if (!expected.workspaceScope
+    || existing.workspaceScope !== expected.workspaceScope
+    || existing.url !== expected.url) {
+    return false;
+  }
+  if (existing.secondaryClipId !== undefined && existing.secondaryClipId !== expected.secondaryClipId) {
+    return false;
+  }
+  const missingKeyInputs = existing.keyStartSec === undefined
+    || existing.keyEndSec === undefined
+    || (expected.secondaryClipId !== undefined && existing.secondaryClipId === undefined);
+  if (!missingKeyInputs) return false;
+  const keyStart = expected.keyStartSec ?? expected.startSec;
+  const keyEnd = expected.keyEndSec ?? expected.endSec;
+  return Math.abs(existing.startSec - keyStart) <= BOUNDED_SPAN_ROUNDING_TOLERANCE_SEC
+    && existing.endSec <= keyEnd + BOUNDED_SPAN_ROUNDING_TOLERANCE_SEC;
 }
 
 function parseCacheMeta(raw: unknown): CacheMeta | null {

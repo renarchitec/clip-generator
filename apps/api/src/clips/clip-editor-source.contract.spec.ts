@@ -1574,5 +1574,254 @@ test('directory generation swap during validation, symlinks outside cache root, 
   await service.stream('clip-disc', disconnectFp, 'owner', undefined, disconnectingRes as never);
   assert.equal(closeCount, 1, 'opened FileHandle must be closed when client disconnects during validation');
   assert.equal(createStreamCount, 0, 'ReadStream must not be created after pre-handoff disconnect');
+
+  const socketDisconnectedRes = Object.assign(new EventEmitter(), {
+    destroyed: false,
+    writableEnded: false,
+    headersSent: false,
+    socket: { destroyed: false },
+    setHeader: () => undefined,
+    status: () => socketDisconnectedRes,
+    end: () => undefined,
+    destroy: () => { socketDisconnectedRes.destroyed = true; },
+  });
+  internal.openValidatedCacheStream = async (fp, ws, url, bounded) => {
+    const opened = await origOpenStream(fp, ws, url, bounded);
+    if (!opened) return null;
+    const origClose = opened.handle.close.bind(opened.handle);
+    const origCreate = opened.handle.createReadStream.bind(opened.handle);
+    opened.handle.close = async () => {
+      closeCount++;
+      return origClose();
+    };
+    opened.handle.createReadStream = (opts?: object) => {
+      createStreamCount++;
+      return origCreate(opts);
+    };
+    socketDisconnectedRes.socket.destroyed = true;
+    return opened;
+  };
+  await service.stream('clip-disc', disconnectFp, 'owner', undefined, socketDisconnectedRes as never);
+  assert.equal(closeCount, 2, 'opened FileHandle must close when res.socket is destroyed before handoff');
+  assert.equal(createStreamCount, 0, 'ReadStream must not be created when res.socket is destroyed');
   internal.openValidatedCacheStream = origOpenStream;
+
+  const { createServer, request } = await import('node:http');
+  const server = createServer((req, res) => {
+    req.resume();
+    req.once('end', () => {
+      setImmediate(() => {
+        assert.equal(req.destroyed, true, 'consumed IncomingMessage body marks req.destroyed on Node 22+');
+        Object.assign(res, {
+          status(code: number) {
+            res.statusCode = code;
+            return res;
+          },
+        });
+        void service.stream('clip-disc', disconnectFp, 'owner', req.headers.range, res as never);
+      });
+    });
+  });
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', () => done()));
+  t.after(() => server.close());
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const streamedHttp = await new Promise<{ statusCode: number; body: string }>((done, reject) => {
+    const clientReq = request({
+      host: '127.0.0.1',
+      port: address.port,
+      method: 'GET',
+      path: '/preview',
+      headers: { 'content-type': 'application/json', 'content-length': '0' },
+    }, (clientRes) => {
+      const chunks: Buffer[] = [];
+      clientRes.on('data', (chunk: Buffer) => chunks.push(chunk));
+      clientRes.on('end', () => done({
+        statusCode: clientRes.statusCode ?? 0,
+        body: Buffer.concat(chunks).toString('utf8'),
+      }));
+    });
+    clientReq.on('error', reject);
+    clientReq.end();
+  });
+  assert.equal(streamedHttp.statusCode, 200);
+  assert.equal(streamedHttp.body, 'disconnect-mp4-bytes');
+});
+
+test('pre-upgrade same-owner secondary and EOF-clamped primary entries regenerate atomically while foreign conflicts fail closed and staging root rejects symlinks', async (t) => {
+  const { rm, symlink } = await import('node:fs/promises');
+  const clipsDir = await mkdtemp(join(tmpdir(), 'pre-upgrade-regenerate-'));
+  t.after(() => rm(clipsDir, { recursive: true, force: true }));
+  const scope = workspaceScopeId('owner');
+  const otherScope = workspaceScopeId('other');
+
+  const secUrl = 'https://youtube.test/pre-upgrade-broll';
+  const secFp = sourceFingerprint(secUrl, 1, 11, 'broll', scope);
+  await writeScopedCacheEntry(clipsDir, {
+    url: secUrl,
+    startSec: 1,
+    endSec: 11,
+    secondaryClipId: 'broll',
+    workspaceScope: scope,
+    bytes: 'stale-preupgrade-secondary-mp4',
+    fingerprintOverride: secFp,
+    rawMeta: JSON.stringify({
+      workspaceScope: scope,
+      url: secUrl,
+      startSec: 1,
+      endSec: 11,
+      durationSec: 10,
+      reachedEof: false,
+    }),
+  });
+
+  const primUrl = 'https://youtube.test/pre-upgrade-eof-primary';
+  const [primDlStart, primDlEnd] = paddedDownloadRange(10, 30);
+  const primFp = sourceFingerprint(primUrl, primDlStart, primDlEnd, undefined, scope);
+  await writeScopedCacheEntry(clipsDir, {
+    url: primUrl,
+    startSec: primDlStart,
+    endSec: 18,
+    workspaceScope: scope,
+    bytes: 'stale-preupgrade-primary-mp4',
+    fingerprintOverride: primFp,
+    rawMeta: JSON.stringify({
+      workspaceScope: scope,
+      url: primUrl,
+      startSec: primDlStart,
+      endSec: 18,
+      durationSec: 18,
+      reachedEof: true,
+    }),
+  });
+
+  const foreignUrl = 'https://youtube.test/pre-upgrade-foreign-conflict';
+  const foreignFp = sourceFingerprint(foreignUrl, 1, 11, 'broll', scope);
+  await writeScopedCacheEntry(clipsDir, {
+    url: foreignUrl,
+    startSec: 1,
+    endSec: 11,
+    workspaceScope: otherScope,
+    bytes: 'foreign-preupgrade-bytes',
+    fingerprintOverride: foreignFp,
+    rawMeta: JSON.stringify({
+      workspaceScope: otherScope,
+      url: foreignUrl,
+      startSec: 1,
+      endSec: 11,
+      durationSec: 10,
+      reachedEof: false,
+    }),
+  });
+
+  const downloads = new Map<string, number>();
+  const queue = {
+    add: async (_name: string, data: { url: string; outPath: string }) => {
+      downloads.set(data.url, (downloads.get(data.url) ?? 0) + 1);
+      return {
+        waitUntilFinished: async () => {
+          const staged = join(clipsDir, data.outPath);
+          await mkdir(join(staged, '..'), { recursive: true });
+          if (data.url === secUrl) {
+            await writeFile(staged, 'fresh-secondary-mp4');
+            return { file: data.outPath, durationSec: 10, width: 1280, height: 720 };
+          }
+          if (data.url === primUrl) {
+            await writeFile(staged, 'fresh-primary-mp4');
+            return { file: data.outPath, durationSec: 22, width: 1280, height: 720 };
+          }
+          await writeFile(staged, 'attacker-replacement-mp4');
+          return { file: data.outPath, durationSec: 10, width: 1280, height: 720 };
+        },
+        getState: async () => 'completed',
+        remove: async () => undefined,
+      };
+    },
+  };
+  const service = new ClipEditorSourceService(...[
+    { clipsDir }, queue, { close: async () => undefined },
+  ] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
+
+  const collectStreamBody = async (clipId: string, fp: string): Promise<string> => {
+    const chunks: Buffer[] = [];
+    await new Promise<void>((done, reject) => {
+      const sink = Object.assign(new Writable({
+        write(chunk, _enc, cb) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          cb();
+        },
+      }), {
+        headersSent: false,
+        setHeader: () => undefined,
+        status: () => sink,
+      });
+      sink.once('finish', () => done());
+      sink.once('error', reject);
+      service.stream(clipId, fp, 'owner', undefined, sink as never).catch(reject);
+    });
+    return Buffer.concat(chunks).toString('utf8');
+  };
+
+  let secState = await service.resolveForGet('clip-pre-sec', 'owner', secUrl, 1, 11, 'broll');
+  assert.equal(secState.sourcePrep?.status, 'preparing');
+  for (let i = 0; i < 100 && secState.sourcePrep?.status === 'preparing'; i++) {
+    await new Promise((done) => setTimeout(done, 10));
+    secState = await service.resolveForGet('clip-pre-sec', 'owner', secUrl, 1, 11, 'broll');
+  }
+  assert.equal(secState.sourcePrep?.status, 'ready');
+  assert.equal(downloads.get(secUrl), 1);
+  assert.equal(await collectStreamBody('clip-pre-sec', secFp), 'fresh-secondary-mp4');
+  const upgradedSecMeta = JSON.parse(
+    await readFile(join(clipsDir, '.editor-source', 'cache', secFp, 'meta.json'), 'utf8'),
+  ) as { secondaryClipId?: string; keyStartSec?: number; keyEndSec?: number };
+  assert.equal(upgradedSecMeta.secondaryClipId, 'broll');
+  assert.equal(upgradedSecMeta.keyStartSec, 1);
+  assert.equal(upgradedSecMeta.keyEndSec, 11);
+
+  let primState = await service.resolveForGet('clip-pre-prim', 'owner', primUrl, 10, 30);
+  assert.equal(primState.sourcePrep?.status, 'preparing');
+  for (let i = 0; i < 100 && primState.sourcePrep?.status === 'preparing'; i++) {
+    await new Promise((done) => setTimeout(done, 10));
+    primState = await service.resolveForGet('clip-pre-prim', 'owner', primUrl, 10, 30);
+  }
+  assert.equal(primState.sourcePrep?.status, 'ready');
+  assert.equal(downloads.get(primUrl), 1);
+  assert.equal(await collectStreamBody('clip-pre-prim', primFp), 'fresh-primary-mp4');
+
+  let foreignState = await service.resolveForGet('clip-pre-foreign', 'owner', foreignUrl, 1, 11, 'broll');
+  for (let i = 0; i < 100 && foreignState.sourcePrep?.status === 'preparing'; i++) {
+    await new Promise((done) => setTimeout(done, 10));
+    foreignState = await service.resolveForGet('clip-pre-foreign', 'owner', foreignUrl, 1, 11, 'broll');
+  }
+  assert.equal(foreignState.sourcePrep?.status, 'failed');
+  assert.equal(
+    await readFile(join(clipsDir, '.editor-source', 'cache', foreignFp, 'source.mp4'), 'utf8'),
+    'foreign-preupgrade-bytes',
+  );
+
+  const cacheRoot = join(clipsDir, '.editor-source', 'cache');
+  const staleEvict = join(cacheRoot, '.evict-expired');
+  const freshEvict = join(cacheRoot, '.evict-fresh');
+  await mkdir(staleEvict, { recursive: true });
+  await mkdir(freshEvict, { recursive: true });
+  const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+  await utimes(staleEvict, twoHoursAgo, twoHoursAgo);
+
+  const outsideDir = join(clipsDir, 'media', 'keep-user-folder', 'old-sub');
+  await mkdir(outsideDir, { recursive: true });
+  const outsideFile = join(outsideDir, 'keep.mp4');
+  await writeFile(outsideFile, 'keep-outside-bytes');
+  const fourHoursAgo = new Date(Date.now() - 4 * 60 * 60 * 1000);
+  await utimes(outsideDir, fourHoursAgo, fourHoursAgo);
+  await rm(join(clipsDir, '.editor-source', 'staging'), { recursive: true, force: true });
+  await symlink(join(clipsDir, 'media', 'keep-user-folder'), join(clipsDir, '.editor-source', 'staging'));
+
+  const internal = service as unknown as { pruneExpiredCache: () => Promise<void> };
+  await internal.pruneExpiredCache();
+
+  const remainingCacheEntries = await readdir(cacheRoot);
+  assert.equal(remainingCacheEntries.includes('.evict-expired'), false);
+  assert.equal(remainingCacheEntries.includes('.evict-fresh'), true);
+  assert.equal(remainingCacheEntries.some((entry) => entry.startsWith('.tmp-')), false);
+  assert.equal(await readFile(outsideFile, 'utf8'), 'keep-outside-bytes');
 });
