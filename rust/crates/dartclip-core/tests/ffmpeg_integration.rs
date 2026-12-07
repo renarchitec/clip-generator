@@ -1282,14 +1282,24 @@ async fn rendered_url_job_seeds_owner_scoped_primary_and_broll_previews() {
         (primary, 1., 2., None),
         (secondary, 0.5, 2.5, Some("broll")),
     ] {
-        let cache = root
-            .join(CACHE_DIRECTORY)
-            .join(fingerprint(url, start, end, id, Some(scope)));
+        let expected_fp = fingerprint(url, start, end, id, Some(scope));
+        let cache = root.join(CACHE_DIRECTORY).join(&expected_fp);
         let meta: serde_json::Value =
             serde_json::from_slice(&std::fs::read(cache.join("meta.json")).unwrap()).unwrap();
         assert_eq!(meta["workspaceScope"], scope);
         assert_eq!(meta["url"], url);
         assert_eq!(meta["startSec"].as_f64(), Some(start));
+        assert_eq!(meta["keyStartSec"].as_f64(), Some(start));
+        assert_eq!(meta["keyEndSec"].as_f64(), Some(end));
+        assert_eq!(meta["secondaryClipId"].as_str(), id);
+        let derived_fp = fingerprint(
+            meta["url"].as_str().unwrap(),
+            meta["keyStartSec"].as_f64().unwrap(),
+            meta["keyEndSec"].as_f64().unwrap(),
+            meta["secondaryClipId"].as_str(),
+            meta["workspaceScope"].as_str(),
+        );
+        assert_eq!(derived_fp, expected_fp);
         assert!((meta["endSec"].as_f64().unwrap() - end).abs() < 0.05);
         assert_eq!(
             std::fs::metadata(cache.join("source.mp4"))

@@ -2823,12 +2823,17 @@ impl Pipeline {
                 cancel,
             )
             .await?;
+        let key_start_sec = editor_source_cache::round_sec(start);
+        let key_end_sec = editor_source_cache::round_sec(covered_end);
         let meta = CacheMeta {
             url: seed.url,
-            start_sec: editor_source_cache::round_sec(start),
+            start_sec: key_start_sec,
             end_sec: editor_source_cache::round_sec(covered_end.min(start + info.duration)),
+            key_start_sec,
+            key_end_sec,
             duration_sec: info.duration,
             reached_eof: seed.reached_eof && covered_end >= end,
+            secondary_clip_id: seed.secondary_id.filter(|id| !id.is_empty()),
             workspace_scope: seed.workspace_scope,
         };
         if meta.end_sec <= meta.start_sec {

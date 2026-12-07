@@ -16,8 +16,12 @@ pub(crate) struct CacheMeta<'a> {
     pub(crate) url: &'a str,
     pub(crate) start_sec: f64,
     pub(crate) end_sec: f64,
+    pub(crate) key_start_sec: f64,
+    pub(crate) key_end_sec: f64,
     pub(crate) duration_sec: f64,
     pub(crate) reached_eof: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) secondary_clip_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) workspace_scope: Option<&'a str>,
 }

@@ -57,9 +57,12 @@ async function writeScopedCacheEntry(
   if (!omitMeta) {
     const content = rawMeta ?? JSON.stringify({
       ...(workspaceScope !== undefined ? { workspaceScope } : {}),
+      ...(secondaryClipId ? { secondaryClipId } : {}),
       url,
       startSec,
       endSec,
+      keyStartSec: startSec,
+      keyEndSec: endSec,
       durationSec,
       reachedEof,
     });
@@ -1127,13 +1130,11 @@ test('cache scan and prune preserve .locks, .seed-*, and fresh .tmp-* while swee
   const retainedHex: string[] = [];
   const scope = workspaceScopeId('owner');
   for (let i = 1; i <= 64; i++) {
-    const fp = i.toString(16).padStart(32, '0');
-    await writeScopedCacheEntry(clipsDir, {
+    const fp = await writeScopedCacheEntry(clipsDir, {
       url: `https://youtube.test/video-${i}`,
       startSec: 0,
       endSec: 10,
       workspaceScope: scope,
-      fingerprintOverride: fp,
     });
     const mtime = new Date(baseTime + i * 100);
     await utimes(join(cacheRoot, fp, 'source.mp4'), mtime, mtime);
@@ -1297,10 +1298,10 @@ test('warm-index lookups and previously-ready streams revalidate on-disk meta.js
 
   await unlink(join(clipsDir, '.editor-source', 'cache', exactFp, 'meta.json'));
   await writeFile(join(clipsDir, '.editor-source', 'cache', coverFp, 'meta.json'), JSON.stringify({
-    workspaceScope: otherScope, url: coverUrl, startSec: 0, endSec: 30, durationSec: 30, reachedEof: false,
+    workspaceScope: otherScope, url: coverUrl, startSec: 0, endSec: 30, keyStartSec: 0, keyEndSec: 30, durationSec: 30, reachedEof: false,
   }));
   await writeFile(join(clipsDir, '.editor-source', 'cache', cappedFp, 'meta.json'), JSON.stringify({
-    workspaceScope: scope, url: 'https://youtube.test/replaced-url', startSec: 0, endSec: 1800, durationSec: 1800, reachedEof: false,
+    workspaceScope: scope, url: 'https://youtube.test/replaced-url', startSec: 0, endSec: 1800, keyStartSec: 0, keyEndSec: 1800, durationSec: 1800, reachedEof: false,
   }));
 
   const missExact = await service.resolveForGet('c-exact-2', 'owner', exactUrl, 1, 9);
@@ -1311,13 +1312,27 @@ test('warm-index lookups and previously-ready streams revalidate on-disk meta.js
   assert.equal(missCover.sourceUrl, null);
   assert.equal(missCover.sourcePrep?.status, 'preparing');
 
+  const states = (service as unknown as { states: Map<string, { status: string }> }).states;
+  assert.equal(states.has(prepStateKey('c-cover', coverFp)), false);
+  assert.equal(states.has(prepStateKey('c-exact', exactFp)), false);
+
+  const otherMissCovering = await service.resolveForGet('other-cover', 'other', coverUrl, 5, 15);
+  assert.equal(otherMissCovering.sourceUrl, null);
+  assert.equal(otherMissCovering.sourcePrep?.status, 'preparing');
+  const otherMissExact = await service.resolveForGet('other-exact', 'other', coverUrl, 0, 30);
+  assert.equal(otherMissExact.sourceUrl, null);
+  assert.equal(otherMissExact.sourcePrep?.status, 'preparing');
+  const cacheIndex = (service as unknown as { cacheIndex: Map<string, unknown> }).cacheIndex;
+  assert.equal(cacheIndex.has(coverFp), false);
+
   const missCapped = await service.resolveForGet('c-capped-2', 'owner', cappedUrl, 0, 2400);
   assert.equal(missCapped.sourceUrl, null);
   assert.equal(missCapped.sourcePrep?.status, 'preparing');
+  assert.equal(states.has(prepStateKey('c-capped', cappedFp)), false);
 
   await unlink(join(clipsDir, '.editor-source', 'cache', streamDeleteFp, 'meta.json'));
   await writeFile(join(clipsDir, '.editor-source', 'cache', streamTamperFp, 'meta.json'), JSON.stringify({
-    workspaceScope: otherScope, url: streamTamperUrl, startSec: 2, endSec: 8, durationSec: 6, reachedEof: false,
+    workspaceScope: otherScope, url: streamTamperUrl, startSec: 2, endSec: 8, keyStartSec: 2, keyEndSec: 8, durationSec: 6, reachedEof: false,
   }));
 
   await assert.rejects(
@@ -1329,7 +1344,6 @@ test('warm-index lookups and previously-ready streams revalidate on-disk meta.js
     NotFoundException,
   );
 
-  const states = (service as unknown as { states: Map<string, { status: string }> }).states;
   assert.equal(states.has(prepStateKey('c-sdel', streamDeleteFp)), false);
   assert.equal(states.has(prepStateKey('c-stamp', streamTamperFp)), false);
 
@@ -1418,4 +1432,147 @@ test('bounded prepares settle terminally as failed on oversized worker output or
   );
   const cacheEntries = await readdir(join(clipsDir, '.editor-source', 'cache'));
   assert.equal(cacheEntries.some((entry) => entry.startsWith('.tmp-')), false);
+});
+
+test('directory generation swap during validation, symlinks outside cache root, and pre-handoff client disconnect close handles and preserve media outside cache', async (t) => {
+  const { rename, rm, symlink } = await import('node:fs/promises');
+  const { EventEmitter } = await import('node:events');
+  const clipsDir = await mkdtemp(join(tmpdir(), 'generation-symlink-disconnect-'));
+  t.after(() => rm(clipsDir, { recursive: true, force: true }));
+  const scope = workspaceScopeId('owner');
+
+  const queue = {
+    add: async () => ({
+      waitUntilFinished: () => new Promise(() => undefined),
+      getState: async () => 'active',
+      remove: async () => undefined,
+    }),
+  };
+  const service = new ClipEditorSourceService(...[
+    { clipsDir }, queue, { close: async () => undefined },
+  ] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
+
+  const preciousDir = join(clipsDir, 'media', 'owner');
+  await mkdir(preciousDir, { recursive: true });
+  const preciousFile = join(preciousDir, 'precious.mp4');
+  await writeFile(preciousFile, 'precious-user-upload');
+  const expiredDate = new Date(Date.now() - 48 * 60 * 60 * 1000);
+  await utimes(preciousFile, expiredDate, expiredDate);
+
+  const symlinkUrl = 'https://youtube.test/symlink-escape';
+  const symlinkFp = sourceFingerprint(symlinkUrl, 1, 9, undefined, scope);
+  const symlinkCacheDir = join(clipsDir, '.editor-source', 'cache', symlinkFp);
+  await mkdir(symlinkCacheDir, { recursive: true });
+  await symlink(preciousFile, join(symlinkCacheDir, 'source.mp4'));
+  await writeFile(join(symlinkCacheDir, 'meta.json'), JSON.stringify({
+    workspaceScope: scope,
+    url: symlinkUrl,
+    startSec: 1,
+    endSec: 9,
+    keyStartSec: 1,
+    keyEndSec: 9,
+    durationSec: 8,
+    reachedEof: false,
+  }));
+
+  const symlinkResolve = await service.resolveForGet('clip-sym', 'owner', symlinkUrl, 1, 9);
+  assert.equal(symlinkResolve.sourceUrl, null);
+  assert.equal(symlinkResolve.sourcePrep?.status, 'preparing');
+  assert.equal(await readFile(preciousFile, 'utf8'), 'precious-user-upload');
+
+  const dirSymlinkUrl = 'https://youtube.test/dir-symlink-escape';
+  const dirSymlinkFp = sourceFingerprint(dirSymlinkUrl, 1, 9, undefined, scope);
+  await symlink(preciousDir, join(clipsDir, '.editor-source', 'cache', dirSymlinkFp));
+  const dirSymlinkResolve = await service.resolveForGet('clip-dir-sym', 'owner', dirSymlinkUrl, 1, 9);
+  assert.equal(dirSymlinkResolve.sourceUrl, null);
+  assert.equal(dirSymlinkResolve.sourcePrep?.status, 'preparing');
+  assert.equal(await readFile(preciousFile, 'utf8'), 'precious-user-upload');
+
+  const swapUrl = 'https://youtube.test/generation-swap';
+  const swapFp = await writeScopedCacheEntry(clipsDir, {
+    url: swapUrl, startSec: 2, endSec: 10, workspaceScope: scope, bytes: 'gen-1-bytes',
+  });
+  const swapReady = await service.resolveForGet('clip-swap', 'owner', swapUrl, 2, 10);
+  assert.equal(swapReady.sourcePrep?.status, 'ready');
+
+  const internal = service as unknown as {
+    resolveCacheEntryDir: (fp: string) => Promise<{ cacheRoot: string; entryDir: string; dirStat: unknown } | null>;
+    openValidatedCacheStream: (
+      fp: string, ws: string, url: string, bounded: boolean,
+    ) => Promise<{ handle: { close: () => Promise<void>; createReadStream: (opts?: object) => unknown }; size: number } | null>;
+  };
+  const origResolveDir = internal.resolveCacheEntryDir.bind(service);
+  let resolveCalls = 0;
+  internal.resolveCacheEntryDir = async (fp: string) => {
+    resolveCalls++;
+    if (fp === swapFp && resolveCalls === 2) {
+      const cacheRoot = join(clipsDir, '.editor-source', 'cache');
+      const target = join(cacheRoot, swapFp);
+      const oldGen = join(cacheRoot, '.tmp-old-gen');
+      const nextGen = join(cacheRoot, '.tmp-next-gen');
+      await mkdir(nextGen, { recursive: true });
+      await writeFile(join(nextGen, 'source.mp4'), 'gen-2-bytes');
+      await writeFile(join(nextGen, 'meta.json'), JSON.stringify({
+        workspaceScope: scope,
+        url: swapUrl,
+        startSec: 2,
+        endSec: 10,
+        keyStartSec: 2,
+        keyEndSec: 10,
+        durationSec: 8,
+        reachedEof: false,
+      }));
+      await rename(target, oldGen);
+      await rename(nextGen, target);
+      await rm(oldGen, { recursive: true, force: true });
+    }
+    return origResolveDir(fp);
+  };
+  await assert.rejects(
+    service.stream('clip-swap', swapFp, 'owner', undefined, new Writable({ write(_c, _e, cb) { cb(); } }) as never),
+    NotFoundException,
+  );
+  internal.resolveCacheEntryDir = origResolveDir;
+
+  const disconnectUrl = 'https://youtube.test/disconnect-before-handoff';
+  const disconnectFp = await writeScopedCacheEntry(clipsDir, {
+    url: disconnectUrl, startSec: 1, endSec: 7, workspaceScope: scope, bytes: 'disconnect-mp4-bytes',
+  });
+  const disconnectReady = await service.resolveForGet('clip-disc', 'owner', disconnectUrl, 1, 7);
+  assert.equal(disconnectReady.sourcePrep?.status, 'ready');
+
+  const origOpenStream = internal.openValidatedCacheStream.bind(service);
+  let closeCount = 0;
+  let createStreamCount = 0;
+  const disconnectingRes = Object.assign(new EventEmitter(), {
+    destroyed: false,
+    writableEnded: false,
+    headersSent: false,
+    setHeader: () => undefined,
+    status: () => disconnectingRes,
+    end: () => undefined,
+    destroy: () => { disconnectingRes.destroyed = true; },
+  });
+  internal.openValidatedCacheStream = async (fp, ws, url, bounded) => {
+    const opened = await origOpenStream(fp, ws, url, bounded);
+    if (!opened) return null;
+    const origClose = opened.handle.close.bind(opened.handle);
+    const origCreate = opened.handle.createReadStream.bind(opened.handle);
+    opened.handle.close = async () => {
+      closeCount++;
+      return origClose();
+    };
+    opened.handle.createReadStream = (opts?: object) => {
+      createStreamCount++;
+      return origCreate(opts);
+    };
+    disconnectingRes.destroyed = true;
+    disconnectingRes.emit('close');
+    return opened;
+  };
+
+  await service.stream('clip-disc', disconnectFp, 'owner', undefined, disconnectingRes as never);
+  assert.equal(closeCount, 1, 'opened FileHandle must be closed when client disconnects during validation');
+  assert.equal(createStreamCount, 0, 'ReadStream must not be created after pre-handoff disconnect');
+  internal.openValidatedCacheStream = origOpenStream;
 });
