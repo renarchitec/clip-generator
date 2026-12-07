@@ -1292,6 +1292,9 @@ static FENCE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)```(?:json|JSON)?\s*(.*?)```").unwrap());
 static HOOK_JSON_START: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"\A\[|\{|\[\s*(?:\\?"|\{|\[|\])"#).unwrap());
+static HOOK_JSON_FRAGMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\A(?:"[^"\r\n]+"|hook(?:_?text)?|text|title)\s*:"#).unwrap()
+});
 static INLINE_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"#[\p{L}\p{N}_]+").unwrap());
 fn candidates(raw: &str, open: char, close: char) -> Vec<&str> {
     let mut c: Vec<_> = FENCE
@@ -1452,6 +1455,9 @@ fn hook_sentence(raw: &str) -> Option<String> {
         }
         Some(value) => value,
         None => {
+            if HOOK_JSON_FRAGMENT.is_match(raw) {
+                return None;
+            }
             let Some(marker) = HOOK_JSON_START.find(raw) else {
                 return clean_hook_text(raw, true).filter(|text| !text.starts_with('['));
             };
@@ -1481,10 +1487,7 @@ fn hook_sentence(raw: &str) -> Option<String> {
                     .find(|(name, _)| name.eq_ignore_ascii_case(key))
                     .map(|(_, value)| value)
             })
-            .or_else(|| {
-                let mut strings = fields.values().filter(|value| value.is_string());
-                strings.next().filter(|_| strings.next().is_none())
-            })?
+            .or_else(|| fields.values().next().filter(|_| fields.len() == 1))?
             .as_str()?,
         value => value.as_str()?,
     };
@@ -1496,12 +1499,18 @@ fn hook_sentence(raw: &str) -> Option<String> {
 fn hook_text(v: &Value) -> Option<String> {
     clean_hook_text(v.as_str()?, true)
 }
-fn clean_hook_text(text: &str, trim_quotes: bool) -> Option<String> {
+fn clean_hook_text(text: &str, trim_any_quotes: bool) -> Option<String> {
     let t = normalize(text);
-    let t = if trim_quotes {
+    let t = if trim_any_quotes {
         t.trim_matches([' ', '"', '\'', '“', '”', '‘', '’', '«', '»', '`'])
     } else {
-        t.as_str()
+        [('"', '"'), ('\'', '\''), ('“', '”'), ('‘', '’'), ('«', '»')]
+            .into_iter()
+            .find_map(|(open, close)| {
+                let inner = t.strip_prefix(open)?.strip_suffix(close)?;
+                (!inner.contains(close)).then_some(inner.trim())
+            })
+            .unwrap_or(&t)
     };
     let t = if t.chars().count() > 60 {
         let head = cut(t, 61);
@@ -2939,7 +2948,6 @@ mod tests {
             r#"{"text":"Keep this hook"}"#,
             r#"{"title":"Keep this hook"}"#,
             r#"{"caption":"Keep this hook"}"#,
-            r#"{"caption":"Keep this hook","score":1}"#,
             r#"{"hook":"Keep this hook","hookText":"Other","title":"Other"}"#,
             r#"["Keep this hook"]"#,
             r#"[{"hook":"Keep this hook"}]"#,
@@ -2959,10 +2967,22 @@ mod tests {
             hook_sentence(r#"{"hook":"Cuma enam steward pisahin dua kubu fans"}"#).as_deref(),
             Some("Cuma enam steward pisahin dua kubu fans")
         );
-        assert_eq!(
-            hook_sentence(r#"{"hook":"Dia bilang \"gila\""}"#).as_deref(),
-            Some(r#"Dia bilang "gila""#)
-        );
+    }
+
+    #[test]
+    fn hook_sentence_strips_only_matching_outer_quotes_from_json_strings() {
+        for (raw, expected) in [
+            (r#"{"hook":"\"Cuma enam steward\""}"#, "Cuma enam steward"),
+            (r#"{"hook":"'Cuma enam steward'"}"#, "Cuma enam steward"),
+            (r#"{"hook":"“Cuma enam steward”"}"#, "Cuma enam steward"),
+            (r#"{"hook":"‘Cuma enam steward’"}"#, "Cuma enam steward"),
+            (r#"{"hook":"«Cuma enam steward»"}"#, "Cuma enam steward"),
+            (r#"{"hook":"Dia bilang \"gila\""}"#, r#"Dia bilang "gila""#),
+            (r#"{"hook":"\"Satu\" dan \"Dua\""}"#, r#""Satu" dan "Dua""#),
+            (r#"{"hook":"‘Cuma enam steward”"}"#, "‘Cuma enam steward”"),
+        ] {
+            assert_eq!(hook_sentence(raw).as_deref(), Some(expected), "{raw:?}");
+        }
     }
 
     #[test]
@@ -2978,8 +2998,13 @@ mod tests {
             r#"{"hook":null}"#,
             r#"{"hook":null,"caption":"Unrelated"}"#,
             r#"{"caption":"Unrelated","reason":"Also unrelated"}"#,
+            r#"{"error":"Rate limit","code":429}"#,
+            r#"{"status":"empty","count":0}"#,
             r#"{"hook":"{\"hook\":\"Cuma enam"}"#,
             r#"[{"hook":"One"},{"hook":"Two"}]"#,
+            r#""hook": "Cuma enam steward""#,
+            r#"hook: "Cuma enam steward""#,
+            r#""title": "Keep this hook""#,
             r#"{"hook":"Cuma enam"#,
             "{broken",
             r#"["unclosed"#,
