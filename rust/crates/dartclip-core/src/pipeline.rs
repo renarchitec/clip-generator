@@ -106,6 +106,24 @@ pub struct MergedClip {
     pub width: u32,
     pub height: u32,
     pub aspect_ratio: AspectRatio,
+    pub first_trimmed: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeClipInput {
+    pub path: PathBuf,
+    #[serde(default, alias = "trim_start_sec")]
+    pub trim_start_sec: f64,
+}
+
+#[derive(Clone, serde::Deserialize)]
+pub struct MergeIntroHook {
+    pub text: String,
+    #[serde(default)]
+    pub template: HookTemplate,
+    #[serde(default)]
+    pub motion: HookMotion,
 }
 impl Pipeline {
     pub fn new(config: PipelineConfig) -> Self {
@@ -1339,46 +1357,75 @@ impl Pipeline {
 
     pub async fn merge_clips(
         &self,
-        inputs: &[PathBuf],
+        inputs: &[MergeClipInput],
         output: &Path,
+        new_hook: Option<&MergeIntroHook>,
+        copy_poster_from: Option<&Path>,
         cancel: &CancellationToken,
     ) -> Result<MergedClip> {
         check_cancel(cancel)?;
-        if inputs.len() < 2 || inputs.iter().any(|input| !input.is_file()) {
+        if inputs.len() < 2 || inputs.iter().any(|input| !input.path.is_file()) {
             bail!("merge requires at least two existing clips");
         }
+        if inputs
+            .iter()
+            .any(|input| !input.trim_start_sec.is_finite() || input.trim_start_sec < 0.)
+        {
+            bail!("merge trim starts must be finite and non-negative");
+        }
+        if new_hook.is_some_and(|hook| {
+            hook.text.trim().is_empty()
+                || hook.text.encode_utf16().count() > CLIP_MERGE_HOOK_TEXT_MAX
+                || hook.text.contains('\0')
+        }) {
+            bail!("invalid merge hook text");
+        }
         let tools = &self.config.tools;
+        let untrimmed = inputs.iter().all(|input| input.trim_start_sec == 0.);
         let mut media = Vec::with_capacity(inputs.len());
+        let mut trims = Vec::with_capacity(inputs.len());
         let mut copyable = Vec::with_capacity(inputs.len());
         for input in inputs {
-            let info = tools::probe_media_cancel(&tools.ffprobe, input, cancel).await?;
+            let mut info = tools::probe_media_cancel(&tools.ffprobe, &input.path, cancel).await?;
             if info.width == 0 || info.height == 0 || !info.duration.is_finite() {
                 bail!("invalid merge input dimensions or duration");
             }
+            let trim = if info.duration > input.trim_start_sec + 0.1 {
+                input.trim_start_sec
+            } else {
+                0.
+            };
+            if trim > 0. {
+                info.duration = (info.duration - trim).max(0.05);
+            }
+            trims.push(trim);
             media.push(info);
-            copyable.push(
-                match tools::probe_copyable_video(&tools.ffprobe, input, cancel).await {
-                    Ok(video) => video,
-                    Err(err) if cancel.is_cancelled() => return Err(err),
-                    Err(_) => None,
-                },
-            );
+            if untrimmed {
+                copyable.push(
+                    match tools::probe_copyable_video(&tools.ffprobe, &input.path, cancel).await {
+                        Ok(video) => video,
+                        Err(err) if cancel.is_cancelled() => return Err(err),
+                        Err(_) => None,
+                    },
+                );
+            }
         }
         let first = media[0];
         let (w, h) = ((first.width & !1).max(2), (first.height & !1).max(2));
         let fps = first.fps.clamp(1., 60.);
         let output = canonical_destination(output)?;
-        let tmp = tempfile::Builder::new()
+        let dir = tempfile::Builder::new()
             .prefix(".merge-")
-            .suffix(".mp4")
-            .tempfile_in(output.parent().unwrap())?;
+            .tempdir_in(output.parent().unwrap())?;
+        let tmp = dir.path().join("clip.mp4");
         let n = inputs.len();
         let mut copied = false;
-        if (w, h, fps) == (first.width, first.height, first.fps)
+        if untrimmed
+            && (w, h, fps) == (first.width, first.height, first.fps)
             && copyable[0].is_some()
             && copyable[1..].iter().all(|video| *video == copyable[0])
         {
-            let paths: Vec<_> = inputs.iter().map(PathBuf::as_path).collect();
+            let paths: Vec<_> = inputs.iter().map(|input| input.path.as_path()).collect();
             let duration = media.iter().map(|info| info.duration).sum();
             match tools::concat_video_copy(
                 &tools.ffmpeg,
@@ -1387,9 +1434,9 @@ impl Pipeline {
                 |cmd| {
                     let mut graph = String::new();
                     let mut labels = String::new();
-                    for (i, (path, info)) in inputs.iter().zip(&media).enumerate() {
+                    for (i, (input, info)) in inputs.iter().zip(&media).enumerate() {
                         if info.has_audio {
-                            cmd.arg("-i").arg(path);
+                            cmd.arg("-i").arg(&input.path);
                         } else {
                             tools::silence(cmd, info.duration);
                         }
@@ -1406,7 +1453,7 @@ impl Pipeline {
                 },
                 "128k",
                 (w, h, duration),
-                tmp.path(),
+                &tmp,
                 self.config.filter_threads,
                 cancel,
             )
@@ -1419,8 +1466,11 @@ impl Pipeline {
         }
         if !copied {
             let mut cmd = tools::ffmpeg_threaded(&tools.ffmpeg, self.config.filter_threads);
-            for input in inputs {
-                cmd.arg("-i").arg(input);
+            for (input, trim) in inputs.iter().zip(&trims) {
+                if *trim > 0. {
+                    cmd.args(["-ss", &format!("{trim:.3}")]);
+                }
+                cmd.arg("-i").arg(&input.path);
             }
             let ratio = f64::from(w) / f64::from(h);
             let mut next = n;
@@ -1466,13 +1516,30 @@ impl Pipeline {
                 "-f",
                 "mp4",
             ])
-            .arg(tmp.path());
+            .arg(&tmp);
             tools::run(&mut cmd, self.config.render_timeout, cancel).await?;
         }
-        if fs::metadata(tmp.path())?.len() == 0 {
+        if fs::metadata(&tmp)?.len() == 0 {
             bail!("merge output is empty");
         }
-        let result = tools::probe_media_cancel(&tools.ffprobe, tmp.path(), cancel).await?;
+        let mut result = tools::probe_media_cancel(&tools.ffprobe, &tmp, cancel).await?;
+        let temp_poster = hook_thumbnail::poster_path(&tmp);
+        let first_trimmed = trims[0] > 0.;
+        if let Some(hook) = new_hook {
+            self.add_intro_hook(
+                (&tmp, 0., result.duration),
+                &tmp,
+                None,
+                hook.clone(),
+                cancel,
+            )
+            .await?;
+            result = tools::probe_media_cancel(&tools.ffprobe, &tmp, cancel).await?;
+        } else if let Some(poster) = copy_poster_from.filter(|_| !first_trimmed) {
+            if !matches!(fs::copy(poster, &temp_poster), Ok(size) if size > 0) {
+                remove_hook_poster(&temp_poster)?;
+            }
+        }
         if !result.duration.is_finite()
             || !result.has_audio
             || (result.width, result.height) != (w, h)
@@ -1485,12 +1552,22 @@ impl Pipeline {
             std::cmp::Ordering::Greater => AspectRatio::Landscape,
         };
         check_cancel(cancel)?;
-        tmp.persist(output)?;
+        let poster = hook_thumbnail::poster_path(&output);
+        if temp_poster.is_file() {
+            fs::rename(temp_poster, &poster)?;
+        } else {
+            remove_hook_poster(&poster)?;
+        }
+        if let Err(error) = fs::rename(tmp, output) {
+            let _ = remove_hook_poster(&poster);
+            return Err(error.into());
+        }
         Ok(MergedClip {
             duration_sec: result.duration,
             width: w,
             height: h,
             aspect_ratio,
+            first_trimmed,
         })
     }
 
@@ -3757,22 +3834,50 @@ impl Pipeline {
         let Some(text) = hook_banner_text(moment) else {
             return Ok(());
         };
+        self.add_intro_hook(
+            (source, moment.start, moment.end - moment.start),
+            clip,
+            Some(pre_reframed_cover),
+            MergeIntroHook {
+                text: text.to_owned(),
+                template,
+                motion,
+            },
+            cancel,
+        )
+        .await
+    }
+
+    async fn add_intro_hook(
+        &self,
+        (source, start, duration): (&Path, f64, f64),
+        clip: &Path,
+        pre_reframed_cover: Option<&Path>,
+        MergeIntroHook {
+            text,
+            template,
+            motion,
+        }: MergeIntroHook,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let sidecar = hook_thumbnail::poster_path(clip);
         let parent = clip.parent().unwrap();
         let dir = tempfile::Builder::new()
             .prefix(".hook-")
             .tempdir_in(parent)?;
         let meta = tools::probe_media_cancel(&self.config.tools.ffprobe, clip, cancel).await?;
-        let (cover, needs_focus) = if image::image_dimensions(pre_reframed_cover)
-            .is_ok_and(|dims| dims == (meta.width, meta.height))
-        {
+        let (cover, needs_focus) = if let Some(pre_reframed_cover) =
+            pre_reframed_cover.filter(|cover| {
+                image::image_dimensions(cover).is_ok_and(|dims| dims == (meta.width, meta.height))
+            }) {
             (pre_reframed_cover.to_owned(), false)
         } else {
             let cover = dir.path().join("cover.png");
             hook_thumbnail::cover_frame(
                 &self.config.tools.ffmpeg,
                 source,
-                moment.start,
-                moment.end - moment.start,
+                start,
+                duration,
                 &cover,
                 cancel,
             )
@@ -3781,7 +3886,6 @@ impl Pipeline {
         };
         let faces = self.faces.clone();
         let fonts = self.config.font_dir.clone().unwrap_or_default();
-        let text = text.to_owned();
         // Move the temporary directory into the blocking task so it lives through rendering.
         let (thumb, dir) = tokio::task::spawn_blocking(move || {
             let thumb = dir.path().join("hook.png");

@@ -18,7 +18,7 @@ use dartclip_core::{
         CaptionRequest, CaptureFrameRequest, EditorSourceRequest, FindMomentRequest, FrameRequest,
         GenerateImageRequest, JobData, PreviewRequest, CLIP_MERGE_MAX, CLIP_MERGE_MIN,
     },
-    pipeline::{CancellationToken, Pipeline, PipelineConfig},
+    pipeline::{CancellationToken, MergeClipInput, MergeIntroHook, Pipeline, PipelineConfig},
     stt::SttConfig,
     tools::ToolPaths,
 };
@@ -193,24 +193,60 @@ impl Args {
 }
 
 async fn merge_clips(args: &Args, mut payload: Value, cancel: &CancellationToken) -> Result<Value> {
-    let paths: Vec<PathBuf> =
-        serde_json::from_value(payload["inputs"].take()).context("invalid merge inputs")?;
+    let raw_inputs = payload["inputs"].take();
+    let mut inputs: Vec<MergeClipInput> = serde_json::from_value(raw_inputs.clone())
+        .or_else(|_| {
+            serde_json::from_value::<Vec<PathBuf>>(raw_inputs).map(|paths| {
+                paths
+                    .into_iter()
+                    .map(|path| MergeClipInput {
+                        path,
+                        trim_start_sec: 0.,
+                    })
+                    .collect()
+            })
+        })
+        .context("invalid merge inputs")?;
+    let new_hook: Option<MergeIntroHook> =
+        serde_json::from_value(payload["newHook"].take()).context("invalid merge hook")?;
+    let poster: Option<PathBuf> = serde_json::from_value(payload["copyPosterFrom"].take())
+        .context("invalid merge poster path")?;
     let destination: PathBuf =
         serde_json::from_value(payload["output"].take()).context("invalid merge output")?;
     anyhow::ensure!(
-        (CLIP_MERGE_MIN..=CLIP_MERGE_MAX).contains(&paths.len()),
+        (CLIP_MERGE_MIN..=CLIP_MERGE_MAX).contains(&inputs.len()),
         "merge requires {CLIP_MERGE_MIN} to {CLIP_MERGE_MAX} clips"
     );
     let root = args.clips_dir.canonicalize()?;
-    let mut inputs = Vec::with_capacity(paths.len());
-    for input in paths {
-        let input = root.join(input).canonicalize()?;
+    for input in &mut inputs {
+        let path = root.join(&input.path).canonicalize()?;
         anyhow::ensure!(
-            input.starts_with(&root) && input.is_file(),
+            path.starts_with(&root) && path.is_file(),
             "invalid merge input path"
         );
-        inputs.push(input);
+        input.path = path;
     }
+    let poster = match poster.map(|path| root.join(path)) {
+        Some(path) => {
+            let relative = path
+                .strip_prefix(&root)
+                .context("invalid merge poster path")?;
+            anyhow::ensure!(
+                relative
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_))),
+                "invalid merge poster path"
+            );
+            match path.canonicalize() {
+                Ok(resolved) => {
+                    anyhow::ensure!(resolved.starts_with(&root), "invalid merge poster path");
+                    resolved.is_file().then_some(resolved)
+                }
+                Err(_) => None,
+            }
+        }
+        None => None,
+    };
     let output = root.join(destination);
     let relative = output
         .strip_prefix(&root)
@@ -235,18 +271,28 @@ async fn merge_clips(args: &Args, mut payload: Value, cancel: &CancellationToken
     if let Ok(metadata) = output.symlink_metadata() {
         anyhow::ensure!(metadata.is_file(), "invalid merge output file");
         anyhow::ensure!(
-            !inputs.contains(&output),
+            !inputs.iter().any(|input| input.path == output),
             "merge output is one of its inputs"
         );
     }
-    let pipeline = Pipeline::new(args.pipeline_config(ToolPaths::for_merge(&args.clips_dir)?));
-    let result = pipeline.merge_clips(&inputs, &output, cancel).await?;
+    let pipeline = Pipeline::new(args.pipeline_config(ToolPaths::for_merge(&args.clips_dir)?))
+        .with_face_analyzer(Arc::new(face::YuNet));
+    let result = pipeline
+        .merge_clips(
+            &inputs,
+            &output,
+            new_hook.as_ref(),
+            poster.as_deref(),
+            cancel,
+        )
+        .await?;
     Ok(json!({
         "filePath": relative.to_string_lossy().replace('\\', "/"),
         "durationSec": result.duration_sec,
         "width": result.width,
         "height": result.height,
         "aspectRatio": result.aspect_ratio,
+        "firstTrimmed": result.first_trimmed,
     }))
 }
 

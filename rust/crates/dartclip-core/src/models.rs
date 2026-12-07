@@ -584,6 +584,7 @@ pub const CLIP_TRANSCRIPT_MAX: usize = 2000;
 pub const CLIP_MERGE_MIN: usize = 2;
 pub const CLIP_MERGE_MAX: usize = 10;
 pub const CLIP_MERGE_TITLE_MAX: usize = 120;
+pub const CLIP_MERGE_HOOK_TEXT_MAX: usize = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AspectRatio {

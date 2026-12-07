@@ -8,13 +8,17 @@ import path from 'node:path';
 import type { Job, Queue, QueueEvents } from 'bullmq';
 import { z } from 'zod';
 import {
-  ASPECT_RATIOS, CLIP_MERGE_MAX, CLIP_MERGE_MIN, CLIP_MERGE_TITLE_MAX,
+  ASPECT_RATIOS, CLIP_MERGE_HOOK_TEXT_MAX, CLIP_MERGE_MAX, CLIP_MERGE_MIN, CLIP_MERGE_TITLE_MAX,
+  DEFAULT_HOOK_MOTION, DEFAULT_HOOK_TEMPLATE, DEFAULT_MERGE_INTRO_HOOK_MODE, HOOK_INTRO_DURATION_MS,
+  HOOK_MOTION_PRESETS, HOOK_TEMPLATES, MERGE_INTRO_HOOK_MODES, normalizeHookTemplate,
+  type HookDisplayMode, type HookMotionPair, type HookOverlayDuration, type HookTemplate,
   type MergeClipsStartResponse, type MergeClipsStatusResponse, type UserRole,
 } from '@clipper/shared';
 import { AppConfig } from '../config/app-config.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { CLIP_MERGE_JOB_PREFIX, QUEUE_EVENTS, QUEUE_NAME } from '../queue/queue.constants';
-import { resolveClipPath } from './clip-path';
+import { readClipHookSettings } from './clip-hook-settings';
+import { hookThumbnailFilePath, resolveClipPath } from './clip-path';
 import { CLIP_LIST_SELECT, serializeClipListItem } from './clips.service';
 
 const MERGE_TTL_MS = 30 * 60 * 1000;
@@ -24,15 +28,27 @@ const mergeRequest = z.object({
     .refine((ids) => new Set(ids).size === ids.length, 'clipIds must be unique'),
   title: z.string().trim().max(CLIP_MERGE_TITLE_MAX).refine((title) => !title.includes('\0')).optional(),
   workspaceId: z.string().min(1).nullable().optional(),
+  introHookMode: z.enum(MERGE_INTRO_HOOK_MODES).default(DEFAULT_MERGE_INTRO_HOOK_MODE),
+  hookText: z.string().trim().max(CLIP_MERGE_HOOK_TEXT_MAX).refine((text) => !text.includes('\0')).nullish(),
+  hookTemplate: z.enum(HOOK_TEMPLATES).default(DEFAULT_HOOK_TEMPLATE),
+  hookMotion: z.object({ entrance: z.enum(HOOK_MOTION_PRESETS), exit: z.enum(HOOK_MOTION_PRESETS) }).default(DEFAULT_HOOK_MOTION),
 });
 
-type MergeJob = { inputs: string[]; output: string };
+type IntroHook = { text: string; template: HookTemplate; motion: HookMotionPair };
+type OutputHook = IntroHook & { mode: HookDisplayMode; overlayDuration?: HookOverlayDuration };
+type MergeJob = {
+  inputs: { path: string; trimStartSec: number }[];
+  output: string;
+  newHook?: IntroHook;
+  copyPosterFrom?: string;
+};
 const mergeResult = z.object({
   filePath: z.string(),
   durationSec: z.number().finite().positive(),
   width: z.number().int().positive(),
   height: z.number().int().positive(),
   aspectRatio: z.enum(ASPECT_RATIOS),
+  firstTrimmed: z.boolean(),
 });
 type MergeState = { userId: string; updatedAt: number; response: MergeClipsStatusResponse };
 
@@ -54,10 +70,16 @@ export class ClipMergeService {
     if (!request.success) {
       throw new BadRequestException(request.error.issues.map(({ path, message }) => `${path.join('.')}: ${message}`));
     }
-    const { clipIds, title, workspaceId } = request.data;
+    const { clipIds, title, workspaceId, introHookMode, hookText, hookTemplate, hookMotion } = request.data;
     const sources = await this.prisma.clip.findMany({
       where: { id: { in: clipIds }, deletedAt: null, job: { userId, status: 'done' } },
-      select: { id: true, workspaceId: true, filePath: true },
+      select: {
+        id: true, workspaceId: true, filePath: true, hookText: true, editorSettings: true,
+        job: { select: {
+          hookBanner: true, hookDisplayMode: true, hookTemplate: true, hookMotionEntrance: true,
+          hookMotionExit: true, hookOverlayDuration: true,
+        } },
+      },
     });
     if (sources.length !== clipIds.length) throw new NotFoundException('Klip tidak ditemukan.');
     const byId = new Map(sources.map((clip) => [clip.id, clip]));
@@ -70,12 +92,26 @@ export class ClipMergeService {
     })) {
       throw new NotFoundException('Workspace tidak ditemukan.');
     }
-    const inputs = await Promise.all(clipIds.map(async (id) => {
+    const newHook = hookText ? { text: hookText, template: hookTemplate, motion: hookMotion } : undefined;
+    const stripAll = Boolean(newHook) || introHookMode === 'strip_all';
+    const prepared = await Promise.all(clipIds.map(async (id, index) => {
       const source = byId.get(id);
-      const absolute = source && await this.clipFile(source.filePath);
+      if (!source) throw new NotFoundException('Klip tidak ditemukan.');
+      const absolute = await this.clipFile(source.filePath);
       if (!absolute) throw new NotFoundException('File klip tidak ditemukan.');
-      return path.relative(this.config.clipsDir, absolute);
+      const settings = readClipHookSettings(source.editorSettings, source.job);
+      const text = source.hookText?.trim();
+      const editor = source.editorSettings as { settings?: { hookTemplate?: unknown } } | null;
+      const hook: OutputHook | undefined = source.job.hookBanner && settings.hookBanner && text ? {
+        text, template: normalizeHookTemplate(editor?.settings?.hookTemplate ?? source.job.hookTemplate),
+        motion: settings.hookMotion, mode: settings.hookDisplayMode, overlayDuration: settings.hookOverlayDuration,
+      } : undefined;
+      const trimIntro = hook?.mode === 'intro_card' && (stripAll || index > 0);
+      return { input: { path: path.relative(this.config.clipsDir, absolute), trimStartSec: trimIntro ? HOOK_INTRO_DURATION_MS / 1000 : 0 }, hook };
     }));
+    const plannedHook: OutputHook | undefined = newHook ? { ...newHook, mode: 'intro_card' } : prepared[0].hook;
+    const poster = !newHook && plannedHook && await this.clipFile(hookThumbnailFilePath(prepared[0].input.path));
+    const copyPosterFrom = poster ? path.relative(this.config.clipsDir, poster) : undefined;
 
     this.prune();
     const mergeId = randomUUID();
@@ -86,14 +122,14 @@ export class ClipMergeService {
     const state: MergeState = { userId, updatedAt: Date.now(), response };
     this.merges.set(mergeId, state);
     try {
-      const job = await this.queue.add('merge-clips', { inputs, output }, {
+      const job = await this.queue.add('merge-clips', { inputs: prepared.map(({ input }) => input), output, newHook, copyPosterFrom }, {
         jobId: `${CLIP_MERGE_JOB_PREFIX}${mergeId}`,
         lifo: true,
         attempts: 1,
         removeOnComplete: { age: 3600 },
         removeOnFail: { age: 3600 },
       });
-      void this.finish(job, state, jobId, clipId, targetWorkspace ?? null, title || 'Merged clips');
+      void this.finish(job, state, jobId, clipId, targetWorkspace ?? null, title || 'Merged clips', plannedHook);
     } catch (error) {
       this.merges.delete(mergeId);
       this.logger.warn(`Cannot queue merge ${mergeId}: ${String(error)}`);
@@ -131,6 +167,7 @@ export class ClipMergeService {
 
   private async finish(
     job: Job<MergeJob, unknown>, state: MergeState, jobId: string, clipId: string, workspaceId: string | null, title: string,
+    plannedHook: OutputHook | undefined,
   ) {
     const { userId, response: { mergeId } } = state;
     const filePath = job.data.output;
@@ -141,13 +178,16 @@ export class ClipMergeService {
       const result = mergeResult.parse(value);
       if (result.filePath !== filePath || !await this.clipFile(filePath)) throw new Error('Invalid merge output');
       const { aspectRatio, durationSec } = result;
+      const hook = result.firstTrimmed && !job.data.newHook ? undefined : plannedHook;
       const clip = await this.prisma.$transaction(async (tx) => {
         await tx.job.create({ data: {
           id: jobId, userId, workspaceId, url: 'Merged clips', mode: 'manual', status: 'done', stage: 'save',
           progress: 100, clipCount: 1, targetDurationSec: Math.max(1, Math.round(durationSec)), aspectRatio, finishedAt: new Date(),
+          hookBanner: !!hook, hookDisplayMode: hook?.mode, hookTemplate: hook?.template,
+          hookMotionEntrance: hook?.motion.entrance, hookMotionExit: hook?.motion.exit, hookOverlayDuration: hook?.overlayDuration,
         } });
         const { downloadedAt, deletedAt, ...row } = await tx.clip.create({
-          data: { id: clipId, jobId, workspaceId, title, startSec: 0, endSec: durationSec, filePath },
+          data: { id: clipId, jobId, workspaceId, title, startSec: 0, endSec: durationSec, filePath, hookText: hook?.text ?? null },
           select: { ...CLIP_LIST_SELECT, downloadedAt: true, deletedAt: true },
         });
         const item = serializeClipListItem(row, null);
@@ -155,13 +195,16 @@ export class ClipMergeService {
           ...item, createdAt: item.createdAt.toISOString(), downloadedAt: downloadedAt?.toISOString() ?? null,
           deletedAt: deletedAt?.toISOString() ?? null, job: { ...item.job, aspectRatio },
           remoteClipId: null, remoteApiBaseUrl: null,
+          hookTemplate: hook?.template ?? DEFAULT_HOOK_TEMPLATE,
         };
       });
       state.response = { mergeId, status: 'done', clipId, jobId, clip };
     } catch (error) {
       if (completed || await job.getState().catch(() => 'unknown') === 'failed') {
-        const output = await this.clipFile(filePath);
-        if (output) await unlink(output).catch(() => undefined);
+        await Promise.all([filePath, hookThumbnailFilePath(filePath)].map(async (file) => {
+          const output = await this.clipFile(file);
+          if (output) await unlink(output).catch(() => undefined);
+        }));
       }
       this.logger.warn(`Merge ${mergeId} failed: ${String(error)}`);
       state.response = { mergeId, status: 'failed', error: MERGE_FAILED };

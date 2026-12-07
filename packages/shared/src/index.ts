@@ -1492,6 +1492,10 @@ export const CLIP_IMPORT_SINGLE_MAX_BYTES = 95 * 1024 * 1024;
 export const CLIP_MERGE_MIN = 2;
 export const CLIP_MERGE_MAX = 10;
 export const CLIP_MERGE_TITLE_MAX = 120;
+export const CLIP_MERGE_HOOK_TEXT_MAX = 120;
+export const MERGE_INTRO_HOOK_MODES = ['strip_all', 'keep_first'] as const;
+export type MergeIntroHookMode = (typeof MERGE_INTRO_HOOK_MODES)[number];
+export const DEFAULT_MERGE_INTRO_HOOK_MODE: MergeIntroHookMode = 'strip_all';
 
 export interface Clip {
   id: string;
@@ -1502,6 +1506,12 @@ export interface Clip {
   createdAt: string;
   downloadedAt: string | null;
   deletedAt: string | null;
+  hookBanner: boolean;
+  hookText: string | null;
+  hookDisplayMode: HookDisplayMode;
+  hookTemplate: HookTemplate;
+  hookMotion: HookMotionPair;
+  hookOverlayDuration: HookOverlayDuration;
   job: { id: string; url: string; workspaceId: string | null; aspectRatio: AspectRatio };
 }
 
@@ -1509,6 +1519,10 @@ export interface MergeClipsRequest {
   clipIds: string[];
   title?: string;
   workspaceId?: string | null;
+  introHookMode?: MergeIntroHookMode;
+  hookText?: string | null;
+  hookTemplate?: HookTemplate;
+  hookMotion?: HookMotionPair;
 }
 
 export type MergeClipsStatus = 'merging' | 'done' | 'failed';
