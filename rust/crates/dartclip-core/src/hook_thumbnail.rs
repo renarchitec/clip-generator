@@ -1830,7 +1830,7 @@ pub(crate) async fn intro(
             tools::concat_video_copy(
                 ffmpeg,
                 ffprobe,
-                [&part, clip],
+                &[&part, clip],
                 |cmd| {
                     tools::silence(cmd, intro_d);
                     [
@@ -1843,6 +1843,7 @@ pub(crate) async fn intro(
                 "160k",
                 (w, h, intro_d + d),
                 out,
+                Some(1),
                 cancel,
             )
             .await

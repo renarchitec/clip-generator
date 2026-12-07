@@ -99,6 +99,14 @@ pub struct Pipeline {
     llm: Option<LlmClient>,
     stt_config: Option<SttConfig>,
 }
+
+#[derive(Debug)]
+pub struct MergedClip {
+    pub duration_sec: f64,
+    pub width: u32,
+    pub height: u32,
+    pub aspect_ratio: AspectRatio,
+}
 impl Pipeline {
     pub fn new(config: PipelineConfig) -> Self {
         Self {
@@ -282,9 +290,12 @@ pub fn black_bars(w: u32, h: u32) -> String {
     format!("scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1")
 }
 pub fn blurred_fill(w: u32, h: u32) -> String {
+    blurred_fill_with_labels(w, h, "")
+}
+fn blurred_fill_with_labels(w: u32, h: u32, suffix: &str) -> String {
     // Blur at quarter resolution: same look after upscale, 16x fewer pixels.
     let (bw, bh) = (quarter_even(w), quarter_even(h));
-    format!("split=2[fg][bg];[bg]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},boxblur=luma_radius=min(h\\,w)/10:luma_power=2,scale={w}:{h}:flags=bilinear[blurred];[fg]scale={w}:{h}:force_original_aspect_ratio=decrease[sharp];[blurred][sharp]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2,setsar=1")
+    format!("split=2[fg{suffix}][bg{suffix}];[bg{suffix}]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},boxblur=luma_radius=min(h\\,w)/10:luma_power=2,scale={w}:{h}:flags=bilinear[blurred{suffix}];[fg{suffix}]scale={w}:{h}:force_original_aspect_ratio=decrease[sharp{suffix}];[blurred{suffix}][sharp{suffix}]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2,setsar=1")
 }
 pub(crate) fn quarter_even(n: u32) -> u32 {
     ((f64::from(n) / 8.).round() as u32 * 2).max(2)
@@ -1326,6 +1337,163 @@ impl Pipeline {
         Ok(facebox)
     }
 
+    pub async fn merge_clips(
+        &self,
+        inputs: &[PathBuf],
+        output: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<MergedClip> {
+        check_cancel(cancel)?;
+        if inputs.len() < 2 || inputs.iter().any(|input| !input.is_file()) {
+            bail!("merge requires at least two existing clips");
+        }
+        let tools = &self.config.tools;
+        let mut media = Vec::with_capacity(inputs.len());
+        let mut copyable = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let info = tools::probe_media_cancel(&tools.ffprobe, input, cancel).await?;
+            if info.width == 0 || info.height == 0 || !info.duration.is_finite() {
+                bail!("invalid merge input dimensions or duration");
+            }
+            media.push(info);
+            copyable.push(
+                match tools::probe_copyable_video(&tools.ffprobe, input, cancel).await {
+                    Ok(video) => video,
+                    Err(err) if cancel.is_cancelled() => return Err(err),
+                    Err(_) => None,
+                },
+            );
+        }
+        let first = media[0];
+        let (w, h) = ((first.width & !1).max(2), (first.height & !1).max(2));
+        let fps = first.fps.clamp(1., 60.);
+        let output = canonical_destination(output)?;
+        let tmp = tempfile::Builder::new()
+            .prefix(".merge-")
+            .suffix(".mp4")
+            .tempfile_in(output.parent().unwrap())?;
+        let n = inputs.len();
+        let mut copied = false;
+        if (w, h, fps) == (first.width, first.height, first.fps)
+            && copyable[0].is_some()
+            && copyable[1..].iter().all(|video| *video == copyable[0])
+        {
+            let paths: Vec<_> = inputs.iter().map(PathBuf::as_path).collect();
+            let duration = media.iter().map(|info| info.duration).sum();
+            match tools::concat_video_copy(
+                &tools.ffmpeg,
+                &tools.ffprobe,
+                &paths,
+                |cmd| {
+                    let mut graph = String::new();
+                    let mut labels = String::new();
+                    for (i, (path, info)) in inputs.iter().zip(&media).enumerate() {
+                        if info.has_audio {
+                            cmd.arg("-i").arg(path);
+                        } else {
+                            tools::silence(cmd, info.duration);
+                        }
+                        graph.push_str(&tools::audio_filter(
+                            &format!("{}:a:0", i + 1),
+                            &format!("a{i}"),
+                            info.duration,
+                            "",
+                        ));
+                        graph.push(';');
+                        labels.push_str(&format!("[a{i}]"));
+                    }
+                    format!("{graph}{labels}concat=n={n}:v=0:a=1[a]")
+                },
+                "128k",
+                (w, h, duration),
+                tmp.path(),
+                self.config.filter_threads,
+                cancel,
+            )
+            .await
+            {
+                Ok(()) => copied = true,
+                Err(err) if cancel.is_cancelled() => return Err(err),
+                Err(err) => log::warn!("merge stream copy failed, re-encoding: {err:#}"),
+            }
+        }
+        if !copied {
+            let mut cmd = tools::ffmpeg_threaded(&tools.ffmpeg, self.config.filter_threads);
+            for input in inputs {
+                cmd.arg("-i").arg(input);
+            }
+            let ratio = f64::from(w) / f64::from(h);
+            let mut next = n;
+            let mut graph = String::new();
+            let mut labels = String::new();
+            for (i, info) in media.iter().enumerate() {
+                let input_ratio = f64::from(info.width) / f64::from(info.height);
+                let video = if (input_ratio / ratio - 1.).abs() < 0.01 {
+                    format!("scale={w}:{h},setsar=1")
+                } else {
+                    blurred_fill_with_labels(w, h, &i.to_string())
+                };
+                let audio = if info.has_audio {
+                    i
+                } else {
+                    tools::silence(&mut cmd, info.duration);
+                    next += 1;
+                    next - 1
+                };
+                // FPS conversion after the blur overlay can drop the last frame.
+                graph.push_str(&format!(
+                    "[{i}:v:0]setpts=PTS-STARTPTS,fps={fps:.3},{video},format=yuv420p[v{i}];{};",
+                    tools::audio_filter(
+                        &format!("{audio}:a:0"),
+                        &format!("a{i}"),
+                        info.duration,
+                        ""
+                    )
+                ));
+                labels.push_str(&format!("[v{i}][a{i}]"));
+            }
+            graph.push_str(&format!("{labels}concat=n={n}:v=1:a=1[v][a]"));
+            cmd.args(["-filter_complex", &graph, "-map", "[v]", "-map", "[a]"]);
+            tools::video_encoder(&mut cmd, &self.config.video_encoder, "23");
+            cmd.args([
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-movflags",
+                "+faststart",
+                "-sn",
+                "-f",
+                "mp4",
+            ])
+            .arg(tmp.path());
+            tools::run(&mut cmd, self.config.render_timeout, cancel).await?;
+        }
+        if fs::metadata(tmp.path())?.len() == 0 {
+            bail!("merge output is empty");
+        }
+        let result = tools::probe_media_cancel(&tools.ffprobe, tmp.path(), cancel).await?;
+        if !result.duration.is_finite()
+            || !result.has_audio
+            || (result.width, result.height) != (w, h)
+        {
+            bail!("merge output has invalid media streams");
+        }
+        let aspect_ratio = match w.cmp(&h) {
+            std::cmp::Ordering::Less => AspectRatio::Portrait,
+            std::cmp::Ordering::Equal => AspectRatio::Square,
+            std::cmp::Ordering::Greater => AspectRatio::Landscape,
+        };
+        check_cancel(cancel)?;
+        tmp.persist(output)?;
+        Ok(MergedClip {
+            duration_sec: result.duration,
+            width: w,
+            height: h,
+            aspect_ratio,
+        })
+    }
+
     pub async fn append_outro(
         &self,
         clip: &Path,
@@ -1445,7 +1613,7 @@ impl Pipeline {
         tools::concat_video_copy(
             &t.ffmpeg,
             &t.ffprobe,
-            [clip, &part],
+            &[clip, &part],
             |cmd| {
                 let mut next = 1;
                 let mut audio = |path: &Path, m: tools::MediaInfo| {
@@ -1468,6 +1636,7 @@ impl Pipeline {
             "128k",
             (w, h, c.duration + o.duration),
             out,
+            Some(1),
             cancel,
         )
         .await
@@ -1790,7 +1959,9 @@ impl Pipeline {
         let offset = split.config.sync_offset();
         if offset.abs() > 1e-4 && split.catalog.len() == 1 && !split.catalog[0].is_image {
             return Ok(llm::build_sequential_timeline(
-                end - start, &split.catalog, offset,
+                end - start,
+                &split.catalog,
+                offset,
             ));
         }
         if let Some(llm) = self
@@ -1804,7 +1975,9 @@ impl Pipeline {
             }
         }
         Ok(llm::build_sequential_timeline(
-            end - start, &split.catalog, offset,
+            end - start,
+            &split.catalog,
+            offset,
         ))
     }
 
@@ -3459,10 +3632,8 @@ impl Pipeline {
                             .clips
                             .get(&split.catalog[0].id)
                             .context("missing B-roll source")?;
-                        let secondary_seek = split_screen::secondary_seek(
-                            -split.config.sync_offset(),
-                            first,
-                        );
+                        let secondary_seek =
+                            split_screen::secondary_seek(-split.config.sync_offset(), first);
                         (first.path.clone(), None, secondary_seek, first.is_image)
                     };
                 let layout = split_screen::split_panel_dims_for(&split.config);

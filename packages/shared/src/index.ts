@@ -1489,6 +1489,43 @@ export interface PublishRequest {
 export const CLIP_IMPORT_CHUNK_BYTES = 8 * 1024 * 1024;
 export const CLIP_IMPORT_MAX_BYTES = 250 * 1024 * 1024;
 export const CLIP_IMPORT_SINGLE_MAX_BYTES = 95 * 1024 * 1024;
+export const CLIP_MERGE_MIN = 2;
+export const CLIP_MERGE_MAX = 10;
+export const CLIP_MERGE_TITLE_MAX = 120;
+
+export interface Clip {
+  id: string;
+  workspaceId: string | null;
+  title: string;
+  startSec: number;
+  endSec: number;
+  createdAt: string;
+  downloadedAt: string | null;
+  deletedAt: string | null;
+  job: { id: string; url: string; workspaceId: string | null; aspectRatio: AspectRatio };
+}
+
+export interface MergeClipsRequest {
+  clipIds: string[];
+  title?: string;
+  workspaceId?: string | null;
+}
+
+export type MergeClipsStatus = 'merging' | 'done' | 'failed';
+
+export interface MergeClipsStartResponse {
+  mergeId: string;
+  status: 'merging';
+}
+
+export interface MergeClipsStatusResponse {
+  mergeId: string;
+  status: MergeClipsStatus;
+  clipId?: string;
+  jobId?: string;
+  clip?: Clip;
+  error?: string;
+}
 export const CLIP_BULK_MAX = 100;
 
 export interface BulkMoveClipsWorkspaceResponse {

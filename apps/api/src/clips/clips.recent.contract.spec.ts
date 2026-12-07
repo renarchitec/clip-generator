@@ -23,7 +23,7 @@ test('desktop import rejects invalid uploads and demo users and removes temporar
   const dir = await mkdtemp(join(tmpdir(), 'clip-import-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const service = new ClipsService({} as never, { clipsDir: dir } as never);
-  const controller = new ClipsController(service, {} as never, {} as never, {} as never, Object.create(DemoService.prototype));
+  const controller = new ClipsController(service, {} as never, {} as never, {} as never, Object.create(DemoService.prototype), {} as never);
   const user = { id: 'owner', role: 'member' } as const;
   const path = join(dir, 'upload');
   const file = { path, originalname: 'video.mp4', size: 1 };
@@ -132,7 +132,7 @@ test('chunked desktop import over HTTP authenticates, replaces retried parts, an
       return id && { expiresAt: new Date(Date.now() + 60_000), user: { id, role: id === 'demo' ? 'demo' : 'member' } };
     } },
   };
-  const [, captions, editor, editorSource] = Reflect.getMetadata('design:paramtypes', ClipsController);
+  const [, captions, editor, editorSource, , merges] = Reflect.getMetadata('design:paramtypes', ClipsController);
   class ImportSmokeModule {}
   Module({
     imports: [MulterModule.register({
@@ -145,6 +145,7 @@ test('chunked desktop import over HTTP authenticates, replaces retried parts, an
       { provide: editor, useValue: {} },
       { provide: editorSource, useValue: {} },
       { provide: DemoService, useValue: { assertPublishOrSocialAllowed: DemoService.prototype.assertPublishOrSocialAllowed } },
+      { provide: merges, useValue: {} },
     ],
   })(ImportSmokeModule);
   const server = await NestFactory.create(ImportSmokeModule, { logger: false, abortOnError: false });
@@ -352,7 +353,7 @@ test('ClipsController.list ranks the entire filtered set before pagination and s
     }));
   } } };
   const service = new ClipsService({ $transaction: (run: (client: typeof tx) => unknown) => run(tx) } as never, {} as never);
-  const controller = new ClipsController(service, {} as never, {} as never, {} as never, {} as never);
+  const controller = new ClipsController(service, {} as never, {} as never, {} as never, {} as never, {} as never);
   const first = await controller.list('1', '2', 'story', { id: 'owner' }, 'ws', 'comment-rate');
   const second = await controller.list('2', '2', 'story', { id: 'owner' }, 'ws', 'comment-rate');
   assert.deepEqual(first.items.map(({ id }) => id), ['high', 'tied']);

@@ -20,6 +20,8 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/clips/recent", get(recent))
         .route("/api/clips/bulk-workspace", patch(bulk_move_workspace))
         .route("/api/clips/bulk-delete", post(bulk_delete))
+        .route("/api/clips/merge", post(clip_merge::start))
+        .route("/api/clips/merge/{merge_id}", get(clip_merge::status))
         .route("/api/clips/{id}", axum::routing::delete(remove))
         .route("/api/clips/{id}/stream", get(stream))
         .route("/api/clips/{id}/thumbnail", get(thumbnail))
@@ -95,6 +97,16 @@ fn map_list_clip(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "url": row.get::<_, String>("job_url")?,
         "aspectRatio": row.get::<_, String>("aspect_ratio")?,
     });
+    Ok(clip)
+}
+
+pub(crate) fn list_clip_by_id(db: &rusqlite::Connection, id: &str) -> ApiResult<Value> {
+    let mut clip = db.query_row(
+        &format!("SELECT {LIST_CLIP_COLUMNS} {LIST_CLIP_FROM} WHERE c.id=?1"),
+        [id],
+        map_list_clip,
+    )?;
+    clip["activeRender"] = Value::Null;
     Ok(clip)
 }
 

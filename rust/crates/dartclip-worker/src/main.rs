@@ -3,7 +3,7 @@ mod face;
 use std::{
     env, fs,
     io::{self, Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{ExitCode, Stdio},
     sync::Arc,
     time::Duration,
@@ -16,7 +16,7 @@ use dartclip_core::{
     llm::{LlmClient, LlmConfig},
     models::{
         CaptionRequest, CaptureFrameRequest, EditorSourceRequest, FindMomentRequest, FrameRequest,
-        GenerateImageRequest, JobData, PreviewRequest,
+        GenerateImageRequest, JobData, PreviewRequest, CLIP_MERGE_MAX, CLIP_MERGE_MIN,
     },
     pipeline::{CancellationToken, Pipeline, PipelineConfig},
     stt::SttConfig,
@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use tokio::process::Command;
 
 const USAGE: &str =
-    "dartclip-worker --task <job|preview|frame|caption|brief|generate-image|find-moment|capture-frame|editor-source|source-info|llm-check|self-check> \
+    "dartclip-worker --task <job|merge-clips|preview|frame|caption|brief|generate-image|find-moment|capture-frame|editor-source|source-info|llm-check|self-check> \
     [--payload-file <path> | --payload-stdin] [--clips-dir <path>] [--fonts-dir <path>] \
     [--cancel-file <path>]";
 const MONTSERRAT: &[u8] = include_bytes!("../../dartclip-core/assets/Montserrat-Bold.ttf");
@@ -34,6 +34,7 @@ const MONTSERRAT: &[u8] = include_bytes!("../../dartclip-core/assets/Montserrat-
 #[derive(Clone, Copy)]
 enum Task {
     Job,
+    MergeClips,
     Preview,
     Frame,
     Caption,
@@ -51,6 +52,7 @@ impl Task {
     fn parse(task: &str) -> Result<Self> {
         Ok(match task {
             "job" => Self::Job,
+            "merge-clips" => Self::MergeClips,
             "preview" => Self::Preview,
             "frame" => Self::Frame,
             "caption" => Self::Caption,
@@ -100,6 +102,7 @@ impl Args {
             };
             match flag.to_str() {
                 Some("--help" | "-h") => return Ok(None),
+                Some("merge-clips") if task.is_none() => task = Some(Task::MergeClips),
                 Some("--task") if task.is_none() => {
                     task = Some(Task::parse(&value()?.to_string_lossy())?)
                 }
@@ -162,16 +165,7 @@ impl Args {
     }
 
     fn pipeline(&self, llm: LlmClient) -> Result<Pipeline> {
-        let mut config = PipelineConfig::new(ToolPaths::resolve(&self.clips_dir)?, &self.clips_dir);
-        config.temp_root = env_path("TEMP_ROOT");
-        config.font_dir = Some(self.fonts_dir.clone());
-        // One filter thread keeps peak RAM inside the 4.3 GB render VM.
-        config.filter_threads = dartclip_core::tools::filter_threads_from_env(Some(1));
-        if let Ok(encoder) = env::var("VIDEO_ENCODER") {
-            if !encoder.trim().is_empty() {
-                config.video_encoder = encoder.trim().into();
-            }
-        }
+        let config = self.pipeline_config(ToolPaths::resolve(&self.clips_dir)?);
         // run_job applies MIN_FREE_GB itself.
         let mut pipeline = Pipeline::new(config)
             .with_face_analyzer(Arc::new(face::YuNet))
@@ -182,6 +176,78 @@ impl Args {
         }
         Ok(pipeline)
     }
+
+    fn pipeline_config(&self, tools: ToolPaths) -> PipelineConfig {
+        let mut config = PipelineConfig::new(tools, &self.clips_dir);
+        config.temp_root = env_path("TEMP_ROOT");
+        config.font_dir = Some(self.fonts_dir.clone());
+        // One filter thread keeps peak RAM inside the 4.3 GB render VM.
+        config.filter_threads = dartclip_core::tools::filter_threads_from_env(Some(1));
+        if let Ok(encoder) = env::var("VIDEO_ENCODER") {
+            if !encoder.trim().is_empty() {
+                config.video_encoder = encoder.trim().into();
+            }
+        }
+        config
+    }
+}
+
+async fn merge_clips(args: &Args, mut payload: Value, cancel: &CancellationToken) -> Result<Value> {
+    let paths: Vec<PathBuf> =
+        serde_json::from_value(payload["inputs"].take()).context("invalid merge inputs")?;
+    let destination: PathBuf =
+        serde_json::from_value(payload["output"].take()).context("invalid merge output")?;
+    anyhow::ensure!(
+        (CLIP_MERGE_MIN..=CLIP_MERGE_MAX).contains(&paths.len()),
+        "merge requires {CLIP_MERGE_MIN} to {CLIP_MERGE_MAX} clips"
+    );
+    let root = args.clips_dir.canonicalize()?;
+    let mut inputs = Vec::with_capacity(paths.len());
+    for input in paths {
+        let input = root.join(input).canonicalize()?;
+        anyhow::ensure!(
+            input.starts_with(&root) && input.is_file(),
+            "invalid merge input path"
+        );
+        inputs.push(input);
+    }
+    let output = root.join(destination);
+    let relative = output
+        .strip_prefix(&root)
+        .context("invalid merge output path")?;
+    anyhow::ensure!(
+        matches!(
+            relative.components().collect::<Vec<_>>().as_slice(),
+            [Component::Normal(_), Component::Normal(_)]
+        ) && output.extension().is_some_and(|ext| ext == "mp4"),
+        "merge output must be an MP4 inside a job directory"
+    );
+    let parent = output.parent().unwrap();
+    match fs::create_dir(parent) {
+        Ok(()) => (),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(err) => return Err(err.into()),
+    }
+    anyhow::ensure!(
+        parent.canonicalize()? == parent && parent.is_dir(),
+        "invalid merge output directory"
+    );
+    if let Ok(metadata) = output.symlink_metadata() {
+        anyhow::ensure!(metadata.is_file(), "invalid merge output file");
+        anyhow::ensure!(
+            !inputs.contains(&output),
+            "merge output is one of its inputs"
+        );
+    }
+    let pipeline = Pipeline::new(args.pipeline_config(ToolPaths::for_merge(&args.clips_dir)?));
+    let result = pipeline.merge_clips(&inputs, &output, cancel).await?;
+    Ok(json!({
+        "filePath": relative.to_string_lossy().replace('\\', "/"),
+        "durationSec": result.duration_sec,
+        "width": result.width,
+        "height": result.height,
+        "aspectRatio": result.aspect_ratio,
+    }))
 }
 
 fn llm_status(llm: &LlmClient) -> Value {
@@ -279,6 +345,9 @@ async fn run(args: &Args, cancel: &CancellationToken, llm: Option<&LlmClient>) -
             live::probe(&ToolPaths::resolve(&args.clips_dir)?, url, cancel).await?
         ));
     }
+    if matches!(args.task, Task::MergeClips) {
+        return merge_clips(args, payload, cancel).await;
+    }
     let llm = llm.context("LLM client tidak tersedia")?;
     Ok(match args.task {
         Task::Job => {
@@ -370,7 +439,7 @@ async fn run(args: &Args, cancel: &CancellationToken, llm: Option<&LlmClient>) -
             status["ok"] = json!(ok);
             status
         }
-        Task::SelfCheck | Task::SourceInfo => unreachable!(),
+        Task::SelfCheck | Task::SourceInfo | Task::MergeClips => unreachable!(),
     })
 }
 
@@ -416,7 +485,10 @@ async fn main() -> ExitCode {
     let outcome = async {
         // These task types only use the text endpoint; the legacy LLM_VISION_MODEL
         // applies to reference-jobs, which dartclip-core does not implement.
-        let llm = if matches!(args.task, Task::SelfCheck | Task::SourceInfo) {
+        let llm = if matches!(
+            args.task,
+            Task::SelfCheck | Task::SourceInfo | Task::MergeClips
+        ) {
             None
         } else {
             Some(LlmClient::new(LlmConfig::from_env())?)

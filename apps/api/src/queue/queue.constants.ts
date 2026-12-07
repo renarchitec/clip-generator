@@ -6,6 +6,11 @@ export const QUEUE_EVENTS = 'QUEUE_EVENTS';
  * di-require saat runtime; yang diimpor dari sana hanya tipe.
  */
 export const QUEUE_NAME = 'clip-jobs';
+export const CLIP_MERGE_JOB_PREFIX = 'clip-merge-';
+
+export function isClipMergeJobId(id: string): boolean {
+  return id.startsWith(CLIP_MERGE_JOB_PREFIX);
+}
 
 export function isClipEditorRenderId(id: string): boolean {
   return /^clip-editor-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id);

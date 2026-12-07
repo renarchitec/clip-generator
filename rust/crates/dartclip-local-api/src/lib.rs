@@ -1,5 +1,6 @@
 //! Loopback HTTP API for the embedded DartClip desktop application.
 mod assets;
+mod clip_merge;
 mod db;
 mod editor;
 pub mod editor_source;
@@ -82,6 +83,8 @@ struct Inner {
     settings: Mutex<settings::Store>,
     previews: RwLock<HashMap<String, tasks::Task>>,
     frames: RwLock<HashMap<String, tasks::Task>>,
+    merges: RwLock<HashMap<String, clip_merge::MergeTask>>,
+    merge_slots: Arc<Semaphore>,
     editor_renders: RwLock<editor::RenderStore>,
     editor_source: tokio::sync::RwLock<editor_source::Store>,
     editor_source_slots: Arc<Semaphore>,
@@ -110,6 +113,8 @@ impl AppState {
             settings: Mutex::new(settings),
             previews: Default::default(),
             frames: Default::default(),
+            merges: Default::default(),
+            merge_slots: Arc::new(Semaphore::new(1)),
             editor_renders: Default::default(),
             editor_source: Default::default(),
             editor_source_slots: Arc::new(Semaphore::new(4)),

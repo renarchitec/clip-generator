@@ -127,6 +127,13 @@ Database dikelola melalui Prisma ORM dengan PostgreSQL. Migrasi dijalankan secar
 - `POST /api/clips/bulk-delete` menerima `{ clipIds: string[] }` dan mengembalikan 200 `{ deletedCount, clipIds }`. Video dihapus terlebih dahulu, lalu baris database dihapus permanen. Penghapusan baris juga menghapus publikasi terkait di cloud atau data editor terkait di desktop. Pembersihan thumbnail dan cover dilakukan jika tersedia.
 - Kedua operasi menerima 1–100 ID string yang terisi setelah trim sebelum deduplikasi. Daftar tidak valid menghasilkan 400. ID hasil mengikuti urutan kemunculan pertama, dengan ID yang tidak ditemukan atau milik pengguna lain diabaikan. API desktop mengirim snapshot SSE untuk setiap job yang klipnya berubah.
 
+### Kontrak penggabungan klip
+
+- `POST /api/clips/merge` menerima `{ clipIds: string[], title?: string, workspaceId?: string | null }` dan mengembalikan `202 { mergeId, status: 'merging' }`. Gabungan mengikuti urutan 2–10 ID klip unik dari job selesai dengan file yang tersedia. API cloud memeriksa kepemilikan klip dan menolak mode demo dengan 403. Input tidak valid menghasilkan 400. Klip, file, atau workspace tujuan yang tidak tersedia menghasilkan 404.
+- API memangkas spasi di awal dan akhir judul, membatasi panjangnya hingga 120 karakter, dan memakai `Merged clips` bila judul kosong. `workspaceId` berupa ID memilih workspace milik pengguna, sedangkan `null` memilih Uncategorized. Bila field dihilangkan, hasil mewarisi workspace yang sama dari seluruh klip sumber atau masuk Uncategorized bila workspace sumber berbeda.
+- `GET /api/clips/merge/:mergeId` mengembalikan `{ mergeId, status }` dengan tambahan `{ clipId, jobId, clip }` saat `done` atau `{ error }` saat `failed`. Status disimpan di memori, terikat pada pemilik di cloud, dan kedaluwarsa 30 menit setelah selesai atau gagal. ID yang tidak tersedia menghasilkan 404.
+- Setelah render berhasil, API menyimpan job manual berstatus `done` pada tahap `save` dan satu klip dengan `startSec: 0`, `endSec` sesuai durasi video, serta file `<jobId>/<clipId>.mp4`. Job dan klip dibuat dalam satu transaksi Prisma atau SQLite dengan workspace tujuan yang sama. API menghapus hasil render bila transaksi gagal. Kedua runtime memakai skema yang sudah ada.
+
 ### Kontrak sumber media & Split Screen
 
 - **`PrimaryMediaSource`**: `kind` (`url`, `upload`, `clip`), dengan `url`, `mediaId`, atau `clipId` sesuai jenis. API mengisi `filePath` relatif untuk sumber lokal, beserta label dan durasi. Untuk URL, `Job.url` tetap URL tervalidasi dan `primarySource` bernilai `null`; sumber lokal memakai `media://<id>` atau `clip://<id>` sebagai `Job.url`.
@@ -168,7 +175,7 @@ Rute desktop yang setara dengan pemakaian UI bersama:
 | Workspace | `GET/POST /api/workspaces`, `PATCH/DELETE /api/workspaces/:id` pada SQLite pengguna lokal (termasuk `socialAccountIds` eksklusif per workspace) |
 | Job | create/list/detail/SSE/cancel/retry/delete, `PATCH /api/jobs/:id`, `PATCH /api/jobs/:id/workspace`, dan `GET /api/jobs/source-info` |
 | Preview/frame | sumber upload/clip di-resolve ulang dari SQLite sebelum diteruskan ke `dartclip-core` |
-| Klip | list/recent dengan filter workspace klip, `PATCH /api/clips/bulk-workspace`, `POST /api/clips/bulk-delete`, stream/download/delete/caption, thumbnail hook PNG dari path `<clip>.hook.png`, dan `PATCH /api/clips/:id/remote-link` |
+| Klip | list/recent dengan filter workspace klip, bulk-workspace/bulk-delete, POST/GET untuk merge, stream/download/delete/caption, thumbnail hook PNG dari path `<clip>.hook.png`, dan `PATCH /api/clips/:id/remote-link` |
 | Sosial | `GET /api/social/providers` dan `GET /api/social/accounts` membalas `[]`. Connect, callback, dan kredensial developer tidak ada di API lokal |
 | Publish | Desktop menyaring akun secara lokal dari `targetWorkspace.socialAccountIds`, tidak pernah mengirim `workspaceId` SQLite lokal ke API web, selalu mengirim `youtubeCategoryId` eksplisit, mengimpor klip bila perlu, lalu memanggil endpoint cover, publish, dan publikasi di API web |
 
@@ -204,6 +211,10 @@ Migrasi idempoten SQLite menambah `clips.remote_clip_id` dan `clips.remote_api_b
 ## Pipeline Pemrosesan Worker
 
 `worker-rust/bridge.mjs` menghubungkan `clip-jobs` (concurrency 1), `previews` (2), `source-info` (2), `captions` (2, termasuk brief), dan `clip-frames` (`FRAME_CONCURRENCY`, default 1) ke CLI Rust. Pipeline render berada di `rust/crates/dartclip-core/src/pipeline.rs`.
+
+`clip-jobs` menjalankan task `merge-clips` secara LIFO dengan ID `clip-merge-<mergeId>`. `ClipMergeService` menunggu hasil dari BullMQ dan menangani penyimpanan. CLI memeriksa path yang terkanonisasi di dalam `CLIPS_DIR`, memakai sinyal pembatalan queue, dan hanya membutuhkan FFmpeg serta FFprobe untuk penggabungan. Desktop menjalankan pipeline yang sama melalui `dartclip-local-api`, dengan satu slot merge dan pembatalan saat aplikasi ditutup.
+
+`Pipeline::merge_clips` memakai dimensi genap dan frame rate klip pertama sebagai target. Video H.264 dengan parameter stream yang cocok disalin sambil audio dinormalisasi. Jika stream berbeda atau hasil salin gagal diverifikasi, FFmpeg mengodekan ulang video dengan latar buram untuk rasio aspek berbeda dan menyisipkan audio hening sepanjang klip yang tidak punya audio. Pipeline memeriksa durasi dan stream output sebelum memindahkan MP4 sementara secara atomik ke path akhir.
 
 ### 1. Pengecekan Awal
 

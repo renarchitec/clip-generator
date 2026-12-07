@@ -259,7 +259,7 @@ test('editor returns owned video sources and retries the chosen secondary URL', 
     retried.push(args);
     return { status: 'preparing', rangeKey: '10:20' };
   };
-  const controller = new ClipsController(...[{}, {}, f.service, source, {}] as ConstructorParameters<typeof ClipsController>);
+  const controller = new ClipsController(...[{}, {}, f.service, source, {}, {}] as ConstructorParameters<typeof ClipsController>);
   const owner = { id: 'owner' };
   const view = await controller.getEditor('source-clip', undefined, undefined, owner);
   assert.deepEqual(view.secondarySources, {

@@ -6,6 +6,7 @@ import {
   Get,
   Headers,
   HttpCode,
+  HttpStatus,
   Param,
   Patch,
   Post,
@@ -20,6 +21,7 @@ import { unlink } from 'node:fs/promises';
 import { CLIP_IMPORT_CHUNK_BYTES, type ClipEditorActiveRendersResponse, type UserRole } from '@clipper/shared';
 import { ClipEditorService } from './clip-editor.service';
 import { ClipEditorSourceService } from './clip-editor-source.service';
+import { ClipMergeService } from './clip-merge.service';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { DemoService } from '../demo/demo.service';
 import type { UploadedMedia } from '../media/media-helpers';
@@ -36,6 +38,7 @@ export class ClipsController {
     private readonly editor: ClipEditorService,
     private readonly editorSource: ClipEditorSourceService,
     private readonly demo: DemoService,
+    private readonly merges: ClipMergeService,
   ) {}
 
   @Get()
@@ -137,6 +140,17 @@ export class ClipsController {
       active: this.editor.activeRenders(user.id),
       finished: this.editor.finishedRenders(user.id),
     };
+  }
+
+  @Post('merge')
+  @HttpCode(HttpStatus.ACCEPTED)
+  merge(@Body() body: unknown, @CurrentUser() user: { id: string; role: UserRole }) {
+    return this.merges.start(user.id, user.role, body);
+  }
+
+  @Get('merge/:mergeId')
+  mergeStatus(@Param('mergeId') mergeId: string, @CurrentUser() user: { id: string }) {
+    return this.merges.status(user.id, mergeId);
   }
 
   @Get(':id/editor')

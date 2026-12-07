@@ -16,13 +16,19 @@ pub struct ToolPaths {
     pub ytdlp: PathBuf,
 }
 impl ToolPaths {
+    pub fn for_merge(data_dir: &Path) -> Result<Self> {
+        Ok(Self {
+            ffmpeg: resolve_tool(data_dir, "ffmpeg", "FFMPEG_BIN")?,
+            ffprobe: resolve_tool(data_dir, "ffprobe", "FFPROBE_BIN")?,
+            ytdlp: PathBuf::new(),
+        })
+    }
+
     pub fn resolve(data_dir: impl AsRef<Path>) -> Result<Self> {
         let d = data_dir.as_ref();
-        Ok(Self {
-            ffmpeg: resolve_tool(d, "ffmpeg", "FFMPEG_BIN")?,
-            ffprobe: resolve_tool(d, "ffprobe", "FFPROBE_BIN")?,
-            ytdlp: resolve_tool(d, "yt-dlp", "YTDLP_BIN")?,
-        })
+        let mut tools = Self::for_merge(d)?;
+        tools.ytdlp = resolve_tool(d, "yt-dlp", "YTDLP_BIN")?;
+        Ok(tools)
     }
 }
 fn executable(p: &Path) -> bool {
@@ -157,7 +163,9 @@ pub(crate) async fn run(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let child = cmd.spawn().with_context(|| format!("could not run {name}"))?;
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("could not run {name}"))?;
     let pid = child.id();
     let wait = child.wait_with_output();
     tokio::pin!(wait);
@@ -524,18 +532,19 @@ pub(crate) fn video_encoder_matching(cmd: &mut Command, encoder: &str, target: &
     cmd.args(["-r", &target.frame_rate])
         .args(["-video_track_timescale", &target.timescale.to_string()]);
 }
-/// Joins two header-identical H.264 files with `-c:v copy`. `audio` adds inputs
+/// Joins header-identical H.264 files with `-c:v copy`. `audio` adds inputs
 /// (from index 1) and returns a graph ending in `[a]`; the result is probed
 /// against `expect` = (width, height, duration) so callers can fall back to a re-encode.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn concat_video_copy(
     program: &Path,
     ffprobe: &Path,
-    files: [&Path; 2],
+    files: &[&Path],
     audio: impl FnOnce(&mut Command) -> String,
     audio_bitrate: &str,
     expect: (u32, u32, f64),
     out: &Path,
+    filter_threads: Option<u32>,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let mut list = String::from("ffconcat version 1.0\n");
@@ -563,7 +572,7 @@ pub(crate) async fn concat_video_copy(
         .suffix(".ffconcat")
         .tempfile_in(dir)?;
     std::fs::write(list_file.path(), list)?;
-    let mut cmd = ffmpeg(program);
+    let mut cmd = ffmpeg_threaded(program, filter_threads);
     cmd.args(["-f", "concat", "-safe", "0", "-i"])
         .arg(list_file.path());
     let graph = audio(&mut cmd);
