@@ -893,4 +893,51 @@ mod tests {
             ".seed-* must not count toward CACHE_CAP"
         );
     }
+
+    #[test]
+    fn locks_dir_is_preserved_and_ignored_by_hydration_and_prune() {
+        let root = tempfile::tempdir().unwrap();
+        let cache_root = root.path().join(EDITOR_SOURCE_BUCKET).join(CACHE_DIR);
+        let locks_dir = cache_root.join(".locks");
+        std::fs::create_dir_all(&locks_dir).unwrap();
+        let lock_file = locks_dir.join("1d.lock");
+        let file = std::fs::File::create(&lock_file).unwrap();
+        file.set_modified(SystemTime::now() - CACHE_TTL - Duration::from_secs(60))
+            .unwrap();
+
+        for i in 0..CACHE_CAP + 2 {
+            let dir = cache_root.join(format!("{i:032x}"));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("source.mp4"), b"mp4").unwrap();
+            std::fs::write(
+                dir.join("meta.json"),
+                serde_json::to_vec(&CacheMeta {
+                    url: "https://youtube.test/v".to_owned(),
+                    start_sec: 1.0,
+                    end_sec: 9.0,
+                    duration_sec: 8.0,
+                    reached_eof: false,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        }
+
+        let hydrated = hydrate_cache_index(root.path());
+        assert!(!hydrated.contains_key(".locks"));
+        assert_eq!(hydrated.len(), CACHE_CAP + 2);
+
+        let mut store = Store::default();
+        store.prune_cache(root.path());
+        assert!(
+            lock_file.is_file(),
+            ".locks stripe file must survive prune_cache"
+        );
+        let valid_count = std::fs::read_dir(&cache_root)
+            .unwrap()
+            .flatten()
+            .filter(|e| valid_fingerprint(&e.file_name().to_string_lossy()))
+            .count();
+        assert_eq!(valid_count, CACHE_CAP);
+    }
 }

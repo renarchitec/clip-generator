@@ -16,8 +16,12 @@ pub(crate) struct CacheMeta<'a> {
     pub(crate) url: &'a str,
     pub(crate) start_sec: f64,
     pub(crate) end_sec: f64,
+    pub(crate) key_start_sec: f64,
+    pub(crate) key_end_sec: f64,
     pub(crate) duration_sec: f64,
     pub(crate) reached_eof: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) secondary_clip_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) workspace_scope: Option<&'a str>,
 }
@@ -115,13 +119,166 @@ pub(crate) fn readable(path: &Path, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) struct SeedStripeLock {
+    file: fs::File,
+}
+
+impl Drop for SeedStripeLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.file);
+    }
+}
+
+/// Non-blocking exclusive lock over 256 fixed `.locks/<2-hex>.lock` stripes.
+/// Sidecars stay in place forever so concurrent openers never split across inodes.
+pub(crate) fn try_lock_seed_stripe(
+    cache_root: &Path,
+    fingerprint: &str,
+) -> io::Result<Option<SeedStripeLock>> {
+    let Some(stripe) = fingerprint
+        .get(..2)
+        .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid seed fingerprint",
+        ));
+    };
+    if cache_root
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink() || !m.file_type().is_dir())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid seed cache root",
+        ));
+    }
+    let locks_dir = cache_root.join(".locks");
+    match locks_dir.symlink_metadata() {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid seed lock directory",
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&locks_dir)?;
+            let meta = locks_dir.symlink_metadata()?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid seed lock directory",
+                ));
+            }
+        }
+        Err(err) => return Err(err),
+    }
+    readable(&locks_dir, 0o700)?;
+
+    let lock_path = locks_dir.join(format!("{}.lock", stripe.to_ascii_lowercase()));
+    if let Ok(meta) = lock_path.symlink_metadata() {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seed lock file",
+            ));
+        }
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(&lock_path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "seed lock is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(Some(SeedStripeLock { file })),
+        Err(err)
+            if err.kind() == io::ErrorKind::WouldBlock
+                || err.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn prunes_expired_and_oldest_entries_at_sixty_four() {
+    fn fingerprint_matches_cross_language_parity_fixtures() {
+        let url = "https://youtube.test/v";
+        assert_eq!(
+            fingerprint(url, 1.125, 9.25, None, None),
+            "1d37082d810228719558d00c70d15d26"
+        );
+        assert_eq!(
+            fingerprint(url, 1.125, 9.25, None, Some("workspace:owner")),
+            "6155acea5690c8b25423b7723349505c"
+        );
+        assert_eq!(
+            fingerprint(url, 1.125, 9.25, Some("b1"), Some("workspace:owner")),
+            "65be1122a43b49e1cd507fa86b5e35cb"
+        );
+    }
+
+    #[test]
+    fn prunes_expired_and_oldest_entries_at_sixty_four_while_preserving_locks_dir() {
         let root = tempfile::tempdir().unwrap();
+        let lock_guard = try_lock_seed_stripe(root.path(), &"ab".repeat(16))
+            .unwrap()
+            .unwrap();
+        drop(lock_guard);
+        let lock_file = root.path().join(".locks/ab.lock");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_file)
+            .unwrap()
+            .set_modified(SystemTime::now() - CACHE_TTL - Duration::from_secs(120))
+            .unwrap();
+        let active_seed = root.path().join(".seed-active");
+        fs::create_dir(&active_seed).unwrap();
+        let expired_seed = root.path().join(".seed-expired");
+        fs::create_dir(&expired_seed).unwrap();
+        let expired_seed_file = fs::File::create(expired_seed.join("source.mp4")).unwrap();
+        expired_seed_file
+            .set_modified(SystemTime::now() - CACHE_TTL - Duration::from_secs(120))
+            .unwrap();
+        #[cfg(unix)]
+        {
+            let mtime = libc::timeval {
+                tv_sec: 1,
+                tv_usec: 0,
+            };
+            let times = [mtime, mtime];
+            let c_path = std::ffi::CString::new(expired_seed.to_str().unwrap()).unwrap();
+            unsafe {
+                libc::utimes(c_path.as_ptr(), times.as_ptr());
+            }
+        }
         for i in 0..66 {
             let dir = root.path().join(format!("{i:032x}"));
             fs::create_dir(&dir).unwrap();
@@ -136,8 +293,74 @@ mod tests {
                 .unwrap();
         }
         prune(root.path()).unwrap();
-        assert_eq!(fs::read_dir(root.path()).unwrap().count(), CACHE_CAP);
+        assert!(lock_file.is_file(), ".locks stripe file must survive prune");
+        assert!(active_seed.is_dir(), "fresh .seed-* dir must survive prune");
+        #[cfg(unix)]
+        assert!(!expired_seed.exists(), "expired .seed-* dir must be pruned");
+        let hex_entries = fs::read_dir(root.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name();
+                let s = n.to_string_lossy();
+                s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            .count();
+        assert_eq!(hex_entries, CACHE_CAP);
         assert!(!root.path().join(format!("{:032x}", 0)).exists());
         assert!(!root.path().join(format!("{:032x}", 65)).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stripe_lock_is_nonblocking_per_prefix_and_rejects_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let fp_a1 = format!("a1{}", "0".repeat(30));
+        let fp_a1_other = format!("a1{}", "f".repeat(30));
+        let fp_b2 = format!("b2{}", "0".repeat(30));
+
+        let guard_a = try_lock_seed_stripe(root.path(), &fp_a1).unwrap().unwrap();
+        assert!(
+            try_lock_seed_stripe(root.path(), &fp_a1_other)
+                .unwrap()
+                .is_none(),
+            "same 2-hex stripe must return None immediately without blocking"
+        );
+        let guard_b = try_lock_seed_stripe(root.path(), &fp_b2).unwrap();
+        assert!(
+            guard_b.is_some(),
+            "distinct 2-hex stripe must lock independently"
+        );
+        drop(guard_a);
+        assert!(
+            try_lock_seed_stripe(root.path(), &fp_a1_other)
+                .unwrap()
+                .is_some(),
+            "dropped guard must release stripe lock immediately"
+        );
+
+        let locks_mode = fs::metadata(root.path().join(".locks"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = fs::metadata(root.path().join(".locks/a1.lock"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(locks_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+
+        let target = root.path().join("outside");
+        fs::write(&target, b"secret").unwrap();
+        symlink(&target, root.path().join(".locks/c3.lock")).unwrap();
+        assert!(try_lock_seed_stripe(root.path(), &format!("c3{}", "0".repeat(30))).is_err());
+
+        let sym_root = tempfile::tempdir().unwrap();
+        symlink(&target, sym_root.path().join(".locks")).unwrap();
+        assert!(try_lock_seed_stripe(sym_root.path(), &fp_a1).is_err());
     }
 }
