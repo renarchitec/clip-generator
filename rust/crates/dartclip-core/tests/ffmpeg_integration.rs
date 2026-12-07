@@ -1671,3 +1671,318 @@ async fn manual_split_without_captions_keeps_the_transcript_for_social_captions(
         .iter()
         .any(|p| p.contains("Tulis caption sosial")));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn render_source_cache_real_ffmpeg_parity_watermark_move_corruption_and_preview_isolation() {
+    use dartclip_core::editor_source_cache::{fingerprint, CACHE_DIRECTORY};
+    use dartclip_core::render_source_cache::CookieSource;
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let clips_dir = root.join("clips");
+    let work_dir = root.join("work");
+    std::fs::create_dir_all(&clips_dir).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let mut tools = tools(root).await;
+
+    let seg_blue = root.join("seg_blue.mp4");
+    let seg_red = root.join("seg_red.mp4");
+    let seg_yellow = root.join("seg_yellow.mp4");
+    for (seg, color, freq) in [
+        (&seg_blue, "blue", "440"),
+        (&seg_red, "red", "880"),
+        (&seg_yellow, "yellow", "660"),
+    ] {
+        execute(
+            ffmpeg(&tools.ffmpeg)
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color={color}:s=360x640:r=30:d=2"),
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("sine=frequency={freq}:sample_rate=44100:duration=2"),
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-g",
+                    "15",
+                    "-c:a",
+                    "aac",
+                    "-shortest",
+                ])
+                .arg(seg),
+        );
+    }
+    let concat_list = root.join("scenes.txt");
+    std::fs::write(
+        &concat_list,
+        format!(
+            "file '{}'\nfile '{}'\nfile '{}'\n",
+            seg_blue.display(),
+            seg_red.display(),
+            seg_yellow.display()
+        ),
+    )
+    .unwrap();
+    let source_media = root.join("scene_source.mp4");
+    execute(
+        ffmpeg(&tools.ffmpeg)
+            .args([
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                concat_list.to_str().unwrap(),
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "15",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&source_media),
+    );
+
+    let downloads_log = root.join("downloads.log");
+    let ytdlp = root.join("yt-dlp-counting");
+    std::fs::write(
+        &ytdlp,
+        format!(
+            r#"#!/bin/sh
+all_args="$*"
+ffmpeg=""
+section=""
+out=""
+skip=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -j) printf '%s\n' '{{"protocol":"https","live_status":"not_live","duration":6.0}}'; exit 0;;
+    --skip-download) skip=1; shift;;
+    --ffmpeg-location) ffmpeg="$2"; shift 2;;
+    --download-sections) section="$2"; shift 2;;
+    -o) out="$2"; shift 2;;
+    *) shift;;
+  esac
+done
+[ -n "$ffmpeg" ] || ffmpeg=ffmpeg
+if [ -n "$skip" ]; then
+  printf '%s\n' '{{"protocol":"https","live_status":"not_live","duration":6.0}}'
+  exit 0
+fi
+printf '%s\n' "$all_args" >> "{log}"
+dest="${{out%.*}}.mp4"
+if [ -n "$section" ]; then
+  start=$(printf '%s' "$section" | sed -E 's/^\*([0-9.]+)-.*/\1/')
+  end=$(printf '%s' "$section" | sed -E 's/^\*[0-9.]+-([0-9.]+).*/\1/')
+  "$ffmpeg" -y -ss "$start" -to "$end" -i "{src}" -c:v libx264 -pix_fmt yuv420p -g 15 -c:a aac "$dest"
+else
+  cp "{src}" "$dest"
+fi
+"#,
+            log = downloads_log.display(),
+            src = source_media.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ytdlp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tools.ytdlp = ytdlp;
+
+    let wm_dir = clips_dir.join("watermarks");
+    std::fs::create_dir_all(&wm_dir).unwrap();
+    let mut wm = RgbaImage::new(120, 120);
+    for px in wm.pixels_mut() {
+        *px = Rgba([0, 255, 0, 255]);
+    }
+    wm.save(wm_dir.join("wm.png")).unwrap();
+
+    // Plant a poisoned magenta preview inside .editor-source/cache for the exact same URL/window/scope
+    // to prove export renders NEVER read .editor-source/cache.
+    let url = "https://example.test/scene-vod";
+    let scope = "workspace:owner-real";
+    let preview_dir = clips_dir
+        .join(CACHE_DIRECTORY)
+        .join(fingerprint(url, 2.0, 4.0, None, Some(scope)));
+    std::fs::create_dir_all(&preview_dir).unwrap();
+    execute(
+        ffmpeg(&tools.ffmpeg)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "color=magenta:s=360x640:r=30:d=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=220:sample_rate=44100:duration=2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(preview_dir.join("source.mp4")),
+    );
+    std::fs::write(
+        preview_dir.join("meta.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "url": url,
+            "startSec": 2.0,
+            "endSec": 4.0,
+            "durationSec": 2.0,
+            "reachedEof": false,
+            "workspaceScope": scope,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let make_pipeline = || {
+        let mut cfg = PipelineConfig::new(tools.clone(), &clips_dir);
+        cfg.temp_root = Some(work_dir.clone());
+        cfg.font_dir = Some(fonts());
+        cfg.render_source_cache.min_free_bytes_override = Some(0);
+        cfg.render_source_cache.cookie_source = CookieSource::Fixed(None);
+        cfg.render_source_cache.ytdlp_config_paths_override = Some(vec![]);
+        cfg.render_source_cache.external_auth_env_override = Some(false);
+        Pipeline::new(cfg)
+    };
+
+    let build_job = |job_id: &str, wm_x: f64, wm_y: f64| {
+        JobData::from_json(serde_json::json!({
+            "jobId": job_id,
+            "url": url,
+            "editorSourceCacheScope": scope,
+            "mode": "manual",
+            "aspectRatio": "9:16",
+            "reframe": "center_crop",
+            "captions": false,
+            "normalizeAudio": false,
+            "hookBanner": false,
+            "hookText": "",
+            "ranges": [{"start": 2.0, "end": 4.0, "title": "Red Scene"}],
+            "watermark": {
+                "filePath": "watermarks/wm.png",
+                "x": wm_x,
+                "y": wm_y,
+                "scale": 0.25,
+                "opacity": 1.0
+            }
+        }))
+        .unwrap()
+    };
+
+    let dl_count = || {
+        std::fs::read_to_string(&downloads_log)
+            .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0)
+    };
+    let framemd5 = |video: &Path| -> String {
+        let out = execute(
+            ffmpeg(&tools.ffmpeg)
+                .args(["-i"])
+                .arg(video)
+                .args(["-map", "0:v:0", "-f", "framemd5", "-"]),
+        );
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let audio_hash = |video: &Path| -> String {
+        let out = execute(
+            ffmpeg(&tools.ffmpeg)
+                .args(["-i"])
+                .arg(video)
+                .args([
+                    "-map",
+                    "0:a:0",
+                    "-f",
+                    "s16le",
+                    "-acodec",
+                    "pcm_s16le",
+                    "-ar",
+                    "44100",
+                    "-ac",
+                    "2",
+                    "-",
+                ]),
+        );
+        assert!(!out.stdout.is_empty());
+        format!("{:x}", Sha256::digest(&out.stdout))
+    };
+
+    let cold_res = make_pipeline()
+        .run_job(&build_job("cold-1", 0.05, 0.05), &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(dl_count(), 1);
+    let cold_clip = clips_dir.join("cold-1").join(&cold_res.clips[0].file);
+    let cold_info = probe_media(&tools.ffprobe, &cold_clip).await.unwrap();
+    let cold_frames = framemd5(&cold_clip);
+    let cold_audio = audio_hash(&cold_clip);
+
+    // Center pixel must be RED (from real 2..4s scene), NOT magenta from .editor-source/cache!
+    let cold_mid = frame(&tools, &cold_clip, "0.5");
+    assert_rgb(&cold_mid, 540, 960, [255, 0, 0]);
+    // Top-left watermark region (around x=1080*0.05 + 60, y=1920*0.05 + 60) must be GREEN, bottom-right RED.
+    assert_rgb(&cold_mid, 120, 160, [0, 255, 0]);
+    assert_rgb(&cold_mid, 920, 1680, [255, 0, 0]);
+
+    let warm_same_res = make_pipeline()
+        .run_job(&build_job("warm-same", 0.05, 0.05), &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(dl_count(), 1, "warm identical render must reuse cached section");
+    let warm_same_clip = clips_dir.join("warm-same").join(&warm_same_res.clips[0].file);
+    let warm_same_info = probe_media(&tools.ffprobe, &warm_same_clip).await.unwrap();
+    assert_eq!(warm_same_info, cold_info);
+    assert_eq!(framemd5(&warm_same_clip), cold_frames);
+    assert_eq!(audio_hash(&warm_same_clip), cold_audio);
+
+    let warm_moved_res = make_pipeline()
+        .run_job(&build_job("warm-moved", 0.72, 0.80), &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(dl_count(), 1, "moving watermark must reuse cached source with 0 downloads");
+    let warm_moved_clip = clips_dir.join("warm-moved").join(&warm_moved_res.clips[0].file);
+    let warm_moved_info = probe_media(&tools.ffprobe, &warm_moved_clip).await.unwrap();
+    assert_eq!(warm_moved_info, cold_info);
+    assert_eq!(audio_hash(&warm_moved_clip), cold_audio);
+    assert_ne!(framemd5(&warm_moved_clip), cold_frames);
+
+    let moved_mid = frame(&tools, &warm_moved_clip, "0.5");
+    assert_rgb(&moved_mid, 540, 960, [255, 0, 0]);
+    assert_rgb(&moved_mid, 120, 160, [255, 0, 0]);
+    assert_rgb(&moved_mid, 880, 1620, [0, 255, 0]);
+
+    let entries_dir = clips_dir.join(".render-source-cache/v1/entries");
+    let entry_dir = std::fs::read_dir(&entries_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::write(entry_dir.join("media.mp4"), b"CORRUPTED_NOT_PLAYABLE_MP4").unwrap();
+
+    let recover_res = make_pipeline()
+        .run_job(&build_job("warm-recover", 0.05, 0.05), &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(dl_count(), 2, "corrupt cache entry must self-heal via re-download");
+    let recover_clip = clips_dir.join("warm-recover").join(&recover_res.clips[0].file);
+    assert_eq!(framemd5(&recover_clip), cold_frames);
+    assert_eq!(audio_hash(&recover_clip), cold_audio);
+}

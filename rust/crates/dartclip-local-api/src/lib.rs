@@ -142,6 +142,8 @@ impl AppState {
         config.font_dir = self.0.config.fonts_dir.clone();
         // Desktop has the RAM for FFmpeg's automatic filter threading.
         config.filter_threads = dartclip_core::tools::filter_threads_from_env(None);
+        config.render_source_cache.scope =
+            Some(dartclip_core::render_source_cache::RenderSourceCacheScope::DesktopLocal);
         let (providers, image_endpoint, stt_config) = {
             let store = self.settings();
             config.video_encoder = store.encoder().to_owned();
