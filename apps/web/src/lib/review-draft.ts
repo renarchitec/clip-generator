@@ -40,7 +40,7 @@ export type ReviewDraft = import("./api").SourceSettings & {
   captionStyle?: CaptionStyle
   sourceWatermark?: SourceWatermarkConfig | null
   customHashtags?: string
-  ranges: { start: string; end: string; title?: string; reason?: string; hookText?: string; primarySegments?: import("./split-screen").MediaCutSegment[]; splitTimeline?: import("./split-screen").SplitScreenSegment[]; panelImages?: import("./split-screen").ThreePanelImages }[]
+  ranges: { start: string; end: string; secondStart?: string; secondEnd?: string; title?: string; reason?: string; hookText?: string; primarySegments?: import("./split-screen").MediaCutSegment[]; splitTimeline?: import("./split-screen").SplitScreenSegment[]; panelImages?: import("./split-screen").ThreePanelImages }[]
   reviewFirst: boolean
   previewId: string | null
   reviewJobId?: string | null
@@ -62,7 +62,16 @@ export function loadReviewDraft(): ReviewDraft | null {
     if (typeof d.url !== "string" || (d.mode !== "auto" && d.mode !== "manual")) return null
     if (!Array.isArray(d.cueRanges) || d.cueRanges.some((r) => typeof r?.start !== "number" || typeof r?.end !== "number")) return null
     if (d.cueRanges.length > 10) return null
-    if (!Array.isArray(d.ranges) || d.ranges.some((r) => typeof r?.start !== "string" || typeof r?.end !== "string")) return null
+    if (
+      !Array.isArray(d.ranges) ||
+      d.ranges.some(
+        (r) =>
+          typeof r?.start !== "string" ||
+          typeof r?.end !== "string" ||
+          (r.secondStart !== undefined && typeof r.secondStart !== "string") ||
+          (r.secondEnd !== undefined && typeof r.secondEnd !== "string"),
+      )
+    ) return null
     if (d.freeCrop != null) d.freeCrop = normalizeFreeCrop(d.freeCrop)
     if (!["center_crop", "face_tracking", "blurred_fill", "black_bars", "free_crop"].includes(d.reframe)) return null
     return {

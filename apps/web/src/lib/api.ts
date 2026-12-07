@@ -1,15 +1,27 @@
 import {
   CLIP_BULK_MAX,
   CLIP_IMPORT_CHUNK_BYTES, CLIP_IMPORT_MAX_BYTES,
+  CLIP_MERGE_HOOK_TEXT_MAX, CLIP_MERGE_MAX, CLIP_MERGE_MIN, CLIP_MERGE_TITLE_MAX,
+  DEFAULT_MERGE_INTRO_HOOK_MODE, MERGE_INTRO_HOOK_MODES,
   type BulkDeleteClipsResponse, type BulkMoveClipsWorkspaceResponse,
+  type Clip as SharedClip,
   type ClipCandidateEngagement, type ClipGoal, type ClipSelectionInput,
   type ClipImportChunkResponse, type ClipImportInitResponse, type ClipImportResponse, type ClipRemoteLink,
   type ClipPublicationSummary, type HookPresentationSettings, type PublicationResponse,
   type ImageGenSettings, type ImageGenSettingsPatch,
+  type MergeClipsRequest, type MergeClipsStartResponse, type MergeClipsStatusResponse, type MergeIntroHookMode,
   type MicroPromptConfig, type PlatformCaptions, type SocialAccountResponse,
   type CreateWorkspacePayload, type UpdateWorkspacePayload, type WorkspaceEngagementSettings, type WorkspaceResponse,
 } from "@clipper/shared"
-export { CLIP_BULK_MAX, type BulkDeleteClipsResponse, type BulkMoveClipsWorkspaceResponse, type CreateWorkspacePayload, type UpdateWorkspacePayload }
+export {
+  CLIP_BULK_MAX,
+  CLIP_MERGE_HOOK_TEXT_MAX, CLIP_MERGE_MAX, CLIP_MERGE_MIN, CLIP_MERGE_TITLE_MAX,
+  DEFAULT_MERGE_INTRO_HOOK_MODE, MERGE_INTRO_HOOK_MODES,
+  type BulkDeleteClipsResponse, type BulkMoveClipsWorkspaceResponse,
+  type CreateWorkspacePayload, type UpdateWorkspacePayload,
+  type MergeClipsRequest, type MergeClipsStartResponse, type MergeClipsStatusResponse, type MergeIntroHookMode,
+  type SharedClip,
+}
 import { apiUrl, cachedPublishApiBase, isDesktopBuild, normalizePublishApiBase, publishApiUrl, publishAuthHeaders, publishSetupMessage } from "@/lib/desktop"
 import {
   MEDIA_UPLOAD_MAX_BYTES,
@@ -535,6 +547,15 @@ export const bulkDeleteClips = (clipIds: string[]) =>
     method: "POST",
     body: JSON.stringify({ clipIds }),
   })
+
+export const mergeClips = (body: MergeClipsRequest) =>
+  api<MergeClipsStartResponse>("/clips/merge", {
+    method: "POST",
+    body: JSON.stringify(body),
+  })
+
+export const getMergeClipsStatus = (mergeId: string, signal?: AbortSignal) =>
+  api<MergeClipsStatusResponse>(`/clips/merge/${encodeURIComponent(mergeId)}`, { signal })
 export const deleteMedia = (id:string) => api<void>(`/media/${encodeURIComponent(id)}`, {method:"DELETE"})
 export const mediaFileUrl = (id:string) => apiUrl(`/media/${encodeURIComponent(id)}/file`)
 export const getImageGenSettings = () => api<ImageGenSettings>("/media/image-settings")
