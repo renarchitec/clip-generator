@@ -17,7 +17,7 @@ const RANGE_UNAVAILABLE: &str =
     "This range is outside the available DVR window. Refresh the window and choose another range.";
 const CAPTURE_FAILED: &str =
     "YouTube interrupted the DVR capture. Refresh the window and try again.";
-const MAX_RANGE_SEC: f64 = 1800.;
+pub(crate) const MAX_RANGE_SEC: f64 = 1800.;
 const DVR_RETENTION_SEC: u64 = 120 * 3600;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

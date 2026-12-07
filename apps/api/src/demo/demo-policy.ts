@@ -66,7 +66,11 @@ export function validateDemoJob(input: {
   mode: 'auto' | 'manual';
   transcriptSource: TranscriptSource;
   targetDurationSec: number;
-  ranges: readonly { start: number; end: number }[];
+  ranges: readonly {
+    start: number;
+    end: number;
+    primarySegments?: readonly { startSec: number; endSec: number }[];
+  }[];
   jobsUsed: number;
   activeJobs: number;
   clipsUsed: number;
@@ -124,7 +128,10 @@ export function validateDemoJob(input: {
         message: `Mode demo hanya mendukung momen dalam ${Math.round(DEMO_LIMITS.maxSourceSec / 60)} menit pertama video.`,
       };
     }
-    if (range.end - range.start > DEMO_LIMITS.maxRangeDurationSec) {
+    const duration = range.primarySegments?.length
+      ? range.primarySegments.reduce((sum, cut) => sum + cut.endSec - cut.startSec, 0)
+      : range.end - range.start;
+    if (duration > DEMO_LIMITS.maxRangeDurationSec) {
       return {
         ok: false,
         message: `Durasi tiap klip pada mode demo maksimal ${DEMO_LIMITS.maxRangeDurationSec} detik.`,

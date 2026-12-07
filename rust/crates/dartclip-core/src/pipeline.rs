@@ -125,6 +125,13 @@ pub struct MergeIntroHook {
     #[serde(default)]
     pub motion: HookMotion,
 }
+
+struct PrimaryCutInput<'a> {
+    video: &'a Path,
+    start: f64,
+    frames: u64,
+    has_audio: bool,
+}
 impl Pipeline {
     pub fn new(config: PipelineConfig) -> Self {
         Self {
@@ -616,6 +623,47 @@ fn usable_duration(duration: f64) -> bool {
     duration.is_finite() && duration > 0.
 }
 
+const SEPARATE_SEGMENT_GAP_SEC: f64 = 15.0;
+
+fn primary_windows(cuts: &[MediaCutSegment], max_span: f64) -> Vec<(f64, f64)> {
+    let mut windows: Vec<(f64, f64)> = Vec::new();
+    for cut in cuts {
+        match windows.last_mut() {
+            Some((start, end))
+                if cut.start_sec - *end <= SEPARATE_SEGMENT_GAP_SEC
+                    && cut.end_sec - *start <= max_span =>
+            {
+                *end = cut.end_sec
+            }
+            _ => windows.push((cut.start_sec, cut.end_sec)),
+        }
+    }
+    windows
+}
+
+fn primary_cut_inputs<'a>(
+    video: &'a Path,
+    cuts: &[MediaCutSegment],
+    origin: f64,
+    info: tools::MediaInfo,
+    duration_tolerance: f64,
+) -> Result<Vec<PrimaryCutInput<'a>>> {
+    let end = origin + info.duration + duration_tolerance + 0.001;
+    cuts.iter()
+        .map(|cut| {
+            if cut.start_sec < origin - 0.001 || cut.end_sec > end {
+                bail!("primary cuts exceed source duration");
+            }
+            Ok(PrimaryCutInput {
+                video,
+                start: (cut.start_sec - origin).max(0.),
+                frames: MediaCutSegment::frames(cut.start_sec, cut.end_sec),
+                has_audio: info.has_audio,
+            })
+        })
+        .collect()
+}
+
 impl Pipeline {
     async fn watermark_input(
         &self,
@@ -695,6 +743,7 @@ impl Pipeline {
             options,
             None,
             None,
+            None,
             EngagementOverlays::default(),
             cancel,
         )
@@ -704,9 +753,7 @@ impl Pipeline {
 
     async fn stitch_primary_segments(
         &self,
-        video: &Path,
-        segments: &[(f64, f64)],
-        has_audio: bool,
+        segments: &[PrimaryCutInput<'_>],
         out: &Path,
         cancel: &CancellationToken,
     ) -> Result<f64> {
@@ -714,8 +761,17 @@ impl Pipeline {
         let mut filters = Vec::new();
         let mut inputs = String::new();
         let mut total_frames = 0;
-        for (i, &(start, end)) in segments.iter().enumerate() {
-            let frames = MediaCutSegment::frames(start, end);
+        let has_audio = segments.iter().any(|segment| segment.has_audio);
+        for (
+            i,
+            &PrimaryCutInput {
+                video,
+                start,
+                frames,
+                has_audio: segment_has_audio,
+            },
+        ) in segments.iter().enumerate()
+        {
             let duration = frames as f64 / 30.;
             cmd.args([
                 "-ss",
@@ -731,9 +787,11 @@ impl Pipeline {
             inputs.push_str(&format!("[v{i}]"));
             if has_audio {
                 let samples = frames * 1470;
-                filters.push(format!(
-                    "[{i}:a:0]aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,atrim=end_sample={samples},apad=whole_len={samples}[a{i}]"
-                ));
+                filters.push(if segment_has_audio {
+                    format!("[{i}:a:0]aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,atrim=end_sample={samples},apad=whole_len={samples}[a{i}]")
+                } else {
+                    format!("anullsrc=r=44100:cl=stereo,atrim=end_sample={samples}[a{i}]")
+                });
                 inputs.push_str(&format!("[a{i}]"));
             }
             total_frames += frames;
@@ -770,6 +828,7 @@ impl Pipeline {
         cues: &[TranscriptCue],
         out: &Path,
         options: &RenderOptions,
+        cluster_inputs: Option<&[PrimaryCutInput<'_>]>,
         cached: Option<FacecamBox>,
         hook_cover: Option<&Path>,
         overlays: EngagementOverlays<'_>,
@@ -793,36 +852,28 @@ impl Pipeline {
                 bail!("invalid primary cuts");
             }
             if cuts.len() > 1 || (cuts[0].start_sec, cuts[0].end_sec) != (abs_start, abs_end) {
-                let info =
-                    tools::probe_media_cancel(&self.config.tools.ffprobe, &video, cancel).await?;
-                let duration_tolerance = if options.timeline_offset > 0. {
-                    0.1
+                let local;
+                let inputs = if let Some(inputs) = cluster_inputs {
+                    inputs
                 } else {
-                    0.
+                    let info =
+                        tools::probe_media_cancel(&self.config.tools.ffprobe, &video, cancel)
+                            .await?;
+                    let tolerance = if options.timeline_offset > 0. {
+                        0.1
+                    } else {
+                        0.
+                    };
+                    local =
+                        primary_cut_inputs(&video, cuts, options.timeline_offset, info, tolerance)?;
+                    &local
                 };
-                if !MediaCutSegment::valid_for(
-                    cuts,
-                    Some(options.timeline_offset + info.duration + duration_tolerance),
-                ) {
-                    bail!("primary cuts exceed source duration");
-                }
                 let absolute: Vec<_> = cuts
                     .iter()
                     .map(|cut| (cut.start_sec, cut.end_sec))
                     .collect();
-                let local: Vec<_> = absolute
-                    .iter()
-                    .map(|&(start, end)| {
-                        (
-                            (start - options.timeline_offset).max(0.),
-                            (end - options.timeline_offset).max(0.),
-                        )
-                    })
-                    .collect();
                 let path = work.path().join("primary_cut.mov");
-                let duration = self
-                    .stitch_primary_segments(&video, &local, info.has_audio, &path, cancel)
-                    .await?;
+                let duration = self.stitch_primary_segments(inputs, &path, cancel).await?;
                 video = path;
                 stitched_moment = Some(Moment {
                     start: 0.,
@@ -4074,7 +4125,16 @@ impl Pipeline {
             .collect();
         if let Some(dvr) = &dvr {
             for range in &job.ranges {
-                dvr.validate_range((range.start, range.end))?;
+                if let Some(cuts) = &range.primary_segments {
+                    if MediaCutSegment::stitched_duration(cuts) > live::MAX_RANGE_SEC {
+                        bail!("A live clip can be up to 30 minutes long.");
+                    }
+                    for cut in cuts {
+                        dvr.validate_range((cut.start_sec, cut.end_sec))?;
+                    }
+                } else {
+                    dvr.validate_range((range.start, range.end))?;
+                }
             }
         }
         valid_ranges.sort_by(|a, b| a.1.start.total_cmp(&b.1.start));
@@ -4245,7 +4305,7 @@ impl Pipeline {
         }
         let mut cues = within_limit(cues, limit);
         on_progress(stage("select", 0., "memilih momen".into(), None)).await;
-        let moments = if manual {
+        let mut moments = if manual {
             valid_ranges
                 .iter()
                 .map(|(index, r)| Moment {
@@ -4382,11 +4442,27 @@ impl Pipeline {
         let mut clips = Vec::new();
         let mut cached = None;
         on_progress(stage("render", 0., format!("merender {total} clip"), None)).await;
-        for (i, moment) in moments.iter().enumerate() {
+        for (i, moment) in moments.iter_mut().enumerate() {
             check_cancel(cancel)?;
             let n = i + 1;
-            let mut section = None;
-            if full.is_none() {
+            let cuts = manual
+                .then(|| valid_ranges[i].1.primary_segments.as_deref())
+                .flatten();
+            let max_span = if dvr.is_some() {
+                live::MAX_RANGE_SEC
+            } else {
+                f64::INFINITY
+            };
+            let windows = cuts.map_or_else(
+                || vec![(moment.start, moment.end)],
+                |cuts| primary_windows(cuts, max_span),
+            );
+            let mut sections = Vec::new();
+            let downloads = full
+                .is_none()
+                .then(|| tempfile::tempdir_in(dir.path()))
+                .transpose()?;
+            if let Some(downloads) = &downloads {
                 let percent = i as f64 * 100. / total as f64;
                 on_progress(stage(
                     "download",
@@ -4395,100 +4471,112 @@ impl Pipeline {
                     None,
                 ))
                 .await;
-                let prefix = format!("section-{n:02}");
-                let attempt_timeout = manual_section_attempt_timeout(
-                    (moment.start, moment.end),
-                    timeout,
-                    render_deadline_ms,
-                );
-                if let Some(dvr) = &dvr {
-                    match dvr
-                        .capture(
-                            &self.config.tools,
-                            dir.path(),
-                            &prefix,
-                            (moment.start, moment.end),
-                            cancel,
-                        )
-                        .await
-                    {
-                        Ok(path) => section = Some(path),
-                        Err(err) => {
-                            check_cancel(cancel)?;
-                            if live::status(&self.config.tools, &job.url, cancel)
-                                .await
-                                .is_ok_and(|status| status != live::LiveStatus::IsLive)
-                            {
-                                bail!(live::ENDED_ERROR);
+                for (index, bounds) in windows.iter().copied().enumerate() {
+                    let prefix = format!("section-{n:02}-{index:02}");
+                    let attempt_timeout =
+                        manual_section_attempt_timeout(bounds, timeout, render_deadline_ms);
+                    if let Some(dvr) = &dvr {
+                        match dvr
+                            .capture(
+                                &self.config.tools,
+                                downloads.path(),
+                                &prefix,
+                                bounds,
+                                cancel,
+                            )
+                            .await
+                        {
+                            Ok(path) => sections.push(path),
+                            Err(err) => {
+                                check_cancel(cancel)?;
+                                if live::status(&self.config.tools, &job.url, cancel)
+                                    .await
+                                    .is_ok_and(|status| status != live::LiveStatus::IsLive)
+                                {
+                                    bail!(live::ENDED_ERROR);
+                                }
+                                return Err(err);
                             }
-                            return Err(err);
                         }
-                    }
-                } else {
-                    match self
-                        .section(
-                            &job.url,
-                            dir.path(),
-                            &prefix,
-                            (moment.start, moment.end),
-                            seed_previews
-                                || split_config.is_some()
-                                || (manual && valid_ranges[i].1.primary_segments.is_some()),
-                            timeout,
-                            attempt_timeout,
-                            cancel,
-                        )
-                        .await
-                    {
-                        Ok(path) => section = Some(path),
-                        Err(e) => {
-                            check_cancel(cancel)?;
-                            let msg = e.to_string();
-                            if let Some(remaining) = remaining_budget(render_deadline_ms) {
-                                let full_timeout = timeout.min(remaining);
-                                if full_timeout < timeout {
-                                    let secs = remaining.as_secs();
-                                    if msg.contains("timed out after") {
-                                        bail!(
+                    } else {
+                        match self
+                            .section(
+                                &job.url,
+                                downloads.path(),
+                                &prefix,
+                                bounds,
+                                seed_previews || split_config.is_some() || cuts.is_some(),
+                                timeout,
+                                attempt_timeout,
+                                cancel,
+                            )
+                            .await
+                        {
+                            Ok(path) => sections.push(path),
+                            Err(e) => {
+                                check_cancel(cancel)?;
+                                let msg = e.to_string();
+                                if let Some(remaining) = remaining_budget(render_deadline_ms) {
+                                    let full_timeout = timeout.min(remaining);
+                                    if full_timeout < timeout {
+                                        let secs = remaining.as_secs();
+                                        if msg.contains("timed out after") {
+                                            bail!(
                                         "{EDITOR_SECTION_TIMEOUT_ERROR} Sisa waktu render: {secs}s. {msg}"
                                     );
+                                        }
+                                        return Err(e);
                                     }
-                                    return Err(e);
                                 }
-                            }
-                            let duration = self
-                                .source_duration_secs(&job.url, source_duration, cancel)
-                                .await?;
-                            if !full_video_fallback_allowed(duration) {
-                                bail!("{msg}; {FULL_VIDEO_TOO_LONG}");
-                            }
-                            on_progress(stage(
-                                "download",
-                                percent,
-                                "section gagal, mengunduh video penuh".into(),
-                                None,
-                            ))
-                            .await;
-                            full = Some(
-                                self.download_source(
-                                    &job.url,
-                                    dir.path(),
-                                    "source",
+                                let duration = self
+                                    .source_duration_secs(&job.url, source_duration, cancel)
+                                    .await?;
+                                if !full_video_fallback_allowed(duration) {
+                                    bail!("{msg}; {FULL_VIDEO_TOO_LONG}");
+                                }
+                                on_progress(stage(
+                                    "download",
+                                    percent,
+                                    "section gagal, mengunduh video penuh".into(),
                                     None,
-                                    timeout,
-                                    cancel,
-                                )
-                                .await?,
-                            );
+                                ))
+                                .await;
+                                full = Some(
+                                    self.download_source(
+                                        &job.url,
+                                        dir.path(),
+                                        "source",
+                                        None,
+                                        timeout,
+                                        cancel,
+                                    )
+                                    .await?,
+                                );
+                                sections.clear();
+                                break;
+                            }
                         }
                     }
                 }
             }
+            let section = sections.first();
             let video = section
-                .as_ref()
                 .or(full.as_ref())
                 .ok_or_else(|| anyhow!("sumber video tidak tersedia untuk render"))?;
-            let offset = if section.is_some() { moment.start } else { 0. };
+            let offset = section.map_or(0., |_| windows[0].0);
+            let mut cluster_infos = Vec::new();
+            let mut cluster_inputs = Vec::new();
+            if let Some(mut remaining) = cuts.filter(|_| sections.len() > 1) {
+                for (path, &(start, end)) in sections.iter().zip(&windows) {
+                    let info =
+                        tools::probe_media_cancel(&self.config.tools.ffprobe, path, cancel).await?;
+                    let count = remaining.partition_point(|cut| cut.end_sec <= end);
+                    let (cluster, rest) = remaining.split_at(count);
+                    cluster_inputs.extend(primary_cut_inputs(path, cluster, start, info, 0.1)?);
+                    cluster_infos.push(info);
+                    remaining = rest;
+                }
+            }
             opts.timeline_offset = offset;
             opts.primary_segments = if manual {
                 valid_ranges[i].1.primary_segments.clone()
@@ -4508,45 +4596,12 @@ impl Pipeline {
                 end: moment.end - offset,
                 ..moment.clone()
             };
-            let range_cues = if let Some(info) =
-                local_info.filter(|_| manual && (job.captions || match_needs_cues || caption_stt))
-            {
-                on_progress(stage(
-                    "transcribe",
-                    0.,
-                    format!("mentranskrip clip {n}/{total}..."),
-                    None,
-                ))
-                .await;
-                let speech = self
-                    .local_cues(
-                        video,
-                        info,
-                        Some((moment.start, moment.end)),
-                        &job.caption_language,
-                        dir.path(),
-                        cancel,
-                    )
-                    .await;
-                check_cancel(cancel)?;
-                let speech = if job.captions {
-                    speech?
-                } else {
-                    speech.unwrap_or_default()
-                };
-                cues.extend(speech.iter().cloned());
-                on_progress(stage(
-                    "transcribe",
-                    100.,
-                    format!("{} cue dari audio", speech.len()),
-                    None,
-                ))
-                .await;
-                Some(speech)
-            } else if let Some(stt) = manual_stt
+            let local_stt =
+                local_info.filter(|_| manual && (job.captions || match_needs_cues || caption_stt));
+            let remote_stt = manual_stt
                 .as_ref()
-                .filter(|_| requires_manual_stt || match_needs_cues || caption_stt)
-            {
+                .filter(|_| requires_manual_stt || match_needs_cues || caption_stt);
+            let range_cues = if local_stt.is_some() || remote_stt.is_some() {
                 on_progress(stage(
                     "transcribe",
                     0.,
@@ -4554,23 +4609,52 @@ impl Pipeline {
                     None,
                 ))
                 .await;
-                let bounds = section.is_none().then_some((moment.start, moment.end));
-                let speech = stt
-                    .media(
-                        video,
-                        bounds,
-                        moment.start,
-                        &job.caption_language,
-                        dir.path(),
-                        cancel,
-                    )
-                    .await;
-                check_cancel(cancel)?;
-                let speech = if job.captions || (split_config.is_none() && requires_manual_stt) {
-                    speech?
-                } else {
-                    speech.unwrap_or_default()
-                };
+                let mut speech = Vec::new();
+                for (index, &(start, end)) in windows.iter().enumerate() {
+                    let batch = if let Some(info) = local_stt {
+                        self.local_cues(
+                            video,
+                            info,
+                            Some((start, end)),
+                            &job.caption_language,
+                            dir.path(),
+                            cancel,
+                        )
+                        .await
+                    } else if let Some(stt) = remote_stt {
+                        let (source, bounds) = if let Some(path) = sections.get(index) {
+                            let cluster = cluster_infos.get(index);
+                            if cluster.is_some_and(|info| !info.has_audio) {
+                                continue;
+                            }
+                            (
+                                path,
+                                cluster.map(|info| (0., (end - start).min(info.duration))),
+                            )
+                        } else {
+                            (video, Some((start, end)))
+                        };
+                        stt.media(
+                            source,
+                            bounds,
+                            start,
+                            &job.caption_language,
+                            dir.path(),
+                            cancel,
+                        )
+                        .await
+                    } else {
+                        unreachable!()
+                    };
+                    check_cancel(cancel)?;
+                    if job.captions
+                        || (remote_stt.is_some() && split_config.is_none() && requires_manual_stt)
+                    {
+                        speech.extend(batch?);
+                    } else if let Ok(batch) = batch {
+                        speech.extend(batch);
+                    }
+                }
                 cues.extend(speech.iter().cloned());
                 on_progress(stage(
                     "transcribe",
@@ -4584,6 +4668,16 @@ impl Pipeline {
                 None
             };
             let active_cues = range_cues.as_deref().unwrap_or(&cues);
+            if let Some(cuts) = cuts.filter(|_| {
+                valid_ranges[i]
+                    .1
+                    .title
+                    .as_deref()
+                    .is_none_or(|title| title.trim().is_empty())
+            }) {
+                moment.title = llm::title_from_segment_cues(active_cues, cuts);
+                window.title.clone_from(&moment.title);
+            }
             let transcript = if let Some(cuts) = &opts.primary_segments {
                 cuts.iter()
                     .map(|cut| llm::clip_transcript(active_cues, cut.start_sec, cut.end_sec))
@@ -4593,15 +4687,10 @@ impl Pipeline {
             } else {
                 llm::clip_transcript(active_cues, moment.start, moment.end)
             };
-            let effective_duration =
-                opts.primary_segments
-                    .as_ref()
-                    .map_or(window.end - window.start, |cuts| {
-                        cuts.iter()
-                            .map(|cut| MediaCutSegment::frames(cut.start_sec, cut.end_sec))
-                            .sum::<u64>() as f64
-                            / 30.
-                    });
+            let effective_duration = cuts.map_or(
+                window.end - window.start,
+                MediaCutSegment::stitched_duration,
+            );
             let slot = if manual {
                 job.manual_range_slots
                     .get(valid_ranges[i].0)
@@ -4660,6 +4749,7 @@ impl Pipeline {
                     active_cues,
                     &clip,
                     &opts,
+                    (!cluster_inputs.is_empty()).then_some(cluster_inputs.as_slice()),
                     cached,
                     cover_path.as_deref(),
                     EngagementOverlays {
@@ -4733,7 +4823,7 @@ impl Pipeline {
                     url: &job.url,
                     path: video,
                     input_origin: offset,
-                    window: (moment.start, moment.end),
+                    window: section.map_or((moment.start, moment.end), |_| windows[0]),
                     secondary_id: None,
                     workspace_scope: scope,
                     reached_eof: false,
@@ -4747,13 +4837,14 @@ impl Pipeline {
                 )
                 .await;
             }
-            if let Some(section) = section {
-                let _ = fs::remove_file(section);
-            }
             let result = ClipResult {
                 title: moment.title.clone(),
                 start: moment.start,
-                end: moment.end,
+                end: if cuts.is_some_and(|cuts| cuts.len() >= 2) {
+                    moment.start + effective_duration
+                } else {
+                    moment.end
+                },
                 file,
                 transcript: (!transcript.is_empty()).then_some(transcript),
                 viral_score: moment.viral_score,

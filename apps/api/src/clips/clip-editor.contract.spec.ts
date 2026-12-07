@@ -322,6 +322,18 @@ test('editor returns owned video sources and retries the chosen secondary URL', 
   assert.equal(threePanel.secondarySources, undefined);
 });
 
+test('editor restores the original cuts for stitched and legacy clip end times', async (t) => {
+  const f = await fixture(t);
+  const primarySegments = [{ startSec: 10, endSec: 12 }, { startSec: 40, endSec: 43 }];
+  f.original.job.ranges = [{ start: 10, end: 16, title: f.original.title }, { start: 10, end: 43, primarySegments }];
+  for (const endSec of [15, 43]) {
+    f.original.endSec = endSec;
+    const { settings } = await f.service.get('source-clip', 'owner');
+    assert.deepEqual(settings.primarySegments, primarySegments);
+    assert.deepEqual([settings.start, settings.end], [10, 43]);
+  }
+});
+
 test('offset-only edits preserve the existing split timeline through save and snapshot', async (t) => {
   const f = await fixture(t);
   const split: SplitScreenConfig = {

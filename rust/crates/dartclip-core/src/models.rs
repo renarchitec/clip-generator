@@ -395,6 +395,13 @@ impl MediaCutSegment {
     pub(crate) fn frames(start: f64, end: f64) -> u64 {
         ((end - start) * 30.).round().max(1.) as u64
     }
+
+    pub fn stitched_duration(cuts: &[Self]) -> f64 {
+        cuts.iter()
+            .map(|cut| Self::frames(cut.start_sec, cut.end_sec))
+            .sum::<u64>() as f64
+            / 30.
+    }
 }
 
 impl SplitScreenSegment {

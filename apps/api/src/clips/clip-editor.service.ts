@@ -697,8 +697,14 @@ function snapshot(clip: EditorClip): EditorSnapshot {
   const microPrompt = readClipEngagement(clip.engagement).microPrompt ?? jobPrompt;
   const primarySource = publicSource(job.primarySource as unknown as PrimaryMediaSource | null);
   const ranges = Array.isArray(job.ranges) ? job.ranges as unknown as ManualRange[] : [];
-  const originalRange = ranges.find((range) => Math.abs(range.start - clip.startSec) < 0.01 &&
-    (Math.abs(range.end - clip.endSec) < 0.01 || range.title === clip.title))
+  const sameStart = ranges.filter((range) => Math.abs(range.start - clip.startSec) < 0.01);
+  const originalRange = sameStart.find((range) => {
+    if (Math.abs(range.end - clip.endSec) < 0.05) return true;
+    const cuts = range.primarySegments;
+    if (!cuts || cuts.length < 2) return false;
+    const frames = cuts.reduce((sum, cut) => sum + Math.round((cut.endSec - cut.startSec) * 30), 0);
+    return Math.abs(range.start + frames / 30 - clip.endSec) < 0.1;
+  }) ?? sameStart.find((range) => range.title === clip.title)
     ?? (ranges.length === 1 && job.mode === 'manual' ? ranges[0] : undefined);
   const watermarks = normalizeStoredWatermarks(job.watermark).map(({ filePath: _path, mimeType: _mime, ...settings }) => settings);
   const outro = job.outro as { outroId?: string } | null;

@@ -252,7 +252,8 @@ async fn split_cut_sections_keep_absolute_captions_and_hold_capped_secondary_aud
         .await
         .unwrap();
     let clip = &result.clips[0];
-    assert_eq!((clip.start, clip.end), (1.2, 3.8));
+    assert_eq!((clip.start, clip.end), (1.2, 2.5));
+    assert_eq!(clip.title, "First line");
     assert_eq!(clip.transcript.as_deref(), Some("First line Second line"));
     let out = root.join(&job.job_id).join(&clip.file);
     let info = probe_media(&tools.ffprobe, &out).await.unwrap();
