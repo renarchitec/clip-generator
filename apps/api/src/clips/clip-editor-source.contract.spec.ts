@@ -1799,7 +1799,98 @@ test('pre-upgrade same-owner secondary and EOF-clamped primary entries regenerat
     'foreign-preupgrade-bytes',
   );
 
+  const { lstat, readlink } = await import('node:fs/promises');
   const cacheRoot = join(clipsDir, '.editor-source', 'cache');
+
+  const missingMediaUrl = 'https://youtube.test/corrupt-missing-media';
+  const missingMediaFp = sourceFingerprint(missingMediaUrl, 1, 11, 'broll', scope);
+  const missingMediaDir = join(cacheRoot, missingMediaFp);
+  await mkdir(missingMediaDir, { recursive: true });
+  await writeFile(join(missingMediaDir, 'meta.json'), JSON.stringify({
+    workspaceScope: scope, url: missingMediaUrl, startSec: 1, endSec: 11, durationSec: 10, reachedEof: false,
+  }));
+
+  const emptyMediaUrl = 'https://youtube.test/corrupt-empty-media';
+  const emptyMediaFp = sourceFingerprint(emptyMediaUrl, 1, 11, 'broll', scope);
+  const emptyMediaDir = join(cacheRoot, emptyMediaFp);
+  await mkdir(emptyMediaDir, { recursive: true });
+  await writeFile(join(emptyMediaDir, 'source.mp4'), '');
+  await writeFile(join(emptyMediaDir, 'meta.json'), JSON.stringify({
+    workspaceScope: scope, url: emptyMediaUrl, startSec: 1, endSec: 11, durationSec: 10, reachedEof: false,
+  }));
+
+  const dirMediaUrl = 'https://youtube.test/corrupt-dir-media';
+  const dirMediaFp = sourceFingerprint(dirMediaUrl, 1, 11, 'broll', scope);
+  const dirMediaDir = join(cacheRoot, dirMediaFp);
+  await mkdir(join(dirMediaDir, 'source.mp4'), { recursive: true });
+  await writeFile(join(dirMediaDir, 'meta.json'), JSON.stringify({
+    workspaceScope: scope, url: dirMediaUrl, startSec: 1, endSec: 11, durationSec: 10, reachedEof: false,
+  }));
+
+  const contradictoryKeyUrl = 'https://youtube.test/corrupt-contradictory-key';
+  const contradictoryKeyFp = sourceFingerprint(contradictoryKeyUrl, 1, 11, 'broll', scope);
+  const contradictoryKeyDir = join(cacheRoot, contradictoryKeyFp);
+  await mkdir(contradictoryKeyDir, { recursive: true });
+  await writeFile(join(contradictoryKeyDir, 'source.mp4'), 'contradictory-key-bytes');
+  await writeFile(join(contradictoryKeyDir, 'meta.json'), JSON.stringify({
+    workspaceScope: scope,
+    url: contradictoryKeyUrl,
+    startSec: 1,
+    endSec: 11,
+    keyStartSec: 1,
+    keyEndSec: 30,
+    durationSec: 10,
+    reachedEof: false,
+  }));
+
+  const emptyTargetUrl = 'https://youtube.test/corrupt-empty-target-dir';
+  const emptyTargetFp = sourceFingerprint(emptyTargetUrl, 1, 11, 'broll', scope);
+  const emptyTargetDir = join(cacheRoot, emptyTargetFp);
+  await mkdir(emptyTargetDir, { recursive: true });
+
+  const symlinkTargetUrl = 'https://youtube.test/corrupt-target-symlink';
+  const symlinkTargetFp = sourceFingerprint(symlinkTargetUrl, 1, 11, 'broll', scope);
+  const symlinkTargetPath = join(cacheRoot, symlinkTargetFp);
+  const danglingTarget = join(clipsDir, 'media', 'nonexistent-outside-target');
+  await symlink(danglingTarget, symlinkTargetPath);
+
+  const warnings: string[] = [];
+  const svcLogger = (service as unknown as { logger: { warn: (msg: string) => void } }).logger;
+  const origWarn = svcLogger.warn.bind(svcLogger);
+  svcLogger.warn = (msg: string) => {
+    warnings.push(String(msg));
+    origWarn(msg);
+  };
+
+  for (const [label, url, fp, targetPath] of [
+    ['missing-media', missingMediaUrl, missingMediaFp, missingMediaDir],
+    ['empty-media', emptyMediaUrl, emptyMediaFp, emptyMediaDir],
+    ['dir-media', dirMediaUrl, dirMediaFp, dirMediaDir],
+    ['contradictory-key', contradictoryKeyUrl, contradictoryKeyFp, contradictoryKeyDir],
+    ['empty-target-dir', emptyTargetUrl, emptyTargetFp, emptyTargetDir],
+    ['target-symlink', symlinkTargetUrl, symlinkTargetFp, symlinkTargetPath],
+  ] as const) {
+    const beforeStat = await lstat(targetPath);
+    let settled = await service.resolveForGet(`clip-${label}`, 'owner', url, 1, 11, 'broll');
+    for (let i = 0; i < 100 && settled.sourcePrep?.status === 'preparing'; i++) {
+      await new Promise((done) => setTimeout(done, 10));
+      settled = await service.resolveForGet(`clip-${label}`, 'owner', url, 1, 11, 'broll');
+    }
+    assert.equal(settled.sourcePrep?.status, 'failed', `${label} must fail closed`);
+    const afterStat = await lstat(targetPath);
+    assert.equal(afterStat.ino, beforeStat.ino, `${label} must preserve existing target inode`);
+    assert.equal(
+      warnings.some((msg) => msg.includes(fp) && msg.includes('editor_source_publish_conflict')),
+      true,
+      `${label} must classify conflict as editor_source_publish_conflict`,
+    );
+  }
+  svcLogger.warn = origWarn;
+  assert.equal(await readFile(join(contradictoryKeyDir, 'source.mp4'), 'utf8'), 'contradictory-key-bytes');
+  assert.deepEqual(await readdir(emptyTargetDir), []);
+  assert.equal((await lstat(symlinkTargetPath)).isSymbolicLink(), true);
+  assert.equal(await readlink(symlinkTargetPath), danglingTarget);
+
   const staleEvict = join(cacheRoot, '.evict-expired');
   const freshEvict = join(cacheRoot, '.evict-fresh');
   await mkdir(staleEvict, { recursive: true });

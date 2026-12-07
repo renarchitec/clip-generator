@@ -481,14 +481,9 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
       if (signal.aborted) return null;
 
       const targetDir = path.join(cacheRoot, fingerprint);
-      try {
-        await rename(tempDir, targetDir);
+      if (await tryRenameUnoccupied(tempDir, targetDir)) {
         cleanupTemp = false;
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException)?.code;
-        if (code !== 'EEXIST' && code !== 'ENOTEMPTY') {
-          throw error;
-        }
+      } else {
         const winner = await this.adoptValidatedConflictWinner(cacheRoot, fingerprint, meta, boundedSpan);
         if (winner) return winner;
 
@@ -523,17 +518,12 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
               }
             }
           }
-          try {
-            await rename(tempDir, targetDir);
+          if (await tryRenameUnoccupied(tempDir, targetDir)) {
             cleanupTemp = false;
-          } catch (retryError) {
-            const retryCode = (retryError as NodeJS.ErrnoException)?.code;
-            if (retryCode === 'EEXIST' || retryCode === 'ENOTEMPTY') {
-              const retryWinner = await this.adoptValidatedConflictWinner(cacheRoot, fingerprint, meta, boundedSpan);
-              if (retryWinner) return retryWinner;
-              throw new ServiceUnavailableException('editor_source_publish_conflict');
-            }
-            throw retryError;
+          } else {
+            const retryWinner = await this.adoptValidatedConflictWinner(cacheRoot, fingerprint, meta, boundedSpan);
+            if (retryWinner) return retryWinner;
+            throw new ServiceUnavailableException('editor_source_publish_conflict');
           }
         } finally {
           if (removeEvicted) {
@@ -619,7 +609,8 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
       lstat(videoPath).catch(() => null),
     ]);
     if (!metaLstatBefore || metaLstatBefore.isSymbolicLink() || !metaLstatBefore.isFile()
-      || videoLstatBefore?.isSymbolicLink()) {
+      || !videoLstatBefore || videoLstatBefore.isSymbolicLink()
+      || !videoLstatBefore.isFile() || videoLstatBefore.size <= 0) {
       return null;
     }
     const metaHandle = await open(metaPath, OPEN_NOFOLLOW_FLAGS).catch(() => null);
@@ -644,6 +635,23 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     if (!existingMeta || !isPreUpgradeSameOwnerMeta(existingMeta, expectedMeta)) {
       return null;
     }
+    const videoHandle = await open(videoPath, OPEN_NOFOLLOW_FLAGS).catch(() => null);
+    if (!videoHandle) return null;
+    let videoDev = 0;
+    let videoIno = 0;
+    try {
+      const videoFstat = await videoHandle.stat();
+      if (!videoFstat.isFile() || videoFstat.size <= 0
+        || videoFstat.dev !== videoLstatBefore.dev || videoFstat.ino !== videoLstatBefore.ino) {
+        return null;
+      }
+      videoDev = videoFstat.dev;
+      videoIno = videoFstat.ino;
+    } catch {
+      return null;
+    } finally {
+      await videoHandle.close().catch(() => undefined);
+    }
     const [afterDir, metaLstatAfter, videoLstatAfter] = await Promise.all([
       this.resolveCacheEntryDir(fingerprint),
       lstat(metaPath).catch(() => null),
@@ -651,9 +659,11 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     ]);
     if (!afterDir
       || afterDir.dirStat.dev !== before.dirStat.dev || afterDir.dirStat.ino !== before.dirStat.ino
-      || !metaLstatAfter || metaLstatAfter.isSymbolicLink()
+      || !metaLstatAfter || metaLstatAfter.isSymbolicLink() || !metaLstatAfter.isFile()
       || metaLstatAfter.dev !== metaDev || metaLstatAfter.ino !== metaIno
-      || videoLstatAfter?.isSymbolicLink()) {
+      || !videoLstatAfter || videoLstatAfter.isSymbolicLink() || !videoLstatAfter.isFile()
+      || videoLstatAfter.size <= 0
+      || videoLstatAfter.dev !== videoDev || videoLstatAfter.ino !== videoIno) {
       return null;
     }
     return afterDir;
@@ -1120,19 +1130,42 @@ function matchesDirectoryFingerprint(fingerprint: string, meta: CacheMeta): bool
   return sourceFingerprint(meta.url, keyStart, keyEnd, meta.secondaryClipId, meta.workspaceScope) === fingerprint;
 }
 
+async function tryRenameUnoccupied(tempDir: string, targetDir: string): Promise<boolean> {
+  try {
+    await lstat(targetDir);
+    return false;
+  } catch (statError) {
+    if ((statError as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      throw statError;
+    }
+  }
+  try {
+    await rename(tempDir, targetDir);
+    return true;
+  } catch (renameError) {
+    const code = (renameError as NodeJS.ErrnoException)?.code;
+    if (code === 'EEXIST' || code === 'ENOTEMPTY') {
+      return false;
+    }
+    if ((code === 'ENOTDIR' || code === 'EISDIR')
+      && await lstat(targetDir).then(() => true, () => false)) {
+      return false;
+    }
+    throw renameError;
+  }
+}
+
 function isPreUpgradeSameOwnerMeta(existing: CacheMeta, expected: CacheMeta): boolean {
   if (!expected.workspaceScope
     || existing.workspaceScope !== expected.workspaceScope
     || existing.url !== expected.url) {
     return false;
   }
-  if (existing.secondaryClipId !== undefined && existing.secondaryClipId !== expected.secondaryClipId) {
+  if (existing.keyStartSec !== undefined
+    || existing.keyEndSec !== undefined
+    || existing.secondaryClipId !== undefined) {
     return false;
   }
-  const missingKeyInputs = existing.keyStartSec === undefined
-    || existing.keyEndSec === undefined
-    || (expected.secondaryClipId !== undefined && existing.secondaryClipId === undefined);
-  if (!missingKeyInputs) return false;
   const keyStart = expected.keyStartSec ?? expected.startSec;
   const keyEnd = expected.keyEndSec ?? expected.endSec;
   return Math.abs(existing.startSec - keyStart) <= BOUNDED_SPAN_ROUNDING_TOLERANCE_SEC
