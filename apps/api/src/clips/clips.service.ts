@@ -43,7 +43,7 @@ interface ResolvedClip {
 
 export const CLIP_EDITOR_RENDER_LOOKUP = Symbol('CLIP_EDITOR_RENDER_LOOKUP');
 
-const CLIP_LIST_SELECT = {
+export const CLIP_LIST_SELECT = {
   id: true,
   workspaceId: true,
   title: true,
@@ -65,7 +65,7 @@ const NEWEST_CLIP_ORDER: Prisma.ClipOrderByWithRelationInput[] = [{ createdAt: '
 
 type ClipListRow = Prisma.ClipGetPayload<{ select: typeof CLIP_LIST_SELECT }>;
 
-function serializeClipListItem({ publications, editorSettings, engagement, ...clip }: ClipListRow, activeRender: ClipActiveRenderSummary | null) {
+export function serializeClipListItem({ publications, editorSettings, engagement, ...clip }: ClipListRow, activeRender: ClipActiveRenderSummary | null) {
   const { id, url, workspaceId, aspectRatio } = clip.job;
   const settings = (editorSettings as { settings?: { aspectRatio?: string } & Parameters<typeof readEngagementSettings>[0] } | null)?.settings;
   return {

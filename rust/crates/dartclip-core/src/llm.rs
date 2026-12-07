@@ -1388,11 +1388,31 @@ pub(crate) fn round_time(t: f64) -> f64 {
     format!("{t:.2}").parse().unwrap_or(t)
 }
 pub fn title_from_cues(_cues: &[TranscriptCue], start: f64, end: f64) -> String {
-    let clock = |n: f64| {
-        let n = n as u64;
-        format!("{:02}:{:02}", n / 60, n % 60)
-    };
-    format!("Clip {}–{}", clock(start), clock(end))
+    format!("Clip {}–{}", clip_clock(start), clip_clock(end))
+}
+fn clip_clock(seconds: f64) -> String {
+    let n = seconds as u64;
+    format!("{:02}:{:02}", n / 60, n % 60)
+}
+pub(crate) fn title_from_segment_cues(cues: &[TranscriptCue], cuts: &[MediaCutSegment]) -> String {
+    let segments: Vec<_> = cuts
+        .iter()
+        .map(|cut| (cut.start_sec, cut.end_sec))
+        .collect();
+    crate::subtitles::clip_caption_cues_segments(cues, &segments)
+        .into_iter()
+        .map(|cue| normalize(&cue.text))
+        .find(|text| !text.is_empty())
+        .map_or_else(
+            || {
+                format!(
+                    "Clip {}+{}",
+                    clip_clock(cuts[0].start_sec),
+                    clip_clock(cuts[cuts.len() - 1].start_sec)
+                )
+            },
+            |title| cut(&title, 70),
+        )
 }
 pub const NO_CAPTION_SOURCE_ERROR: &str = "This clip has no transcript, so a caption would only be guessed from its timestamp. Set up speech-to-text, or add a clip title or brief, then try again.";
 /// Titles made by `title_from_cues` ("Clip 108:16–110:16") say nothing about the content.
@@ -1408,7 +1428,7 @@ pub fn is_placeholder_title(title: &str) -> bool {
     title
         .trim()
         .strip_prefix("Clip ")
-        .and_then(|range| range.split_once(['–', '-']))
+        .and_then(|range| range.split_once(['–', '-', '+']))
         .is_some_and(|(a, b)| clock(a) && clock(b))
 }
 /// Nothing to write a caption from: the LLM would invent copy from the timestamp.

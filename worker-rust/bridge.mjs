@@ -255,7 +255,7 @@ function processor(taskForJob) {
   return async (job) => {
     const task = taskForJob(job);
     const jobId = job.id ?? job.data?.jobId ?? job.data?.job_id;
-    const cancelKey = (task === 'job' || task === 'editor-source') && jobId ? `cancel:${jobId}` : null;
+    const cancelKey = ['job', 'editor-source', 'merge-clips'].includes(task) && jobId ? `cancel:${jobId}` : null;
     try {
       return await runTask(task, job, cancelKey);
     } catch (error) {
@@ -293,7 +293,7 @@ try {
       queueRedis = new Redis(redisUrl, { maxRetriesPerRequest: null });
       queueRedis.on('error', (error) => warn('Redis BullMQ', error));
       for (const [queue, concurrency, task] of [
-        ['clip-jobs', 1, () => 'job'],
+        ['clip-jobs', 1, (job) => job.name === 'merge-clips' ? 'merge-clips' : 'job'],
         ['previews', 2, () => 'preview'],
         ['captions', 2, (job) => {
           if (job.name === 'brief') return 'brief';

@@ -20,6 +20,8 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/clips/recent", get(recent))
         .route("/api/clips/bulk-workspace", patch(bulk_move_workspace))
         .route("/api/clips/bulk-delete", post(bulk_delete))
+        .route("/api/clips/merge", post(clip_merge::start))
+        .route("/api/clips/merge/{merge_id}", get(clip_merge::status))
         .route("/api/clips/{id}", axum::routing::delete(remove))
         .route("/api/clips/{id}/stream", get(stream))
         .route("/api/clips/{id}/thumbnail", get(thumbnail))
@@ -77,9 +79,9 @@ const LIST_CLIP_COLUMNS: &str =
 const LIST_CLIP_FROM: &str =
     "FROM clips c JOIN jobs j ON j.id=c.job_id LEFT JOIN editor_clips e ON e.clip_id=c.id";
 
-fn map_list_clip(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+pub(crate) fn job_hook_settings(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let engagement = db::json_field(row, "job_engagement", Value::Null)?;
-    let hooks = json!({
+    Ok(json!({
         "hookBanner": row.get::<_, bool>("hook_banner")?,
         "hookMotion": {
             "entrance": row.get::<_, String>("hook_motion_entrance")?,
@@ -87,14 +89,27 @@ fn map_list_clip(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         },
         "hookDisplayMode": engagement["hookDisplayMode"],
         "hookOverlayDuration": engagement["hookOverlayDuration"],
-    });
-    let mut clip = db::clip_with_hooks(row, &hooks)?;
+    }))
+}
+
+fn map_list_clip(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let mut clip = db::clip_with_hooks(row, &job_hook_settings(row)?)?;
     clip["job"] = json!({
         "id": row.get::<_, String>("job_id")?,
         "workspaceId": row.get::<_, Option<String>>("job_workspace_id")?,
         "url": row.get::<_, String>("job_url")?,
         "aspectRatio": row.get::<_, String>("aspect_ratio")?,
     });
+    Ok(clip)
+}
+
+pub(crate) fn list_clip_by_id(db: &rusqlite::Connection, id: &str) -> ApiResult<Value> {
+    let mut clip = db.query_row(
+        &format!("SELECT {LIST_CLIP_COLUMNS} {LIST_CLIP_FROM} WHERE c.id=?1"),
+        [id],
+        map_list_clip,
+    )?;
+    clip["activeRender"] = Value::Null;
     Ok(clip)
 }
 

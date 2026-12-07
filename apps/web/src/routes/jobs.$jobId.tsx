@@ -5,7 +5,7 @@ import { useSplitText } from '@/components/media-source-picker'
 import { formatSplitSyncReadout } from '@/components/split-sync-offset-control'
 import { createFileRoute, Link, redirect, useNavigate } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { ArrowLeft, AudioLines, CalendarClock, Captions, CheckCircle2, CircleAlert, LoaderCircle, Lock, PanelTop, Pencil, Play, Radio, Sparkles, Square, Subtitles, Trash2, Users, Video } from "lucide-react"
+import { ArrowLeft, AudioLines, CalendarClock, Captions, CheckCircle2, CircleAlert, Layers, LoaderCircle, Lock, PanelTop, Pencil, Play, Radio, Sparkles, Square, Subtitles, Trash2, Users, Video } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog"
@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button"
 import { Field, FieldDescription, FieldTitle } from "@/components/ui/field"
 import { toast } from "sonner"
 import { Skeleton } from "@/components/ui/skeleton"
-import { api, isTranscriptSource, mediaFileUrl, trackUserEvent, workspacesKey, type Job, type JobSnapshot, type TranscriptSource, type User } from "@/lib/api"
+import { api, CLIP_MERGE_MIN, isTranscriptSource, mediaFileUrl, trackUserEvent, workspacesKey, type Job, type JobSnapshot, type TranscriptSource, type User } from "@/lib/api"
 import { DEFAULT_CAPTION_STYLE, detectCaptionPreset, normalizeCaptionStyle } from "@/lib/caption-style"
 import { WorkspaceShell } from "@/components/chrome"
 import { MoveJobWorkspaceMenu } from "@/components/workspace-switcher"
@@ -32,6 +32,9 @@ import { clipCardFromJob, EditorRenderPlaceholderCard, JobAssembly } from "@/com
 import { ClipCard, ClipCardGrid } from "@/components/clip-card"
 import { useActiveEditorRenders } from "@/hooks/use-editor-renders"
 import { BatchScheduleDialog } from "@/components/batch-schedule-dialog"
+import { MergeClipsDialog } from "@/components/merge-clips-dialog"
+import { useWorkspaces } from "@/lib/workspaces"
+import { primaryOutputDuration } from "@/lib/split-cuts"
 import { useWatermarkLibrary } from "@/components/watermark-manager"
 import { WatermarkMedia } from "@/components/watermark-media"
 import { useOutroLibrary } from "@/components/outro-manager"
@@ -129,6 +132,8 @@ function JobDetail() {
   })
   const [deleteJobOpen, setDeleteJobOpen] = useState(false)
   const [batchScheduleOpen, setBatchScheduleOpen] = useState(false)
+  const [mergeDialogOpen, setMergeDialogOpen] = useState(false)
+  const { workspaces } = useWorkspaces()
   const isDemo = user.role === "demo"
   const openBatchSchedule = () => {
     if (isDemo) {
@@ -466,7 +471,53 @@ function JobDetail() {
                 {snapshot.mode === "manual" && !!snapshot.ranges?.length && <Field>
                   <FieldTitle>{t.manualRanges}</FieldTitle>
                   <ul className="mt-2 space-y-2">
-                    {snapshot.ranges.map((range, index) => <li key={`${range.start}-${range.end}-${index}`} className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-card px-3 py-2 text-sm"><span className="min-w-0 flex-1"><span className="font-mono tabular-nums">{formatTime(range.start, true)}–{formatTime(range.end, true)}</span>{(range.panelImages?.top || range.panelImages?.bottom) && <span className="mt-1 flex items-center gap-1.5">{([["top", range.panelImages.top], ["bottom", range.panelImages.bottom]] as const).map(([side, img]) => img?.mediaId ? <img key={side} src={mediaFileUrl(img.mediaId)} alt={img.label || (side === "top" ? st.topImage : st.bottomImage)} title={`${side === "top" ? st.topImage : st.bottomImage}: ${img.label || st.image}`} className="size-6 rounded border border-border/70 object-cover" /> : null)}</span>}</span><Badge variant="secondary" className="rounded-full font-normal">{index + 1}</Badge></li>)}
+                    {snapshot.ranges.map((range, index) => {
+                      const segments = range.primarySegments && range.primarySegments.length > 1 ? range.primarySegments : null
+                      const combinedDuration = segments ? primaryOutputDuration(segments) : null
+                      return (
+                        <li key={`${range.start}-${range.end}-${index}`} className="flex items-start justify-between gap-3 rounded-lg border border-border/70 bg-card px-3 py-2 text-sm">
+                          <span className="min-w-0 flex-1">
+                            {segments ? (
+                              <span className="block space-y-1">
+                                <span className="block break-words font-mono text-xs tabular-nums text-foreground">
+                                  {segments.map((seg) => `${formatTime(seg.startSec, true)}–${formatTime(seg.endSec, true)}`).join(" + ")}
+                                </span>
+                                <span className="flex flex-wrap items-center gap-1.5">
+                                  <Badge variant="secondary" className="h-5 rounded-md px-1.5 text-[10px] font-medium">
+                                    {t.combinedClipBadge}
+                                  </Badge>
+                                  {combinedDuration !== null && (
+                                    <span className="font-mono text-xs tabular-nums text-muted-foreground">
+                                      {t.combinedDurationReadout.replace("{duration}", formatTime(combinedDuration, true))}
+                                    </span>
+                                  )}
+                                </span>
+                              </span>
+                            ) : (
+                              <span className="font-mono tabular-nums">{formatTime(range.start, true)}–{formatTime(range.end, true)}</span>
+                            )}
+                            {(range.panelImages?.top || range.panelImages?.bottom) && (
+                              <span className="mt-1 flex items-center gap-1.5">
+                                {([["top", range.panelImages.top], ["bottom", range.panelImages.bottom]] as const).map(([side, img]) =>
+                                  img?.mediaId ? (
+                                    <img
+                                      key={side}
+                                      src={mediaFileUrl(img.mediaId)}
+                                      alt={img.label || (side === "top" ? st.topImage : st.bottomImage)}
+                                      title={`${side === "top" ? st.topImage : st.bottomImage}: ${img.label || st.image}`}
+                                      width={24}
+                                      height={24}
+                                      className="size-6 rounded border border-border/70 object-cover"
+                                    />
+                                  ) : null,
+                                )}
+                              </span>
+                            )}
+                          </span>
+                          <Badge variant="secondary" className="shrink-0 rounded-full font-normal">{index + 1}</Badge>
+                        </li>
+                      )
+                    })}
                   </ul>
                 </Field>}
               </div>
@@ -578,8 +629,20 @@ function JobDetail() {
                       <p className="font-medium">{activeClips.length} {t.clipsReady}</p>
                       <p className="mt-1 text-sm text-muted-foreground" aria-live="polite">{t.complete}</p>
                     </div>
-                    <div className="flex flex-wrap items-center gap-3">
-                      {publishEnabled && !isDesktop && activeClips.length > 0 && <Button type="button" variant="outline" size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={openBatchSchedule}>
+                    <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+                      {!isDemo && activeClips.length >= CLIP_MERGE_MIN && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="min-h-11 gap-1.5 text-xs sm:h-8 sm:min-h-0"
+                          onClick={() => setMergeDialogOpen(true)}
+                        >
+                          <Layers aria-hidden="true" className="size-3.5" />
+                          {t.mergeClips.triggerJob}
+                        </Button>
+                      )}
+                      {publishEnabled && !isDesktop && activeClips.length > 0 && <Button type="button" variant="outline" size="sm" className="min-h-11 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={openBatchSchedule}>
                         {isDemo ? <Lock aria-hidden="true" className="size-3.5" /> : <CalendarClock aria-hidden="true" className="size-3.5" />}
                         {t.scheduleBatch}
                       </Button>}
@@ -620,6 +683,14 @@ function JobDetail() {
           clips={batchClips}
           open={batchScheduleOpen}
           onOpenChange={setBatchScheduleOpen}
+        />
+      )}
+      {!isDemo && snapshot?.status === "done" && activeClips.length >= CLIP_MERGE_MIN && (
+        <MergeClipsDialog
+          open={mergeDialogOpen}
+          onOpenChange={setMergeDialogOpen}
+          initialClips={batchClips}
+          workspaces={workspaces}
         />
       )}
     </WorkspaceShell>

@@ -12,6 +12,7 @@ import { EditorPreviewController } from './editor-preview.controller';
 import { ClipsController } from './clips.controller';
 import { ClipEditorService } from './clip-editor.service';
 import { ClipEditorSourceService } from './clip-editor-source.service';
+import { ClipMergeService } from './clip-merge.service';
 import { diskUploadStorage, MediaModule } from '../media/media.module';
 import { OutrosModule } from '../outros/outros.module';
 import { WatermarksModule } from '../watermarks/watermarks.module';
@@ -40,6 +41,7 @@ import { CLIP_EDITOR_RENDER_LOOKUP, ClipsService } from './clips.service';
     ClipCaptionsService,
     ClipEditorService,
     ClipEditorSourceService,
+    ClipMergeService,
     { provide: CLIP_EDITOR_RENDER_LOOKUP, useExisting: ClipEditorService },
     {
       provide: CAPTION_QUEUE_EVENTS,

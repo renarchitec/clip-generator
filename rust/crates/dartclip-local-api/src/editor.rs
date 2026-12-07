@@ -404,18 +404,42 @@ fn original_range(job: &Value, clip: &Value, has_snapshot: bool) -> Value {
     let Some(ranges) = job["ranges"].as_array() else {
         return Value::Null;
     };
-    let close = |value: &Value, time: &Value| {
-        value
+    let same_start = ranges.iter().filter(|range| {
+        range["start"]
             .as_f64()
-            .zip(time.as_f64())
-            .is_some_and(|(a, b)| (a - b).abs() < 0.01)
-    };
-    ranges
-        .iter()
+            .zip(clip["startSec"].as_f64())
+            .is_some_and(|(start, clip_start)| (start - clip_start).abs() < 0.01)
+    });
+    same_start
+        .clone()
         .find(|range| {
-            close(&range["start"], &clip["startSec"])
-                && (close(&range["end"], &clip["endSec"])
-                    || (!has_snapshot && range["title"] == clip["title"]))
+            let Some(clip_end) = clip["endSec"].as_f64() else {
+                return false;
+            };
+            if range["end"]
+                .as_f64()
+                .is_some_and(|end| (end - clip_end).abs() < 0.05)
+            {
+                return true;
+            }
+            let Ok(cuts) =
+                serde_json::from_value::<Vec<MediaCutSegment>>(range["primarySegments"].clone())
+            else {
+                return false;
+            };
+            cuts.len() >= 2
+                && range["start"].as_f64().is_some_and(|start| {
+                    (start + MediaCutSegment::stitched_duration(&cuts) - clip_end).abs() < 0.1
+                })
+        })
+        .or_else(|| {
+            (!has_snapshot)
+                .then(|| {
+                    same_start
+                        .clone()
+                        .find(|range| range["title"] == clip["title"])
+                })
+                .flatten()
         })
         .or_else(|| {
             (!has_snapshot && ranges.len() == 1 && job["mode"] == "manual").then(|| &ranges[0])

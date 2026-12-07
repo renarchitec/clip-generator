@@ -2315,6 +2315,40 @@ async fn split_editor_prepares_secondary_and_saves_sync_with_new_upload() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn editor_restores_cuts_for_stitched_and_legacy_clip_end_times() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Server::new(&dir).await;
+    let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+    let primary_segments = json!([{"startSec":10,"endSec":12},{"startSec":40,"endSec":43}]);
+    let ranges = json!([
+        {"start":10,"end":16,"title":"Clip title"},
+        {"start":10,"end":43,"primarySegments":primary_segments},
+    ]);
+    let primary = json!({"kind":"upload","filePath":"media/source.mp4","mediaId":"source"});
+    std::fs::create_dir_all(dir.path().join("clips/media")).unwrap();
+    std::fs::write(dir.path().join("clips/media/source.mp4"), "fixture").unwrap();
+    db.execute(
+        "INSERT INTO jobs (id,url,mode,status,ranges_json,primary_source_json,created_at,updated_at)
+         VALUES ('job','media://source','manual','done',?1,?2,'2026-01-01','2026-01-01')",
+        [ranges.to_string(), primary.to_string()],
+    ).unwrap();
+    db.execute_batch(
+        "INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,created_at)
+        VALUES ('clip','job','Clip title',10,15,'clip.mp4','2026-01-01');",
+    )
+    .unwrap();
+    for end in [15., 43.] {
+        db.execute("UPDATE clips SET end_sec=?1 WHERE id='clip'", [end])
+            .unwrap();
+        let view = ok(api.get("/clips/clip/editor")).await;
+        assert_eq!(view["settings"]["primarySegments"], primary_segments);
+        assert_eq!(view["settings"]["start"], 10);
+        assert_eq!(view["settings"]["end"], 43);
+    }
+    api.stop();
+}
+
+#[tokio::test]
 async fn editor_source_uncached_retry_prepares_success() {
     let dir = tempfile::tempdir().unwrap();
     fake_editor_source_tools(dir.path());

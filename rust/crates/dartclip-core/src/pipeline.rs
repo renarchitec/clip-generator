@@ -99,6 +99,39 @@ pub struct Pipeline {
     llm: Option<LlmClient>,
     stt_config: Option<SttConfig>,
 }
+
+#[derive(Debug)]
+pub struct MergedClip {
+    pub duration_sec: f64,
+    pub width: u32,
+    pub height: u32,
+    pub aspect_ratio: AspectRatio,
+    pub first_trimmed: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeClipInput {
+    pub path: PathBuf,
+    #[serde(default, alias = "trim_start_sec")]
+    pub trim_start_sec: f64,
+}
+
+#[derive(Clone, serde::Deserialize)]
+pub struct MergeIntroHook {
+    pub text: String,
+    #[serde(default)]
+    pub template: HookTemplate,
+    #[serde(default)]
+    pub motion: HookMotion,
+}
+
+struct PrimaryCutInput<'a> {
+    video: &'a Path,
+    start: f64,
+    frames: u64,
+    has_audio: bool,
+}
 impl Pipeline {
     pub fn new(config: PipelineConfig) -> Self {
         Self {
@@ -282,9 +315,12 @@ pub fn black_bars(w: u32, h: u32) -> String {
     format!("scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1")
 }
 pub fn blurred_fill(w: u32, h: u32) -> String {
+    blurred_fill_with_labels(w, h, "")
+}
+fn blurred_fill_with_labels(w: u32, h: u32, suffix: &str) -> String {
     // Blur at quarter resolution: same look after upscale, 16x fewer pixels.
     let (bw, bh) = (quarter_even(w), quarter_even(h));
-    format!("split=2[fg][bg];[bg]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},boxblur=luma_radius=min(h\\,w)/10:luma_power=2,scale={w}:{h}:flags=bilinear[blurred];[fg]scale={w}:{h}:force_original_aspect_ratio=decrease[sharp];[blurred][sharp]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2,setsar=1")
+    format!("split=2[fg{suffix}][bg{suffix}];[bg{suffix}]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},boxblur=luma_radius=min(h\\,w)/10:luma_power=2,scale={w}:{h}:flags=bilinear[blurred{suffix}];[fg{suffix}]scale={w}:{h}:force_original_aspect_ratio=decrease[sharp{suffix}];[blurred{suffix}][sharp{suffix}]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2,setsar=1")
 }
 pub(crate) fn quarter_even(n: u32) -> u32 {
     ((f64::from(n) / 8.).round() as u32 * 2).max(2)
@@ -587,6 +623,47 @@ fn usable_duration(duration: f64) -> bool {
     duration.is_finite() && duration > 0.
 }
 
+const SEPARATE_SEGMENT_GAP_SEC: f64 = 15.0;
+
+fn primary_windows(cuts: &[MediaCutSegment], max_span: f64) -> Vec<(f64, f64)> {
+    let mut windows: Vec<(f64, f64)> = Vec::new();
+    for cut in cuts {
+        match windows.last_mut() {
+            Some((start, end))
+                if cut.start_sec - *end <= SEPARATE_SEGMENT_GAP_SEC
+                    && cut.end_sec - *start <= max_span =>
+            {
+                *end = cut.end_sec
+            }
+            _ => windows.push((cut.start_sec, cut.end_sec)),
+        }
+    }
+    windows
+}
+
+fn primary_cut_inputs<'a>(
+    video: &'a Path,
+    cuts: &[MediaCutSegment],
+    origin: f64,
+    info: tools::MediaInfo,
+    duration_tolerance: f64,
+) -> Result<Vec<PrimaryCutInput<'a>>> {
+    let end = origin + info.duration + duration_tolerance + 0.001;
+    cuts.iter()
+        .map(|cut| {
+            if cut.start_sec < origin - 0.001 || cut.end_sec > end {
+                bail!("primary cuts exceed source duration");
+            }
+            Ok(PrimaryCutInput {
+                video,
+                start: (cut.start_sec - origin).max(0.),
+                frames: MediaCutSegment::frames(cut.start_sec, cut.end_sec),
+                has_audio: info.has_audio,
+            })
+        })
+        .collect()
+}
+
 impl Pipeline {
     async fn watermark_input(
         &self,
@@ -666,6 +743,7 @@ impl Pipeline {
             options,
             None,
             None,
+            None,
             EngagementOverlays::default(),
             cancel,
         )
@@ -675,9 +753,7 @@ impl Pipeline {
 
     async fn stitch_primary_segments(
         &self,
-        video: &Path,
-        segments: &[(f64, f64)],
-        has_audio: bool,
+        segments: &[PrimaryCutInput<'_>],
         out: &Path,
         cancel: &CancellationToken,
     ) -> Result<f64> {
@@ -685,8 +761,17 @@ impl Pipeline {
         let mut filters = Vec::new();
         let mut inputs = String::new();
         let mut total_frames = 0;
-        for (i, &(start, end)) in segments.iter().enumerate() {
-            let frames = MediaCutSegment::frames(start, end);
+        let has_audio = segments.iter().any(|segment| segment.has_audio);
+        for (
+            i,
+            &PrimaryCutInput {
+                video,
+                start,
+                frames,
+                has_audio: segment_has_audio,
+            },
+        ) in segments.iter().enumerate()
+        {
             let duration = frames as f64 / 30.;
             cmd.args([
                 "-ss",
@@ -702,9 +787,11 @@ impl Pipeline {
             inputs.push_str(&format!("[v{i}]"));
             if has_audio {
                 let samples = frames * 1470;
-                filters.push(format!(
-                    "[{i}:a:0]aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,atrim=end_sample={samples},apad=whole_len={samples}[a{i}]"
-                ));
+                filters.push(if segment_has_audio {
+                    format!("[{i}:a:0]aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,atrim=end_sample={samples},apad=whole_len={samples}[a{i}]")
+                } else {
+                    format!("anullsrc=r=44100:cl=stereo,atrim=end_sample={samples}[a{i}]")
+                });
                 inputs.push_str(&format!("[a{i}]"));
             }
             total_frames += frames;
@@ -741,6 +828,7 @@ impl Pipeline {
         cues: &[TranscriptCue],
         out: &Path,
         options: &RenderOptions,
+        cluster_inputs: Option<&[PrimaryCutInput<'_>]>,
         cached: Option<FacecamBox>,
         hook_cover: Option<&Path>,
         overlays: EngagementOverlays<'_>,
@@ -764,36 +852,28 @@ impl Pipeline {
                 bail!("invalid primary cuts");
             }
             if cuts.len() > 1 || (cuts[0].start_sec, cuts[0].end_sec) != (abs_start, abs_end) {
-                let info =
-                    tools::probe_media_cancel(&self.config.tools.ffprobe, &video, cancel).await?;
-                let duration_tolerance = if options.timeline_offset > 0. {
-                    0.1
+                let local;
+                let inputs = if let Some(inputs) = cluster_inputs {
+                    inputs
                 } else {
-                    0.
+                    let info =
+                        tools::probe_media_cancel(&self.config.tools.ffprobe, &video, cancel)
+                            .await?;
+                    let tolerance = if options.timeline_offset > 0. {
+                        0.1
+                    } else {
+                        0.
+                    };
+                    local =
+                        primary_cut_inputs(&video, cuts, options.timeline_offset, info, tolerance)?;
+                    &local
                 };
-                if !MediaCutSegment::valid_for(
-                    cuts,
-                    Some(options.timeline_offset + info.duration + duration_tolerance),
-                ) {
-                    bail!("primary cuts exceed source duration");
-                }
                 let absolute: Vec<_> = cuts
                     .iter()
                     .map(|cut| (cut.start_sec, cut.end_sec))
                     .collect();
-                let local: Vec<_> = absolute
-                    .iter()
-                    .map(|&(start, end)| {
-                        (
-                            (start - options.timeline_offset).max(0.),
-                            (end - options.timeline_offset).max(0.),
-                        )
-                    })
-                    .collect();
                 let path = work.path().join("primary_cut.mov");
-                let duration = self
-                    .stitch_primary_segments(&video, &local, info.has_audio, &path, cancel)
-                    .await?;
+                let duration = self.stitch_primary_segments(inputs, &path, cancel).await?;
                 video = path;
                 stitched_moment = Some(Moment {
                     start: 0.,
@@ -1326,6 +1406,222 @@ impl Pipeline {
         Ok(facebox)
     }
 
+    pub async fn merge_clips(
+        &self,
+        inputs: &[MergeClipInput],
+        output: &Path,
+        new_hook: Option<&MergeIntroHook>,
+        copy_poster_from: Option<&Path>,
+        cancel: &CancellationToken,
+    ) -> Result<MergedClip> {
+        check_cancel(cancel)?;
+        if inputs.len() < 2 || inputs.iter().any(|input| !input.path.is_file()) {
+            bail!("merge requires at least two existing clips");
+        }
+        if inputs
+            .iter()
+            .any(|input| !input.trim_start_sec.is_finite() || input.trim_start_sec < 0.)
+        {
+            bail!("merge trim starts must be finite and non-negative");
+        }
+        if new_hook.is_some_and(|hook| {
+            hook.text.trim().is_empty()
+                || hook.text.encode_utf16().count() > CLIP_MERGE_HOOK_TEXT_MAX
+                || hook.text.contains('\0')
+        }) {
+            bail!("invalid merge hook text");
+        }
+        let tools = &self.config.tools;
+        let untrimmed = inputs.iter().all(|input| input.trim_start_sec == 0.);
+        let mut media = Vec::with_capacity(inputs.len());
+        let mut trims = Vec::with_capacity(inputs.len());
+        let mut copyable = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let mut info = tools::probe_media_cancel(&tools.ffprobe, &input.path, cancel).await?;
+            if info.width == 0 || info.height == 0 || !info.duration.is_finite() {
+                bail!("invalid merge input dimensions or duration");
+            }
+            let trim = if info.duration > input.trim_start_sec + 0.1 {
+                input.trim_start_sec
+            } else {
+                0.
+            };
+            if trim > 0. {
+                info.duration = (info.duration - trim).max(0.05);
+            }
+            trims.push(trim);
+            media.push(info);
+            if untrimmed {
+                copyable.push(
+                    match tools::probe_copyable_video(&tools.ffprobe, &input.path, cancel).await {
+                        Ok(video) => video,
+                        Err(err) if cancel.is_cancelled() => return Err(err),
+                        Err(_) => None,
+                    },
+                );
+            }
+        }
+        let first = media[0];
+        let (w, h) = ((first.width & !1).max(2), (first.height & !1).max(2));
+        let fps = first.fps.clamp(1., 60.);
+        let output = canonical_destination(output)?;
+        let dir = tempfile::Builder::new()
+            .prefix(".merge-")
+            .tempdir_in(output.parent().unwrap())?;
+        let tmp = dir.path().join("clip.mp4");
+        let n = inputs.len();
+        let mut copied = false;
+        if untrimmed
+            && (w, h, fps) == (first.width, first.height, first.fps)
+            && copyable[0].is_some()
+            && copyable[1..].iter().all(|video| *video == copyable[0])
+        {
+            let paths: Vec<_> = inputs.iter().map(|input| input.path.as_path()).collect();
+            let duration = media.iter().map(|info| info.duration).sum();
+            match tools::concat_video_copy(
+                &tools.ffmpeg,
+                &tools.ffprobe,
+                &paths,
+                |cmd| {
+                    let mut graph = String::new();
+                    let mut labels = String::new();
+                    for (i, (input, info)) in inputs.iter().zip(&media).enumerate() {
+                        if info.has_audio {
+                            cmd.arg("-i").arg(&input.path);
+                        } else {
+                            tools::silence(cmd, info.duration);
+                        }
+                        graph.push_str(&tools::audio_filter(
+                            &format!("{}:a:0", i + 1),
+                            &format!("a{i}"),
+                            info.duration,
+                            "",
+                        ));
+                        graph.push(';');
+                        labels.push_str(&format!("[a{i}]"));
+                    }
+                    format!("{graph}{labels}concat=n={n}:v=0:a=1[a]")
+                },
+                "128k",
+                (w, h, duration),
+                &tmp,
+                self.config.filter_threads,
+                cancel,
+            )
+            .await
+            {
+                Ok(()) => copied = true,
+                Err(err) if cancel.is_cancelled() => return Err(err),
+                Err(err) => log::warn!("merge stream copy failed, re-encoding: {err:#}"),
+            }
+        }
+        if !copied {
+            let mut cmd = tools::ffmpeg_threaded(&tools.ffmpeg, self.config.filter_threads);
+            for (input, trim) in inputs.iter().zip(&trims) {
+                if *trim > 0. {
+                    cmd.args(["-ss", &format!("{trim:.3}")]);
+                }
+                cmd.arg("-i").arg(&input.path);
+            }
+            let ratio = f64::from(w) / f64::from(h);
+            let mut next = n;
+            let mut graph = String::new();
+            let mut labels = String::new();
+            for (i, info) in media.iter().enumerate() {
+                let input_ratio = f64::from(info.width) / f64::from(info.height);
+                let video = if (input_ratio / ratio - 1.).abs() < 0.01 {
+                    format!("scale={w}:{h},setsar=1")
+                } else {
+                    blurred_fill_with_labels(w, h, &i.to_string())
+                };
+                let audio = if info.has_audio {
+                    i
+                } else {
+                    tools::silence(&mut cmd, info.duration);
+                    next += 1;
+                    next - 1
+                };
+                // FPS conversion after the blur overlay can drop the last frame.
+                graph.push_str(&format!(
+                    "[{i}:v:0]setpts=PTS-STARTPTS,fps={fps:.3},{video},format=yuv420p[v{i}];{};",
+                    tools::audio_filter(
+                        &format!("{audio}:a:0"),
+                        &format!("a{i}"),
+                        info.duration,
+                        ""
+                    )
+                ));
+                labels.push_str(&format!("[v{i}][a{i}]"));
+            }
+            graph.push_str(&format!("{labels}concat=n={n}:v=1:a=1[v][a]"));
+            cmd.args(["-filter_complex", &graph, "-map", "[v]", "-map", "[a]"]);
+            tools::video_encoder(&mut cmd, &self.config.video_encoder, "23");
+            cmd.args([
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-movflags",
+                "+faststart",
+                "-sn",
+                "-f",
+                "mp4",
+            ])
+            .arg(&tmp);
+            tools::run(&mut cmd, self.config.render_timeout, cancel).await?;
+        }
+        if fs::metadata(&tmp)?.len() == 0 {
+            bail!("merge output is empty");
+        }
+        let mut result = tools::probe_media_cancel(&tools.ffprobe, &tmp, cancel).await?;
+        let temp_poster = hook_thumbnail::poster_path(&tmp);
+        let first_trimmed = trims[0] > 0.;
+        if let Some(hook) = new_hook {
+            self.add_intro_hook(
+                (&tmp, 0., result.duration),
+                &tmp,
+                None,
+                hook.clone(),
+                cancel,
+            )
+            .await?;
+            result = tools::probe_media_cancel(&tools.ffprobe, &tmp, cancel).await?;
+        } else if let Some(poster) = copy_poster_from.filter(|_| !first_trimmed) {
+            if !matches!(fs::copy(poster, &temp_poster), Ok(size) if size > 0) {
+                remove_hook_poster(&temp_poster)?;
+            }
+        }
+        if !result.duration.is_finite()
+            || !result.has_audio
+            || (result.width, result.height) != (w, h)
+        {
+            bail!("merge output has invalid media streams");
+        }
+        let aspect_ratio = match w.cmp(&h) {
+            std::cmp::Ordering::Less => AspectRatio::Portrait,
+            std::cmp::Ordering::Equal => AspectRatio::Square,
+            std::cmp::Ordering::Greater => AspectRatio::Landscape,
+        };
+        check_cancel(cancel)?;
+        let poster = hook_thumbnail::poster_path(&output);
+        if temp_poster.is_file() {
+            fs::rename(temp_poster, &poster)?;
+        } else {
+            remove_hook_poster(&poster)?;
+        }
+        if let Err(error) = fs::rename(tmp, output) {
+            let _ = remove_hook_poster(&poster);
+            return Err(error.into());
+        }
+        Ok(MergedClip {
+            duration_sec: result.duration,
+            width: w,
+            height: h,
+            aspect_ratio,
+            first_trimmed,
+        })
+    }
+
     pub async fn append_outro(
         &self,
         clip: &Path,
@@ -1445,7 +1741,7 @@ impl Pipeline {
         tools::concat_video_copy(
             &t.ffmpeg,
             &t.ffprobe,
-            [clip, &part],
+            &[clip, &part],
             |cmd| {
                 let mut next = 1;
                 let mut audio = |path: &Path, m: tools::MediaInfo| {
@@ -1468,6 +1764,7 @@ impl Pipeline {
             "128k",
             (w, h, c.duration + o.duration),
             out,
+            Some(1),
             cancel,
         )
         .await
@@ -1790,7 +2087,9 @@ impl Pipeline {
         let offset = split.config.sync_offset();
         if offset.abs() > 1e-4 && split.catalog.len() == 1 && !split.catalog[0].is_image {
             return Ok(llm::build_sequential_timeline(
-                end - start, &split.catalog, offset,
+                end - start,
+                &split.catalog,
+                offset,
             ));
         }
         if let Some(llm) = self
@@ -1804,7 +2103,9 @@ impl Pipeline {
             }
         }
         Ok(llm::build_sequential_timeline(
-            end - start, &split.catalog, offset,
+            end - start,
+            &split.catalog,
+            offset,
         ))
     }
 
@@ -3459,10 +3760,8 @@ impl Pipeline {
                             .clips
                             .get(&split.catalog[0].id)
                             .context("missing B-roll source")?;
-                        let secondary_seek = split_screen::secondary_seek(
-                            -split.config.sync_offset(),
-                            first,
-                        );
+                        let secondary_seek =
+                            split_screen::secondary_seek(-split.config.sync_offset(), first);
                         (first.path.clone(), None, secondary_seek, first.is_image)
                     };
                 let layout = split_screen::split_panel_dims_for(&split.config);
@@ -3586,22 +3885,50 @@ impl Pipeline {
         let Some(text) = hook_banner_text(moment) else {
             return Ok(());
         };
+        self.add_intro_hook(
+            (source, moment.start, moment.end - moment.start),
+            clip,
+            Some(pre_reframed_cover),
+            MergeIntroHook {
+                text: text.to_owned(),
+                template,
+                motion,
+            },
+            cancel,
+        )
+        .await
+    }
+
+    async fn add_intro_hook(
+        &self,
+        (source, start, duration): (&Path, f64, f64),
+        clip: &Path,
+        pre_reframed_cover: Option<&Path>,
+        MergeIntroHook {
+            text,
+            template,
+            motion,
+        }: MergeIntroHook,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let sidecar = hook_thumbnail::poster_path(clip);
         let parent = clip.parent().unwrap();
         let dir = tempfile::Builder::new()
             .prefix(".hook-")
             .tempdir_in(parent)?;
         let meta = tools::probe_media_cancel(&self.config.tools.ffprobe, clip, cancel).await?;
-        let (cover, needs_focus) = if image::image_dimensions(pre_reframed_cover)
-            .is_ok_and(|dims| dims == (meta.width, meta.height))
-        {
+        let (cover, needs_focus) = if let Some(pre_reframed_cover) =
+            pre_reframed_cover.filter(|cover| {
+                image::image_dimensions(cover).is_ok_and(|dims| dims == (meta.width, meta.height))
+            }) {
             (pre_reframed_cover.to_owned(), false)
         } else {
             let cover = dir.path().join("cover.png");
             hook_thumbnail::cover_frame(
                 &self.config.tools.ffmpeg,
                 source,
-                moment.start,
-                moment.end - moment.start,
+                start,
+                duration,
                 &cover,
                 cancel,
             )
@@ -3610,7 +3937,6 @@ impl Pipeline {
         };
         let faces = self.faces.clone();
         let fonts = self.config.font_dir.clone().unwrap_or_default();
-        let text = text.to_owned();
         // Move the temporary directory into the blocking task so it lives through rendering.
         let (thumb, dir) = tokio::task::spawn_blocking(move || {
             let thumb = dir.path().join("hook.png");
@@ -3799,7 +4125,16 @@ impl Pipeline {
             .collect();
         if let Some(dvr) = &dvr {
             for range in &job.ranges {
-                dvr.validate_range((range.start, range.end))?;
+                if let Some(cuts) = &range.primary_segments {
+                    if MediaCutSegment::stitched_duration(cuts) > live::MAX_RANGE_SEC {
+                        bail!("A live clip can be up to 30 minutes long.");
+                    }
+                    for cut in cuts {
+                        dvr.validate_range((cut.start_sec, cut.end_sec))?;
+                    }
+                } else {
+                    dvr.validate_range((range.start, range.end))?;
+                }
             }
         }
         valid_ranges.sort_by(|a, b| a.1.start.total_cmp(&b.1.start));
@@ -3970,7 +4305,7 @@ impl Pipeline {
         }
         let mut cues = within_limit(cues, limit);
         on_progress(stage("select", 0., "memilih momen".into(), None)).await;
-        let moments = if manual {
+        let mut moments = if manual {
             valid_ranges
                 .iter()
                 .map(|(index, r)| Moment {
@@ -4107,11 +4442,27 @@ impl Pipeline {
         let mut clips = Vec::new();
         let mut cached = None;
         on_progress(stage("render", 0., format!("merender {total} clip"), None)).await;
-        for (i, moment) in moments.iter().enumerate() {
+        for (i, moment) in moments.iter_mut().enumerate() {
             check_cancel(cancel)?;
             let n = i + 1;
-            let mut section = None;
-            if full.is_none() {
+            let cuts = manual
+                .then(|| valid_ranges[i].1.primary_segments.as_deref())
+                .flatten();
+            let max_span = if dvr.is_some() {
+                live::MAX_RANGE_SEC
+            } else {
+                f64::INFINITY
+            };
+            let windows = cuts.map_or_else(
+                || vec![(moment.start, moment.end)],
+                |cuts| primary_windows(cuts, max_span),
+            );
+            let mut sections = Vec::new();
+            let downloads = full
+                .is_none()
+                .then(|| tempfile::tempdir_in(dir.path()))
+                .transpose()?;
+            if let Some(downloads) = &downloads {
                 let percent = i as f64 * 100. / total as f64;
                 on_progress(stage(
                     "download",
@@ -4120,100 +4471,112 @@ impl Pipeline {
                     None,
                 ))
                 .await;
-                let prefix = format!("section-{n:02}");
-                let attempt_timeout = manual_section_attempt_timeout(
-                    (moment.start, moment.end),
-                    timeout,
-                    render_deadline_ms,
-                );
-                if let Some(dvr) = &dvr {
-                    match dvr
-                        .capture(
-                            &self.config.tools,
-                            dir.path(),
-                            &prefix,
-                            (moment.start, moment.end),
-                            cancel,
-                        )
-                        .await
-                    {
-                        Ok(path) => section = Some(path),
-                        Err(err) => {
-                            check_cancel(cancel)?;
-                            if live::status(&self.config.tools, &job.url, cancel)
-                                .await
-                                .is_ok_and(|status| status != live::LiveStatus::IsLive)
-                            {
-                                bail!(live::ENDED_ERROR);
+                for (index, bounds) in windows.iter().copied().enumerate() {
+                    let prefix = format!("section-{n:02}-{index:02}");
+                    let attempt_timeout =
+                        manual_section_attempt_timeout(bounds, timeout, render_deadline_ms);
+                    if let Some(dvr) = &dvr {
+                        match dvr
+                            .capture(
+                                &self.config.tools,
+                                downloads.path(),
+                                &prefix,
+                                bounds,
+                                cancel,
+                            )
+                            .await
+                        {
+                            Ok(path) => sections.push(path),
+                            Err(err) => {
+                                check_cancel(cancel)?;
+                                if live::status(&self.config.tools, &job.url, cancel)
+                                    .await
+                                    .is_ok_and(|status| status != live::LiveStatus::IsLive)
+                                {
+                                    bail!(live::ENDED_ERROR);
+                                }
+                                return Err(err);
                             }
-                            return Err(err);
                         }
-                    }
-                } else {
-                    match self
-                        .section(
-                            &job.url,
-                            dir.path(),
-                            &prefix,
-                            (moment.start, moment.end),
-                            seed_previews
-                                || split_config.is_some()
-                                || (manual && valid_ranges[i].1.primary_segments.is_some()),
-                            timeout,
-                            attempt_timeout,
-                            cancel,
-                        )
-                        .await
-                    {
-                        Ok(path) => section = Some(path),
-                        Err(e) => {
-                            check_cancel(cancel)?;
-                            let msg = e.to_string();
-                            if let Some(remaining) = remaining_budget(render_deadline_ms) {
-                                let full_timeout = timeout.min(remaining);
-                                if full_timeout < timeout {
-                                    let secs = remaining.as_secs();
-                                    if msg.contains("timed out after") {
-                                        bail!(
+                    } else {
+                        match self
+                            .section(
+                                &job.url,
+                                downloads.path(),
+                                &prefix,
+                                bounds,
+                                seed_previews || split_config.is_some() || cuts.is_some(),
+                                timeout,
+                                attempt_timeout,
+                                cancel,
+                            )
+                            .await
+                        {
+                            Ok(path) => sections.push(path),
+                            Err(e) => {
+                                check_cancel(cancel)?;
+                                let msg = e.to_string();
+                                if let Some(remaining) = remaining_budget(render_deadline_ms) {
+                                    let full_timeout = timeout.min(remaining);
+                                    if full_timeout < timeout {
+                                        let secs = remaining.as_secs();
+                                        if msg.contains("timed out after") {
+                                            bail!(
                                         "{EDITOR_SECTION_TIMEOUT_ERROR} Sisa waktu render: {secs}s. {msg}"
                                     );
+                                        }
+                                        return Err(e);
                                     }
-                                    return Err(e);
                                 }
-                            }
-                            let duration = self
-                                .source_duration_secs(&job.url, source_duration, cancel)
-                                .await?;
-                            if !full_video_fallback_allowed(duration) {
-                                bail!("{msg}; {FULL_VIDEO_TOO_LONG}");
-                            }
-                            on_progress(stage(
-                                "download",
-                                percent,
-                                "section gagal, mengunduh video penuh".into(),
-                                None,
-                            ))
-                            .await;
-                            full = Some(
-                                self.download_source(
-                                    &job.url,
-                                    dir.path(),
-                                    "source",
+                                let duration = self
+                                    .source_duration_secs(&job.url, source_duration, cancel)
+                                    .await?;
+                                if !full_video_fallback_allowed(duration) {
+                                    bail!("{msg}; {FULL_VIDEO_TOO_LONG}");
+                                }
+                                on_progress(stage(
+                                    "download",
+                                    percent,
+                                    "section gagal, mengunduh video penuh".into(),
                                     None,
-                                    timeout,
-                                    cancel,
-                                )
-                                .await?,
-                            );
+                                ))
+                                .await;
+                                full = Some(
+                                    self.download_source(
+                                        &job.url,
+                                        dir.path(),
+                                        "source",
+                                        None,
+                                        timeout,
+                                        cancel,
+                                    )
+                                    .await?,
+                                );
+                                sections.clear();
+                                break;
+                            }
                         }
                     }
                 }
             }
+            let section = sections.first();
             let video = section
-                .as_ref()
                 .or(full.as_ref())
                 .ok_or_else(|| anyhow!("sumber video tidak tersedia untuk render"))?;
-            let offset = if section.is_some() { moment.start } else { 0. };
+            let offset = section.map_or(0., |_| windows[0].0);
+            let mut cluster_infos = Vec::new();
+            let mut cluster_inputs = Vec::new();
+            if let Some(mut remaining) = cuts.filter(|_| sections.len() > 1) {
+                for (path, &(start, end)) in sections.iter().zip(&windows) {
+                    let info =
+                        tools::probe_media_cancel(&self.config.tools.ffprobe, path, cancel).await?;
+                    let count = remaining.partition_point(|cut| cut.end_sec <= end);
+                    let (cluster, rest) = remaining.split_at(count);
+                    cluster_inputs.extend(primary_cut_inputs(path, cluster, start, info, 0.1)?);
+                    cluster_infos.push(info);
+                    remaining = rest;
+                }
+            }
             opts.timeline_offset = offset;
             opts.primary_segments = if manual {
                 valid_ranges[i].1.primary_segments.clone()
@@ -4233,45 +4596,12 @@ impl Pipeline {
                 end: moment.end - offset,
                 ..moment.clone()
             };
-            let range_cues = if let Some(info) =
-                local_info.filter(|_| manual && (job.captions || match_needs_cues || caption_stt))
-            {
-                on_progress(stage(
-                    "transcribe",
-                    0.,
-                    format!("mentranskrip clip {n}/{total}..."),
-                    None,
-                ))
-                .await;
-                let speech = self
-                    .local_cues(
-                        video,
-                        info,
-                        Some((moment.start, moment.end)),
-                        &job.caption_language,
-                        dir.path(),
-                        cancel,
-                    )
-                    .await;
-                check_cancel(cancel)?;
-                let speech = if job.captions {
-                    speech?
-                } else {
-                    speech.unwrap_or_default()
-                };
-                cues.extend(speech.iter().cloned());
-                on_progress(stage(
-                    "transcribe",
-                    100.,
-                    format!("{} cue dari audio", speech.len()),
-                    None,
-                ))
-                .await;
-                Some(speech)
-            } else if let Some(stt) = manual_stt
+            let local_stt =
+                local_info.filter(|_| manual && (job.captions || match_needs_cues || caption_stt));
+            let remote_stt = manual_stt
                 .as_ref()
-                .filter(|_| requires_manual_stt || match_needs_cues || caption_stt)
-            {
+                .filter(|_| requires_manual_stt || match_needs_cues || caption_stt);
+            let range_cues = if local_stt.is_some() || remote_stt.is_some() {
                 on_progress(stage(
                     "transcribe",
                     0.,
@@ -4279,23 +4609,52 @@ impl Pipeline {
                     None,
                 ))
                 .await;
-                let bounds = section.is_none().then_some((moment.start, moment.end));
-                let speech = stt
-                    .media(
-                        video,
-                        bounds,
-                        moment.start,
-                        &job.caption_language,
-                        dir.path(),
-                        cancel,
-                    )
-                    .await;
-                check_cancel(cancel)?;
-                let speech = if job.captions || (split_config.is_none() && requires_manual_stt) {
-                    speech?
-                } else {
-                    speech.unwrap_or_default()
-                };
+                let mut speech = Vec::new();
+                for (index, &(start, end)) in windows.iter().enumerate() {
+                    let batch = if let Some(info) = local_stt {
+                        self.local_cues(
+                            video,
+                            info,
+                            Some((start, end)),
+                            &job.caption_language,
+                            dir.path(),
+                            cancel,
+                        )
+                        .await
+                    } else if let Some(stt) = remote_stt {
+                        let (source, bounds) = if let Some(path) = sections.get(index) {
+                            let cluster = cluster_infos.get(index);
+                            if cluster.is_some_and(|info| !info.has_audio) {
+                                continue;
+                            }
+                            (
+                                path,
+                                cluster.map(|info| (0., (end - start).min(info.duration))),
+                            )
+                        } else {
+                            (video, Some((start, end)))
+                        };
+                        stt.media(
+                            source,
+                            bounds,
+                            start,
+                            &job.caption_language,
+                            dir.path(),
+                            cancel,
+                        )
+                        .await
+                    } else {
+                        unreachable!()
+                    };
+                    check_cancel(cancel)?;
+                    if job.captions
+                        || (remote_stt.is_some() && split_config.is_none() && requires_manual_stt)
+                    {
+                        speech.extend(batch?);
+                    } else if let Ok(batch) = batch {
+                        speech.extend(batch);
+                    }
+                }
                 cues.extend(speech.iter().cloned());
                 on_progress(stage(
                     "transcribe",
@@ -4309,6 +4668,16 @@ impl Pipeline {
                 None
             };
             let active_cues = range_cues.as_deref().unwrap_or(&cues);
+            if let Some(cuts) = cuts.filter(|_| {
+                valid_ranges[i]
+                    .1
+                    .title
+                    .as_deref()
+                    .is_none_or(|title| title.trim().is_empty())
+            }) {
+                moment.title = llm::title_from_segment_cues(active_cues, cuts);
+                window.title.clone_from(&moment.title);
+            }
             let transcript = if let Some(cuts) = &opts.primary_segments {
                 cuts.iter()
                     .map(|cut| llm::clip_transcript(active_cues, cut.start_sec, cut.end_sec))
@@ -4318,15 +4687,10 @@ impl Pipeline {
             } else {
                 llm::clip_transcript(active_cues, moment.start, moment.end)
             };
-            let effective_duration =
-                opts.primary_segments
-                    .as_ref()
-                    .map_or(window.end - window.start, |cuts| {
-                        cuts.iter()
-                            .map(|cut| MediaCutSegment::frames(cut.start_sec, cut.end_sec))
-                            .sum::<u64>() as f64
-                            / 30.
-                    });
+            let effective_duration = cuts.map_or(
+                window.end - window.start,
+                MediaCutSegment::stitched_duration,
+            );
             let slot = if manual {
                 job.manual_range_slots
                     .get(valid_ranges[i].0)
@@ -4385,6 +4749,7 @@ impl Pipeline {
                     active_cues,
                     &clip,
                     &opts,
+                    (!cluster_inputs.is_empty()).then_some(cluster_inputs.as_slice()),
                     cached,
                     cover_path.as_deref(),
                     EngagementOverlays {
@@ -4458,7 +4823,7 @@ impl Pipeline {
                     url: &job.url,
                     path: video,
                     input_origin: offset,
-                    window: (moment.start, moment.end),
+                    window: section.map_or((moment.start, moment.end), |_| windows[0]),
                     secondary_id: None,
                     workspace_scope: scope,
                     reached_eof: false,
@@ -4472,13 +4837,14 @@ impl Pipeline {
                 )
                 .await;
             }
-            if let Some(section) = section {
-                let _ = fs::remove_file(section);
-            }
             let result = ClipResult {
                 title: moment.title.clone(),
                 start: moment.start,
-                end: moment.end,
+                end: if cuts.is_some_and(|cuts| cuts.len() >= 2) {
+                    moment.start + effective_duration
+                } else {
+                    moment.end
+                },
                 file,
                 transcript: (!transcript.is_empty()).then_some(transcript),
                 viral_score: moment.viral_score,

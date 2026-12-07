@@ -259,7 +259,7 @@ test('editor returns owned video sources and retries the chosen secondary URL', 
     retried.push(args);
     return { status: 'preparing', rangeKey: '10:20' };
   };
-  const controller = new ClipsController(...[{}, {}, f.service, source, {}] as ConstructorParameters<typeof ClipsController>);
+  const controller = new ClipsController(...[{}, {}, f.service, source, {}, {}] as ConstructorParameters<typeof ClipsController>);
   const owner = { id: 'owner' };
   const view = await controller.getEditor('source-clip', undefined, undefined, owner);
   assert.deepEqual(view.secondarySources, {
@@ -320,6 +320,18 @@ test('editor returns owned video sources and retries the chosen secondary URL', 
   const threePanel = await controller.getEditor('source-clip', undefined, undefined, owner);
   assert.equal(threePanel.settings.splitScreen?.syncOffsetSec, undefined);
   assert.equal(threePanel.secondarySources, undefined);
+});
+
+test('editor restores the original cuts for stitched and legacy clip end times', async (t) => {
+  const f = await fixture(t);
+  const primarySegments = [{ startSec: 10, endSec: 12 }, { startSec: 40, endSec: 43 }];
+  f.original.job.ranges = [{ start: 10, end: 16, title: f.original.title }, { start: 10, end: 43, primarySegments }];
+  for (const endSec of [15, 43]) {
+    f.original.endSec = endSec;
+    const { settings } = await f.service.get('source-clip', 'owner');
+    assert.deepEqual(settings.primarySegments, primarySegments);
+    assert.deepEqual([settings.start, settings.end], [10, 43]);
+  }
 });
 
 test('offset-only edits preserve the existing split timeline through save and snapshot', async (t) => {

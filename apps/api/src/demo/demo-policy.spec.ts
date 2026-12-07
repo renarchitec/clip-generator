@@ -132,6 +132,21 @@ test('demo job enforces manual/review mode, youtube subtitle, 120m range bound, 
   );
 });
 
+test('demo manual cuts use stitched duration and respect the source limit', () => {
+  const validateCuts = (primarySegments: [{ startSec: number; endSec: number }, { startSec: number; endSec: number }]) => validateDemoJob({
+    mode: 'manual',
+    transcriptSource: 'youtube',
+    targetDurationSec: 45,
+    ranges: [{ start: primarySegments[0].startSec, end: primarySegments[1].endSec, primarySegments }],
+    jobsUsed: 0,
+    activeJobs: 0,
+    clipsUsed: 0,
+  });
+  assert.equal(validateCuts([{ startSec: 10, endSec: 30 }, { startSec: 2700, endSec: 2720 }]).ok, true);
+  assert.equal(validateCuts([{ startSec: 10, endSec: 50 }, { startSec: 2700, endSec: 2740 }]).ok, false);
+  assert.equal(validateCuts([{ startSec: 10, endSec: 30 }, { startSec: 7190, endSec: 7210 }]).ok, false);
+});
+
 test('escapeCsvCell neutralizes spreadsheet formulas and quotes commas/newlines', () => {
   assert.equal(escapeCsvCell('=HYPERLINK("x")'), `"'=HYPERLINK(""x"")"`);
   assert.equal(escapeCsvCell('+123'), `'+123`);

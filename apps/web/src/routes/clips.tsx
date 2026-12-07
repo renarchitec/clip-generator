@@ -2,7 +2,7 @@ import { useRuntime } from "@/lib/use-runtime"
 import { CLIP_SORT_OPTIONS, parseClipSort, rankClips, type ClipSort } from "@clipper/shared"
 import { createFileRoute, Link, redirect } from "@tanstack/react-router"
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { ChevronDown, FolderInput, Inbox, ListChecks, LoaderCircle, RefreshCw, Search, Trash2, X } from "lucide-react"
+import { ChevronDown, FolderInput, Inbox, Layers, ListChecks, LoaderCircle, RefreshCw, Search, Trash2, X } from "lucide-react"
 import { useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { toast } from "sonner"
 import { Alert, AlertDescription } from "@/components/ui/alert"
@@ -43,6 +43,7 @@ import {
 } from "@/components/ui/pagination"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { WorkspaceShell } from "@/components/chrome"
 import { WorkspaceBadge } from "@/components/workspace-switcher"
 import { useIsMobile } from "@/hooks/use-mobile"
@@ -61,6 +62,8 @@ import {
   bulkDeleteClips,
   bulkMoveClipsWorkspace,
   CLIP_BULK_MAX,
+  CLIP_MERGE_MAX,
+  CLIP_MERGE_MIN,
   linkedRemoteClipId,
   refreshBulkPublicationMetrics,
   workspacesKey,
@@ -81,6 +84,7 @@ import { useLanguage, useT } from "@/lib/i18n"
 import { cn } from "@/lib/utils"
 import { ClipCard, ClipCardGrid, ClipFeedContext, ClipFeedProvider } from "@/components/clip-card"
 import { EditorRenderPlaceholderCard } from "@/components/job-assembly"
+import { MergeClipsDialog } from "@/components/merge-clips-dialog"
 
 type ClipsSearch = { page?: number; sort?: ClipSort }
 
@@ -120,12 +124,14 @@ function ClipsPage() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [moveMenuOpen, setMoveMenuOpen] = useState(false)
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false)
+  const [mergeDialogOpen, setMergeDialogOpen] = useState(false)
+  const isDemo = user.role === "demo"
   const searchRef = useRef<HTMLInputElement>(null)
   const client = useQueryClient()
   const { isDesktop, publishEnabled } = useRuntime()
   useSyncExternalStore(subscribePublishSession, getPublishSessionRevision, () => 0)
   const desktopSort = isDesktop && sort !== "newest" && publishEnabled && Boolean(getPublishSession())
-  const { hydrated, effectiveWorkspaceId, activeWorkspace, setActiveWorkspaceId, workspacesById } = useWorkspaces()
+  const { hydrated, effectiveWorkspaceId, activeWorkspace, setActiveWorkspaceId, workspaces, workspacesById } = useWorkspaces()
   const prevWorkspaceIdRef = useRef<string | null>(null)
 
   useEffect(() => {
@@ -208,10 +214,19 @@ function ClipsPage() {
   }, [activeEditorRenders, currentPage, debouncedSearch, effectiveWorkspaceId])
 
   const visibleIds = useMemo(() => new Set(items.map((clip) => clip.id)), [items])
+  const itemsById = useMemo(() => new Map(items.map((clip) => [clip.id, clip])), [items])
   const selectablePageIds = useMemo(() => items.slice(0, CLIP_BULK_MAX).map((clip) => clip.id), [items])
   const activeSelectedIds = useMemo(
     () => [...selectedIds].filter((id) => visibleIds.has(id)),
     [selectedIds, visibleIds],
+  )
+  const selectedClips = useMemo(
+    () =>
+      activeSelectedIds.flatMap((id) => {
+        const clip = itemsById.get(id)
+        return clip ? [clip] : []
+      }),
+    [activeSelectedIds, itemsById],
   )
   const activeSelectedSet = useMemo(() => new Set(activeSelectedIds), [activeSelectedIds])
 
@@ -220,6 +235,7 @@ function ClipsPage() {
     setSelectedIds(new Set())
     setMoveMenuOpen(false)
     setDeleteDialogOpen(false)
+    setMergeDialogOpen(false)
   }, [])
 
   useEffect(() => {
@@ -336,7 +352,7 @@ function ClipsPage() {
         return
       }
       if (event.key !== "Escape" || !selectionMode || event.defaultPrevented) return
-      if (moveMenuOpen || deleteDialogOpen || bulkMutating) return
+      if (moveMenuOpen || deleteDialogOpen || mergeDialogOpen || bulkMutating) return
       const target = event.target as HTMLElement | null
       if (
         target &&
@@ -352,7 +368,7 @@ function ClipsPage() {
     }
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
-  }, [selectionMode, moveMenuOpen, deleteDialogOpen, bulkMutating, exitSelectionMode])
+  }, [selectionMode, moveMenuOpen, deleteDialogOpen, mergeDialogOpen, bulkMutating, exitSelectionMode])
 
   const goToPage = (target: number) => {
     const clamped = Math.min(Math.max(1, totalPages), Math.max(1, Math.trunc(target)))
@@ -640,12 +656,14 @@ function ClipsPage() {
       <ClipBulkActionBar
         selectedCount={activeSelectedIds.length}
         allPageSelected={selectablePageIds.length > 0 && selectablePageIds.every((id) => activeSelectedSet.has(id))}
+        canMerge={!isDemo}
         isMoving={bulkMoveMutation.isPending}
         isDeleting={bulkDeleteMutation.isPending}
         moveMenuOpen={moveMenuOpen}
         onMoveMenuOpenChange={setMoveMenuOpen}
         deleteDialogOpen={deleteDialogOpen}
         onDeleteDialogOpenChange={setDeleteDialogOpen}
+        onOpenMerge={() => setMergeDialogOpen(true)}
         onToggleSelectAll={() => {
           if (selectablePageIds.length > 0 && selectablePageIds.every((id) => activeSelectedSet.has(id))) {
             setSelectedIds(new Set())
@@ -665,18 +683,29 @@ function ClipsPage() {
         onExit={exitSelectionMode}
       />
     )}
+    {!isDemo && (
+      <MergeClipsDialog
+        open={mergeDialogOpen}
+        onOpenChange={setMergeDialogOpen}
+        initialClips={selectedClips}
+        workspaces={workspaces}
+        onMerged={() => exitSelectionMode()}
+      />
+    )}
   </WorkspaceShell></ClipFeedProvider>
 }
 
 function ClipBulkActionBar({
   selectedCount,
   allPageSelected,
+  canMerge,
   isMoving,
   isDeleting,
   moveMenuOpen,
   onMoveMenuOpenChange,
   deleteDialogOpen,
   onDeleteDialogOpenChange,
+  onOpenMerge,
   onToggleSelectAll,
   onMoveToWorkspace,
   onConfirmDelete,
@@ -684,12 +713,14 @@ function ClipBulkActionBar({
 }: {
   selectedCount: number
   allPageSelected: boolean
+  canMerge: boolean
   isMoving: boolean
   isDeleting: boolean
   moveMenuOpen: boolean
   onMoveMenuOpenChange: (open: boolean) => void
   deleteDialogOpen: boolean
   onDeleteDialogOpenChange: (open: boolean) => void
+  onOpenMerge: () => void
   onToggleSelectAll: () => void
   onMoveToWorkspace: (workspaceId: string | null) => void
   onConfirmDelete: () => void
@@ -697,12 +728,21 @@ function ClipBulkActionBar({
 }) {
   const t = useT()
   const w = t.workspaces
+  const m = t.mergeClips
   const isMobile = useIsMobile()
   const { minimized: sidebarMinimized } = useSidebarState()
   const { workspaces } = useWorkspaces()
 
   const mutating = isMoving || isDeleting
   const actionDisabled = selectedCount === 0 || mutating
+  const mergeTooMany = selectedCount > CLIP_MERGE_MAX
+  const mergeTooFew = selectedCount < CLIP_MERGE_MIN
+  const mergeDisabled = mutating || mergeTooFew || mergeTooMany
+  const mergeHint = mergeTooMany
+    ? m.maxHint.replace("{max}", String(CLIP_MERGE_MAX))
+    : mergeTooFew
+      ? m.minHint.replace("{min}", String(CLIP_MERGE_MIN))
+      : ""
   const countLabel =
     selectedCount === 0
       ? w.bulkSelectClipsPrompt
@@ -791,7 +831,28 @@ function ClipBulkActionBar({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
+            {canMerge && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span className="inline-flex flex-1 sm:flex-none">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={mergeDisabled}
+                      onClick={onOpenMerge}
+                      aria-describedby={mergeTooMany ? "bulk-merge-limit-hint" : undefined}
+                      className="min-h-11 w-full gap-1.5 px-3 text-xs font-medium sm:min-h-9 sm:w-auto"
+                    >
+                      <Layers aria-hidden="true" className="size-3.5" />
+                      <span>{m.trigger}</span>
+                    </Button>
+                  </span>
+                </TooltipTrigger>
+                {mergeHint && <TooltipContent side="top">{mergeHint}</TooltipContent>}
+              </Tooltip>
+            )}
             {isMobile ? (
               <Drawer open={moveMenuOpen} onOpenChange={onMoveMenuOpenChange}>
                 <DrawerTrigger asChild>{moveTrigger}</DrawerTrigger>
@@ -905,6 +966,11 @@ function ClipBulkActionBar({
               <X aria-hidden="true" className="size-4" />
             </Button>
           </div>
+          {canMerge && mergeTooMany && (
+            <p id="bulk-merge-limit-hint" className="px-1 text-xs text-muted-foreground sm:hidden">
+              {mergeHint}
+            </p>
+          )}
         </div>
       </div>
 

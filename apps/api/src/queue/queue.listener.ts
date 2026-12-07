@@ -38,6 +38,7 @@ import {
   clipBelongsToRun,
   computePendingClipsCount,
   isClipEditorRenderId,
+  isClipMergeJobId,
   parseDbJobId,
 } from './queue.constants';
 
@@ -108,7 +109,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
   }
 
   private async onProgress(bullJobId: string, data: unknown): Promise<void> {
-    if (isClipEditorRenderId(bullJobId)) return;
+    if (isClipEditorRenderId(bullJobId) || isClipMergeJobId(bullJobId)) return;
     const active = await this.resolveActiveRun(bullJobId);
     if (!active) return; // jangan hidupkan ulang job selesai/batal atau run lama
 
@@ -153,6 +154,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
     bullJobId: string,
     returnvalue: unknown,
   ): Promise<void> {
+    if (isClipMergeJobId(bullJobId)) return;
     if (isClipEditorRenderId(bullJobId)) return this.cleanAbandonedEditorRender(bullJobId);
     const active = await this.resolveActiveRun(bullJobId);
     if (!active) return; // abaikan hasil worker setelah selesai/batal atau dari run lama
@@ -347,6 +349,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
   }
 
   private async onFailed(bullJobId: string, failedReason: string): Promise<void> {
+    if (isClipMergeJobId(bullJobId)) return;
     if (isClipEditorRenderId(bullJobId)) return this.cleanAbandonedEditorRender(bullJobId);
     const active = await this.resolveActiveRun(bullJobId);
     if (!active) return; // worker berhenti karena selesai/batal atau berasal dari run lama
