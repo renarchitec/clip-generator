@@ -3,6 +3,10 @@ use crate::{
     hook_thumbnail, live, live_chat,
     llm::{self, LlmClient},
     models::*,
+    render_source_cache::{
+        self, CacheKeyRequest, CacheLimits, CachePlan, RenderSourceCachePolicy,
+        RenderSourceCacheScope, RenderSourceRequestKind, RenderSourceRole,
+    },
     source_watermark,
     split_screen::{self, PreparedBrollClip},
     stt::{self, SttConfig, Transcriber},
@@ -78,6 +82,7 @@ pub struct PipelineConfig {
     pub render_timeout: Duration,
     /// FFmpeg filter threads for multi-frame renders; `None` = FFmpeg auto.
     pub filter_threads: Option<u32>,
+    pub render_source_cache: RenderSourceCachePolicy,
 }
 impl PipelineConfig {
     pub fn new(tools: ToolPaths, clips_dir: impl Into<PathBuf>) -> Self {
@@ -89,8 +94,16 @@ impl PipelineConfig {
             video_encoder: "libx264".into(),
             render_timeout: Duration::from_secs(900),
             filter_threads: Some(1),
+            render_source_cache: RenderSourceCachePolicy::default(),
         }
     }
+}
+
+pub(crate) struct RenderJobCacheCtx {
+    pub(crate) scope: Option<RenderSourceCacheScope>,
+    pub(crate) is_live_dvr: bool,
+    pub(crate) root: PathBuf,
+    pub(crate) limits: CacheLimits,
 }
 #[derive(Clone)]
 pub struct Pipeline {
@@ -1812,21 +1825,27 @@ impl PreviewSeed<'_> {
 
 const SECTION_FORMAT: &str = "bv*[height<=1080][vcodec^=avc1][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[height<=1080][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[ext=mp4][protocol^=http]+ba[ext=mp4][protocol^=http]/b[ext=mp4][protocol^=http]";
 const FULL_FORMAT: &str = "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=mp4]/b[ext=mp4]/b";
+const BROLL_SECTION_FORMAT: &str = "bv*[height<=1080][vcodec^=avc1][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[height<=1080][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/b[height<=1080][ext=mp4][protocol^=http]";
+const BROLL_FULL_FORMAT: &str = "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b[height<=1080]";
+const RENDER_FORCED_CUT_ARGS: &str = "ffmpeg_o:-preset veryfast";
+const LIVE_MATCH_FILTER: &str = "!is_live & live_status != is_upcoming & live_status != post_live";
 const FULL_VIDEO_FALLBACK_MAX_SEC: f64 = 1200.;
 const FULL_VIDEO_TOO_LONG: &str = "sumber terlalu panjang untuk unduh video penuh";
+fn render_source_format(role: RenderSourceRole, section: bool) -> &'static str {
+    match (role, section) {
+        (RenderSourceRole::Primary, true) => SECTION_FORMAT,
+        (RenderSourceRole::Primary, false) => FULL_FORMAT,
+        (RenderSourceRole::Secondary, true) => BROLL_SECTION_FORMAT,
+        (RenderSourceRole::Secondary, false) => BROLL_FULL_FORMAT,
+    }
+}
 fn source_format(prefix: &str, section: bool) -> &'static str {
     if prefix == "editor-src" {
         EDITOR_SECTION_FORMAT
     } else if prefix.starts_with("broll_") {
-        if section {
-            "bv*[height<=1080][vcodec^=avc1][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[height<=1080][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/b[height<=1080][ext=mp4][protocol^=http]"
-        } else {
-            "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b[height<=1080]"
-        }
-    } else if section {
-        SECTION_FORMAT
+        render_source_format(RenderSourceRole::Secondary, section)
     } else {
-        FULL_FORMAT
+        render_source_format(RenderSourceRole::Primary, section)
     }
 }
 fn full_video_fallback_allowed(duration: Option<f64>) -> bool {
@@ -1993,6 +2012,7 @@ impl Pipeline {
         dir: &Path,
         vision: bool,
         require_full_three_panel: bool,
+        render_cache: Option<&RenderJobCacheCtx>,
         cancel: &CancellationToken,
     ) -> Result<Option<Arc<PreparedSplitScreen>>> {
         let Some(config) = config.filter(|c| c.is_active()) else {
@@ -2006,12 +2026,13 @@ impl Pipeline {
                 bail!("three-panel layout requires two images");
             }
         }
-        let sources = split_screen::prepare_broll_sources(
+        let sources = split_screen::prepare_broll_sources_cached(
             self,
             config,
             dir,
             vision && config.auto_match(),
             self.llm.as_ref(),
+            render_cache,
             cancel,
         )
         .await?;
@@ -2116,6 +2137,7 @@ impl Pipeline {
         prefix: &str,
         start: Option<f64>,
         end: Option<f64>,
+        render_cache: Option<&RenderJobCacheCtx>,
         cancel: &CancellationToken,
     ) -> Result<(PathBuf, bool)> {
         validate_url(url)?;
@@ -2134,27 +2156,61 @@ impl Pipeline {
                 bail!("invalid B-roll download range");
             }
             if end.is_finite() {
-                if let Ok(path) = self
-                    .section(
-                        url,
-                        dir,
-                        prefix,
-                        (start, end),
-                        true,
-                        Duration::from_secs(600),
-                        None,
-                        cancel,
-                    )
-                    .await
-                {
+                let res = match render_cache {
+                    Some(ctx) => {
+                        self.render_section(
+                            ctx,
+                            RenderSourceRole::Secondary,
+                            url,
+                            dir,
+                            prefix,
+                            (start, end),
+                            true,
+                            Duration::from_secs(600),
+                            None,
+                            cancel,
+                        )
+                        .await
+                    }
+                    None => {
+                        self.section(
+                            url,
+                            dir,
+                            prefix,
+                            (start, end),
+                            true,
+                            Duration::from_secs(600),
+                            None,
+                            cancel,
+                        )
+                        .await
+                    }
+                };
+                if let Ok(path) = res {
                     return Ok((path, true));
                 }
             }
         }
         check_cancel(cancel)?;
-        self.download_source(url, dir, prefix, None, Duration::from_secs(900), cancel)
-            .await
-            .map(|path| (path, false))
+        let path = match render_cache {
+            Some(ctx) => {
+                self.render_download_full(
+                    ctx,
+                    RenderSourceRole::Secondary,
+                    url,
+                    dir,
+                    prefix,
+                    Duration::from_secs(900),
+                    cancel,
+                )
+                .await?
+            }
+            None => {
+                self.download_source(url, dir, prefix, None, Duration::from_secs(900), cancel)
+                    .await?
+            }
+        };
+        Ok((path, false))
     }
 
     pub(crate) async fn download_broll_image(
@@ -2951,10 +3007,30 @@ impl Pipeline {
         }
     }
 
+    fn effective_cookies_file(&self) -> Option<PathBuf> {
+        self.config.render_source_cache.cookie_source.resolve()
+    }
+
+    fn resolve_render_cache_scope(&self, job: &JobData) -> Option<RenderSourceCacheScope> {
+        if let Some(scope) = job
+            .editor_source_cache_scope
+            .as_deref()
+            .filter(|s| s.starts_with("workspace:") && s.len() > "workspace:".len())
+        {
+            Some(RenderSourceCacheScope::ServerOwner(scope.to_owned()))
+        } else {
+            self.config.render_source_cache.scope.clone()
+        }
+    }
+
     fn ytdlp(&self) -> Command {
+        self.ytdlp_with_cookies(self.effective_cookies_file().as_deref())
+    }
+
+    fn ytdlp_with_cookies(&self, cookies_file: Option<&Path>) -> Command {
         let mut cmd = Command::new(&self.config.tools.ytdlp);
         cmd.arg("--ffmpeg-location").arg(&self.config.tools.ffmpeg);
-        tools::apply_cookies(&mut cmd);
+        tools::apply_cookies_path(&mut cmd, cookies_file);
         cmd
     }
     async fn fetch_cues(
@@ -3235,12 +3311,164 @@ impl Pipeline {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<PathBuf> {
-        self.download_source_inner(url, dir, prefix, section, false, false, timeout, cancel)
-            .await
+        let format = source_format(prefix, section.is_some());
+        let cookies = self.effective_cookies_file();
+        self.download_source_inner_with_options(
+            url,
+            dir,
+            prefix,
+            section,
+            false,
+            false,
+            format,
+            cookies.as_deref(),
+            timeout,
+            cancel,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn download_source_inner(
+    pub(crate) async fn render_download_full(
+        &self,
+        cache_ctx: &RenderJobCacheCtx,
+        role: RenderSourceRole,
+        url: &str,
+        dir: &Path,
+        prefix: &str,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<PathBuf> {
+        check_cancel(cancel)?;
+        let format = render_source_format(role, false);
+        let kind = RenderSourceRequestKind::Full;
+        if timeout.is_zero() {
+            render_source_cache::emit_event("bypass", None, role, &kind, "deadline_expired");
+            let cookies = self.effective_cookies_file();
+            return self
+                .download_source_inner_with_options(
+                    url,
+                    dir,
+                    prefix,
+                    None,
+                    false,
+                    false,
+                    format,
+                    cookies.as_deref(),
+                    timeout,
+                    cancel,
+                )
+                .await;
+        }
+        let live_filter = if live::supports_url(url) {
+            LIVE_MATCH_FILTER
+        } else {
+            ""
+        };
+        let key_req = CacheKeyRequest {
+            scope: cache_ctx.scope.as_ref(),
+            is_live_dvr: cache_ctx.is_live_dvr,
+            url,
+            role,
+            kind: kind.clone(),
+            format_selector: format,
+            force_keyframes: false,
+            cut_encode_args: "",
+            live_match_filter: live_filter,
+            tools: &self.config.tools,
+            policy: &self.config.render_source_cache,
+        };
+        match render_source_cache::plan_request(&key_req) {
+            CachePlan::Bypass {
+                key_hex,
+                reason,
+                cookies_path,
+            } => {
+                render_source_cache::emit_event(
+                    "bypass",
+                    key_hex.as_deref(),
+                    role,
+                    &kind,
+                    reason,
+                );
+                self.download_source_inner_with_options(
+                    url,
+                    dir,
+                    prefix,
+                    None,
+                    false,
+                    false,
+                    format,
+                    cookies_path.as_deref(),
+                    timeout,
+                    cancel,
+                )
+                .await
+            }
+            CachePlan::Eligible { key_hex, snapshot } => {
+                if let Some(pinned) = render_source_cache::lookup_and_pin(
+                    &cache_ctx.root,
+                    &cache_ctx.limits,
+                    &key_hex,
+                    role,
+                    &kind,
+                    dir,
+                    prefix,
+                    &self.config.tools.ffprobe,
+                    cancel,
+                )
+                .await?
+                {
+                    return Ok(pinned);
+                }
+                let path = self
+                    .download_source_inner_with_options(
+                        url,
+                        dir,
+                        prefix,
+                        None,
+                        false,
+                        false,
+                        format,
+                        snapshot.cookies_path.as_deref(),
+                        timeout,
+                        cancel,
+                    )
+                    .await?;
+                match render_source_cache::plan_request(&key_req) {
+                    CachePlan::Eligible {
+                        key_hex: post_key,
+                        snapshot: post_snapshot,
+                    } if post_key == key_hex && post_snapshot == snapshot => {
+                        render_source_cache::store(
+                            &cache_ctx.root,
+                            &cache_ctx.limits,
+                            &key_hex,
+                            role,
+                            &kind,
+                            &path,
+                            &self.config.tools.ffprobe,
+                            cancel,
+                        )
+                        .await?;
+                    }
+                    _ => {
+                        render_source_cache::emit_event(
+                            "bypass",
+                            Some(&key_hex),
+                            role,
+                            &kind,
+                            "auth_changed",
+                        );
+                    }
+                }
+                Ok(path)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_source_inner_with_options(
         &self,
         url: &str,
         dir: &Path,
@@ -3248,14 +3476,21 @@ impl Pipeline {
         section: Option<(f64, f64)>,
         force_keyframes: bool,
         native: bool,
+        format: &str,
+        cookies_file: Option<&Path>,
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<PathBuf> {
-        let format = source_format(prefix, section.is_some());
         let chunk = prefix != "editor-src"
-            && tools::format_allows_http_chunk(&self.config.tools.ytdlp, format, url, cancel)
-                .await?;
-        let mut cmd = self.ytdlp();
+            && tools::format_allows_http_chunk_with_cookies(
+                &self.config.tools.ytdlp,
+                format,
+                url,
+                cookies_file,
+                cancel,
+            )
+            .await?;
+        let mut cmd = self.ytdlp_with_cookies(cookies_file);
         cmd.args([
             "-f",
             format,
@@ -3279,10 +3514,7 @@ impl Pipeline {
             "5",
         ]);
         if live::supports_url(url) {
-            cmd.args([
-                "--match-filters",
-                "!is_live & live_status != is_upcoming & live_status != post_live",
-            ]);
+            cmd.args(["--match-filters", LIVE_MATCH_FILTER]);
         }
         if let Some((s, e)) = section {
             cmd.args(["--download-sections", &format!("*{s:.3}-{e:.3}")]);
@@ -3299,7 +3531,7 @@ impl Pipeline {
                 let preset = if prefix == "editor-src" {
                     "ffmpeg_o:-preset ultrafast -crf 28"
                 } else {
-                    "ffmpeg_o:-preset veryfast"
+                    RENDER_FORCED_CUT_ARGS
                 };
                 cmd.args(["--force-keyframes-at-cuts", "--downloader-args", preset]);
             }
@@ -3410,6 +3642,176 @@ impl Pipeline {
         (watermark, duration)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn render_section(
+        &self,
+        cache_ctx: &RenderJobCacheCtx,
+        role: RenderSourceRole,
+        url: &str,
+        dir: &Path,
+        prefix: &str,
+        window: (f64, f64),
+        exact_cut: bool,
+        timeout: Duration,
+        attempt_timeout: Option<Duration>,
+        cancel: &CancellationToken,
+    ) -> Result<PathBuf> {
+        check_cancel(cancel)?;
+        let format = render_source_format(role, true);
+        let Some(kind) = RenderSourceRequestKind::section(window) else {
+            let fallback_kind = RenderSourceRequestKind::Section {
+                start: format!("{:.3}", window.0),
+                end: format!("{:.3}", window.1),
+            };
+            render_source_cache::emit_event("bypass", None, role, &fallback_kind, "invalid_range");
+            let cookies = self.effective_cookies_file();
+            return self
+                .section_with_options(
+                    url,
+                    dir,
+                    prefix,
+                    window,
+                    exact_cut,
+                    format,
+                    cookies.as_deref(),
+                    timeout,
+                    attempt_timeout,
+                    cancel,
+                )
+                .await;
+        };
+        if timeout.is_zero() || attempt_timeout.is_some_and(|d| d.is_zero()) {
+            render_source_cache::emit_event("bypass", None, role, &kind, "deadline_expired");
+            let cookies = self.effective_cookies_file();
+            return self
+                .section_with_options(
+                    url,
+                    dir,
+                    prefix,
+                    window,
+                    exact_cut,
+                    format,
+                    cookies.as_deref(),
+                    timeout,
+                    attempt_timeout,
+                    cancel,
+                )
+                .await;
+        }
+        let cut_args = if exact_cut {
+            format!("--force-keyframes-at-cuts\0{RENDER_FORCED_CUT_ARGS}")
+        } else {
+            format!(
+                "stream-copy-first;desync-fallback:--force-keyframes-at-cuts\0{RENDER_FORCED_CUT_ARGS}"
+            )
+        };
+        let live_filter = if live::supports_url(url) {
+            LIVE_MATCH_FILTER
+        } else {
+            ""
+        };
+        let key_req = CacheKeyRequest {
+            scope: cache_ctx.scope.as_ref(),
+            is_live_dvr: cache_ctx.is_live_dvr,
+            url,
+            role,
+            kind: kind.clone(),
+            format_selector: format,
+            force_keyframes: exact_cut,
+            cut_encode_args: &cut_args,
+            live_match_filter: live_filter,
+            tools: &self.config.tools,
+            policy: &self.config.render_source_cache,
+        };
+        match render_source_cache::plan_request(&key_req) {
+            CachePlan::Bypass {
+                key_hex,
+                reason,
+                cookies_path,
+            } => {
+                render_source_cache::emit_event(
+                    "bypass",
+                    key_hex.as_deref(),
+                    role,
+                    &kind,
+                    reason,
+                );
+                self.section_with_options(
+                    url,
+                    dir,
+                    prefix,
+                    window,
+                    exact_cut,
+                    format,
+                    cookies_path.as_deref(),
+                    timeout,
+                    attempt_timeout,
+                    cancel,
+                )
+                .await
+            }
+            CachePlan::Eligible { key_hex, snapshot } => {
+                if let Some(pinned) = render_source_cache::lookup_and_pin(
+                    &cache_ctx.root,
+                    &cache_ctx.limits,
+                    &key_hex,
+                    role,
+                    &kind,
+                    dir,
+                    prefix,
+                    &self.config.tools.ffprobe,
+                    cancel,
+                )
+                .await?
+                {
+                    return Ok(pinned);
+                }
+                let path = self
+                    .section_with_options(
+                        url,
+                        dir,
+                        prefix,
+                        window,
+                        exact_cut,
+                        format,
+                        snapshot.cookies_path.as_deref(),
+                        timeout,
+                        attempt_timeout,
+                        cancel,
+                    )
+                    .await?;
+                match render_source_cache::plan_request(&key_req) {
+                    CachePlan::Eligible {
+                        key_hex: post_key,
+                        snapshot: post_snapshot,
+                    } if post_key == key_hex && post_snapshot == snapshot => {
+                        render_source_cache::store(
+                            &cache_ctx.root,
+                            &cache_ctx.limits,
+                            &key_hex,
+                            role,
+                            &kind,
+                            &path,
+                            &self.config.tools.ffprobe,
+                            cancel,
+                        )
+                        .await?;
+                    }
+                    _ => {
+                        render_source_cache::emit_event(
+                            "bypass",
+                            Some(&key_hex),
+                            role,
+                            &kind,
+                            "auth_changed",
+                        );
+                    }
+                }
+                Ok(path)
+            }
+        }
+    }
+
     async fn section(
         &self,
         url: &str,
@@ -3421,6 +3823,37 @@ impl Pipeline {
         attempt_timeout: Option<Duration>,
         cancel: &CancellationToken,
     ) -> Result<PathBuf> {
+        let format = source_format(prefix, true);
+        let cookies = self.effective_cookies_file();
+        self.section_with_options(
+            url,
+            dir,
+            prefix,
+            window,
+            exact_cut,
+            format,
+            cookies.as_deref(),
+            timeout,
+            attempt_timeout,
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn section_with_options(
+        &self,
+        url: &str,
+        dir: &Path,
+        prefix: &str,
+        window: (f64, f64),
+        exact_cut: bool,
+        format: &str,
+        cookies_file: Option<&Path>,
+        timeout: Duration,
+        attempt_timeout: Option<Duration>,
+        cancel: &CancellationToken,
+    ) -> Result<PathBuf> {
         // Single-video sections can stream-copy unless their A/V start times diverge.
         let mut force_keyframes = exact_cut;
         let mut retried_403 = false;
@@ -3428,13 +3861,15 @@ impl Pipeline {
         let attempt_timeout = attempt_timeout.unwrap_or(timeout);
         loop {
             let result = self
-                .download_source_inner(
+                .download_source_inner_with_options(
                     url,
                     dir,
                     prefix,
                     Some(window),
                     force_keyframes,
                     false,
+                    format,
+                    cookies_file,
                     attempt_timeout,
                     cancel,
                 )
@@ -3464,16 +3899,30 @@ impl Pipeline {
                 }
             }
         }
-        self.native_section(url, dir, prefix, window, exact_cut, attempt_timeout, cancel)
-            .await
+        self.native_section_with_options(
+            url,
+            dir,
+            prefix,
+            window,
+            exact_cut,
+            format,
+            cookies_file,
+            attempt_timeout,
+            cancel,
+        )
+        .await
     }
-    async fn native_section(
+
+    #[allow(clippy::too_many_arguments)]
+    async fn native_section_with_options(
         &self,
         url: &str,
         dir: &Path,
         prefix: &str,
         window: (f64, f64),
         exact_cut: bool,
+        format: &str,
+        cookies_file: Option<&Path>,
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<PathBuf> {
@@ -3483,13 +3932,15 @@ impl Pipeline {
             with_section_artifacts(err, &artifacts)
         };
         match self
-            .download_source_inner(
+            .download_source_inner_with_options(
                 url,
                 dir,
                 prefix,
                 Some(window),
                 exact_cut,
                 true,
+                format,
+                cookies_file,
                 timeout,
                 cancel,
             )
@@ -3498,13 +3949,15 @@ impl Pipeline {
             Ok(path) => Ok(path),
             Err(err) if !exact_cut && err.to_string().contains("section A/V tidak sinkron") => {
                 remove_prefix_files(dir, prefix);
-                self.download_source_inner(
+                self.download_source_inner_with_options(
                     url,
                     dir,
                     prefix,
                     Some(window),
                     true,
                     true,
+                    format,
+                    cookies_file,
                     timeout,
                     cancel,
                 )
@@ -3616,7 +4069,7 @@ impl Pipeline {
             .as_ref()
             .filter(|config| !config.three_panel());
         let split = self
-            .prepare_split(preview_split, dir.path(), true, true, cancel)
+            .prepare_split(preview_split, dir.path(), true, true, None, cancel)
             .await?;
         let broll_summaries = split.as_ref().map(|split| {
             split
@@ -3748,7 +4201,7 @@ impl Pipeline {
                 }
             }
             if let Some(split) = self
-                .prepare_split(frame_split.as_ref(), dir.path(), false, true, cancel)
+                .prepare_split(frame_split.as_ref(), dir.path(), false, true, None, cancel)
                 .await?
             {
                 let (top_panel, bottom_panel, secondary_seek, first_is_image) =
@@ -4016,7 +4469,7 @@ impl Pipeline {
         check_cancel(cancel)?;
         let render_deadline_ms = job.render_deadline_at_pickup();
         let scope = job.editor_source_cache_scope.as_deref();
-        let seed_previews = scope.is_some() || std::env::var_os("YTDLP_COOKIES_FILE").is_none();
+        let seed_previews = scope.is_some() || self.effective_cookies_file().is_none();
         let mut seed_budget = EDITOR_PREVIEW_SEED_TIMEOUT;
         let local = self.local_primary(job.primary_source.as_ref(), &job.url)?;
         let local_info = if let Some(path) = &local {
@@ -4039,6 +4492,12 @@ impl Pipeline {
             bail!("job_id tidak valid: {:?}", job.job_id);
         }
         fs::create_dir_all(&self.config.clips_dir)?;
+        let clips_root = self
+            .config
+            .clips_dir
+            .canonicalize()
+            .unwrap_or_else(|_| self.config.clips_dir.clone());
+        render_source_cache::prune_before_job(&clips_root, &self.config.render_source_cache);
         let minimum = std::env::var("MIN_FREE_GB")
             .ok()
             .and_then(|s| s.trim().parse::<f64>().ok())
@@ -4086,6 +4545,15 @@ impl Pipeline {
             }
         } else {
             None
+        };
+        let render_cache = RenderJobCacheCtx {
+            scope: self.resolve_render_cache_scope(job),
+            is_live_dvr: dvr.is_some(),
+            root: render_source_cache::cache_root_for(
+                &clips_root,
+                &self.config.render_source_cache,
+            ),
+            limits: CacheLimits::from_policy(&self.config.render_source_cache),
         };
         let exact_range =
             dvr.is_some() || job.hook_text_override.is_some() || job.facecam_layout.is_some();
@@ -4178,7 +4646,9 @@ impl Pipeline {
         if !manual && !local_job {
             if let Some(limit) = limit {
                 full = self
-                    .section(
+                    .render_section(
+                        &render_cache,
+                        RenderSourceRole::Primary,
                         &job.url,
                         dir.path(),
                         "source",
@@ -4193,8 +4663,16 @@ impl Pipeline {
             }
             if full.is_none() {
                 full = Some(
-                    self.download_source(&job.url, dir.path(), "source", None, timeout, cancel)
-                        .await?,
+                    self.render_download_full(
+                        &render_cache,
+                        RenderSourceRole::Primary,
+                        &job.url,
+                        dir.path(),
+                        "source",
+                        timeout,
+                        cancel,
+                    )
+                    .await?,
                 );
             }
         }
@@ -4392,6 +4870,7 @@ impl Pipeline {
                 dir.path(),
                 !manual || needs_split_cues,
                 !manual,
+                Some(&render_cache),
                 cancel,
             )
             .await?;
@@ -4500,7 +4979,9 @@ impl Pipeline {
                         }
                     } else {
                         match self
-                            .section(
+                            .render_section(
+                                &render_cache,
+                                RenderSourceRole::Primary,
                                 &job.url,
                                 downloads.path(),
                                 &prefix,
@@ -4522,8 +5003,8 @@ impl Pipeline {
                                         let secs = remaining.as_secs();
                                         if msg.contains("timed out after") {
                                             bail!(
-                                        "{EDITOR_SECTION_TIMEOUT_ERROR} Sisa waktu render: {secs}s. {msg}"
-                                    );
+                                                "{EDITOR_SECTION_TIMEOUT_ERROR} Sisa waktu render: {secs}s. {msg}"
+                                            );
                                         }
                                         return Err(e);
                                     }
@@ -4542,11 +5023,12 @@ impl Pipeline {
                                 ))
                                 .await;
                                 full = Some(
-                                    self.download_source(
+                                    self.render_download_full(
+                                        &render_cache,
+                                        RenderSourceRole::Primary,
                                         &job.url,
                                         dir.path(),
                                         "source",
-                                        None,
                                         timeout,
                                         cancel,
                                     )
@@ -5505,6 +5987,7 @@ esac
                 "broll",
                 Some(100.),
                 Some(110.),
+                None,
                 &CancellationToken::new(),
             )
             .await
@@ -5859,5 +6342,898 @@ esac
             assert!(call.contains("-N 8"), "{call}");
             assert!(call.contains("--http-chunk-size 10M"), "{call}");
         }
+    }
+
+    #[cfg(unix)]
+    fn install_fake_render_tools(
+        bin_dir: &Path,
+        video_log: &Path,
+        probe_log: &Path,
+        ffmpeg_log: &Path,
+    ) -> ToolPaths {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ytdlp = bin_dir.join("yt-dlp");
+        let ffmpeg = bin_dir.join("ffmpeg");
+        let ffprobe = bin_dir.join("ffprobe");
+
+        fs::write(
+            &ytdlp,
+            format!(
+                r#"#!/bin/sh
+all_args="$*"
+skip=0
+is_json=0
+is_print=0
+out=''
+for arg in "$@"; do
+  case "$arg" in
+    --skip-download) skip=1 ;;
+    -j|--dump-single-json) is_json=1 ;;
+    --print) is_print=1 ;;
+  esac
+done
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+  shift
+done
+if [ "$skip" -eq 1 ]; then
+  printf '%s\n' "$all_args" >> "{probe_log}"
+  if [ "$is_print" -eq 1 ]; then
+    printf '300\n'
+    exit 0
+  fi
+  if [ "$is_json" -eq 1 ]; then
+    printf '%s\n' '{{"protocol":"https","live_status":"not_live","duration":300}}'
+    exit 0
+  fi
+  if [ -n "$out" ]; then
+    base="${{out%.*}}"
+    printf 'WEBVTT\n\n00:00:01.000 --> 00:02:30.000\nhello world sample transcript line\n' > "${{base}}.en.vtt"
+  fi
+  exit 0
+fi
+printf '%s\n' "$all_args" >> "{video_log}"
+printf 'fake-mp4-video-bytes' > "${{out%.*}}.mp4"
+"#,
+                probe_log = probe_log.display(),
+                video_log = video_log.display(),
+            ),
+        )
+        .unwrap();
+
+        fs::write(
+            &ffmpeg,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> "{ffmpeg_log}"
+if [ -f "{bin_dir}/fail_ffmpeg" ]; then
+  exit 1
+fi
+for arg in "$@"; do
+  case "$arg" in
+    *source_watermark.png) [ -f "$arg" ] || exit 9 ;;
+  esac
+done
+last=''
+for arg in "$@"; do last="$arg"; done
+case "$last" in
+  pipe:1) exit 0 ;;
+  *)
+    mkdir -p "$(dirname "$last")"
+    printf 'rendered-media-bytes' > "$last"
+    ;;
+esac
+"#,
+                ffmpeg_log = ffmpeg_log.display(),
+                bin_dir = bin_dir.display(),
+            ),
+        )
+        .unwrap();
+
+        fs::write(
+            &ffprobe,
+            r#"#!/bin/sh
+case "$*" in
+  *stream=start_time*) echo '0.000' ;;
+  *extradata_hash*) printf '%s\n' '{"streams":[]}' ;;
+  *) printf '%s\n' '{"streams":[{"codec_type":"video","width":1080,"height":1920,"r_frame_rate":"30/1","avg_frame_rate":"30/1","duration":"120.0"},{"codec_type":"audio","duration":"120.0"}],"format":{"duration":"120.0"}}' ;;
+esac
+"#,
+        )
+        .unwrap();
+
+        for tool in [&ytdlp, &ffmpeg, &ffprobe] {
+            fs::set_permissions(tool, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        ToolPaths {
+            ffmpeg,
+            ffprobe,
+            ytdlp,
+        }
+    }
+
+    fn count_lines(path: &Path) -> usize {
+        fs::read_to_string(path)
+            .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0)
+    }
+
+    fn hermetic_cache_config(tools: ToolPaths, clips_dir: &Path) -> PipelineConfig {
+        let mut cfg = PipelineConfig::new(tools, clips_dir);
+        cfg.render_source_cache.min_free_bytes_override = Some(0);
+        cfg.render_source_cache.cookie_source =
+            crate::render_source_cache::CookieSource::Fixed(None);
+        cfg.render_source_cache.ytdlp_config_paths_override = Some(vec![]);
+        cfg.render_source_cache.external_auth_env_override = Some(false);
+        cfg
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn render_cache_reuses_downloads_across_watermark_retry_editor_auto_broll_and_multicut() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let clips_dir = dir.path().join("clips");
+        let work_dir = dir.path().join("work");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&clips_dir).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+
+        // Create a real PNG watermark inside clips_dir/watermarks so resolve_asset includes it.
+        let wm_dir = clips_dir.join("watermarks");
+        fs::create_dir_all(&wm_dir).unwrap();
+        let mut wm_img = image::RgbaImage::new(16, 16);
+        for px in wm_img.pixels_mut() {
+            *px = image::Rgba([0, 255, 0, 255]);
+        }
+        wm_img.save(wm_dir.join("brand.png")).unwrap();
+
+        let video_log = dir.path().join("video.log");
+        let probe_log = dir.path().join("probe.log");
+        let ffmpeg_log = dir.path().join("ffmpeg.log");
+        let tools = install_fake_render_tools(&bin_dir, &video_log, &probe_log, &ffmpeg_log);
+
+        let make_pipeline = || {
+            let mut cfg = hermetic_cache_config(tools.clone(), &clips_dir);
+            cfg.temp_root = Some(work_dir.clone());
+            Pipeline::new(cfg)
+        };
+
+        let job1 = JobData::from_json(serde_json::json!({
+            "jobId": "wm-run-1",
+            "url": "https://example.test/watch?v=vid1",
+            "editorSourceCacheScope": "workspace:user-1",
+            "mode": "manual",
+            "captions": false,
+            "normalizeAudio": false,
+            "ranges": [{"start": 10.04, "end": 20.04, "title": "Clip One"}],
+            "watermark": {"filePath": "watermarks/brand.png", "x": 0.10, "y": 0.12, "scale": 0.15, "opacity": 0.9}
+        }))
+        .unwrap();
+        let res1 = make_pipeline()
+            .run_job(&job1, &CancellationToken::new(), |_| async {})
+            .await
+            .unwrap();
+        assert_eq!(res1.clips.len(), 1);
+        assert_eq!(count_lines(&video_log), 1);
+
+        let job2 = JobData::from_json(serde_json::json!({
+            "jobId": "wm-run-2",
+            "url": "https://example.test/watch?v=vid1",
+            "editorSourceCacheScope": "workspace:user-1",
+            "mode": "manual",
+            "captions": false,
+            "normalizeAudio": false,
+            "ranges": [{"start": 10.04, "end": 20.04, "title": "Clip One"}],
+            "watermark": {"filePath": "watermarks/brand.png", "x": 0.82, "y": 0.86, "scale": 0.28, "opacity": 0.65}
+        }))
+        .unwrap();
+        let res2 = make_pipeline()
+            .run_job(&job2, &CancellationToken::new(), |_| async {})
+            .await
+            .unwrap();
+        assert_eq!(res2.clips.len(), 1);
+        assert_eq!(
+            count_lines(&video_log),
+            1,
+            "re-rendering with moved watermark must hit cache (0 new video downloads)"
+        );
+
+        // Clip Editor sets top-level hookText override while keeping rounded manual bounds.
+        let editor_job = JobData::from_json(serde_json::json!({
+            "jobId": "clip-editor-save-1",
+            "url": "https://example.test/watch?v=vid1",
+            "editorSourceCacheScope": "workspace:user-1",
+            "mode": "manual",
+            "captions": false,
+            "normalizeAudio": false,
+            "hookText": "",
+            "ranges": [{"start": res1.clips[0].start, "end": res1.clips[0].end, "title": "Clip One"}],
+            "watermark": {"filePath": "watermarks/brand.png", "x": 0.50, "y": 0.50, "scale": 0.20, "opacity": 1.0}
+        }))
+        .unwrap();
+        make_pipeline()
+            .run_job(&editor_job, &CancellationToken::new(), |_| async {})
+            .await
+            .unwrap();
+        assert_eq!(
+            count_lines(&video_log),
+            1,
+            "Clip Editor save after Workspace Manual render must reuse cached section"
+        );
+
+        fs::write(&video_log, "").unwrap();
+        fs::write(bin_dir.join("fail_ffmpeg"), "1").unwrap();
+        let retry_job_1 = JobData::from_json(serde_json::json!({
+            "jobId": "retry-1",
+            "url": "https://example.test/watch?v=retryvid",
+            "editorSourceCacheScope": "workspace:user-1",
+            "mode": "manual",
+            "captions": false,
+            "normalizeAudio": false,
+            "ranges": [{"start": 30.0, "end": 40.0}]
+        }))
+        .unwrap();
+        assert!(make_pipeline()
+            .run_job(&retry_job_1, &CancellationToken::new(), |_| async {})
+            .await
+            .is_err());
+        assert_eq!(count_lines(&video_log), 1);
+
+        fs::remove_file(bin_dir.join("fail_ffmpeg")).unwrap();
+        let retry_job_2 = JobData::from_json(serde_json::json!({
+            "jobId": "retry-2",
+            "url": "https://example.test/watch?v=retryvid",
+            "editorSourceCacheScope": "workspace:user-1",
+            "mode": "manual",
+            "captions": false,
+            "normalizeAudio": false,
+            "ranges": [{"start": 30.0, "end": 40.0}]
+        }))
+        .unwrap();
+        make_pipeline()
+            .run_job(&retry_job_2, &CancellationToken::new(), |_| async {})
+            .await
+            .unwrap();
+        assert_eq!(count_lines(&video_log), 1, "retry job must hit cache");
+
+        fs::write(&video_log, "").unwrap();
+        let multicut_1 = JobData::from_json(serde_json::json!({
+            "jobId": "mc-1",
+            "url": "https://example.test/watch?v=mcvid",
+            "editorSourceCacheScope": "workspace:user-1",
+            "mode": "manual",
+            "captions": false,
+            "normalizeAudio": false,
+            "ranges": [{
+                "start": 50.0,
+                "end": 70.0,
+                "primarySegments": [
+                    {"startSec": 50.0, "endSec": 56.0},
+                    {"startSec": 62.0, "endSec": 70.0}
+                ]
+            }]
+        }))
+        .unwrap();
+        make_pipeline()
+            .run_job(&multicut_1, &CancellationToken::new(), |_| async {})
+            .await
+            .unwrap();
+        assert_eq!(count_lines(&video_log), 1);
+
+        let multicut_2 = JobData::from_json(serde_json::json!({
+            "jobId": "mc-2",
+            "url": "https://example.test/watch?v=mcvid",
+            "editorSourceCacheScope": "workspace:user-1",
+            "mode": "manual",
+            "captions": false,
+            "normalizeAudio": false,
+            "ranges": [{
+                "start": 50.0,
+                "end": 70.0,
+                "primarySegments": [
+                    {"startSec": 50.0, "endSec": 54.0},
+                    {"startSec": 64.0, "endSec": 70.0}
+                ]
+            }],
+            "watermark": {"filePath": "watermarks/brand.png", "x": 0.75, "y": 0.25, "scale": 0.2, "opacity": 0.8}
+        }))
+        .unwrap();
+        make_pipeline()
+            .run_job(&multicut_2, &CancellationToken::new(), |_| async {})
+            .await
+            .unwrap();
+        assert_eq!(
+            count_lines(&video_log),
+            1,
+            "multi-cut interior trim change with same outer envelope must hit cache"
+        );
+
+        // Multi-cluster pre-render cuts (gap > 15s -> separate cluster windows):
+        // moving watermark hits both cluster entries (0 new downloads), while changing only
+        // the second cluster reuses cluster 0 and downloads only cluster 1.
+        fs::write(&video_log, "").unwrap();
+        let cluster_1 = JobData::from_json(serde_json::json!({
+            "jobId": "cluster-1",
+            "url": "https://example.test/watch?v=clustervid",
+            "editorSourceCacheScope": "workspace:user-1",
+            "mode": "manual",
+            "captions": false,
+            "normalizeAudio": false,
+            "ranges": [{
+                "start": 10.0,
+                "end": 46.0,
+                "primarySegments": [
+                    {"startSec": 10.0, "endSec": 16.0},
+                    {"startSec": 40.0, "endSec": 46.0}
+                ]
+            }],
+            "watermark": {"filePath": "watermarks/brand.png", "x": 0.10, "y": 0.10, "scale": 0.2, "opacity": 0.9}
+        }))
+        .unwrap();
+        make_pipeline()
+            .run_job(&cluster_1, &CancellationToken::new(), |_| async {})
+            .await
+            .unwrap();
+        assert_eq!(count_lines(&video_log), 2, "2 disjoint clusters (>15s gap) downloaded on cold run");
+
+        let cluster_2 = JobData::from_json(serde_json::json!({
+            "jobId": "cluster-2",
+            "url": "https://example.test/watch?v=clustervid",
+            "editorSourceCacheScope": "workspace:user-1",
+            "mode": "manual",
+            "captions": false,
+            "normalizeAudio": false,
+            "ranges": [{
+                "start": 10.0,
+                "end": 46.0,
+                "primarySegments": [
+                    {"startSec": 10.0, "endSec": 16.0},
+                    {"startSec": 40.0, "endSec": 46.0}
+                ]
+            }],
+            "watermark": {"filePath": "watermarks/brand.png", "x": 0.85, "y": 0.85, "scale": 0.25, "opacity": 0.7}
+        }))
+        .unwrap();
+        make_pipeline()
+            .run_job(&cluster_2, &CancellationToken::new(), |_| async {})
+            .await
+            .unwrap();
+        assert_eq!(
+            count_lines(&video_log),
+            2,
+            "moving watermark on multi-cluster clip must reuse both cached clusters with 0 downloads"
+        );
+
+        let cluster_3 = JobData::from_json(serde_json::json!({
+            "jobId": "cluster-3",
+            "url": "https://example.test/watch?v=clustervid",
+            "editorSourceCacheScope": "workspace:user-1",
+            "mode": "manual",
+            "captions": false,
+            "normalizeAudio": false,
+            "ranges": [{
+                "start": 10.0,
+                "end": 48.0,
+                "primarySegments": [
+                    {"startSec": 10.0, "endSec": 16.0},
+                    {"startSec": 42.0, "endSec": 48.0}
+                ]
+            }]
+        }))
+        .unwrap();
+        make_pipeline()
+            .run_job(&cluster_3, &CancellationToken::new(), |_| async {})
+            .await
+            .unwrap();
+        assert_eq!(
+            count_lines(&video_log),
+            3,
+            "changing only cluster 1 must reuse cluster 0 and download only the updated cluster"
+        );
+
+        fs::write(&video_log, "").unwrap();
+        let split_1 = JobData::from_json(serde_json::json!({
+            "jobId": "split-1",
+            "url": "https://example.test/watch?v=split-primary",
+            "editorSourceCacheScope": "workspace:user-1",
+            "mode": "manual",
+            "captions": false,
+            "normalizeAudio": false,
+            "ranges": [{"start": 5.0, "end": 15.0}],
+            "splitScreen": {
+                "enabled": true,
+                "ratio": "50:50",
+                "clips": [{"id": "broll-id-one", "kind": "url", "url": "https://example.test/watch?v=broll-shared", "startSec": 2.0, "endSec": 12.0}]
+            }
+        }))
+        .unwrap();
+        make_pipeline()
+            .run_job(&split_1, &CancellationToken::new(), |_| async {})
+            .await
+            .unwrap();
+        assert_eq!(count_lines(&video_log), 2, "1 primary + 1 B-roll download on cold run");
+
+        let split_2 = JobData::from_json(serde_json::json!({
+            "jobId": "split-2",
+            "url": "https://example.test/watch?v=split-primary",
+            "editorSourceCacheScope": "workspace:user-1",
+            "mode": "manual",
+            "captions": false,
+            "normalizeAudio": false,
+            "ranges": [{"start": 5.0, "end": 15.0}],
+            "splitScreen": {
+                "enabled": true,
+                "ratio": "60:40",
+                "syncOffsetSec": 1.5,
+                "clips": [{"id": "broll-id-two", "kind": "url", "url": "https://example.test/watch?v=broll-shared", "startSec": 2.0, "endSec": 12.0}]
+            },
+            "watermark": {"filePath": "watermarks/brand.png", "x": 0.3, "y": 0.7, "scale": 0.2, "opacity": 1.0}
+        }))
+        .unwrap();
+        make_pipeline()
+            .run_job(&split_2, &CancellationToken::new(), |_| async {})
+            .await
+            .unwrap();
+        assert_eq!(
+            count_lines(&video_log),
+            2,
+            "warm Split Screen run with changed B-roll ID, ratio, syncOffset, and watermark must do 0 downloads"
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let llm_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0_u8; 8192];
+                    let _ = socket.read(&mut buf).await;
+                    let body = r#"{"choices":[{"message":{"content":"[{\"start\":5.0,\"end\":15.0,\"title\":\"Auto Clip\",\"reason\":\"good\",\"caption\":\"cap\",\"hashtags\":[\"tag\"]}]"}}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let llm_client = LlmClient::new(llm::LlmConfig {
+            primary: llm::LlmEndpoint {
+                base_url: format!("http://{addr}/v1"),
+                api_key: "test-key".into(),
+                model: "test-model".into(),
+            },
+            refine: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        for max_sec in [Some(120_u32), None] {
+            fs::write(&video_log, "").unwrap();
+            for (run_idx, wm_x) in [(1, 0.15), (2, 0.85)] {
+                let mut payload = serde_json::json!({
+                    "jobId": format!("auto-{}-{run_idx}", max_sec.unwrap_or(0)),
+                    "url": format!("https://example.test/watch?v=autovid-{}", max_sec.unwrap_or(0)),
+                    "editorSourceCacheScope": "workspace:user-1",
+                    "mode": "auto",
+                    "captions": false,
+                    "normalizeAudio": false,
+                    "transcriptSource": "youtube",
+                    "params": {"clipCount": 1, "targetDurationSec": 10},
+                    "watermark": {"filePath": "watermarks/brand.png", "x": wm_x, "y": 0.2, "scale": 0.2, "opacity": 1.0}
+                });
+                if let Some(limit) = max_sec {
+                    payload["maxSourceSec"] = serde_json::json!(limit);
+                }
+                let auto_job = JobData::from_json(payload).unwrap();
+                make_pipeline()
+                    .with_llm(llm_client.clone())
+                    .run_job(&auto_job, &CancellationToken::new(), |_| async {})
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                count_lines(&video_log),
+                1,
+                "auto mode (maxSourceSec={max_sec:?}) must reuse source on second run"
+            );
+        }
+        llm_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn render_cache_misses_on_changed_inputs_and_guards_midflight_cookie_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let clips_dir = dir.path().join("clips");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&clips_dir).unwrap();
+
+        let video_log = dir.path().join("video.log");
+        let probe_log = dir.path().join("probe.log");
+        let ffmpeg_log = dir.path().join("ffmpeg.log");
+        let tools = install_fake_render_tools(&bin_dir, &video_log, &probe_log, &ffmpeg_log);
+
+        let cookie_a = dir.path().join("cookies-a.txt");
+        let cookie_b = dir.path().join("cookies-b.txt");
+        fs::write(&cookie_a, "SID=cookie-a\n").unwrap();
+        fs::write(&cookie_b, "SID=cookie-b\n").unwrap();
+
+        let run_section = |url: &'static str,
+                           window: (f64, f64),
+                           exact_cut: bool,
+                           cookie: Option<PathBuf>| {
+            let tools = tools.clone();
+            let clips_dir = clips_dir.clone();
+            async move {
+                let mut cfg = hermetic_cache_config(tools, &clips_dir);
+                cfg.render_source_cache.scope = Some(RenderSourceCacheScope::DesktopLocal);
+                cfg.render_source_cache.cookie_source =
+                    crate::render_source_cache::CookieSource::Fixed(cookie);
+                let pipeline = Pipeline::new(cfg);
+                let ctx = RenderJobCacheCtx {
+                    scope: Some(RenderSourceCacheScope::DesktopLocal),
+                    is_live_dvr: false,
+                    root: render_source_cache::cache_root_for(
+                        &clips_dir,
+                        &pipeline.config.render_source_cache,
+                    ),
+                    limits: CacheLimits::from_policy(&pipeline.config.render_source_cache),
+                };
+                let work = tempfile::tempdir_in(&clips_dir).unwrap();
+                pipeline
+                    .render_section(
+                        &ctx,
+                        RenderSourceRole::Primary,
+                        url,
+                        work.path(),
+                        "section-01",
+                        window,
+                        exact_cut,
+                        Duration::from_secs(30),
+                        None,
+                        &CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+
+        // Base download + repeat hit with cookie_a.
+        run_section("https://example.test/v1", (10., 20.), false, Some(cookie_a.clone())).await;
+        assert_eq!(count_lines(&video_log), 1);
+        run_section("https://example.test/v1", (10., 20.), false, Some(cookie_a.clone())).await;
+        assert_eq!(count_lines(&video_log), 1);
+
+        // Changed range -> miss.
+        run_section("https://example.test/v1", (10., 21.), false, Some(cookie_a.clone())).await;
+        assert_eq!(count_lines(&video_log), 2);
+
+        // Changed URL -> miss.
+        run_section("https://example.test/v2", (10., 20.), false, Some(cookie_a.clone())).await;
+        assert_eq!(count_lines(&video_log), 3);
+
+        // Changed force_keyframes -> miss.
+        run_section("https://example.test/v1", (10., 20.), true, Some(cookie_a.clone())).await;
+        assert_eq!(count_lines(&video_log), 4);
+
+        // Changed cookie bytes -> miss.
+        run_section("https://example.test/v1", (10., 20.), false, Some(cookie_b.clone())).await;
+        assert_eq!(count_lines(&video_log), 5);
+
+        // Concurrent desktop settings change mid-download: fake yt-dlp flips Shared cookie slot
+        // from None -> Some(cookie_a) during download, so store must bypass (`auth_changed`).
+        let shared_slot = Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+        let mutating_ytdlp = bin_dir.join("yt-dlp-mutate");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let trigger = dir.path().join("mutated.flag");
+            fs::write(
+                &mutating_ytdlp,
+                format!(
+                    r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "-j" ] || [ "$arg" = "--skip-download" ]; then
+    printf '%s\n' '{{"protocol":"https"}}'
+    exit 0
+  fi
+done
+touch "{}"
+out=''
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+  shift
+done
+sleep 0.05
+printf 'mp4' > "${{out%.*}}.mp4"
+"#,
+                    trigger.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&mutating_ytdlp, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut race_tools = tools.clone();
+        race_tools.ytdlp = mutating_ytdlp;
+        let mut cfg = hermetic_cache_config(race_tools, &clips_dir);
+        cfg.render_source_cache.scope = Some(RenderSourceCacheScope::DesktopLocal);
+        cfg.render_source_cache.cookie_source =
+            crate::render_source_cache::CookieSource::Shared(shared_slot.clone());
+        let race_pipeline = Pipeline::new(cfg);
+        let ctx = RenderJobCacheCtx {
+            scope: Some(RenderSourceCacheScope::DesktopLocal),
+            is_live_dvr: false,
+            root: dir.path().join("race-cache"),
+            limits: CacheLimits::from_policy(&race_pipeline.config.render_source_cache),
+        };
+        let slot_bg = shared_slot.clone();
+        let trigger = dir.path().join("mutated.flag");
+        let cookie_a_bg = cookie_a.clone();
+        let flipper = tokio::spawn(async move {
+            while !trigger.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            *slot_bg.lock().unwrap() = Some(cookie_a_bg);
+        });
+        let race_work = tempfile::tempdir_in(&clips_dir).unwrap();
+        let out = race_pipeline
+            .render_section(
+                &ctx,
+                RenderSourceRole::Primary,
+                "https://example.test/race",
+                race_work.path(),
+                "section-01",
+                (1., 5.),
+                true,
+                Duration::from_secs(10),
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        flipper.await.unwrap();
+        assert!(out.is_file());
+        assert!(
+            !ctx.root.join("entries").exists()
+                || fs::read_dir(ctx.root.join("entries")).unwrap().count() == 0,
+            "mid-download cookie mutation must not publish mismatched cache entry"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn render_cache_preserves_fallbacks_cancellation_and_ancillary_isolation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let clips_dir = dir.path().join("clips");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&clips_dir).unwrap();
+
+        let video_log = dir.path().join("video.log");
+        let probe_log = dir.path().join("probe.log");
+        let ffmpeg_log = dir.path().join("ffmpeg.log");
+        let mut tools = install_fake_render_tools(&bin_dir, &video_log, &probe_log, &ffmpeg_log);
+
+        let desync_ytdlp = bin_dir.join("yt-dlp-desync");
+        let desync_ffprobe = bin_dir.join("ffprobe-desync");
+        fs::write(
+            &desync_ytdlp,
+            format!(
+                r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "-j" ] || [ "$arg" = "--skip-download" ]; then
+    printf '%s\n' '{{"protocol":"https"}}'
+    exit 0
+  fi
+done
+printf '%s\n' "$*" >> "{video_log}"
+case " $* " in
+  *" --downloader "*) exit 1 ;;
+esac
+out=''
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+  shift
+done
+printf 'native-forced-ok' > "${{out%.*}}.mp4"
+"#,
+                video_log = video_log.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &desync_ffprobe,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+  *v:0*stream=start_time*)
+    if tail -n 1 "{video_log}" | grep -q -- '--force-keyframes-at-cuts'; then echo '0.000'; else echo '0.450'; fi
+    ;;
+  *a:0*stream=start_time*) echo '0.000' ;;
+  *) printf '%s\n' '{{"streams":[{{"codec_type":"video","width":1920,"height":1080,"r_frame_rate":"30/1","duration":"10.0"}},{{"codec_type":"audio","duration":"10.0"}}]}}' ;;
+esac
+"#,
+                video_log = video_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&desync_ytdlp, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&desync_ffprobe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = hermetic_cache_config(
+            ToolPaths {
+                ytdlp: desync_ytdlp,
+                ffprobe: desync_ffprobe,
+                ffmpeg: tools.ffmpeg.clone(),
+            },
+            &clips_dir,
+        );
+        cfg.render_source_cache.scope = Some(RenderSourceCacheScope::DesktopLocal);
+        let p_desync = Pipeline::new(cfg);
+        let ctx = RenderJobCacheCtx {
+            scope: Some(RenderSourceCacheScope::DesktopLocal),
+            is_live_dvr: false,
+            root: render_source_cache::cache_root_for(
+                &clips_dir,
+                &p_desync.config.render_source_cache,
+            ),
+            limits: CacheLimits::from_policy(&p_desync.config.render_source_cache),
+        };
+        let w1 = tempfile::tempdir_in(&clips_dir).unwrap();
+        p_desync
+            .render_section(
+                &ctx,
+                RenderSourceRole::Primary,
+                "https://example.test/desync",
+                w1.path(),
+                "section-01",
+                (100., 110.),
+                false,
+                Duration::from_secs(30),
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(count_lines(&video_log), 3);
+
+        let w2 = tempfile::tempdir_in(&clips_dir).unwrap();
+        let hit_path = p_desync
+            .render_section(
+                &ctx,
+                RenderSourceRole::Primary,
+                "https://example.test/desync",
+                w2.path(),
+                "section-01",
+                (100., 110.),
+                false,
+                Duration::from_secs(30),
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&hit_path).unwrap(), b"native-forced-ok");
+        assert_eq!(count_lines(&video_log), 3, "warm run after fallback must execute 0 yt-dlp calls");
+
+        // Pre-cancelled token must fail immediately and never return cached file.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(p_desync
+            .render_section(
+                &ctx,
+                RenderSourceRole::Primary,
+                "https://example.test/desync",
+                w2.path(),
+                "section-02",
+                (100., 110.),
+                false,
+                Duration::from_secs(30),
+                None,
+                &cancelled,
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("job cancelled"));
+
+        let section_fail_ytdlp = bin_dir.join("yt-dlp-sec-fail");
+        let full_log = dir.path().join("full.log");
+        fs::write(
+            &section_fail_ytdlp,
+            format!(
+                r#"#!/bin/sh
+case " $* " in
+  *" %(duration)s "*) printf '300\n'; exit 0 ;;
+esac
+for arg in "$@"; do
+  if [ "$arg" = "-j" ] || [ "$arg" = "--skip-download" ]; then
+    printf '%s\n' '{{"protocol":"https","live_status":"not_live","duration":300}}'
+    exit 0
+  fi
+done
+case " $* " in
+  *" --download-sections "*) exit 1 ;;
+esac
+printf '%s\n' "$*" >> "{full_log}"
+out=''
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+  shift
+done
+printf 'full-video-bytes' > "${{out%.*}}.mp4"
+"#,
+                full_log = full_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&section_fail_ytdlp, fs::Permissions::from_mode(0o755)).unwrap();
+        tools.ytdlp = section_fail_ytdlp;
+
+        let p_full_fb = Pipeline::new({
+            let mut c = hermetic_cache_config(tools.clone(), &clips_dir);
+            c.render_source_cache.scope = Some(RenderSourceCacheScope::DesktopLocal);
+            c
+        });
+        for run in 1..=2 {
+            fs::write(&ffmpeg_log, "").unwrap();
+            let job = JobData::from_json(serde_json::json!({
+                "jobId": format!("fb-{run}"),
+                "url": "https://example.test/watch?v=shortvod",
+                "mode": "manual",
+                "captions": false,
+                "normalizeAudio": false,
+                "hookText": "Short fallback",
+                "sourceWatermark": {
+                    "format": "custom",
+                    "text": "@dartclip",
+                    "x": if run == 1 { 0.2 } else { 0.8 },
+                    "y": 0.9
+                },
+                "ranges": [{"start": 10.0, "end": 20.0}]
+            }))
+            .unwrap();
+            p_full_fb
+                .run_job(&job, &CancellationToken::new(), |_| async {})
+                .await
+                .unwrap();
+            let ff_calls = fs::read_to_string(&ffmpeg_log).unwrap();
+            assert!(
+                ff_calls.contains("source_watermark.png"),
+                "run {run}: full-fallback cache hit must preserve source_watermark.png in workdir: {ff_calls}"
+            );
+        }
+        assert_eq!(count_lines(&full_log), 1, "full fallback video downloaded once across 2 runs");
+
+        let ancillary_clips = dir.path().join("ancillary-clips");
+        fs::create_dir_all(&ancillary_clips).unwrap();
+        let tools_anc = install_fake_render_tools(&bin_dir, &video_log, &probe_log, &ffmpeg_log);
+        let p_anc = Pipeline::new({
+            let mut c = hermetic_cache_config(tools_anc, &ancillary_clips);
+            c.render_source_cache.scope = Some(RenderSourceCacheScope::DesktopLocal);
+            c
+        });
+        let frame_req: FrameRequest = serde_json::from_value(serde_json::json!({
+            "url": "https://example.test/watch?v=frame-only",
+            "atSec": 15.0,
+            "outPath": ".frames/test-frame.mp4",
+            "aspectRatio": "9:16",
+            "sourcePreview": true
+        }))
+        .unwrap();
+        p_anc
+            .run_frame(&frame_req, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(!ancillary_clips.join(".render-source-cache").exists());
     }
 }

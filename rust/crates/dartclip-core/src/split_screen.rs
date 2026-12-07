@@ -373,6 +373,18 @@ pub async fn prepare_broll_sources(
     llm: Option<&LlmClient>,
     cancel: &CancellationToken,
 ) -> Result<Vec<PreparedBrollClip>> {
+    prepare_broll_sources_cached(pipeline, config, work_dir, run_vision, llm, None, cancel).await
+}
+
+pub(crate) async fn prepare_broll_sources_cached(
+    pipeline: &Pipeline,
+    config: &SplitScreenConfig,
+    work_dir: &Path,
+    run_vision: bool,
+    llm: Option<&LlmClient>,
+    render_cache: Option<&crate::pipeline::RenderJobCacheCtx>,
+    cancel: &CancellationToken,
+) -> Result<Vec<PreparedBrollClip>> {
     let tools = &pipeline.config.tools;
     let mut prepared = Vec::new();
     let mut ids = std::collections::HashSet::new();
@@ -449,6 +461,7 @@ pub async fn prepare_broll_sources(
                     &prefix,
                     start_opt.map(|_| start),
                     end,
+                    render_cache,
                     cancel,
                 )
                 .await?

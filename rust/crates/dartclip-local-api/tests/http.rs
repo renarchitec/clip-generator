@@ -3029,3 +3029,182 @@ async fn caption_backfills_a_missing_transcript_or_refuses_a_timestamp_only_clip
     );
     api.stop();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn desktop_workspace_render_and_clip_editor_watermark_move_share_render_source_cache() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("data/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+
+    let src_mp4 = dir.path().join("fixture.mp4");
+    assert!(std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=navy:s=320x568:r=30:d=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=520:sample_rate=44100:duration=4",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ])
+        .arg(&src_mp4)
+        .status()
+        .unwrap()
+        .success());
+
+    let wm_bytes = {
+        let wm_path = dir.path().join("wm.png");
+        assert!(std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=yellow:s=48x48:d=0.1",
+                "-frames:v",
+                "1",
+            ])
+            .arg(&wm_path)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::read(wm_path).unwrap()
+    };
+
+    let dl_log = dir.path().join("desktop-downloads.log");
+    let ytdlp = bin.join("yt-dlp");
+    std::fs::write(
+        &ytdlp,
+        format!(
+            r#"#!/bin/sh
+all_args="$*"
+ffmpeg=""
+section=""
+out=""
+skip=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -j) printf '%s\n' '{{"id":"12345678901","protocol":"https","live_status":"not_live","duration":4.0}}'; exit 0;;
+    --skip-download) skip=1; shift;;
+    --ffmpeg-location) ffmpeg="$2"; shift 2;;
+    --download-sections) section="$2"; shift 2;;
+    -o) out="$2"; shift 2;;
+    *) shift;;
+  esac
+done
+[ -n "$ffmpeg" ] || ffmpeg=ffmpeg
+if [ -n "$skip" ]; then
+  if [ -n "$out" ]; then
+    printf 'WEBVTT\n\n00:00:00.500 --> 00:00:03.500\nDesktop clip words\n' > "${{out%.*}}.en.vtt"
+  else
+    printf '%s\n' '{{"id":"12345678901","protocol":"https","live_status":"not_live","duration":4.0}}'
+  fi
+  exit 0
+fi
+printf '%s\n' "$all_args" >> "{log}"
+dest="${{out%.*}}.mp4"
+if [ -n "$section" ]; then
+  start=$(printf '%s' "$section" | sed -E 's/^\*([0-9.]+)-.*/\1/')
+  end=$(printf '%s' "$section" | sed -E 's/^\*[0-9.]+-([0-9.]+).*/\1/')
+  "$ffmpeg" -y -v error -ss "$start" -to "$end" -i "{src}" -c:v libx264 -pix_fmt yuv420p -c:a aac "$dest"
+else
+  cp "{src}" "$dest"
+fi
+"#,
+            log = dl_log.display(),
+            src = src_mp4.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ytdlp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let api = Server::new(&dir).await;
+    let wm_form = Form::new()
+        .text("name", "Logo")
+        .part("file", Part::bytes(wm_bytes).file_name("wm.png").mime_str("image/png").unwrap());
+    let wm = created(api.post("/watermarks").multipart(wm_form)).await;
+    let wm_id = wm["id"].as_str().unwrap();
+
+    let job = created(api.post("/jobs").json(&json!({
+        "url": SOURCE,
+        "mode": "manual",
+        "aspectRatio": "9:16",
+        "reframe": "center_crop",
+        "captions": false,
+        "normalizeAudio": false,
+        "hookBanner": false,
+        "targetDurationSec": 30,
+        "clipCount": 1,
+        "ranges": [{"start": 1.0, "end": 3.0, "title": "Desktop Clip"}],
+        "watermark": {"watermarkId": wm_id, "x": 0.1, "y": 0.1, "scale": 0.2, "opacity": 0.9}
+    })))
+    .await;
+    let job_id = job["id"].as_str().unwrap();
+
+    let finished = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let snap = ok(api.get(&format!("/jobs/{job_id}"))).await;
+            if matches!(snap["status"].as_str(), Some("done" | "failed")) {
+                break snap;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(finished["status"], "done", "{finished}");
+    let clip_id = finished["clips"][0]["id"].as_str().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&dl_log).unwrap().lines().count(),
+        1
+    );
+
+    let editor_state = ok(api.get(&format!("/clips/{clip_id}/editor"))).await;
+    let mut settings = editor_state["settings"].clone();
+    settings["watermark"] = json!({
+        "watermarkId": wm_id,
+        "x": 0.8,
+        "y": 0.85,
+        "scale": 0.25,
+        "opacity": 1.0
+    });
+    let save_res = accepted(api.post(&format!("/clips/{clip_id}/editor")).json(&json!({
+        "mode": "overwrite",
+        "settings": settings
+    })))
+    .await;
+    let render_id = save_res["renderId"].as_str().unwrap();
+    let render_done = poll_editor_render(&api, clip_id, render_id).await;
+    assert_eq!(render_done["status"], "done", "{render_done}");
+    assert_eq!(
+        std::fs::read_to_string(&dl_log).unwrap().lines().count(),
+        1,
+        "Desktop Clip Editor watermark fix must hit .render-source-cache/v1 with 0 re-downloads"
+    );
+
+    api.stop();
+}

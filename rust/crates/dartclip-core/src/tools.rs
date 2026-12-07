@@ -259,7 +259,16 @@ fn protocol_progressive_http(protocol: &str) -> bool {
 
 /// Login-gated videos: `YTDLP_COOKIES_FILE` = Netscape cookies.txt exported from a logged-in browser.
 pub(crate) fn apply_cookies(cmd: &mut Command) {
-    if let Some(path) = env::var_os("YTDLP_COOKIES_FILE").filter(|p| !p.is_empty()) {
+    if let Some(path) = env::var_os("YTDLP_COOKIES_FILE")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+    {
+        apply_cookies_path(cmd, Some(&path));
+    }
+}
+
+pub(crate) fn apply_cookies_path(cmd: &mut Command, cookies_file: Option<&Path>) {
+    if let Some(path) = cookies_file.filter(|p| !p.as_os_str().is_empty()) {
         cmd.arg("--cookies").arg(path);
     }
 }
@@ -271,8 +280,21 @@ pub(crate) async fn format_allows_http_chunk(
     url: &str,
     cancel: &CancellationToken,
 ) -> Result<bool> {
+    let cookies = env::var_os("YTDLP_COOKIES_FILE")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    format_allows_http_chunk_with_cookies(ytdlp, format, url, cookies.as_deref(), cancel).await
+}
+
+pub(crate) async fn format_allows_http_chunk_with_cookies(
+    ytdlp: &Path,
+    format: &str,
+    url: &str,
+    cookies_file: Option<&Path>,
+    cancel: &CancellationToken,
+) -> Result<bool> {
     let mut cmd = Command::new(ytdlp);
-    apply_cookies(&mut cmd);
+    apply_cookies_path(&mut cmd, cookies_file);
     cmd.args([
         "-f",
         format,

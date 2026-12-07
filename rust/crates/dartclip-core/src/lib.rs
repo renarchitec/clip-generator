@@ -4,6 +4,7 @@ pub mod live;
 pub mod llm;
 pub mod models;
 pub mod pipeline;
+pub mod render_source_cache;
 pub mod snap;
 pub mod source_watermark;
 pub mod split_screen;
