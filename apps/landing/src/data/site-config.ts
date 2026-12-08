@@ -19,6 +19,9 @@ export type DonationChannel = {
 /** Public landing-page links. Only put public URLs here, never credentials or private links. */
 export const SITE_CONFIG = {
   appName: 'DartClip',
+  siteUrl: 'https://dartclip.rencraft.site',
+  cmsUrl: 'https://cms.spendly.ai.id',
+  cmsSiteSlug: 'dartclip',
   // Keep this in sync with the desktop release advertised on the landing page.
   version: 'v0.1.0',
   // Public project and policy links remain available when installers are unpublished.

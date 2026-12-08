@@ -884,6 +884,172 @@
   animation: coffee-steam-rise 1.2s ease-in-out 2 360ms;
 }
 
+/* Editorial article prose container (WCAG AA in light and dark themes, zero horizontal leak) */
+.blog-prose {
+  color: var(--ink-subtle);
+  font-size: 1.0625rem;
+  line-height: 1.78;
+  overflow-wrap: anywhere;
+}
+
+.blog-prose > * + * {
+  margin-top: 1.35em;
+}
+
+.blog-prose h1,
+.blog-prose h2,
+.blog-prose h3,
+.blog-prose h4,
+.blog-prose h5,
+.blog-prose h6 {
+  font-family: "Bricolage Grotesque", -apple-system, BlinkMacSystemFont, sans-serif;
+  letter-spacing: -0.025em;
+  color: var(--ink);
+  font-weight: 600;
+  line-height: 1.22;
+}
+
+.blog-prose h1,
+.blog-prose h2 {
+  font-size: clamp(1.4rem, 2.5vw, 1.8rem);
+  margin-top: 2.1em;
+}
+
+.blog-prose h3 {
+  font-size: clamp(1.2rem, 2vw, 1.45rem);
+  margin-top: 1.85em;
+}
+
+.blog-prose h4,
+.blog-prose h5,
+.blog-prose h6 {
+  font-size: 1.08rem;
+  margin-top: 1.6em;
+}
+
+.blog-prose h2 + *,
+.blog-prose h3 + *,
+.blog-prose h4 + * {
+  margin-top: 0.65em;
+}
+
+.blog-prose strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.blog-prose a {
+  color: var(--ink);
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 3px;
+  transition: text-decoration-color 160ms ease;
+}
+
+.blog-prose a:hover {
+  text-decoration-color: var(--accent);
+}
+
+.blog-prose ul,
+.blog-prose ol {
+  padding-left: 1.4rem;
+}
+
+.blog-prose ul {
+  list-style-type: disc;
+}
+
+.blog-prose ol {
+  list-style-type: decimal;
+}
+
+.blog-prose li + li {
+  margin-top: 0.45em;
+}
+
+.blog-prose li::marker {
+  color: var(--ink-muted);
+}
+
+.blog-prose blockquote {
+  margin-inline: 0;
+  border-left: 2px solid var(--border-strong);
+  background-color: var(--surface);
+  border-radius: 0 10px 10px 0;
+  padding: 1rem 1.25rem;
+  color: var(--ink);
+}
+
+.blog-prose pre {
+  max-width: 100%;
+  overflow-x: auto;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background-color: var(--surface);
+  padding: 1rem 1.15rem;
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.875rem;
+  line-height: 1.65;
+  color: var(--ink);
+}
+
+.blog-prose :not(pre) > code {
+  border-radius: 6px;
+  background-color: var(--surface-2);
+  padding: 0.16em 0.42em;
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.875em;
+  color: var(--ink);
+}
+
+.blog-prose hr {
+  border: 0;
+  border-top: 1px solid var(--border-strong);
+  margin-block: 2.25rem;
+}
+
+.blog-prose figure {
+  margin-inline: 0;
+}
+
+.blog-prose figcaption {
+  margin-top: 0.6rem;
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.78rem;
+  color: var(--ink-muted);
+}
+
+.blog-prose img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 10px;
+  background-color: var(--surface-2);
+}
+
+.blog-prose table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  font-size: 0.9375rem;
+}
+
+.blog-prose th,
+.blog-prose td {
+  border-bottom: 1px solid var(--border-strong);
+  padding: 0.65rem 0.9rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.blog-prose th {
+  font-weight: 600;
+  color: var(--ink);
+  background-color: var(--surface);
+}
+
 /* Smooth CSS grid accordion for FAQ */
 .accordion-panel {
   display: grid;

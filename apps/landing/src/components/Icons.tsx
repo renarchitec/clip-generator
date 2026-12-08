@@ -770,3 +770,85 @@ export function GlobeIcon({ className, size = DEFAULT_SIZE }: IconProps) {
     </svg>
   )
 }
+
+export function SearchIcon({ className, size = DEFAULT_SIZE }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+      className={className}
+    >
+      <circle cx="11" cy="11" r="6.5" />
+      <path d="m16 16 4.25 4.25" />
+    </svg>
+  )
+}
+
+export function ArrowLeftIcon({ className, size = DEFAULT_SIZE }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+      className={className}
+    >
+      <path d="M19 12H5" />
+      <path d="m11.5 5.5-6.5 6.5 6.5 6.5" />
+    </svg>
+  )
+}
+
+export function ChevronLeftIcon({ className, size = DEFAULT_SIZE }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.85"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+      className={className}
+    >
+      <path d="m15 18-6-6 6-6" />
+    </svg>
+  )
+}
+
+export function ChevronRightIcon({ className, size = DEFAULT_SIZE }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.85"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+      className={className}
+    >
+      <path d="m9 6 6 6-6 6" />
+    </svg>
+  )
+}

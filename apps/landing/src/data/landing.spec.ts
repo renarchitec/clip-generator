@@ -10,6 +10,16 @@ import {
   parseBooleanFlag,
   resolveFeatureFlags,
 } from '../lib/feature-flags.ts'
+import { validateBlogSearch } from '../lib/blog-search.ts'
+import {
+  DARTCLIP_SITE_SLUG,
+  DEFAULT_CMS_URL,
+  extractLexicalBlocks,
+  getPostReadingMinutes,
+  isSafeUrl,
+  resolveCmsAssetUrl,
+} from '../lib/cms.ts'
+import { buildArticleSeo, formatPostSeoTitle } from '../lib/seo.ts'
 
 function* collectStrings(value: unknown, path: string): Generator<[path: string, text: string]> {
   if (typeof value === 'string') {
@@ -298,5 +308,71 @@ test('web demo CTA, self-hosted option, system requirements, and FAQ copy are co
     assert.match(highlightsText, /media sosial|social/, `${locale}: webDemo highlights mention social account limit`)
     assert.match(faqText, /media sosial|social/, `${locale}: FAQ mentions social account limit`)
     assert.ok(copy.faq.items.length >= 9, `${locale}: FAQ includes dedicated demo limits and repo availability items`)
+    assert.equal(copy.nav.links.blog, 'Blog', `${locale}: nav blog link`)
+    assert.ok(copy.blog.metaTitle.trim(), `${locale}: blog metaTitle`)
+    assert.ok(copy.blog.emptyTitle.trim(), `${locale}: blog emptyTitle`)
+    assert.ok(copy.blog.notFoundPostTitle.trim(), `${locale}: blog notFoundPostTitle`)
   }
+})
+
+test('blog search validation, CMS URL guards, Lexical fallback, and article SEO helpers behave deterministically', () => {
+  assert.equal(DARTCLIP_SITE_SLUG, 'dartclip')
+  assertPublicHttpsLink(DEFAULT_CMS_URL)
+  assertPublicHttpsLink(SITE_CONFIG.siteUrl)
+
+  assert.deepEqual(validateBlogSearch({ category: 'all', page: '1', q: '  ' }), {})
+  assert.deepEqual(
+    validateBlogSearch({ category: ' tutorials ', tag: ' release ', q: ' crop ', page: '3' }),
+    { category: 'tutorials', tag: 'release', q: 'crop', page: 3 },
+  )
+
+  assert.equal(isSafeUrl('https://dartclip.rencraft.site/blog', true), true)
+  assert.equal(isSafeUrl('mailto:team@rencraft.site', true), true)
+  assert.equal(isSafeUrl('#section', true), true)
+  assert.equal(isSafeUrl('/blog/intro', true), true)
+  assert.equal(isSafeUrl('//evil.example/payload', true), false)
+  assert.equal(isSafeUrl('javascript:alert(1)', true), false)
+  assert.equal(isSafeUrl('data:text/html,<script>alert(1)</script>', false), false)
+
+  assert.equal(
+    resolveCmsAssetUrl('/api/media/file/cover.webp', 'https://cms.spendly.ai.id'),
+    'https://cms.spendly.ai.id/api/media/file/cover.webp',
+  )
+  assert.equal(resolveCmsAssetUrl('//evil.example/img.png', 'https://cms.spendly.ai.id'), null)
+
+  const blocks = extractLexicalBlocks({
+    root: {
+      type: 'root',
+      children: [
+        { type: 'heading', tag: 'h2', children: [{ type: 'text', text: 'Catatan Rilis' }] },
+        { type: 'paragraph', children: [{ type: 'text', text: 'Perbaikan sinkronisasi audio.' }] },
+        {
+          type: 'list',
+          listType: 'bullet',
+          children: [
+            { type: 'listitem', children: [{ type: 'text', text: 'Poin pertama' }] },
+          ],
+        },
+      ],
+    },
+  })
+  assert.equal(blocks.length, 3)
+  assert.deepEqual(blocks[0], { type: 'heading', tag: 'h2', text: 'Catatan Rilis' })
+
+  const samplePost = {
+    id: 1,
+    slug: 'rilis-awal',
+    title: 'Rilis Awal',
+    excerpt: 'Ringkasan rilis.',
+    readingTime: 4,
+    noIndex: true,
+    coverImage: { url: '/api/media/file/hero.jpg', alt: 'Hero' },
+  }
+  assert.equal(getPostReadingMinutes(samplePost), 4)
+  assert.equal(formatPostSeoTitle(samplePost), 'Rilis Awal | DartClip')
+  const seo = buildArticleSeo(samplePost, 'id', 'Fallback')
+  assert.equal(seo.canonicalUrl, 'https://dartclip.rencraft.site/blog/rilis-awal')
+  assert.equal(seo.noIndex, true)
+  assert.equal(seo.ogType, 'article')
+  assert.equal(seo.ogImage, 'https://cms.spendly.ai.id/api/media/file/hero.jpg')
 })

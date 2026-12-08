@@ -1,6 +1,8 @@
+import { Link } from "@tanstack/react-router"
 import { SITE_CONFIG } from "../data/site-config.ts"
 import type { LandingCopy } from "../data/translations.ts"
 import type { LandingFeatureFlags } from "../lib/feature-flags.ts"
+import { useHomeSectionNav } from "../lib/site-context.tsx"
 import { CoffeeCupIcon, ExternalLinkIcon, GithubIcon, GlobeIcon } from "./Icons.tsx"
 import type { ThemeMode } from "./Navbar.tsx"
 import { Reveal } from "./Reveal.tsx"
@@ -12,8 +14,20 @@ export interface FooterProps {
   onOpenDonate: () => void
 }
 
+const PRODUCT_SECTION_LINKS: readonly {
+  key: Exclude<keyof LandingCopy["nav"]["links"], "blog">
+  sectionId: string
+}[] = [
+  { key: "studio", sectionId: "studio" },
+  { key: "demo", sectionId: "demo" },
+  { key: "comparison", sectionId: "comparison" },
+  { key: "download", sectionId: "download" },
+  { key: "faq", sectionId: "faq" },
+]
+
 export function Footer({ copy, theme, flags, onOpenDonate }: FooterProps) {
   const { closing, footer, nav } = copy
+  const { isBlogActive, navigateToSection } = useHomeSectionNav()
 
   return (
     <>
@@ -47,7 +61,8 @@ export function Footer({ copy, theme, flags, onOpenDonate }: FooterProps) {
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
                 {flags.appDownloads ? (
                   <a
-                    href="#download"
+                    href="/#download"
+                    onClick={(event) => navigateToSection(event, "download")}
                     className="inline-flex min-h-[46px] items-center justify-center rounded-[10px] bg-[var(--accent-solid)] px-6 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
                   >
                     {closing.downloadCta}
@@ -92,7 +107,8 @@ export function Footer({ copy, theme, flags, onOpenDonate }: FooterProps) {
             {/* Left: Brand Identity */}
             <div className="md:col-span-5">
               <a
-                href="#top"
+                href="/"
+                onClick={(event) => navigateToSection(event, "top")}
                 className="inline-flex min-h-[44px] items-center rounded-[6px]"
                 aria-label={nav.brandLabel}
               >
@@ -116,45 +132,29 @@ export function Footer({ copy, theme, flags, onOpenDonate }: FooterProps) {
                   {footer.productLinksHeading}
                 </h3>
                 <ul className="mt-3 space-y-1 text-sm">
+                  {PRODUCT_SECTION_LINKS.map((item) => (
+                    <li key={item.key}>
+                      <a
+                        href={`/#${item.sectionId}`}
+                        onClick={(event) => navigateToSection(event, item.sectionId)}
+                        className="inline-flex min-h-[44px] items-center text-[var(--ink-subtle)] transition-colors hover:text-[var(--ink)] md:min-h-[36px]"
+                      >
+                        {nav.links[item.key]}
+                      </a>
+                    </li>
+                  ))}
                   <li>
-                    <a
-                      href="#studio"
-                      className="inline-flex min-h-[44px] items-center text-[var(--ink-subtle)] transition-colors hover:text-[var(--ink)] md:min-h-[36px]"
+                    <Link
+                      to="/blog"
+                      aria-current={isBlogActive ? "page" : undefined}
+                      className={
+                        isBlogActive
+                          ? "inline-flex min-h-[44px] items-center font-semibold text-[var(--ink)] transition-colors md:min-h-[36px]"
+                          : "inline-flex min-h-[44px] items-center text-[var(--ink-subtle)] transition-colors hover:text-[var(--ink)] md:min-h-[36px]"
+                      }
                     >
-                      {nav.links.studio}
-                    </a>
-                  </li>
-                  <li>
-                    <a
-                      href="#demo"
-                      className="inline-flex min-h-[44px] items-center text-[var(--ink-subtle)] transition-colors hover:text-[var(--ink)] md:min-h-[36px]"
-                    >
-                      {nav.links.demo}
-                    </a>
-                  </li>
-                  <li>
-                    <a
-                      href="#comparison"
-                      className="inline-flex min-h-[44px] items-center text-[var(--ink-subtle)] transition-colors hover:text-[var(--ink)] md:min-h-[36px]"
-                    >
-                      {nav.links.comparison}
-                    </a>
-                  </li>
-                  <li>
-                    <a
-                      href="#download"
-                      className="inline-flex min-h-[44px] items-center text-[var(--ink-subtle)] transition-colors hover:text-[var(--ink)] md:min-h-[36px]"
-                    >
-                      {nav.links.download}
-                    </a>
-                  </li>
-                  <li>
-                    <a
-                      href="#faq"
-                      className="inline-flex min-h-[44px] items-center text-[var(--ink-subtle)] transition-colors hover:text-[var(--ink)] md:min-h-[36px]"
-                    >
-                      {nav.links.faq}
-                    </a>
+                      {nav.links.blog}
+                    </Link>
                   </li>
                 </ul>
               </div>

@@ -3,6 +3,7 @@ export interface RuntimeLandingConfig {
   umamiScriptUrl?: string
   enableAppDownloads?: boolean | string
   enableSelfHosted?: boolean | string
+  cmsUrl?: string
 }
 
 declare global {
