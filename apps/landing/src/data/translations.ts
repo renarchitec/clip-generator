@@ -30,7 +30,7 @@ type Comparison = { feature: string; dartclip: string; socialVisuals: string; op
 export type LandingCopy = {
   meta: { title: string; description: string }
   nav: {
-    brandLabel: string; links: Record<'studio' | 'demo' | 'comparison' | 'download' | 'faq', string>
+    brandLabel: string; links: Record<'studio' | 'demo' | 'comparison' | 'download' | 'faq' | 'blog', string>
     downloadCta: string; webDemoCta: string; menuLabel: string; closeMenuLabel: string
     themeLightLabel: string; themeDarkLabel: string; langToggleLabel: string
   }
@@ -119,6 +119,54 @@ export type LandingCopy = {
   faq: { kicker: string; heading: string; items: { question: string; answer: string }[] }
   closing: { headingBefore: string; headingAccent: string; subheading: string; demoSubheading: string; repoSubheading: string; downloadCta: string; webDemoCta: string; repoCta: string }
   footer: { tagline: string; productLinksHeading: string; projectLinksHeading: string; webDemoLabel: string; privacyLabel: string; termsLabel: string; donateLabel: string; copyright: string }
+  blog: {
+    metaTitle: string
+    metaDescription: string
+    kicker: string
+    headingBefore: string
+    headingAccent: string
+    subheading: string
+    searchLabel: string
+    searchPlaceholder: string
+    clearSearchLabel: string
+    categoriesLabel: string
+    allCategories: string
+    activeTagPrefix: string
+    clearTagLabel: string
+    featuredBadge: string
+    readingTimeSuffix: string
+    readArticleCta: string
+    loadingLabel: string
+    loadingPostLabel: string
+    emptyTitle: string
+    emptyBody: string
+    emptyHomeCta: string
+    filteredEmptyTitle: string
+    filteredEmptyBody: string
+    resetFiltersCta: string
+    errorTitle: string
+    errorBody: string
+    retryCta: string
+    paginationLabel: string
+    prevPageLabel: string
+    nextPageLabel: string
+    pageCounterPrefix: string
+    backToBlog: string
+    publishedLabel: string
+    updatedLabel: string
+    copyLinkLabel: string
+    copiedLinkLabel: string
+    tagsHeading: string
+    relatedHeading: string
+    emptyContentFallback: string
+    notFoundPostTitle: string
+    notFoundPostBody: string
+    notFoundPostCta: string
+    notFoundRouteTitle: string
+    notFoundRouteBody: string
+    notFoundHomeCta: string
+    notFoundBlogCta: string
+  }
 }
 
 export const TRANSLATIONS: Record<Locale, LandingCopy> = {
@@ -128,7 +176,7 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
       description: 'Ambil momen dari YouTube, TikTok, atau Instagram. Atur framing dan caption, lalu render klip di Mac atau Windows.',
     },
     nav: {
-      brandLabel: 'DartClip', links: { studio: 'Studio', demo: 'Demo', comparison: 'Perbandingan', download: 'Unduh', faq: 'FAQ' },
+      brandLabel: 'DartClip', links: { studio: 'Studio', demo: 'Demo', comparison: 'Perbandingan', download: 'Unduh', faq: 'FAQ', blog: 'Blog' },
       downloadCta: 'Unduh Gratis', webDemoCta: 'Coba Demo Web', menuLabel: 'Menu', closeMenuLabel: 'Tutup menu',
       themeLightLabel: 'Pakai tema terang', themeDarkLabel: 'Pakai tema gelap', langToggleLabel: 'Switch to English',
     },
@@ -373,6 +421,54 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
       tagline: 'Potong, atur framing, dan render klip di komputer sendiri.', productLinksHeading: 'Produk', projectLinksHeading: 'Proyek',
       webDemoLabel: 'Demo Web', privacyLabel: 'Privasi', termsLabel: 'Ketentuan', donateLabel: 'Traktir kopi', copyright: '© DartClip',
     },
+    blog: {
+      metaTitle: 'Blog DartClip: Catatan rilis, tutorial framing, dan panduan klip',
+      metaDescription: 'Baca catatan rilis terbaru, panduan framing vertikal 9:16, dan tips alur produksi klip pendek di DartClip.',
+      kicker: 'Jurnal Produk',
+      headingBefore: 'Catatan rilis, tutorial,',
+      headingAccent: 'dan panduan klip.',
+      subheading: 'Pembaruan aplikasi, tips framing vertikal 9:16, serta catatan praktis seputar alur produksi klip pendek.',
+      searchLabel: 'Cari artikel',
+      searchPlaceholder: 'Cari judul atau topik...',
+      clearSearchLabel: 'Hapus pencarian',
+      categoriesLabel: 'Filter kategori artikel',
+      allCategories: 'Semua',
+      activeTagPrefix: 'Tag',
+      clearTagLabel: 'Hapus filter tag',
+      featuredBadge: 'Pilihan',
+      readingTimeSuffix: 'mnt baca',
+      readArticleCta: 'Baca artikel',
+      loadingLabel: 'Memuat daftar artikel...',
+      loadingPostLabel: 'Memuat isi artikel...',
+      emptyTitle: 'Belum ada artikel yang terbit',
+      emptyBody: 'Catatan rilis, tutorial framing, dan panduan kerja DartClip akan tampil di halaman ini begitu diterbitkan.',
+      emptyHomeCta: 'Kembali ke beranda',
+      filteredEmptyTitle: 'Tidak ada artikel yang cocok',
+      filteredEmptyBody: 'Coba kata kunci lain atau tampilkan kembali semua kategori.',
+      resetFiltersCta: 'Reset filter',
+      errorTitle: 'Gagal memuat artikel',
+      errorBody: 'Server konten belum merespons saat ini. Silakan muat ulang sebentar lagi.',
+      retryCta: 'Muat ulang',
+      paginationLabel: 'Navigasi halaman artikel',
+      prevPageLabel: 'Halaman sebelumnya',
+      nextPageLabel: 'Halaman berikutnya',
+      pageCounterPrefix: 'Hal.',
+      backToBlog: 'Semua artikel',
+      publishedLabel: 'Diterbitkan',
+      updatedLabel: 'Diperbarui',
+      copyLinkLabel: 'Salin tautan artikel',
+      copiedLinkLabel: 'Tautan disalin',
+      tagsHeading: 'Topik terkait',
+      relatedHeading: 'Artikel lainnya',
+      emptyContentFallback: 'Isi lengkap artikel ini belum tersedia dalam bahasa yang dipilih.',
+      notFoundPostTitle: 'Artikel tidak ditemukan',
+      notFoundPostBody: 'Tautan ini mungkin sudah berubah atau belum memiliki artikel pada alamat tersebut.',
+      notFoundPostCta: 'Lihat daftar artikel',
+      notFoundRouteTitle: 'Halaman tidak ditemukan',
+      notFoundRouteBody: 'Alamat yang dibuka tidak tersedia di situs DartClip.',
+      notFoundHomeCta: 'Ke beranda',
+      notFoundBlogCta: 'Buka blog',
+    },
   },
   en: {
     meta: {
@@ -380,7 +476,7 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
       description: 'Pick moments from YouTube, TikTok, or Instagram. Reframe, add captions, and render clips on Mac or Windows.',
     },
     nav: {
-      brandLabel: 'DartClip', links: { studio: 'Studio', demo: 'Demo', comparison: 'Compare', download: 'Download', faq: 'FAQ' },
+      brandLabel: 'DartClip', links: { studio: 'Studio', demo: 'Demo', comparison: 'Compare', download: 'Download', faq: 'FAQ', blog: 'Blog' },
       downloadCta: 'Download Free', webDemoCta: 'Try Web Demo', menuLabel: 'Menu', closeMenuLabel: 'Close menu',
       themeLightLabel: 'Use light theme', themeDarkLabel: 'Use dark theme', langToggleLabel: 'Ganti ke Bahasa Indonesia',
     },
@@ -624,6 +720,54 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
     footer: {
       tagline: 'Cut, reframe, and render clips on your own computer.', productLinksHeading: 'Product', projectLinksHeading: 'Project',
       webDemoLabel: 'Web Demo', privacyLabel: 'Privacy', termsLabel: 'Terms', donateLabel: 'Buy me a coffee', copyright: '© DartClip',
+    },
+    blog: {
+      metaTitle: 'DartClip Blog: Release notes, framing tutorials, and clip guides',
+      metaDescription: 'Read the latest release notes, 9:16 vertical framing guides, and short-form clip production tips from DartClip.',
+      kicker: 'Product Journal',
+      headingBefore: 'Release notes, tutorials,',
+      headingAccent: 'and clip guides.',
+      subheading: 'Product updates, 9:16 vertical framing tips, and practical notes on short-form video workflows.',
+      searchLabel: 'Search articles',
+      searchPlaceholder: 'Search titles or topics...',
+      clearSearchLabel: 'Clear search',
+      categoriesLabel: 'Filter articles by category',
+      allCategories: 'All',
+      activeTagPrefix: 'Tag',
+      clearTagLabel: 'Clear tag filter',
+      featuredBadge: 'Featured',
+      readingTimeSuffix: 'min read',
+      readArticleCta: 'Read article',
+      loadingLabel: 'Loading articles...',
+      loadingPostLabel: 'Loading article...',
+      emptyTitle: 'No published articles yet',
+      emptyBody: 'DartClip release notes, framing tutorials, and workflow guides will appear here once published.',
+      emptyHomeCta: 'Back to home',
+      filteredEmptyTitle: 'No matching articles',
+      filteredEmptyBody: 'Try a different search term or reset the active category filter.',
+      resetFiltersCta: 'Reset filters',
+      errorTitle: 'Could not load articles',
+      errorBody: 'The content server did not respond right now. Please try reloading in a moment.',
+      retryCta: 'Reload',
+      paginationLabel: 'Article page navigation',
+      prevPageLabel: 'Previous page',
+      nextPageLabel: 'Next page',
+      pageCounterPrefix: 'Page',
+      backToBlog: 'All articles',
+      publishedLabel: 'Published',
+      updatedLabel: 'Updated',
+      copyLinkLabel: 'Copy article link',
+      copiedLinkLabel: 'Link copied',
+      tagsHeading: 'Related topics',
+      relatedHeading: 'More articles',
+      emptyContentFallback: 'The full body of this article is not available in the selected language yet.',
+      notFoundPostTitle: 'Article not found',
+      notFoundPostBody: 'This link may have changed or does not have an article at this address.',
+      notFoundPostCta: 'Browse all articles',
+      notFoundRouteTitle: 'Page not found',
+      notFoundRouteBody: 'The address you opened does not exist on the DartClip site.',
+      notFoundHomeCta: 'Go to home',
+      notFoundBlogCta: 'Open blog',
     },
   },
 }

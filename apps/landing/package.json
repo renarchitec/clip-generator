@@ -10,11 +10,15 @@
     "test": "node --experimental-strip-types src/data/landing.spec.ts"
   },
   "dependencies": {
+    "@tanstack/react-query": "^5.90.2",
+    "@tanstack/react-router": "1.170.46",
+    "dompurify": "^3.5.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4",
+    "@types/dompurify": "^3.2.0",
     "@types/node": "^22",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
