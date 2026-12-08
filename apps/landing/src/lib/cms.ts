@@ -367,6 +367,7 @@ const ALLOWED_BLOG_TAGS = [
   "ol",
   "li",
   "blockquote",
+  "cite",
   "pre",
   "code",
   "strong",
@@ -460,6 +461,22 @@ export function sanitizeBlogHtml(
     if (!img.hasAttribute("decoding")) {
       img.setAttribute("decoding", "async")
     }
+  }
+
+  // Wrap tables in a keyboard-scrollable region so wide rows never leak on mobile viewports.
+  for (const table of template.content.querySelectorAll("table")) {
+    if (table.parentElement?.classList.contains("blog-table-wrap")) continue
+    const wrapper = document.createElement("div")
+    wrapper.className = "blog-table-wrap"
+    wrapper.setAttribute("tabindex", "0")
+    wrapper.setAttribute("role", "region")
+    wrapper.setAttribute("aria-label", "Table")
+    table.parentNode?.insertBefore(wrapper, table)
+    wrapper.appendChild(table)
+  }
+
+  for (const pre of template.content.querySelectorAll("pre")) {
+    pre.setAttribute("tabindex", "0")
   }
 
   return template.innerHTML

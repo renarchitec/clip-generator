@@ -149,7 +149,7 @@ export function Footer({ copy, theme, flags, onOpenDonate }: FooterProps) {
                       aria-current={isBlogActive ? "page" : undefined}
                       className={
                         isBlogActive
-                          ? "inline-flex min-h-[44px] items-center font-semibold text-[var(--ink)] transition-colors md:min-h-[36px]"
+                          ? "inline-flex min-h-[44px] items-center font-semibold text-[var(--ink)] underline decoration-[var(--border-ui)] underline-offset-4 transition-colors md:min-h-[36px]"
                           : "inline-flex min-h-[44px] items-center text-[var(--ink-subtle)] transition-colors hover:text-[var(--ink)] md:min-h-[36px]"
                       }
                     >

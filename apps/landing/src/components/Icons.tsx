@@ -852,3 +852,26 @@ export function ChevronRightIcon({ className, size = DEFAULT_SIZE }: IconProps) 
     </svg>
   )
 }
+
+export function JournalFrameIcon({ className, size = DEFAULT_SIZE }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+      className={className}
+    >
+      <rect x="4" y="3.5" width="16" height="17" rx="2" />
+      <path d="M8 8.25h8" />
+      <path d="M8 12h8" />
+      <path d="M8 15.75h4.75" />
+    </svg>
+  )
+}

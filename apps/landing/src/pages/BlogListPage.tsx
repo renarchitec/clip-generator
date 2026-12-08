@@ -14,11 +14,12 @@ import {
 } from "../lib/cms.ts"
 import type { BlogSearchParams, CmsPost } from "../lib/cms.ts"
 import { usePageSeo } from "../lib/seo.ts"
-import { useLandingSite } from "../lib/site-context.tsx"
+import { useHomeSectionNav, useLandingSite } from "../lib/site-context.tsx"
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
   CloseIcon,
+  JournalFrameIcon,
   RefreshResetIcon,
   SearchIcon,
 } from "../components/Icons.tsx"
@@ -50,40 +51,47 @@ export function BlogPostCard({ post, locale, blogCopy }: BlogCardProps) {
   const categories = post.categories?.filter((item) => item?.name) ?? []
 
   return (
-    <article className="group flex flex-col overflow-hidden rounded-[10px] bg-[var(--surface)] shadow-[var(--card-shadow)] transition-colors hover:bg-[var(--surface-2)]">
+    <article className="group flex flex-col rounded-[10px] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--card-shadow)] transition-[transform,background-color,border-color] duration-200 hover:-translate-y-[2px] hover:border-[var(--border-strong)] hover:bg-[var(--surface-2)]">
       <Link
         to="/blog/$slug"
         params={{ slug: post.slug }}
-        className="flex h-full flex-col"
+        className="flex h-full flex-col rounded-[10px]"
       >
-        <div className="relative aspect-[16/9] w-full overflow-hidden bg-[var(--stage)]">
+        <div className="relative aspect-[16/10] w-full overflow-hidden rounded-t-[9px] bg-[var(--stage)]">
           {cover ? (
             <img
               src={cover.url}
               alt={cover.alt || post.title}
               width={cover.width ?? 800}
-              height={cover.height ?? 450}
+              height={cover.height ?? 500}
               loading="lazy"
               decoding="async"
               className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
             />
           ) : (
-            <div className="flex h-full w-full flex-col justify-between p-5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-mono-spec text-[11px] uppercase tracking-wider text-[var(--ink-muted)]">
-                  {categories[0]?.name ?? SITE_CONFIG.appName}
-                </span>
-                {readingMinutes && (
-                  <span className="font-mono-spec text-[11px] text-[var(--ink-muted)]">
-                    {readingMinutes} {blogCopy.readingTimeSuffix}
+            <div className="flex h-full w-full p-4">
+              <div className="reticle-corners flex h-full w-full flex-col justify-between rounded-[6px] p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono-spec text-[11px] uppercase tracking-[0.12em] text-[var(--ink-muted)]">
+                    {categories[0]?.name ?? SITE_CONFIG.appName}
                   </span>
-                )}
+                  <JournalFrameIcon size={15} className="shrink-0 text-[var(--ink-muted)]" />
+                </div>
+                <div className="flex items-center justify-between gap-2 font-mono-spec text-[11px] text-[var(--ink-muted)]">
+                  <span>{publishedDate ?? SITE_CONFIG.appName}</span>
+                  {readingMinutes && (
+                    <span>
+                      {readingMinutes} {blogCopy.readingTimeSuffix}
+                    </span>
+                  )}
+                </div>
               </div>
-              <p className="font-display line-clamp-2 text-base font-semibold leading-snug text-[var(--ink-subtle)]">
-                {post.title}
-              </p>
             </div>
           )}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 rounded-t-[9px] ring-1 ring-inset ring-[var(--border)]"
+          />
         </div>
 
         <div className="flex flex-1 flex-col justify-between p-5 sm:p-6">
@@ -92,7 +100,7 @@ export function BlogPostCard({ post, locale, blogCopy }: BlogCardProps) {
               {categories.slice(0, 2).map((cat) => (
                 <span
                   key={cat.slug}
-                  className="rounded-[6px] bg-[var(--surface-2)] px-2 py-0.5 font-medium text-[var(--ink-subtle)] group-hover:bg-[var(--bg)]"
+                  className="rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)] px-2 py-0.5 font-medium text-[var(--ink-subtle)] group-hover:bg-[var(--bg)]"
                 >
                   {cat.name}
                 </span>
@@ -112,18 +120,18 @@ export function BlogPostCard({ post, locale, blogCopy }: BlogCardProps) {
               )}
             </div>
 
-            <h2 className="font-display mt-3 text-xl font-semibold leading-snug text-[var(--ink)]">
+            <h2 className="font-display text-balance mt-3 text-xl font-semibold leading-[1.2] text-[var(--ink)]">
               {post.title}
             </h2>
 
             {post.excerpt && (
-              <p className="mt-2.5 line-clamp-3 text-sm leading-relaxed text-[var(--ink-muted)]">
+              <p className="mt-2.5 line-clamp-3 text-pretty text-sm leading-relaxed text-[var(--ink-muted)]">
                 {post.excerpt}
               </p>
             )}
           </div>
 
-          <p className="mt-5 text-xs font-semibold text-[var(--accent)] underline-offset-4 group-hover:underline">
+          <p className="mt-5 text-xs font-semibold text-[var(--ink)] underline decoration-[var(--border-ui)] decoration-[1.5px] underline-offset-4 transition-colors group-hover:decoration-[var(--accent)]">
             {blogCopy.readArticleCta}
           </p>
         </div>
@@ -139,13 +147,13 @@ function FeaturedPostCard({ post, locale, blogCopy }: BlogCardProps) {
   const categories = post.categories?.filter((item) => item?.name) ?? []
 
   return (
-    <article className="mb-10 overflow-hidden rounded-[16px] bg-[var(--surface)] shadow-[var(--card-shadow)]">
+    <article className="group mb-10 rounded-[16px] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--card-shadow)] transition-[transform,background-color,border-color] duration-200 hover:-translate-y-[2px] hover:border-[var(--border-strong)] hover:bg-[var(--surface-2)]">
       <Link
         to="/blog/$slug"
         params={{ slug: post.slug }}
-        className="group grid grid-cols-1 lg:grid-cols-12"
+        className="grid grid-cols-1 rounded-[16px] lg:grid-cols-12"
       >
-        <div className="relative aspect-[16/9] w-full overflow-hidden bg-[var(--stage)] lg:col-span-7 lg:aspect-auto lg:min-h-[320px]">
+        <div className="relative aspect-[16/9] w-full overflow-hidden rounded-t-[15px] bg-[var(--stage)] lg:col-span-7 lg:aspect-auto lg:min-h-[340px] lg:rounded-l-[15px] lg:rounded-tr-none">
           {cover ? (
             <img
               src={cover.url}
@@ -157,15 +165,25 @@ function FeaturedPostCard({ post, locale, blogCopy }: BlogCardProps) {
               className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.015]"
             />
           ) : (
-            <div className="flex h-full min-h-[220px] w-full flex-col justify-between p-6 sm:p-8">
-              <span className="font-mono-spec text-xs uppercase tracking-widest text-[var(--ink-muted)]">
-                {blogCopy.featuredBadge}
-              </span>
-              <p className="font-display max-w-md text-2xl font-semibold leading-tight text-[var(--ink-subtle)]">
-                {post.title}
-              </p>
+            <div className="flex h-full min-h-[220px] w-full p-5 sm:p-7">
+              <div className="reticle-corners flex h-full w-full flex-col justify-between rounded-[10px] p-5">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="font-mono-spec text-xs uppercase tracking-[0.14em] text-[var(--ink-muted)]">
+                    {blogCopy.featuredBadge}
+                  </span>
+                  <JournalFrameIcon size={18} className="shrink-0 text-[var(--ink-muted)]" />
+                </div>
+                <div className="flex items-center justify-between gap-3 font-mono-spec text-xs text-[var(--ink-muted)]">
+                  <span>{categories[0]?.name ?? SITE_CONFIG.appName}</span>
+                  {publishedDate && <span>{publishedDate}</span>}
+                </div>
+              </div>
             </div>
           )}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 rounded-t-[15px] ring-1 ring-inset ring-[var(--border)] lg:rounded-l-[15px] lg:rounded-tr-none"
+          />
         </div>
 
         <div className="flex flex-col justify-between p-6 sm:p-8 lg:col-span-5">
@@ -177,19 +195,19 @@ function FeaturedPostCard({ post, locale, blogCopy }: BlogCardProps) {
               {categories.slice(0, 2).map((cat) => (
                 <span
                   key={cat.slug}
-                  className="rounded-[6px] bg-[var(--surface-2)] px-2 py-0.5 font-medium text-[var(--ink-subtle)]"
+                  className="rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)] px-2 py-0.5 font-medium text-[var(--ink-subtle)] group-hover:bg-[var(--bg)]"
                 >
                   {cat.name}
                 </span>
               ))}
             </div>
 
-            <h2 className="font-display mt-4 text-2xl font-semibold leading-[1.15] text-[var(--ink)] sm:text-3xl">
+            <h2 className="font-display text-balance mt-4 text-2xl font-semibold leading-[1.15] text-[var(--ink)] sm:text-3xl">
               {post.title}
             </h2>
 
             {post.excerpt && (
-              <p className="mt-3 line-clamp-4 text-sm leading-relaxed text-[var(--ink-muted)] sm:text-base">
+              <p className="mt-3 line-clamp-4 text-pretty text-sm leading-relaxed text-[var(--ink-muted)] sm:text-base">
                 {post.excerpt}
               </p>
             )}
@@ -208,7 +226,7 @@ function FeaturedPostCard({ post, locale, blogCopy }: BlogCardProps) {
                 </span>
               )}
             </div>
-            <span className="text-xs font-semibold text-[var(--accent)] underline-offset-4 group-hover:underline">
+            <span className="text-xs font-semibold text-[var(--ink)] underline decoration-[var(--border-ui)] decoration-[1.5px] underline-offset-4 transition-colors group-hover:decoration-[var(--accent)]">
               {blogCopy.readArticleCta}
             </span>
           </div>
@@ -221,6 +239,7 @@ function FeaturedPostCard({ post, locale, blogCopy }: BlogCardProps) {
 export function BlogListPage() {
   const search = useSearch({ from: "/blog" })
   const { locale, copy } = useLandingSite()
+  const { navigateToSection } = useHomeSectionNav()
   const blogCopy = copy.blog
   const navigate = useNavigate()
 
@@ -303,6 +322,7 @@ export function BlogListPage() {
   })
 
   const categories = taxonomiesQuery.data?.categories ?? []
+  const showCategoryControls = categories.length > 0 || Boolean(activeCategory)
 
   const featuredPost = useMemo<CmsPost | null>(() => {
     if (!isUnfilteredFirstPage) return null
@@ -318,6 +338,7 @@ export function BlogListPage() {
     return docs.filter((post) => post.slug !== featuredPost.slug)
   }, [postsQuery.data, featuredPost])
 
+  const totalDocs = postsQuery.data?.totalDocs ?? 0
   const totalPages = postsQuery.data?.totalPages ?? 1
   const hasPrevPage = Boolean(postsQuery.data?.hasPrevPage && currentPage > 1)
   const hasNextPage = Boolean(postsQuery.data?.hasNextPage && currentPage < totalPages)
@@ -388,137 +409,201 @@ export function BlogListPage() {
   }
 
   const hasAnyPosts = Boolean(featuredPost || visiblePosts.length > 0)
+  const activeFilterSummary = [
+    activeCategory ? `${activeCategory}` : null,
+    activeTag ? `#${activeTag}` : null,
+    activeQuery ? `"${activeQuery}"` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ")
+
+  const hasToolbarFilters = showCategoryControls || Boolean(activeTag)
+
+  const searchForm = (
+    <form
+      onSubmit={onSearchSubmit}
+      role="search"
+      className="w-full shrink-0 lg:w-[300px]"
+    >
+      <label
+        htmlFor="blog-search-input"
+        className="font-mono-spec mb-1.5 block text-xs font-medium text-[var(--ink-subtle)]"
+      >
+        {blogCopy.searchLabel}
+      </label>
+      <div className="relative flex items-center">
+        <SearchIcon
+          size={15}
+          className="pointer-events-none absolute left-3.5 text-[var(--ink-muted)]"
+        />
+        <input
+          id="blog-search-input"
+          type="search"
+          value={searchDraft}
+          onChange={(event) => setSearchDraft(event.target.value)}
+          onKeyDown={onSearchKeyDown}
+          placeholder={blogCopy.searchPlaceholder}
+          className="blog-search-input min-h-[46px] w-full rounded-[6px] border border-[var(--border-ui)] bg-[var(--surface)] pl-10 pr-12 text-sm text-[var(--ink)] placeholder:text-[var(--ink-muted)] transition-colors hover:border-[var(--accent)] focus:border-[var(--accent)] sm:min-h-[42px]"
+        />
+        {searchDraft.length > 0 && (
+          <button
+            type="button"
+            onClick={() => applySearchNow("")}
+            aria-label={blogCopy.clearSearchLabel}
+            title={blogCopy.clearSearchLabel}
+            data-tooltip={blogCopy.clearSearchLabel}
+            className="icon-tooltip icon-tooltip-end absolute right-0.5 inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[5px] text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--ink)] active:scale-[0.96] sm:right-1 sm:min-h-[34px] sm:min-w-[34px]"
+          >
+            <CloseIcon size={15} />
+          </button>
+        )}
+      </div>
+    </form>
+  )
 
   return (
-    <main id="main-content" className="py-12 sm:py-16 lg:py-20">
+    <main id="main-content" className="py-10 sm:py-14 lg:py-20">
       <div className="mx-auto max-w-[1200px] px-4 sm:px-6 lg:px-8">
-        {/* Editorial Header + Search Control */}
-        <div className="flex flex-col justify-between gap-8 border-b border-[var(--border)] pb-10 lg:flex-row lg:items-end">
-          <div className="max-w-2xl">
-            <p className="font-mono-spec text-xs font-medium uppercase tracking-widest text-[var(--accent)]">
-              {blogCopy.kicker}
-            </p>
-            <h1 className="font-display mt-3 text-[clamp(2rem,4vw,3.25rem)] font-semibold leading-[1.08] tracking-[-0.03em] text-[var(--ink)]">
-              {blogCopy.headingBefore}{" "}
-              <em className="font-editorial font-normal italic text-[var(--accent)]">
-                {blogCopy.headingAccent}
-              </em>
-            </h1>
-            <p className="mt-3.5 text-base leading-relaxed text-[var(--ink-muted)]">
-              {blogCopy.subheading}
-            </p>
-          </div>
-
-          <form onSubmit={onSearchSubmit} role="search" className="w-full lg:max-w-xs">
-            <label
-              htmlFor="blog-search-input"
-              className="font-mono-spec mb-1.5 block text-xs font-medium text-[var(--ink-subtle)]"
-            >
-              {blogCopy.searchLabel}
-            </label>
-            <div className="relative flex items-center">
-              <SearchIcon
-                size={16}
-                className="pointer-events-none absolute left-3.5 text-[var(--ink-muted)]"
-              />
-              <input
-                id="blog-search-input"
-                type="search"
-                value={searchDraft}
-                onChange={(event) => setSearchDraft(event.target.value)}
-                onKeyDown={onSearchKeyDown}
-                placeholder={blogCopy.searchPlaceholder}
-                className="min-h-[46px] w-full rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] pl-10 pr-12 text-sm text-[var(--ink)] placeholder:text-[var(--ink-muted)] transition-colors focus:border-[var(--accent)] sm:min-h-[42px]"
-              />
-              {searchDraft.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => applySearchNow("")}
-                  aria-label={blogCopy.clearSearchLabel}
-                  title={blogCopy.clearSearchLabel}
-                  className="absolute right-0.5 inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[6px] text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--ink)] sm:right-1 sm:min-h-[36px] sm:min-w-[36px]"
-                >
-                  <CloseIcon size={15} />
-                </button>
-              )}
-            </div>
-          </form>
-        </div>
-
-        {/* Category Filter Tabs + Active Tag Filter */}
-        <div className="mt-6 flex flex-wrap items-center justify-between gap-3">
+        <header className="border-b border-[var(--border)] pb-8 sm:pb-10">
           <div
-            role="group"
-            aria-label={blogCopy.categoriesLabel}
-            className="flex flex-wrap items-center gap-2"
+            className={
+              hasToolbarFilters
+                ? "max-w-3xl"
+                : "flex flex-col justify-between gap-7 lg:flex-row lg:items-end"
+            }
           >
-            <button
-              type="button"
-              onClick={() => selectCategory(undefined)}
-              aria-pressed={!activeCategory}
-              className={
-                !activeCategory
-                  ? "min-h-[44px] rounded-[6px] border border-[var(--accent-solid)] bg-[var(--accent-solid)] px-3.5 text-xs font-semibold text-[var(--accent-ink)] transition-colors sm:min-h-[36px]"
-                  : "min-h-[44px] rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-3.5 text-xs font-medium text-[var(--ink-subtle)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--ink)] sm:min-h-[36px]"
-              }
-            >
-              {blogCopy.allCategories}
-            </button>
+            <div className="max-w-3xl">
+              <p className="font-mono-spec text-xs font-medium uppercase tracking-[0.14em] text-[var(--accent)]">
+                {blogCopy.kicker}
+              </p>
+              <h1 className="font-display text-balance mt-3 text-[clamp(2rem,1.35rem+2.6vw,3.35rem)] font-semibold leading-[1.06] tracking-[-0.03em] text-[var(--ink)]">
+                {blogCopy.headingBefore}{" "}
+                <em className="font-editorial font-normal italic text-[var(--accent)]">
+                  {blogCopy.headingAccent}
+                </em>
+              </h1>
+              <p className="mt-4 max-w-2xl text-pretty text-base leading-relaxed text-[var(--ink-muted)] sm:text-[17px]">
+                {blogCopy.subheading}
+              </p>
 
-            {categories.map((cat) => {
-              const isSelected = activeCategory === cat.slug
-              return (
-                <button
-                  key={cat.slug}
-                  type="button"
-                  onClick={() => selectCategory(cat.slug)}
-                  aria-pressed={isSelected}
-                  className={
-                    isSelected
-                      ? "min-h-[44px] rounded-[6px] border border-[var(--accent-solid)] bg-[var(--accent-solid)] px-3.5 text-xs font-semibold text-[var(--accent-ink)] transition-colors sm:min-h-[36px]"
-                      : "min-h-[44px] rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-3.5 text-xs font-medium text-[var(--ink-subtle)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--ink)] sm:min-h-[36px]"
-                  }
-                >
-                  {cat.name}
-                </button>
-              )
-            })}
+              <div className="font-mono-spec mt-5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--ink-muted)]">
+                <span>dartclip.rencraft.site/blog</span>
+                <span aria-hidden="true">·</span>
+                <span>{locale.toUpperCase()}</span>
+                {postsQuery.isSuccess && totalDocs > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {String(totalDocs).padStart(2, "0")}{" "}
+                      {locale === "id" ? "artikel" : totalDocs === 1 ? "article" : "articles"}
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {!hasToolbarFilters && searchForm}
           </div>
 
-          {activeTag && (
-            <div className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] pl-3 pr-0.5 text-xs text-[var(--ink)] sm:pr-1">
-              <span className="font-mono-spec">
-                {blogCopy.activeTagPrefix}: #{activeTag}
-              </span>
-              <button
-                type="button"
-                onClick={clearTag}
-                aria-label={blogCopy.clearTagLabel}
-                title={blogCopy.clearTagLabel}
-                className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[6px] text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--ink)] sm:min-h-[36px] sm:min-w-[36px]"
-              >
-                <CloseIcon size={14} />
-              </button>
+          {hasToolbarFilters && (
+            <div className="mt-7 flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+              <div className="flex flex-wrap items-center gap-2">
+                {showCategoryControls && (
+                  <div
+                    role="group"
+                    aria-label={blogCopy.categoriesLabel}
+                    className="flex flex-wrap items-center gap-2"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => selectCategory(undefined)}
+                      aria-pressed={!activeCategory}
+                      className={
+                        !activeCategory
+                          ? "min-h-[44px] rounded-[6px] border border-[var(--accent-solid)] bg-[var(--accent-solid)] px-3.5 py-1.5 text-xs font-semibold text-[var(--accent-ink)] transition-colors sm:min-h-[38px]"
+                          : "min-h-[44px] rounded-[6px] border border-[var(--border-ui)] bg-[var(--surface)] px-3.5 py-1.5 text-xs font-medium text-[var(--ink-subtle)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--surface-2)] hover:text-[var(--ink)] sm:min-h-[38px]"
+                      }
+                    >
+                      {blogCopy.allCategories}
+                    </button>
+
+                    {categories.map((cat) => {
+                      const isSelected = activeCategory === cat.slug
+                      return (
+                        <button
+                          key={cat.slug}
+                          type="button"
+                          onClick={() => selectCategory(cat.slug)}
+                          aria-pressed={isSelected}
+                          className={
+                            isSelected
+                              ? "min-h-[44px] rounded-[6px] border border-[var(--accent-solid)] bg-[var(--accent-solid)] px-3.5 py-1.5 text-xs font-semibold text-[var(--accent-ink)] transition-colors sm:min-h-[38px]"
+                              : "min-h-[44px] rounded-[6px] border border-[var(--border-ui)] bg-[var(--surface)] px-3.5 py-1.5 text-xs font-medium text-[var(--ink-subtle)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--surface-2)] hover:text-[var(--ink)] sm:min-h-[38px]"
+                          }
+                        >
+                          {cat.name}
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
+
+                {activeTag && (
+                  <div className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--border-ui)] bg-[var(--surface)] pl-3 pr-0.5 text-xs text-[var(--ink)] sm:pr-1">
+                    <span className="font-mono-spec">
+                      {blogCopy.activeTagPrefix}: #{activeTag}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={clearTag}
+                      aria-label={blogCopy.clearTagLabel}
+                      title={blogCopy.clearTagLabel}
+                      data-tooltip={blogCopy.clearTagLabel}
+                      className="icon-tooltip icon-tooltip-end inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[5px] text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--ink)] sm:min-h-[34px] sm:min-w-[34px]"
+                    >
+                      <CloseIcon size={14} />
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {searchForm}
             </div>
           )}
-        </div>
+        </header>
 
-        {/* Content Region: Loading, Error, Empty, or Posts */}
-        <div className="mt-10">
+        <div className="mt-8 sm:mt-10">
           {postsQuery.isPending ? (
             <div role="status" aria-live="polite">
-              <p className="font-mono-spec mb-4 text-xs text-[var(--ink-muted)]">
+              <p className="font-mono-spec mb-5 text-xs text-[var(--ink-muted)]">
                 {blogCopy.loadingLabel}
               </p>
+
+              {isUnfilteredFirstPage && (
+                <div className="mb-10 grid grid-cols-1 overflow-hidden rounded-[16px] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--card-shadow)] lg:grid-cols-12">
+                  <div className="aspect-[16/9] w-full bg-[var(--surface-2)] lg:col-span-7 lg:aspect-auto lg:min-h-[340px]" />
+                  <div className="flex flex-col justify-between space-y-5 p-6 sm:p-8 lg:col-span-5">
+                    <div className="space-y-3">
+                      <div className="h-5 w-24 rounded-[6px] bg-[var(--surface-2)]" />
+                      <div className="h-7 w-11/12 rounded-[6px] bg-[var(--surface-2)]" />
+                      <div className="h-7 w-3/4 rounded-[6px] bg-[var(--surface-2)]" />
+                      <div className="h-4 w-full rounded-[4px] bg-[var(--surface-2)]" />
+                      <div className="h-4 w-5/6 rounded-[4px] bg-[var(--surface-2)]" />
+                    </div>
+                    <div className="h-4 w-40 rounded-[4px] bg-[var(--surface-2)]" />
+                  </div>
+                </div>
+              )}
+
               <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
                 {[0, 1, 2].map((idx) => (
                   <div
                     key={idx}
-                    className="overflow-hidden rounded-[10px] bg-[var(--surface)] shadow-[var(--card-shadow)]"
+                    className="overflow-hidden rounded-[10px] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--card-shadow)]"
                   >
-                    <div className="aspect-[16/9] w-full bg-[var(--surface-2)]" />
-                    <div className="space-y-3 p-6">
-                      <div className="h-3 w-28 rounded-[4px] bg-[var(--surface-2)]" />
+                    <div className="aspect-[16/10] w-full bg-[var(--surface-2)]" />
+                    <div className="space-y-3 p-5 sm:p-6">
+                      <div className="h-3.5 w-28 rounded-[4px] bg-[var(--surface-2)]" />
                       <div className="h-5 w-4/5 rounded-[4px] bg-[var(--surface-2)]" />
                       <div className="h-4 w-full rounded-[4px] bg-[var(--surface-2)]" />
                       <div className="h-4 w-2/3 rounded-[4px] bg-[var(--surface-2)]" />
@@ -530,53 +615,101 @@ export function BlogListPage() {
           ) : postsQuery.isError ? (
             <div
               role="alert"
-              className="rounded-[16px] bg-[var(--surface)] p-8 shadow-[var(--card-shadow)] sm:p-10"
+              className="rounded-[16px] border border-[var(--border)] bg-[var(--surface)] p-6 shadow-[var(--card-shadow)] sm:p-10 lg:p-12"
             >
-              <h2 className="font-display text-xl font-semibold text-[var(--ink)] sm:text-2xl">
-                {blogCopy.errorTitle}
-              </h2>
-              <p className="mt-2 max-w-lg text-sm leading-relaxed text-[var(--ink-muted)] sm:text-base">
-                {blogCopy.errorBody}
-              </p>
-              <div className="mt-6">
-                <button
-                  type="button"
-                  onClick={() => void postsQuery.refetch()}
-                  className="inline-flex min-h-[44px] items-center gap-2 rounded-[10px] bg-[var(--accent-solid)] px-5 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
-                >
-                  <RefreshResetIcon size={15} />
-                  <span>{blogCopy.retryCta}</span>
-                </button>
+              <div className="grid grid-cols-1 gap-6 sm:grid-cols-12 sm:items-start">
+                <div className="flex items-center gap-3 sm:col-span-3 sm:flex-col sm:items-start">
+                  <span className="inline-flex h-11 w-11 items-center justify-center rounded-[10px] border border-[var(--border-strong)] bg-[var(--stage)] text-[var(--ink)]">
+                    <JournalFrameIcon size={20} />
+                  </span>
+                  <p className="font-mono-spec text-xs font-medium tracking-[0.14em] text-[var(--ink-muted)]">
+                    SYNC · ERR
+                  </p>
+                </div>
+
+                <div className="sm:col-span-9">
+                  <h2 className="font-display text-balance text-xl font-semibold text-[var(--ink)] sm:text-2xl">
+                    {blogCopy.errorTitle}
+                  </h2>
+                  <p className="mt-2.5 max-w-lg text-pretty text-sm leading-relaxed text-[var(--ink-muted)] sm:text-base">
+                    {blogCopy.errorBody}
+                  </p>
+                  <div className="mt-6">
+                    <button
+                      type="button"
+                      onClick={() => void postsQuery.refetch()}
+                      className="inline-flex min-h-[44px] items-center gap-2 rounded-[10px] bg-[var(--accent-solid)] px-5 py-2 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
+                    >
+                      <RefreshResetIcon size={15} />
+                      <span>{blogCopy.retryCta}</span>
+                    </button>
+                  </div>
+                </div>
               </div>
             </div>
           ) : !hasAnyPosts ? (
-            <div className="rounded-[16px] bg-[var(--surface)] p-8 shadow-[var(--card-shadow)] sm:p-12">
-              <h2 className="font-display text-xl font-semibold text-[var(--ink)] sm:text-2xl">
-                {hasFilters ? blogCopy.filteredEmptyTitle : blogCopy.emptyTitle}
-              </h2>
-              <p className="mt-2.5 max-w-xl text-sm leading-relaxed text-[var(--ink-muted)] sm:text-base">
-                {hasFilters ? blogCopy.filteredEmptyBody : blogCopy.emptyBody}
-              </p>
-              <div className="mt-6">
-                {hasFilters ? (
-                  <button
-                    type="button"
-                    onClick={resetAllFilters}
-                    className="inline-flex min-h-[44px] items-center gap-2 rounded-[10px] bg-[var(--accent-solid)] px-5 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
+            <section
+              aria-labelledby="blog-empty-heading"
+              className="rounded-[16px] border border-[var(--border)] bg-[var(--surface)] p-6 shadow-[var(--card-shadow)] sm:p-10 lg:p-12"
+            >
+              <div className="grid grid-cols-1 gap-6 sm:grid-cols-12 sm:items-start">
+                <div className="flex items-center gap-3 sm:col-span-3 sm:flex-col sm:items-start">
+                  <span className="inline-flex h-11 w-11 items-center justify-center rounded-[10px] border border-[var(--border-strong)] bg-[var(--stage)] text-[var(--ink)]">
+                    <JournalFrameIcon size={20} />
+                  </span>
+                  <p className="font-mono-spec text-xs font-medium tracking-[0.14em] text-[var(--ink-muted)]">
+                    {hasFilters ? "FILTER · 00" : "INDEX · 00"}
+                  </p>
+                </div>
+
+                <div className="sm:col-span-9">
+                  <h2
+                    id="blog-empty-heading"
+                    className="font-display text-balance text-xl font-semibold leading-[1.16] text-[var(--ink)] sm:text-2xl"
                   >
-                    <RefreshResetIcon size={15} />
-                    <span>{blogCopy.resetFiltersCta}</span>
-                  </button>
-                ) : (
-                  <Link
-                    to="/"
-                    className="inline-flex min-h-[44px] items-center justify-center rounded-[10px] bg-[var(--accent-solid)] px-5 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
-                  >
-                    {blogCopy.emptyHomeCta}
-                  </Link>
-                )}
+                    {hasFilters ? blogCopy.filteredEmptyTitle : blogCopy.emptyTitle}
+                  </h2>
+                  <p className="mt-2.5 max-w-xl text-pretty text-sm leading-relaxed text-[var(--ink-muted)] sm:text-base">
+                    {hasFilters ? blogCopy.filteredEmptyBody : blogCopy.emptyBody}
+                  </p>
+
+                  {hasFilters && activeFilterSummary && (
+                    <p className="font-mono-spec mt-4 inline-block rounded-[6px] border border-[var(--border)] bg-[var(--stage)] px-3 py-1.5 text-xs text-[var(--ink-subtle)]">
+                      {activeFilterSummary}
+                    </p>
+                  )}
+
+                  <div className="mt-7 flex flex-col gap-3 sm:flex-row sm:items-center">
+                    {hasFilters ? (
+                      <button
+                        type="button"
+                        onClick={resetAllFilters}
+                        className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-[10px] bg-[var(--accent-solid)] px-5 py-2 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
+                      >
+                        <RefreshResetIcon size={15} />
+                        <span>{blogCopy.resetFiltersCta}</span>
+                      </button>
+                    ) : (
+                      <>
+                        <Link
+                          to="/"
+                          className="inline-flex min-h-[44px] items-center justify-center rounded-[10px] bg-[var(--accent-solid)] px-5 py-2 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
+                        >
+                          {blogCopy.emptyHomeCta}
+                        </Link>
+                        <a
+                          href="/#studio"
+                          onClick={(event) => navigateToSection(event, "studio")}
+                          className="inline-flex min-h-[44px] items-center justify-center rounded-[10px] border border-[var(--border-ui)] bg-[var(--surface-2)] px-5 py-2 text-sm font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--bg)]"
+                        >
+                          {copy.studio.heading}
+                        </a>
+                      </>
+                    )}
+                  </div>
+                </div>
               </div>
-            </div>
+            </section>
           ) : (
             <>
               {featuredPost && (
@@ -611,7 +744,8 @@ export function BlogListPage() {
                     disabled={!hasPrevPage}
                     aria-label={blogCopy.prevPageLabel}
                     title={blogCopy.prevPageLabel}
-                    className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] text-[var(--ink)] transition-colors hover:bg-[var(--surface-2)] disabled:opacity-40"
+                    data-tooltip={blogCopy.prevPageLabel}
+                    className="icon-tooltip icon-tooltip-start inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[6px] border border-[var(--border-ui)] bg-[var(--surface)] text-[var(--ink)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--surface-2)] active:scale-[0.97] disabled:opacity-35 disabled:hover:border-[var(--border-ui)] disabled:hover:bg-[var(--surface)]"
                   >
                     <ChevronLeftIcon size={18} />
                   </button>
@@ -630,7 +764,8 @@ export function BlogListPage() {
                     disabled={!hasNextPage}
                     aria-label={blogCopy.nextPageLabel}
                     title={blogCopy.nextPageLabel}
-                    className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] text-[var(--ink)] transition-colors hover:bg-[var(--surface-2)] disabled:opacity-40"
+                    data-tooltip={blogCopy.nextPageLabel}
+                    className="icon-tooltip icon-tooltip-end inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[6px] border border-[var(--border-ui)] bg-[var(--surface)] text-[var(--ink)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--surface-2)] active:scale-[0.97] disabled:opacity-35 disabled:hover:border-[var(--border-ui)] disabled:hover:bg-[var(--surface)]"
                   >
                     <ChevronRightIcon size={18} />
                   </button>

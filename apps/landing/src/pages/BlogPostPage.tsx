@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { Link, useParams } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
 import { SITE_CONFIG } from "../data/site-config.ts"
@@ -17,6 +17,7 @@ import {
   ArrowLeftIcon,
   CheckIcon,
   CopyIcon,
+  JournalFrameIcon,
   RefreshResetIcon,
 } from "../components/Icons.tsx"
 import { BlogPostCard, formatBlogDate } from "./BlogListPage.tsx"
@@ -33,9 +34,15 @@ export function BlogPostPage() {
   const { locale, copy } = useLandingSite()
   const blogCopy = copy.blog
   const [copied, setCopied] = useState(false)
+  const copyTimerRef = useRef<number | null>(null)
 
   useEffect(() => {
     setCopied(false)
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current)
+      }
+    }
   }, [slug])
 
   const postQuery = useQuery({
@@ -116,30 +123,35 @@ export function BlogPostPage() {
     try {
       await navigator.clipboard.writeText(window.location.href)
       setCopied(true)
-      window.setTimeout(() => setCopied(false), 2000)
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current)
+      }
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 2000)
     } catch {
-      // Clipboard API unavailable
+      // Clipboard API unavailable in restricted contexts
     }
   }
 
   if (postQuery.isPending) {
     return (
-      <main id="main-content" className="py-12 sm:py-16 lg:py-20">
+      <main id="main-content" className="py-10 sm:py-14 lg:py-20">
         <div
           role="status"
           aria-live="polite"
-          className="mx-auto max-w-[780px] px-4 sm:px-6 lg:px-8"
+          className="mx-auto max-w-[820px] px-4 sm:px-6 lg:px-8"
         >
-          <p className="font-mono-spec mb-6 text-xs text-[var(--ink-muted)]">
-            {blogCopy.loadingPostLabel}
-          </p>
-          <div className="space-y-4">
-            <div className="h-4 w-28 rounded-[4px] bg-[var(--surface-2)]" />
-            <div className="h-10 w-5/6 rounded-[6px] bg-[var(--surface-2)]" />
-            <div className="h-5 w-2/3 rounded-[4px] bg-[var(--surface-2)]" />
+          <div className="mx-auto max-w-[68ch]">
+            <p className="font-mono-spec mb-6 text-xs text-[var(--ink-muted)]">
+              {blogCopy.loadingPostLabel}
+            </p>
+            <div className="space-y-4">
+              <div className="h-4 w-28 rounded-[4px] bg-[var(--surface-2)]" />
+              <div className="h-10 w-5/6 rounded-[6px] bg-[var(--surface-2)]" />
+              <div className="h-5 w-2/3 rounded-[4px] bg-[var(--surface-2)]" />
+            </div>
           </div>
-          <div className="mt-8 aspect-[16/9] w-full rounded-[16px] bg-[var(--surface-2)]" />
-          <div className="mt-8 space-y-3">
+          <div className="mt-8 aspect-[16/9] w-full rounded-[16px] border border-[var(--border)] bg-[var(--surface-2)]" />
+          <div className="mx-auto mt-8 max-w-[68ch] space-y-3.5">
             <div className="h-4 w-full rounded-[4px] bg-[var(--surface-2)]" />
             <div className="h-4 w-11/12 rounded-[4px] bg-[var(--surface-2)]" />
             <div className="h-4 w-4/5 rounded-[4px] bg-[var(--surface-2)]" />
@@ -151,35 +163,48 @@ export function BlogPostPage() {
 
   if (postQuery.isError) {
     return (
-      <main id="main-content" className="py-12 sm:py-16 lg:py-20">
-        <div className="mx-auto max-w-[780px] px-4 sm:px-6 lg:px-8">
+      <main id="main-content" className="py-10 sm:py-14 lg:py-20">
+        <div className="mx-auto max-w-[820px] px-4 sm:px-6 lg:px-8">
           <Link
             to="/blog"
-            className="inline-flex min-h-[44px] items-center gap-2 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)]"
+            className="group inline-flex min-h-[44px] items-center gap-2 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)]"
           >
-            <ArrowLeftIcon size={16} />
+            <ArrowLeftIcon size={16} className="transition-transform group-hover:-translate-x-0.5" />
             <span>{blogCopy.backToBlog}</span>
           </Link>
 
           <div
             role="alert"
-            className="mt-6 rounded-[16px] bg-[var(--surface)] p-8 shadow-[var(--card-shadow)] sm:p-10"
+            className="mt-6 rounded-[16px] border border-[var(--border)] bg-[var(--surface)] p-6 shadow-[var(--card-shadow)] sm:p-10 lg:p-12"
           >
-            <h1 className="font-display text-2xl font-semibold text-[var(--ink)]">
-              {blogCopy.errorTitle}
-            </h1>
-            <p className="mt-2.5 text-sm leading-relaxed text-[var(--ink-muted)] sm:text-base">
-              {blogCopy.errorBody}
-            </p>
-            <div className="mt-6">
-              <button
-                type="button"
-                onClick={() => void postQuery.refetch()}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-[10px] bg-[var(--accent-solid)] px-5 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
-              >
-                <RefreshResetIcon size={15} />
-                <span>{blogCopy.retryCta}</span>
-              </button>
+            <div className="grid grid-cols-1 gap-6 sm:grid-cols-12 sm:items-start">
+              <div className="flex items-center gap-3 sm:col-span-3 sm:flex-col sm:items-start">
+                <span className="inline-flex h-11 w-11 items-center justify-center rounded-[10px] border border-[var(--border-strong)] bg-[var(--stage)] text-[var(--ink)]">
+                  <JournalFrameIcon size={20} />
+                </span>
+                <p className="font-mono-spec text-xs font-medium tracking-[0.14em] text-[var(--ink-muted)]">
+                  SYNC · ERR
+                </p>
+              </div>
+
+              <div className="sm:col-span-9">
+                <h1 className="font-display text-balance text-2xl font-semibold text-[var(--ink)]">
+                  {blogCopy.errorTitle}
+                </h1>
+                <p className="mt-2.5 text-pretty text-sm leading-relaxed text-[var(--ink-muted)] sm:text-base">
+                  {blogCopy.errorBody}
+                </p>
+                <div className="mt-6">
+                  <button
+                    type="button"
+                    onClick={() => void postQuery.refetch()}
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-[10px] bg-[var(--accent-solid)] px-5 py-2 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
+                  >
+                    <RefreshResetIcon size={15} />
+                    <span>{blogCopy.retryCta}</span>
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -189,33 +214,49 @@ export function BlogPostPage() {
 
   if (!post) {
     return (
-      <main id="main-content" className="py-12 sm:py-16 lg:py-20">
-        <div className="mx-auto max-w-[780px] px-4 sm:px-6 lg:px-8">
+      <main id="main-content" className="py-10 sm:py-14 lg:py-20">
+        <div className="mx-auto max-w-[820px] px-4 sm:px-6 lg:px-8">
           <Link
             to="/blog"
-            className="inline-flex min-h-[44px] items-center gap-2 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)]"
+            className="group inline-flex min-h-[44px] items-center gap-2 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)]"
           >
-            <ArrowLeftIcon size={16} />
+            <ArrowLeftIcon size={16} className="transition-transform group-hover:-translate-x-0.5" />
             <span>{blogCopy.backToBlog}</span>
           </Link>
 
-          <div className="mt-6 rounded-[16px] bg-[var(--surface)] p-8 shadow-[var(--card-shadow)] sm:p-12">
-            <p className="font-mono-spec text-xs font-medium uppercase tracking-widest text-[var(--ink-muted)]">
-              404
-            </p>
-            <h1 className="font-display mt-3 text-2xl font-semibold text-[var(--ink)] sm:text-3xl">
-              {blogCopy.notFoundPostTitle}
-            </h1>
-            <p className="mt-2.5 max-w-lg text-sm leading-relaxed text-[var(--ink-muted)] sm:text-base">
-              {blogCopy.notFoundPostBody}
-            </p>
-            <div className="mt-6">
-              <Link
-                to="/blog"
-                className="inline-flex min-h-[44px] items-center justify-center rounded-[10px] bg-[var(--accent-solid)] px-5 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
-              >
-                {blogCopy.notFoundPostCta}
-              </Link>
+          <div className="mt-6 rounded-[16px] border border-[var(--border)] bg-[var(--surface)] p-6 shadow-[var(--card-shadow)] sm:p-10 lg:p-12">
+            <div className="grid grid-cols-1 gap-6 sm:grid-cols-12 sm:items-start">
+              <div className="flex items-center gap-3 sm:col-span-3 sm:flex-col sm:items-start">
+                <span className="inline-flex h-11 w-11 items-center justify-center rounded-[10px] border border-[var(--border-strong)] bg-[var(--stage)] text-[var(--ink)]">
+                  <JournalFrameIcon size={20} />
+                </span>
+                <p className="font-mono-spec text-xs font-medium tracking-[0.14em] text-[var(--ink-muted)]">
+                  ERR · 404
+                </p>
+              </div>
+
+              <div className="sm:col-span-9">
+                <h1 className="font-display text-balance text-2xl font-semibold leading-[1.14] text-[var(--ink)] sm:text-3xl">
+                  {blogCopy.notFoundPostTitle}
+                </h1>
+                <p className="mt-2.5 max-w-lg text-pretty text-sm leading-relaxed text-[var(--ink-muted)] sm:text-base">
+                  {blogCopy.notFoundPostBody}
+                </p>
+                <div className="mt-7 flex flex-col gap-3 sm:flex-row sm:items-center">
+                  <Link
+                    to="/blog"
+                    className="inline-flex min-h-[44px] items-center justify-center rounded-[10px] bg-[var(--accent-solid)] px-5 py-2 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
+                  >
+                    {blogCopy.notFoundPostCta}
+                  </Link>
+                  <Link
+                    to="/"
+                    className="inline-flex min-h-[44px] items-center justify-center rounded-[10px] border border-[var(--border-ui)] bg-[var(--surface-2)] px-5 py-2 text-sm font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--bg)]"
+                  >
+                    {blogCopy.notFoundHomeCta}
+                  </Link>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -232,112 +273,119 @@ export function BlogPostPage() {
   const copyAria = copied ? blogCopy.copiedLinkLabel : blogCopy.copyLinkLabel
 
   return (
-    <main id="main-content" className="py-10 sm:py-14 lg:py-18">
-      <article className="mx-auto max-w-[780px] px-4 sm:px-6 lg:px-8">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <Link
-            to="/blog"
-            className="inline-flex min-h-[44px] items-center gap-2 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)]"
-          >
-            <ArrowLeftIcon size={16} />
-            <span>{blogCopy.backToBlog}</span>
-          </Link>
+    <main id="main-content" className="py-10 sm:py-14 lg:py-20">
+      <article className="mx-auto max-w-[820px] px-4 sm:px-6 lg:px-8">
+        <div className="mx-auto max-w-[68ch]">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <Link
+              to="/blog"
+              className="group inline-flex min-h-[44px] items-center gap-2 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)]"
+            >
+              <ArrowLeftIcon size={16} className="transition-transform group-hover:-translate-x-0.5" />
+              <span>{blogCopy.backToBlog}</span>
+            </Link>
 
-          {categories.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2">
-              {categories.map((cat) => (
-                <Link
-                  key={cat.slug}
-                  to="/blog"
-                  search={{ category: cat.slug }}
-                  className="inline-flex min-h-[44px] items-center rounded-[6px] bg-[var(--surface-2)] px-2.5 text-xs font-medium text-[var(--ink-subtle)] transition-colors hover:bg-[var(--surface)] hover:text-[var(--ink)] sm:min-h-[32px]"
-                >
-                  {cat.name}
-                </Link>
-              ))}
-            </div>
-          )}
-        </div>
+            {categories.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                {categories.map((cat) => (
+                  <Link
+                    key={cat.slug}
+                    to="/blog"
+                    search={{ category: cat.slug }}
+                    className="inline-flex min-h-[44px] items-center rounded-[6px] border border-[var(--border-ui)] bg-[var(--surface)] px-3 py-1 text-xs font-medium text-[var(--ink-subtle)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--surface-2)] hover:text-[var(--ink)] sm:min-h-[34px]"
+                  >
+                    {cat.name}
+                  </Link>
+                ))}
+              </div>
+            )}
+          </div>
 
-        <header className="mt-5">
-          <h1 className="font-display text-[clamp(1.875rem,3.8vw,3rem)] font-semibold leading-[1.1] tracking-[-0.03em] text-[var(--ink)]">
-            {post.title}
-          </h1>
+          <header className="mt-6">
+            <h1 className="font-display text-balance text-[clamp(1.875rem,1.25rem+2.5vw,3rem)] font-semibold leading-[1.09] tracking-[-0.03em] text-[var(--ink)]">
+              {post.title}
+            </h1>
 
-          {post.excerpt && (
-            <p className="mt-4 text-base leading-relaxed text-[var(--ink-muted)] sm:text-lg">
-              {post.excerpt}
-            </p>
-          )}
+            {post.excerpt && (
+              <p className="mt-4 text-pretty text-base leading-[1.68] text-[var(--ink-muted)] sm:text-[1.125rem]">
+                {post.excerpt}
+              </p>
+            )}
 
-          <div className="mt-6 flex flex-wrap items-center justify-between gap-4 border-y border-[var(--border)] py-4">
-            <div className="flex flex-wrap items-center gap-3">
-              {author && (
-                <div className="flex items-center gap-2.5 pr-2">
-                  {author.avatar ? (
-                    <img
-                      src={author.avatar.url}
-                      alt={author.avatar.alt || author.name}
-                      width={36}
-                      height={36}
-                      className="h-9 w-9 rounded-[6px] bg-[var(--surface-2)] object-cover"
-                    />
-                  ) : (
-                    <span
-                      aria-hidden="true"
-                      className="font-mono-spec inline-flex h-9 w-9 items-center justify-center rounded-[6px] bg-[var(--surface-2)] text-xs font-semibold text-[var(--ink)]"
-                    >
-                      {getAuthorInitials(author.name)}
+            <div className="mt-7 flex items-start justify-between gap-4 border-y border-[var(--border)] py-4 sm:items-center">
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-4 gap-y-2.5">
+                {author && (
+                  <div className="flex items-center gap-2.5">
+                    {author.avatar ? (
+                      <img
+                        src={author.avatar.url}
+                        alt={author.avatar.alt || author.name}
+                        width={36}
+                        height={36}
+                        className="h-9 w-9 shrink-0 rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)] object-cover"
+                      />
+                    ) : (
+                      <span
+                        aria-hidden="true"
+                        className="font-mono-spec inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] text-xs font-semibold text-[var(--ink)]"
+                      >
+                        {getAuthorInitials(author.name)}
+                      </span>
+                    )}
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold leading-tight text-[var(--ink)]">
+                        {author.name}
+                      </p>
+                      {author.role && (
+                        <p className="text-xs leading-tight text-[var(--ink-muted)]">
+                          {author.role}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <div className="font-mono-spec flex flex-wrap items-center gap-2 text-xs text-[var(--ink-muted)]">
+                  {publishedDate && (
+                    <time dateTime={post.publishedAt ?? post.createdAt ?? undefined}>
+                      {publishedDate}
+                    </time>
+                  )}
+                  {readingMinutes && (
+                    <span>
+                      {publishedDate ? `· ${readingMinutes}` : readingMinutes}{" "}
+                      {blogCopy.readingTimeSuffix}
                     </span>
                   )}
-                  <div>
-                    <p className="text-sm font-semibold leading-tight text-[var(--ink)]">
-                      {author.name}
-                    </p>
-                    {author.role && (
-                      <p className="text-xs leading-tight text-[var(--ink-muted)]">
-                        {author.role}
-                      </p>
-                    )}
-                  </div>
                 </div>
-              )}
+              </div>
 
-              <div className="font-mono-spec flex flex-wrap items-center gap-2 text-xs text-[var(--ink-muted)]">
-                {publishedDate && (
-                  <time dateTime={post.publishedAt ?? post.createdAt ?? undefined}>
-                    {publishedDate}
-                  </time>
-                )}
-                {readingMinutes && (
-                  <span>
-                    {publishedDate ? `· ${readingMinutes}` : readingMinutes}{" "}
-                    {blogCopy.readingTimeSuffix}
-                  </span>
-                )}
+              <div className="flex shrink-0 items-center">
+                <button
+                  type="button"
+                  onClick={() => void handleCopyLink()}
+                  aria-label={copyAria}
+                  title={copyAria}
+                  data-tooltip={copyAria}
+                  className={
+                    copied
+                      ? "icon-tooltip icon-tooltip-end inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[6px] border border-[var(--accent-solid)] bg-[var(--accent-solid)] text-[var(--accent-ink)] transition-colors sm:min-h-[38px] sm:min-w-[38px]"
+                      : "icon-tooltip icon-tooltip-end inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[6px] border border-[var(--border-ui)] bg-[var(--surface)] text-[var(--ink-subtle)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--surface-2)] hover:text-[var(--ink)] active:scale-[0.96] sm:min-h-[38px] sm:min-w-[38px]"
+                  }
+                >
+                  {copied ? <CheckIcon size={16} /> : <CopyIcon size={16} />}
+                </button>
+                <span className="sr-only" aria-live="polite">
+                  {copied ? blogCopy.copiedLinkLabel : ""}
+                </span>
               </div>
             </div>
-
-            <div className="flex items-center">
-              <button
-                type="button"
-                onClick={() => void handleCopyLink()}
-                aria-label={copyAria}
-                title={copyAria}
-                className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[6px] border border-[var(--border)] bg-[var(--surface)] text-[var(--ink-subtle)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--ink)] sm:min-h-[36px] sm:min-w-[36px]"
-              >
-                {copied ? <CheckIcon size={16} /> : <CopyIcon size={16} />}
-              </button>
-              <span className="sr-only" aria-live="polite">
-                {copied ? blogCopy.copiedLinkLabel : ""}
-              </span>
-            </div>
-          </div>
-        </header>
+          </header>
+        </div>
 
         {cover && (
-          <figure className="mt-8 overflow-hidden rounded-[16px] bg-[var(--stage)] shadow-[var(--card-shadow)]">
-            <div className="aspect-[16/9] w-full">
+          <figure className="mt-8 overflow-hidden rounded-[16px] border border-[var(--border)] bg-[var(--stage)] shadow-[var(--card-shadow)]">
+            <div className="relative aspect-[16/9] w-full">
               <img
                 src={cover.url}
                 alt={cover.alt || post.title}
@@ -347,11 +395,15 @@ export function BlogPostPage() {
                 decoding="async"
                 className="h-full w-full object-cover"
               />
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 rounded-[15px] ring-1 ring-inset ring-[var(--border)]"
+              />
             </div>
           </figure>
         )}
 
-        <div className="mt-8">
+        <div className="mx-auto mt-9 max-w-[68ch] sm:mt-10">
           {sanitizedHtml ? (
             <div
               className="blog-prose"
@@ -370,7 +422,7 @@ export function BlogPostPage() {
                 }
                 if (block.type === "code") {
                   return (
-                    <pre key={index}>
+                    <pre key={index} tabIndex={0}>
                       <code>{block.text}</code>
                     </pre>
                   )
@@ -389,31 +441,31 @@ export function BlogPostPage() {
               })}
             </div>
           ) : (
-            <p className="rounded-[10px] bg-[var(--surface)] p-6 text-sm text-[var(--ink-muted)]">
+            <p className="rounded-[10px] border border-[var(--border)] bg-[var(--surface)] p-6 text-sm text-[var(--ink-muted)]">
               {blogCopy.emptyContentFallback}
             </p>
           )}
-        </div>
 
-        {tags.length > 0 && (
-          <div className="mt-10 border-t border-[var(--border)] pt-6">
-            <p className="font-mono-spec text-xs font-medium uppercase tracking-wider text-[var(--ink-muted)]">
-              {blogCopy.tagsHeading}
-            </p>
-            <div className="mt-3 flex flex-wrap gap-2">
-              {tags.map((tag) => (
-                <Link
-                  key={tag.slug}
-                  to="/blog"
-                  search={{ tag: tag.slug }}
-                  className="font-mono-spec inline-flex min-h-[44px] items-center rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-3 text-xs text-[var(--ink-subtle)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--ink)] sm:min-h-[36px]"
-                >
-                  #{tag.slug}
-                </Link>
-              ))}
+          {tags.length > 0 && (
+            <div className="mt-12 border-t border-[var(--border)] pt-6">
+              <p className="font-mono-spec text-xs font-medium uppercase tracking-[0.12em] text-[var(--ink-muted)]">
+                {blogCopy.tagsHeading}
+              </p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                {tags.map((tag) => (
+                  <Link
+                    key={tag.slug}
+                    to="/blog"
+                    search={{ tag: tag.slug }}
+                    className="font-mono-spec inline-flex min-h-[44px] items-center rounded-[6px] border border-[var(--border-ui)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--ink-subtle)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--surface-2)] hover:text-[var(--ink)] sm:min-h-[36px]"
+                  >
+                    #{tag.slug}
+                  </Link>
+                ))}
+              </div>
             </div>
-          </div>
-        )}
+          )}
+        </div>
       </article>
 
       {relatedPosts.length > 0 && (
@@ -421,12 +473,20 @@ export function BlogPostPage() {
           aria-labelledby="related-posts-heading"
           className="mx-auto mt-16 max-w-[1200px] border-t border-[var(--border)] px-4 pt-12 sm:px-6 lg:px-8"
         >
-          <h2
-            id="related-posts-heading"
-            className="font-display text-2xl font-semibold text-[var(--ink)] sm:text-3xl"
-          >
-            {blogCopy.relatedHeading}
-          </h2>
+          <div className="flex flex-wrap items-end justify-between gap-4">
+            <h2
+              id="related-posts-heading"
+              className="font-display text-2xl font-semibold text-[var(--ink)] sm:text-3xl"
+            >
+              {blogCopy.relatedHeading}
+            </h2>
+            <Link
+              to="/blog"
+              className="inline-flex min-h-[44px] items-center text-sm font-medium text-[var(--ink-subtle)] underline decoration-[var(--border-ui)] underline-offset-4 transition-colors hover:text-[var(--ink)] hover:decoration-[var(--accent)] sm:min-h-[36px]"
+            >
+              {blogCopy.backToBlog}
+            </Link>
+          </div>
           <div className="mt-6 grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
             {relatedPosts.map((related) => (
               <BlogPostCard
