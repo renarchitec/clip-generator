@@ -6,11 +6,13 @@ import {
   type HookDisplayMode,
   type HookOverlayDuration,
 } from "@/lib/engagement"
+import { isTactileHookTemplate, type HookTemplate } from "@/lib/hook-template"
 import { useT } from "@/lib/i18n"
 import type { HookTextMotion } from "@/lib/hook-motion"
+import { HookTactileTemplate, type TactileHookTemplate } from "@/components/hook-tactile-templates"
 
 type Props = {
-  template?: import("@/lib/hook-template").HookTemplate
+  template?: HookTemplate
   aspectRatio: AspectRatio
   text: string
   frameWidthPx: number
@@ -27,6 +29,8 @@ type Props = {
   visible?: boolean
   /** Optional resolved micro-prompt badge text previewed above the collapsed 14% bottom safe zone. */
   microPromptText?: string | null
+  /** Compact inline preview mode for Tools & Settings cards: omits monitor badge and optimizes framing for wide compact stages. */
+  compact?: boolean
 }
 
 type AspectSpec = {
@@ -204,6 +208,36 @@ function layoutHookHeadline(rawText: string, spec: AspectSpec): { lines: string[
   return { lines, fontSizeRef: size }
 }
 
+const CLASSIC_SCALE_MAP: Record<string, readonly [number, number]> = {
+  editorial: [1, 1],
+  bold_box: [0.9, 1.12],
+  paper_cut: [0.84, 0.88],
+  neon_pulse: [0.88, 1.22],
+  breaking: [0.86, 1.02],
+  comic_pop: [0.94, 1.18],
+  gold_luxe: [0.86, 0.92],
+  tape_slam: [0.9, 1.04],
+  signal_glitch: [0.88, 1.14],
+}
+
+const CLASSIC_FONT_MAP: Record<string, string> = {
+  editorial: HEADLINE_FONT_FAMILY,
+  bold_box: "Anton",
+  paper_cut: "Plus Jakarta Sans",
+  neon_pulse: "Bebas Neue",
+  breaking: "Oswald",
+  comic_pop: "Bangers",
+  gold_luxe: "Montserrat",
+  tape_slam: "Anton",
+  signal_glitch: "Bebas Neue",
+}
+
+const TACTILE_ASPECT_METRICS: Record<AspectRatio, { baseRatio: number; maxWidthPct: number }> = {
+  "9:16": { baseRatio: 0.068, maxWidthPct: 86 },
+  "1:1": { baseRatio: 0.06, maxWidthPct: 76 },
+  "16:9": { baseRatio: 0.068, maxWidthPct: 56 },
+}
+
 export function HookThumbnailOverlay({
   template = "editorial",
   aspectRatio,
@@ -216,26 +250,51 @@ export function HookThumbnailOverlay({
   overlayDuration = DEFAULT_HOOK_OVERLAY_DURATION,
   visible = true,
   microPromptText,
+  compact = false,
 }: Props) {
   const t = useT()
   const isLiveOverlay = displayMode === "live_overlay"
+  const isTactile = isTactileHookTemplate(template)
+  const normalizedText = useMemo(() => normalizeHookText(text), [text])
   const spec = useMemo(() => {
     const base = ASPECT_SPECS[aspectRatio]
-    const [width, size] = { editorial: [1, 1], bold_box: [.90, 1.12], paper_cut: [.84, .88], neon_pulse: [.88, 1.22], breaking: [.86, 1.02], comic_pop: [.94, 1.18], gold_luxe: [.86, .92], tape_slam: [.90, 1.04], signal_glitch: [.88, 1.14] }[template]
+    const [width, size] = CLASSIC_SCALE_MAP[template] ?? [1, 1]
     const modeScale = isLiveOverlay ? 0.78 : 1
     return {
       ...base,
-      maxTextWidthPct: base.maxTextWidthPct * width,
+      maxTextWidthPct: (compact ? 86 : base.maxTextWidthPct) * width,
       startFontRef: Math.round(base.startFontRef * size * modeScale),
       minFontRef: Math.round(48 * modeScale),
     }
-  }, [aspectRatio, template, isLiveOverlay])
+  }, [aspectRatio, template, isLiveOverlay, compact])
 
-  const { lines, fontSizeRef } = useMemo(() => layoutHookHeadline(text, spec), [text, spec])
+  const { lines, fontSizeRef } = useMemo(
+    () => (isTactile ? { lines: [], fontSizeRef: spec.startFontRef } : layoutHookHeadline(text, spec)),
+    [isTactile, text, spec],
+  )
 
   const effectiveWidth = frameWidthPx > 0 ? frameWidthPx : spec.refW * 0.25
   const effectiveHeight = frameHeightPx > 0 ? frameHeightPx : spec.refH * 0.25
-  const scale = effectiveWidth / spec.refW
+  const scale = compact ? effectiveWidth / 1500 : effectiveWidth / spec.refW
+  const shortSide = Math.min(effectiveWidth, effectiveHeight)
+  const tactileMetrics = compact
+    ? { baseRatio: 0.072, maxWidthPct: 84 }
+    : TACTILE_ASPECT_METRICS[aspectRatio]
+  const tactileLengthScale =
+    normalizedText.length > 58 ? 0.82 : normalizedText.length > 42 ? 0.9 : 1
+  const tactileFontSizePx = Math.max(
+    compact ? 8.5 : 7.5,
+    Math.min(
+      compact ? 13 : Number.POSITIVE_INFINITY,
+      Math.round(
+        shortSide *
+          tactileMetrics.baseRatio *
+          (isLiveOverlay ? (compact ? 0.84 : 0.78) : 1) *
+          tactileLengthScale *
+          10,
+      ) / 10,
+    ),
+  )
 
   const fontSizePx = Math.max(9, Math.round(fontSizeRef * scale * 10) / 10)
   const strokeRef = Math.max(2, Math.round(fontSizeRef * 0.05))
@@ -276,7 +335,7 @@ export function HookThumbnailOverlay({
     <div
       data-hook-style={template}
       data-hook-display-mode={displayMode}
-      data-testid="hook-thumbnail-overlay"
+      data-testid={compact ? "hook-template-inline-overlay" : "hook-thumbnail-overlay"}
       aria-hidden="true"
       className={`pointer-events-none absolute inset-0 z-[12] select-none overflow-hidden ${!isLiveOverlay && !hasFrame ? "bg-zinc-950/60" : ""}`}
     >
@@ -289,19 +348,28 @@ export function HookThumbnailOverlay({
         }}
       />
 
-      {/* Top-right indicator pill */}
-      <span className="absolute right-1.5 top-1.5 rounded-sm border border-amber-400/40 bg-black/65 px-1.5 py-0.5 font-mono text-[9px] font-semibold tracking-wider text-amber-200 backdrop-blur-[2px]">
-        {badgeLabel}
-      </span>
+      {!compact && (
+        <span className="absolute right-1.5 top-1.5 rounded-sm border border-amber-400/40 bg-black/65 px-1.5 py-0.5 font-mono text-[9px] font-semibold tracking-wider text-amber-200 backdrop-blur-[2px]">
+          {badgeLabel}
+        </span>
+      )}
 
       {/* Headline positioned in upper-third safe zone (~15-28% from top) for live_overlay, centered for intro_card */}
-      {lines.length > 0 && visible && (
+      {visible && (isTactile ? normalizedText.length > 0 : lines.length > 0) && (
         <div
           data-testid="hook-headline-block"
           className="absolute inset-x-0 flex flex-col items-center text-center"
           style={{
-            top: isLiveOverlay ? "21.5%" : "50%",
-            transform: "translateY(-50%)",
+            top: compact
+              ? isLiveOverlay
+                ? "44%"
+                : "50%"
+              : isLiveOverlay
+                ? isTactile
+                  ? "15.5%"
+                  : "21.5%"
+                : "50%",
+            transform: !compact && isLiveOverlay && isTactile ? "translateY(0)" : "translateY(-50%)",
             // Rule and headline move together; individual properties stack on the vertical anchor transform.
             ...(motion && {
               opacity: motion.opacity,
@@ -311,51 +379,68 @@ export function HookThumbnailOverlay({
             }),
           }}
         >
-          <div
-            className="hook-rule rounded-full bg-[#FACC15]"
-            style={{
-              width: "10.5%",
-              height: pillHeightPx,
-              marginBottom: pillGapPx,
-              boxShadow: "0 0 12px rgba(250, 204, 21, 0.55)",
-            }}
-          />
-          <div
-            className="hook-headline flex flex-col items-center"
-            style={{
-              maxWidth: `${spec.maxTextWidthPct}%`,
-              fontFamily: { editorial: HEADLINE_FONT_FAMILY, bold_box: "Anton", paper_cut: "Plus Jakarta Sans", neon_pulse: "Bebas Neue", breaking: "Oswald", comic_pop: "Bangers", gold_luxe: "Montserrat", tape_slam: "Anton", signal_glitch: "Bebas Neue" }[template],
-              fontWeight: 800,
-              fontSize: fontSizePx,
-              lineHeight: 1.13,
-              textTransform: "uppercase",
-              letterSpacing: "-0.01em",
-            }}
-          >
-            {singleLineSplit && template === "editorial" ? (
-              <span className="block whitespace-nowrap">
-                <span style={{ color: "#FFFFFF", ...textStyle }}>{singleLineSplit.first}</span>
-                <span> </span>
-                <span style={{ color: "#FACC15", ...textStyle }}>{singleLineSplit.second}</span>
-              </span>
-            ) : (
-              lines.map((line, index) => {
-                const isHighlight = index === lines.length - 1
-                return (
-                  <span
-                    key={`${index}-${line}`}
-                    className="block whitespace-nowrap"
-                    style={{
-                      color: isHighlight ? "#FACC15" : "#FFFFFF",
-                      ...textStyle,
-                    }}
-                  >
-                    {line}
+          {isTactile ? (
+            <div
+              className="hook-tactile-slot"
+              style={{
+                width: `${tactileMetrics.maxWidthPct}%`,
+                fontSize: tactileFontSizePx,
+              }}
+            >
+              <HookTactileTemplate
+                template={template as TactileHookTemplate}
+                text={normalizedText}
+              />
+            </div>
+          ) : (
+            <>
+              <div
+                className="hook-rule rounded-full bg-[#FACC15]"
+                style={{
+                  width: "10.5%",
+                  height: pillHeightPx,
+                  marginBottom: pillGapPx,
+                  boxShadow: "0 0 12px rgba(250, 204, 21, 0.55)",
+                }}
+              />
+              <div
+                className="hook-headline flex flex-col items-center"
+                style={{
+                  maxWidth: `${spec.maxTextWidthPct}%`,
+                  fontFamily: CLASSIC_FONT_MAP[template] ?? HEADLINE_FONT_FAMILY,
+                  fontWeight: 800,
+                  fontSize: fontSizePx,
+                  lineHeight: 1.13,
+                  textTransform: "uppercase",
+                  letterSpacing: "-0.01em",
+                }}
+              >
+                {singleLineSplit && template === "editorial" ? (
+                  <span className="block whitespace-nowrap">
+                    <span style={{ color: "#FFFFFF", ...textStyle }}>{singleLineSplit.first}</span>
+                    <span> </span>
+                    <span style={{ color: "#FACC15", ...textStyle }}>{singleLineSplit.second}</span>
                   </span>
-                )
-              })
-            )}
-          </div>
+                ) : (
+                  lines.map((line, index) => {
+                    const isHighlight = index === lines.length - 1
+                    return (
+                      <span
+                        key={`${index}-${line}`}
+                        className="block whitespace-nowrap"
+                        style={{
+                          color: isHighlight ? "#FACC15" : "#FFFFFF",
+                          ...textStyle,
+                        }}
+                      >
+                        {line}
+                      </span>
+                    )
+                  })
+                )}
+              </div>
+            </>
+          )}
         </div>
       )}
 

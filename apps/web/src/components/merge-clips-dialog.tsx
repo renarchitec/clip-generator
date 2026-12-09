@@ -46,6 +46,7 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { useSplitText } from "@/components/media-source-picker"
+import { HookTemplateSwatch } from "@/components/hook-template-picker"
 import { useClipPoster } from "@/hooks/use-clip-poster"
 import {
   CLIP_MERGE_HOOK_TEXT_MAX,
@@ -737,10 +738,13 @@ function MergeClipsBody({
                   >
                     <SelectValue />
                   </SelectTrigger>
-                  <SelectContent position="popper">
+                  <SelectContent position="popper" className="max-h-72">
                     {HOOK_TEMPLATES.map((tpl) => (
                       <SelectItem key={tpl} value={tpl} className="min-h-11 text-xs sm:min-h-8">
-                        {st[tpl]}
+                        <span className="inline-flex items-center gap-2">
+                          <HookTemplateSwatch template={tpl} />
+                          <span className="truncate">{st[tpl]}</span>
+                        </span>
                       </SelectItem>
                     ))}
                   </SelectContent>
