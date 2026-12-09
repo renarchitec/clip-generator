@@ -17,9 +17,11 @@ import {
   ArrowLeftIcon,
   CheckIcon,
   CopyIcon,
+  ExternalLinkIcon,
   JournalFrameIcon,
   RefreshResetIcon,
 } from "../components/Icons.tsx"
+import { BroadcastErrorView } from "../components/BroadcastErrorView.tsx"
 import { BlogPostCard, formatBlogDate } from "./BlogListPage.tsx"
 
 function getAuthorInitials(name: string): string {
@@ -213,53 +215,60 @@ export function BlogPostPage() {
   }
 
   if (!post) {
+    const errCopy = copy.errors.notFound
     return (
-      <main id="main-content" className="py-10 sm:py-14 lg:py-20">
-        <div className="mx-auto max-w-[820px] px-4 sm:px-6 lg:px-8">
-          <Link
-            to="/blog"
-            className="group inline-flex min-h-[44px] items-center gap-2 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)]"
-          >
-            <ArrowLeftIcon size={16} className="transition-transform group-hover:-translate-x-0.5" />
-            <span>{blogCopy.backToBlog}</span>
-          </Link>
-
-          <div className="mt-6 rounded-[16px] border border-[var(--border)] bg-[var(--surface)] p-6 shadow-[var(--card-shadow)] sm:p-10 lg:p-12">
-            <div className="grid grid-cols-1 gap-6 sm:grid-cols-12 sm:items-start">
-              <div className="flex items-center gap-3 sm:col-span-3 sm:flex-col sm:items-start">
-                <span className="inline-flex h-11 w-11 items-center justify-center rounded-[10px] border border-[var(--border-strong)] bg-[var(--stage)] text-[var(--ink)]">
-                  <JournalFrameIcon size={20} />
-                </span>
-                <p className="font-mono-spec text-xs font-medium tracking-[0.14em] text-[var(--ink-muted)]">
-                  ERR · 404
-                </p>
+      <main id="main-content">
+        <BroadcastErrorView
+          variant="404"
+          timecode="00:04:04"
+          signalLabel={errCopy.signalLabel}
+          statusText={errCopy.statusText}
+          monitorFooter={errCopy.monitorFooter}
+          headingBefore={blogCopy.notFoundPostTitle}
+          headingAccent=""
+          body={blogCopy.notFoundPostBody}
+          requestedPath={`/blog/${slug}`}
+          pathLabel={errCopy.pathLabel}
+          topSlot={
+            <Link
+              to="/blog"
+              className="group inline-flex min-h-[44px] items-center gap-2 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)]"
+            >
+              <ArrowLeftIcon size={16} className="transition-transform group-hover:-translate-x-0.5" />
+              <span>{blogCopy.backToBlog}</span>
+            </Link>
+          }
+          actions={
+            <div className="space-y-4">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+                <Link
+                  to="/blog"
+                  className="inline-flex min-h-[46px] items-center justify-center rounded-[10px] bg-[var(--accent-solid)] px-5 py-2.5 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] active:scale-[0.99]"
+                >
+                  {blogCopy.notFoundPostCta}
+                </Link>
+                <Link
+                  to="/"
+                  className="inline-flex min-h-[46px] items-center justify-center rounded-[10px] border border-[var(--border-ui)] bg-[var(--surface)] px-5 py-2.5 text-sm font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--surface-2)] active:scale-[0.99]"
+                >
+                  {errCopy.homeCta}
+                </Link>
               </div>
 
-              <div className="sm:col-span-9">
-                <h1 className="font-display text-balance text-2xl font-semibold leading-[1.14] text-[var(--ink)] sm:text-3xl">
-                  {blogCopy.notFoundPostTitle}
-                </h1>
-                <p className="mt-2.5 max-w-lg text-pretty text-sm leading-relaxed text-[var(--ink-muted)] sm:text-base">
-                  {blogCopy.notFoundPostBody}
-                </p>
-                <div className="mt-7 flex flex-col gap-3 sm:flex-row sm:items-center">
-                  <Link
-                    to="/blog"
-                    className="inline-flex min-h-[44px] items-center justify-center rounded-[10px] bg-[var(--accent-solid)] px-5 py-2 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
-                  >
-                    {blogCopy.notFoundPostCta}
-                  </Link>
-                  <Link
-                    to="/"
-                    className="inline-flex min-h-[44px] items-center justify-center rounded-[10px] border border-[var(--border-ui)] bg-[var(--surface-2)] px-5 py-2 text-sm font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--bg)]"
-                  >
-                    {blogCopy.notFoundHomeCta}
-                  </Link>
-                </div>
+              <div>
+                <a
+                  href={SITE_CONFIG.releasesUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex min-h-[44px] items-center gap-1.5 text-sm font-medium text-[var(--ink-subtle)] underline decoration-[var(--border-ui)] underline-offset-4 transition-colors hover:text-[var(--ink)] hover:decoration-[var(--accent)] sm:min-h-[36px]"
+                >
+                  <span>{errCopy.releasesCta}</span>
+                  <ExternalLinkIcon size={13} className="shrink-0 text-[var(--ink-muted)]" />
+                </a>
               </div>
             </div>
-          </div>
-        </div>
+          }
+        />
       </main>
     )
   }

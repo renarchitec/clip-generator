@@ -1,3 +1,5 @@
+import seoData from '../../seo-data.json' with { type: 'json' }
+
 export type DownloadPlatform = 'macos' | 'windows'
 
 export type DownloadConfig = {
@@ -14,43 +16,39 @@ export type DonationChannel = {
   noteEn: string
 }
 
-const LATEST_RELEASE_URL = 'https://github.com/renarchitec/clip-generator/releases/latest'
+const LATEST_RELEASE_URL = seoData.site.releasesUrl
+const WEB_APP_URL = seoData.site.webAppUrl
 
 /** Public landing-page links. Only put public URLs here, never credentials or private links. */
 export const SITE_CONFIG = {
-  appName: 'DartClip',
-  siteUrl: 'https://dartclip.app',
-  cmsUrl: 'https://cms.spendly.ai.id',
-  cmsSiteSlug: 'dartclip',
-  repoUrl: 'https://github.com/renarchitec/clip-generator',
+  appName: seoData.site.appName,
+  siteUrl: seoData.site.siteUrl,
+  cmsUrl: seoData.site.cmsUrl,
+  cmsSiteSlug: seoData.site.cmsSiteSlug,
+  repoUrl: seoData.site.repoUrl,
   releasesUrl: LATEST_RELEASE_URL,
-  repoGuides: {
-    desktopBuild: {
-      id: 'https://github.com/renarchitec/clip-generator/blob/main/README.id.md#build-desktop-dari-kode-sumber',
-      en: 'https://github.com/renarchitec/clip-generator#build-desktop-from-source',
-    },
-    selfHosted: {
-      id: 'https://github.com/renarchitec/clip-generator/blob/main/README.id.md#self-hosting',
-      en: 'https://github.com/renarchitec/clip-generator#self-hosting',
-    },
-  },
-  webAppUrl: 'https://studio.dartclip.app',
-  webDemoHeroUrl: 'https://studio.dartclip.app/register?src=landing_hero',
-  webDemoNavUrl: 'https://studio.dartclip.app/register?src=landing_nav',
-  webDemoRegisterUrl: 'https://studio.dartclip.app/register?src=landing_web_demo',
-  webDemoClosingUrl: 'https://studio.dartclip.app/register?src=landing_closing',
-  webDemoFooterUrl: 'https://studio.dartclip.app/register?src=landing_footer',
-  privacyUrl: 'https://studio.dartclip.app/privacy',
-  termsUrl: 'https://studio.dartclip.app/terms',
+  licenseUrl: seoData.site.licenseUrl,
+  logoPath: seoData.site.logoPath,
+  defaultOgImage: seoData.site.defaultOgImage,
+  operatingSystem: seoData.site.operatingSystem,
+  repoGuides: seoData.site.repoGuides,
+  webAppUrl: WEB_APP_URL,
+  webDemoHeroUrl: `${WEB_APP_URL}/register?src=landing_hero`,
+  webDemoNavUrl: `${WEB_APP_URL}/register?src=landing_nav`,
+  webDemoRegisterUrl: `${WEB_APP_URL}/register?src=landing_web_demo`,
+  webDemoClosingUrl: `${WEB_APP_URL}/register?src=landing_closing`,
+  webDemoFooterUrl: `${WEB_APP_URL}/register?src=landing_footer`,
+  privacyUrl: seoData.site.privacyUrl,
+  termsUrl: seoData.site.termsUrl,
   // Direct visitors to the latest GitHub Release so installers stay accurate across releases.
   downloads: {
     macos: {
       url: LATEST_RELEASE_URL,
-      arch: 'Apple Silicon (arm64) & Intel (x64) · .dmg',
+      arch: seoData.site.downloads.macos.arch,
     },
     windows: {
       url: LATEST_RELEASE_URL,
-      arch: 'Windows 10/11 (64-bit) · -setup.exe',
+      arch: seoData.site.downloads.windows.arch,
     },
   } as Record<DownloadPlatform, DownloadConfig>,
   donate: {

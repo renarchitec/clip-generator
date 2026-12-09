@@ -920,3 +920,45 @@ export function TerminalPromptIcon({ className, size = DEFAULT_SIZE }: IconProps
     </svg>
   )
 }
+
+export function SignalOffIcon({ className, size = DEFAULT_SIZE }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="square"
+      strokeLinejoin="miter"
+      aria-hidden="true"
+      focusable="false"
+      className={className}
+    >
+      <path d="M4 8.5V4h4.5M15.5 4H20v4.5M20 15.5V20h-4.5M8.5 20H4v-4.5" />
+      <path d="m6.5 17.5 11-11" strokeLinecap="round" />
+    </svg>
+  )
+}
+
+export function SignalInterruptedIcon({ className, size = DEFAULT_SIZE }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+      className={className}
+    >
+      <path d="M3 12h4l2.25-5.25 3.5 10.5L15.25 12H21" />
+      <path d="M4.5 5.5h3M16.5 18.5h3" strokeLinecap="square" />
+    </svg>
+  )
+}

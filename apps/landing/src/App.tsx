@@ -11,7 +11,12 @@ import {
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { SITE_CONFIG } from "./data/site-config.ts"
 import { getFeatureFlags } from "./lib/feature-flags.ts"
-import { DEFAULT_OG_IMAGE_URL, usePageSeo } from "./lib/seo.ts"
+import {
+  DEFAULT_OG_IMAGE_URL,
+  buildHomeJsonLd,
+  getHomeOgImageAlt,
+  usePageSeo,
+} from "./lib/seo.ts"
 import {
   LandingSiteContext,
   scrollToSectionId,
@@ -30,6 +35,7 @@ import {
 import { TRANSLATIONS } from "./data/translations.ts"
 import type { Locale } from "./data/translations.ts"
 import { DonateDialog } from "./components/ActionDialogs.tsx"
+import { ErrorBoundary, RouteErrorFallback } from "./components/ErrorBoundary.tsx"
 import { ArchitectureSection } from "./components/ArchitectureSection.tsx"
 import { ClipStudio } from "./components/ClipStudio.tsx"
 import type {
@@ -193,6 +199,8 @@ function HomePage() {
   const { locale, copy, flags, openDonate } = useLandingSite()
   const location = useLocation()
 
+  const homeJsonLd = useMemo(() => buildHomeJsonLd(locale), [locale])
+
   usePageSeo({
     locale,
     title: copy.meta.title,
@@ -200,6 +208,8 @@ function HomePage() {
     canonicalUrl: `${SITE_CONFIG.siteUrl}/`,
     ogType: "website",
     ogImage: DEFAULT_OG_IMAGE_URL,
+    ogImageAlt: getHomeOgImageAlt(locale),
+    jsonLd: homeJsonLd,
   })
 
   useEffect(() => {
@@ -549,6 +559,7 @@ const routeTree = rootRoute.addChildren([homeRoute, blogIndexRoute, blogPostRout
 export const router = createRouter({
   routeTree,
   defaultNotFoundComponent: NotFoundPage,
+  defaultErrorComponent: RouteErrorFallback,
 })
 
 declare module "@tanstack/react-router" {
@@ -559,9 +570,11 @@ declare module "@tanstack/react-router" {
 
 export function App() {
   return (
-    <QueryClientProvider client={queryClient}>
-      <RouterProvider router={router} />
-    </QueryClientProvider>
+    <ErrorBoundary>
+      <QueryClientProvider client={queryClient}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    </ErrorBoundary>
   )
 }
 
