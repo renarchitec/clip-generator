@@ -31,9 +31,9 @@ import {
   resolvePrimarySegments,
   resolveSecondarySegments,
 } from "@/lib/split-cuts"
-import {hookTemplates, parseHookTemplate} from "@/lib/hook-template"
-import {parseHookMotion, type HookMotionPair} from "@/lib/hook-motion"
-import {SplitChoice} from "@/components/split-choice"
+import { parseHookTemplate } from "@/lib/hook-template"
+import { parseHookMotion, type HookMotionPair } from "@/lib/hook-motion"
+import { HookTemplatePicker } from "@/components/hook-template-picker"
 import {
   SPLIT_SCREEN_MAX_CLIPS,
   clipColor,
@@ -3620,7 +3620,14 @@ function Dashboard() {
                     </label>
                     {key === "hook-banner" && hookBanner && (
                       <div className="relative mb-3 space-y-2 rounded-lg border border-border/70 bg-secondary/30 p-2.5">
-                        <fieldset><legend className="mb-1 text-xs font-medium">{st.hookStyle}</legend><div className="grid grid-cols-2 gap-1 sm:grid-cols-3">{hookTemplates.map(key => <SplitChoice key={key} selected={key===hookTemplate} onClick={()=>{setHookTemplate(key);setShowHookPreview(true)}}>{st[key]}</SplitChoice>)}</div></fieldset>
+                        <HookTemplatePicker
+                          value={hookTemplate}
+                          label={st.hookStyle}
+                          onChange={(next) => {
+                            setHookTemplate(next)
+                            setShowHookPreview(true)
+                          }}
+                        />
                         <div className="flex items-center justify-between gap-2">
                           <label htmlFor="hook-preview-text" className="text-[11px] font-medium text-foreground">
                             {t.hookPreviewInputLabel}
