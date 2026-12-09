@@ -21,6 +21,8 @@ pub const CACHE_REL_DIR: &str = ".render-source-cache/v1";
 pub const DEFAULT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 pub const DEFAULT_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const DEFAULT_STALE_STAGING_TTL: Duration = Duration::from_secs(60 * 60);
+pub const COVERAGE_META_VERSION: u32 = 1;
+pub const COVERAGE_BOUND_EPS_SEC: f64 = 0.0005;
 
 const SCHEMA_VERSION: &str = "dartclip-render-source-cache-v1";
 const CMD_POLICY_VERSION: &str = "ytdlp-merge-mp4-n8-v1";
@@ -30,6 +32,8 @@ const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_COOKIES_BYTES: u64 = 16 * 1024 * 1024;
 const SMALL_TOOL_HASH_LIMIT: u64 = 64 * 1024;
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_SUPERSET_SCAN_ENTRIES: usize = 512;
+const MAX_SUPERSET_PROBE_CANDIDATES: usize = 8;
 
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -202,6 +206,7 @@ pub struct CacheKeyRequest<'a> {
 pub enum CachePlan {
     Eligible {
         key_hex: String,
+        group_key_hex: String,
         snapshot: AuthSnapshot,
     },
     Bypass {
@@ -209,6 +214,165 @@ pub enum CachePlan {
         reason: &'static str,
         cookies_path: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverageKind {
+    SectionPreservedPts,
+    FullPlaybackZero,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedCoverage {
+    pub version: u32,
+    pub kind: CoverageKind,
+    pub strategy: String,
+    pub covered_start_sec: f64,
+    pub covered_end_sec: f64,
+    pub video_time_base_num: u32,
+    pub video_time_base_den: u32,
+    pub first_video_pts: i64,
+    pub end_video_pts: i64,
+    pub source_zero_us: i64,
+    pub format_start_us: i64,
+    pub has_audio: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_covered_start_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_covered_end_sec: Option<f64>,
+}
+
+impl VerifiedCoverage {
+    pub fn is_structurally_valid(&self) -> bool {
+        if self.version != COVERAGE_META_VERSION
+            || self.strategy.is_empty()
+            || self.strategy.len() > 64
+            || !self
+                .strategy
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            || !self.covered_start_sec.is_finite()
+            || !self.covered_end_sec.is_finite()
+            || self.covered_start_sec < 0.0
+            || self.covered_end_sec <= self.covered_start_sec
+            || self.video_time_base_num == 0
+            || self.video_time_base_den == 0
+            || self.end_video_pts <= self.first_video_pts
+        {
+            return false;
+        }
+        match (self.audio_covered_start_sec, self.audio_covered_end_sec) {
+            (None, None) => true,
+            (Some(s), Some(e)) => s.is_finite() && e.is_finite() && e > s,
+            _ => false,
+        }
+    }
+
+    pub fn span_sec(&self) -> f64 {
+        (self.covered_end_sec - self.covered_start_sec).max(0.0)
+    }
+
+    pub fn video_zero_pts(&self) -> i64 {
+        rescale_us_to_pts(
+            self.source_zero_us,
+            (self.video_time_base_num, self.video_time_base_den),
+        )
+    }
+
+    /// Playback time in source coordinates corresponding to `0.0` in non-`-copyts` FFmpeg input seeks.
+    pub fn playback_origin_sec(&self) -> f64 {
+        ((self.format_start_us - self.source_zero_us) as f64) / 1_000_000.0
+    }
+
+    /// Integer file-PTS ceiling for half-open `[cut_start, cut_end)` inside `trim=start_pts=S:end_pts=E`.
+    pub fn source_sec_to_file_pts_ceil(&self, source_sec: f64) -> Option<i64> {
+        if !source_sec.is_finite() || source_sec < 0.0 {
+            return None;
+        }
+        let ns = (source_sec * 1_000_000_000.0).round() as i128;
+        let adj_ns = ns.saturating_sub(2).max(0);
+        let numer = adj_ns * i128::from(self.video_time_base_den);
+        let denom = 1_000_000_000_i128 * i128::from(self.video_time_base_num);
+        let source_pts = if numer == 0 {
+            0
+        } else {
+            (numer + denom - 1) / denom
+        };
+        let file_pts = source_pts + i128::from(self.video_zero_pts());
+        i64::try_from(file_pts).ok()
+    }
+
+    pub fn audio_trim_bounds(&self, cut_start_sec: f64, cut_end_sec: f64) -> (f64, f64) {
+        let zero_sec = (self.source_zero_us as f64) / 1_000_000.0;
+        (cut_start_sec + zero_sec, cut_end_sec + zero_sec)
+    }
+
+    /// Bounded preroll relative to `format.start_time` plus bounded read span for `-copyts` slicing.
+    pub fn preroll_seek_and_span(
+        &self,
+        cut_start_sec: f64,
+        cut_end_sec: f64,
+    ) -> (Option<f64>, f64) {
+        let zero_sec = (self.source_zero_us as f64) / 1_000_000.0;
+        let fmt_start_sec = (self.format_start_us as f64) / 1_000_000.0;
+        let target_file_sec = cut_start_sec + zero_sec;
+        let rel_to_start = (target_file_sec - fmt_start_sec).max(0.0);
+        let preroll_rel = (rel_to_start - 2.0).max(0.0);
+        let preroll_lead = rel_to_start - preroll_rel;
+        let read_span = preroll_lead + (cut_end_sec - cut_start_sec).max(0.001) + 1.0;
+        ((preroll_rel > 0.05).then_some(preroll_rel), read_span)
+    }
+
+    pub fn covers_window(&self, (req_start, req_end): (f64, f64)) -> bool {
+        if !req_start.is_finite() || !req_end.is_finite() || req_start < 0.0 || req_end <= req_start
+        {
+            return false;
+        }
+        if self.covered_start_sec > req_start + COVERAGE_BOUND_EPS_SEC
+            || self.covered_end_sec < req_end - COVERAGE_BOUND_EPS_SEC
+        {
+            return false;
+        }
+        let guarded_end = (req_end - COVERAGE_BOUND_EPS_SEC).max(req_start);
+        let Some(req_end_pts) = self.source_sec_to_file_pts_ceil(guarded_end) else {
+            return false;
+        };
+        req_end_pts <= self.end_video_pts
+    }
+
+    pub fn intersect_with(&self, actual: &Self) -> Option<Self> {
+        if self.kind != actual.kind
+            || self.video_time_base_num != actual.video_time_base_num
+            || self.video_time_base_den != actual.video_time_base_den
+        {
+            return None;
+        }
+        let covered_start_sec = self.covered_start_sec.max(actual.covered_start_sec);
+        let covered_end_sec = self.covered_end_sec.min(actual.covered_end_sec);
+        if covered_end_sec <= covered_start_sec {
+            return None;
+        }
+        let mut merged = actual.clone();
+        merged.strategy.clone_from(&self.strategy);
+        merged.covered_start_sec = covered_start_sec;
+        merged.covered_end_sec = covered_end_sec;
+        merged.first_video_pts = self.first_video_pts.max(actual.first_video_pts);
+        merged.end_video_pts = self.end_video_pts.min(actual.end_video_pts);
+        if merged.end_video_pts <= merged.first_video_pts {
+            return None;
+        }
+        Some(merged)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PinnedCacheHit {
+    pub path: PathBuf,
+    pub key_hex: String,
+    pub coverage: Option<VerifiedCoverage>,
+    pub reason: &'static str,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,6 +384,10 @@ struct EntryMeta {
     sha256: String,
     created_at_unix_ms: u64,
     token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    coverage: Option<VerifiedCoverage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -330,14 +498,113 @@ pub fn plan_request(req: &CacheKeyRequest<'_>) -> CachePlan {
         req.live_match_filter,
         &toolchain_fingerprint,
     );
+    let group_key_hex = build_group_key_hex(
+        scope,
+        &fingerprint,
+        req.url,
+        req.role,
+        req.format_selector,
+        req.live_match_filter,
+        &toolchain_fingerprint,
+    );
     CachePlan::Eligible {
         key_hex,
+        group_key_hex,
         snapshot: AuthSnapshot {
             fingerprint,
             cookies_path,
             toolchain_fingerprint,
         },
     }
+}
+
+pub fn build_key_from_snapshot(
+    scope: &RenderSourceCacheScope,
+    snapshot: &AuthSnapshot,
+    url: &str,
+    role: RenderSourceRole,
+    kind: &RenderSourceRequestKind,
+    format_selector: &str,
+    force_keyframes: bool,
+    cut_encode_args: &str,
+    live_match_filter: &str,
+) -> String {
+    build_key_hex(
+        scope,
+        &snapshot.fingerprint,
+        url,
+        role,
+        kind,
+        format_selector,
+        force_keyframes,
+        cut_encode_args,
+        live_match_filter,
+        &snapshot.toolchain_fingerprint,
+    )
+}
+
+pub fn build_group_key_from_snapshot(
+    scope: &RenderSourceCacheScope,
+    snapshot: &AuthSnapshot,
+    url: &str,
+    role: RenderSourceRole,
+    format_selector: &str,
+    live_match_filter: &str,
+) -> String {
+    build_group_key_hex(
+        scope,
+        &snapshot.fingerprint,
+        url,
+        role,
+        format_selector,
+        live_match_filter,
+        &snapshot.toolchain_fingerprint,
+    )
+}
+
+pub fn build_group_key_hex(
+    scope: &RenderSourceCacheScope,
+    auth: &AuthFingerprint,
+    url: &str,
+    role: RenderSourceRole,
+    format_selector: &str,
+    live_match_filter: &str,
+    toolchain_fingerprint: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    push_field(&mut hasher, b"schema", SCHEMA_VERSION.as_bytes());
+    push_field(&mut hasher, b"cmd_policy", CMD_POLICY_VERSION.as_bytes());
+    match scope {
+        RenderSourceCacheScope::DesktopLocal => {
+            push_field(&mut hasher, b"scope:desktop", b"local-single-profile");
+        }
+        RenderSourceCacheScope::ServerOwner(owner) => {
+            push_field(&mut hasher, b"scope:server", owner.as_bytes());
+        }
+    }
+    match auth {
+        AuthFingerprint::Anonymous => {
+            push_field(&mut hasher, b"auth:anonymous", b"");
+        }
+        AuthFingerprint::CookiesSha256(hex) => {
+            push_field(&mut hasher, b"auth:cookies-sha256", hex.as_bytes());
+        }
+    }
+    push_field(&mut hasher, b"url", url.as_bytes());
+    push_field(&mut hasher, b"role", role.as_str().as_bytes());
+    push_field(&mut hasher, b"format_selector", format_selector.as_bytes());
+    push_field(
+        &mut hasher,
+        b"container_policy",
+        CONTAINER_POLICY.as_bytes(),
+    );
+    push_field(
+        &mut hasher,
+        b"live_match_filter",
+        live_match_filter.as_bytes(),
+    );
+    push_field(&mut hasher, b"toolchain", toolchain_fingerprint.as_bytes());
+    hex_lower(&hasher.finalize())
 }
 
 pub fn build_key_hex(
@@ -427,6 +694,37 @@ pub async fn lookup_and_pin(
     ffprobe: &Path,
     cancel: &CancellationToken,
 ) -> Result<Option<PathBuf>> {
+    Ok(lookup_exact_with_meta(
+        cache_root,
+        limits,
+        key_hex,
+        role,
+        kind,
+        dest_dir,
+        dest_prefix,
+        ffprobe,
+        true,
+        "ok",
+        cancel,
+    )
+    .await?
+    .map(|hit| hit.path))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn lookup_exact_with_meta(
+    cache_root: &Path,
+    limits: &CacheLimits,
+    key_hex: &str,
+    role: RenderSourceRole,
+    kind: &RenderSourceRequestKind,
+    dest_dir: &Path,
+    dest_prefix: &str,
+    ffprobe: &Path,
+    emit_miss: bool,
+    hit_reason: &'static str,
+    cancel: &CancellationToken,
+) -> Result<Option<PinnedCacheHit>> {
     if cancel.is_cancelled() {
         bail!("job cancelled");
     }
@@ -434,18 +732,416 @@ pub async fn lookup_and_pin(
         emit_event("bypass", None, role, kind, "invalid_key");
         return Ok(None);
     }
+    if limits.max_bytes == 0 {
+        emit_event("bypass", Some(key_hex), role, kind, "disabled");
+        return Ok(None);
+    }
     match fs::symlink_metadata(cache_root.join("entries")) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            emit_event("miss", Some(key_hex), role, kind, "not_found");
+            if emit_miss {
+                emit_event("miss", Some(key_hex), role, kind, "not_found");
+            }
             return Ok(None);
         }
         Err(_) => {
             emit_event("bypass", Some(key_hex), role, kind, "cache_io_error");
             return Ok(None);
         }
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+            emit_event("bypass", Some(key_hex), role, kind, "cache_io_error");
+            return Ok(None);
+        }
         Ok(_) => {}
     }
 
+    let Some(pinned) = pin_entry_under_lock(
+        cache_root,
+        limits,
+        key_hex,
+        None,
+        role,
+        kind,
+        dest_dir,
+        dest_prefix,
+        emit_miss,
+        cancel,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    let Some((pinned_path, meta)) = validate_pinned_integrity(
+        cache_root,
+        key_hex,
+        role,
+        kind,
+        dest_dir,
+        dest_prefix,
+        pinned,
+        ffprobe,
+        cancel,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    let verified_coverage = if let Some(stored_cov) = &meta.coverage {
+        match probe_verified_coverage(
+            ffprobe,
+            &pinned_path,
+            stored_cov.kind,
+            &stored_cov.strategy,
+            Some((stored_cov.covered_start_sec, stored_cov.covered_end_sec)),
+            cancel,
+        )
+        .await?
+        {
+            Some(actual) => stored_cov.intersect_with(&actual),
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    emit_event("hit", Some(key_hex), role, kind, hit_reason);
+    Ok(Some(PinnedCacheHit {
+        path: pinned_path,
+        key_hex: key_hex.to_owned(),
+        coverage: verified_coverage,
+        reason: hit_reason,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn lookup_superset_section_and_pin(
+    cache_root: &Path,
+    limits: &CacheLimits,
+    group_key_hex: &str,
+    window: (f64, f64),
+    role: RenderSourceRole,
+    kind: &RenderSourceRequestKind,
+    dest_dir: &Path,
+    dest_prefix: &str,
+    ffprobe: &Path,
+    deadline: Option<Instant>,
+    cancel: &CancellationToken,
+) -> Result<Option<PinnedCacheHit>> {
+    if cancel.is_cancelled() {
+        bail!("job cancelled");
+    }
+    if !valid_hex_64(group_key_hex) || limits.ttl.is_zero() || limits.max_bytes == 0 {
+        return Ok(None);
+    }
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        emit_event("bypass", None, role, kind, "deadline_expired");
+        return Ok(None);
+    }
+    if !is_real_dir(&cache_root.join("entries")) {
+        return Ok(None);
+    }
+
+    let lock = match acquire_lock(cache_root, cancel).await? {
+        Some(lock) => lock,
+        None => {
+            emit_event("bypass", None, role, kind, "cache_io_error");
+            return Ok(None);
+        }
+    };
+    let entries_root = cache_root.join("entries");
+    if !is_real_dir(cache_root) || !is_real_dir(&entries_root) {
+        drop(lock);
+        emit_event("bypass", None, role, kind, "cache_io_error");
+        return Ok(None);
+    }
+
+    let now_ms = now_unix_ms();
+    let ttl_ms = limits.ttl.as_millis() as u64;
+    let mut candidates = Vec::new();
+    if let Ok(dir_iter) = fs::read_dir(&entries_root) {
+        for (scanned, entry) in dir_iter.flatten().enumerate() {
+            if scanned >= MAX_SUPERSET_SCAN_ENTRIES {
+                break;
+            }
+            let path = entry.path();
+            let name = entry.file_name();
+            let Some(cand_key) = name.to_str() else {
+                continue;
+            };
+            if !valid_hex_64(cand_key) || !is_real_dir(&path) {
+                continue;
+            }
+            let meta_path = path.join("meta.json");
+            let Some(meta) = read_entry_meta(&meta_path) else {
+                continue;
+            };
+            if now_ms.saturating_sub(meta.created_at_unix_ms) > ttl_ms {
+                continue;
+            }
+            if meta.group_key.as_deref() != Some(group_key_hex) {
+                continue;
+            }
+            let Some(cov) = &meta.coverage else {
+                // Reject legacy or unverified Section entries without proven source-PTS coverage.
+                continue;
+            };
+            if cov.kind != CoverageKind::SectionPreservedPts || !cov.covers_window(window) {
+                continue;
+            }
+            let media_path = path.join(format!("media.{}", meta.ext));
+            if !media_path
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_file())
+            {
+                continue;
+            }
+            let access_mtime = fs::metadata(&meta_path)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            candidates.push((
+                cov.span_sec(),
+                access_mtime,
+                meta.created_at_unix_ms,
+                cand_key.to_owned(),
+            ));
+        }
+    }
+    drop(lock);
+
+    // Narrowest covering span first, then newest access mtime, newest creation time, deterministic key.
+    candidates.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+
+    for (idx, (_, _, _, cand_key)) in candidates
+        .into_iter()
+        .take(MAX_SUPERSET_PROBE_CANDIDATES)
+        .enumerate()
+    {
+        if cancel.is_cancelled() {
+            bail!("job cancelled");
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            emit_event("bypass", Some(&cand_key), role, kind, "deadline_expired");
+            return Ok(None);
+        }
+        let temp_prefix = format!(".cand-{dest_prefix}-{idx}");
+        let Some(pinned) = pin_entry_under_lock(
+            cache_root,
+            limits,
+            &cand_key,
+            Some(group_key_hex),
+            role,
+            kind,
+            dest_dir,
+            &temp_prefix,
+            false,
+            cancel,
+        )
+        .await?
+        else {
+            continue;
+        };
+
+        let Some((cand_path, meta)) = validate_pinned_integrity(
+            cache_root,
+            &cand_key,
+            role,
+            kind,
+            dest_dir,
+            &temp_prefix,
+            pinned,
+            ffprobe,
+            cancel,
+        )
+        .await?
+        else {
+            continue;
+        };
+
+        let Some(stored_cov) = &meta.coverage else {
+            let _ = fs::remove_file(&cand_path);
+            continue;
+        };
+        let actual = probe_verified_coverage(
+            ffprobe,
+            &cand_path,
+            CoverageKind::SectionPreservedPts,
+            &stored_cov.strategy,
+            Some((stored_cov.covered_start_sec, stored_cov.covered_end_sec)),
+            cancel,
+        )
+        .await?;
+        let Some(verified) = actual
+            .as_ref()
+            .and_then(|act| stored_cov.intersect_with(act))
+            .filter(|cov| cov.covers_window(window))
+        else {
+            // Out-of-range or unproven against actual video packets is a miss, not corruption.
+            let _ = fs::remove_file(&cand_path);
+            continue;
+        };
+
+        remove_matching_prefix(dest_dir, dest_prefix);
+        let final_path = dest_dir.join(format!("{dest_prefix}.{}", meta.ext));
+        if fs::rename(&cand_path, &final_path).is_err() {
+            let _ = fs::remove_file(&cand_path);
+            emit_event("bypass", Some(&cand_key), role, kind, "cache_io_error");
+            return Ok(None);
+        }
+        emit_event("hit", Some(&cand_key), role, kind, "superset_section");
+        return Ok(Some(PinnedCacheHit {
+            path: final_path,
+            key_hex: cand_key,
+            coverage: Some(verified),
+            reason: "superset_section",
+        }));
+    }
+
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn lookup_superset_full_and_pin(
+    cache_root: &Path,
+    limits: &CacheLimits,
+    full_key_hex: &str,
+    window: (f64, f64),
+    role: RenderSourceRole,
+    section_kind: &RenderSourceRequestKind,
+    dest_dir: &Path,
+    dest_prefix: &str,
+    ffprobe: &Path,
+    deadline: Option<Instant>,
+    cancel: &CancellationToken,
+) -> Result<Option<PinnedCacheHit>> {
+    if cancel.is_cancelled() {
+        bail!("job cancelled");
+    }
+    if !valid_hex_64(full_key_hex) || limits.ttl.is_zero() || limits.max_bytes == 0 {
+        return Ok(None);
+    }
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        emit_event(
+            "bypass",
+            Some(full_key_hex),
+            role,
+            section_kind,
+            "deadline_expired",
+        );
+        return Ok(None);
+    }
+    if !is_real_dir(&cache_root.join("entries")) {
+        return Ok(None);
+    }
+
+    let temp_prefix = format!(".cand-full-{dest_prefix}");
+    let Some(pinned) = pin_entry_under_lock(
+        cache_root,
+        limits,
+        full_key_hex,
+        None,
+        role,
+        section_kind,
+        dest_dir,
+        &temp_prefix,
+        false,
+        cancel,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    let Some((cand_path, meta)) = validate_pinned_integrity(
+        cache_root,
+        full_key_hex,
+        role,
+        section_kind,
+        dest_dir,
+        &temp_prefix,
+        pinned,
+        ffprobe,
+        cancel,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    // Works for both new Full entries (intersected with stored coverage) and Legacy Full entries (probed directly).
+    let actual = probe_verified_coverage(
+        ffprobe,
+        &cand_path,
+        CoverageKind::FullPlaybackZero,
+        "full-playback-zero-v1",
+        None,
+        cancel,
+    )
+    .await?;
+    let verified = match (&meta.coverage, actual) {
+        (Some(stored), Some(act)) if stored.kind == CoverageKind::FullPlaybackZero => {
+            stored.intersect_with(&act)
+        }
+        (None, Some(act)) => Some(act),
+        _ => None,
+    };
+    let Some(verified) = verified.filter(|cov| cov.covers_window(window)) else {
+        let _ = fs::remove_file(&cand_path);
+        return Ok(None);
+    };
+
+    remove_matching_prefix(dest_dir, dest_prefix);
+    let final_path = dest_dir.join(format!("{dest_prefix}.{}", meta.ext));
+    if fs::rename(&cand_path, &final_path).is_err() {
+        let _ = fs::remove_file(&cand_path);
+        emit_event(
+            "bypass",
+            Some(full_key_hex),
+            role,
+            section_kind,
+            "cache_io_error",
+        );
+        return Ok(None);
+    }
+    emit_event(
+        "hit",
+        Some(full_key_hex),
+        role,
+        section_kind,
+        "superset_full",
+    );
+    Ok(Some(PinnedCacheHit {
+        path: final_path,
+        key_hex: full_key_hex.to_owned(),
+        coverage: Some(verified),
+        reason: "superset_full",
+    }))
+}
+
+struct LockedPinOutcome {
+    pinned_path: PathBuf,
+    staging_pin: Option<TempPinGuard>,
+    meta: EntryMeta,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pin_entry_under_lock(
+    cache_root: &Path,
+    limits: &CacheLimits,
+    key_hex: &str,
+    expected_group_key: Option<&str>,
+    role: RenderSourceRole,
+    kind: &RenderSourceRequestKind,
+    dest_dir: &Path,
+    dest_prefix: &str,
+    emit_miss: bool,
+    cancel: &CancellationToken,
+) -> Result<Option<LockedPinOutcome>> {
     let lock = match acquire_lock(cache_root, cancel).await? {
         Some(lock) => lock,
         None => {
@@ -453,11 +1149,18 @@ pub async fn lookup_and_pin(
             return Ok(None);
         }
     };
+    if !is_real_dir(cache_root) || !is_real_dir(&cache_root.join("entries")) {
+        drop(lock);
+        emit_event("bypass", Some(key_hex), role, kind, "cache_io_error");
+        return Ok(None);
+    }
 
     let entry_dir = cache_root.join("entries").join(key_hex);
     if !is_real_dir(&entry_dir) {
         drop(lock);
-        emit_event("miss", Some(key_hex), role, kind, "not_found");
+        if emit_miss {
+            emit_event("miss", Some(key_hex), role, kind, "not_found");
+        }
         return Ok(None);
     }
 
@@ -472,13 +1175,22 @@ pub async fn lookup_and_pin(
         }
     };
 
+    if let Some(exp_gk) = expected_group_key {
+        if meta.group_key.as_deref() != Some(exp_gk) {
+            drop(lock);
+            return Ok(None);
+        }
+    }
+
     let now_ms = now_unix_ms();
     if limits.ttl.is_zero()
         || now_ms.saturating_sub(meta.created_at_unix_ms) > limits.ttl.as_millis() as u64
     {
         let _ = fs::remove_dir_all(&entry_dir);
         drop(lock);
-        emit_event("miss", Some(key_hex), role, kind, "expired");
+        if emit_miss {
+            emit_event("miss", Some(key_hex), role, kind, "expired");
+        }
         return Ok(None);
     }
 
@@ -512,8 +1224,32 @@ pub async fn lookup_and_pin(
     }
 
     touch_monotonic_mtime(&lock.file, &meta_path);
-    let expected_token = meta.token.clone();
     drop(lock);
+
+    Ok(Some(LockedPinOutcome {
+        pinned_path,
+        staging_pin,
+        meta,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn validate_pinned_integrity(
+    cache_root: &Path,
+    key_hex: &str,
+    role: RenderSourceRole,
+    kind: &RenderSourceRequestKind,
+    dest_dir: &Path,
+    dest_prefix: &str,
+    outcome: LockedPinOutcome,
+    ffprobe: &Path,
+    cancel: &CancellationToken,
+) -> Result<Option<(PathBuf, EntryMeta)>> {
+    let LockedPinOutcome {
+        pinned_path,
+        staging_pin,
+        meta,
+    } = outcome;
 
     if let Some(pin_guard) = staging_pin {
         let part = dest_dir.join(format!("{dest_prefix}.pin-part"));
@@ -540,7 +1276,7 @@ pub async fn lookup_and_pin(
     };
     if !hash_ok {
         let _ = fs::remove_file(&pinned_path);
-        invalidate_matching_token(cache_root, key_hex, &expected_token, cancel).await?;
+        invalidate_matching_token(cache_root, key_hex, &meta.token, cancel).await?;
         emit_event(
             "invalid",
             Some(key_hex),
@@ -557,7 +1293,7 @@ pub async fn lookup_and_pin(
             bail!("job cancelled");
         }
         let _ = fs::remove_file(&pinned_path);
-        invalidate_matching_token(cache_root, key_hex, &expected_token, cancel).await?;
+        invalidate_matching_token(cache_root, key_hex, &meta.token, cancel).await?;
         emit_event(
             "invalid",
             Some(key_hex),
@@ -568,8 +1304,179 @@ pub async fn lookup_and_pin(
         return Ok(None);
     }
 
-    emit_event("hit", Some(key_hex), role, kind, "ok");
-    Ok(Some(pinned_path))
+    Ok(Some((pinned_path, meta)))
+}
+
+pub async fn probe_verified_coverage(
+    ffprobe: &Path,
+    media_path: &Path,
+    kind: CoverageKind,
+    strategy: &str,
+    requested_window: Option<(f64, f64)>,
+    cancel: &CancellationToken,
+) -> Result<Option<VerifiedCoverage>> {
+    let Some(probed) = tools::probe_media_timing_cancel(ffprobe, media_path, cancel).await? else {
+        return Ok(None);
+    };
+    Ok(derive_verified_coverage(
+        &probed,
+        kind,
+        strategy,
+        requested_window,
+    ))
+}
+
+fn derive_verified_coverage(
+    probed: &tools::ProbedMediaTiming,
+    kind: CoverageKind,
+    strategy: &str,
+    requested_window: Option<(f64, f64)>,
+) -> Option<VerifiedCoverage> {
+    let v_scale = f64::from(probed.video_time_base.0) / f64::from(probed.video_time_base.1);
+    let frame_step_sec =
+        (probed.nominal_video_step_pts as f64 * v_scale).max(1.0 / probed.fps.clamp(1.0, 240.0));
+
+    let (source_zero_us, covered_start_sec, covered_end_sec, audio_cov) = match kind {
+        CoverageKind::FullPlaybackZero => {
+            let source_zero_us = probed.format_start_us;
+            let zero_pts = rescale_us_to_pts(source_zero_us, probed.video_time_base);
+            let first_v_sec = (probed.first_video_pts - zero_pts) as f64 * v_scale;
+            let end_v_sec = (probed.end_video_pts - zero_pts) as f64 * v_scale;
+            if !first_v_sec.is_finite()
+                || !end_v_sec.is_finite()
+                || first_v_sec < -0.05
+                || first_v_sec > 0.25
+                || end_v_sec <= 0.05
+            {
+                return None;
+            }
+            let fmt_start_sec = (source_zero_us as f64) / 1_000_000.0;
+            let (cov_end, aud_cov) = if let Some((a_first, a_end)) = probed.audio_bounds_sec {
+                let a_rel_start = a_first - fmt_start_sec;
+                let a_rel_end = a_end - fmt_start_sec;
+                if !a_rel_start.is_finite()
+                    || !a_rel_end.is_finite()
+                    || a_rel_start > 0.25
+                    || a_rel_end <= 0.05
+                {
+                    return None;
+                }
+                let end = if a_rel_end + 0.05 < end_v_sec {
+                    end_v_sec.min(a_rel_end)
+                } else {
+                    end_v_sec
+                };
+                (end, Some((a_rel_start.max(0.0), a_rel_end)))
+            } else {
+                (end_v_sec, None)
+            };
+            (source_zero_us, 0.0, cov_end, aud_cov)
+        }
+        CoverageKind::SectionPreservedPts => {
+            let first_v_sec = probed.first_video_pts as f64 * v_scale;
+            let end_v_sec = probed.end_video_pts as f64 * v_scale;
+            if !first_v_sec.is_finite()
+                || !end_v_sec.is_finite()
+                || first_v_sec < -0.05
+                || end_v_sec <= first_v_sec
+            {
+                return None;
+            }
+            let (v_cov_start, v_cov_end) = if let Some((req_start, req_end)) = requested_window {
+                if !req_start.is_finite()
+                    || !req_end.is_finite()
+                    || req_start < 0.0
+                    || req_end <= req_start
+                    || end_v_sec <= req_start + 0.02
+                {
+                    return None;
+                }
+                if strategy.contains("forced") && first_v_sec < req_start - frame_step_sec - 0.05 {
+                    // Forced-cut timestamps started near 0 instead of req_start (rebased output).
+                    return None;
+                }
+                if req_start > 0.15
+                    && first_v_sec.abs() < 0.01
+                    && (end_v_sec - (req_end - req_start)).abs() < 0.12
+                {
+                    // Stream-copy rebased [req_start, req_end) to [0, span).
+                    return None;
+                }
+                let lead_tol = frame_step_sec + 0.005;
+                let v_start = if first_v_sec <= req_start + lead_tol {
+                    req_start
+                } else {
+                    first_v_sec
+                };
+                (v_start, end_v_sec.min(req_end))
+            } else {
+                (first_v_sec.max(0.0), end_v_sec)
+            };
+            let (cov_start, cov_end, aud_cov) =
+                if let Some((a_first, a_end)) = probed.audio_bounds_sec {
+                    if !a_first.is_finite() || !a_end.is_finite() || a_end <= a_first {
+                        return None;
+                    }
+                    let a_start = if let Some((req_start, _)) = requested_window {
+                        if a_first <= req_start + 0.035 {
+                            req_start
+                        } else {
+                            a_first.max(0.0)
+                        }
+                    } else {
+                        a_first.max(0.0)
+                    };
+                    let a_end_clamped = if a_end + 0.035 >= v_cov_end {
+                        v_cov_end
+                    } else {
+                        a_end
+                    };
+                    (
+                        v_cov_start.max(a_start),
+                        v_cov_end.min(a_end_clamped),
+                        Some((a_first.max(0.0), a_end)),
+                    )
+                } else {
+                    (v_cov_start, v_cov_end, None)
+                };
+            (0, cov_start, cov_end, aud_cov)
+        }
+    };
+
+    if covered_end_sec <= covered_start_sec + 0.02 {
+        return None;
+    }
+    let cov = VerifiedCoverage {
+        version: COVERAGE_META_VERSION,
+        kind,
+        strategy: strategy.to_owned(),
+        covered_start_sec,
+        covered_end_sec,
+        video_time_base_num: probed.video_time_base.0,
+        video_time_base_den: probed.video_time_base.1,
+        first_video_pts: probed.first_video_pts,
+        end_video_pts: probed.end_video_pts,
+        source_zero_us,
+        format_start_us: probed.format_start_us,
+        has_audio: probed.has_audio,
+        audio_covered_start_sec: audio_cov.map(|(s, _)| s),
+        audio_covered_end_sec: audio_cov.map(|(_, e)| e),
+    };
+    cov.is_structurally_valid().then_some(cov)
+}
+
+fn rescale_us_to_pts(us: i64, tb: (u32, u32)) -> i64 {
+    if us == 0 || tb.0 == 0 || tb.1 == 0 {
+        return 0;
+    }
+    let num = i128::from(us) * i128::from(tb.1);
+    let den = 1_000_000_i128 * i128::from(tb.0);
+    let rounded = if num >= 0 {
+        (num + den / 2) / den
+    } else {
+        (num - den / 2) / den
+    };
+    i64::try_from(rounded).unwrap_or(0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -583,11 +1490,45 @@ pub async fn store(
     ffprobe: &Path,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    store_with_metadata(
+        cache_root,
+        limits,
+        key_hex,
+        None,
+        None,
+        role,
+        kind,
+        downloaded_path,
+        ffprobe,
+        cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn store_with_metadata(
+    cache_root: &Path,
+    limits: &CacheLimits,
+    key_hex: &str,
+    group_key_hex: Option<&str>,
+    coverage: Option<&VerifiedCoverage>,
+    role: RenderSourceRole,
+    kind: &RenderSourceRequestKind,
+    downloaded_path: &Path,
+    ffprobe: &Path,
+    cancel: &CancellationToken,
+) -> Result<()> {
     if cancel.is_cancelled() {
         bail!("job cancelled");
     }
     if !valid_hex_64(key_hex) || limits.ttl.is_zero() || limits.max_bytes == 0 {
         emit_event("bypass", Some(key_hex), role, kind, "disabled");
+        return Ok(());
+    }
+    if group_key_hex.is_some_and(|gk| !valid_hex_64(gk))
+        || coverage.is_some_and(|cov| !cov.is_structurally_valid())
+    {
+        emit_event("bypass", Some(key_hex), role, kind, "invalid_source");
         return Ok(());
     }
 
@@ -706,6 +1647,8 @@ pub async fn store(
         sha256,
         created_at_unix_ms: now_unix_ms(),
         token,
+        group_key: group_key_hex.map(str::to_owned),
+        coverage: coverage.cloned(),
     };
     let staged_meta = stage_dir.join("meta.json");
     if write_json_0600(&staged_meta, &meta).is_err() {
@@ -1084,6 +2027,14 @@ fn read_entry_meta(path: &Path) -> Option<EntryMeta> {
         || meta.size_bytes == 0
         || !valid_hex_64(&meta.sha256)
         || meta.token.is_empty()
+        || meta
+            .group_key
+            .as_deref()
+            .is_some_and(|gk| !valid_hex_64(gk))
+        || meta
+            .coverage
+            .as_ref()
+            .is_some_and(|cov| !cov.is_structurally_valid())
     {
         return None;
     }
@@ -2550,5 +3501,746 @@ printf '%s\n' '{"streams":[{"codec_type":"video","width":1280,"height":720,"r_fr
             "expired staging pin directory should be pruned"
         );
         drop(active_pin);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn group_key_isolates_identities_unifies_section_ranges_and_keeps_legacy_meta_compatible()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = stub_tools(dir.path());
+        let mut policy = base_policy(dir.path());
+        let root = cache_root_for(dir.path(), &policy);
+        let limits = CacheLimits::from_policy(&policy);
+        let cancel = CancellationToken::new();
+
+        let owner_a = RenderSourceCacheScope::ServerOwner("workspace:secret-owner-a".into());
+        let owner_b = RenderSourceCacheScope::ServerOwner("workspace:secret-owner-b".into());
+        let desktop = RenderSourceCacheScope::DesktopLocal;
+        let url_1 = "https://video.example.test/watch?v=alpha&token=keepquery";
+        let url_2 = "https://video.example.test/watch?v=alpha&token=otherquery";
+
+        let make_plan = |scope: &RenderSourceCacheScope,
+                         pol: &RenderSourceCachePolicy,
+                         url: &str,
+                         role: RenderSourceRole,
+                         kind: RenderSourceRequestKind,
+                         selector: &str,
+                         force_kf: bool,
+                         cut_args: &str,
+                         live_filter: &str| {
+            match plan_request(&CacheKeyRequest {
+                scope: Some(scope),
+                is_live_dvr: false,
+                url,
+                role,
+                kind,
+                format_selector: selector,
+                force_keyframes: force_kf,
+                cut_encode_args: cut_args,
+                live_match_filter: live_filter,
+                tools: &tools,
+                policy: pol,
+            }) {
+                CachePlan::Eligible {
+                    key_hex,
+                    group_key_hex,
+                    snapshot,
+                } => (key_hex, group_key_hex, snapshot),
+                other => panic!("expected eligible plan, got {other:?}"),
+            }
+        };
+
+        let (k_s1, g_s1, snap_a) = make_plan(
+            &owner_a,
+            &policy,
+            url_1,
+            RenderSourceRole::Primary,
+            RenderSourceRequestKind::section((10.0, 20.0)).unwrap(),
+            "section-fmt",
+            false,
+            "copy-args",
+            "!is_live",
+        );
+        let (k_s2, g_s2, _) = make_plan(
+            &owner_a,
+            &policy,
+            url_1,
+            RenderSourceRole::Primary,
+            RenderSourceRequestKind::section((5.0, 45.0)).unwrap(),
+            "section-fmt",
+            true,
+            "forced-args",
+            "!is_live",
+        );
+        assert_ne!(k_s1, k_s2, "exact keys must differ across bounds/cut flags");
+        assert_eq!(
+            g_s1, g_s2,
+            "groupKey must unify sections sharing owner, auth, URL, role, selector, and toolchain"
+        );
+        assert!(valid_hex_64(&g_s1));
+        assert_eq!(
+            k_s1,
+            build_key_from_snapshot(
+                &owner_a,
+                &snap_a,
+                url_1,
+                RenderSourceRole::Primary,
+                &RenderSourceRequestKind::section((10.0, 20.0)).unwrap(),
+                "section-fmt",
+                false,
+                "copy-args",
+                "!is_live",
+            ),
+            "exact key construction from snapshot must remain byte-for-byte identical"
+        );
+
+        let (_, g_full_sel, _) = make_plan(
+            &owner_a,
+            &policy,
+            url_1,
+            RenderSourceRole::Primary,
+            RenderSourceRequestKind::Full,
+            "full-fmt",
+            false,
+            "",
+            "!is_live",
+        );
+        let (_, g_owner_b, _) = make_plan(
+            &owner_b,
+            &policy,
+            url_1,
+            RenderSourceRole::Primary,
+            RenderSourceRequestKind::section((10.0, 20.0)).unwrap(),
+            "section-fmt",
+            false,
+            "copy-args",
+            "!is_live",
+        );
+        let (_, g_desktop, _) = make_plan(
+            &desktop,
+            &policy,
+            url_1,
+            RenderSourceRole::Primary,
+            RenderSourceRequestKind::section((10.0, 20.0)).unwrap(),
+            "section-fmt",
+            false,
+            "copy-args",
+            "!is_live",
+        );
+        let (_, g_secondary, _) = make_plan(
+            &owner_a,
+            &policy,
+            url_1,
+            RenderSourceRole::Secondary,
+            RenderSourceRequestKind::section((10.0, 20.0)).unwrap(),
+            "section-fmt",
+            false,
+            "copy-args",
+            "!is_live",
+        );
+        let (_, g_url2, _) = make_plan(
+            &owner_a,
+            &policy,
+            url_2,
+            RenderSourceRole::Primary,
+            RenderSourceRequestKind::section((10.0, 20.0)).unwrap(),
+            "section-fmt",
+            false,
+            "copy-args",
+            "!is_live",
+        );
+        let (_, g_nolive, _) = make_plan(
+            &owner_a,
+            &policy,
+            url_1,
+            RenderSourceRole::Primary,
+            RenderSourceRequestKind::section((10.0, 20.0)).unwrap(),
+            "section-fmt",
+            false,
+            "copy-args",
+            "",
+        );
+        let cookie_path = dir.path().join("secret-cookies.txt");
+        fs::write(&cookie_path, "SID=top-secret-session-cookie\n").unwrap();
+        policy.cookie_source = CookieSource::Fixed(Some(cookie_path));
+        let (_, g_cookie, _) = make_plan(
+            &owner_a,
+            &policy,
+            url_1,
+            RenderSourceRole::Primary,
+            RenderSourceRequestKind::section((10.0, 20.0)).unwrap(),
+            "section-fmt",
+            false,
+            "copy-args",
+            "!is_live",
+        );
+        for distinct in [
+            &g_full_sel,
+            &g_owner_b,
+            &g_desktop,
+            &g_secondary,
+            &g_url2,
+            &g_nolive,
+            &g_cookie,
+        ] {
+            assert_ne!(&g_s1, distinct);
+        }
+
+        // Metadata written with groupKey + coverage must leak zero raw URLs, scopes, paths, or cookies.
+        let media = dir.path().join("sample.mp4");
+        fs::write(&media, b"legacy-or-verified-bytes").unwrap();
+        let sample_cov = VerifiedCoverage {
+            version: COVERAGE_META_VERSION,
+            kind: CoverageKind::SectionPreservedPts,
+            strategy: "ytdlp-ffmpeg-copyts-v1".into(),
+            covered_start_sec: 5.0,
+            covered_end_sec: 45.0,
+            video_time_base_num: 1,
+            video_time_base_den: 15360,
+            first_video_pts: 5 * 15360,
+            end_video_pts: 45 * 15360,
+            source_zero_us: 0,
+            format_start_us: 5_000_000,
+            has_audio: true,
+            audio_covered_start_sec: Some(5.0),
+            audio_covered_end_sec: Some(45.0),
+        };
+        store_with_metadata(
+            &root,
+            &limits,
+            &k_s2,
+            Some(&g_s2),
+            Some(&sample_cov),
+            RenderSourceRole::Primary,
+            &RenderSourceRequestKind::section((5.0, 45.0)).unwrap(),
+            &media,
+            &tools.ffprobe,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let raw_meta =
+            fs::read_to_string(root.join("entries").join(&k_s2).join("meta.json")).unwrap();
+        for forbidden in [
+            "video.example.test",
+            "keepquery",
+            "secret-owner-a",
+            "top-secret-session-cookie",
+            "secret-cookies.txt",
+        ] {
+            assert!(
+                !raw_meta.contains(forbidden),
+                "meta.json leaked {forbidden}: {raw_meta}"
+            );
+        }
+
+        // Legacy meta.json (without groupKey or coverage) hits exact lookup_and_pin,
+        // and is strictly rejected by lookup_superset_section_and_pin for subrange reuse.
+        let legacy_key = k_s1.clone();
+        store(
+            &root,
+            &limits,
+            &legacy_key,
+            RenderSourceRole::Primary,
+            &RenderSourceRequestKind::section((5.0, 45.0)).unwrap(),
+            &media,
+            &tools.ffprobe,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let legacy_meta_json =
+            fs::read_to_string(root.join("entries").join(&legacy_key).join("meta.json")).unwrap();
+        assert!(!legacy_meta_json.contains("groupKey"));
+        assert!(!legacy_meta_json.contains("coverage"));
+
+        // Even if an old entry had groupKey without coverage, superset reuse must reject it.
+        let mut legacy_val: serde_json::Value = serde_json::from_str(&legacy_meta_json).unwrap();
+        legacy_val["groupKey"] = serde_json::json!(g_s1);
+        fs::write(
+            root.join("entries").join(&legacy_key).join("meta.json"),
+            serde_json::to_vec(&legacy_val).unwrap(),
+        )
+        .unwrap();
+        fs::remove_dir_all(root.join("entries").join(&k_s2)).unwrap();
+
+        let pin_dir = tempfile::tempdir_in(dir.path()).unwrap();
+        assert!(lookup_and_pin(
+            &root,
+            &limits,
+            &legacy_key,
+            RenderSourceRole::Primary,
+            &RenderSourceRequestKind::section((10.0, 20.0)).unwrap(),
+            pin_dir.path(),
+            "exact-legacy",
+            &tools.ffprobe,
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .is_some());
+        assert!(
+            lookup_superset_section_and_pin(
+                &root,
+                &limits,
+                &g_s1,
+                (12.0, 18.0),
+                RenderSourceRole::Primary,
+                &RenderSourceRequestKind::section((12.0, 18.0)).unwrap(),
+                pin_dir.path(),
+                "sub-legacy",
+                &tools.ffprobe,
+                None,
+                &cancel,
+            )
+            .await
+            .unwrap()
+            .is_none(),
+            "unverified legacy Section must never satisfy subrange superset lookup"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn superset_lookup_selects_narrowest_span_fails_over_on_corruption_clamps_short_packets_and_probes_legacy_full(
+    ) {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut tools = stub_tools(dir.path());
+        let packet_ffprobe = dir.path().join("ffprobe-packets");
+        fs::write(
+            &packet_ffprobe,
+            r#"#!/bin/sh
+last=""
+for arg in "$@"; do last="$arg"; done
+header=$(head -n 1 "$last" 2>/dev/null || true)
+case "$header" in
+  PTSPEC:*) ;;
+  *) exit 1 ;;
+esac
+# Format: PTSPEC:first_pts:end_pts:step:tb_num:tb_den:fmt_start_us:a_start:a_end
+IFS=':' read -r _ first_pts end_pts step tb_num tb_den fmt_us a_start a_end <<EOF
+$header
+EOF
+case " $* " in
+  *"-of csv=p=0"*)
+    pts="$first_pts"
+    while [ "$pts" -lt "$end_pts" ]; do
+      printf 'video,0,%s,%s,K_\n' "$pts" "$step"
+      pts=$((pts + step))
+    done
+    if [ "$a_end" != "none" ]; then
+      printf 'audio,1,%s,1024,K_\n' "$a_start"
+      printf 'audio,1,%s,1024,K_\n' "$((a_end - 1024))"
+    fi
+    ;;
+  *)
+    dur=$(awk "BEGIN { printf \"%.6f\", ($end_pts - $first_pts) * $tb_num / $tb_den }")
+    fmt_sec=$(awk "BEGIN { printf \"%.6f\", $fmt_us / 1000000.0 }")
+    if [ "$a_end" != "none" ]; then
+      printf '{"format":{"format_name":"mov,mp4,m4a","start_time":"%s","duration":"%s"},"streams":[{"index":0,"codec_type":"video","width":1920,"height":1080,"r_frame_rate":"30/1","avg_frame_rate":"30/1","time_base":"%s/%s","duration":"%s"},{"index":1,"codec_type":"audio","time_base":"1/44100","duration":"%s"}]}\n' "$fmt_sec" "$dur" "$tb_num" "$tb_den" "$dur" "$dur"
+    else
+      printf '{"format":{"format_name":"mov,mp4,m4a","start_time":"%s","duration":"%s"},"streams":[{"index":0,"codec_type":"video","width":1920,"height":1080,"r_frame_rate":"30/1","avg_frame_rate":"30/1","time_base":"%s/%s","duration":"%s"}]}\n' "$fmt_sec" "$dur" "$tb_num" "$tb_den" "$dur"
+    fi
+    ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&packet_ffprobe, fs::Permissions::from_mode(0o755)).unwrap();
+        tools.ffprobe = packet_ffprobe;
+
+        let policy = base_policy(dir.path());
+        let root = cache_root_for(dir.path(), &policy);
+        let limits = CacheLimits::from_policy(&policy);
+        let cancel = CancellationToken::new();
+        let gk = format!("{:064x}", 0xabc123);
+        let gk_other = format!("{:064x}", 0xdef456);
+
+        let write_spec_media = |name: &str,
+                                s_frame: i64,
+                                e_frame: i64,
+                                fmt_us: i64,
+                                audio: bool| {
+            let path = dir.path().join(name);
+            let first_pts = s_frame * 512;
+            let end_pts = e_frame * 512;
+            let (a_s, a_e) = if audio {
+                (
+                    ((s_frame as f64 / 30.0) * 44100.0).round() as i64,
+                    ((e_frame as f64 / 30.0) * 44100.0).round() as i64,
+                )
+            } else {
+                (0, -1)
+            };
+            let a_end_str = if audio {
+                a_e.to_string()
+            } else {
+                "none".into()
+            };
+            let content = format!(
+                "PTSPEC:{first_pts}:{end_pts}:512:1:15360:{fmt_us}:{a_s}:{a_end_str}\npayload-{name}\n"
+            );
+            fs::write(&path, content).unwrap();
+            path
+        };
+
+        let store_sec = |key_num: u64,
+                         group: String,
+                         file: PathBuf,
+                         req_win: (f64, f64),
+                         override_cov: Option<VerifiedCoverage>| {
+            let root = root.clone();
+            let limits = limits.clone();
+            let ffprobe = tools.ffprobe.clone();
+            let cancel = cancel.clone();
+            async move {
+                let key = format!("{key_num:064x}");
+                let cov = match override_cov {
+                    Some(c) => c,
+                    None => probe_verified_coverage(
+                        &ffprobe,
+                        &file,
+                        CoverageKind::SectionPreservedPts,
+                        "ytdlp-ffmpeg-copyts-v1",
+                        Some(req_win),
+                        &cancel,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                };
+                store_with_metadata(
+                    &root,
+                    &limits,
+                    &key,
+                    Some(&group),
+                    Some(&cov),
+                    RenderSourceRole::Primary,
+                    &RenderSourceRequestKind::section(req_win).unwrap(),
+                    &file,
+                    &ffprobe,
+                    &cancel,
+                )
+                .await
+                .unwrap();
+                key
+            }
+        };
+
+        // Populate wide [0..60], medium [5..30], two tied narrow [8..22], and another group's [9..16].
+        let f_wide = write_spec_media("wide.mp4", 0, 1800, 0, true);
+        let f_med = write_spec_media("med.mp4", 150, 900, 5_000_000, true);
+        let f_nar_old = write_spec_media("nar_old.mp4", 240, 660, 8_000_000, true);
+        let f_nar_new = write_spec_media("nar_new.mp4", 240, 660, 8_000_000, true);
+        let f_other_grp = write_spec_media("other_grp.mp4", 270, 480, 9_000_000, true);
+
+        let _k_wide = store_sec(1, gk.clone(), f_wide, (0.0, 60.0), None).await;
+        let k_med = store_sec(2, gk.clone(), f_med, (5.0, 30.0), None).await;
+        let k_nar_old = store_sec(3, gk.clone(), f_nar_old, (8.0, 22.0), None).await;
+        let k_nar_new = store_sec(4, gk.clone(), f_nar_new, (8.0, 22.0), None).await;
+        let _k_other = store_sec(5, gk_other.clone(), f_other_grp, (9.0, 16.0), None).await;
+
+        // Age k_nar_old's meta.json mtime so k_nar_new wins the tie-break deterministically.
+        File::options()
+            .write(true)
+            .open(root.join("entries").join(&k_nar_old).join("meta.json"))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(120))
+            .unwrap();
+
+        // Symlinked entry directory inside entries/ must be ignored safely.
+        symlink(
+            root.join("entries").join(&k_med),
+            root.join("entries").join(format!("{:064x}", 99)),
+        )
+        .unwrap();
+
+        let work = tempfile::tempdir_in(dir.path()).unwrap();
+        let req_kind = RenderSourceRequestKind::section((10.0, 15.0)).unwrap();
+        let hit1 = lookup_superset_section_and_pin(
+            &root,
+            &limits,
+            &gk,
+            (10.0, 15.0),
+            RenderSourceRole::Primary,
+            &req_kind,
+            work.path(),
+            "hit1",
+            &tools.ffprobe,
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            hit1.key_hex, k_nar_new,
+            "narrowest enclosing span with newest access mtime must win (ignoring other groupKey)"
+        );
+
+        // Out-of-range against [8..22] must NOT invalidate [8..22]; it must select [5..30].
+        let hit_med = lookup_superset_section_and_pin(
+            &root,
+            &limits,
+            &gk,
+            (8.0, 25.0),
+            RenderSourceRole::Primary,
+            &RenderSourceRequestKind::section((8.0, 25.0)).unwrap(),
+            work.path(),
+            "hit-med",
+            &tools.ffprobe,
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(hit_med.key_hex, k_med);
+        assert!(root.join("entries").join(&k_nar_new).exists());
+
+        // Corrupt k_nar_new's media bytes (same byte length -> SHA-256 mismatch in validate_pinned_integrity)
+        // and k_nar_old's meta.json coverage: lookup for [10..15] must token-invalidate k_nar_new,
+        // skip malformed k_nar_old without false hits, and fail over to k_med [5..30].
+        let orig_nar_bytes =
+            fs::read(root.join("entries").join(&k_nar_new).join("media.mp4")).unwrap();
+        let mut flipped_bytes = orig_nar_bytes.clone();
+        let last_idx = flipped_bytes.len() - 1;
+        flipped_bytes[last_idx] ^= 0xFF;
+        // Write to a replacement file rather than mutating a pinned hard-linked inode in place.
+        let nar_media_path = root.join("entries").join(&k_nar_new).join("media.mp4");
+        fs::remove_file(&nar_media_path).unwrap();
+        fs::write(&nar_media_path, &flipped_bytes).unwrap();
+        let bad_meta_path = root.join("entries").join(&k_nar_old).join("meta.json");
+        let mut bad_val: serde_json::Value =
+            serde_json::from_slice(&fs::read(&bad_meta_path).unwrap()).unwrap();
+        bad_val["coverage"]["videoTimeBaseDen"] = serde_json::json!(0);
+        fs::write(&bad_meta_path, serde_json::to_vec(&bad_val).unwrap()).unwrap();
+
+        let failover = lookup_superset_section_and_pin(
+            &root,
+            &limits,
+            &gk,
+            (10.0, 15.0),
+            RenderSourceRole::Primary,
+            &req_kind,
+            work.path(),
+            "failover",
+            &tools.ffprobe,
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(failover.key_hex, k_med);
+        assert!(!root.join("entries").join(&k_nar_new).exists());
+        assert!(lookup_exact_with_meta(
+            &root,
+            &limits,
+            &k_nar_old,
+            RenderSourceRole::Primary,
+            &RenderSourceRequestKind::section((8.0, 22.0)).unwrap(),
+            work.path(),
+            "malformed-exact",
+            &tools.ffprobe,
+            false,
+            "exact",
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .is_none());
+        assert!(!root.join("entries").join(&k_nar_old).exists());
+
+        // Actual-short packets vs overstated meta.json coverage: file only has [10..18s] packets
+        // while meta.json claims [10..50s]. Requesting [12..20] must miss without deleting valid
+        // [10..18s] media, and requesting [12..17.5] must hit with intersected covered_end_sec = 18.0.
+        let gk_short = format!("{:064x}", 0x777);
+        let f_short = write_spec_media("short_actual.mp4", 300, 540, 10_000_000, false);
+        let mut overstated = probe_verified_coverage(
+            &tools.ffprobe,
+            &f_short,
+            CoverageKind::SectionPreservedPts,
+            "ytdlp-ffmpeg-copyts-v1",
+            Some((10.0, 18.0)),
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        overstated.covered_end_sec = 50.0;
+        overstated.end_video_pts = 1500 * 512;
+        let k_short = store_sec(
+            50,
+            gk_short.clone(),
+            f_short,
+            (10.0, 50.0),
+            Some(overstated),
+        )
+        .await;
+
+        assert!(lookup_superset_section_and_pin(
+            &root,
+            &limits,
+            &gk_short,
+            (12.0, 20.0),
+            RenderSourceRole::Primary,
+            &RenderSourceRequestKind::section((12.0, 20.0)).unwrap(),
+            work.path(),
+            "short-miss",
+            &tools.ffprobe,
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .is_none());
+        assert!(root.join("entries").join(&k_short).exists());
+        let short_hit = lookup_superset_section_and_pin(
+            &root,
+            &limits,
+            &gk_short,
+            (12.0, 17.5),
+            RenderSourceRole::Primary,
+            &RenderSourceRequestKind::section((12.0, 17.5)).unwrap(),
+            work.path(),
+            "short-hit",
+            &tools.ffprobe,
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(short_hit.coverage.unwrap().covered_end_sec, 18.0);
+
+        // Non-frame-aligned endpoint quantization: *5.101-9.401 -> frames 154..283 (5.1333..9.4333s).
+        let gk_quant = format!("{:064x}", 0x888);
+        let f_quant = write_spec_media("quant.mp4", 154, 283, 5_133_333, false);
+        let _k_quant = store_sec(60, gk_quant.clone(), f_quant, (5.101, 9.401), None).await;
+        assert!(lookup_superset_section_and_pin(
+            &root,
+            &limits,
+            &gk_quant,
+            (5.101, 9.401),
+            RenderSourceRole::Primary,
+            &RenderSourceRequestKind::section((5.101, 9.401)).unwrap(),
+            work.path(),
+            "quant-exact-bounds",
+            &tools.ffprobe,
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .is_some());
+        assert!(lookup_superset_section_and_pin(
+            &root,
+            &limits,
+            &gk_quant,
+            (5.050, 9.400),
+            RenderSourceRole::Primary,
+            &RenderSourceRequestKind::section((5.050, 9.400)).unwrap(),
+            work.path(),
+            "quant-underflow",
+            &tools.ffprobe,
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .is_none());
+
+        // Legacy Full (>1200s, stored via legacy `store` without groupKey/coverage) must satisfy
+        // lookup_superset_full_and_pin by probing actual FullPlaybackZero timeline on disk.
+        let full_key = format!("{:064x}", 0x999);
+        let f_long_full = write_spec_media("legacy_full_1500.mp4", 0, 45_000, 0, true);
+        store(
+            &root,
+            &limits,
+            &full_key,
+            RenderSourceRole::Primary,
+            &RenderSourceRequestKind::Full,
+            &f_long_full,
+            &tools.ffprobe,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let full_hit = lookup_superset_full_and_pin(
+            &root,
+            &limits,
+            &full_key,
+            (1300.0, 1320.0),
+            RenderSourceRole::Primary,
+            &RenderSourceRequestKind::section((1300.0, 1320.0)).unwrap(),
+            work.path(),
+            "from-legacy-full",
+            &tools.ffprobe,
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(full_hit.reason, "superset_full");
+        assert_eq!(full_hit.coverage.unwrap().covered_end_sec, 1500.0);
+
+        // Expired deadline returns Ok(None); pre-cancelled token bails "job cancelled".
+        let expired = Some(Instant::now() - Duration::from_millis(1));
+        assert!(lookup_superset_section_and_pin(
+            &root,
+            &limits,
+            &gk,
+            (10.0, 15.0),
+            RenderSourceRole::Primary,
+            &req_kind,
+            work.path(),
+            "dl-exp-1",
+            &tools.ffprobe,
+            expired,
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .is_none());
+        assert!(lookup_superset_full_and_pin(
+            &root,
+            &limits,
+            &full_key,
+            (10.0, 15.0),
+            RenderSourceRole::Primary,
+            &req_kind,
+            work.path(),
+            "dl-exp-2",
+            &tools.ffprobe,
+            expired,
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .is_none());
+        let pre_cancelled = CancellationToken::new();
+        pre_cancelled.cancel();
+        assert!(lookup_superset_section_and_pin(
+            &root,
+            &limits,
+            &gk,
+            (10.0, 15.0),
+            RenderSourceRole::Primary,
+            &req_kind,
+            work.path(),
+            "cancelled-1",
+            &tools.ffprobe,
+            None,
+            &pre_cancelled,
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("job cancelled"));
     }
 }

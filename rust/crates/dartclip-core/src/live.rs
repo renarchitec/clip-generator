@@ -139,7 +139,7 @@ async fn metadata(
         if from_start {
             "%(.{id,live_status,is_live,formats})j"
         } else {
-            "%(.{id,live_status,is_live})j"
+            "%(.{id,live_status,is_live,duration})j"
         },
         "--",
         url,
@@ -152,16 +152,50 @@ async fn metadata(
     Ok(meta)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LiveStatusProbe {
+    pub(crate) status: LiveStatus,
+    pub(crate) recording_duration_sec: Option<f64>,
+}
+
+fn recording_duration_from_metadata(meta: &Value, status: LiveStatus) -> Option<f64> {
+    if status.require_recording().is_err() {
+        return None;
+    }
+    match &meta["duration"] {
+        Value::Number(num) => num.as_f64(),
+        Value::String(text) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+    .filter(|seconds| seconds.is_finite() && *seconds > 0.)
+}
+
+pub(crate) async fn status_with_duration(
+    tools: &ToolPaths,
+    url: &str,
+    cancel: &CancellationToken,
+) -> Result<LiveStatusProbe> {
+    let Some(url) = youtube_url(url) else {
+        return Ok(LiveStatusProbe {
+            status: LiveStatus::NotLive,
+            recording_duration_sec: None,
+        });
+    };
+    let meta = metadata(tools, &url, false, cancel).await?;
+    let status = LiveStatus::from_metadata(&meta);
+    let recording_duration_sec = recording_duration_from_metadata(&meta, status);
+    Ok(LiveStatusProbe {
+        status,
+        recording_duration_sec,
+    })
+}
+
 pub(crate) async fn status(
     tools: &ToolPaths,
     url: &str,
     cancel: &CancellationToken,
 ) -> Result<LiveStatus> {
-    let Some(url) = youtube_url(url) else {
-        return Ok(LiveStatus::NotLive);
-    };
-    let meta = metadata(tools, &url, false, cancel).await?;
-    Ok(LiveStatus::from_metadata(&meta))
+    Ok(status_with_duration(tools, url, cancel).await?.status)
 }
 
 pub async fn probe(
@@ -614,6 +648,40 @@ mod tests {
                     .map(|e| e.to_string())
                     .as_deref(),
                 error
+            );
+        }
+        assert_eq!(
+            recording_duration_from_metadata(
+                &json!({"live_status": "not_live", "duration": 312.5}),
+                LiveStatus::NotLive
+            ),
+            Some(312.5)
+        );
+        assert_eq!(
+            recording_duration_from_metadata(
+                &json!({"live_status": "was_live", "duration": "1840"}),
+                LiveStatus::WasLive
+            ),
+            Some(1840.0)
+        );
+        for non_vod in [
+            (
+                json!({"live_status": "is_live", "duration": 300.0}),
+                LiveStatus::IsLive,
+            ),
+            (
+                json!({"live_status": "post_live", "duration": 300.0}),
+                LiveStatus::PostLive,
+            ),
+            (
+                json!({"live_status": "not_live", "duration": 0}),
+                LiveStatus::NotLive,
+            ),
+            (json!({"live_status": "not_live"}), LiveStatus::NotLive),
+        ] {
+            assert_eq!(
+                recording_duration_from_metadata(&non_vod.0, non_vod.1),
+                None
             );
         }
     }

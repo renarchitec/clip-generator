@@ -4,7 +4,8 @@ use crate::{
         MediaSourceKind, PanelFrame, SplitPanelFit, SplitScreenConfig, SplitScreenRatio,
         SplitScreenSegment,
     },
-    pipeline::Pipeline,
+    pipeline::{BrollDownloadOutcome, Pipeline},
+    render_source_cache::VerifiedCoverage,
     tools::{self, ToolPaths},
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -411,6 +412,57 @@ async fn trim_broll_clip(
     tools::probe_media_cancel(&tools.ffprobe, out, cancel).await
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn trim_broll_clip_verified(
+    pipeline: &Pipeline,
+    src: &Path,
+    cov: &VerifiedCoverage,
+    has_audio: bool,
+    start: f64,
+    end: f64,
+    out: &Path,
+    cancel: &CancellationToken,
+) -> Result<tools::MediaInfo> {
+    let tools = &pipeline.config.tools;
+    let s_pts = cov
+        .source_sec_to_file_pts_ceil(start)
+        .context("invalid B-roll trim start")?;
+    let e_pts = cov
+        .source_sec_to_file_pts_ceil(end)
+        .context("invalid B-roll trim end")?;
+    let (preroll, read_span) = cov.preroll_seek_and_span(start, end);
+    let mut cmd = tools::ffmpeg_threaded(&tools.ffmpeg, pipeline.config.filter_threads);
+    cmd.arg("-copyts");
+    if let Some(preroll) = preroll {
+        cmd.args(["-ss", &format!("{preroll:.6}")]);
+    }
+    cmd.args(["-t", &format!("{read_span:.6}"), "-i"])
+        .arg(src)
+        .args([
+            "-vf",
+            &format!("trim=start_pts={s_pts}:end_pts={e_pts},setpts=PTS-STARTPTS"),
+            "-map",
+            "0:v:0",
+        ]);
+    if cov.has_audio && has_audio {
+        let (a_start, a_end) = cov.audio_trim_bounds(start, end);
+        cmd.args([
+            "-af",
+            &format!("atrim=start={a_start:.6}:end={a_end:.6},asetpts=PTS-STARTPTS"),
+            "-map",
+            "0:a:0",
+            "-c:a",
+            "aac",
+        ]);
+    } else {
+        cmd.arg("-an");
+    }
+    tools::video_encoder_intermediate(&mut cmd);
+    cmd.args(["-movflags", "+faststart"]);
+    tools::run(cmd.arg(out), pipeline.config.render_timeout, cancel).await?;
+    tools::probe_media_cancel(&tools.ffprobe, out, cancel).await
+}
+
 pub async fn prepare_broll_sources(
     pipeline: &Pipeline,
     config: &SplitScreenConfig,
@@ -549,7 +601,7 @@ pub(crate) async fn prepare_broll_sources_cached(
         let (path, info) = if let Some(reused) = reused_clip {
             reused
         } else {
-            let (mut path, downloaded_section) = if source.kind == MediaSourceKind::Url {
+            let outcome = if source.kind == MediaSourceKind::Url {
                 let url = source.url.as_deref().context("missing B-roll URL")?;
                 let prefix = format!("broll_{i}");
                 pipeline
@@ -564,30 +616,65 @@ pub(crate) async fn prepare_broll_sources_cached(
                     )
                     .await?
             } else {
-                (
-                    resolve_local_media_path(
+                BrollDownloadOutcome::NeedsTrimOrFull {
+                    path: resolve_local_media_path(
                         &pipeline.config.clips_dir,
                         source
                             .file_path
                             .as_deref()
                             .context("missing local B-roll file path")?,
                     )?,
-                    false,
-                )
-            };
-            let mut info = tools::probe_media_cancel(&tools.ffprobe, &path, cancel).await?;
-            if !downloaded_section && (start_opt.is_some() || end.is_some()) {
-                let end = end.unwrap_or(info.duration).min(info.duration);
-                if end <= start {
-                    bail!("invalid trim for B-roll {}", source.id);
+                    verified_coverage: None,
                 }
-                if start > 0. || end < info.duration {
-                    let trimmed = work_dir.join(format!("broll_trim_{i}.mp4"));
-                    info = trim_broll_clip(pipeline, &path, start, end, &trimmed, cancel).await?;
-                    path = trimmed;
+            };
+            match outcome {
+                BrollDownloadOutcome::ExactSection(path) => {
+                    let info = tools::probe_media_cancel(&tools.ffprobe, &path, cancel).await?;
+                    (path, info)
+                }
+                BrollDownloadOutcome::NeedsTrimOrFull {
+                    mut path,
+                    verified_coverage,
+                } => {
+                    let mut info = tools::probe_media_cancel(&tools.ffprobe, &path, cancel).await?;
+                    if start_opt.is_some() || end.is_some() {
+                        if let Some(cov) = verified_coverage.as_ref() {
+                            let trim_end =
+                                end.unwrap_or(cov.covered_end_sec).min(cov.covered_end_sec);
+                            if trim_end <= start {
+                                bail!("invalid trim for B-roll {}", source.id);
+                            }
+                            let trimmed = work_dir.join(format!("broll_trim_{i}.mp4"));
+                            info = trim_broll_clip_verified(
+                                pipeline,
+                                &path,
+                                cov,
+                                info.has_audio,
+                                start,
+                                trim_end,
+                                &trimmed,
+                                cancel,
+                            )
+                            .await?;
+                            path = trimmed;
+                        } else {
+                            let trim_end = end.unwrap_or(info.duration).min(info.duration);
+                            if trim_end <= start {
+                                bail!("invalid trim for B-roll {}", source.id);
+                            }
+                            if start > 0. || trim_end < info.duration {
+                                let trimmed = work_dir.join(format!("broll_trim_{i}.mp4"));
+                                info = trim_broll_clip(
+                                    pipeline, &path, start, trim_end, &trimmed, cancel,
+                                )
+                                .await?;
+                                path = trimmed;
+                            }
+                        }
+                    }
+                    (path, info)
                 }
             }
-            (path, info)
         };
         prepared.push(PreparedBrollClip {
             id: source.id.clone(),
