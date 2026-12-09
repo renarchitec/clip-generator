@@ -215,6 +215,7 @@ function createEmptyClipRange(start = "", end = ""): ClipRange {
 function hydrateClipRange(
   row: ReviewDraftRange | JobRangePayload,
   isLive = false,
+  seenRowIds?: Set<string>,
 ): ClipRange {
   const parts = hydrateManualRangeParts(row, { isLive })
   const {
@@ -226,13 +227,27 @@ function hydrateClipRange(
     end: _en,
     ...rest
   } = row as ReviewDraftRange & { start: string | number; end: string | number }
+  const rawId = typeof id === "string" ? id.trim() : ""
+  let nextId = rawId && !seenRowIds?.has(rawId) ? rawId : createManualRangeId("range")
+  while (seenRowIds?.has(nextId)) {
+    nextId = createManualRangeId("range")
+  }
+  seenRowIds?.add(nextId)
   return {
     ...rest,
-    id: typeof id === "string" && id.trim() ? id : createManualRangeId("range"),
+    id: nextId,
     start: parts[0]?.start ?? "",
     end: parts[parts.length - 1]?.end ?? "",
     parts,
   }
+}
+
+function hydrateClipRanges(
+  rows: ReadonlyArray<ReviewDraftRange | JobRangePayload>,
+  isLive = false,
+): ClipRange[] {
+  const seenRowIds = new Set<string>()
+  return rows.map((row) => hydrateClipRange(row, isLive, seenRowIds))
 }
 
 function clampSplitTimelineToDuration(
@@ -413,7 +428,7 @@ function Dashboard() {
     ? String(Math.min(maxCustomMinutes, Math.max(1, Math.round(draft.maxSourceSec / 60))))
     : "10"
   const initialRanges: ClipRange[] = draft?.ranges?.length
-    ? draft.ranges.map((row) => hydrateClipRange(row, Boolean(draft.liveStreamId)))
+    ? hydrateClipRanges(draft.ranges, Boolean(draft.liveStreamId))
     : [createEmptyClipRange()]
   const form = useForm({
     defaultValues: { freeCrop: normalizeFreeCrop(draft?.freeCrop), url: draft?.url ?? "", clipCount: isDemo ? Math.min(3, draft?.clipCount ?? 3) : (draft?.clipCount ?? 3), duration: initialDuration, customMinutes: initialCustomMinutes, ranges: initialRanges },
@@ -704,7 +719,7 @@ function Dashboard() {
     if (job.ranges?.length) {
       form.setFieldValue(
         "ranges",
-        job.ranges.map((range) => hydrateClipRange(range, Boolean(job.liveStreamId))),
+        hydrateClipRanges(job.ranges, Boolean(job.liveStreamId)),
       )
     }
     setManualTouched({})

@@ -6,6 +6,7 @@ import {
   MIN_SEGMENT_SEC,
   combineManualRangeRows,
   computeSecondaryTrackPreviewTime,
+  createManualRangeId,
   deletePrimarySegment,
   deleteSecondarySegment,
   hydrateManualRangeParts,
@@ -732,4 +733,57 @@ test('combineManualRangeRows flattens and sorts 3+ cards chronologically and rej
   ])
   assert.equal(tooMany.ok, false)
   assert.equal(tooMany.reason, 'max_parts')
+
+  // Combining rows whose parts carry duplicate IDs deduplicates part IDs cleanly
+  const dupCombine = combineManualRangeRows([
+    { id: 'r1', start: '00:05', end: '00:15', parts: [{ id: 'part-1', start: '00:05', end: '00:15' }] },
+    { id: 'r2', start: '00:30', end: '00:40', parts: [{ id: 'part-1', start: '00:30', end: '00:40' }] },
+  ])
+  assert.equal(dupCombine.ok, true)
+  assert.equal(new Set(dupCombine.parts.map((p) => p.id)).size, 2)
+})
+
+test('createManualRangeId and hydrateManualRangeParts never collide across reload or duplicate saved IDs', () => {
+  // Hydrate saved sequential IDs as if loaded from sessionStorage after a page reload
+  const hydrated = hydrateManualRangeParts({
+    parts: [
+      { id: 'part-1', start: '00:05', end: '00:15' },
+      { id: 'part-2', start: '00:25', end: '00:35' },
+      { id: 'part-3', start: '00:45', end: '00:55' },
+    ],
+  })
+  const existingIds = new Set(hydrated.map((p) => p.id))
+  assert.deepEqual([...existingIds], ['part-1', 'part-2', 'part-3'])
+
+  // Minting fresh IDs repeatedly never collides with hydrated IDs or with each other
+  const minted = new Set()
+  for (let i = 0; i < 64; i += 1) {
+    const id = createManualRangeId('part')
+    assert.equal(existingIds.has(id), false)
+    assert.equal(minted.has(id), false)
+    minted.add(id)
+  }
+
+  // Duplicate saved IDs in a draft are deduplicated on hydration while keeping values intact
+  const deduped = hydrateManualRangeParts({
+    parts: [
+      { id: 'part-1', start: '00:05', end: '00:15' },
+      { id: 'part-1', start: '00:25', end: '00:35' },
+      { id: 'part-2', start: '00:45', end: '00:55' },
+      { id: 'part-2', start: '01:05', end: '01:15' },
+    ],
+  })
+  assert.equal(deduped.length, 4)
+  assert.equal(deduped[0].id, 'part-1')
+  assert.equal(deduped[2].id, 'part-2')
+  assert.equal(new Set(deduped.map((p) => p.id)).size, 4)
+  assert.deepEqual(
+    deduped.map(({ start, end }) => ({ start, end })),
+    [
+      { start: '00:05', end: '00:15' },
+      { start: '00:25', end: '00:35' },
+      { start: '00:45', end: '00:55' },
+      { start: '01:05', end: '01:15' },
+    ],
+  )
 })

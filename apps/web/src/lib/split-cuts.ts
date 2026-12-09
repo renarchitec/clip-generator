@@ -910,8 +910,24 @@ export interface ManualRangeValidation {
 let manualIdSeq = 0
 
 export function createManualRangeId(prefix = "mr"): string {
+  const uuid = globalThis.crypto?.randomUUID?.()
+  if (uuid) return `${prefix}-${uuid}`
   manualIdSeq += 1
-  return `${prefix}-${manualIdSeq}`
+  return `${prefix}-${Date.now().toString(36)}-${manualIdSeq}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+function pickUniqueId(candidate: unknown, seen: Set<string>, makeId: () => string, fallbackPrefix: string): string {
+  const trimmed = typeof candidate === "string" ? candidate.trim() : ""
+  if (trimmed && !seen.has(trimmed)) {
+    seen.add(trimmed)
+    return trimmed
+  }
+  let next = makeId()
+  while (!next || seen.has(next)) {
+    next = createManualRangeId(fallbackPrefix)
+  }
+  seen.add(next)
+  return next
 }
 
 export function parseManualDvrTime(raw: string): number | null {
@@ -935,8 +951,9 @@ export function hydrateManualRangeParts(
   const fmt = (sec: number) => formatManualPartTime(sec, Boolean(options?.isLive))
 
   if (Array.isArray(row.parts) && row.parts.length > 0) {
+    const seen = new Set<string>()
     return row.parts.map((part) => ({
-      id: typeof part.id === "string" && part.id.trim() ? part.id : makeId(),
+      id: pickUniqueId(part.id, seen, makeId, "part"),
       start: typeof part.start === "string" ? part.start : "",
       end: typeof part.end === "string" ? part.end : "",
     }))
@@ -1226,8 +1243,9 @@ export function combineManualRangeRows<
   }
 
   collected.sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec)
+  const seenPartIds = new Set<string>()
   const sortedParts = collected.map((entry) => ({
-    id: entry.part.id || createManualRangeId("part"),
+    id: pickUniqueId(entry.part.id, seenPartIds, () => createManualRangeId("part"), "part"),
     start: entry.part.start,
     end: entry.part.end,
   }))
