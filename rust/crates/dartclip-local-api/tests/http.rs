@@ -3609,3 +3609,330 @@ cp "{src}" "$dest"
 
     api.stop();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn merged_clip_editor_master_lifecycle_legacy_adoption_cancel_and_missing_source() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let clips_dir = dir.path().join("clips");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&clips_dir).unwrap();
+
+    let ffmpeg_bin = dartclip_core::tools::ensure_tool_installed(dir.path(), "ffmpeg")
+        .await
+        .expect("ffmpeg");
+    let ffprobe_bin = dartclip_core::tools::ensure_tool_installed(dir.path(), "ffprobe")
+        .await
+        .expect("ffprobe");
+    let bin_dir = data_dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let _ = std::os::unix::fs::symlink(&ffmpeg_bin, bin_dir.join("ffmpeg"));
+    let _ = std::os::unix::fs::symlink(&ffprobe_bin, bin_dir.join("ffprobe"));
+
+    let ytdlp_log = dir.path().join("ytdlp_invocations.log");
+    std::fs::write(&ytdlp_log, "").unwrap();
+    let ytdlp_path = bin_dir.join("yt-dlp");
+    std::fs::write(
+        &ytdlp_path,
+        format!(
+            "#!/bin/sh\necho \"called:$*\" >> \"{}\"\nexit 1\n",
+            ytdlp_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ytdlp_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let make_clip = |out: &Path, color: &str, sec: f64| {
+        let v = format!("color=c={color}:s=360x640:r=30:d={sec}");
+        let a = format!("sine=frequency=440:sample_rate=48000:duration={sec}");
+        let st = std::process::Command::new(&ffmpeg_bin)
+            .args([
+                "-y", "-v", "error", "-f", "lavfi", "-i", &v, "-f", "lavfi", "-i", &a, "-c:v",
+                "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+            ])
+            .arg(out)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    };
+
+    std::fs::create_dir_all(clips_dir.join("seed-job")).unwrap();
+    make_clip(&clips_dir.join("seed-job/part-1.mp4"), "red", 1.2);
+    make_clip(&clips_dir.join("seed-job/part-2.mp4"), "green", 1.3);
+
+    std::fs::create_dir_all(clips_dir.join("legacy-merge-job")).unwrap();
+    make_clip(&clips_dir.join("legacy-merge-job/legacy-01.mp4"), "blue", 1.7);
+
+    let api = Server::new(&dir).await;
+    {
+        let db = rusqlite::Connection::open(data_dir.join("dartclip.db")).unwrap();
+        db.execute(
+            "INSERT INTO jobs (id,url,mode,status,created_at,updated_at)
+             VALUES ('seed-job',?1,'manual','done','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+            [SOURCE],
+        )
+        .unwrap();
+        for (cid, rel, end_sec) in [
+            ("part-1", "seed-job/part-1.mp4", 1.2_f64),
+            ("part-2", "seed-job/part-2.mp4", 1.3_f64),
+        ] {
+            db.execute(
+                "INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,created_at)
+                 VALUES (?1,'seed-job',?1,0,?2,?3,'2026-01-01T00:00:00Z')",
+                rusqlite::params![cid, end_sec, rel],
+            )
+            .unwrap();
+        }
+        // Legacy merged row: exact synthetic signature (`Merged clips`, `manual`, `done`, `primary_source_json = NULL`)
+        // with pre-fix job table defaults (`center_crop`, `captions = 1`, `normalize_audio = 1`, `hook_banner = 1`).
+        db.execute(
+            "INSERT INTO jobs (id,url,mode,status,stage,progress,clip_count,target_duration_sec,aspect_ratio,reframe,captions,normalize_audio,hook_banner,hook_template,created_at,updated_at,finished_at)
+             VALUES ('legacy-merge-job','Merged clips','manual','done','save',100,1,2,'9:16','center_crop',1,1,1,'editorial','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,hook_text,created_at)
+             VALUES ('legacy-merged-clip','legacy-merge-job','Legacy Merged',0,1.7,'legacy-merge-job/legacy-01.mp4','Baked Legacy Hook','2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // 1. New merged clip via POST /clips/merge publishes immutable master and seeds first-edit defaults.
+    let merge_started = accepted(api.post("/clips/merge").json(&json!({
+        "clipIds": ["part-1", "part-2"],
+        "title": "Fresh Merged",
+        "hookText": "Fresh Intro"
+    })))
+    .await;
+    let merge_id = merge_started["mergeId"].as_str().unwrap();
+    let merge_done = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let st = ok(api.get(&format!("/clips/merge/{merge_id}"))).await;
+            if st["status"] != "merging" {
+                break st;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(merge_done["status"], "done", "{merge_done}");
+    let merged_clip_id = merge_done["clipId"].as_str().unwrap().to_owned();
+    let merged_job_id = merge_done["jobId"].as_str().unwrap().to_owned();
+    let initial_clip_file = clips_dir
+        .canonicalize()
+        .unwrap()
+        .join(&merged_job_id)
+        .join(format!("{merged_clip_id}.mp4"));
+    let master_file = clips_dir
+        .canonicalize()
+        .unwrap()
+        .join(".merged-masters")
+        .join(format!("{merged_job_id}.mp4"));
+    assert!(initial_clip_file.is_file());
+    assert!(master_file.is_file());
+    let master_bytes = std::fs::read(&master_file).unwrap();
+    assert!(!master_bytes.is_empty());
+
+    let view = ok(api.get(&format!("/clips/{merged_clip_id}/editor"))).await;
+    let view_raw = view.to_string();
+    assert!(!view_raw.contains("filePath"));
+    assert!(!view_raw.contains("file_path"));
+    assert!(!view_raw.contains(".merged-masters"));
+    assert!(!view_raw.contains("mergedMaster"));
+    assert_eq!(
+        view["sourceUrl"],
+        format!("/api/clips/{merged_clip_id}/editor/source")
+    );
+    assert_eq!(view["sourceTimelineOffset"], 0);
+    assert!(view.get("sourcePrep").is_none() || view["sourcePrep"].is_null());
+    assert_eq!(view["clip"]["primarySource"]["kind"], "clip");
+    let probed_dur = view["clip"]["primarySource"]["durationSec"]
+        .as_f64()
+        .unwrap();
+    assert!(probed_dur > 3.0);
+    assert_eq!(view["settings"]["start"], 0.0);
+    assert!((view["settings"]["end"].as_f64().unwrap() - probed_dur).abs() < 1e-6);
+    assert_eq!(view["settings"]["reframe"], "black_bars");
+    assert_eq!(view["settings"]["captions"], false);
+    assert_eq!(view["settings"]["normalizeAudio"], false);
+    assert_eq!(view["settings"]["hookBanner"], false);
+    assert_eq!(view["settings"]["twoSpeakers"], false);
+    assert_eq!(view["settings"]["facecam"], false);
+    assert!(view["settings"]["splitScreen"].is_null());
+
+    // Range 206 streaming on direct /editor/source + 404 on primary /editor/source/retry.
+    let partial = response(
+        api.get(&format!("/clips/{merged_clip_id}/editor/source"))
+            .header("range", "bytes=0-15"),
+        StatusCode::PARTIAL_CONTENT,
+    )
+    .await;
+    assert_eq!(partial.bytes().await.unwrap().as_ref(), &master_bytes[..16]);
+    response(
+        api.post(&format!("/clips/{merged_clip_id}/editor/source/retry"))
+            .json(&json!({})),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+
+    // Overwrite writes a fresh destination, removes original clip output, and keeps master digest unchanged.
+    let mut first_edit = view["settings"].clone();
+    first_edit["start"] = json!(0.2);
+    first_edit["end"] = json!(2.0);
+    let ow1 = accepted(
+        api.post(&format!("/clips/{merged_clip_id}/editor"))
+            .json(&json!({ "mode": "overwrite", "settings": first_edit })),
+    )
+    .await;
+    let ow1_done =
+        poll_editor_render(&api, &merged_clip_id, ow1["renderId"].as_str().unwrap()).await;
+    assert_eq!(ow1_done["status"], "done", "{ow1_done}");
+    assert!(!initial_clip_file.exists());
+    assert_eq!(std::fs::read(&master_file).unwrap(), master_bytes);
+
+    // Save as new, delete original clip, reopen sibling, and Overwrite a second time.
+    let mut copy_edit = first_edit.clone();
+    copy_edit["start"] = json!(0.1);
+    copy_edit["end"] = json!(2.2);
+    let copy_started = accepted(
+        api.post(&format!("/clips/{merged_clip_id}/editor"))
+            .json(&json!({ "mode": "new", "settings": copy_edit })),
+    )
+    .await;
+    let copy_done = poll_editor_render(
+        &api,
+        &merged_clip_id,
+        copy_started["renderId"].as_str().unwrap(),
+    )
+    .await;
+    assert_eq!(copy_done["status"], "done", "{copy_done}");
+    let sibling_id = copy_done["clipId"].as_str().unwrap().to_owned();
+    assert_ne!(sibling_id, merged_clip_id);
+
+    response(
+        api.delete(&format!("/clips/{merged_clip_id}")),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let sibling_view = ok(api.get(&format!("/clips/{sibling_id}/editor"))).await;
+    assert_eq!(
+        sibling_view["sourceUrl"],
+        format!("/api/clips/{sibling_id}/editor/source")
+    );
+    assert_eq!(sibling_view["settings"]["start"], 0.1);
+    assert_eq!(sibling_view["settings"]["end"], 2.2);
+    let sibling_range = response(
+        api.get(&format!("/clips/{sibling_id}/editor/source"))
+            .header("range", "bytes=0-15"),
+        StatusCode::PARTIAL_CONTENT,
+    )
+    .await;
+    assert_eq!(
+        sibling_range.bytes().await.unwrap().as_ref(),
+        &master_bytes[..16]
+    );
+
+    let mut ow2_edit = sibling_view["settings"].clone();
+    ow2_edit["start"] = json!(0.0);
+    ow2_edit["end"] = json!(1.8);
+    let ow2 = accepted(
+        api.post(&format!("/clips/{sibling_id}/editor"))
+            .json(&json!({ "mode": "overwrite", "settings": ow2_edit })),
+    )
+    .await;
+    let ow2_done = poll_editor_render(&api, &sibling_id, ow2["renderId"].as_str().unwrap()).await;
+    assert_eq!(ow2_done["status"], "done", "{ow2_done}");
+    assert_eq!(std::fs::read(&master_file).unwrap(), master_bytes);
+
+    // 2. Legacy `url = "Merged clips"` / `primary_source_json = NULL` lazy adoption under concurrent GETs.
+    let legacy_orig_file = clips_dir
+        .canonicalize()
+        .unwrap()
+        .join("legacy-merge-job/legacy-01.mp4");
+    let legacy_orig_bytes = std::fs::read(&legacy_orig_file).unwrap();
+    let (leg_a, leg_b) = tokio::join!(
+        ok(api.get("/clips/legacy-merged-clip/editor")),
+        ok(api.get("/clips/legacy-merged-clip/editor")),
+    );
+    assert_eq!(
+        leg_a["sourceUrl"],
+        "/api/clips/legacy-merged-clip/editor/source"
+    );
+    assert_eq!(leg_b["sourceTimelineOffset"], 0);
+    assert_eq!(leg_a["settings"]["start"], 0.0);
+    assert_eq!(leg_a["settings"]["end"], 1.7);
+    assert_eq!(leg_a["settings"]["reframe"], "black_bars");
+    assert_eq!(leg_a["settings"]["captions"], false);
+    assert_eq!(leg_a["settings"]["normalizeAudio"], false);
+    assert_eq!(leg_a["settings"]["hookBanner"], false);
+    let legacy_master = clips_dir
+        .canonicalize()
+        .unwrap()
+        .join(".merged-masters/legacy-merge-job.mp4");
+    assert_eq!(std::fs::read(&legacy_master).unwrap(), legacy_orig_bytes);
+
+    // Cancel an in-flight render on legacy merged clip and verify master stays intact.
+    let real_ffmpeg = bin_dir.join("ffmpeg");
+    std::fs::remove_file(&real_ffmpeg).unwrap();
+    std::fs::write(&real_ffmpeg, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    std::fs::set_permissions(&real_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let slow_render = accepted(api.post("/clips/legacy-merged-clip/editor").json(&json!({
+        "mode": "overwrite",
+        "settings": { "start": 0.0, "end": 1.2 }
+    })))
+    .await;
+    let slow_id = slow_render["renderId"].as_str().unwrap();
+    let cancelled = ok(api.post(&format!(
+        "/clips/legacy-merged-clip/editor/renders/{slow_id}/cancel"
+    )))
+    .await;
+    assert_eq!(cancelled["status"], "failed");
+    assert_eq!(std::fs::read(&legacy_master).unwrap(), legacy_orig_bytes);
+
+    std::fs::remove_file(&real_ffmpeg).unwrap();
+    std::os::unix::fs::symlink(&ffmpeg_bin, &real_ffmpeg).unwrap();
+
+    // Missing registered master returns local unavailable on GET & 404 on stream/save, never touching yt-dlp.
+    std::fs::remove_file(&legacy_master).unwrap();
+    let missing_view = ok(api.get("/clips/legacy-merged-clip/editor")).await;
+    assert!(missing_view["sourceUrl"].is_null());
+    assert_eq!(missing_view["sourcePrep"]["status"], "unavailable");
+    response(
+        api.get("/clips/legacy-merged-clip/editor/source"),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let missing_save = data(
+        api.post("/clips/legacy-merged-clip/editor").json(&json!({
+            "mode": "overwrite",
+            "settings": { "start": 0.0, "end": 1.2 }
+        })),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert!(
+        !missing_save["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("relative URL"),
+        "{missing_save}"
+    );
+
+    // Job deletion cleans up the merged master file.
+    response(
+        api.delete(&format!("/jobs/{merged_job_id}")),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    assert!(!master_file.exists());
+    assert_eq!(std::fs::read_to_string(&ytdlp_log).unwrap(), "");
+
+    api.stop();
+}

@@ -174,6 +174,16 @@ export class ClipsController {
     return this.editor.get(id, user.id, range, { clipId: secondaryClipId, ...parseSourceRangePair(secondaryStart, secondaryEnd) });
   }
 
+  @Get(':id/editor/source')
+  streamEditorDirectSource(
+    @Param('id') id: string,
+    @Headers('range') range: string | undefined,
+    @Res() res: Response,
+    @CurrentUser() user: { id: string },
+  ) {
+    return this.editor.streamSource(id, user.id, range, res);
+  }
+
   @Get(':id/editor/source/:fingerprint')
   streamEditorSource(
     @Param('id') id: string,

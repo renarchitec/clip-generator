@@ -2,6 +2,7 @@ import {
   BadRequestException, ForbiddenException, Inject, Injectable, Logger, NotFoundException, ServiceUnavailableException,
 } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
+import type { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { realpath, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
@@ -18,7 +19,14 @@ import { AppConfig } from '../config/app-config.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { CLIP_MERGE_JOB_PREFIX, QUEUE_EVENTS, QUEUE_NAME, setCancelFlag } from '../queue/queue.constants';
 import { readClipHookSettings } from './clip-hook-settings';
-import { hookThumbnailFilePath, resolveClipPath } from './clip-path';
+import {
+  MERGED_CLIPS_URL,
+  buildMergedMasterSource,
+  hookThumbnailFilePath,
+  publishMergedMasterFile,
+  removeMergedMasterFile,
+  resolveClipPath,
+} from './clip-path';
 import { CLIP_LIST_SELECT, serializeClipListItem } from './clips.service';
 
 const MERGE_TTL_MS = 30 * 60 * 1000;
@@ -78,7 +86,7 @@ export class ClipMergeService {
       select: {
         id: true, workspaceId: true, filePath: true, hookText: true, editorSettings: true,
         job: { select: {
-          hookBanner: true, hookDisplayMode: true, hookTemplate: true, hookMotionEntrance: true,
+          url: true, hookBanner: true, hookDisplayMode: true, hookTemplate: true, hookMotionEntrance: true,
           hookMotionExit: true, hookOverlayDuration: true,
         } },
       },
@@ -101,11 +109,23 @@ export class ClipMergeService {
       if (!source) throw new NotFoundException('Klip tidak ditemukan.');
       const absolute = await this.clipFile(source.filePath);
       if (!absolute) throw new NotFoundException('File klip tidak ditemukan.');
-      const settings = readClipHookSettings(source.editorSettings, source.job);
+      const rawEditor = source.editorSettings as {
+        settings?: { hookTemplate?: unknown; start?: number; primarySegments?: Array<{ startSec?: number }> | null };
+      } | null;
+      const firstCutStart = rawEditor?.settings?.primarySegments?.[0]?.startSec ?? rawEditor?.settings?.start ?? 0;
+      let settings = readClipHookSettings(source.editorSettings, source.job);
+      const retainsBakedMergeHook =
+        !settings.hookBanner &&
+        source.job.url === MERGED_CLIPS_URL &&
+        source.job.hookBanner &&
+        firstCutStart < 0.05;
+      if (retainsBakedMergeHook) {
+        settings = readClipHookSettings(null, source.job);
+      }
       const text = source.hookText?.trim();
-      const editor = source.editorSettings as { settings?: { hookTemplate?: unknown } } | null;
+      const templateSource = retainsBakedMergeHook ? source.job.hookTemplate : (rawEditor?.settings?.hookTemplate ?? source.job.hookTemplate);
       const hook: OutputHook | undefined = settings.hookBanner && text ? {
-        text, template: normalizeHookTemplate(editor?.settings?.hookTemplate ?? source.job.hookTemplate),
+        text, template: normalizeHookTemplate(templateSource),
         motion: settings.hookMotion, mode: settings.hookDisplayMode, overlayDuration: settings.hookOverlayDuration,
       } : undefined;
       const trimIntro = hook?.mode === 'intro_card' && (stripAll || index > 0);
@@ -181,10 +201,14 @@ export class ClipMergeService {
       if (result.filePath !== filePath || !await this.clipFile(filePath)) throw new Error('Invalid merge output');
       const { aspectRatio, durationSec } = result;
       const hook = result.firstTrimmed && !job.data.newHook ? undefined : plannedHook;
+      await publishMergedMasterFile(this.config.clipsDir, jobId, filePath);
       const clip = await this.prisma.$transaction(async (tx) => {
         await tx.job.create({ data: {
-          id: jobId, userId, workspaceId, url: 'Merged clips', mode: 'manual', status: 'done', stage: 'save',
-          progress: 100, clipCount: 1, targetDurationSec: Math.max(1, Math.round(durationSec)), aspectRatio, finishedAt: new Date(),
+          id: jobId, userId, workspaceId, url: MERGED_CLIPS_URL, mode: 'manual', status: 'done', stage: 'save',
+          progress: 100, clipCount: 1, targetDurationSec: Math.max(1, Math.round(durationSec)), aspectRatio,
+          reframe: 'black_bars', captions: false, normalizeAudio: false,
+          primarySource: buildMergedMasterSource(durationSec) as unknown as Prisma.InputJsonValue,
+          finishedAt: new Date(),
           hookBanner: !!hook, hookDisplayMode: hook?.mode, hookTemplate: hook?.template,
           hookMotionEntrance: hook?.motion.entrance, hookMotionExit: hook?.motion.exit, hookOverlayDuration: hook?.overlayDuration,
         } });
@@ -213,6 +237,7 @@ export class ClipMergeService {
       }
       const jobState = completed ? 'completed' : await job.getState().catch(() => 'unknown');
       if (jobState === 'completed' || jobState === 'failed') {
+        await removeMergedMasterFile(this.config.clipsDir, jobId);
         await Promise.all([filePath, hookThumbnailFilePath(filePath)].map(async (file) => {
           const output = await this.clipFile(file);
           if (output) await unlink(output).catch(() => undefined);
