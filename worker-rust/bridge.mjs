@@ -108,6 +108,14 @@ function decryptCookies(encoded) {
   return Buffer.concat([decipher.update(Buffer.from(data, 'base64url')), decipher.final()]);
 }
 
+function editorSourceWatchdogMs(startSec, endSec) {
+  const span = Number.isFinite(startSec) && Number.isFinite(endSec) && endSec > startSec
+    ? Math.min(1800, endSec - startSec)
+    : 0;
+  const attemptSec = Math.min(1320, Math.max(180, Math.ceil(60 + span * 0.7)));
+  return (attemptSec * 2 + 180) * 1000;
+}
+
 async function runTask(task, job, cancelKey) {
   if (shutdown.signal.aborted) throw new Error('worker_shutdown');
   async function isCancelled() {
@@ -199,7 +207,7 @@ async function runTask(task, job, cancelKey) {
     : task === 'source-info'
       ? setTimeout(() => stop('source_info_timeout'), 70_000)
     : task === 'editor-source'
-      ? setTimeout(() => stop('editor_source_timeout'), 9 * 60 * 1000)
+      ? setTimeout(() => stop('editor_source_timeout'), editorSourceWatchdogMs(jobData.startSec, jobData.endSec))
       : undefined;
   try {
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });

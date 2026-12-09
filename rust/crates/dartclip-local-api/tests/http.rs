@@ -613,13 +613,18 @@ fn fake_editor_source_tools(dir: &Path) {
     std::fs::write(
         bin.join("yt-dlp"),
         r#"#!/bin/sh
+print_dur=""
 while [ "$#" -gt 0 ]; do
-  if [ "$1" = '-o' ]; then
-    output="$2"
-    break
-  fi
-  shift
+  case "$1" in
+    --print) print_dur=1; shift 2;;
+    -o) output="$2"; break;;
+    *) shift;;
+  esac
 done
+if [ -n "$print_dur" ]; then
+  printf '4\n'
+  exit 0
+fi
 [ -n "$output" ] || exit 0
 prefix=${output%.*}
 printf 'test-video' > "$prefix.mp4"

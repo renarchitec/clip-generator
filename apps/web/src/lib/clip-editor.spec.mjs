@@ -30,6 +30,7 @@ import {
   sourcePreviewBlocked,
   sourcePrepMatchesTrim,
   isRangeCoveredBySource,
+  resolveEditorSourcePrepError,
   retainEditorSourcePreviews,
   uncoveredSecondarySourceRanges,
   computeSecondaryPreviewTime,
@@ -845,4 +846,65 @@ test('timeline zoom/scroll anchor, ruler ticks, filmstrip sampling, and save ser
   assert.deepEqual(clampedPayload.motionSegments, [
     { id: 'm_clamp', startSec: 1, endSec: 3, preset: 'zoom_in', intensity: 0.2, easing: 'ease_in_out' },
   ])
+})
+
+test('resolveEditorSourcePrepError maps safe errorCode to active locale and coverage helpers reject false EOF against known source duration', () => {
+  const enMessages = {
+    timeout: 'Source preview timed out for this range. Try a shorter range or retry.',
+    truncated: 'Downloaded preview stopped before covering this range. Retry to download again.',
+    live_unsupported: 'Live or unfinished streams cannot be previewed here yet.',
+    invalid_range: 'Selected range is outside the available source duration.',
+    download_failed: 'Could not prepare the original source video. Retry or adjust the range.',
+  }
+  assert.equal(
+    resolveEditorSourcePrepError({ errorCode: 'timeout', error: 'Waktu habis' }, enMessages, 'fallback'),
+    enMessages.timeout,
+  )
+  assert.equal(
+    resolveEditorSourcePrepError({ errorCode: 'truncated', error: 'Terpotong' }, enMessages, 'fallback'),
+    enMessages.truncated,
+  )
+  assert.equal(
+    resolveEditorSourcePrepError(
+      { error: 'Video sumber asli tidak dapat disiapkan. Coba lagi.' },
+      enMessages,
+      'fallback',
+    ),
+    enMessages.download_failed,
+  )
+  assert.equal(resolveEditorSourcePrepError(null, enMessages, 'fallback'), 'fallback')
+
+  const legacyPartialPrep = {
+    status: 'ready',
+    rangeKey: '65.15:965.15',
+    coveredStartSec: 65.15,
+    coveredEndSec: 317.017,
+    reachedEof: true,
+  }
+  assert.equal(sourcePrepMatchesTrim(legacyPartialPrep, 65.15, 965.15, 8818.233), false)
+  assert.equal(
+    isRangeCoveredBySource({
+      sourceUrl: '/api/editor/preview-source/fp',
+      sourcePrep: legacyPartialPrep,
+      offset: 65.15,
+      duration: 251.867,
+      trimStart: 65.15,
+      trimEnd: 500,
+      sourceDurationSec: 8818.233,
+    }),
+    false,
+  )
+  assert.equal(
+    originalPreviewReady({
+      sourceUrl: '/api/editor/preview-source/fp',
+      sourcePrep: legacyPartialPrep,
+      trimStart: 65.15,
+      trimEnd: 965.15,
+      offset: 65.15,
+      duration: 251.867,
+      sourceDurationSec: 8818.233,
+    }),
+    false,
+  )
+  assert.equal(sourcePrepMatchesTrim(legacyPartialPrep, 65.15, 400, 317.5), true)
 })

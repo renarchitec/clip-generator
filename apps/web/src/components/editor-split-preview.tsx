@@ -1,14 +1,17 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react"
-import { CircleAlert, LoaderCircle } from "lucide-react"
+import { CircleAlert, LoaderCircle, RotateCcw } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useSplitText } from "@/components/media-source-picker"
 import {
   computeSecondaryPreviewTime,
+  resolveEditorSourcePrepError,
+  type EditorSourceErrorMessages,
   type EditorSourcePrep,
   type SecondarySourcePreview,
 } from "@/lib/clip-editor"
 import { apiUrl } from "@/lib/desktop"
-import { useLanguage } from "@/lib/i18n"
+import { useLanguage, useT } from "@/lib/i18n"
 import {
   computeSecondaryTrackPreviewTime,
   primaryOutputDuration,
@@ -186,11 +189,13 @@ export function EditorSplitPreview({
   primaryBlocked = false,
   primaryPrep,
   primaryRetryPending = false,
+  primaryRetryError,
   onRetryPrimary,
   secondarySource,
   secondarySources,
   secondarySegmentStartSec,
   secondaryRetryPending = false,
+  secondaryRetryError,
   onRetrySecondary,
   trimStartSec,
   trimEndSec,
@@ -215,11 +220,13 @@ export function EditorSplitPreview({
   primaryBlocked?: boolean
   primaryPrep?: EditorSourcePrep | null
   primaryRetryPending?: boolean
+  primaryRetryError?: string | null
   onRetryPrimary?: () => void
   secondarySource?: SecondarySourcePreview | null
   secondarySources?: Record<string, SecondarySourcePreview>
   secondarySegmentStartSec: number
   secondaryRetryPending?: boolean
+  secondaryRetryError?: string | null
   onRetrySecondary?: (clipId?: string) => void
   trimStartSec: number
   trimEndSec: number
@@ -234,7 +241,24 @@ export function EditorSplitPreview({
   className?: string
 }) {
   const st = useSplitText()
+  const t = useT()
   const { language } = useLanguage()
+  const sourceErrorMessages = useMemo<EditorSourceErrorMessages>(
+    () => ({
+      timeout: t.editorSourceErrorTimeout,
+      truncated: t.editorSourceErrorTruncated,
+      live_unsupported: t.editorSourceErrorLiveUnsupported,
+      invalid_range: t.editorSourceErrorInvalidRange,
+      download_failed: t.editorSourceErrorDownloadFailed,
+    }),
+    [
+      t.editorSourceErrorDownloadFailed,
+      t.editorSourceErrorInvalidRange,
+      t.editorSourceErrorLiveUnsupported,
+      t.editorSourceErrorTimeout,
+      t.editorSourceErrorTruncated,
+    ],
+  )
   const { topPct, bottomPct } = resolveTwoPanelPcts(splitScreen)
   const syncOffsetSec = resolveSplitSyncOffset(splitScreen)
 
@@ -552,19 +576,30 @@ export function EditorSplitPreview({
           <>
             <CircleAlert aria-hidden="true" className="size-7 text-amber-300" />
             <p className="max-w-[220px] leading-relaxed">
-              {primaryPrep?.error ?? st.syncPrimaryUnavailable}
+              {primaryRetryError ||
+                resolveEditorSourcePrepError(
+                  primaryPrep,
+                  sourceErrorMessages,
+                  st.syncPrimaryUnavailable,
+                )}
             </p>
             {onRetryPrimary && primaryPrep?.status === "failed" && (
-              <Button
-                type="button"
-                size="sm"
-                variant="secondary"
-                disabled={primaryRetryPending}
-                onClick={onRetryPrimary}
-                className="min-h-11 sm:min-h-8"
-              >
-                {st.retry}
-              </Button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    size="icon-xs"
+                    variant="secondary"
+                    aria-label={st.retry}
+                    disabled={primaryRetryPending}
+                    onClick={onRetryPrimary}
+                    className="size-11 sm:size-8"
+                  >
+                    <RotateCcw aria-hidden="true" className="size-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">{st.retry}</TooltipContent>
+              </Tooltip>
             )}
           </>
         )}
@@ -688,21 +723,32 @@ export function EditorSplitPreview({
           <div className="flex size-full flex-col items-center justify-center gap-2 px-4 text-center text-[11px] text-white/85">
             <CircleAlert aria-hidden="true" className="size-5 text-amber-300" />
             <p className="max-w-[200px] leading-snug">
-              {secondaryPrep?.error ?? st.syncPreviewUnavailable}
+              {secondaryRetryError ||
+                resolveEditorSourcePrepError(
+                  secondaryPrep,
+                  sourceErrorMessages,
+                  st.syncPreviewUnavailable,
+                )}
             </p>
             {onRetrySecondary &&
               activeClip.kind === "url" &&
               secondaryPrep?.status !== "unavailable" && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="secondary"
-                  disabled={secondaryRetryPending}
-                  onClick={() => onRetrySecondary(activeClip.id)}
-                  className="min-h-11 sm:min-h-7 sm:text-[11px]"
-                >
-                  {st.retry}
-                </Button>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      type="button"
+                      size="icon-xs"
+                      variant="secondary"
+                      aria-label={st.retry}
+                      disabled={secondaryRetryPending}
+                      onClick={() => onRetrySecondary(activeClip.id)}
+                      className="size-11 sm:size-7"
+                    >
+                      <RotateCcw aria-hidden="true" className="size-3.5" />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">{st.retry}</TooltipContent>
+                </Tooltip>
               )}
           </div>
         )}

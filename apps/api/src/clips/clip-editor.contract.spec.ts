@@ -301,9 +301,9 @@ test('editor returns owned video sources and retries the chosen secondary URL', 
   const split = f.original.job.splitScreen;
   delete split.clips[2].endSec;
   const bounded = await controller.getEditor('source-clip', undefined, undefined, owner, 'url-card', '15', '3000');
-  assert.equal(bounded.secondarySources?.['url-card'].prep?.rangeKey, '15:615');
+  assert.equal(bounded.secondarySources?.['url-card'].prep?.rangeKey, '15:915');
   await controller.retryEditorSource('source-clip', { secondaryClipId: 'url-card', start: 15, end: 3000 }, owner);
-  assert.deepEqual(retried.at(-1), ['source-clip', 'owner', url, 15, 615, 'url-card']);
+  assert.deepEqual(retried.at(-1), ['source-clip', 'owner', url, 15, 915, 'url-card']);
   const timeline = [{ atStart: 0, atEnd: 10, clipId: 'url-card', sourceStartSec: 4 }];
   f.original.job.ranges = [{ start: 10, end: 20, splitTimeline: timeline }];
   await writeFile(join(f.clipsDir, 'resolved/source.mkv'), 'unsupported');

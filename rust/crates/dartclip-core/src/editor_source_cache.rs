@@ -9,6 +9,7 @@ use std::{
 pub const CACHE_DIRECTORY: &str = ".editor-source/cache";
 pub const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 pub const CACHE_CAP: usize = 64;
+pub const EOF_TOLERANCE_SEC: f64 = 1.5;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +21,8 @@ pub(crate) struct CacheMeta<'a> {
     pub(crate) key_end_sec: f64,
     pub(crate) duration_sec: f64,
     pub(crate) reached_eof: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) eof_verified: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) secondary_clip_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -37,8 +40,73 @@ struct StoredCacheMeta {
     duration_sec: f64,
     #[serde(default)]
     reached_eof: bool,
+    #[serde(default)]
+    eof_verified: bool,
     secondary_clip_id: Option<String>,
     workspace_scope: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn effective_cached_bounds(
+    dir_fingerprint: &str,
+    url: &str,
+    start_sec: f64,
+    end_sec: f64,
+    key_start_sec: Option<f64>,
+    key_end_sec: Option<f64>,
+    duration_sec: f64,
+    reached_eof: bool,
+    eof_verified: bool,
+    secondary_clip_id: Option<&str>,
+    workspace_scope: Option<&str>,
+) -> Option<(f64, bool)> {
+    if !start_sec.is_finite()
+        || start_sec < 0.
+        || !end_sec.is_finite()
+        || end_sec <= start_sec
+        || !duration_sec.is_finite()
+        || duration_sec <= 0.
+        || key_start_sec.is_some() != key_end_sec.is_some()
+    {
+        return None;
+    }
+    let key_start = key_start_sec.unwrap_or(start_sec);
+    let key_end = key_end_sec.unwrap_or(end_sec);
+    if !key_start.is_finite()
+        || !key_end.is_finite()
+        || key_start < 0.
+        || key_end <= key_start
+        || round_sec(start_sec) != round_sec(key_start)
+        || end_sec > round_sec(key_end) + 0.002
+    {
+        return None;
+    }
+    let expected = fingerprint(
+        url,
+        key_start,
+        key_end,
+        secondary_clip_id.filter(|s| !s.is_empty()),
+        workspace_scope,
+    );
+    let fp_matches = expected.eq_ignore_ascii_case(dir_fingerprint);
+    if !fp_matches
+        && (workspace_scope.is_some()
+            || key_start_sec.is_some()
+            || key_end_sec.is_some()
+            || !reached_eof)
+    {
+        return None;
+    }
+    let short_unverified = !eof_verified
+        && (!fp_matches
+            || duration_sec + EOF_TOLERANCE_SEC < key_end - key_start
+            || duration_sec + EOF_TOLERANCE_SEC < end_sec - start_sec);
+    let effective_end = round_sec(end_sec.min(start_sec + duration_sec));
+    if effective_end <= start_sec {
+        return None;
+    }
+    let effective_eof = if short_unverified { false } else { reached_eof };
+    Some((effective_end, effective_eof))
 }
 
 #[derive(Debug, Clone)]
@@ -110,44 +178,35 @@ pub fn find_verified_entries(
         let Ok(meta) = serde_json::from_slice::<StoredCacheMeta>(&bytes) else {
             continue;
         };
-        if !meta.start_sec.is_finite()
-            || meta.start_sec < 0.
-            || !meta.end_sec.is_finite()
-            || meta.end_sec <= meta.start_sec
-            || !meta.duration_sec.is_finite()
-            || meta.duration_sec <= 0.
-            || meta.url != url
+        if meta.url != url
             || meta.secondary_clip_id.as_deref().filter(|s| !s.is_empty())
                 != secondary_clip_id.filter(|s| !s.is_empty())
             || meta.workspace_scope.as_deref() != workspace_scope
         {
             continue;
         }
-        if workspace_scope.is_some()
-            || meta.key_start_sec.is_some()
-            || meta.key_end_sec.is_some()
-            || !meta.reached_eof
-        {
-            let key_start = meta.key_start_sec.unwrap_or(meta.start_sec);
-            let key_end = meta.key_end_sec.unwrap_or(meta.end_sec);
-            let expected = fingerprint(
-                &meta.url,
-                key_start,
-                key_end,
-                secondary_clip_id.filter(|s| !s.is_empty()),
-                workspace_scope,
-            );
-            if !expected.eq_ignore_ascii_case(&name) {
-                continue;
-            }
-        }
+        let Some((effective_end, effective_eof)) = effective_cached_bounds(
+            &name,
+            &meta.url,
+            meta.start_sec,
+            meta.end_sec,
+            meta.key_start_sec,
+            meta.key_end_sec,
+            meta.duration_sec,
+            meta.reached_eof,
+            meta.eof_verified,
+            secondary_clip_id,
+            workspace_scope,
+        ) else {
+            continue;
+        };
         out.push(VerifiedCacheEntry {
             fingerprint: name.to_ascii_lowercase(),
             path: source_path,
             start_sec: meta.start_sec,
-            end_sec: meta.start_sec + meta.duration_sec.min(meta.end_sec - meta.start_sec + 0.5),
+            end_sec: meta.start_sec + meta.duration_sec.min(effective_end - meta.start_sec + 0.5),
             duration_sec: meta.duration_sec,
-            reached_eof: meta.reached_eof,
+            reached_eof: effective_eof,
         });
     }
     out.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
