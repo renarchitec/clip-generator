@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { NotFoundException } from '@nestjs/common';
-import type { JobData, ManualRange, SplitScreenConfig } from '@clipper/shared';
+import { HOOK_TEMPLATES, type JobData, type ManualRange, type SplitScreenConfig } from '@clipper/shared';
 import { loadSource } from '../testing/load-source.ts';
 
 const resolve = createRequire(import.meta.url).resolve;
@@ -469,6 +469,13 @@ test('validates absolute trim, normalized crops, mode and asset reference shape'
     ...request(),
     settings: { ...request().settings, hookMotion: { entrance: 'fade', exit: 'slide' } },
   }).settings.hookMotion, { entrance: 'fade', exit: 'slide' });
+  assert.equal(HOOK_TEMPLATES.length, 29);
+  for (const hookTemplate of HOOK_TEMPLATES) {
+    assert.equal(parseClipEditorRequest({
+      ...request(),
+      settings: { ...request().settings, hookTemplate },
+    }).settings.hookTemplate, hookTemplate);
+  }
   for (const body of [
     { ...request(), mode: 'replace' },
     { ...request(), settings: { start: 22, end: 12 } },
@@ -479,6 +486,7 @@ test('validates absolute trim, normalized crops, mode and asset reference shape'
     { ...request(), settings: { ...request().settings, watermark: { watermarkId: 'wm', x: 0.5, y: 0.5, scale: 0.2, opacity: 1, filePath: 'fake' } } },
     { ...request(), settings: { ...request().settings, splitScreen: { enabled: true, ratio: '50:50', swap: false, primaryFit: 'cover', secondaryFit: 'cover', secondaryVolume: 0, matchMode: 'sequential', clips: [{ kind: 'upload', mediaId: 'm', filePath: 'fake' }] } } },
     { ...request(), settings: { ...request().settings, hookMotion: { entrance: 'spin', exit: 'fade' } } },
+    { ...request(), settings: { ...request().settings, hookTemplate: 'unknown_hook_template' } },
   ]) assert.throws(() => parseClipEditorRequest(body), httpStatus(400));
 });
 

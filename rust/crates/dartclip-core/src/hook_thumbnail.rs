@@ -810,11 +810,56 @@ fn paint_card(
     }
 }
 
+fn is_tactile_template(template: HookTemplate) -> bool {
+    matches!(
+        template,
+        HookTemplate::MarkerSwipe
+            | HookTemplate::NoteCard
+            | HookTemplate::StaggerBlock
+            | HookTemplate::PosterStamp
+            | HookTemplate::StickyPad
+            | HookTemplate::ReplyBubble
+            | HookTemplate::RetroPopup
+            | HookTemplate::ReceiptTicket
+            | HookTemplate::HazardTag
+            | HookTemplate::HeadlinePress
+            | HookTemplate::PriceTag
+            | HookTemplate::SocialPost
+            | HookTemplate::TicketStub
+            | HookTemplate::DossierTab
+            | HookTemplate::SearchBar
+            | HookTemplate::DmStack
+            | HookTemplate::ParcelLabel
+            | HookTemplate::RedactedDoc
+            | HookTemplate::CassetteLabel
+            | HookTemplate::DropSticker
+    )
+}
+
 fn template_font_spec(template: HookTemplate) -> (&'static str, &'static [u8]) {
     match template {
-        HookTemplate::Editorial | HookTemplate::GoldLuxe => {
-            ("Montserrat-Bold.ttf", FONT_MONTSERRAT)
-        }
+        HookTemplate::Editorial
+        | HookTemplate::GoldLuxe
+        | HookTemplate::MarkerSwipe
+        | HookTemplate::NoteCard
+        | HookTemplate::StaggerBlock
+        | HookTemplate::PosterStamp
+        | HookTemplate::StickyPad
+        | HookTemplate::ReplyBubble
+        | HookTemplate::RetroPopup
+        | HookTemplate::ReceiptTicket
+        | HookTemplate::HazardTag
+        | HookTemplate::HeadlinePress
+        | HookTemplate::PriceTag
+        | HookTemplate::SocialPost
+        | HookTemplate::TicketStub
+        | HookTemplate::DossierTab
+        | HookTemplate::SearchBar
+        | HookTemplate::DmStack
+        | HookTemplate::ParcelLabel
+        | HookTemplate::RedactedDoc
+        | HookTemplate::CassetteLabel
+        | HookTemplate::DropSticker => ("Montserrat-Bold.ttf", FONT_MONTSERRAT),
         HookTemplate::BoldBox | HookTemplate::TapeSlam => ("Anton-Regular.ttf", FONT_ANTON),
         HookTemplate::PaperCut => ("PlusJakartaSans-Bold.ttf", FONT_JAKARTA),
         HookTemplate::NeonPulse | HookTemplate::SignalGlitch => {
@@ -832,13 +877,15 @@ fn template_background(
     template: HookTemplate,
 ) -> RgbImage {
     let mut img = background(frame, w, h, focus);
-    if matches!(
-        template,
-        HookTemplate::Editorial
-            | HookTemplate::GoldLuxe
-            | HookTemplate::TapeSlam
-            | HookTemplate::SignalGlitch
-    ) {
+    if is_tactile_template(template)
+        || matches!(
+            template,
+            HookTemplate::Editorial
+                | HookTemplate::GoldLuxe
+                | HookTemplate::TapeSlam
+                | HookTemplate::SignalGlitch
+        )
+    {
         return img;
     }
     let wf = w.saturating_sub(1).max(1) as f64;
@@ -850,10 +897,6 @@ fn template_background(
         let ny = 2. * v - 1.;
         let rad = nx.hypot(ny);
         let (tint, alpha) = match template {
-            HookTemplate::Editorial
-            | HookTemplate::GoldLuxe
-            | HookTemplate::TapeSlam
-            | HookTemplate::SignalGlitch => unreachable!(),
             HookTemplate::BoldBox => {
                 let a = 0.20 + 0.24 * smoothstep((rad - 0.35) / 1.05);
                 ([14., 11., 18.], a)
@@ -891,6 +934,7 @@ fn template_background(
                     0.28 + 0.20 * (1. - spot),
                 )
             }
+            _ => unreachable!(),
         };
         let a = alpha.clamp(0., 0.85);
         for k in 0..3 {
@@ -1111,6 +1155,18 @@ fn paint_hook_text(
                 FontRef::try_from_slice(bundled_font)
                     .map_err(|_| anyhow!("invalid bundled font {font_file}"))?,
             );
+        if is_tactile_template(template) {
+            let label_bytes = std::fs::read(font_dir.join("PlusJakartaSans-Bold.ttf")).ok();
+            let label_font = label_bytes
+                .as_deref()
+                .and_then(|b| FontRef::try_from_slice(b).ok())
+                .unwrap_or(
+                    FontRef::try_from_slice(FONT_JAKARTA)
+                        .map_err(|_| anyhow!("invalid bundled font PlusJakartaSans-Bold.ttf"))?,
+                );
+            paint_tactile_hook(img, template, &font, &label_font, &words);
+            return Ok(());
+        }
         let (w, h) = (width as f32, height as f32);
         let (base_max_w, base_start, ref_start, scale) = if height > width {
             (w * 0.74, w * 0.078, (1080_f32 * 0.078).round(), w / 1080.)
@@ -1134,6 +1190,7 @@ fn paint_hook_text(
                     (ref_start * style.font_size).round() * scale,
                 )
             }
+            _ => unreachable!(),
         };
         let min = if style.is_some() {
             (48. * scale).max(10.)
@@ -1155,6 +1212,7 @@ fn paint_hook_text(
             HookTemplate::ComicPop => 0.075,
             HookTemplate::NeonPulse | HookTemplate::Breaking => 0.04,
             HookTemplate::Editorial => 0.05,
+            _ => unreachable!(),
         };
         let fit_width = |font: &PxScaleFont<&FontRef<'_>>, line: &str, stroke, size: f32| {
             if let Some(style) = &style {
@@ -1547,6 +1605,7 @@ fn paint_hook_text(
                 composite(img, &yellow_mask, [253, 224, 71], 1.0, 0);
                 composite(img, &sky_mask, [56, 189, 248], 1.0, 0);
             }
+            _ => unreachable!(),
         }
     }
     Ok(())
@@ -1891,6 +1950,3027 @@ pub(crate) async fn intro(
     Ok(())
 }
 
+const fn rgb(hex: u32) -> [u8; 3] {
+    [(hex >> 16) as u8, (hex >> 8) as u8, hex as u8]
+}
+
+const INK_DARK: [u8; 3] = rgb(0x09090b);
+
+#[derive(Clone, Copy)]
+struct UiScale {
+    u: f32,
+    slot_w: i32,
+}
+
+impl UiScale {
+    fn new(width: u32, height: u32) -> Self {
+        let (w, h) = (width as f32, height as f32);
+        if height > width {
+            let u = w / 195.;
+            Self {
+                u,
+                slot_w: (168. * u).round() as i32,
+            }
+        } else if width == height {
+            let u = w / 225.;
+            Self {
+                u,
+                slot_w: (172. * u).round() as i32,
+            }
+        } else {
+            let u = h / 215.;
+            Self {
+                u,
+                slot_w: ((204. * u).round() as i32).min((w * 0.78) as i32),
+            }
+        }
+    }
+    fn px(self, v: f32) -> i32 {
+        (v * self.u).round() as i32
+    }
+    fn px1(self, v: f32) -> i32 {
+        (v * self.u).round().max(1.) as i32
+    }
+    fn f(self, v: f32) -> f32 {
+        v * self.u
+    }
+}
+
+// Premultiplied RGBA buffer so rotated sampling and text_layer recovery stay linear.
+struct Canvas {
+    w: i32,
+    h: i32,
+    px: Vec<[f32; 4]>,
+}
+
+fn sdf_rrect(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, radii: [f32; 4]) -> f32 {
+    let (hw, hh) = (w * 0.5, h * 0.5);
+    let (qx, qy) = (px - (x + hw), py - (y + hh));
+    let r = match (qx < 0., qy < 0.) {
+        (true, true) => radii[0],
+        (false, true) => radii[1],
+        (false, false) => radii[2],
+        (true, false) => radii[3],
+    }
+    .clamp(0., hw.min(hh).max(0.));
+    let (dx, dy) = (qx.abs() - (hw - r), qy.abs() - (hh - r));
+    dx.max(0.).hypot(dy.max(0.)) + dx.max(dy).min(0.) - r
+}
+
+fn edge_aa(sdf: f32) -> f32 {
+    (0.5 - sdf).clamp(0., 1.)
+}
+
+impl Canvas {
+    fn new(w: i32, h: i32) -> Self {
+        let (w, h) = (w.max(1), h.max(1));
+        Self {
+            w,
+            h,
+            px: vec![[0.; 4]; (w * h) as usize],
+        }
+    }
+
+    fn put_over(&mut self, x: i32, y: i32, color: [u8; 3], alpha: f32) {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h || alpha <= 0. {
+            return;
+        }
+        let a = alpha.clamp(0., 1.);
+        let inv = 1. - a;
+        let d = &mut self.px[(y * self.w + x) as usize];
+        d[0] = d[0] * inv + (color[0] as f32 / 255.) * a;
+        d[1] = d[1] * inv + (color[1] as f32 / 255.) * a;
+        d[2] = d[2] * inv + (color[2] as f32 / 255.) * a;
+        d[3] = (d[3] * inv + a).clamp(0., 1.);
+    }
+
+    fn put_premul(&mut self, x: i32, y: i32, src: [f32; 4]) {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h || src[3] <= 0. {
+            return;
+        }
+        let inv = 1. - src[3].clamp(0., 1.);
+        let d = &mut self.px[(y * self.w + x) as usize];
+        for (dst, s) in d.iter_mut().zip(src) {
+            *dst = (*dst * inv + s).clamp(0., 1.);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_rrect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radii: [f32; 4],
+        color: [u8; 3],
+        alpha: f32,
+    ) {
+        if w <= 0. || h <= 0. || alpha <= 0. {
+            return;
+        }
+        let x0 = (x.floor() as i32 - 1).max(0);
+        let x1 = ((x + w).ceil() as i32 + 1).min(self.w);
+        let y0 = (y.floor() as i32 - 1).max(0);
+        let y1 = ((y + h).ceil() as i32 + 1).min(self.h);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let cov = edge_aa(sdf_rrect(px as f32 + 0.5, py as f32 + 0.5, x, y, w, h, radii));
+                if cov > 0. {
+                    self.put_over(px, py, color, cov * alpha);
+                }
+            }
+        }
+    }
+
+    fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: [u8; 3], alpha: f32) {
+        self.fill_rrect(x as f32, y as f32, w as f32, h as f32, [0.; 4], color, alpha);
+    }
+
+    fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, color: [u8; 3], alpha: f32) {
+        self.fill_rrect(cx - r, cy - r, 2. * r, 2. * r, [r; 4], color, alpha);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn soft_shadow_rrect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radii: [f32; 4],
+        blur: f32,
+        alpha: f32,
+    ) {
+        let b = blur.max(1.);
+        let x0 = ((x - b).floor() as i32).max(0);
+        let x1 = ((x + w + b).ceil() as i32).min(self.w);
+        let y0 = ((y - b).floor() as i32).max(0);
+        let y1 = ((y + h + b).ceil() as i32).min(self.h);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let d = sdf_rrect(px as f32 + 0.5, py as f32 + 0.5, x, y, w, h, radii);
+                if d < b {
+                    let t = ((b - d) / (1.5 * b)).clamp(0., 1.);
+                    let cov = t * t * (3. - 2. * t);
+                    self.put_over(px, py, [0; 3], cov * alpha);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stroke_rrect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radii: [f32; 4],
+        bw: f32,
+        color: [u8; 3],
+        alpha: f32,
+    ) {
+        if w <= 0. || h <= 0. || bw <= 0. {
+            return;
+        }
+        let x0 = (x.floor() as i32 - 1).max(0);
+        let x1 = ((x + w).ceil() as i32 + 1).min(self.w);
+        let y0 = (y.floor() as i32 - 1).max(0);
+        let y1 = ((y + h).ceil() as i32 + 1).min(self.h);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let d = sdf_rrect(px as f32 + 0.5, py as f32 + 0.5, x, y, w, h, radii);
+                let cov = (edge_aa(d) - edge_aa(d + bw)).max(0.);
+                if cov > 0. {
+                    self.put_over(px, py, color, cov * alpha);
+                }
+            }
+        }
+    }
+
+    fn fill_clipped_rect(
+        &mut self,
+        clip: [f32; 4],
+        radii: [f32; 4],
+        sub: [f32; 4],
+        color: [u8; 3],
+        alpha: f32,
+    ) {
+        let [cx, cy, cw, ch] = clip;
+        let [sx, sy, sw, sh] = sub;
+        let x0 = (cx.max(sx).floor() as i32 - 1).max(0);
+        let x1 = ((cx + cw).min(sx + sw).ceil() as i32 + 1).min(self.w);
+        let y0 = (cy.max(sy).floor() as i32 - 1).max(0);
+        let y1 = ((cy + ch).min(sy + sh).ceil() as i32 + 1).min(self.h);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
+                let c1 = edge_aa(sdf_rrect(fx, fy, cx, cy, cw, ch, radii));
+                let c2 = edge_aa(sdf_rrect(fx, fy, sx, sy, sw, sh, [0.; 4]));
+                let cov = c1.min(c2);
+                if cov > 0. {
+                    self.put_over(px, py, color, cov * alpha);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_caution_stripes(
+        &mut self,
+        clip: [f32; 4],
+        radii: [f32; 4],
+        band_h: f32,
+        stripe_w: f32,
+        c1: [u8; 3],
+        c2: [u8; 3],
+    ) {
+        let [cx, cy, cw, ch] = clip;
+        let period = (2. * stripe_w).max(2.);
+        let x0 = (cx.floor() as i32 - 1).max(0);
+        let x1 = ((cx + cw).ceil() as i32 + 1).min(self.w);
+        let y0 = (cy.floor() as i32 - 1).max(0);
+        let y1 = ((cy + band_h.min(ch)).ceil() as i32 + 1).min(self.h);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
+                let cov = edge_aa(sdf_rrect(fx, fy, cx, cy, cw, ch, radii))
+                    .min(edge_aa(sdf_rrect(fx, fy, cx, cy, cw, band_h, [0.; 4])));
+                if cov <= 0. {
+                    continue;
+                }
+                let phase = ((fx + fy) * std::f32::consts::FRAC_1_SQRT_2).rem_euclid(period);
+                let t = (phase - stripe_w + 0.5).clamp(0., 1.)
+                    * (1. - (phase - period + 0.5).clamp(0., 1.));
+                let col = [
+                    byte(c1[0] as f64 * (1. - t as f64) + c2[0] as f64 * t as f64),
+                    byte(c1[1] as f64 * (1. - t as f64) + c2[1] as f64 * t as f64),
+                    byte(c1[2] as f64 * (1. - t as f64) + c2[2] as f64 * t as f64),
+                ];
+                self.put_over(px, py, col, cov);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hline_dashed(
+        &mut self,
+        x0: i32,
+        x1: i32,
+        y: i32,
+        h: i32,
+        dash: i32,
+        gap: i32,
+        color: [u8; 3],
+    ) {
+        let step = (dash + gap).max(2);
+        let mut x = x0;
+        while x < x1 {
+            self.fill_rect(x, y, dash.min(x1 - x), h.max(1), color, 1.);
+            x += step;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vline_dashed(
+        &mut self,
+        x: i32,
+        y0: i32,
+        y1: i32,
+        w: i32,
+        dash: i32,
+        gap: i32,
+        color: [u8; 3],
+    ) {
+        let step = (dash + gap).max(2);
+        let mut y = y0;
+        while y < y1 {
+            self.fill_rect(x, y, w.max(1), dash.min(y1 - y), color, 1.);
+            y += step;
+        }
+    }
+
+    fn dotted_edge(&mut self, x0: i32, x1: i32, cy: f32, r: f32, step: f32, color: [u8; 3]) {
+        let step = step.max(2. * r + 1.);
+        let mut x = x0 as f32 + r;
+        while x <= x1 as f32 - r + 0.5 {
+            self.fill_circle(x, cy, r, color, 1.);
+            x += step;
+        }
+    }
+
+    fn fill_triangle(
+        &mut self,
+        p0: (f32, f32),
+        p1: (f32, f32),
+        p2: (f32, f32),
+        color: [u8; 3],
+        alpha: f32,
+    ) {
+        let min_x = (p0.0.min(p1.0).min(p2.0).floor() as i32 - 1).max(0);
+        let max_x = (p0.0.max(p1.0).max(p2.0).ceil() as i32 + 1).min(self.w);
+        let min_y = (p0.1.min(p1.1).min(p2.1).floor() as i32 - 1).max(0);
+        let max_y = (p0.1.max(p1.1).max(p2.1).ceil() as i32 + 1).min(self.h);
+        let area = (p1.0 - p0.0) * (p2.1 - p0.1) - (p1.1 - p0.1) * (p2.0 - p0.0);
+        if area.abs() < 1e-4 {
+            return;
+        }
+        let sign = area.signum();
+        let edge = |a: (f32, f32), b: (f32, f32), px: f32, py: f32| {
+            let len = (b.0 - a.0).hypot(b.1 - a.1).max(1e-4);
+            sign * ((b.0 - a.0) * (py - a.1) - (b.1 - a.1) * (px - a.0)) / len
+        };
+        for py in min_y..max_y {
+            for px in min_x..max_x {
+                let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
+                let d = edge(p0, p1, fx, fy)
+                    .min(edge(p1, p2, fx, fy))
+                    .min(edge(p2, p0, fx, fy));
+                let cov = (0.5 + d).clamp(0., 1.);
+                if cov > 0. {
+                    self.put_over(px, py, color, cov * alpha);
+                }
+            }
+        }
+    }
+
+    fn draw_segment(&mut self, p0: (f32, f32), p1: (f32, f32), width: f32, color: [u8; 3]) {
+        let half = width * 0.5;
+        let x0 = (p0.0.min(p1.0) - half - 1.).floor() as i32;
+        let x1 = (p0.0.max(p1.0) + half + 1.).ceil() as i32;
+        let y0 = (p0.1.min(p1.1) - half - 1.).floor() as i32;
+        let y1 = (p0.1.max(p1.1) + half + 1.).ceil() as i32;
+        let (vx, vy) = (p1.0 - p0.0, p1.1 - p0.1);
+        let len2 = (vx * vx + vy * vy).max(1e-5);
+        for py in y0.max(0)..y1.min(self.h) {
+            for px in x0.max(0)..x1.min(self.w) {
+                let (wx, wy) = (px as f32 + 0.5 - p0.0, py as f32 + 0.5 - p0.1);
+                let t = ((wx * vx + wy * vy) / len2).clamp(0., 1.);
+                let dist = (wx - t * vx).hypot(wy - t * vy) - half;
+                let cov = edge_aa(dist);
+                if cov > 0. {
+                    self.put_over(px, py, color, cov);
+                }
+            }
+        }
+    }
+
+    fn draw_circle_ring(&mut self, cx: f32, cy: f32, r: f32, stroke_w: f32, color: [u8; 3]) {
+        let outer = r + stroke_w * 0.5;
+        self.stroke_rrect(
+            cx - outer,
+            cy - outer,
+            2. * outer,
+            2. * outer,
+            [outer; 4],
+            stroke_w,
+            color,
+            1.,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text(
+        &mut self,
+        font: &PxScaleFont<&FontRef<'_>>,
+        text: &str,
+        x: f32,
+        baseline: i32,
+        tracking: f32,
+        color: [u8; 3],
+        alpha: f32,
+    ) {
+        if text.is_empty() || alpha <= 0. {
+            return;
+        }
+        let glyphs = tracked_glyphs(font, text, tracking).0;
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (self.w, self.h, 0, 0);
+        let mut outlined = Vec::with_capacity(glyphs.len());
+        for mut g in glyphs {
+            g.position.x += x;
+            g.position.y += baseline as f32;
+            if let Some(o) = font.outline_glyph(g) {
+                let b = o.px_bounds();
+                min_x = min_x.min((b.min.x.floor() as i32).max(0));
+                min_y = min_y.min((b.min.y.floor() as i32).max(0));
+                max_x = max_x.max((b.max.x.ceil() as i32 + 1).min(self.w));
+                max_y = max_y.max((b.max.y.ceil() as i32 + 1).min(self.h));
+                outlined.push(o);
+            }
+        }
+        if max_x <= min_x || max_y <= min_y {
+            return;
+        }
+        let (mw, mh) = (max_x - min_x, max_y - min_y);
+        let mut mask = vec![0u8; (mw * mh) as usize];
+        for o in outlined {
+            let b = o.px_bounds();
+            o.draw(|gx, gy, c| {
+                let px = gx as i32 + b.min.x as i32;
+                let py = gy as i32 + b.min.y as i32;
+                if px >= min_x && px < max_x && py >= min_y && py < max_y {
+                    let idx = ((py - min_y) * mw + (px - min_x)) as usize;
+                    mask[idx] = mask[idx].max(byte(c as f64 * 255.));
+                }
+            });
+        }
+        for py in 0..mh {
+            for px in 0..mw {
+                let m = mask[(py * mw + px) as usize];
+                if m > 0 {
+                    self.put_over(min_x + px, min_y + py, color, (m as f32 / 255.) * alpha);
+                }
+            }
+        }
+    }
+
+    fn sample_bilinear(&self, x: f32, y: f32) -> [f32; 4] {
+        if x <= -1. || y <= -1. || x >= self.w as f32 || y >= self.h as f32 {
+            return [0.; 4];
+        }
+        let (x0, y0) = (x.floor() as i32, y.floor() as i32);
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        let at = |ix: i32, iy: i32| -> [f32; 4] {
+            if ix < 0 || iy < 0 || ix >= self.w || iy >= self.h {
+                [0.; 4]
+            } else {
+                self.px[(iy * self.w + ix) as usize]
+            }
+        };
+        let (p00, p10, p01, p11) = (at(x0, y0), at(x0 + 1, y0), at(x0, y0 + 1), at(x0 + 1, y0 + 1));
+        let mut out = [0.; 4];
+        for k in 0..4 {
+            let top = p00[k] * (1. - fx) + p10[k] * fx;
+            let bot = p01[k] * (1. - fx) + p11[k] * fx;
+            out[k] = top * (1. - fy) + bot * fy;
+        }
+        out
+    }
+
+    fn overlay_transformed(
+        &mut self,
+        src: &Canvas,
+        dst_cx: f32,
+        dst_cy: f32,
+        angle_deg: f32,
+        skew_x_deg: f32,
+    ) {
+        let (src_cx, src_cy) = ((src.w as f32 - 1.) * 0.5, (src.h as f32 - 1.) * 0.5);
+        if angle_deg.abs() < 1e-4 && skew_x_deg.abs() < 1e-4 {
+            let ox = (dst_cx - src_cx).round() as i32;
+            let oy = (dst_cy - src_cy).round() as i32;
+            for sy in 0..src.h {
+                for sx in 0..src.w {
+                    self.put_premul(ox + sx, oy + sy, src.px[(sy * src.w + sx) as usize]);
+                }
+            }
+            return;
+        }
+        let (sin, cos) = angle_deg.to_radians().sin_cos();
+        let tan_skew = skew_x_deg.to_radians().tan();
+        let rx = src_cx + src_cy * tan_skew.abs() + 2.;
+        let ry = src_cy + 2.;
+        let ex = cos.abs() * rx + sin.abs() * ry + 2.;
+        let ey = sin.abs() * rx + cos.abs() * ry + 2.;
+        let x0 = ((dst_cx - ex).floor() as i32).max(0);
+        let x1 = ((dst_cx + ex).ceil() as i32 + 1).min(self.w);
+        let y0 = ((dst_cy - ey).floor() as i32).max(0);
+        let y1 = ((dst_cy + ey).ceil() as i32 + 1).min(self.h);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let (sx, sy) = (px as f32 - dst_cx, py as f32 - dst_cy);
+                let x1 = sx * cos + sy * sin;
+                let y1 = -sx * sin + sy * cos;
+                let u = x1 - y1 * tan_skew + src_cx;
+                let v = y1 + src_cy;
+                self.put_premul(px, py, src.sample_bilinear(u, v));
+            }
+        }
+    }
+
+    fn overlay_rot90_cw(&mut self, src: &Canvas, dst_cx: i32, dst_cy: i32) {
+        let (rw, rh) = (src.h, src.w);
+        let ox = dst_cx - rw / 2;
+        let oy = dst_cy - rh / 2;
+        for sy in 0..src.h {
+            for sx in 0..src.w {
+                let dx = src.h - 1 - sy;
+                let dy = sx;
+                self.put_premul(ox + dx, oy + dy, src.px[(sy * src.w + sx) as usize]);
+            }
+        }
+    }
+
+    fn blit_to_rgb(&self, img: &mut RgbImage, angle_deg: f32) {
+        let stage = if angle_deg.abs() < 1e-4 {
+            None
+        } else {
+            let pad = ((self.w.max(self.h) as f32 * 0.08).ceil() as i32).max(6);
+            let mut rot = Canvas::new(self.w + 2 * pad, self.h + 2 * pad);
+            rot.overlay_transformed(
+                self,
+                (rot.w as f32 - 1.) * 0.5,
+                (rot.h as f32 - 1.) * 0.5,
+                angle_deg,
+                0.,
+            );
+            Some(rot)
+        };
+        let buf = stage.as_ref().unwrap_or(self);
+        let (iw, ih) = (img.width() as i32, img.height() as i32);
+        let ox = (iw - buf.w) / 2;
+        let oy = (ih - buf.h) / 2;
+        for sy in 0..buf.h {
+            let dy = oy + sy;
+            if dy < 0 || dy >= ih {
+                continue;
+            }
+            for sx in 0..buf.w {
+                let dx = ox + sx;
+                if dx < 0 || dx >= iw {
+                    continue;
+                }
+                let p = buf.px[(sy * buf.w + sx) as usize];
+                if p[3] <= 0. {
+                    continue;
+                }
+                let c = img.get_pixel_mut(dx as u32, dy as u32);
+                let inv = (1. - p[3]).clamp(0., 1.) as f64;
+                c[0] = byte(c[0] as f64 * inv + p[0] as f64 * 255.);
+                c[1] = byte(c[1] as f64 * inv + p[1] as f64 * 255.);
+                c[2] = byte(c[2] as f64 * inv + p[2] as f64 * 255.);
+            }
+        }
+    }
+}
+
+fn scale_css<'a>(font: &'a FontRef<'a>, css_px: f32) -> PxScaleFont<&'a FontRef<'a>> {
+    let sc = font
+        .pt_to_px_scale(css_px * 0.75)
+        .unwrap_or(PxScale::from(css_px));
+    font.into_scaled(sc)
+}
+
+fn cap_metrics(font: &PxScaleFont<&FontRef<'_>>) -> (i32, i32) {
+    let b = bounds(font, "H", 0, 0.);
+    let top = if b.t < 0 {
+        b.t
+    } else {
+        -(font.ascent().round() as i32)
+    };
+    (top, (b.b - top).max(1))
+}
+
+fn safe_label<'a>(font: &FontRef<'_>, text: &'a str) -> std::borrow::Cow<'a, str> {
+    if text.contains('·') && font.glyph_id('·').0 == 0 {
+        std::borrow::Cow::Owned(text.replace('·', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_label(
+    canvas: &mut Canvas,
+    raw_font: &FontRef<'_>,
+    css_px: f32,
+    text: &str,
+    anchor_x: i32,
+    align: i32,
+    cy: i32,
+    tracking_em: f32,
+    color: [u8; 3],
+    alpha: f32,
+) -> i32 {
+    let label = safe_label(raw_font, text);
+    let font = scale_css(raw_font, css_px);
+    let tracking = tracking_em * css_px;
+    let (cap_top, cap_h) = cap_metrics(&font);
+    let b = bounds(&font, &label, 0, tracking);
+    let x = match align {
+        1 => anchor_x as f32 - b.width() as f32 * 0.5 - b.l as f32,
+        2 => (anchor_x - b.width() - b.l) as f32,
+        _ => (anchor_x - b.l) as f32,
+    };
+    let baseline = cy - cap_h / 2 - cap_top;
+    canvas.draw_text(&font, &label, x, baseline, tracking, color, alpha);
+    b.width()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_badge(
+    raw_font: &FontRef<'_>,
+    text: &str,
+    css_px: f32,
+    pad_x: i32,
+    pad_y: i32,
+    radius: f32,
+    fill: Option<[u8; 3]>,
+    border: Option<(f32, [u8; 3])>,
+    shadow: Option<(i32, i32, [u8; 3])>,
+    text_color: [u8; 3],
+) -> Canvas {
+    let label = safe_label(raw_font, text);
+    let font = scale_css(raw_font, css_px);
+    let tracking = 0.09 * css_px;
+    let (_, cap_h) = cap_metrics(&font);
+    let b = bounds(&font, &label, 0, tracking);
+    let bw_pad = border.map_or(0, |(t, _)| t.ceil() as i32);
+    let (sx, sy) = shadow.map_or((0, 0), |(dx, dy, _)| (dx.max(0), dy.max(0)));
+    let box_w = b.width() + 2 * (pad_x + bw_pad);
+    let box_h = cap_h + 2 * (pad_y + bw_pad);
+    let mut c = Canvas::new(box_w + sx + 2, box_h + sy + 2);
+    let r = radius.min(box_h as f32 * 0.5);
+    if let Some((dx, dy, col)) = shadow {
+        c.fill_rrect(
+            (1 + dx) as f32,
+            (1 + dy) as f32,
+            box_w as f32,
+            box_h as f32,
+            [r; 4],
+            col,
+            1.,
+        );
+    }
+    if let Some(bg) = fill {
+        c.fill_rrect(1., 1., box_w as f32, box_h as f32, [r; 4], bg, 1.);
+    }
+    if let Some((t, col)) = border {
+        c.stroke_rrect(1., 1., box_w as f32, box_h as f32, [r; 4], t, col, 1.);
+    }
+    draw_label(
+        &mut c,
+        raw_font,
+        css_px,
+        text,
+        1 + box_w / 2,
+        1,
+        1 + box_h / 2,
+        0.09,
+        text_color,
+        1.,
+    );
+    c
+}
+
+fn balanced_word_spans(
+    words: &[String],
+    max_lines: usize,
+    prefer_max: bool,
+    measure: impl Fn(&str) -> i32,
+    max_width: i32,
+) -> Vec<(usize, usize)> {
+    let n = words.len();
+    if n == 0 {
+        return vec![];
+    }
+    let mut widths = vec![vec![0; n + 1]; n];
+    for i in 0..n {
+        for j in i + 1..=n {
+            widths[i][j] = measure(&words[i..j].join(" "));
+        }
+    }
+    let hi = max_lines.clamp(1, 3).min(n);
+    let counts: Vec<usize> = if prefer_max {
+        (1..=hi).rev().collect()
+    } else {
+        (1..=hi).collect()
+    };
+    for count in counts {
+        let mut best = (f64::INFINITY, Vec::new());
+        let mut check = |spans: &[(usize, usize)]| {
+            let sizes: Vec<_> = spans.iter().map(|&(a, b)| widths[a][b]).collect();
+            if sizes.iter().any(|&s| s > max_width) {
+                return;
+            }
+            let mean = sizes.iter().sum::<i32>() as f64 / count as f64;
+            let mut score = sizes
+                .iter()
+                .map(|&s| (s as f64 - mean).powi(2))
+                .sum::<f64>();
+            let &(a, b) = spans.last().unwrap();
+            if count > 1 && b - a == 1 && (sizes[count - 1] as f64) < mean * 0.65 {
+                score += (max_width as f64).powi(2);
+            }
+            if score < best.0 {
+                best = (score, spans.to_vec());
+            }
+        };
+        match count {
+            1 => check(&[(0, n)]),
+            2 => {
+                for a in 1..n {
+                    check(&[(0, a), (a, n)]);
+                }
+            }
+            _ => {
+                for a in 1..n {
+                    for b in a + 1..n {
+                        check(&[(0, a), (a, b), (b, n)]);
+                    }
+                }
+            }
+        }
+        if !best.1.is_empty() {
+            return best.1;
+        }
+    }
+    vec![]
+}
+
+#[derive(Clone, Copy)]
+enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy)]
+enum AccentStyle {
+    None,
+    Color([u8; 3]),
+    Underline {
+        text: [u8; 3],
+        line: [u8; 3],
+        thickness: i32,
+        offset: i32,
+    },
+    Box {
+        bg: [u8; 3],
+        fg: [u8; 3],
+        pad_x: i32,
+        pad_y: i32,
+    },
+}
+
+struct FittedHeadline {
+    css_px: f32,
+    tracking: f32,
+    line_h: i32,
+    cap_top: i32,
+    cap_h: i32,
+    tokens: Vec<String>,
+    spans: Vec<(usize, usize)>,
+    total_h: i32,
+    max_line_w: i32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_headline(
+    raw_font: &FontRef<'_>,
+    words: &[&str],
+    max_w: i32,
+    start_px: f32,
+    min_px: f32,
+    step_px: f32,
+    tracking_em: f32,
+    line_h_em: f32,
+    extra_w: i32,
+    max_lines: usize,
+    prefer_max: bool,
+) -> FittedHeadline {
+    let base_tokens: Vec<String> = words.iter().map(|s| (*s).to_owned()).collect();
+    let min_px = min_px.max(8.);
+    let mut css_px = start_px.max(min_px);
+    let step_px = step_px.max(0.5);
+    let (mut tokens, mut spans) = loop {
+        let font = scale_css(raw_font, css_px);
+        let tracking = tracking_em * css_px;
+        let spans = balanced_word_spans(
+            &base_tokens,
+            max_lines,
+            prefer_max,
+            |s| bounds(&font, s, 0, tracking).width() + extra_w,
+            max_w,
+        );
+        if !spans.is_empty() || (css_px - min_px).abs() < 1e-3 {
+            break (base_tokens.clone(), spans);
+        }
+        css_px = (css_px - step_px).max(min_px);
+    };
+    let font = scale_css(raw_font, css_px);
+    let tracking = tracking_em * css_px;
+    let measure = |s: &str| bounds(&font, s, 0, tracking).width() + extra_w;
+    if spans.is_empty() {
+        for n in (1..=base_tokens.len()).rev() {
+            let mut cand: Vec<String> = base_tokens[..n - 1].to_vec();
+            cand.push(format!("{}…", base_tokens[n - 1]));
+            spans = balanced_word_spans(&cand, max_lines, false, measure, max_w);
+            if !spans.is_empty() {
+                tokens = cand;
+                break;
+            }
+        }
+        if spans.is_empty() {
+            let mut prefix = base_tokens[0].clone();
+            while !prefix.is_empty() && measure(&format!("{prefix}…")) > max_w {
+                prefix.pop();
+            }
+            tokens = vec![format!("{prefix}…")];
+            spans = vec![(0, 1)];
+        }
+    }
+    let (cap_top, cap_h) = cap_metrics(&font);
+    let line_h = (css_px * line_h_em).round().max(cap_h as f32 + 2.) as i32;
+    let max_line_w = spans
+        .iter()
+        .map(|&(a, b)| bounds(&font, &tokens[a..b].join(" "), 0, tracking).width())
+        .max()
+        .unwrap_or(0);
+    let total_h = cap_h + (spans.len() as i32 - 1).max(0) * line_h;
+    FittedHeadline {
+        css_px,
+        tracking,
+        line_h,
+        cap_top,
+        cap_h,
+        tokens,
+        spans,
+        total_h,
+        max_line_w,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_headline(
+    canvas: &mut Canvas,
+    raw_font: &FontRef<'_>,
+    plan: &FittedHeadline,
+    box_x: i32,
+    box_y: i32,
+    box_w: i32,
+    align: TextAlign,
+    primary_color: [u8; 3],
+    accent: AccentStyle,
+    shadow: Option<(i32, i32, [u8; 3])>,
+) -> (i32, i32) {
+    let font = scale_css(raw_font, plan.css_px);
+    let n_words = plan.tokens.len();
+    let accent_cut = match accent {
+        AccentStyle::None => n_words,
+        _ if n_words <= 1 => 0,
+        _ => ((n_words as f32 * 0.58).ceil() as usize).clamp(1, n_words - 1),
+    };
+    let mut last_end = (box_x, box_y - plan.cap_top);
+    for (i, &(a, b)) in plan.spans.iter().enumerate() {
+        let full = plan.tokens[a..b].join(" ");
+        let fb = bounds(&font, &full, 0, plan.tracking);
+        let line_left = match align {
+            TextAlign::Left => box_x,
+            TextAlign::Center => box_x + (box_w - fb.width()) / 2,
+            TextAlign::Right => box_x + box_w - fb.width(),
+        };
+        let gx = (line_left - fb.l) as f32;
+        let baseline = box_y - plan.cap_top + i as i32 * plan.line_h;
+        last_end = (line_left + fb.width(), baseline);
+
+        let paint_span =
+            |c: &mut Canvas, s: &str, sx: f32, col: [u8; 3], sh: Option<(i32, i32, [u8; 3])>| {
+                if let Some((dx, dy, scol)) = sh {
+                    c.draw_text(&font, s, sx + dx as f32, baseline + dy, plan.tracking, scol, 1.);
+                }
+                c.draw_text(&font, s, sx, baseline, plan.tracking, col, 1.);
+            };
+
+        if b <= accent_cut {
+            paint_span(canvas, &full, gx, primary_color, shadow);
+        } else if a >= accent_cut {
+            draw_accent_span(
+                canvas,
+                &font,
+                &full,
+                gx,
+                baseline,
+                plan,
+                accent,
+                shadow,
+                primary_color,
+            );
+        } else {
+            let prefix = plan.tokens[a..accent_cut].join(" ");
+            let suffix = plan.tokens[accent_cut..b].join(" ");
+            let box_shift = match accent {
+                AccentStyle::Box { pad_x, .. } => pad_x,
+                _ => 0,
+            };
+            let gx = match align {
+                TextAlign::Center => gx - box_shift as f32 * 0.5,
+                TextAlign::Right => gx - box_shift as f32,
+                TextAlign::Left => gx,
+            };
+            paint_span(canvas, &prefix, gx, primary_color, shadow);
+            let full_adv = tracked_glyphs(&font, &full, plan.tracking).1;
+            let suf_adv = tracked_glyphs(&font, &suffix, plan.tracking).1;
+            let sx = gx + (full_adv - suf_adv) + box_shift as f32;
+            last_end.0 += box_shift;
+            draw_accent_span(
+                canvas,
+                &font,
+                &suffix,
+                sx,
+                baseline,
+                plan,
+                accent,
+                shadow,
+                primary_color,
+            );
+        }
+    }
+    last_end
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_accent_span(
+    canvas: &mut Canvas,
+    font: &PxScaleFont<&FontRef<'_>>,
+    text: &str,
+    sx: f32,
+    baseline: i32,
+    plan: &FittedHeadline,
+    accent: AccentStyle,
+    shadow: Option<(i32, i32, [u8; 3])>,
+    fallback: [u8; 3],
+) {
+    let sb = bounds(font, text, 0, plan.tracking);
+    let left = sx.round() as i32 + sb.l;
+    let w = sb.width();
+    let col = match accent {
+        AccentStyle::None => fallback,
+        AccentStyle::Color(c) => c,
+        AccentStyle::Underline {
+            text: tc,
+            line,
+            thickness,
+            offset,
+        } => {
+            canvas.fill_rect(left, baseline + offset, w, thickness.max(1), line, 1.);
+            tc
+        }
+        AccentStyle::Box {
+            bg,
+            fg,
+            pad_x,
+            pad_y,
+        } => {
+            canvas.fill_rect(
+                left - pad_x,
+                baseline + plan.cap_top - pad_y,
+                w + 2 * pad_x,
+                plan.cap_h + 2 * pad_y,
+                bg,
+                1.,
+            );
+            fg
+        }
+    };
+    let use_shadow = !matches!(accent, AccentStyle::Box { .. });
+    if use_shadow {
+        if let Some((dx, dy, scol)) = shadow {
+            canvas.draw_text(
+                font,
+                text,
+                sx + dx as f32,
+                baseline + dy,
+                plan.tracking,
+                scol,
+                1.,
+            );
+        }
+    }
+    canvas.draw_text(font, text, sx, baseline, plan.tracking, col, 1.);
+}
+
+fn split_two_parts<'a>(words: &'a [&'a str]) -> (&'a [&'a str], &'a [&'a str]) {
+    if words.len() <= 1 {
+        (words, &[])
+    } else {
+        let cut = ((words.len() as f32 * 0.58).ceil() as usize).clamp(1, words.len() - 1);
+        (&words[..cut], &words[cut..])
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_card_frame(
+    c: &mut Canvas,
+    rect: [i32; 4],
+    radii: [f32; 4],
+    fill: ([u8; 3], f32),
+    border: Option<(f32, [u8; 3])>,
+    shadows: &[(i32, i32, [u8; 3], f32)],
+    interior: impl FnOnce(&mut Canvas, [f32; 4], [f32; 4]),
+) {
+    let [x, y, w, h] = rect.map(|v| v as f32);
+    for &(dx, dy, col, a) in shadows.iter().rev() {
+        c.fill_rrect(x + dx as f32, y + dy as f32, w, h, radii, col, a);
+    }
+    c.fill_rrect(x, y, w, h, radii, fill.0, fill.1);
+    interior(c, [x, y, w, h], radii);
+    if let Some((bw, col)) = border {
+        c.stroke_rrect(x, y, w, h, radii, bw, col, 1.);
+    }
+}
+
+fn paint_tactile_hook(
+    img: &mut RgbImage,
+    template: HookTemplate,
+    font: &FontRef<'_>,
+    label_font: &FontRef<'_>,
+    words: &[&str],
+) {
+    let (width, height) = img.dimensions();
+    let ui = UiScale::new(width, height);
+    let pad = ui.px1(16.);
+    let card_w = ui.slot_w;
+    let bw2 = ui.f(2.).max(1.5);
+    let sh4 = ui.px1(4.);
+    let sh6 = ui.px1(6.);
+    let step = ui.f(0.8);
+
+    match template {
+        HookTemplate::MarkerSwipe => {
+            let inner_max = (card_w as f32 * 0.88) as i32;
+            let plan = fit_headline(
+                font,
+                words,
+                inner_max,
+                ui.f(12.6),
+                ui.f(9.2),
+                step,
+                -0.01,
+                1.18,
+                0,
+                3,
+                words.len() >= 3,
+            );
+            let h_font = scale_css(font, plan.css_px);
+            let px_pad = ui.px1(9.);
+            let py_pad = ui.px1(4.2);
+            let gap = ui.px1(5.5);
+            let strip_h = plan.cap_h + 2 * py_pad;
+            let n = plan.spans.len() as i32;
+            let total_h = n * strip_h + (n - 1).max(0) * gap;
+            let mut c = Canvas::new(card_w + 2 * pad, total_h + 2 * pad);
+            let styles = [
+                (rgb(0xd9f99d), rgb(0x0b0d0e), [0, 0, 0], 0.72, -1.8_f32),
+                (rgb(0x0b0d0e), WHITE, rgb(0xd9f99d), 0.92, 1.1_f32),
+                (rgb(0xfde047), rgb(0x0b0d0e), [0, 0, 0], 0.72, -1.2_f32),
+            ];
+            let sh = ui.px1(3.);
+            for (i, &(a, b)) in plan.spans.iter().enumerate() {
+                let line = plan.tokens[a..b].join(" ");
+                let lb = bounds(&h_font, &line, 0, plan.tracking);
+                let sw = lb.width() + 2 * px_pad;
+                let (bg, fg, scol, sa, ang) = styles[i.min(2)];
+                let mut strip = Canvas::new(sw + sh + 4, strip_h + sh + 4);
+                let r = ui.f(3.);
+                strip.fill_rrect(
+                    (2 + sh) as f32,
+                    (2 + sh) as f32,
+                    sw as f32,
+                    strip_h as f32,
+                    [r; 4],
+                    scol,
+                    sa,
+                );
+                strip.fill_rrect(2., 2., sw as f32, strip_h as f32, [r; 4], bg, 1.);
+                strip.draw_text(
+                    &h_font,
+                    &line,
+                    (2 + px_pad - lb.l) as f32,
+                    2 + py_pad - plan.cap_top,
+                    plan.tracking,
+                    fg,
+                    1.,
+                );
+                let cy = pad + i as i32 * (strip_h + gap) + strip_h / 2;
+                c.overlay_transformed(&strip, (c.w as f32) * 0.5, cy as f32, ang, -6.);
+            }
+            c.blit_to_rgb(img, 0.);
+        }
+
+        HookTemplate::NoteCard => {
+            let pad_x = ui.px1(11.);
+            let head_h = ui.px1(17.);
+            let pad_t = ui.px1(9.);
+            let pad_b = ui.px1(11.);
+            let plan = fit_headline(
+                font,
+                words,
+                card_w - 2 * pad_x,
+                ui.f(12.4),
+                ui.f(9.2),
+                step,
+                -0.015,
+                1.28,
+                0,
+                3,
+                false,
+            );
+            let card_h = head_h + pad_t + plan.total_h + pad_b;
+            let mut c = Canvas::new(card_w + 2 * pad, card_h + 2 * pad);
+            let r = [ui.f(11.); 4];
+            c.soft_shadow_rrect(
+                pad as f32,
+                (pad + ui.px1(4.)) as f32,
+                card_w as f32,
+                card_h as f32,
+                r,
+                ui.f(8.),
+                0.46,
+            );
+            draw_card_frame(
+                &mut c,
+                [pad, pad, card_w, card_h],
+                r,
+                (rgb(0xfffdf7), 1.),
+                Some((ui.f(1.).max(1.), rgb(0xfde68a))),
+                &[],
+                |c, clip, radii| {
+                    c.fill_clipped_rect(
+                        clip,
+                        radii,
+                        [clip[0], clip[1], clip[2], head_h as f32],
+                        rgb(0xfef3c7),
+                        1.,
+                    );
+                    c.fill_clipped_rect(
+                        clip,
+                        radii,
+                        [
+                            clip[0],
+                            clip[1] + head_h as f32 - ui.f(1.).max(1.),
+                            clip[2],
+                            ui.f(1.).max(1.),
+                        ],
+                        rgb(0xfde68a),
+                        1.,
+                    );
+                },
+            );
+            let dot_r = ui.f(2.6);
+            let dot_cy = (pad + head_h / 2) as f32;
+            for (i, col) in [rgb(0xf59e0b), rgb(0xfbbf24), rgb(0xfcd34d)]
+                .into_iter()
+                .enumerate()
+            {
+                let dx = pad as f32 + ui.f(10.) + dot_r + i as f32 * ui.f(8.5);
+                c.fill_circle(dx, dot_cy, dot_r, col, 1.);
+            }
+            draw_label(
+                &mut c,
+                label_font,
+                ui.f(7.2),
+                "NOTES",
+                pad + card_w - ui.px1(10.),
+                2,
+                pad + head_h / 2,
+                0.08,
+                rgb(0x92400e),
+                1.,
+            );
+            draw_headline(
+                &mut c,
+                font,
+                &plan,
+                pad + pad_x,
+                pad + head_h + pad_t,
+                card_w - 2 * pad_x,
+                TextAlign::Left,
+                rgb(0x111827),
+                AccentStyle::Underline {
+                    text: rgb(0xdc2626),
+                    line: rgb(0xf59e0b),
+                    thickness: ui.px1(2.4),
+                    offset: ui.px1(2.2),
+                },
+                None,
+            );
+            c.blit_to_rgb(img, 0.);
+        }
+
+        HookTemplate::StaggerBlock => {
+            let (a_words, b_words) = split_two_parts(words);
+            let px_pad = ui.px1(9.);
+            let py_pad = ui.px1(6.);
+            let max_row_w = (card_w as f32 * 0.92) as i32 - 2 * px_pad;
+            let plan_a = fit_headline(
+                font,
+                a_words,
+                max_row_w,
+                ui.f(12.6),
+                ui.f(9.2),
+                step,
+                -0.01,
+                1.20,
+                0,
+                2,
+                false,
+            );
+            let has_b = !b_words.is_empty();
+            let plan_b = has_b.then(|| {
+                fit_headline(
+                    font,
+                    b_words,
+                    max_row_w,
+                    plan_a.css_px,
+                    ui.f(9.2),
+                    step,
+                    -0.01,
+                    1.20,
+                    0,
+                    2,
+                    false,
+                )
+            });
+            let h_a = plan_a.total_h + 2 * py_pad;
+            let w_a = (plan_a.max_line_w + 2 * px_pad).min((card_w as f32 * 0.92) as i32);
+            let gap = ui.px1(5.);
+            let (w_b, h_b) = match &plan_b {
+                Some(pb) => (
+                    (pb.max_line_w + 2 * px_pad).min((card_w as f32 * 0.92) as i32),
+                    pb.total_h + 2 * py_pad,
+                ),
+                None => ((card_w as f32 * 0.45) as i32, ui.px1(6.)),
+            };
+            let total_h = h_a + gap + h_b;
+            let mut c = Canvas::new(card_w + 2 * pad, total_h + 2 * pad);
+            c.fill_rect(pad + sh4, pad + sh4, w_a, h_a, INK_DARK, 1.);
+            c.fill_rect(pad, pad, w_a, h_a, WHITE, 1.);
+            draw_headline(
+                &mut c,
+                font,
+                &plan_a,
+                pad + px_pad,
+                pad + py_pad,
+                w_a - 2 * px_pad,
+                TextAlign::Left,
+                INK_DARK,
+                AccentStyle::None,
+                None,
+            );
+            let bx = pad + card_w - w_b;
+            let by = pad + h_a + gap;
+            c.fill_rect(bx - sh4, by + sh4, w_b, h_b, INK_DARK, 1.);
+            c.fill_rect(bx, by, w_b, h_b, rgb(0xef4444), 1.);
+            if let Some(pb) = &plan_b {
+                draw_headline(
+                    &mut c,
+                    font,
+                    pb,
+                    bx + px_pad,
+                    by + py_pad,
+                    w_b - 2 * px_pad,
+                    TextAlign::Right,
+                    WHITE,
+                    AccentStyle::None,
+                    None,
+                );
+            }
+            c.blit_to_rgb(img, 0.);
+        }
+
+        HookTemplate::PosterStamp => {
+            let pad_x = ui.px1(10.);
+            let pad_t = ui.px1(14.);
+            let pad_b = ui.px1(11.);
+            let plan = fit_headline(
+                font,
+                words,
+                card_w - 2 * pad_x,
+                ui.f(12.8),
+                ui.f(9.2),
+                step,
+                -0.01,
+                1.24,
+                0,
+                3,
+                false,
+            );
+            let card_h = pad_t + plan.total_h + pad_b;
+            let mut c = Canvas::new(card_w + 2 * pad, card_h + 2 * pad);
+            draw_card_frame(
+                &mut c,
+                [pad, pad, card_w, card_h],
+                [0.; 4],
+                (rgb(0x0a0a0c), 0.80),
+                Some((bw2, WHITE)),
+                &[(sh4, sh4, rgb(0xf43f5e), 1.)],
+                |_, _, _| {},
+            );
+            draw_headline(
+                &mut c,
+                font,
+                &plan,
+                pad + pad_x,
+                pad + pad_t,
+                card_w - 2 * pad_x,
+                TextAlign::Center,
+                WHITE,
+                AccentStyle::Color(rgb(0xfda4af)),
+                Some((0, ui.px1(2.), INK_DARK)),
+            );
+            let stamp = make_badge(
+                label_font,
+                "MUST WATCH",
+                ui.f(7.5),
+                ui.px1(6.5),
+                ui.px1(2.5),
+                0.,
+                Some(rgb(0xf43f5e)),
+                None,
+                Some((ui.px1(2.), ui.px1(2.), INK_DARK)),
+                WHITE,
+            );
+            c.overlay_transformed(
+                &stamp,
+                (pad + card_w + ui.px(3.) - stamp.w / 2) as f32,
+                (pad + ui.px(1.)) as f32,
+                4.,
+                0.,
+            );
+            c.blit_to_rgb(img, 0.);
+        }
+
+        HookTemplate::StickyPad => {
+            let pad_x = ui.px1(11.);
+            let top_band = ui.px1(8.);
+            let pad_t = ui.px1(10.);
+            let pad_b = ui.px1(13.);
+            let bx_pad = ui.px1(3.5);
+            let by_pad = ui.px1(1.5);
+            let plan = fit_headline(
+                font,
+                words,
+                card_w - 2 * pad_x,
+                ui.f(12.4),
+                ui.f(9.2),
+                step,
+                -0.015,
+                1.26,
+                2 * bx_pad,
+                3,
+                false,
+            );
+            let card_h = top_band + pad_t + plan.total_h + pad_b;
+            let mut c = Canvas::new(card_w + 2 * pad, card_h + 2 * pad);
+            c.fill_rect(
+                pad + ui.px1(5.),
+                pad + ui.px1(6.),
+                card_w,
+                card_h,
+                [0; 3],
+                0.55,
+            );
+            c.fill_rect(pad, pad, card_w, card_h, rgb(0xfef08a), 1.);
+            c.fill_rect(pad, pad, card_w, top_band, rgb(0xfacc15), 1.);
+            let fold = ui.f(14.);
+            let (rx, by) = ((pad + card_w) as f32, (pad + card_h) as f32);
+            c.fill_triangle(
+                (rx - fold, by - fold),
+                (rx, by - fold),
+                (rx - fold, by),
+                rgb(0xeab308),
+                1.,
+            );
+            c.fill_triangle(
+                (rx, by - fold),
+                (rx, by),
+                (rx - fold, by),
+                [0; 3],
+                0.38,
+            );
+            draw_headline(
+                &mut c,
+                font,
+                &plan,
+                pad + pad_x,
+                pad + top_band + pad_t,
+                card_w - 2 * pad_x,
+                TextAlign::Left,
+                INK_DARK,
+                AccentStyle::Box {
+                    bg: INK_DARK,
+                    fg: rgb(0xfef08a),
+                    pad_x: bx_pad,
+                    pad_y: by_pad,
+                },
+                None,
+            );
+            let pin_r = ui.f(5.5);
+            let pin_cx = (pad + card_w / 2) as f32;
+            let pin_cy = pad as f32 - ui.f(2.);
+            c.fill_circle(pin_cx, pin_cy + ui.f(2.), pin_r, [0; 3], 0.45);
+            c.fill_circle(pin_cx, pin_cy, pin_r, rgb(0xef4444), 1.);
+            c.stroke_rrect(
+                pin_cx - pin_r,
+                pin_cy - pin_r,
+                2. * pin_r,
+                2. * pin_r,
+                [pin_r; 4],
+                bw2,
+                INK_DARK,
+                1.,
+            );
+            c.blit_to_rgb(img, -1.6);
+        }
+
+        HookTemplate::ReplyBubble => {
+            let pad_x = ui.px1(11.);
+            let top_h = ui.px1(20.);
+            let pad_b = ui.px1(10.);
+            let bx_pad = ui.px1(3.);
+            let by_pad = ui.px1(1.5);
+            let plan = fit_headline(
+                font,
+                words,
+                card_w - 2 * pad_x,
+                ui.f(12.0),
+                ui.f(9.2),
+                step,
+                -0.015,
+                1.28,
+                2 * bx_pad,
+                3,
+                false,
+            );
+            let card_h = top_h + plan.total_h + pad_b;
+            let mut c = Canvas::new(card_w + 2 * pad, card_h + 2 * pad);
+            let radii = [ui.f(14.), ui.f(14.), ui.f(14.), ui.f(4.)];
+            let tx = (pad + ui.px1(10.)) as f32;
+            let ty = (pad + card_h) as f32;
+            let (tw, th) = (ui.f(10.), ui.f(9.));
+            let s = sh4 as f32;
+            c.fill_triangle(
+                (tx + s, ty + s - 1.),
+                (tx + tw + s, ty + s - 1.),
+                (tx + s, ty + th + s),
+                INK_DARK,
+                1.,
+            );
+            draw_card_frame(
+                &mut c,
+                [pad, pad, card_w, card_h],
+                radii,
+                (WHITE, 1.),
+                Some((bw2, INK_DARK)),
+                &[(sh4, sh4, INK_DARK, 1.)],
+                |_, _, _| {},
+            );
+            c.fill_triangle((tx, ty - 1.), (tx + tw, ty - 1.), (tx, ty + th), INK_DARK, 1.);
+            let ib = bw2;
+            c.fill_triangle(
+                (tx + ib, ty - ib - 1.),
+                (tx + tw - ib, ty - ib - 1.),
+                (tx + ib, ty + th - ib * 1.4),
+                WHITE,
+                1.,
+            );
+            let av_r = ui.f(6.5);
+            let av_cx = pad as f32 + pad_x as f32 + av_r;
+            let av_cy = pad as f32 + ui.f(11.);
+            c.fill_circle(av_cx, av_cy, av_r, rgb(0xfb7185), 1.);
+            c.stroke_rrect(
+                av_cx - av_r,
+                av_cy - av_r,
+                2. * av_r,
+                2. * av_r,
+                [av_r; 4],
+                ui.f(1.5).max(1.2),
+                INK_DARK,
+                1.,
+            );
+            draw_label(
+                &mut c,
+                label_font,
+                ui.f(7.2),
+                "REPLY TO COMMENT",
+                (av_cx + av_r + ui.f(5.)) as i32,
+                0,
+                av_cy.round() as i32,
+                0.05,
+                rgb(0x52525b),
+                1.,
+            );
+            draw_headline(
+                &mut c,
+                font,
+                &plan,
+                pad + pad_x,
+                pad + top_h,
+                card_w - 2 * pad_x,
+                TextAlign::Left,
+                INK_DARK,
+                AccentStyle::Box {
+                    bg: rgb(0xfde047),
+                    fg: INK_DARK,
+                    pad_x: bx_pad,
+                    pad_y: by_pad,
+                },
+                None,
+            );
+            c.blit_to_rgb(img, 0.);
+        }
+
+        HookTemplate::RetroPopup => {
+            let pad_x = ui.px1(10.);
+            let bar_h = ui.px1(17.);
+            let pad_t = ui.px1(8.);
+            let foot_h = ui.px1(21.);
+            let plan = fit_headline(
+                font,
+                words,
+                card_w - 2 * pad_x,
+                ui.f(12.0),
+                ui.f(9.2),
+                step,
+                -0.01,
+                1.24,
+                0,
+                3,
+                false,
+            );
+            let card_h = bar_h + pad_t + plan.total_h + foot_h;
+            let mut c = Canvas::new(card_w + 2 * pad, card_h + 2 * pad);
+            let r = [ui.f(6.); 4];
+            draw_card_frame(
+                &mut c,
+                [pad, pad, card_w, card_h],
+                r,
+                (rgb(0xfafaf9), 1.),
+                Some((bw2, INK_DARK)),
+                &[(sh4, sh4, rgb(0x2563eb), 1.), (sh6, sh6, INK_DARK, 1.)],
+                |c, clip, radii| {
+                    c.fill_clipped_rect(
+                        clip,
+                        radii,
+                        [clip[0], clip[1], clip[2], bar_h as f32],
+                        rgb(0x2563eb),
+                        1.,
+                    );
+                    c.fill_clipped_rect(
+                        clip,
+                        radii,
+                        [clip[0], clip[1] + bar_h as f32 - bw2, clip[2], bw2],
+                        INK_DARK,
+                        1.,
+                    );
+                },
+            );
+            draw_label(
+                &mut c,
+                label_font,
+                ui.f(7.3),
+                "HOOK.EXE",
+                pad + ui.px1(8.),
+                0,
+                pad + bar_h / 2,
+                0.08,
+                WHITE,
+                1.,
+            );
+            let btn_s = ui.px1(7.);
+            let btn_y = pad + (bar_h - btn_s) / 2;
+            let b2_x = pad + card_w - ui.px1(8.) - btn_s;
+            let b1_x = b2_x - ui.px1(3.) - btn_s;
+            let bt = ui.f(1.5).max(1.2);
+            for (bx, col) in [(b1_x, WHITE), (b2_x, rgb(0xef4444))] {
+                c.fill_rect(bx, btn_y, btn_s, btn_s, col, 1.);
+                c.stroke_rrect(
+                    bx as f32,
+                    btn_y as f32,
+                    btn_s as f32,
+                    btn_s as f32,
+                    [0.; 4],
+                    bt,
+                    INK_DARK,
+                    1.,
+                );
+            }
+            draw_headline(
+                &mut c,
+                font,
+                &plan,
+                pad + pad_x,
+                pad + bar_h + pad_t,
+                card_w - 2 * pad_x,
+                TextAlign::Left,
+                INK_DARK,
+                AccentStyle::Color(rgb(0x2563eb)),
+                None,
+            );
+            let ok_btn = make_badge(
+                label_font,
+                "WATCH",
+                ui.f(7.0),
+                ui.px1(6.),
+                ui.px1(2.),
+                0.,
+                Some(rgb(0xfde047)),
+                Some((bt, INK_DARK)),
+                Some((ui.px1(2.), ui.px1(2.), INK_DARK)),
+                INK_DARK,
+            );
+            c.overlay_transformed(
+                &ok_btn,
+                (pad + card_w - pad_x - ok_btn.w / 2) as f32,
+                (pad + card_h - foot_h / 2 - ui.px(1.)) as f32,
+                0.,
+                0.,
+            );
+            c.blit_to_rgb(img, 0.);
+        }
+
+        HookTemplate::ReceiptTicket => {
+            let pad_x = ui.px1(10.);
+            let hdr_h = ui.px1(18.);
+            let pad_t = ui.px1(6.);
+            let ftr_h = ui.px1(24.);
+            let plan = fit_headline(
+                font,
+                words,
+                card_w - 2 * pad_x,
+                ui.f(12.2),
+                ui.f(9.2),
+                step,
+                -0.015,
+                1.24,
+                0,
+                3,
+                false,
+            );
+            let card_h = hdr_h + pad_t + plan.total_h + ftr_h;
+            let mut c = Canvas::new(card_w + 2 * pad, card_h + 2 * pad);
+            c.fill_rect(
+                pad + sh4,
+                pad + ui.px1(5.),
+                card_w,
+                card_h,
+                [0; 3],
+                0.58,
+            );
+            c.fill_rect(pad, pad, card_w, card_h, rgb(0xfaf9f5), 1.);
+            let dot_r = ui.f(1.5).max(1.);
+            c.dotted_edge(
+                pad,
+                pad + card_w,
+                pad as f32 + dot_r,
+                dot_r,
+                ui.f(5.5),
+                INK_DARK,
+            );
+            c.dotted_edge(
+                pad,
+                pad + card_w,
+                (pad + card_h) as f32 - dot_r,
+                dot_r,
+                ui.f(5.5),
+                INK_DARK,
+            );
+            draw_label(
+                &mut c,
+                label_font,
+                ui.f(7.0),
+                "RECEIPT #01",
+                pad + pad_x,
+                0,
+                pad + hdr_h / 2 + ui.px(1.),
+                0.06,
+                rgb(0x57534e),
+                1.,
+            );
+            draw_label(
+                &mut c,
+                label_font,
+                ui.f(7.0),
+                "LIVE",
+                pad + card_w - pad_x,
+                2,
+                pad + hdr_h / 2 + ui.px(1.),
+                0.06,
+                rgb(0x57534e),
+                1.,
+            );
+            c.hline_dashed(
+                pad + pad_x,
+                pad + card_w - pad_x,
+                pad + hdr_h,
+                ui.px1(1.),
+                ui.px1(4.),
+                ui.px1(3.),
+                rgb(0xa8a29e),
+            );
+            draw_headline(
+                &mut c,
+                font,
+                &plan,
+                pad + pad_x,
+                pad + hdr_h + pad_t,
+                card_w - 2 * pad_x,
+                TextAlign::Left,
+                rgb(0x1c1917),
+                AccentStyle::Color(rgb(0xea580c)),
+                None,
+            );
+            let div_y = pad + hdr_h + pad_t + plan.total_h + ui.px1(6.);
+            c.hline_dashed(
+                pad + pad_x,
+                pad + card_w - pad_x,
+                div_y,
+                ui.px1(1.),
+                ui.px1(4.),
+                ui.px1(3.),
+                rgb(0xa8a29e),
+            );
+            let ftr_cy = div_y + (pad + card_h - div_y) / 2 - ui.px(1.);
+            draw_label(
+                &mut c,
+                label_font,
+                ui.f(6.9),
+                "TOTAL: 100%",
+                pad + pad_x,
+                0,
+                ftr_cy,
+                0.05,
+                rgb(0x78716c),
+                1.,
+            );
+            let stamp = make_badge(
+                label_font,
+                "FACT",
+                ui.f(7.0),
+                ui.px1(4.5),
+                ui.px1(1.5),
+                0.,
+                None,
+                Some((ui.f(1.5).max(1.2), rgb(0xdc2626))),
+                None,
+                rgb(0xdc2626),
+            );
+            c.overlay_transformed(
+                &stamp,
+                (pad + card_w - pad_x - stamp.w / 2) as f32,
+                ftr_cy as f32,
+                -3.,
+                0.,
+            );
+            c.blit_to_rgb(img, 0.);
+        }
+
+        HookTemplate::HazardTag => {
+            let pad_x = ui.px1(10.);
+            let stripe_h = ui.px1(9.);
+            let tag_row_h = ui.px1(18.);
+            let pad_b = ui.px1(10.);
+            let bx_pad = ui.px1(3.5);
+            let by_pad = ui.px1(1.5);
+            let plan = fit_headline(
+                font,
+                words,
+                card_w - 2 * pad_x,
+                ui.f(12.4),
+                ui.f(9.2),
+                step,
+                -0.015,
+                1.24,
+                2 * bx_pad,
+                3,
+                false,
+            );
+            let card_h = stripe_h + tag_row_h + plan.total_h + pad_b;
+            let mut c = Canvas::new(card_w + 2 * pad, card_h + 2 * pad);
+            draw_card_frame(
+                &mut c,
+                [pad, pad, card_w, card_h],
+                [0.; 4],
+                (rgb(0xfacc15), 1.),
+                Some((bw2, INK_DARK)),
+                &[(sh4, sh4, INK_DARK, 1.)],
+                |c, clip, radii| {
+                    c.fill_caution_stripes(
+                        clip,
+                        radii,
+                        stripe_h as f32,
+                        ui.f(6.),
+                        INK_DARK,
+                        rgb(0xfacc15),
+                    );
+                    c.fill_clipped_rect(
+                        clip,
+                        radii,
+                        [clip[0], clip[1] + stripe_h as f32 - bw2 * 0.5, clip[2], bw2],
+                        INK_DARK,
+                        1.,
+                    );
+                },
+            );
+            let tag = make_badge(
+                label_font,
+                "WARNING",
+                ui.f(7.1),
+                ui.px1(5.5),
+                ui.px1(2.),
+                0.,
+                Some(INK_DARK),
+                None,
+                None,
+                rgb(0xfacc15),
+            );
+            c.overlay_transformed(
+                &tag,
+                (pad + pad_x + tag.w / 2) as f32,
+                (pad + stripe_h + tag_row_h / 2 + ui.px(1.)) as f32,
+                0.,
+                0.,
+            );
+            draw_headline(
+                &mut c,
+                font,
+                &plan,
+                pad + pad_x,
+                pad + stripe_h + tag_row_h + ui.px1(2.),
+                card_w - 2 * pad_x,
+                TextAlign::Left,
+                INK_DARK,
+                AccentStyle::Box {
+                    bg: rgb(0xef4444),
+                    fg: WHITE,
+                    pad_x: bx_pad,
+                    pad_y: by_pad,
+                },
+                None,
+            );
+            c.blit_to_rgb(img, 0.);
+        }
+
+        HookTemplate::HeadlinePress => {
+            let (a_words, b_words) = split_two_parts(words);
+            let pad_x = ui.px1(9.);
+            let mast_h = ui.px1(18.);
+            let pad_t = ui.px1(6.);
+            let pad_b = ui.px1(9.);
+            let inner_w = card_w - 2 * pad_x;
+            let plan_a = fit_headline(
+                font,
+                a_words,
+                inner_w,
+                ui.f(12.4),
+                ui.f(9.2),
+                step,
+                -0.02,
+                1.20,
+                0,
+                2,
+                false,
+            );
+            let sub_pad_x = ui.px1(7.);
+            let sub_pad_y = ui.px1(3.);
+            let plan_b = (!b_words.is_empty()).then(|| {
+                fit_headline(
+                    font,
+                    b_words,
+                    inner_w - 2 * sub_pad_x,
+                    ui.f(11.0).min(plan_a.css_px),
+                    ui.f(8.8),
+                    step,
+                    -0.01,
+                    1.18,
+                    0,
+                    2,
+                    false,
+                )
+            });
+            let sub_gap = ui.px1(5.);
+            let sub_h = match &plan_b {
+                Some(pb) => pb.total_h + 2 * sub_pad_y,
+                None => ui.px1(5.),
+            };
+            let card_h = mast_h + pad_t + plan_a.total_h + sub_gap + sub_h + pad_b;
+            let mut c = Canvas::new(card_w + 2 * pad, card_h + 2 * pad);
+            draw_card_frame(
+                &mut c,
+                [pad, pad, card_w, card_h],
+                [0.; 4],
+                (rgb(0xf5f4ef), 1.),
+                Some((bw2, INK_DARK)),
+                &[(sh4, sh4, rgb(0xdc2626), 1.)],
+                |_, _, _| {},
+            );
+            draw_label(
+                &mut c,
+                label_font,
+                ui.f(7.0),
+                "DAILY HOOK · VOL. 01",
+                pad + card_w / 2,
+                1,
+                pad + mast_h / 2 - ui.px(1.),
+                0.13,
+                INK_DARK,
+                1.,
+            );
+            let r1_y = pad + mast_h - ui.px1(3.);
+            let rule_t = ui.px1(1.);
+            c.fill_rect(pad + pad_x, r1_y, inner_w, rule_t, INK_DARK, 1.);
+            c.fill_rect(
+                pad + pad_x,
+                r1_y + 2 * rule_t,
+                inner_w,
+                rule_t,
+                INK_DARK,
+                1.,
+            );
+            draw_headline(
+                &mut c,
+                font,
+                &plan_a,
+                pad + pad_x,
+                pad + mast_h + pad_t,
+                inner_w,
+                TextAlign::Center,
+                INK_DARK,
+                AccentStyle::None,
+                None,
+            );
+            let sy = pad + mast_h + pad_t + plan_a.total_h + sub_gap;
+            if let Some(pb) = &plan_b {
+                let sw = (pb.max_line_w + 2 * sub_pad_x).min(inner_w);
+                let sx = pad + (card_w - sw) / 2;
+                c.fill_rect(sx, sy, sw, sub_h, rgb(0xdc2626), 1.);
+                draw_headline(
+                    &mut c,
+                    font,
+                    pb,
+                    sx + sub_pad_x,
+                    sy + sub_pad_y,
+                    sw - 2 * sub_pad_x,
+                    TextAlign::Center,
+                    WHITE,
+                    AccentStyle::None,
+                    None,
+                );
+            } else {
+                let sw = inner_w / 2;
+                c.fill_rect(pad + (card_w - sw) / 2, sy, sw, sub_h, rgb(0xdc2626), 1.);
+            }
+            c.blit_to_rgb(img, 0.);
+        }
+
+        HookTemplate::PriceTag => {
+            let pad_x = ui.px1(10.);
+            let top_h = ui.px1(20.);
+            let ftr_h = ui.px1(24.);
+            let plan = fit_headline(
+                font,
+                words,
+                card_w - 2 * pad_x,
+                ui.f(12.2),
+                ui.f(9.2),
+                step,
+                -0.015,
+                1.24,
+                0,
+                3,
+                false,
+            );
+            let card_h = top_h + plan.total_h + ftr_h;
+            let mut c = Canvas::new(card_w + 2 * pad, card_h + 2 * pad);
+            let r = [ui.f(6.); 4];
+            draw_card_frame(
+                &mut c,
+                [pad, pad, card_w, card_h],
+                r,
+                (rgb(0xfaf8f2), 1.),
+                Some((bw2, INK_DARK)),
+                &[(sh4, sh4, rgb(0xff5500), 1.), (sh6, sh6, INK_DARK, 1.)],
+                |_, _, _| {},
+            );
+            let h_cx = pad as f32 + pad_x as f32 + ui.f(5.5);
+            let h_cy = pad as f32 + (top_h / 2) as f32 + ui.f(1.);
+            c.fill_circle(h_cx, h_cy, ui.f(6.3), rgb(0xd6d3d1), 1.);
+            c.fill_circle(h_cx, h_cy, ui.f(5.0), INK_DARK, 1.);
+            c.fill_circle(h_cx, h_cy, ui.f(3.0), rgb(0x171310), 1.);
+            draw_label(
+                &mut c,
+                label_font,
+                ui.f(7.0),
+                "EDITION // 01",
+                pad + card_w - pad_x,
+                2,
+                h_cy.round() as i32,
+                0.08,
+                rgb(0x57534e),
+                1.,
+            );
+            draw_headline(
+                &mut c,
+                font,
+                &plan,
+                pad + pad_x,
+                pad + top_h,
+                card_w - 2 * pad_x,
+                TextAlign::Left,
+                INK_DARK,
+                AccentStyle::Color(rgb(0xff5500)),
+                None,
+            );
+            let bar_top = pad + top_h + plan.total_h + ui.px1(6.);
+            c.fill_rect(
+                pad + pad_x,
+                bar_top,
+                card_w - 2 * pad_x,
+                ui.px1(1.5),
+                INK_DARK,
+                1.,
+            );
+            let bc_h = ui.px1(9.);
+            let bc_y = bar_top + (pad + card_h - bar_top - bc_h) / 2;
+            let mut bx = pad + pad_x;
+            for &w_u in &[2.0_f32, 1., 3., 1., 2., 1., 3., 1., 2.] {
+                let bw = ui.px1(w_u);
+                c.fill_rect(bx, bc_y, bw, bc_h, INK_DARK, 1.);
+                bx += bw + ui.px1(1.5);
+            }
+            let price = make_badge(
+                label_font,
+                "CLIP",
+                ui.f(7.4),
+                ui.px1(5.),
+                ui.px1(1.5),
+                0.,
+                Some(INK_DARK),
+                None,
+                None,
+                WHITE,
+            );
+            c.overlay_transformed(
+                &price,
+                (pad + card_w - pad_x - price.w / 2) as f32,
+                (bc_y + bc_h / 2) as f32,
+                0.,
+                0.,
+            );
+            c.blit_to_rgb(img, 0.);
+        }
+
+        HookTemplate::SocialPost => {
+            let pad_x = ui.px1(10.);
+            let usr_h = ui.px1(26.);
+            let ftr_h = ui.px1(20.);
+            let plan = fit_headline(
+                font,
+                words,
+                card_w - 2 * pad_x,
+                ui.f(11.8),
+                ui.f(9.0),
+                step,
+                -0.015,
+                1.26,
+                0,
+                3,
+                false,
+            );
+            let card_h = usr_h + plan.total_h + ftr_h;
+            let mut c = Canvas::new(card_w + 2 * pad, card_h + 2 * pad);
+            let r = [ui.f(12.); 4];
+            draw_card_frame(
+                &mut c,
+                [pad, pad, card_w, card_h],
+                r,
+                (WHITE, 1.),
+                Some((bw2, INK_DARK)),
+                &[(sh4, sh4, INK_DARK, 1.)],
+                |_, _, _| {},
+            );
+            let av_r = ui.f(9.);
+            let av_cx = pad as f32 + pad_x as f32 + av_r;
+            let av_cy = pad as f32 + ui.f(14.);
+            c.fill_circle(av_cx, av_cy, av_r, INK_DARK, 1.);
+            draw_label(
+                &mut c,
+                font,
+                ui.f(9.2),
+                "D",
+                av_cx.round() as i32,
+                1,
+                av_cy.round() as i32,
+                0.,
+                WHITE,
+                1.,
+            );
+            let nm_x = (av_cx + av_r + ui.f(6.)).round() as i32;
+            let nm_cy = (av_cy - ui.f(3.8)).round() as i32;
+            let nm_w = draw_label(
+                &mut c,
+                font,
+                ui.f(8.0),
+                "CREATOR",
+                nm_x,
+                0,
+                nm_cy,
+                0.02,
+                INK_DARK,
+                1.,
+            );
+            let tk_r = ui.f(4.8);
+            let tk_cx = (nm_x + nm_w) as f32 + ui.f(3.5) + tk_r;
+            let tk_cy = nm_cy as f32;
+            c.fill_circle(tk_cx, tk_cy, tk_r, rgb(0x1d9bf0), 1.);
+            let cw = ui.f(1.4).max(1.1);
+            c.draw_segment(
+                (tk_cx - ui.f(2.1), tk_cy + ui.f(0.1)),
+                (tk_cx - ui.f(0.5), tk_cy + ui.f(1.8)),
+                cw,
+                WHITE,
+            );
+            c.draw_segment(
+                (tk_cx - ui.f(0.5), tk_cy + ui.f(1.8)),
+                (tk_cx + ui.f(2.3), tk_cy - ui.f(1.6)),
+                cw,
+                WHITE,
+            );
+            draw_label(
+                &mut c,
+                label_font,
+                ui.f(6.6),
+                "@clipnote",
+                nm_x,
+                0,
+                (av_cy + ui.f(4.5)).round() as i32,
+                0.02,
+                rgb(0x71717a),
+                1.,
+            );
+            draw_headline(
+                &mut c,
+                font,
+                &plan,
+                pad + pad_x,
+                pad + usr_h,
+                card_w - 2 * pad_x,
+                TextAlign::Left,
+                INK_DARK,
+                AccentStyle::Color(rgb(0x1d9bf0)),
+                None,
+            );
+            let div_y = pad + usr_h + plan.total_h + ui.px1(5.);
+            c.fill_rect(
+                pad + pad_x,
+                div_y,
+                card_w - 2 * pad_x,
+                ui.px1(1.),
+                rgb(0xe4e4e7),
+                1.,
+            );
+            let st_cy = div_y + (pad + card_h - div_y) / 2;
+            let mut sx = pad + pad_x;
+            for stat in ["12.4K", "2.1K", "890"] {
+                let sw = draw_label(
+                    &mut c,
+                    label_font,
+                    ui.f(6.8),
+                    stat,
+                    sx,
+                    0,
+                    st_cy,
+                    0.04,
+                    rgb(0x71717a),
+                    1.,
+                );
+                sx += sw + ui.px1(9.);
+            }
+            c.blit_to_rgb(img, 0.);
+        }
+
+        HookTemplate::TicketStub => {
+            let stub_w = ui.px1(28.);
+            let main_w = card_w - stub_w;
+            let pad_l = ui.px1(10.);
+            let pad_r = ui.px1(9.);
+            let kicker_h = ui.px1(17.);
+            let pad_b = ui.px1(10.);
+            let bx_pad = ui.px1(2.5);
+            let by_pad = ui.px1(1.2);
+            let plan = fit_headline(
+                font,
+                words,
+                main_w - pad_l - pad_r,
+                ui.f(11.8),
+                ui.f(9.0),
+                step,
+                -0.015,
+                1.24,
+                2 * bx_pad,
+                3,
+                false,
+            );
+            let card_h = (kicker_h + plan.total_h + pad_b).max(ui.px1(56.));
+            let mut c = Canvas::new(card_w + 2 * pad, card_h + 2 * pad);
+            let r = [ui.f(7.); 4];
+            let stub_x = pad + main_w;
+            draw_card_frame(
+                &mut c,
+                [pad, pad, card_w, card_h],
+                r,
+                (rgb(0xfff7ed), 1.),
+                Some((bw2, INK_DARK)),
+                &[(sh4, sh4, INK_DARK, 1.)],
+                |c, clip, radii| {
+                    c.fill_clipped_rect(
+                        clip,
+                        radii,
+                        [stub_x as f32, clip[1], stub_w as f32, clip[3]],
+                        rgb(0xea580c),
+                        1.,
+                    );
+                },
+            );
+            c.vline_dashed(
+                stub_x,
+                pad + ui.px1(2.),
+                pad + card_h - ui.px1(2.),
+                ui.px1(2.),
+                ui.px1(4.),
+                ui.px1(3.),
+                INK_DARK,
+            );
+            draw_label(
+                &mut c,
+                label_font,
+                ui.f(7.0),
+                "NO. 001 · VIP",
+                pad + pad_l,
+                0,
+                pad + kicker_h / 2 + ui.px(1.),
+                0.10,
+                rgb(0xea580c),
+                1.,
+            );
+            draw_headline(
+                &mut c,
+                font,
+                &plan,
+                pad + pad_l,
+                pad + kicker_h + ui.px(1.),
+                main_w - pad_l - pad_r,
+                TextAlign::Left,
+                INK_DARK,
+                AccentStyle::Box {
+                    bg: rgb(0xfed7aa),
+                    fg: INK_DARK,
+                    pad_x: bx_pad,
+                    pad_y: by_pad,
+                },
+                None,
+            );
+            let v_font = scale_css(label_font, ui.f(6.8));
+            let v_track = 0.12 * ui.f(6.8);
+            let (_, v_cap_h) = cap_metrics(&v_font);
+            let vb = bounds(&v_font, "ADMIT ONE", 0, v_track);
+            let mut v_strip = Canvas::new(vb.width() + 4, v_cap_h + 4);
+            let (vw, vh) = (v_strip.w, v_strip.h);
+            draw_label(
+                &mut v_strip,
+                label_font,
+                ui.f(6.8),
+                "ADMIT ONE",
+                vw / 2,
+                1,
+                vh / 2,
+                0.12,
+                WHITE,
+                1.,
+            );
+            c.overlay_rot90_cw(&v_strip, stub_x + stub_w / 2, pad + card_h / 2);
+            c.blit_to_rgb(img, 0.);
+        }
+
+        HookTemplate::DossierTab => {
+            let tab_h = ui.px1(14.);
+            let pad_x = ui.px1(10.);
+            let pad_t = ui.px1(9.);
+            let stamp_row_h = ui.px1(20.);
+            let plan = fit_headline(
+                font,
+                words,
+                card_w - 2 * pad_x,
+                ui.f(12.2),
+                ui.f(9.2),
+                step,
+                -0.015,
+                1.24,
+                0,
+                3,
+                false,
+            );
+            let sheet_h = pad_t + plan.total_h + stamp_row_h;
+            let total_h = tab_h + sheet_h;
+            let mut c = Canvas::new(card_w + 2 * pad, total_h + 2 * pad);
+            let tab_font = scale_css(label_font, ui.f(7.0));
+            let tab_b = bounds(&tab_font, "CASE #04", 0, 0.07 * ui.f(7.0));
+            let tab_w = tab_b.width() + 2 * ui.px1(8.);
+            let bw_i = bw2.round() as i32;
+            let tab_r = [ui.f(6.), ui.f(6.), 0., 0.];
+            c.fill_rrect(
+                pad as f32,
+                pad as f32,
+                tab_w as f32,
+                (tab_h + bw_i) as f32,
+                tab_r,
+                INK_DARK,
+                1.,
+            );
+            let sheet_y = pad + tab_h;
+            draw_card_frame(
+                &mut c,
+                [pad, sheet_y, card_w, sheet_h],
+                [0., ui.f(8.), ui.f(8.), ui.f(8.)],
+                (rgb(0xf5d799), 1.),
+                Some((bw2, INK_DARK)),
+                &[(sh4, sh4, INK_DARK, 1.)],
+                |_, _, _| {},
+            );
+            let in_r = (ui.f(6.) - bw2).max(0.);
+            c.fill_rrect(
+                pad as f32 + bw2,
+                pad as f32 + bw2,
+                tab_w as f32 - 2. * bw2,
+                tab_h as f32 + bw2,
+                [in_r, in_r, 0., 0.],
+                rgb(0xf5d799),
+                1.,
+            );
+            draw_label(
+                &mut c,
+                label_font,
+                ui.f(7.0),
+                "CASE #04",
+                pad + tab_w / 2,
+                1,
+                pad + tab_h / 2 + ui.px(1.),
+                0.07,
+                INK_DARK,
+                1.,
+            );
+            draw_headline(
+                &mut c,
+                font,
+                &plan,
+                pad + pad_x,
+                sheet_y + pad_t,
+                card_w - 2 * pad_x,
+                TextAlign::Left,
+                INK_DARK,
+                AccentStyle::Color(rgb(0xb91c1c)),
+                None,
+            );
+            let stamp = make_badge(
+                label_font,
+                "CONFIDENTIAL",
+                ui.f(6.8),
+                ui.px1(5.),
+                ui.px1(1.5),
+                0.,
+                None,
+                Some((ui.f(1.5).max(1.2), rgb(0xdc2626))),
+                None,
+                rgb(0xdc2626),
+            );
+            c.overlay_transformed(
+                &stamp,
+                (pad + pad_x + stamp.w / 2) as f32,
+                (sheet_y + pad_t + plan.total_h + stamp_row_h / 2) as f32,
+                -2.,
+                0.,
+            );
+            c.blit_to_rgb(img, 0.);
+        }
+
+        HookTemplate::SearchBar => {
+            let pad_x = ui.px1(10.);
+            let top_h = ui.px1(26.);
+            let pad_t = ui.px1(6.);
+            let pad_b = ui.px1(9.);
+            let cur_reserve = ui.px1(5.);
+            let plan = fit_headline(
+                font,
+                words,
+                card_w - 2 * pad_x - cur_reserve,
+                ui.f(12.2),
+                ui.f(9.2),
+                step,
+                -0.015,
+                1.26,
+                0,
+                3,
+                false,
+            );
+            let card_h = top_h + pad_t + plan.total_h + pad_b;
+            let mut c = Canvas::new(card_w + 2 * pad, card_h + 2 * pad);
+            let r = [ui.f(16.); 4];
+            draw_card_frame(
+                &mut c,
+                [pad, pad, card_w, card_h],
+                r,
+                (WHITE, 1.),
+                Some((bw2, INK_DARK)),
+                &[(sh4, sh4, rgb(0x10b981), 1.), (sh6, sh6, INK_DARK, 1.)],
+                |_, _, _| {},
+            );
+            let gl_r = ui.f(8.);
+            let gl_cx = pad as f32 + pad_x as f32 + gl_r;
+            let gl_cy = pad as f32 + (top_h / 2) as f32;
+            c.fill_circle(gl_cx, gl_cy, gl_r, rgb(0x10b981), 1.);
+            c.stroke_rrect(
+                gl_cx - gl_r,
+                gl_cy - gl_r,
+                2. * gl_r,
+                2. * gl_r,
+                [gl_r; 4],
+                ui.f(1.5).max(1.2),
+                INK_DARK,
+                1.,
+            );
+            let sw = ui.f(1.5).max(1.2);
+            c.draw_circle_ring(gl_cx - ui.f(0.8), gl_cy - ui.f(0.8), ui.f(2.8), sw, INK_DARK);
+            c.draw_segment(
+                (gl_cx + ui.f(1.2), gl_cy + ui.f(1.2)),
+                (gl_cx + ui.f(3.4), gl_cy + ui.f(3.4)),
+                sw,
+                INK_DARK,
+            );
+            draw_label(
+                &mut c,
+                label_font,
+                ui.f(7.2),
+                "SEARCHING...",
+                (gl_cx + gl_r + ui.f(6.)) as i32,
+                0,
+                gl_cy.round() as i32,
+                0.06,
+                rgb(0x52525b),
+                1.,
+            );
+            c.fill_rect(
+                pad + pad_x,
+                pad + top_h,
+                card_w - 2 * pad_x,
+                ui.px1(1.5),
+                rgb(0xe4e4e7),
+                1.,
+            );
+            let (end_x, end_base) = draw_headline(
+                &mut c,
+                font,
+                &plan,
+                pad + pad_x,
+                pad + top_h + pad_t,
+                card_w - 2 * pad_x - cur_reserve,
+                TextAlign::Left,
+                INK_DARK,
+                AccentStyle::Color(rgb(0x059669)),
+                None,
+            );
+            c.fill_rect(
+                end_x + ui.px1(2.),
+                end_base + plan.cap_top,
+                ui.px1(2.5),
+                plan.cap_h,
+                INK_DARK,
+                1.,
+            );
+            c.blit_to_rgb(img, 0.);
+        }
+
+        HookTemplate::DmStack => {
+            let (a_words, b_words) = split_two_parts(words);
+            let px_pad = ui.px1(10.);
+            let py_pad = ui.px1(7.);
+            let tag_h = ui.px1(11.);
+            let max_bub_w = (card_w as f32 * 0.92) as i32 - 2 * px_pad;
+            let plan_a = fit_headline(
+                font,
+                a_words,
+                max_bub_w,
+                ui.f(11.8),
+                ui.f(9.0),
+                step,
+                -0.015,
+                1.22,
+                0,
+                2,
+                false,
+            );
+            let plan_b = (!b_words.is_empty()).then(|| {
+                fit_headline(
+                    font,
+                    b_words,
+                    max_bub_w,
+                    plan_a.css_px,
+                    ui.f(9.0),
+                    step,
+                    -0.015,
+                    1.22,
+                    0,
+                    2,
+                    false,
+                )
+            });
+            let tag_font = scale_css(label_font, ui.f(6.6));
+            let tag_min_w = bounds(&tag_font, "DM · NOW", 0, 0.05 * ui.f(6.6)).width();
+            let w_a = (plan_a.max_line_w.max(tag_min_w) + 2 * px_pad)
+                .min((card_w as f32 * 0.92) as i32);
+            let h_a = py_pad + tag_h + plan_a.total_h + py_pad;
+            let gap = ui.px1(6.);
+            let (w_b, h_b) = match &plan_b {
+                Some(pb) => (
+                    (pb.max_line_w + 2 * px_pad).min((card_w as f32 * 0.92) as i32),
+                    pb.total_h + 2 * py_pad,
+                ),
+                None => ((card_w as f32 * 0.44) as i32, ui.px1(14.)),
+            };
+            let total_h = h_a + gap + h_b;
+            let mut c = Canvas::new(card_w + 2 * pad, total_h + 2 * pad);
+            let sh3 = ui.px1(3.);
+            draw_card_frame(
+                &mut c,
+                [pad, pad, w_a, h_a],
+                [ui.f(13.), ui.f(13.), ui.f(13.), ui.f(3.)],
+                (WHITE, 1.),
+                Some((bw2, INK_DARK)),
+                &[(sh3, sh3, INK_DARK, 1.)],
+                |_, _, _| {},
+            );
+            draw_label(
+                &mut c,
+                label_font,
+                ui.f(6.6),
+                "DM · NOW",
+                pad + px_pad,
+                0,
+                pad + py_pad + tag_h / 2 - ui.px(1.),
+                0.05,
+                rgb(0x52525b),
+                1.,
+            );
+            draw_headline(
+                &mut c,
+                font,
+                &plan_a,
+                pad + px_pad,
+                pad + py_pad + tag_h,
+                w_a - 2 * px_pad,
+                TextAlign::Left,
+                INK_DARK,
+                AccentStyle::None,
+                None,
+            );
+            let bx = pad + card_w - w_b;
+            let by = pad + h_a + gap;
+            draw_card_frame(
+                &mut c,
+                [bx, by, w_b, h_b],
+                [ui.f(13.), ui.f(13.), ui.f(3.), ui.f(13.)],
+                (rgb(0x2563eb), 1.),
+                Some((bw2, INK_DARK)),
+                &[(-sh3, sh3, INK_DARK, 1.)],
+                |_, _, _| {},
+            );
+            if let Some(pb) = &plan_b {
+                draw_headline(
+                    &mut c,
+                    font,
+                    pb,
+                    bx + px_pad,
+                    by + py_pad,
+                    w_b - 2 * px_pad,
+                    TextAlign::Right,
+                    WHITE,
+                    AccentStyle::None,
+                    None,
+                );
+            }
+            c.blit_to_rgb(img, 0.);
+        }
+
+        HookTemplate::ParcelLabel => {
+            let (a_words, b_words) = split_two_parts(words);
+            let pad_x = ui.px1(9.);
+            let top_h = ui.px1(18.);
+            let mid_pad_y = ui.px1(8.);
+            let bot_pad_y = ui.px1(6.);
+            let inner_w = card_w - 2 * pad_x;
+            let plan_a = fit_headline(
+                font,
+                a_words,
+                inner_w,
+                ui.f(12.0),
+                ui.f(9.2),
+                step,
+                -0.015,
+                1.20,
+                0,
+                2,
+                false,
+            );
+            let plan_b = (!b_words.is_empty()).then(|| {
+                fit_headline(
+                    font,
+                    b_words,
+                    inner_w,
+                    ui.f(11.0).min(plan_a.css_px),
+                    ui.f(8.8),
+                    step,
+                    -0.01,
+                    1.20,
+                    0,
+                    2,
+                    false,
+                )
+            });
+            let mid_h = plan_a.total_h + 2 * mid_pad_y;
+            let bot_h = match &plan_b {
+                Some(pb) => pb.total_h + 2 * bot_pad_y,
+                None => ui.px1(10.),
+            };
+            let card_h = top_h + mid_h + bot_h;
+            let mut c = Canvas::new(card_w + 2 * pad, card_h + 2 * pad);
+            let arr_w = ui.px1(24.);
+            let arr_x = pad + card_w - arr_w;
+            let bot_y = pad + top_h + mid_h;
+            draw_card_frame(
+                &mut c,
+                [pad, pad, card_w, card_h],
+                [0.; 4],
+                (WHITE, 1.),
+                Some((bw2, INK_DARK)),
+                &[(sh4, sh4, INK_DARK, 1.)],
+                |c, clip, radii| {
+                    c.fill_clipped_rect(
+                        clip,
+                        radii,
+                        [arr_x as f32, clip[1], arr_w as f32, top_h as f32],
+                        rgb(0xfacc15),
+                        1.,
+                    );
+                    c.fill_clipped_rect(
+                        clip,
+                        radii,
+                        [arr_x as f32 - bw2 * 0.5, clip[1], bw2, top_h as f32],
+                        INK_DARK,
+                        1.,
+                    );
+                    c.fill_clipped_rect(
+                        clip,
+                        radii,
+                        [clip[0], clip[1] + top_h as f32 - bw2 * 0.5, clip[2], bw2],
+                        INK_DARK,
+                        1.,
+                    );
+                    c.fill_clipped_rect(
+                        clip,
+                        radii,
+                        [clip[0], bot_y as f32, clip[2], bot_h as f32],
+                        INK_DARK,
+                        1.,
+                    );
+                },
+            );
+            draw_label(
+                &mut c,
+                label_font,
+                ui.f(7.2),
+                "PRIORITY // 01",
+                pad + ui.px1(7.),
+                0,
+                pad + top_h / 2,
+                0.06,
+                INK_DARK,
+                1.,
+            );
+            let (acx, acy) = (
+                arr_x as f32 + arr_w as f32 * 0.5,
+                pad as f32 + top_h as f32 * 0.5,
+            );
+            let arm = ui.f(2.9);
+            let sw = ui.f(1.6).max(1.2);
+            c.draw_segment((acx - arm, acy + arm), (acx + arm, acy - arm), sw, INK_DARK);
+            c.draw_segment((acx - ui.f(0.4), acy - arm), (acx + arm, acy - arm), sw, INK_DARK);
+            c.draw_segment((acx + arm, acy - arm), (acx + arm, acy + ui.f(0.4)), sw, INK_DARK);
+            draw_headline(
+                &mut c,
+                font,
+                &plan_a,
+                pad + pad_x,
+                pad + top_h + mid_pad_y,
+                inner_w,
+                TextAlign::Left,
+                INK_DARK,
+                AccentStyle::None,
+                None,
+            );
+            if let Some(pb) = &plan_b {
+                draw_headline(
+                    &mut c,
+                    font,
+                    pb,
+                    pad + pad_x,
+                    bot_y + bot_pad_y,
+                    inner_w,
+                    TextAlign::Left,
+                    WHITE,
+                    AccentStyle::None,
+                    None,
+                );
+            }
+            c.blit_to_rgb(img, 0.);
+        }
+
+        HookTemplate::RedactedDoc => {
+            let pad_x = ui.px1(10.);
+            let meta_h = ui.px1(16.);
+            let censor_row_h = ui.px1(15.);
+            let bx_pad = ui.px1(3.5);
+            let by_pad = ui.px1(1.5);
+            let inner_w = card_w - 2 * pad_x;
+            let plan = fit_headline(
+                font,
+                words,
+                inner_w,
+                ui.f(12.2),
+                ui.f(9.2),
+                step,
+                -0.01,
+                1.30,
+                2 * bx_pad,
+                3,
+                false,
+            );
+            let card_h = meta_h + plan.total_h + censor_row_h;
+            let mut c = Canvas::new(card_w + 2 * pad, card_h + 2 * pad);
+            draw_card_frame(
+                &mut c,
+                [pad, pad, card_w, card_h],
+                [0.; 4],
+                (rgb(0xf4f3ee), 1.),
+                Some((bw2, INK_DARK)),
+                &[(sh4, sh4, INK_DARK, 1.)],
+                |_, _, _| {},
+            );
+            let m_cy = pad + meta_h / 2 + ui.px(1.);
+            draw_label(
+                &mut c,
+                label_font,
+                ui.f(6.8),
+                "FILE // 2026",
+                pad + pad_x,
+                0,
+                m_cy,
+                0.06,
+                rgb(0x52525b),
+                1.,
+            );
+            draw_label(
+                &mut c,
+                label_font,
+                ui.f(6.8),
+                "DECLASSIFIED",
+                pad + card_w - pad_x,
+                2,
+                m_cy,
+                0.06,
+                rgb(0xdc2626),
+                1.,
+            );
+            draw_headline(
+                &mut c,
+                font,
+                &plan,
+                pad + pad_x,
+                pad + meta_h + ui.px(1.),
+                inner_w,
+                TextAlign::Left,
+                INK_DARK,
+                AccentStyle::Box {
+                    bg: INK_DARK,
+                    fg: rgb(0xfde047),
+                    pad_x: bx_pad,
+                    pad_y: by_pad,
+                },
+                None,
+            );
+            let cy = pad + meta_h + plan.total_h + ui.px1(6.);
+            let ch = ui.px1(4.);
+            let mut cx = pad + pad_x;
+            for frac in [0.38_f32, 0.18, 0.12] {
+                let cw = ((inner_w as f32 * frac).round() as i32).max(4);
+                c.fill_rect(cx, cy, cw, ch, INK_DARK, 1.);
+                cx += cw + ui.px1(4.);
+            }
+            c.blit_to_rgb(img, 1.);
+        }
+
+        HookTemplate::CassetteLabel => {
+            let pad_x = ui.px1(10.);
+            let st_h = ui.px1(4.);
+            let st_top = (bw2 * 0.85).round() as i32;
+            let stripes_total = st_top + 3 * st_h + bw2.round() as i32;
+            let meta_h = ui.px1(15.);
+            let pad_b = ui.px1(9.);
+            let plan = fit_headline(
+                font,
+                words,
+                card_w - 2 * pad_x,
+                ui.f(12.2),
+                ui.f(9.2),
+                step,
+                -0.015,
+                1.22,
+                0,
+                3,
+                false,
+            );
+            let card_h = stripes_total + meta_h + plan.total_h + pad_b;
+            let mut c = Canvas::new(card_w + 2 * pad, card_h + 2 * pad);
+            let r = [ui.f(8.); 4];
+            draw_card_frame(
+                &mut c,
+                [pad, pad, card_w, card_h],
+                r,
+                (rgb(0xfaf6eb), 1.),
+                Some((bw2, INK_DARK)),
+                &[(sh4, sh4, INK_DARK, 1.)],
+                |c, clip, radii| {
+                    for (i, col) in [rgb(0xef4444), rgb(0xf59e0b), rgb(0x0ea5e9)]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let top_off = if i == 0 { 0. } else { (st_top + i as i32 * st_h) as f32 };
+                        let band_h = if i == 0 { (st_top + st_h) as f32 } else { st_h as f32 };
+                        c.fill_clipped_rect(
+                            clip,
+                            radii,
+                            [
+                                clip[0],
+                                clip[1] + top_off,
+                                clip[2],
+                                band_h,
+                            ],
+                            col,
+                            1.,
+                        );
+                    }
+                    c.fill_clipped_rect(
+                        clip,
+                        radii,
+                        [
+                            clip[0],
+                            clip[1] + (st_top + 3 * st_h) as f32,
+                            clip[2],
+                            bw2,
+                        ],
+                        INK_DARK,
+                        1.,
+                    );
+                },
+            );
+            let m_cy = pad + stripes_total + meta_h / 2 + ui.px(1.);
+            draw_label(
+                &mut c,
+                label_font,
+                ui.f(7.0),
+                "SIDE A",
+                pad + pad_x,
+                0,
+                m_cy,
+                0.07,
+                rgb(0x57534e),
+                1.,
+            );
+            draw_label(
+                &mut c,
+                label_font,
+                ui.f(7.0),
+                "60 MIN",
+                pad + card_w - pad_x,
+                2,
+                m_cy,
+                0.07,
+                rgb(0x57534e),
+                1.,
+            );
+            draw_headline(
+                &mut c,
+                font,
+                &plan,
+                pad + pad_x,
+                pad + stripes_total + meta_h + ui.px(1.),
+                card_w - 2 * pad_x,
+                TextAlign::Left,
+                INK_DARK,
+                AccentStyle::Color(rgb(0xdc2626)),
+                None,
+            );
+            c.blit_to_rgb(img, 0.);
+        }
+
+        HookTemplate::DropSticker => {
+            let pad_x = ui.px1(10.);
+            let pad_t = ui.px1(14.);
+            let pad_b = ui.px1(10.);
+            let plan = fit_headline(
+                font,
+                words,
+                card_w - 2 * pad_x,
+                ui.f(12.8),
+                ui.f(9.4),
+                step,
+                -0.01,
+                1.24,
+                0,
+                3,
+                false,
+            );
+            let card_h = pad_t + plan.total_h + pad_b;
+            let mut c = Canvas::new(card_w + 2 * pad, card_h + 2 * pad);
+            let out_bw = bw2.round() as i32;
+            let sh5 = ui.px1(5.);
+            let r_out = [ui.f(12.); 4];
+            let r_mid = [ui.f(10.); 4];
+            let r_in = [(ui.f(10.) - bw2).max(1.); 4];
+            c.fill_rrect(
+                (pad - out_bw + sh5) as f32,
+                (pad - out_bw + sh5) as f32,
+                (card_w + 2 * out_bw) as f32,
+                (card_h + 2 * out_bw) as f32,
+                r_out,
+                INK_DARK,
+                1.,
+            );
+            c.fill_rrect(
+                (pad - out_bw) as f32,
+                (pad - out_bw) as f32,
+                (card_w + 2 * out_bw) as f32,
+                (card_h + 2 * out_bw) as f32,
+                r_out,
+                INK_DARK,
+                1.,
+            );
+            c.fill_rrect(
+                pad as f32,
+                pad as f32,
+                card_w as f32,
+                card_h as f32,
+                r_mid,
+                WHITE,
+                1.,
+            );
+            c.fill_rrect(
+                pad as f32 + bw2,
+                pad as f32 + bw2,
+                card_w as f32 - 2. * bw2,
+                card_h as f32 - 2. * bw2,
+                r_in,
+                rgb(0x1d4ed8),
+                1.,
+            );
+            draw_headline(
+                &mut c,
+                font,
+                &plan,
+                pad + pad_x,
+                pad + pad_t,
+                card_w - 2 * pad_x,
+                TextAlign::Center,
+                WHITE,
+                AccentStyle::Color(rgb(0xbef264)),
+                Some((0, ui.px1(2.), INK_DARK)),
+            );
+            let pill = make_badge(
+                label_font,
+                "DON'T SKIP",
+                ui.f(7.2),
+                ui.px1(7.5),
+                ui.px1(2.),
+                ui.f(99.),
+                Some(rgb(0xbef264)),
+                Some((bw2, INK_DARK)),
+                Some((ui.px1(2.), ui.px1(2.), INK_DARK)),
+                INK_DARK,
+            );
+            c.overlay_transformed(
+                &pill,
+                (pad + ui.px1(10.) + pill.w / 2) as f32,
+                (pad - ui.px(1.)) as f32,
+                -3.,
+                0.,
+            );
+            c.blit_to_rgb(img, 0.);
+        }
+
+        _ => unreachable!(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2202,44 +5282,140 @@ mod tests {
     }
 
     #[test]
-    fn renders_all_nine_hook_templates_distinctly() {
+    fn renders_all_twenty_nine_hook_templates_distinctly() {
         let dir = tempfile::tempdir().unwrap();
         let cover = dir.path().join("cover.png");
         let (w, h) = (360, 640);
         RgbImage::from_pixel(w, h, Rgb([70, 95, 130]))
             .save(&cover)
             .unwrap();
-        let templates = [
-            HookTemplate::Editorial,
-            HookTemplate::BoldBox,
-            HookTemplate::PaperCut,
-            HookTemplate::NeonPulse,
-            HookTemplate::Breaking,
-            HookTemplate::ComicPop,
-            HookTemplate::GoldLuxe,
-            HookTemplate::TapeSlam,
-            HookTemplate::SignalGlitch,
-        ];
-        let mut rendered = Vec::new();
+        let templates = HookTemplate::ALL;
+        assert_eq!(templates.len(), 29);
+        let hook_text = "Wait Until You See This Twist";
+        let verify_dir = std::env::var_os("DARTCLIP_HOOK_VERIFY_DIR").map(PathBuf::from);
+        if let Some(ref vd) = verify_dir {
+            std::fs::create_dir_all(vd).unwrap();
+        }
+        let mut rendered_intro = Vec::new();
+        let mut rendered_live = Vec::new();
         for (i, tpl) in templates.iter().enumerate() {
             let out = dir.path().join(format!("tpl-{i}.png"));
-            render_hook_thumbnail_with_template(
+            let bg_path = dir.path().join(format!("bg-{i}.png"));
+            let fg_path = dir.path().join(format!("fg-{i}.png"));
+            let live_path = dir.path().join(format!("live-{i}.png"));
+            render_hook_layers(
                 &cover,
-                "Wait Until You See This Twist",
+                hook_text,
                 w,
                 h,
                 None,
                 dir.path(),
                 *tpl,
                 &out,
+                IntroLayers {
+                    background: &bg_path,
+                    text: &fg_path,
+                },
             )
             .unwrap();
             let img = image::open(&out).unwrap().to_rgb8();
+            let bg = image::open(&bg_path).unwrap().to_rgb8();
+            let fg = image::open(&fg_path).unwrap().to_rgba8();
             assert_eq!(img.dimensions(), (w, h));
+            assert_eq!(bg.dimensions(), (w, h));
+            assert_eq!(fg.dimensions(), (w, h));
+
+            // Foreground straight-alpha layer must composite back to the flat poster cleanly.
+            let mut max_err = 0u8;
+            let mut solid_fg_pixels = 0usize;
+            for y in 0..h {
+                for x in 0..w {
+                    let b = bg.get_pixel(x, y).0;
+                    let f = fg.get_pixel(x, y).0;
+                    if f[3] == 255 {
+                        solid_fg_pixels += 1;
+                    }
+                    let a = f[3] as f64 / 255.;
+                    for k in 0..3 {
+                        let comp = byte(b[k] as f64 * (1. - a) + f[k] as f64 * a);
+                        max_err = max_err.max(comp.abs_diff(img.get_pixel(x, y)[k]));
+                    }
+                }
+            }
+            assert!(
+                max_err <= 2,
+                "{tpl:?} layer alpha recovery drift max_err={max_err}"
+            );
+            assert!(
+                solid_fg_pixels > 400,
+                "{tpl:?} foreground layer lacks solid pixels ({solid_fg_pixels})"
+            );
+
+            render_live_banner(hook_text, w, h, dir.path(), *tpl, &live_path).unwrap();
+            let live = image::open(&live_path).unwrap().to_rgba8();
+            assert_eq!(live.width(), w);
+            assert!(live.height() <= (f64::from(h) * 0.13) as u32 + 4);
+            assert!(
+                live.pixels().filter(|p| p[3] > 200).count() > 200,
+                "{tpl:?} live banner has too few opaque pixels"
+            );
+
+            if let Some(ref vd) = verify_dir {
+                if is_tactile_template(*tpl) {
+                    let slug = serde_json::to_value(tpl).unwrap();
+                    let slug = slug.as_str().unwrap();
+                    let num = i - 8;
+                    img.save(vd.join(format!("{num:02}-{slug}-intro.png")))
+                        .unwrap();
+                    live.save(vd.join(format!("{num:02}-{slug}-live-banner.png")))
+                        .unwrap();
+                    let mut live_frame = RgbaImage::from_fn(w, h, |x, y| {
+                        let ny = y as f64 / h as f64;
+                        let scrim = if ny < 0.40 {
+                            0.44 * (1. - ny / 0.40)
+                        } else {
+                            0.12
+                        };
+                        let base = [
+                            byte(38. * (1. - scrim)),
+                            byte(44. * (1. - scrim)),
+                            byte(58. * (1. - scrim)),
+                            255,
+                        ];
+                        let _ = x;
+                        Rgba(base)
+                    });
+                    imageops::overlay(&mut live_frame, &live, 0, (f64::from(h) * 0.15) as i64);
+                    live_frame
+                        .save(vd.join(format!("{num:02}-{slug}-live-overlay.png")))
+                        .unwrap();
+                }
+            }
+
             let accents: &[[u8; 3]] = match tpl {
                 HookTemplate::GoldLuxe => &[LUXE_GOLD, LUXE_TEXT],
                 HookTemplate::TapeSlam => &[TAPE_FILL, TAPE_EDGE, TAPE_INK],
                 HookTemplate::SignalGlitch => &[SIGNAL_RED, SIGNAL_CYAN, SIGNAL_TEXT],
+                HookTemplate::MarkerSwipe => &[rgb(0xd9f99d), rgb(0x0b0d0e), rgb(0xfde047)],
+                HookTemplate::NoteCard => &[rgb(0xfffdf7), rgb(0xfef3c7), rgb(0xdc2626), rgb(0xf59e0b)],
+                HookTemplate::StaggerBlock => &[WHITE, rgb(0xef4444), INK_DARK],
+                HookTemplate::PosterStamp => &[WHITE, rgb(0xf43f5e), rgb(0xfda4af)],
+                HookTemplate::StickyPad => &[rgb(0xfef08a), rgb(0xfacc15), rgb(0xef4444), INK_DARK],
+                HookTemplate::ReplyBubble => &[WHITE, rgb(0xfb7185), rgb(0xfde047), INK_DARK],
+                HookTemplate::RetroPopup => &[rgb(0xfafaf9), rgb(0x2563eb), rgb(0xfde047), rgb(0xef4444)],
+                HookTemplate::ReceiptTicket => &[rgb(0xfaf9f5), rgb(0xea580c), rgb(0xdc2626)],
+                HookTemplate::HazardTag => &[rgb(0xfacc15), rgb(0xef4444), INK_DARK],
+                HookTemplate::HeadlinePress => &[rgb(0xf5f4ef), rgb(0xdc2626), INK_DARK],
+                HookTemplate::PriceTag => &[rgb(0xfaf8f2), rgb(0xff5500), INK_DARK],
+                HookTemplate::SocialPost => &[WHITE, rgb(0x1d9bf0), INK_DARK],
+                HookTemplate::TicketStub => &[rgb(0xfff7ed), rgb(0xea580c), rgb(0xfed7aa), INK_DARK],
+                HookTemplate::DossierTab => &[rgb(0xf5d799), rgb(0xb91c1c), rgb(0xdc2626), INK_DARK],
+                HookTemplate::SearchBar => &[WHITE, rgb(0x10b981), rgb(0x059669), INK_DARK],
+                HookTemplate::DmStack => &[WHITE, rgb(0x2563eb), INK_DARK],
+                HookTemplate::ParcelLabel => &[WHITE, rgb(0xfacc15), INK_DARK],
+                HookTemplate::RedactedDoc => &[rgb(0xf4f3ee), rgb(0xfde047), INK_DARK],
+                HookTemplate::CassetteLabel => &[rgb(0xfaf6eb), rgb(0xef4444), rgb(0xf59e0b), rgb(0x0ea5e9)],
+                HookTemplate::DropSticker => &[rgb(0x1d4ed8), rgb(0xbef264), WHITE, INK_DARK],
                 _ => &[],
             };
             for color in accents {
@@ -2248,17 +5424,49 @@ mod tests {
                     "{tpl:?} has no {color:?}"
                 );
             }
-            rendered.push(img.into_raw());
+            rendered_intro.push(img.into_raw());
+            rendered_live.push((live.dimensions(), live.into_raw()));
         }
-        // Every template must produce a visually distinct image.
-        for i in 0..rendered.len() {
-            for j in (i + 1)..rendered.len() {
+        // Every template must produce a visually distinct image in both intro and live_overlay.
+        for i in 0..templates.len() {
+            for j in (i + 1)..templates.len() {
                 assert_ne!(
-                    rendered[i], rendered[j],
-                    "templates {:?} and {:?} rendered identically",
+                    rendered_intro[i], rendered_intro[j],
+                    "templates {:?} and {:?} rendered identically in intro_card",
+                    templates[i], templates[j]
+                );
+                assert_ne!(
+                    rendered_live[i], rendered_live[j],
+                    "templates {:?} and {:?} rendered identically in live_overlay",
                     templates[i], templates[j]
                 );
             }
+        }
+        // Verify square (1:1) and landscape (16:9) aspect ratios also render cleanly.
+        for (aw, ah, tpl) in [
+            (360, 360, HookTemplate::TicketStub),
+            (640, 360, HookTemplate::DropSticker),
+        ] {
+            let aspect_cover = dir.path().join(format!("cover-{aw}x{ah}.png"));
+            let aspect_out = dir.path().join(format!("out-{aw}x{ah}.png"));
+            let aspect_live = dir.path().join(format!("live-{aw}x{ah}.png"));
+            RgbImage::from_pixel(aw, ah, Rgb([60, 80, 110]))
+                .save(&aspect_cover)
+                .unwrap();
+            render_hook_thumbnail_with_template(
+                &aspect_cover,
+                hook_text,
+                aw,
+                ah,
+                None,
+                dir.path(),
+                tpl,
+                &aspect_out,
+            )
+            .unwrap();
+            assert_eq!(image::open(&aspect_out).unwrap().to_rgb8().dimensions(), (aw, ah));
+            render_live_banner(hook_text, aw, ah, dir.path(), tpl, &aspect_live).unwrap();
+            assert_eq!(image::open(&aspect_live).unwrap().width(), aw);
         }
     }
 }
