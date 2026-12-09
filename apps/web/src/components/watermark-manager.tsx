@@ -122,7 +122,11 @@ export function WatermarkManager({ selectedId, onSelect, onDeleted, compact = fa
   }
 
   const uploadFile = async (file: File) => {
-    if (upload.isPending || watermarks.length >= 20) return
+    if (upload.isPending) return
+    if (watermarks.length >= 20) {
+      setError(t.watermarkLibraryLimitReached)
+      return
+    }
     setError("")
     if (file.type.startsWith("image/")) {
       const verdict = validateClipboardImage(file, WATERMARK_IMAGE_MAX_BYTES)
@@ -155,21 +159,30 @@ export function WatermarkManager({ selectedId, onSelect, onDeleted, compact = fa
   const handlePaste = (event: ClipboardEvent<HTMLDivElement>) => {
     const raw = extractClipboardImagesFromDataTransfer(event.clipboardData, {
       multiple: false,
+      target: event.target,
     })
     if (raw.length === 0) return
     event.preventDefault()
     event.stopPropagation()
-    if (busy || watermarks.length >= 20) return
+    if (busy) return
+    if (watermarks.length >= 20) {
+      setError(t.watermarkLibraryLimitReached)
+      return
+    }
     setPasting(true)
     setError("")
-    void prepareClipboardImages(raw).then((files) => {
-      setPasting(false)
-      if (!files[0]) {
+    void prepareClipboardImages(raw)
+      .then((files) => {
+        if (!files[0]) {
+          setError(t.pasteImageFailed)
+          return
+        }
+        void uploadFile(files[0])
+      })
+      .catch(() => {
         setError(t.pasteImageFailed)
-        return
-      }
-      void uploadFile(files[0])
-    })
+      })
+      .finally(() => setPasting(false))
   }
 
   const handlePasteClick = async () => {

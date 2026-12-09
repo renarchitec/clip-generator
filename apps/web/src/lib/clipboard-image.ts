@@ -7,7 +7,7 @@ export const SUPPORTED_CLIPBOARD_IMAGE_MIMES = [
 export type SupportedClipboardImageMime =
   (typeof SUPPORTED_CLIPBOARD_IMAGE_MIMES)[number]
 
-export const MEDIA_IMAGE_MAX_BYTES = 15 * 1024 * 1024
+export { MEDIA_IMAGE_MAX_BYTES } from "@clipper/shared"
 export const WATERMARK_IMAGE_MAX_BYTES = 2 * 1024 * 1024
 
 export type ClipboardImageErrorCode =
@@ -46,7 +46,7 @@ function normalizeMime(raw: string | undefined | null): string {
   return cleaned === "image/jpg" ? "image/jpeg" : cleaned
 }
 
-export function isSupportedClipboardImageMime(
+function isSupportedClipboardImageMime(
   mimeType: string,
 ): mimeType is SupportedClipboardImageMime {
   const normalized = normalizeMime(mimeType)
@@ -64,7 +64,7 @@ function pad2(value: number): string {
   return String(value).padStart(2, "0")
 }
 
-export function buildPastedImageName(
+function buildPastedImageName(
   mimeType: SupportedClipboardImageMime,
   index = 0,
   now = new Date(),
@@ -155,7 +155,7 @@ async function convertBlobToPng(blob: Blob): Promise<Blob | null> {
   })
 }
 
-export async function normalizeClipboardImage(
+async function normalizeClipboardImage(
   blob: Blob,
   options?: { name?: string; mimeType?: string; index?: number; now?: Date },
 ): Promise<File | null> {
@@ -174,15 +174,70 @@ export async function normalizeClipboardImage(
   return new File([converted], fileName, { type: "image/png" })
 }
 
+const NON_TEXT_INPUT_TYPES = new Set([
+  "button",
+  "checkbox",
+  "color",
+  "file",
+  "hidden",
+  "image",
+  "radio",
+  "range",
+  "reset",
+  "submit",
+])
+
+export function isEditableTextTarget(
+  target: EventTarget | null | undefined,
+): boolean {
+  if (!target || typeof target !== "object") return false
+  const element =
+    "tagName" in target && typeof (target as Element).tagName === "string"
+      ? (target as Element)
+      : "parentElement" in target
+        ? (target as Node).parentElement
+        : null
+  if (!element || typeof element.tagName !== "string") return false
+
+  const tag = element.tagName.toLowerCase()
+  if (tag === "textarea") return true
+  if (tag === "input") {
+    const type = ((element as HTMLInputElement).type || "text").toLowerCase()
+    return !NON_TEXT_INPUT_TYPES.has(type)
+  }
+  if ((element as HTMLElement).isContentEditable === true) return true
+  if (typeof element.closest === "function") {
+    return Boolean(
+      element.closest(
+        '[contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]',
+      ),
+    )
+  }
+  return false
+}
+
+function hasPlainTextPayload(data: DataTransfer): boolean {
+  if (typeof data.getData !== "function") return false
+  try {
+    return data.getData("text/plain").length > 0
+  } catch {
+    return false
+  }
+}
+
 /**
  * Synchronously reads raw image blobs from a paste event's DataTransfer.
  * Must run before any await so the caller can decide whether to call event.preventDefault().
  */
 export function extractClipboardImagesFromDataTransfer(
   data: DataTransfer | null | undefined,
-  options?: { multiple?: boolean },
+  options?: { multiple?: boolean; target?: EventTarget | null },
 ): ExtractedClipboardImage[] {
   if (!data) return []
+  // Spreadsheets and word processors copy both text/plain and a cell PNG; let text inputs paste text.
+  if (isEditableTextTarget(options?.target) && hasPlainTextPayload(data)) {
+    return []
+  }
   const multiple = options?.multiple ?? false
   const collected: ExtractedClipboardImage[] = []
   const seen = new Set<string>()

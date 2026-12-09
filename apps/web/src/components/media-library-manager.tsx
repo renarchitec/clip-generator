@@ -156,23 +156,34 @@ export function MediaLibraryManager() {
   }
 
   const handlePaste = (event: ClipboardEvent<HTMLDivElement>) => {
+    if (selecting) return
     const raw = extractClipboardImagesFromDataTransfer(event.clipboardData, {
       multiple: true,
+      target: event.target,
     })
     if (raw.length === 0) return
     event.preventDefault()
     event.stopPropagation()
-    if (busy || selecting) return
+    if (busy) return
+    if (full) {
+      setError(t.imageLibraryLimitReached)
+      toast.error(t.imageLibraryLimitReached)
+      return
+    }
     setPasting(true)
     setError("")
-    void prepareClipboardImages(raw).then((files) => {
-      setPasting(false)
-      if (!files.length) {
+    void prepareClipboardImages(raw)
+      .then((files) => {
+        if (!files.length) {
+          setError(t.pasteImageFailed)
+          return
+        }
+        void uploadFiles(files)
+      })
+      .catch(() => {
         setError(t.pasteImageFailed)
-        return
-      }
-      void uploadFiles(files)
-    })
+      })
+      .finally(() => setPasting(false))
   }
 
   const handlePasteClick = async () => {
@@ -270,7 +281,7 @@ export function MediaLibraryManager() {
       {generate.isError && <p role="alert" className="text-xs text-destructive">{generate.error.message || t.imageLibraryGenerateFailed}</p>}
     </div>}
 
-    {full && <p className="text-xs text-muted-foreground">{t.imageLibraryLimitReached}</p>}
+    {full && error !== t.imageLibraryLimitReached && <p className="text-xs text-muted-foreground">{t.imageLibraryLimitReached}</p>}
     {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
     {report && <div role="alert" aria-labelledby={reportId} className="space-y-1.5 rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-xs">
       <div className="flex items-start gap-2">

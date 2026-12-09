@@ -132,6 +132,7 @@ export function MediaSourcePicker({
     if (!allowImages) return
     const raw = extractClipboardImagesFromDataTransfer(event.clipboardData, {
       multiple: false,
+      target: event.target,
     })
     if (raw.length === 0) return
     event.preventDefault()
@@ -146,6 +147,9 @@ export function MediaSourcePicker({
           return
         }
         uploadFile(files[0])
+      })
+      .catch(() => {
+        setFileError(t.pasteImageFailed)
       })
       .finally(() => setPasting(false))
   }

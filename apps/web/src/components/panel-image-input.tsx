@@ -110,6 +110,7 @@ export function PanelImageInput({
   const handlePaste = (event: ClipboardEvent<HTMLDivElement>) => {
     const raw = extractClipboardImagesFromDataTransfer(event.clipboardData, {
       multiple: false,
+      target: event.target,
     })
     if (raw.length === 0) return
     event.preventDefault()
@@ -124,6 +125,9 @@ export function PanelImageInput({
           return
         }
         uploadImageFile(files[0])
+      })
+      .catch(() => {
+        setPasteError(t.pasteImageFailed)
       })
       .finally(() => setPasting(false))
   }

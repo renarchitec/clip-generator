@@ -1,4 +1,9 @@
 import assert from "node:assert/strict"
+import {
+  extractClipboardImagesFromDataTransfer,
+  isEditableTextTarget,
+  MEDIA_IMAGE_MAX_BYTES,
+} from "./clipboard-image.ts"
 import { planImageUpload, runPool } from "./media-bulk.ts"
 
 const types = ["image/png", "image/jpeg", "image/webp"]
@@ -38,4 +43,79 @@ const file = (name: string, type = "image/png", size = 10) => ({ name, type, siz
 }
 
 assert.deepEqual(await runPool([], 3, async () => 1), [])
+
+{
+  assert.equal(MEDIA_IMAGE_MAX_BYTES, 15 * 1024 * 1024)
+
+  const pngFile = new File([new Uint8Array([137, 80, 78, 71])], "cell.png", {
+    type: "image/png",
+  })
+  const makeClipboard = (plainText: string): DataTransfer =>
+    ({
+      items: [
+        {
+          kind: "file",
+          type: "image/png",
+          getAsFile: () => pngFile,
+        },
+      ],
+      files: [pngFile],
+      types: plainText ? ["text/plain", "text/html", "Files"] : ["text/html", "Files"],
+      getData: (type: string) => (type === "text/plain" ? plainText : ""),
+    }) as unknown as DataTransfer
+
+  const urlInput = { tagName: "INPUT", type: "url" } as unknown as EventTarget
+  const defaultInput = { tagName: "INPUT", type: "" } as unknown as EventTarget
+  const fileInput = { tagName: "INPUT", type: "file" } as unknown as EventTarget
+  const textarea = { tagName: "TEXTAREA" } as unknown as EventTarget
+  const editableDiv = { tagName: "DIV", isContentEditable: true } as unknown as EventTarget
+  const textNodeInEditable = {
+    parentElement: { tagName: "DIV", isContentEditable: true },
+  } as unknown as EventTarget
+  const plainDiv = { tagName: "DIV", isContentEditable: false } as unknown as EventTarget
+  const button = { tagName: "BUTTON" } as unknown as EventTarget
+
+  assert.equal(isEditableTextTarget(urlInput), true)
+  assert.equal(isEditableTextTarget(defaultInput), true)
+  assert.equal(isEditableTextTarget(textarea), true)
+  assert.equal(isEditableTextTarget(editableDiv), true)
+  assert.equal(isEditableTextTarget(textNodeInEditable), true)
+  assert.equal(isEditableTextTarget(fileInput), false)
+  assert.equal(isEditableTextTarget(plainDiv), false)
+  assert.equal(isEditableTextTarget(button), false)
+  assert.equal(isEditableTextTarget(null), false)
+
+  const mixedSpreadsheet = makeClipboard("https://youtu.be/dQw4w9WgXcQ")
+  assert.equal(
+    extractClipboardImagesFromDataTransfer(mixedSpreadsheet, { target: urlInput }).length,
+    0,
+  )
+  assert.equal(
+    extractClipboardImagesFromDataTransfer(mixedSpreadsheet, { target: textarea }).length,
+    0,
+  )
+  assert.equal(
+    extractClipboardImagesFromDataTransfer(mixedSpreadsheet, { target: textNodeInEditable }).length,
+    0,
+  )
+  assert.equal(
+    extractClipboardImagesFromDataTransfer(mixedSpreadsheet, { target: plainDiv }).length,
+    1,
+  )
+  assert.equal(
+    extractClipboardImagesFromDataTransfer(mixedSpreadsheet, { target: fileInput }).length,
+    1,
+  )
+
+  const pureCopiedImage = makeClipboard("")
+  assert.equal(
+    extractClipboardImagesFromDataTransfer(pureCopiedImage, { target: urlInput }).length,
+    1,
+  )
+  assert.equal(
+    extractClipboardImagesFromDataTransfer(pureCopiedImage, { target: textarea }).length,
+    1,
+  )
+}
+
 console.log("media-bulk.spec ok")
