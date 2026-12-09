@@ -18,6 +18,154 @@ use std::{
 
 const MERGE_TTL: Duration = Duration::from_secs(30 * 60);
 const MERGE_FAILED: &str = "Tidak dapat menggabungkan klip.";
+pub(crate) const MERGED_CLIPS_URL: &str = "Merged clips";
+const MERGED_MASTERS_DIR: &str = ".merged-masters";
+
+pub(crate) fn is_merged_master(primary: &Value) -> bool {
+    primary["mergedMaster"].as_bool() == Some(true)
+}
+
+pub(crate) fn is_legacy_merged_job(job: &Value) -> bool {
+    job["mode"] == "manual"
+        && job["status"] == "done"
+        && job["url"] == MERGED_CLIPS_URL
+        && job["primarySource"].is_null()
+}
+
+pub(crate) fn merged_master_source(duration_sec: f64) -> Value {
+    json!({
+        "kind": "clip",
+        "mergedMaster": true,
+        "label": MERGED_CLIPS_URL,
+        "durationSec": duration_sec,
+    })
+}
+
+fn valid_master_job_id(job_id: &str) -> bool {
+    !job_id.is_empty()
+        && job_id.len() <= 128
+        && job_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub(crate) fn merged_master_rel(job_id: &str) -> Option<String> {
+    valid_master_job_id(job_id).then(|| format!("{MERGED_MASTERS_DIR}/{job_id}.mp4"))
+}
+
+pub(crate) fn verify_merged_master(clips_dir: &Path, job_id: &str) -> Option<String> {
+    let rel = merged_master_rel(job_id)?;
+    let dir_meta = clips_dir.join(MERGED_MASTERS_DIR).symlink_metadata().ok()?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return None;
+    }
+    let file_meta = clips_dir.join(&rel).symlink_metadata().ok()?;
+    if file_meta.file_type().is_symlink() || !file_meta.is_file() || file_meta.len() == 0 {
+        return None;
+    }
+    media::checked_path(clips_dir, &rel).ok()?;
+    Some(rel)
+}
+
+pub(crate) fn publish_merged_master(
+    clips_dir: &Path,
+    job_id: &str,
+    source_rel: &str,
+) -> ApiResult<String> {
+    let rel = merged_master_rel(job_id).ok_or_else(ApiError::missing)?;
+    if let Some(existing) = verify_merged_master(clips_dir, job_id) {
+        return Ok(existing);
+    }
+    let raw_src = clips_dir.join(source_rel);
+    let src_meta = raw_src.symlink_metadata()?;
+    if src_meta.file_type().is_symlink() || !src_meta.is_file() || src_meta.len() == 0 {
+        return Err(ApiError::missing());
+    }
+    let source_abs = media::checked_path(clips_dir, source_rel)?;
+    let masters_dir = clips_dir.join(MERGED_MASTERS_DIR);
+    match masters_dir.symlink_metadata() {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(ApiError::unavailable("Merged master directory invalid"));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(&masters_dir)?;
+            let meta = masters_dir.symlink_metadata()?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(ApiError::unavailable("Merged master directory invalid"));
+            }
+        }
+        Err(err) => return Err(err.into()),
+    }
+    let dest = masters_dir.join(format!("{job_id}.mp4"));
+    match fs::hard_link(&source_abs, &dest) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => {
+            let tmp = masters_dir.join(format!(".tmp-{job_id}-{}.mp4", id()));
+            let copy_res = (|| -> std::io::Result<()> {
+                let mut input = fs::File::open(&source_abs)?;
+                let mut output = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)?;
+                let copied = std::io::copy(&mut input, &mut output)?;
+                if copied == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "empty merged master copy",
+                    ));
+                }
+                output.sync_all()?;
+                Ok(())
+            })();
+            if let Err(err) = copy_res {
+                let _ = fs::remove_file(&tmp);
+                return Err(err.into());
+            }
+            match fs::hard_link(&tmp, &dest) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&tmp);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = fs::remove_file(&tmp);
+                }
+                Err(_) => {
+                    if matches!(dest.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        let res = fs::rename(&tmp, &dest);
+                        let _ = fs::remove_file(&tmp);
+                        res?;
+                    } else {
+                        let _ = fs::remove_file(&tmp);
+                    }
+                }
+            }
+        }
+    }
+    verify_merged_master(clips_dir, job_id)
+        .filter(|verified| *verified == rel)
+        .ok_or_else(|| ApiError::unavailable("Merged source unavailable"))
+}
+
+pub(crate) fn remove_merged_master(clips_dir: &Path, job_id: &str) {
+    let Some(rel) = merged_master_rel(job_id) else {
+        return;
+    };
+    let Ok(dir_meta) = clips_dir.join(MERGED_MASTERS_DIR).symlink_metadata() else {
+        return;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return;
+    }
+    let target = clips_dir.join(&rel);
+    if let Ok(meta) = target.symlink_metadata() {
+        if !meta.file_type().is_symlink() && meta.is_file() {
+            let _ = fs::remove_file(target);
+        }
+    }
+}
 
 pub(crate) struct MergeTask {
     response: Value,
@@ -53,8 +201,23 @@ fn source_hook(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<SourceHook>> 
         return Ok(None);
     };
     let editor = db::json_field(row, "clip_editor_settings", Value::Null)?;
+    let job_hooks = media::job_hook_settings(row)?;
     let mut hooks = json!({});
-    db::apply_clip_hooks(&mut hooks, &editor, &media::job_hook_settings(row)?);
+    db::apply_clip_hooks(&mut hooks, &editor, &job_hooks);
+    let job_url: String = row.get("job_url")?;
+    let first_cut_start = editor["primarySegments"]
+        .as_array()
+        .and_then(|cuts| cuts.first())
+        .and_then(|cut| cut["startSec"].as_f64())
+        .or_else(|| editor["start"].as_f64())
+        .unwrap_or(0.);
+    let retains_baked_merge_hook = hooks["hookBanner"] != true
+        && job_url == MERGED_CLIPS_URL
+        && job_hooks["hookBanner"] == true
+        && first_cut_start < 0.05;
+    if retains_baked_merge_hook {
+        hooks = job_hooks;
+    }
     if hooks["hookBanner"] != true {
         return Ok(None);
     }
@@ -62,12 +225,12 @@ fn source_hook(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<SourceHook>> 
     let overlay_duration =
         HookOverlayDuration::from_value(&hooks["hookOverlayDuration"]).unwrap_or_default();
     let job_template: Option<String> = row.get("hook_template")?;
-    let template = HookTemplate::from_value(
-        editor
-            .get("hookTemplate")
-            .filter(|value| !value.is_null())
-            .unwrap_or(&json!(job_template)),
-    );
+    let template_src = if retains_baked_merge_hook {
+        None
+    } else {
+        editor.get("hookTemplate").filter(|value| !value.is_null())
+    };
+    let template = HookTemplate::from_value(template_src.unwrap_or(&json!(job_template)));
     let motion = HookMotion::from_value(&hooks["hookMotion"]);
     Ok(Some(SourceHook {
         style: MergeIntroHook {
@@ -173,7 +336,7 @@ fn prepare(state: &AppState, raw: Value) -> ApiResult<MergeRequest> {
     let (sources, workspace_id) = {
         let db = state.db();
         let mut query = db.prepare(
-            "SELECT c.file_path,c.workspace_id,c.hook_text,j.hook_banner,j.hook_template,
+            "SELECT c.file_path,c.workspace_id,c.hook_text,j.url AS job_url,j.hook_banner,j.hook_template,
              j.hook_motion_entrance,j.hook_motion_exit,j.engagement_json AS job_engagement,
              e.settings AS clip_editor_settings FROM clips c JOIN jobs j ON j.id=c.job_id
              LEFT JOIN editor_clips e ON e.clip_id=c.id
@@ -307,10 +470,13 @@ async fn finish(state: AppState, merge_id: String, request: MergeRequest) {
             .await;
         let saved = merged.and_then(|merged| {
             anyhow::ensure!(!cancel.is_cancelled(), "merge cancelled");
+            publish_merged_master(&state.0.config.clips_dir, &job_id, &file_path)
+                .map_err(|ApiError(_, message)| anyhow::anyhow!(message))?;
             save(&state, &job_id, &clip_id, &file_path, &request, merged)
                 .map_err(|ApiError(_, message)| anyhow::anyhow!(message))
         });
         if saved.is_err() {
+            remove_merged_master(&state.0.config.clips_dir, &job_id);
             let _ = fs::remove_file(&output);
             let _ = fs::remove_file(poster_path(&output));
             let _ = fs::remove_dir(&dir);
@@ -370,11 +536,12 @@ fn save(
         }
         .to_string()
     });
+    let primary_source = merged_master_source(merged.duration_sec).to_string();
     tx.execute(
-        "INSERT INTO jobs (id,workspace_id,url,mode,status,stage,progress,clip_count,target_duration_sec,aspect_ratio,created_at,updated_at,finished_at,
+        "INSERT INTO jobs (id,workspace_id,url,mode,status,stage,progress,clip_count,target_duration_sec,aspect_ratio,reframe,captions,normalize_audio,primary_source_json,created_at,updated_at,finished_at,
                            hook_banner,hook_template,hook_motion_entrance,hook_motion_exit,engagement_json)
-         VALUES (?1,?2,'Merged clips','manual','done','save',100,1,?3,?4,?5,?5,?5,?6,?7,?8,?9,?10)",
-        params![job_id, request.workspace_id, merged.duration_sec.round().max(1.), aspect.as_str(), now,
+         VALUES (?1,?2,'Merged clips','manual','done','save',100,1,?3,?4,'black_bars',0,0,?5,?6,?6,?6,?7,?8,?9,?10,?11)",
+        params![job_id, request.workspace_id, merged.duration_sec.round().max(1.), aspect.as_str(), primary_source, now,
             style.is_some(), template.as_str(), motion.entrance.as_str(), motion.exit.as_str(), engagement],
     )?;
     tx.execute(

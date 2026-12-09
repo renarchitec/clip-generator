@@ -161,7 +161,38 @@ test('editor source helpers distinguish URL jobs and stable trim keys', () => {
   assert.equal(editorRangeKey(22951.61, 23107.89), '22951.61:23107.89')
   assert.equal(needsOriginalSourceClip({ primarySource: { kind: 'url' } }), true)
   assert.equal(needsOriginalSourceClip({ primarySource: { kind: 'upload', mediaId: 'm' } }), false)
+  assert.equal(
+    needsOriginalSourceClip({
+      url: 'Merged clips',
+      primarySource: { kind: 'clip', label: 'Merged clips', durationSec: 14.37 },
+    }),
+    false,
+  )
   assert.equal(needsOriginalSourceClip({}), true)
+})
+
+test('merged clip direct local source payload covers full duration and blocks only when unavailable', () => {
+  const mergedReady = {
+    sourceUrl: '/api/clips/merged-1/editor/source',
+    sourcePrep: null,
+    offset: 0,
+    duration: 14.37,
+    trimStart: 0,
+    trimEnd: 14.37,
+  }
+  assert.equal(isRangeCoveredBySource(mergedReady), true)
+  assert.equal(originalPreviewReady(mergedReady), true)
+  assert.equal(cropSourceReadyForSave({ layout: defaultLayout, ...mergedReady }), true)
+  assert.equal(sourcePreviewBlocked({ layout: defaultLayout, ...mergedReady }), false)
+
+  const mergedMissing = {
+    sourceUrl: null,
+    sourcePrep: { status: 'unavailable', rangeKey: '0:14.37' },
+    trimStart: 0,
+    trimEnd: 14.37,
+  }
+  assert.equal(originalPreviewReady(mergedMissing), false)
+  assert.equal(sourcePreviewBlocked({ layout: defaultLayout, ...mergedMissing }), true)
 })
 
 test('trim-scoped editor source query path and preview readiness follow current trim', () => {

@@ -1154,6 +1154,7 @@ async fn remove(State(state): State<AppState>, Param(id): Param<String>) -> ApiR
         media::remove_file(root, path)?;
     }
     db.execute("DELETE FROM jobs WHERE id=?", [&id])?;
+    clip_merge::remove_merged_master(root, &id);
     for (clip_id, path) in clips {
         media::remove_thumbnail(root, &clip_id, &path);
     }

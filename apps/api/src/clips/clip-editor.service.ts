@@ -54,7 +54,16 @@ import {
   parseCompositionPreviewRequest,
 } from './clip-editor-settings';
 import { ClipEditorSourceService, MAX_SECONDARY_EDITOR_SPAN_SEC, workspaceScopeId } from './clip-editor-source.service';
-import { hookThumbnailFilePath, resolveClipPath } from './clip-path';
+import {
+  MERGED_CLIPS_URL,
+  buildMergedMasterSource,
+  hookThumbnailFilePath,
+  isLegacyMergedJob,
+  isMergedMasterSource,
+  publishMergedMasterFile,
+  resolveClipPath,
+  verifyMergedMasterFile,
+} from './clip-path';
 import { parseRange } from './clips.service';
 
 /** Render budget, counted from the moment the worker picks the job up. */
@@ -198,7 +207,7 @@ export class ClipEditorService {
       if (!secondary) throw new NotFoundException('Video sekunder editor tidak tersedia.');
       secondaryRange = { clipId: secondary.id, ...clampSecondaryRange(secondary, secondaryRange) };
     }
-    const directSourceUrl = await this.browserSourceUrl(source, userId);
+    const directSourceUrl = await this.browserSourceUrl(source, userId, id, clip.jobId);
     const needsOriginal = needsPreparedOriginalSource(source);
     const prepRange = resolveSourcePrepRange(settings, sourceRange);
     const prepared = !directSourceUrl && needsOriginal
@@ -208,13 +217,14 @@ export class ClipEditorService {
     const sourceTimelineOffset = directSourceUrl
       ? 0
       : prepared?.sourceTimelineOffset;
-    const sourcePrep = directSourceUrl ? null : prepared?.sourcePrep ?? (needsOriginal
+    const sourcePrep = directSourceUrl ? null : prepared?.sourcePrep ?? ((needsOriginal || isMergedMasterSource(source.primarySource))
       ? { status: 'unavailable' as const, rangeKey: formatEditorRangeKey(prepRange.start, prepRange.end) }
       : null);
     const secondarySources = await this.secondarySources(id, userId, settings, range?.splitTimeline, secondaryRange);
     const captionState = this.resolveCaptionStateForGet(clip, userId, directSourceUrl, needsOriginal);
     const filmstrip = await this.filmstripService.resolveForEditorGet({
       clipId: id,
+      jobId: clip.jobId,
       userId,
       workspaceId: clip.workspaceId ?? clip.job.workspaceId ?? null,
       source,
@@ -228,7 +238,16 @@ export class ClipEditorService {
           : secondaryPrepRange(settings, sec, range?.splitTimeline),
     });
     return {
-      clip: { id: clip.id, jobId: clip.jobId, title: clip.title, startSec: clip.startSec, endSec: clip.endSec, editorRevision: clip.editorRevision, ...source },
+      clip: {
+        id: clip.id,
+        jobId: clip.jobId,
+        title: clip.title,
+        startSec: clip.startSec,
+        endSec: clip.endSec,
+        editorRevision: clip.editorRevision,
+        url: source.url,
+        primarySource: publicSource(source.primarySource),
+      },
       settings,
       sourceUrl,
       ...(sourceTimelineOffset !== undefined ? { sourceTimelineOffset } : {}),
@@ -242,6 +261,64 @@ export class ClipEditorService {
       activeRender: this.activeRender(id, userId),
       lastRender: this.lastFailure(id, userId),
     };
+  }
+
+  async streamSource(
+    id: string,
+    userId: string,
+    rangeHeader: string | undefined,
+    res: Response,
+  ): Promise<void> {
+    if (!userId.trim()) {
+      throw new NotFoundException('Video sumber editor tidak tersedia.');
+    }
+    const clip = await this.findOwned(id, userId);
+    const { source } = snapshot(clip);
+    if (!isMergedMasterSource(source.primarySource)) {
+      throw new NotFoundException('Video sumber editor tidak tersedia.');
+    }
+    const verified = await verifyMergedMasterFile(this.config.clipsDir, clip.jobId);
+    if (!verified) {
+      throw new NotFoundException('Video sumber editor tidak tersedia.');
+    }
+    const handle = await open(verified.absolutePath, OPEN_NOFOLLOW_FLAGS).catch(() => null);
+    if (!handle) {
+      throw new NotFoundException('Video sumber editor tidak tersedia.');
+    }
+    let handedOff = false;
+    try {
+      const st = await handle.stat();
+      if (!st.isFile() || st.size <= 0) {
+        throw new NotFoundException('Video sumber editor tidak tersedia.');
+      }
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'private, no-cache');
+      res.setHeader('Content-Type', 'video/mp4');
+      if (!rangeHeader) {
+        res.setHeader('Content-Length', st.size);
+        handedOff = pipeFileHandle(handle, res);
+        return;
+      }
+      const range = parseRange(rangeHeader, st.size);
+      if (range === 'invalid') {
+        res.setHeader('Content-Range', `bytes */${st.size}`);
+        res.status(416).end();
+        return;
+      }
+      if (!range) {
+        res.setHeader('Content-Length', st.size);
+        handedOff = pipeFileHandle(handle, res);
+        return;
+      }
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${st.size}`);
+      res.setHeader('Content-Length', range.end - range.start + 1);
+      handedOff = pipeFileHandle(handle, res, range.start, range.end);
+    } finally {
+      if (!handedOff) {
+        await handle.close().catch(() => undefined);
+      }
+    }
   }
 
   serveFilmstrip(
@@ -339,9 +416,9 @@ export class ClipEditorService {
     let resolvedUrl = source.url;
     let resolvedPrimary: PrimaryMediaSource | null = null;
     try {
-      const resolved = await this.media.resolvePrimarySource(userId, source.url, source.primarySource);
+      const resolved = await this.resolveEditorPrimarySource(userId, clip.jobId, source);
       resolvedUrl = resolved.url;
-      resolvedPrimary = resolved.primarySource;
+      resolvedPrimary = workerPrimarySource(resolved.primarySource);
     } catch (error) {
       if (error instanceof NotFoundException || error instanceof BadRequestException) {
         return { status: 'unavailable', code: 'source_unavailable' };
@@ -734,11 +811,18 @@ export class ClipEditorService {
     const edlCuts = editorEffectiveCuts(settings.start, settings.end, settings.primarySegments);
     const expectedFrames = editorTotalFrames(settings.start, settings.end, settings.primarySegments);
 
-    const { url, primarySource } = await this.media.resolvePrimarySource(
-      userId,
-      current.source.url,
-      current.source.primarySource,
-    );
+    let url: string;
+    let primarySource: PrimaryMediaSource | null;
+    try {
+      const resolved = await this.resolveEditorPrimarySource(userId, clip.jobId, current.source);
+      url = resolved.url;
+      primarySource = workerPrimarySource(resolved.primarySource);
+    } catch (error) {
+      if (isMergedMasterSource(current.source.primarySource) && error instanceof NotFoundException) {
+        return { unavailableCode: 'source_unavailable' };
+      }
+      throw error;
+    }
     if (primarySource?.durationSec != null && settings.end > primarySource.durationSec + 0.001) {
       throw new BadRequestException('Rentang klip melebihi durasi sumber.');
     }
@@ -1255,9 +1339,19 @@ export class ClipEditorService {
     };
   }
 
-  private async browserSourceUrl(source: EditorSource, userId: string): Promise<string | null> {
+  private async browserSourceUrl(
+    source: EditorSource,
+    userId: string,
+    clipId?: string,
+    jobId?: string,
+  ): Promise<string | null> {
     const primary = source.primarySource;
     if (!primary || primary.kind === 'url') return null;
+    if (isMergedMasterSource(primary)) {
+      if (!clipId || !jobId) return null;
+      const verified = await verifyMergedMasterFile(this.config.clipsDir, jobId);
+      return verified ? `/api/clips/${encodeURIComponent(clipId)}/editor/source` : null;
+    }
     const route = primary.kind === 'upload' && primary.mediaId ? `/api/media/${encodeURIComponent(primary.mediaId)}/file`
       : primary.kind === 'clip' && primary.clipId ? `/api/clips/${encodeURIComponent(primary.clipId)}/stream` : null;
     if (!route) return null;
@@ -1426,7 +1520,7 @@ export class ClipEditorService {
       ?? settings.end - settings.start;
     if (role === 'demo') throw new ForbiddenException('Editor klip tidak tersedia di mode demo. Unduh aplikasi desktop atau self-host untuk akses tanpa batas.');
 
-    const { url, primarySource } = await this.media.resolvePrimarySource(userId, current.source.url, current.source.primarySource);
+    const { url, primarySource } = await this.resolveEditorPrimarySource(userId, clip.jobId, current.source);
     if (primarySource?.durationSec != null && settings.end > primarySource.durationSec + 0.001) {
       throw new BadRequestException('Rentang klip melebihi durasi sumber.');
     }
@@ -1521,7 +1615,7 @@ export class ClipEditorService {
     const renderId = `clip-editor-${randomUUID()}`;
     const layers = watermarks.map(({ watermarkId: _id, ...layer }) => layer);
     const data: EditorJob = {
-      jobId: renderId, editorSourceCacheScope: workspaceScopeId(userId), url, primarySource, splitScreen, mode: 'manual',
+      jobId: renderId, editorSourceCacheScope: workspaceScopeId(userId), url, primarySource: workerPrimarySource(primarySource), splitScreen, mode: 'manual',
       reframe: settings.reframe, freeCrop: settings.freeCrop, captions: settings.captions, captionStyle: settings.captionStyle,
       hookBanner: settings.hookBanner, hookTemplate: settings.hookTemplate,
       ...readEngagementSettings({ ...settings, youtubeCategoryId: clip.job.youtubeCategoryId }),
@@ -1560,12 +1654,13 @@ export class ClipEditorService {
       if (!rendered) throw new BadGatewayException('Worker tidak mengembalikan satu klip.');
       const filePath = await this.verifyOutput(renderId, rendered);
       await ensureNotCancelled();
+      const preserveSourceTrim = Boolean(settings.primarySegments || isMergedMasterSource(primarySource));
       const persisted: EditorSnapshot = {
-        source: { url, primarySource: publicSource(primarySource) },
+        source: { url, primarySource: persistedSource(primarySource) },
         settings: {
           ...settings,
-          start: settings.primarySegments ? settings.start : rendered.start,
-          end: settings.primarySegments ? settings.end : rendered.end,
+          start: preserveSourceTrim ? settings.start : rendered.start,
+          end: preserveSourceTrim ? settings.end : rendered.end,
           sourceWatermark, splitScreen: publicSplit(splitScreen),
         },
         range: publicRange(ranges[0]),
@@ -1602,7 +1697,55 @@ export class ClipEditorService {
   private async findOwned(id: string, userId: string): Promise<EditorClip> {
     const clip = await this.prisma.clip.findFirst({ where: { id, deletedAt: null, job: { userId } }, include: { job: true } });
     if (!clip) throw new NotFoundException(`Clip ${id} tidak ditemukan.`);
+    return this.ensureMergedMaster(clip);
+  }
+
+  private async ensureMergedMaster(clip: EditorClip): Promise<EditorClip> {
+    if (!isLegacyMergedJob(clip.job)) return clip;
+    const clipSpan = clip.endSec - clip.startSec;
+    const durationSec = Number.isFinite(clipSpan) && clipSpan > 0
+      ? clipSpan
+      : Math.max(1, clip.job.targetDurationSec || 1);
+    const adopted = buildMergedMasterSource(durationSec);
+    try {
+      await publishMergedMasterFile(this.config.clipsDir, clip.jobId, clip.filePath);
+      await this.prisma.job?.updateMany({
+        where: {
+          id: clip.jobId,
+          url: MERGED_CLIPS_URL,
+          mode: 'manual',
+          status: JobStatus.done,
+          OR: [
+            { primarySource: { equals: Prisma.DbNull } },
+            { primarySource: { equals: Prisma.JsonNull } },
+          ],
+        },
+        data: { primarySource: adopted as unknown as Prisma.InputJsonValue },
+      });
+    } catch (error) {
+      if (!(error instanceof NotFoundException)) throw error;
+    }
+    clip.job.primarySource = adopted as unknown as Prisma.JsonValue;
     return clip;
+  }
+
+  private async resolveEditorPrimarySource(
+    userId: string,
+    jobId: string,
+    source: EditorSource,
+  ): Promise<{ url: string; primarySource: PrimaryMediaSource | null }> {
+    if (isMergedMasterSource(source.primarySource)) {
+      const verified = await verifyMergedMasterFile(this.config.clipsDir, jobId);
+      if (!verified) throw new NotFoundException('Video sumber editor tidak tersedia.');
+      return {
+        url: source.url,
+        primarySource: {
+          ...source.primarySource,
+          filePath: verified.relativePath,
+        },
+      };
+    }
+    return this.media.resolvePrimarySource(userId, source.url, source.primarySource);
   }
 
   private async enqueue(data: EditorJob) {
@@ -1754,31 +1897,37 @@ function snapshot(clip: EditorClip): EditorSnapshot {
   const job = clip.job;
   const { hookDisplayMode, hookOverlayDuration, microPrompt: jobPrompt } = readEngagementSettings(job);
   const microPrompt = readClipEngagement(clip.engagement).microPrompt ?? jobPrompt;
-  const primarySource = publicSource(job.primarySource as unknown as PrimaryMediaSource | null);
+  const rawPrimary = job.primarySource as unknown as PrimaryMediaSource | null;
+  const merged = isMergedMasterSource(rawPrimary);
+  const primarySource = persistedSource(rawPrimary);
+  const masterDuration =
+    merged && typeof rawPrimary.durationSec === 'number' && Number.isFinite(rawPrimary.durationSec) && rawPrimary.durationSec > 0
+      ? rawPrimary.durationSec
+      : clip.endSec;
   const ranges = Array.isArray(job.ranges) ? job.ranges as unknown as ManualRange[] : [];
   const sameStart = ranges.filter((range) => Math.abs(range.start - clip.startSec) < 0.01);
-  const originalRange = sameStart.find((range) => {
+  const originalRange = merged ? undefined : (sameStart.find((range) => {
     if (Math.abs(range.end - clip.endSec) < 0.05) return true;
     const cuts = range.primarySegments;
     if (!cuts || cuts.length < 2) return false;
     const frames = cuts.reduce((sum, cut) => sum + Math.round((cut.endSec - cut.startSec) * 30), 0);
     return Math.abs(range.start + frames / 30 - clip.endSec) < 0.1;
   }) ?? sameStart.find((range) => range.title === clip.title)
-    ?? (ranges.length === 1 && job.mode === 'manual' ? ranges[0] : undefined);
+    ?? (ranges.length === 1 && job.mode === 'manual' ? ranges[0] : undefined));
   const watermarks = normalizeStoredWatermarks(job.watermark).map(({ filePath: _path, mimeType: _mime, ...settings }) => settings);
   const outro = job.outro as { outroId?: string } | null;
   return {
     source: { url: job.url, primarySource },
     settings: {
-      start: originalRange?.primarySegments?.[0]?.startSec ?? clip.startSec,
-      end: originalRange?.primarySegments?.at(-1)?.endSec ?? clip.endSec,
+      start: merged ? 0 : (originalRange?.primarySegments?.[0]?.startSec ?? clip.startSec),
+      end: merged ? masterDuration : (originalRange?.primarySegments?.at(-1)?.endSec ?? clip.endSec),
       ...(originalRange?.primarySegments ? { primarySegments: originalRange.primarySegments } : {}),
       ...(originalRange?.splitTimeline ? { splitTimeline: originalRange.splitTimeline } : {}),
       ...(originalRange?.captionCueEdits ? { captionCueEdits: originalRange.captionCueEdits } : {}),
       ...(originalRange?.motionSegments ? { motionSegments: originalRange.motionSegments } : {}),
-      reframe: known(REFRAME_MODES, job.reframe, DEFAULT_REFRAME),
-      freeCrop: normalizeFreeCrop(job.freeCrop),
-      captions: job.captions, hookBanner: job.hookBanner, hookTemplate: normalizeHookTemplate(job.hookTemplate),
+      reframe: merged ? 'black_bars' : known(REFRAME_MODES, job.reframe, DEFAULT_REFRAME),
+      freeCrop: merged ? null : normalizeFreeCrop(job.freeCrop),
+      captions: merged ? false : job.captions, hookBanner: merged ? false : job.hookBanner, hookTemplate: normalizeHookTemplate(job.hookTemplate),
       ...(hookDisplayMode ? { hookDisplayMode } : {}),
       ...(hookOverlayDuration !== undefined ? { hookOverlayDuration } : {}),
       ...(microPrompt ? { microPrompt } : {}),
@@ -1786,22 +1935,34 @@ function snapshot(clip: EditorClip): EditorSnapshot {
         entrance: job.hookMotionEntrance,
         exit: job.hookMotionExit,
       }),
-      hookText: clip.hookText, normalizeAudio: job.normalizeAudio, twoSpeakers: job.twoSpeakers,
-      facecam: job.facecam, facecamLayout: null, aspectRatio: known(ASPECT_RATIOS, job.aspectRatio, DEFAULT_ASPECT),
+      hookText: clip.hookText, normalizeAudio: merged ? false : job.normalizeAudio, twoSpeakers: merged ? false : job.twoSpeakers,
+      facecam: merged ? false : job.facecam, facecamLayout: null, aspectRatio: known(ASPECT_RATIOS, job.aspectRatio, DEFAULT_ASPECT),
       captionLanguage: known(CAPTION_LANGUAGES, job.captionLanguage, DEFAULT_CAPTION_LANGUAGE),
       transcriptSource: known(TRANSCRIPT_SOURCES, job.transcriptSource, DEFAULT_TRANSCRIPT_SOURCE),
-      customHashtags: job.customHashtags, captionStyle: normalizeCaptionStyle(job.captionStyle),
+      customHashtags: job.customHashtags, captionStyle: merged ? null : normalizeCaptionStyle(job.captionStyle),
       watermark: serializeWatermarkValue(watermarks), sourceWatermark: normalizeSourceWatermark(job.sourceWatermark),
       outro: outro?.outroId ? { outroId: outro.outroId } : null,
-      splitScreen: publicSplit(job.splitScreen as unknown as SplitScreenConfig | null),
+      splitScreen: merged ? null : publicSplit(job.splitScreen as unknown as SplitScreenConfig | null),
     },
     range: publicRange(originalRange),
   };
 }
 
-function publicSource(source: PrimaryMediaSource | null): EditorSource['primarySource'] {
+function persistedSource(source: PrimaryMediaSource | null): EditorSource['primarySource'] {
   if (!source) return null;
   const { filePath: _path, ...reference } = source;
+  return reference;
+}
+
+function workerPrimarySource(source: PrimaryMediaSource | null): PrimaryMediaSource | null {
+  if (!source) return null;
+  const { mergedMaster: _merged, ...workerSource } = source as PrimaryMediaSource & { mergedMaster?: unknown };
+  return workerSource;
+}
+
+function publicSource(source: PrimaryMediaSource | null): EditorSource['primarySource'] {
+  if (!source) return null;
+  const { filePath: _path, mergedMaster: _merged, ...reference } = source as PrimaryMediaSource & { mergedMaster?: unknown };
   return reference;
 }
 

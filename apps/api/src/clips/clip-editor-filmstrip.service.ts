@@ -46,6 +46,7 @@ import {
   ClipEditorSourceService,
   workspaceScopeId,
 } from './clip-editor-source.service';
+import { isMergedMasterSource, verifyMergedMasterFile } from './clip-path';
 
 const execFileAsync = promisify(execFile);
 
@@ -115,6 +116,7 @@ export class ClipEditorFilmstripService {
 
   async resolveForEditorGet(params: {
     clipId: string;
+    jobId?: string;
     userId: string;
     workspaceId: string | null;
     source: { url: string; primarySource: PrimaryMediaSource | null };
@@ -126,6 +128,7 @@ export class ClipEditorFilmstripService {
   }): Promise<EditorFilmstripSources | undefined> {
     const {
       clipId,
+      jobId,
       userId,
       workspaceId,
       source,
@@ -140,6 +143,7 @@ export class ClipEditorFilmstripService {
 
     const primaryDescriptor = await this.resolvePrimaryDescriptor(
       clipId,
+      jobId,
       userId,
       workspaceId,
       source,
@@ -182,6 +186,7 @@ export class ClipEditorFilmstripService {
 
   private async resolvePrimaryDescriptor(
     clipId: string,
+    jobId: string | undefined,
     userId: string,
     workspaceId: string | null,
     source: { url: string; primarySource: PrimaryMediaSource | null },
@@ -190,6 +195,34 @@ export class ClipEditorFilmstripService {
   ): Promise<EditorFilmstripSource | null> {
     const slot = 'primary';
     const primary = source.primarySource;
+    if (isMergedMasterSource(primary)) {
+      if (!jobId) return null;
+      const verified = await verifyMergedMasterFile(this.config.clipsDir, jobId);
+      if (!verified) return null;
+      const st = await lstat(verified.absolutePath).catch(() => null);
+      if (!st || st.isSymbolicLink() || !st.isFile() || st.size <= 0) return null;
+      let durationSec = primary.durationSec;
+      if (typeof durationSec !== 'number' || !Number.isFinite(durationSec) || durationSec <= 0) {
+        const probed = await probeMedia(verified.absolutePath).catch(() => null);
+        durationSec = probed?.durationSec;
+      }
+      if (typeof durationSec !== 'number' || !Number.isFinite(durationSec) || durationSec <= 0) {
+        return null;
+      }
+      return this.registerBinding({
+        userId,
+        workspaceId,
+        clipId,
+        slot,
+        relativePath: verified.relativePath,
+        originSec: 0,
+        durationSec,
+        dev: st.dev,
+        ino: st.ino,
+        size: st.size,
+        mtimeMs: st.mtimeMs,
+      });
+    }
     if (primary && primary.kind !== 'url') {
       if (primary.clipId === clipId) return null;
       const local = await this.inspectOwnedLocalVideo(userId, source.url, primary);

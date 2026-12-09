@@ -1407,3 +1407,555 @@ test('NLE caption-cues prepare and composition-preview lifecycle enforce revisio
   assert.equal(lockedSave.status, 'rendering');
   assert.deepEqual(f.jobs.at(-1)?.editorCompositionAnalysis?.twoSpeakerCenters, [0.22, 0.78]);
 });
+
+test('merged clip master persists on merge, streams owner-scoped Range 206, survives repeated fractional overwrites, sibling copy, stale revision, and job cleanup', async (t) => {
+  const { Writable } = await import('node:stream');
+  const { unlink } = await import('node:fs/promises');
+  const { ClipMergeService } = loadSource<typeof import('./clip-merge.service')>(
+    resolve('./clip-merge.service.ts'),
+  );
+  const { JobsService } = loadSource<typeof import('../jobs/jobs.service')>(
+    resolve('../jobs/jobs.service.ts'),
+  );
+
+  const f = await fixture(t);
+  await mkdir(join(f.clipsDir, 'src-job'));
+  await writeFile(join(f.clipsDir, 'src-job/a.mp4'), 'part-a');
+  await writeFile(join(f.clipsDir, 'src-job/b.mp4'), 'part-b');
+
+  const masterContent = '0123456789ABCDEF-merged-master-mp4';
+  const createdJobs = new Map<string, Record<string, unknown>>();
+  const createdClips = new Map<string, Record<string, unknown>>();
+
+  const mergePrisma = {
+    clip: {
+      findMany: async () => [
+        {
+          id: 'c1',
+          workspaceId: 'ws-1',
+          filePath: 'src-job/a.mp4',
+          hookText: 'First Hook',
+          editorSettings: null,
+          job: {
+            url: 'https://www.youtube.com/watch?v=12345678901',
+            hookBanner: true,
+            hookDisplayMode: 'intro_card',
+            hookTemplate: 'paper_cut',
+            hookMotionEntrance: 'fade',
+            hookMotionExit: 'none',
+            hookOverlayDuration: null,
+          },
+        },
+        {
+          id: 'c2',
+          workspaceId: 'ws-1',
+          filePath: 'src-job/b.mp4',
+          hookText: null,
+          editorSettings: null,
+          job: {
+            url: 'https://www.youtube.com/watch?v=12345678901',
+            hookBanner: false,
+            hookDisplayMode: null,
+            hookTemplate: 'editorial',
+            hookMotionEntrance: 'none',
+            hookMotionExit: 'none',
+            hookOverlayDuration: null,
+          },
+        },
+      ],
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        const jobRow = createdJobs.get(String(data.jobId))!;
+        const now = new Date('2026-06-01T00:00:00.000Z');
+        const clipRow = {
+          id: data.id,
+          jobId: data.jobId,
+          workspaceId: data.workspaceId ?? null,
+          title: data.title,
+          startSec: data.startSec,
+          endSec: data.endSec,
+          filePath: data.filePath,
+          hookText: data.hookText ?? null,
+          caption: null,
+          hashtags: [],
+          platformCaptions: null,
+          transcript: null,
+          viralScore: null,
+          engagement: null,
+          editorRevision: 0,
+          editorSettings: null,
+          editorCaptionSource: null,
+          createdAt: now,
+          downloadedAt: null,
+          deletedAt: null,
+          publications: [],
+          job: jobRow,
+        };
+        createdClips.set(String(data.id), clipRow);
+        return clipRow;
+      },
+    },
+    job: {
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        const row = {
+          runSeq: 1,
+          watermark: null,
+          sourceWatermark: null,
+          outro: null,
+          splitScreen: null,
+          freeCrop: null,
+          captionStyle: null,
+          captionLanguage: 'auto',
+          transcriptSource: 'youtube',
+          customHashtags: [],
+          twoSpeakers: false,
+          facecam: false,
+          ...data,
+        };
+        createdJobs.set(String(data.id), row);
+        return row;
+      },
+    },
+    $transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn(mergePrisma),
+  };
+
+  const mergeService = new ClipMergeService(
+    ...([
+      mergePrisma,
+      { clipsDir: f.clipsDir },
+      {
+        client: Promise.resolve({}),
+        add: async (_name: string, data: { output: string }) => ({
+          id: 'merge-bull-1',
+          data,
+          getState: async () => 'completed',
+          waitUntilFinished: async () => {
+            const outAbs = join(f.clipsDir, data.output);
+            await mkdir(join(outAbs, '..'), { recursive: true });
+            await writeFile(outAbs, masterContent);
+            return {
+              filePath: data.output,
+              durationSec: 4.985,
+              width: 1080,
+              height: 1920,
+              aspectRatio: '9:16',
+              firstTrimmed: false,
+            };
+          },
+        }),
+      },
+      {},
+    ] as unknown as ConstructorParameters<typeof ClipMergeService>),
+  );
+
+  const started = await mergeService.start('owner', 'member', {
+    clipIds: ['c1', 'c2'],
+    title: 'Merged Story',
+    introHookMode: 'keep_first',
+  });
+  let mergeStatus = mergeService.status('owner', started.mergeId);
+  for (let i = 0; i < 50 && mergeStatus.status === 'merging'; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+    mergeStatus = mergeService.status('owner', started.mergeId);
+  }
+  assert.equal(mergeStatus.status, 'done');
+  if (mergeStatus.status !== 'done') throw new Error('merge failed');
+
+  const mergedClipId = mergeStatus.clipId;
+  const mergedJobId = mergeStatus.jobId;
+  const masterRel = `.merged-masters/${mergedJobId}.mp4`;
+  assert.equal(await readFile(join(f.clipsDir, masterRel), 'utf8'), masterContent);
+
+  const mergedClipRow = createdClips.get(mergedClipId)!;
+  const mergedJobRow = createdJobs.get(mergedJobId)!;
+  assert.equal(mergedJobRow.hookBanner, true);
+  assert.ok(!JSON.stringify(mergedJobRow.primarySource).includes('filePath'));
+
+  let prepCalls = 0;
+  let urlResolverCalls = 0;
+  const queuedEditorJobs: JobData[] = [];
+  let workerEndSec = 5.0; // Simulates 30fps quantization (150 / 30 = 5.0 > 4.985).
+  let beforeTxCommit = async () => undefined;
+
+  const editorPrisma = {
+    workspace: { findUnique: async () => null },
+    job: {
+      updateMany: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
+        const j = createdJobs.get(where.id);
+        if (j) Object.assign(j, data);
+        return { count: j ? 1 : 0 };
+      },
+    },
+    clip: {
+      findFirst: async ({ where }: { where: { id: string; deletedAt: null; job: { userId: string } } }) => {
+        const c = createdClips.get(where.id);
+        if (!c || c.deletedAt || (c.job as { userId: string }).userId !== where.job.userId) return null;
+        return structuredClone(c);
+      },
+      findUnique: async ({ where }: { where: { id: string } }) => {
+        const c = createdClips.get(where.id);
+        return c ? { workspaceId: c.workspaceId } : null;
+      },
+      updateMany: async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
+        const c = createdClips.get(String(where.id));
+        if (!c) return { count: 0 };
+        const j = c.job as { userId: string; runSeq: number };
+        const wJob = where.job as { userId: string; runSeq: number };
+        if (
+          c.editorRevision !== where.editorRevision ||
+          c.filePath !== where.filePath ||
+          j.userId !== wJob.userId ||
+          j.runSeq !== wJob.runSeq
+        ) {
+          return { count: 0 };
+        }
+        const inc = (data.editorRevision as { increment?: number } | number);
+        const nextRev = typeof inc === 'number' ? inc : Number(c.editorRevision) + (inc.increment ?? 0);
+        Object.assign(c, data, { editorRevision: nextRev });
+        return { count: 1 };
+      },
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        const id = `sibling-${createdClips.size}`;
+        const j = createdJobs.get(String(data.jobId))!;
+        createdClips.set(id, {
+          ...data,
+          id,
+          deletedAt: null,
+          editorRevision: 0,
+          job: j,
+        });
+        return { id };
+      },
+    },
+    $transaction: async <T>(run: (tx: unknown) => Promise<T>) => {
+      await beforeTxCommit();
+      return run(editorPrisma);
+    },
+  };
+
+  const editorService = new ClipEditorService(
+    ...([
+      editorPrisma,
+      { clipsDir: f.clipsDir },
+      {
+        resolvePrimarySource: async () => {
+          urlResolverCalls++;
+          throw new Error('must not call MediaResolverService.resolvePrimarySource for merged clips');
+        },
+        resolveSplitScreen: async () => null,
+        resolveThreePanelRanges: async (_u: string, ranges: unknown) => ranges,
+      },
+      { resolveSettings: async () => [] },
+      { resolveSettings: async () => null },
+      { assertJobAllowed: async () => undefined },
+      {
+        resolveForGet: async () => {
+          prepCalls++;
+          throw new Error('must not enqueue remote editor-source prep');
+        },
+        retryPrepare: async () => {
+          prepCalls++;
+          throw new Error('must not retry remote editor-source prep');
+        },
+      },
+      {
+        client: Promise.resolve({ get: async () => null, set: async () => 'OK' }),
+        add: async (_name: string, data: JobData) => {
+          queuedEditorJobs.push(structuredClone(data));
+          return {
+            id: data.jobId,
+            data,
+            getState: async () => 'completed',
+            waitUntilFinished: async () => {
+              await mkdir(join(f.clipsDir, data.jobId), { recursive: true });
+              await writeFile(join(f.clipsDir, data.jobId, 'clip-01.mp4'), `rendered-${queuedEditorJobs.length}`);
+              return {
+                clips: [{
+                  file: 'clip-01.mp4',
+                  start: data.ranges[0].start,
+                  end: workerEndSec,
+                  title: 'Merged Story',
+                }],
+              };
+            },
+          };
+        },
+        getJob: async () => undefined,
+      },
+      { on: () => undefined },
+    ] as unknown as ConstructorParameters<typeof ClipEditorService>),
+  );
+
+  const controller = new ClipsController(
+    ...([{}, {}, editorService, {}, {}, mergeService] as unknown as ConstructorParameters<typeof ClipsController>),
+  );
+
+  // 1. GET returns direct sourceUrl with offset 0, path-free primarySource, and safe first-edit defaults.
+  const view = await controller.getEditor(mergedClipId, undefined, undefined, { id: 'owner' });
+  const serializedView = JSON.stringify(view);
+  assert.ok(!serializedView.includes('filePath'));
+  assert.ok(!serializedView.includes('.merged-masters'));
+  assert.ok(!serializedView.includes('mergedMaster'));
+  assert.equal(view.sourceUrl, `/api/clips/${mergedClipId}/editor/source`);
+  assert.equal(view.sourceTimelineOffset, 0);
+  assert.equal(view.sourcePrep, undefined);
+  assert.deepEqual(view.clip.primarySource, {
+    kind: 'clip',
+    label: 'Merged clips',
+    durationSec: 4.985,
+  });
+  assert.equal(view.settings.start, 0);
+  assert.equal(view.settings.end, 4.985);
+  assert.equal(view.settings.reframe, 'black_bars');
+  assert.equal(view.settings.captions, false);
+  assert.equal(view.settings.normalizeAudio, false);
+  assert.equal(view.settings.hookBanner, false);
+  assert.equal(view.settings.twoSpeakers, false);
+  assert.equal(view.settings.facecam, false);
+  assert.equal(view.settings.splitScreen, null);
+
+  await assert.rejects(
+    controller.retryEditorSource(mergedClipId, {}, { id: 'owner' }),
+    httpStatus(404),
+  );
+
+  // 2. Owner-scoped Range 206 streaming + 416 invalid range + 404 cross-owner denial.
+  const streamRange = async (userId: string, rangeHeader?: string) => {
+    const chunks: Buffer[] = [];
+    const headers = new Map<string, string | number>();
+    let statusCode = 200;
+    await new Promise<void>((done, fail) => {
+      const res = Object.assign(
+        new Writable({ write(chunk, _enc, cb) { chunks.push(Buffer.from(chunk)); cb(); } }),
+        {
+          setHeader: (k: string, v: string | number) => { headers.set(k.toLowerCase(), v); },
+          status: (code: number) => { statusCode = code; return res; },
+          end: (chunk?: Buffer) => {
+            if (chunk) chunks.push(Buffer.from(chunk));
+            res.emit('finish');
+          },
+          headersSent: false,
+        },
+      );
+      res.on('finish', () => done());
+      res.on('error', fail);
+      controller.streamEditorDirectSource(mergedClipId, rangeHeader, res as never, { id: userId }).catch(fail);
+    });
+    return { statusCode, headers, body: Buffer.concat(chunks).toString('utf8') };
+  };
+
+  const rangeRes = await streamRange('owner', 'bytes=0-15');
+  assert.equal(rangeRes.statusCode, 206);
+  assert.equal(rangeRes.headers.get('content-range'), `bytes 0-15/${masterContent.length}`);
+  assert.equal(rangeRes.body, '0123456789ABCDEF');
+
+  const invalidRange = await streamRange('owner', 'bytes=9999-10000');
+  assert.equal(invalidRange.statusCode, 416);
+
+  await assert.rejects(streamRange('stranger', 'bytes=0-5'), httpStatus(404));
+
+  // 3. Repeated Overwrite with fractional duration (4.985s vs 30fps-quantized 5.0s) never overshoots on next edit.
+  const waitRender = async (targetClipId: string, renderId: string) => {
+    for (let i = 0; i < 200; i++) {
+      const st = await editorService.getRenderStatus(targetClipId, 'owner', renderId);
+      if (st.status !== 'rendering') return st;
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    throw new Error('render timeout');
+  };
+
+  const initialClipRel = String(mergedClipRow.filePath);
+  const save1 = await editorService.save(mergedClipId, 'owner', 'member', {
+    mode: 'overwrite',
+    settings: { start: 0, end: 4.985, hookText: 'Updated Once' },
+  });
+  const done1 = await waitRender(mergedClipId, save1.renderId);
+  assert.equal(done1.status, 'done');
+  assert.deepEqual(queuedEditorJobs[0].primarySource, {
+    kind: 'clip',
+    filePath: masterRel,
+    label: 'Merged clips',
+    durationSec: 4.985,
+  });
+  assert.ok(!JSON.stringify(mergedClipRow.editorSettings).includes('filePath'));
+  await assert.rejects(stat(join(f.clipsDir, initialClipRel)), { code: 'ENOENT' });
+  assert.equal(await readFile(join(f.clipsDir, masterRel), 'utf8'), masterContent);
+
+  const afterSave1 = await editorService.get(mergedClipId, 'owner');
+  assert.equal(afterSave1.settings.end, 4.985);
+  assert.equal(afterSave1.clip.editorRevision, 1);
+
+  const save2 = await editorService.save(mergedClipId, 'owner', 'member', {
+    mode: 'overwrite',
+    settings: { start: afterSave1.settings.start, end: afterSave1.settings.end, hookText: 'Updated Twice' },
+  });
+  const done2 = await waitRender(mergedClipId, save2.renderId);
+  assert.equal(done2.status, 'done');
+  assert.equal(await readFile(join(f.clipsDir, masterRel), 'utf8'), masterContent);
+
+  // 4. Save as new -> delete original -> reopen sibling -> Overwrite again.
+  workerEndSec = 3.5;
+  const copySave = await editorService.save(mergedClipId, 'owner', 'member', {
+    mode: 'new',
+    settings: { start: 0.5, end: 4.0 },
+  });
+  const copyDone = await waitRender(mergedClipId, copySave.renderId);
+  assert.equal(copyDone.status, 'done');
+  const siblingId = copyDone.clipId!;
+  assert.notEqual(siblingId, mergedClipId);
+
+  await unlink(join(f.clipsDir, String(mergedClipRow.filePath))).catch(() => undefined);
+  createdClips.delete(mergedClipId);
+
+  const siblingView = await editorService.get(siblingId, 'owner');
+  assert.equal(siblingView.sourceUrl, `/api/clips/${siblingId}/editor/source`);
+  const siblingSave = await editorService.save(siblingId, 'owner', 'member', {
+    mode: 'overwrite',
+    settings: { start: 0.2, end: 3.7 },
+  });
+  assert.equal((await waitRender(siblingId, siblingSave.renderId)).status, 'done');
+  assert.equal(await readFile(join(f.clipsDir, masterRel), 'utf8'), masterContent);
+
+  // 5. Stale revision during commit fails render cleanly, removes staged dir, and preserves master.
+  beforeTxCommit = async () => {
+    const sib = createdClips.get(siblingId)!;
+    sib.editorRevision = Number(sib.editorRevision) + 1;
+  };
+  const staleSave = await editorService.save(siblingId, 'owner', 'member', {
+    mode: 'overwrite',
+    settings: { start: 0.2, end: 3.2 },
+  });
+  const staleDone = await waitRender(siblingId, staleSave.renderId);
+  assert.equal(staleDone.status, 'failed');
+  await assert.rejects(stat(join(f.clipsDir, staleSave.renderId)), { code: 'ENOENT' });
+  assert.equal(await readFile(join(f.clipsDir, masterRel), 'utf8'), masterContent);
+  beforeTxCommit = async () => undefined;
+
+  assert.equal(prepCalls, 0);
+  assert.equal(urlResolverCalls, 0);
+
+  // 6. Job deletion cleans up the merged master.
+  const siblingRow = createdClips.get(siblingId)!;
+  const jobsService = new JobsService(
+    ...([
+      {
+        job: {
+          findUnique: async () => ({
+            id: mergedJobId,
+            userId: 'owner',
+            status: 'done',
+            runSeq: 1,
+            clips: [{ id: siblingId, filePath: siblingRow.filePath, publications: [], editorSettings: null, engagement: null }],
+          }),
+          delete: async () => ({ id: mergedJobId }),
+        },
+      },
+      { close: () => undefined },
+      { clipsDir: f.clipsDir },
+      {},
+      {},
+      {},
+      {},
+      {},
+    ] as unknown as ConstructorParameters<typeof JobsService>),
+  );
+  await jobsService.remove(mergedJobId, 'owner');
+  await assert.rejects(stat(join(f.clipsDir, masterRel)), { code: 'ENOENT' });
+});
+
+test('legacy null-source merged clip adopts master lazily under concurrent GET/save and fails locally when master is missing', async (t) => {
+  const { unlink } = await import('node:fs/promises');
+  const f = await fixture(t);
+
+  await mkdir(join(f.clipsDir, 'legacy-job'));
+  const legacyBytes = 'legacy-merged-video-bytes';
+  await writeFile(join(f.clipsDir, 'legacy-job/legacy-clip.mp4'), legacyBytes);
+
+  let persistedPrimary: unknown = null;
+  f.original.id = 'legacy-clip';
+  f.original.jobId = 'legacy-job';
+  f.original.filePath = 'legacy-job/legacy-clip.mp4';
+  f.original.startSec = 0;
+  f.original.endSec = 7.42;
+  Object.assign(f.original.job, {
+    id: 'legacy-job',
+    url: 'Merged clips',
+    mode: 'manual',
+    status: 'done',
+    primarySource: null,
+    reframe: 'center_crop',
+    captions: true,
+    normalizeAudio: true,
+    hookBanner: true,
+    aspectRatio: '16:9',
+  });
+
+  const prismaRef = (f.service as unknown as { prisma: Record<string, unknown> }).prisma;
+  prismaRef.job = {
+    updateMany: async ({ data }: { data: { primarySource: unknown } }) => {
+      persistedPrimary = data.primarySource;
+      f.original.job.primarySource = data.primarySource as never;
+      return { count: 1 };
+    },
+  };
+
+  let prepCalls = 0;
+  const editorSource = (f.service as unknown as {
+    editorSource: { resolveForGet: () => Promise<unknown>; retryPrepare: () => Promise<unknown> };
+  }).editorSource;
+  editorSource.resolveForGet = async () => { prepCalls++; throw new Error('unexpected remote prep'); };
+  editorSource.retryPrepare = async () => { prepCalls++; throw new Error('unexpected remote retry'); };
+
+  f.setResult(async () => ({ clips: [{ file: 'clip-01.mp4', start: 0, end: 5.0, title: 'Legacy' }] }));
+
+  const [getRes, saveRes] = await Promise.all([
+    f.service.get('legacy-clip', 'owner'),
+    f.service.save('legacy-clip', 'owner', 'member', {
+      mode: 'overwrite',
+      settings: { start: 0, end: 5.0 },
+    }),
+  ]);
+  for (let i = 0; i < 200; i++) {
+    const st = await f.service.getRenderStatus('legacy-clip', 'owner', saveRes.renderId);
+    if (st.status !== 'rendering') {
+      assert.equal(st.status, 'done');
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 5));
+  }
+
+  assert.equal(getRes.sourceUrl, '/api/clips/legacy-clip/editor/source');
+  assert.equal(getRes.sourceTimelineOffset, 0);
+  assert.equal(getRes.settings.start, 0);
+  assert.equal(getRes.settings.end, 7.42);
+  assert.equal(getRes.settings.aspectRatio, '16:9');
+  assert.equal(getRes.settings.reframe, 'black_bars');
+  assert.equal(getRes.settings.captions, false);
+  assert.equal(getRes.settings.normalizeAudio, false);
+  assert.equal(getRes.settings.hookBanner, false);
+  assert.ok(persistedPrimary && !JSON.stringify(persistedPrimary).includes('filePath'));
+  assert.equal(
+    await readFile(join(f.clipsDir, '.merged-masters/legacy-job.mp4'), 'utf8'),
+    legacyBytes,
+  );
+  assert.equal(f.jobs[0].primarySource?.filePath, '.merged-masters/legacy-job.mp4');
+
+  // Remove the registered master on disk: GET marks sourcePrep unavailable, stream & save fail 404 locally.
+  await unlink(join(f.clipsDir, '.merged-masters/legacy-job.mp4'));
+  const missingView = await f.service.get('legacy-clip', 'owner');
+  assert.equal(missingView.sourceUrl, null);
+  assert.equal(missingView.sourcePrep?.status, 'unavailable');
+  await assert.rejects(
+    f.service.streamSource('legacy-clip', 'owner', undefined, {} as never),
+    httpStatus(404),
+  );
+  await assert.rejects(
+    f.service.save('legacy-clip', 'owner', 'member', {
+      mode: 'overwrite',
+      settings: { start: 0, end: 3.0 },
+    }),
+    (err: unknown) =>
+      httpStatus(404)(err) && !String(err).includes('URL tidak valid'),
+  );
+  assert.equal(f.jobs.length, 1);
+  assert.equal(prepCalls, 0);
+});

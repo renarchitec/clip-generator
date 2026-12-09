@@ -328,6 +328,7 @@ pub(crate) fn public(v: &mut Value) {
         Value::Object(obj) => {
             obj.remove("filePath");
             obj.remove("file_path");
+            obj.remove("mergedMaster");
             for v in obj.values_mut() {
                 public(v)
             }
@@ -346,7 +347,7 @@ pub(crate) struct Context {
     pub(crate) caption_source: Option<EditorCaptionSource>,
 }
 
-pub(crate) fn load(db: &Connection, id: &str) -> ApiResult<Context> {
+pub(crate) fn load(state: &AppState, db: &Connection, id: &str) -> ApiResult<Context> {
     let (job_id, path, raw_caption_source, mut clip): (String, String, Option<String>, Value) = db
         .query_row("SELECT * FROM clips WHERE id=?1", [id], |r| {
             Ok((
@@ -374,6 +375,27 @@ pub(crate) fn load(db: &Connection, id: &str) -> ApiResult<Context> {
             job[k] = v.clone()
         }
     }
+    if clip_merge::is_legacy_merged_job(&job) {
+        let clip_span =
+            clip["endSec"].as_f64().unwrap_or(0.) - clip["startSec"].as_f64().unwrap_or(0.);
+        let duration_sec = if clip_span.is_finite() && clip_span > 0. {
+            clip_span
+        } else {
+            job["targetDurationSec"]
+                .as_f64()
+                .filter(|d| d.is_finite() && *d > 0.)
+                .unwrap_or(1.)
+        };
+        let primary = clip_merge::merged_master_source(duration_sec);
+        if clip_merge::publish_merged_master(&state.0.config.clips_dir, &job_id, &path).is_ok() {
+            db.execute(
+                "UPDATE jobs SET primary_source_json=?2 WHERE id=?1 AND primary_source_json IS NULL",
+                params![&job_id, primary.to_string()],
+            )?;
+        }
+        job["primarySource"] = primary;
+    }
+    let is_merged = clip_merge::is_merged_master(&job["primarySource"]);
     clip["jobId"] = json!(job_id);
     clip["url"] = job["url"].clone();
     clip["primarySource"] = job["primarySource"].clone();
@@ -406,6 +428,23 @@ pub(crate) fn load(db: &Connection, id: &str) -> ApiResult<Context> {
     {
         settings = serde_json::from_str(&saved).map_err(anyhow::Error::from)?;
         has_snapshot = true;
+    } else if is_merged {
+        let master_duration = job["primarySource"]["durationSec"]
+            .as_f64()
+            .filter(|d| d.is_finite() && *d > 0.)
+            .unwrap_or_else(|| clip["endSec"].as_f64().unwrap_or(0.));
+        settings["start"] = json!(0.0);
+        settings["end"] = json!(master_duration);
+        settings["reframe"] = json!("black_bars");
+        settings["freeCrop"] = Value::Null;
+        settings["captions"] = json!(false);
+        settings["captionStyle"] = Value::Null;
+        settings["normalizeAudio"] = json!(false);
+        settings["hookBanner"] = json!(false);
+        settings["twoSpeakers"] = json!(false);
+        settings["facecam"] = json!(false);
+        settings["facecamLayout"] = Value::Null;
+        settings["splitScreen"] = Value::Null;
     }
     if !settings["hookMotion"].is_object() {
         settings["hookMotion"] = json!({"entrance": "none", "exit": "none"});
@@ -499,6 +538,24 @@ fn original_range(job: &Value, clip: &Value, has_snapshot: bool) -> Value {
         })
         .cloned()
         .unwrap_or_default()
+}
+
+pub(crate) fn primary_local_source(
+    state: &AppState,
+    db: &Connection,
+    job: &Value,
+) -> ApiResult<Option<String>> {
+    let primary = &job["primarySource"];
+    if clip_merge::is_merged_master(primary) {
+        let Some(job_id) = job["id"].as_str() else {
+            return Ok(None);
+        };
+        return Ok(clip_merge::verify_merged_master(
+            &state.0.config.clips_dir,
+            job_id,
+        ));
+    }
+    local_source(state, db, primary)
 }
 
 pub(crate) fn local_source(
@@ -724,7 +781,7 @@ async fn view(
     };
     let (ctx, local_path, mut secondary_sources, secondary_query, active_render, last_render) = {
         let db = state.db();
-        let ctx = load(&db, &id)?;
+        let ctx = load(&state, &db, &id)?;
         let secondary_query = if let Some((id, bounds)) = secondary_query {
             let clip = secondary_videos(&ctx.settings)
                 .find(|clip| clip["id"] == id && clip["kind"] == "url" && clip["url"].is_string())
@@ -733,7 +790,7 @@ async fn view(
         } else {
             None
         };
-        let local_path = local_source(&state, &db, &ctx.job["primarySource"])?;
+        let local_path = primary_local_source(&state, &db, &ctx.job)?;
         let mut sources = serde_json::Map::new();
         for clip in secondary_videos(&ctx.settings).filter(|clip| clip["kind"] != "url") {
             if let Some(clip_id) = clip["id"].as_str() {
@@ -1217,7 +1274,7 @@ async fn retry_source(
     if !body.is_object() {
         return Err(ApiError::bad("Invalid editor source retry body"));
     }
-    let ctx = load(&state.db(), &id)?;
+    let ctx = load(&state, &state.db(), &id)?;
     let requested = if body.get("start").is_some() || body.get("end").is_some() {
         Some(editor_source::parse_range_body(&body)?)
     } else {
@@ -1270,7 +1327,8 @@ async fn source(
 ) -> ApiResult<Response> {
     let path = {
         let db = state.db();
-        local_source(&state, &db, &load(&db, &id)?.job["primarySource"])?
+        let ctx = load(&state, &db, &id)?;
+        primary_local_source(&state, &db, &ctx.job)?
     }
     .ok_or_else(ApiError::missing)?;
     let mime = match Path::new(&path).extension().and_then(|e| e.to_str()) {
@@ -1598,13 +1656,18 @@ fn prepare(
         }
     }
     raw["primarySource"] = ctx.job["primarySource"].clone();
-    if let Some(path) = local_source(state, db, &raw["primarySource"])? {
+    if let Some(path) = primary_local_source(state, db, &ctx.job)? {
         if raw["primarySource"]["clipId"] == ctx.clip["id"] {
             return Err(ApiError::bad(
                 "A clip cannot use its own render as a source",
             ));
         }
         raw["primarySource"]["filePath"] = json!(path)
+    } else if !editor_source::needs_prepared_primary(&raw["primarySource"]) {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "Editor source video is unavailable.".into(),
+        ));
     } else {
         source_url(&raw["url"])?;
         raw["primarySource"] = Value::Null
@@ -1775,7 +1838,7 @@ async fn save(
         .to_owned();
     let (ctx, settings, job) = {
         let db = state.db();
-        let ctx = load(&db, &original)?;
+        let ctx = load(&state, &db, &original)?;
         if ctx.job["status"].as_str() != Some("done") {
             return Err(ApiError(
                 StatusCode::CONFLICT,
@@ -1946,7 +2009,7 @@ async fn execute_render(
     }
     let mut db = state.db();
     let tx = db.transaction()?;
-    let current = load(&tx, original)?;
+    let current = load(state, &tx, original)?;
     if current.path != ctx.path
         || current.clip["editorRevision"] != ctx.clip["editorRevision"]
         || current.job["status"] != "done"

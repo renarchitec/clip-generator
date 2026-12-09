@@ -512,7 +512,7 @@ pub(crate) async fn serve_filmstrip(
 
     {
         let db = state.db();
-        let ctx = editor::load(&db, &clip_id).map_err(|_| ApiError::missing())?;
+        let ctx = editor::load(&state, &db, &clip_id).map_err(|_| ApiError::missing())?;
         let current_ws = ctx.clip["workspaceId"]
             .as_str()
             .or_else(|| ctx.job["workspaceId"].as_str())
@@ -1108,8 +1108,8 @@ pub(crate) async fn prepare_caption_cues(
 
     let (ctx, local_rel) = {
         let db = state.db();
-        let ctx = editor::load(&db, &clip_id)?;
-        let local_rel = editor::local_source(&state, &db, &ctx.job["primarySource"])?;
+        let ctx = editor::load(&state, &db, &clip_id)?;
+        let local_rel = editor::primary_local_source(&state, &db, &ctx.job)?;
         (ctx, local_rel)
     };
     let revision = ctx.clip["editorRevision"].as_i64().unwrap_or(0);
@@ -1268,7 +1268,7 @@ pub(crate) async fn prepare_caption_cues(
             Ok(incoming) => {
                 let mut db = bg_state.db();
                 if let Ok(tx) = db.transaction() {
-                    if let Ok(current) = editor::load(&tx, &bg_clip_id) {
+                    if let Ok(current) = editor::load(&bg_state, &tx, &bg_clip_id) {
                         if current.clip["editorRevision"].as_i64() == Some(revision) {
                             let merged = match &current.caption_source {
                                 Some(existing) => existing.merge(&incoming, known_duration),
@@ -1356,7 +1356,7 @@ pub(crate) async fn prepare_composition_preview(
     }
     let (ctx, mut merged_settings, revision) = {
         let db = state.db();
-        let ctx = editor::load(&db, &clip_id)?;
+        let ctx = editor::load(&state, &db, &clip_id)?;
         let revision = ctx.clip["editorRevision"].as_i64().unwrap_or(0);
         if req.base_revision != revision {
             return Err(ApiError::coded(
@@ -1542,7 +1542,7 @@ pub(crate) async fn get_composition_preview(
     let clips_dir = &state.0.config.clips_dir;
     let revision = {
         let db = state.db();
-        let ctx = editor::load(&db, &clip_id).map_err(|_| ApiError::missing())?;
+        let ctx = editor::load(&state, &db, &clip_id).map_err(|_| ApiError::missing())?;
         ctx.clip["editorRevision"].as_i64().unwrap_or(0)
     };
     let mut store = state
@@ -1591,7 +1591,7 @@ pub(crate) async fn stream_composition_preview(
     let clips_dir = &state.0.config.clips_dir;
     let revision = {
         let db = state.db();
-        let ctx = editor::load(&db, &clip_id).map_err(|_| ApiError::missing())?;
+        let ctx = editor::load(&state, &db, &clip_id).map_err(|_| ApiError::missing())?;
         ctx.clip["editorRevision"].as_i64().unwrap_or(0)
     };
     let rel = {
@@ -1730,7 +1730,7 @@ async fn build_composition_plan(
         if known_duration.is_some_and(|d| end > d + 0.001) {
             return Err(ApiError::bad("Trim range exceeds source duration"));
         }
-        let local_rel = editor::local_source(state, &db, &ctx.job["primarySource"])?;
+        let local_rel = editor::primary_local_source(state, &db, &ctx.job)?;
         if local_rel.is_none() && editor_source::needs_prepared_primary(&ctx.job["primarySource"]) {
             source_url(&ctx.job["url"])?;
         }

@@ -4953,3 +4953,178 @@ async fn nle_motion_presets_active_boundaries_untransformed_overlays_and_clean_c
     assert_eq!((probed.width, probed.height), (540, 960));
     assert_eq!(count_video_frames(&tools, &comp_path), 30);
 }
+
+#[tokio::test]
+async fn merged_clip_with_baked_intro_rerenders_from_master_without_stt_or_double_crop() {
+    use dartclip_core::pipeline::{MergeClipInput, MergeIntroHook};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let tools = tools(root).await;
+    let clips_dir = root.join("clips");
+    std::fs::create_dir_all(&clips_dir).unwrap();
+
+    let clip_a = root.join("part_a.mp4");
+    let clip_b = root.join("part_b.mp4");
+    for (dest, body_color, freq) in [(&clip_a, "red", 440), (&clip_b, "green", 660)] {
+        let lavfi_v = format!(
+            "color=c={body_color}:s=360x640:r=30:d=1.2,drawbox=x=0:y=0:w=iw:h=24:c=blue:t=fill,drawbox=x=0:y=ih-24:w=iw:h=24:c=blue:t=fill"
+        );
+        let lavfi_a = format!("sine=frequency={freq}:sample_rate=48000:duration=1.2");
+        execute(
+            ffmpeg(&tools.ffmpeg)
+                .args([
+                    "-f", "lavfi", "-i", &lavfi_v, "-f", "lavfi", "-i", &lavfi_a, "-c:v",
+                    "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+                ])
+                .arg(dest),
+        );
+    }
+
+    let mut cfg = PipelineConfig::new(tools.clone(), &clips_dir);
+    cfg.font_dir = Some(fonts());
+    // Intentionally configure neither LLM nor STT and provide no VTT files.
+    let pipeline = Pipeline::new(cfg);
+    let cancel = CancellationToken::new();
+
+    let merged_clip_dir = clips_dir.join("merge-job");
+    std::fs::create_dir_all(&merged_clip_dir).unwrap();
+    let merged_clip_path = merged_clip_dir.join("merged-01.mp4");
+    let merged = pipeline
+        .merge_clips(
+            &[
+                MergeClipInput {
+                    path: clip_a,
+                    trim_start_sec: 0.0,
+                },
+                MergeClipInput {
+                    path: clip_b,
+                    trim_start_sec: 0.0,
+                },
+            ],
+            &merged_clip_path,
+            Some(&MergeIntroHook {
+                text: "Merged Intro".into(),
+                template: HookTemplate::Editorial,
+                motion: HookMotion::default(),
+            }),
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(merged.aspect_ratio, AspectRatio::Portrait);
+    assert!(
+        merged.duration_sec > 3.1 && merged.duration_sec < 3.5,
+        "unexpected merged duration: {}",
+        merged.duration_sec
+    );
+
+    let master_dir = clips_dir.join(".merged-masters");
+    std::fs::create_dir_all(&master_dir).unwrap();
+    let master_path = master_dir.join("merge-job.mp4");
+    std::fs::hard_link(&merged_clip_path, &master_path).unwrap();
+    let master_bytes = std::fs::read(&master_path).unwrap();
+    // Unlink the clip output to prove re-rendering reads exclusively from the immutable master.
+    std::fs::remove_file(&merged_clip_path).unwrap();
+
+    let rerender_job = JobData::from_json(serde_json::json!({
+        "jobId": "editor-rerender-portrait",
+        "url": "Merged clips",
+        "primarySource": {
+            "kind": "clip",
+            "filePath": ".merged-masters/merge-job.mp4",
+            "durationSec": merged.duration_sec,
+        },
+        "mode": "manual",
+        "aspectRatio": "9:16",
+        "reframe": "black_bars",
+        "captions": false,
+        "normalizeAudio": false,
+        "hookBanner": false,
+        "hookText": "Merged Intro",
+        "editorTimelineVersion": 1,
+        "params": { "clipCount": 1, "targetDurationSec": merged.duration_sec },
+        "ranges": [{
+            "start": 0.0,
+            "end": merged.duration_sec,
+            "title": "Merged clips",
+            "hookText": "Merged Intro"
+        }]
+    }))
+    .unwrap();
+    let rerendered = pipeline
+        .run_job(&rerender_job, &cancel, |_| std::future::ready(()))
+        .await
+        .unwrap();
+    assert_eq!(rerendered.clips.len(), 1);
+    let out_portrait = clips_dir
+        .join("editor-rerender-portrait")
+        .join(&rerendered.clips[0].file);
+    let portrait_info = probe_media(&tools.ffprobe, &out_portrait).await.unwrap();
+    assert_eq!((portrait_info.width, portrait_info.height), (1080, 1920));
+    assert!(portrait_info.has_audio);
+    assert!(
+        (portrait_info.duration - merged.duration_sec).abs() < 0.15,
+        "expected ~{}s without double intro, got {}s",
+        merged.duration_sec,
+        portrait_info.duration
+    );
+
+    // At 1.3s (after the ~0.9s baked intro, inside clip_a), top/bottom blue edge bands and red center stay intact.
+    let body_a = frame(&tools, &out_portrait, "1.3");
+    let top_px = body_a.get_pixel(540, 12);
+    let mid_px = body_a.get_pixel(540, 960);
+    let bot_px = body_a.get_pixel(540, 1908);
+    assert!(top_px[2] > 180 && top_px[0] < 80, "top edge clipped: {top_px:?}");
+    assert!(mid_px[0] > 180 && mid_px[1] < 80, "body_a center mismatch: {mid_px:?}");
+    assert!(bot_px[2] > 180 && bot_px[0] < 80, "bottom edge clipped: {bot_px:?}");
+
+    // At 2.7s (inside clip_b), center is green (#008000 -> ~[0, 127, 0]).
+    let body_b = frame(&tools, &out_portrait, "2.7");
+    let mid_b = body_b.get_pixel(540, 960);
+    assert!(
+        mid_b[1] > 90 && mid_b[0] < 60 && mid_b[2] < 60,
+        "body_b center mismatch: {mid_b:?}"
+    );
+
+    // Trimming past the baked intro into 1:1 square preserves full vertical edges inside pillarboxed square canvas.
+    let square_job = JobData::from_json(serde_json::json!({
+        "jobId": "editor-rerender-square",
+        "url": "Merged clips",
+        "primarySource": {
+            "kind": "clip",
+            "filePath": ".merged-masters/merge-job.mp4",
+            "durationSec": merged.duration_sec,
+        },
+        "mode": "manual",
+        "aspectRatio": "1:1",
+        "reframe": "black_bars",
+        "captions": false,
+        "normalizeAudio": false,
+        "hookBanner": false,
+        "editorTimelineVersion": 1,
+        "params": { "clipCount": 1, "targetDurationSec": 1.0 },
+        "ranges": [{ "start": 1.0, "end": 2.0, "title": "Square Cut" }]
+    }))
+    .unwrap();
+    let sq_res = pipeline
+        .run_job(&square_job, &cancel, |_| std::future::ready(()))
+        .await
+        .unwrap();
+    let out_square = clips_dir
+        .join("editor-rerender-square")
+        .join(&sq_res.clips[0].file);
+    let sq_info = probe_media(&tools.ffprobe, &out_square).await.unwrap();
+    assert_eq!((sq_info.width, sq_info.height), (1080, 1080));
+    let sq_frame = frame(&tools, &out_square, "0.2");
+    let left_bar = sq_frame.get_pixel(40, 540);
+    let sq_top = sq_frame.get_pixel(540, 10);
+    assert!(
+        left_bar[0] < 25 && left_bar[1] < 25 && left_bar[2] < 25,
+        "expected black pillarbox bar: {left_bar:?}"
+    );
+    assert!(sq_top[2] > 180 && sq_top[0] < 80, "square top edge clipped: {sq_top:?}");
+
+    assert_eq!(std::fs::read(&master_path).unwrap(), master_bytes);
+}

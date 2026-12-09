@@ -47,7 +47,7 @@ import { ClipEditorService } from '../clips/clip-editor.service';
 import { workspaceScopeId } from '../clips/clip-editor-source.service';
 import { readClipHookSettings } from '../clips/clip-hook-settings';
 import { primarySegmentsSchema, validSecondarySourceEnd } from '../clips/clip-editor-settings';
-import { hookThumbnailFilePath, resolveClipPath } from '../clips/clip-path';
+import { hookThumbnailFilePath, removeMergedMasterFile, resolveClipPath } from '../clips/clip-path';
 import { CLIP_PUBLICATION_SELECT } from '../clips/clip-publications';
 import { lockDemoAccount } from '../demo/demo-clip-quota';
 import { DemoService } from '../demo/demo.service';
@@ -939,6 +939,7 @@ export class JobsService {
     await this.prisma.job.delete({
       where: { id },
     });
+    await removeMergedMasterFile(this.config.clipsDir, id);
 
     for (const clip of job.clips) {
       await rm(join(this.config.clipsDir, 'covers', clip.id), { recursive: true, force: true }).catch(() => undefined);
