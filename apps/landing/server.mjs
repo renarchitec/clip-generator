@@ -10,7 +10,7 @@ const PORT = Number.parseInt(process.env.PORT ?? '', 10) || 80
 const HOSTNAME = process.env.HOSTNAME || '0.0.0.0'
 const SITE_SLUG = 'dartclip'
 
-const DEFAULT_SITE_URL = 'https://dartclip.rencraft.site'
+const DEFAULT_SITE_URL = 'https://dartclip.app'
 const DEFAULT_CMS_URL = 'https://cms.spendly.ai.id'
 
 function normalizeBaseHttpUrl(rawUrl, fallback) {

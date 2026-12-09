@@ -246,7 +246,7 @@ function PublishApiCard({ savedUrl, onSaved }: { savedUrl: string; onSaved: (nex
                 autoComplete="url"
                 spellCheck={false}
                 className="h-10 font-mono text-xs"
-                placeholder="https://clipper.rencraft.site"
+                placeholder="https://studio.dartclip.app"
                 value={field.state.value}
                 onChange={(event) => field.handleChange(event.target.value)}
                 onBlur={field.handleBlur}

@@ -55,8 +55,8 @@ test('validasi Reels: durasi >15 menit ditolak, 3s-15m dan <=300MB lolos', () =>
 });
 
 test('video_url harus HTTPS publik', () => {
-  assert.equal(isPublicHttpsUrl('https://clipper.rencraft.site/api/x'), true);
-  assert.equal(isPublicHttpsUrl('http://clipper.rencraft.site/x'), false);
+  assert.equal(isPublicHttpsUrl('https://studio.dartclip.app/api/x'), true);
+  assert.equal(isPublicHttpsUrl('http://studio.dartclip.app/x'), false);
   assert.equal(isPublicHttpsUrl('https://localhost/x'), false);
   assert.equal(isPublicHttpsUrl('https://192.168.1.2/x'), false);
   assert.equal(isPublicHttpsUrl('https://10.0.0.1/x'), false);

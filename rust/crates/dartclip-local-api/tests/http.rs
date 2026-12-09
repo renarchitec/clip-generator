@@ -153,9 +153,9 @@ async fn auth_runtime_tool_status_and_cors() {
     }
     let saved = ok(api
         .patch("/system/desktop-settings")
-        .json(&json!({"publishApiBaseUrl":"https://clipper.rencraft.site/api/"})))
+        .json(&json!({"publishApiBaseUrl":"https://studio.dartclip.app/api/"})))
     .await;
-    assert_eq!(saved["publishApiBaseUrl"], "https://clipper.rencraft.site");
+    assert_eq!(saved["publishApiBaseUrl"], "https://studio.dartclip.app");
     assert_eq!(
         ok(api.get("/system/runtime")).await["publishEnabled"],
         false

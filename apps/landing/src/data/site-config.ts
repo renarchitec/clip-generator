@@ -19,7 +19,7 @@ export type DonationChannel = {
 /** Public landing-page links. Only put public URLs here, never credentials or private links. */
 export const SITE_CONFIG = {
   appName: 'DartClip',
-  siteUrl: 'https://dartclip.rencraft.site',
+  siteUrl: 'https://dartclip.app',
   cmsUrl: 'https://cms.spendly.ai.id',
   cmsSiteSlug: 'dartclip',
   // Keep this in sync with the desktop release advertised on the landing page.
@@ -36,14 +36,14 @@ export const SITE_CONFIG = {
       en: 'https://github.com/renarchitec/clip-generator#self-hosting',
     },
   },
-  webAppUrl: 'https://clipper.rencraft.site',
-  webDemoHeroUrl: 'https://clipper.rencraft.site/register?src=landing_hero',
-  webDemoNavUrl: 'https://clipper.rencraft.site/register?src=landing_nav',
-  webDemoRegisterUrl: 'https://clipper.rencraft.site/register?src=landing_web_demo',
-  webDemoClosingUrl: 'https://clipper.rencraft.site/register?src=landing_closing',
-  webDemoFooterUrl: 'https://clipper.rencraft.site/register?src=landing_footer',
-  privacyUrl: 'https://clipper.rencraft.site/privacy',
-  termsUrl: 'https://clipper.rencraft.site/terms',
+  webAppUrl: 'https://studio.dartclip.app',
+  webDemoHeroUrl: 'https://studio.dartclip.app/register?src=landing_hero',
+  webDemoNavUrl: 'https://studio.dartclip.app/register?src=landing_nav',
+  webDemoRegisterUrl: 'https://studio.dartclip.app/register?src=landing_web_demo',
+  webDemoClosingUrl: 'https://studio.dartclip.app/register?src=landing_closing',
+  webDemoFooterUrl: 'https://studio.dartclip.app/register?src=landing_footer',
+  privacyUrl: 'https://studio.dartclip.app/privacy',
+  termsUrl: 'https://studio.dartclip.app/terms',
   // Paste the public installer URLs after uploading the matching files. A null URL
   // means the page should explain the release status and link to the repository.
   downloads: {
