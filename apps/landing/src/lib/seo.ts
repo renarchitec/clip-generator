@@ -17,7 +17,24 @@ export interface SeoConfig {
   jsonLd?: Record<string, unknown> | null
 }
 
+export const DEFAULT_OG_IMAGE_URL = `${SITE_CONFIG.siteUrl}/demo/platform-demo-poster.jpg`
+
 const JSON_LD_SELECTOR = 'script[type="application/ld+json"][data-dartclip-seo="jsonld"]'
+
+export function sanitizeHttpUrl(rawUrl: string | null | undefined): string | null {
+  if (typeof rawUrl !== "string") return null
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.toString()
+    }
+  } catch {
+    return null
+  }
+  return null
+}
 
 function upsertMeta(attr: "name" | "property", key: string, value: string | null | undefined) {
   const existing = document.head.querySelector<HTMLMetaElement>(`meta[${attr}="${key}"]`)
@@ -38,9 +55,14 @@ function upsertMeta(attr: "name" | "property", key: string, value: string | null
 
 function upsertCanonical(href: string) {
   const existing = document.head.querySelector<HTMLLinkElement>('link[rel="canonical"]')
+  const safeHref = sanitizeHttpUrl(href)
+  if (!safeHref) {
+    existing?.remove()
+    return
+  }
   const el = existing ?? document.createElement("link")
   el.setAttribute("rel", "canonical")
-  el.setAttribute("href", href)
+  el.setAttribute("href", safeHref)
   if (!existing) {
     document.head.appendChild(el)
   }
@@ -64,7 +86,8 @@ function upsertJsonLd(payload: Record<string, unknown> | null | undefined) {
 }
 
 export function formatPostSeoTitle(post: CmsPost): string {
-  const base = (post.seo?.title?.trim() || post.title.trim())
+  const seoMeta = post.meta ?? post.seo
+  const base = seoMeta?.title?.trim() || post.title.trim()
   return /\|\s*DartClip$/i.test(base) ? base : `${base} | DartClip`
 }
 
@@ -73,20 +96,21 @@ export function buildArticleSeo(
   locale: Locale,
   fallbackDescription: string,
 ): SeoConfig {
+  const seoMeta = post.meta ?? post.seo
   const title = formatPostSeoTitle(post)
   const description =
-    post.seo?.description?.trim() ||
+    seoMeta?.description?.trim() ||
     post.excerpt?.trim() ||
     fallbackDescription
   const canonicalUrl =
-    (typeof post.canonicalUrl === "string" && post.canonicalUrl.trim()) ||
+    sanitizeHttpUrl(post.canonicalUrl) ??
     `${SITE_CONFIG.siteUrl}/blog/${encodeURIComponent(post.slug)}`
   const seoImage =
-    resolveMediaAsset(post.seo?.image)?.url ||
+    resolveMediaAsset(seoMeta?.image)?.url ||
     resolveMediaAsset(post.coverImage)?.url ||
     null
   const author = resolveAuthorInfo(post.author)
-  const headline = post.seo?.title?.trim() || post.title.trim()
+  const headline = seoMeta?.title?.trim() || post.title.trim()
 
   const jsonLd: Record<string, unknown> = {
     "@context": "https://schema.org",

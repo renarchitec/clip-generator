@@ -321,6 +321,8 @@ test('blog search validation, CMS URL guards, Lexical fallback, and article SEO 
   assertPublicHttpsLink(SITE_CONFIG.siteUrl)
 
   assert.deepEqual(validateBlogSearch({ category: 'all', page: '1', q: '  ' }), {})
+  assert.deepEqual(validateBlogSearch({ page: '-4' }), {})
+  assert.deepEqual(validateBlogSearch({ page: '9999' }), { page: 500 })
   assert.deepEqual(
     validateBlogSearch({ category: ' tutorials ', tag: ' release ', q: ' crop ', page: '3' }),
     { category: 'tutorials', tag: 'release', q: 'crop', page: 3 },
@@ -375,4 +377,12 @@ test('blog search validation, CMS URL guards, Lexical fallback, and article SEO 
   assert.equal(seo.noIndex, true)
   assert.equal(seo.ogType, 'article')
   assert.equal(seo.ogImage, 'https://cms.spendly.ai.id/api/media/file/hero.jpg')
+
+  const unsafeCanonicalSeo = buildArticleSeo(
+    { ...samplePost, canonicalUrl: 'javascript:alert(1)', meta: { title: 'Judul Meta | DartClip' } },
+    'id',
+    'Fallback',
+  )
+  assert.equal(unsafeCanonicalSeo.canonicalUrl, 'https://dartclip.rencraft.site/blog/rilis-awal')
+  assert.equal(unsafeCanonicalSeo.title, 'Judul Meta | DartClip')
 })

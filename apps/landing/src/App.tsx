@@ -12,7 +12,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { SITE_CONFIG } from "./data/site-config.ts"
 import type { DownloadPlatform } from "./data/site-config.ts"
 import { getFeatureFlags } from "./lib/feature-flags.ts"
-import { usePageSeo } from "./lib/seo.ts"
+import { DEFAULT_OG_IMAGE_URL, usePageSeo } from "./lib/seo.ts"
 import {
   LandingSiteContext,
   scrollToSectionId,
@@ -219,6 +219,7 @@ function HomePage() {
     description: copy.meta.description,
     canonicalUrl: `${SITE_CONFIG.siteUrl}/`,
     ogType: "website",
+    ogImage: DEFAULT_OG_IMAGE_URL,
   })
 
   useEffect(() => {

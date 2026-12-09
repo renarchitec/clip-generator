@@ -13,7 +13,7 @@ import {
   validateBlogSearch,
 } from "../lib/cms.ts"
 import type { BlogSearchParams, CmsPost } from "../lib/cms.ts"
-import { usePageSeo } from "../lib/seo.ts"
+import { DEFAULT_OG_IMAGE_URL, usePageSeo } from "../lib/seo.ts"
 import { useHomeSectionNav, useLandingSite } from "../lib/site-context.tsx"
 import {
   ChevronLeftIcon,
@@ -281,6 +281,7 @@ export function BlogListPage() {
     description: blogCopy.metaDescription,
     canonicalUrl: `${SITE_CONFIG.siteUrl}/blog`,
     ogType: "website",
+    ogImage: DEFAULT_OG_IMAGE_URL,
   })
 
   const taxonomiesQuery = useQuery({
