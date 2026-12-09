@@ -9,10 +9,14 @@ import {
 } from "@/lib/caption-style"
 import { useT } from "@/lib/i18n"
 
+import type { ActiveCaptionRenderPlan } from "@/lib/editor-nle"
+
 type Props = {
   style: CaptionStyle
   twoSpeakers?: boolean
   frameHeightPx: number
+  activeCaption?: ActiveCaptionRenderPlan | null
+  hasTimedCaptions?: boolean
   onChange: (next: CaptionStyle) => void
 }
 
@@ -72,7 +76,14 @@ function scaledEffectCss(style: CaptionStyle, scale: number): CSSProperties {
   }
 }
 
-export function SubtitleOverlay({ style, twoSpeakers = false, frameHeightPx, onChange }: Props) {
+export function SubtitleOverlay({
+  style,
+  twoSpeakers = false,
+  frameHeightPx,
+  activeCaption = null,
+  hasTimedCaptions = false,
+  onChange,
+}: Props) {
   const t = useT()
   const drag = useRef<{ pointerId: number; offsetY: number } | null>(null)
   const [dragging, setDragging] = useState(false)
@@ -94,6 +105,10 @@ export function SubtitleOverlay({ style, twoSpeakers = false, frameHeightPx, onC
   const sampleParts = t.subtitleOverlaySample.trim().split(/\s+/)
   const firstWord = sampleParts[0] || "Sample"
   const highlightWord = sampleParts.slice(1).join(" ") || "caption"
+
+  if (hasTimedCaptions && !activeCaption && !dragging) {
+    return null
+  }
 
   const commitY = (nextY: number) => {
     const clamped = clampY(nextY)
@@ -204,15 +219,36 @@ export function SubtitleOverlay({ style, twoSpeakers = false, frameHeightPx, onC
             textTransform: style.uppercase ? "uppercase" : "none",
           }}
         >
-          <span style={{ color: style.primaryColor, ...effectCss, ...boxWordStyle }}>
-            {firstWord}
-          </span>
-          <span
-            className={`inline-block transition-transform duration-150 ${style.animate ? "scale-105" : ""}`}
-            style={{ color: style.highlightColor, ...effectCss, ...boxWordStyle }}
-          >
-            {highlightWord}
-          </span>
+          {hasTimedCaptions && activeCaption ? (
+            activeCaption.words.map((word, idx) => {
+              const isActive = idx === activeCaption.activeWordIndex
+              return (
+                <span
+                  key={`${activeCaption.instanceId}-${idx}`}
+                  className={isActive && style.animate ? "inline-block scale-105" : "inline-block"}
+                  style={{
+                    color: isActive ? style.highlightColor : style.primaryColor,
+                    ...effectCss,
+                    ...boxWordStyle,
+                  }}
+                >
+                  {word}
+                </span>
+              )
+            })
+          ) : (
+            <>
+              <span style={{ color: style.primaryColor, ...effectCss, ...boxWordStyle }}>
+                {firstWord}
+              </span>
+              <span
+                className={`inline-block transition-transform duration-150 ${style.animate ? "scale-105" : ""}`}
+                style={{ color: style.highlightColor, ...effectCss, ...boxWordStyle }}
+              >
+                {highlightWord}
+              </span>
+            </>
+          )}
         </span>
       </button>
     </>

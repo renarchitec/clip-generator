@@ -16,6 +16,13 @@ import {
   trimPrimarySegment,
   trimSecondarySegment,
 } from './split-cuts.ts'
+import {
+  buildPrimaryTimelineMap,
+  outputFrameToSource,
+  primarySegmentFrames,
+  reflowSecondarySegmentsOnPrimaryChange,
+  sourceToOutputFrame,
+} from './editor-nle.ts'
 
 test('primary segment resolution and output/source time mapping handle deleted gaps cleanly', () => {
   const fallback = resolvePrimarySegments(10, 25, null)
@@ -418,5 +425,64 @@ test('resolveSecondarySegments mirrors Rust build_sequential_timeline (duration 
   assert.deepEqual(resolveSecondarySegments(null, mixedValidity, 12), [
     { atStart: 0, atEnd: 6, clipId: 'b1', sourceStartSec: 0 },
     { atStart: 6, atEnd: 12, clipId: 'b2', sourceStartSec: 0 },
+  ])
+})
+
+test('unified 30fps primary cut math preserves 1x source playback, single-clip ripple, and gap clamping', () => {
+  // Single-segment split [10, 15) -> [10, 12) + [12, 15) keeps 150 frames (5.0s)
+  const single = [{ startSec: 10, endSec: 15 }]
+  const mapSingle = buildPrimaryTimelineMap(single)
+  assert.equal(mapSingle.totalFrames, 150)
+  assert.equal(mapSingle.totalDurationSec, 5)
+
+  const split = splitPrimaryAtOutputTime(single, 2)
+  assert.deepEqual(split, [
+    { startSec: 10, endSec: 12 },
+    { startSec: 12, endSec: 15 },
+  ])
+  assert.equal(buildPrimaryTimelineMap(split).totalFrames, 150)
+
+  // Deleting [10, 12) ripples source 13 from output 3s (frame 90) to output 1s (frame 30)
+  assert.equal(sourceToOutputFrame(split, 13).frame, 90)
+  const deleted = deletePrimarySegment(split, 0)
+  assert.deepEqual(deleted?.segments, [{ startSec: 12, endSec: 15 }])
+  const remapped = sourceToOutputFrame(deleted.segments, 13)
+  assert.equal(remapped.frame, 30)
+  assert.equal(remapped.outTime, 1)
+
+  // Legacy fractional span split preserves exact total 30fps frame count
+  const fractional = [{ startSec: 10, endSec: 11.218 }]
+  const origFrames = primarySegmentFrames(fractional[0])
+  const splitFrac = splitPrimaryAtOutputTime(fractional, 0.5)
+  assert.ok(splitFrac)
+  assert.equal(
+    primarySegmentFrames(splitFrac[0]) + primarySegmentFrames(splitFrac[1]),
+    origFrames,
+  )
+
+  // Rounded-up subframe tail clamps inside kept segment and never borrows a frame from removed gap
+  const gapped = [
+    { startSec: 10, endSec: 10.218 }, // 6.54 -> 7 frames (0..6)
+    { startSec: 20, endSec: 21 },
+  ]
+  const tailFrame = outputFrameToSource(gapped, 6)
+  assert.equal(tailFrame.segmentIndex, 0)
+  assert.ok(tailFrame.sourceTime < 10.218)
+  const nextFrame = outputFrameToSource(gapped, 7)
+  assert.equal(nextFrame.segmentIndex, 1)
+  assert.equal(nextFrame.sourceTime, 20)
+
+  // Reflow explicit secondary B-roll across primary removal preserves source offsets
+  const explicitBroll = [
+    { atStart: 0, atEnd: 5, clipId: 'b1', sourceStartSec: 0, sourceEndSec: 5 },
+  ]
+  const reflowedBroll = reflowSecondarySegmentsOnPrimaryChange(
+    explicitBroll,
+    split,
+    deleted.segments,
+    0,
+  )
+  assert.deepEqual(reflowedBroll, [
+    { atStart: 0, atEnd: 3, clipId: 'b1', sourceStartSec: 2, sourceEndSec: 5 },
   ])
 })

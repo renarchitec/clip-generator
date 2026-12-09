@@ -46,8 +46,9 @@ import {
 import {
   EditorTimeline,
   type InspectorTab,
-  type SplitCutTimelineProps,
+  type NleTimelineProps,
   type SplitTrackId,
+  type TimelineMode,
 } from "@/components/editor-timeline"
 import { useSplitText } from "@/components/media-source-picker"
 import {
@@ -92,6 +93,8 @@ import {
   cropSourceReadyForSave,
   editorSourceQueryPath,
   firstSplitPreviewVideo,
+  isCaptionSourceIncompleteError,
+  isCompositionStaleError,
   isRangeCoveredBySource,
   retainEditorSourcePreviews,
   secondaryRangeCovered,
@@ -115,6 +118,35 @@ import {
 } from "@/lib/clip-editor"
 import { useWorkspaceUser } from "@/lib/demo-context"
 import {
+  EMPTY_EDITOR_HISTORY,
+  applyCaptionCueEdit,
+  buildPrimaryTimelineMap,
+  evaluateMotionAtFrame,
+  needsCompositionPreviewForMotion,
+  outputFrameToSource,
+  projectCaptionInstances,
+  pushHistorySnapshot,
+  redoHistory,
+  reflowMotionSegments,
+  reflowSecondarySegmentsOnPrimaryChange,
+  removeMotionSegment,
+  resolveActiveCaptionAtFrame,
+  secToFrame,
+  sourceToOutputFrame,
+  uncoveredPrimaryRanges,
+  undoHistory,
+  upsertMotionSegment,
+  type EditorHistorySnapshot,
+  type EditorHistoryState,
+  type ProjectedCaptionInstance,
+} from "@/lib/editor-nle"
+import {
+  TIMELINE_FPS,
+  type EditorCompositionPreview,
+  type EditorFilmstripSources,
+  type MotionSegment,
+} from "@/lib/editor-nle-types"
+import {
   deletePrimarySegment,
   deleteSecondarySegment,
   primaryOutputDuration,
@@ -124,6 +156,7 @@ import {
   resolveSecondarySegments,
   splitPrimaryAtOutputTime,
   splitSecondaryAtOutputTime,
+  trimPrimarySegment,
 } from "@/lib/split-cuts"
 import { hookTemplates, parseHookTemplate } from "@/lib/hook-template"
 import { useLanguage, useT } from "@/lib/i18n"
@@ -236,19 +269,13 @@ function EditorPage() {
 
 type MonitorView = "split" | "source" | "output"
 
-type CutHistoryEntry = {
-  start: number
-  end: number
-  primarySegments: MediaCutSegment[] | null | undefined
-  splitTimeline: SplitScreenSegment[] | null | undefined
-}
-
 type SecondaryPrepFailure = { range: SecondarySourceRangeParam; error?: string }
 const editorSourceKey = (clipId: string, rangeKey: string, secondary?: SecondarySourceRangeParam | null) =>
   ["clip-editor-source", clipId, rangeKey, secondarySourceRangeKey(secondary)]
 
-const MAX_CUT_HISTORY = 20
 const SHORTCUT_COMMIT_DEBOUNCE_MS = 350
+const FRAME_SEC = 1 / TIMELINE_FPS
+const SHIFT_STEP_SEC = 15 / TIMELINE_FPS
 
 function Editor({ data }: { data: EditorData }) {
   const { clip } = data
@@ -342,32 +369,25 @@ function Editor({ data }: { data: EditorData }) {
 
   const video = useRef<HTMLVideoElement>(null)
   const secondaryVideo = useRef<HTMLVideoElement>(null)
-  const [cursor, setCursor] = useState(() =>
-    Boolean(
-      hydratedSettings.splitScreen?.enabled &&
-        hydratedSettings.splitScreen.layout !== "three_panel" &&
-        !hydratedSettings.facecamLayout &&
-        (hydratedSettings.splitScreen.clips?.length ?? 0) > 0,
-    )
-      ? 0
-      : hydratedSettings.start,
+  const primaryTimelineMap = useMemo(
+    () => buildPrimaryTimelineMap(resolvedPrimarySegments),
+    [resolvedPrimarySegments],
   )
+  const totalOutFrames = Math.max(6, primaryTimelineMap.totalFrames)
+  // Unified 30fps output-relative cursor (0 .. totalOutDuration) across ALL clip layouts.
+  const [cursor, setCursor] = useState(0)
   const cursorRef = useRef(cursor)
   cursorRef.current = cursor
-  const prevSplitCutRef = useRef(showSplitPreview)
-  useEffect(() => {
-    if (prevSplitCutRef.current === showSplitPreview) return
-    prevSplitCutRef.current = showSplitPreview
-    if (showSplitPreview) {
-      setCursor(primarySourceToOutput(resolvedPrimarySegments, cursorRef.current).outTime)
-    } else {
-      setCursor(primaryOutputToSource(resolvedPrimarySegments, cursorRef.current).sourceTime)
-    }
-  }, [showSplitPreview, resolvedPrimarySegments])
+  const seekGenRef = useRef(0)
 
+  const [timelineMode, setTimelineMode] = useState<TimelineMode>("normal")
+  const [timelineExpanded, setTimelineExpanded] = useState(false)
   const [selectedTrack, setSelectedTrack] = useState<SplitTrackId>("primary")
   const [selectedSegmentIndex, setSelectedSegmentIndex] = useState(0)
-  const [cutHistory, setCutHistory] = useState<CutHistoryEntry[]>([])
+  const [selectedCueInstanceId, setSelectedCueInstanceId] = useState<string | null>(null)
+  const [selectedMotionId, setSelectedMotionId] = useState<string | null>(null)
+  const [history, setHistory] = useState<EditorHistoryState>(EMPTY_EDITOR_HISTORY)
+  const dragBeforeSnapshotRef = useRef<EditorHistorySnapshot | null>(null)
   const shortcutCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(
     () => () => {
@@ -619,6 +639,130 @@ function Editor({ data }: { data: EditorData }) {
       setRender((current) => current ?? { id: activeRenderId })
   }, [activeRenderId])
 
+  const [compositionNonce, setCompositionNonce] = useState(0)
+  const [compositionPreview, setCompositionPreview] = useState<EditorCompositionPreview | null>(null)
+
+  const needsCompositionPreview = useMemo(
+    () =>
+      needsCompositionPreviewForMotion({
+        motionSegments: s.motionSegments,
+        reframe: s.reframe,
+        facecam: s.facecam,
+        facecamLayout: s.facecamLayout,
+        twoSpeakers: s.twoSpeakers,
+        splitScreen: s.splitScreen,
+      }),
+    [s.facecam, s.facecamLayout, s.motionSegments, s.reframe, s.splitScreen, s.twoSpeakers],
+  )
+
+  // Key clean composition preview on committed base EDL & layout only (never on motion scrubs).
+  const compositionBaseSignature = useMemo(() => {
+    if (!needsCompositionPreview) return null
+    return JSON.stringify({
+      revision: clip.editorRevision ?? 0,
+      nonce: compositionNonce,
+      start: s.start,
+      end: s.end,
+      primarySegments: s.primarySegments ?? null,
+      splitTimeline: s.splitTimeline ?? null,
+      reframe: s.reframe ?? null,
+      freeCrop: s.freeCrop ?? null,
+      aspectRatio: s.aspectRatio ?? null,
+      facecam: Boolean(s.facecam),
+      facecamLayout: s.facecamLayout ?? null,
+      twoSpeakers: Boolean(s.twoSpeakers),
+      splitScreen: s.splitScreen ?? null,
+    })
+  }, [
+    clip.editorRevision,
+    compositionNonce,
+    needsCompositionPreview,
+    s.aspectRatio,
+    s.end,
+    s.facecam,
+    s.facecamLayout,
+    s.freeCrop,
+    s.primarySegments,
+    s.reframe,
+    s.splitScreen,
+    s.splitTimeline,
+    s.start,
+    s.twoSpeakers,
+  ])
+
+  const compositionTriggerRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!compositionBaseSignature) {
+      compositionTriggerRef.current = null
+      setCompositionPreview(null)
+      return
+    }
+    if (compositionTriggerRef.current === compositionBaseSignature) return
+    compositionTriggerRef.current = compositionBaseSignature
+    let cancelled = false
+    const timer = setTimeout(() => {
+      const prepared = prepareEditorSaveSettings(s, preparedSourceWatermark)
+      void api<EditorCompositionPreview>(
+        `/clips/${encodeURIComponent(clip.id)}/editor/composition-preview`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            settings: prepared,
+            baseRevision: clip.editorRevision ?? 0,
+          }),
+        },
+      )
+        .then((res) => {
+          if (!cancelled) setCompositionPreview(res)
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setCompositionPreview({ status: "unavailable", code: "preview_unavailable" })
+          }
+        })
+    }, 350)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [clip.editorRevision, clip.id, compositionBaseSignature, preparedSourceWatermark, s])
+
+  const compositionPollQuery = useQuery({
+    queryKey: [
+      "clip-editor-composition-preview",
+      clip.id,
+      compositionPreview?.status === "preparing" ? compositionPreview.key : null,
+    ],
+    queryFn: ({ signal }) =>
+      api<EditorCompositionPreview>(
+        `/clips/${encodeURIComponent(clip.id)}/editor/composition-preview/${encodeURIComponent(
+          compositionPreview && "key" in compositionPreview && compositionPreview.key
+            ? compositionPreview.key
+            : "",
+        )}`,
+        { signal },
+      ),
+    enabled: Boolean(
+      needsCompositionPreview &&
+        compositionPreview?.status === "preparing" &&
+        compositionPreview.key,
+    ),
+    retry: false,
+    refetchInterval: (q) =>
+      q.state.data && q.state.data.status !== "preparing" ? false : 2000,
+  })
+
+  useEffect(() => {
+    if (compositionPollQuery.data) {
+      setCompositionPreview(compositionPollQuery.data)
+    }
+  }, [compositionPollQuery.data])
+
+  const activeCompositionKey =
+    needsCompositionPreview && compositionPreview?.status === "ready"
+      ? compositionPreview.key
+      : undefined
+
   const mutation = useMutation({
     mutationFn: (mode: ClipEditorRenderMode) =>
       api<{ renderId: string; status: "rendering" }>(endpoint(clip.id), {
@@ -626,6 +770,7 @@ function Editor({ data }: { data: EditorData }) {
         body: JSON.stringify({
           mode,
           settings: prepareEditorSaveSettings(s, preparedSourceWatermark),
+          ...(activeCompositionKey ? { compositionPreviewKey: activeCompositionKey } : {}),
         }),
       }),
     onMutate: (mode) => {
@@ -639,6 +784,15 @@ function Editor({ data }: { data: EditorData }) {
       void client.invalidateQueries({ queryKey: ["clip-editor", clip.id] })
     },
     onError: (error) => {
+      if (isCompositionStaleError(error)) {
+        toast.info(st.nleCompositionStale)
+        setCompositionNonce((n) => n + 1)
+        return
+      }
+      if (isCaptionSourceIncompleteError(error)) {
+        toast.error(st.nleCaptionIncompleteSave)
+        return
+      }
       // Already rendering (e.g. from another tab): follow that render instead of failing.
       const id = conflictRenderId(error)
       if (id) {
@@ -743,11 +897,66 @@ function Editor({ data }: { data: EditorData }) {
     placeholderData: (prev) => prev,
     refetchInterval: (state) =>
       state.state.data?.sourcePrep?.status === "preparing" ||
+      state.state.data?.captionSourceStatus === "preparing" ||
       hasPreparingSecondary(state.state.data)
         ? 2000
         : false,
   })
   const latestSourceFields = sourceRangeQuery.data ?? data
+  const [retainedFilmstrip, setRetainedFilmstrip] = useState<EditorFilmstripSources | null>(
+    () => data.filmstrip ?? null,
+  )
+  useEffect(() => {
+    const next = latestSourceFields.filmstrip
+    if (!next) return
+    setRetainedFilmstrip((prev) => ({
+      primary: next.primary ?? prev?.primary,
+      secondary: { ...(prev?.secondary ?? {}), ...(next.secondary ?? {}) },
+    }))
+  }, [latestSourceFields.filmstrip])
+  const effectiveFilmstrip = latestSourceFields.filmstrip ?? retainedFilmstrip ?? null
+
+  const captionSource = latestSourceFields.captionCues ?? data.captionCues ?? null
+  const captionSourceStatus =
+    latestSourceFields.captionSourceStatus ?? data.captionSourceStatus ?? null
+  const [captionsPreparePending, setCaptionsPreparePending] = useState(false)
+
+  const prepareCaptionsMutation = useMutation({
+    mutationFn: () =>
+      api<{ status: string }>(
+        `/clips/${encodeURIComponent(clip.id)}/editor/caption-cues/prepare`,
+        {
+          method: "POST",
+          body: JSON.stringify({ ranges: resolvedPrimarySegments }),
+        },
+      ),
+    onMutate: () => setCaptionsPreparePending(true),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: ["clip-editor", clip.id] })
+      void sourceRangeQuery.refetch()
+    },
+    onSettled: () => setCaptionsPreparePending(false),
+  })
+
+  const projectedCaptions = useMemo(
+    () => projectCaptionInstances(captionSource, s.captionCueEdits, resolvedPrimarySegments, true),
+    [captionSource, s.captionCueEdits, resolvedPrimarySegments],
+  )
+  const uncoveredCaptionRanges = useMemo(
+    () =>
+      captionSource
+        ? uncoveredPrimaryRanges(resolvedPrimarySegments, captionSource.coveredRanges)
+        : resolvedPrimarySegments,
+    [captionSource, resolvedPrimarySegments],
+  )
+  const currentOutputFrame = Math.min(totalOutFrames, Math.max(0, secToFrame(cursor)))
+  const activeCaption = useMemo(
+    () =>
+      s.captions && captionSource
+        ? resolveActiveCaptionAtFrame(projectedCaptions, currentOutputFrame)
+        : null,
+    [captionSource, currentOutputFrame, projectedCaptions, s.captions],
+  )
   const [retainedSources, setRetainedSources] = useState<EditorSourceFields>(() =>
     retainEditorSourcePreviews({}, data),
   )
@@ -779,14 +988,29 @@ function Editor({ data }: { data: EditorData }) {
     sourceFields.sourcePrep?.status !== "unavailable"
   const blockRenderedFallback =
     (Boolean(layout) || showSplitPreview) && !previewReady && !hasPlayableSource
-  const sourceVideoSrc =
-    previewReady || hasPlayableSource
+  const isCompositionMode = Boolean(
+    needsCompositionPreview &&
+      compositionPreview?.status === "ready" &&
+      compositionPreview.url,
+  )
+  const isSavedFallbackMode =
+    !isCompositionMode && !previewReady && !hasPlayableSource && !sourceFields.sourceUrl
+  const sourceVideoSrc = isCompositionMode && compositionPreview?.status === "ready"
+    ? apiUrl(compositionPreview.url)
+    : previewReady || hasPlayableSource
       ? apiUrl(sourceFields.sourceUrl!)
       : blockRenderedFallback
         ? undefined
         : sourceFields.sourceUrl
           ? apiUrl(sourceFields.sourceUrl)
           : clipStreamUrl(clip.id, clip.editorRevision)
+  const activeMotionSample = useMemo(
+    () =>
+      isSavedFallbackMode
+        ? null
+        : evaluateMotionAtFrame(s.motionSegments, currentOutputFrame),
+    [currentOutputFrame, isSavedFallbackMode, s.motionSegments],
+  )
   const isExpandingSource =
     hasPlayableSource &&
     (sourceRangeQuery.isPlaceholderData ||
@@ -832,10 +1056,11 @@ function Editor({ data }: { data: EditorData }) {
     const media = video.current
     if (!media) return
     const readMs = () => {
+      if (isCompositionMode || isSavedFallbackMode) {
+        return Math.max(0, media.currentTime * 1000)
+      }
       const absSec = offset + media.currentTime
-      const rel = showSplitPreview
-        ? primarySourceToOutput(resolvedPrimarySegments, absSec).outTime
-        : Math.max(0, absSec - s.start)
+      const rel = primarySourceToOutput(resolvedPrimarySegments, absSec).outTime
       return Math.max(0, rel * 1000)
     }
     setHookPlaybackMs(readMs())
@@ -850,14 +1075,12 @@ function Editor({ data }: { data: EditorData }) {
     }
     frame = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(frame)
-  }, [offset, playing, resolvedPrimarySegments, s.start, showHookPreview, showSplitPreview])
+  }, [isCompositionMode, isSavedFallbackMode, offset, playing, resolvedPrimarySegments, showHookPreview])
   const hookMotion = useHookMotion(
     parseHookMotion(s.hookMotion),
     showHookPreview && Boolean(s.hookBanner),
     (next) => patch({ hookMotion: next }),
-    playing
-      ? hookPlaybackMs
-      : Math.max(0, (showSplitPreview ? cursor : cursor - s.start) * 1000),
+    playing ? hookPlaybackMs : Math.max(0, cursor * 1000),
     { displayMode: hookDisplayMode, overlayDuration: hookOverlayDuration },
   )
   const microPromptPreviewText = s.microPrompt?.enabled
@@ -912,30 +1135,40 @@ function Editor({ data }: { data: EditorData }) {
 
   const commitSourceRange = useCallback(
     (nextStart: number, nextEnd: number) => {
-      if (!needsOriginalSource || (!layout && !isTwoPanelSplit)) return
+      if (!needsOriginalSource) return
       if (!validTrim(nextStart, nextEnd)) return
+      let reqStart = nextStart
+      let reqEnd = nextEnd
+      // Keep sparse EDL source requests within the 1,800s backend prep window by targeting the active cut.
+      if (reqEnd - reqStart > 1800) {
+        const mapped = primaryOutputToSource(resolvedPrimarySegments, cursorRef.current)
+        const activeSeg = resolvedPrimarySegments[mapped.segmentIndex] ?? resolvedPrimarySegments[0]
+        if (activeSeg) {
+          reqStart = activeSeg.startSec
+          reqEnd = Math.min(activeSeg.endSec, activeSeg.startSec + 1800)
+        }
+      }
       if (
         isRangeCoveredBySource({
           sourceUrl: sourceFields.sourceUrl,
           sourcePrep: sourceFields.sourcePrep,
           offset,
           duration,
-          trimStart: nextStart,
-          trimEnd: nextEnd,
+          trimStart: reqStart,
+          trimEnd: reqEnd,
         })
       ) {
         return
       }
       setCommittedSourceRange((prev) =>
-        editorRangeKey(prev.start, prev.end) === editorRangeKey(nextStart, nextEnd)
+        editorRangeKey(prev.start, prev.end) === editorRangeKey(reqStart, reqEnd)
           ? prev
-          : { start: nextStart, end: nextEnd },
+          : { start: reqStart, end: reqEnd },
       )
     },
     [
       needsOriginalSource,
-      layout,
-      isTwoPanelSplit,
+      resolvedPrimarySegments,
       sourceFields.sourceUrl,
       sourceFields.sourcePrep,
       offset,
@@ -964,34 +1197,134 @@ function Editor({ data }: { data: EditorData }) {
   }, [commitSecondaryCoverage, data.settings.splitTimeline, resolvedSecondarySegments, showSplitPreview])
 
   const seek = useCallback(
-    (targetSec: number) => {
-      if (showSplitPreview) {
-        const clampedOut = Math.max(0, Math.min(totalOutDuration, targetSec))
-        const mapped = primaryOutputToSource(resolvedPrimarySegments, clampedOut)
-        if (video.current) {
+    (targetOutSec: number) => {
+      const clampedOut = Math.max(0, Math.min(totalOutDuration, Number.isFinite(targetOutSec) ? targetOutSec : 0))
+      seekGenRef.current += 1
+      if (video.current) {
+        if (isCompositionMode || isSavedFallbackMode) {
+          const mediaDur = Number.isFinite(video.current.duration) && video.current.duration > 0
+            ? video.current.duration
+            : totalOutDuration
+          video.current.currentTime = Math.max(0, Math.min(mediaDur - 0.001, clampedOut))
+        } else {
+          const frame = Math.min(totalOutFrames, Math.max(0, secToFrame(clampedOut)))
+          const mapped = outputFrameToSource(resolvedPrimarySegments, frame)
           video.current.currentTime = Math.max(0, mapped.sourceTime - offset)
         }
-        setCursor(clampedOut)
+      }
+      setCursor(clampedOut)
+    },
+    [isCompositionMode, isSavedFallbackMode, offset, resolvedPrimarySegments, totalOutDuration, totalOutFrames],
+  )
+
+  // Unified primary 30fps gap-skipping playback clock for all non-split layouts (source & composition modes).
+  useEffect(() => {
+    if (showSplitPreview || isSavedFallbackMode) return
+    const media = video.current
+    if (!media) return
+
+    let rafId = 0
+    let rvfcId: number | null = null
+    let lastGapJumpGen = -1
+    const videoWithRvfc = media as HTMLVideoElement & {
+      requestVideoFrameCallback?: (cb: () => void) => number
+      cancelVideoFrameCallback?: (id: number) => void
+    }
+
+    const syncClock = () => {
+      if (isCompositionMode) {
+        const outSec = Math.max(0, Math.min(totalOutDuration, media.currentTime))
+        setCursor(outSec)
+        if (!media.paused && outSec >= totalOutDuration - 0.01) {
+          media.pause()
+          setCursor(totalOutDuration)
+          setPlaying(false)
+        }
         return
       }
-      const clamped = Math.max(offset, targetSec)
-      if (video.current) {
-        video.current.currentTime = Math.max(0, clamped - offset)
+      if (media.playbackRate !== 1) media.playbackRate = 1
+      const absSec = offset + media.currentTime
+      const mapped = sourceToOutputFrame(resolvedPrimarySegments, absSec)
+      if (mapped.ended) {
+        if (!media.paused) media.pause()
+        setCursor(totalOutDuration)
+        setPlaying(false)
+        return
       }
-      setCursor(clamped)
-    },
-    [offset, resolvedPrimarySegments, showSplitPreview, totalOutDuration],
-  )
+      if (mapped.inGap && mapped.nextSegmentStartSource != null) {
+        if (lastGapJumpGen !== seekGenRef.current) {
+          lastGapJumpGen = seekGenRef.current
+          seekGenRef.current += 1
+          media.currentTime = Math.max(0, mapped.nextSegmentStartSource - offset)
+        }
+        setCursor(mapped.outTime)
+        return
+      }
+      setCursor(mapped.outTime)
+    }
+
+    const scheduleNext = () => {
+      if (media.paused || media.ended) return
+      if (typeof videoWithRvfc.requestVideoFrameCallback === "function") {
+        rvfcId = videoWithRvfc.requestVideoFrameCallback(() => {
+          rvfcId = null
+          syncClock()
+          scheduleNext()
+        })
+      } else {
+        rafId = window.requestAnimationFrame(() => {
+          rafId = 0
+          syncClock()
+          scheduleNext()
+        })
+      }
+    }
+
+    const cancelLoops = () => {
+      if (rafId) {
+        window.cancelAnimationFrame(rafId)
+        rafId = 0
+      }
+      if (rvfcId != null && typeof videoWithRvfc.cancelVideoFrameCallback === "function") {
+        videoWithRvfc.cancelVideoFrameCallback(rvfcId)
+        rvfcId = null
+      }
+    }
+
+    const onPlay = () => {
+      cancelLoops()
+      syncClock()
+      scheduleNext()
+    }
+    const onStop = () => {
+      cancelLoops()
+      syncClock()
+    }
+
+    media.addEventListener("play", onPlay)
+    media.addEventListener("pause", onStop)
+    media.addEventListener("ended", onStop)
+    media.addEventListener("seeked", syncClock)
+    if (!media.paused && !media.ended) onPlay()
+
+    return () => {
+      cancelLoops()
+      media.removeEventListener("play", onPlay)
+      media.removeEventListener("pause", onStop)
+      media.removeEventListener("ended", onStop)
+      media.removeEventListener("seeked", syncClock)
+    }
+  }, [isCompositionMode, isSavedFallbackMode, offset, resolvedPrimarySegments, showSplitPreview, sourceVideoSrc, totalOutDuration])
 
   const togglePlay = useCallback(() => {
     const media = video.current
     if (!media || rendering) return
     if (media.paused || media.ended) {
-      if (showSplitPreview && cursorRef.current >= totalOutDuration - 0.05) {
+      if (cursorRef.current >= totalOutDuration - 0.05) {
         seek(0)
       }
       void media.play().catch(() => {})
-      if (showSplitPreview && splitScreen && firstVideoClip) {
+      if (showSplitPreview && !isCompositionMode && splitScreen && firstVideoClip) {
         triggerSplitSecondaryPlay({
           primary: media,
           secondary: secondaryVideo.current,
@@ -1019,6 +1352,7 @@ function Editor({ data }: { data: EditorData }) {
     }
   }, [
     firstVideoClip,
+    isCompositionMode,
     mergedSecondarySources,
     muted,
     offset,
@@ -1043,35 +1377,67 @@ function Editor({ data }: { data: EditorData }) {
 
   const stepPlayhead = useCallback(
     (delta: number) => {
-      if (showSplitPreview) {
-        const next = Math.max(0, Math.min(totalOutDuration, cursorRef.current + delta))
-        seek(Math.round(next * 10) / 10)
-        return
-      }
-      const maxBound = offset + Math.max(duration, 0)
-      const next = Math.max(
-        offset,
-        Math.min(maxBound > offset ? maxBound : Infinity, cursorRef.current + delta),
+      const nextFrame = Math.max(
+        0,
+        Math.min(totalOutFrames, Math.round((cursorRef.current + delta) * TIMELINE_FPS)),
       )
-      seek(Math.round(next * 10) / 10)
+      seek(nextFrame / TIMELINE_FPS)
     },
-    [duration, offset, seek, showSplitPreview, totalOutDuration],
+    [seek, totalOutFrames],
   )
 
-  const pushCutHistory = useCallback(() => {
-    const snapshot: CutHistoryEntry = {
+  const captureHistorySnapshot = useCallback(
+    (): EditorHistorySnapshot => ({
       start: s.start,
       end: s.end,
       primarySegments: s.primarySegments,
       splitTimeline: s.splitTimeline,
-    }
-    setCutHistory((prev) => [...prev.slice(-(MAX_CUT_HISTORY - 1)), snapshot])
-  }, [s.start, s.end, s.primarySegments, s.splitTimeline])
+      captionCueEdits: s.captionCueEdits,
+      motionSegments: s.motionSegments,
+      selectedTrack,
+      selectedSegmentIndex,
+      selectedCueId: selectedCueInstanceId,
+      selectedMotionId,
+      cursor: cursorRef.current,
+    }),
+    [
+      s.captionCueEdits,
+      s.end,
+      s.motionSegments,
+      s.primarySegments,
+      s.splitTimeline,
+      s.start,
+      selectedCueInstanceId,
+      selectedMotionId,
+      selectedSegmentIndex,
+      selectedTrack,
+    ],
+  )
+
+  const pushHistory = useCallback(
+    (before?: EditorHistorySnapshot, after?: EditorHistorySnapshot) => {
+      const snap = before ?? captureHistorySnapshot()
+      setHistory((prev) => pushHistorySnapshot(prev, snap, after))
+    },
+    [captureHistorySnapshot],
+  )
+
+  const beginTrackEdit = useCallback(() => {
+    dragBeforeSnapshotRef.current = captureHistorySnapshot()
+  }, [captureHistorySnapshot])
+
+  const cancelTrackEdit = useCallback(() => {
+    dragBeforeSnapshotRef.current = null
+  }, [])
 
   const applyPrimarySegments = useCallback(
     (
       next: { segments: MediaCutSegment[]; start: number; end: number },
       commit: boolean,
+      options?: {
+        skipReflow?: boolean
+        historyBefore?: EditorHistorySnapshot
+      },
     ) => {
       const normalized =
         next.segments.length === 1
@@ -1079,45 +1445,92 @@ function Editor({ data }: { data: EditorData }) {
             ? null
             : undefined
           : next.segments
+      const nextMotion = options?.skipReflow
+        ? s.motionSegments
+        : s.motionSegments
+          ? reflowMotionSegments(s.motionSegments, resolvedPrimarySegments, next.segments)
+          : s.motionSegments
+      const nextSplitTimeline =
+        !options?.skipReflow && showSplitPreview && Array.isArray(s.splitTimeline)
+          ? reflowSecondarySegmentsOnPrimaryChange(
+              s.splitTimeline,
+              resolvedPrimarySegments,
+              next.segments,
+              resolveSplitSyncOffset(splitScreen),
+            )
+          : s.splitTimeline
+
+      if (commit && (options?.historyBefore || dragBeforeSnapshotRef.current)) {
+        const before = options?.historyBefore ?? dragBeforeSnapshotRef.current!
+        dragBeforeSnapshotRef.current = null
+        pushHistory(before, {
+          ...before,
+          start: next.start,
+          end: next.end,
+          primarySegments: normalized,
+          motionSegments: nextMotion,
+          splitTimeline: nextSplitTimeline,
+        })
+      }
+
       patch({
         start: next.start,
         end: next.end,
         primarySegments: normalized,
+        ...(nextMotion !== s.motionSegments ? { motionSegments: nextMotion } : {}),
+        ...(nextSplitTimeline !== s.splitTimeline ? { splitTimeline: nextSplitTimeline } : {}),
       })
       if (commit) {
         commitSourceRange(next.start, next.end)
         if (showSplitPreview && splitScreen) {
           const outputDuration = primaryOutputDuration(next.segments)
           commitSecondaryCoverage(
-            resolveSecondarySegments(effectiveSplitTimeline, splitScreen.clips, outputDuration),
+            resolveSecondarySegments(
+              nextSplitTimeline ?? effectiveSplitTimeline,
+              splitScreen.clips,
+              outputDuration,
+            ),
             outputDuration,
           )
         }
       }
     },
-    [commitSecondaryCoverage, commitSourceRange, effectiveSplitTimeline, initialSettings.primarySegments, patch, showSplitPreview, splitScreen],
+    [
+      commitSecondaryCoverage,
+      commitSourceRange,
+      effectiveSplitTimeline,
+      initialSettings.primarySegments,
+      patch,
+      pushHistory,
+      resolvedPrimarySegments,
+      s.motionSegments,
+      s.splitTimeline,
+      showSplitPreview,
+      splitScreen,
+    ],
   )
 
   const applySecondarySegments = useCallback(
     (next: SplitScreenSegment[], commit: boolean) => {
+      if (commit && dragBeforeSnapshotRef.current) {
+        const before = dragBeforeSnapshotRef.current
+        dragBeforeSnapshotRef.current = null
+        pushHistory(before, { ...before, splitTimeline: next })
+      }
       patch({ splitTimeline: next })
       if (commit) {
         commitSecondaryCoverage(next)
       }
     },
-    [commitSecondaryCoverage, patch],
+    [commitSecondaryCoverage, patch, pushHistory],
   )
 
   const syncOffsetSec = resolveSplitSyncOffset(splitScreen)
   const canSplitAtPlayhead = useMemo(() => {
-    if (!showSplitPreview) return false
-    if (selectedTrack === "primary") {
-      return splitPrimaryAtOutputTime(resolvedPrimarySegments, cursor) !== null
+    if (selectedTrack === "secondary" && showSplitPreview) {
+      return splitSecondaryAtOutputTime(resolvedSecondarySegments, cursor, syncOffsetSec) !== null
     }
-    return (
-      splitSecondaryAtOutputTime(resolvedSecondarySegments, cursor, syncOffsetSec) !==
-      null
-    )
+    return splitPrimaryAtOutputTime(resolvedPrimarySegments, cursor) !== null
   }, [
     cursor,
     resolvedPrimarySegments,
@@ -1127,16 +1540,26 @@ function Editor({ data }: { data: EditorData }) {
     syncOffsetSec,
   ])
 
-  const canDeleteSelected =
-    showSplitPreview &&
-    (selectedTrack === "primary"
-      ? resolvedPrimarySegments.length > 1
-      : resolvedSecondarySegments.length > 1)
+  const canDeleteSelected = useMemo(() => {
+    if (selectedCueInstanceId) return true
+    if (timelineMode === "motion" && selectedMotionId) return true
+    if (selectedTrack === "secondary" && showSplitPreview) {
+      return resolvedSecondarySegments.length > 1
+    }
+    return resolvedPrimarySegments.length > 1
+  }, [
+    resolvedPrimarySegments.length,
+    resolvedSecondarySegments.length,
+    selectedCueInstanceId,
+    selectedMotionId,
+    selectedTrack,
+    showSplitPreview,
+    timelineMode,
+  ])
 
   const hasCuts = useMemo(() => {
-    if (!showSplitPreview) return false
     if (resolvedPrimarySegments.length > 1) return true
-    if (Array.isArray(s.splitTimeline) && s.splitTimeline.length > 0) {
+    if (showSplitPreview && Array.isArray(s.splitTimeline) && s.splitTimeline.length > 0) {
       if (s.splitTimeline.length > 1) return true
       const only = s.splitTimeline[0]
       if (only.sourceEndSec != null || (only.sourceStartSec ?? 0) > 0) return true
@@ -1145,33 +1568,42 @@ function Editor({ data }: { data: EditorData }) {
   }, [resolvedPrimarySegments.length, s.splitTimeline, showSplitPreview])
 
   const handleSplitAtPlayhead = useCallback(() => {
-    if (!showSplitPreview) return
-    if (selectedTrack === "primary") {
-      const next = splitPrimaryAtOutputTime(resolvedPrimarySegments, cursorRef.current)
-      if (!next) return
-      pushCutHistory()
-      applyPrimarySegments(
-        {
-          segments: next,
-          start: next[0].startSec,
-          end: next[next.length - 1].endSec,
-        },
-        false,
+    if (rendering) return
+    if (selectedTrack === "secondary" && showSplitPreview) {
+      const next = splitSecondaryAtOutputTime(
+        resolvedSecondarySegments,
+        cursorRef.current,
+        syncOffsetSec,
       )
+      if (!next) return
+      const before = captureHistorySnapshot()
+      pushHistory(before)
+      applySecondarySegments(next, false)
       return
     }
-    const next = splitSecondaryAtOutputTime(
-      resolvedSecondarySegments,
-      cursorRef.current,
-      syncOffsetSec,
-    )
+    const curMapped = primaryOutputToSource(resolvedPrimarySegments, cursorRef.current)
+    const next = splitPrimaryAtOutputTime(resolvedPrimarySegments, cursorRef.current)
     if (!next) return
-    pushCutHistory()
-    applySecondarySegments(next, false)
+    const before = captureHistorySnapshot()
+    pushHistory(before)
+    // Harmless split preserves total frames and does not restart motion windows.
+    applyPrimarySegments(
+      {
+        segments: next,
+        start: next[0].startSec,
+        end: next[next.length - 1].endSec,
+      },
+      false,
+      { skipReflow: true },
+    )
+    setSelectedTrack("primary")
+    setSelectedSegmentIndex(Math.min(next.length - 1, curMapped.segmentIndex + 1))
   }, [
     applyPrimarySegments,
     applySecondarySegments,
-    pushCutHistory,
+    captureHistorySnapshot,
+    pushHistory,
+    rendering,
     resolvedPrimarySegments,
     resolvedSecondarySegments,
     selectedTrack,
@@ -1179,58 +1611,190 @@ function Editor({ data }: { data: EditorData }) {
     syncOffsetSec,
   ])
 
+  const handleToggleCaptionHidden = useCallback(
+    (instance: ProjectedCaptionInstance, hidden: boolean) => {
+      if (!captionSource || rendering) return
+      const cue = captionSource.cues.find((c) => c.id === instance.cueId)
+      if (!cue) return
+      const before = captureHistorySnapshot()
+      const nextEdits = applyCaptionCueEdit(s.captionCueEdits, cue, { hidden })
+      pushHistory(before, { ...before, captionCueEdits: nextEdits })
+      patch({ captionCueEdits: nextEdits })
+      if (hidden) setSelectedCueInstanceId(null)
+    },
+    [captionSource, captureHistorySnapshot, patch, pushHistory, rendering, s.captionCueEdits],
+  )
+
+  const handleApplyCaptionEdit = useCallback(
+    (
+      instance: ProjectedCaptionInstance,
+      editPatch: { text: string; outStartSec: number; outEndSec: number },
+    ) => {
+      if (!captionSource || rendering) return
+      const cue = captionSource.cues.find((c) => c.id === instance.cueId)
+      if (!cue) return
+      const segMap = primaryTimelineMap.segments[instance.primaryCutIndex]
+      if (!segMap) return
+      const srcStart = Math.round((segMap.startSec + (editPatch.outStartSec - segMap.outStartSec)) * 1000) / 1000
+      const srcEnd = Math.round((segMap.startSec + (editPatch.outEndSec - segMap.outStartSec)) * 1000) / 1000
+      const before = captureHistorySnapshot()
+      const nextEdits = applyCaptionCueEdit(s.captionCueEdits, cue, {
+        text: editPatch.text,
+        startSec: Math.max(segMap.startSec, srcStart),
+        endSec: Math.min(segMap.endSec, srcEnd),
+      })
+      pushHistory(before, { ...before, captionCueEdits: nextEdits })
+      patch({ captionCueEdits: nextEdits })
+      setSelectedCueInstanceId(null)
+    },
+    [
+      captionSource,
+      captureHistorySnapshot,
+      patch,
+      primaryTimelineMap.segments,
+      pushHistory,
+      rendering,
+      s.captionCueEdits,
+    ],
+  )
+
+  const handleSaveMotion = useCallback(
+    (candidate: MotionSegment): boolean => {
+      if (rendering) return false
+      const next = upsertMotionSegment(s.motionSegments, candidate, totalOutFrames)
+      if (!next) return false
+      const before = captureHistorySnapshot()
+      pushHistory(before, { ...before, motionSegments: next })
+      patch({ motionSegments: next })
+      setSelectedMotionId(candidate.id)
+      return true
+    },
+    [captureHistorySnapshot, patch, pushHistory, rendering, s.motionSegments, totalOutFrames],
+  )
+
+  const handleRemoveMotion = useCallback(
+    (id: string) => {
+      if (rendering) return
+      const before = captureHistorySnapshot()
+      const next = removeMotionSegment(s.motionSegments, id)
+      pushHistory(before, { ...before, motionSegments: next })
+      patch({ motionSegments: next })
+      setSelectedMotionId(null)
+    },
+    [captureHistorySnapshot, patch, pushHistory, rendering, s.motionSegments],
+  )
+
   const handleDeleteSelected = useCallback(() => {
-    if (!showSplitPreview) return
-    if (selectedTrack === "primary") {
-      const res = deletePrimarySegment(resolvedPrimarySegments, selectedSegmentIndex)
-      if (!res) return
-      pushCutHistory()
-      applyPrimarySegments(res, true)
-      const nextIdx = Math.min(selectedSegmentIndex, res.segments.length - 1)
-      setSelectedSegmentIndex(nextIdx)
-      const nextDur = primaryOutputDuration(res.segments)
-      if (cursorRef.current > nextDur) seek(nextDur)
+    if (rendering) return
+    // Context-aware delete: caption -> hide, motion -> remove, otherwise video segment with ripple.
+    if (selectedCueInstanceId) {
+      const inst = projectedCaptions.find((c) => c.instanceId === selectedCueInstanceId)
+      if (inst && !inst.hidden) {
+        handleToggleCaptionHidden(inst, true)
+      }
       return
     }
-    const next = deleteSecondarySegment(
-      resolvedSecondarySegments,
-      selectedSegmentIndex,
-      totalOutDuration,
-      true,
-    )
-    if (!next) return
-    pushCutHistory()
-    applySecondarySegments(next, true)
-    setSelectedSegmentIndex(Math.min(selectedSegmentIndex, next.length - 1))
+    if (timelineMode === "motion" && selectedMotionId) {
+      handleRemoveMotion(selectedMotionId)
+      return
+    }
+    if (selectedTrack === "secondary" && showSplitPreview) {
+      const next = deleteSecondarySegment(
+        resolvedSecondarySegments,
+        selectedSegmentIndex,
+        totalOutDuration,
+        true,
+      )
+      if (!next) return
+      const before = captureHistorySnapshot()
+      pushHistory(before, { ...before, splitTimeline: next })
+      applySecondarySegments(next, true)
+      setSelectedSegmentIndex(Math.min(selectedSegmentIndex, next.length - 1))
+      return
+    }
+    const res = deletePrimarySegment(resolvedPrimarySegments, selectedSegmentIndex)
+    if (!res) return
+    const before = captureHistorySnapshot()
+    const oldSourceAtPlayhead = primaryOutputToSource(resolvedPrimarySegments, cursorRef.current)
+    const deletedSeg = resolvedPrimarySegments[selectedSegmentIndex]
+    const joinOutSec = primaryTimelineMap.segments[selectedSegmentIndex]?.outStartSec ?? 0
+
+    applyPrimarySegments(res, true, { historyBefore: before })
+    const nextIdx = Math.min(selectedSegmentIndex, res.segments.length - 1)
+    setSelectedSegmentIndex(nextIdx)
+
+    // If playhead was inside deleted footage seek to join, else map old source position to new output.
+    const nextDur = primaryOutputDuration(res.segments)
+    if (
+      deletedSeg &&
+      oldSourceAtPlayhead.sourceTime >= deletedSeg.startSec - 1e-4 &&
+      oldSourceAtPlayhead.sourceTime <= deletedSeg.endSec + 1e-4
+    ) {
+      seek(Math.min(nextDur, joinOutSec))
+    } else {
+      const remapped = primarySourceToOutput(res.segments, oldSourceAtPlayhead.sourceTime)
+      seek(Math.min(nextDur, remapped.outTime))
+    }
   }, [
     applyPrimarySegments,
     applySecondarySegments,
-    pushCutHistory,
+    captureHistorySnapshot,
+    handleRemoveMotion,
+    handleToggleCaptionHidden,
+    primaryTimelineMap.segments,
+    projectedCaptions,
+    pushHistory,
+    rendering,
     resolvedPrimarySegments,
     resolvedSecondarySegments,
     seek,
+    selectedCueInstanceId,
+    selectedMotionId,
     selectedSegmentIndex,
     selectedTrack,
     showSplitPreview,
+    timelineMode,
     totalOutDuration,
   ])
 
-  const handleUndoCut = useCallback(() => {
-    if (cutHistory.length === 0) return
-    const prevEntry = cutHistory[cutHistory.length - 1]
-    setCutHistory((list) => list.slice(0, -1))
-    patch({
-      start: prevEntry.start,
-      end: prevEntry.end,
-      primarySegments: prevEntry.primarySegments,
-      splitTimeline: prevEntry.splitTimeline,
-    })
-    commitSourceRange(prevEntry.start, prevEntry.end)
-    if (Array.isArray(prevEntry.splitTimeline)) {
-      commitSecondaryCoverage(prevEntry.splitTimeline)
-    }
-    setSelectedSegmentIndex(0)
-  }, [commitSecondaryCoverage, commitSourceRange, cutHistory, patch])
+  const restoreHistorySnapshot = useCallback(
+    (entry: EditorHistorySnapshot) => {
+      patch({
+        start: entry.start,
+        end: entry.end,
+        primarySegments: entry.primarySegments,
+        splitTimeline: entry.splitTimeline,
+        captionCueEdits: entry.captionCueEdits,
+        motionSegments: entry.motionSegments,
+      })
+      setSelectedTrack(entry.selectedTrack)
+      setSelectedSegmentIndex(entry.selectedSegmentIndex)
+      setSelectedCueInstanceId(entry.selectedCueId)
+      setSelectedMotionId(entry.selectedMotionId)
+      commitSourceRange(entry.start, entry.end)
+      if (showSplitPreview && Array.isArray(entry.splitTimeline)) {
+        commitSecondaryCoverage(entry.splitTimeline)
+      }
+      seek(entry.cursor)
+    },
+    [commitSecondaryCoverage, commitSourceRange, patch, seek, showSplitPreview],
+  )
+
+  const handleUndo = useCallback(() => {
+    if (rendering) return
+    const result = undoHistory(history, captureHistorySnapshot())
+    if (!result) return
+    setHistory(result.nextState)
+    restoreHistorySnapshot(result.restored)
+  }, [captureHistorySnapshot, history, rendering, restoreHistorySnapshot])
+
+  const handleRedo = useCallback(() => {
+    if (rendering) return
+    const result = redoHistory(history, captureHistorySnapshot())
+    if (!result) return
+    setHistory(result.nextState)
+    restoreHistorySnapshot(result.restored)
+  }, [captureHistorySnapshot, history, rendering, restoreHistorySnapshot])
 
   const activeSecondarySegmentIndex = useMemo(() => {
     if (resolvedSecondarySegments.length === 0) return -1
@@ -1254,21 +1818,30 @@ function Editor({ data }: { data: EditorData }) {
       if (activeSecondarySegmentIndex < 0) return
       const current = resolvedSecondarySegments[activeSecondarySegmentIndex]
       if (!current || current.clipId === nextClipId) return
-      pushCutHistory()
+      const before = captureHistorySnapshot()
       const next = resolvedSecondarySegments.map((seg, idx) => {
         if (idx !== activeSecondarySegmentIndex) return seg
         const { sourceEndSec: _prevEnd, ...rest } = seg
         return { ...rest, clipId: nextClipId, sourceStartSec: 0 }
       })
+      pushHistory(before, { ...before, splitTimeline: next })
       setSelectedTrack("secondary")
       setSelectedSegmentIndex(activeSecondarySegmentIndex)
       applySecondarySegments(next, true)
     },
-    [activeSecondarySegmentIndex, applySecondarySegments, pushCutHistory, resolvedSecondarySegments],
+    [
+      activeSecondarySegmentIndex,
+      applySecondarySegments,
+      captureHistorySnapshot,
+      pushHistory,
+      resolvedSecondarySegments,
+    ],
   )
 
   const handleResetCuts = useCallback(() => {
-    pushCutHistory()
+    if (rendering) return
+    const before = captureHistorySnapshot()
+    pushHistory(before)
     const startedUncut =
       initialSettings.primarySegments == null && initialSettings.splitTimeline == null
     patch({
@@ -1284,13 +1857,15 @@ function Editor({ data }: { data: EditorData }) {
     commitSourceRange(initialSettings.start, initialSettings.end)
     seek(0)
   }, [
+    captureHistorySnapshot,
     commitSourceRange,
     initialSettings.end,
     initialSettings.primarySegments,
     initialSettings.splitTimeline,
     initialSettings.start,
     patch,
-    pushCutHistory,
+    pushHistory,
+    rendering,
     seek,
   ])
 
@@ -1308,19 +1883,26 @@ function Editor({ data }: { data: EditorData }) {
       ) {
         return
       }
-      if (
-        (event.metaKey || event.ctrlKey) &&
-        !event.shiftKey &&
-        !event.altKey &&
-        event.key.toLowerCase() === "z"
-      ) {
-        if (showSplitPreview && cutHistory.length > 0) {
-          event.preventDefault()
-          handleUndoCut()
+      const mod = event.metaKey || event.ctrlKey
+      if (mod && !event.altKey) {
+        const lower = event.key.toLowerCase()
+        if (lower === "z" && !event.shiftKey) {
+          if (history.past.length > 0) {
+            event.preventDefault()
+            handleUndo()
+          }
+          return
+        }
+        if ((lower === "z" && event.shiftKey) || lower === "y") {
+          if (history.future.length > 0) {
+            event.preventDefault()
+            handleRedo()
+          }
+          return
         }
         return
       }
-      if (event.metaKey || event.ctrlKey || event.altKey) return
+      if (event.altKey) return
       if (event.code === "Space") {
         if (
           target?.closest(
@@ -1331,46 +1913,80 @@ function Editor({ data }: { data: EditorData }) {
         }
         event.preventDefault()
         togglePlay()
-      } else if ((event.key === "s" || event.key === "S") && showSplitPreview) {
+      } else if (event.key === "s" || event.key === "S") {
         event.preventDefault()
         handleSplitAtPlayhead()
-      } else if ((event.key === "i" || event.key === "I") && !showSplitPreview) {
+      } else if (event.key === "Delete" || event.key === "Backspace") {
+        if (
+          target?.closest(
+            "button, a, [role='button'], [role='tab'], [role='switch'], [role='slider']",
+          )
+        ) {
+          return
+        }
+        if (canDeleteSelected) {
+          event.preventDefault()
+          handleDeleteSelected()
+        }
+      } else if (event.key === "i" || event.key === "I") {
         event.preventDefault()
-        const nextStart = Math.round(cursorRef.current * 10) / 10
-        patch({ start: nextStart })
+        const mapped = primaryOutputToSource(resolvedPrimarySegments, cursorRef.current)
+        const idx = Math.min(Math.max(0, selectedSegmentIndex), resolvedPrimarySegments.length - 1)
+        const before = captureHistorySnapshot()
+        const res = trimPrimarySegment(
+          resolvedPrimarySegments,
+          idx,
+          "start",
+          Math.round(mapped.sourceTime * 10) / 10,
+          clip.primarySource?.durationSec ?? undefined,
+        )
+        applyPrimarySegments(res, false)
         if (shortcutCommitTimerRef.current) clearTimeout(shortcutCommitTimerRef.current)
         shortcutCommitTimerRef.current = setTimeout(() => {
-          commitSourceRange(nextStart, s.end)
+          applyPrimarySegments(res, true, { historyBefore: before })
         }, SHORTCUT_COMMIT_DEBOUNCE_MS)
-      } else if ((event.key === "o" || event.key === "O") && !showSplitPreview) {
+      } else if (event.key === "o" || event.key === "O") {
         event.preventDefault()
-        const nextEnd = Math.round(cursorRef.current * 10) / 10
-        patch({ end: nextEnd })
+        const mapped = primaryOutputToSource(resolvedPrimarySegments, cursorRef.current)
+        const idx = Math.min(Math.max(0, selectedSegmentIndex), resolvedPrimarySegments.length - 1)
+        const before = captureHistorySnapshot()
+        const res = trimPrimarySegment(
+          resolvedPrimarySegments,
+          idx,
+          "end",
+          Math.round(mapped.sourceTime * 10) / 10,
+          clip.primarySource?.durationSec ?? undefined,
+        )
+        applyPrimarySegments(res, false)
         if (shortcutCommitTimerRef.current) clearTimeout(shortcutCommitTimerRef.current)
         shortcutCommitTimerRef.current = setTimeout(() => {
-          commitSourceRange(s.start, nextEnd)
+          applyPrimarySegments(res, true, { historyBefore: before })
         }, SHORTCUT_COMMIT_DEBOUNCE_MS)
       } else if (event.key === "ArrowLeft") {
         event.preventDefault()
-        stepPlayhead(event.shiftKey ? -2 : -0.5)
+        stepPlayhead(event.shiftKey ? -SHIFT_STEP_SEC : -FRAME_SEC)
       } else if (event.key === "ArrowRight") {
         event.preventDefault()
-        stepPlayhead(event.shiftKey ? 2 : 0.5)
+        stepPlayhead(event.shiftKey ? SHIFT_STEP_SEC : FRAME_SEC)
       }
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
   }, [
-    commitSourceRange,
+    applyPrimarySegments,
+    canDeleteSelected,
+    captureHistorySnapshot,
+    clip.primarySource?.durationSec,
     confirmOverwrite,
-    cutHistory.length,
+    handleDeleteSelected,
+    handleRedo,
     handleSplitAtPlayhead,
-    handleUndoCut,
-    patch,
+    handleUndo,
+    history.future.length,
+    history.past.length,
     rendering,
-    s.end,
-    s.start,
-    showSplitPreview,
+    resolvedPrimarySegments,
+    selectedSegmentIndex,
     stepPlayhead,
     togglePlay,
   ])
@@ -1483,14 +2099,16 @@ function Editor({ data }: { data: EditorData }) {
     watermarkLayersRef.current = restored
     setWatermarkLayers(restored)
     setSelectedLayerId(restored[0]?.layerId ?? null)
-    setCutHistory([])
+    setHistory(EMPTY_EDITOR_HISTORY)
     setSelectedTrack("primary")
     setSelectedSegmentIndex(0)
+    setSelectedCueInstanceId(null)
+    setSelectedMotionId(null)
     setSecondaryQueue([])
     setLastSecondaryRange(null)
     setSecondaryFailures({})
     commitSourceRange(initialSettings.start, initialSettings.end)
-    seek(showSplitPreview ? 0 : initialSettings.start)
+    seek(0)
   }
 
   const maxPrimarySourceSec = useMemo(() => {
@@ -1514,59 +2132,114 @@ function Editor({ data }: { data: EditorData }) {
     return map
   }, [splitScreen?.clips])
 
-  const splitCutTimelineProps = useMemo<SplitCutTimelineProps | undefined>(() => {
-    if (!showSplitPreview || !splitScreen) return undefined
-    return {
-      swap: splitScreen.swap,
-      syncOffsetSec,
+  const nleTimelineProps = useMemo<NleTimelineProps>(
+    () => ({
+      clipId: clip.id,
+      mode: timelineMode,
+      onChangeMode: setTimelineMode,
+      expanded: timelineExpanded,
+      onToggleExpanded: () => setTimelineExpanded((v) => !v),
       primarySegments: resolvedPrimarySegments,
-      secondarySegments: resolvedSecondarySegments,
-      totalOutDuration,
       maxPrimarySourceSec,
-      maxSecondaryDurationByClipId,
-      selectedTrack,
+      secondary:
+        showSplitPreview && splitScreen
+          ? {
+              swap: splitScreen.swap,
+              syncOffsetSec,
+              segments: resolvedSecondarySegments,
+              maxDurationByClipId: maxSecondaryDurationByClipId,
+              onChangeSegments: (next) => applySecondarySegments(next, false),
+              onCommitSegments: (next) => applySecondarySegments(next, true),
+            }
+          : null,
+      selectedTrack: showSplitPreview ? selectedTrack : "primary",
       selectedSegmentIndex,
-      canSplit: canSplitAtPlayhead,
-      canDelete: canDeleteSelected,
-      canUndo: cutHistory.length > 0,
-      hasCuts,
       onSelectSegment: (track, index) => {
-        setSelectedTrack(track)
+        setSelectedTrack(showSplitPreview ? track : "primary")
         setSelectedSegmentIndex(index)
       },
+      canSplit: canSplitAtPlayhead,
+      canDelete: canDeleteSelected,
+      canUndo: history.past.length > 0,
+      canRedo: history.future.length > 0,
+      hasCuts,
       onSplitAtPlayhead: handleSplitAtPlayhead,
       onDeleteSelected: handleDeleteSelected,
-      onUndo: handleUndoCut,
+      onUndo: handleUndo,
+      onRedo: handleRedo,
       onResetCuts: handleResetCuts,
-      onBeginTrackEdit: pushCutHistory,
+      onBeginTrackEdit: beginTrackEdit,
+      onCancelTrackEdit: cancelTrackEdit,
       onChangePrimarySegments: (res) => applyPrimarySegments(res, false),
       onCommitPrimarySegments: (res) => applyPrimarySegments(res, true),
-      onChangeSecondarySegments: (next) => applySecondarySegments(next, false),
-      onCommitSecondarySegments: (next) => applySecondarySegments(next, true),
-    }
-  }, [
-    applyPrimarySegments,
-    applySecondarySegments,
-    canDeleteSelected,
-    canSplitAtPlayhead,
-    cutHistory.length,
-    handleDeleteSelected,
-    handleResetCuts,
-    handleSplitAtPlayhead,
-    handleUndoCut,
-    hasCuts,
-    maxPrimarySourceSec,
-    maxSecondaryDurationByClipId,
-    pushCutHistory,
-    resolvedPrimarySegments,
-    resolvedSecondarySegments,
-    selectedSegmentIndex,
-    selectedTrack,
-    showSplitPreview,
-    splitScreen,
-    syncOffsetSec,
-    totalOutDuration,
-  ])
+      filmstrip: effectiveFilmstrip,
+      captionSource,
+      captionSourceStatus,
+      captionCueEdits: s.captionCueEdits ?? null,
+      projectedCaptions,
+      uncoveredCaptionRanges,
+      captionsPreparing: captionsPreparePending,
+      onPrepareCaptions: () => prepareCaptionsMutation.mutate(),
+      selectedCueInstanceId,
+      onSelectCueInstance: (inst) => setSelectedCueInstanceId(inst?.instanceId ?? null),
+      onApplyCaptionEdit: handleApplyCaptionEdit,
+      onToggleCaptionHidden: handleToggleCaptionHidden,
+      motionSegments: s.motionSegments ?? [],
+      selectedMotionId,
+      onSelectMotionId: setSelectedMotionId,
+      onSaveMotion: handleSaveMotion,
+      onRemoveMotion: handleRemoveMotion,
+      compositionPreview,
+      needsCompositionPreview,
+      savedFallbackMode: isSavedFallbackMode,
+    }),
+    [
+      applyPrimarySegments,
+      applySecondarySegments,
+      beginTrackEdit,
+      canDeleteSelected,
+      canSplitAtPlayhead,
+      cancelTrackEdit,
+      captionSource,
+      captionSourceStatus,
+      captionsPreparePending,
+      clip.id,
+      compositionPreview,
+      effectiveFilmstrip,
+      handleApplyCaptionEdit,
+      handleDeleteSelected,
+      handleRedo,
+      handleRemoveMotion,
+      handleResetCuts,
+      handleSaveMotion,
+      handleSplitAtPlayhead,
+      handleToggleCaptionHidden,
+      handleUndo,
+      hasCuts,
+      history.future.length,
+      history.past.length,
+      isSavedFallbackMode,
+      maxPrimarySourceSec,
+      maxSecondaryDurationByClipId,
+      needsCompositionPreview,
+      prepareCaptionsMutation,
+      projectedCaptions,
+      resolvedPrimarySegments,
+      resolvedSecondarySegments,
+      s.captionCueEdits,
+      s.motionSegments,
+      selectedCueInstanceId,
+      selectedMotionId,
+      selectedSegmentIndex,
+      selectedTrack,
+      showSplitPreview,
+      splitScreen,
+      syncOffsetSec,
+      timelineExpanded,
+      timelineMode,
+      uncoveredCaptionRanges,
+    ],
+  )
 
   const overlayProps = {
     embedded: true,
@@ -1581,6 +2254,9 @@ function Editor({ data }: { data: EditorData }) {
     },
     captions: s.captions,
     captionStyle: s.captionStyle ?? DEFAULT_CAPTION_STYLE,
+    activeCaption,
+    hasTimedCaptions: Boolean(captionSource),
+    motionSample: activeMotionSample,
     twoSpeakers: Boolean(s.twoSpeakers),
     onCaptionStyleChange: (captionStyle: NonNullable<Settings["captionStyle"]>) =>
       patch({ captionStyle }),
@@ -1776,6 +2452,25 @@ function Editor({ data }: { data: EditorData }) {
         </Alert>
       )}
 
+      {s.captions && (s.captionCueEdits?.length ?? 0) > 0 && uncoveredCaptionRanges.length > 0 && (
+        <Alert className="shrink-0 py-2.5">
+          <CircleAlert className="size-4" aria-hidden="true" />
+          <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+            <span>{st.nleCaptionIncompleteSave}</span>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={captionsPreparePending || rendering}
+              onClick={() => prepareCaptionsMutation.mutate()}
+              className="min-h-11 sm:min-h-7 sm:h-7 text-xs"
+            >
+              {st.nleCaptionsLoad}
+            </Button>
+          </AlertDescription>
+        </Alert>
+      )}
+
       {mutation.error && !render && (
         <Alert variant="destructive" className="shrink-0 py-2.5">
           <CircleAlert className="size-4" aria-hidden="true" />
@@ -1840,13 +2535,24 @@ function Editor({ data }: { data: EditorData }) {
       )}
 
       {/* Main NLE Studio Grid */}
-      <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 lg:grid-cols-[minmax(0,1fr)_356px] xl:grid-cols-[minmax(0,1fr)_384px]">
+      <div
+        className={cn(
+          "grid min-h-0 flex-1 grid-cols-1 gap-3",
+          !timelineExpanded &&
+            "lg:grid-cols-[minmax(0,1fr)_356px] xl:grid-cols-[minmax(0,1fr)_384px]",
+        )}
+      >
         {/* Left/Center Column: Monitor + Multi-Track Timeline */}
         <div className="flex min-h-0 min-w-0 flex-col gap-3">
           {/* Monitor Panel */}
           <section
             aria-label={t.sourceMonitor}
-            className="flex min-h-[260px] flex-1 flex-col overflow-hidden rounded-xl border border-border bg-card lg:min-h-0"
+            className={cn(
+              "flex flex-col overflow-hidden rounded-xl border border-border bg-card",
+              timelineExpanded
+                ? "h-[210px] shrink-0 sm:h-[230px] lg:h-[240px]"
+                : "min-h-[260px] flex-1 lg:min-h-0",
+            )}
           >
             {/* Monitor Bar */}
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-1.5">
@@ -1986,7 +2692,14 @@ function Editor({ data }: { data: EditorData }) {
             </div>
 
             {/* Matte Studio Monitor Well */}
-            <div className="relative flex h-[360px] items-stretch justify-center gap-3 overflow-hidden bg-zinc-950 p-3 sm:h-[420px] lg:h-auto lg:min-h-0 lg:flex-1">
+            <div
+              className={cn(
+                "relative flex items-stretch justify-center gap-3 overflow-hidden bg-zinc-950 p-3",
+                timelineExpanded
+                  ? "min-h-0 flex-1"
+                  : "h-[360px] sm:h-[420px] lg:h-auto lg:min-h-0 lg:flex-1",
+              )}
+            >
               {layout ? (
                 <>
                   {/* Source Video + Interactive Crop Overlay */}
@@ -2046,9 +2759,18 @@ function Editor({ data }: { data: EditorData }) {
                       onPlay={() => setPlaying(true)}
                       onPause={() => setPlaying(false)}
                       onEnded={() => setPlaying(false)}
-                      onTimeUpdate={(e) =>
-                        setCursor(offset + e.currentTarget.currentTime)
-                      }
+                      onTimeUpdate={(e) => {
+                        if (isCompositionMode || isSavedFallbackMode) {
+                          setCursor(Math.max(0, Math.min(totalOutDuration, e.currentTarget.currentTime)))
+                          return
+                        }
+                        setCursor(
+                          sourceToOutputFrame(
+                            resolvedPrimarySegments,
+                            offset + e.currentTarget.currentTime,
+                          ).outTime,
+                        )
+                      }}
                     />
                     )}
                     {showSourceMonitor && sourceVideoSrc && (
@@ -2093,7 +2815,7 @@ function Editor({ data }: { data: EditorData }) {
                     </div>
                   )}
                 </>
-              ) : showSplitPreview && splitScreen && activeSecondaryClip ? (
+              ) : !isCompositionMode && showSplitPreview && splitScreen && activeSecondaryClip ? (
                 /* Live Two-Panel Split Screen Sync Monitor */
                 <div
                   className={cn(
@@ -2180,9 +2902,20 @@ function Editor({ data }: { data: EditorData }) {
                         onPlay={() => setPlaying(true)}
                         onPause={() => setPlaying(false)}
                         onEnded={() => setPlaying(false)}
-                        onTimeUpdate={(e) =>
-                          setCursor(offset + e.currentTarget.currentTime)
-                        }
+                        onTimeUpdate={(e) => {
+                          if (isCompositionMode || isSavedFallbackMode) {
+                            setCursor(
+                              Math.max(0, Math.min(totalOutDuration, e.currentTarget.currentTime)),
+                            )
+                            return
+                          }
+                          setCursor(
+                            sourceToOutputFrame(
+                              resolvedPrimarySegments,
+                              offset + e.currentTarget.currentTime,
+                            ).outTime,
+                          )
+                        }}
                       />
                     }
                   />
@@ -2200,7 +2933,7 @@ function Editor({ data }: { data: EditorData }) {
             playing={playing}
             disabled={rendering}
             validTrim={valid}
-            splitCut={splitCutTimelineProps}
+            nle={nleTimelineProps}
             onTogglePlay={togglePlay}
             onSeek={seek}
             onStep={stepPlayhead}
@@ -2211,6 +2944,7 @@ function Editor({ data }: { data: EditorData }) {
         </div>
 
         {/* Right Column: Tabbed Inspector */}
+        {!timelineExpanded && (
         <aside
           aria-label={t.clipEditorTitle}
           className="flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-card"
@@ -2801,6 +3535,7 @@ function Editor({ data }: { data: EditorData }) {
             )}
           </fieldset>
         </aside>
+        )}
       </div>
 
       {/* Mobile Sticky Save Dock */}
