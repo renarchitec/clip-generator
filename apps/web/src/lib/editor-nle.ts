@@ -1,5 +1,5 @@
+import { normalizeEditorCaptionText } from "@clipper/shared"
 import {
-  CAPTION_EDIT_MAX_CHARS,
   CAPTION_EDIT_MAX_COUNT,
   FILMSTRIP_CELLS_PER_PAGE,
   FILMSTRIP_COLS,
@@ -335,9 +335,9 @@ export function sanitizeMotionSegments(
     if (!isMotionPreset(item.preset) || !isMotionEasing(item.easing)) continue
     if (!Number.isFinite(item.startSec) || !Number.isFinite(item.endSec)) continue
     const a = Math.round(item.startSec * TIMELINE_FPS)
-    const b = Math.round(item.endSec * TIMELINE_FPS)
+    const rawB = Math.round(item.endSec * TIMELINE_FPS)
+    const b = totalFrames != null ? Math.min(totalFrames, rawB) : rawB
     if (a < 0 || b - a < MOTION_MIN_FRAMES) continue
-    if (totalFrames != null && b > totalFrames) continue
     const intensity = Number.isFinite(item.intensity)
       ? Math.round(Math.min(MOTION_INTENSITY_MAX, Math.max(MOTION_INTENSITY_MIN, item.intensity)) * 1000) / 1000
       : MOTION_DEFAULT_INTENSITY
@@ -632,17 +632,7 @@ export function roundCentisHalfEven(seconds: number): number {
 
 export function normalizeCaptionEditText(raw: string): string | null {
   if (typeof raw !== "string") return null
-  // Reject NUL and control characters except whitespace (\t, \n, \r) which get collapsed.
-  for (let i = 0; i < raw.length; i++) {
-    const code = raw.charCodeAt(i)
-    if (code === 0 || (code < 32 && code !== 9 && code !== 10 && code !== 13) || code === 127) {
-      return null
-    }
-  }
-  const collapsed = raw.trim().replace(/\s+/gu, " ")
-  if (!collapsed) return null
-  if (Array.from(collapsed).length > CAPTION_EDIT_MAX_CHARS) return null
-  return collapsed
+  return normalizeEditorCaptionText(raw)
 }
 
 export function sanitizeCaptionCueEdits(
@@ -763,19 +753,25 @@ function buildEffectiveSourceWords(
   effText: string,
 ): EditorCaptionWord[] {
   const dur = Math.max(1 / TIMELINE_FPS, effEnd - effStart)
-  const textChanged = edit?.text !== undefined && edit.text !== cue.text
+  const origNorm = normalizeCaptionEditText(cue.text) ?? cue.text
+  const effNorm =
+    edit?.text !== undefined
+      ? (normalizeCaptionEditText(edit.text) ?? origNorm)
+      : origNorm
+  const textChanged = edit?.text !== undefined && effNorm !== origNorm
   if (!textChanged && cue.words && cue.words.length > 0) {
     const origDur = Math.max(EPS, cue.endSec - cue.startSec)
-    const scale = dur / origDur
-    return cue.words.map((w) => {
-      const ws = effStart + (w.startSec - cue.startSec) * scale
-      const we = effStart + (w.endSec - cue.startSec) * scale
-      return {
-        text: w.text,
-        startSec: Math.max(effStart, Math.min(effEnd, ws)),
-        endSec: Math.max(effStart, Math.min(effEnd, Math.max(ws, we))),
-      }
-    })
+    return cue.words
+      .map((w) => {
+        const u0 = Math.min(1, Math.max(0, (w.startSec - cue.startSec) / origDur))
+        const u1 = Math.min(1, Math.max(u0, (w.endSec - cue.startSec) / origDur))
+        return {
+          text: w.text,
+          startSec: effStart + u0 * dur,
+          endSec: effStart + u1 * dur,
+        }
+      })
+      .filter((w) => w.endSec > w.startSec + EPS)
   }
   const tokens = effText.split(/\s+/u).filter(Boolean)
   if (tokens.length === 0) return []
@@ -810,13 +806,14 @@ export function projectCaptionInstances(
     const effStart = edit?.startSec ?? cue.startSec
     const effEnd = edit?.endSec ?? cue.endSec
     if (effEnd <= effStart + EPS) continue
-    const effText = edit?.text ?? cue.text
+    const effText = (edit?.text !== undefined ? normalizeCaptionEditText(edit.text) : null) ?? cue.text
     const sourceWords = buildEffectiveSourceWords(cue, edit, effStart, effEnd, effText)
     const covered = isIntervalCovered(effStart, effEnd, captionSource.coveredRanges)
 
     for (const seg of timeline.segments) {
+      const legalSrcEnd = Math.min(seg.endSec, seg.startSec + seg.frames / TIMELINE_FPS)
       const clipStart = Math.max(effStart, seg.startSec)
-      const clipEnd = Math.min(effEnd, seg.endSec)
+      const clipEnd = Math.min(effEnd, legalSrcEnd)
       if (clipEnd <= clipStart + EPS) continue
 
       // Map clipped source interval to output seconds at 1x speed, clamped within the segment's canonical 30fps output span.
@@ -830,22 +827,45 @@ export function projectCaptionInstances(
       )
       if (outEndSec <= outStartSec + 1e-4) continue
 
-      const projectedWords: ProjectedCaptionWord[] = []
+      const rawClipped: Array<{ text: string; start: number; end: number }> = []
       for (const word of sourceWords) {
         const ws = Math.max(clipStart, word.startSec)
         const we = Math.min(clipEnd, word.endSec)
         if (we <= ws + EPS) continue
-        const wOutStart = Math.min(seg.outEndSec, seg.outStartSec + (ws - seg.startSec))
-        const wOutEnd = Math.min(seg.outEndSec, seg.outStartSec + (we - seg.startSec))
-        const csStart = roundCentisHalfEven(wOutStart)
-        const csEnd = Math.max(csStart + 1, roundCentisHalfEven(wOutEnd))
-        projectedWords.push({
+        rawClipped.push({
           text: word.text,
-          outStartSec: round6(wOutStart),
-          outEndSec: round6(wOutEnd),
-          csStart,
-          csEnd,
+          start: Math.min(seg.outEndSec, seg.outStartSec + (ws - seg.startSec)),
+          end: Math.min(seg.outEndSec, seg.outStartSec + (we - seg.startSec)),
         })
+      }
+
+      const projectedWords: ProjectedCaptionWord[] = []
+      for (let i = 0; i < rawClipped.length; i++) {
+        const cur = rawClipped[i]
+        const prevEnd = projectedWords.length > 0
+          ? projectedWords[projectedWords.length - 1].outEndSec
+          : seg.outStartSec
+        const wOutStart = Math.max(prevEnd, cur.start)
+        const maxEnd = i + 1 < rawClipped.length
+          ? Math.min(seg.outEndSec, rawClipped[i + 1].start)
+          : seg.outEndSec
+        const csStart = roundCentisHalfEven(wOutStart)
+        let wOutEnd = cur.end
+        if (roundCentisHalfEven(wOutEnd) <= csStart) {
+          wOutEnd = Math.min(maxEnd, (csStart + 1) / 100)
+        } else {
+          wOutEnd = Math.min(maxEnd, wOutEnd)
+        }
+        const csEnd = roundCentisHalfEven(wOutEnd)
+        if (csEnd > csStart) {
+          projectedWords.push({
+            text: cur.text,
+            outStartSec: round6(wOutStart),
+            outEndSec: round6(wOutEnd),
+            csStart,
+            csEnd,
+          })
+        }
       }
 
       const displayText =

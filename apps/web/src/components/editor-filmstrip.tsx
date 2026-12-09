@@ -73,7 +73,7 @@ async function fetchFilmstripPageObjectUrl(
   try {
     const path = `${source.url.replace(/\/$/, "")}/${tier}/${page}`
     const response = await fetch(apiUrl(path), {
-      credentials: "include",
+      credentials: "same-origin",
       signal,
     })
     if (response.status === 202) {
@@ -223,7 +223,7 @@ export function EditorFilmstripTrack({
           gcTime: 15 * 60 * 1000,
           retry: (failureCount: number, error: unknown) => {
             if (error instanceof FilmstripTerminalError) return false
-            if (error instanceof FilmstripPendingError) return failureCount < 3
+            if (error instanceof FilmstripPendingError) return failureCount < 6
             return false
           },
           retryDelay: (attempt: number) => Math.min(4000, 1000 * Math.pow(2, attempt)),

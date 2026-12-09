@@ -830,4 +830,19 @@ test('timeline zoom/scroll anchor, ruler ticks, filmstrip sampling, and save ser
     }),
     true,
   )
+
+  // Shared @clipper/shared parity: C1 control rejection and totalFrames clamping on save payload
+  assert.equal(normalizeCaptionEditText('bad\u0085control'), null)
+  const clampedPayload = prepareEditorSaveSettings({
+    ...base,
+    start: 0,
+    end: 3,
+    motionSegments: [
+      { id: 'm_clamp', startSec: 1, endSec: 5, preset: 'zoom_in', intensity: 0.2, easing: 'ease_in_out' },
+      { id: 'm_drop', startSec: 2.9, endSec: 6, preset: 'pan_left', intensity: 0.2, easing: 'linear' },
+    ],
+  })
+  assert.deepEqual(clampedPayload.motionSegments, [
+    { id: 'm_clamp', startSec: 1, endSec: 3, preset: 'zoom_in', intensity: 0.2, easing: 'ease_in_out' },
+  ])
 })

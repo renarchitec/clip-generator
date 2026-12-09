@@ -1,13 +1,19 @@
 import type { QueryClient } from "@tanstack/react-query"
 import type { AspectRatio, Clip, JobSnapshot } from "./api"
-import type {
-  ClipActiveRenderSummary,
-  ClipEditorActiveRender,
-  ClipEditorActiveRendersResponse,
-  ClipEditorLastRender,
-  ClipEditorRenderProgress,
-  ClipEditorRenderStatus,
-  ClipEditorSourcePrep,
+import {
+  editorTotalFrames,
+  type CaptionCueEdit,
+  type ClipActiveRenderSummary,
+  type ClipEditorActiveRender,
+  type ClipEditorActiveRendersResponse,
+  type ClipEditorLastRender,
+  type ClipEditorRenderProgress,
+  type ClipEditorRenderStatus,
+  type ClipEditorSourcePrep,
+  type EditorCaptionSource,
+  type EditorCaptionSourceStatus,
+  type EditorFilmstripSources,
+  type MotionSegment,
 } from "@clipper/shared"
 export type {
   ClipActiveRenderSummary,
@@ -18,13 +24,6 @@ export type {
 } from "@clipper/shared"
 import { MAX_SEGMENTS, MIN_SEGMENT_SEC, hasSecondarySourceEnd } from "./split-cuts.ts"
 import { sanitizeCaptionCueEdits, sanitizeMotionSegments } from "./editor-nle.ts"
-import type {
-  CaptionCueEdit,
-  EditorCaptionSource,
-  EditorCaptionSourceStatus,
-  EditorFilmstripSources,
-  MotionSegment,
-} from "./editor-nle-types.ts"
 import type { SourceWatermarkConfig } from "./source-watermark"
 import {
   clampSplitSyncOffset,
@@ -801,8 +800,6 @@ export function prepareEditorSaveSettings(
     motionSegments: _rawMotionSegments,
     ...restSettings
   } = settings
-  const captionCueEdits = sanitizeCaptionCueEdits(settings.captionCueEdits)
-  const motionSegments = sanitizeMotionSegments(settings.motionSegments)
   const start =
     Array.isArray(primarySegments) && primarySegments.length > 0
       ? primarySegments[0].startSec
@@ -811,6 +808,11 @@ export function prepareEditorSaveSettings(
     Array.isArray(primarySegments) && primarySegments.length > 0
       ? primarySegments[primarySegments.length - 1].endSec
       : restSettings.end
+  const totalFrames = validTrim(start, end)
+    ? editorTotalFrames(start, end, primarySegments)
+    : undefined
+  const captionCueEdits = sanitizeCaptionCueEdits(settings.captionCueEdits)
+  const motionSegments = sanitizeMotionSegments(settings.motionSegments, totalFrames)
   return {
     ...restSettings,
     start,

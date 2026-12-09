@@ -142,6 +142,8 @@ import {
 } from "@/lib/editor-nle"
 import {
   TIMELINE_FPS,
+  type EditorCaptionSource,
+  type EditorCaptionSourceStatus,
   type EditorCompositionPreview,
   type EditorFilmstripSources,
   type MotionSegment,
@@ -222,6 +224,8 @@ function EditorPage() {
     queryFn: ({ signal }) => api<EditorData>(endpoint(clipId), { signal }),
     staleTime: 0,
     refetchOnMount: "always",
+    refetchInterval: (state) =>
+      state.state.data?.captionSourceStatus === "preparing" ? 2000 : false,
   })
 
   const editorKey = query.data
@@ -692,6 +696,8 @@ function Editor({ data }: { data: EditorData }) {
     s.twoSpeakers,
   ])
 
+  const latestCompInputRef = useRef({ s, preparedSourceWatermark })
+  latestCompInputRef.current = { s, preparedSourceWatermark }
   const compositionTriggerRef = useRef<string | null>(null)
   useEffect(() => {
     if (!compositionBaseSignature) {
@@ -701,9 +707,11 @@ function Editor({ data }: { data: EditorData }) {
     }
     if (compositionTriggerRef.current === compositionBaseSignature) return
     compositionTriggerRef.current = compositionBaseSignature
+    setCompositionPreview(null)
     let cancelled = false
     const timer = setTimeout(() => {
-      const prepared = prepareEditorSaveSettings(s, preparedSourceWatermark)
+      const latest = latestCompInputRef.current
+      const prepared = prepareEditorSaveSettings(latest.s, latest.preparedSourceWatermark)
       void api<EditorCompositionPreview>(
         `/clips/${encodeURIComponent(clip.id)}/editor/composition-preview`,
         {
@@ -727,7 +735,7 @@ function Editor({ data }: { data: EditorData }) {
       cancelled = true
       clearTimeout(timer)
     }
-  }, [clip.editorRevision, clip.id, compositionBaseSignature, preparedSourceWatermark, s])
+  }, [clip.editorRevision, clip.id, compositionBaseSignature])
 
   const compositionPollQuery = useQuery({
     queryKey: [
@@ -877,6 +885,9 @@ function Editor({ data }: { data: EditorData }) {
     [committedSourceRange.start, committedSourceRange.end],
   )
   const hasRemoteSecondary = Object.values(data.secondarySources ?? {}).some((source) => source.prep)
+  const rangeQueryEnabled =
+    (needsOriginalSource || hasRemoteSecondary || Boolean(committedSecondaryRange)) &&
+    validTrim(committedSourceRange.start, committedSourceRange.end)
   const sourceRangeQuery = useQuery({
     queryKey: editorSourceKey(clip.id, committedRangeKey, committedSecondaryRange),
     queryFn: ({ signal }) =>
@@ -889,9 +900,7 @@ function Editor({ data }: { data: EditorData }) {
         ),
         { signal },
       ),
-    enabled:
-      (needsOriginalSource || hasRemoteSecondary || Boolean(committedSecondaryRange)) &&
-      validTrim(committedSourceRange.start, committedSourceRange.end),
+    enabled: rangeQueryEnabled,
     initialData: !committedSecondaryRange &&
       committedRangeKey === editorRangeKey(data.settings.start, data.settings.end)
         ? data : undefined,
@@ -904,28 +913,45 @@ function Editor({ data }: { data: EditorData }) {
         ? 2000
         : false,
   })
-  const latestSourceFields = sourceRangeQuery.data ?? data
+  const latestSourceFields = rangeQueryEnabled ? (sourceRangeQuery.data ?? data) : data
   const [retainedFilmstrip, setRetainedFilmstrip] = useState<EditorFilmstripSources | null>(
     () => data.filmstrip ?? null,
   )
   useEffect(() => {
-    const next = latestSourceFields.filmstrip
+    const next = latestSourceFields.filmstrip ?? data.filmstrip
     if (!next) return
     setRetainedFilmstrip((prev) => ({
       primary: next.primary ?? prev?.primary,
       secondary: { ...(prev?.secondary ?? {}), ...(next.secondary ?? {}) },
     }))
-  }, [latestSourceFields.filmstrip])
-  const effectiveFilmstrip = latestSourceFields.filmstrip ?? retainedFilmstrip ?? null
+  }, [data.filmstrip, latestSourceFields.filmstrip])
+  const effectiveFilmstrip = latestSourceFields.filmstrip ?? data.filmstrip ?? retainedFilmstrip ?? null
 
-  const captionSource = latestSourceFields.captionCues ?? data.captionCues ?? null
-  const captionSourceStatus =
-    latestSourceFields.captionSourceStatus ?? data.captionSourceStatus ?? null
+  const [localPreparedCaptions, setLocalPreparedCaptions] = useState<EditorCaptionSource | null>(null)
+  const captionSource = useMemo<EditorCaptionSource | null>(() => {
+    const span = (src?: EditorCaptionSource | null) =>
+      src ? src.coveredRanges.reduce((acc, r) => acc + Math.max(0, r.endSec - r.startSec), 0) : -1
+    const candidates = [
+      localPreparedCaptions,
+      rangeQueryEnabled ? (sourceRangeQuery.data?.captionCues ?? null) : null,
+      data.captionCues ?? null,
+    ].filter((item): item is EditorCaptionSource => item != null)
+    if (candidates.length === 0) return null
+    return candidates.reduce((best, cur) => (span(cur) >= span(best) ? cur : best))
+  }, [data.captionCues, localPreparedCaptions, rangeQueryEnabled, sourceRangeQuery.data?.captionCues])
   const [captionsPreparePending, setCaptionsPreparePending] = useState(false)
+  const captionSourceStatus: EditorCaptionSourceStatus | null =
+    captionsPreparePending ||
+    data.captionSourceStatus === "preparing" ||
+    (rangeQueryEnabled && sourceRangeQuery.data?.captionSourceStatus === "preparing")
+      ? "preparing"
+      : rangeQueryEnabled
+        ? (sourceRangeQuery.data?.captionSourceStatus ?? data.captionSourceStatus ?? null)
+        : (data.captionSourceStatus ?? null)
 
   const prepareCaptionsMutation = useMutation({
     mutationFn: () =>
-      api<{ status: string }>(
+      api<{ status: EditorCaptionSourceStatus; captionCues?: EditorCaptionSource; code?: string }>(
         `/clips/${encodeURIComponent(clip.id)}/editor/caption-cues/prepare`,
         {
           method: "POST",
@@ -933,9 +959,14 @@ function Editor({ data }: { data: EditorData }) {
         },
       ),
     onMutate: () => setCaptionsPreparePending(true),
-    onSuccess: () => {
+    onSuccess: (res) => {
+      if (res.captionCues) {
+        setLocalPreparedCaptions(res.captionCues)
+      }
       void client.invalidateQueries({ queryKey: ["clip-editor", clip.id] })
-      void sourceRangeQuery.refetch()
+      if (rangeQueryEnabled) {
+        void sourceRangeQuery.refetch()
+      }
     },
     onSettled: () => setCaptionsPreparePending(false),
   })
@@ -2282,11 +2313,12 @@ function Editor({ data }: { data: EditorData }) {
   const [sourceVideoSize, setSourceVideoSize] = useState<{ src?: string; ratio: number }>()
   const sourceRatio = sourceVideoSize?.src === sourceVideoSrc ? sourceVideoSize?.ratio : undefined
   const [outputWidth, outputHeight] = outputAspectRatio.split(":").map(Number)
-  const crop = s.reframe === "free_crop" && sourceFields.sourceUrl && sourceRatio
+  const crop = !isCompositionMode && s.reframe === "free_crop" && sourceFields.sourceUrl && sourceRatio
     ? freeCropWindow(normalizeFreeCrop(s.freeCrop) ?? DEFAULT_FREE_CROP, sourceRatio, outputWidth / outputHeight)
     : null
   const videoFitClass =
     !sourceVideoSrc ||
+    isCompositionMode ||
     s.reframe === "black_bars" ||
     outputAspectRatio === "16:9"
       ? "object-contain"
