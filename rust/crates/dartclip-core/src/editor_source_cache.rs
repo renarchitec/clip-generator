@@ -1,8 +1,8 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs, io,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
@@ -26,12 +26,152 @@ pub(crate) struct CacheMeta<'a> {
     pub(crate) workspace_scope: Option<&'a str>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredCacheMeta {
+    url: String,
+    start_sec: f64,
+    end_sec: f64,
+    key_start_sec: Option<f64>,
+    key_end_sec: Option<f64>,
+    duration_sec: f64,
+    #[serde(default)]
+    reached_eof: bool,
+    secondary_clip_id: Option<String>,
+    workspace_scope: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifiedCacheEntry {
+    pub fingerprint: String,
+    pub path: PathBuf,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub duration_sec: f64,
+    pub reached_eof: bool,
+}
+
+pub fn find_verified_entries(
+    clips_root: &Path,
+    url: &str,
+    secondary_clip_id: Option<&str>,
+    workspace_scope: Option<&str>,
+) -> Vec<VerifiedCacheEntry> {
+    let cache = clips_root.join(CACHE_DIRECTORY);
+    if !cache
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(&cache) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for dir in entries.flatten() {
+        let Ok(kind) = dir.file_type() else {
+            continue;
+        };
+        if !kind.is_dir() || kind.is_symlink() {
+            continue;
+        }
+        let name = dir.file_name();
+        let name = name.to_string_lossy();
+        if name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let entry_dir = dir.path();
+        let source_path = entry_dir.join("source.mp4");
+        let meta_path = entry_dir.join("meta.json");
+        let Ok(source_meta) = source_path.symlink_metadata() else {
+            continue;
+        };
+        if !source_meta.is_file() || source_meta.file_type().is_symlink() || source_meta.len() == 0
+        {
+            continue;
+        }
+        if source_meta
+            .modified()
+            .ok()
+            .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+            .is_some_and(|age| age > CACHE_TTL)
+        {
+            continue;
+        }
+        let Ok(meta_stat) = meta_path.symlink_metadata() else {
+            continue;
+        };
+        if !meta_stat.is_file() || meta_stat.file_type().is_symlink() || meta_stat.len() > 65_536 {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&meta_path) else {
+            continue;
+        };
+        let Ok(meta) = serde_json::from_slice::<StoredCacheMeta>(&bytes) else {
+            continue;
+        };
+        if !meta.start_sec.is_finite()
+            || meta.start_sec < 0.
+            || !meta.end_sec.is_finite()
+            || meta.end_sec <= meta.start_sec
+            || !meta.duration_sec.is_finite()
+            || meta.duration_sec <= 0.
+            || meta.url != url
+            || meta.secondary_clip_id.as_deref().filter(|s| !s.is_empty())
+                != secondary_clip_id.filter(|s| !s.is_empty())
+            || meta.workspace_scope.as_deref() != workspace_scope
+        {
+            continue;
+        }
+        if workspace_scope.is_some()
+            || meta.key_start_sec.is_some()
+            || meta.key_end_sec.is_some()
+            || !meta.reached_eof
+        {
+            let key_start = meta.key_start_sec.unwrap_or(meta.start_sec);
+            let key_end = meta.key_end_sec.unwrap_or(meta.end_sec);
+            let expected = fingerprint(
+                &meta.url,
+                key_start,
+                key_end,
+                secondary_clip_id.filter(|s| !s.is_empty()),
+                workspace_scope,
+            );
+            if !expected.eq_ignore_ascii_case(&name) {
+                continue;
+            }
+        }
+        out.push(VerifiedCacheEntry {
+            fingerprint: name.to_ascii_lowercase(),
+            path: source_path,
+            start_sec: meta.start_sec,
+            end_sec: meta.start_sec + meta.duration_sec.min(meta.end_sec - meta.start_sec + 0.5),
+            duration_sec: meta.duration_sec,
+            reached_eof: meta.reached_eof,
+        });
+    }
+    out.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+    out
+}
+
 pub fn format_range_key(start: f64, end: f64) -> String {
     format!("{}:{}", round_sec(start), round_sec(end))
 }
 
 pub(crate) fn round_sec(sec: f64) -> f64 {
     (sec * 1000.).round() / 1000.
+}
+
+pub fn keyed_sha256_hex(secret: &[u8], parts: &[&[u8]]) -> String {
+    let mut hash = Sha256::new();
+    hash.update((secret.len() as u64).to_le_bytes());
+    hash.update(secret);
+    for part in parts {
+        hash.update([0]);
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(*part);
+    }
+    format!("{:x}", hash.finalize())
 }
 
 pub fn fingerprint(

@@ -380,20 +380,62 @@ pub struct MediaCutSegment {
 }
 
 impl MediaCutSegment {
-    pub fn valid_for(cuts: &[Self], duration: Option<f64>) -> bool {
-        (1..=30).contains(&cuts.len())
-            && cuts.iter().enumerate().all(|(i, cut)| {
-                cut.start_sec.is_finite()
-                    && cut.end_sec.is_finite()
-                    && cut.start_sec >= 0.
-                    && cut.end_sec - cut.start_sec >= 0.2 - 1e-9
-                    && (i == 0 || cut.start_sec >= cuts[i - 1].end_sec - 0.001)
-                    && duration.is_none_or(|duration| cut.end_sec <= duration + 0.001)
-            })
+    pub fn canonicalize_list(cuts: &[Self], duration: Option<f64>) -> Option<Vec<Self>> {
+        if !(1..=30).contains(&cuts.len()) {
+            return None;
+        }
+        let mut out: Vec<Self> = Vec::with_capacity(cuts.len());
+        for (i, cut) in cuts.iter().enumerate() {
+            if !cut.start_sec.is_finite()
+                || !cut.end_sec.is_finite()
+                || cut.start_sec < 0.
+                || cut.end_sec - cut.start_sec < 0.2 - 1e-9
+                || (i > 0 && cut.start_sec < out[i - 1].end_sec - 0.001)
+                || duration.is_some_and(|duration| cut.end_sec > duration + 0.001)
+            {
+                return None;
+            }
+            let start_sec = if i == 0 {
+                cut.start_sec
+            } else {
+                cut.start_sec.max(out[i - 1].end_sec)
+            };
+            if cut.end_sec - start_sec < 0.2 - 1e-9 || Self::frames(start_sec, cut.end_sec) < 6 {
+                return None;
+            }
+            out.push(Self {
+                start_sec,
+                end_sec: cut.end_sec,
+            });
+        }
+        Some(out)
     }
 
-    pub(crate) fn frames(start: f64, end: f64) -> u64 {
-        ((end - start) * 30.).round().max(1.) as u64
+    pub fn valid_for(cuts: &[Self], duration: Option<f64>) -> bool {
+        Self::canonicalize_list(cuts, duration).is_some()
+    }
+
+    pub fn frames(start: f64, end: f64) -> u64 {
+        ((end - start) * 30. + 0.5).floor().max(1.) as u64
+    }
+
+    pub fn effective_cuts(start: f64, end: f64, cuts: Option<&[Self]>) -> Vec<Self> {
+        cuts.filter(|c| !c.is_empty()).map_or_else(
+            || {
+                vec![Self {
+                    start_sec: start,
+                    end_sec: end,
+                }]
+            },
+            <[Self]>::to_vec,
+        )
+    }
+
+    pub fn total_frames(start: f64, end: f64, cuts: Option<&[Self]>) -> u64 {
+        Self::effective_cuts(start, end, cuts)
+            .into_iter()
+            .map(|cut| Self::frames(cut.start_sec, cut.end_sec))
+            .sum()
     }
 
     pub fn stitched_duration(cuts: &[Self]) -> f64 {
@@ -402,6 +444,603 @@ impl MediaCutSegment {
             .sum::<u64>() as f64
             / 30.
     }
+}
+
+pub fn valid_editor_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionPreset {
+    ZoomIn,
+    ZoomOut,
+    PunchIn,
+    PanLeft,
+    PanRight,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionEasing {
+    Linear,
+    EaseInOut,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MotionSegment {
+    pub id: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub preset: MotionPreset,
+    pub intensity: f64,
+    pub easing: MotionEasing,
+}
+
+impl MotionSegment {
+    pub fn frame_bounds(&self) -> Option<(u64, u64)> {
+        if !self.start_sec.is_finite()
+            || !self.end_sec.is_finite()
+            || self.start_sec < 0.
+            || self.end_sec <= self.start_sec
+        {
+            return None;
+        }
+        let raw_a = self.start_sec * 30.;
+        let raw_b = self.end_sec * 30.;
+        let a = raw_a.round();
+        let b = raw_b.round();
+        if (raw_a - a).abs() > 1e-6 || (raw_b - b).abs() > 1e-6 || a < 0. || b <= a {
+            return None;
+        }
+        Some((a as u64, b as u64))
+    }
+
+    pub fn validate_list(segments: &[Self], total_frames: u64) -> Result<()> {
+        if segments.len() > 30 {
+            bail!("motionSegments exceeds maximum of 30 items");
+        }
+        let mut seen_ids = HashSet::with_capacity(segments.len());
+        let mut prev_end = 0_u64;
+        for (i, seg) in segments.iter().enumerate() {
+            if !valid_editor_id(&seg.id) || !seen_ids.insert(seg.id.as_str()) {
+                bail!("invalid or duplicate motionSegments[{i}].id");
+            }
+            let Some((a, b)) = seg.frame_bounds() else {
+                bail!("motionSegments[{i}] must align to the 30 fps frame grid");
+            };
+            if b - a < 6 || b > total_frames || (i > 0 && a < prev_end) {
+                bail!("motionSegments[{i}] out of bounds, below 6 frames, or overlapping");
+            }
+            if !seg.intensity.is_finite() || !(0.05..=0.35).contains(&seg.intensity) {
+                bail!("motionSegments[{i}].intensity must be within [0.05, 0.35]");
+            }
+            prev_end = b;
+        }
+        Ok(())
+    }
+
+    pub fn reflow(
+        segments: &[Self],
+        old_cuts: &[MediaCutSegment],
+        new_cuts: &[MediaCutSegment],
+    ) -> Vec<Self> {
+        if segments.is_empty() || old_cuts.is_empty() || new_cuts.is_empty() {
+            return vec![];
+        }
+        let mut old_bounds = Vec::with_capacity(old_cuts.len());
+        let mut old_cursor = 0_u64;
+        for cut in old_cuts {
+            let frames = MediaCutSegment::frames(cut.start_sec, cut.end_sec);
+            old_bounds.push((old_cursor, old_cursor + frames, cut.start_sec));
+            old_cursor += frames;
+        }
+        let mut new_bounds = Vec::with_capacity(new_cuts.len());
+        let mut new_cursor = 0_u64;
+        for cut in new_cuts {
+            let frames = MediaCutSegment::frames(cut.start_sec, cut.end_sec);
+            new_bounds.push((
+                new_cursor,
+                frames,
+                cut.start_sec,
+                cut.start_sec + frames as f64 / 30.,
+            ));
+            new_cursor += frames;
+        }
+        let mut result = Vec::new();
+        for seg in segments {
+            let Some((a, b)) = seg.frame_bounds() else {
+                continue;
+            };
+            let mut slices: Vec<(u64, u64)> = Vec::new();
+            for &(old_start, old_end, old_src_start) in &old_bounds {
+                let ia = a.max(old_start);
+                let ib = b.min(old_end);
+                if ib <= ia {
+                    continue;
+                }
+                let src_a = old_src_start + (ia - old_start) as f64 / 30.;
+                let src_b = old_src_start + (ib - old_start) as f64 / 30.;
+                for &(new_out_start, new_frames, new_src_start, new_src_end) in &new_bounds {
+                    let sa = src_a.max(new_src_start);
+                    let sb = src_b.min(new_src_end);
+                    if sb <= sa + 1e-6 {
+                        continue;
+                    }
+                    let local_a =
+                        (((sa - new_src_start) * 30.).round().max(0.) as u64).min(new_frames);
+                    let local_b = (((sb - new_src_start) * 30.).round().max(0.) as u64)
+                        .clamp(local_a, new_frames);
+                    if local_b <= local_a {
+                        continue;
+                    }
+                    let out_a = new_out_start + local_a;
+                    let out_b = new_out_start + local_b;
+                    if let Some(prev) = slices.last_mut().filter(|prev| prev.1 == out_a) {
+                        prev.1 = out_b;
+                    } else {
+                        slices.push((out_a, out_b));
+                    }
+                }
+            }
+            let multi = slices.len() > 1;
+            let mut part = 0_usize;
+            for (out_a, out_b) in slices {
+                if out_b - out_a < 6 {
+                    continue;
+                }
+                part += 1;
+                let suffix = if multi {
+                    format!("_{part}")
+                } else {
+                    String::new()
+                };
+                let keep_len = 64_usize.saturating_sub(suffix.len()).min(seg.id.len());
+                result.push(Self {
+                    id: format!("{}{suffix}", &seg.id[..keep_len]),
+                    start_sec: out_a as f64 / 30.,
+                    end_sec: out_b as f64 / 30.,
+                    preset: seg.preset,
+                    intensity: seg.intensity,
+                    easing: seg.easing,
+                });
+                if result.len() >= 30 {
+                    return result;
+                }
+            }
+        }
+        result
+    }
+}
+
+pub const EDITOR_MIN_SEGMENT_FRAMES: u64 = 6;
+pub const EDITOR_MAX_PREP_RANGES: usize = 30;
+pub const EDITOR_MAX_PREP_SPAN_SEC: f64 = 1800.0;
+pub const EDITOR_CAPTION_SOURCE_VERSION: u8 = 1;
+pub const EDITOR_CAPTION_SOURCE_MAX_RANGES: usize = 256;
+pub const EDITOR_CAPTION_SOURCE_MAX_CUES: usize = 3000;
+pub const EDITOR_CAPTION_SOURCE_MAX_WORDS: usize = 16000;
+pub const EDITOR_CAPTION_SOURCE_MAX_BYTES: usize = 1024 * 1024;
+pub const EDITOR_CAPTION_EDIT_MAX: usize = 500;
+pub const EDITOR_CAPTION_TEXT_MAX_SCALARS: usize = 240;
+pub const EDITOR_CAPTION_WORD_MAX_SCALARS: usize = 120;
+
+pub fn normalize_editor_caption_text(raw: &str) -> Option<String> {
+    if raw
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    {
+        return None;
+    }
+    let clean = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let len = clean.chars().count();
+    (1..=EDITOR_CAPTION_TEXT_MAX_SCALARS)
+        .contains(&len)
+        .then_some(clean)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EditorCaptionWord {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EditorSourceCaptionCue {
+    pub id: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<Vec<EditorCaptionWord>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EditorCaptionSource {
+    pub version: u8,
+    pub covered_ranges: Vec<MediaCutSegment>,
+    pub cues: Vec<EditorSourceCaptionCue>,
+}
+
+impl Default for EditorCaptionSource {
+    fn default() -> Self {
+        Self {
+            version: EDITOR_CAPTION_SOURCE_VERSION,
+            covered_ranges: vec![],
+            cues: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CaptionCueEdit {
+    pub cue_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+}
+
+impl CaptionCueEdit {
+    pub fn validate_syntax_and_normalize(edits: &[Self]) -> Result<Vec<Self>> {
+        if edits.len() > EDITOR_CAPTION_EDIT_MAX {
+            bail!("captionCueEdits exceeds maximum of {EDITOR_CAPTION_EDIT_MAX} items");
+        }
+        let mut seen = HashSet::with_capacity(edits.len());
+        let mut out = Vec::with_capacity(edits.len());
+        for (i, edit) in edits.iter().enumerate() {
+            if !valid_editor_id(&edit.cue_id) || !seen.insert(edit.cue_id.as_str()) {
+                bail!("invalid or duplicate captionCueEdits[{i}].cueId");
+            }
+            if edit.start_sec.is_none()
+                && edit.end_sec.is_none()
+                && edit.text.is_none()
+                && edit.hidden.is_none()
+            {
+                bail!("captionCueEdits[{i}] must specify at least one edited field");
+            }
+            if let Some(start) = edit.start_sec {
+                if !start.is_finite() || start < 0. {
+                    bail!("captionCueEdits[{i}].startSec must be finite and non-negative");
+                }
+            }
+            if let Some(end) = edit.end_sec {
+                if !end.is_finite() || end <= 0. {
+                    bail!("captionCueEdits[{i}].endSec must be finite and positive");
+                }
+            }
+            let text = match &edit.text {
+                Some(raw) => Some(
+                    normalize_editor_caption_text(raw)
+                        .ok_or_else(|| anyhow!("invalid captionCueEdits[{i}].text"))?,
+                ),
+                None => None,
+            };
+            out.push(Self {
+                cue_id: edit.cue_id.clone(),
+                start_sec: edit.start_sec,
+                end_sec: edit.end_sec,
+                text,
+                hidden: edit.hidden,
+            });
+        }
+        Ok(out)
+    }
+}
+
+impl EditorCaptionSource {
+    pub fn merge_ranges(ranges: &[MediaCutSegment], max_end: Option<f64>) -> Vec<MediaCutSegment> {
+        let mut valid: Vec<MediaCutSegment> = ranges
+            .iter()
+            .filter_map(|r| {
+                if !r.start_sec.is_finite() || !r.end_sec.is_finite() {
+                    return None;
+                }
+                let start = r.start_sec.max(0.);
+                let end = max_end.map_or(r.end_sec, |cap| r.end_sec.min(cap));
+                (end > start + 1e-6).then_some(MediaCutSegment {
+                    start_sec: start,
+                    end_sec: end,
+                })
+            })
+            .collect();
+        valid.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+        let mut merged: Vec<MediaCutSegment> = Vec::with_capacity(valid.len());
+        for r in valid {
+            if let Some(last) = merged
+                .last_mut()
+                .filter(|last| r.start_sec <= last.end_sec + 1e-6)
+            {
+                last.end_sec = last.end_sec.max(r.end_sec);
+            } else {
+                merged.push(r);
+            }
+        }
+        merged
+    }
+
+    pub fn covers_interval(&self, start_sec: f64, end_sec: f64) -> bool {
+        self.covered_ranges
+            .iter()
+            .any(|r| r.start_sec <= start_sec + 1e-3 && r.end_sec >= end_sec - 1e-3)
+    }
+
+    pub fn covers_edl(&self, cuts: &[MediaCutSegment]) -> bool {
+        cuts.iter()
+            .all(|cut| self.covers_interval(cut.start_sec, cut.end_sec))
+    }
+
+    pub fn uncovered_ranges(&self, requested: &[MediaCutSegment]) -> Vec<MediaCutSegment> {
+        let mut pending = Self::merge_ranges(requested, None);
+        for covered in &self.covered_ranges {
+            let mut next = Vec::new();
+            for seg in pending {
+                if covered.end_sec <= seg.start_sec + 1e-6
+                    || covered.start_sec >= seg.end_sec - 1e-6
+                {
+                    next.push(seg);
+                    continue;
+                }
+                if covered.start_sec > seg.start_sec + 1e-3 {
+                    next.push(MediaCutSegment {
+                        start_sec: seg.start_sec,
+                        end_sec: covered.start_sec,
+                    });
+                }
+                if covered.end_sec + 1e-3 < seg.end_sec {
+                    next.push(MediaCutSegment {
+                        start_sec: covered.end_sec,
+                        end_sec: seg.end_sec,
+                    });
+                }
+            }
+            pending = next;
+        }
+        pending
+    }
+
+    pub fn validate(&self, known_duration: Option<f64>) -> Result<()> {
+        if self.version != EDITOR_CAPTION_SOURCE_VERSION {
+            bail!("unsupported editorCaptionSource.version {}", self.version);
+        }
+        if self.covered_ranges.len() > EDITOR_CAPTION_SOURCE_MAX_RANGES {
+            bail!("editorCaptionSource.coveredRanges exceeds limit");
+        }
+        if self.cues.len() > EDITOR_CAPTION_SOURCE_MAX_CUES {
+            bail!("editorCaptionSource.cues exceeds limit");
+        }
+        let mut prev_range_end = 0_f64;
+        for (i, r) in self.covered_ranges.iter().enumerate() {
+            if !r.start_sec.is_finite()
+                || !r.end_sec.is_finite()
+                || r.start_sec < 0.
+                || r.end_sec <= r.start_sec
+                || (i > 0 && r.start_sec <= prev_range_end)
+                || known_duration.is_some_and(|d| r.end_sec > d + 0.05)
+            {
+                bail!("invalid editorCaptionSource.coveredRanges[{i}]");
+            }
+            prev_range_end = r.end_sec;
+        }
+        let mut seen_ids = HashSet::with_capacity(self.cues.len());
+        let mut prev_cue_end = 0_f64;
+        let mut total_words = 0_usize;
+        for (i, cue) in self.cues.iter().enumerate() {
+            if !valid_editor_id(&cue.id) || !seen_ids.insert(cue.id.as_str()) {
+                bail!("invalid or duplicate editorCaptionSource.cues[{i}].id");
+            }
+            if !cue.start_sec.is_finite()
+                || !cue.end_sec.is_finite()
+                || cue.start_sec < 0.
+                || cue.end_sec <= cue.start_sec
+                || (i > 0 && cue.start_sec < prev_cue_end - 1e-9)
+                || !self.covers_interval(cue.start_sec, cue.end_sec)
+            {
+                bail!("invalid or uncovered editorCaptionSource.cues[{i}] bounds");
+            }
+            if normalize_editor_caption_text(&cue.text).is_none() {
+                bail!("invalid editorCaptionSource.cues[{i}].text");
+            }
+            if let Some(words) = &cue.words {
+                if words.is_empty() {
+                    bail!("editorCaptionSource.cues[{i}].words must not be empty when present");
+                }
+                total_words += words.len();
+                if total_words > EDITOR_CAPTION_SOURCE_MAX_WORDS {
+                    bail!("editorCaptionSource word count exceeds limit");
+                }
+                let mut prev_word_end = cue.start_sec;
+                for (wi, w) in words.iter().enumerate() {
+                    let word_len = w.text.chars().count();
+                    if !w.start_sec.is_finite()
+                        || !w.end_sec.is_finite()
+                        || w.start_sec < cue.start_sec - 1e-6
+                        || w.end_sec > cue.end_sec + 1e-6
+                        || w.end_sec <= w.start_sec
+                        || (wi > 0 && w.start_sec < prev_word_end - 1e-6)
+                        || !(1..=EDITOR_CAPTION_WORD_MAX_SCALARS).contains(&word_len)
+                        || w.text.trim().is_empty()
+                        || w.text
+                            .chars()
+                            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                    {
+                        bail!("invalid editorCaptionSource.cues[{i}].words[{wi}]");
+                    }
+                    prev_word_end = w.end_sec;
+                }
+            }
+            prev_cue_end = cue.end_sec;
+        }
+        let encoded = serde_json::to_vec(self)?;
+        if encoded.len() > EDITOR_CAPTION_SOURCE_MAX_BYTES {
+            bail!("editorCaptionSource exceeds 1 MiB limit");
+        }
+        Ok(())
+    }
+
+    pub fn validate_edits(
+        &self,
+        edits: &[CaptionCueEdit],
+        known_duration: Option<f64>,
+    ) -> Result<()> {
+        let normalized = CaptionCueEdit::validate_syntax_and_normalize(edits)?;
+        if normalized.is_empty() {
+            return Ok(());
+        }
+        let mut by_id: HashMap<&str, &CaptionCueEdit> = HashMap::with_capacity(normalized.len());
+        let known_ids: HashSet<&str> = self.cues.iter().map(|c| c.id.as_str()).collect();
+        for edit in &normalized {
+            if !known_ids.contains(edit.cue_id.as_str()) {
+                bail!("unknown captionCueEdits cueId {}", edit.cue_id);
+            }
+            by_id.insert(edit.cue_id.as_str(), edit);
+        }
+        let mut prev_active_end: Option<f64> = None;
+        for cue in &self.cues {
+            let edit = by_id.get(cue.id.as_str()).copied();
+            let start = edit.and_then(|e| e.start_sec).unwrap_or(cue.start_sec);
+            let end = edit.and_then(|e| e.end_sec).unwrap_or(cue.end_sec);
+            if end - start < 1. / 30. - 1e-6
+                || !self.covers_interval(start, end)
+                || known_duration.is_some_and(|d| end > d + 0.001)
+            {
+                bail!(
+                    "edited caption cue {} violates bounds or source coverage",
+                    cue.id
+                );
+            }
+            if edit.and_then(|e| e.hidden) == Some(true) {
+                continue;
+            }
+            if let Some(prev_end) = prev_active_end {
+                if start < prev_end - 1e-6 {
+                    bail!("edited caption cue {} overlaps previous cue", cue.id);
+                }
+            }
+            prev_active_end = Some(end);
+        }
+        Ok(())
+    }
+
+    pub fn merge(&self, incoming: &Self, known_duration: Option<f64>) -> Self {
+        let newly_covered = self.uncovered_ranges(&incoming.covered_ranges);
+        let mut combined_ranges = self.covered_ranges.clone();
+        combined_ranges.extend(newly_covered.iter().copied());
+        let mut merged_ranges = Self::merge_ranges(&combined_ranges, known_duration);
+        if merged_ranges.len() > EDITOR_CAPTION_SOURCE_MAX_RANGES {
+            merged_ranges.truncate(EDITOR_CAPTION_SOURCE_MAX_RANGES);
+        }
+        let mut cues = self.cues.clone();
+        let mut seen_ids: HashSet<String> = cues.iter().map(|c| c.id.clone()).collect();
+        for inc in &incoming.cues {
+            let in_new = newly_covered
+                .iter()
+                .any(|r| inc.start_sec >= r.start_sec - 1e-3 && inc.end_sec <= r.end_sec + 1e-3);
+            if !in_new {
+                continue;
+            }
+            let overlaps = cues.iter().any(|existing| {
+                inc.start_sec < existing.end_sec - 1e-6 && inc.end_sec > existing.start_sec + 1e-6
+            });
+            if overlaps {
+                continue;
+            }
+            let mut id = inc.id.clone();
+            let mut suffix = 2_usize;
+            while !seen_ids.insert(id.clone()) {
+                let tag = format!("_{suffix}");
+                let base_len = 64_usize.saturating_sub(tag.len()).min(inc.id.len());
+                id = format!("{}{tag}", &inc.id[..base_len]);
+                suffix += 1;
+            }
+            cues.push(EditorSourceCaptionCue { id, ..inc.clone() });
+        }
+        cues.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+        let mut cutoff: Option<f64> = None;
+        let mut kept = Vec::with_capacity(cues.len().min(EDITOR_CAPTION_SOURCE_MAX_CUES));
+        let mut words = 0_usize;
+        for cue in cues {
+            let w_count = cue.words.as_ref().map_or(0, Vec::len);
+            if kept.len() >= EDITOR_CAPTION_SOURCE_MAX_CUES
+                || words + w_count > EDITOR_CAPTION_SOURCE_MAX_WORDS
+            {
+                cutoff = Some(cue.start_sec);
+                break;
+            }
+            words += w_count;
+            kept.push(cue);
+        }
+        if let Some(cut_at) = cutoff {
+            merged_ranges = Self::merge_ranges(&merged_ranges, Some(cut_at));
+        }
+        let mut out = Self {
+            version: EDITOR_CAPTION_SOURCE_VERSION,
+            covered_ranges: merged_ranges,
+            cues: kept,
+        };
+        while serde_json::to_vec(&out).is_ok_and(|b| b.len() > EDITOR_CAPTION_SOURCE_MAX_BYTES)
+            && !out.cues.is_empty()
+        {
+            if let Some(removed) = out.cues.pop() {
+                out.covered_ranges =
+                    Self::merge_ranges(&out.covered_ranges, Some(removed.start_sec));
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EditorCaptionPrepJob {
+    pub ranges: Vec<MediaCutSegment>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct EditorCompositionAnalysis {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub facecam_box: Option<(u32, u32, u32, u32)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub two_speaker_centers: Option<(f64, f64)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub speaker_segments: Vec<(f64, f64, f64)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split_timeline: Option<Vec<SplitScreenSegment>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EditorCompositionPrepJob {
+    pub out_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_timeline_offset: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorCompositionJobResult {
+    pub file: String,
+    pub frame_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<EditorCompositionAnalysis>,
 }
 
 impl SplitScreenSegment {
@@ -1588,10 +2227,16 @@ pub struct ManualRange {
     pub split_timeline: Option<Vec<SplitScreenSegment>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub panel_images: Option<ThreePanelImages>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caption_cue_edits: Option<Vec<CaptionCueEdit>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub motion_segments: Option<Vec<MotionSegment>>,
 }
 impl ManualRange {
-    fn from_value(v: &Value) -> Option<Self> {
-        v.as_object()?;
+    fn from_value_checked(v: &Value) -> Result<Self> {
+        if !v.is_object() {
+            bail!("manual range must be an object");
+        }
         let primary = first(v, &["primarySegments", "primary_segments"]);
         let (start, end, primary_segments) = if primary.is_null() {
             (
@@ -1600,17 +2245,38 @@ impl ManualRange {
                 None,
             )
         } else {
-            let cuts: Vec<MediaCutSegment> = serde_json::from_value(primary.clone()).ok()?;
-            if !MediaCutSegment::valid_for(&cuts, None) {
-                return None;
-            }
+            let cuts: Vec<MediaCutSegment> =
+                serde_json::from_value(primary.clone()).context("invalid primarySegments")?;
+            let Some(cuts) = MediaCutSegment::canonicalize_list(&cuts, None) else {
+                bail!("invalid primarySegments");
+            };
             (
-                cuts.first()?.start_sec,
-                cuts.last()?.end_sec,
+                cuts[0].start_sec,
+                cuts[cuts.len() - 1].end_sec,
                 (cuts.len() > 1).then_some(cuts),
             )
         };
-        Some(Self {
+        let raw_edits = first(v, &["captionCueEdits", "caption_cue_edits"]);
+        let caption_cue_edits = if raw_edits.is_null() {
+            None
+        } else {
+            let edits: Vec<CaptionCueEdit> =
+                serde_json::from_value(raw_edits.clone()).context("invalid captionCueEdits")?;
+            let normalized = CaptionCueEdit::validate_syntax_and_normalize(&edits)?;
+            (!normalized.is_empty()).then_some(normalized)
+        };
+        let raw_motion = first(v, &["motionSegments", "motion_segments"]);
+        let motion_segments = if raw_motion.is_null() {
+            None
+        } else {
+            let segments: Vec<MotionSegment> =
+                serde_json::from_value(raw_motion.clone()).context("invalid motionSegments")?;
+            let total_frames =
+                MediaCutSegment::total_frames(start, end, primary_segments.as_deref());
+            MotionSegment::validate_list(&segments, total_frames)?;
+            (!segments.is_empty()).then_some(segments)
+        };
+        Ok(Self {
             start,
             end,
             primary_segments,
@@ -1637,7 +2303,13 @@ impl ManualRange {
                 first(v, &["panelImages", "panel_images"]).clone(),
             )
             .ok(),
+            caption_cue_edits,
+            motion_segments,
         })
+    }
+
+    fn from_value(v: &Value) -> Option<Self> {
+        Self::from_value_checked(v).ok()
     }
 }
 tolerant!(ManualRange, ManualRange::from_value);
@@ -1748,6 +2420,16 @@ pub struct JobData {
     #[serde(skip)]
     pub editor_source_cache_scope: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub editor_timeline_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub editor_caption_source: Option<EditorCaptionSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub editor_caption_prep: Option<EditorCaptionPrepJob>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub editor_composition_prep: Option<EditorCompositionPrepJob>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub editor_composition_analysis: Option<EditorCompositionAnalysis>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub live_stream_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub primary_source: Option<PrimaryMediaSource>,
@@ -1811,6 +2493,11 @@ impl Default for JobData {
             job_id: String::new(),
             url: String::new(),
             editor_source_cache_scope: None,
+            editor_timeline_version: None,
+            editor_caption_source: None,
+            editor_caption_prep: None,
+            editor_composition_prep: None,
+            editor_composition_analysis: None,
             live_stream_id: None,
             primary_source: None,
             split_screen: None,
@@ -1924,16 +2611,126 @@ impl JobData {
         let facecam_layout: Option<FacecamLayout> =
             serde_json::from_value(get(&["facecamLayout", "facecam_layout"]).clone())
                 .context("invalid facecamLayout")?;
-        let ranges: Vec<_> = v["ranges"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(ManualRange::from_value)
-            .collect();
-        if (hook_text_override.is_some() || facecam_layout.is_some())
+        let editor_timeline_version =
+            match get(&["editorTimelineVersion", "editor_timeline_version"]) {
+                Value::Null => None,
+                val => match val.as_u64() {
+                    Some(1) => Some(1_u8),
+                    _ => bail!("unsupported editorTimelineVersion"),
+                },
+            };
+        let parsed_primary_source = primary_source(&v);
+        let known_source_duration = parsed_primary_source
+            .as_ref()
+            .and_then(|s| s.duration_sec)
+            .filter(|d| d.is_finite() && *d > 0.);
+        let editor_caption_source: Option<EditorCaptionSource> =
+            match get(&["editorCaptionSource", "editor_caption_source"]) {
+                Value::Null => None,
+                val => {
+                    let parsed: EditorCaptionSource = serde_json::from_value(val.clone())
+                        .context("invalid editorCaptionSource")?;
+                    parsed.validate(known_source_duration)?;
+                    Some(parsed)
+                }
+            };
+        let editor_caption_prep: Option<EditorCaptionPrepJob> =
+            match get(&["editorCaptionPrep", "editor_caption_prep"]) {
+                Value::Null => None,
+                val => {
+                    let prep: EditorCaptionPrepJob =
+                        serde_json::from_value(val.clone()).context("invalid editorCaptionPrep")?;
+                    if prep.ranges.is_empty() || prep.ranges.len() > 30 {
+                        bail!("editorCaptionPrep.ranges must contain 1 to 30 ranges");
+                    }
+                    let mut total_sec = 0_f64;
+                    for (i, r) in prep.ranges.iter().enumerate() {
+                        if !r.start_sec.is_finite()
+                            || !r.end_sec.is_finite()
+                            || r.start_sec < 0.
+                            || r.end_sec <= r.start_sec
+                            || (i > 0 && r.start_sec < prep.ranges[i - 1].end_sec - 0.001)
+                            || known_source_duration.is_some_and(|d| r.end_sec > d + 0.05)
+                        {
+                            bail!("invalid editorCaptionPrep.ranges[{i}]");
+                        }
+                        total_sec += r.end_sec - r.start_sec;
+                    }
+                    if total_sec > 1800. + 1e-6 {
+                        bail!("editorCaptionPrep total span exceeds 1800 seconds");
+                    }
+                    Some(prep)
+                }
+            };
+        let editor_composition_prep: Option<EditorCompositionPrepJob> =
+            match get(&["editorCompositionPrep", "editor_composition_prep"]) {
+                Value::Null => None,
+                val => Some(
+                    serde_json::from_value(val.clone()).context("invalid editorCompositionPrep")?,
+                ),
+            };
+        if editor_caption_prep.is_some() && editor_composition_prep.is_some() {
+            bail!("editorCaptionPrep and editorCompositionPrep are mutually exclusive");
+        }
+        let editor_composition_analysis: Option<EditorCompositionAnalysis> =
+            match get(&["editorCompositionAnalysis", "editor_composition_analysis"]) {
+                Value::Null => None,
+                val => Some(
+                    serde_json::from_value(val.clone())
+                        .context("invalid editorCompositionAnalysis")?,
+                ),
+            };
+        let captions_enabled = boolean(&v["captions"], true);
+        let mut ranges = Vec::new();
+        for item in v["ranges"].as_array().into_iter().flatten() {
+            let strict_timeline = editor_timeline_version.is_some()
+                || editor_composition_prep.is_some()
+                || !first(item, &["motionSegments", "motion_segments"]).is_null()
+                || !first(item, &["captionCueEdits", "caption_cue_edits"]).is_null()
+                || (mode == JobMode::Manual
+                    && !first(item, &["primarySegments", "primary_segments"]).is_null());
+            match ManualRange::from_value_checked(item) {
+                Ok(range) => {
+                    if editor_timeline_version == Some(1) && range.primary_segments.is_none() {
+                        if !range.start.is_finite()
+                            || !range.end.is_finite()
+                            || range.start < 0.
+                            || range.end - range.start < 0.2 - 1e-9
+                            || MediaCutSegment::frames(range.start, range.end) < 6
+                        {
+                            bail!("editor range must be at least 0.2 seconds and 6 frames");
+                        }
+                    }
+                    if let Some(edits) = range.caption_cue_edits.as_deref() {
+                        if let Some(source) = &editor_caption_source {
+                            source.validate_edits(edits, known_source_duration)?;
+                            let edl = MediaCutSegment::effective_cuts(
+                                range.start,
+                                range.end,
+                                range.primary_segments.as_deref(),
+                            );
+                            if captions_enabled && !source.covers_edl(&edl) {
+                                bail!("caption_source_incomplete");
+                            }
+                        } else if captions_enabled {
+                            bail!("caption_source_incomplete");
+                        } else {
+                            bail!("captionCueEdits requires editorCaptionSource");
+                        }
+                    }
+                    ranges.push(range);
+                }
+                Err(err) if strict_timeline => return Err(err),
+                Err(_) => {}
+            }
+        }
+        if (hook_text_override.is_some()
+            || facecam_layout.is_some()
+            || editor_timeline_version.is_some()
+            || editor_composition_prep.is_some())
             && (mode != JobMode::Manual || ranges.len() != 1)
         {
-            bail!("hookText and facecamLayout require a single manual range");
+            bail!("editor options require a single manual range");
         }
         if facecam_layout.is_some_and(|layout| !layout.is_valid()) {
             bail!("invalid normalized facecamLayout");
@@ -1954,7 +2751,12 @@ impl JobData {
                 .as_str()
                 .filter(|scope| scope.starts_with("workspace:") && scope.len() > "workspace:".len())
                 .map(str::to_owned),
-            primary_source: primary_source(&v),
+            editor_timeline_version,
+            editor_caption_source,
+            editor_caption_prep,
+            editor_composition_prep,
+            editor_composition_analysis,
+            primary_source: parsed_primary_source,
             split_screen: serde_json::from_value(get(&["splitScreen", "split_screen"]).clone())?,
             mode,
             reframe,
@@ -2168,6 +2970,12 @@ pub struct ClipResult {
     pub micro_prompt_badge: Option<MicroPromptBadge>,
     #[serde(alias = "platform_captions", skip_serializing_if = "Option::is_none")]
     pub platform_captions: Option<PlatformCaptions>,
+    #[serde(
+        default,
+        alias = "editor_caption_source",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub editor_caption_source: Option<EditorCaptionSource>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobProgress {
@@ -2180,8 +2988,13 @@ pub struct JobProgress {
     pub clip: Option<ClipResult>,
 }
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct JobResult {
     pub clips: Vec<ClipResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_caption_source: Option<EditorCaptionSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_composition: Option<EditorCompositionJobResult>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

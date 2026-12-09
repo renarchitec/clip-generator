@@ -994,3 +994,408 @@ test('controller and editor service isolate remote primary and secondary preview
     NotFoundException,
   );
 });
+
+test('NLE settings validation enforces 30fps grid, motion limits, caption edit normalization, and reflow', () => {
+  const {
+    parseCaptionPrepRequest,
+    parseCompositionPreviewRequest,
+  } = loadSource<typeof import('./clip-editor-settings')>(resolve('./clip-editor-settings.ts'));
+  const {
+    editorSegmentFrames,
+    editorTotalFrames,
+    reflowMotionSegments,
+  } = loadSource<typeof import('@clipper/shared')>(resolve('../../../../packages/shared/src/index.ts'));
+
+  assert.equal(editorSegmentFrames(12, 13.25), 38);
+  assert.equal(editorSegmentFrames(19.5, 22), 75);
+  assert.equal(editorTotalFrames(12, 22, [{ startSec: 12, endSec: 13.25 }, { startSec: 19.5, endSec: 22 }]), 113);
+
+  const valid = parseClipEditorRequest({
+    mode: 'overwrite',
+    compositionPreviewKey: 'comp_0123456789abcdef',
+    settings: {
+      start: 10,
+      end: 20,
+      captionCueEdits: [
+        { cueId: 'cue_1', text: '  Hello\n\tworld  {\\b1} \\N  ', startSec: 10.5, endSec: 12.0 },
+        { cueId: 'cue_2', hidden: true },
+      ],
+      motionSegments: [
+        { id: 'm1', startSec: 0, endSec: 1, preset: 'zoom_in', intensity: 0.15, easing: 'ease_in_out' },
+        { id: 'm2', startSec: 1, endSec: 2, preset: 'pan_left', intensity: 0.25, easing: 'linear' },
+      ],
+    },
+  });
+  assert.equal(valid.compositionPreviewKey, 'comp_0123456789abcdef');
+  assert.equal(valid.settings.captionCueEdits?.[0]?.text, 'Hello world {\\b1} \\N');
+  assert.equal(valid.settings.captionCueEdits?.[1]?.hidden, true);
+  assert.equal(valid.settings.motionSegments?.length, 2);
+
+  const cleared = parseClipEditorRequest({
+    mode: 'overwrite',
+    settings: { start: 10, end: 20, captionCueEdits: [], motionSegments: [] },
+  });
+  assert.equal(cleared.settings.captionCueEdits, null);
+  assert.equal(cleared.settings.motionSegments, null);
+
+  for (const bad of [
+    { start: 10, end: 10.15 },
+    { start: 10, end: 20, motionSegments: [{ id: 'm1', startSec: 0.01, endSec: 1, preset: 'zoom_in', intensity: 0.15, easing: 'linear' }] },
+    { start: 10, end: 20, motionSegments: [{ id: 'm1', startSec: 0, endSec: 0.1, preset: 'zoom_in', intensity: 0.15, easing: 'linear' }] },
+    { start: 10, end: 20, motionSegments: [{ id: 'm1', startSec: 0, endSec: 1, preset: 'zoom_in', intensity: 0.4, easing: 'linear' }] },
+    { start: 10, end: 20, motionSegments: [
+      { id: 'm1', startSec: 0, endSec: 1, preset: 'zoom_in', intensity: 0.15, easing: 'linear' },
+      { id: 'm2', startSec: 0.5, endSec: 1.5, preset: 'zoom_out', intensity: 0.15, easing: 'linear' },
+    ] },
+    { start: 10, end: 20, captionCueEdits: [{ cueId: 'cue_1' }] },
+    { start: 10, end: 20, captionCueEdits: [{ cueId: 'cue_1', text: '   ' }] },
+    { start: 10, end: 20, captionCueEdits: [{ cueId: 'cue_1', text: 'bad\u0007bell' }] },
+  ]) {
+    assert.throws(() => parseClipEditorRequest({ mode: 'overwrite', settings: bad }), { name: 'BadRequestException' });
+  }
+
+  const coalesced = reflowMotionSegments(
+    [{ id: 'mot_a', startSec: 0, endSec: 4, preset: 'punch_in', intensity: 0.2, easing: 'ease_in_out' }],
+    [{ startSec: 10, endSec: 14 }],
+    [{ startSec: 10, endSec: 11 }, { startSec: 12, endSec: 14 }],
+  );
+  assert.deepEqual(coalesced.map((s) => [s.id, s.startSec, s.endSec]), [['mot_a', 0, 3]]);
+
+  const splitReflow = reflowMotionSegments(
+    [{ id: 'mot_a', startSec: 0, endSec: 4, preset: 'punch_in', intensity: 0.2, easing: 'ease_in_out' }],
+    [{ startSec: 10, endSec: 14 }],
+    [{ startSec: 10, endSec: 11 }, { startSec: 20, endSec: 21 }, { startSec: 12, endSec: 14 }],
+  );
+  assert.deepEqual(
+    splitReflow.map((s) => [s.id, s.startSec, s.endSec]),
+    [['mot_a_1', 0, 1], ['mot_a_2', 2, 4]],
+  );
+
+  assert.equal(parseCompositionPreviewRequest({ settings: { start: 0, end: 2 }, baseRevision: 3 }).baseRevision, 3);
+  assert.equal(parseCaptionPrepRequest({ ranges: [{ startSec: 0, endSec: 30 }] }).ranges?.length, 1);
+  assert.throws(() => parseCaptionPrepRequest({ ranges: [{ startSec: 0, endSec: 1801 }] }), { name: 'BadRequestException' });
+});
+
+test('NLE save & QueueListener persist editorCaptionSource, enforce 422 caption_source_incomplete, and propagate across overwrite/new', async (t) => {
+  const f = await fixture(t);
+  const captionSource = {
+    version: 1 as const,
+    coveredRanges: [{ startSec: 10, endSec: 20 }],
+    cues: [
+      {
+        id: 'cue_hello',
+        startSec: 11,
+        endSec: 13,
+        text: 'Hello there',
+        words: [
+          { startSec: 11, endSec: 12, text: 'Hello' },
+          { startSec: 12, endSec: 13, text: 'there' },
+        ],
+      },
+      { id: 'cue_next', startSec: 14, endSec: 16, text: 'General Kenobi' },
+    ],
+  };
+  (f.original as Record<string, unknown>).editorCaptionSource = structuredClone(captionSource);
+
+  const initialView = await f.service.get('source-clip', 'owner');
+  assert.equal(initialView.captionSourceStatus, 'ready');
+  assert.deepEqual(initialView.captionCues, captionSource);
+
+  // Unknown cueId -> 400; overlapping edit -> 400; uncovered EDL with captions enabled -> 422 caption_source_incomplete.
+  await assert.rejects(
+    f.service.save('source-clip', 'owner', undefined, {
+      mode: 'overwrite',
+      settings: { start: 10, end: 20, captionCueEdits: [{ cueId: 'unknown_id', hidden: true }] },
+    }),
+    (err: { getStatus?: () => number }) => err.getStatus?.() === 400,
+  );
+  await assert.rejects(
+    f.service.save('source-clip', 'owner', undefined, {
+      mode: 'overwrite',
+      settings: { start: 10, end: 20, captionCueEdits: [{ cueId: 'cue_hello', startSec: 11, endSec: 14.5 }] },
+    }),
+    (err: { getStatus?: () => number }) => err.getStatus?.() === 400,
+  );
+  await assert.rejects(
+    f.service.save('source-clip', 'owner', undefined, {
+      mode: 'overwrite',
+      settings: { start: 10, end: 25, captions: true, captionCueEdits: [{ cueId: 'cue_hello', text: 'Updated' }] },
+    }),
+    (err: { getStatus?: () => number; getResponse?: () => { code?: string } }) =>
+      err.getStatus?.() === 422 && err.getResponse?.().code === 'caption_source_incomplete',
+  );
+
+  // Valid save with motion + caption edits sets editorTimelineVersion: 1 and propagates editorCaptionSource.
+  const expandedCaptionSource = {
+    version: 1 as const,
+    coveredRanges: [{ startSec: 10, endSec: 25 }],
+    cues: [...captionSource.cues, { id: 'cue_tail', startSec: 21, endSec: 23, text: 'Tail line' }],
+  };
+  f.setResult(async () => ({
+    clips: [{ file: 'clip-01.mp4', start: 10, end: 20, title: 'Title', editorCaptionSource: expandedCaptionSource }],
+  }));
+
+  const saved = await f.service.save('source-clip', 'owner', undefined, {
+    mode: 'overwrite',
+    settings: {
+      start: 10,
+      end: 20,
+      captionCueEdits: [{ cueId: 'cue_hello', text: 'Edited hello' }],
+      motionSegments: [{ id: 'mot1', startSec: 0, endSec: 4, preset: 'zoom_in', intensity: 0.2, easing: 'linear' }],
+    },
+  });
+  let status = await f.service.getRenderStatus('source-clip', 'owner', saved.renderId);
+  for (let i = 0; i < 40 && status.status === 'rendering'; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+    status = await f.service.getRenderStatus('source-clip', 'owner', saved.renderId);
+  }
+  assert.equal(status.status, 'done');
+  assert.equal(f.jobs[0].editorTimelineVersion, 1);
+  assert.deepEqual(f.jobs[0].ranges?.[0].captionCueEdits, [{ cueId: 'cue_hello', text: 'Edited hello' }]);
+  assert.equal(f.jobs[0].ranges?.[0].motionSegments?.length, 1);
+
+  // Partial trim change without motionSegments reflows existing motionSegments automatically.
+  const trimSave = await f.service.save('source-clip', 'owner', undefined, {
+    mode: 'new',
+    settings: { start: 11, end: 20 },
+  });
+  let copyStatus = await f.service.getRenderStatus('source-clip', 'owner', trimSave.renderId);
+  for (let i = 0; i < 40 && copyStatus.status === 'rendering'; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+    copyStatus = await f.service.getRenderStatus('source-clip', 'owner', trimSave.renderId);
+  }
+  assert.equal(copyStatus.status, 'done');
+  assert.deepEqual(
+    f.jobs[1].ranges?.[0].motionSegments?.map((m) => [m.startSec, m.endSec]),
+    [[0, 3]],
+  );
+  assert.deepEqual((f.copies[0] as Record<string, unknown>).editorCaptionSource, expandedCaptionSource);
+
+  // QueueListener ignores private editor aux job IDs (captions / composition).
+  let dbLookups = 0;
+  const listener = new QueueListener(
+    { waitUntilReady: async () => undefined, on: () => undefined, close: async () => undefined } as never,
+    { client: Promise.resolve({ get: async () => null, del: async () => 0 }), close: async () => undefined } as never,
+    { job: { findUnique: async () => { dbLookups++; return null; } } } as never,
+    new JobEventsService(),
+    { clipsDir: f.clipsDir } as never,
+  );
+  await (listener as unknown as { onCompleted(id: string, val: unknown): Promise<void> }).onCompleted(
+    'clip-editor-captions-11111111-2222-3333-4444-555555555555',
+    { clips: [], editorCaptionSource: captionSource },
+  );
+  await (listener as unknown as { onCompleted(id: string, val: unknown): Promise<void> }).onCompleted(
+    'clip-editor-composition-11111111-2222-3333-4444-555555555555',
+    { clips: [], editorComposition: { file: '.editor-composition/comp_1.mp4', frameCount: 60 } },
+  );
+  assert.equal(dbLookups, 0);
+});
+
+test('NLE filmstrip endpoint serves 768x162 JPEG sprites, supports 304 ETag, returns 202 Retry-After when busy, and 404s on auth/generation mismatch', async (t) => {
+  const { execFileSync } = await import('node:child_process');
+  const { readJpegDimensions } = loadSource<typeof import('./clip-editor-filmstrip.service')>(
+    resolve('./clip-editor-filmstrip.service.ts'),
+  );
+  const f = await fixture(t);
+  execFileSync('ffmpeg', [
+    '-y', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=30:duration=2.5',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', join(f.clipsDir, 'resolved/source.mp4'),
+  ]);
+  const media = (f.service as unknown as { media: { resolvePrimarySource: unknown } }).media;
+  media.resolvePrimarySource = async (userId: string, url: string, ref: Record<string, unknown>) => {
+    assert.equal(userId, 'owner');
+    return { url, primarySource: { ...ref, filePath: 'resolved/source.mp4', durationSec: 2.5 } };
+  };
+
+  const controller = new ClipsController(...[{}, {}, f.service, {}, {}, {}] as ConstructorParameters<typeof ClipsController>);
+  const view = await controller.getEditor('source-clip', undefined, undefined, { id: 'owner' });
+  const primary = view.filmstrip?.primary;
+  assert.ok(primary);
+  assert.match(primary.sourceKey, /^[0-9a-f]{64}$/);
+  assert.equal(primary.originSec, 0);
+  assert.equal(primary.durationSec, 2.5);
+
+  const mockRes = () => {
+    const headers = new Map<string, string | number>();
+    let statusCode = 200;
+    let payload: Buffer | unknown;
+    const res = {
+      setHeader(k: string, v: string | number) { headers.set(k.toLowerCase(), v); },
+      status(code: number) { statusCode = code; return res; },
+      end(body?: Buffer) { payload = body; return res; },
+      json(body: unknown) { payload = body; return res; },
+      get statusCode() { return statusCode; },
+      get headers() { return headers; },
+      get payload() { return payload; },
+    };
+    return res;
+  };
+
+  // Valid sprite fetch -> 200 JPEG 768x162.
+  const first = mockRes();
+  await controller.serveEditorFilmstrip('source-clip', primary.sourceKey, '1', '0', undefined, first as never, { id: 'owner' });
+  assert.equal(first.statusCode, 200);
+  assert.equal(first.headers.get('content-type'), 'image/jpeg');
+  const jpeg = first.payload as Buffer;
+  assert.ok(Buffer.isBuffer(jpeg) && jpeg.length > 0 && jpeg.length <= 512 * 1024);
+  assert.deepEqual(readJpegDimensions(jpeg), { width: 768, height: 162 });
+  const etag = String(first.headers.get('etag'));
+  assert.ok(etag.length > 4);
+
+  // Conditional request with matching ETag -> 304 Not Modified.
+  const cached = mockRes();
+  await controller.serveEditorFilmstrip('source-clip', primary.sourceKey, '1', '0', etag, cached as never, { id: 'owner' });
+  assert.equal(cached.statusCode, 304);
+
+  // Busy / in-flight page -> 202 Accepted with Retry-After: 1 and Cache-Control: no-store (never 429).
+  const filmstripSvc = (f.service as unknown as { filmstripService: { inFlight: Set<string> } }).filmstripService;
+  const busyKey = `${primary.sourceKey}:4:0`;
+  filmstripSvc.inFlight.add(busyKey);
+  try {
+    const busy = mockRes();
+    await controller.serveEditorFilmstrip('source-clip', primary.sourceKey, '4', '0', undefined, busy as never, { id: 'owner' });
+    assert.equal(busy.statusCode, 202);
+    assert.equal(busy.headers.get('retry-after'), '1');
+    assert.equal(busy.headers.get('cache-control'), 'no-store');
+  } finally {
+    filmstripSvc.inFlight.delete(busyKey);
+  }
+
+  // Unauthorized user, invalid tier, out-of-range page, and mutated file generation all return indistinguishable 404.
+  await assert.rejects(
+    controller.serveEditorFilmstrip('source-clip', primary.sourceKey, '1', '0', etag, mockRes() as never, { id: 'intruder' }),
+    NotFoundException,
+  );
+  await assert.rejects(
+    controller.serveEditorFilmstrip('source-clip', primary.sourceKey, '3', '0', undefined, mockRes() as never, { id: 'owner' }),
+    NotFoundException,
+  );
+  await assert.rejects(
+    controller.serveEditorFilmstrip('source-clip', primary.sourceKey, '1', '5', undefined, mockRes() as never, { id: 'owner' }),
+    NotFoundException,
+  );
+  await writeFile(join(f.clipsDir, 'resolved/source.mp4'), 'mutated-generation');
+  await assert.rejects(
+    controller.serveEditorFilmstrip('source-clip', primary.sourceKey, '1', '0', etag, mockRes() as never, { id: 'owner' }),
+    NotFoundException,
+  );
+});
+
+test('NLE caption-cues prepare and composition-preview lifecycle enforce revision/owner binding and 409 composition_stale', async (t) => {
+  const { Writable } = await import('node:stream');
+  const f = await fixture(t);
+
+  // 1. Caption cues prepare merges result without incrementing editorRevision.
+  const preparedSource = {
+    version: 1 as const,
+    coveredRanges: [{ startSec: 10, endSec: 20 }],
+    cues: [{ id: 'cue_prep', startSec: 12, endSec: 15, text: 'Prepared speech' }],
+  };
+  f.setResult(async (jobId) => {
+    if (jobId.startsWith('clip-editor-captions-')) {
+      return { clips: [], editorCaptionSource: preparedSource };
+    }
+    if (jobId.startsWith('clip-editor-composition-')) {
+      const compOut = f.jobs.at(-1)?.editorCompositionPrep?.outPath;
+      assert.ok(compOut);
+      await mkdir(join(f.clipsDir, '.editor-composition'), { recursive: true });
+      await writeFile(join(f.clipsDir, compOut), '0123456789abcdef-mp4-preview');
+      return {
+        clips: [],
+        editorComposition: {
+          file: compOut,
+          frameCount: 300,
+          analysis: { twoSpeakerCenters: [0.22, 0.78], speakerSegments: [] },
+        },
+      };
+    }
+    return result;
+  });
+
+  const prepStart = await f.service.prepareCaptionCues('source-clip', 'owner', 'member', {
+    ranges: [{ startSec: 10, endSec: 20 }],
+  });
+  assert.equal(prepStart.status, 'preparing');
+  for (let i = 0; i < 40; i++) {
+    const cur = await f.service.get('source-clip', 'owner');
+    if ((cur.captionCues?.cues.length ?? 0) > 0) break;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  const afterPrep = await f.service.get('source-clip', 'owner');
+  assert.equal(afterPrep.clip.editorRevision, 0);
+  assert.deepEqual(afterPrep.captionCues, preparedSource);
+  const cachedPrep = await f.service.prepareCaptionCues('source-clip', 'owner', 'member', {
+    ranges: [{ startSec: 10, endSec: 20 }],
+  });
+  assert.equal(cachedPrep.status, 'ready');
+
+  // 2. Composition preview checks baseRevision, streams byte ranges, and locks analysis on save.
+  await assert.rejects(
+    f.service.prepareCompositionPreview('source-clip', 'owner', 'member', {
+      settings: { start: 10, end: 20 },
+      baseRevision: 99,
+    }),
+    (err: { getStatus?: () => number; getResponse?: () => { code?: string } }) =>
+      err.getStatus?.() === 409 && err.getResponse?.().code === 'composition_stale',
+  );
+
+  const compInit = await f.service.prepareCompositionPreview('source-clip', 'owner', 'member', {
+    settings: { start: 10, end: 20, twoSpeakers: true },
+    baseRevision: 0,
+  });
+  assert.equal(compInit.status, 'preparing');
+  assert.ok('key' in compInit && compInit.key);
+  const compKey = compInit.key;
+
+  let compStatus = await f.service.getCompositionPreview('source-clip', compKey, 'owner');
+  for (let i = 0; i < 40 && compStatus.status === 'preparing'; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+    compStatus = await f.service.getCompositionPreview('source-clip', compKey, 'owner');
+  }
+  assert.equal(compStatus.status, 'ready');
+  if (compStatus.status === 'ready') {
+    assert.equal(compStatus.frameCount, 300);
+  }
+  await assert.rejects(
+    f.service.getCompositionPreview('source-clip', compKey, 'other-user'),
+    NotFoundException,
+  );
+
+  // Byte-range stream returns 206 Partial Content.
+  const chunks: Buffer[] = [];
+  let streamStatus = 200;
+  await new Promise<void>((resolveStream, rejectStream) => {
+    const res = Object.assign(
+      new Writable({ write(chunk, _enc, cb) { chunks.push(Buffer.from(chunk)); cb(); } }),
+      {
+        setHeader: () => undefined,
+        status(code: number) { streamStatus = code; return res; },
+        headersSent: false,
+      },
+    );
+    res.on('finish', () => resolveStream());
+    res.on('error', rejectStream);
+    f.service.streamCompositionPreview('source-clip', compKey, 'owner', 'bytes=0-9', res as never).catch(rejectStream);
+  });
+  assert.equal(streamStatus, 206);
+  assert.equal(Buffer.concat(chunks).toString('utf8'), '0123456789');
+
+  // Mismatched settings with compositionPreviewKey -> 409 composition_stale; matching settings attaches locked analysis.
+  await assert.rejects(
+    f.service.save('source-clip', 'owner', 'member', {
+      mode: 'overwrite',
+      compositionPreviewKey: compKey,
+      settings: { start: 10, end: 18, twoSpeakers: true },
+    }),
+    (err: { getStatus?: () => number; getResponse?: () => { code?: string } }) =>
+      err.getStatus?.() === 409 && err.getResponse?.().code === 'composition_stale',
+  );
+
+  const lockedSave = await f.service.save('source-clip', 'owner', 'member', {
+    mode: 'overwrite',
+    compositionPreviewKey: compKey,
+    settings: { start: 10, end: 20, twoSpeakers: true },
+  });
+  assert.equal(lockedSave.status, 'rendering');
+  assert.deepEqual(f.jobs.at(-1)?.editorCompositionAnalysis?.twoSpeakerCenters, [0.22, 0.78]);
+});

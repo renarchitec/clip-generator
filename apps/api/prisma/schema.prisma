@@ -288,6 +288,8 @@ model Clip {
   engagement   Json?
   /// Clip-specific render settings and original source reference; null inherits the parent job.
   editorSettings Json?
+  /// Versioned canonical source caption cues and covered ranges for the NLE timeline editor.
+  editorCaptionSource Json?
   editorRevision Int   @default(0)
   createdAt    DateTime  @default(now())
 

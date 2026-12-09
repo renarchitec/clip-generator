@@ -95,6 +95,20 @@ type FingerprintFlight = {
   controller: AbortController;
 };
 
+export type VerifiedCachedSource = {
+  fingerprint: string;
+  relativePath: string;
+  absolutePath: string;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  reachedEof: boolean;
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+};
+
 @Injectable()
 export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleInit {
   private readonly logger = new Logger(ClipEditorSourceService.name);
@@ -119,6 +133,58 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
 
   async onApplicationShutdown(): Promise<void> {
     await this.events.close().catch(() => undefined);
+  }
+
+  async findVerifiedCachedSources(
+    userId: string,
+    url: string,
+    secondaryClipId?: string,
+  ): Promise<VerifiedCachedSource[]> {
+    if (!userId.trim() || !url.trim()) return [];
+    const workspaceScope = workspaceScopeId(userId);
+    const boundedSpan = secondaryClipId !== undefined;
+    const scanned = await this.refreshCacheState();
+    if (!scanned) await this.syncCacheIndex(true);
+    const results: VerifiedCachedSource[] = [];
+    for (const [fingerprint, meta] of Array.from(this.cacheIndex.entries())) {
+      if (!this.matchesScopedMeta(meta, workspaceScope, url, boundedSpan)) continue;
+      if ((meta.secondaryClipId ?? undefined) !== (secondaryClipId ?? undefined)) continue;
+      const verified = await this.openValidatedGeneration(fingerprint, false, true);
+      if (!verified || !this.matchesScopedMeta(verified.meta, workspaceScope, url, boundedSpan)) continue;
+      if ((verified.meta.secondaryClipId ?? undefined) !== (secondaryClipId ?? undefined)) continue;
+      results.push({
+        fingerprint,
+        relativePath: verified.filePath,
+        absolutePath: verified.absolutePath,
+        startSec: verified.meta.startSec,
+        endSec: verified.meta.endSec,
+        durationSec: verified.meta.durationSec,
+        reachedEof: verified.meta.reachedEof,
+        dev: verified.dev,
+        ino: verified.ino,
+        size: verified.size,
+        mtimeMs: verified.mtimeMs,
+      });
+    }
+    results.sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec - (b.endSec - b.startSec));
+    return results;
+  }
+
+  async findCoveringCachedSource(
+    userId: string,
+    url: string,
+    startSec: number,
+    endSec: number,
+    secondaryClipId?: string,
+  ): Promise<VerifiedCachedSource | null> {
+    if (!userId.trim() || !url.trim()) return null;
+    const boundedSpan = secondaryClipId !== undefined;
+    const clampedEnd = boundedSpan ? Math.min(endSec, startSec + MAX_SECONDARY_EDITOR_SPAN_SEC) : endSec;
+    const entries = await this.findVerifiedCachedSources(userId, url, secondaryClipId);
+    const covering = entries
+      .filter((entry) => covers(entry.startSec, entry.endSec, startSec, clampedEnd, entry.reachedEof))
+      .sort((a, b) => a.endSec - a.startSec - (b.endSec - b.startSec));
+    return covering[0] ?? null;
   }
 
   async resolveForGet(
@@ -709,7 +775,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     fingerprint: string,
     keepVideoOpen: boolean,
     deleteExpired: boolean,
-  ): Promise<{ meta: CacheMeta; filePath: string; size: number; handle?: FileHandle } | null> {
+  ): Promise<{ meta: CacheMeta; filePath: string; absolutePath: string; size: number; dev: number; ino: number; mtimeMs: number; handle?: FileHandle } | null> {
     const before = await this.resolveCacheEntryDir(fingerprint);
     if (!before) {
       this.evictCacheFingerprint(fingerprint);
@@ -800,9 +866,26 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
       this.cacheIndex.set(fingerprint, meta);
       if (keepVideoOpen) {
         keepHandle = true;
-        return { meta, filePath: cacheFilePath(fingerprint), size: videoFstat.size, handle: videoHandle };
+        return {
+          meta,
+          filePath: cacheFilePath(fingerprint),
+          absolutePath: videoPath,
+          size: videoFstat.size,
+          dev: videoFstat.dev,
+          ino: videoFstat.ino,
+          mtimeMs: videoFstat.mtimeMs,
+          handle: videoHandle,
+        };
       }
-      return { meta, filePath: cacheFilePath(fingerprint), size: videoFstat.size };
+      return {
+        meta,
+        filePath: cacheFilePath(fingerprint),
+        absolutePath: videoPath,
+        size: videoFstat.size,
+        dev: videoFstat.dev,
+        ino: videoFstat.ino,
+        mtimeMs: videoFstat.mtimeMs,
+      };
     } catch {
       this.evictCacheFingerprint(fingerprint);
       return null;

@@ -142,6 +142,7 @@ pub struct MergeIntroHook {
 struct PrimaryCutInput<'a> {
     video: &'a Path,
     start: f64,
+    raw_span: f64,
     frames: u64,
     has_audio: bool,
 }
@@ -216,6 +217,12 @@ pub struct RenderOptions {
     pub split_timeline: Option<Vec<SplitScreenSegment>>,
     pub panel_images: Option<[PathBuf; 2]>,
     pub exact_range: bool,
+    pub editor_timeline_version: Option<u8>,
+    pub editor_caption_source: Option<EditorCaptionSource>,
+    pub caption_cue_edits: Option<Vec<CaptionCueEdit>>,
+    pub motion_segments: Option<Vec<MotionSegment>>,
+    pub composition_analysis: Option<EditorCompositionAnalysis>,
+    pub composition_prep: Option<EditorCompositionPrepJob>,
 }
 
 #[derive(Debug)]
@@ -244,6 +251,12 @@ impl Default for RenderOptions {
             split_timeline: None,
             panel_images: None,
             exact_range: false,
+            editor_timeline_version: None,
+            editor_caption_source: None,
+            caption_cue_edits: None,
+            motion_segments: None,
+            composition_analysis: None,
+            composition_prep: None,
         }
     }
 }
@@ -406,28 +419,43 @@ pub fn two_speaker_graph(
     right: f64,
     subtitle_filter: Option<&str>,
 ) -> (Vec<String>, String) {
-    add_subtitles(
+    let (graph, base) = two_speaker_graph_from("[0:v]", left, right);
+    add_subtitles(graph, &base, subtitle_filter)
+}
+fn two_speaker_graph_from(input: &str, left: f64, right: f64) -> (Vec<String>, String) {
+    (
         vec![
-            "[0:v]setpts=PTS-STARTPTS,split=2[s0][s1]".into(),
+            format!("{input}setpts=PTS-STARTPTS,split=2[s0][s1]"),
             format!("[s0]{}[top]", panel_crop_filter(left)),
             format!("[s1]{}[bottom]", panel_crop_filter(right)),
             "[top][bottom]vstack=inputs=2[vstacked]".into(),
         ],
-        "[vstacked]",
-        subtitle_filter,
+        "[vstacked]".into(),
     )
 }
 pub fn facecam_graph(
     (x, y, w, h): FacecamBox,
     subtitle_filter: Option<&str>,
 ) -> (Vec<String>, String) {
-    add_subtitles(vec!["[0:v]setpts=PTS-STARTPTS,split=2[fc0][fc1]".into(),format!("[fc0]crop={w}:{h}:{x}:{y},scale=1080:840,setsar=1[top]"),"[fc1]crop=w='min(ih*1080/1080,in_w)':h=ih:x='(in_w-out_w)/2':y=0,scale=1080:1080,setsar=1[bot]".into(),"[top][bot]vstack=inputs=2[v]".into()],"[v]",subtitle_filter)
+    let (graph, base) = facecam_graph_from("[0:v]", (x, y, w, h));
+    add_subtitles(graph, &base, subtitle_filter)
 }
-fn manual_facecam_graph(
+fn facecam_graph_from(input: &str, (x, y, w, h): FacecamBox) -> (Vec<String>, String) {
+    (
+        vec![
+            format!("{input}setpts=PTS-STARTPTS,split=2[fc0][fc1]"),
+            format!("[fc0]crop={w}:{h}:{x}:{y},scale=1080:840,setsar=1[top]"),
+            "[fc1]crop=w='min(ih*1080/1080,in_w)':h=ih:x='(in_w-out_w)/2':y=0,scale=1080:1080,setsar=1[bot]".into(),
+            "[top][bot]vstack=inputs=2[v]".into(),
+        ],
+        "[v]".into(),
+    )
+}
+fn manual_facecam_graph_from(
+    input: &str,
     layout: FacecamLayout,
     width: u32,
     height: u32,
-    subtitle_filter: Option<&str>,
 ) -> (Vec<String>, String) {
     // Keep both heights even for 4:2:0 encoding, without changing the output size.
     let face_h = ((height as f64 * layout.ratio / 2.).round() as u32 * 2).clamp(2, height - 2);
@@ -440,16 +468,78 @@ fn manual_facecam_graph(
     } else {
         "[face][body]"
     };
-    add_subtitles(
+    (
         vec![
-            "[0:v:0]setpts=PTS-STARTPTS,split=2[face_src][body_src]".into(),
+            format!("{input}setpts=PTS-STARTPTS,split=2[face_src][body_src]"),
             panel("face_src", "face", layout.facecam, face_h),
             panel("body_src", "body", layout.content, height - face_h),
             format!("{order}vstack=inputs=2[reframed]"),
         ],
-        "[reframed]",
-        subtitle_filter,
+        "[reframed]".into(),
     )
+}
+
+pub fn motion_perspective_filter(segments: &[MotionSegment]) -> Option<String> {
+    if segments.is_empty() {
+        return None;
+    }
+    let ease = |u: &str, easing: MotionEasing| match easing {
+        MotionEasing::Linear => u.to_owned(),
+        MotionEasing::EaseInOut => format!("(({u})*({u})*(3-2*({u})))"),
+    };
+    let mut z_terms = Vec::with_capacity(segments.len());
+    let mut hx_terms = Vec::new();
+    for seg in segments {
+        let (a, b) = seg.frame_bounds()?;
+        let last = b.saturating_sub(1);
+        let denom = (b - a).saturating_sub(1).max(1);
+        let u = format!("((on-1-{a})/{denom})");
+        let intensity = format!("{:.6}", seg.intensity);
+        let (z, hx) = match seg.preset {
+            MotionPreset::ZoomIn => {
+                let e = ease(&u, seg.easing);
+                (format!("(1+{intensity}*{e})"), None)
+            }
+            MotionPreset::ZoomOut => {
+                let e = ease(&u, seg.easing);
+                (format!("(1+{intensity}*(1-{e}))"), None)
+            }
+            MotionPreset::PunchIn => {
+                let u_punch = format!("min(1,{u}/0.2)");
+                let e = ease(&u_punch, seg.easing);
+                (format!("(1+{intensity}*{e})"), None)
+            }
+            MotionPreset::PanLeft => {
+                let e = ease(&u, seg.easing);
+                (format!("(1+{intensity})"), Some(format!("(1-{e})")))
+            }
+            MotionPreset::PanRight => {
+                let e = ease(&u, seg.easing);
+                (format!("(1+{intensity})"), Some(e))
+            }
+        };
+        z_terms.push((a, last, z));
+        if let Some(hx) = hx {
+            hx_terms.push((a, last, hx));
+        }
+    }
+    let z_all = z_terms
+        .into_iter()
+        .rev()
+        .fold("1".to_owned(), |acc, (a, last, expr)| {
+            format!("if(between(on-1,{a},{last}),{expr},{acc})")
+        });
+    let hx_all = hx_terms
+        .into_iter()
+        .rev()
+        .fold("0.5".to_owned(), |acc, (a, last, expr)| {
+            format!("if(between(on-1,{a},{last}),{expr},{acc})")
+        });
+    let dx = format!("((1-({z_all}))*W*({hx_all}))");
+    let dy = format!("((1-({z_all}))*H*0.5)");
+    Some(format!(
+        "fps=30:start_time=0,setsar=1,setpts=N/(30*TB),perspective=x0='{dx}':y0='{dy}':x1='W*({z_all})+{dx}':y1='{dy}':x2='{dx}':y2='H*({z_all})+{dy}':x3='W*({z_all})+{dx}':y3='H*({z_all})+{dy}':sense=destination:eval=frame:interpolation=linear"
+    ))
 }
 
 pub fn chroma_key_filters(ck: &WatermarkChromaKey) -> Vec<String> {
@@ -670,6 +760,7 @@ fn primary_cut_inputs<'a>(
             Ok(PrimaryCutInput {
                 video,
                 start: (cut.start_sec - origin).max(0.),
+                raw_span: (cut.end_sec - cut.start_sec).max(0.001),
                 frames: MediaCutSegment::frames(cut.start_sec, cut.end_sec),
                 has_audio: info.has_audio,
             })
@@ -683,9 +774,15 @@ impl Pipeline {
         wm: &Watermark,
         p: &Path,
         duration: f64,
+        editor_clock: bool,
         cancel: &CancellationToken,
     ) -> Result<Vec<std::ffi::OsString>> {
         let mut args = Vec::new();
+        let wm_dur = if editor_clock {
+            format!("{:.6}", duration + 0.1)
+        } else {
+            format!("{duration:.3}")
+        };
         if wm.is_video() {
             if p.extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("webm"))
@@ -725,16 +822,15 @@ impl Pipeline {
                 "-stream_loop".into(),
                 "-1".into(),
                 "-t".into(),
-                format!("{duration:.3}").into(),
+                wm_dur.into(),
                 "-an".into(),
             ]);
         } else {
-            args.extend([
-                "-loop".into(),
-                "1".into(),
-                "-t".into(),
-                format!("{duration:.3}").into(),
-            ]);
+            args.extend(["-loop".into(), "1".into()]);
+            if editor_clock {
+                args.extend(["-framerate".into(), "30".into()]);
+            }
+            args.extend(["-t".into(), wm_dur.into()]);
         }
         args.extend(["-i".into(), p.as_os_str().to_owned()]);
         Ok(args)
@@ -780,28 +876,28 @@ impl Pipeline {
             &PrimaryCutInput {
                 video,
                 start,
+                raw_span,
                 frames,
                 has_audio: segment_has_audio,
             },
         ) in segments.iter().enumerate()
         {
-            let duration = frames as f64 / 30.;
             cmd.args([
                 "-ss",
                 &format!("{start:.6}"),
                 "-t",
-                &format!("{:.6}", duration + 0.1),
+                &format!("{raw_span:.6}"),
                 "-i",
             ])
             .arg(video);
             filters.push(format!(
-                "[{i}:v:0]fps=30,setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=0.1,trim=end_frame={frames},setpts=PTS-STARTPTS[v{i}]"
+                "[{i}:v:0]trim=duration={raw_span:.6},setpts=PTS-STARTPTS,fps=30:start_time=0,tpad=stop_mode=clone:stop_duration=0.2,trim=end_frame={frames},setpts=PTS-STARTPTS[v{i}]"
             ));
             inputs.push_str(&format!("[v{i}]"));
             if has_audio {
                 let samples = frames * 1470;
                 filters.push(if segment_has_audio {
-                    format!("[{i}:a:0]aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,atrim=end_sample={samples},apad=whole_len={samples}[a{i}]")
+                    format!("[{i}:a:0]aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,atrim=duration={raw_span:.6},apad=whole_len={samples},atrim=end_sample={samples}[a{i}]")
                 } else {
                     format!("anullsrc=r=44100:cl=stereo,atrim=end_sample={samples}[a{i}]")
                 });
@@ -832,7 +928,15 @@ impl Pipeline {
         tools::run(cmd.arg(out), self.config.render_timeout, cancel).await?;
         Ok(total_frames as f64 / 30.)
     }
+}
 
+struct RenderWindowResult {
+    facebox: Option<FacecamBox>,
+    frame_count: u64,
+    analysis: EditorCompositionAnalysis,
+}
+
+impl Pipeline {
     #[allow(clippy::too_many_arguments)]
     async fn render_window(
         &self,
@@ -846,7 +950,7 @@ impl Pipeline {
         hook_cover: Option<&Path>,
         overlays: EngagementOverlays<'_>,
         cancel: &CancellationToken,
-    ) -> Result<Option<FacecamBox>> {
+    ) -> Result<RenderWindowResult> {
         check_cancel(cancel)?;
         if moment.start < 0. || !usable_duration(moment.end - moment.start) {
             bail!("invalid clip range");
@@ -856,8 +960,16 @@ impl Pipeline {
         let work = self.workdir("render-")?;
         let abs_start = moment.start + options.timeline_offset;
         let abs_end = moment.end + options.timeline_offset;
+        let is_comp_prep = options.composition_prep.is_some();
+        let editor_clock = options.editor_timeline_version == Some(1) || is_comp_prep;
+        let edl_cuts = MediaCutSegment::effective_cuts(
+            abs_start,
+            abs_end,
+            options.primary_segments.as_deref(),
+        );
         let mut stitched_moment = None;
         let mut stitched_cues = None;
+        let mut stitched_frames = None;
         if let Some(cuts) = options.primary_segments.as_deref() {
             if !MediaCutSegment::valid_for(cuts, None)
                 || cuts[0].start_sec < options.timeline_offset - 0.001
@@ -881,6 +993,7 @@ impl Pipeline {
                         primary_cut_inputs(&video, cuts, options.timeline_offset, info, tolerance)?;
                     &local
                 };
+                let frames: u64 = inputs.iter().map(|i| i.frames).sum();
                 let absolute: Vec<_> = cuts
                     .iter()
                     .map(|cut| (cut.start_sec, cut.end_sec))
@@ -888,12 +1001,37 @@ impl Pipeline {
                 let path = work.path().join("primary_cut.mov");
                 let duration = self.stitch_primary_segments(inputs, &path, cancel).await?;
                 video = path;
+                stitched_frames = Some(frames);
                 stitched_moment = Some(Moment {
                     start: 0.,
                     end: duration,
                     ..moment.clone()
                 });
                 stitched_cues = Some(subtitles::clip_caption_cues_segments(cues, &absolute));
+            }
+        }
+        let canonical_single = stitched_moment.is_none() && editor_clock;
+        let raw_span = moment.end - moment.start;
+        let single_frames = MediaCutSegment::frames(abs_start, abs_end);
+        if canonical_single && (raw_span < 0.2 - 1e-9 || single_frames < EDITOR_MIN_SEGMENT_FRAMES)
+        {
+            bail!("invalid primary cuts");
+        }
+        let target_frames = stitched_frames.unwrap_or(single_frames);
+        let target_samples = target_frames * 1470;
+        if !is_comp_prep {
+            if let Some(motion) = options.motion_segments.as_deref() {
+                MotionSegment::validate_list(motion, target_frames)?;
+            }
+            if let Some(edits) = options.caption_cue_edits.as_deref() {
+                if let Some(src) = options.editor_caption_source.as_ref() {
+                    src.validate_edits(edits, None)?;
+                    if options.captions && !edits.is_empty() && !src.covers_edl(&edl_cuts) {
+                        bail!("caption_source_incomplete");
+                    }
+                } else if options.captions && !edits.is_empty() {
+                    bail!("caption_source_incomplete");
+                }
             }
         }
         let moment = stitched_moment.as_ref().unwrap_or(moment);
@@ -921,21 +1059,29 @@ impl Pipeline {
         if split.is_some_and(|s| s.config.three_panel()) && panels.is_none() {
             bail!("three-panel layout requires two images");
         }
-        let duration = if split.is_some() || options.exact_range || stitched_moment.is_some() {
+        let duration = if editor_clock {
+            target_frames as f64 / 30.
+        } else if split.is_some() || options.exact_range || stitched_moment.is_some() {
             moment.end - moment.start
         } else {
             (moment.end - moment.start).max(0.5)
         };
         let hook_path = work.path().join("live-hook.png");
         let badge_path = work.path().join("micro-prompt.png");
-        let hook_end = overlays.hook.map(|hook| hook.end(duration));
-        let badge_timing = overlays
-            .badge
-            .and_then(|_| BADGE_WINDOW.start(duration))
-            .map(|start| OverlayTiming {
-                start,
-                end: duration,
-            });
+        let hook_end = (!is_comp_prep)
+            .then(|| overlays.hook.map(|hook| hook.end(duration)))
+            .flatten();
+        let badge_timing = (!is_comp_prep)
+            .then(|| {
+                overlays
+                    .badge
+                    .and_then(|_| BADGE_WINDOW.start(duration))
+                    .map(|start| OverlayTiming {
+                        start,
+                        end: duration,
+                    })
+            })
+            .flatten();
         if hook_end.is_some() || badge_timing.is_some() {
             let fonts = self.config.font_dir.clone().unwrap_or_default();
             let hook = overlays
@@ -969,16 +1115,33 @@ impl Pipeline {
             layout.map(|l| l.seam_y_frac),
         );
         let two = facecam_layout.is_none() && split.is_none() && portrait && options.two_speakers;
-        let clip_cues = if options.captions {
-            stitched_cues
-                .clone()
-                .unwrap_or_else(|| subtitles::clip_caption_cues(cues, abs_start, abs_end))
+        let ass_content = if is_comp_prep || !options.captions {
+            None
+        } else if let Some(src) = options
+            .editor_caption_source
+            .as_ref()
+            .filter(|src| src.covers_edl(&edl_cuts))
+        {
+            let parts = subtitles::resolve_editor_caption_parts(
+                src,
+                options.caption_cue_edits.as_deref(),
+                &edl_cuts,
+            )?;
+            (!parts.is_empty()).then(|| {
+                subtitles::ass_text_for_editor_plan(
+                    &parts,
+                    w,
+                    h,
+                    two,
+                    style.as_ref(),
+                    badge_timing.map(|timing| timing.start),
+                )
+            })
         } else {
-            vec![]
-        };
-        let subtitle = if !clip_cues.is_empty() {
-            fs::write(
-                work.path().join("caption.ass"),
+            let clip_cues = stitched_cues
+                .clone()
+                .unwrap_or_else(|| subtitles::clip_caption_cues(cues, abs_start, abs_end));
+            (!clip_cues.is_empty()).then(|| {
                 subtitles::ass_text_avoiding_badge(
                     &clip_cues,
                     w,
@@ -986,8 +1149,11 @@ impl Pipeline {
                     two,
                     style.as_ref(),
                     badge_timing.map(|timing| timing.start),
-                ),
-            )?;
+                )
+            })
+        };
+        let subtitle = if let Some(ass) = ass_content {
+            fs::write(work.path().join("caption.ass"), ass)?;
             let fonts = self
                 .config
                 .font_dir
@@ -1004,21 +1170,28 @@ impl Pipeline {
             None
         };
         let mut broll = None;
+        let mut resolved_split_timeline = None;
         if let (Some(split), Some(layout)) = (split, layout) {
             let match_start = if stitched_moment.is_some() {
                 0.
             } else {
                 abs_start
             };
+            let locked_split = options
+                .composition_analysis
+                .as_ref()
+                .and_then(|a| a.split_timeline.as_deref())
+                .or(options.split_timeline.as_deref());
             let segments = self
                 .split_timeline(
                     split,
                     (match_start, match_start + duration),
                     stitched_cues.as_deref().unwrap_or(cues),
-                    options.split_timeline.as_deref(),
+                    locked_split,
                     cancel,
                 )
                 .await?;
+            resolved_split_timeline = Some(segments.clone());
             let path = work.path().join("broll_track.mp4");
             let vol = split.config.secondary_volume.clamp(0., 1.);
             split_screen::render_broll_track(
@@ -1037,7 +1210,7 @@ impl Pipeline {
                 cancel,
             )
             .await?;
-            if let Some(dest) = hook_cover {
+            if let Some(dest) = hook_cover.filter(|_| !is_comp_prep) {
                 if split_screen::extract_split_cover_frame(
                     &self.config.tools.ffmpeg,
                     (&video, moment.start),
@@ -1057,7 +1230,9 @@ impl Pipeline {
             }
             broll = Some((path, vol));
         }
-        if let (Some(dest), Some(paths), Some(split)) = (hook_cover, panels, split) {
+        if let (Some(dest), Some(paths), Some(split)) =
+            (hook_cover.filter(|_| !is_comp_prep), panels, split)
+        {
             split_screen::extract_split_cover_frame(
                 &self.config.tools.ffmpeg,
                 (&video, moment.start),
@@ -1072,65 +1247,92 @@ impl Pipeline {
         }
         let require_facecam =
             facecam_layout.is_none() && split.is_none() && portrait && options.facecam && !two;
-        let faces = self.faces.clone();
-        let src = video.clone();
-        let (start, end) = (moment.start, moment.end);
-        let reframe = options.reframe;
-        let split_inactive = split.is_none();
-        let (facebox, centers, segments) = tokio::task::spawn_blocking(move || {
-            let facebox = if require_facecam {
-                match faces.detect_facecam_box(&src, start, end, cached) {
-                    Ok(Some(box_ @ (_, _, w, h))) if w > 0 && h > 0 => {
-                        log::debug!("Facecam selected for {start:.2}..{end:.2}s: {box_:?}");
-                        Some(box_)
+        let (facebox, centers, segments) = if let Some(locked) = &options.composition_analysis {
+            (
+                locked.facecam_box,
+                locked.two_speaker_centers,
+                locked.speaker_segments.clone(),
+            )
+        } else {
+            let faces = self.faces.clone();
+            let src = video.clone();
+            let (start, end) = (moment.start, moment.end);
+            let reframe = options.reframe;
+            let split_inactive = split.is_none();
+            tokio::task::spawn_blocking(move || {
+                let facebox = if require_facecam {
+                    match faces.detect_facecam_box(&src, start, end, cached) {
+                        Ok(Some(box_ @ (_, _, w, h))) if w > 0 && h > 0 => {
+                            log::debug!("Facecam selected for {start:.2}..{end:.2}s: {box_:?}");
+                            Some(box_)
+                        }
+                        Ok(_) => None,
+                        Err(err) => {
+                            log::warn!(
+                                "Facecam detection failed for {} ({start:.2}..{end:.2}s): {err:#}",
+                                src.display()
+                            );
+                            None
+                        }
                     }
-                    Ok(_) => None,
-                    Err(err) => {
-                        log::warn!(
-                            "Facecam detection failed for {} ({start:.2}..{end:.2}s): {err:#}",
-                            src.display()
-                        );
-                        None
-                    }
-                }
+                } else {
+                    None
+                };
+                let centers = if two {
+                    faces.detect_two_speakers(&src, start, end).ok().flatten()
+                } else {
+                    None
+                };
+                let segments = if facecam_layout.is_none()
+                    && !two
+                    && facebox.is_none()
+                    && !landscape
+                    && split_inactive
+                    && reframe == ReframeMode::FaceTracking
+                {
+                    faces
+                        .track_active_speaker(&src, start, end)
+                        .unwrap_or_default()
+                } else {
+                    vec![]
+                };
+                (facebox, centers, segments)
+            })
+            .await?
+        };
+        let analysis = EditorCompositionAnalysis {
+            facecam_box: facebox,
+            two_speaker_centers: centers,
+            speaker_segments: segments.clone(),
+            split_timeline: resolved_split_timeline,
+        };
+        let clean_reframe_graph = |reframe, norm_single: bool| {
+            let mut prefix = Vec::new();
+            let (in_v, in_v0) = if norm_single {
+                prefix.push(format!(
+                    "[0:v:0]trim=duration={raw_span:.6},setpts=PTS-STARTPTS,fps=30:start_time=0,tpad=stop_mode=clone:stop_duration=0.2,trim=end_frame={single_frames},setpts=PTS-STARTPTS[v0_norm]"
+                ));
+                ("[v0_norm]", "[v0_norm]")
             } else {
-                None
+                ("[0:v]", "[0:v:0]")
             };
-            let centers = if two {
-                faces.detect_two_speakers(&src, start, end).ok().flatten()
-            } else {
-                None
-            };
-            let segments = if facecam_layout.is_none()
-                && !two
-                && facebox.is_none()
-                && !landscape
-                && split_inactive
-                && reframe == ReframeMode::FaceTracking
-            {
-                faces
-                    .track_active_speaker(&src, start, end)
-                    .unwrap_or_default()
-            } else {
-                vec![]
-            };
-            (facebox, centers, segments)
-        })
-        .await?;
-        let reframe_graph = |subtitle, reframe| {
             if let Some(layout) = facecam_layout {
-                let (graph, base) = manual_facecam_graph(layout, w, h, subtitle);
-                (graph, base, None)
+                let (g, base) = manual_facecam_graph_from(in_v, layout, w, h);
+                prefix.extend(g);
+                (prefix, base, None)
             } else if let Some(split) = split.filter(|_| panels.is_some()) {
-                let (graph, base) = add_subtitles(
-                    split_screen::three_panel_graph(&split.config),
-                    "[stacked]",
-                    subtitle,
-                );
-                (graph, base, None)
+                prefix.extend(split_screen::three_panel_graph_from(in_v, &split.config));
+                (prefix, "[stacked]".into(), None)
             } else if let (Some(split), Some(layout)) = (split, layout) {
-                let graph = vec![
-                    "[0:v:0]setpts=PTS-STARTPTS,fps=30[src]".into(),
+                let sec_tail = if editor_clock {
+                    format!(
+                        ",tpad=stop_mode=clone:stop_duration=0.2,trim=end_frame={target_frames},setpts=PTS-STARTPTS"
+                    )
+                } else {
+                    String::new()
+                };
+                prefix.extend([
+                    format!("{in_v0}setpts=PTS-STARTPTS,fps=30[src]"),
                     split_screen::fit_panel_filter(
                         "[src]",
                         layout.primary_w,
@@ -1138,18 +1340,19 @@ impl Pipeline {
                         split.config.primary_fit,
                         "[primary]",
                     ),
-                    "[1:v:0]setpts=PTS-STARTPTS,fps=30[secondary]".into(),
+                    format!("[1:v:0]setpts=PTS-STARTPTS,fps=30{sec_tail}[secondary]"),
                     split_screen::stack_panels(layout),
-                ];
-                let (graph, base) = add_subtitles(graph, "[stacked]", subtitle);
-                (graph, base, None)
+                ]);
+                (prefix, "[stacked]".into(), None)
             } else if two {
                 let (left, right) = centers.unwrap_or((0.25, 0.75));
-                let (graph, base) = two_speaker_graph(left, right, subtitle);
-                (graph, base, None)
+                let (g, base) = two_speaker_graph_from(in_v, left, right);
+                prefix.extend(g);
+                (prefix, base, None)
             } else if let Some(b) = facebox {
-                let (graph, base) = facecam_graph(b, subtitle);
-                (graph, base, None)
+                let (g, base) = facecam_graph_from(in_v, b);
+                prefix.extend(g);
+                (prefix, base, None)
             } else {
                 let vf = if reframe == ReframeMode::FreeCrop {
                     free_crop_filter(options.free_crop.unwrap_or_default(), w, h)
@@ -1162,17 +1365,18 @@ impl Pipeline {
                 } else {
                     format!("{},setsar=1", cut_crop_filter(&segments, w, h))
                 };
-                let vf = standard_video_filter(&vf, subtitle);
-                (vec![format!("[0:v]{vf}[base]")], "[base]".into(), Some(vf))
+                let vf = standard_video_filter(&vf, None);
+                prefix.push(format!("{in_v}{vf}[base]"));
+                (prefix, "[base]".into(), (!norm_single).then_some(vf))
             }
         };
-        if let Some(dest) = hook_cover.filter(|_| split.is_none()) {
-            let cover_reframe = if reframe == ReframeMode::FreeCrop {
+        if let Some(dest) = hook_cover.filter(|_| split.is_none() && !is_comp_prep) {
+            let cover_reframe = if options.reframe == ReframeMode::FreeCrop {
                 ReframeMode::CenterCrop
             } else {
-                reframe
+                options.reframe
             };
-            let (graph, base, simple) = reframe_graph(None, cover_reframe);
+            let (graph, base, simple) = clean_reframe_graph(cover_reframe, false);
             let complex = graph.join(";");
             let filter_args = match simple.as_deref() {
                 Some(vf) => ["-vf", vf, "-map", "0:v:0"],
@@ -1196,8 +1400,38 @@ impl Pipeline {
             }
             check_cancel(cancel)?;
         }
-        let (graph, base, simple) = reframe_graph(subtitle.as_deref(), reframe);
-        let has_audio = if options.normalize_audio || broll.is_some() {
+        let (mut graph, mut base, mut simple) =
+            clean_reframe_graph(options.reframe, canonical_single);
+        if let Some(prep) = &options.composition_prep {
+            let short = f64::from(prep.max_width.unwrap_or(540).clamp(180, 1080));
+            let scale = (short / f64::from(w.min(h))).min(1.0);
+            let pw = ((f64::from(w) * scale / 2.).round() as u32 * 2).max(2);
+            let ph = ((f64::from(h) * scale / 2.).round() as u32 * 2).max(2);
+            graph.push(format!(
+                "{base}fps=30:start_time=0,scale={pw}:{ph},setsar=1,setpts=N/(30*TB)[compout]"
+            ));
+            base = "[compout]".into();
+            simple = None;
+        } else {
+            if let Some(mf) = options
+                .motion_segments
+                .as_deref()
+                .and_then(motion_perspective_filter)
+            {
+                graph.push(format!("{base}{mf}[motion]"));
+                base = "[motion]".into();
+                simple = None;
+            }
+            if let Some(sub) = subtitle.as_deref() {
+                if let Some(vf) = simple.as_mut() {
+                    vf.push(',');
+                    vf.push_str(sub);
+                }
+                graph.push(format!("{base}{sub}[vout]"));
+                base = "[vout]".into();
+            }
+        }
+        let has_audio = if editor_clock || options.normalize_audio || broll.is_some() {
             !tools::run(
                 Command::new(&self.config.tools.ffprobe)
                     .args([
@@ -1220,35 +1454,47 @@ impl Pipeline {
         } else {
             false
         };
-        let loudnorm = options.normalize_audio && has_audio;
+        let loudnorm = options.normalize_audio && has_audio && !is_comp_prep;
         let mix_vol = broll
             .as_ref()
             .map(|(_, vol)| *vol)
             .filter(|vol| *vol > 0.001);
         let mut layers = Vec::new();
         let mut wm_args = Vec::new();
-        for (wm, path) in options.watermarks.iter().take(WATERMARK_MAX_PER_JOB) {
-            if wm
-                .window
-                .start(duration)
-                .is_some_and(|start| start >= duration)
-            {
-                continue;
+        if !is_comp_prep {
+            for (wm, path) in options.watermarks.iter().take(WATERMARK_MAX_PER_JOB) {
+                if wm
+                    .window
+                    .start(duration)
+                    .is_some_and(|start| start >= duration)
+                {
+                    continue;
+                }
+                let path = path.canonicalize().unwrap_or_else(|_| path.clone());
+                wm_args.extend(
+                    self.watermark_input(wm, &path, duration, editor_clock, cancel)
+                        .await?,
+                );
+                layers.push(wm.clone());
             }
-            let path = path.canonicalize().unwrap_or_else(|_| path.clone());
-            wm_args.extend(self.watermark_input(wm, &path, duration, cancel).await?);
-            layers.push(wm.clone());
         }
-        let src_wm = if let Some((sw, path)) = options.source_watermark.as_ref() {
+        let src_wm = if is_comp_prep {
+            None
+        } else if let Some((sw, path)) = options.source_watermark.as_ref() {
             let path = path.canonicalize().unwrap_or_else(|_| path.clone());
             if path.is_file() {
+                let sw_dur = if editor_clock {
+                    duration + 0.1
+                } else {
+                    duration
+                };
                 wm_args.extend([
                     std::ffi::OsString::from("-loop"),
                     std::ffi::OsString::from("1"),
                     std::ffi::OsString::from("-framerate"),
                     std::ffi::OsString::from("30"),
                     std::ffi::OsString::from("-t"),
-                    std::ffi::OsString::from(format!("{duration:.3}")),
+                    std::ffi::OsString::from(format!("{sw_dur:.6}")),
                     std::ffi::OsString::from("-i"),
                     path.into_os_string(),
                 ]);
@@ -1264,17 +1510,22 @@ impl Pipeline {
             .prefix(".clip-")
             .suffix(".mp4")
             .tempfile_in(out.parent().unwrap())?;
+        let input_span = if canonical_single { raw_span } else { duration };
         let build = |with_marks: bool| {
             let mut cmd =
                 tools::ffmpeg_threaded(&self.config.tools.ffmpeg, self.config.filter_threads);
+            let seek_fmt = if editor_clock {
+                format!("{:.6}", moment.start)
+            } else {
+                format!("{:.3}", moment.start)
+            };
+            let span_fmt = if editor_clock {
+                format!("{input_span:.6}")
+            } else {
+                format!("{duration:.3}")
+            };
             cmd.current_dir(work.path())
-                .args([
-                    "-ss",
-                    &format!("{:.3}", moment.start),
-                    "-t",
-                    &format!("{duration:.3}"),
-                    "-i",
-                ])
+                .args(["-ss", &seek_fmt, "-t", &span_fmt, "-i"])
                 .arg(&video);
             if let Some(paths) = panels {
                 for path in paths {
@@ -1344,11 +1595,23 @@ impl Pipeline {
                 } else {
                     ""
                 };
+                let tail = if editor_clock {
+                    format!(
+                        ",aresample=44100,aformat=channel_layouts=stereo,apad=whole_len={target_samples},atrim=end_sample={target_samples}"
+                    )
+                } else {
+                    String::new()
+                };
+                let a0_trim = if canonical_single {
+                    format!(",atrim=duration={raw_span:.6},apad=whole_len={target_samples},atrim=end_sample={target_samples}")
+                } else {
+                    String::new()
+                };
                 if has_audio {
-                    chain.push(format!("[0:a:0]aformat=sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS[a0];[1:a:0]aformat=sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS,volume={vol:.6}[a1];[a0][a1]amix=inputs=2:duration=first:dropout_transition=0:normalize=0{norm}[mixed]"));
+                    chain.push(format!("[0:a:0]aformat=sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS{a0_trim}[a0];[1:a:0]aformat=sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS,volume={vol:.6}[a1];[a0][a1]amix=inputs=2:duration=first:dropout_transition=0:normalize=0{norm}{tail}[mixed]"));
                 } else {
                     chain.push(format!(
-                        "[1:a:0]asetpts=PTS-STARTPTS,volume={vol:.6}[mixed]"
+                        "[1:a:0]asetpts=PTS-STARTPTS,volume={vol:.6}{tail}[mixed]"
                     ));
                 }
             }
@@ -1360,46 +1623,88 @@ impl Pipeline {
             } else {
                 cmd.args(["-filter_complex", &chain.join(";"), "-map", &label]);
             }
-            cmd.args([
-                "-map",
-                if mix_vol.is_some() {
-                    "[mixed]"
-                } else {
-                    "0:a:0?"
-                },
-            ]);
-            tools::video_encoder(&mut cmd, &self.config.video_encoder, "23");
-            cmd.args([
-                "-c:a",
-                "aac",
-                "-b:a",
-                if loudnorm { "160k" } else { "128k" },
-            ]);
-            if mix_vol.is_none() {
-                let reset_pts = broll.is_some() && has_audio;
-                if loudnorm {
-                    let norm = if reset_pts {
-                        "asetpts=PTS-STARTPTS,loudnorm=I=-14:TP=-1.5:LRA=11"
+            if editor_clock && mix_vol.is_none() && !has_audio {
+                cmd.arg("-an");
+            } else {
+                cmd.args([
+                    "-map",
+                    if mix_vol.is_some() {
+                        "[mixed]"
+                    } else if editor_clock {
+                        "0:a:0"
                     } else {
-                        "loudnorm=I=-14:TP=-1.5:LRA=11"
+                        "0:a:0?"
+                    },
+                ]);
+            }
+            tools::video_encoder(
+                &mut cmd,
+                &self.config.video_encoder,
+                if is_comp_prep { "25" } else { "23" },
+            );
+            if !(editor_clock && mix_vol.is_none() && !has_audio) {
+                cmd.args([
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    if loudnorm { "160k" } else { "128k" },
+                ]);
+            }
+            if mix_vol.is_none() {
+                if editor_clock && has_audio {
+                    let trim = if canonical_single {
+                        format!(",atrim=duration={raw_span:.6}")
+                    } else {
+                        String::new()
                     };
-                    cmd.args(["-af", norm, "-ar", "44100"]);
-                } else if reset_pts {
-                    cmd.args(["-af", "asetpts=PTS-STARTPTS"]);
+                    let norm = if loudnorm {
+                        ",loudnorm=I=-14:TP=-1.5:LRA=11"
+                    } else {
+                        ""
+                    };
+                    let af = format!(
+                        "aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS{trim}{norm},aresample=44100,aformat=channel_layouts=stereo,apad=whole_len={target_samples},atrim=end_sample={target_samples}"
+                    );
+                    cmd.args(["-af", &af, "-ar", "44100", "-ac", "2"]);
+                } else {
+                    let reset_pts = broll.is_some() && has_audio;
+                    if loudnorm {
+                        let norm = if reset_pts {
+                            "asetpts=PTS-STARTPTS,loudnorm=I=-14:TP=-1.5:LRA=11"
+                        } else {
+                            "loudnorm=I=-14:TP=-1.5:LRA=11"
+                        };
+                        cmd.args(["-af", norm, "-ar", "44100"]);
+                    } else if reset_pts {
+                        cmd.args(["-af", "asetpts=PTS-STARTPTS"]);
+                    }
                 }
             }
             // Also bound the output: some image demuxers loop forever on a corrupt
             // watermark even with an input-side duration.
-            cmd.args([
-                "-t",
-                &format!("{duration:.3}"),
-                "-movflags",
-                "+faststart",
-                "-sn",
-                "-f",
-                "mp4",
-            ])
-            .arg(tmp.path());
+            if editor_clock {
+                cmd.args([
+                    "-frames:v",
+                    &target_frames.to_string(),
+                    "-movflags",
+                    "+faststart",
+                    "-sn",
+                    "-f",
+                    "mp4",
+                ])
+                .arg(tmp.path());
+            } else {
+                cmd.args([
+                    "-t",
+                    &format!("{duration:.3}"),
+                    "-movflags",
+                    "+faststart",
+                    "-sn",
+                    "-f",
+                    "mp4",
+                ])
+                .arg(tmp.path());
+            }
             cmd
         };
         let run = tools::run(&mut build(has_overlays), self.config.render_timeout, cancel).await;
@@ -1416,7 +1721,11 @@ impl Pipeline {
             bail!("render output is empty");
         }
         tmp.persist(out)?;
-        Ok(facebox)
+        Ok(RenderWindowResult {
+            facebox,
+            frame_count: target_frames,
+            analysis,
+        })
     }
 
     pub async fn merge_clips(
@@ -3315,7 +3624,7 @@ impl Pipeline {
         language: &str,
         cancel: &CancellationToken,
         mut progress: F,
-    ) -> Result<Vec<TranscriptCue>>
+    ) -> Result<(Vec<TranscriptCue>, Vec<(f64, f64)>)>
     where
         F: FnMut(JobProgress) -> Fut,
         Fut: Future<Output = ()>,
@@ -3366,7 +3675,9 @@ impl Pipeline {
                         .await?;
                     if !cues.is_empty() {
                         progress(stage(100., format!("{} cue dari subtitle", cues.len()))).await;
-                        return Ok(cues);
+                        let max_end = cues.iter().map(|c| c.end).fold(duration.max(0.1), f64::max);
+                        let end = limit.map_or(max_end, |l| f64::from(l).min(max_end));
+                        return Ok((cues, vec![(0., end)]));
                     }
                 }
                 bail!(NO_LIVE_CHAT_LONG_VIDEO_ERROR);
@@ -3374,6 +3685,7 @@ impl Pipeline {
         }
         let stream = stt::pick_hls_audio(&meta);
         let total = windows.len();
+        let covered_windows = windows.clone();
         let mut pending = windows.into_iter().enumerate();
         let mut tasks = JoinSet::new();
         let mut results: Vec<(usize, Result<Vec<TranscriptCue>>)> = Vec::new();
@@ -3463,7 +3775,7 @@ impl Pipeline {
         }
         cues.sort_by(|a, b| a.start.total_cmp(&b.start));
         progress(stage(100., format!("{} cue dari audio", cues.len()))).await;
-        Ok(cues)
+        Ok((cues, covered_windows))
     }
     async fn stream_start(
         &self,
@@ -4235,7 +4547,8 @@ impl Pipeline {
                     cancel,
                     progress,
                 )
-                .await?;
+                .await?
+                .0;
         } else {
             progress(JobProgress {
                 stage: "transcribe".into(),
@@ -4661,6 +4974,342 @@ impl Pipeline {
         tmp.persist(clip)?;
         Ok(())
     }
+    async fn run_editor_caption_prep(
+        &self,
+        job: &JobData,
+        prep: &EditorCaptionPrepJob,
+        cancel: &CancellationToken,
+    ) -> Result<JobResult> {
+        check_cancel(cancel)?;
+        if prep.ranges.is_empty() || prep.ranges.len() > EDITOR_MAX_PREP_RANGES {
+            bail!("invalid editorCaptionPrep ranges");
+        }
+        let mut total_span = 0.0;
+        for r in &prep.ranges {
+            if !r.start_sec.is_finite()
+                || !r.end_sec.is_finite()
+                || r.start_sec < 0.
+                || r.end_sec <= r.start_sec
+            {
+                bail!("invalid editorCaptionPrep range bounds");
+            }
+            total_span += r.end_sec - r.start_sec;
+        }
+        if total_span > EDITOR_MAX_PREP_SPAN_SEC + 1e-6 {
+            bail!("editorCaptionPrep total span exceeds 1800s");
+        }
+        let merged = EditorCaptionSource::merge_ranges(&prep.ranges, None);
+        if merged.is_empty() {
+            bail!("invalid editorCaptionPrep ranges");
+        }
+        fs::create_dir_all(&self.config.clips_dir)?;
+        let clips_root = self
+            .config
+            .clips_dir
+            .canonicalize()
+            .unwrap_or_else(|_| self.config.clips_dir.clone());
+        let dir = self.workdir("caption-prep-")?;
+        let identity = job_caption_identity(job);
+        let local = self.local_primary(job.primary_source.as_ref(), &job.url)?;
+        if let Some(path) = local {
+            let info = tools::probe_media_cancel(&self.config.tools.ffprobe, &path, cancel).await?;
+            if !info.has_audio {
+                bail!("caption_no_audio");
+            }
+            let stt = self
+                .transcriber()
+                .map_err(|e| anyhow!("caption_provider_unavailable: {e}"))?;
+            let mut cues = Vec::new();
+            let mut covered = Vec::new();
+            for seg in &merged {
+                let start = seg.start_sec.min(info.duration);
+                let end = seg.end_sec.min(info.duration);
+                if end <= start {
+                    continue;
+                }
+                let batch = stt
+                    .media(
+                        &path,
+                        Some((start, end)),
+                        start,
+                        &job.caption_language,
+                        dir.path(),
+                        cancel,
+                    )
+                    .await?;
+                check_cancel(cancel)?;
+                cues.extend(batch);
+                covered.push(MediaCutSegment {
+                    start_sec: start,
+                    end_sec: end,
+                });
+            }
+            let source = subtitles::build_editor_caption_source(
+                &identity,
+                &cues,
+                &covered,
+                Some(info.duration),
+            );
+            let merged_source = match &job.editor_caption_source {
+                Some(existing) => existing.merge(&source, Some(info.duration)),
+                None => source,
+            };
+            return Ok(JobResult {
+                clips: vec![],
+                editor_caption_source: Some(merged_source),
+                editor_composition: None,
+            });
+        }
+
+        if job.transcript_source != TranscriptSource::LiveChatStt {
+            if let Ok(vtt_cues) = self.fetch_cues(&job.url, dir.path(), cancel).await {
+                check_cancel(cancel)?;
+                if !vtt_cues.is_empty() {
+                    let max_end = vtt_cues
+                        .iter()
+                        .map(|c| c.end)
+                        .chain(merged.iter().map(|r| r.end_sec))
+                        .fold(0.0_f64, f64::max);
+                    let source = subtitles::build_editor_caption_source(
+                        &identity,
+                        &vtt_cues,
+                        &[MediaCutSegment {
+                            start_sec: 0.,
+                            end_sec: max_end,
+                        }],
+                        None,
+                    );
+                    let merged_source = match &job.editor_caption_source {
+                        Some(existing) => existing.merge(&source, None),
+                        None => source,
+                    };
+                    return Ok(JobResult {
+                        clips: vec![],
+                        editor_caption_source: Some(merged_source),
+                        editor_composition: None,
+                    });
+                }
+            }
+        }
+        if job.transcript_source == TranscriptSource::Youtube {
+            bail!("caption_subtitles_unavailable");
+        }
+        let stt = self
+            .transcriber()
+            .map_err(|e| anyhow!("caption_provider_unavailable: {e}"))?;
+        let cached_entries = editor_source_cache::find_verified_entries(
+            &clips_root,
+            &job.url,
+            None,
+            job.editor_source_cache_scope.as_deref(),
+        );
+        if cached_entries.is_empty() {
+            bail!("caption_media_uncached");
+        }
+        let mut cues = Vec::new();
+        let mut covered = Vec::new();
+        for req in &merged {
+            let mut cursor = req.start_sec;
+            for entry in &cached_entries {
+                if entry.end_sec <= cursor + 1e-6 {
+                    continue;
+                }
+                if entry.start_sec > cursor + 0.05 {
+                    cursor = cursor.max(entry.start_sec);
+                }
+                if cursor >= req.end_sec - 1e-6 {
+                    break;
+                }
+                let sub_start = cursor.max(entry.start_sec);
+                let sub_end = req.end_sec.min(entry.end_sec);
+                if sub_end <= sub_start + 1e-6 {
+                    continue;
+                }
+                let info =
+                    tools::probe_media_cancel(&self.config.tools.ffprobe, &entry.path, cancel)
+                        .await?;
+                let file_start = (sub_start - entry.start_sec).max(0.);
+                let file_end = (sub_end - entry.start_sec).min(info.duration);
+                if file_end <= file_start + 1e-6 {
+                    continue;
+                }
+                let actual_end = entry.start_sec + file_end;
+                if info.has_audio {
+                    let batch = stt
+                        .media(
+                            &entry.path,
+                            Some((file_start, file_end)),
+                            entry.start_sec + file_start,
+                            &job.caption_language,
+                            dir.path(),
+                            cancel,
+                        )
+                        .await?;
+                    check_cancel(cancel)?;
+                    cues.extend(batch);
+                }
+                covered.push(MediaCutSegment {
+                    start_sec: entry.start_sec + file_start,
+                    end_sec: actual_end,
+                });
+                cursor = actual_end;
+                if cursor >= req.end_sec - 1e-6 {
+                    break;
+                }
+            }
+        }
+        if covered.is_empty() {
+            bail!("caption_media_uncached");
+        }
+        let source = subtitles::build_editor_caption_source(&identity, &cues, &covered, None);
+        let merged_source = match &job.editor_caption_source {
+            Some(existing) => existing.merge(&source, None),
+            None => source,
+        };
+        Ok(JobResult {
+            clips: vec![],
+            editor_caption_source: Some(merged_source),
+            editor_composition: None,
+        })
+    }
+
+    async fn run_editor_composition_prep(
+        &self,
+        job: &JobData,
+        prep: &EditorCompositionPrepJob,
+        cancel: &CancellationToken,
+    ) -> Result<JobResult> {
+        check_cancel(cancel)?;
+        if job.ranges.len() != 1 {
+            bail!("editorCompositionPrep requires exactly one range");
+        }
+        let normalized = prep.out_path.replace('\\', "/");
+        if !normalized.starts_with(".editor-composition/") || !normalized.ends_with(".mp4") {
+            bail!("invalid editorCompositionPrep outPath");
+        }
+        let relative = relative_output(&normalized)?;
+        fs::create_dir_all(&self.config.clips_dir)?;
+        let root = self.config.clips_dir.canonicalize()?;
+        let dest = destination_in(&root, &relative)?;
+        let local = self
+            .local_primary(job.primary_source.as_ref(), &job.url)?
+            .ok_or_else(|| anyhow!("composition_source_not_ready"))?;
+        let local_info =
+            tools::probe_media_cancel(&self.config.tools.ffprobe, &local, cancel).await?;
+        let offset = prep.primary_timeline_offset.unwrap_or(0.);
+        if !offset.is_finite() || offset < 0. {
+            bail!("invalid primaryTimelineOffset");
+        }
+        let range = &job.ranges[0];
+        if let Some(cuts) = &range.primary_segments {
+            if !MediaCutSegment::valid_for(cuts, Some(offset + local_info.duration + 0.1)) {
+                bail!("invalid primary cuts");
+            }
+        } else if range.start < offset - 0.001
+            || range.end > offset + local_info.duration + 0.101
+            || range.end - range.start < 0.2 - 1e-9
+        {
+            bail!("invalid clip range");
+        }
+        let split_config = job.split_screen.as_ref().filter(|config| {
+            job.facecam_layout.is_none()
+                && job.aspect_ratio == AspectRatio::Portrait
+                && config.is_active()
+        });
+        if let Some(split) = split_config {
+            if split
+                .clips
+                .iter()
+                .any(|clip| clip.kind == MediaSourceKind::Url)
+            {
+                bail!("composition_source_not_ready");
+            }
+        }
+        let dir = self.workdir("composition-prep-")?;
+        let valid_ranges = [(0usize, range)];
+        let allowed_broll_ids = split_config
+            .filter(|config| !config.three_panel())
+            .and_then(|config| explicit_manual_broll_ids(config, &valid_ranges));
+        let prepared_split = self
+            .prepare_split(
+                split_config,
+                allowed_broll_ids.as_ref(),
+                dir.path(),
+                false,
+                true,
+                None,
+                cancel,
+            )
+            .await?;
+        let panel_images =
+            if let Some(split) = prepared_split.as_deref().filter(|s| s.config.three_panel()) {
+                Some(self.resolve_three_panel_images(split, range.panel_images.as_ref())?)
+            } else {
+                None
+            };
+        let cues = cues_from_editor_caption_source(job.editor_caption_source.as_ref());
+        let window = Moment {
+            start: (range.start - offset).max(0.),
+            end: ((range.end - offset).max(0.)).min(local_info.duration),
+            title: String::new(),
+            reason: String::new(),
+            hook_text: None,
+            viral_score: None,
+            scores: None,
+            primary_goal_fit: None,
+            selection_reason: None,
+            hook_variants: vec![],
+        };
+        let opts = RenderOptions {
+            reframe: job.reframe,
+            free_crop: job.free_crop,
+            aspect_ratio: job.aspect_ratio,
+            captions: false,
+            two_speakers: job.two_speakers,
+            facecam: job.facecam,
+            facecam_layout: job.facecam_layout,
+            caption_style: None,
+            watermarks: vec![],
+            source_watermark: None,
+            normalize_audio: false,
+            timeline_offset: offset,
+            primary_segments: range.primary_segments.clone(),
+            split_screen: prepared_split,
+            split_timeline: range.split_timeline.clone(),
+            panel_images,
+            exact_range: true,
+            editor_timeline_version: Some(1),
+            editor_caption_source: None,
+            caption_cue_edits: None,
+            motion_segments: None,
+            composition_analysis: job.editor_composition_analysis.clone(),
+            composition_prep: Some(prep.clone()),
+        };
+        let rendered = self
+            .render_window(
+                &local,
+                &window,
+                &cues,
+                &dest,
+                &opts,
+                None,
+                None,
+                None,
+                EngagementOverlays::default(),
+                cancel,
+            )
+            .await?;
+        Ok(JobResult {
+            clips: vec![],
+            editor_caption_source: None,
+            editor_composition: Some(EditorCompositionJobResult {
+                file: relative.to_string_lossy().replace('\\', "/"),
+                frame_count: rendered.frame_count,
+                analysis: Some(rendered.analysis),
+            }),
+        })
+    }
+
     pub async fn run_job<F, Fut>(
         &self,
         job: &JobData,
@@ -4672,6 +5321,12 @@ impl Pipeline {
         Fut: Future<Output = ()>,
     {
         check_cancel(cancel)?;
+        if let Some(prep) = &job.editor_caption_prep {
+            return self.run_editor_caption_prep(job, prep, cancel).await;
+        }
+        if let Some(prep) = &job.editor_composition_prep {
+            return self.run_editor_composition_prep(job, prep, cancel).await;
+        }
         let render_deadline_ms = job.render_deadline_at_pickup();
         let scope = job.editor_source_cache_scope.as_deref();
         let seed_previews = scope.is_some() || self.effective_cookies_file().is_none();
@@ -4760,8 +5415,10 @@ impl Pipeline {
             ),
             limits: CacheLimits::from_policy(&self.config.render_source_cache),
         };
-        let exact_range =
-            dvr.is_some() || job.hook_text_override.is_some() || job.facecam_layout.is_some();
+        let exact_range = dvr.is_some()
+            || job.hook_text_override.is_some()
+            || job.facecam_layout.is_some()
+            || job.editor_timeline_version == Some(1);
         if manual {
             for range in &job.ranges {
                 if let Some(cuts) = &range.primary_segments {
@@ -4896,6 +5553,17 @@ impl Pipeline {
                 }
             });
         }
+        let existing_covers_all = manual
+            && job.editor_caption_source.as_ref().is_some_and(|src| {
+                valid_ranges.iter().all(|(_, r)| {
+                    let edl = MediaCutSegment::effective_cuts(
+                        r.start,
+                        r.end,
+                        r.primary_segments.as_deref(),
+                    );
+                    src.covers_edl(&edl)
+                })
+            });
         // Social captions need the clip's words even when nothing else does:
         // subtitles are fetched best effort, STT only when it is configured.
         let caption_cues = self.llm.is_some() && manual && !local_job && dvr.is_none();
@@ -4904,18 +5572,28 @@ impl Pipeline {
             && dvr.is_none()
             && job.transcript_source != TranscriptSource::Youtube
             && self.transcriber().is_ok();
-        let mut cues = if local_job || dvr.is_some() || (!needs_transcript && !caption_cues) {
+        let mut global_vtt = false;
+        let mut global_stt_windows: Vec<(f64, f64)> = Vec::new();
+        let mut cues = if existing_covers_all {
+            cues_from_editor_caption_source(job.editor_caption_source.as_ref())
+        } else if local_job || dvr.is_some() || (!needs_transcript && !caption_cues) {
             vec![]
         } else if manual && !job.captions && (split_config.is_some() || !needs_transcript) {
             if split_config.is_some_and(SplitScreenConfig::auto_match) || caption_cues {
-                self.optional_cues(TranscriptSource::Auto, &job.url, dir.path(), cancel)
-                    .await?
+                let fetched = self
+                    .optional_cues(TranscriptSource::Auto, &job.url, dir.path(), cancel)
+                    .await?;
+                global_vtt = !fetched.is_empty();
+                fetched
             } else {
                 vec![]
             }
         } else {
-            self.optional_cues(job.transcript_source, &job.url, dir.path(), cancel)
-                .await?
+            let fetched = self
+                .optional_cues(job.transcript_source, &job.url, dir.path(), cancel)
+                .await?;
+            global_vtt = !fetched.is_empty();
+            fetched
         };
         on_progress(stage(
             "download",
@@ -4934,9 +5612,11 @@ impl Pipeline {
             && valid_ranges
                 .iter()
                 .any(|(_, range)| range.split_timeline.as_ref().is_none_or(Vec::is_empty));
-        let requires_manual_stt = job.captions
-            || (dvr.is_none() && split_config.is_none() && job.hook_text_override.is_none());
+        let requires_manual_stt = !existing_covers_all
+            && (job.captions
+                || (dvr.is_none() && split_config.is_none() && job.hook_text_override.is_none()));
         let manual_stt = if cues.is_empty()
+            && !existing_covers_all
             && manual
             && !local_job
             && (requires_manual_stt || needs_split_cues || caption_stt)
@@ -4957,6 +5637,7 @@ impl Pipeline {
                 None,
             ))
             .await;
+            let local_end = limit.map_or(info.duration, |l| f64::from(l).min(info.duration));
             cues = self
                 .local_cues(
                     full.as_ref().context("missing primary source")?,
@@ -4970,6 +5651,9 @@ impl Pipeline {
             if cues.is_empty() {
                 bail!(NO_STT_CUES_ERROR);
             }
+            if local_end > 0. {
+                global_stt_windows.push((0., local_end));
+            }
             on_progress(stage(
                 "transcribe",
                 100.,
@@ -4978,7 +5662,7 @@ impl Pipeline {
             ))
             .await;
         } else if cues.is_empty() && !manual {
-            cues = self
+            let (auto_cues, covered_windows) = self
                 .auto_stt(
                     job.transcript_source,
                     &job.url,
@@ -4991,7 +5675,9 @@ impl Pipeline {
                     &mut on_progress,
                 )
                 .await?;
-        } else if !cues.is_empty() {
+            cues = auto_cues;
+            global_stt_windows = covered_windows;
+        } else if !cues.is_empty() && !existing_covers_all {
             on_progress(stage("transcribe", 0., "menyiapkan transkrip".into(), None)).await;
             on_progress(stage(
                 "transcribe",
@@ -5119,6 +5805,7 @@ impl Pipeline {
             };
         let (prepared_source_wm, source_duration) =
             self.prepare_source_watermark(job, dir.path(), cancel).await;
+        let caption_identity = job_caption_identity(job);
         let mut opts = RenderOptions {
             reframe: job.reframe,
             free_crop: job.free_crop,
@@ -5141,6 +5828,12 @@ impl Pipeline {
             split_timeline: None,
             panel_images: None,
             exact_range,
+            editor_timeline_version: job.editor_timeline_version,
+            editor_caption_source: job.editor_caption_source.clone(),
+            caption_cue_edits: None,
+            motion_segments: None,
+            composition_analysis: job.editor_composition_analysis.clone(),
+            composition_prep: None,
         };
         let outro = job
             .outro
@@ -5299,6 +5992,16 @@ impl Pipeline {
             } else {
                 None
             };
+            opts.caption_cue_edits = if manual {
+                valid_ranges[i].1.caption_cue_edits.clone()
+            } else {
+                None
+            };
+            opts.motion_segments = if manual {
+                valid_ranges[i].1.motion_segments.clone()
+            } else {
+                None
+            };
             opts.panel_images = per_moment_panels.as_ref().map(|panels| panels[i].clone());
             let match_needs_cues =
                 needs_split_cues && opts.split_timeline.as_ref().is_none_or(Vec::is_empty);
@@ -5307,11 +6010,13 @@ impl Pipeline {
                 end: moment.end - offset,
                 ..moment.clone()
             };
-            let local_stt =
-                local_info.filter(|_| manual && (job.captions || match_needs_cues || caption_stt));
-            let remote_stt = manual_stt
-                .as_ref()
-                .filter(|_| requires_manual_stt || match_needs_cues || caption_stt);
+            let local_stt = local_info.filter(|_| {
+                !existing_covers_all && manual && (job.captions || match_needs_cues || caption_stt)
+            });
+            let remote_stt = manual_stt.as_ref().filter(|_| {
+                !existing_covers_all && (requires_manual_stt || match_needs_cues || caption_stt)
+            });
+            let mut range_stt_windows: Vec<(f64, f64)> = Vec::new();
             let range_cues = if local_stt.is_some() || remote_stt.is_some() {
                 on_progress(stage(
                     "transcribe",
@@ -5322,38 +6027,49 @@ impl Pipeline {
                 .await;
                 let mut speech = Vec::new();
                 for (index, &(start, end)) in windows.iter().enumerate() {
-                    let batch = if let Some(info) = local_stt {
-                        self.local_cues(
-                            video,
-                            info,
-                            Some((start, end)),
-                            &job.caption_language,
-                            dir.path(),
-                            cancel,
+                    let (batch, covered_end) = if let Some(info) = local_stt {
+                        let ce = end.min(info.duration);
+                        (
+                            self.local_cues(
+                                video,
+                                info,
+                                Some((start, end)),
+                                &job.caption_language,
+                                dir.path(),
+                                cancel,
+                            )
+                            .await,
+                            ce,
                         )
-                        .await
                     } else if let Some(stt) = remote_stt {
-                        let (source, bounds) = if let Some(path) = sections.get(index) {
+                        let (source, bounds, actual_end) = if let Some(path) = sections.get(index) {
                             let cluster = cluster_infos.get(index);
                             if cluster.is_some_and(|info| !info.has_audio) {
+                                range_stt_windows.push((start, end));
                                 continue;
                             }
+                            let span = cluster
+                                .map_or(end - start, |info| (end - start).min(info.duration));
                             (
                                 path,
                                 cluster.map(|info| (0., (end - start).min(info.duration))),
+                                start + span,
                             )
                         } else {
-                            (video, Some((start, end)))
+                            (video, Some((start, end)), end)
                         };
-                        stt.media(
-                            source,
-                            bounds,
-                            start,
-                            &job.caption_language,
-                            dir.path(),
-                            cancel,
+                        (
+                            stt.media(
+                                source,
+                                bounds,
+                                start,
+                                &job.caption_language,
+                                dir.path(),
+                                cancel,
+                            )
+                            .await,
+                            actual_end,
                         )
-                        .await
                     } else {
                         unreachable!()
                     };
@@ -5362,8 +6078,14 @@ impl Pipeline {
                         || (remote_stt.is_some() && split_config.is_none() && requires_manual_stt)
                     {
                         speech.extend(batch?);
+                        if covered_end > start {
+                            range_stt_windows.push((start, covered_end));
+                        }
                     } else if let Ok(batch) = batch {
                         speech.extend(batch);
+                        if covered_end > start {
+                            range_stt_windows.push((start, covered_end));
+                        }
                     }
                 }
                 cues.extend(speech.iter().cloned());
@@ -5379,6 +6101,67 @@ impl Pipeline {
                 None
             };
             let active_cues = range_cues.as_deref().unwrap_or(&cues);
+            let known_duration = local_info.map(|info| info.duration).or(source_duration);
+            let fresh_caption_source = if dvr.is_some() {
+                None
+            } else if !range_stt_windows.is_empty() {
+                let segs: Vec<_> = range_stt_windows
+                    .iter()
+                    .map(|&(start_sec, end_sec)| MediaCutSegment { start_sec, end_sec })
+                    .collect();
+                Some(subtitles::build_editor_caption_source(
+                    &caption_identity,
+                    active_cues,
+                    &segs,
+                    known_duration,
+                ))
+            } else if global_vtt {
+                let max_end = cues
+                    .iter()
+                    .map(|c| c.end)
+                    .chain(windows.iter().map(|w| w.1))
+                    .fold(known_duration.unwrap_or(0.), f64::max);
+                let end = limit.map_or(max_end, |l| f64::from(l).min(max_end));
+                (end > 0.).then(|| {
+                    subtitles::build_editor_caption_source(
+                        &caption_identity,
+                        &cues,
+                        &[MediaCutSegment {
+                            start_sec: 0.,
+                            end_sec: end,
+                        }],
+                        known_duration,
+                    )
+                })
+            } else if !global_stt_windows.is_empty() {
+                let capped: Vec<_> = global_stt_windows
+                    .iter()
+                    .copied()
+                    .filter_map(|(s, e)| {
+                        let ce = limit.map_or(e, |l| e.min(f64::from(l)));
+                        (ce > s).then_some(MediaCutSegment {
+                            start_sec: s,
+                            end_sec: ce,
+                        })
+                    })
+                    .collect();
+                (!capped.is_empty()).then(|| {
+                    subtitles::build_editor_caption_source(
+                        &caption_identity,
+                        &cues,
+                        &capped,
+                        known_duration,
+                    )
+                })
+            } else {
+                None
+            };
+            let resolved_caption_source = match (&job.editor_caption_source, fresh_caption_source) {
+                (Some(existing), Some(fresh)) => Some(existing.merge(&fresh, known_duration)),
+                (Some(existing), None) => Some(existing.clone()),
+                (None, fresh) => fresh,
+            };
+            opts.editor_caption_source = resolved_caption_source.clone();
             if let Some(cuts) = cuts.filter(|_| {
                 valid_ranges[i]
                     .1
@@ -5389,19 +6172,44 @@ impl Pipeline {
                 moment.title = llm::title_from_segment_cues(active_cues, cuts);
                 window.title.clone_from(&moment.title);
             }
-            let transcript = if let Some(cuts) = &opts.primary_segments {
-                cuts.iter()
-                    .map(|cut| llm::clip_transcript(active_cues, cut.start_sec, cut.end_sec))
-                    .filter(|text| !text.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            } else {
-                llm::clip_transcript(active_cues, moment.start, moment.end)
-            };
-            let effective_duration = cuts.map_or(
-                window.end - window.start,
-                MediaCutSegment::stitched_duration,
+            let edl_cuts = MediaCutSegment::effective_cuts(
+                moment.start,
+                moment.end,
+                opts.primary_segments.as_deref(),
             );
+            let transcript =
+                if let Some(src) = opts.editor_caption_source.as_ref().filter(|src| {
+                    job.editor_timeline_version == Some(1) && src.covers_edl(&edl_cuts)
+                }) {
+                    subtitles::resolve_editor_caption_parts(
+                        src,
+                        opts.caption_cue_edits.as_deref(),
+                        &edl_cuts,
+                    )
+                    .map(|parts| subtitles::editor_resolved_transcript(&parts))
+                    .unwrap_or_else(|_| llm::clip_transcript(active_cues, moment.start, moment.end))
+                } else if let Some(cuts) = &opts.primary_segments {
+                    cuts.iter()
+                        .map(|cut| llm::clip_transcript(active_cues, cut.start_sec, cut.end_sec))
+                        .filter(|text| !text.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                } else {
+                    llm::clip_transcript(active_cues, moment.start, moment.end)
+                };
+            let effective_duration = if job.editor_timeline_version == Some(1) {
+                MediaCutSegment::total_frames(
+                    moment.start,
+                    moment.end,
+                    opts.primary_segments.as_deref(),
+                ) as f64
+                    / 30.
+            } else {
+                cuts.map_or(
+                    window.end - window.start,
+                    MediaCutSegment::stitched_duration,
+                )
+            };
             let slot = if manual {
                 job.manual_range_slots
                     .get(valid_ranges[i].0)
@@ -5470,6 +6278,7 @@ impl Pipeline {
                     cancel,
                 )
                 .await?
+                .facebox
             {
                 cached = Some(b);
             }
@@ -5551,7 +6360,9 @@ impl Pipeline {
             let result = ClipResult {
                 title: moment.title.clone(),
                 start: moment.start,
-                end: if cuts.is_some_and(|cuts| cuts.len() >= 2) {
+                end: if job.editor_timeline_version == Some(1)
+                    || cuts.is_some_and(|cuts| cuts.len() >= 2)
+                {
                     moment.start + effective_duration
                 } else {
                     moment.end
@@ -5565,6 +6376,7 @@ impl Pipeline {
                 selection_reason: moment.selection_reason.clone(),
                 hook_variants: moment.hook_variants.clone(),
                 micro_prompt_badge: badge_override.cloned(),
+                editor_caption_source: resolved_caption_source,
                 ..Default::default()
             };
             clips.push(result.clone());
@@ -5651,8 +6463,53 @@ impl Pipeline {
             }
         }
         on_progress(stage("save", 100., "clip tersimpan".into(), None)).await;
-        Ok(JobResult { clips })
+        Ok(JobResult {
+            clips,
+            editor_caption_source: None,
+            editor_composition: None,
+        })
     }
+}
+
+fn job_caption_identity(job: &JobData) -> String {
+    if let Some(path) = job
+        .primary_source
+        .as_ref()
+        .filter(|s| s.kind != MediaSourceKind::Url)
+        .and_then(|s| s.file_path.as_deref())
+        .filter(|p| !p.trim().is_empty())
+    {
+        format!("local:{}", path.trim().replace('\\', "/"))
+    } else {
+        job.url.trim().to_owned()
+    }
+}
+
+fn cues_from_editor_caption_source(src: Option<&EditorCaptionSource>) -> Vec<TranscriptCue> {
+    let Some(src) = src else {
+        return Vec::new();
+    };
+    src.cues
+        .iter()
+        .map(|c| TranscriptCue {
+            start: c.start_sec,
+            end: c.end_sec,
+            text: c.text.clone(),
+            words: c
+                .words
+                .as_ref()
+                .map(|ws| {
+                    ws.iter()
+                        .map(|w| WordTiming {
+                            start: w.start_sec,
+                            end: w.end_sec,
+                            text: w.text.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+        .collect()
 }
 /// A hook the user already typed is final. Empty text still gets an LLM sentence,
 /// except an explicit empty editor override, which suppresses the thumbnail.

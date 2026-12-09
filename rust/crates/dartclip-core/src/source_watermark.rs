@@ -177,10 +177,7 @@ pub fn format_clean_channel_url(raw: &str) -> Option<String> {
         .strip_prefix("www.")
         .or_else(|| host_raw.strip_prefix("m."))
         .unwrap_or(&host_raw);
-    let path = parts
-        .next()
-        .unwrap_or("")
-        .trim_end_matches('/');
+    let path = parts.next().unwrap_or("").trim_end_matches('/');
     let combined = if path.is_empty() {
         host.to_owned()
     } else {
@@ -273,7 +270,12 @@ pub fn parse_url_fallback(raw_url: &str) -> (Option<String>, Option<String>) {
 
     if host == "twitch.tv" {
         const RESERVED: &[&str] = &[
-            "videos", "directory", "downloads", "settings", "clip", "clips",
+            "videos",
+            "directory",
+            "downloads",
+            "settings",
+            "clip",
+            "clips",
         ];
         if let Some(first) = segments
             .first()
@@ -350,7 +352,11 @@ pub fn parse_url_fallback(raw_url: &str) -> (Option<String>, Option<String>) {
 pub fn extract_from_ytdlp_json(meta: &Value) -> (Option<String>, Option<String>) {
     let channel_name = ["channel", "uploader", "creator", "uploader_id"]
         .into_iter()
-        .find_map(|k| meta[k].as_str().and_then(|s| clean_text(s, SOURCE_WATERMARK_TEXT_MAX)));
+        .find_map(|k| {
+            meta[k]
+                .as_str()
+                .and_then(|s| clean_text(s, SOURCE_WATERMARK_TEXT_MAX))
+        });
 
     let mut display_url = ["uploader_url", "channel_url"]
         .into_iter()
@@ -364,7 +370,8 @@ pub fn extract_from_ytdlp_json(meta: &Value) -> (Option<String>, Option<String>)
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if extractor.contains("youtube") {
-                display_url = format_clean_channel_url(&format!("https://www.youtube.com/{handle}"));
+                display_url =
+                    format_clean_channel_url(&format!("https://www.youtube.com/{handle}"));
             } else if extractor.contains("tiktok") {
                 display_url = format_clean_channel_url(&format!("https://www.tiktok.com/{handle}"));
             }
@@ -526,9 +533,12 @@ pub fn render_source_watermark_png(
 
     let icon_src = match platform {
         Some(p) => Some(
-            image::load_from_memory_with_format(icon_png_bytes(p, sw.style), image::ImageFormat::Png)
-                .map_err(|e| anyhow!("invalid embedded platform icon: {e}"))?
-                .to_rgba8(),
+            image::load_from_memory_with_format(
+                icon_png_bytes(p, sw.style),
+                image::ImageFormat::Png,
+            )
+            .map_err(|e| anyhow!("invalid embedded platform icon: {e}"))?
+            .to_rgba8(),
         ),
         None => None,
     };
@@ -541,19 +551,41 @@ pub fn render_source_watermark_png(
 
     let (fitted_text, scaled_font, pad_left, pad_right, pad_y, icon_size, icon_gap) = loop {
         let sf = font_ref.as_scaled(PxScale::from(font_px));
-        let pad_x = if is_pill { (font_px * 0.65).round() } else { (font_px * 0.25).round() };
-        let pad_left = if is_pill && has_icon { (pad_x * 0.78).round().max(4.0) } else { pad_x };
+        let pad_x = if is_pill {
+            (font_px * 0.65).round()
+        } else {
+            (font_px * 0.25).round()
+        };
+        let pad_left = if is_pill && has_icon {
+            (pad_x * 0.78).round().max(4.0)
+        } else {
+            pad_x
+        };
         let pad_right = pad_x;
-        let pad_y = if is_pill { (font_px * 0.36).round() } else { (font_px * 0.22).round() };
-        let icon_size = if has_icon { (font_px * 1.15).round().max(12.0) } else { 0.0 };
-        let icon_gap = if has_icon { (font_px * 0.36).round().max(4.0) } else { 0.0 };
+        let pad_y = if is_pill {
+            (font_px * 0.36).round()
+        } else {
+            (font_px * 0.22).round()
+        };
+        let icon_size = if has_icon {
+            (font_px * 1.15).round().max(12.0)
+        } else {
+            0.0
+        };
+        let icon_gap = if has_icon {
+            (font_px * 0.36).round().max(4.0)
+        } else {
+            0.0
+        };
         let icon_span = icon_size + icon_gap;
         let (_, min_x, max_x, _, _) = layout_glyphs(&sf, label);
         let total_w = icon_span + (max_x - min_x) + pad_left + pad_right;
         if total_w <= max_badge_w || font_px <= min_font_px {
             let max_text_w = (max_badge_w - pad_left - pad_right - icon_span).max(40.0);
             let final_text = truncate_to_fit(&sf, label, max_text_w);
-            break (final_text, sf, pad_left, pad_right, pad_y, icon_size, icon_gap);
+            break (
+                final_text, sf, pad_left, pad_right, pad_y, icon_size, icon_gap,
+            );
         }
         font_px = (font_px * 0.90).max(min_font_px);
     };
@@ -565,7 +597,11 @@ pub fn render_source_watermark_png(
     let content_w = icon_span + text_w;
     let content_h = text_h.max(icon_size);
 
-    let shadow_margin = if is_pill { 2.0 } else { (font_px * 0.18).ceil().max(4.0) };
+    let shadow_margin = if is_pill {
+        2.0
+    } else {
+        (font_px * 0.18).ceil().max(4.0)
+    };
     let mut img_w = (content_w + pad_left + pad_right + shadow_margin * 2.0).ceil() as u32;
     let mut img_h = (content_h + pad_y * 2.0 + shadow_margin * 2.0).ceil() as u32;
     if img_w % 2 == 1 {
@@ -806,7 +842,10 @@ mod tests {
             icon: SourceWatermarkIcon::None,
             ..Default::default()
         };
-        assert_eq!(resolve_platform(&no_icon_sw, Some(&meta), "https://youtu.be/abc"), None);
+        assert_eq!(
+            resolve_platform(&no_icon_sw, Some(&meta), "https://youtu.be/abc"),
+            None
+        );
 
         let explicit_sw = SourceWatermark {
             format: SourceWatermarkFormat::Custom,

@@ -196,6 +196,63 @@ export class ClipsController {
     return this.editor.retrySource(id, user.id, range, secondaryClipId);
   }
 
+  @Get(':id/editor/filmstrip/:sourceKey/:tier/:page')
+  serveEditorFilmstrip(
+    @Param('id') id: string,
+    @Param('sourceKey') sourceKey: string,
+    @Param('tier') tier: string,
+    @Param('page') page: string,
+    @Headers('if-none-match') ifNoneMatch: string | undefined,
+    @Res() res: Response,
+    @CurrentUser() user: { id: string },
+  ) {
+    return this.editor.serveFilmstrip(id, sourceKey, tier, page, user.id, ifNoneMatch, res);
+  }
+
+  @Post(':id/editor/caption-cues/prepare')
+  async prepareEditorCaptionCues(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Res({ passthrough: true }) res: Response,
+    @CurrentUser() user: { id: string; role: UserRole },
+  ) {
+    const out = await this.editor.prepareCaptionCues(id, user.id, user.role, body);
+    res.status(out.status === 'preparing' ? HttpStatus.ACCEPTED : HttpStatus.OK);
+    return out;
+  }
+
+  @Post(':id/editor/composition-preview')
+  async prepareEditorCompositionPreview(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Res({ passthrough: true }) res: Response,
+    @CurrentUser() user: { id: string; role: UserRole },
+  ) {
+    const out = await this.editor.prepareCompositionPreview(id, user.id, user.role, body);
+    res.status(out.status === 'preparing' ? HttpStatus.ACCEPTED : HttpStatus.OK);
+    return out;
+  }
+
+  @Get(':id/editor/composition-preview/:key')
+  getEditorCompositionPreview(
+    @Param('id') id: string,
+    @Param('key') key: string,
+    @CurrentUser() user: { id: string },
+  ) {
+    return this.editor.getCompositionPreview(id, key, user.id);
+  }
+
+  @Get(':id/editor/composition-preview/:key/video')
+  streamEditorCompositionPreview(
+    @Param('id') id: string,
+    @Param('key') key: string,
+    @Headers('range') range: string | undefined,
+    @Res() res: Response,
+    @CurrentUser() user: { id: string },
+  ) {
+    return this.editor.streamCompositionPreview(id, key, user.id, range, res);
+  }
+
   @Post(':id/editor')
   @HttpCode(202)
   saveEditor(@Param('id') id: string, @Body() body: unknown, @CurrentUser() user: { id: string; role: UserRole }) {

@@ -109,7 +109,12 @@ pub(crate) fn open(dir: &Path) -> anyhow::Result<Connection> {
         .prepare("PRAGMA table_info(clips)")?
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for column in ["remote_clip_id", "remote_api_base_url", "engagement_json"] {
+    for column in [
+        "remote_clip_id",
+        "remote_api_base_url",
+        "engagement_json",
+        "editor_caption_source_json",
+    ] {
         if !columns.iter().any(|name| name == column) {
             db.execute(&format!("ALTER TABLE clips ADD COLUMN {column} TEXT"), [])?;
         }

@@ -445,11 +445,17 @@ impl Store {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
-        } else if let Some(text) = patch.ytdlp_cookies.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        } else if let Some(text) = patch
+            .ytdlp_cookies
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             if text.len() > COOKIES_MAX || text.contains('\0') {
                 return Err(ApiError::bad("Invalid cookies file"));
             }
-            let mut file = tempfile::NamedTempFile::new_in(&self.dir).map_err(anyhow::Error::from)?;
+            let mut file =
+                tempfile::NamedTempFile::new_in(&self.dir).map_err(anyhow::Error::from)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -457,10 +463,12 @@ impl Store {
                     .set_permissions(std::fs::Permissions::from_mode(0o600))
                     .map_err(anyhow::Error::from)?;
             }
-            file.write_all(text.as_bytes()).map_err(anyhow::Error::from)?;
+            file.write_all(text.as_bytes())
+                .map_err(anyhow::Error::from)?;
             file.write_all(b"\n").map_err(anyhow::Error::from)?;
             file.as_file().sync_all().map_err(anyhow::Error::from)?;
-            file.persist(&cookies).map_err(|e| anyhow::Error::from(e.error))?;
+            file.persist(&cookies)
+                .map_err(|e| anyhow::Error::from(e.error))?;
         }
         self.sync_cookies_env();
         let mut keys_changed = false;

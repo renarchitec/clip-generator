@@ -10,6 +10,7 @@ import { redisConnection } from '../queue/redis';
 import { CAPTION_QUEUE_EVENTS, ClipCaptionsService } from './clip-captions.service';
 import { EditorPreviewController } from './editor-preview.controller';
 import { ClipsController } from './clips.controller';
+import { ClipEditorFilmstripService } from './clip-editor-filmstrip.service';
 import { ClipEditorService } from './clip-editor.service';
 import { ClipEditorSourceService } from './clip-editor-source.service';
 import { ClipMergeService } from './clip-merge.service';
@@ -39,6 +40,7 @@ import { CLIP_EDITOR_RENDER_LOOKUP, ClipsService } from './clips.service';
   providers: [
     ClipsService,
     ClipCaptionsService,
+    ClipEditorFilmstripService,
     ClipEditorService,
     ClipEditorSourceService,
     ClipMergeService,

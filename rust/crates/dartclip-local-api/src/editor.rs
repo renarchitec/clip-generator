@@ -4,8 +4,9 @@ use axum::{
     http::HeaderMap,
 };
 use dartclip_core::models::{
-    ClipGoal, HookDisplayMode, HookOverlayDuration, JobProgress, MediaCutSegment, MicroPromptBadge,
-    ShareSaveAction, SplitScreenSegment,
+    valid_editor_id, CaptionCueEdit, ClipGoal, EditorCaptionSource, HookDisplayMode,
+    HookOverlayDuration, JobProgress, MediaCutSegment, MicroPromptBadge, MotionSegment,
+    ShareSaveAction, SplitScreenSegment, EDITOR_MIN_SEGMENT_FRAMES,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::time::{Duration, Instant};
@@ -164,6 +165,13 @@ impl RenderStore {
         let entry = self.renders.get(render_id)?;
         (entry.source_clip_id == clip_id && entry.is_recent()).then(|| entry.status())
     }
+
+    pub(crate) fn active_pending_has_secondary(&self, clip_id: &str, sec_id: &str) -> bool {
+        let Some((_, entry)) = self.active_render(clip_id) else {
+            return false;
+        };
+        secondary_videos(&entry.pending_settings).any(|c| c["id"].as_str() == Some(sec_id))
+    }
 }
 
 pub(crate) fn attach_active_renders(state: &AppState, clips: &mut [Value]) {
@@ -251,6 +259,26 @@ pub(crate) fn routes() -> Router<AppState> {
             "/api/clips/{id}/editor/source/{fingerprint}",
             get(source_fingerprint),
         )
+        .route(
+            "/api/clips/{id}/editor/filmstrip/{source_key}/{tier}/{page}",
+            get(editor_nle::serve_filmstrip),
+        )
+        .route(
+            "/api/clips/{id}/editor/caption-cues/prepare",
+            post(editor_nle::prepare_caption_cues),
+        )
+        .route(
+            "/api/clips/{id}/editor/composition-preview",
+            post(editor_nle::prepare_composition_preview),
+        )
+        .route(
+            "/api/clips/{id}/editor/composition-preview/{key}",
+            get(editor_nle::get_composition_preview),
+        )
+        .route(
+            "/api/clips/{id}/editor/composition-preview/{key}/video",
+            get(editor_nle::stream_composition_preview),
+        )
 }
 
 #[derive(serde::Deserialize)]
@@ -291,9 +319,11 @@ const KEYS: &[&str] = &[
     "splitScreen",
     "primarySegments",
     "splitTimeline",
+    "captionCueEdits",
+    "motionSegments",
 ];
 
-fn public(v: &mut Value) {
+pub(crate) fn public(v: &mut Value) {
     match v {
         Value::Object(obj) => {
             obj.remove("filePath");
@@ -307,19 +337,29 @@ fn public(v: &mut Value) {
     }
 }
 
-struct Context {
-    clip: Value,
-    job: Value,
-    settings: Value,
-    range: Value,
-    path: String,
+pub(crate) struct Context {
+    pub(crate) clip: Value,
+    pub(crate) job: Value,
+    pub(crate) settings: Value,
+    pub(crate) range: Value,
+    pub(crate) path: String,
+    pub(crate) caption_source: Option<EditorCaptionSource>,
 }
 
-fn load(db: &Connection, id: &str) -> ApiResult<Context> {
-    let (job_id, path, mut clip): (String, String, Value) =
-        db.query_row("SELECT * FROM clips WHERE id=?1", [id], |r| {
-            Ok((r.get("job_id")?, r.get("file_path")?, db::clip(r)?))
+pub(crate) fn load(db: &Connection, id: &str) -> ApiResult<Context> {
+    let (job_id, path, raw_caption_source, mut clip): (String, String, Option<String>, Value) = db
+        .query_row("SELECT * FROM clips WHERE id=?1", [id], |r| {
+            Ok((
+                r.get("job_id")?,
+                r.get("file_path")?,
+                r.get("editor_caption_source_json")?,
+                db::clip(r)?,
+            ))
         })?;
+    let caption_source = raw_caption_source
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<EditorCaptionSource>(raw).ok())
+        .filter(|src| src.validate(None).is_ok());
     let mut job = db.query_row("SELECT * FROM jobs WHERE id=?1", [&job_id], db::job)?;
     if let Some(snapshot) = db
         .query_row(
@@ -374,10 +414,22 @@ fn load(db: &Connection, id: &str) -> ApiResult<Context> {
         .as_object_mut()
         .and_then(|obj| obj.remove("editorRange"))
         .unwrap_or_else(|| original_range(&job, &clip, has_snapshot));
-    for key in ["primarySegments", "splitTimeline"] {
+    for key in [
+        "primarySegments",
+        "splitTimeline",
+        "captionCueEdits",
+        "motionSegments",
+    ] {
         if !has_snapshot || settings.get(key).is_none() {
             if let Some(cuts) = range.get(key).filter(|value| value.is_array()) {
                 settings[key] = cuts.clone();
+            }
+        }
+    }
+    if let Some(obj) = settings.as_object_mut() {
+        for key in ["captionCueEdits", "motionSegments"] {
+            if obj.get(key).is_some_and(Value::is_null) && !has_snapshot {
+                obj.remove(key);
             }
         }
     }
@@ -397,6 +449,7 @@ fn load(db: &Connection, id: &str) -> ApiResult<Context> {
         settings,
         range,
         path,
+        caption_source,
     })
 }
 
@@ -448,7 +501,11 @@ fn original_range(job: &Value, clip: &Value, has_snapshot: bool) -> Value {
         .unwrap_or_default()
 }
 
-fn local_source(state: &AppState, db: &Connection, src: &Value) -> ApiResult<Option<String>> {
+pub(crate) fn local_source(
+    state: &AppState,
+    db: &Connection,
+    src: &Value,
+) -> ApiResult<Option<String>> {
     let root = &state.0.config.clips_dir;
     let path = match src["kind"].as_str() {
         Some("clip") => db.query_row(
@@ -770,7 +827,7 @@ async fn view(
         );
     }
     if !secondary_sources.is_empty() {
-        body["secondarySources"] = Value::Object(secondary_sources);
+        body["secondarySources"] = Value::Object(secondary_sources.clone());
     }
     let split = &ctx.settings["splitScreen"];
     if split["enabled"] == true && split["layout"] != "three_panel" {
@@ -780,6 +837,27 @@ async fn view(
         {
             body["splitTimeline"] = json!(segments);
         }
+    }
+    let (caption_cues, caption_status) =
+        editor_nle::resolve_caption_state_for_view(&state, &id, &ctx, local_path.as_deref());
+    if let Some(cues) = caption_cues {
+        body["captionCues"] = cues;
+    }
+    body["captionSourceStatus"] = json!(caption_status);
+    let primary_prep_status = body["sourcePrep"]["status"].as_str();
+    if let Some(filmstrip) = editor_nle::resolve_filmstrip_for_view(
+        &state,
+        &id,
+        &ctx,
+        local_path.as_deref(),
+        (start, end),
+        primary_prep_status,
+        &secondary_sources,
+        secondary_query,
+    )
+    .await
+    {
+        body["filmstrip"] = filmstrip;
     }
     Ok(Json(body))
 }
@@ -1026,7 +1104,7 @@ async fn workspace_preview(
     Ok(Json(result))
 }
 
-fn secondary_videos(settings: &Value) -> impl Iterator<Item = &Value> {
+pub(crate) fn secondary_videos(settings: &Value) -> impl Iterator<Item = &Value> {
     let split = &settings["splitScreen"];
     split["clips"]
         .as_array()
@@ -1052,7 +1130,11 @@ fn clamp_secondary_range(clip: &Value, (start, end): (f64, f64)) -> ApiResult<(f
     Ok((start, end))
 }
 
-fn secondary_prep_range(settings: &Value, timeline: &Value, clip: &Value) -> ApiResult<(f64, f64)> {
+pub(crate) fn secondary_prep_range(
+    settings: &Value,
+    timeline: &Value,
+    clip: &Value,
+) -> ApiResult<(f64, f64)> {
     let start = clip["startSec"].as_f64().unwrap_or(0.);
     let margin = settings["splitScreen"]["syncOffsetSec"]
         .as_f64()
@@ -1199,41 +1281,256 @@ async fn source(
     media::serve(&state.0.config.clips_dir, &path, mime, &headers, None).await
 }
 
+pub(crate) fn effective_cuts_from_settings(s: &Value) -> Vec<MediaCutSegment> {
+    let start = s["start"].as_f64().unwrap_or(0.);
+    let end = s["end"].as_f64().unwrap_or(0.);
+    let cuts = s
+        .get("primarySegments")
+        .filter(|v| v.is_array())
+        .and_then(|v| serde_json::from_value::<Vec<MediaCutSegment>>(v.clone()).ok());
+    MediaCutSegment::effective_cuts(start, end, cuts.as_deref())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StrictCutSegment {
+    start_sec: f64,
+    end_sec: f64,
+}
+
+pub(crate) fn validate_and_merge_settings_patch(ctx: &Context, patch: &Value) -> ApiResult<Value> {
+    let fields = patch
+        .as_object()
+        .ok_or_else(|| ApiError::bad("Missing settings"))?;
+    if !fields.contains_key("start") || !fields.contains_key("end") {
+        return Err(ApiError::bad("Missing trim range"));
+    }
+    let mut safe = patch.clone();
+    public(&mut safe);
+    if safe != *patch {
+        return Err(ApiError::bad("File paths are not editor settings"));
+    }
+    let mut s = ctx.settings.clone();
+    for (key, val) in fields {
+        let valid = match key.as_str() {
+            "start" | "end" => val.is_number() && val.as_f64().is_some_and(f64::is_finite),
+            "captions" | "normalizeAudio" | "hookBanner" | "twoSpeakers" | "facecam" => {
+                val.is_boolean()
+            }
+            "hookText" => {
+                val.is_null()
+                    || val
+                        .as_str()
+                        .is_some_and(|t| t.trim().chars().count() <= 80 && !t.contains('\0'))
+            }
+            "hookTemplate" => matches!(
+                val.as_str(),
+                Some(
+                    "editorial"
+                        | "bold_box"
+                        | "paper_cut"
+                        | "neon_pulse"
+                        | "breaking"
+                        | "comic_pop"
+                        | "gold_luxe"
+                        | "tape_slam"
+                        | "signal_glitch"
+                )
+            ),
+            "hookMotion" => val.as_object().is_some_and(|motion| {
+                let preset = |key: &str| {
+                    matches!(
+                        motion.get(key).and_then(Value::as_str),
+                        Some("none" | "fade" | "zoom" | "slide")
+                    )
+                };
+                motion.len() == 2 && preset("entrance") && preset("exit")
+            }),
+            "hookDisplayMode" => val.is_null() || HookDisplayMode::from_value(val).is_some(),
+            "hookOverlayDuration" => {
+                val.is_null() || HookOverlayDuration::from_value(val).is_some()
+            }
+            "microPrompt" => val.is_null() || MicroPromptBadge::from_value(val).is_some(),
+            "youtubeCategoryId" => val.is_null() || val.as_str().is_some_and(|id| id.len() <= 32),
+            "clipGoal" => val.is_null() || ClipGoal::from_value(val).is_some(),
+            "shareSaveAction" => val.is_null() || ShareSaveAction::from_value(val).is_some(),
+            "aspectRatio" => matches!(val.as_str(), Some("9:16" | "1:1" | "16:9")),
+            "transcriptSource" => {
+                matches!(val.as_str(), Some("youtube" | "auto" | "live_chat_stt"))
+            }
+            "captionLanguage" => matches!(val.as_str(), Some("auto" | "en" | "id")),
+            "reframe" => matches!(
+                val.as_str(),
+                Some("center_crop" | "blurred_fill" | "black_bars" | "face_tracking" | "free_crop")
+            ),
+            "customHashtags" => val.as_array().is_some_and(|a| {
+                a.len() <= 30
+                    && a.iter()
+                        .all(|t| t.as_str().is_some_and(|t| t.chars().count() <= 100))
+            }),
+            "facecamLayout" => {
+                val.is_null()
+                    || serde_json::from_value::<dartclip_core::models::FacecamLayout>(val.clone())
+                        .is_ok_and(|v| v.is_valid())
+            }
+            "freeCrop" => {
+                val.is_null() || dartclip_core::models::FreeCrop::from_value(val).is_some()
+            }
+            "captionStyle" | "sourceWatermark" | "outro" | "splitScreen" => {
+                val.is_null() || val.is_object()
+            }
+            "primarySegments" | "splitTimeline" | "captionCueEdits" | "motionSegments" => {
+                val.is_null() || val.is_array()
+            }
+            "watermark" => val.is_null() || val.is_object() || val.is_array(),
+            _ => false,
+        };
+        if !valid {
+            return Err(ApiError::bad(format!("Invalid editor setting: {key}")));
+        }
+        s[key] = val.clone();
+    }
+
+    if let Some(raw_edits) = fields.get("captionCueEdits") {
+        if raw_edits.is_null() || raw_edits.as_array().is_some_and(Vec::is_empty) {
+            s["captionCueEdits"] = Value::Null;
+        } else {
+            let parsed: Vec<CaptionCueEdit> = serde_json::from_value(raw_edits.clone())
+                .map_err(|_| ApiError::bad("Invalid captionCueEdits"))?;
+            let normalized =
+                CaptionCueEdit::validate_syntax_and_normalize(&parsed).map_err(ApiError::bad)?;
+            s["captionCueEdits"] = json!(normalized);
+        }
+    }
+
+    if let Some(raw_motion) = fields.get("motionSegments") {
+        if raw_motion.is_null() || raw_motion.as_array().is_some_and(Vec::is_empty) {
+            s["motionSegments"] = Value::Null;
+        } else {
+            let parsed: Vec<MotionSegment> = serde_json::from_value(raw_motion.clone())
+                .map_err(|_| ApiError::bad("Invalid motionSegments"))?;
+            MotionSegment::validate_list(&parsed, u64::MAX).map_err(ApiError::bad)?;
+            s["motionSegments"] = json!(parsed);
+        }
+    }
+
+    if !fields.contains_key("primarySegments")
+        && (s["start"].as_f64() != ctx.settings["start"].as_f64()
+            || s["end"].as_f64() != ctx.settings["end"].as_f64())
+    {
+        s["primarySegments"] = Value::Null;
+    }
+
+    let known_duration = ctx.job["primarySource"]["durationSec"].as_f64();
+    let (Some(mut start), Some(mut end)) = (s["start"].as_f64(), s["end"].as_f64()) else {
+        return Err(ApiError::bad("Missing trim range"));
+    };
+    if !start.is_finite() || !end.is_finite() || start < 0. || end <= 0. {
+        return Err(ApiError::bad("Invalid trim range"));
+    }
+    let mut active_cuts: Option<Vec<MediaCutSegment>> = None;
+    if !s["primarySegments"].is_null() {
+        let strict_cuts: Vec<StrictCutSegment> =
+            serde_json::from_value(s["primarySegments"].clone())
+                .map_err(|_| ApiError::bad("Invalid primarySegments"))?;
+        let raw_cuts: Vec<MediaCutSegment> = strict_cuts
+            .into_iter()
+            .map(|c| MediaCutSegment {
+                start_sec: c.start_sec,
+                end_sec: c.end_sec,
+            })
+            .collect();
+        let canonical = MediaCutSegment::canonicalize_list(&raw_cuts, known_duration)
+            .ok_or_else(|| ApiError::bad("Invalid primarySegments"))?;
+        start = canonical[0].start_sec;
+        end = canonical[canonical.len() - 1].end_sec;
+        s["start"] = json!(start);
+        s["end"] = json!(end);
+        if canonical.len() == 1 {
+            s["primarySegments"] = Value::Null;
+        } else {
+            if canonical != raw_cuts {
+                s["primarySegments"] = json!(canonical);
+            }
+            active_cuts = Some(canonical);
+        }
+    } else if end - start < 0.2 - 1e-9
+        || MediaCutSegment::frames(start, end) < EDITOR_MIN_SEGMENT_FRAMES
+    {
+        return Err(ApiError::bad(
+            "End must be at least 0.2 seconds (6 frames) after start.",
+        ));
+    }
+
+    if s["aspectRatio"] != "9:16" {
+        s["twoSpeakers"] = json!(false);
+        s["facecam"] = json!(false);
+    }
+    if s["twoSpeakers"] == true {
+        s["facecam"] = json!(false);
+    }
+    if s["facecam"] != true {
+        s["facecamLayout"] = Value::Null;
+    }
+    if !fields.contains_key("splitScreen")
+        && (s["aspectRatio"] != "9:16" || s["facecam"] == true || s["twoSpeakers"] == true)
+    {
+        s["splitScreen"] = Value::Null;
+    }
+
+    let old_cuts = effective_cuts_from_settings(&ctx.settings);
+    let new_cuts = MediaCutSegment::effective_cuts(start, end, active_cuts.as_deref());
+    let total_frames = MediaCutSegment::total_frames(start, end, active_cuts.as_deref());
+
+    if fields.contains_key("motionSegments") {
+        if !s["motionSegments"].is_null() {
+            let segs: Vec<MotionSegment> = serde_json::from_value(s["motionSegments"].clone())
+                .map_err(|_| ApiError::bad("Invalid motionSegments"))?;
+            MotionSegment::validate_list(&segs, total_frames).map_err(ApiError::bad)?;
+        }
+    } else if !s["motionSegments"].is_null() {
+        let existing_segs: Vec<MotionSegment> = serde_json::from_value(s["motionSegments"].clone())
+            .map_err(|_| ApiError::bad("Invalid motionSegments"))?;
+        if old_cuts != new_cuts {
+            let reflowed = MotionSegment::reflow(&existing_segs, &old_cuts, &new_cuts);
+            if reflowed.is_empty() {
+                s["motionSegments"] = Value::Null;
+            } else {
+                MotionSegment::validate_list(&reflowed, total_frames).map_err(ApiError::bad)?;
+                s["motionSegments"] = json!(reflowed);
+            }
+        } else {
+            MotionSegment::validate_list(&existing_segs, total_frames).map_err(ApiError::bad)?;
+        }
+    }
+
+    Ok(s)
+}
+
 fn prepare(
     state: &AppState,
     db: &Connection,
     ctx: &Context,
     s: &mut Value,
     timeline_patch: Option<&Value>,
+    composition_preview_key: Option<&str>,
     render_id: &str,
 ) -> ApiResult<JobData> {
-    let (Some(mut start), Some(mut end)) = (s["start"].as_f64(), s["end"].as_f64()) else {
+    let (Some(start), Some(end)) = (s["start"].as_f64(), s["end"].as_f64()) else {
         return Err(ApiError::bad("Missing trim range"));
     };
-    if start < 0. || end <= 0. {
-        return Err(ApiError::bad("Invalid trim range"));
-    }
     let known_duration = ctx.job["primarySource"]["durationSec"].as_f64();
     let mut primary_duration = None;
+    let mut active_cuts = None;
     if !s["primarySegments"].is_null() {
         let cuts: Vec<MediaCutSegment> = serde_json::from_value(s["primarySegments"].clone())
             .map_err(|_| ApiError::bad("Invalid primarySegments"))?;
-        if !MediaCutSegment::valid_for(&cuts, known_duration) {
-            return Err(ApiError::bad("Invalid primarySegments"));
-        }
-        start = cuts[0].start_sec;
-        end = cuts[cuts.len() - 1].end_sec;
-        s["start"] = json!(start);
-        s["end"] = json!(end);
-        if cuts.len() == 1 {
-            s["primarySegments"] = Value::Null;
-        } else {
-            primary_duration = Some(
-                cuts.iter()
-                    .map(|cut| cut.end_sec - cut.start_sec)
-                    .sum::<f64>(),
-            );
-        }
+        primary_duration = Some(
+            cuts.iter()
+                .map(|cut| cut.end_sec - cut.start_sec)
+                .sum::<f64>(),
+        );
+        active_cuts = Some(cuts);
     }
     if end <= start {
         return Err(ApiError::bad("Invalid trim range"));
@@ -1241,14 +1538,62 @@ fn prepare(
     if known_duration.is_some_and(|duration| end > duration + 0.001) {
         return Err(ApiError::bad("Trim range exceeds source duration"));
     }
+
+    let edl_cuts = MediaCutSegment::effective_cuts(start, end, active_cuts.as_deref());
+    if !s["captionCueEdits"].is_null() {
+        let edits: Vec<CaptionCueEdit> = serde_json::from_value(s["captionCueEdits"].clone())
+            .map_err(|_| ApiError::bad("Invalid captionCueEdits"))?;
+        if !edits.is_empty() {
+            let captions_on = s["captions"].as_bool().unwrap_or(true);
+            match &ctx.caption_source {
+                Some(src) => {
+                    src.validate_edits(&edits, known_duration)
+                        .map_err(ApiError::bad)?;
+                    if captions_on && !src.covers_edl(&edl_cuts) {
+                        return Err(ApiError::coded(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "caption_source_incomplete",
+                            "Timed caption coverage is incomplete for the retained timeline segments.",
+                        ));
+                    }
+                }
+                None => {
+                    if captions_on {
+                        return Err(ApiError::coded(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "caption_source_incomplete",
+                            "Timed caption source is not prepared for the active timeline.",
+                        ));
+                    }
+                    return Err(ApiError::bad("Unknown caption cue IDs for this clip."));
+                }
+            }
+        }
+    }
+
     let hook_text = s["hookText"].as_str().unwrap_or_default();
     let effective_duration = primary_duration.unwrap_or(end - start);
-    let mut raw = json!({"jobId":render_id,"url":ctx.job["url"],"mode":"manual","ranges":[{"start":start,"end":end,"title":ctx.clip["title"],"hookText":hook_text}],"params":{"clipCount":1,"targetDurationSec":effective_duration},"hookText":hook_text});
+    let mut raw = json!({"jobId":render_id,"url":ctx.job["url"],"mode":"manual","ranges":[{"start":start,"end":end,"title":ctx.clip["title"],"hookText":hook_text}],"params":{"clipCount":1,"targetDurationSec":effective_duration},"hookText":hook_text,"editorTimelineVersion":1});
     if primary_duration.is_some() {
         raw["ranges"][0]["primarySegments"] = s["primarySegments"].clone();
     }
+    if s["captionCueEdits"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
+    {
+        raw["ranges"][0]["captionCueEdits"] = s["captionCueEdits"].clone();
+    }
+    if s["motionSegments"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
+    {
+        raw["ranges"][0]["motionSegments"] = s["motionSegments"].clone();
+    }
     for &key in KEYS {
-        if key != "primarySegments" && key != "splitTimeline" {
+        if !matches!(
+            key,
+            "primarySegments" | "splitTimeline" | "captionCueEdits" | "motionSegments"
+        ) {
             raw[key] = s[key].clone()
         }
     }
@@ -1265,6 +1610,11 @@ fn prepare(
     }
     raw["primarySource"] = ctx.job["primarySource"].clone();
     if let Some(path) = local_source(state, db, &raw["primarySource"])? {
+        if raw["primarySource"]["clipId"] == ctx.clip["id"] {
+            return Err(ApiError::bad(
+                "A clip cannot use its own render as a source",
+            ));
+        }
         raw["primarySource"]["filePath"] = json!(path)
     } else {
         source_url(&raw["url"])?;
@@ -1361,12 +1711,38 @@ fn prepare(
     raw["splitScreen"] = split;
     s["splitScreen"] = raw["splitScreen"].clone();
     public(&mut s["splitScreen"]);
+
+    let locked_analysis = if let Some(comp_key) = composition_preview_key {
+        let clip_id = ctx.clip["id"].as_str().unwrap_or_default();
+        let revision = ctx.clip["editorRevision"].as_i64().unwrap_or(0);
+        let sig = editor_nle::compute_composition_signature(
+            clip_id,
+            revision,
+            &edl_cuts,
+            s,
+            &s["splitScreen"],
+            s.get("splitTimeline").unwrap_or(&Value::Null),
+        );
+        editor_nle::verify_composition_key_for_save(state, clip_id, revision, &sig, comp_key)?
+    } else {
+        None
+    };
+
     let range = &raw["ranges"][0];
-    s["editorRange"] = json!({"primarySegments":range["primarySegments"],"splitTimeline":range["splitTimeline"],"panelImages":range["panelImages"]});
+    s["editorRange"] = json!({
+        "primarySegments": range["primarySegments"],
+        "splitTimeline": range["splitTimeline"],
+        "panelImages": range["panelImages"],
+        "captionCueEdits": range["captionCueEdits"],
+        "motionSegments": range["motionSegments"],
+    });
     public(&mut s["editorRange"]);
     raw["watermark"] = assets::resolve_watermarks(db, &s["watermark"])?;
     raw["outro"] = assets::resolve_outro(db, &s["outro"])?;
     let mut job = JobData::from_json(raw).map_err(ApiError::bad)?;
+    job.editor_timeline_version = Some(1);
+    job.editor_caption_source = ctx.caption_source.clone();
+    job.editor_composition_analysis = locked_analysis;
     jobs::apply_workspace(db, &mut job, ctx.clip["workspaceId"].as_str())?;
     Ok(job)
 }
@@ -1376,10 +1752,28 @@ async fn save(
     Param(original): Param<String>,
     Json(request): Json<Value>,
 ) -> ApiResult<Response> {
+    let Some(req_obj) = request.as_object() else {
+        return Err(ApiError::bad("Invalid save request body"));
+    };
+    if req_obj
+        .keys()
+        .any(|k| !matches!(k.as_str(), "mode" | "settings" | "compositionPreviewKey"))
+    {
+        return Err(ApiError::bad("Unexpected field in save request"));
+    }
     let overwrite = match request["mode"].as_str() {
         Some("overwrite") => true,
         Some("new") => false,
         _ => return Err(ApiError::bad("Expected overwrite or new")),
+    };
+    let composition_preview_key = match req_obj.get("compositionPreviewKey") {
+        None => None,
+        Some(v) => {
+            let Some(k) = v.as_str().filter(|k| valid_editor_id(k)) else {
+                return Err(ApiError::bad("Invalid compositionPreviewKey"));
+            };
+            Some(k)
+        }
     };
     let root = &state.0.config.clips_dir;
     let staging = tempfile::Builder::new().prefix("edit-").tempdir_in(root)?;
@@ -1403,116 +1797,14 @@ async fn save(
         let fields = patch
             .as_object()
             .ok_or_else(|| ApiError::bad("Missing settings"))?;
-        if !fields.contains_key("start") || !fields.contains_key("end") {
-            return Err(ApiError::bad("Missing trim range"));
-        }
-        let mut safe = patch.clone();
-        public(&mut safe);
-        if safe != *patch {
-            return Err(ApiError::bad("File paths are not editor settings"));
-        }
-        let mut s = ctx.settings.clone();
-        for (key, val) in fields {
-            let valid = match key.as_str() {
-                "start" | "end" => val.is_number(),
-                "captions" | "normalizeAudio" | "hookBanner" | "twoSpeakers" | "facecam" => {
-                    val.is_boolean()
-                }
-                "hookText" => {
-                    val.is_null() || val.as_str().is_some_and(|s| s.trim().chars().count() <= 80)
-                }
-                "hookTemplate" => matches!(
-                    val.as_str(),
-                    Some(
-                        "editorial"
-                            | "bold_box"
-                            | "paper_cut"
-                            | "neon_pulse"
-                            | "breaking"
-                            | "comic_pop"
-                            | "gold_luxe"
-                            | "tape_slam"
-                            | "signal_glitch"
-                    )
-                ),
-                "hookMotion" => val.as_object().is_some_and(|motion| {
-                    let preset = |key: &str| {
-                        matches!(
-                            motion.get(key).and_then(Value::as_str),
-                            Some("none" | "fade" | "zoom" | "slide")
-                        )
-                    };
-                    motion.len() == 2 && preset("entrance") && preset("exit")
-                }),
-                "hookDisplayMode" => val.is_null() || HookDisplayMode::from_value(val).is_some(),
-                "hookOverlayDuration" => {
-                    val.is_null() || HookOverlayDuration::from_value(val).is_some()
-                }
-                "microPrompt" => val.is_null() || MicroPromptBadge::from_value(val).is_some(),
-                "youtubeCategoryId" => {
-                    val.is_null() || val.as_str().is_some_and(|id| id.len() <= 32)
-                }
-                "clipGoal" => val.is_null() || ClipGoal::from_value(val).is_some(),
-                "shareSaveAction" => val.is_null() || ShareSaveAction::from_value(val).is_some(),
-                "aspectRatio" => matches!(val.as_str(), Some("9:16" | "1:1" | "16:9")),
-                "transcriptSource" => {
-                    matches!(val.as_str(), Some("youtube" | "auto" | "live_chat_stt"))
-                }
-                "captionLanguage" => matches!(val.as_str(), Some("auto" | "en" | "id")),
-                "reframe" => matches!(
-                    val.as_str(),
-                    Some(
-                        "center_crop"
-                            | "blurred_fill"
-                            | "black_bars"
-                            | "face_tracking"
-                            | "free_crop"
-                    )
-                ),
-                "customHashtags" => val.as_array().is_some_and(|a| {
-                    a.len() <= 30
-                        && a.iter()
-                            .all(|t| t.as_str().is_some_and(|t| t.chars().count() <= 100))
-                }),
-                "facecamLayout" => {
-                    val.is_null()
-                        || serde_json::from_value::<dartclip_core::models::FacecamLayout>(
-                            val.clone(),
-                        )
-                        .is_ok_and(|v| v.is_valid())
-                }
-                "freeCrop" => {
-                    val.is_null() || dartclip_core::models::FreeCrop::from_value(val).is_some()
-                }
-                "captionStyle" | "sourceWatermark" | "outro" | "splitScreen" => {
-                    val.is_null() || val.is_object()
-                }
-                "primarySegments" | "splitTimeline" => val.is_null() || val.is_array(),
-                "watermark" => val.is_null() || val.is_object() || val.is_array(),
-                _ => false,
-            };
-            if !valid {
-                return Err(ApiError::bad(format!("Invalid editor setting: {key}")));
-            }
-            s[key] = val.clone();
-        }
-        if !fields.contains_key("primarySegments")
-            && (s["start"].as_f64() != ctx.settings["start"].as_f64()
-                || s["end"].as_f64() != ctx.settings["end"].as_f64())
-        {
-            s["primarySegments"] = Value::Null;
-        }
-        if !fields.contains_key("splitScreen")
-            && (s["aspectRatio"] != "9:16" || s["facecam"] == true || s["twoSpeakers"] == true)
-        {
-            s["splitScreen"] = Value::Null;
-        }
+        let mut s = validate_and_merge_settings_patch(&ctx, patch)?;
         let job = prepare(
             &state,
             &db,
             &ctx,
             &mut s,
             fields.get("splitTimeline"),
+            composition_preview_key,
             &render_id,
         )?;
         (ctx, s, job)
@@ -1685,6 +1977,20 @@ async fn execute_render(
     let dest = parent.join(format!("edit-{}.mp4", id()));
     let rel = dest.strip_prefix(root).unwrap().to_string_lossy();
     let engagement = db::engagement_json(&json!(c), db::CLIP_ENGAGEMENT_FIELDS);
+    let known_dur = ctx.job["primarySource"]["durationSec"].as_f64();
+    let incoming_cap = c
+        .editor_caption_source
+        .as_ref()
+        .filter(|src| src.validate(known_dur).is_ok());
+    let merged_cap = match (&current.caption_source, incoming_cap) {
+        (Some(existing), Some(inc)) => Some(existing.merge(inc, known_dur)),
+        (Some(existing), None) => Some(existing.clone()),
+        (None, Some(inc)) => Some(inc.clone()),
+        (None, None) => None,
+    };
+    let merged_cap_json = merged_cap
+        .as_ref()
+        .and_then(|src| serde_json::to_string(src).ok());
     let args: &[&dyn rusqlite::ToSql] = params![
         clip_id,
         job_id,
@@ -1699,17 +2005,18 @@ async fn execute_render(
         c.viral_score,
         c.hook_text,
         engagement,
+        merged_cap_json,
         now(),
         original,
     ];
     if overwrite {
         tx.execute(
-            "UPDATE clips SET job_id=?2,title=?3,start_sec=?4,end_sec=?5,file_path=?6,caption=?7,hashtags_json=?8,platform_captions_json=?9,transcript=?10,viral_score=?11,hook_text=?12,engagement_json=?13,downloaded_at=NULL,remote_clip_id=NULL,remote_api_base_url=NULL,editor_revision=editor_revision+1 WHERE id=?1",
-            &args[..13],
+            "UPDATE clips SET job_id=?2,title=?3,start_sec=?4,end_sec=?5,file_path=?6,caption=?7,hashtags_json=?8,platform_captions_json=?9,transcript=?10,viral_score=?11,hook_text=?12,engagement_json=?13,editor_caption_source_json=COALESCE(?14,editor_caption_source_json),downloaded_at=NULL,remote_clip_id=NULL,remote_api_base_url=NULL,editor_revision=editor_revision+1 WHERE id=?1",
+            &args[..14],
         )?;
     } else {
         tx.execute(
-            "INSERT INTO clips(id,job_id,title,start_sec,end_sec,file_path,caption,hashtags_json,platform_captions_json,transcript,viral_score,hook_text,engagement_json,created_at,workspace_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,(SELECT workspace_id FROM clips WHERE id=?15))",
+            "INSERT INTO clips(id,job_id,title,start_sec,end_sec,file_path,caption,hashtags_json,platform_captions_json,transcript,viral_score,hook_text,engagement_json,editor_caption_source_json,created_at,workspace_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,(SELECT workspace_id FROM clips WHERE id=?16))",
             args,
         )?;
     }

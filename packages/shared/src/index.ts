@@ -789,6 +789,206 @@ export interface MediaCutSegment {
   endSec: number;
 }
 
+export const MOTION_PRESETS = ['zoom_in', 'zoom_out', 'punch_in', 'pan_left', 'pan_right'] as const;
+export type MotionPreset = (typeof MOTION_PRESETS)[number];
+
+export const MOTION_EASINGS = ['linear', 'ease_in_out'] as const;
+export type MotionEasing = (typeof MOTION_EASINGS)[number];
+
+export interface MotionSegment {
+  id: string;
+  /** Output seconds, inclusive. */
+  startSec: number;
+  /** Output seconds, exclusive. */
+  endSec: number;
+  preset: MotionPreset;
+  intensity: number;
+  easing: MotionEasing;
+}
+
+export interface EditorCaptionWord {
+  /** Absolute primary-source seconds. */
+  startSec: number;
+  endSec: number;
+  text: string;
+}
+
+export interface EditorSourceCaptionCue {
+  id: string;
+  /** Absolute primary-source seconds. */
+  startSec: number;
+  endSec: number;
+  text: string;
+  words?: EditorCaptionWord[];
+}
+
+export interface EditorCaptionSource {
+  version: 1;
+  /** Sorted disjoint absolute coverage. */
+  coveredRanges: MediaCutSegment[];
+  cues: EditorSourceCaptionCue[];
+}
+
+export interface CaptionCueEdit {
+  cueId: string;
+  /** Absolute primary-source seconds. */
+  startSec?: number;
+  endSec?: number;
+  text?: string;
+  hidden?: boolean;
+}
+
+export const EDITOR_CAPTION_SOURCE_STATUSES = ['ready', 'preparing', 'failed', 'unavailable'] as const;
+export type EditorCaptionSourceStatus = (typeof EDITOR_CAPTION_SOURCE_STATUSES)[number];
+
+export const EDITOR_FILMSTRIP_TIERS = [1, 2, 4] as const;
+export type EditorFilmstripTier = (typeof EDITOR_FILMSTRIP_TIERS)[number];
+
+export interface EditorFilmstripSource {
+  /** 64 lowercase hex. */
+  sourceKey: string;
+  originSec: number;
+  durationSec: number;
+  /** /api/clips/:id/editor/filmstrip/:sourceKey */
+  url: string;
+}
+
+export interface EditorFilmstripSources {
+  primary?: EditorFilmstripSource;
+  /** Keyed by split clip id. */
+  secondary?: Record<string, EditorFilmstripSource>;
+}
+
+export type EditorCompositionPreview =
+  | { status: 'preparing'; key: string }
+  | { status: 'ready'; key: string; url: string; frameCount: number }
+  | { status: 'failed' | 'unavailable'; key?: string; code: string };
+
+export const EDITOR_TIMELINE_FPS = 30;
+export const EDITOR_AUDIO_SAMPLES_PER_FRAME = 1470;
+export const EDITOR_MIN_SEGMENT_FRAMES = 6;
+export const EDITOR_MIN_SEGMENT_SEC = 0.2;
+export const EDITOR_MAX_SEGMENTS = 30;
+export const EDITOR_MAX_MOTION_SEGMENTS = 30;
+export const EDITOR_MAX_PREP_RANGES = 30;
+export const EDITOR_MAX_PREP_SPAN_SEC = 1800;
+export const EDITOR_FILMSTRIP_CELLS_PER_PAGE = 24;
+export const EDITOR_FILMSTRIP_SHEET_WIDTH = 768;
+export const EDITOR_FILMSTRIP_SHEET_HEIGHT = 162;
+export const EDITOR_FILMSTRIP_MAX_PAGE_BYTES = 512 * 1024;
+export const EDITOR_MOTION_MIN_INTENSITY = 0.05;
+export const EDITOR_MOTION_MAX_INTENSITY = 0.35;
+export const EDITOR_FRAME_GRID_EPSILON = 1e-6;
+export const EDITOR_CAPTION_EDIT_MAX = 500;
+export const EDITOR_CAPTION_TEXT_MAX_SCALARS = 240;
+export const EDITOR_CAPTION_WORD_MAX_SCALARS = 120;
+export const EDITOR_CAPTION_SOURCE_MAX_RANGES = 256;
+export const EDITOR_CAPTION_SOURCE_MAX_CUES = 3000;
+export const EDITOR_CAPTION_SOURCE_MAX_WORDS = 16000;
+export const EDITOR_CAPTION_SOURCE_MAX_BYTES = 1024 * 1024;
+export const EDITOR_ID_REGEX = /^[A-Za-z0-9_-]{1,64}$/;
+export const EDITOR_FILMSTRIP_KEY_REGEX = /^[0-9a-f]{64}$/;
+export const EDITOR_FILMSTRIP_SOURCE_KEY_REGEX = EDITOR_FILMSTRIP_KEY_REGEX;
+
+export function editorSegmentFrames(startSec: number, endSec: number): number {
+  return Math.max(1, Math.floor((endSec - startSec) * EDITOR_TIMELINE_FPS + 0.5));
+}
+
+export function editorEffectiveCuts(
+  start: number,
+  end: number,
+  primarySegments?: readonly MediaCutSegment[] | null,
+): MediaCutSegment[] {
+  return primarySegments && primarySegments.length > 0
+    ? primarySegments.map(({ startSec, endSec }) => ({ startSec, endSec }))
+    : [{ startSec: start, endSec: end }];
+}
+
+export function editorTotalFrames(
+  start: number,
+  end: number,
+  primarySegments?: readonly MediaCutSegment[] | null,
+): number {
+  return editorEffectiveCuts(start, end, primarySegments)
+    .reduce((sum, cut) => sum + editorSegmentFrames(cut.startSec, cut.endSec), 0);
+}
+
+export function normalizeEditorCaptionText(raw: string): string | null {
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(raw)) return null;
+  const clean = raw.replace(/\p{White_Space}+/gu, ' ').trim();
+  const len = Array.from(clean).length;
+  return len >= 1 && len <= EDITOR_CAPTION_TEXT_MAX_SCALARS ? clean : null;
+}
+
+export function reflowMotionSegments(
+  segments: readonly MotionSegment[],
+  oldCuts: readonly MediaCutSegment[],
+  newCuts: readonly MediaCutSegment[],
+): MotionSegment[] {
+  if (!segments.length || !oldCuts.length || !newCuts.length) return [];
+  const oldBounds: { outStart: number; outEnd: number; srcStartSec: number }[] = [];
+  let oldCursor = 0;
+  for (const cut of oldCuts) {
+    const frames = editorSegmentFrames(cut.startSec, cut.endSec);
+    oldBounds.push({ outStart: oldCursor, outEnd: oldCursor + frames, srcStartSec: cut.startSec });
+    oldCursor += frames;
+  }
+  const newBounds: { outStart: number; frames: number; srcStartSec: number; srcEndSec: number }[] = [];
+  let newCursor = 0;
+  for (const cut of newCuts) {
+    const frames = editorSegmentFrames(cut.startSec, cut.endSec);
+    newBounds.push({
+      outStart: newCursor,
+      frames,
+      srcStartSec: cut.startSec,
+      srcEndSec: cut.startSec + frames / EDITOR_TIMELINE_FPS,
+    });
+    newCursor += frames;
+  }
+  const result: MotionSegment[] = [];
+  for (const seg of segments) {
+    const a = Math.round(seg.startSec * EDITOR_TIMELINE_FPS);
+    const b = Math.round(seg.endSec * EDITOR_TIMELINE_FPS);
+    const slices: [number, number][] = [];
+    for (const oldCut of oldBounds) {
+      const ia = Math.max(a, oldCut.outStart);
+      const ib = Math.min(b, oldCut.outEnd);
+      if (ib <= ia) continue;
+      const srcASec = oldCut.srcStartSec + (ia - oldCut.outStart) / EDITOR_TIMELINE_FPS;
+      const srcBSec = oldCut.srcStartSec + (ib - oldCut.outStart) / EDITOR_TIMELINE_FPS;
+      for (const newCut of newBounds) {
+        const saSec = Math.max(srcASec, newCut.srcStartSec);
+        const sbSec = Math.min(srcBSec, newCut.srcEndSec);
+        if (sbSec <= saSec + 1e-6) continue;
+        const localA = Math.max(0, Math.min(newCut.frames, Math.round((saSec - newCut.srcStartSec) * EDITOR_TIMELINE_FPS)));
+        const localB = Math.max(localA, Math.min(newCut.frames, Math.round((sbSec - newCut.srcStartSec) * EDITOR_TIMELINE_FPS)));
+        if (localB <= localA) continue;
+        const outA = newCut.outStart + localA;
+        const outB = newCut.outStart + localB;
+        const prev = slices.at(-1);
+        if (prev && prev[1] === outA) prev[1] = outB;
+        else slices.push([outA, outB]);
+      }
+    }
+    let partIdx = 0;
+    for (const [outA, outB] of slices) {
+      if (outB - outA < EDITOR_MIN_SEGMENT_FRAMES) continue;
+      partIdx++;
+      const suffix = slices.length > 1 ? `_${partIdx}` : '';
+      const id = `${seg.id.slice(0, 64 - suffix.length)}${suffix}`;
+      result.push({
+        ...seg,
+        id,
+        startSec: outA / EDITOR_TIMELINE_FPS,
+        endSec: outB / EDITOR_TIMELINE_FPS,
+      });
+      if (result.length >= EDITOR_MAX_SEGMENTS) return result;
+    }
+  }
+  return result;
+}
+
 export interface SplitScreenSegment {
   atStart: number;
   atEnd: number;
@@ -951,6 +1151,8 @@ export interface ManualRange extends ClipCandidateEngagement {
   splitTimeline?: SplitScreenSegment[];
   /** Override gambar panel atas/bawah per momen untuk layout three_panel. */
   panelImages?: ThreePanelImages;
+  captionCueEdits?: CaptionCueEdit[];
+  motionSegments?: MotionSegment[];
 }
 
 export interface NormalizedCropRect {
@@ -978,6 +1180,8 @@ export interface ClipEditorSettings extends HookPresentationSettings {
   end: number;
   primarySegments?: MediaCutSegment[] | null;
   splitTimeline?: SplitScreenSegment[] | null;
+  captionCueEdits?: CaptionCueEdit[] | null;
+  motionSegments?: MotionSegment[] | null;
   reframe: ReframeMode;
   freeCrop?: FreeCrop | null;
   captions: boolean;
@@ -1023,6 +1227,9 @@ export interface ClipEditorResponse {
   sourcePrep?: ClipEditorSourcePrep | null;
   secondarySources?: Record<string, { url: string | null; timelineOffset?: number; prep?: ClipEditorSourcePrep | null }>;
   splitTimeline?: SplitScreenSegment[];
+  captionCues?: EditorCaptionSource;
+  captionSourceStatus?: EditorCaptionSourceStatus;
+  filmstrip?: EditorFilmstripSources;
   activeRender: ClipEditorActiveRender | null;
   lastRender?: ClipEditorLastRender | null;
 }
@@ -1069,6 +1276,7 @@ export type ClipEditorRenderMode = 'overwrite' | 'new';
 export interface SaveClipEditorRequest {
   settings: Partial<ClipEditorSettings> & Pick<ClipEditorSettings, 'start' | 'end'>;
   mode: ClipEditorRenderMode;
+  compositionPreviewKey?: string;
 }
 
 /** Returned (HTTP 202) once the render is queued; the result is delivered through the status endpoint. */
@@ -1148,11 +1356,40 @@ export interface JobParams {
   targetDurationSec: number;
 }
 
+export interface EditorCaptionPrepJob {
+  ranges: MediaCutSegment[];
+}
+
+export interface EditorCompositionAnalysis {
+  facecamBox?: [number, number, number, number] | null;
+  twoSpeakerCenters?: [number, number] | null;
+  speakerSegments?: [number, number, number][];
+  splitTimeline?: SplitScreenSegment[];
+}
+
+export interface EditorCompositionPrepJob {
+  outPath: string;
+  maxWidth?: number;
+  maxHeight?: number;
+  primaryTimelineOffset?: number;
+}
+
+export interface EditorCompositionJobResult {
+  file: string;
+  frameCount: number;
+  analysis?: EditorCompositionAnalysis;
+}
+
 export interface JobData extends WorkspaceEngagementSettings {
   /** AES-GCM cookies.txt for yt-dlp; the worker bridge decrypts it per task. */
   ytdlpCookiesEnc?: string;
   jobId: string;
   editorSourceCacheScope?: string;
+  editorTimelineVersion?: 1;
+  editorCaptionSource?: EditorCaptionSource | null;
+  editorCaptionPrep?: EditorCaptionPrepJob;
+  editorCompositionPrep?: EditorCompositionPrepJob;
+  editorCompositionAnalysis?: EditorCompositionAnalysis;
   url: string;
   liveStreamId?: string | null;
   primarySource?: PrimaryMediaSource | null;
@@ -1240,6 +1477,7 @@ export interface ClipResult extends ClipCandidateEngagement {
   viralScore?: number | null;
   hookText?: string | null;
   microPrompt?: MicroPromptConfig;
+  editorCaptionSource?: EditorCaptionSource;
 }
 
 /** Payload job BullMQ antrean `captions` (regenerasi caption satu klip). */
@@ -1285,6 +1523,8 @@ export interface RegenerateCaptionRequest {
 
 export interface JobResult {
   clips: ClipResult[];
+  editorCaptionSource?: EditorCaptionSource;
+  editorComposition?: EditorCompositionJobResult;
 }
 
 export interface PreviewCandidate extends ClipCandidateEngagement {
