@@ -24,7 +24,12 @@ export type {
   WorkspacePreviewSourceRequest,
   WorkspacePreviewSourceResponse,
 } from "@clipper/shared"
-import { MAX_SEGMENTS, MIN_SEGMENT_SEC, hasSecondarySourceEnd } from "./split-cuts.ts"
+import {
+  MAX_SEGMENTS,
+  MIN_SEGMENT_SEC,
+  hasSecondarySourceEnd,
+  resolvePrimarySegments,
+} from "./split-cuts.ts"
 import { sanitizeCaptionCueEdits, sanitizeMotionSegments } from "./editor-nle.ts"
 import type { SourceWatermarkConfig } from "./source-watermark"
 import {
@@ -117,6 +122,104 @@ export function resolveEditorSourcePrepError(
 }
 
 export const WORKSPACE_PREVIEW_SOURCE_PATH = "/editor/preview-source"
+export const WORKSPACE_PREVIEW_MAX_SPAN_WEB_SEC = 900
+export const WORKSPACE_PREVIEW_MAX_SPAN_DESKTOP_SEC = 900
+
+export function workspacePreviewSpanCapSec(isDesktop: boolean): number {
+  return isDesktop ? WORKSPACE_PREVIEW_MAX_SPAN_DESKTOP_SEC : WORKSPACE_PREVIEW_MAX_SPAN_WEB_SEC
+}
+
+export function isWorkspacePreviewSpanExceeded(input: {
+  sourceKind: "url" | "upload" | "clip"
+  startSec: number
+  endSec: number
+  isDesktop: boolean
+}): boolean {
+  if (input.sourceKind !== "url") return false
+  if (!Number.isFinite(input.startSec) || !Number.isFinite(input.endSec)) return false
+  return input.endSec - input.startSec > workspacePreviewSpanCapSec(input.isDesktop) + 1e-6
+}
+
+export function canApplyWorkspaceSplitCut(input: {
+  sourceKind: "url" | "upload" | "clip"
+  start: number
+  end: number
+  primarySegments?: MediaCutSegment[] | null
+  sourceUrl?: string | null
+  sourcePrep?: EditorSourcePrep | null
+  offset: number
+  duration: number
+  sourceDurationSec?: number | null
+  isDesktop: boolean
+}): { ok: boolean; reason?: "invalid_trim" | "span_exceeded" | "source_incomplete" } {
+  const resolved = resolvePrimarySegments(input.start, input.end, input.primarySegments)
+  const outStart = resolved[0]?.startSec ?? input.start
+  const outEnd = resolved[resolved.length - 1]?.endSec ?? input.end
+  if (!validTrim(outStart, outEnd)) {
+    return { ok: false, reason: "invalid_trim" }
+  }
+  if (input.sourceKind !== "url") {
+    return { ok: true }
+  }
+  if (
+    isWorkspacePreviewSpanExceeded({
+      sourceKind: input.sourceKind,
+      startSec: outStart,
+      endSec: outEnd,
+      isDesktop: input.isDesktop,
+    })
+  ) {
+    return { ok: false, reason: "span_exceeded" }
+  }
+  const covered = isRangeCoveredBySource({
+    sourceUrl: input.sourceUrl,
+    sourcePrep: input.sourcePrep,
+    offset: input.offset,
+    duration: input.duration,
+    trimStart: outStart,
+    trimEnd: outEnd,
+    sourceDurationSec: input.sourceDurationSec,
+  })
+  if (!covered) {
+    return { ok: false, reason: "source_incomplete" }
+  }
+  return { ok: true }
+}
+
+export function resolveWorkspaceSplitResetState(input: {
+  initialStart: number
+  initialEnd: number
+  initialPrimarySegments?: MediaCutSegment[] | null
+  initialSplitTimeline?: SplitScreenSegment[] | null
+}): {
+  start: number
+  end: number
+  primarySegments: MediaCutSegment[] | undefined
+  splitTimeline: SplitScreenSegment[] | undefined
+} {
+  const cleanPrimary =
+    input.initialPrimarySegments && input.initialPrimarySegments.length > 0
+      ? sanitizeEditorPrimarySegments(input.initialPrimarySegments, input.initialStart, input.initialEnd)
+      : undefined
+  const cleanTimeline =
+    input.initialSplitTimeline && input.initialSplitTimeline.length > 0
+      ? sanitizeEditorSplitTimeline(input.initialSplitTimeline)
+      : undefined
+  const start =
+    Array.isArray(cleanPrimary) && cleanPrimary.length > 0
+      ? cleanPrimary[0].startSec
+      : input.initialStart
+  const end =
+    Array.isArray(cleanPrimary) && cleanPrimary.length > 0
+      ? cleanPrimary[cleanPrimary.length - 1].endSec
+      : input.initialEnd
+  return {
+    start,
+    end,
+    primarySegments: cleanPrimary && cleanPrimary.length > 1 ? cleanPrimary.map((s) => ({ ...s })) : undefined,
+    splitTimeline: cleanTimeline && cleanTimeline.length > 0 ? cleanTimeline.map((s) => ({ ...s })) : undefined,
+  }
+}
 
 export type SecondarySourceRangeParam = {
   clipId: string

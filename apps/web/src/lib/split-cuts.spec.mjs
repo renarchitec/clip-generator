@@ -1,21 +1,27 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  MANUAL_MAX_STITCHED_SEC,
   MAX_SEGMENTS,
   MIN_SEGMENT_SEC,
+  combineManualRangeRows,
   computeSecondaryTrackPreviewTime,
   deletePrimarySegment,
   deleteSecondarySegment,
+  hydrateManualRangeParts,
   primaryOutputDuration,
   primaryOutputToSource,
   primarySourceToOutput,
   resolvePrimarySegments,
   resolveSecondarySegments,
+  serializeManualRangeParts,
   splitPrimaryAtOutputTime,
   splitSecondaryAtOutputTime,
   trimPrimarySegment,
   trimSecondarySegment,
+  validateManualRangeParts,
 } from './split-cuts.ts'
+import { formatTimeInput, parseTimeInput } from './time-input.ts'
 import {
   buildPrimaryTimelineMap,
   outputFrameToSource,
@@ -485,4 +491,245 @@ test('unified 30fps primary cut math preserves 1x source playback, single-clip r
   assert.deepEqual(reflowedBroll, [
     { atStart: 0, atEnd: 3, clipId: 'b1', sourceStartSec: 2, sourceEndSec: 5 },
   ])
+})
+
+test('manual multi-part validator, serializer, and lossless hydration cover 3-30 parts, ms precision, and legacy drafts', () => {
+  // Millisecond precision round-trip without destructive centisecond rounding
+  assert.equal(formatTimeInput(10.125, { preserveDecimals: true }), '00:10.125')
+  assert.equal(parseTimeInput('00:10.125'), 10.125)
+  assert.equal(formatTimeInput(20.033, { preserveDecimals: true }), '00:20.033')
+  assert.equal(formatTimeInput(59.999, { preserveDecimals: true }), '00:59.999')
+  assert.equal(formatTimeInput(59.9996, { preserveDecimals: true }), '01:00')
+
+  // 3 disjoint parts validate and serialize with outer start/end envelope + primarySegments
+  const threeParts = [
+    { id: 'p1', start: '00:10', end: '00:20.125' },
+    { id: 'p2', start: '01:00', end: '01:15' },
+    { id: 'p3', start: '02:05.5', end: '02:20.5' },
+  ]
+  const valid3 = validateManualRangeParts(threeParts)
+  assert.equal(valid3.valid, true)
+  assert.equal(valid3.startSec, 10)
+  assert.equal(valid3.endSec, 140.5)
+  assert.deepEqual(serializeManualRangeParts(threeParts), {
+    start: 10,
+    end: 140.5,
+    primarySegments: [
+      { startSec: 10, endSec: 20.125 },
+      { startSec: 60, endSec: 75 },
+      { startSec: 125.5, endSec: 140.5 },
+    ],
+  })
+
+  // Single-part row omits primarySegments matching API contract
+  assert.deepEqual(serializeManualRangeParts([{ id: 's1', start: '00:10', end: '00:25' }]), {
+    start: 10,
+    end: 25,
+  })
+
+  // Touching seam (part2.end === part3.start) is allowed; overlap between part 2 & part 3 is rejected
+  const touching = validateManualRangeParts([
+    { id: 'p1', start: '00:10', end: '00:20' },
+    { id: 'p2', start: '00:30', end: '00:40' },
+    { id: 'p3', start: '00:40', end: '00:50' },
+  ])
+  assert.equal(touching.valid, true)
+
+  const overlap23 = validateManualRangeParts([
+    { id: 'p1', start: '00:10', end: '00:20' },
+    { id: 'p2', start: '00:30', end: '00:45' },
+    { id: 'p3', start: '00:44.9', end: '00:55' },
+  ])
+  assert.equal(overlap23.valid, false)
+  assert.equal(overlap23.issue, 'overlap')
+  assert.equal(overlap23.firstOverlapPartIndex, 2)
+  assert.equal(serializeManualRangeParts([
+    { id: 'p1', start: '00:10', end: '00:20' },
+    { id: 'p2', start: '00:30', end: '00:45' },
+    { id: 'p3', start: '00:44.9', end: '00:55' },
+  ]), null)
+
+  // 30 parts accepted; 31 parts rejected (never silently truncated)
+  const makeDisjoint = (count) =>
+    Array.from({ length: count }, (_, i) => ({
+      id: `pt-${i}`,
+      start: String(i * 10),
+      end: String(i * 10 + 5),
+    }))
+  const parts30 = validateManualRangeParts(makeDisjoint(MAX_SEGMENTS))
+  assert.equal(parts30.valid, true)
+  assert.equal(parts30.segments?.length, MAX_SEGMENTS)
+
+  const parts31 = validateManualRangeParts(makeDisjoint(MAX_SEGMENTS + 1))
+  assert.equal(parts31.valid, false)
+  assert.equal(parts31.exceedsMaxParts, true)
+  assert.equal(parts31.issue, 'max_parts')
+  assert.equal(serializeManualRangeParts(makeDisjoint(MAX_SEGMENTS + 1)), null)
+
+  // Minimum part duration (< 0.2s rejected, 0.2s accepted), source duration, demo & DVR limits
+  assert.equal(validateManualRangeParts([{ start: '10', end: '10.19' }]).issue, 'min_duration')
+  assert.equal(validateManualRangeParts([{ start: '10', end: '10.2' }]).valid, true)
+  assert.equal(
+    validateManualRangeParts(
+      [{ start: '10', end: '40' }, { start: '50', end: '90' }],
+      { sourceDurationSec: 80 },
+    ).issue,
+    'source_bounds',
+  )
+  assert.equal(
+    validateManualRangeParts(
+      [{ start: '0', end: '30' }, { start: '40', end: '65' }, { start: '70', end: '90' }],
+      { isDemo: true, demoMaxDurationSec: 75, demoMaxSourceSec: 7200 },
+    ).valid,
+    true,
+  )
+  assert.equal(
+    validateManualRangeParts(
+      [{ start: '0', end: '30' }, { start: '40', end: '65' }, { start: '70', end: '91' }],
+      { isDemo: true, demoMaxDurationSec: 75, demoMaxSourceSec: 7200 },
+    ).issue,
+    'demo_duration',
+  )
+  assert.equal(
+    validateManualRangeParts(
+      [{ start: '7180', end: '7201' }],
+      { isDemo: true, demoMaxDurationSec: 75, demoMaxSourceSec: 7200 },
+    ).issue,
+    'demo_source',
+  )
+  assert.equal(
+    validateManualRangeParts(
+      [{ start: '0', end: '900' }, { start: '1000', end: '1900' }],
+      { maxStitchedSec: MANUAL_MAX_STITCHED_SEC },
+    ).valid,
+    true,
+  )
+  assert.equal(
+    validateManualRangeParts(
+      [{ start: '0', end: '900' }, { start: '1000', end: '1901' }],
+      { maxStitchedSec: MANUAL_MAX_STITCHED_SEC },
+    ).issue,
+    'max_duration',
+  )
+  assert.equal(
+    validateManualRangeParts(
+      [{ start: '100', end: '200' }, { start: '250', end: '350' }],
+      { dvrWindow: { startSec: 100, endSec: 400 } },
+    ).valid,
+    true,
+  )
+  assert.equal(
+    validateManualRangeParts(
+      [{ start: '90', end: '200' }, { start: '250', end: '350' }],
+      { dvrWindow: { startSec: 100, endSec: 400 } },
+    ).issue,
+    'dvr_bounds',
+  )
+
+  // Lossless hydration: 3+ numeric primarySegments, legacy 2-part draft with blanks, existing parts
+  const hydrated3 = hydrateManualRangeParts({
+    start: 10,
+    end: 140.5,
+    primarySegments: [
+      { startSec: 10, endSec: 20.125 },
+      { startSec: 60, endSec: 75 },
+      { startSec: 125.5, endSec: 140.5 },
+    ],
+  })
+  assert.deepEqual(
+    hydrated3.map(({ start, end }) => ({ start, end })),
+    [
+      { start: '00:10', end: '00:20.125' },
+      { start: '01:00', end: '01:15' },
+      { start: '02:05.5', end: '02:20.5' },
+    ],
+  )
+  const hydratedLegacyBlank = hydrateManualRangeParts({
+    start: '00:10',
+    end: '00:20',
+    secondStart: '',
+    secondEnd: '',
+  })
+  assert.deepEqual(
+    hydratedLegacyBlank.map(({ start, end }) => ({ start, end })),
+    [
+      { start: '00:10', end: '00:20' },
+      { start: '', end: '' },
+    ],
+  )
+})
+
+test('combineManualRangeRows flattens and sorts 3+ cards chronologically and rejects overlap atomically', () => {
+  const rowA = {
+    id: 'r1',
+    start: '02:00',
+    end: '02:20',
+    parts: [{ id: 'a1', start: '02:00', end: '02:20' }],
+    hookText: '',
+    title: '',
+    splitTimeline: [{ atStart: 0, atEnd: 10, clipId: 'b1' }],
+  }
+  const rowB = {
+    id: 'r2',
+    start: '00:10',
+    end: '01:00',
+    parts: [
+      { id: 'b1', start: '00:10', end: '00:25' },
+      { id: 'b2', start: '00:45', end: '01:00' },
+    ],
+    title: 'Second title',
+    reason: 'Best section',
+    hookText: 'Watch this',
+  }
+  const rowC = {
+    id: 'r3',
+    start: '01:10',
+    end: '01:30',
+    parts: [{ id: 'c1', start: '01:10', end: '01:30' }],
+    title: 'Third title',
+  }
+
+  const combined = combineManualRangeRows([rowA, rowB, rowC])
+  assert.equal(combined.ok, true)
+  assert.deepEqual(combined.segments, [
+    { startSec: 10, endSec: 25 },
+    { startSec: 45, endSec: 60 },
+    { startSec: 70, endSec: 90 },
+    { startSec: 120, endSec: 140 },
+  ])
+  assert.equal(combined.row.title, 'Second title')
+  assert.equal(combined.row.reason, 'Best section')
+  assert.equal(combined.row.hookText, 'Watch this')
+  assert.equal(combined.row.splitTimeline, undefined)
+
+  // Atomic rejection on overlap across rows without mutating inputs
+  const overlapRow = {
+    id: 'r4',
+    start: '00:55',
+    end: '01:15',
+    parts: [{ id: 'd1', start: '00:55', end: '01:15' }],
+  }
+  const snapshotBefore = JSON.stringify([rowA, rowB, overlapRow])
+  const rejected = combineManualRangeRows([rowA, rowB, overlapRow])
+  assert.equal(rejected.ok, false)
+  assert.equal(rejected.reason, 'overlap')
+  assert.equal(JSON.stringify([rowA, rowB, overlapRow]), snapshotBefore)
+
+  // Atomic rejection when combined parts exceed 30
+  const sixteen = Array.from({ length: 16 }, (_, i) => ({
+    id: `x-${i}`,
+    start: String(i * 10),
+    end: String(i * 10 + 5),
+  }))
+  const fifteen = Array.from({ length: 15 }, (_, i) => ({
+    id: `y-${i}`,
+    start: String((i + 16) * 10),
+    end: String((i + 16) * 10 + 5),
+  }))
+  const tooMany = combineManualRangeRows([
+    { id: 'm1', start: '0', end: '155', parts: sixteen },
+    { id: 'm2', start: '160', end: '305', parts: fifteen },
+  ])
+  assert.equal(tooMany.ok, false)
+  assert.equal(tooMany.reason, 'max_parts')
 })

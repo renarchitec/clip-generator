@@ -26,10 +26,19 @@ import {
   upsertReviewClip,
 } from "@/lib/review-image"
 import {
+  MANUAL_MAX_STITCHED_SEC,
+  MAX_SEGMENTS,
   MIN_SEGMENT_SEC,
-  primaryOutputDuration,
-  resolvePrimarySegments,
+  combineManualRangeRows,
+  createManualRangeId,
+  formatManualPartTime,
+  hydrateManualRangeParts,
+  parseManualDvrTime,
   resolveSecondarySegments,
+  serializeManualRangeParts,
+  validateManualRangeParts,
+  type ManualRangePart,
+  type ManualRangeValidation,
 } from "@/lib/split-cuts"
 import { parseHookTemplate } from "@/lib/hook-template"
 import { isNoHookMotion, parseHookMotion, type HookMotionPair } from "@/lib/hook-motion"
@@ -79,7 +88,16 @@ import { WorkspaceShell } from "@/components/chrome"
 import { PostGenerateFeedback } from "@/components/feedback"
 import { useLanguage, useT } from "@/lib/i18n"
 import { getCurrentUser } from "@/lib/auth"
-import { clearReviewDraft, loadReviewDraft, saveReviewDraft } from "@/lib/review-draft"
+import {
+  clearReviewDraft,
+  loadReviewDraft,
+  saveReviewDraft,
+  type ReviewDraftRange,
+} from "@/lib/review-draft"
+import {
+  isWorkspacePreviewSpanExceeded,
+  workspacePreviewSpanCapSec,
+} from "@/lib/clip-editor"
 import { DesktopToolsBanner } from "@/components/desktop-tools-banner"
 import { LlmStatus } from "@/components/llm-status"
 import { sourceLabel } from "@/lib/format"
@@ -177,16 +195,44 @@ export const Route = createFileRoute("/")({
 })
 
 type ClipRange = Omit<JobRangePayload, "start" | "end"> & {
+  id: string
   start: string
   end: string
-  secondStart?: string
-  secondEnd?: string
+  parts: ManualRangePart[]
 }
 type RangePayload = JobRangePayload
-type ManualTimeField = "start" | "end" | "secondStart" | "secondEnd"
+type ManualPartField = "start" | "end"
 
-function hasSecondRange(row: ClipRange | undefined): boolean {
-  return row?.secondStart !== undefined || row?.secondEnd !== undefined
+function createEmptyClipRange(start = "", end = ""): ClipRange {
+  return {
+    id: createManualRangeId("range"),
+    start,
+    end,
+    parts: [{ id: createManualRangeId("part"), start, end }],
+  }
+}
+
+function hydrateClipRange(
+  row: ReviewDraftRange | JobRangePayload,
+  isLive = false,
+): ClipRange {
+  const parts = hydrateManualRangeParts(row, { isLive })
+  const {
+    secondStart: _s,
+    secondEnd: _e,
+    parts: _p,
+    id,
+    start: _st,
+    end: _en,
+    ...rest
+  } = row as ReviewDraftRange & { start: string | number; end: string | number }
+  return {
+    ...rest,
+    id: typeof id === "string" && id.trim() ? id : createManualRangeId("range"),
+    start: parts[0]?.start ?? "",
+    end: parts[parts.length - 1]?.end ?? "",
+    parts,
+  }
 }
 
 function clampSplitTimelineToDuration(
@@ -317,14 +363,14 @@ function Dashboard() {
   const [manualSubmitted, setManualSubmitted] = useState(false)
   const [activeManualTimeKey, setActiveManualTimeKey] = useState<string | null>(null)
   const [combineRangesError, setCombineRangesError] = useState("")
-  const parseDvrTime = (raw: string): number | null => {
-    const trimmed = raw.trim()
-    if (!trimmed) return null
-    const parsed = parseTimeInput(trimmed)
-    if (parsed !== null) return parsed
-    const numeric = Number(trimmed)
-    return Number.isFinite(numeric) ? numeric : null
-  }
+  const pendingManualFocusIdRef = useRef<string | null>(null)
+  const manualSourceDurationSec =
+    primarySource.kind !== "url" &&
+    typeof primarySource.durationSec === "number" &&
+    Number.isFinite(primarySource.durationSec) &&
+    primarySource.durationSec > 0
+      ? primarySource.durationSec
+      : null
   const [manualClipDialog, setManualClipDialog] = useState<{
     index: number
     title: string
@@ -366,19 +412,9 @@ function Dashboard() {
   const initialCustomMinutes = draft?.maxSourceSec && !SOURCE_PRESET_SECS.includes(draft.maxSourceSec)
     ? String(Math.min(maxCustomMinutes, Math.max(1, Math.round(draft.maxSourceSec / 60))))
     : "10"
-  const initialRanges: ClipRange[] = (draft?.ranges ?? [{ start: "", end: "" }]).map((row) => {
-    if (hasSecondRange(row) || row.primarySegments?.length !== 2) return row
-    const [p1, p2] = row.primarySegments
-    const fmt = (sec: number) =>
-      draft?.liveStreamId ? String(sec) : formatTimeInput(sec, { preserveDecimals: true })
-    return {
-      ...row,
-      start: fmt(p1.startSec),
-      end: fmt(p1.endSec),
-      secondStart: fmt(p2.startSec),
-      secondEnd: fmt(p2.endSec),
-    }
-  })
+  const initialRanges: ClipRange[] = draft?.ranges?.length
+    ? draft.ranges.map((row) => hydrateClipRange(row, Boolean(draft.liveStreamId)))
+    : [createEmptyClipRange()]
   const form = useForm({
     defaultValues: { freeCrop: normalizeFreeCrop(draft?.freeCrop), url: draft?.url ?? "", clipCount: isDemo ? Math.min(3, draft?.clipCount ?? 3) : (draft?.clipCount ?? 3), duration: initialDuration, customMinutes: initialCustomMinutes, ranges: initialRanges },
     validators: { onSubmit: ({ value }): string | undefined => {
@@ -396,62 +432,19 @@ function Dashboard() {
         if (!value.ranges.length || value.ranges.length > manualLimit) {
           return dvrWindow ? t.liveRangeInvalid : t.rangesInvalid
         }
-        const parseManual = dvrWindow ? parseDvrTime : parseTimeInput
+        const validationOpts = {
+          dvrWindow,
+          isDemo,
+          demoMaxDurationSec: DEMO_LIMITS.maxRangeDurationSec,
+          demoMaxSourceSec: DEMO_LIMITS.maxSourceSec,
+          sourceDurationSec: manualSourceDurationSec,
+          maxParts: MAX_SEGMENTS,
+          maxStitchedSec: MANUAL_MAX_STITCHED_SEC,
+        }
         for (const row of value.ranges) {
-          const s1 = parseManual(row.start)
-          const e1 = parseManual(row.end)
-          if (s1 === null || e1 === null || e1 <= s1) {
-            return dvrWindow ? t.liveRangeInvalid : t.rangesInvalid
-          }
-          if (e1 - s1 < MIN_SEGMENT_SEC - 1e-6) {
-            return t.rangeMinDurationError
-          }
-          if (hasSecondRange(row)) {
-            const s2 = parseManual(row.secondStart ?? "")
-            const e2 = parseManual(row.secondEnd ?? "")
-            if (s2 === null || e2 === null || e2 <= s2) {
-              return dvrWindow ? t.liveRangeInvalid : t.rangesInvalid
-            }
-            if (e2 - s2 < MIN_SEGMENT_SEC - 1e-6) {
-              return t.rangeMinDurationError
-            }
-            if (s2 < e1 - 0.001) {
-              return t.rangeOverlapError
-            }
-            const combinedDuration = (e1 - s1) + (e2 - s2)
-            if (
-              dvrWindow &&
-              (s1 < dvrWindow.startSec ||
-                e1 > dvrWindow.endSec ||
-                s2 < dvrWindow.startSec ||
-                e2 > dvrWindow.endSec ||
-                combinedDuration > 1800)
-            ) {
-              return t.liveRangeInvalid
-            }
-            if (isDemo) {
-              if (combinedDuration > DEMO_LIMITS.maxRangeDurationSec) {
-                return t.rangeDemoDurationError.replace("{max}", String(DEMO_LIMITS.maxRangeDurationSec))
-              }
-              if (e2 > DEMO_LIMITS.maxSourceSec) {
-                return t.rangeDemoSourceError.replace("{minutes}", String(Math.round(DEMO_LIMITS.maxSourceSec / 60)))
-              }
-            }
-          } else {
-            if (
-              dvrWindow &&
-              (s1 < dvrWindow.startSec || e1 > dvrWindow.endSec || e1 - s1 > 1800)
-            ) {
-              return t.liveRangeInvalid
-            }
-            if (isDemo) {
-              if (e1 - s1 > DEMO_LIMITS.maxRangeDurationSec) {
-                return t.rangeDemoDurationError.replace("{max}", String(DEMO_LIMITS.maxRangeDurationSec))
-              }
-              if (e1 > DEMO_LIMITS.maxSourceSec) {
-                return t.rangeDemoSourceError.replace("{minutes}", String(Math.round(DEMO_LIMITS.maxSourceSec / 60)))
-              }
-            }
+          const validation = validateManualRangeParts(row.parts, validationOpts)
+          if (!validation.valid) {
+            return formatManualIssue(validation) || (dvrWindow ? t.liveRangeInvalid : t.rangesInvalid)
           }
         }
       }
@@ -469,43 +462,50 @@ function Dashboard() {
         createPreview.mutate({ ...sourceSettings, ...selectionInput(), splitScreen: threePanel ? null : (splitScreen.enabled && splitScreen.clips.length ? splitScreen : null), url: value.url.trim(), clipCount: isDemo ? 3 : REVIEW_MAX_SELECTABLE, targetDurationSec: value.duration, maxSourceSec: resolvedMaxSource, transcriptSource, ...(description.trim() ? { description: description.trim() } : {}) })
         return
       }
-      const manualRangesPayload: JobRangePayload[] = value.ranges.map(
-        ({ start, end, secondStart, secondEnd, title, reason, hookText, primarySegments, splitTimeline, panelImages, ...engagement }) => {
-          const parseManual = dvrWindow ? parseDvrTime : parseTimeInput
-          const s1 = parseManual(start) ?? 0
-          const e1 = parseManual(end) ?? 0
-          const isCombined = secondStart !== undefined || secondEnd !== undefined
-          if (isCombined) {
-            const s2 = parseManual(secondStart ?? "") ?? e1
-            const e2 = parseManual(secondEnd ?? "") ?? s2
-            return {
-              ...engagement,
-              start: s1,
-              end: e2,
-              primarySegments: [
-                { startSec: s1, endSec: e1 },
-                { startSec: s2, endSec: e2 },
-              ],
-              ...(title ? { title } : {}),
-              ...(reason ? { reason } : {}),
-              ...(hookText?.trim() ? { hookText: hookText.trim() } : {}),
-              ...(splitTimeline?.length ? { splitTimeline } : {}),
-              ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}),
-            }
+      const validationOpts = {
+        dvrWindow,
+        isDemo,
+        demoMaxDurationSec: DEMO_LIMITS.maxRangeDurationSec,
+        demoMaxSourceSec: DEMO_LIMITS.maxSourceSec,
+        sourceDurationSec: manualSourceDurationSec,
+        maxParts: MAX_SEGMENTS,
+        maxStitchedSec: MANUAL_MAX_STITCHED_SEC,
+      }
+      const manualRangesPayload: JobRangePayload[] = []
+      if (mode === "manual") {
+        for (const row of value.ranges) {
+          const serialized = serializeManualRangeParts(row.parts, validationOpts)
+          if (!serialized) {
+            setManualSubmitted(true)
+            setError(dvrWindow ? t.liveRangeInvalid : t.rangesInvalid)
+            return
           }
-          return {
+          const {
+            id: _id,
+            start: _start,
+            end: _end,
+            parts: _parts,
+            primarySegments: _primarySegments,
+            title,
+            reason,
+            hookText,
+            splitTimeline,
+            panelImages,
+            ...engagement
+          } = row
+          manualRangesPayload.push({
             ...engagement,
-            start: s1,
-            end: e1,
+            start: serialized.start,
+            end: serialized.end,
+            ...(serialized.primarySegments ? { primarySegments: serialized.primarySegments } : {}),
             ...(title ? { title } : {}),
             ...(reason ? { reason } : {}),
             ...(hookText?.trim() ? { hookText: hookText.trim() } : {}),
-            ...(primarySegments?.length ? { primarySegments } : {}),
             ...(splitTimeline?.length ? { splitTimeline } : {}),
             ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}),
-          }
-        },
-      )
+          })
+        }
+      }
       const body: JobInput = { ...sourceSettings, ...selectionInput(), url: value.url.trim(), mode, reframe, freeCrop: reframe === "free_crop" ? value.freeCrop ?? DEFAULT_FREE_CROP : null, captions, hookBanner, hookMotion: hookMotionRef.current, normalizeAudio, twoSpeakers, facecam, aspectRatio, captionLanguage, transcriptSource, captionStyle: captions ? captionStyle : null, customHashtags: parsedCustomHashtags, targetDurationSec: value.duration, watermark: watermarkRef.current, sourceWatermark: sourceWatermarkRef.current, outro: outroRef.current, ...(mode === "auto" ? { maxSourceSec: selectedMaxSourceSec(), clipCount: value.clipCount, ...(description.trim() ? { description: description.trim() } : {}) } : { clipCount: manualRangesPayload.length, ranges: manualRangesPayload }) }
       submitJobPayload(dvrWindow ? { ...body, liveStreamId: dvrWindow.id } : body)
     },
@@ -548,7 +548,7 @@ function Dashboard() {
     if (isLive && mode !== "manual") setMode("manual")
     if (dvrWindow && knownLiveSource?.url !== rawSourceUrl) {
       setKnownLiveSource({ url: rawSourceUrl, id: dvrWindow.id })
-      form.setFieldValue("ranges", [{ start: "", end: "" }])
+      form.setFieldValue("ranges", [createEmptyClipRange()])
       setManualTouched({})
       setManualSubmitted(false)
       setActiveManualTimeKey(null)
@@ -606,7 +606,10 @@ function Dashboard() {
   })
   const firstReviewedStart = (preview.data?.candidates ?? []).reduce<number | null>((first, candidate) => first === null ? candidate.start : Math.min(first, candidate.start), null)
   const firstManualStart = formValues.ranges
-    .map(({ start }) => (dvrWindow ? parseDvrTime(start) : parseTimeInput(start)))
+    .map((row) => {
+      const start = row.parts[0]?.start ?? row.start
+      return dvrWindow ? parseManualDvrTime(start) : parseTimeInput(start)
+    })
     .find((start): start is number => start !== null)
   const freeCropLiveId = reframe === "free_crop" ? dvrWindow?.id : undefined
   const suggestedFrameSec = freeCropLiveId && dvrWindow
@@ -699,27 +702,9 @@ function Dashboard() {
     outroPrefilled.current = true
     setOutroId(job.outro?.outroId ?? null)
     if (job.ranges?.length) {
-      const fmt = (sec: number) =>
-        job.liveStreamId ? String(sec) : formatTimeInput(sec, { preserveDecimals: true })
       form.setFieldValue(
         "ranges",
-        job.ranges.map(({ start, end, ...range }) => {
-          if (range.primarySegments?.length === 2) {
-            const [part1, part2] = range.primarySegments
-            return {
-              ...range,
-              start: fmt(part1.startSec),
-              end: fmt(part1.endSec),
-              secondStart: fmt(part2.startSec),
-              secondEnd: fmt(part2.endSec),
-            }
-          }
-          return {
-            ...range,
-            start: fmt(start),
-            end: fmt(end),
-          }
-        }),
+        job.ranges.map((range) => hydrateClipRange(range, Boolean(job.liveStreamId))),
       )
     }
     setManualTouched({})
@@ -1499,186 +1484,245 @@ function Dashboard() {
       setSubmittingMomentKeys((current) => current.filter((key) => !keySet.has(key)))
     },
   })
-  const syncRangeSegments = (row: ClipRange, preserveSingleSegments = false): ClipRange => {
-    const parseManual = dvrWindow ? parseDvrTime : parseTimeInput
-    if (hasSecondRange(row)) {
-      const s1 = parseManual(row.start)
-      const e1 = parseManual(row.end)
-      const s2 = parseManual(row.secondStart ?? "")
-      const e2 = parseManual(row.secondEnd ?? "")
-      if (
-        s1 !== null &&
-        e1 !== null &&
-        s2 !== null &&
-        e2 !== null &&
-        e1 - s1 >= MIN_SEGMENT_SEC - 1e-6 &&
-        e2 - s2 >= MIN_SEGMENT_SEC - 1e-6 &&
-        s2 >= e1 - 0.001
-      ) {
-        const nextSegments = [
-          { startSec: s1, endSec: e1 },
-          { startSec: s2, endSec: e2 },
-        ]
-        const nextDur = primaryOutputDuration(nextSegments)
-        return {
-          ...row,
-          primarySegments: nextSegments,
-          ...(row.splitTimeline?.length
-            ? { splitTimeline: clampSplitTimelineToDuration(row.splitTimeline, nextDur) }
-            : {}),
-        }
+  const manualValidationOptions = {
+    dvrWindow,
+    isDemo,
+    demoMaxDurationSec: DEMO_LIMITS.maxRangeDurationSec,
+    demoMaxSourceSec: DEMO_LIMITS.maxSourceSec,
+    sourceDurationSec: manualSourceDurationSec,
+    maxParts: MAX_SEGMENTS,
+    maxStitchedSec: MANUAL_MAX_STITCHED_SEC,
+  }
+  function formatManualIssue(validation: ManualRangeValidation): string {
+    switch (validation.issue) {
+      case "max_parts":
+        return t.rangeMaxPartsError.replace("{max}", String(MAX_SEGMENTS))
+      case "overlap": {
+        const partIdx = validation.firstOverlapPartIndex ?? 1
+        return t.rangeOverlapError
+          .replace("{n}", String(partIdx + 1))
+          .replace("{prev}", String(partIdx))
       }
-      return { ...row, primarySegments: undefined }
+      case "min_duration":
+        return t.rangeMinDurationError
+      case "dvr_bounds":
+        return t.liveRangeInvalid
+      case "format":
+        return t.rangeTimeInvalid
+      case "end_before_start":
+        return t.rangeEndBeforeStart
+      case "source_bounds":
+        return t.rangeSourceBoundsError.replace(
+          "{duration}",
+          formatTimeInput(manualSourceDurationSec ?? 0, { preserveDecimals: true }),
+        )
+      case "demo_duration":
+        return t.rangeDemoDurationError.replace("{max}", String(DEMO_LIMITS.maxRangeDurationSec))
+      case "demo_source":
+        return t.rangeDemoSourceError.replace(
+          "{minutes}",
+          String(Math.round(DEMO_LIMITS.maxSourceSec / 60)),
+        )
+      case "max_duration":
+        return dvrWindow ? t.liveRangeInvalid : t.rangeMaxDurationError
+      case "missing":
+      case "empty":
+        return t.rangeRequired
+      default:
+        return ""
     }
-    if (preserveSingleSegments) return row
-    const s1 = parseManual(row.start)
-    const e1 = parseManual(row.end)
-    const singleDur = s1 !== null && e1 !== null && e1 > s1 ? e1 - s1 : null
+  }
+  useEffect(() => {
+    const focusId = pendingManualFocusIdRef.current
+    if (!focusId || typeof document === "undefined") return
+    pendingManualFocusIdRef.current = null
+    const target = document.getElementById(focusId)
+    if (target instanceof HTMLElement) {
+      target.focus()
+    }
+  }, [formValues.ranges])
+  const syncRangeSegments = (row: ClipRange): ClipRange => {
+    const validation = validateManualRangeParts(row.parts, manualValidationOptions)
+    const nextStart = row.parts[0]?.start ?? ""
+    const nextEnd = row.parts[row.parts.length - 1]?.end ?? ""
+    if (validation.valid && validation.segments && validation.stitchedDurationSec !== null) {
+      return {
+        ...row,
+        start: nextStart,
+        end: nextEnd,
+        primarySegments: validation.segments.length >= 2 ? validation.segments : undefined,
+        ...(row.splitTimeline?.length
+          ? {
+              splitTimeline: clampSplitTimelineToDuration(
+                row.splitTimeline,
+                validation.stitchedDurationSec,
+              ),
+            }
+          : {}),
+      }
+    }
     return {
       ...row,
+      start: nextStart,
+      end: nextEnd,
       primarySegments: undefined,
-      ...(row.splitTimeline?.length && singleDur !== null
-        ? { splitTimeline: clampSplitTimelineToDuration(row.splitTimeline, singleDur) }
-        : {}),
     }
   }
-  const updateRange = (index: number, field: keyof ClipRange, value: string, opts?: { preserveSegments?: boolean }) => {
-    setCombineRangesError("")
-    const isTimeField = field === "start" || field === "end" || field === "secondStart" || field === "secondEnd"
-    form.setFieldValue(
-      "ranges",
-      form.state.values.ranges.map((item, i) => {
-        if (i !== index) return item
-        const updated: ClipRange = { ...item, [field]: value }
-        if (!isTimeField) return updated
-        return syncRangeSegments(updated, opts?.preserveSegments)
-      }),
-    )
-  }
-  const addSecondRangeToCard = (index: number) => {
+  const updateRangeMeta = (index: number, field: "hookText" | "title" | "reason", value: string) => {
     setCombineRangesError("")
     form.setFieldValue(
       "ranges",
-      form.state.values.ranges.map((item, i) =>
-        i === index
-          ? {
-              ...item,
-              secondStart: "",
-              secondEnd: "",
-              primarySegments: undefined,
-            }
-          : item,
-      ),
+      form.state.values.ranges.map((item, i) => (i === index ? { ...item, [field]: value } : item)),
     )
   }
-  const removeSecondRangeFromCard = (index: number) => {
+  const updateRangePartTime = (
+    index: number,
+    partId: string,
+    field: ManualPartField,
+    value: string,
+  ) => {
     setCombineRangesError("")
     form.setFieldValue(
       "ranges",
       form.state.values.ranges.map((item, i) => {
         if (i !== index) return item
-        const { secondStart: _s, secondEnd: _e, ...rest } = item
-        return syncRangeSegments(rest, false)
+        const nextParts = item.parts.map((part) =>
+          part.id === partId ? { ...part, [field]: value } : part,
+        )
+        return syncRangeSegments({ ...item, parts: nextParts })
       }),
     )
+  }
+  const addPartToCard = (index: number) => {
+    const target = form.state.values.ranges[index]
+    if (!target || target.parts.length >= MAX_SEGMENTS) return
+    setCombineRangesError("")
+    const newPartId = createManualRangeId("part")
+    pendingManualFocusIdRef.current = `range-part-start-${target.id}-${newPartId}`
+    form.setFieldValue(
+      "ranges",
+      form.state.values.ranges.map((item, i) => {
+        if (i !== index) return item
+        const nextParts = [...item.parts, { id: newPartId, start: "", end: "" }]
+        return {
+          ...item,
+          start: nextParts[0]?.start ?? "",
+          end: nextParts[nextParts.length - 1]?.end ?? "",
+          parts: nextParts,
+          primarySegments: undefined,
+        }
+      }),
+    )
+  }
+  const removePartFromCard = (index: number, partId: string) => {
+    const target = form.state.values.ranges[index]
+    if (!target || target.parts.length <= 1) return
+    const partIndex = target.parts.findIndex((p) => p.id === partId)
+    if (partIndex < 0) return
+    const adjacentPart = target.parts[partIndex + 1] ?? target.parts[partIndex - 1]
+    if (adjacentPart) {
+      pendingManualFocusIdRef.current = `range-part-start-${target.id}-${adjacentPart.id}`
+    }
+    setCombineRangesError("")
+    form.setFieldValue(
+      "ranges",
+      form.state.values.ranges.map((item, i) => {
+        if (i !== index) return item
+        const nextParts = item.parts.filter((part) => part.id !== partId)
+        return syncRangeSegments({ ...item, parts: nextParts })
+      }),
+    )
+    const startKey = `${target.id}:${partId}:start`
+    const endKey = `${target.id}:${partId}:end`
     setManualTouched((current) => {
+      if (!(startKey in current) && !(endKey in current)) return current
       const next = { ...current }
-      delete next[`${index}:secondStart`]
-      delete next[`${index}:secondEnd`]
+      delete next[startKey]
+      delete next[endKey]
       return next
     })
     setActiveManualTimeKey((current) =>
-      current === `${index}:secondStart` || current === `${index}:secondEnd` ? null : current,
+      current === startKey || current === endKey ? null : current,
     )
   }
-  const combineTwoRangeCards = () => {
+  const combineRangeCards = () => {
     const ranges = form.state.values.ranges
-    if (ranges.length !== 2 || hasSecondRange(ranges[0]) || hasSecondRange(ranges[1])) return
-    const parseManual = dvrWindow ? parseDvrTime : parseTimeInput
-    const parsed = ranges.map((row) => ({
-      row,
-      startSec: parseManual(row.start),
-      endSec: parseManual(row.end),
-    }))
-    if (
-      parsed.some(
-        (entry) =>
-          entry.startSec === null ||
-          entry.endSec === null ||
-          entry.endSec <= entry.startSec ||
-          entry.endSec - entry.startSec < MIN_SEGMENT_SEC - 1e-6,
-      )
-    ) {
-      setManualSubmitted(true)
-      setCombineRangesError(t.combineTwoMomentsIncomplete)
-      return
-    }
-    const ordered = [...parsed].sort((a, b) => a.startSec! - b.startSec!)
-    const first = ordered[0]
-    const second = ordered[1]
-    if (second.startSec! < first.endSec! - 0.001) {
-      setCombineRangesError(t.combineTwoMomentsOverlap)
-      return
-    }
-    const combinedDur = (first.endSec! - first.startSec!) + (second.endSec! - second.startSec!)
-    if (
-      dvrWindow &&
-      (first.startSec! < dvrWindow.startSec ||
-        second.endSec! > dvrWindow.endSec ||
-        combinedDur > 1800)
-    ) {
-      setCombineRangesError(t.liveRangeInvalid)
-      return
-    }
-    if (isDemo) {
-      if (combinedDur > DEMO_LIMITS.maxRangeDurationSec) {
+    if (ranges.length < 2) return
+    const res = combineManualRangeRows(ranges, manualValidationOptions)
+    if (!res.ok) {
+      if (res.reason === "incomplete" || res.reason === "missing" || res.reason === "empty") {
+        setManualSubmitted(true)
+        setCombineRangesError(t.combineMomentsIncomplete)
+        return
+      }
+      if (res.reason === "overlap") {
+        setCombineRangesError(t.combineMomentsOverlap)
+        return
+      }
+      if (res.reason === "max_parts") {
+        setCombineRangesError(t.rangeMaxPartsError.replace("{max}", String(MAX_SEGMENTS)))
+        return
+      }
+      if (res.reason === "dvr_bounds") {
+        setCombineRangesError(t.liveRangeInvalid)
+        return
+      }
+      if (res.reason === "demo_duration") {
         setCombineRangesError(
           t.rangeDemoDurationError.replace("{max}", String(DEMO_LIMITS.maxRangeDurationSec)),
         )
         return
       }
-      if (second.endSec! > DEMO_LIMITS.maxSourceSec) {
+      if (res.reason === "demo_source") {
         setCombineRangesError(
-          t.rangeDemoSourceError.replace("{minutes}", String(Math.round(DEMO_LIMITS.maxSourceSec / 60))),
+          t.rangeDemoSourceError.replace(
+            "{minutes}",
+            String(Math.round(DEMO_LIMITS.maxSourceSec / 60)),
+          ),
         )
         return
       }
+      if (res.reason === "source_bounds") {
+        setCombineRangesError(
+          t.rangeSourceBoundsError.replace(
+            "{duration}",
+            formatTimeInput(manualSourceDurationSec ?? 0, { preserveDecimals: true }),
+          ),
+        )
+        return
+      }
+      if (res.reason === "max_duration") {
+        setCombineRangesError(dvrWindow ? t.liveRangeInvalid : t.rangeMaxDurationError)
+        return
+      }
+      setManualSubmitted(true)
+      setCombineRangesError(t.combineMomentsIncomplete)
+      return
     }
-    const base = ranges[0]
-    const other = ranges[1]
-    const combined: ClipRange = {
-      ...base,
-      start: first.row.start,
-      end: first.row.end,
-      secondStart: second.row.start,
-      secondEnd: second.row.end,
-      primarySegments: [
-        { startSec: first.startSec!, endSec: first.endSec! },
-        { startSec: second.startSec!, endSec: second.endSec! },
-      ],
-      title: base.title || other.title,
-      reason: base.reason || other.reason,
-      hookText: base.hookText?.trim() ? base.hookText : other.hookText,
-      splitTimeline: undefined,
-    }
-    form.setFieldValue("ranges", [combined])
+    form.setFieldValue("ranges", [res.row])
     setManualTouched({})
     setManualSubmitted(false)
     setActiveManualTimeKey(null)
     setCombineRangesError("")
   }
-  const markManualTouched = (index: number, field: ManualTimeField) =>
+  const markManualTouched = (rowId: string, partId: string, field: ManualPartField) =>
     setManualTouched((current) => {
-      const key = `${index}:${field}`
+      const key = `${rowId}:${partId}:${field}`
       return current[key] ? current : { ...current, [key]: true }
     })
-  const handleManualTimeBlur = (index: number, field: ManualTimeField, rawValue: string) => {
-    markManualTouched(index, field)
+  const handleManualTimeBlur = (
+    index: number,
+    rowId: string,
+    partId: string,
+    field: ManualPartField,
+    rawValue: string,
+  ) => {
+    markManualTouched(rowId, partId, field)
     if (dvrWindow || !rawValue.trim()) return
     const parsed = parseTimeInput(rawValue)
     if (parsed === null) return
     const formatted = formatTimeInput(parsed, { preserveDecimals: true })
-    if (formatted !== rawValue) updateRange(index, field, formatted, { preserveSegments: true })
+    if (formatted !== rawValue) updateRangePartTime(index, partId, field, formatted)
   }
   const updateRangeTimeline = (index: number, nextSegments: SplitScreenSegment[]) =>
     form.setFieldValue(
@@ -2136,7 +2180,7 @@ function Dashboard() {
   const dvrSpan = dvrWindow ? dvrWindow.endSec - dvrWindow.startSec : 0
   const liveOffset = (value: string) => {
     if (!dvrWindow || !value.trim()) return value
-    const parsed = parseDvrTime(value)
+    const parsed = parseManualDvrTime(value)
     if (parsed === null) return ""
     return String(Math.round((dvrWindow.endSec - parsed) * 1000) / 1000)
   }
@@ -2147,7 +2191,24 @@ function Dashboard() {
     if (data.liveStatus !== "is_live") return
     const window = data.dvrWindow
     if (!window || window.id !== dvrWindow?.id || window.endSec - window.startSec < seconds) return
-    form.setFieldValue("ranges", [{ ...form.state.values.ranges[0], start: String(window.endSec - seconds), end: String(window.endSec), secondStart: undefined, secondEnd: undefined, primarySegments: undefined }])
+    const nextStart = String(window.endSec - seconds)
+    const nextEnd = String(window.endSec)
+    const baseRow = form.state.values.ranges[0] ?? createEmptyClipRange()
+    form.setFieldValue("ranges", [
+      {
+        ...baseRow,
+        start: nextStart,
+        end: nextEnd,
+        parts: [
+          {
+            id: baseRow.parts[0]?.id ?? createManualRangeId("part"),
+            start: nextStart,
+            end: nextEnd,
+          },
+        ],
+        primarySegments: undefined,
+      },
+    ])
     setManualTouched({})
     setManualSubmitted(false)
     setActiveManualTimeKey(null)
@@ -2346,256 +2407,104 @@ function Dashboard() {
                   const showTwoPanelVideoCut =
                     isTwoPanelSplit &&
                     validBrollClips.some((clip) => clip.mediaType !== "image")
-                  const isCombinedCard = hasSecondRange(rangeRow)
-                  const rawStart = rangeRow?.start ?? ""
-                  const rawEnd = rangeRow?.end ?? ""
-                  const rawSecondStart = rangeRow?.secondStart ?? ""
-                  const rawSecondEnd = rangeRow?.secondEnd ?? ""
-                  const rowStart = dvrWindow ? parseDvrTime(rawStart) : parseTimeInput(rawStart)
-                  const rowEnd = dvrWindow ? parseDvrTime(rawEnd) : parseTimeInput(rawEnd)
-                  const rowSecondStart = isCombinedCard
-                    ? (dvrWindow ? parseDvrTime(rawSecondStart) : parseTimeInput(rawSecondStart))
-                    : null
-                  const rowSecondEnd = isCombinedCard
-                    ? (dvrWindow ? parseDvrTime(rawSecondEnd) : parseTimeInput(rawSecondEnd))
-                    : null
+                  const parts = rangeRow.parts.length ? rangeRow.parts : [{ id: `${rangeRow.id}-0`, start: rangeRow.start, end: rangeRow.end }]
+                  const isMultiPart = parts.length >= 2
+                  const partsAtCap = parts.length >= MAX_SEGMENTS
+                  const rowValidation = validateManualRangeParts(parts, manualValidationOptions)
 
-                  const part1Valid =
-                    rowStart !== null &&
-                    rowEnd !== null &&
-                    rowEnd > rowStart &&
-                    rowEnd - rowStart >= MIN_SEGMENT_SEC - 1e-6
-                  const part2Valid =
-                    !isCombinedCard ||
-                    (rowSecondStart !== null &&
-                      rowSecondEnd !== null &&
-                      rowSecondEnd > rowSecondStart &&
-                      rowSecondEnd - rowSecondStart >= MIN_SEGMENT_SEC - 1e-6)
-                  const partsNonOverlapping =
-                    !isCombinedCard ||
-                    (rowEnd !== null && rowSecondStart !== null && rowSecondStart >= rowEnd - 0.001)
-                  const combinedStitchedDuration =
-                    isCombinedCard && part1Valid && part2Valid
-                      ? (rowEnd! - rowStart!) + (rowSecondEnd! - rowSecondStart!)
-                      : !isCombinedCard && part1Valid
-                        ? rowEnd! - rowStart!
-                        : null
+                  const partStates = parts.map((part, partIdx) => {
+                    const pVal = rowValidation.parts[partIdx]
+                    const startKey = `${rangeRow.id}:${part.id}:start`
+                    const endKey = `${rangeRow.id}:${part.id}:end`
+                    const startTouched = Boolean(manualTouched[startKey])
+                    const endTouched = Boolean(manualTouched[endKey])
+                    const startFocused = activeManualTimeKey === startKey
+                    const endFocused = activeManualTimeKey === endKey
+                    const partFocused = startFocused || endFocused
+                    const partSettled = manualSubmitted || ((startTouched || endTouched) && !partFocused)
+                    return {
+                      part,
+                      partIdx,
+                      pVal,
+                      startKey,
+                      endKey,
+                      startTouched,
+                      endTouched,
+                      startFocused,
+                      endFocused,
+                      partFocused,
+                      partSettled,
+                    }
+                  })
+                  const rowFocused = partStates.some((s) => s.partFocused)
+                  const rowTouched = partStates.some((s) => s.startTouched || s.endTouched)
+                  const rowSettled = manualSubmitted || (rowTouched && !rowFocused)
 
-                  const rowRangeValid =
-                    part1Valid &&
-                    part2Valid &&
-                    partsNonOverlapping &&
-                    (!dvrWindow ||
-                      (rowStart! >= dvrWindow.startSec &&
-                        rowEnd! <= dvrWindow.endSec &&
-                        (!isCombinedCard ||
-                          (rowSecondStart! >= dvrWindow.startSec &&
-                            rowSecondEnd! <= dvrWindow.endSec)) &&
-                        (combinedStitchedDuration ?? 0) <= 1800))
-
-                  const startTouched = Boolean(manualTouched[`${index}:start`])
-                  const endTouched = Boolean(manualTouched[`${index}:end`])
-                  const secondStartTouched = Boolean(manualTouched[`${index}:secondStart`])
-                  const secondEndTouched = Boolean(manualTouched[`${index}:secondEnd`])
-                  const startFocused = activeManualTimeKey === `${index}:start`
-                  const endFocused = activeManualTimeKey === `${index}:end`
-                  const secondStartFocused = activeManualTimeKey === `${index}:secondStart`
-                  const secondEndFocused = activeManualTimeKey === `${index}:secondEnd`
-                  const part1Focused = startFocused || endFocused
-                  const part2Focused = secondStartFocused || secondEndFocused
-                  const rowFocused = part1Focused || part2Focused
-                  const part1Settled = manualSubmitted || ((startTouched || endTouched) && !part1Focused)
-                  const part2Settled =
-                    isCombinedCard &&
-                    (manualSubmitted || ((secondStartTouched || secondEndTouched) && !part2Focused))
-                  const rowSettled =
-                    manualSubmitted ||
-                    ((startTouched || endTouched || secondStartTouched || secondEndTouched) && !rowFocused)
-
-                  const order1Invalid = rowStart !== null && rowEnd !== null && rowEnd <= rowStart && part1Settled
-                  const min1Invalid =
-                    rowStart !== null &&
-                    rowEnd !== null &&
-                    rowEnd > rowStart &&
-                    rowEnd - rowStart < MIN_SEGMENT_SEC - 1e-6 &&
-                    part1Settled
-                  const order2Invalid =
-                    isCombinedCard &&
-                    rowSecondStart !== null &&
-                    rowSecondEnd !== null &&
-                    rowSecondEnd <= rowSecondStart &&
-                    part2Settled
-                  const min2Invalid =
-                    isCombinedCard &&
-                    rowSecondStart !== null &&
-                    rowSecondEnd !== null &&
-                    rowSecondEnd > rowSecondStart &&
-                    rowSecondEnd - rowSecondStart < MIN_SEGMENT_SEC - 1e-6 &&
-                    part2Settled
-                  const overlapInvalid =
-                    isCombinedCard &&
-                    rowEnd !== null &&
-                    rowSecondStart !== null &&
-                    rowSecondStart < rowEnd - 0.001 &&
-                    rowSettled
-
-                  const startMissing = !rawStart.trim() && manualSubmitted
-                  const endMissing = !rawEnd.trim() && manualSubmitted
-                  const secondStartMissing = isCombinedCard && !rawSecondStart.trim() && manualSubmitted
-                  const secondEndMissing = isCombinedCard && !rawSecondEnd.trim() && manualSubmitted
-
-                  const startFormatInvalid =
-                    !dvrWindow &&
-                    Boolean(rawStart.trim()) &&
-                    rowStart === null &&
-                    (manualSubmitted || (startTouched && !startFocused))
-                  const endFormatInvalid =
-                    !dvrWindow &&
-                    Boolean(rawEnd.trim()) &&
-                    rowEnd === null &&
-                    (manualSubmitted || (endTouched && !endFocused))
-                  const secondStartFormatInvalid =
-                    isCombinedCard &&
-                    !dvrWindow &&
-                    Boolean(rawSecondStart.trim()) &&
-                    rowSecondStart === null &&
-                    (manualSubmitted || (secondStartTouched && !secondStartFocused))
-                  const secondEndFormatInvalid =
-                    isCombinedCard &&
-                    !dvrWindow &&
-                    Boolean(rawSecondEnd.trim()) &&
-                    rowSecondEnd === null &&
-                    (manualSubmitted || (secondEndTouched && !secondEndFocused))
-
-                  const startDvrInvalid = Boolean(
-                    dvrWindow &&
-                      (manualSubmitted || (startTouched && !startFocused)) &&
-                      ((rawStart.trim() && rowStart === null) ||
-                        (rowStart !== null &&
-                          (rowStart < dvrWindow.startSec || rowStart > dvrWindow.endSec))),
+                  let firstSettledOverlapIdx: number | null = null
+                  for (const ps of partStates) {
+                    if (ps.pVal?.overlapWithPrev && rowSettled) {
+                      firstSettledOverlapIdx = ps.partIdx
+                      break
+                    }
+                  }
+                  const hasSettledMinDur = partStates.some((ps) => ps.pVal?.minDurationInvalid && ps.partSettled)
+                  const hasSettledDvrField = partStates.some(
+                    (ps) =>
+                      (ps.pVal?.startDvrInvalid && (manualSubmitted || (ps.startTouched && !ps.startFocused))) ||
+                      (ps.pVal?.endDvrInvalid && (manualSubmitted || (ps.endTouched && !ps.endFocused))),
                   )
-                  const endDvrInvalid = Boolean(
-                    dvrWindow &&
-                      (manualSubmitted || (endTouched && !endFocused)) &&
-                      ((rawEnd.trim() && rowEnd === null) ||
-                        (rowEnd !== null &&
-                          (rowEnd < dvrWindow.startSec || rowEnd > dvrWindow.endSec))),
+                  const hasSettledFormat = partStates.some(
+                    (ps) =>
+                      (ps.pVal?.startFormatInvalid && (manualSubmitted || (ps.startTouched && !ps.startFocused))) ||
+                      (ps.pVal?.endFormatInvalid && (manualSubmitted || (ps.endTouched && !ps.endFocused))),
                   )
-                  const secondStartDvrInvalid = Boolean(
-                    isCombinedCard &&
-                      dvrWindow &&
-                      (manualSubmitted || (secondStartTouched && !secondStartFocused)) &&
-                      ((rawSecondStart.trim() && rowSecondStart === null) ||
-                        (rowSecondStart !== null &&
-                          (rowSecondStart < dvrWindow.startSec || rowSecondStart > dvrWindow.endSec))),
+                  const hasSettledOrder = partStates.some((ps) => ps.pVal?.endBeforeStart && ps.partSettled)
+                  const hasSettledSourceBounds = partStates.some((ps) => ps.pVal?.sourceBoundsInvalid && ps.partSettled)
+                  const hasSettledMissing = partStates.some(
+                    (ps) => (ps.pVal?.startMissing || ps.pVal?.endMissing) && manualSubmitted,
                   )
-                  const secondEndDvrInvalid = Boolean(
-                    isCombinedCard &&
-                      dvrWindow &&
-                      (manualSubmitted || (secondEndTouched && !secondEndFocused)) &&
-                      ((rawSecondEnd.trim() && rowSecondEnd === null) ||
-                        (rowSecondEnd !== null &&
-                          (rowSecondEnd < dvrWindow.startSec || rowSecondEnd > dvrWindow.endSec))),
-                  )
-                  const dvrDurationInvalid = Boolean(
-                    dvrWindow &&
-                      combinedStitchedDuration !== null &&
-                      combinedStitchedDuration > 1800 &&
-                      rowSettled,
-                  )
-                  const demoDurationInvalid = Boolean(
-                    isDemo &&
-                      combinedStitchedDuration !== null &&
-                      combinedStitchedDuration > DEMO_LIMITS.maxRangeDurationSec &&
-                      rowSettled,
-                  )
-                  const lastSourceEnd = isCombinedCard ? rowSecondEnd : rowEnd
-                  const demoSourceInvalid = Boolean(
-                    isDemo &&
-                      lastSourceEnd !== null &&
-                      lastSourceEnd > DEMO_LIMITS.maxSourceSec &&
-                      rowSettled,
-                  )
+                  const maxPartsErr = rowValidation.exceedsMaxParts
+                  const maxDurationErr = rowValidation.exceedsMaxDuration && rowSettled
+                  const demoDurationErr = rowValidation.exceedsDemoDuration && rowSettled
+                  const demoSourceErr = rowValidation.exceedsDemoSource && rowSettled
 
-                  const dvrRangeInvalid =
-                    startDvrInvalid ||
-                    endDvrInvalid ||
-                    secondStartDvrInvalid ||
-                    secondEndDvrInvalid ||
-                    dvrDurationInvalid ||
-                    order1Invalid ||
-                    order2Invalid
-
-                  const startInvalid =
-                    startMissing ||
-                    startFormatInvalid ||
-                    startDvrInvalid ||
-                    dvrDurationInvalid ||
-                    order1Invalid ||
-                    min1Invalid ||
-                    demoDurationInvalid
-                  const endInvalid =
-                    endMissing ||
-                    endFormatInvalid ||
-                    endDvrInvalid ||
-                    dvrDurationInvalid ||
-                    order1Invalid ||
-                    min1Invalid ||
-                    overlapInvalid ||
-                    demoDurationInvalid ||
-                    (!isCombinedCard && demoSourceInvalid)
-                  const secondStartInvalid =
-                    secondStartMissing ||
-                    secondStartFormatInvalid ||
-                    secondStartDvrInvalid ||
-                    dvrDurationInvalid ||
-                    order2Invalid ||
-                    min2Invalid ||
-                    overlapInvalid ||
-                    demoDurationInvalid
-                  const secondEndInvalid =
-                    secondEndMissing ||
-                    secondEndFormatInvalid ||
-                    secondEndDvrInvalid ||
-                    dvrDurationInvalid ||
-                    order2Invalid ||
-                    min2Invalid ||
-                    demoDurationInvalid ||
-                    (isCombinedCard && demoSourceInvalid)
-
-                  const rowError = overlapInvalid
-                    ? t.rangeOverlapError
-                    : min1Invalid || min2Invalid
-                      ? t.rangeMinDurationError
-                      : dvrWindow
-                        ? dvrRangeInvalid
-                          ? t.liveRangeInvalid
-                          : startMissing || endMissing || secondStartMissing || secondEndMissing
-                            ? t.rangeRequired
-                            : ""
-                        : startFormatInvalid || endFormatInvalid || secondStartFormatInvalid || secondEndFormatInvalid
-                          ? t.rangeTimeInvalid
-                          : order1Invalid || order2Invalid
-                            ? t.rangeEndBeforeStart
-                            : demoDurationInvalid
-                              ? t.rangeDemoDurationError.replace("{max}", String(DEMO_LIMITS.maxRangeDurationSec))
-                              : demoSourceInvalid
-                                ? t.rangeDemoSourceError.replace("{minutes}", String(Math.round(DEMO_LIMITS.maxSourceSec / 60)))
-                                : startMissing || endMissing || secondStartMissing || secondEndMissing
-                                  ? t.rangeRequired
-                                  : ""
+                  const rowError = maxPartsErr
+                    ? t.rangeMaxPartsError.replace("{max}", String(MAX_SEGMENTS))
+                    : firstSettledOverlapIdx !== null
+                      ? t.rangeOverlapError
+                          .replace("{n}", String(firstSettledOverlapIdx + 1))
+                          .replace("{prev}", String(firstSettledOverlapIdx))
+                      : hasSettledMinDur
+                        ? t.rangeMinDurationError
+                        : dvrWindow
+                          ? hasSettledDvrField || maxDurationErr || hasSettledOrder
+                            ? t.liveRangeInvalid
+                            : hasSettledMissing
+                              ? t.rangeRequired
+                              : ""
+                          : hasSettledFormat
+                            ? t.rangeTimeInvalid
+                            : hasSettledOrder
+                              ? t.rangeEndBeforeStart
+                              : hasSettledSourceBounds
+                                ? t.rangeSourceBoundsError.replace(
+                                    "{duration}",
+                                    formatTimeInput(manualSourceDurationSec ?? 0, { preserveDecimals: true }),
+                                  )
+                                : demoDurationErr
+                                  ? t.rangeDemoDurationError.replace("{max}", String(DEMO_LIMITS.maxRangeDurationSec))
+                                  : demoSourceErr
+                                    ? t.rangeDemoSourceError.replace("{minutes}", String(Math.round(DEMO_LIMITS.maxSourceSec / 60)))
+                                    : maxDurationErr
+                                      ? t.rangeMaxDurationError
+                                      : hasSettledMissing
+                                        ? t.rangeRequired
+                                        : ""
 
                   const effectiveRowDuration =
-                    isCombinedCard && part1Valid && part2Valid && partsNonOverlapping
-                      ? primaryOutputDuration([
-                          { startSec: rowStart!, endSec: rowEnd! },
-                          { startSec: rowSecondStart!, endSec: rowSecondEnd! },
-                        ])
-                      : !isCombinedCard && rowStart !== null && rowEnd !== null && rowEnd > rowStart
-                        ? primaryOutputDuration(
-                            resolvePrimarySegments(rowStart, rowEnd, rangeRow?.primarySegments),
-                          )
-                        : Math.max(1, formValues.duration)
+                    rowValidation.stitchedDurationSec !== null && rowValidation.stitchedDurationSec > 0
+                      ? rowValidation.stitchedDurationSec
+                      : Math.max(1, formValues.duration)
                   const rowTimeline = isTwoPanelSplit
                     ? pruneSplitTimeline(rangeRow?.splitTimeline, splitScreen.clips)
                     : []
@@ -2620,17 +2529,38 @@ function Dashboard() {
                         ? Boolean(primarySource.clipId)
                         : /^https?:\/\//i.test(formValues.url.trim())
                   const rowEditCount = countWorkspaceSplitEdits(
-                    rangeRow?.primarySegments,
+                    rowValidation.segments && rowValidation.segments.length >= 2
+                      ? rowValidation.segments
+                      : rangeRow?.primarySegments,
                     rangeRow?.splitTimeline,
                   )
+                  const syncCutSpanExceeded =
+                    rowValidation.valid &&
+                    rowValidation.startSec !== null &&
+                    rowValidation.endSec !== null &&
+                    isWorkspacePreviewSpanExceeded({
+                      sourceKind: primarySource.kind,
+                      startSec: rowValidation.startSec,
+                      endSec: rowValidation.endSec,
+                      isDesktop,
+                    })
+                  const previewCapMinutes = String(Math.round(workspacePreviewSpanCapSec(isDesktop) / 60))
+                  const syncCutSpanMessage = isMultiPart
+                    ? t.workspaceSplitCutSpanExceeded
+                        .replace("{n}", String(parts.length))
+                        .replace("{minutes}", previewCapMinutes)
+                    : t.workspaceSplitCutSpanExceededSingle.replace("{minutes}", previewCapMinutes)
                   const syncCutDisabledReason = !primaryValid
                     ? t.workspaceSplitCutNeedSource
-                    : !rowRangeValid
+                    : !rowValidation.valid
                       ? t.workspaceSplitCutNeedRange
-                      : undefined
+                      : syncCutSpanExceeded
+                        ? syncCutSpanMessage
+                        : undefined
+                  const maxPartsTooltip = t.rangeMaxPartsReached.replace("{max}", String(MAX_SEGMENTS))
                   return (
                   <div
-                    key={index}
+                    key={rangeRow.id}
                     className="space-y-2.5 rounded-lg border border-border/70 bg-secondary/20 p-2.5"
                   >
                     <div className="flex items-center justify-between gap-2">
@@ -2638,221 +2568,239 @@ function Dashboard() {
                         <span className="font-mono text-xs font-medium tabular-nums text-muted-foreground">
                           {String(index + 1).padStart(2, "0")}
                         </span>
-                        {isCombinedCard && (
+                        {isMultiPart && (
                           <Badge variant="secondary" className="h-5 rounded-md px-1.5 text-[10px] font-medium">
-                            {t.combinedClipBadge}
+                            {t.rangePartsCount.replace("{count}", String(parts.length))}
                           </Badge>
                         )}
-                        {isCombinedCard && combinedStitchedDuration !== null && partsNonOverlapping && (
+                        {rowValidation.stitchedDurationSec !== null && (
                           <Badge
                             variant="outline"
                             className="h-5 rounded-md px-1.5 font-mono text-[10px] tabular-nums"
                           >
-                            {formatTimeInput(combinedStitchedDuration, { preserveDecimals: true })}
+                            {formatTimeInput(rowValidation.stitchedDurationSec, { preserveDecimals: true })}
                           </Badge>
                         )}
                       </div>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-sm"
-                        aria-label={`${t.removeRange} ${index + 1}`}
-                        disabled={formValues.ranges.length === 1}
-                        onClick={() => {
-                          setCombineRangesError("")
-                          form.setFieldValue("ranges", form.state.values.ranges.filter((_, i) => i !== index))
-                          setActiveManualTimeKey(null)
-                          setManualTouched((current) => {
-                            const next: Record<string, boolean> = {}
-                            for (const [key, touched] of Object.entries(current)) {
-                              const [rowIdxStr, field] = key.split(":")
-                              const rowIdx = Number(rowIdxStr)
-                              if (rowIdx === index) continue
-                              next[`${rowIdx > index ? rowIdx - 1 : rowIdx}:${field}`] = touched
-                            }
-                            return next
-                          })
-                          setActiveManualIndex((current) => current === null ? null : current === index ? null : current > index ? current - 1 : current)
-                          setManualSplitCutIndex((current) => current === null ? null : current === index ? null : current > index ? current - 1 : current)
-                          setManualClipDialog((current) => current === null ? null : current.index === index ? null : current.index > index ? { ...current, index: current.index - 1 } : current)
-                        }}
-                        className="size-11 shrink-0 text-muted-foreground hover:text-destructive sm:size-7"
-                      >
-                        <X aria-hidden="true" className="size-4" />
-                      </Button>
-                    </div>
-
-                    <div className="space-y-1.5">
-                      {isCombinedCard && (
-                        <p className="text-[11px] font-medium text-muted-foreground">
-                          {t.rangePartLabel.replace("{n}", "1")}
-                        </p>
-                      )}
-                      <div className="grid grid-cols-2 gap-2">
-                        <Field className="min-w-0">
-                          <FieldLabel htmlFor={`range-start-${index}`} className="text-xs">
-                            {dvrWindow ? t.liveStartBack : t.startSec}
-                          </FieldLabel>
-                          <Input
-                            id={`range-start-${index}`}
-                            type={dvrWindow ? "number" : "text"}
-                            min={dvrWindow ? "0" : undefined}
-                            step={dvrWindow ? "any" : undefined}
-                            autoComplete={dvrWindow ? undefined : "off"}
-                            spellCheck={dvrWindow ? undefined : false}
-                            required
-                            aria-label={`${isCombinedCard ? `${t.rangePartLabel.replace("{n}", "1")} ` : ""}${dvrWindow ? t.liveStartBack : t.startSec} ${index + 1}`}
-                            aria-invalid={startInvalid || undefined}
-                            aria-describedby={startInvalid && rowError ? `range-error-${index}` : undefined}
-                            max={dvrWindow ? dvrSpan : undefined}
-                            placeholder={dvrWindow ? "30" : "00:00"}
-                            value={dvrWindow ? liveOffset(rawStart) : rawStart}
-                            onFocus={() => setActiveManualTimeKey(`${index}:start`)}
-                            onChange={(e) => updateRange(index, "start", dvrWindow ? liveOffset(e.target.value) : e.target.value)}
-                            onBlur={(e) => {
-                              setActiveManualTimeKey((current) => (current === `${index}:start` ? null : current))
-                              handleManualTimeBlur(index, "start", e.currentTarget.value)
-                            }}
-                            className="min-h-11 rounded-md bg-background font-mono tabular-nums sm:h-9 sm:min-h-9"
-                          />
-                        </Field>
-                        <Field className="min-w-0">
-                          <FieldLabel htmlFor={`range-end-${index}`} className="text-xs">
-                            {dvrWindow ? t.liveEndBack : t.endSec}
-                          </FieldLabel>
-                          <Input
-                            id={`range-end-${index}`}
-                            type={dvrWindow ? "number" : "text"}
-                            min={dvrWindow ? "0" : undefined}
-                            step={dvrWindow ? "any" : undefined}
-                            autoComplete={dvrWindow ? undefined : "off"}
-                            spellCheck={dvrWindow ? undefined : false}
-                            required
-                            aria-label={`${isCombinedCard ? `${t.rangePartLabel.replace("{n}", "1")} ` : ""}${dvrWindow ? t.liveEndBack : t.endSec} ${index + 1}`}
-                            aria-invalid={endInvalid || undefined}
-                            aria-describedby={endInvalid && rowError ? `range-error-${index}` : undefined}
-                            max={dvrWindow ? dvrSpan : undefined}
-                            placeholder={dvrWindow ? "0" : "00:30"}
-                            value={dvrWindow ? liveOffset(rawEnd) : rawEnd}
-                            onFocus={() => setActiveManualTimeKey(`${index}:end`)}
-                            onChange={(e) => updateRange(index, "end", dvrWindow ? liveOffset(e.target.value) : e.target.value)}
-                            onBlur={(e) => {
-                              setActiveManualTimeKey((current) => (current === `${index}:end` ? null : current))
-                              handleManualTimeBlur(index, "end", e.currentTarget.value)
-                            }}
-                            className="min-h-11 rounded-md bg-background font-mono tabular-nums sm:h-9 sm:min-h-9"
-                          />
-                        </Field>
-                      </div>
-                    </div>
-
-                    {isCombinedCard ? (
-                      <div className="space-y-1.5 rounded-md border border-border/70 bg-background/50 p-2">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[11px] font-medium text-muted-foreground">
-                            {t.rangePartLabel.replace("{n}", "2")}
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <span className="inline-flex">
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-sm"
+                              aria-label={`${t.removeRange} ${index + 1}`}
+                              disabled={formValues.ranges.length === 1}
+                              onClick={() => {
+                                setCombineRangesError("")
+                                const removedId = rangeRow.id
+                                form.setFieldValue("ranges", form.state.values.ranges.filter((_, i) => i !== index))
+                                setActiveManualTimeKey((current) =>
+                                  current?.startsWith(`${removedId}:`) ? null : current,
+                                )
+                                setManualTouched((current) => {
+                                  const next: Record<string, boolean> = {}
+                                  for (const [key, touched] of Object.entries(current)) {
+                                    if (key.startsWith(`${removedId}:`)) continue
+                                    next[key] = touched
+                                  }
+                                  return next
+                                })
+                                setActiveManualIndex((current) => current === null ? null : current === index ? null : current > index ? current - 1 : current)
+                                setManualSplitCutIndex((current) => current === null ? null : current === index ? null : current > index ? current - 1 : current)
+                                setManualClipDialog((current) => current === null ? null : current.index === index ? null : current.index > index ? { ...current, index: current.index - 1 } : current)
+                              }}
+                              className="size-11 shrink-0 text-muted-foreground hover:text-destructive sm:size-7"
+                            >
+                              <X aria-hidden="true" className="size-4" />
+                            </Button>
                           </span>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-sm"
-                            aria-label={`${t.removeSecondRange} ${index + 1}`}
-                            onClick={() => removeSecondRangeFromCard(index)}
-                            className="size-11 shrink-0 text-muted-foreground hover:text-destructive sm:size-7"
+                        </TooltipTrigger>
+                        <TooltipContent side="left">{t.removeRange}</TooltipContent>
+                      </Tooltip>
+                    </div>
+
+                    <div className="space-y-2">
+                      {partStates.map((ps) => {
+                        const { part, partIdx, pVal, startKey, endKey, startTouched, endTouched, startFocused, endFocused, partSettled } = ps
+                        const partNum = String(partIdx + 1)
+                        const partLabel = t.rangePartLabel.replace("{n}", partNum)
+                        const removePartLabel = t.removeRangePart.replace("{n}", partNum)
+                        const nextOverlapsThis = Boolean(partStates[partIdx + 1]?.pVal?.overlapWithPrev && rowSettled)
+                        const thisOverlapsPrev = Boolean(pVal?.overlapWithPrev && rowSettled)
+                        const startInvalid = Boolean(
+                          maxPartsErr ||
+                          (pVal?.startMissing && manualSubmitted) ||
+                          (pVal?.startFormatInvalid && (manualSubmitted || (startTouched && !startFocused))) ||
+                          (pVal?.startDvrInvalid && (manualSubmitted || (startTouched && !startFocused))) ||
+                          (pVal?.endBeforeStart && partSettled) ||
+                          (pVal?.minDurationInvalid && partSettled) ||
+                          (pVal?.sourceBoundsInvalid && partSettled) ||
+                          thisOverlapsPrev ||
+                          maxDurationErr ||
+                          demoDurationErr,
+                        )
+                        const endInvalid = Boolean(
+                          maxPartsErr ||
+                          (pVal?.endMissing && manualSubmitted) ||
+                          (pVal?.endFormatInvalid && (manualSubmitted || (endTouched && !endFocused))) ||
+                          (pVal?.endDvrInvalid && (manualSubmitted || (endTouched && !endFocused))) ||
+                          (pVal?.endBeforeStart && partSettled) ||
+                          (pVal?.minDurationInvalid && partSettled) ||
+                          (pVal?.sourceBoundsInvalid && partSettled) ||
+                          (pVal?.demoSourceInvalid && rowSettled) ||
+                          nextOverlapsThis ||
+                          maxDurationErr ||
+                          demoDurationErr,
+                        )
+                        const startInputId = `range-part-start-${rangeRow.id}-${part.id}`
+                        const endInputId = `range-part-end-${rangeRow.id}-${part.id}`
+                        const startPlaceholder = dvrWindow ? (partIdx === 0 ? "30" : "15") : partIdx === 0 ? "00:00" : "05:00"
+                        const endPlaceholder = dvrWindow ? "0" : partIdx === 0 ? "00:30" : "05:20"
+                        return (
+                          <div
+                            key={part.id}
+                            className={
+                              isMultiPart
+                                ? "space-y-1.5 rounded-md border border-border/70 bg-background/50 p-2"
+                                : "space-y-1.5"
+                            }
                           >
-                            <X aria-hidden="true" className="size-3.5" />
-                          </Button>
-                        </div>
-                        <div className="grid grid-cols-2 gap-2">
-                          <Field className="min-w-0">
-                            <FieldLabel htmlFor={`range-second-start-${index}`} className="text-xs">
-                              {dvrWindow ? t.liveStartBack : t.startSec}
-                            </FieldLabel>
-                            <Input
-                              id={`range-second-start-${index}`}
-                              type={dvrWindow ? "number" : "text"}
-                              min={dvrWindow ? "0" : undefined}
-                              step={dvrWindow ? "any" : undefined}
-                              autoComplete={dvrWindow ? undefined : "off"}
-                              spellCheck={dvrWindow ? undefined : false}
-                              required
-                              aria-label={`${t.rangePartLabel.replace("{n}", "2")} ${dvrWindow ? t.liveStartBack : t.startSec} ${index + 1}`}
-                              aria-invalid={secondStartInvalid || undefined}
-                              aria-describedby={secondStartInvalid && rowError ? `range-error-${index}` : undefined}
-                              max={dvrWindow ? dvrSpan : undefined}
-                              placeholder={dvrWindow ? "15" : "05:00"}
-                              value={dvrWindow ? liveOffset(rawSecondStart) : rawSecondStart}
-                              onFocus={() => setActiveManualTimeKey(`${index}:secondStart`)}
-                              onChange={(e) =>
-                                updateRange(
-                                  index,
-                                  "secondStart",
-                                  dvrWindow ? liveOffset(e.target.value) : e.target.value,
-                                )
-                              }
-                              onBlur={(e) => {
-                                setActiveManualTimeKey((current) =>
-                                  current === `${index}:secondStart` ? null : current,
-                                )
-                                handleManualTimeBlur(index, "secondStart", e.currentTarget.value)
-                              }}
-                              className="min-h-11 rounded-md bg-background font-mono tabular-nums sm:h-9 sm:min-h-9"
-                            />
-                          </Field>
-                          <Field className="min-w-0">
-                            <FieldLabel htmlFor={`range-second-end-${index}`} className="text-xs">
-                              {dvrWindow ? t.liveEndBack : t.endSec}
-                            </FieldLabel>
-                            <Input
-                              id={`range-second-end-${index}`}
-                              type={dvrWindow ? "number" : "text"}
-                              min={dvrWindow ? "0" : undefined}
-                              step={dvrWindow ? "any" : undefined}
-                              autoComplete={dvrWindow ? undefined : "off"}
-                              spellCheck={dvrWindow ? undefined : false}
-                              required
-                              aria-label={`${t.rangePartLabel.replace("{n}", "2")} ${dvrWindow ? t.liveEndBack : t.endSec} ${index + 1}`}
-                              aria-invalid={secondEndInvalid || undefined}
-                              aria-describedby={secondEndInvalid && rowError ? `range-error-${index}` : undefined}
-                              max={dvrWindow ? dvrSpan : undefined}
-                              placeholder={dvrWindow ? "0" : "05:20"}
-                              value={dvrWindow ? liveOffset(rawSecondEnd) : rawSecondEnd}
-                              onFocus={() => setActiveManualTimeKey(`${index}:secondEnd`)}
-                              onChange={(e) =>
-                                updateRange(
-                                  index,
-                                  "secondEnd",
-                                  dvrWindow ? liveOffset(e.target.value) : e.target.value,
-                                )
-                              }
-                              onBlur={(e) => {
-                                setActiveManualTimeKey((current) =>
-                                  current === `${index}:secondEnd` ? null : current,
-                                )
-                                handleManualTimeBlur(index, "secondEnd", e.currentTarget.value)
-                              }}
-                              className="min-h-11 rounded-md bg-background font-mono tabular-nums sm:h-9 sm:min-h-9"
-                            />
-                          </Field>
-                        </div>
+                            {isMultiPart && (
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[11px] font-medium text-muted-foreground">
+                                  {partLabel}
+                                </span>
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="icon-sm"
+                                      data-testid={`manual-remove-part-${index}-${partIdx}`}
+                                      aria-label={`${removePartLabel} (${rowTitle})`}
+                                      onClick={() => removePartFromCard(index, part.id)}
+                                      className="size-11 shrink-0 text-muted-foreground hover:text-destructive sm:size-7"
+                                    >
+                                      <X aria-hidden="true" className="size-3.5" />
+                                    </Button>
+                                  </TooltipTrigger>
+                                  <TooltipContent side="left">{removePartLabel}</TooltipContent>
+                                </Tooltip>
+                              </div>
+                            )}
+                            <div className="grid grid-cols-1 gap-2 min-[340px]:grid-cols-2">
+                              <Field className="min-w-0">
+                                <FieldLabel htmlFor={startInputId} className="text-xs">
+                                  {dvrWindow ? t.liveStartBack : t.startSec}
+                                </FieldLabel>
+                                <Input
+                                  id={startInputId}
+                                  type={dvrWindow ? "number" : "text"}
+                                  min={dvrWindow ? "0" : undefined}
+                                  step={dvrWindow ? "any" : undefined}
+                                  autoComplete={dvrWindow ? undefined : "off"}
+                                  spellCheck={dvrWindow ? undefined : false}
+                                  required
+                                  aria-label={`${isMultiPart ? `${partLabel} ` : ""}${dvrWindow ? t.liveStartBack : t.startSec} ${index + 1}`}
+                                  aria-invalid={startInvalid || undefined}
+                                  aria-describedby={startInvalid && rowError ? `range-error-${rangeRow.id}` : undefined}
+                                  max={dvrWindow ? dvrSpan : undefined}
+                                  placeholder={startPlaceholder}
+                                  value={dvrWindow ? liveOffset(part.start) : part.start}
+                                  onFocus={() => setActiveManualTimeKey(startKey)}
+                                  onChange={(e) =>
+                                    updateRangePartTime(
+                                      index,
+                                      part.id,
+                                      "start",
+                                      dvrWindow ? liveOffset(e.target.value) : e.target.value,
+                                    )
+                                  }
+                                  onBlur={(e) => {
+                                    setActiveManualTimeKey((current) => (current === startKey ? null : current))
+                                    handleManualTimeBlur(index, rangeRow.id, part.id, "start", e.currentTarget.value)
+                                  }}
+                                  className="min-h-11 rounded-md bg-background font-mono tabular-nums sm:h-9 sm:min-h-9"
+                                />
+                              </Field>
+                              <Field className="min-w-0">
+                                <FieldLabel htmlFor={endInputId} className="text-xs">
+                                  {dvrWindow ? t.liveEndBack : t.endSec}
+                                </FieldLabel>
+                                <Input
+                                  id={endInputId}
+                                  type={dvrWindow ? "number" : "text"}
+                                  min={dvrWindow ? "0" : undefined}
+                                  step={dvrWindow ? "any" : undefined}
+                                  autoComplete={dvrWindow ? undefined : "off"}
+                                  spellCheck={dvrWindow ? undefined : false}
+                                  required
+                                  aria-label={`${isMultiPart ? `${partLabel} ` : ""}${dvrWindow ? t.liveEndBack : t.endSec} ${index + 1}`}
+                                  aria-invalid={endInvalid || undefined}
+                                  aria-describedby={endInvalid && rowError ? `range-error-${rangeRow.id}` : undefined}
+                                  max={dvrWindow ? dvrSpan : undefined}
+                                  placeholder={endPlaceholder}
+                                  value={dvrWindow ? liveOffset(part.end) : part.end}
+                                  onFocus={() => setActiveManualTimeKey(endKey)}
+                                  onChange={(e) =>
+                                    updateRangePartTime(
+                                      index,
+                                      part.id,
+                                      "end",
+                                      dvrWindow ? liveOffset(e.target.value) : e.target.value,
+                                    )
+                                  }
+                                  onBlur={(e) => {
+                                    setActiveManualTimeKey((current) => (current === endKey ? null : current))
+                                    handleManualTimeBlur(index, rangeRow.id, part.id, "end", e.currentTarget.value)
+                                  }}
+                                  className="min-h-11 rounded-md bg-background font-mono tabular-nums sm:h-9 sm:min-h-9"
+                                />
+                              </Field>
+                            </div>
+                          </div>
+                        )
+                      })}
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <span className="inline-flex">
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="icon-sm"
+                                data-testid={`manual-add-part-${index}`}
+                                aria-label={partsAtCap ? maxPartsTooltip : `${t.addRangePart} (${rowTitle})`}
+                                disabled={partsAtCap}
+                                onClick={() => addPartToCard(index)}
+                                className="size-11 shrink-0 rounded-md sm:size-7"
+                              >
+                                <Plus aria-hidden="true" className="size-3.5" />
+                              </Button>
+                            </span>
+                          </TooltipTrigger>
+                          <TooltipContent side="bottom">
+                            {partsAtCap ? maxPartsTooltip : t.addRangePart}
+                          </TooltipContent>
+                        </Tooltip>
+                        {isMultiPart && (
+                          <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                            {parts.length}/{MAX_SEGMENTS}
+                          </span>
+                        )}
+                        {partsAtCap && (
+                          <span className="text-[11px] text-muted-foreground">
+                            {maxPartsTooltip}
+                          </span>
+                        )}
                       </div>
-                    ) : (
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        data-testid={`manual-add-second-range-${index}`}
-                        onClick={() => addSecondRangeToCard(index)}
-                        className="min-h-11 w-full justify-start gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground sm:min-h-8"
-                      >
-                        <Plus aria-hidden="true" className="size-3.5" />
-                        <span>{t.addSecondRange}</span>
-                      </Button>
-                    )}
+                    </div>
 
                     {rowError && (
                       <p
-                        id={`range-error-${index}`}
+                        id={`range-error-${rangeRow.id}`}
                         role="alert"
                         className="text-xs leading-snug text-destructive"
                       >
@@ -2861,7 +2809,7 @@ function Dashboard() {
                     )}
                     <Field>
                       <div className="flex items-center justify-between gap-2">
-                        <FieldLabel htmlFor={`range-hook-${index}`} className="text-xs">
+                        <FieldLabel htmlFor={`range-hook-${rangeRow.id}`} className="text-xs">
                           {t.clipHookLabel}
                         </FieldLabel>
                         <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
@@ -2869,7 +2817,7 @@ function Dashboard() {
                         </span>
                       </div>
                       <Input
-                        id={`range-hook-${index}`}
+                        id={`range-hook-${rangeRow.id}`}
                         type="text"
                         maxLength={80}
                         data-testid={`range-hook-${index}`}
@@ -2878,127 +2826,137 @@ function Dashboard() {
                         onFocus={() => setActiveManualIndex(index)}
                         onChange={(event) => {
                           const value = Array.from(event.target.value).slice(0, 80).join("")
-                          updateRange(index, "hookText", value)
+                          updateRangeMeta(index, "hookText", value)
                           setActiveManualIndex(index)
                         }}
                         className="h-9 min-h-10 rounded-md bg-background text-xs sm:min-h-9"
                       />
                     </Field>
                     {isTwoPanelSplit && (
-                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                        {rowClips.length > 0 ? (
-                          rowClips.map((clip) => (
-                            <span
-                              key={clip.id}
-                              data-testid={`manual-moment-clip-chip-${index}-${clip.id}`}
-                              className="inline-flex max-w-full items-center gap-1 rounded-md border border-border/80 bg-secondary/50 py-0.5 pl-1.5 pr-1 text-xs"
-                            >
-                              <button
-                                type="button"
-                                title={st.reviewEditClip}
-                                onClick={() =>
-                                  openManualEditClipDialog(index, rowTitle, effectiveRowDuration, clip)
-                                }
-                                className="inline-flex min-h-11 min-w-0 items-center gap-1.5 text-left outline-none hover:text-foreground focus-visible:underline sm:min-h-0"
+                      <div className="space-y-1.5 pt-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {rowClips.length > 0 ? (
+                            rowClips.map((clip) => (
+                              <span
+                                key={clip.id}
+                                data-testid={`manual-moment-clip-chip-${index}-${clip.id}`}
+                                className="inline-flex max-w-full items-center gap-1 rounded-md border border-border/80 bg-secondary/50 py-0.5 pl-1.5 pr-1 text-xs"
                               >
-                                <span
-                                  aria-hidden="true"
-                                  className="size-2 shrink-0 rounded-full"
-                                  style={{ backgroundColor: clipColor(clip.id) }}
-                                />
-                                {clip.mediaType === "image" && clip.mediaId && (
-                                  <img
-                                    src={mediaFileUrl(clip.mediaId)}
-                                    alt=""
-                                    width={16}
-                                    height={16}
-                                    className="size-4 shrink-0 rounded-[2px] object-cover"
-                                  />
-                                )}
-                                <span className="max-w-[140px] truncate font-medium">
-                                  {clip.label || st.broll}
-                                </span>
-                              </button>
-                              <button
-                                type="button"
-                                aria-label={st.reviewRemoveClip}
-                                title={st.reviewRemoveClip}
-                                onClick={() => removeManualClipFromMoment(index, clip.id)}
-                                className="grid size-11 shrink-0 place-items-center rounded text-muted-foreground outline-none transition-colors hover:bg-destructive/15 hover:text-destructive focus-visible:ring-1 focus-visible:ring-accent sm:size-4"
-                              >
-                                <X aria-hidden="true" className="size-3" />
-                              </button>
-                            </span>
-                          ))
-                        ) : validBrollClips.length > 0 ? (
-                          <span
-                            data-testid={`manual-moment-default-broll-${index}`}
-                            title={st.allBrollDefaultHint}
-                            className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-dashed border-border/80 bg-muted/40 px-2 py-1 text-[11px] text-muted-foreground"
-                          >
-                            <span aria-hidden="true" className="inline-flex items-center gap-0.5">
-                              {validBrollClips.slice(0, 4).map((clip) => (
-                                <span
-                                  key={clip.id}
-                                  className="size-1.5 rounded-full"
-                                  style={{ backgroundColor: clipColor(clip.id) }}
-                                />
-                              ))}
-                            </span>
-                            <span className="truncate">
-                              {st.allBrollDefault} · {validBrollClips.length}
-                            </span>
-                          </span>
-                        ) : null}
-                        {showTwoPanelVideoCut && (
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <span className="inline-flex">
-                                <Button
+                                <button
                                   type="button"
-                                  variant="outline"
-                                  size="sm"
-                                  data-testid={`manual-range-sync-cut-${index}`}
-                                  disabled={Boolean(syncCutDisabledReason)}
-                                  onClick={() => setManualSplitCutIndex(index)}
-                                  className="min-h-11 gap-1.5 px-2.5 text-xs sm:min-h-8"
+                                  title={st.reviewEditClip}
+                                  onClick={() =>
+                                    openManualEditClipDialog(index, rowTitle, effectiveRowDuration, clip)
+                                  }
+                                  className="inline-flex min-h-11 min-w-0 items-center gap-1.5 text-left outline-none hover:text-foreground focus-visible:underline sm:min-h-0"
                                 >
-                                  <Scissors aria-hidden="true" className="size-3.5" />
-                                  <span>{t.workspaceSplitCutAction}</span>
-                                  {rowEditCount > 0 && (
-                                    <Badge
-                                      variant="secondary"
-                                      className="h-4 px-1.5 font-mono text-[10px] tabular-nums"
-                                    >
-                                      {rowEditCount}
-                                    </Badge>
+                                  <span
+                                    aria-hidden="true"
+                                    className="size-2 shrink-0 rounded-full"
+                                    style={{ backgroundColor: clipColor(clip.id) }}
+                                  />
+                                  {clip.mediaType === "image" && clip.mediaId && (
+                                    <img
+                                      src={mediaFileUrl(clip.mediaId)}
+                                      alt=""
+                                      width={16}
+                                      height={16}
+                                      className="size-4 shrink-0 rounded-[2px] object-cover"
+                                    />
                                   )}
-                                </Button>
+                                  <span className="max-w-[140px] truncate font-medium">
+                                    {clip.label || st.broll}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={st.reviewRemoveClip}
+                                  title={st.reviewRemoveClip}
+                                  onClick={() => removeManualClipFromMoment(index, clip.id)}
+                                  className="grid size-11 shrink-0 place-items-center rounded text-muted-foreground outline-none transition-colors hover:bg-destructive/15 hover:text-destructive focus-visible:ring-1 focus-visible:ring-accent sm:size-4"
+                                >
+                                  <X aria-hidden="true" className="size-3" />
+                                </button>
                               </span>
-                            </TooltipTrigger>
-                            {syncCutDisabledReason && (
-                              <TooltipContent side="bottom">{syncCutDisabledReason}</TooltipContent>
-                            )}
-                          </Tooltip>
-                        )}
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          data-testid={`manual-add-clip-${index}`}
-                          disabled={clipsFull}
-                          onClick={() =>
-                            openManualAddClipDialog(index, rowTitle, effectiveRowDuration)
-                          }
-                          className="min-h-11 gap-1 px-2.5 text-xs sm:min-h-8"
-                        >
-                          <Plus aria-hidden="true" className="size-3.5" />
-                          <span>{st.reviewAddClip}</span>
-                        </Button>
-                        {clipsFull && (
-                          <span className="text-[11px] text-muted-foreground">
-                            {st.clipImageFull}
-                          </span>
+                            ))
+                          ) : validBrollClips.length > 0 ? (
+                            <span
+                              data-testid={`manual-moment-default-broll-${index}`}
+                              title={st.allBrollDefaultHint}
+                              className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-dashed border-border/80 bg-muted/40 px-2 py-1 text-[11px] text-muted-foreground"
+                            >
+                              <span aria-hidden="true" className="inline-flex items-center gap-0.5">
+                                {validBrollClips.slice(0, 4).map((clip) => (
+                                  <span
+                                    key={clip.id}
+                                    className="size-1.5 rounded-full"
+                                    style={{ backgroundColor: clipColor(clip.id) }}
+                                  />
+                                ))}
+                              </span>
+                              <span className="truncate">
+                                {st.allBrollDefault} · {validBrollClips.length}
+                              </span>
+                            </span>
+                          ) : null}
+                          {showTwoPanelVideoCut && (
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <span className="inline-flex">
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="icon-sm"
+                                    data-testid={`manual-range-sync-cut-${index}`}
+                                    aria-label={
+                                      syncCutDisabledReason
+                                        ? `${t.workspaceSplitCutAction}: ${syncCutDisabledReason}`
+                                        : t.workspaceSplitCutAction
+                                    }
+                                    disabled={Boolean(syncCutDisabledReason)}
+                                    onClick={() => setManualSplitCutIndex(index)}
+                                    className="relative size-11 shrink-0 rounded-md sm:size-8"
+                                  >
+                                    <Scissors aria-hidden="true" className="size-3.5" />
+                                    {rowEditCount > 0 && (
+                                      <span className="absolute -right-1 -top-1 inline-flex min-w-4 items-center justify-center rounded-full bg-secondary px-1 font-mono text-[10px] leading-4 tabular-nums text-foreground ring-1 ring-border">
+                                        {rowEditCount}
+                                      </span>
+                                    )}
+                                  </Button>
+                                </span>
+                              </TooltipTrigger>
+                              <TooltipContent side="bottom">
+                                {syncCutDisabledReason
+                                  ? `${t.workspaceSplitCutAction}: ${syncCutDisabledReason}`
+                                  : t.workspaceSplitCutAction}
+                              </TooltipContent>
+                            </Tooltip>
+                          )}
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            data-testid={`manual-add-clip-${index}`}
+                            disabled={clipsFull}
+                            onClick={() =>
+                              openManualAddClipDialog(index, rowTitle, effectiveRowDuration)
+                            }
+                            className="min-h-11 gap-1 px-2.5 text-xs sm:min-h-8"
+                          >
+                            <Plus aria-hidden="true" className="size-3.5" />
+                            <span>{st.reviewAddClip}</span>
+                          </Button>
+                          {clipsFull && (
+                            <span className="text-[11px] text-muted-foreground">
+                              {st.clipImageFull}
+                            </span>
+                          )}
+                        </div>
+                        {showTwoPanelVideoCut && syncCutSpanExceeded && (
+                          <p role="note" className="text-[11px] leading-snug text-muted-foreground">
+                            {syncCutSpanMessage}
+                          </p>
                         )}
                       </div>
                     )}
@@ -3022,24 +2980,7 @@ function Dashboard() {
                 </p>
               )}
             </div>
-            <div className="shrink-0 space-y-2 border-t border-border bg-card/95 px-3.5 py-3 backdrop-blur supports-[backdrop-filter]:bg-card/80">
-              {formValues.ranges.length === 2 &&
-                !hasSecondRange(formValues.ranges[0]) &&
-                !hasSecondRange(formValues.ranges[1]) &&
-                !(formValues.ranges[0]?.primarySegments && formValues.ranges[0].primarySegments.length > 1) &&
-                !(formValues.ranges[1]?.primarySegments && formValues.ranges[1].primarySegments.length > 1) && (
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    data-testid="manual-combine-two-ranges"
-                    onClick={combineTwoRangeCards}
-                    className="min-h-11 w-full gap-1.5 rounded-md sm:min-h-9"
-                  >
-                    <Layers aria-hidden="true" className="size-3.5" />
-                    <span>{t.combineTwoMoments}</span>
-                  </Button>
-                )}
+            <div className="flex shrink-0 items-center gap-2 border-t border-border bg-card/95 px-3.5 py-3 backdrop-blur supports-[backdrop-filter]:bg-card/80">
               <Button
                 type="button"
                 variant="outline"
@@ -3047,14 +2988,35 @@ function Dashboard() {
                 disabled={formValues.ranges.length >= 10}
                 onClick={() => {
                   setCombineRangesError("")
-                  form.setFieldValue("ranges", [...form.state.values.ranges, { start: "", end: "" }])
+                  form.setFieldValue("ranges", [...form.state.values.ranges, createEmptyClipRange()])
                   setManualSubmitted(false)
                 }}
-                className="min-h-11 w-full gap-1.5 rounded-md sm:h-9 sm:min-h-9"
+                className="min-h-11 flex-1 gap-1.5 rounded-md sm:h-9 sm:min-h-9"
               >
                 <Plus aria-hidden="true" className="size-4" />
                 {t.addRange}
               </Button>
+              {formValues.ranges.length >= 2 && (() => {
+                const combineLabel = t.combineMoments.replace("{count}", String(formValues.ranges.length))
+                return (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="icon-sm"
+                        data-testid="manual-combine-ranges"
+                        aria-label={combineLabel}
+                        onClick={combineRangeCards}
+                        className="size-11 shrink-0 rounded-md sm:size-9"
+                      >
+                        <Layers aria-hidden="true" className="size-4" />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent side="top">{combineLabel}</TooltipContent>
+                  </Tooltip>
+                )
+              })()}
             </div>
           </>
         )}
@@ -3302,7 +3264,7 @@ function Dashboard() {
               if (rawSourceUrl !== (src.url ?? "").trim()) {
                 setKnownLiveSource(null)
                 if (isLive || previousLiveId) {
-                  form.setFieldValue("ranges", [{ start: "", end: "" }])
+                  form.setFieldValue("ranges", [createEmptyClipRange()])
                   setManualTouched({})
                   setManualSubmitted(false)
                   setActiveManualTimeKey(null)
@@ -4485,21 +4447,29 @@ function Dashboard() {
     {manualSplitCutIndex !== null && (() => {
       const target = formValues.ranges[manualSplitCutIndex]
       if (!target) return null
-      const parseManual = dvrWindow ? parseDvrTime : parseTimeInput
-      const s1 = parseManual(target.start)
-      const e1 = parseManual(target.end)
-      const isCombined = hasSecondRange(target)
-      const s2 = isCombined ? parseManual(target.secondStart ?? "") : null
-      const e2 = isCombined ? parseManual(target.secondEnd ?? "") : null
-      const startSec = s1
-      const endSec = isCombined ? e2 : e1
-      if (startSec === null || endSec === null || startSec < 0 || endSec <= startSec) {
+      const targetValidation = validateManualRangeParts(target.parts, manualValidationOptions)
+      if (
+        !targetValidation.valid ||
+        !targetValidation.segments?.length ||
+        targetValidation.startSec === null ||
+        targetValidation.endSec === null
+      ) {
+        return null
+      }
+      const startSec = targetValidation.startSec
+      const endSec = targetValidation.endSec
+      if (
+        isWorkspacePreviewSpanExceeded({
+          sourceKind: primarySource.kind,
+          startSec,
+          endSec,
+          isDesktop,
+        })
+      ) {
         return null
       }
       const initialPrimary =
-        isCombined && s1 !== null && e1 !== null && s2 !== null && e2 !== null && e1 > s1 && e2 > s2 && s2 >= e1 - 0.001
-          ? [{ startSec: s1, endSec: e1 }, { startSec: s2, endSec: e2 }]
-          : target.primarySegments
+        targetValidation.segments.length >= 2 ? targetValidation.segments : undefined
       return (
         <WorkspaceSplitCutDialog
           open
@@ -4517,30 +4487,25 @@ function Dashboard() {
           multiRangeNote={formValues.ranges.length > 1}
           onApply={(result) => {
             const idx = manualSplitCutIndex
-            const fmt = (sec: number) =>
-              dvrWindow ? String(sec) : formatTimeInput(sec, { preserveDecimals: true })
+            const returnedSegments =
+              Array.isArray(result.primarySegments) && result.primarySegments.length > 0
+                ? result.primarySegments
+                : [{ startSec: result.start, endSec: result.end }]
             form.setFieldValue(
               "ranges",
               form.state.values.ranges.map((item, i) => {
                 if (i !== idx) return item
-                if (result.primarySegments?.length === 2) {
-                  const [p1, p2] = result.primarySegments
-                  return {
-                    ...item,
-                    start: fmt(p1.startSec),
-                    end: fmt(p1.endSec),
-                    secondStart: fmt(p2.startSec),
-                    secondEnd: fmt(p2.endSec),
-                    primarySegments: result.primarySegments,
-                    splitTimeline: result.splitTimeline,
-                  }
-                }
-                const { secondStart: _s, secondEnd: _e, ...rest } = item
+                const nextParts: ManualRangePart[] = returnedSegments.map((seg, partIdx) => ({
+                  id: item.parts[partIdx]?.id ?? createManualRangeId("part"),
+                  start: formatManualPartTime(seg.startSec, Boolean(dvrWindow)),
+                  end: formatManualPartTime(seg.endSec, Boolean(dvrWindow)),
+                }))
                 return {
-                  ...rest,
-                  start: fmt(result.start),
-                  end: fmt(result.end),
-                  primarySegments: result.primarySegments,
+                  ...item,
+                  start: nextParts[0]?.start ?? "",
+                  end: nextParts[nextParts.length - 1]?.end ?? "",
+                  parts: nextParts,
+                  primarySegments: returnedSegments.length >= 2 ? returnedSegments : undefined,
                   splitTimeline: result.splitTimeline,
                 }
               }),

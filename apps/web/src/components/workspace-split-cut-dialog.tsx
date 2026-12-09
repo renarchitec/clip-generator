@@ -28,11 +28,13 @@ import { api } from "@/lib/api"
 import { isValidClipSource } from "@/lib/review-image"
 import {
   WORKSPACE_PREVIEW_SOURCE_PATH,
+  canApplyWorkspaceSplitCut,
   editorRangeKey,
   firstSplitPreviewVideo,
   isRangeCoveredBySource,
   originalPreviewReady,
   resolveEditorSourcePrepError,
+  resolveWorkspaceSplitResetState,
   retainEditorSourcePreviews,
   sanitizeEditorPrimarySegments,
   sanitizeEditorSplitTimeline,
@@ -40,6 +42,7 @@ import {
   secondarySourceRangeKey,
   uncoveredSecondarySourceRanges,
   validTrim,
+  workspacePreviewSpanCapSec,
   type ClipEditorSourceErrorCode,
   type EditorSourceErrorMessages,
   type EditorSourceFields,
@@ -51,6 +54,7 @@ import {
 } from "@/lib/clip-editor"
 import { apiUrl } from "@/lib/desktop"
 import { useT } from "@/lib/i18n"
+import { useRuntime } from "@/lib/use-runtime"
 import {
   deletePrimarySegment,
   deleteSecondarySegment,
@@ -180,19 +184,34 @@ function WorkspaceSplitCutSession({
 }: WorkspaceSplitCutDialogProps) {
   const t = useT()
   const st = useSplitText()
+  const { isDesktop } = useRuntime()
   const client = useQueryClient()
 
   const safeInitStart = Number.isFinite(initialStart) && initialStart >= 0 ? initialStart : 0
   const safeInitEnd =
     Number.isFinite(initialEnd) && initialEnd > safeInitStart ? initialEnd : safeInitStart + 10
+  const openingState = useMemo(
+    () =>
+      resolveWorkspaceSplitResetState({
+        initialStart: safeInitStart,
+        initialEnd: safeInitEnd,
+        initialPrimarySegments,
+        initialSplitTimeline,
+      }),
+    [initialPrimarySegments, initialSplitTimeline, safeInitEnd, safeInitStart],
+  )
+  const openingResolvedPrimary = useMemo(
+    () => resolvePrimarySegments(openingState.start, openingState.end, openingState.primarySegments),
+    [openingState.end, openingState.primarySegments, openingState.start],
+  )
 
-  const [start, setStart] = useState(safeInitStart)
-  const [end, setEnd] = useState(safeInitEnd)
+  const [start, setStart] = useState(openingState.start)
+  const [end, setEnd] = useState(openingState.end)
   const [primarySegments, setPrimarySegments] = useState<MediaCutSegment[] | null | undefined>(
-    initialPrimarySegments?.length ? initialPrimarySegments : undefined,
+    openingState.primarySegments,
   )
   const [splitTimeline, setSplitTimeline] = useState<SplitScreenSegment[] | null | undefined>(
-    initialSplitTimeline?.length ? initialSplitTimeline : undefined,
+    openingState.splitTimeline,
   )
   const [syncOffsetSec, setSyncOffsetSec] = useState(() => resolveSplitSyncOffset(splitScreen))
 
@@ -671,10 +690,18 @@ function WorkspaceSplitCutSession({
       ? resolvedPrimarySegments.length > 1
       : resolvedSecondarySegments.length > 1
 
-  const hasCuts = useMemo(
-    () => countWorkspaceSplitEdits(resolvedPrimarySegments, splitTimeline) > 0,
-    [resolvedPrimarySegments, splitTimeline],
-  )
+  const hasCuts = useMemo(() => {
+    const primaryMatchesOpening =
+      resolvedPrimarySegments.length === openingResolvedPrimary.length &&
+      resolvedPrimarySegments.every(
+        (seg, idx) =>
+          Math.abs(seg.startSec - openingResolvedPrimary[idx].startSec) <= 0.001 &&
+          Math.abs(seg.endSec - openingResolvedPrimary[idx].endSec) <= 0.001,
+      )
+    const timelineMatchesOpening =
+      JSON.stringify(splitTimeline ?? null) === JSON.stringify(openingState.splitTimeline ?? null)
+    return !primaryMatchesOpening || !timelineMatchesOpening
+  }, [openingResolvedPrimary, openingState.splitTimeline, resolvedPrimarySegments, splitTimeline])
 
   const handleSplitAtPlayhead = useCallback(() => {
     if (selectedTrack === "primary") {
@@ -790,17 +817,33 @@ function WorkspaceSplitCutSession({
 
   const handleResetCuts = useCallback(() => {
     pushCutHistory()
-    setStart(safeInitStart)
-    setEnd(safeInitEnd)
-    setPrimarySegments(undefined)
-    setSplitTimeline(undefined)
+    setStart(openingState.start)
+    setEnd(openingState.end)
+    setPrimarySegments(openingState.primarySegments)
+    setSplitTimeline(openingState.splitTimeline)
     setSelectedSegmentIndex(0)
     setSecondaryQueue([])
     setLastSecondaryRange(null)
     setSecondaryFailures({})
-    commitSourceRange(safeInitStart, safeInitEnd)
+    commitSourceRange(openingState.start, openingState.end)
+    if (openingState.splitTimeline?.length) {
+      commitSecondaryCoverage(
+        openingState.splitTimeline,
+        primaryOutputDuration(openingResolvedPrimary),
+      )
+    }
     seek(0)
-  }, [commitSourceRange, pushCutHistory, safeInitEnd, safeInitStart, seek])
+  }, [
+    commitSecondaryCoverage,
+    commitSourceRange,
+    openingResolvedPrimary,
+    openingState.end,
+    openingState.primarySegments,
+    openingState.splitTimeline,
+    openingState.start,
+    pushCutHistory,
+    seek,
+  ])
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -949,7 +992,54 @@ function WorkspaceSplitCutSession({
     ],
   )
 
-  const canApply = validTrim(start, end)
+  const applyGate = useMemo(
+    () =>
+      canApplyWorkspaceSplitCut({
+        sourceKind: normalizedPrimary.kind,
+        start,
+        end,
+        primarySegments: resolvedPrimarySegments,
+        sourceUrl: sourceFields.sourceUrl,
+        sourcePrep: sourceFields.sourcePrep,
+        offset,
+        duration,
+        sourceDurationSec: maxPrimarySourceSec,
+        isDesktop,
+      }),
+    [
+      duration,
+      end,
+      isDesktop,
+      maxPrimarySourceSec,
+      normalizedPrimary.kind,
+      offset,
+      resolvedPrimarySegments,
+      sourceFields.sourcePrep,
+      sourceFields.sourceUrl,
+      start,
+    ],
+  )
+  const canApply = applyGate.ok
+  const applyBlockMessage = useMemo(() => {
+    if (applyGate.ok || applyGate.reason === "invalid_trim") return ""
+    if (applyGate.reason === "span_exceeded") {
+      const minutes = String(Math.round(workspacePreviewSpanCapSec(isDesktop) / 60))
+      return resolvedPrimarySegments.length > 1
+        ? t.workspaceSplitCutSpanExceeded
+            .replace("{n}", String(resolvedPrimarySegments.length))
+            .replace("{minutes}", minutes)
+        : t.workspaceSplitCutSpanExceededSingle.replace("{minutes}", minutes)
+    }
+    return t.workspaceSplitCutSourceIncomplete
+  }, [
+    applyGate.ok,
+    applyGate.reason,
+    isDesktop,
+    resolvedPrimarySegments.length,
+    t.workspaceSplitCutSourceIncomplete,
+    t.workspaceSplitCutSpanExceeded,
+    t.workspaceSplitCutSpanExceededSingle,
+  ])
   const handleApply = () => {
     if (!canApply) return
     const cleanPrimary = sanitizeEditorPrimarySegments(primarySegments, start, end)
@@ -1257,7 +1347,12 @@ function WorkspaceSplitCutSession({
         />
       </div>
 
-      <ResponsiveDialogFooter className="border-t border-border bg-card px-4 py-3 sm:px-5">
+      <ResponsiveDialogFooter className="flex-wrap items-center gap-2 border-t border-border bg-card px-4 py-3 sm:px-5">
+        {applyBlockMessage && (
+          <p role="status" className="mr-auto text-xs leading-snug text-muted-foreground">
+            {applyBlockMessage}
+          </p>
+        )}
         <Button
           type="button"
           variant="outline"

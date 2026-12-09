@@ -14,6 +14,27 @@ import type { CaptionStyle } from "@/lib/caption-style"
 import {parseHookTemplate} from "./hook-template.ts"
 import {parseHookMotion} from "./hook-motion.ts"
 import {normalizeSourceWatermark, type SourceWatermarkConfig} from "./source-watermark.ts"
+export type ReviewDraftPart = {
+  id?: string
+  start: string
+  end: string
+}
+
+export type ReviewDraftRange = {
+  id?: string
+  start: string
+  end: string
+  parts?: ReviewDraftPart[]
+  secondStart?: string
+  secondEnd?: string
+  title?: string
+  reason?: string
+  hookText?: string
+  primarySegments?: import("./split-screen").MediaCutSegment[]
+  splitTimeline?: import("./split-screen").SplitScreenSegment[]
+  panelImages?: import("./split-screen").ThreePanelImages
+}
+
 export type ReviewDraft = import("./api").SourceSettings & {
   url: string
   liveStreamId?: string
@@ -40,7 +61,7 @@ export type ReviewDraft = import("./api").SourceSettings & {
   captionStyle?: CaptionStyle
   sourceWatermark?: SourceWatermarkConfig | null
   customHashtags?: string
-  ranges: { start: string; end: string; secondStart?: string; secondEnd?: string; title?: string; reason?: string; hookText?: string; primarySegments?: import("./split-screen").MediaCutSegment[]; splitTimeline?: import("./split-screen").SplitScreenSegment[]; panelImages?: import("./split-screen").ThreePanelImages }[]
+  ranges: ReviewDraftRange[]
   reviewFirst: boolean
   previewId: string | null
   reviewJobId?: string | null
@@ -64,13 +85,34 @@ export function loadReviewDraft(): ReviewDraft | null {
     if (d.cueRanges.length > 10) return null
     if (
       !Array.isArray(d.ranges) ||
-      d.ranges.some(
-        (r) =>
-          typeof r?.start !== "string" ||
-          typeof r?.end !== "string" ||
+      d.ranges.some((r) => {
+        if (!r || typeof r !== "object") return true
+        if (r.id !== undefined && typeof r.id !== "string") return true
+        if (r.parts !== undefined) {
+          if (
+            !Array.isArray(r.parts) ||
+            r.parts.length === 0 ||
+            r.parts.some(
+              (p) =>
+                !p ||
+                typeof p.start !== "string" ||
+                typeof p.end !== "string" ||
+                (p.id !== undefined && typeof p.id !== "string"),
+            )
+          ) {
+            return true
+          }
+          if (r.start !== undefined && typeof r.start !== "string") return true
+          if (r.end !== undefined && typeof r.end !== "string") return true
+          return false
+        }
+        return (
+          typeof r.start !== "string" ||
+          typeof r.end !== "string" ||
           (r.secondStart !== undefined && typeof r.secondStart !== "string") ||
-          (r.secondEnd !== undefined && typeof r.secondEnd !== "string"),
-      )
+          (r.secondEnd !== undefined && typeof r.secondEnd !== "string")
+        )
+      })
     ) return null
     if (d.freeCrop != null) d.freeCrop = normalizeFreeCrop(d.freeCrop)
     if (!["center_crop", "face_tracking", "blurred_fill", "black_bars", "free_crop"].includes(d.reframe)) return null
