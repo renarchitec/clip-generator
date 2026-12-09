@@ -12,7 +12,6 @@ import { useLanguage } from "@/lib/i18n"
 import {
   computeSecondaryTrackPreviewTime,
   primaryOutputDuration,
-  primarySegmentDuration,
   primarySourceToOutput,
   resolvePrimarySegments,
   resolveSecondarySegments,
@@ -459,12 +458,7 @@ export function EditorSplitPreview({
         rafId = 0
         return
       }
-      if (resolvedPrimary.length > 1) {
-        const mapped = primarySourceToOutput(resolvedPrimary, primaryOffsetSec + primary.currentTime)
-        const segment = resolvedPrimary[mapped.segmentIndex]
-        const rate = (segment.endSec - segment.startSec) / primarySegmentDuration(segment, true)
-        if (primary.playbackRate !== rate) primary.playbackRate = rate
-      }
+      if (primary.playbackRate !== 1) primary.playbackRate = 1
       if (now - lastDriftCheck >= DRIFT_CHECK_MS) {
         lastDriftCheck = now
         syncSecondaryNow(false)

@@ -417,6 +417,41 @@ impl Store {
         }
     }
 
+    pub(crate) fn find_covering(
+        &mut self,
+        clips_dir: &Path,
+        url: &str,
+        (start, end): (f64, f64),
+        secondary_clip_id: Option<&str>,
+    ) -> Option<(String, String, f64, f64)> {
+        let clamped_end = if secondary_clip_id.is_some() {
+            end.min(start + MAX_SECONDARY_EDITOR_SPAN_SEC)
+        } else {
+            end
+        };
+        let exact = fingerprint(url, start, clamped_end, secondary_clip_id, None);
+        let pad = if secondary_clip_id.is_some() {
+            0.
+        } else {
+            PRIMARY_PREVIEW_PAD_SEC.min((900. - (clamped_end - start)).max(0.))
+        };
+        let (dl_start, dl_end) = padded_download_range(start, clamped_end, pad, 900.);
+        let download_fp = fingerprint(url, dl_start, dl_end, secondary_clip_id, None);
+        let (fp, rel, meta) = self.find_cache(
+            clips_dir,
+            &exact,
+            &download_fp,
+            url,
+            (start, clamped_end),
+            secondary_clip_id.is_some(),
+        )?;
+        let origin = meta.as_ref().map_or(start, |m| m.start_sec);
+        let dur = meta
+            .as_ref()
+            .map_or((clamped_end - start).max(0.1), |m| m.duration_sec);
+        Some((fp, rel, origin, dur))
+    }
+
     fn find_cache(
         &mut self,
         root: &Path,

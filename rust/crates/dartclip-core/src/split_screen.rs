@@ -139,6 +139,13 @@ pub fn framed_panel_filter(
 /// with a vertical gradient; unlike an overlay image this survives every encoder.
 /// Top and bottom are still images: fit and blur them once, then repeat the frame.
 pub(crate) fn three_panel_graph(config: &SplitScreenConfig) -> Vec<String> {
+    three_panel_graph_from("[0:v]", config)
+}
+
+pub(crate) fn three_panel_graph_from(
+    primary_input: &str,
+    config: &SplitScreenConfig,
+) -> Vec<String> {
     let (top_h, center_h, bottom_h) = three_panel_dims(config.top_pct, config.bottom_pct);
     let (top_fit, center_fit, bottom_fit) = config.three_panel_fits();
     let (top_frame, bottom_frame) = config.three_panel_frames();
@@ -150,15 +157,16 @@ pub(crate) fn three_panel_graph(config: &SplitScreenConfig) -> Vec<String> {
     ] {
         let src = format!("[{name}_src]");
         let fitted = format!("[{name}_fit]");
-        let (head, tail) = if index == 0 {
-            ("setpts=PTS-STARTPTS,fps=30", "")
+        let (input_label, head, tail) = if index == 0 {
+            (primary_input.to_owned(), "setpts=PTS-STARTPTS,fps=30", "")
         } else {
             (
+                format!("[{index}:v]"),
                 "trim=end_frame=1,setpts=PTS-STARTPTS",
                 ",loop=loop=-1:size=1:start=0,settb=1/30,setpts=N",
             )
         };
-        filters.push(format!("[{index}:v]{head}{src}"));
+        filters.push(format!("{input_label}{head}{src}"));
         filters.push(framed_panel_filter(&src, 1080, height, fit, frame, &fitted));
         filters.push(format!("{fitted}format=yuv420p{tail}[{name}]"));
     }

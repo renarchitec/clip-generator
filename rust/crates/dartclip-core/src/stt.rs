@@ -265,7 +265,12 @@ fn body_preview(body: &str) -> &str {
     let end = body.char_indices().nth(180).map_or(body.len(), |(i, _)| i);
     &body[..end]
 }
-fn parse_gemini_body(body: &str, content_type: &str, duration: f64, offset: f64) -> Result<Vec<Cue>> {
+fn parse_gemini_body(
+    body: &str,
+    content_type: &str,
+    duration: f64,
+    offset: f64,
+) -> Result<Vec<Cue>> {
     let Some(raw) = llm::extract_chat_content(body) else {
         if let Ok(response) = serde_json::from_str::<Value>(body) {
             if let Some(message) = response
@@ -917,14 +922,11 @@ mod tests {
             (c[0].start, c[0].end, c[0].text.as_str()),
             (80., 125., "halo")
         );
-        assert!(parse_gemini_body(
-            &response(r#"{"segments":[]}"#),
-            "application/json",
-            5.,
-            0.,
-        )
-        .unwrap()
-        .is_empty());
+        assert!(
+            parse_gemini_body(&response(r#"{"segments":[]}"#), "application/json", 5., 0.,)
+                .unwrap()
+                .is_empty()
+        );
         let payload = gemini_payload("model", b"wav");
         assert_eq!(payload["stream"], json!(false));
         assert_eq!(

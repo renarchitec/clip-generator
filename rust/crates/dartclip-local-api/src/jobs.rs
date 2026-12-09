@@ -674,6 +674,17 @@ fn build_job(
     raw["watermark"] = watermark.clone();
     raw["watermarks"] = Value::Null;
     raw["outro"] = outro.clone();
+    if let Some(obj) = raw.as_object_mut() {
+        for internal in [
+            "editorTimelineVersion",
+            "editorCaptionSource",
+            "editorCaptionPrep",
+            "editorCompositionPrep",
+            "editorCompositionAnalysis",
+        ] {
+            obj.remove(internal);
+        }
+    }
     let mut job = JobData::from_json(raw).map_err(ApiError::bad)?;
     job.transcript_source = source;
     // The run prefix is assigned server-side only (see `update`).
@@ -1205,8 +1216,9 @@ async fn run(state: AppState, job: JobData) {
         if tx.execute("UPDATE jobs SET status='done',stage='save',progress=100,updated_at=?2,finished_at=?2 WHERE id=?1 AND run_seq=?3 AND status='running'", params![id,now(),run_seq])? != 0 {
             for clip in result.clips {
                 let (tags, platforms) = clip_json(&clip)?;
+                let cap_src = serialized_caption_source(&clip);
                 // Progress already inserted the clip. A user can delete it before captions finish.
-                tx.execute("UPDATE clips SET caption=?3,hashtags_json=?4,platform_captions_json=?5 WHERE job_id=?1 AND file_path=?2", params![id, clip_path(&id, &clip), clip.caption, tags, platforms])?;
+                tx.execute("UPDATE clips SET caption=?3,hashtags_json=?4,platform_captions_json=?5,editor_caption_source_json=COALESCE(?6,editor_caption_source_json) WHERE job_id=?1 AND file_path=?2", params![id, clip_path(&id, &clip), clip.caption, tags, platforms, cap_src])?;
             }
             tx.commit()?;
             publish(&state, &db, &id);
@@ -1260,10 +1272,17 @@ fn clip_json(clip: &ClipResult) -> ApiResult<(String, String)> {
     ))
 }
 
+fn serialized_caption_source(clip: &ClipResult) -> Option<String> {
+    let src = clip.editor_caption_source.as_ref()?;
+    src.validate(None).ok()?;
+    serde_json::to_string(src).ok()
+}
+
 fn insert_clip(db: &Connection, job: &str, clip: &ClipResult) -> ApiResult<()> {
     let path = clip_path(job, clip);
     let (tags, platforms) = clip_json(clip)?;
     let engagement = db::engagement_json(&json!(clip), db::CLIP_ENGAGEMENT_FIELDS);
-    db.execute("INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,caption,hashtags_json,platform_captions_json,transcript,viral_score,hook_text,created_at,workspace_id,engagement_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,(SELECT workspace_id FROM jobs WHERE id=?2),?14) ON CONFLICT(job_id,file_path) DO UPDATE SET title=excluded.title,caption=excluded.caption,hashtags_json=excluded.hashtags_json,platform_captions_json=excluded.platform_captions_json,transcript=excluded.transcript,viral_score=excluded.viral_score,hook_text=excluded.hook_text,engagement_json=excluded.engagement_json", params![id(),job,clip.title,clip.start,clip.end,path,clip.caption,tags,platforms,clip.transcript,clip.viral_score,clip.hook_text,now(),engagement])?;
+    let cap_src = serialized_caption_source(clip);
+    db.execute("INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,caption,hashtags_json,platform_captions_json,transcript,viral_score,hook_text,created_at,workspace_id,engagement_json,editor_caption_source_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,(SELECT workspace_id FROM jobs WHERE id=?2),?14,?15) ON CONFLICT(job_id,file_path) DO UPDATE SET title=excluded.title,caption=excluded.caption,hashtags_json=excluded.hashtags_json,platform_captions_json=excluded.platform_captions_json,transcript=excluded.transcript,viral_score=excluded.viral_score,hook_text=excluded.hook_text,engagement_json=excluded.engagement_json,editor_caption_source_json=COALESCE(excluded.editor_caption_source_json,clips.editor_caption_source_json)", params![id(),job,clip.title,clip.start,clip.end,path,clip.caption,tags,platforms,clip.transcript,clip.viral_score,clip.hook_text,now(),engagement,cap_src])?;
     Ok(())
 }

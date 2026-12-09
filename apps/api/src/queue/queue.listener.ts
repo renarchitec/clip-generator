@@ -20,6 +20,7 @@ import {
   normalizeSourceWatermark,
 } from '@clipper/shared';
 import { CLIP_PUBLICATION_SELECT } from '../clips/clip-publications';
+import { sanitizeEditorCaptionSource } from '../clips/clip-editor-nle.helpers';
 import { readClipHookSettings } from '../clips/clip-hook-settings';
 import { demoClipReceipt, lockDemoAccount } from '../demo/demo-clip-quota';
 import { DEMO_CLIP_QUOTA_EXHAUSTED } from '../demo/demo-policy';
@@ -33,10 +34,12 @@ import type { StoredOutro } from '../outros/outro-helpers';
 import {
   QUEUE_EVENTS,
   QUEUE_NAME,
+  abandonedEditorCompositionKey,
   abandonedEditorRenderKey,
   bullJobIdForRun,
   clipBelongsToRun,
   computePendingClipsCount,
+  isClipEditorAuxJobId,
   isClipEditorRenderId,
   isClipMergeJobId,
   parseDbJobId,
@@ -109,7 +112,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
   }
 
   private async onProgress(bullJobId: string, data: unknown): Promise<void> {
-    if (isClipEditorRenderId(bullJobId) || isClipMergeJobId(bullJobId)) return;
+    if (isClipEditorRenderId(bullJobId) || isClipEditorAuxJobId(bullJobId) || isClipMergeJobId(bullJobId)) return;
     const active = await this.resolveActiveRun(bullJobId);
     if (!active) return; // jangan hidupkan ulang job selesai/batal atau run lama
 
@@ -155,6 +158,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
     returnvalue: unknown,
   ): Promise<void> {
     if (isClipMergeJobId(bullJobId)) return;
+    if (isClipEditorAuxJobId(bullJobId)) return this.cleanAbandonedEditorComposition(bullJobId);
     if (isClipEditorRenderId(bullJobId)) return this.cleanAbandonedEditorRender(bullJobId);
     const active = await this.resolveActiveRun(bullJobId);
     if (!active) return; // abaikan hasil worker setelah selesai/batal atau dari run lama
@@ -175,6 +179,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
     const clips = result.clips.flatMap((clip) => {
       const filePath = clipFilePath(jobId, clip.file);
       if (!filePath) return [];
+      const editorCaptionSource = sanitizeEditorCaptionSource(clip.editorCaptionSource);
 
       return [{
         title: clip.title,
@@ -185,6 +190,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
         platformCaptions: platformCaptionsJson(sanitizePlatformCaptions(clip.platformCaptions)) ?? Prisma.DbNull,
         ...sanitizeClipRetentionMetadata(clip),
         transcript: sanitizeClipTranscript(clip.transcript),
+        ...(editorCaptionSource ? { editorCaptionSource: editorCaptionSource as unknown as Prisma.InputJsonValue } : {}),
       }];
     });
 
@@ -260,6 +266,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
             viralScore: clip.viralScore,
             hookText: clip.hookText,
             engagement: clip.engagement,
+            ...(clip.editorCaptionSource !== undefined ? { editorCaptionSource: clip.editorCaptionSource } : {}),
           },
         });
       }
@@ -292,6 +299,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
   ): Promise<void> {
     const filePath = clipFilePath(jobId, clip.file);
     if (!filePath) return;
+    const editorCaptionSource = sanitizeEditorCaptionSource(clip.editorCaptionSource);
 
     const data = {
       title: clip.title,
@@ -302,6 +310,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
       platformCaptions: platformCaptionsJson(sanitizePlatformCaptions(clip.platformCaptions)) ?? Prisma.DbNull,
       ...sanitizeClipRetentionMetadata(clip),
       transcript: sanitizeClipTranscript(clip.transcript),
+      ...(editorCaptionSource ? { editorCaptionSource: editorCaptionSource as unknown as Prisma.InputJsonValue } : {}),
     };
 
     await this.prisma.$transaction(async (tx) => {
@@ -348,8 +357,20 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
     await client.del(abandonedEditorRenderKey(renderId));
   }
 
+  private async cleanAbandonedEditorComposition(jobId: string): Promise<void> {
+    const client = await this.queue.client;
+    const relPath = await client.get(abandonedEditorCompositionKey(jobId));
+    if (!relPath) return;
+    if (relPath.startsWith('.editor-composition/') && relPath.endsWith('.mp4')) {
+      const target = resolveClipPath(this.config.clipsDir, relPath);
+      if (target) await rm(target, { force: true }).catch(() => undefined);
+    }
+    await client.del(abandonedEditorCompositionKey(jobId));
+  }
+
   private async onFailed(bullJobId: string, failedReason: string): Promise<void> {
     if (isClipMergeJobId(bullJobId)) return;
+    if (isClipEditorAuxJobId(bullJobId)) return this.cleanAbandonedEditorComposition(bullJobId);
     if (isClipEditorRenderId(bullJobId)) return this.cleanAbandonedEditorRender(bullJobId);
     const active = await this.resolveActiveRun(bullJobId);
     if (!active) return; // worker berhenti karena selesai/batal atau berasal dari run lama

@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS clips (
   downloaded_at TEXT,
   remote_clip_id TEXT,
   remote_api_base_url TEXT,
+  editor_caption_source_json TEXT,
   editor_revision INTEGER NOT NULL DEFAULT 0,
   UNIQUE(job_id, file_path)
 );

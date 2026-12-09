@@ -6,6 +6,11 @@ import type { HookTextMotion } from "@/lib/hook-motion"
 import { SourceWatermarkOverlay } from "@/components/source-watermark-overlay"
 import { SubtitleOverlay } from "@/components/subtitle-overlay"
 import { WatermarkMedia } from "@/components/watermark-media"
+import {
+  motionCssTransform,
+  type ActiveCaptionRenderPlan,
+  type MotionSample,
+} from "@/lib/editor-nle"
 import type { AspectRatio } from "@/lib/api"
 import type { CaptionStyle } from "@/lib/caption-style"
 import { useT } from "@/lib/i18n"
@@ -43,6 +48,9 @@ type Props = {
   overCrop?: boolean
   captions?: boolean
   captionStyle?: CaptionStyle
+  activeCaption?: ActiveCaptionRenderPlan | null
+  hasTimedCaptions?: boolean
+  motionSample?: MotionSample | null
   twoSpeakers?: boolean
   onCaptionStyleChange?: (next: CaptionStyle) => void
   showSafeZone?: boolean
@@ -77,6 +85,9 @@ export function WatermarkOverlay({
   overCrop = false,
   captions = false,
   captionStyle,
+  activeCaption = null,
+  hasTimedCaptions = false,
+  motionSample = null,
   twoSpeakers = false,
   onCaptionStyleChange,
   showSafeZone = false,
@@ -251,24 +262,33 @@ export function WatermarkOverlay({
         style={overCrop ? undefined : frameStyle}
       >
         <div className="absolute inset-0 overflow-hidden">
-        {frame ? (
-          <img src={frame.imageUrl} alt={frame.alt} draggable={false} onError={frame.onImageError} className="absolute inset-0 size-full select-none object-fill" />
-        ) : !overCrop && background}
-        {showHookPreview && (
-          <HookThumbnailOverlay
-            aspectRatio={aspectRatio}
-            template={hookTemplate}
-            text={hookPreviewText}
-            frameWidthPx={frameWidthPx}
-            frameHeightPx={frameHeightPx}
-            hasFrame={Boolean(frame) || overCrop}
-            motion={hookMotion}
-            displayMode={hookDisplayMode}
-            overlayDuration={hookOverlayDuration}
-            visible={hookVisible}
-            microPromptText={microPromptText}
-          />
-        )}
+          <div
+            className="absolute inset-0"
+            style={
+              motionSample
+                ? motionCssTransform(motionSample, frameWidthPx, frameHeightPx)
+                : undefined
+            }
+          >
+            {frame ? (
+              <img src={frame.imageUrl} alt={frame.alt} draggable={false} onError={frame.onImageError} className="absolute inset-0 size-full select-none object-fill" />
+            ) : !overCrop && background}
+          </div>
+          {showHookPreview && (
+            <HookThumbnailOverlay
+              aspectRatio={aspectRatio}
+              template={hookTemplate}
+              text={hookPreviewText}
+              frameWidthPx={frameWidthPx}
+              frameHeightPx={frameHeightPx}
+              hasFrame={Boolean(frame) || overCrop}
+              motion={hookMotion}
+              displayMode={hookDisplayMode}
+              overlayDuration={hookOverlayDuration}
+              visible={hookVisible}
+              microPromptText={microPromptText}
+            />
+          )}
         </div>
         {safeZoneVisible && (
           <div
@@ -384,6 +404,8 @@ export function WatermarkOverlay({
             style={captionStyle}
             twoSpeakers={twoSpeakers}
             frameHeightPx={frameHeightPx}
+            activeCaption={activeCaption}
+            hasTimedCaptions={hasTimedCaptions}
             onChange={onCaptionStyleChange}
           />
         )}

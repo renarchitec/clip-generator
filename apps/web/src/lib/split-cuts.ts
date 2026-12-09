@@ -1,3 +1,4 @@
+import { primarySegmentFrames } from "./editor-nle.ts"
 import type { SecondarySourcePreview } from "./clip-editor.ts"
 import { isValidClipSource } from "./review-image.ts"
 import {
@@ -44,9 +45,8 @@ export function hasSecondarySourceEnd(start: number, end?: number): end is numbe
   return end !== undefined && Number.isFinite(end) && end > start + MIN_SOURCE_SPAN_SEC
 }
 
-export function primarySegmentDuration(segment: MediaCutSegment, stitched: boolean): number {
-  const duration = Math.max(0, segment.endSec - segment.startSec)
-  return stitched ? Math.max(1, Math.round(duration * 30)) / 30 : duration
+export function primarySegmentDuration(segment: MediaCutSegment, _stitched = true): number {
+  return primarySegmentFrames(segment) / 30
 }
 
 const round3 = (n: number) => {
@@ -95,7 +95,8 @@ export function resolvePrimarySegments(
 }
 
 export function primaryOutputDuration(segments: MediaCutSegment[]): number {
-  return segments.reduce((total, seg) => total + primarySegmentDuration(seg, segments.length > 1), 0)
+  const totalFrames = segments.reduce((total, seg) => total + primarySegmentFrames(seg), 0)
+  return totalFrames / 30
 }
 
 export interface PrimaryOutputToSourceResult {
@@ -116,11 +117,12 @@ export function primaryOutputToSource(
   let cursor = 0
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]
-    const dur = primarySegmentDuration(seg, segments.length > 1)
+    const dur = primarySegmentDuration(seg, true)
     if (t < cursor + dur - EPS) {
       const local = Math.min(dur, Math.max(0, t - cursor))
+      const maxLegal = Math.max(seg.startSec, seg.endSec - 1e-4)
       return {
-        sourceTime: round3(seg.startSec + local * ((seg.endSec - seg.startSec) / dur)),
+        sourceTime: round3(Math.min(maxLegal, seg.startSec + local)),
         segmentIndex: i,
         segmentEndSource: seg.endSec,
         ended: false,
@@ -171,17 +173,26 @@ export function primarySourceToOutput(
   let outCursor = 0
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]
-    const dur = primarySegmentDuration(seg, segments.length > 1)
+    const frames = primarySegmentFrames(seg)
+    const dur = frames / 30
     const isLast = i === segments.length - 1
     if (t < seg.endSec - EPS || (isLast && t <= seg.endSec + EPS)) {
-      const sourceDur = seg.endSec - seg.startSec
-      const fraction = sourceDur > 0 ? Math.min(1, Math.max(0, (t - seg.startSec) / sourceDur)) : 0
+      if (isLast && t >= seg.endSec - EPS) {
+        return {
+          outTime: round3(outCursor + dur),
+          segmentIndex: i,
+          inGap: false,
+          nextSegmentStartSource: null,
+          ended: true,
+        }
+      }
+      const local = Math.min(Math.max(0, dur - 1e-4), Math.max(0, t - seg.startSec))
       return {
-        outTime: round3(outCursor + fraction * dur),
+        outTime: round3(outCursor + local),
         segmentIndex: i,
         inGap: false,
         nextSegmentStartSource: isLast ? null : segments[i + 1].startSec,
-        ended: isLast && t >= seg.endSec - EPS,
+        ended: false,
       }
     }
     outCursor += dur
@@ -515,19 +526,29 @@ export function splitPrimaryAtOutputTime(
   let cursor = 0
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]
-    const dur = primarySegmentDuration(seg, segments.length > 1)
-    if (outTime >= cursor && outTime < cursor + dur && dur > 0) {
-      const splitSource = round3(seg.startSec + (outTime - cursor) * (seg.endSec - seg.startSec) / dur)
+    const frames = primarySegmentFrames(seg)
+    const dur = frames / 30
+    if (outTime >= cursor && outTime < cursor + dur && frames >= 12) {
+      const localFrames = Math.round((outTime - cursor) * 30)
+      if (localFrames < 6 || frames - localFrames < 6) {
+        return null
+      }
+      const splitSource = round3(seg.startSec + localFrames / 30)
       if (
         splitSource - seg.startSec < MIN_SEGMENT_SEC - EPS ||
         seg.endSec - splitSource < MIN_SEGMENT_SEC - EPS
       ) {
         return null
       }
+      const left = { startSec: seg.startSec, endSec: splitSource }
+      const right = { startSec: splitSource, endSec: seg.endSec }
+      if (primarySegmentFrames(left) + primarySegmentFrames(right) !== frames) {
+        return null
+      }
       return [
         ...segments.slice(0, i),
-        { startSec: seg.startSec, endSec: splitSource },
-        { startSec: splitSource, endSec: seg.endSec },
+        left,
+        right,
         ...segments.slice(i + 1),
       ]
     }

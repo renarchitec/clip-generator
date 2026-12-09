@@ -16,8 +16,16 @@ export function isClipEditorRenderId(id: string): boolean {
   return /^clip-editor-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id);
 }
 
+export function isClipEditorAuxJobId(id: string): boolean {
+  return /^clip-editor-(?:captions|composition)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id);
+}
+
 export function abandonedEditorRenderKey(id: string): string {
   return `clip-editor-abandoned:${id}`;
+}
+
+export function abandonedEditorCompositionKey(id: string): string {
+  return `clip-editor-comp-abandoned:${id}`;
 }
 
 /**

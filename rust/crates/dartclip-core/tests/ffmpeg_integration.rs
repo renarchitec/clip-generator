@@ -2824,3 +2824,701 @@ fi
         "TempDir must clean up on cancellation"
     );
 }
+
+fn frame_by_index(tools: &ToolPaths, video: &Path, index: u64) -> RgbImage {
+    let filter = format!("select='eq(n\\,{index})'");
+    let out = execute(ffmpeg(&tools.ffmpeg).arg("-i").arg(video).args([
+        "-vf",
+        &filter,
+        "-vsync",
+        "0",
+        "-frames:v",
+        "1",
+        "-c:v",
+        "png",
+        "-threads",
+        "1",
+        "-f",
+        "image2pipe",
+        "pipe:1",
+    ]));
+    image::load_from_memory(&out.stdout).unwrap().to_rgb8()
+}
+
+fn count_video_frames(tools: &ToolPaths, video: &Path) -> u64 {
+    let out = execute(
+        Command::new(&tools.ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-count_frames",
+                "-show_entries",
+                "stream=nb_read_frames",
+                "-of",
+                "default=nw=1:nk=1",
+            ])
+            .arg(video),
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u64>()
+        .expect("nb_read_frames")
+}
+
+fn decode_pcm_stereo_44k1(tools: &Path, video: &Path) -> Vec<i16> {
+    let out = execute(ffmpeg(tools).arg("-i").arg(video).args([
+        "-vn",
+        "-ac",
+        "2",
+        "-ar",
+        "44100",
+        "-f",
+        "s16le",
+        "-acodec",
+        "pcm_s16le",
+        "pipe:1",
+    ]));
+    out.stdout
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .collect()
+}
+
+#[tokio::test]
+async fn nle_primary_cuts_and_canonical_single_enforce_30fps_clock_and_zero_removed_frame_leak() {
+    use dartclip_core::models::{FacecamLayout, MediaCutSegment, NormalizedCrop};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let tools = tools(root).await;
+    let src = root.join("clock_source.mp4");
+
+    // 100fps exact-integer fixture:
+    // 0.00..1.22s (122 frames, 53802 samples) RED + silence;
+    // 1.22..2.00s (78 frames, 34398 samples) MAGENTA + loud 1500Hz tone (removed gap);
+    // 2.00..3.00s (100 frames, 44100 samples) LIME + silence.
+    execute(
+        ffmpeg(&tools.ffmpeg)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=640x360:r=100:d=1.22",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=44100:cl=stereo:d=1.22",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=magenta:s=640x360:r=100:d=0.78",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=1500:sample_rate=44100:duration=0.78",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=lime:s=640x360:r=100:d=1.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=44100:cl=stereo:d=1.0",
+                "-filter_complex",
+                "[1:a]atrim=end_sample=53802[a0];[3:a]aformat=channel_layouts=stereo,volume=0.9,atrim=end_sample=34398[loud];[5:a]atrim=end_sample=44100[a2];[0:v][a0][2:v][loud][4:v][a2]concat=n=3:v=1:a=1[v][a]",
+                "-map",
+                "[v]",
+                "-map",
+                "[a]",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "1",
+                "-c:a",
+                "aac",
+                "-ar",
+                "44100",
+            ])
+            .arg(&src),
+    );
+
+    let mut cfg = PipelineConfig::new(tools.clone(), root.join("clips"));
+    cfg.font_dir = Some(fonts());
+    let pipeline = Pipeline::new(cfg);
+
+    // 1.22s -> floor(1.22 * 30 + 0.5) = 37 frames (1.233333s > 1.22s!), 1.0s -> 30 frames => 67 total frames.
+    let cuts = vec![
+        MediaCutSegment {
+            start_sec: 0.0,
+            end_sec: 1.22,
+        },
+        MediaCutSegment {
+            start_sec: 2.0,
+            end_sec: 3.0,
+        },
+    ];
+    assert_eq!(MediaCutSegment::frames(0.0, 1.22), 37);
+    assert_eq!(MediaCutSegment::total_frames(0.0, 3.0, Some(&cuts)), 67);
+
+    let manual_fc = FacecamLayout {
+        facecam: NormalizedCrop {
+            x: 0.0,
+            y: 0.0,
+            w: 0.5,
+            h: 0.5,
+        },
+        content: NormalizedCrop {
+            x: 0.25,
+            y: 0.25,
+            w: 0.5,
+            h: 0.5,
+        },
+        ratio: 0.4,
+        swap: false,
+    };
+
+    for (idx, (reframe, facecam, fc_layout)) in [
+        (ReframeMode::CenterCrop, false, None),
+        (ReframeMode::BlurredFill, false, None),
+        (ReframeMode::CenterCrop, true, Some(manual_fc)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out = root.join(format!("multicut_{idx}.mp4"));
+        let opts = RenderOptions {
+            reframe,
+            facecam,
+            facecam_layout: fc_layout,
+            captions: false,
+            primary_segments: Some(cuts.clone()),
+            exact_range: true,
+            editor_timeline_version: Some(1),
+            ..RenderOptions::default()
+        };
+        let moment = Moment {
+            start: 0.0,
+            end: 3.0,
+            title: "Clock".into(),
+            reason: "test".into(),
+            hook_text: None,
+            viral_score: None,
+            scores: None,
+            primary_goal_fit: None,
+            selection_reason: None,
+            hook_variants: vec![],
+        };
+        pipeline
+            .render_one(&src, &moment, &[], &out, &opts, &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(count_video_frames(&tools, &out), 67, "layout {idx}");
+        let f36 = frame_by_index(&tools, &out, 36);
+        let f37 = frame_by_index(&tools, &out, 37);
+        assert_rgb(&f36, 540, 1200, [255, 0, 0]);
+        assert_rgb(&f37, 540, 1200, [0, 255, 0]);
+
+        let pcm = decode_pcm_stereo_44k1(&tools.ffmpeg, &out);
+        let stereo_frames = pcm.len() / 2;
+        assert!(
+            (stereo_frames as i64 - 67 * 1470).abs() <= 2048,
+            "expected ~98490 stereo samples (67 * 1470), got {stereo_frames}"
+        );
+        let peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(
+            peak < 400,
+            "removed gap audio leaked into multicut output (peak={peak})"
+        );
+    }
+
+    // Canonical single-segment (0.0..1.22s -> 37 frames) also holds frame 36 without leaking frame/audio at >=1.22s.
+    let single_out = root.join("canonical_single.mp4");
+    let single_opts = RenderOptions {
+        reframe: ReframeMode::CenterCrop,
+        captions: false,
+        exact_range: true,
+        editor_timeline_version: Some(1),
+        ..RenderOptions::default()
+    };
+    let single_moment = Moment {
+        start: 0.0,
+        end: 1.22,
+        title: "Single".into(),
+        reason: "test".into(),
+        hook_text: None,
+        viral_score: None,
+        scores: None,
+        primary_goal_fit: None,
+        selection_reason: None,
+        hook_variants: vec![],
+    };
+    pipeline
+        .render_one(
+            &src,
+            &single_moment,
+            &[],
+            &single_out,
+            &single_opts,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(count_video_frames(&tools, &single_out), 37);
+    assert_rgb(
+        &frame_by_index(&tools, &single_out, 36),
+        540,
+        960,
+        [255, 0, 0],
+    );
+    let single_pcm = decode_pcm_stereo_44k1(&tools.ffmpeg, &single_out);
+    let single_peak = single_pcm
+        .iter()
+        .map(|s| s.unsigned_abs())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        single_peak < 400,
+        "removed gap audio leaked into single-segment output (peak={single_peak})"
+    );
+}
+
+#[tokio::test]
+async fn nle_edited_captions_ass_escaping_cut_boundaries_and_deleted_words() {
+    use dartclip_core::{
+        models::{
+            CaptionCueEdit, EditorCaptionSource, EditorCaptionWord, EditorSourceCaptionCue,
+            MediaCutSegment,
+        },
+        subtitles::{ass_text_for_editor_plan, resolve_editor_caption_parts},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let tools = tools(root).await;
+    let src = root.join("caption_source.mp4");
+    execute(
+        ffmpeg(&tools.ffmpeg)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=640x360:r=30:d=6.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=44100:cl=stereo:d=6.0",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&src),
+    );
+
+    let caption_source = EditorCaptionSource {
+        version: 1,
+        covered_ranges: vec![MediaCutSegment {
+            start_sec: 0.0,
+            end_sec: 6.0,
+        }],
+        cues: vec![
+            EditorSourceCaptionCue {
+                id: "cue_escape".into(),
+                start_sec: 0.2,
+                end_sec: 1.2,
+                text: "Original phrase".into(),
+                words: None,
+            },
+            EditorSourceCaptionCue {
+                id: "cue_split".into(),
+                start_sec: 1.4,
+                end_sec: 4.6,
+                text: "KeepOne DropGap KeepTwo".into(),
+                words: Some(vec![
+                    EditorCaptionWord {
+                        start_sec: 1.5,
+                        end_sec: 1.9,
+                        text: "KeepOne".into(),
+                    },
+                    EditorCaptionWord {
+                        start_sec: 2.4,
+                        end_sec: 3.5,
+                        text: "DropGap".into(),
+                    },
+                    EditorCaptionWord {
+                        start_sec: 4.1,
+                        end_sec: 4.5,
+                        text: "KeepTwo".into(),
+                    },
+                ]),
+            },
+            EditorSourceCaptionCue {
+                id: "cue_hidden".into(),
+                start_sec: 4.7,
+                end_sec: 5.4,
+                text: "DeletedSecret".into(),
+                words: None,
+            },
+        ],
+    };
+
+    let edits = vec![
+        CaptionCueEdit {
+            cue_id: "cue_escape".into(),
+            start_sec: None,
+            end_sec: None,
+            text: Some(r"Path C:\new\Nline {\b1} literal".into()),
+            hidden: None,
+        },
+        CaptionCueEdit {
+            cue_id: "cue_hidden".into(),
+            start_sec: None,
+            end_sec: None,
+            text: None,
+            hidden: Some(true),
+        },
+    ];
+    let cuts = vec![
+        MediaCutSegment {
+            start_sec: 0.0,
+            end_sec: 2.0,
+        },
+        MediaCutSegment {
+            start_sec: 4.0,
+            end_sec: 5.5,
+        },
+    ];
+
+    let mut style = CaptionStyle::from_preset("hook");
+    style.uppercase = false;
+    let parts = resolve_editor_caption_parts(&caption_source, Some(&edits), &cuts).unwrap();
+    let ass = ass_text_for_editor_plan(&parts, 1080, 1920, false, Some(&style), None);
+    assert!(ass.contains("C:\\\u{2060}new\\\u{2060}Nline"), "{ass}");
+    assert!(ass.contains("\\{\\\u{2060}b1\\}"), "{ass}");
+    assert!(ass.contains("KeepOne"));
+    assert!(ass.contains("KeepTwo"));
+    assert!(
+        !ass.contains("DropGap"),
+        "cut-interval word must be omitted: {ass}"
+    );
+    assert!(
+        !ass.contains("DeletedSecret"),
+        "hidden cue must be omitted: {ass}"
+    );
+    assert!(
+        ass.contains("Dialogue: 0,0:00:02.10,0:00:02.50"),
+        "KeepTwo (4.1..4.5 after 2.0s first cut) must land at 2.10..2.50: {ass}"
+    );
+
+    let mut cfg = PipelineConfig::new(tools.clone(), root.join("clips"));
+    cfg.font_dir = Some(fonts());
+    let pipeline = Pipeline::new(cfg);
+    let out = root.join("captions_rendered.mp4");
+    let opts = RenderOptions {
+        captions: true,
+        caption_style: Some(style),
+        primary_segments: Some(cuts),
+        exact_range: true,
+        editor_timeline_version: Some(1),
+        editor_caption_source: Some(caption_source),
+        caption_cue_edits: Some(edits),
+        ..RenderOptions::default()
+    };
+    let moment = Moment {
+        start: 0.0,
+        end: 5.5,
+        title: "Captions".into(),
+        reason: "test".into(),
+        hook_text: None,
+        viral_score: None,
+        scores: None,
+        primary_goal_fit: None,
+        selection_reason: None,
+        hook_variants: vec![],
+    };
+    pipeline
+        .render_one(&src, &moment, &[], &out, &opts, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let active_caption_frame = frame_by_index(&tools, &out, 15);
+    let hidden_caption_frame = frame_by_index(&tools, &out, 90);
+    let count_bright = |img: &RgbImage| -> usize {
+        img.pixels()
+            .filter(|p| p[0] > 180 && p[1] > 180 && p[2] > 180)
+            .count()
+    };
+    assert!(
+        count_bright(&active_caption_frame) > 200,
+        "escaped caption must render visible glyphs"
+    );
+    assert_eq!(
+        count_bright(&hidden_caption_frame),
+        0,
+        "hidden cue window must render zero caption pixels"
+    );
+}
+
+#[tokio::test]
+async fn nle_motion_presets_active_boundaries_untransformed_overlays_and_clean_composition_preview()
+{
+    use dartclip_core::models::{
+        CaptionStyle, EditorCaptionSource, EditorSourceCaptionCue, MediaCutSegment, MotionEasing,
+        MotionPreset, MotionSegment,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let tools = tools(root).await;
+    let clips_dir = root.join("clips");
+    std::fs::create_dir_all(&clips_dir).unwrap();
+
+    // 360x640 (9:16) 1.0s = 30 frames black video with bright red vertical marker bar at x=84..96 (center x=90 => 270 on 1080w).
+    let src = clips_dir.join("marker_source.mp4");
+    execute(
+        ffmpeg(&tools.ffmpeg)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=360x640:r=30:d=1.0,drawbox=x=84:y=160:w=12:h=200:color=red@1:t=fill",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=44100:cl=stereo:d=1.0",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "1",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&src),
+    );
+
+    // Pure blue watermark at top-right (x=0.85, y=0.12) and ASS caption at bottom.
+    let wm_path = clips_dir.join("wm_blue.png");
+    let mut wm_img = RgbaImage::new(80, 80);
+    for px in wm_img.pixels_mut() {
+        *px = Rgba([0, 80, 255, 255]);
+    }
+    wm_img.save(&wm_path).unwrap();
+
+    let caption_source = EditorCaptionSource {
+        version: 1,
+        covered_ranges: vec![MediaCutSegment {
+            start_sec: 0.0,
+            end_sec: 1.0,
+        }],
+        cues: vec![EditorSourceCaptionCue {
+            id: "cue_all".into(),
+            start_sec: 0.0,
+            end_sec: 1.0,
+            text: "OVERLAY".into(),
+            words: None,
+        }],
+    };
+    let mut static_caption_style = CaptionStyle::from_preset("hook");
+    static_caption_style.animate = false;
+
+    let mut cfg = PipelineConfig::new(tools.clone(), &clips_dir);
+    cfg.font_dir = Some(fonts());
+    let pipeline = Pipeline::new(cfg);
+
+    let red_centroid_x = |img: &RgbImage| -> f64 {
+        let mut sum_x = 0_u64;
+        let mut count = 0_u64;
+        for y in 550..900 {
+            for x in 0..img.width() {
+                let Rgb([r, g, b]) = *img.get_pixel(x, y);
+                if r > 160 && g < 60 && b < 60 {
+                    sum_x += u64::from(x);
+                    count += 1;
+                }
+            }
+        }
+        assert!(count > 50, "red marker bar not found");
+        sum_x as f64 / count as f64
+    };
+
+    let presets = [
+        (MotionPreset::ZoomIn, MotionEasing::Linear),
+        (MotionPreset::ZoomOut, MotionEasing::EaseInOut),
+        (MotionPreset::PunchIn, MotionEasing::EaseInOut),
+        (MotionPreset::PanLeft, MotionEasing::Linear),
+        (MotionPreset::PanRight, MotionEasing::Linear),
+    ];
+
+    for (idx, (preset, easing)) in presets.into_iter().enumerate() {
+        let out = root.join(format!("motion_{idx}.mp4"));
+        let opts = RenderOptions {
+            reframe: ReframeMode::CenterCrop,
+            captions: true,
+            caption_style: Some(static_caption_style.clone()),
+            watermarks: vec![(
+                Watermark {
+                    file_path: "wm_blue.png".into(),
+                    x: 0.85,
+                    y: 0.12,
+                    scale: 0.12,
+                    opacity: 1.0,
+                    ..Watermark::default()
+                },
+                wm_path.clone(),
+            )],
+            exact_range: true,
+            editor_timeline_version: Some(1),
+            editor_caption_source: Some(caption_source.clone()),
+            motion_segments: Some(vec![MotionSegment {
+                id: format!("m_{idx}"),
+                start_sec: 0.2,
+                end_sec: 0.6,
+                preset,
+                intensity: 0.25,
+                easing,
+            }]),
+            ..RenderOptions::default()
+        };
+        let moment = Moment {
+            start: 0.0,
+            end: 1.0,
+            title: "Motion".into(),
+            reason: "test".into(),
+            hook_text: None,
+            viral_score: None,
+            scores: None,
+            primary_goal_fit: None,
+            selection_reason: None,
+            hook_variants: vec![],
+        };
+        pipeline
+            .render_one(&src, &moment, &[], &out, &opts, &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(count_video_frames(&tools, &out), 30);
+        let f_before = frame_by_index(&tools, &out, 2);
+        let f_after = frame_by_index(&tools, &out, 22);
+        let x_before = red_centroid_x(&f_before);
+        let x_after = red_centroid_x(&f_after);
+        assert!(
+            (x_before - 270.0).abs() <= 4.0 && (x_after - x_before).abs() <= 2.0,
+            "inactive frames must stay at identity x~270 (before={x_before}, after={x_after})"
+        );
+
+        let probe_idx = match preset {
+            MotionPreset::ZoomOut => 6,
+            _ => 17,
+        };
+        let f_active = frame_by_index(&tools, &out, probe_idx);
+        let x_active = red_centroid_x(&f_active);
+        match preset {
+            MotionPreset::ZoomIn | MotionPreset::ZoomOut | MotionPreset::PunchIn => {
+                assert!(
+                    x_active < x_before - 35.0,
+                    "{preset:?} active frame must zoom marker left of {x_before}, got {x_active}"
+                );
+            }
+            MotionPreset::PanLeft => {
+                assert!(
+                    x_active > x_before + 15.0,
+                    "PanLeft active frame must shift picture right of {x_before}, got {x_active}"
+                );
+            }
+            MotionPreset::PanRight => {
+                assert!(
+                    x_active < x_before - 50.0,
+                    "PanRight active frame must shift picture left of {x_before}, got {x_active}"
+                );
+            }
+        }
+
+        // Watermark & ASS caption coordinates must stay identical on active vs inactive frames.
+        let wm_bbox = |img: &RgbImage| -> (u32, u32, u32, u32) {
+            let (mut min_x, mut min_y, mut max_x, mut max_y) = (u32::MAX, u32::MAX, 0, 0);
+            for y in 50..420 {
+                for x in 700..1079 {
+                    let Rgb([r, _, b]) = *img.get_pixel(x, y);
+                    if b > 180 && r < 60 {
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            (min_x, min_y, max_x, max_y)
+        };
+        let cap_bbox = |img: &RgbImage| -> (u32, u32, u32, u32) {
+            let (mut min_x, mut min_y, mut max_x, mut max_y) = (u32::MAX, u32::MAX, 0, 0);
+            for y in 1150..1850 {
+                for x in 100..980 {
+                    let Rgb([r, g, _]) = *img.get_pixel(x, y);
+                    if r > 200 && g > 200 {
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            (min_x, min_y, max_x, max_y)
+        };
+        let (wx0, wy0, wx1, wy1) = wm_bbox(&f_before);
+        let (wxa, wya, wxb, wyb) = wm_bbox(&f_active);
+        assert!(
+            wx0.abs_diff(wxa) <= 1
+                && wy0.abs_diff(wya) <= 1
+                && wx1.abs_diff(wxb) <= 1
+                && wy1.abs_diff(wyb) <= 1,
+            "watermark moved during {preset:?}: ({wx0},{wy0}..{wx1},{wy1}) vs ({wxa},{wya}..{wxb},{wyb})"
+        );
+        let (cx0, cy0, cx1, cy1) = cap_bbox(&f_before);
+        let (cxa, cya, cxb, cyb) = cap_bbox(&f_active);
+        assert!(
+            cx0.abs_diff(cxa) <= 1
+                && cy0.abs_diff(cya) <= 1
+                && cx1.abs_diff(cxb) <= 1
+                && cy1.abs_diff(cyb) <= 1,
+            "ASS caption moved during {preset:?}: ({cx0},{cy0}..{cx1},{cy1}) vs ({cxa},{cya}..{cxb},{cyb})"
+        );
+    }
+
+    // Clean composition preview job outputs 540x960 at 30fps with zero burned overlays.
+    let comp_job = JobData::from_json(serde_json::json!({
+        "jobId": "comp-preview-1",
+        "url": "media://marker",
+        "primarySource": { "kind": "upload", "filePath": "marker_source.mp4", "durationSec": 1.0 },
+        "mode": "manual",
+        "aspectRatio": "9:16",
+        "reframe": "center_crop",
+        "captions": true,
+        "params": { "clipCount": 1, "targetDurationSec": 1.0 },
+        "ranges": [{ "start": 0.0, "end": 1.0 }],
+        "editorCompositionPrep": { "outPath": ".editor-composition/comp_clean.mp4", "maxWidth": 540 }
+    }))
+    .unwrap();
+    let comp_res = pipeline
+        .run_job(&comp_job, &CancellationToken::new(), |_| {
+            std::future::ready(())
+        })
+        .await
+        .unwrap();
+    let comp_info = comp_res.editor_composition.expect("editor_composition");
+    assert_eq!(comp_info.frame_count, 30);
+    let comp_path = clips_dir.join(&comp_info.file);
+    let probed = probe_media(&tools.ffprobe, &comp_path).await.unwrap();
+    assert_eq!((probed.width, probed.height), (540, 960));
+    assert_eq!(count_video_frames(&tools, &comp_path), 30);
+}

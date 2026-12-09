@@ -14,6 +14,7 @@ fn editor_without_source(mut value: Value) -> Value {
         obj.remove("sourcePrep");
         obj.remove("sourceUrl");
         obj.remove("sourceTimelineOffset");
+        obj.remove("filmstrip");
     }
     value
 }
@@ -3152,9 +3153,13 @@ fi
     std::fs::set_permissions(&ytdlp, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let api = Server::new(&dir).await;
-    let wm_form = Form::new()
-        .text("name", "Logo")
-        .part("file", Part::bytes(wm_bytes).file_name("wm.png").mime_str("image/png").unwrap());
+    let wm_form = Form::new().text("name", "Logo").part(
+        "file",
+        Part::bytes(wm_bytes)
+            .file_name("wm.png")
+            .mime_str("image/png")
+            .unwrap(),
+    );
     let wm = created(api.post("/watermarks").multipart(wm_form)).await;
     let wm_id = wm["id"].as_str().unwrap();
 
@@ -3187,10 +3192,7 @@ fi
     .unwrap();
     assert_eq!(finished["status"], "done", "{finished}");
     let clip_id = finished["clips"][0]["id"].as_str().unwrap();
-    assert_eq!(
-        std::fs::read_to_string(&dl_log).unwrap().lines().count(),
-        1
-    );
+    assert_eq!(std::fs::read_to_string(&dl_log).unwrap().lines().count(), 1);
 
     let editor_state = ok(api.get(&format!("/clips/{clip_id}/editor"))).await;
     let mut settings = editor_state["settings"].clone();
@@ -3214,6 +3216,391 @@ fi
         1,
         "Desktop Clip Editor watermark fix must hit .render-source-cache/v1 with 0 re-downloads"
     );
+
+    api.stop();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn nle_sqlite_migration_filmstrip_captions_motion_and_composition_preview() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let clips_dir = dir.path().join("clips");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(clips_dir.join("legacy-job")).unwrap();
+    std::fs::write(clips_dir.join("legacy-job/clip-01.mp4"), b"legacy-clip").unwrap();
+
+    // 1. Pre-upgrade SQLite DB fixture WITHOUT `editor_caption_source_json` opened twice (idempotence).
+    {
+        let conn = rusqlite::Connection::open(data_dir.join("dartclip.db")).unwrap();
+        let pre_upgrade_schema =
+            include_str!("../src/schema.sql").replace("  editor_caption_source_json TEXT,\n", "");
+        assert!(
+            !pre_upgrade_schema.contains("editor_caption_source_json"),
+            "pre-upgrade schema must omit editor_caption_source_json"
+        );
+        conn.execute_batch(&pre_upgrade_schema).unwrap();
+        conn.execute_batch(
+            "INSERT INTO jobs (id, url, status, mode, created_at, updated_at)
+             VALUES ('legacy-job', 'https://www.youtube.com/watch?v=12345678901', 'done', 'manual', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             INSERT INTO clips (id, job_id, title, start_sec, end_sec, file_path, created_at)
+             VALUES ('legacy-clip', 'legacy-job', 'Legacy Clip', 0.0, 2.0, 'legacy-job/clip-01.mp4', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+    }
+
+    // First open migrates `editor_caption_source_json`; second open verifies idempotence.
+    {
+        let api1 = Server::new(&dir).await;
+        let legacy_view = ok(api1.get("/clips/legacy-clip/editor")).await;
+        assert_eq!(legacy_view["clip"]["id"], "legacy-clip");
+        assert_eq!(legacy_view["captionSourceStatus"], "ready");
+        assert_eq!(legacy_view["captionCues"]["version"], 1);
+        assert_eq!(legacy_view["captionCues"]["cues"], json!([]));
+        api1.stop();
+    }
+    {
+        let conn = rusqlite::Connection::open(data_dir.join("dartclip.db")).unwrap();
+        let has_col: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('clips') WHERE name='editor_caption_source_json')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            has_col,
+            "editor_caption_source_json column must exist after migration"
+        );
+    }
+
+    // Install local ffmpeg/ffprobe + fake yt-dlp serving VTT subtitles without downloading video on --skip-download.
+    let ffmpeg_bin = dartclip_core::tools::ensure_tool_installed(dir.path(), "ffmpeg")
+        .await
+        .expect("ffmpeg");
+    let ffprobe_bin = dartclip_core::tools::ensure_tool_installed(dir.path(), "ffprobe")
+        .await
+        .expect("ffprobe");
+    let bin_dir = data_dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let _ = std::os::unix::fs::symlink(&ffmpeg_bin, bin_dir.join("ffmpeg"));
+    let _ = std::os::unix::fs::symlink(&ffprobe_bin, bin_dir.join("ffprobe"));
+
+    let src_mp4 = dir.path().join("nle_src.mp4");
+    let status = std::process::Command::new(&ffmpeg_bin)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=360x640:rate=30:duration=3.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=44100:cl=stereo:d=3.0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ])
+        .arg(&src_mp4)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let vtt_file = dir.path().join("nle_subs.vtt");
+    std::fs::write(
+        &vtt_file,
+        "WEBVTT\n\n00:00:00.200 --> 00:00:01.200\nFirst desktop line\n\n00:00:01.400 --> 00:00:02.600\nSecond desktop line\n",
+    )
+    .unwrap();
+    let video_dl_log = dir.path().join("video_downloads.log");
+    std::fs::write(&video_dl_log, "").unwrap();
+    let ytdlp = bin_dir.join("yt-dlp");
+    std::fs::write(
+        &ytdlp,
+        format!(
+            r#"#!/bin/sh
+skip=""
+out=""
+dump=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --version) echo "2026.01.01"; exit 0;;
+    -j|--dump-single-json) dump=1; shift;;
+    --skip-download) skip=1; shift;;
+    -o) out="$2"; shift 2;;
+    *) shift;;
+  esac
+done
+if [ -n "$dump" ]; then
+  printf '%s\n' '{{"id":"12345678901","is_live":false,"live_status":"not_live","duration":3.0}}'
+  exit 0
+fi
+if [ -n "$skip" ]; then
+  if [ -n "$out" ]; then
+    base=$(printf '%s' "$out" | sed 's/\.%(ext)s$//')
+    cp "{vtt}" "${{base}}.en.vtt"
+  fi
+  exit 0
+fi
+echo "download" >> "{log}"
+dest="${{out%.%(ext)s}}.mp4"
+cp "{src}" "$dest"
+"#,
+            vtt = vtt_file.display(),
+            log = video_dl_log.display(),
+            src = src_mp4.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ytdlp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Second open (idempotent migration) + upload local MP4 media asset so filmstrip & composition work locally.
+    let api = Server::new(&dir).await;
+    let mp4_bytes = std::fs::read(&src_mp4).unwrap();
+    let upload_form = Form::new().part(
+        "file",
+        Part::bytes(mp4_bytes)
+            .file_name("local.mp4")
+            .mime_str("video/mp4")
+            .unwrap(),
+    );
+    let media_asset = created(api.post("/media").multipart(upload_form)).await;
+    let media_id = media_asset["id"].as_str().unwrap();
+
+    let job = created(api.post("/jobs").json(&json!({
+        "url": SOURCE,
+        "primarySource": { "kind": "upload", "mediaId": media_id },
+        "mode": "manual",
+        "aspectRatio": "9:16",
+        "reframe": "center_crop",
+        "captions": false,
+        "normalizeAudio": false,
+        "hookBanner": false,
+        "targetDurationSec": 30,
+        "clipCount": 1,
+        "ranges": [{ "start": 0.0, "end": 2.0, "title": "Local NLE Clip" }]
+    })))
+    .await;
+    let job_id = job["id"].as_str().unwrap();
+    let finished = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let snap = ok(api.get(&format!("/jobs/{job_id}"))).await;
+            if matches!(snap["status"].as_str(), Some("done" | "failed")) {
+                break snap;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(finished["status"], "done", "{finished}");
+    let clip_id = finished["clips"][0]["id"].as_str().unwrap();
+
+    // 2. Filmstrip endpoint on Local API: 200 768x162 JPEG, 304 ETag, 404 bad tier/page/key, zero yt-dlp downloads.
+    let view = ok(api.get(&format!("/clips/{clip_id}/editor"))).await;
+    let source_key = view["filmstrip"]["primary"]["sourceKey"]
+        .as_str()
+        .expect("filmstrip.primary.sourceKey");
+    assert_eq!(source_key.len(), 64);
+
+    let sprite_res = response(
+        api.get(&format!(
+            "/clips/{clip_id}/editor/filmstrip/{source_key}/1/0"
+        )),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(sprite_res.headers()["content-type"], "image/jpeg");
+    let etag = sprite_res.headers()["etag"].to_str().unwrap().to_owned();
+    let sprite_bytes = sprite_res.bytes().await.unwrap();
+    let dims =
+        image::ImageReader::with_format(Cursor::new(&sprite_bytes), image::ImageFormat::Jpeg)
+            .into_dimensions()
+            .unwrap();
+    assert_eq!(dims, (768, 162));
+
+    response(
+        api.get(&format!(
+            "/clips/{clip_id}/editor/filmstrip/{source_key}/1/0"
+        ))
+        .header("if-none-match", &etag),
+        StatusCode::NOT_MODIFIED,
+    )
+    .await;
+    for bad_path in [
+        format!("/clips/{clip_id}/editor/filmstrip/{}/1/0", "0".repeat(64)),
+        format!("/clips/{clip_id}/editor/filmstrip/{source_key}/3/0"),
+        format!("/clips/{clip_id}/editor/filmstrip/{source_key}/1/9"),
+        format!("/clips/legacy-clip/editor/filmstrip/{source_key}/1/0"),
+    ] {
+        response(api.get(&bad_path), StatusCode::NOT_FOUND).await;
+    }
+    assert_eq!(std::fs::read_to_string(&video_dl_log).unwrap().trim(), "");
+
+    // 3. Caption cues prepare on legacy remote clip acquires VTT cues without bumping editorRevision or downloading video.
+    let prep_res = accepted(
+        api.post("/clips/legacy-clip/editor/caption-cues/prepare")
+            .json(&json!({ "ranges": [{ "startSec": 0.0, "endSec": 2.0 }] })),
+    )
+    .await;
+    assert_eq!(prep_res["status"], "preparing");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let has_cues = {
+                let conn = rusqlite::Connection::open(data_dir.join("dartclip.db")).unwrap();
+                conn.query_row(
+                    "SELECT editor_caption_source_json FROM clips WHERE id='legacy-clip'",
+                    [],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .unwrap()
+                .is_some_and(|raw| raw.contains("First desktop line"))
+            };
+            if has_cues {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Zero video downloads occurred during filmstrip + caption-cues/prepare!
+    assert_eq!(std::fs::read_to_string(&video_dl_log).unwrap().trim(), "");
+
+    let hydrated_legacy = ok(api.get("/clips/legacy-clip/editor")).await;
+    assert_eq!(hydrated_legacy["clip"]["editorRevision"], 0);
+    let legacy_cue_texts: Vec<&str> = hydrated_legacy["captionCues"]["cues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["text"].as_str())
+        .collect();
+    assert_eq!(
+        legacy_cue_texts.join(" "),
+        "First desktop line Second desktop line"
+    );
+
+    let ready_again = ok(api
+        .post("/clips/legacy-clip/editor/caption-cues/prepare")
+        .json(&json!({ "ranges": [{ "startSec": 0.0, "endSec": 2.0 }] })))
+    .await;
+    assert_eq!(ready_again["status"], "ready");
+
+    // Save validation on Local API: 422 caption_source_incomplete when captions enabled with edits on uncovered clip.
+    let incomplete_err = data(
+        api.post(&format!("/clips/{clip_id}/editor")).json(&json!({
+            "mode": "overwrite",
+            "settings": {
+                "start": 0.0,
+                "end": 2.0,
+                "captions": true,
+                "captionCueEdits": [{ "cueId": "cue_missing", "text": "Hello" }]
+            }
+        })),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    assert_eq!(incomplete_err["code"], "caption_source_incomplete");
+
+    // 4. Composition preview lifecycle + compositionPreviewKey save validation (409 composition_stale vs 202).
+    let stale_rev = data(
+        api.post(&format!("/clips/{clip_id}/editor/composition-preview"))
+            .json(&json!({
+                "baseRevision": 7,
+                "settings": { "start": 0.0, "end": 2.0 }
+            })),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(stale_rev["code"], "composition_stale");
+
+    let comp_start = accepted(
+        api.post(&format!("/clips/{clip_id}/editor/composition-preview"))
+            .json(&json!({
+                "baseRevision": 0,
+                "settings": { "start": 0.0, "end": 2.0, "reframe": "blurred_fill" }
+            })),
+    )
+    .await;
+    let comp_key = comp_start["key"].as_str().unwrap().to_owned();
+    let comp_ready = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let st = ok(api.get(&format!(
+                "/clips/{clip_id}/editor/composition-preview/{comp_key}"
+            )))
+            .await;
+            if st["status"] == "ready" {
+                break st;
+            }
+            assert_ne!(st["status"], "failed", "{st}");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(comp_ready["frameCount"], 60);
+
+    let partial_video = response(
+        api.get(&format!(
+            "/clips/{clip_id}/editor/composition-preview/{comp_key}/video"
+        ))
+        .header("range", "bytes=0-31"),
+        StatusCode::PARTIAL_CONTENT,
+    )
+    .await;
+    assert_eq!(partial_video.bytes().await.unwrap().len(), 32);
+
+    let mismatched_save = data(
+        api.post(&format!("/clips/{clip_id}/editor")).json(&json!({
+            "mode": "overwrite",
+            "compositionPreviewKey": comp_key,
+            "settings": { "start": 0.0, "end": 1.5, "reframe": "blurred_fill" }
+        })),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(mismatched_save["code"], "composition_stale");
+
+    let valid_save = accepted(api.post(&format!("/clips/{clip_id}/editor")).json(&json!({
+        "mode": "overwrite",
+        "compositionPreviewKey": comp_key,
+        "settings": {
+            "start": 0.0,
+            "end": 2.0,
+            "reframe": "blurred_fill",
+            "captions": false,
+            "motionSegments": [{
+                "id": "mot_1",
+                "startSec": 0.2,
+                "endSec": 1.0,
+                "preset": "zoom_in",
+                "intensity": 0.2,
+                "easing": "ease_in_out"
+            }]
+        }
+    })))
+    .await;
+    let done_save =
+        poll_editor_render(&api, clip_id, valid_save["renderId"].as_str().unwrap()).await;
+    assert_eq!(done_save["status"], "done", "{done_save}");
+
+    // Revision bumped to 1, so old composition key now returns 404.
+    response(
+        api.get(&format!(
+            "/clips/{clip_id}/editor/composition-preview/{comp_key}"
+        )),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
 
     api.stop();
 }

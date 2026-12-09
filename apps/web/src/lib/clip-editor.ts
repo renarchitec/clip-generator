@@ -1,13 +1,19 @@
 import type { QueryClient } from "@tanstack/react-query"
 import type { AspectRatio, Clip, JobSnapshot } from "./api"
-import type {
-  ClipActiveRenderSummary,
-  ClipEditorActiveRender,
-  ClipEditorActiveRendersResponse,
-  ClipEditorLastRender,
-  ClipEditorRenderProgress,
-  ClipEditorRenderStatus,
-  ClipEditorSourcePrep,
+import {
+  editorTotalFrames,
+  type CaptionCueEdit,
+  type ClipActiveRenderSummary,
+  type ClipEditorActiveRender,
+  type ClipEditorActiveRendersResponse,
+  type ClipEditorLastRender,
+  type ClipEditorRenderProgress,
+  type ClipEditorRenderStatus,
+  type ClipEditorSourcePrep,
+  type EditorCaptionSource,
+  type EditorCaptionSourceStatus,
+  type EditorFilmstripSources,
+  type MotionSegment,
 } from "@clipper/shared"
 export type {
   ClipActiveRenderSummary,
@@ -17,6 +23,7 @@ export type {
   WorkspacePreviewSourceResponse,
 } from "@clipper/shared"
 import { MAX_SEGMENTS, MIN_SEGMENT_SEC, hasSecondarySourceEnd } from "./split-cuts.ts"
+import { sanitizeCaptionCueEdits, sanitizeMotionSegments } from "./editor-nle.ts"
 import type { SourceWatermarkConfig } from "./source-watermark"
 import {
   clampSplitSyncOffset,
@@ -70,6 +77,8 @@ export type Settings = Pick<
   splitScreen?: SplitScreenConfig | null
   primarySegments?: MediaCutSegment[] | null
   splitTimeline?: SplitScreenSegment[] | null
+  captionCueEdits?: CaptionCueEdit[] | null
+  motionSegments?: MotionSegment[] | null
 }
 export type EditorClip = Clip & {
   jobId?: string
@@ -108,6 +117,9 @@ export type EditorData = {
   splitTimeline?: SplitScreenSegment[]
   activeRender?: ActiveRender | null
   lastRender?: LastRender | null
+  captionCues?: EditorCaptionSource
+  captionSourceStatus?: EditorCaptionSourceStatus
+  filmstrip?: EditorFilmstripSources
 }
 
 export function editorRangeKey(start: number, end: number) {
@@ -784,6 +796,8 @@ export function prepareEditorSaveSettings(
   const {
     primarySegments: _rawPrimarySegments,
     splitTimeline: _rawSplitTimeline,
+    captionCueEdits: _rawCaptionCueEdits,
+    motionSegments: _rawMotionSegments,
     ...restSettings
   } = settings
   const start =
@@ -794,6 +808,11 @@ export function prepareEditorSaveSettings(
     Array.isArray(primarySegments) && primarySegments.length > 0
       ? primarySegments[primarySegments.length - 1].endSec
       : restSettings.end
+  const totalFrames = validTrim(start, end)
+    ? editorTotalFrames(start, end, primarySegments)
+    : undefined
+  const captionCueEdits = sanitizeCaptionCueEdits(settings.captionCueEdits)
+  const motionSegments = sanitizeMotionSegments(settings.motionSegments, totalFrames)
   return {
     ...restSettings,
     start,
@@ -801,6 +820,8 @@ export function prepareEditorSaveSettings(
     ...(splitScreen !== undefined ? { splitScreen } : {}),
     ...(primarySegments !== undefined ? { primarySegments } : {}),
     ...(splitTimeline !== undefined ? { splitTimeline } : {}),
+    ...(captionCueEdits !== undefined ? { captionCueEdits } : {}),
+    ...(motionSegments !== undefined ? { motionSegments } : {}),
     watermark: sanitizeEditorWatermarks(settings.watermark),
     sourceWatermark,
     outro: sanitizeEditorOutro(settings.outro),
@@ -810,11 +831,21 @@ export function prepareEditorSaveSettings(
 export function settingsDiffer(initial: Settings, current: Settings): boolean {
   const a = prepareEditorSaveSettings(initial)
   const b = prepareEditorSaveSettings(current)
-  // Treat omitted and null primarySegments as identical when comparing dirtiness.
-  const norm = (obj: Record<string, unknown>) => ({
-    ...obj,
-    primarySegments: obj.primarySegments ?? null,
-  })
+  // Treat omitted and null optional timeline arrays as identical with canonical key order.
+  const norm = (obj: Record<string, unknown>) => {
+    const {
+      primarySegments,
+      captionCueEdits,
+      motionSegments,
+      ...rest
+    } = obj
+    return {
+      ...rest,
+      primarySegments: primarySegments ?? null,
+      captionCueEdits: captionCueEdits ?? null,
+      motionSegments: motionSegments ?? null,
+    }
+  }
   return JSON.stringify(norm(a)) !== JSON.stringify(norm(b))
 }
 
@@ -840,6 +871,18 @@ export function conflictRenderId(error: unknown): string | undefined {
   const { status, body } = (error ?? {}) as { status?: unknown; body?: unknown }
   const id = (body as { renderId?: unknown } | null | undefined)?.renderId
   return status === 409 && typeof id === "string" && id ? id : undefined
+}
+
+export function isCompositionStaleError(error: unknown): boolean {
+  const { status, body } = (error ?? {}) as { status?: unknown; body?: unknown }
+  const code = (body as { code?: unknown } | null | undefined)?.code
+  return status === 409 && code === "composition_stale"
+}
+
+export function isCaptionSourceIncompleteError(error: unknown): boolean {
+  const { status, body } = (error ?? {}) as { status?: unknown; body?: unknown }
+  const code = (body as { code?: unknown } | null | undefined)?.code
+  return status === 422 && code === "caption_source_incomplete"
 }
 
 /** Source clips the signed-in user is re-rendering in the editor (GET /clips/editor/renders/active). */

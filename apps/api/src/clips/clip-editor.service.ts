@@ -7,34 +7,55 @@ import { YtdlpCookiesService } from '../ytdlp-cookies/ytdlp-cookies.service';
 import { InjectQueue } from '@nestjs/bullmq';
 import { JobStatus, Prisma } from '@prisma/client';
 import type { Job, Queue, QueueEvents } from 'bullmq';
-import { randomUUID } from 'node:crypto';
-import { lstat, rm, unlink } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
+import { lstat, open, rm, unlink, type FileHandle } from 'node:fs/promises';
 import { extname } from 'node:path';
+import type { Response } from 'express';
 import {
   ASPECT_RATIOS, CAPTION_LANGUAGES, DEFAULT_ASPECT, DEFAULT_CAPTION_LANGUAGE, DEFAULT_REFRAME,
-  DEFAULT_TRANSCRIPT_SOURCE, REFRAME_MODES, TRANSCRIPT_SOURCES, normalizeCaptionStyle,
+  DEFAULT_TRANSCRIPT_SOURCE, EDITOR_ID_REGEX, REFRAME_MODES, TRANSCRIPT_SOURCES,
+  editorEffectiveCuts, editorTotalFrames, normalizeCaptionStyle,
   normalizeFreeCrop, normalizeSplitSyncOffset, normalizeHookMotion, normalizeHookTemplate, normalizeSourceWatermark, normalizeWorkspaceCaptionContext,
+  reflowMotionSegments,
 } from '@clipper/shared';
 import type {
-  ClipActiveRenderSummary, ClipEditorActiveRendersResponse, ClipEditorRenderMode, ClipEditorRenderProgress, ClipEditorRenderStatus, ClipEditorResponse, ClipEditorSettings, ClipResult, JobData, JobResult, ManualRange,
+  ClipActiveRenderSummary, ClipEditorActiveRendersResponse, ClipEditorRenderMode, ClipEditorRenderProgress, ClipEditorRenderStatus, ClipEditorResponse, ClipEditorSettings, ClipResult,
+  EditorCaptionSource, EditorCaptionSourceStatus, EditorCompositionAnalysis, EditorCompositionPreview,
+  JobData, JobResult, ManualRange, MediaCutSegment,
   ClipEditorSourcePrep, SplitScreenClipSource, PrimaryMediaSource, SaveClipEditorRequest, SaveClipEditorResponse, SplitScreenConfig, ThreePanelImageSource, UserRole,
 } from '@clipper/shared';
 import { AppConfig } from '../config/app-config.service';
 import { DemoService } from '../demo/demo.service';
 import { resolveSourceWatermarkForJob } from '../jobs/source-info';
-import { resolveExistingMediaFile } from '../media/media-helpers';
+import { ensureMediaDirectory, resolveExistingMediaFile } from '../media/media-helpers';
 import { MediaResolverService } from '../media/media-resolver.service';
 import { OutrosService } from '../outros/outros.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { platformCaptionsJson, sanitizeClipSocialMetadata, sanitizeClipTranscript, sanitizePlatformCaptions } from '../queue/clip-social';
 import { JobEventsService } from '../queue/job-events.service';
-import { QUEUE_EVENTS, QUEUE_NAME, abandonedEditorRenderKey, cancelKey, isClipEditorRenderId } from '../queue/queue.constants';
+import {
+  QUEUE_EVENTS, QUEUE_NAME, abandonedEditorCompositionKey, abandonedEditorRenderKey, cancelKey, isClipEditorRenderId,
+} from '../queue/queue.constants';
 import { normalizeStoredWatermarks, serializeWatermarkValue, type WatermarkJobPayload } from '../watermarks/watermark-helpers';
 import { WatermarksService } from '../watermarks/watermarks.service';
 import { readClipEngagement, readEngagementSettings, selectionPayload } from '../workspaces/engagement-settings';
-import { parseClipEditorRequest } from './clip-editor-settings';
+import { ClipEditorFilmstripService } from './clip-editor-filmstrip.service';
+import {
+  mergeEditorCaptionSources,
+  sanitizeEditorCaptionSource,
+  uncoveredEdlRanges,
+  validateCaptionCueEditsAgainstSource,
+  validateMotionSegmentsSyntax,
+} from './clip-editor-nle.helpers';
+import {
+  parseCaptionPrepRequest,
+  parseClipEditorRequest,
+  parseCompositionPreviewRequest,
+} from './clip-editor-settings';
 import { ClipEditorSourceService, MAX_SECONDARY_EDITOR_SPAN_SEC, workspaceScopeId } from './clip-editor-source.service';
 import { hookThumbnailFilePath, resolveClipPath } from './clip-path';
+import { parseRange } from './clips.service';
 
 /** Render budget, counted from the moment the worker picks the job up. */
 const WAIT_MS = 10 * 60 * 1000;
@@ -67,9 +88,55 @@ type RenderState = ClipEditorRenderStatus & {
 const FINISHED_WINDOW_MS = 15 * 60 * 1000;
 type EditorClip = Prisma.ClipGetPayload<{ include: { job: true } }>;
 type EditorSource = Pick<ClipEditorResponse['clip'], 'url' | 'primarySource'>;
-type EditorSnapshot = { settings: ClipEditorSettings; source: EditorSource; range: Pick<ManualRange, 'panelImages' | 'splitTimeline' | 'primarySegments'> };
+type EditorSnapshot = {
+  settings: ClipEditorSettings;
+  source: EditorSource;
+  range: Pick<ManualRange, 'panelImages' | 'splitTimeline' | 'primarySegments' | 'captionCueEdits' | 'motionSegments'>;
+};
 type SecondaryRange = { clipId: string; start: number; end: number };
 type EditorJob = JobData & { watermarks: WatermarkJobPayload[]; watermark: WatermarkJobPayload | null; outro: { filePath: string; durationSec: number } | null };
+
+const CAPTION_PREP_WAIT_MS = 3 * 60 * 1000;
+const MAX_CAPTION_PREP_GLOBAL = 4;
+const MAX_CAPTION_PREP_PER_OWNER = 2;
+const COMPOSITION_WAIT_MS = 4 * 60 * 1000;
+const COMPOSITION_TTL_MS = 60 * 60 * 1000;
+const COMPOSITION_CAP = 64;
+const MAX_COMPOSITION_GLOBAL = 2;
+const MAX_COMPOSITION_PER_OWNER = 1;
+const OPEN_NOFOLLOW_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+
+type CaptionPrepFlight = {
+  userId: string;
+  clipId: string;
+  revision: number;
+  jobId: string;
+  startedAt: number;
+};
+
+type CaptionPrepOutcome = {
+  userId: string;
+  revision: number;
+  status: 'failed' | 'unavailable';
+  code: string;
+  updatedAt: number;
+};
+
+type CompositionEntry = {
+  key: string;
+  userId: string;
+  clipId: string;
+  revision: number;
+  settingsSignature: string;
+  relativePath: string;
+  frameCount: number;
+  status: 'preparing' | 'ready' | 'failed';
+  code?: string;
+  analysis?: EditorCompositionAnalysis;
+  jobId?: string;
+  generations: Array<{ relativePath: string; dev: number; ino: number; size: number; mtimeMs: number }>;
+  updatedAt: number;
+};
 
 @Injectable()
 export class ClipEditorService {
@@ -78,6 +145,11 @@ export class ClipEditorService {
   private readonly renders = new Map<string, RenderState>();
   /** Source clips with a save in flight, so double submits cannot race. Each lock carries a safety timer. */
   private readonly savingClips = new Map<string, { timer: ReturnType<typeof setTimeout> }>();
+  // shortcut: in-memory caption/composition maps assume single-instance Cloud API; needs sticky sessions or Redis if horizontally scaled.
+  private readonly captionFlights = new Map<string, CaptionPrepFlight>();
+  private readonly captionStates = new Map<string, CaptionPrepOutcome>();
+  private readonly compositions = new Map<string, CompositionEntry>();
+  private readonly filmstripService: ClipEditorFilmstripService;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -91,7 +163,10 @@ export class ClipEditorService {
     @Inject(QUEUE_EVENTS) private readonly events: QueueEvents,
     @Optional() private readonly ytdlpCookies?: YtdlpCookiesService,
     @Optional() jobEvents?: JobEventsService,
+    @Optional() filmstrip?: ClipEditorFilmstripService,
   ) {
+    this.filmstripService =
+      filmstrip ?? new ClipEditorFilmstripService(config, prisma, media, editorSource);
     // Editor renders are not DB jobs, so the queue listener skips them; keep their latest worker progress here.
     jobEvents?.setEditorRenderLookup((userId) => this.activeRenderByClipId(userId));
     this.events.on?.('progress', ({ jobId, data }) => this.recordProgress(jobId, data));
@@ -137,6 +212,21 @@ export class ClipEditorService {
       ? { status: 'unavailable' as const, rangeKey: formatEditorRangeKey(prepRange.start, prepRange.end) }
       : null);
     const secondarySources = await this.secondarySources(id, userId, settings, range?.splitTimeline, secondaryRange);
+    const captionState = this.resolveCaptionStateForGet(clip, userId, directSourceUrl, needsOriginal);
+    const filmstrip = await this.filmstripService.resolveForEditorGet({
+      clipId: id,
+      userId,
+      workspaceId: clip.workspaceId ?? clip.job.workspaceId ?? null,
+      source,
+      settings,
+      prepRange,
+      sourcePrepStatus: sourcePrep?.status ?? null,
+      secondarySources,
+      secondaryPrepRangeFor: (sec) =>
+        secondaryRange?.clipId === sec.id
+          ? secondaryRange
+          : secondaryPrepRange(settings, sec, range?.splitTimeline),
+    });
     return {
       clip: { id: clip.id, jobId: clip.jobId, title: clip.title, startSec: clip.startSec, endSec: clip.endSec, editorRevision: clip.editorRevision, ...source },
       settings,
@@ -146,9 +236,865 @@ export class ClipEditorService {
       ...(secondarySources ? { secondarySources } : {}),
       ...(settings.splitScreen?.enabled && settings.splitScreen.layout !== 'three_panel' && range?.splitTimeline?.length
         ? { splitTimeline: range.splitTimeline } : {}),
+      ...(captionState.captionCues ? { captionCues: captionState.captionCues } : {}),
+      captionSourceStatus: captionState.captionSourceStatus,
+      ...(filmstrip ? { filmstrip } : {}),
       activeRender: this.activeRender(id, userId),
       lastRender: this.lastFailure(id, userId),
     };
+  }
+
+  serveFilmstrip(
+    id: string,
+    sourceKey: string,
+    tier: string,
+    page: string,
+    userId: string,
+    ifNoneMatch: string | undefined,
+    res: Response,
+  ): Promise<void> {
+    return this.filmstripService.servePage(
+      id,
+      sourceKey,
+      tier,
+      page,
+      userId,
+      ifNoneMatch,
+      res,
+      (_slot, secId) =>
+        Boolean(
+          secId &&
+            this.activeRender(id, userId)?.pendingSettings?.splitScreen?.clips.some(
+              (c) => c.id === secId,
+            ),
+        ),
+    );
+  }
+
+  private resolveCaptionStateForGet(
+    clip: EditorClip,
+    userId: string,
+    directSourceUrl: string | null,
+    needsOriginal: boolean,
+  ): { captionCues?: EditorCaptionSource; captionSourceStatus: EditorCaptionSourceStatus } {
+    const stored = sanitizeEditorCaptionSource(clip.editorCaptionSource);
+    const emptyBundle: EditorCaptionSource = { version: 1, coveredRanges: [], cues: [] };
+    const flight = this.captionFlights.get(clip.id);
+    if (flight && flight.userId === userId) {
+      return { captionCues: stored ?? emptyBundle, captionSourceStatus: 'preparing' };
+    }
+    const last = this.captionStates.get(clip.id);
+    if (last && last.userId === userId && last.revision === clip.editorRevision) {
+      if (last.status === 'failed') {
+        return { captionCues: stored ?? emptyBundle, captionSourceStatus: 'failed' };
+      }
+      return {
+        ...(stored ? { captionCues: stored } : {}),
+        captionSourceStatus: 'unavailable',
+      };
+    }
+    if (clip.job.liveStreamId && !stored) {
+      return { captionSourceStatus: 'unavailable' };
+    }
+    if (!directSourceUrl && !needsOriginal && !stored) {
+      return { captionSourceStatus: 'unavailable' };
+    }
+    return { captionCues: stored ?? emptyBundle, captionSourceStatus: 'ready' };
+  }
+
+  async prepareCaptionCues(
+    id: string,
+    userId: string,
+    role: UserRole | undefined,
+    body: unknown,
+  ): Promise<
+    | { status: 'ready'; captionCues: EditorCaptionSource }
+    | { status: 'preparing' }
+    | { status: 'unavailable'; code: string }
+  > {
+    if (role === 'demo') {
+      throw new ForbiddenException('Editor klip tidak tersedia di mode demo.');
+    }
+    const { ranges: requestedRanges } = parseCaptionPrepRequest(body);
+    const clip = await this.findOwned(id, userId);
+    const { source, settings } = snapshot(clip);
+    const targetRanges =
+      requestedRanges ?? editorEffectiveCuts(settings.start, settings.end, settings.primarySegments);
+    const stored = sanitizeEditorCaptionSource(clip.editorCaptionSource);
+    const uncovered = uncoveredEdlRanges(stored, targetRanges);
+    if (uncovered.length === 0) {
+      return {
+        status: 'ready',
+        captionCues: stored ?? { version: 1, coveredRanges: [], cues: [] },
+      };
+    }
+    if (clip.job.liveStreamId) {
+      return { status: 'unavailable', code: 'live_dvr_unsupported' };
+    }
+    const existingFlight = this.captionFlights.get(id);
+    if (existingFlight && existingFlight.userId === userId) {
+      return { status: 'preparing' };
+    }
+
+    let resolvedUrl = source.url;
+    let resolvedPrimary: PrimaryMediaSource | null = null;
+    try {
+      const resolved = await this.media.resolvePrimarySource(userId, source.url, source.primarySource);
+      resolvedUrl = resolved.url;
+      resolvedPrimary = resolved.primarySource;
+    } catch (error) {
+      if (error instanceof NotFoundException || error instanceof BadRequestException) {
+        return { status: 'unavailable', code: 'source_unavailable' };
+      }
+      throw error;
+    }
+
+    if (resolvedPrimary && resolvedPrimary.kind !== 'url') {
+      if (!resolvedPrimary.filePath) {
+        return { status: 'unavailable', code: 'source_unavailable' };
+      }
+      const existingFile = await resolveExistingMediaFile(this.config.clipsDir, resolvedPrimary.filePath);
+      if (!existingFile) {
+        return { status: 'unavailable', code: 'source_unavailable' };
+      }
+    } else {
+      if (!resolvedUrl.trim()) {
+        return { status: 'unavailable', code: 'source_unavailable' };
+      }
+      if (settings.transcriptSource === 'live_chat_stt') {
+        const cached = (await this.editorSource.findVerifiedCachedSources?.(userId, resolvedUrl)) ?? [];
+        const hasOverlap = uncovered.some((req) =>
+          cached.some((entry) => entry.startSec < req.endSec - 0.05 && entry.endSec > req.startSec + 0.05),
+        );
+        if (!hasOverlap) {
+          return { status: 'unavailable', code: 'source_cache_required' };
+        }
+      }
+    }
+
+    const ownerActive = Array.from(this.captionFlights.values()).filter((f) => f.userId === userId).length;
+    if (this.captionFlights.size >= MAX_CAPTION_PREP_GLOBAL || ownerActive >= MAX_CAPTION_PREP_PER_OWNER) {
+      return { status: 'preparing' };
+    }
+
+    this.captionStates.delete(id);
+    const auxJobId = `clip-editor-captions-${randomUUID()}`;
+    const jobData: EditorJob = {
+      jobId: auxJobId,
+      editorSourceCacheScope: workspaceScopeId(userId),
+      url: resolvedUrl,
+      primarySource: resolvedPrimary,
+      splitScreen: null,
+      mode: 'manual',
+      reframe: settings.reframe,
+      freeCrop: settings.freeCrop,
+      captions: true,
+      captionStyle: null,
+      hookBanner: false,
+      hookTemplate: settings.hookTemplate,
+      hookMotion: normalizeHookMotion(settings.hookMotion),
+      hookText: '',
+      normalizeAudio: false,
+      twoSpeakers: false,
+      facecam: false,
+      facecamLayout: null,
+      aspectRatio: settings.aspectRatio,
+      captionLanguage: settings.captionLanguage,
+      transcriptSource: settings.transcriptSource,
+      customHashtags: [],
+      sourceWatermark: null,
+      watermarks: [],
+      watermark: null,
+      outro: null,
+      params: { clipCount: 1, targetDurationSec: 10 },
+      ranges: [{ start: uncovered[0].startSec, end: uncovered[uncovered.length - 1].endSec }],
+      editorCaptionPrep: { ranges: uncovered },
+      ...(stored ? { editorCaptionSource: stored } : {}),
+      renderBudgetMs: CAPTION_PREP_WAIT_MS,
+      ...((await this.ytdlpCookies?.payload(userId)) ?? {}),
+    };
+
+    const flight: CaptionPrepFlight = {
+      userId,
+      clipId: id,
+      revision: clip.editorRevision,
+      jobId: auxJobId,
+      startedAt: Date.now(),
+    };
+    this.captionFlights.set(id, flight);
+
+    try {
+      const queued = await this.enqueue(jobData);
+      void this.finishCaptionPrep(queued, flight, resolvedPrimary?.durationSec ?? undefined);
+      return { status: 'preparing' };
+    } catch (error) {
+      this.captionFlights.delete(id);
+      throw error;
+    }
+  }
+
+  private async finishCaptionPrep(
+    job: Job<EditorJob, JobResult>,
+    flight: CaptionPrepFlight,
+    knownDurationSec?: number,
+  ): Promise<void> {
+    try {
+      const result = await job.waitUntilFinished(this.events, CAPTION_PREP_WAIT_MS);
+      const incoming = sanitizeEditorCaptionSource(result?.editorCaptionSource, knownDurationSec);
+      if (!incoming) {
+        throw new Error('caption_prep_invalid_result');
+      }
+      await this.prisma.$transaction(async (tx) => {
+        const current = await tx.clip.findFirst({
+          where: { id: flight.clipId, deletedAt: null, job: { userId: flight.userId } },
+          include: { job: true },
+        });
+        if (!current || current.editorRevision !== flight.revision) return;
+        const currentStored = sanitizeEditorCaptionSource(current.editorCaptionSource, knownDurationSec);
+        const merged = mergeEditorCaptionSources(currentStored, incoming, knownDurationSec);
+        if (!merged) return;
+        await tx.clip.updateMany({
+          where: {
+            id: flight.clipId,
+            deletedAt: null,
+            editorRevision: flight.revision,
+            filePath: current.filePath,
+            job: { userId: flight.userId, runSeq: current.job.runSeq },
+          },
+          data: {
+            editorCaptionSource: merged as unknown as Prisma.InputJsonValue,
+            editorRevision: flight.revision,
+          },
+        });
+      });
+      this.captionStates.delete(flight.clipId);
+    } catch (error) {
+      const msg = String(error);
+      await this.queue.client
+        .then((client) => client.set(cancelKey(flight.jobId), '1', { EX: 3600 }))
+        .catch(() => undefined);
+      const unavailableCode =
+        msg.includes('caption_provider_unavailable')
+          ? 'caption_provider_unavailable'
+          : msg.includes('caption_subtitles_unavailable')
+            ? 'caption_subtitles_unavailable'
+            : msg.includes('caption_no_audio')
+              ? 'caption_no_audio'
+              : msg.includes('caption_media_uncached')
+                ? 'source_cache_required'
+                : null;
+      this.captionStates.set(flight.clipId, {
+        userId: flight.userId,
+        revision: flight.revision,
+        status: unavailableCode ? 'unavailable' : 'failed',
+        code: unavailableCode ?? 'caption_prep_failed',
+        updatedAt: Date.now(),
+      });
+    } finally {
+      if (this.captionFlights.get(flight.clipId) === flight) {
+        this.captionFlights.delete(flight.clipId);
+      }
+    }
+  }
+
+  async prepareCompositionPreview(
+    id: string,
+    userId: string,
+    role: UserRole | undefined,
+    body: unknown,
+  ): Promise<EditorCompositionPreview> {
+    if (role === 'demo') {
+      throw new ForbiddenException('Editor klip tidak tersedia di mode demo.');
+    }
+    const { settings: changes, baseRevision } = parseCompositionPreviewRequest(body);
+    const clip = await this.findOwned(id, userId);
+    if (baseRevision !== clip.editorRevision) {
+      throw new ConflictException({
+        statusCode: 409,
+        code: 'composition_stale',
+        message: 'Clip revision changed; reload editor.',
+      });
+    }
+    this.pruneCompositions();
+    const resolved = await this.buildCompositionPlan(clip, id, userId, changes);
+    if ('unavailableCode' in resolved) {
+      return { status: 'unavailable', code: resolved.unavailableCode };
+    }
+
+    const existing = this.compositions.get(resolved.key);
+    if (existing && existing.userId === userId && existing.clipId === id && existing.revision === clip.editorRevision) {
+      if (existing.status === 'ready') {
+        const stillValid = await this.verifyCompositionOutput(existing);
+        if (stillValid) {
+          existing.updatedAt = Date.now();
+          return {
+            status: 'ready',
+            key: existing.key,
+            url: `/api/clips/${encodeURIComponent(id)}/editor/composition-preview/${existing.key}/video`,
+            frameCount: existing.frameCount,
+          };
+        }
+        this.compositions.delete(resolved.key);
+      } else if (existing.status === 'preparing') {
+        return { status: 'preparing', key: existing.key };
+      }
+    }
+
+    for (const [oldKey, entry] of this.compositions) {
+      if (entry.userId === userId && entry.clipId === id && entry.status === 'preparing' && oldKey !== resolved.key) {
+        this.cancelCompositionEntry(entry);
+        this.compositions.delete(oldKey);
+      }
+    }
+
+    const activeGlobal = Array.from(this.compositions.values()).filter((e) => e.status === 'preparing').length;
+    const activeOwner = Array.from(this.compositions.values()).filter(
+      (e) => e.status === 'preparing' && e.userId === userId,
+    ).length;
+    if (activeGlobal >= MAX_COMPOSITION_GLOBAL || activeOwner >= MAX_COMPOSITION_PER_OWNER) {
+      return { status: 'preparing', key: resolved.key };
+    }
+
+    await ensureMediaDirectory(this.config.clipsDir, 0o1777, '.editor-composition');
+    const auxJobId = `clip-editor-composition-${randomUUID()}`;
+    const relativePath = `.editor-composition/${resolved.key}.mp4`;
+    const jobData: EditorJob = {
+      ...resolved.jobBase,
+      jobId: auxJobId,
+      editorCompositionPrep: {
+        outPath: relativePath,
+        maxWidth: 540,
+        ...(resolved.primaryTimelineOffset > 0 ? { primaryTimelineOffset: resolved.primaryTimelineOffset } : {}),
+      },
+      renderBudgetMs: COMPOSITION_WAIT_MS,
+    };
+
+    const entry: CompositionEntry = {
+      key: resolved.key,
+      userId,
+      clipId: id,
+      revision: clip.editorRevision,
+      settingsSignature: resolved.settingsSignature,
+      relativePath,
+      frameCount: resolved.expectedFrames,
+      status: 'preparing',
+      jobId: auxJobId,
+      generations: resolved.generations,
+      updatedAt: Date.now(),
+    };
+    this.compositions.set(resolved.key, entry);
+
+    try {
+      const queued = await this.enqueue(jobData);
+      void this.finishCompositionPrep(queued, entry);
+      return { status: 'preparing', key: resolved.key };
+    } catch (error) {
+      this.compositions.delete(resolved.key);
+      throw error;
+    }
+  }
+
+  async getCompositionPreview(
+    id: string,
+    key: string,
+    userId: string,
+  ): Promise<EditorCompositionPreview> {
+    if (!userId.trim() || !EDITOR_ID_REGEX.test(key)) {
+      throw new NotFoundException();
+    }
+    this.pruneCompositions();
+    const entry = this.compositions.get(key);
+    if (!entry || entry.userId !== userId || entry.clipId !== id) {
+      throw new NotFoundException();
+    }
+    const clip = await this.findOwned(id, userId);
+    if (clip.editorRevision !== entry.revision) {
+      throw new NotFoundException();
+    }
+    if (entry.status === 'preparing') {
+      return { status: 'preparing', key: entry.key };
+    }
+    if (entry.status === 'failed') {
+      return { status: 'failed', key: entry.key, code: entry.code ?? 'composition_failed' };
+    }
+    const valid = await this.verifyCompositionOutput(entry);
+    if (!valid) {
+      this.compositions.delete(key);
+      throw new NotFoundException();
+    }
+    entry.updatedAt = Date.now();
+    return {
+      status: 'ready',
+      key: entry.key,
+      url: `/api/clips/${encodeURIComponent(id)}/editor/composition-preview/${entry.key}/video`,
+      frameCount: entry.frameCount,
+    };
+  }
+
+  async streamCompositionPreview(
+    id: string,
+    key: string,
+    userId: string,
+    rangeHeader: string | undefined,
+    res: Response,
+  ): Promise<void> {
+    if (!userId.trim() || !EDITOR_ID_REGEX.test(key)) {
+      throw new NotFoundException();
+    }
+    const entry = this.compositions.get(key);
+    if (!entry || entry.userId !== userId || entry.clipId !== id || entry.status !== 'ready') {
+      throw new NotFoundException();
+    }
+    const clip = await this.findOwned(id, userId);
+    if (clip.editorRevision !== entry.revision) {
+      throw new NotFoundException();
+    }
+    const absolute = await this.verifyCompositionOutput(entry);
+    if (!absolute) {
+      this.compositions.delete(key);
+      throw new NotFoundException();
+    }
+    const handle = await open(absolute, OPEN_NOFOLLOW_FLAGS).catch(() => null);
+    if (!handle) {
+      throw new NotFoundException();
+    }
+    let handedOff = false;
+    try {
+      const st = await handle.stat();
+      if (!st.isFile() || st.size <= 0) {
+        throw new NotFoundException();
+      }
+      entry.updatedAt = Date.now();
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('Content-Type', 'video/mp4');
+      if (!rangeHeader) {
+        res.setHeader('Content-Length', st.size);
+        handedOff = pipeFileHandle(handle, res);
+        return;
+      }
+      const range = parseRange(rangeHeader, st.size);
+      if (range === 'invalid') {
+        res.setHeader('Content-Range', `bytes */${st.size}`);
+        res.status(416).end();
+        return;
+      }
+      if (!range) {
+        res.setHeader('Content-Length', st.size);
+        handedOff = pipeFileHandle(handle, res);
+        return;
+      }
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${st.size}`);
+      res.setHeader('Content-Length', range.end - range.start + 1);
+      handedOff = pipeFileHandle(handle, res, range.start, range.end);
+    } finally {
+      if (!handedOff) {
+        await handle.close().catch(() => undefined);
+      }
+    }
+  }
+
+  private async buildCompositionPlan(
+    clip: EditorClip,
+    id: string,
+    userId: string,
+    changes: SaveClipEditorRequest['settings'],
+  ): Promise<
+    | { unavailableCode: string }
+    | {
+        key: string;
+        settingsSignature: string;
+        expectedFrames: number;
+        primaryTimelineOffset: number;
+        generations: Array<{ relativePath: string; dev: number; ino: number; size: number; mtimeMs: number }>;
+        jobBase: Omit<EditorJob, 'jobId'>;
+      }
+  > {
+    const current = snapshot(clip);
+    const settings = { ...current.settings, ...changes };
+    if (settings.aspectRatio !== '9:16') {
+      settings.twoSpeakers = false;
+      settings.facecam = false;
+    }
+    if (settings.twoSpeakers) settings.facecam = false;
+    if (!settings.facecam) settings.facecamLayout = null;
+    if (!settings.splitScreen?.enabled) settings.splitScreen = null;
+    if (
+      changes.primarySegments === undefined &&
+      (changes.start !== current.settings.start || changes.end !== current.settings.end)
+    ) {
+      settings.primarySegments = null;
+    }
+    if (settings.primarySegments?.length) {
+      settings.start = settings.primarySegments[0].startSec;
+      settings.end = settings.primarySegments[settings.primarySegments.length - 1].endSec;
+      if (settings.primarySegments.length === 1) settings.primarySegments = null;
+    }
+    const edlCuts = editorEffectiveCuts(settings.start, settings.end, settings.primarySegments);
+    const expectedFrames = editorTotalFrames(settings.start, settings.end, settings.primarySegments);
+
+    const { url, primarySource } = await this.media.resolvePrimarySource(
+      userId,
+      current.source.url,
+      current.source.primarySource,
+    );
+    if (primarySource?.durationSec != null && settings.end > primarySource.durationSec + 0.001) {
+      throw new BadRequestException('Rentang klip melebihi durasi sumber.');
+    }
+    if (settings.splitScreen && (settings.aspectRatio !== '9:16' || settings.facecam || settings.twoSpeakers)) {
+      if (changes.splitScreen?.enabled) {
+        throw new BadRequestException('Split screen tidak cocok dengan tata letak yang dipilih.');
+      }
+      settings.splitScreen = null;
+    }
+    const splitScreen = await this.media.resolveSplitScreen(userId, settings.splitScreen, {
+      aspectRatio: settings.aspectRatio,
+      facecam: settings.facecam,
+      twoSpeakers: settings.twoSpeakers,
+      allowPartialThreePanel: true,
+    });
+    if (primarySource?.clipId === id || splitScreen?.clips.some((source) => source.clipId === id)) {
+      throw new BadRequestException('Klip tidak dapat menggunakan hasil render sendiri sebagai sumber.');
+    }
+    const preserved = current.range;
+    const sameTrim = current.settings.start === settings.start && current.settings.end === settings.end;
+    const validTimeline = (timeline: NonNullable<ManualRange['splitTimeline']>) =>
+      splitScreen?.enabled &&
+      splitScreen.layout !== 'three_panel' &&
+      timeline.every((cut) => splitScreen.clips.some((source) => source.id === cut.clipId));
+    if (changes.splitTimeline && !validTimeline(changes.splitTimeline)) {
+      throw new BadRequestException('Timeline split screen membutuhkan dua panel dan sumber sekunder yang valid.');
+    }
+    const splitTimeline =
+      changes.splitTimeline !== undefined
+        ? changes.splitTimeline ?? undefined
+        : sameTrim && preserved.splitTimeline?.length && validTimeline(preserved.splitTimeline)
+          ? preserved.splitTimeline
+          : undefined;
+
+    const generations: Array<{ relativePath: string; dev: number; ino: number; size: number; mtimeMs: number }> = [];
+    const inspectRel = async (relativePath: string) => {
+      const abs = await resolveExistingMediaFile(this.config.clipsDir, relativePath);
+      if (!abs) return null;
+      const st = await lstat(abs).catch(() => null);
+      if (!st || st.isSymbolicLink() || !st.isFile() || st.size <= 0) return null;
+      return { relativePath, dev: st.dev, ino: st.ino, size: st.size, mtimeMs: Math.trunc(st.mtimeMs) };
+    };
+
+    let localPrimary: PrimaryMediaSource;
+    let primaryTimelineOffset = 0;
+    if (primarySource && primarySource.kind !== 'url') {
+      if (!primarySource.filePath) return { unavailableCode: 'source_unavailable' };
+      const gen = await inspectRel(primarySource.filePath);
+      if (!gen) return { unavailableCode: 'source_unavailable' };
+      generations.push(gen);
+      localPrimary = primarySource;
+    } else {
+      const cached = await this.editorSource.findCoveringCachedSource?.(
+        userId,
+        url,
+        edlCuts[0].startSec,
+        edlCuts[edlCuts.length - 1].endSec,
+      );
+      if (!cached) return { unavailableCode: 'source_preparing' };
+      generations.push({
+        relativePath: cached.relativePath,
+        dev: cached.dev,
+        ino: cached.ino,
+        size: cached.size,
+        mtimeMs: Math.trunc(cached.mtimeMs),
+      });
+      primaryTimelineOffset = cached.startSec;
+      localPrimary = {
+        kind: 'upload',
+        filePath: cached.relativePath,
+        durationSec: cached.durationSec,
+      };
+    }
+
+    let localSplit: SplitScreenConfig | null = null;
+    let rebasedSplitTimeline = splitTimeline ? splitTimeline.map((s) => ({ ...s })) : undefined;
+    let resolvedRanges: ManualRange[];
+
+    if (splitScreen?.enabled) {
+      if (splitScreen.layout === 'three_panel') {
+        try {
+          resolvedRanges = await this.media.resolveThreePanelRanges(
+            userId,
+            [
+              {
+                start: settings.start,
+                end: settings.end,
+                ...(preserved.panelImages ? { panelImages: preserved.panelImages } : {}),
+                ...(settings.primarySegments ? { primarySegments: settings.primarySegments } : {}),
+              },
+            ],
+            splitScreen,
+          );
+        } catch {
+          return { unavailableCode: 'three_panel_incomplete' };
+        }
+        const localClips: SplitScreenClipSource[] = [];
+        for (const c of splitScreen.clips) {
+          if (!c.filePath) return { unavailableCode: 'three_panel_incomplete' };
+          const gen = await inspectRel(c.filePath);
+          if (!gen) return { unavailableCode: 'three_panel_incomplete' };
+          generations.push(gen);
+          localClips.push(c);
+        }
+        const pi = resolvedRanges[0]?.panelImages;
+        for (const img of [pi?.top, pi?.bottom]) {
+          if (img?.filePath) {
+            const gen = await inspectRel(img.filePath);
+            if (!gen) return { unavailableCode: 'three_panel_incomplete' };
+            generations.push(gen);
+          }
+        }
+        localSplit = { ...splitScreen, clips: localClips };
+      } else {
+        const localClips: SplitScreenClipSource[] = [];
+        const secondaryOffsets = new Map<string, number>();
+        for (const c of splitScreen.clips) {
+          if (c.kind !== 'url') {
+            if (!c.filePath) return { unavailableCode: 'secondary_source_unavailable' };
+            const gen = await inspectRel(c.filePath);
+            if (!gen) return { unavailableCode: 'secondary_source_unavailable' };
+            generations.push(gen);
+            localClips.push(c);
+          } else {
+            if (!c.url) return { unavailableCode: 'secondary_source_unavailable' };
+            const secRange = secondaryPrepRange(settings, c, splitTimeline);
+            const cachedSec = await this.editorSource.findCoveringCachedSource?.(
+              userId,
+              c.url,
+              secRange.start,
+              secRange.end,
+              c.id,
+            );
+            if (!cachedSec) return { unavailableCode: 'secondary_source_preparing' };
+            generations.push({
+              relativePath: cachedSec.relativePath,
+              dev: cachedSec.dev,
+              ino: cachedSec.ino,
+              size: cachedSec.size,
+              mtimeMs: Math.trunc(cachedSec.mtimeMs),
+            });
+            secondaryOffsets.set(c.id, cachedSec.startSec);
+            localClips.push({
+              id: c.id,
+              kind: 'upload',
+              ...(c.mediaType ? { mediaType: c.mediaType } : {}),
+              label: c.label,
+              ...(c.description !== undefined ? { description: c.description } : {}),
+              filePath: cachedSec.relativePath,
+              startSec: Math.max(0, (c.startSec ?? cachedSec.startSec) - cachedSec.startSec),
+              ...(c.endSec != null
+                ? { endSec: Math.max(0.05, c.endSec - cachedSec.startSec) }
+                : {}),
+            });
+          }
+        }
+        if (rebasedSplitTimeline && secondaryOffsets.size > 0) {
+          rebasedSplitTimeline = rebasedSplitTimeline.map((seg) => {
+            const off = secondaryOffsets.get(seg.clipId);
+            if (!off) return seg;
+            return {
+              ...seg,
+              sourceStartSec: Math.max(0, (seg.sourceStartSec ?? off) - off),
+              ...(seg.sourceEndSec !== undefined
+                ? { sourceEndSec: Math.max(0.05, seg.sourceEndSec - off) }
+                : {}),
+            };
+          });
+        }
+        localSplit = { ...splitScreen, clips: localClips };
+        resolvedRanges = [
+          {
+            start: settings.start,
+            end: settings.end,
+            ...(settings.primarySegments ? { primarySegments: settings.primarySegments } : {}),
+            ...(rebasedSplitTimeline ? { splitTimeline: rebasedSplitTimeline } : {}),
+          },
+        ];
+      }
+    } else {
+      resolvedRanges = [
+        {
+          start: settings.start,
+          end: settings.end,
+          ...(settings.primarySegments ? { primarySegments: settings.primarySegments } : {}),
+        },
+      ];
+    }
+
+    const settingsSignature = this.computeCompositionSettingsSignature({
+      clipId: id,
+      revision: clip.editorRevision,
+      edlCuts,
+      aspectRatio: settings.aspectRatio,
+      reframe: settings.reframe,
+      freeCrop: settings.freeCrop,
+      twoSpeakers: settings.twoSpeakers,
+      facecam: settings.facecam,
+      facecamLayout: settings.facecamLayout,
+      splitScreen: publicSplit(splitScreen),
+      splitTimeline: splitTimeline ?? null,
+    });
+
+    const keyHash = createHash('sha256')
+      .update('comp-v1\0')
+      .update(userId)
+      .update('\0')
+      .update(workspaceScopeId(userId))
+      .update('\0')
+      .update(settingsSignature)
+      .update('\0')
+      .update(JSON.stringify(generations))
+      .digest('hex')
+      .slice(0, 40);
+    const key = `comp_${keyHash}`;
+    const storedCaptions = sanitizeEditorCaptionSource(clip.editorCaptionSource);
+
+    const jobBase: Omit<EditorJob, 'jobId'> = {
+      editorSourceCacheScope: workspaceScopeId(userId),
+      url,
+      primarySource: localPrimary,
+      splitScreen: localSplit,
+      mode: 'manual',
+      reframe: settings.reframe,
+      freeCrop: settings.freeCrop,
+      captions: false,
+      captionStyle: null,
+      hookBanner: false,
+      hookTemplate: settings.hookTemplate,
+      hookMotion: normalizeHookMotion(settings.hookMotion),
+      hookText: '',
+      normalizeAudio: false,
+      twoSpeakers: settings.twoSpeakers,
+      facecam: settings.facecam,
+      facecamLayout: settings.facecamLayout,
+      aspectRatio: settings.aspectRatio,
+      captionLanguage: settings.captionLanguage,
+      transcriptSource: settings.transcriptSource,
+      customHashtags: [],
+      sourceWatermark: null,
+      watermarks: [],
+      watermark: null,
+      outro: null,
+      params: { clipCount: 1, targetDurationSec: Math.max(1, expectedFrames / 30) },
+      ranges: resolvedRanges,
+      editorTimelineVersion: 1,
+      ...(storedCaptions ? { editorCaptionSource: storedCaptions } : {}),
+    };
+
+    return {
+      key,
+      settingsSignature,
+      expectedFrames,
+      primaryTimelineOffset,
+      generations,
+      jobBase,
+    };
+  }
+
+  private computeCompositionSettingsSignature(input: {
+    clipId: string;
+    revision: number;
+    edlCuts: MediaCutSegment[];
+    aspectRatio: ClipEditorSettings['aspectRatio'];
+    reframe: ClipEditorSettings['reframe'];
+    freeCrop: ClipEditorSettings['freeCrop'];
+    twoSpeakers: boolean;
+    facecam: boolean;
+    facecamLayout: ClipEditorSettings['facecamLayout'];
+    splitScreen: ClipEditorSettings['splitScreen'];
+    splitTimeline: ManualRange['splitTimeline'] | null;
+  }): string {
+    return createHash('sha256').update(JSON.stringify(input)).digest('hex');
+  }
+
+  private async finishCompositionPrep(
+    job: Job<EditorJob, JobResult>,
+    entry: CompositionEntry,
+  ): Promise<void> {
+    try {
+      const result = await job.waitUntilFinished(this.events, COMPOSITION_WAIT_MS);
+      const comp = result?.editorComposition;
+      if (!comp || comp.file !== entry.relativePath || !Number.isInteger(comp.frameCount) || comp.frameCount <= 0) {
+        throw new Error('composition_invalid_output');
+      }
+      entry.frameCount = comp.frameCount;
+      entry.analysis = comp.analysis;
+      const verified = await this.verifyCompositionOutput(entry);
+      if (!verified) {
+        throw new Error('composition_file_missing');
+      }
+      entry.status = 'ready';
+      entry.updatedAt = Date.now();
+    } catch (error) {
+      this.logger.warn(`Composition preview ${entry.key} failed: ${String(error)}`);
+      this.cancelCompositionEntry(entry);
+      entry.status = 'failed';
+      entry.code = 'composition_failed';
+      entry.updatedAt = Date.now();
+    }
+  }
+
+  private cancelCompositionEntry(entry: CompositionEntry): void {
+    if (!entry.jobId) return;
+    const jobId = entry.jobId;
+    const rel = entry.relativePath;
+    void this.queue.client
+      .then(async (client) => {
+        await client.set(abandonedEditorCompositionKey(jobId), rel, { EX: 86400 });
+        await client.set(cancelKey(jobId), '1', { EX: 3600 });
+      })
+      .catch(() => undefined);
+  }
+
+  private async verifyCompositionOutput(entry: CompositionEntry): Promise<string | null> {
+    if (Date.now() - entry.updatedAt > COMPOSITION_TTL_MS) return null;
+    for (const gen of entry.generations) {
+      const abs = await resolveExistingMediaFile(this.config.clipsDir, gen.relativePath);
+      if (!abs) return null;
+      const st = await lstat(abs).catch(() => null);
+      if (
+        !st ||
+        st.isSymbolicLink() ||
+        !st.isFile() ||
+        st.dev !== gen.dev ||
+        st.ino !== gen.ino ||
+        st.size !== gen.size ||
+        Math.trunc(st.mtimeMs) !== gen.mtimeMs
+      ) {
+        return null;
+      }
+    }
+    const outAbs = await resolveExistingMediaFile(this.config.clipsDir, entry.relativePath);
+    if (!outAbs) return null;
+    const outSt = await lstat(outAbs).catch(() => null);
+    if (!outSt || outSt.isSymbolicLink() || !outSt.isFile() || outSt.size <= 0) return null;
+    return outAbs;
+  }
+
+  private pruneCompositions(): void {
+    const now = Date.now();
+    for (const [key, entry] of this.compositions) {
+      if (entry.status !== 'preparing' && now - entry.updatedAt > COMPOSITION_TTL_MS) {
+        this.compositions.delete(key);
+        const abs = resolveClipPath(this.config.clipsDir, entry.relativePath);
+        if (abs) void unlink(abs).catch(() => undefined);
+      }
+    }
+    for (const [key, entry] of this.compositions) {
+      if (this.compositions.size <= COMPOSITION_CAP) break;
+      if (entry.status !== 'preparing') {
+        this.compositions.delete(key);
+        const abs = resolveClipPath(this.config.clipsDir, entry.relativePath);
+        if (abs) void unlink(abs).catch(() => undefined);
+      }
+    }
   }
 
   private async secondarySources(
@@ -340,7 +1286,7 @@ export class ClipEditorService {
   /** Validates and enqueues the render, then finishes it in the background. Responds as soon as the job is queued. */
   async save(id: string, userId: string, role: UserRole | undefined, body: unknown): Promise<SaveClipEditorResponse> {
     const clip = await this.findOwned(id, userId);
-    const { settings: changes, mode } = parseClipEditorRequest(body);
+    const { settings: changes, mode, compositionPreviewKey } = parseClipEditorRequest(body);
     if (clip.job.status !== JobStatus.done) throw new ConflictException('Tunggu job selesai sebelum menyimpan edit.');
     // Reserve synchronously (no await since findOwned) so concurrent saves for the same clip are rejected.
     if (this.savingClips.has(id)) {
@@ -353,7 +1299,7 @@ export class ClipEditorService {
     const release = this.lock(id);
     let started = false;
     try {
-      const prepared = await this.prepare(clip, id, userId, role, changes, mode);
+      const prepared = await this.prepare(clip, id, userId, role, changes, mode, compositionPreviewKey);
       const render = await this.enqueue({ ...prepared.data, ...((await this.ytdlpCookies?.payload(userId)) ?? {}) });
       const renderId = prepared.data.jobId;
       this.pruneRenders();
@@ -408,6 +1354,7 @@ export class ClipEditorService {
   private async prepare(
     clip: EditorClip, id: string, userId: string, role: UserRole | undefined,
     changes: SaveClipEditorRequest['settings'], mode: 'overwrite' | 'new',
+    compositionPreviewKey?: string,
   ) {
     const current = snapshot(clip);
     const settings = { ...current.settings, ...changes };
@@ -430,6 +1377,51 @@ export class ClipEditorService {
       settings.end = primarySegments[primarySegments.length - 1].endSec;
       if (primarySegments.length === 1) settings.primarySegments = null;
     }
+    const oldCuts = editorEffectiveCuts(
+      current.settings.start,
+      current.settings.end,
+      current.settings.primarySegments,
+    );
+    const newCuts = editorEffectiveCuts(
+      settings.start,
+      settings.end,
+      settings.primarySegments,
+    );
+    const totalFrames = editorTotalFrames(
+      settings.start,
+      settings.end,
+      settings.primarySegments,
+    );
+    const cutsChanged =
+      oldCuts.length !== newCuts.length ||
+      oldCuts.some(
+        (c, idx) =>
+          Math.abs(c.startSec - newCuts[idx].startSec) > 1e-6 ||
+          Math.abs(c.endSec - newCuts[idx].endSec) > 1e-6,
+      );
+    if (changes.motionSegments !== undefined) {
+      settings.motionSegments =
+        changes.motionSegments && changes.motionSegments.length > 0
+          ? validateMotionSegmentsSyntax(changes.motionSegments, totalFrames)
+          : null;
+    } else if (current.settings.motionSegments?.length) {
+      if (cutsChanged) {
+        const reflowed = reflowMotionSegments(current.settings.motionSegments, oldCuts, newCuts);
+        settings.motionSegments =
+          reflowed.length > 0 ? validateMotionSegmentsSyntax(reflowed, totalFrames) : null;
+      } else {
+        settings.motionSegments = validateMotionSegmentsSyntax(
+          current.settings.motionSegments,
+          totalFrames,
+        );
+      }
+    }
+    if (changes.captionCueEdits !== undefined) {
+      settings.captionCueEdits =
+        changes.captionCueEdits && changes.captionCueEdits.length > 0
+          ? changes.captionCueEdits
+          : null;
+    }
     const length = settings.primarySegments?.reduce((sum, cut) => sum + cut.endSec - cut.startSec, 0)
       ?? settings.end - settings.start;
     if (role === 'demo') throw new ForbiddenException('Editor klip tidak tersedia di mode demo. Unduh aplikasi desktop atau self-host untuk akses tanpa batas.');
@@ -438,6 +1430,17 @@ export class ClipEditorService {
     if (primarySource?.durationSec != null && settings.end > primarySource.durationSec + 0.001) {
       throw new BadRequestException('Rentang klip melebihi durasi sumber.');
     }
+    const storedCaptionSource = sanitizeEditorCaptionSource(
+      clip.editorCaptionSource,
+      primarySource?.durationSec ?? undefined,
+    );
+    validateCaptionCueEditsAgainstSource(
+      settings.captionCueEdits,
+      storedCaptionSource,
+      newCuts,
+      settings.captions,
+      primarySource?.durationSec ?? undefined,
+    );
     if (settings.splitScreen && (settings.aspectRatio !== '9:16' || settings.facecam || settings.twoSpeakers)) {
       // Changing the main layout through the editor implicitly turns off the previous split layout.
       if (changes.splitScreen?.enabled) throw new BadRequestException('Split screen tidak cocok dengan tata letak yang dipilih.');
@@ -461,6 +1464,42 @@ export class ClipEditorService {
       : sameTrim && preserved.splitTimeline?.length && validTimeline(preserved.splitTimeline)
         ? preserved.splitTimeline : undefined;
     settings.splitTimeline = splitTimeline;
+
+    let lockedAnalysis: EditorCompositionAnalysis | undefined;
+    if (compositionPreviewKey !== undefined) {
+      const expectedSignature = this.computeCompositionSettingsSignature({
+        clipId: id,
+        revision: clip.editorRevision,
+        edlCuts: newCuts,
+        aspectRatio: settings.aspectRatio,
+        reframe: settings.reframe,
+        freeCrop: settings.freeCrop,
+        twoSpeakers: settings.twoSpeakers,
+        facecam: settings.facecam,
+        facecamLayout: settings.facecamLayout,
+        splitScreen: publicSplit(splitScreen),
+        splitTimeline: splitTimeline ?? null,
+      });
+      const compEntry = this.compositions.get(compositionPreviewKey);
+      const validComp =
+        compEntry &&
+        compEntry.status === 'ready' &&
+        compEntry.userId === userId &&
+        compEntry.clipId === id &&
+        compEntry.revision === clip.editorRevision &&
+        compEntry.settingsSignature === expectedSignature
+          ? await this.verifyCompositionOutput(compEntry)
+          : null;
+      if (!compEntry || !validComp) {
+        throw new ConflictException({
+          statusCode: 409,
+          code: 'composition_stale',
+          message: 'Composition preview is stale; refresh preview before saving.',
+        });
+      }
+      lockedAnalysis = compEntry.analysis;
+    }
+
     const [ranges, watermarks, outro, sourceWatermark, workspace] = await Promise.all([
       this.media.resolveThreePanelRanges(userId, [{
         start: settings.start, end: settings.end, title: Array.from(clip.title).slice(0, 70).join(''),
@@ -468,6 +1507,8 @@ export class ClipEditorService {
         ...(splitScreen?.layout === 'three_panel' && preserved.panelImages ? { panelImages: preserved.panelImages } : {}),
         ...(settings.primarySegments ? { primarySegments: settings.primarySegments } : {}),
         ...(splitTimeline ? { splitTimeline } : {}),
+        ...(settings.captionCueEdits?.length ? { captionCueEdits: settings.captionCueEdits } : {}),
+        ...(settings.motionSegments?.length ? { motionSegments: settings.motionSegments } : {}),
       }], splitScreen),
       this.watermarks.resolveSettings(settings.watermark, userId),
       this.outros.resolveSettings(settings.outro, userId),
@@ -493,15 +1534,18 @@ export class ClipEditorService {
       sourceWatermark, watermarks: layers, watermark: layers[0] ?? null,
       outro: outro && { filePath: outro.filePath, durationSec: outro.durationSec },
       params: { clipCount: 1, targetDurationSec: length }, ranges,
+      editorTimelineVersion: 1,
+      ...(storedCaptionSource ? { editorCaptionSource: storedCaptionSource } : {}),
+      ...(lockedAnalysis ? { editorCompositionAnalysis: lockedAnalysis } : {}),
       renderBudgetMs: WAIT_MS,
     };
 
-    return { data, settings, url, primarySource, splitScreen, ranges, sourceWatermark };
+    return { data, settings, url, primarySource, splitScreen, ranges, sourceWatermark, storedCaptionSource };
   }
 
   private async finish(
     render: Job<EditorJob, JobResult>, renderId: string, clip: EditorClip, userId: string, mode: 'overwrite' | 'new',
-    { settings, url, primarySource, splitScreen, ranges, sourceWatermark }: Awaited<ReturnType<ClipEditorService['prepare']>>,
+    { settings, url, primarySource, splitScreen, ranges, sourceWatermark, storedCaptionSource }: Awaited<ReturnType<ClipEditorService['prepare']>>,
   ): Promise<string> {
     const ensureNotCancelled = async () => {
       if (await this.renderCancelRequested(renderId)) throw new Error('render cancelled');
@@ -534,7 +1578,16 @@ export class ClipEditorService {
         state.updatedAt = Date.now();
       }
       await ensureNotCancelled();
-      const clipId = await this.commit(clip, userId, mode, filePath, rendered, persisted);
+      const incomingCaptionSource = sanitizeEditorCaptionSource(
+        rendered.editorCaptionSource,
+        primarySource?.durationSec ?? undefined,
+      );
+      const mergedCaptionSource = mergeEditorCaptionSources(
+        storedCaptionSource,
+        incomingCaptionSource,
+        primarySource?.durationSec ?? undefined,
+      );
+      const clipId = await this.commit(clip, userId, mode, filePath, rendered, persisted, mergedCaptionSource);
       if (!clipId) {
         keepOutput = false;
         throw new ConflictException('Klip atau job berubah selama render. Muat ulang editor dan coba lagi.');
@@ -631,6 +1684,7 @@ export class ClipEditorService {
   private async commit(
     clip: EditorClip, userId: string, mode: 'overwrite' | 'new', filePath: string,
     rendered: ClipResult, persisted: EditorSnapshot,
+    editorCaptionSource: EditorCaptionSource | null,
   ): Promise<string | null> {
     const data = {
       filePath, title: clip.title, startSec: rendered.start, endSec: rendered.end,
@@ -640,6 +1694,7 @@ export class ClipEditorService {
       viralScore: clip.viralScore, hookText: persisted.settings.hookText,
       engagement: clip.engagement ?? Prisma.DbNull,
       editorSettings: persisted as unknown as Prisma.InputJsonValue,
+      ...(editorCaptionSource ? { editorCaptionSource: editorCaptionSource as unknown as Prisma.InputJsonValue } : {}),
     };
     // All writes compare-and-set the source clip revision + job run observed before rendering.
     // Copy takes a row lock without changing the source revision; it never changes its content.
@@ -687,6 +1742,10 @@ function snapshot(clip: EditorClip): EditorSnapshot {
           ? { primarySegments: persisted.range.primarySegments } : {}),
         ...(persisted.settings.splitTimeline === undefined && persisted.range?.splitTimeline
           ? { splitTimeline: persisted.range.splitTimeline } : {}),
+        ...(persisted.settings.captionCueEdits === undefined && persisted.range?.captionCueEdits
+          ? { captionCueEdits: persisted.range.captionCueEdits } : {}),
+        ...(persisted.settings.motionSegments === undefined && persisted.range?.motionSegments
+          ? { motionSegments: persisted.range.motionSegments } : {}),
         hookMotion: normalizeHookMotion(persisted.settings?.hookMotion),
         splitScreen: publicSplit(persisted.settings?.splitScreen ?? null),
       },
@@ -715,6 +1774,8 @@ function snapshot(clip: EditorClip): EditorSnapshot {
       end: originalRange?.primarySegments?.at(-1)?.endSec ?? clip.endSec,
       ...(originalRange?.primarySegments ? { primarySegments: originalRange.primarySegments } : {}),
       ...(originalRange?.splitTimeline ? { splitTimeline: originalRange.splitTimeline } : {}),
+      ...(originalRange?.captionCueEdits ? { captionCueEdits: originalRange.captionCueEdits } : {}),
+      ...(originalRange?.motionSegments ? { motionSegments: originalRange.motionSegments } : {}),
       reframe: known(REFRAME_MODES, job.reframe, DEFAULT_REFRAME),
       freeCrop: normalizeFreeCrop(job.freeCrop),
       captions: job.captions, hookBanner: job.hookBanner, hookTemplate: normalizeHookTemplate(job.hookTemplate),
@@ -761,11 +1822,42 @@ function publicRange(input?: ManualRange): EditorSnapshot['range'] {
   return {
     ...(input?.splitTimeline ? { splitTimeline: input.splitTimeline } : {}),
     ...(input?.primarySegments ? { primarySegments: input.primarySegments } : {}),
+    ...(input?.captionCueEdits ? { captionCueEdits: input.captionCueEdits } : {}),
+    ...(input?.motionSegments ? { motionSegments: input.motionSegments } : {}),
     ...(panelImages ? { panelImages: {
       ...(panelImages.top ? { top: strip(panelImages.top) } : {}),
       ...(panelImages.bottom ? { bottom: strip(panelImages.bottom) } : {}),
     } } : {}),
   };
+}
+
+function pipeFileHandle(
+  handle: FileHandle,
+  res: Response,
+  start?: number,
+  end?: number,
+): boolean {
+  if (res.destroyed || res.writableEnded) return false;
+  const stream = handle.createReadStream(
+    start === undefined ? { autoClose: true } : { autoClose: true, start, end },
+  );
+  const cleanup = () => {
+    if (!stream.destroyed) stream.destroy();
+  };
+  res.once('close', cleanup);
+  res.once('error', cleanup);
+  stream.once('close', () => {
+    if (typeof res.removeListener === 'function') {
+      res.removeListener('close', cleanup);
+      res.removeListener('error', cleanup);
+    }
+  });
+  stream.on('error', () => {
+    if (!res.headersSent) res.status(404).end();
+    else res.destroy();
+  });
+  stream.pipe(res);
+  return true;
 }
 
 function known<T extends string>(options: readonly T[], value: string, fallback: T): T {

@@ -35,8 +35,34 @@ import {
   computeSecondaryPreviewTime,
   firstSplitPreviewVideo,
   sanitizeEditorSplitScreen,
+  isCompositionStaleError,
+  isCaptionSourceIncompleteError,
   WORKSPACE_PREVIEW_SOURCE_PATH,
 } from './clip-editor.ts'
+import {
+  EMPTY_EDITOR_HISTORY,
+  MAX_EDITOR_HISTORY,
+  applyCaptionCueEdit,
+  chooseFilmstripTier,
+  computeAdaptiveRulerTicks,
+  computeAnchoredScrollLeft,
+  computeFilmstripCellPosition,
+  computePlaybackFollowScrollLeft,
+  computeTimelineGeometry,
+  evaluateMotionAtFrame,
+  motionCssTransform,
+  needsCompositionPreviewForMotion,
+  normalizeCaptionEditText,
+  projectCaptionInstances,
+  pushHistorySnapshot,
+  redoHistory,
+  reflowMotionSegments,
+  resolveActiveCaptionAtFrame,
+  roundCentisHalfEven,
+  uncoveredPrimaryRanges,
+  undoHistory,
+  upsertMotionSegment,
+} from './editor-nle.ts'
 import {
   SPLIT_SYNC_OFFSET_MIN,
   SPLIT_SYNC_OFFSET_MAX,
@@ -556,4 +582,267 @@ test('workspace preview source path and active editor render contract shapes sta
   }
   assert.equal(activeRendersInterval(next), ACTIVE_RENDERS_BUSY_MS)
   assert.deepEqual(finishedRenderIds(prev, next), ['c1'])
+})
+
+test('undo/redo 20-step history skips no-ops, clears redo on branch, and restores full NLE state', () => {
+  const makeSnap = (i) => ({
+    start: i,
+    end: 20 + i,
+    primarySegments: null,
+    splitTimeline: null,
+    captionCueEdits: i > 0 ? [{ cueId: 'c1', text: `Edit ${i}` }] : null,
+    motionSegments: null,
+    selectedTrack: 'primary',
+    selectedSegmentIndex: 0,
+    selectedCueId: null,
+    selectedMotionId: null,
+    cursor: i,
+  })
+
+  // No-op snapshot is skipped
+  let h = EMPTY_EDITOR_HISTORY
+  const s0 = makeSnap(0)
+  h = pushHistorySnapshot(h, s0, { ...s0 })
+  assert.equal(h.past.length, 0)
+
+  // Cap at 20 steps
+  for (let i = 0; i < MAX_EDITOR_HISTORY + 5; i++) {
+    h = pushHistorySnapshot(h, makeSnap(i), makeSnap(i + 1))
+  }
+  assert.equal(h.past.length, MAX_EDITOR_HISTORY)
+  assert.equal(h.past[0].start, 5)
+
+  // Undo & Redo roundtrip
+  const cur = makeSnap(25)
+  const u1 = undoHistory(h, cur)
+  assert.ok(u1)
+  assert.equal(u1.restored.start, 24)
+  assert.equal(u1.nextState.future.length, 1)
+
+  const r1 = redoHistory(u1.nextState, u1.restored)
+  assert.ok(r1)
+  assert.equal(r1.restored.start, 25)
+  assert.equal(r1.nextState.future.length, 0)
+
+  // New branch clears future stack
+  const branched = pushHistorySnapshot(u1.nextState, u1.restored, makeSnap(99))
+  assert.equal(branched.future.length, 0)
+})
+
+test('caption cue projection, edits, word highlights, and coverage match Blueprint Section 4', () => {
+  // Ties-to-even centisecond rounding
+  assert.equal(roundCentisHalfEven(0.005), 0)
+  assert.equal(roundCentisHalfEven(0.015), 2)
+  assert.equal(roundCentisHalfEven(0.025), 2)
+
+  // Normalization rejects empty, control chars, and > 240 chars
+  assert.equal(normalizeCaptionEditText('   '), null)
+  assert.equal(normalizeCaptionEditText('hi\u0000there'), null)
+  assert.equal(normalizeCaptionEditText('a'.repeat(241)), null)
+  assert.equal(normalizeCaptionEditText('  hello\n\tworld  '), 'hello world')
+
+  // Blueprint Section 4 example: cuts [10,12) and [14,17), word at 11.30 -> out 1.30, 12.40 dropped, 14.30 -> out 2.30
+  const captionSource = {
+    version: 1,
+    coveredRanges: [{ startSec: 10, endSec: 17 }],
+    cues: [
+      {
+        id: 'cue_1',
+        startSec: 11.0,
+        endSec: 15.0,
+        text: 'keep drop resume',
+        words: [
+          { startSec: 11.3, endSec: 11.8, text: 'keep' },
+          { startSec: 12.4, endSec: 12.9, text: 'drop' },
+          { startSec: 14.3, endSec: 14.8, text: 'resume' },
+        ],
+      },
+    ],
+  }
+  const cuts = [
+    { startSec: 10, endSec: 12 },
+    { startSec: 14, endSec: 17 },
+  ]
+  const instances = projectCaptionInstances(captionSource, null, cuts)
+  assert.equal(instances.length, 2)
+  assert.equal(instances[0].instanceId, 'cue_1:0')
+  assert.equal(instances[0].words.length, 1)
+  assert.ok(Math.abs(instances[0].words[0].outStartSec - 1.3) < 1e-4)
+  assert.equal(instances[1].instanceId, 'cue_1:1')
+  assert.equal(instances[1].words.length, 1)
+  assert.ok(Math.abs(instances[1].words[0].outStartSec - 2.3) < 1e-4)
+
+  // Active word highlight at output frame 42 (1.40s -> 'keep') and frame 72 (2.40s -> 'resume')
+  const active0 = resolveActiveCaptionAtFrame(instances, 42)
+  assert.equal(active0?.words[active0.activeWordIndex], 'keep')
+  const active1 = resolveActiveCaptionAtFrame(instances, 72)
+  assert.equal(active1?.words[active1.activeWordIndex], 'resume')
+  assert.equal(resolveActiveCaptionAtFrame(instances, 0), null)
+
+  // Text edit produces uniform word timing; hidden tombstone suppresses monitor dialogue
+  const edited = applyCaptionCueEdit(null, captionSource.cues[0], { text: 'alpha beta' })
+  const projEdited = projectCaptionInstances(captionSource, edited, [{ startSec: 10, endSec: 17 }])
+  assert.deepEqual(projEdited[0].words.map((w) => w.text), ['alpha', 'beta'])
+  const hidden = applyCaptionCueEdit(edited, captionSource.cues[0], { hidden: true })
+  const projHidden = projectCaptionInstances(captionSource, hidden, [{ startSec: 10, endSec: 17 }], true)
+  assert.equal(resolveActiveCaptionAtFrame(projHidden, 45), null)
+
+  // Partial coverage detects uncovered segment
+  assert.deepEqual(
+    uncoveredPrimaryRanges([{ startSec: 10, endSec: 20 }], [{ startSec: 10, endSec: 15 }]),
+    [{ startSec: 15, endSec: 20 }],
+  )
+})
+
+test('motion math across all 5 presets, CSS transform, reflow on cut, and composition preview predicate', () => {
+  // Blueprint Section 6 exact fixture: a=2, b=6, linear, I=0.25 -> z=1 on 0..2, 1.08333 on 3, 1.16667 on 4, 1.25 on 5, 1 on 6
+  const fixtureSeg = [{
+    id: 'm1',
+    startSec: 2 / 30,
+    endSec: 6 / 30,
+    preset: 'zoom_in',
+    intensity: 0.25,
+    easing: 'linear',
+  }]
+  assert.equal(evaluateMotionAtFrame(fixtureSeg, 0).z, 1)
+  assert.equal(evaluateMotionAtFrame(fixtureSeg, 1).z, 1)
+  assert.equal(evaluateMotionAtFrame(fixtureSeg, 2).z, 1)
+  assert.ok(Math.abs(evaluateMotionAtFrame(fixtureSeg, 3).z - 1.0833333) < 1e-5)
+  assert.ok(Math.abs(evaluateMotionAtFrame(fixtureSeg, 4).z - 1.1666667) < 1e-5)
+  assert.ok(Math.abs(evaluateMotionAtFrame(fixtureSeg, 5).z - 1.25) < 1e-5)
+  assert.equal(evaluateMotionAtFrame(fixtureSeg, 6).z, 1)
+
+  // All 5 presets & CSS affine transform
+  const presets = ['zoom_in', 'zoom_out', 'punch_in', 'pan_left', 'pan_right']
+  for (const preset of presets) {
+    const segs = [{ id: preset, startSec: 0, endSec: 1, preset, intensity: 0.2, easing: 'ease_in_out' }]
+    const startSample = evaluateMotionAtFrame(segs, 0)
+    const endSample = evaluateMotionAtFrame(segs, 29)
+    assert.equal(startSample.active, true)
+    assert.equal(startSample.hy, 0.5)
+    assert.ok(startSample.z >= 1 && endSample.z >= 1)
+    if (preset === 'pan_left') {
+      assert.equal(startSample.hx, 1)
+      assert.equal(endSample.hx, 0)
+    }
+    if (preset === 'pan_right') {
+      assert.equal(startSample.hx, 0)
+      assert.equal(endSample.hx, 1)
+    }
+    if (preset === 'punch_in') {
+      // Holds terminal zoom at u >= 0.2 (frame 6..29)
+      assert.ok(Math.abs(evaluateMotionAtFrame(segs, 10).z - 1.2) < 1e-6)
+      assert.ok(Math.abs(endSample.z - 1.2) < 1e-6)
+    }
+    const css = motionCssTransform(endSample, 360, 640)
+    assert.equal(css?.transformOrigin, '0 0')
+    assert.ok(css?.transform.includes('translate(') && css?.transform.includes('scale('))
+  }
+
+  // Overlap rejection on upsert
+  const baseMotion = [{ id: 'a', startSec: 0, endSec: 2, preset: 'zoom_in', intensity: 0.15, easing: 'ease_in_out' }]
+  assert.equal(
+    upsertMotionSegment(baseMotion, { id: 'b', startSec: 1, endSec: 3, preset: 'pan_left', intensity: 0.15, easing: 'linear' }, 150),
+    null,
+  )
+  assert.ok(
+    upsertMotionSegment(baseMotion, { id: 'b', startSec: 2, endSec: 4, preset: 'pan_left', intensity: 0.15, easing: 'linear' }, 150),
+  )
+
+  // Reflow across harmless split preserves motion window intact; deletion shortens/shifts cleanly
+  const oldPrim = [{ startSec: 10, endSec: 16 }]
+  const splitPrim = [{ startSec: 10, endSec: 13 }, { startSec: 13, endSec: 16 }]
+  const motion = [{ id: 'm1', startSec: 1, endSec: 5, preset: 'zoom_in', intensity: 0.2, easing: 'ease_in_out' }]
+  const afterSplit = reflowMotionSegments(motion, oldPrim, splitPrim)
+  assert.deepEqual(afterSplit, [{ id: 'm1', startSec: 1, endSec: 5, preset: 'zoom_in', intensity: 0.2, easing: 'ease_in_out' }])
+
+  // Removing [10, 13) removes output 0..3 -> motion [1,5) becomes [0,2)
+  const afterDelete = reflowMotionSegments(motion, splitPrim, [{ startSec: 13, endSec: 16 }])
+  assert.deepEqual(afterDelete, [{ id: 'm1', startSec: 0, endSec: 2, preset: 'zoom_in', intensity: 0.2, easing: 'ease_in_out' }])
+
+  // Composition preview predicate & 409/422 error classifiers
+  assert.equal(needsCompositionPreviewForMotion({ motionSegments: motion, reframe: 'face_tracking' }), true)
+  assert.equal(needsCompositionPreviewForMotion({ motionSegments: motion, reframe: 'center_crop' }), false)
+  assert.equal(needsCompositionPreviewForMotion({ motionSegments: null, reframe: 'face_tracking' }), false)
+  assert.equal(isCompositionStaleError({ status: 409, body: { code: 'composition_stale' } }), true)
+  assert.equal(isCaptionSourceIncompleteError({ status: 422, body: { code: 'caption_source_incomplete' } }), true)
+})
+
+test('timeline zoom/scroll anchor, ruler ticks, filmstrip sampling, and save serialization', () => {
+  const geom1 = computeTimelineGeometry(600, 1, 900)
+  const geom4 = computeTimelineGeometry(600, 4, 900)
+  assert.equal(geom1.contentWidth, 600)
+  assert.equal(geom4.contentWidth, 2400)
+
+  // Anchored zoom preserves playhead viewport X
+  const newScroll = computeAnchoredScrollLeft({
+    oldScrollLeft: 0,
+    oldContentWidth: 600,
+    newContentWidth: 2400,
+    viewportWidth: 600,
+    anchorFraction: 0.5,
+  })
+  assert.equal(newScroll, 900)
+
+  // Playback follow scrolls only outside 15-85% safe band and lands playhead near 35%
+  assert.equal(computePlaybackFollowScrollLeft({ playheadX: 300, scrollLeft: 0, viewportWidth: 600, contentWidth: 2400 }), null)
+  assert.equal(computePlaybackFollowScrollLeft({ playheadX: 550, scrollLeft: 0, viewportWidth: 600, contentWidth: 2400 }), 340)
+
+  // Ruler ticks include 0, end, and subsecond ticks at high zoom without terminal collisions
+  const ticks = computeAdaptiveRulerTicks(5, 2400, 72)
+  assert.equal(ticks[0].timeSec, 0)
+  assert.ok(ticks.some((tk) => tk.label.includes('.')))
+  assert.equal(ticks[ticks.length - 1].isTerminal, true)
+
+  // Filmstrip tier & 8x3 page/col/row cell sampling
+  assert.equal(chooseFilmstripTier(40), 1)
+  assert.equal(chooseFilmstripTier(150), 2)
+  assert.equal(chooseFilmstripTier(400), 4)
+  assert.deepEqual(computeFilmstripCellPosition(0, 1, 30), { page: 0, cellIndex: 0, col: 0, row: 0 })
+  assert.deepEqual(computeFilmstripCellPosition(25, 1, 30), { page: 1, cellIndex: 1, col: 1, row: 0 })
+
+  // Save payload & settingsDiffer preserve absent vs null vs array for captionCueEdits & motionSegments
+  const base = {
+    start: 0,
+    end: 10,
+    hookText: null,
+    hookBanner: false,
+    hookTemplate: 'editorial',
+    captions: true,
+    captionStyle: null,
+    watermark: null,
+    sourceWatermark: null,
+    outro: null,
+    facecam: false,
+    facecamLayout: null,
+  }
+  const omitted = prepareEditorSaveSettings(base)
+  assert.equal('captionCueEdits' in omitted, false)
+  assert.equal('motionSegments' in omitted, false)
+  const cleared = prepareEditorSaveSettings({ ...base, captionCueEdits: [], motionSegments: [] })
+  assert.equal(cleared.captionCueEdits, null)
+  assert.equal(cleared.motionSegments, null)
+  assert.equal(settingsDiffer(base, { ...base, motionSegments: null }), false)
+  assert.equal(
+    settingsDiffer(base, {
+      ...base,
+      motionSegments: [{ id: 'm1', startSec: 0, endSec: 2, preset: 'zoom_in', intensity: 0.15, easing: 'ease_in_out' }],
+    }),
+    true,
+  )
+
+  // Shared @clipper/shared parity: C1 control rejection and totalFrames clamping on save payload
+  assert.equal(normalizeCaptionEditText('bad\u0085control'), null)
+  const clampedPayload = prepareEditorSaveSettings({
+    ...base,
+    start: 0,
+    end: 3,
+    motionSegments: [
+      { id: 'm_clamp', startSec: 1, endSec: 5, preset: 'zoom_in', intensity: 0.2, easing: 'ease_in_out' },
+      { id: 'm_drop', startSec: 2.9, endSec: 6, preset: 'pan_left', intensity: 0.2, easing: 'linear' },
+    ],
+  })
+  assert.deepEqual(clampedPayload.motionSegments, [
+    { id: 'm_clamp', startSec: 1, endSec: 3, preset: 'zoom_in', intensity: 0.2, easing: 'ease_in_out' },
+  ])
 })

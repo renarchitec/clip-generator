@@ -1,6 +1,21 @@
-use crate::models::{CaptionStyle, TranscriptCue as Cue, WordTiming as Word};
+use crate::models::{
+    normalize_editor_caption_text, CaptionCueEdit, CaptionStyle, EditorCaptionSource,
+    EditorCaptionWord, EditorSourceCaptionCue, MediaCutSegment, TranscriptCue as Cue,
+    WordTiming as Word, EDITOR_CAPTION_SOURCE_MAX_BYTES, EDITOR_CAPTION_SOURCE_MAX_CUES,
+    EDITOR_CAPTION_SOURCE_MAX_RANGES, EDITOR_CAPTION_SOURCE_MAX_WORDS,
+    EDITOR_CAPTION_SOURCE_VERSION, EDITOR_CAPTION_TEXT_MAX_SCALARS,
+    EDITOR_CAPTION_WORD_MAX_SCALARS,
+};
+use anyhow::{anyhow, Result};
 use regex::Regex;
-use std::{fmt::Write as _, io, path::Path, sync::LazyLock};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write as _,
+    io,
+    path::Path,
+    sync::LazyLock,
+};
 
 static TIMESTAMP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:([0-9]+):)?([0-9]{1,3}):([0-9]{1,2})[.,]([0-9]{1,3})").unwrap()
@@ -520,6 +535,332 @@ pub(crate) fn with_split_seam(
     Some(style)
 }
 
+pub fn escape_ass_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '\r' | '\n' => out.push(' '),
+            '\\' => out.push_str("\\\u{2060}"),
+            '{' => out.push_str(r"\{"),
+            '}' => out.push_str(r"\}"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn round_time_us(t: f64) -> f64 {
+    (t * 1_000_000.).round() / 1_000_000.
+}
+
+fn clean_caption_word(raw: &str) -> String {
+    let filtered: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || c.is_whitespace() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    filtered
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(EDITOR_CAPTION_WORD_MAX_SCALARS)
+        .collect()
+}
+
+pub fn build_editor_caption_source(
+    source_identity: &str,
+    raw_cues: &[Cue],
+    covered_ranges: &[MediaCutSegment],
+    known_duration: Option<f64>,
+) -> EditorCaptionSource {
+    let mut merged_ranges = EditorCaptionSource::merge_ranges(covered_ranges, known_duration);
+    if merged_ranges.len() > EDITOR_CAPTION_SOURCE_MAX_RANGES {
+        merged_ranges.truncate(EDITOR_CAPTION_SOURCE_MAX_RANGES);
+    }
+    if merged_ranges.is_empty() {
+        return EditorCaptionSource::default();
+    }
+    let parts = render_parts(raw_cues, MAX_WORDS_PER_CUE, WRAP_CHARS, MAX_CHUNK_LEAD_SEC);
+    let mut sub_parts: Vec<Vec<Word>> = Vec::with_capacity(parts.len());
+    for part in parts {
+        let mut current: Vec<Word> = Vec::new();
+        let mut chars = 0_usize;
+        for mut w in part {
+            w.text = clean_caption_word(&w.text);
+            if w.text.is_empty() {
+                continue;
+            }
+            let len = w.text.chars().count();
+            let added = if current.is_empty() { len } else { len + 1 };
+            if !current.is_empty() && chars + added > EDITOR_CAPTION_TEXT_MAX_SCALARS {
+                sub_parts.push(std::mem::take(&mut current));
+                chars = 0;
+            }
+            chars += if current.is_empty() { len } else { len + 1 };
+            current.push(w);
+        }
+        if !current.is_empty() {
+            sub_parts.push(current);
+        }
+    }
+
+    let mut cues: Vec<EditorSourceCaptionCue> = Vec::with_capacity(sub_parts.len());
+    let mut seen_ids: HashSet<String> = HashSet::with_capacity(sub_parts.len());
+    let mut total_words = 0_usize;
+    let mut prev_cue_end = 0_f64;
+    let mut cutoff: Option<f64> = None;
+
+    for part in sub_parts {
+        let raw_start = part.first().map_or(0., |w| w.start);
+        let raw_end = part.last().map_or(0., |w| w.end);
+        let Some(enclosing) = merged_ranges
+            .iter()
+            .find(|r| raw_end > r.start_sec + 1e-6 && raw_start < r.end_sec - 1e-6)
+            .copied()
+        else {
+            continue;
+        };
+        let mut words: Vec<EditorCaptionWord> = Vec::with_capacity(part.len());
+        let mut cursor = enclosing.start_sec.max(prev_cue_end);
+        for w in part {
+            let start_sec = round_time_us(w.start.max(cursor).min(enclosing.end_sec));
+            let end_sec = round_time_us(w.end.min(enclosing.end_sec));
+            if end_sec <= start_sec + 1e-6 {
+                continue;
+            }
+            cursor = end_sec;
+            words.push(EditorCaptionWord {
+                start_sec,
+                end_sec,
+                text: w.text,
+            });
+        }
+        if words.is_empty() {
+            continue;
+        }
+        let start_sec = words[0].start_sec;
+        let end_sec = words[words.len() - 1].end_sec;
+        if end_sec <= start_sec {
+            continue;
+        }
+        if cues.len() >= EDITOR_CAPTION_SOURCE_MAX_CUES
+            || total_words + words.len() > EDITOR_CAPTION_SOURCE_MAX_WORDS
+        {
+            cutoff = Some(start_sec);
+            break;
+        }
+        let text = words
+            .iter()
+            .map(|w| w.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let Some(text) = normalize_editor_caption_text(&text) else {
+            continue;
+        };
+        let digest = Sha256::new()
+            .chain_update(b"editor-cue-v1\0")
+            .chain_update(source_identity.as_bytes())
+            .chain_update([0])
+            .chain_update(format!("{start_sec:.3}:{end_sec:.3}").as_bytes())
+            .chain_update([0])
+            .chain_update(text.as_bytes())
+            .finalize();
+        let base_id = format!("cue_{}", &format!("{digest:x}")[..16]);
+        let mut id = base_id.clone();
+        let mut suffix = 2_usize;
+        while !seen_ids.insert(id.clone()) {
+            id = format!("{base_id}_{suffix}");
+            suffix += 1;
+        }
+        total_words += words.len();
+        prev_cue_end = end_sec;
+        cues.push(EditorSourceCaptionCue {
+            id,
+            start_sec,
+            end_sec,
+            text,
+            words: Some(words),
+        });
+    }
+
+    if let Some(cut_at) = cutoff {
+        merged_ranges = EditorCaptionSource::merge_ranges(&merged_ranges, Some(cut_at));
+    }
+    let mut out = EditorCaptionSource {
+        version: EDITOR_CAPTION_SOURCE_VERSION,
+        covered_ranges: merged_ranges,
+        cues,
+    };
+    while serde_json::to_vec(&out).is_ok_and(|b| b.len() > EDITOR_CAPTION_SOURCE_MAX_BYTES)
+        && !out.cues.is_empty()
+    {
+        if let Some(removed) = out.cues.pop() {
+            out.covered_ranges =
+                EditorCaptionSource::merge_ranges(&out.covered_ranges, Some(removed.start_sec));
+        }
+    }
+    out
+}
+
+fn ass_centiseconds(t: f64) -> u64 {
+    (t.max(0.) * 100.).round_ties_even() as u64
+}
+
+pub fn resolve_editor_caption_parts(
+    source: &EditorCaptionSource,
+    edits: Option<&[CaptionCueEdit]>,
+    cuts: &[MediaCutSegment],
+) -> Result<Vec<Vec<Word>>> {
+    let normalized = edits
+        .map(CaptionCueEdit::validate_syntax_and_normalize)
+        .transpose()?
+        .unwrap_or_default();
+    source.validate_edits(&normalized, None)?;
+    let by_id: HashMap<&str, &CaptionCueEdit> =
+        normalized.iter().map(|e| (e.cue_id.as_str(), e)).collect();
+
+    let mut resolved_cues: Vec<(f64, f64, Vec<Word>)> = Vec::with_capacity(source.cues.len());
+    for cue in &source.cues {
+        let edit = by_id.get(cue.id.as_str()).copied();
+        if edit.and_then(|e| e.hidden) == Some(true) {
+            continue;
+        }
+        let new_start = edit.and_then(|e| e.start_sec).unwrap_or(cue.start_sec);
+        let new_end = edit.and_then(|e| e.end_sec).unwrap_or(cue.end_sec);
+        let orig_norm =
+            normalize_editor_caption_text(&cue.text).unwrap_or_else(|| cue.text.clone());
+        let (new_norm, text_changed) = match edit.and_then(|e| e.text.as_deref()) {
+            Some(edited) => {
+                let norm = normalize_editor_caption_text(edited)
+                    .ok_or_else(|| anyhow!("invalid edited caption text"))?;
+                let changed = norm != orig_norm;
+                (norm, changed)
+            }
+            None => (orig_norm, false),
+        };
+        let words: Vec<Word> = if !text_changed {
+            let base_words: Vec<Word> = match cue.words.as_ref().filter(|w| !w.is_empty()) {
+                Some(words) => words
+                    .iter()
+                    .map(|w| Word {
+                        start: w.start_sec,
+                        end: w.end_sec,
+                        text: w.text.clone(),
+                    })
+                    .collect(),
+                None => cue_to_words(&Cue {
+                    start: cue.start_sec,
+                    end: cue.end_sec,
+                    text: new_norm,
+                    words: vec![],
+                }),
+            };
+            let orig_span = (cue.end_sec - cue.start_sec).max(1e-9);
+            let new_span = new_end - new_start;
+            base_words
+                .into_iter()
+                .filter_map(|w| {
+                    let u0 = ((w.start - cue.start_sec) / orig_span).clamp(0., 1.);
+                    let u1 = ((w.end - cue.start_sec) / orig_span).clamp(u0, 1.);
+                    let start = new_start + u0 * new_span;
+                    let end = new_start + u1 * new_span;
+                    (end > start + 1e-9).then_some(Word {
+                        start,
+                        end,
+                        text: w.text,
+                    })
+                })
+                .collect()
+        } else {
+            let tokens: Vec<&str> = new_norm.split_whitespace().collect();
+            let count = tokens.len().max(1) as f64;
+            tokens
+                .into_iter()
+                .enumerate()
+                .map(|(idx, tok)| {
+                    let start = new_start + (new_end - new_start) * (idx as f64) / count;
+                    let end = if idx as f64 + 1. >= count {
+                        new_end
+                    } else {
+                        new_start + (new_end - new_start) * ((idx + 1) as f64) / count
+                    };
+                    Word {
+                        start,
+                        end,
+                        text: tok.to_owned(),
+                    }
+                })
+                .collect()
+        };
+        if !words.is_empty() {
+            resolved_cues.push((new_start, new_end, words));
+        }
+    }
+
+    let mut out_parts: Vec<Vec<Word>> = Vec::new();
+    let mut out_cursor = 0_f64;
+    for cut in cuts {
+        let cut_frames = MediaCutSegment::frames(cut.start_sec, cut.end_sec);
+        let cut_out_dur = cut_frames as f64 / 30.;
+        let legal_src_end = cut.end_sec.min(cut.start_sec + cut_out_dur);
+        let cut_out_end = out_cursor + cut_out_dur;
+        for &(cue_start, cue_end, ref words) in &resolved_cues {
+            if cue_end <= cut.start_sec || cue_start >= legal_src_end {
+                continue;
+            }
+            let raw_clipped: Vec<Word> = words
+                .iter()
+                .filter_map(|w| {
+                    let s = w.start.max(cut.start_sec);
+                    let e = w.end.min(legal_src_end);
+                    (e > s + 1e-9).then(|| Word {
+                        start: out_cursor + (s - cut.start_sec),
+                        end: out_cursor + (e - cut.start_sec),
+                        text: w.text.clone(),
+                    })
+                })
+                .collect();
+            let mut instance: Vec<Word> = Vec::with_capacity(raw_clipped.len());
+            for (idx, mut w) in raw_clipped.iter().cloned().enumerate() {
+                let prev_end = instance.last().map_or(out_cursor, |p: &Word| p.end);
+                w.start = w.start.max(prev_end);
+                let max_end = raw_clipped
+                    .get(idx + 1)
+                    .map_or(cut_out_end, |next| next.start.min(cut_out_end));
+                if ass_centiseconds(w.end) <= ass_centiseconds(w.start) {
+                    let min_next_cs = (ass_centiseconds(w.start) + 1) as f64 / 100.;
+                    w.end = min_next_cs.min(max_end);
+                } else {
+                    w.end = w.end.min(max_end);
+                }
+                if ass_centiseconds(w.end) > ass_centiseconds(w.start) {
+                    instance.push(w);
+                }
+            }
+            if !instance.is_empty() {
+                out_parts.push(instance);
+            }
+        }
+        out_cursor += cut_out_dur;
+    }
+    Ok(out_parts)
+}
+
+pub fn editor_resolved_transcript(parts: &[Vec<Word>]) -> String {
+    parts
+        .iter()
+        .flatten()
+        .map(|w| w.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub fn ass_text(
     cues: &[Cue],
     width: u32,
@@ -528,6 +869,17 @@ pub fn ass_text(
     style: Option<&CaptionStyle>,
 ) -> String {
     ass_text_avoiding_badge(cues, width, height, two_speakers, style, None)
+}
+
+pub fn ass_text_for_editor_plan(
+    parts: &[Vec<Word>],
+    width: u32,
+    height: u32,
+    two_speakers: bool,
+    style: Option<&CaptionStyle>,
+    badge_start: Option<f64>,
+) -> String {
+    ass_text_from_parts(parts, width, height, two_speakers, style, badge_start)
 }
 
 pub(crate) fn ass_text_avoiding_badge(
@@ -548,6 +900,25 @@ pub(crate) fn ass_text_avoiding_badge(
     } else {
         (MAX_WORDS_PER_CUE, WRAP_CHARS, MAX_CHUNK_LEAD_SEC)
     };
+    if let Some(style) = style {
+        if style.font_size > 84 {
+            max_chars = (max_chars as f64 * 80. / style.font_size as f64)
+                .round_ties_even()
+                .max(10.) as usize;
+        }
+    }
+    let parts = render_parts(cues, max_words, max_chars, max_lead_sec);
+    ass_text_from_parts(&parts, width, height, two_speakers, style, badge_start)
+}
+
+pub(crate) fn ass_text_from_parts(
+    parts: &[Vec<Word>],
+    width: u32,
+    height: u32,
+    two_speakers: bool,
+    style: Option<&CaptionStyle>,
+    badge_start: Option<f64>,
+) -> String {
     let scaled = |n: u32| (n as f64 * height as f64 / 1920.).round_ties_even() as u32;
     let margin = if two_speakers { 0 } else { scaled(180).max(1) };
     let (mut alignment, mut margin_v) = (
@@ -578,11 +949,6 @@ pub(crate) fn ass_text_avoiding_badge(
         italic = if style.italic { -1 } else { 0 };
         uppercase = style.uppercase;
         animate = style.animate;
-        if style.font_size > 84 {
-            max_chars = (max_chars as f64 * 80. / style.font_size as f64)
-                .round_ties_even()
-                .max(10.) as usize;
-        }
         outline_col = hex_to_ass_color(&style.outline_color, 0);
         match style.effect.as_str() {
             "outline" => {
@@ -637,17 +1003,15 @@ pub(crate) fn ass_text_avoiding_badge(
             .and_then(|style| style.position_y)
             .map_or(alignment == 2, |y| (0.55..=0.83).contains(&y))
     });
-    for part in render_parts(cues, max_words, max_chars, max_lead_sec) {
+    for part in parts {
         let texts: Vec<_> = part
             .iter()
             .map(|w| {
-                (if uppercase {
+                escape_ass_text(&if uppercase {
                     w.text.to_uppercase()
                 } else {
                     w.text.clone()
                 })
-                .replace('\\', r"\\")
-                .replace('{', r"\{")
             })
             .collect();
         for (i, w) in part.iter().enumerate() {

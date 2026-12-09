@@ -146,11 +146,7 @@ pub(crate) fn normalize_split_timeline_with_options(
         .max_by(|(_, a), (_, b)| (a.at_end - a.at_start).total_cmp(&(b.at_end - b.at_start)))
         .unwrap()
         .0;
-    let frame_slack = if manual {
-        1. / 60. + 1e-9
-    } else {
-        0.
-    };
+    let frame_slack = if manual { 1. / 60. + 1e-9 } else { 0. };
     segments = segments
         .into_iter()
         .enumerate()

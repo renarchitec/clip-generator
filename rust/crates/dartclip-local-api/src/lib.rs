@@ -3,6 +3,7 @@ mod assets;
 mod clip_merge;
 mod db;
 mod editor;
+mod editor_nle;
 pub mod editor_source;
 mod jobs;
 mod media;
@@ -86,8 +87,12 @@ struct Inner {
     merges: RwLock<HashMap<String, clip_merge::MergeTask>>,
     merge_slots: Arc<Semaphore>,
     editor_renders: RwLock<editor::RenderStore>,
+    editor_nle: RwLock<editor_nle::NleStore>,
     editor_source: tokio::sync::RwLock<editor_source::Store>,
     editor_source_slots: Arc<Semaphore>,
+    caption_prep_slots: Arc<Semaphore>,
+    composition_slots: Arc<Semaphore>,
+    filmstrip_slots: Arc<Semaphore>,
     job_cancel_tokens: RwLock<HashMap<String, CancellationToken>>,
     job_events_tx: RwLock<HashMap<String, broadcast::Sender<Value>>>,
     queue: mpsc::UnboundedSender<JobData>,
@@ -116,8 +121,12 @@ impl AppState {
             merges: Default::default(),
             merge_slots: Arc::new(Semaphore::new(1)),
             editor_renders: Default::default(),
+            editor_nle: RwLock::new(editor_nle::NleStore::new()),
             editor_source: Default::default(),
             editor_source_slots: Arc::new(Semaphore::new(4)),
+            caption_prep_slots: Arc::new(Semaphore::new(2)),
+            composition_slots: Arc::new(Semaphore::new(1)),
+            filmstrip_slots: Arc::new(Semaphore::new(1)),
             job_cancel_tokens: Default::default(),
             job_events_tx: Default::default(),
             queue,
@@ -135,7 +144,7 @@ impl AppState {
         self.0.db.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    async fn pipeline(&self) -> anyhow::Result<(Pipeline, Option<settings::PipelineLlm>)> {
+    pub(crate) fn base_pipeline(&self) -> anyhow::Result<Pipeline> {
         let tools = dartclip_core::tools::ToolPaths::resolve(&self.0.config.data_dir)?;
         let mut config = PipelineConfig::new(tools, &self.0.config.clips_dir);
         config.temp_root = Some(self.0.config.data_dir.join("work"));
@@ -144,19 +153,24 @@ impl AppState {
         config.filter_threads = dartclip_core::tools::filter_threads_from_env(None);
         config.render_source_cache.scope =
             Some(dartclip_core::render_source_cache::RenderSourceCacheScope::DesktopLocal);
-        let (providers, image_endpoint, stt_config) = {
+        let stt_config = {
             let store = self.settings();
             config.video_encoder = store.encoder().to_owned();
-            (
-                store.providers(),
-                store.image_endpoint(),
-                store.stt_config(),
-            )
+            store.stt_config()
         };
         let mut pipeline = Pipeline::new(config).with_face_analyzer(Arc::new(OnnxFaceAnalyzer));
         if let Some(stt) = stt_config {
             pipeline = pipeline.with_stt(stt);
         }
+        Ok(pipeline)
+    }
+
+    async fn pipeline(&self) -> anyhow::Result<(Pipeline, Option<settings::PipelineLlm>)> {
+        let mut pipeline = self.base_pipeline()?;
+        let (providers, image_endpoint) = {
+            let store = self.settings();
+            (store.providers(), store.image_endpoint())
+        };
         let llm = settings::PipelineLlm::new(providers, image_endpoint).await?;
         if let Some(llm) = &llm {
             pipeline = pipeline.with_llm(llm.client.clone());
@@ -321,9 +335,21 @@ impl ApiError {
     fn unprocessable(message: impl ToString) -> Self {
         Self(StatusCode::UNPROCESSABLE_ENTITY, message.to_string())
     }
+    fn coded(status: StatusCode, code: &'static str, message: impl ToString) -> Self {
+        Self(status, format!("\0{code}\0{}", message.to_string()))
+    }
 }
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let Some(rest) = self.1.strip_prefix('\0') {
+            if let Some((code, msg)) = rest.split_once('\0') {
+                return (
+                    self.0,
+                    Json(json!({"statusCode": self.0.as_u16(), "code": code, "message": msg})),
+                )
+                    .into_response();
+            }
+        }
         (
             self.0,
             Json(json!({"statusCode": self.0.as_u16(), "message":self.1})),
