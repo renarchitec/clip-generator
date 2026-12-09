@@ -892,7 +892,17 @@ test('server.mjs serves /llms.txt, /llms-full.txt, Home JSON-LD, OG tags, blog a
 
     const missingPostRes = await fetch(`${landing.baseUrl}/blog/does-not-exist`)
     assert.equal(missingPostRes.status, 404)
-    assert.match(await missingPostRes.text(), /noindex, nofollow/)
+    const missingPostHtml = await missingPostRes.text()
+    assert.match(missingPostHtml, /noindex, nofollow/)
+    assert.doesNotMatch(missingPostHtml, /application\/ld\+json/)
+
+    const missingRouteRes = await fetch(`${landing.baseUrl}/this-page-does-not-exist`)
+    assert.equal(missingRouteRes.status, 404)
+    assert.equal(missingRouteRes.headers.get('content-type'), 'text/html; charset=utf-8')
+    const missingRouteHtml = await missingRouteRes.text()
+    assert.match(missingRouteHtml, /noindex, nofollow/)
+    assert.doesNotMatch(missingRouteHtml, /application\/ld\+json/)
+    assert.doesNotMatch(missingRouteHtml, /rel="canonical"/)
 
     assert.equal(landing.getStderr(), '')
   } finally {
@@ -938,5 +948,76 @@ test('server.mjs degrades cleanly to 200 OK product-only /llms.txt and /llms-ful
     assert.equal(landing.getStderr(), '')
   } finally {
     await landing.stop()
+  }
+})
+
+test('custom 404 and 500 error copy is complete across locales and server 500 fallback is self-contained without leaking internals', async () => {
+  for (const [locale, copy] of Object.entries(TRANSLATIONS)) {
+    const { notFound, serverError } = copy.errors
+    for (const [field, value] of Object.entries(notFound)) {
+      assert.ok(value.trim(), `${locale}: errors.notFound.${field}`)
+    }
+    for (const [field, value] of Object.entries(serverError)) {
+      assert.ok(value.trim(), `${locale}: errors.serverError.${field}`)
+    }
+  }
+
+  const serverModule = (await import(new URL('../../server.mjs', import.meta.url).href)) as {
+    renderError500Html: () => string
+    createLandingServer: (options?: {
+      requestHandler?: () => Promise<void> | void
+    }) => Server
+  }
+
+  const html = serverModule.renderError500Html()
+  assert.match(html, /^<!doctype html>/i)
+  assert.match(html, /<meta\s+name="robots"\s+content="noindex, nofollow"/i)
+  assert.match(html, /DartClip/)
+  assert.match(html, /00:05:00/)
+  assert.match(html, /SIGNAL INTERRUPTED/)
+  assert.match(html, /href="\/"/)
+  assert.match(html, /window\.location\.reload\(\)/)
+  assert.match(html, /prefers-color-scheme:\s*light/)
+  assert.match(html, /prefers-reduced-motion:\s*reduce/)
+  assert.doesNotMatch(html, /\/assets\/|fonts\.googleapis\.com/)
+  assert.doesNotMatch(html, /\u2014| -- /)
+  assert.doesNotMatch(html, bannedCopy)
+
+  const secretErrorMarker = 'SENSITIVE_DB_TOKEN_9f8e7d6c'
+  const throwingServer = serverModule.createLandingServer({
+    requestHandler: async () => {
+      throw new Error(`Simulated failure with ${secretErrorMarker} at /internal/secret/path.mjs:42`)
+    },
+  })
+
+  const origConsoleError = console.error
+  const loggedLines: string[] = []
+  console.error = (...args: unknown[]) => {
+    loggedLines.push(args.map(String).join(' '))
+  }
+
+  const port = await listenOnEphemeralPort(throwingServer)
+  try {
+    const getRes = await fetch(`http://127.0.0.1:${port}/trigger-error`)
+    assert.equal(getRes.status, 500)
+    assert.equal(getRes.headers.get('content-type'), 'text/html; charset=utf-8')
+    assert.equal(getRes.headers.get('cache-control'), 'no-store')
+    assert.equal(getRes.headers.get('x-content-type-options'), 'nosniff')
+    const getBody = await getRes.text()
+    assert.equal(getBody, html)
+    assert.doesNotMatch(getBody, new RegExp(secretErrorMarker))
+    assert.doesNotMatch(getBody, /\/internal\/secret\/path\.mjs|Error:\s+Simulated/)
+
+    const headRes = await fetch(`http://127.0.0.1:${port}/trigger-error`, { method: 'HEAD' })
+    assert.equal(headRes.status, 500)
+    assert.equal(headRes.headers.get('content-type'), 'text/html; charset=utf-8')
+    assert.equal(headRes.headers.get('cache-control'), 'no-store')
+    assert.equal(Number(headRes.headers.get('content-length')), Buffer.byteLength(html, 'utf8'))
+    assert.equal(await headRes.text(), '')
+
+    assert.ok(loggedLines.length >= 2, 'logs server 500 errors to console.error')
+  } finally {
+    console.error = origConsoleError
+    await closeServer(throwingServer)
   }
 })

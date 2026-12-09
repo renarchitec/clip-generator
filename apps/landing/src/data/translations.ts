@@ -191,6 +191,34 @@ export type LandingCopy = {
     notFoundHomeCta: string
     notFoundBlogCta: string
   }
+  errors: {
+    notFound: {
+      signalLabel: string
+      statusText: string
+      metaTitle: string
+      metaDescription: string
+      headingBefore: string
+      headingAccent: string
+      body: string
+      pathLabel: string
+      homeCta: string
+      blogCta: string
+      releasesCta: string
+      monitorFooter: string
+    }
+    serverError: {
+      signalLabel: string
+      statusText: string
+      metaTitle: string
+      metaDescription: string
+      headingBefore: string
+      headingAccent: string
+      body: string
+      reloadCta: string
+      homeCta: string
+      monitorFooter: string
+    }
+  }
 }
 
 export const TRANSLATIONS: Record<Locale, LandingCopy> = {
@@ -468,6 +496,34 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
       notFoundHomeCta: 'Ke beranda',
       notFoundBlogCta: 'Buka blog',
     },
+    errors: {
+      notFound: {
+        signalLabel: 'NO SIGNAL',
+        statusText: 'HALAMAN TIDAK DITEMUKAN',
+        metaTitle: 'Halaman tidak ditemukan | DartClip',
+        metaDescription: 'Alamat yang kamu buka tidak ditemukan di situs DartClip.',
+        headingBefore: 'Halaman ini',
+        headingAccent: 'tidak ditemukan.',
+        body: 'Tautan yang kamu buka mungkin sudah dipindahkan, salah ketik, atau memang tidak tersedia di DartClip.',
+        pathLabel: 'Alamat',
+        homeCta: 'Kembali ke beranda',
+        blogCta: 'Buka blog',
+        releasesCta: 'Unduh rilis desktop',
+        monitorFooter: 'FRAME KOSONG · 9:16',
+      },
+      serverError: {
+        signalLabel: 'SIGNAL INTERRUPTED',
+        statusText: 'TERJADI KESALAHAN',
+        metaTitle: 'Terjadi kesalahan | DartClip',
+        metaDescription: 'Halaman ini mengalami gangguan tak terduga. Muat ulang atau kembali ke beranda DartClip.',
+        headingBefore: 'Terjadi gangguan',
+        headingAccent: 'pada halaman.',
+        body: 'Kesalahan tak terduga menghentikan tampilan halaman ini. Muat ulang untuk mencoba lagi, atau kembali ke beranda.',
+        reloadCta: 'Muat ulang halaman',
+        homeCta: 'Kembali ke beranda',
+        monitorFooter: 'SINYAL TERPUTUS · 500',
+      },
+    },
   },
   en: {
     meta: seoData.locales.en.meta,
@@ -742,6 +798,34 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
       notFoundRouteBody: 'The address you opened does not exist on the DartClip site.',
       notFoundHomeCta: 'Go to home',
       notFoundBlogCta: 'Open blog',
+    },
+    errors: {
+      notFound: {
+        signalLabel: 'NO SIGNAL',
+        statusText: 'PAGE NOT FOUND',
+        metaTitle: 'Page not found | DartClip',
+        metaDescription: 'The address you opened could not be found on the DartClip site.',
+        headingBefore: 'This page could',
+        headingAccent: 'not be found.',
+        body: 'The link you opened may have moved, been typed incorrectly, or no longer exists on DartClip.',
+        pathLabel: 'Path',
+        homeCta: 'Back to Home',
+        blogCta: 'Browse Blog',
+        releasesCta: 'Download Releases',
+        monitorFooter: 'EMPTY FRAME · 9:16',
+      },
+      serverError: {
+        signalLabel: 'SIGNAL INTERRUPTED',
+        statusText: 'SOMETHING WENT WRONG',
+        metaTitle: 'Something went wrong | DartClip',
+        metaDescription: 'This page ran into an unexpected error. Reload the page or return to the DartClip home page.',
+        headingBefore: 'Something went',
+        headingAccent: 'wrong.',
+        body: 'An unexpected error stopped this page from loading. Reload to try again, or return to the home page.',
+        reloadCta: 'Reload Page',
+        homeCta: 'Back to Home',
+        monitorFooter: 'FEED HALTED · 500',
+      },
     },
   },
 }

@@ -9,7 +9,7 @@ export interface SeoConfig {
   locale: Locale
   title: string
   description: string
-  canonicalUrl: string
+  canonicalUrl?: string | null
   ogType?: "website" | "article"
   ogImage?: string | null
   ogImageAlt?: string | null
@@ -169,7 +169,7 @@ function upsertMeta(attr: "name" | "property", key: string, value: string | null
   }
 }
 
-function upsertCanonical(href: string) {
+function upsertCanonical(href: string | null | undefined) {
   const existing = document.head.querySelector<HTMLLinkElement>('link[rel="canonical"]')
   const safeHref = sanitizeHttpUrl(href)
   if (!safeHref) {
@@ -286,7 +286,7 @@ export function usePageSeo(config: SeoConfig) {
       locale,
       title,
       description,
-      canonicalUrl,
+      canonicalUrl = null,
       ogType = "website",
       ogImage = null,
       ogImageAlt = null,
