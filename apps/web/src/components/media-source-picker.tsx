@@ -1,10 +1,11 @@
 import { SplitChoice } from "./split-choice"
-import { useState, type ReactNode } from "react"
+import { useState, type ClipboardEvent, type ReactNode } from "react"
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query"
 import { Button } from "./ui/button"
 import { Input } from "./ui/input"
 import { Badge } from "./ui/badge"
 import { Progress } from "./ui/progress"
+import { PasteImageButton } from "./paste-image-button"
 import {
   api,
   listMedia,
@@ -13,6 +14,14 @@ import {
   deleteMedia,
   type RecentClip,
 } from "@/lib/api"
+import {
+  clipboardImageErrorMessage,
+  extractClipboardImagesFromDataTransfer,
+  MEDIA_IMAGE_MAX_BYTES,
+  prepareClipboardImages,
+  readClipboardImages,
+  validateClipboardImage,
+} from "@/lib/clipboard-image"
 import {
   MEDIA_UPLOAD_MAX_BYTES,
   type PrimaryMediaSource,
@@ -38,7 +47,8 @@ export function MediaSourcePicker({
     client = useQueryClient()
   const [search, setSearch] = useState(""),
     [pct, setPct] = useState(0),
-    [large, setLarge] = useState(false)
+    [fileError, setFileError] = useState(""),
+    [pasting, setPasting] = useState(false)
   const media = useQuery({
     queryKey: ["media"],
     queryFn: listMedia,
@@ -88,24 +98,109 @@ export function MediaSourcePicker({
             size: "",
           }))
   const query = value.kind === "upload" ? media : clips
+  const busy = upload.isPending || pasting
+  const pasteMessages = {
+    unsupported: t.pasteImageUnsupported,
+    denied: t.pasteImageDenied,
+    empty: t.pasteImageEmpty,
+    failed: t.pasteImageFailed,
+  }
+
+  const uploadFile = (file: File) => {
+    const isImage = file.type.startsWith("image/")
+    if (isImage && !allowImages) return
+    setFileError("")
+    if (isImage) {
+      const verdict = validateClipboardImage(file, MEDIA_IMAGE_MAX_BYTES)
+      if (verdict === "type") {
+        setFileError(t.pasteImageBadType)
+        return
+      }
+      if (verdict === "size") {
+        setFileError(t.pasteImageTooLarge)
+        return
+      }
+    } else if (file.size > MEDIA_UPLOAD_MAX_BYTES) {
+      setFileError(t.large)
+      return
+    }
+    setPct(0)
+    upload.mutate(file)
+  }
+
+  const handlePaste = (event: ClipboardEvent<HTMLDivElement>) => {
+    if (!allowImages) return
+    const raw = extractClipboardImagesFromDataTransfer(event.clipboardData, {
+      multiple: false,
+    })
+    if (raw.length === 0) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (busy) return
+    setPasting(true)
+    setFileError("")
+    void prepareClipboardImages(raw)
+      .then((files) => {
+        if (!files[0]) {
+          setFileError(t.pasteImageFailed)
+          return
+        }
+        uploadFile(files[0])
+      })
+      .finally(() => setPasting(false))
+  }
+
+  const handlePasteClick = async () => {
+    if (!allowImages || busy) return
+    setPasting(true)
+    setFileError("")
+    try {
+      const result = await readClipboardImages({ multiple: false })
+      if (!result.ok) {
+        setFileError(clipboardImageErrorMessage(result.error, pasteMessages))
+        return
+      }
+      uploadFile(result.files[0])
+    } finally {
+      setPasting(false)
+    }
+  }
+
   return (
-    <div className="min-w-0 space-y-2">
-      <div className={header ? "flex flex-wrap items-center justify-between gap-2" : ""}>
+    <div
+      tabIndex={allowImages ? -1 : undefined}
+      className="min-w-0 space-y-2 outline-none"
+      onPaste={allowImages ? handlePaste : undefined}
+    >
+      <div className={header || allowImages ? "flex flex-wrap items-center justify-between gap-2" : ""}>
         {header}
-        <div role="group" aria-label={t.source} className="flex flex-wrap gap-1">
-          {(["url", "upload", "clip"] as const).map((kind) => (
-            <SplitChoice
-              selected={kind === value.kind}
-              key={kind}
-              disabled={upload.isPending}
-              className="min-h-10 px-2.5 text-xs sm:min-h-8"
-              onClick={() => {
-                if (kind !== value.kind) onChange({ kind })
-              }}
-            >
-              {t[kind]}
-            </SplitChoice>
-          ))}
+        <div className="flex flex-wrap items-center gap-1">
+          <div role="group" aria-label={t.source} className="flex flex-wrap gap-1">
+            {(["url", "upload", "clip"] as const).map((kind) => (
+              <SplitChoice
+                selected={kind === value.kind}
+                key={kind}
+                disabled={busy}
+                className="min-h-11 px-2.5 text-xs sm:min-h-8"
+                onClick={() => {
+                  setFileError("")
+                  if (kind !== value.kind) onChange({ kind })
+                }}
+              >
+                {t[kind]}
+              </SplitChoice>
+            ))}
+          </div>
+          {allowImages && (
+            <PasteImageButton
+              label={t.pasteImage}
+              busy={pasting}
+              disabled={busy}
+              onClick={() => void handlePasteClick()}
+              className="size-11 sm:size-8"
+              iconClassName="size-3.5"
+            />
+          )}
         </div>
       </div>
       {value.kind === "url" ? (
@@ -127,19 +222,13 @@ export function MediaSourcePicker({
             <label className="block text-xs">
               {t.file}
               <Input
-                disabled={upload.isPending}
+                disabled={busy}
                 type="file"
                 accept={allowImages ? ".mp4,.mov,.webm,.png,.jpg,.jpeg,.webp" : ".mp4,.mov,.webm"}
                 onChange={(e) => {
                   const f = e.target.files?.[0]
                   e.target.value = ""
-                  if (f && (allowImages || !f.type.startsWith("image/"))) {
-                    setLarge(f.size > MEDIA_UPLOAD_MAX_BYTES)
-                    if (f.size <= MEDIA_UPLOAD_MAX_BYTES) {
-                      setPct(0)
-                      upload.mutate(f)
-                    }
-                  }
+                  if (f) uploadFile(f)
                 }}
               />
             </label>
@@ -151,7 +240,6 @@ export function MediaSourcePicker({
               onChange={(e) => setSearch(e.target.value)}
             />
           )}
-          {upload.isPending && <Progress value={pct} aria-label={t.upload} />}
           <div className="max-h-40 space-y-1 overflow-y-auto">
             {items.map((m) => (
               <div key={m.id} className="flex min-w-0 items-center gap-1">
@@ -216,16 +304,17 @@ export function MediaSourcePicker({
               </p>
             )
           )}
-          {(large || upload.isError || remove.isError) && (
-            <p role="alert">
-              {large
-                ? t.large
-                : upload.isError
-                  ? t.uploadFailed
-                  : t.deleteFailed}
-            </p>
-          )}
         </>
+      )}
+      {upload.isPending && <Progress value={pct} aria-label={t.upload} />}
+      {(fileError || upload.isError || remove.isError) && (
+        <p role="alert" className="text-xs text-destructive">
+          {fileError
+            ? fileError
+            : upload.isError
+              ? t.uploadFailed
+              : t.deleteFailed}
+        </p>
       )}
     </div>
   )

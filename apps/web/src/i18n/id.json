@@ -167,5 +167,12 @@
   "newClip": "Klip baru",
   "invalidBroll": "Lengkapi atau hapus klip B-roll yang belum lengkap.",
   "allBrollDefault": "Semua B-roll (bawaan)",
-  "allBrollDefaultHint": "Memakai semua klip B-roll secara otomatis sampai momen ini disesuaikan."
+  "allBrollDefaultHint": "Memakai semua klip B-roll secara otomatis sampai momen ini disesuaikan.",
+  "pasteImage": "Tempel gambar",
+  "pasteImageEmpty": "Tidak ada gambar di clipboard.",
+  "pasteImageDenied": "Akses clipboard diblokir. Tekan Cmd+V atau Ctrl+V untuk menempel.",
+  "pasteImageUnsupported": "Tombol tempel tidak didukung di sini. Tekan Cmd+V atau Ctrl+V.",
+  "pasteImageFailed": "Gambar dari clipboard tidak bisa dibaca.",
+  "pasteImageBadType": "Pilih atau tempel gambar PNG, JPG, atau WebP.",
+  "pasteImageTooLarge": "Ukuran gambar maksimal 15 MB."
 }

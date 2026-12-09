@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { CheckSquare, ImageIcon, LoaderCircle, Sparkles, Trash2, Upload, X } from "lucide-react"
-import { useId, useRef, useState, type ChangeEvent, type DragEvent } from "react"
+import { useId, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from "react"
 import { toast } from "sonner"
+import { PasteImageButton } from "@/components/paste-image-button"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button"
@@ -12,6 +13,13 @@ import { ResponsiveDialog, ResponsiveDialogContent, ResponsiveDialogDescription,
 import { Skeleton } from "@/components/ui/skeleton"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { api, deleteMedia, listMedia, mediaFileUrl, uploadMedia } from "@/lib/api"
+import {
+  clipboardImageErrorMessage,
+  extractClipboardImagesFromDataTransfer,
+  MEDIA_IMAGE_MAX_BYTES,
+  prepareClipboardImages,
+  readClipboardImages,
+} from "@/lib/clipboard-image"
 import { useT } from "@/lib/i18n"
 import { planImageUpload, runPool } from "@/lib/media-bulk"
 import { MEDIA_MAX_PER_USER, type MediaAssetResponse } from "@/lib/split-screen"
@@ -20,7 +28,7 @@ import { MEDIA_MAX_PER_USER, type MediaAssetResponse } from "@/lib/split-screen"
 const mediaKey = ["media"] as const
 const IMAGE_ACCEPT = "image/jpeg,image/png,image/webp"
 const IMAGE_TYPES = IMAGE_ACCEPT.split(",")
-const IMAGE_MAX_BYTES = 15 * 1024 * 1024
+const IMAGE_MAX_BYTES = MEDIA_IMAGE_MAX_BYTES
 const UPLOAD_CONCURRENCY = 2
 const DELETE_CONCURRENCY = 3
 const ASPECT_RATIOS = ["16:9", "4:3", "1:1"] as const
@@ -51,6 +59,7 @@ export function MediaLibraryManager() {
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set())
   const [confirmBulk, setConfirmBulk] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  const [pasting, setPasting] = useState(false)
 
   const media = useQuery({ queryKey: mediaKey, queryFn: listMedia })
   const all = media.data ?? []
@@ -138,9 +147,53 @@ export function MediaLibraryManager() {
   }
 
   const uploading = progress !== null
-  const busy = uploading || generate.isPending
+  const busy = uploading || generate.isPending || pasting
+  const pasteMessages = {
+    unsupported: t.pasteImageUnsupported,
+    denied: t.pasteImageDenied,
+    empty: t.pasteImageEmpty,
+    failed: t.pasteImageFailed,
+  }
 
-  return <div className="relative space-y-3" {...dropHandlers}>
+  const handlePaste = (event: ClipboardEvent<HTMLDivElement>) => {
+    const raw = extractClipboardImagesFromDataTransfer(event.clipboardData, {
+      multiple: true,
+    })
+    if (raw.length === 0) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (busy || selecting) return
+    setPasting(true)
+    setError("")
+    void prepareClipboardImages(raw).then((files) => {
+      setPasting(false)
+      if (!files.length) {
+        setError(t.pasteImageFailed)
+        return
+      }
+      void uploadFiles(files)
+    })
+  }
+
+  const handlePasteClick = async () => {
+    if (busy || full || selecting) return
+    setPasting(true)
+    setError("")
+    let files: File[] | null = null
+    try {
+      const result = await readClipboardImages({ multiple: true })
+      if (!result.ok) {
+        setError(clipboardImageErrorMessage(result.error, pasteMessages))
+        return
+      }
+      files = result.files
+    } finally {
+      setPasting(false)
+    }
+    if (files?.length) await uploadFiles(files)
+  }
+
+  return <div tabIndex={-1} className="relative space-y-3 outline-none" {...dropHandlers} onPaste={handlePaste}>
     {dragging && <div aria-hidden="true" className="pointer-events-none absolute -inset-2 z-10 grid place-items-center rounded-lg border-2 border-dashed border-primary bg-background/85 sm:-inset-3">
       <p className="flex items-center gap-2 text-sm font-medium"><Upload className="size-4"/>{t.imageLibraryDropHint}</p>
     </div>}
@@ -190,8 +243,16 @@ export function MediaLibraryManager() {
 
     <input ref={inputRef} type="file" multiple accept={IMAGE_ACCEPT} className="sr-only" tabIndex={-1} onChange={onFile} aria-label={t.imageLibraryUploadMany}/>
     <div className="flex flex-wrap items-center gap-2">
-      <Button type="button" variant="outline" size="sm" disabled={busy || full || selecting} onClick={() => inputRef.current?.click()}>{uploading ? <LoaderCircle aria-hidden="true" className="mr-1.5 size-3.5 animate-spin motion-reduce:animate-none"/> : <Upload aria-hidden="true" className="mr-1.5 size-3.5"/>}{progress ? fill(t.imageLibraryUploadProgress, { done: progress.done, total: progress.total }) : t.imageLibraryUploadMany}</Button>
-      <Button type="button" variant={generating ? "secondary" : "outline"} size="sm" aria-expanded={generating} disabled={busy || full || selecting} onClick={() => { generate.reset(); setGenerating(!generating) }}><Sparkles aria-hidden="true" className="mr-1.5 size-3.5"/>{t.imageLibraryGenerate}</Button>
+      <Button type="button" variant="outline" size="sm" className="min-h-11 sm:h-7 sm:min-h-0" disabled={busy || full || selecting} onClick={() => inputRef.current?.click()}>{uploading ? <LoaderCircle aria-hidden="true" className="mr-1.5 size-3.5 animate-spin motion-reduce:animate-none"/> : <Upload aria-hidden="true" className="mr-1.5 size-3.5"/>}{progress ? fill(t.imageLibraryUploadProgress, { done: progress.done, total: progress.total }) : t.imageLibraryUploadMany}</Button>
+      <PasteImageButton
+        label={t.pasteImage}
+        busy={pasting}
+        disabled={busy || full || selecting}
+        onClick={() => void handlePasteClick()}
+        className="size-11 sm:size-7"
+        iconClassName="size-3.5"
+      />
+      <Button type="button" variant={generating ? "secondary" : "outline"} size="sm" className="min-h-11 sm:h-7 sm:min-h-0" aria-expanded={generating} disabled={busy || full || selecting} onClick={() => { generate.reset(); setGenerating(!generating) }}><Sparkles aria-hidden="true" className="mr-1.5 size-3.5"/>{t.imageLibraryGenerate}</Button>
       <span className="ml-auto text-xs tabular-nums text-muted-foreground">{all.length}/{MEDIA_MAX_PER_USER}</span>
     </div>
     {progress && <Progress value={(progress.done / progress.total) * 100} aria-label={fill(t.imageLibraryUploadProgress, { done: progress.done, total: progress.total })}/>}
