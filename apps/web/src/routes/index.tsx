@@ -32,8 +32,9 @@ import {
   resolveSecondarySegments,
 } from "@/lib/split-cuts"
 import { parseHookTemplate } from "@/lib/hook-template"
-import { parseHookMotion, type HookMotionPair } from "@/lib/hook-motion"
+import { isNoHookMotion, parseHookMotion, type HookMotionPair } from "@/lib/hook-motion"
 import { HookTemplatePicker } from "@/components/hook-template-picker"
+import { HookTemplatePreview } from "@/components/hook-template-preview"
 import {
   SPLIT_SCREEN_MAX_CLIPS,
   clipColor,
@@ -3620,6 +3621,19 @@ function Dashboard() {
                     </label>
                     {key === "hook-banner" && hookBanner && (
                       <div className="relative mb-3 space-y-2 rounded-lg border border-border/70 bg-secondary/30 p-2.5">
+                        <HookTemplatePreview
+                          template={hookTemplate}
+                          text={effectiveHookPreviewText}
+                          displayMode={hookDisplayMode}
+                          overlayDuration={hookOverlayDuration}
+                          motion={showHookPreview ? hookMotion.style : undefined}
+                          visible={showHookPreview ? hookMotion.overlayVisible : true}
+                          hasMotion={!isNoHookMotion(hookMotion.pair)}
+                          onReplay={() => {
+                            setShowHookPreview(true)
+                            hookMotion.replay()
+                          }}
+                        />
                         <HookTemplatePicker
                           value={hookTemplate}
                           label={st.hookStyle}

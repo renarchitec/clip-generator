@@ -29,6 +29,8 @@ type Props = {
   visible?: boolean
   /** Optional resolved micro-prompt badge text previewed above the collapsed 14% bottom safe zone. */
   microPromptText?: string | null
+  /** Compact inline preview mode for Tools & Settings cards: omits monitor badge and optimizes framing for wide compact stages. */
+  compact?: boolean
 }
 
 type AspectSpec = {
@@ -248,6 +250,7 @@ export function HookThumbnailOverlay({
   overlayDuration = DEFAULT_HOOK_OVERLAY_DURATION,
   visible = true,
   microPromptText,
+  compact = false,
 }: Props) {
   const t = useT()
   const isLiveOverlay = displayMode === "live_overlay"
@@ -259,11 +262,11 @@ export function HookThumbnailOverlay({
     const modeScale = isLiveOverlay ? 0.78 : 1
     return {
       ...base,
-      maxTextWidthPct: base.maxTextWidthPct * width,
+      maxTextWidthPct: (compact ? 86 : base.maxTextWidthPct) * width,
       startFontRef: Math.round(base.startFontRef * size * modeScale),
       minFontRef: Math.round(48 * modeScale),
     }
-  }, [aspectRatio, template, isLiveOverlay])
+  }, [aspectRatio, template, isLiveOverlay, compact])
 
   const { lines, fontSizeRef } = useMemo(
     () => (isTactile ? { lines: [], fontSizeRef: spec.startFontRef } : layoutHookHeadline(text, spec)),
@@ -272,14 +275,25 @@ export function HookThumbnailOverlay({
 
   const effectiveWidth = frameWidthPx > 0 ? frameWidthPx : spec.refW * 0.25
   const effectiveHeight = frameHeightPx > 0 ? frameHeightPx : spec.refH * 0.25
-  const scale = effectiveWidth / spec.refW
+  const scale = compact ? effectiveWidth / 1500 : effectiveWidth / spec.refW
   const shortSide = Math.min(effectiveWidth, effectiveHeight)
-  const tactileMetrics = TACTILE_ASPECT_METRICS[aspectRatio]
+  const tactileMetrics = compact
+    ? { baseRatio: 0.072, maxWidthPct: 84 }
+    : TACTILE_ASPECT_METRICS[aspectRatio]
   const tactileLengthScale =
     normalizedText.length > 58 ? 0.82 : normalizedText.length > 42 ? 0.9 : 1
   const tactileFontSizePx = Math.max(
-    7.5,
-    Math.round(shortSide * tactileMetrics.baseRatio * (isLiveOverlay ? 0.78 : 1) * tactileLengthScale * 10) / 10,
+    compact ? 8.5 : 7.5,
+    Math.min(
+      compact ? 13 : Number.POSITIVE_INFINITY,
+      Math.round(
+        shortSide *
+          tactileMetrics.baseRatio *
+          (isLiveOverlay ? (compact ? 0.84 : 0.78) : 1) *
+          tactileLengthScale *
+          10,
+      ) / 10,
+    ),
   )
 
   const fontSizePx = Math.max(9, Math.round(fontSizeRef * scale * 10) / 10)
@@ -321,7 +335,7 @@ export function HookThumbnailOverlay({
     <div
       data-hook-style={template}
       data-hook-display-mode={displayMode}
-      data-testid="hook-thumbnail-overlay"
+      data-testid={compact ? "hook-template-inline-overlay" : "hook-thumbnail-overlay"}
       aria-hidden="true"
       className={`pointer-events-none absolute inset-0 z-[12] select-none overflow-hidden ${!isLiveOverlay && !hasFrame ? "bg-zinc-950/60" : ""}`}
     >
@@ -334,10 +348,11 @@ export function HookThumbnailOverlay({
         }}
       />
 
-      {/* Top-right indicator pill */}
-      <span className="absolute right-1.5 top-1.5 rounded-sm border border-amber-400/40 bg-black/65 px-1.5 py-0.5 font-mono text-[9px] font-semibold tracking-wider text-amber-200 backdrop-blur-[2px]">
-        {badgeLabel}
-      </span>
+      {!compact && (
+        <span className="absolute right-1.5 top-1.5 rounded-sm border border-amber-400/40 bg-black/65 px-1.5 py-0.5 font-mono text-[9px] font-semibold tracking-wider text-amber-200 backdrop-blur-[2px]">
+          {badgeLabel}
+        </span>
+      )}
 
       {/* Headline positioned in upper-third safe zone (~15-28% from top) for live_overlay, centered for intro_card */}
       {visible && (isTactile ? normalizedText.length > 0 : lines.length > 0) && (
@@ -345,8 +360,16 @@ export function HookThumbnailOverlay({
           data-testid="hook-headline-block"
           className="absolute inset-x-0 flex flex-col items-center text-center"
           style={{
-            top: isLiveOverlay ? (isTactile ? "15.5%" : "21.5%") : "50%",
-            transform: isLiveOverlay && isTactile ? "translateY(0)" : "translateY(-50%)",
+            top: compact
+              ? isLiveOverlay
+                ? "44%"
+                : "50%"
+              : isLiveOverlay
+                ? isTactile
+                  ? "15.5%"
+                  : "21.5%"
+                : "50%",
+            transform: !compact && isLiveOverlay && isTactile ? "translateY(0)" : "translateY(-50%)",
             // Rule and headline move together; individual properties stack on the vertical anchor transform.
             ...(motion && {
               opacity: motion.opacity,
