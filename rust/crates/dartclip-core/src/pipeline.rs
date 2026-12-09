@@ -5359,12 +5359,12 @@ impl Pipeline {
             {
                 return Ok((path, AcquiredSourceTiming::Verified(cov)));
             }
-            let fmt_start = self
+            if self
                 .format_start_time_sec(&path, cancel)
                 .await
-                .unwrap_or(0.0);
-            if fmt_start >= 0.10 {
-                // Non-zero start_time without proven continuous PTS mapping: re-fetch rebased legacy section.
+                .is_none_or(|t| t >= 0.10)
+            {
+                // Unreadable or non-zero start_time without proven continuous PTS mapping: fail closed and re-fetch rebased legacy section.
                 remove_prefix_files(dir, prefix);
                 let (legacy_path, _, _) = self
                     .section_with_options(
@@ -8820,7 +8820,7 @@ esac
             &ffprobe,
             r#"#!/bin/sh
 case "$*" in
-  *stream=start_time*) echo '0.000' ;;
+  *stream=start_time*|*format=start_time*) echo '0.000' ;;
   *extradata_hash*) printf '%s\n' '{"streams":[]}' ;;
   *) printf '%s\n' '{"streams":[{"codec_type":"video","width":1080,"height":1920,"r_frame_rate":"30/1","avg_frame_rate":"30/1","duration":"120.0"},{"codec_type":"audio","duration":"120.0"}],"format":{"duration":"120.0"}}' ;;
 esac
@@ -8980,7 +8980,7 @@ last=''
 for arg in "$@"; do last="$arg"; done
 header=$(head -n 1 "$last" 2>/dev/null || true)
 case "$*" in
-  *stream=start_time*)
+  *stream=start_time*|*format=start_time*)
     case "$header" in
       PTSPEC:*)
         fu=$(printf '%s' "$header" | cut -d: -f4)
@@ -10422,6 +10422,69 @@ printf 'full-video-bytes' > "${{out%.*}}.mp4"
                 .any(|m| m.contains("menggunakan sumber video tersimpan")),
             "corrupt candidate must never report a false cache hit: {seen_cor:?}"
         );
+
+        // Unreadable `format=start_time` when PTS coverage is unproven must fail closed
+        // and re-fetch a rebased legacy section (without `-copyts`).
+        let fc_video_log = dir.path().join("fc-video.log");
+        let fc_probe_log = dir.path().join("fc-probe.log");
+        let fc_ffmpeg_log = dir.path().join("fc-ffmpeg.log");
+        let mut fc_tools =
+            install_fake_render_tools(&bin_dir, &fc_video_log, &fc_probe_log, &fc_ffmpeg_log);
+        let fc_ffprobe = bin_dir.join("ffprobe-no-fmt-start");
+        fs::write(
+            &fc_ffprobe,
+            r#"#!/bin/sh
+case "$*" in
+  *format=start_time*) echo 'N/A' ;;
+  *stream=start_time*) echo '0.000' ;;
+  *extradata_hash*) printf '%s\n' '{"streams":[]}' ;;
+  *) printf '%s\n' '{"streams":[{"codec_type":"video","width":1080,"height":1920,"r_frame_rate":"30/1","avg_frame_rate":"30/1","duration":"120.0"},{"codec_type":"audio","duration":"120.0"}],"format":{"duration":"120.0"}}' ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fc_ffprobe, fs::Permissions::from_mode(0o755)).unwrap();
+        fc_tools.ffprobe = fc_ffprobe;
+        let fc_clips = dir.path().join("fc-clips");
+        fs::create_dir_all(&fc_clips).unwrap();
+        let p_fc = Pipeline::new({
+            let mut c = hermetic_cache_config(fc_tools, &fc_clips);
+            c.render_source_cache.scope = Some(RenderSourceCacheScope::DesktopLocal);
+            c
+        });
+        let fc_ctx = RenderJobCacheCtx {
+            scope: Some(RenderSourceCacheScope::DesktopLocal),
+            is_live_dvr: false,
+            root: render_source_cache::cache_root_for(&fc_clips, &p_fc.config.render_source_cache),
+            limits: CacheLimits::from_policy(&p_fc.config.render_source_cache),
+        };
+        let fc_work = tempfile::tempdir_in(&fc_clips).unwrap();
+        p_fc.render_section(
+            &fc_ctx,
+            RenderSourceRole::Primary,
+            "https://example.test/fail-closed-start",
+            fc_work.path(),
+            "section-fc",
+            (10.0, 20.0),
+            false,
+            Duration::from_secs(30),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let fc_calls: Vec<String> = fs::read_to_string(&fc_video_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            fc_calls.len(),
+            2,
+            "failed format=start_time probe must fail closed and re-fetch legacy section: {fc_calls:?}"
+        );
+        assert!(fc_calls[0].contains("-copyts"));
+        assert!(!fc_calls[1].contains("-copyts"));
     }
 
     #[cfg(unix)]
@@ -10549,7 +10612,7 @@ esac
             &ffprobe,
             r#"#!/bin/sh
 case "$*" in
-  *stream=start_time*) echo '0.000' ;;
+  *stream=start_time*|*format=start_time*) echo '0.000' ;;
   *extradata_hash*) printf '%s\n' '{"streams":[]}' ;;
   *) printf '%s\n' '{"streams":[{"codec_type":"video","width":1080,"height":1920,"r_frame_rate":"30/1","avg_frame_rate":"30/1","duration":"120.0"},{"codec_type":"audio","duration":"120.0"}],"format":{"duration":"120.0"}}' ;;
 esac
@@ -11120,7 +11183,7 @@ exec "{base_ytdlp}" "$@"
             &ffprobe,
             r#"#!/bin/sh
 case "$*" in
-  *stream=start_time*) echo '0.000' ;;
+  *stream=start_time*|*format=start_time*) echo '0.000' ;;
   *extradata_hash*) printf '%s\n' '{"streams":[]}' ;;
   *primary.mp4*) printf '%s\n' '{"streams":[{"codec_type":"video","width":1080,"height":1920,"r_frame_rate":"30/1","avg_frame_rate":"30/1","duration":"6.0"},{"codec_type":"audio","duration":"6.0"}],"format":{"duration":"6.0"}}' ;;
   *) printf '%s\n' '{"streams":[{"codec_type":"video","width":1080,"height":1920,"r_frame_rate":"30/1","avg_frame_rate":"30/1","duration":"30.0"},{"codec_type":"audio","duration":"30.0"}],"format":{"duration":"30.0"}}' ;;
