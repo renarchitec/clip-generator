@@ -179,7 +179,7 @@ export function Footer({ copy, theme, flags, onOpenDonate }: FooterProps) {
                   )}
                   <li>
                     <a
-                      href={flags.appDownloads ? SITE_CONFIG.webAppUrl : SITE_CONFIG.webDemoFooterUrl}
+                      href={SITE_CONFIG.webDemoFooterUrl}
                       target="_blank"
                       rel="noopener noreferrer"
                       data-umami-event="cta_web_demo_footer"
@@ -225,8 +225,7 @@ export function Footer({ copy, theme, flags, onOpenDonate }: FooterProps) {
           </div>
 
           <div className="mt-10 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-6 font-mono-spec text-xs text-[var(--ink-muted)]">
-            <p>© 2026 DartClip · rencraft.site</p>
-            <p>{SITE_CONFIG.version}</p>
+            <p>© 2026 DartClip · dartclip.app</p>
           </div>
         </div>
       </footer>

@@ -51,12 +51,16 @@ for (const [name, data] of Object.entries({ id: TRANSLATIONS.id, en: TRANSLATION
 }
 
 test('landing copy and HTML do not name the underlying tech stack', () => {
-  const forbiddenTech = /\b(?:rust|tauri|ffmpeg|yt-dlp|yunet|onnx|whisper|sqlite|nsis|loudnorm|h\.264|aac|live_chat_stt|openai|llm|lufs|oauth)\b/i
+  const forbiddenTechAlways = /\b(?:rust|tauri|ffmpeg|yt-dlp|yunet|onnx|whisper|sqlite|nsis|loudnorm|h\.264|aac|live_chat_stt|openai|lufs|oauth)\b/i
+  const llmAllowedPath = /^(?:id|en)\.(?:architecture|llmComparison|faq)\./
   const html = readFileSync(new URL('../../index.html', import.meta.url), 'utf8')
   const sources = { id: TRANSLATIONS.id, en: TRANSLATIONS.en, studioPresets, 'index.html': html }
   for (const [name, data] of Object.entries(sources)) {
     for (const [path, text] of collectStrings(data, name)) {
-      assert.doesNotMatch(text, forbiddenTech, path)
+      assert.doesNotMatch(text, forbiddenTechAlways, path)
+      if (!llmAllowedPath.test(path)) {
+        assert.doesNotMatch(text, /\bllm\b/i, path)
+      }
     }
   }
 })
@@ -158,13 +162,38 @@ test('platform demo video, poster, and four chapters are valid in both locales',
   }
 })
 
-test('all five comparison rows include SocialVisuals in both locales', () => {
+test('all five comparison rows include SocialVisuals and self-hosted BYOK cue in both locales', () => {
   for (const [locale, { architecture }] of Object.entries(TRANSLATIONS)) {
     assert.equal(architecture.columnHeaders.socialVisuals, 'SocialVisuals', locale)
     assert.equal(architecture.rows.length, 5, locale)
     for (const row of architecture.rows) {
       assert.ok(row.socialVisuals?.trim(), `${locale}: ${row.feature}`)
     }
+    const generateRow = architecture.rows.find((row) => row.feature === 'Generate')
+    assert.ok(generateRow, `${locale}: Generate comparison row`)
+    assert.match(generateRow.dartclip, /BYOK/i, `${locale}: Generate cell mentions BYOK`)
+    assert.match(generateRow.dartclip, /limit/i, `${locale}: Generate cell preserves no-limit cue`)
+    assert.match(architecture.footnote, /BYOK/i, `${locale}: architecture footnote mentions BYOK`)
+    assert.match(architecture.footnote, /self-hosted/i, `${locale}: architecture footnote mentions self-hosted`)
+  }
+})
+
+test('No-LLM vs With-LLM comparison copy is complete and accurate in both locales', () => {
+  for (const [locale, { llmComparison }] of Object.entries(TRANSLATIONS)) {
+    assert.ok(llmComparison.heading.trim(), `${locale}: llmComparison heading`)
+    assert.ok(llmComparison.subheading.trim(), `${locale}: llmComparison subheading`)
+    assert.equal(llmComparison.withoutLlm.items.length, 5, `${locale}: withoutLlm items`)
+    assert.equal(llmComparison.withLlm.items.length, 7, `${locale}: withLlm items`)
+    const withoutText = llmComparison.withoutLlm.items.join(' ')
+    const withText = llmComparison.withLlm.items.join(' ')
+    assert.match(withoutText, /manual/i, `${locale}: withoutLlm mentions Manual mode`)
+    assert.match(withoutText, /facecam|three-panel/i, `${locale}: withoutLlm mentions layouts`)
+    assert.match(withoutText, /VTT|CC/, `${locale}: withoutLlm mentions existing captions`)
+    assert.match(withText, /Review Moments/i, `${locale}: withLlm mentions Review Moments`)
+    assert.match(withText, /AI Find Moment/i, `${locale}: withLlm mentions AI Find Moment`)
+    assert.match(withText, /Enhance Brief/i, `${locale}: withLlm mentions Enhance Brief`)
+    assert.match(withText, /Auto-Match/i, `${locale}: withLlm mentions Split Screen Auto-Match`)
+    assert.match(llmComparison.footnote, /STT/i, `${locale}: llmComparison footnote mentions STT`)
   }
 })
 
@@ -175,9 +204,12 @@ function assertPublicHttpsLink(link: string) {
   assert.equal(url.username + url.password, '', link)
 }
 
-test('site config supplies valid HTTPS fallback links and localized repo guide anchors', () => {
+test('site config supplies exact GitHub Releases latest URL and localized repo guide anchors', () => {
+  const expectedReleasesUrl = 'https://github.com/renarchitec/clip-generator/releases/latest'
   const {
     repoUrl,
+    releasesUrl,
+    downloads,
     repoGuides,
     webAppUrl,
     webDemoHeroUrl,
@@ -188,8 +220,23 @@ test('site config supplies valid HTTPS fallback links and localized repo guide a
     privacyUrl,
     termsUrl,
   } = SITE_CONFIG
+  assert.equal(releasesUrl, expectedReleasesUrl)
+  assert.equal(downloads.macos.url, expectedReleasesUrl)
+  assert.equal(downloads.windows.url, expectedReleasesUrl)
+  assert.equal('ext' in downloads.macos, false)
+  assert.equal('ext' in downloads.windows, false)
+  assert.match(downloads.macos.arch, /Apple Silicon.*Intel/i)
+  assert.match(downloads.macos.arch, /\.dmg/)
+  assert.match(downloads.windows.arch, /64-bit/i)
+  assert.match(downloads.windows.arch, /-setup\.exe/)
+  assert.equal(new URL(webDemoFooterUrl).searchParams.get('src'), 'landing_footer')
+  const footerSource = readFileSync(new URL('../components/Footer.tsx', import.meta.url), 'utf8')
+  assert.match(footerSource, /href=\{SITE_CONFIG\.webDemoFooterUrl\}/)
   for (const link of [
     repoUrl,
+    releasesUrl,
+    downloads.macos.url,
+    downloads.windows.url,
     repoGuides.desktopBuild.id,
     repoGuides.desktopBuild.en,
     repoGuides.selfHosted.id,
@@ -213,49 +260,54 @@ test('site config supplies valid HTTPS fallback links and localized repo guide a
   assert.match(repoGuides.selfHosted.id, /\/blob\/main\/README\.id\.md#/)
 })
 
-test('feature flags default to open repo access and honor runtime over env overrides across all combinations', () => {
-  assert.deepEqual(DEFAULT_FEATURE_FLAGS, { appDownloads: false, selfHosted: true })
-  assert.deepEqual(resolveFeatureFlags(), { appDownloads: false, selfHosted: true })
-  assert.equal(getDistributionMode(DEFAULT_FEATURE_FLAGS), 'repo-open')
+test('feature flags default to direct app downloads and honor runtime over env overrides across all combinations', () => {
+  assert.deepEqual(DEFAULT_FEATURE_FLAGS, { appDownloads: true, selfHosted: true })
+  assert.deepEqual(resolveFeatureFlags(), { appDownloads: true, selfHosted: true })
+  assert.equal(getDistributionMode(DEFAULT_FEATURE_FLAGS), 'installers')
 
-  // Runtime and env false overrides cleanly disable selfHosted back to demo-only mode.
-  const runtimeDisabled = resolveFeatureFlags({
-    runtime: { enableSelfHosted: 'false' },
-    env: { VITE_ENABLE_SELF_HOSTED: 'true' },
-  })
-  assert.deepEqual(runtimeDisabled, { appDownloads: false, selfHosted: false })
-  assert.equal(getDistributionMode(runtimeDisabled), 'demo-only')
-
-  const envDisabled = resolveFeatureFlags({
-    runtime: { enableSelfHosted: '' },
-    env: { VITE_ENABLE_SELF_HOSTED: 'false' },
-  })
-  assert.deepEqual(envDisabled, { appDownloads: false, selfHosted: false })
-  assert.equal(getDistributionMode(envDisabled), 'demo-only')
-
-  // Enabling appDownloads activates prebuilt installer mode with or without selfHosted.
-  const bothEnabled = resolveFeatureFlags({
-    env: { VITE_ENABLE_APP_DOWNLOADS: 'true', VITE_ENABLE_SELF_HOSTED: '1' },
-  })
-  assert.deepEqual(bothEnabled, { appDownloads: true, selfHosted: true })
-  assert.equal(getDistributionMode(bothEnabled), 'installers')
-
-  assert.equal(getDistributionMode({ appDownloads: true, selfHosted: false }), 'installers')
-
+  // Unset or blank runtime values fall through to env, then defaults.
   assert.deepEqual(
-    resolveFeatureFlags({
-      runtime: { enableAppDownloads: 'false', enableSelfHosted: true },
-      env: { VITE_ENABLE_APP_DOWNLOADS: 'true', VITE_ENABLE_SELF_HOSTED: 'false' },
-    }),
-    { appDownloads: false, selfHosted: true },
+    resolveFeatureFlags({ runtime: { enableAppDownloads: '', enableSelfHosted: '' } }),
+    { appDownloads: true, selfHosted: true },
   )
   assert.deepEqual(
     resolveFeatureFlags({
       runtime: { enableAppDownloads: '', enableSelfHosted: 'invalid' },
-      env: { VITE_ENABLE_APP_DOWNLOADS: 'true', VITE_ENABLE_SELF_HOSTED: 'yes' },
+      env: { VITE_ENABLE_APP_DOWNLOADS: 'false', VITE_ENABLE_SELF_HOSTED: 'yes' },
     }),
-    { appDownloads: true, selfHosted: true },
+    { appDownloads: false, selfHosted: true },
   )
+
+  // Explicit runtime ENABLE_APP_DOWNLOADS=false falls back to repo-open when selfHosted is true.
+  const runtimeAppDisabled = resolveFeatureFlags({
+    runtime: { enableAppDownloads: 'false' },
+    env: { VITE_ENABLE_APP_DOWNLOADS: 'true' },
+  })
+  assert.deepEqual(runtimeAppDisabled, { appDownloads: false, selfHosted: true })
+  assert.equal(getDistributionMode(runtimeAppDisabled), 'repo-open')
+
+  // Disabling both falls back to demo-only mode.
+  const bothDisabled = resolveFeatureFlags({
+    runtime: { enableAppDownloads: 'false', enableSelfHosted: 'false' },
+    env: { VITE_ENABLE_APP_DOWNLOADS: 'true', VITE_ENABLE_SELF_HOSTED: 'true' },
+  })
+  assert.deepEqual(bothDisabled, { appDownloads: false, selfHosted: false })
+  assert.equal(getDistributionMode(bothDisabled), 'demo-only')
+
+  const envBothDisabled = resolveFeatureFlags({
+    runtime: { enableAppDownloads: '', enableSelfHosted: '' },
+    env: { VITE_ENABLE_APP_DOWNLOADS: 'false', VITE_ENABLE_SELF_HOSTED: 'false' },
+  })
+  assert.deepEqual(envBothDisabled, { appDownloads: false, selfHosted: false })
+  assert.equal(getDistributionMode(envBothDisabled), 'demo-only')
+
+  // appDownloads and selfHosted can be toggled independently.
+  const installersOnly = resolveFeatureFlags({
+    runtime: { enableAppDownloads: 'true', enableSelfHosted: 'false' },
+  })
+  assert.deepEqual(installersOnly, { appDownloads: true, selfHosted: false })
+  assert.equal(getDistributionMode(installersOnly), 'installers')
+
   assert.equal(parseBooleanFlag('ON'), true)
   assert.equal(parseBooleanFlag('off'), false)
   assert.equal(parseBooleanFlag(''), undefined)
@@ -285,6 +337,23 @@ test('web demo CTA, self-hosted option, system requirements, and FAQ copy are co
     assert.ok(copy.webDemo.primaryCta.trim(), `${locale}: webDemo CTA`)
     assert.ok(copy.webDemo.highlights.length >= 2, `${locale}: webDemo highlights`)
     assert.ok(copy.download.selfHostedCard.cta.trim(), `${locale}: selfHostedCard CTA`)
+    assert.ok(copy.download.aiInstall.heading.trim(), `${locale}: aiInstall heading`)
+    assert.ok(copy.download.aiInstall.badge.trim(), `${locale}: aiInstall badge`)
+    assert.ok(copy.download.aiInstall.description.trim(), `${locale}: aiInstall description`)
+    assert.ok(copy.download.aiInstall.copyLabel.trim(), `${locale}: aiInstall copyLabel`)
+    assert.ok(copy.download.aiInstall.copiedLabel.trim(), `${locale}: aiInstall copiedLabel`)
+    assert.ok(
+      copy.download.aiInstall.command.includes(SITE_CONFIG.repoUrl),
+      `${locale}: aiInstall command includes GitHub repo URL`,
+    )
+    assert.match(
+      copy.download.aiInstall.command,
+      locale === 'id' ? /README\.id\.md/ : /README\.md/,
+      `${locale}: aiInstall command references localized README`,
+    )
+    assert.match(copy.download.aiInstall.command, /\.env\.example/, `${locale}: aiInstall command references .env.example`)
+    assert.ok(copy.download.latestReleaseBadge.trim(), `${locale}: latestReleaseBadge`)
+    assert.ok(copy.download.releaseNotesHint.trim(), `${locale}: releaseNotesHint`)
     assert.ok(copy.download.localBuildBadge.trim(), `${locale}: localBuildBadge`)
     assert.ok(copy.download.repoOpenNotice.trim(), `${locale}: repoOpenNotice`)
     assert.ok(copy.download.repoOpenSubheading.trim(), `${locale}: repoOpenSubheading`)
@@ -300,14 +369,23 @@ test('web demo CTA, self-hosted option, system requirements, and FAQ copy are co
       assert.equal(copy.systemRequirements.platforms[os].recommended.length, 5, `${locale}: ${os} recommended specs`)
       assert.ok(copy.systemRequirements.platforms[os].note.trim(), `${locale}: ${os} note`)
     }
+    assert.match(copy.systemRequirements.platforms.macos.note, /Intel/i, `${locale}: macOS note includes Intel`)
+    assert.doesNotMatch(
+      copy.systemRequirements.platforms.macos.note,
+      /belum masuk|not targeted/i,
+      `${locale}: macOS note no longer excludes Intel`,
+    )
     const faqText = copy.faq.items.map((item) => `${item.question} ${item.answer}`).join(' ').toLowerCase()
     assert.match(faqText, /self-host/, `${locale}: FAQ mentions self-hosting`)
     assert.match(faqText, /demo/, `${locale}: FAQ mentions web demo limits`)
+    assert.match(faqText, /github releases/, `${locale}: FAQ mentions GitHub Releases`)
+    assert.match(faqText, /byok/, `${locale}: FAQ mentions BYOK`)
+    assert.match(faqText, /stt/, `${locale}: FAQ mentions separate STT config`)
     assert.match(faqText, /clone/, `${locale}: FAQ mentions cloning repo for desktop/self-hosted`)
     const highlightsText = copy.webDemo.highlights.join(' ').toLowerCase()
     assert.match(highlightsText, /media sosial|social/, `${locale}: webDemo highlights mention social account limit`)
     assert.match(faqText, /media sosial|social/, `${locale}: FAQ mentions social account limit`)
-    assert.ok(copy.faq.items.length >= 9, `${locale}: FAQ includes dedicated demo limits and repo availability items`)
+    assert.ok(copy.faq.items.length >= 9, `${locale}: FAQ includes dedicated demo limits and release availability items`)
     assert.equal(copy.nav.links.blog, 'Blog', `${locale}: nav blog link`)
     assert.ok(copy.blog.metaTitle.trim(), `${locale}: blog metaTitle`)
     assert.ok(copy.blog.emptyTitle.trim(), `${locale}: blog emptyTitle`)

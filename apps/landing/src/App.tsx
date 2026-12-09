@@ -10,7 +10,6 @@ import {
 } from "@tanstack/react-router"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { SITE_CONFIG } from "./data/site-config.ts"
-import type { DownloadPlatform } from "./data/site-config.ts"
 import { getFeatureFlags } from "./lib/feature-flags.ts"
 import { DEFAULT_OG_IMAGE_URL, usePageSeo } from "./lib/seo.ts"
 import {
@@ -30,7 +29,7 @@ import {
 } from "./data/studio-presets.ts"
 import { TRANSLATIONS } from "./data/translations.ts"
 import type { Locale } from "./data/translations.ts"
-import { DonateDialog, DownloadDialog } from "./components/ActionDialogs.tsx"
+import { DonateDialog } from "./components/ActionDialogs.tsx"
 import { ArchitectureSection } from "./components/ArchitectureSection.tsx"
 import { ClipStudio } from "./components/ClipStudio.tsx"
 import type {
@@ -44,6 +43,7 @@ import { Footer } from "./components/Footer.tsx"
 import { HeroMonitor } from "./components/HeroMonitor.tsx"
 import type { HeroMonitorLabels } from "./components/HeroMonitor.tsx"
 import { ExternalLinkIcon, GithubIcon, GlobeIcon, PlayIcon } from "./components/Icons.tsx"
+import { LlmComparisonSection } from "./components/LlmComparisonSection.tsx"
 import { MarqueeShowcaseSection } from "./components/MarqueeShowcaseSection.tsx"
 import { Navbar } from "./components/Navbar.tsx"
 import type { ThemeMode } from "./components/Navbar.tsx"
@@ -101,7 +101,6 @@ function getInitialLocale(): Locale {
 function RootLayout() {
   const [locale, setLocale] = useState<Locale>(getInitialLocale)
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme)
-  const [downloadPlatform, setDownloadPlatform] = useState<DownloadPlatform | null>(null)
   const [donateOpen, setDonateOpen] = useState<boolean>(false)
   const flags = useMemo(() => getFeatureFlags(), [])
   const location = useLocation()
@@ -140,15 +139,6 @@ function RootLayout() {
     setTheme((prev) => (prev === "dark" ? "light" : "dark"))
   }, [])
 
-  const openDownload = useCallback(
-    (platform: DownloadPlatform) => {
-      if (flags.appDownloads) {
-        setDownloadPlatform(platform)
-      }
-    },
-    [flags.appDownloads],
-  )
-
   const openDonate = useCallback(() => {
     setDonateOpen(true)
   }, [])
@@ -161,10 +151,9 @@ function RootLayout() {
       flags,
       toggleLocale,
       toggleTheme,
-      openDownload,
       openDonate,
     }),
-    [locale, theme, copy, flags, toggleLocale, toggleTheme, openDownload, openDonate],
+    [locale, theme, copy, flags, toggleLocale, toggleTheme, openDonate],
   )
 
   return (
@@ -188,15 +177,6 @@ function RootLayout() {
           onOpenDonate={openDonate}
         />
 
-        {flags.appDownloads && (
-          <DownloadDialog
-            platform={downloadPlatform}
-            copy={copy.download}
-            showRepoFallback={flags.selfHosted}
-            onClose={() => setDownloadPlatform(null)}
-          />
-        )}
-
         <DonateDialog
           open={donateOpen}
           locale={locale}
@@ -210,7 +190,7 @@ function RootLayout() {
 }
 
 function HomePage() {
-  const { locale, copy, flags, openDownload, openDonate } = useLandingSite()
+  const { locale, copy, flags, openDonate } = useLandingSite()
   const location = useLocation()
 
   usePageSeo({
@@ -519,13 +499,15 @@ function HomePage() {
       {/* 5-COLUMN ACCESS-MODEL COMPARISON */}
       <ArchitectureSection architecture={copy.architecture} />
 
+      {/* NO-LLM VS WITH-LLM CAPABILITY COMPARISON */}
+      <LlmComparisonSection comparison={copy.llmComparison} />
+
       {/* FOCUSED FREE DOWNLOAD + SELF-HOSTED + CALM OPTIONAL DONATE STRIP */}
       <DownloadDonateSection
         locale={locale}
         download={copy.download}
         donate={copy.donate}
         flags={flags}
-        onDownload={openDownload}
         onOpenDonate={openDonate}
       />
 

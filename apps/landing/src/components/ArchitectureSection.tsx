@@ -123,7 +123,7 @@ export function ArchitectureSection({ architecture }: ArchitectureSectionProps) 
                 </h3>
 
                 <dl className="mt-3 space-y-2.5">
-                  <div className="flex items-center justify-between gap-3 rounded-[10px] bg-[var(--accent-soft)] px-3 py-2.5">
+                  <div className="flex items-start justify-between gap-3 rounded-[10px] bg-[var(--accent-soft)] px-3 py-2.5">
                     <dt className="inline-flex shrink-0 items-center gap-1.5 text-xs font-semibold text-[var(--ink)]">
                       <span>{architecture.columnHeaders.dartclip}</span>
                       <span className="font-mono-spec rounded-[4px] bg-[var(--accent-solid)] px-1.5 py-0.5 text-[9px] font-semibold text-[var(--accent-ink)]">
