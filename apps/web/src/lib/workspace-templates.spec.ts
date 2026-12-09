@@ -1,6 +1,15 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import en from "../i18n/en.json" with { type: "json" }
+import id from "../i18n/id.json" with { type: "json" }
 import { DEFAULT_CAPTION_STYLE } from "./caption-style.ts"
+import {
+  classicHookTemplates,
+  hookTemplates,
+  isTactileHookTemplate,
+  parseHookTemplate,
+  tactileHookTemplates,
+} from "./hook-template.ts"
 import {
   areTemplateSettingsEqual,
   buildTemplateSummaryChips,
@@ -248,4 +257,28 @@ test("workspace templates strip sourceWatermark resolvedText/resolvedPlatform an
     },
   })
   assert.ok(chips.includes("Source"))
+})
+
+test("hookTemplates exposes 29 localized styles (9 classic + 20 tactile) and preserves them in templates", () => {
+  assert.equal(hookTemplates.length, 29)
+  assert.equal(classicHookTemplates.length, 9)
+  assert.equal(tactileHookTemplates.length, 20)
+  for (const tpl of classicHookTemplates) {
+    assert.equal(isTactileHookTemplate(tpl), false)
+    assert.equal(parseHookTemplate(tpl), tpl)
+  }
+  for (const tpl of tactileHookTemplates) {
+    assert.equal(isTactileHookTemplate(tpl), true)
+    assert.equal(parseHookTemplate(tpl), tpl)
+  }
+  assert.equal(parseHookTemplate("unknown_style"), "editorial")
+  for (const tpl of hookTemplates) {
+    assert.ok(typeof en[tpl] === "string" && en[tpl].length > 0, `missing en.${tpl}`)
+    assert.ok(typeof id[tpl] === "string" && id[tpl].length > 0, `missing id.${tpl}`)
+  }
+  const resolved = resolveTemplateForWorkspace(
+    { ...baseSettings, hookTemplate: "drop_sticker" },
+    { isDemo: false, maxTargetDurationSec: 180, maxCustomMinutes: 600 },
+  )
+  assert.equal(resolved.settings.hookTemplate, "drop_sticker")
 })

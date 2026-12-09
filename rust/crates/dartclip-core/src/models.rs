@@ -36,27 +36,66 @@ pub enum HookTemplate {
     GoldLuxe,
     TapeSlam,
     SignalGlitch,
+    MarkerSwipe,
+    NoteCard,
+    StaggerBlock,
+    PosterStamp,
+    StickyPad,
+    ReplyBubble,
+    RetroPopup,
+    ReceiptTicket,
+    HazardTag,
+    HeadlinePress,
+    PriceTag,
+    SocialPost,
+    TicketStub,
+    DossierTab,
+    SearchBar,
+    DmStack,
+    ParcelLabel,
+    RedactedDoc,
+    CassetteLabel,
+    DropSticker,
 }
 
 impl HookTemplate {
+    pub const ALL: [Self; 29] = [
+        Self::Editorial,
+        Self::BoldBox,
+        Self::PaperCut,
+        Self::NeonPulse,
+        Self::Breaking,
+        Self::ComicPop,
+        Self::GoldLuxe,
+        Self::TapeSlam,
+        Self::SignalGlitch,
+        Self::MarkerSwipe,
+        Self::NoteCard,
+        Self::StaggerBlock,
+        Self::PosterStamp,
+        Self::StickyPad,
+        Self::ReplyBubble,
+        Self::RetroPopup,
+        Self::ReceiptTicket,
+        Self::HazardTag,
+        Self::HeadlinePress,
+        Self::PriceTag,
+        Self::SocialPost,
+        Self::TicketStub,
+        Self::DossierTab,
+        Self::SearchBar,
+        Self::DmStack,
+        Self::ParcelLabel,
+        Self::RedactedDoc,
+        Self::CassetteLabel,
+        Self::DropSticker,
+    ];
+
     pub fn from_value(value: &Value) -> Self {
-        match value
+        value
             .as_str()
+            .and_then(|s| serde_json::from_value(Value::String(s.trim().to_ascii_lowercase())).ok())
             .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "bold_box" => Self::BoldBox,
-            "paper_cut" => Self::PaperCut,
-            "neon_pulse" => Self::NeonPulse,
-            "breaking" => Self::Breaking,
-            "comic_pop" => Self::ComicPop,
-            "gold_luxe" => Self::GoldLuxe,
-            "tape_slam" => Self::TapeSlam,
-            "signal_glitch" => Self::SignalGlitch,
-            _ => Self::Editorial,
-        }
     }
 }
 
@@ -2756,11 +2795,46 @@ mod transcript_source_tests {
             HookTemplate::from_value(&json!("unknown")),
             HookTemplate::Editorial
         );
-        for (key, template) in [
+        let expected = [
+            ("editorial", HookTemplate::Editorial),
+            ("bold_box", HookTemplate::BoldBox),
+            ("paper_cut", HookTemplate::PaperCut),
+            ("neon_pulse", HookTemplate::NeonPulse),
+            ("breaking", HookTemplate::Breaking),
+            ("comic_pop", HookTemplate::ComicPop),
             ("gold_luxe", HookTemplate::GoldLuxe),
             ("tape_slam", HookTemplate::TapeSlam),
             ("signal_glitch", HookTemplate::SignalGlitch),
-        ] {
+            ("marker_swipe", HookTemplate::MarkerSwipe),
+            ("note_card", HookTemplate::NoteCard),
+            ("stagger_block", HookTemplate::StaggerBlock),
+            ("poster_stamp", HookTemplate::PosterStamp),
+            ("sticky_pad", HookTemplate::StickyPad),
+            ("reply_bubble", HookTemplate::ReplyBubble),
+            ("retro_popup", HookTemplate::RetroPopup),
+            ("receipt_ticket", HookTemplate::ReceiptTicket),
+            ("hazard_tag", HookTemplate::HazardTag),
+            ("headline_press", HookTemplate::HeadlinePress),
+            ("price_tag", HookTemplate::PriceTag),
+            ("social_post", HookTemplate::SocialPost),
+            ("ticket_stub", HookTemplate::TicketStub),
+            ("dossier_tab", HookTemplate::DossierTab),
+            ("search_bar", HookTemplate::SearchBar),
+            ("dm_stack", HookTemplate::DmStack),
+            ("parcel_label", HookTemplate::ParcelLabel),
+            ("redacted_doc", HookTemplate::RedactedDoc),
+            ("cassette_label", HookTemplate::CassetteLabel),
+            ("drop_sticker", HookTemplate::DropSticker),
+        ];
+        assert_eq!(
+            expected.map(|(_, tpl)| tpl),
+            HookTemplate::ALL
+        );
+        for (key, template) in expected {
+            assert_eq!(
+                HookTemplate::from_value(&json!(format!("  {}  ", key.to_ascii_uppercase()))),
+                template
+            );
             let job = JobData::from_json(json!({
                 "jobId": "hook-test", "url": "https://example.com", "hook_template": key,
             }))
