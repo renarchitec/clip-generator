@@ -1,7 +1,7 @@
 import { resolveMicroPromptText } from "@clipper/shared"
 import { DEFAULT_FREE_CROP, freeCropWindow, normalizeFreeCrop } from "@/lib/free-crop"
 import { HookMotionControls, useHookMotion } from "@/components/hook-motion"
-import { parseHookMotion } from "@/lib/hook-motion"
+import { isNoHookMotion, parseHookMotion } from "@/lib/hook-motion"
 import {
   HOOK_DISPLAY_MODES,
   HOOK_OVERLAY_DURATION_PRESETS,
@@ -158,7 +158,9 @@ import {
   splitSecondaryAtOutputTime,
   trimPrimarySegment,
 } from "@/lib/split-cuts"
-import { hookTemplates, parseHookTemplate } from "@/lib/hook-template"
+import { parseHookTemplate } from "@/lib/hook-template"
+import { HookTemplatePicker } from "@/components/hook-template-picker"
+import { HookTemplatePreview } from "@/components/hook-template-preview"
 import { useLanguage, useT } from "@/lib/i18n"
 import {
   normalizeSourceWatermark,
@@ -3339,6 +3341,28 @@ function Editor({ data }: { data: EditorData }) {
 
                   {s.hookBanner && (
                     <div className="space-y-3 rounded-lg border border-border bg-background/60 p-3">
+                      <HookTemplatePreview
+                        template={parseHookTemplate(s.hookTemplate)}
+                        text={s.hookText?.trim() || clip.title || t.hookPreviewSample}
+                        displayMode={hookDisplayMode}
+                        overlayDuration={hookOverlayDuration}
+                        motion={showHookPreview ? hookMotion.style : undefined}
+                        visible={showHookPreview ? hookMotion.overlayVisible : true}
+                        hasMotion={!isNoHookMotion(hookMotion.pair)}
+                        onReplay={() => {
+                          video.current?.pause()
+                          setShowHookPreview(true)
+                          hookMotion.replay()
+                        }}
+                      />
+                      <HookTemplatePicker
+                        value={parseHookTemplate(s.hookTemplate)}
+                        label={t.clipEditorHookTemplate}
+                        onChange={(tpl) => {
+                          patch({ hookTemplate: tpl })
+                          setShowHookPreview(true)
+                        }}
+                      />
                       <div className="space-y-1.5">
                         <div className="flex items-center justify-between text-xs">
                           <label
@@ -3445,36 +3469,6 @@ function Editor({ data }: { data: EditorData }) {
                             : undefined
                         }
                       />
-                      <div className="space-y-1.5">
-                        <span className="block text-xs font-medium text-foreground">
-                          {t.clipEditorHookTemplate}
-                        </span>
-                        <div className="grid grid-cols-2 gap-1.5">
-                          {hookTemplates.map((tpl) => {
-                            const selected =
-                              parseHookTemplate(s.hookTemplate) === tpl
-                            return (
-                              <button
-                                key={tpl}
-                                type="button"
-                                onClick={() =>
-                                  patch({
-                                    hookTemplate: parseHookTemplate(tpl),
-                                  })
-                                }
-                                className={cn(
-                                  "min-h-8 rounded-md border px-2.5 py-1.5 text-left text-xs capitalize transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                                  selected
-                                    ? "border-foreground bg-secondary font-medium text-foreground"
-                                    : "border-border bg-background text-muted-foreground hover:text-foreground",
-                                )}
-                              >
-                                {tpl.replaceAll("_", " ")}
-                              </button>
-                            )
-                          })}
-                        </div>
-                      </div>
                     </div>
                   )}
                 </div>

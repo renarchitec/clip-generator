@@ -1309,6 +1309,15 @@ printf 'finished clip bytes' > "$last"
     settings["start"] = json!(1.0);
     settings["hookText"] = json!("Edited hook");
     settings["hookOverlayDuration"] = json!("full_clip");
+    let mut bad_template = settings.clone();
+    bad_template["hookTemplate"] = json!("unknown_hook_template");
+    response(
+        api.post(&editor)
+            .json(&json!({"settings":bad_template,"mode":"new"})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    settings["hookTemplate"] = json!("drop_sticker");
     let copy_started = accepted(
         api.post(&editor)
             .json(&json!({"settings":settings,"mode":"new"})),

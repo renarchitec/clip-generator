@@ -3,6 +3,7 @@ import test from 'node:test';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
+  HOOK_TEMPLATES,
   WORKSPACE_TEMPLATE_MAX_PER_USER,
   WORKSPACE_TEMPLATE_NAME_MAX,
 } from '../../../../packages/shared/src/index.ts';
@@ -99,6 +100,10 @@ test('sanitizeTemplateSettings normalizes every workspace option and enforces ex
   assert.deepEqual(settings.customHashtags, ['Gaming', 'Valorant']);
   assert.equal(settings.description, 'Fokus momen lucu dan clutch');
   assert.deepEqual(sanitizeTemplateSettings({ hookMotion: { entrance: 'fade', exit: 'zoom' } }).hookMotion, { entrance: 'fade', exit: 'zoom' });
+  for (const hookTemplate of HOOK_TEMPLATES) {
+    assert.equal(sanitizeTemplateSettings({ hookTemplate }).hookTemplate, hookTemplate);
+  }
+  assert.equal(sanitizeTemplateSettings({ hookTemplate: 'invalid_hook' }).hookTemplate, 'editorial');
 });
 
 test('sanitizeTemplateSettings preserves three-panel topFit and bottomFit and ignores invalid fits', () => {

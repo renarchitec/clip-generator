@@ -5,8 +5,8 @@ use axum::{
 };
 use dartclip_core::models::{
     valid_editor_id, CaptionCueEdit, ClipGoal, EditorCaptionSource, HookDisplayMode,
-    HookOverlayDuration, JobProgress, MediaCutSegment, MicroPromptBadge, MotionSegment,
-    ShareSaveAction, SplitScreenSegment, EDITOR_MIN_SEGMENT_FRAMES,
+    HookOverlayDuration, HookTemplate, JobProgress, MediaCutSegment, MicroPromptBadge,
+    MotionSegment, ShareSaveAction, SplitScreenSegment, EDITOR_MIN_SEGMENT_FRAMES,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::time::{Duration, Instant};
@@ -1323,20 +1323,9 @@ pub(crate) fn validate_and_merge_settings_patch(ctx: &Context, patch: &Value) ->
                         .as_str()
                         .is_some_and(|t| t.trim().chars().count() <= 80 && !t.contains('\0'))
             }
-            "hookTemplate" => matches!(
-                val.as_str(),
-                Some(
-                    "editorial"
-                        | "bold_box"
-                        | "paper_cut"
-                        | "neon_pulse"
-                        | "breaking"
-                        | "comic_pop"
-                        | "gold_luxe"
-                        | "tape_slam"
-                        | "signal_glitch"
-                )
-            ),
+            "hookTemplate" => {
+                val.is_string() && serde_json::from_value::<HookTemplate>(val.clone()).is_ok()
+            }
             "hookMotion" => val.as_object().is_some_and(|motion| {
                 let preset = |key: &str| {
                     matches!(
