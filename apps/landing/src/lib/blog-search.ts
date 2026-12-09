@@ -1,3 +1,5 @@
+const MAX_BLOG_PAGE = 500
+
 export interface BlogSearchParams {
   category?: string
   tag?: string
@@ -25,7 +27,10 @@ export function validateBlogSearch(search: Record<string, unknown>): BlogSearchP
       : typeof search.page === "string"
         ? Number.parseInt(search.page, 10)
         : Number.NaN
-  const page = Number.isFinite(rawPage) && rawPage > 1 ? Math.floor(rawPage) : undefined
+  const clampedPage = Number.isFinite(rawPage)
+    ? Math.min(MAX_BLOG_PAGE, Math.max(1, Math.floor(rawPage)))
+    : 1
+  const page = clampedPage > 1 ? clampedPage : undefined
 
   return {
     ...(category ? { category } : {}),

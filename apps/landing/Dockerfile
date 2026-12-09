@@ -29,10 +29,17 @@ ENV VITE_CMS_URL=$VITE_CMS_URL
 COPY --from=pruner /app/out/full/ .
 RUN pnpm --filter @clipper/landing build
 
-FROM nginx:1.27-alpine AS runner
-COPY apps/landing/nginx.conf /etc/nginx/conf.d/default.conf
-COPY apps/landing/docker-entrypoint.d/40-runtime-config.sh /docker-entrypoint.d/40-runtime-config.sh
-RUN chmod +x /docker-entrypoint.d/40-runtime-config.sh
-COPY --from=builder /app/apps/landing/dist /usr/share/nginx/html
+FROM node:22-alpine AS runner
+WORKDIR /app
+ENV NODE_ENV=production \
+    PORT=80 \
+    HOSTNAME=0.0.0.0
+RUN apk add --no-cache libcap \
+    && setcap 'cap_net_bind_service=+ep' /usr/local/bin/node
+COPY --from=builder --chown=node:node /app/apps/landing/dist ./dist
+COPY --chown=node:node apps/landing/server.mjs ./server.mjs
+USER node
 EXPOSE 80
-CMD ["nginx", "-g", "daemon off;"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+  CMD node -e 'fetch("http://127.0.0.1:" + (process.env.PORT || 80) + "/robots.txt").then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))'
+CMD ["node", "server.mjs"]

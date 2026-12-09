@@ -68,6 +68,7 @@ export interface CmsPost {
   author?: CmsAuthor | string | null
   categories?: CmsTaxonomyItem[] | null
   tags?: CmsTaxonomyItem[] | null
+  meta?: CmsPostSeo | null
   seo?: CmsPostSeo | null
   canonicalUrl?: string | null
   noIndex?: boolean | null
