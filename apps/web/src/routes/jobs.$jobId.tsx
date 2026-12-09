@@ -208,20 +208,20 @@ function JobDetail() {
   return (
     <WorkspaceShell user={user}>
       <h1 className="sr-only">{t.jobDetails}</h1>
-      <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
-        <Link to="/jobs" className="inline-flex min-h-11 items-center gap-2 text-sm text-muted-foreground transition-colors hover:text-foreground">
+      <div className="mb-4 flex min-w-0 flex-wrap items-center gap-2 md:flex-nowrap md:gap-3">
+        <Link to="/jobs" className="mr-auto inline-flex min-h-11 shrink-0 items-center gap-2 text-sm text-muted-foreground transition-colors hover:text-foreground">
           <ArrowLeft aria-hidden="true" className="size-4" />{t.back}
         </Link>
         {snapshot && (
-          <div className="flex flex-wrap items-center gap-2">
-            <MoveJobWorkspaceMenu jobId={snapshot.id} workspaceId={snapshot.workspaceId} variant="pill" />
+          <>
+            <MoveJobWorkspaceMenu jobId={snapshot.id} workspaceId={snapshot.workspaceId} variant="pill" className="shrink-0" />
             <LlmStatus jobStatus={snapshot.status} />
-          </div>
+          </>
         )}
       </div>
 
       {job.isPending ? (
-        <div className="grid min-w-0 grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(360px,400px)] lg:grid-rows-[minmax(560px,calc(100vh-120px))_auto]" aria-label={t.loading}>
+        <div className="grid min-w-0 grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(360px,400px)] lg:grid-rows-[minmax(520px,calc(100dvh-160px))_auto]" aria-label={t.loading}>
           <Skeleton className="h-96 w-full rounded-xl lg:col-start-1 lg:row-start-1 lg:h-full" />
           <Skeleton className="h-96 w-full rounded-xl lg:col-start-2 lg:row-start-1 lg:h-full" />
           <Skeleton className="h-40 w-full rounded-xl lg:col-span-2 lg:row-start-2" />
@@ -241,38 +241,52 @@ function JobDetail() {
           </Alert>
         )
       ) : snapshot ? (
-        <div className="grid min-w-0 grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(360px,400px)] lg:grid-rows-[minmax(560px,calc(100vh-120px))_auto]">
+        <div className="grid min-w-0 grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(360px,400px)] lg:grid-rows-[minmax(520px,calc(100dvh-160px))_auto]">
           <section className="flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-sm lg:col-start-1 lg:row-start-1 lg:h-full" aria-label={t.sourceMonitor}>
-            <div className="flex min-h-11 items-center justify-between gap-2 border-b border-border px-4 text-sm text-muted-foreground">
+            <div className="flex min-h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-4 text-sm text-muted-foreground">
               <span className="min-w-0 truncate">{sourceName??sourceLabel(snapshot.url)}</span>
               {snapshot.liveStreamId && <Badge variant="secondary" className="shrink-0">{t.liveJobSource}</Badge>}
             </div>
-            <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-muted p-4">
+            <div className="relative flex min-h-0 flex-1 items-center justify-center bg-muted p-4">
               {usesFreeCrop ? (
                 <div className="h-[300px] min-h-0 w-full overflow-hidden rounded-lg border border-border sm:h-[360px] lg:h-full">
                   <FreeCropSource src={mediaSrc} preview={cropSourcePreview} aspectRatio={snapshot.aspectRatio} crop={freeCrop} />
                 </div>
               ) : (
-              <div className={`relative aspect-video w-full max-w-full overflow-hidden shadow-xl ${embed ? "bg-black" : "border border-border bg-[radial-gradient(ellipse_at_center,var(--monitor-empty-center),var(--monitor-empty-edge))]"}`}>
-                {mediaSrc?<video src={mediaSrc} controls playsInline className="absolute inset-0 size-full object-contain"/>:embed ? <iframe key={embed.src} src={embed.src} title={embed.title} allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen referrerPolicy="strict-origin-when-cross-origin" className="absolute inset-0 size-full border-0" /> : <div className="absolute inset-0 grid place-items-center"><div className="max-w-xs px-5 text-center"><span className="mx-auto mb-4 grid size-14 place-items-center rounded-2xl border border-border bg-card text-primary shadow-sm"><Play aria-hidden="true" className="ml-1 size-5" /></span><p className="font-display text-lg text-foreground">{sourceName??sourceLabel(snapshot.url)}</p><p className="mt-1 text-sm leading-relaxed text-muted-foreground">{t.sourceUrl}</p></div></div>}
-              </div>
+                <div className="flex w-full items-center justify-center lg:size-full lg:[container-type:size]">
+                  <div className={`relative aspect-video w-full max-w-full overflow-hidden rounded-lg shadow-md lg:w-[min(100cqw,calc(100cqh*16/9))] ${mediaSrc || embed ? "border border-border/80 bg-black" : "border border-border bg-[radial-gradient(ellipse_at_center,var(--monitor-empty-center),var(--monitor-empty-edge))]"}`}>
+                    {mediaSrc ? (
+                      <video src={mediaSrc} controls playsInline className="absolute inset-0 size-full object-contain" />
+                    ) : embed ? (
+                      <iframe key={embed.src} src={embed.src} title={embed.title} allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen referrerPolicy="strict-origin-when-cross-origin" className="absolute inset-0 size-full border-0" />
+                    ) : (
+                      <div className="absolute inset-0 grid place-items-center">
+                        <div className="max-w-xs px-5 text-center">
+                          <span className="mx-auto mb-3 grid size-12 place-items-center rounded-2xl border border-border bg-card text-primary shadow-sm sm:mb-4 sm:size-14"><Play aria-hidden="true" className="ml-1 size-5" /></span>
+                          <p className="font-display text-base text-foreground sm:text-lg">{sourceName ?? sourceLabel(snapshot.url)}</p>
+                          <p className="mt-1 text-xs leading-relaxed text-muted-foreground sm:text-sm">{t.sourceUrl}</p>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
               )}
             </div>
-            <div className="shrink-0 border-t border-border bg-card p-4">
+            <div className="shrink-0 border-t border-border bg-card p-4 lg:max-h-[42%] lg:overflow-y-auto overscroll-contain">
               <Field>
                 <FieldTitle className="text-sm font-medium text-foreground">{t.sourceUrl}</FieldTitle>
-                <div className="mt-2 flex min-h-14 items-start gap-2 rounded-md border border-border bg-muted/40 px-3 py-4 text-sm text-muted-foreground">
+                <div className="mt-2 flex min-h-11 items-start gap-2 rounded-md border border-border bg-muted/40 px-3 py-2.5 text-sm text-muted-foreground">
                   <Play aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
                   <span className="min-w-0 break-all">{sourceName??snapshot.url}</span>
                 </div>
               </Field>
-              {split?.enabled&&(()=>{const syncOffset=resolveSplitSyncOffset(split);return <section className="mt-3 space-y-1 text-sm"><h3 className="font-medium">{st.split} · {split.layout === 'three_panel' ? `${st.threePanels} · ${formatSplitProportions(split)}` : formatSplitProportions(split)}</h3>{split.layout === 'three_panel' ? (() => { const fits = resolveThreePanelFits(split); return <p>{st.topImage}: {st[fits.topFit]} · {st.mainVideo}: {st[fits.centerFit]} · {st.bottomImage}: {st[fits.bottomFit]}</p> })() : <><p>{st.top}: {split.swap?st.broll:st.pundit} · {st.bottom}: {split.swap?st.pundit:st.broll}</p><p className="tabular-nums">{st[split.matchMode]} · {st.volume}: {Math.round(split.secondaryVolume*100)}%{syncOffset!==0?` · ${formatSplitSyncReadout(syncOffset,st,language)}`:""}</p></>}<ol className="list-decimal pl-5">{split.clips.map(c=><li key={c.id}>{c.label||t.sourceUrl} · {st[c.kind]}</li>)}</ol></section>})()}
+              {split?.enabled&&(()=>{const syncOffset=resolveSplitSyncOffset(split);return <section className="mt-3 min-w-0 space-y-1 break-words text-sm"><h3 className="font-medium">{st.split} · {split.layout === 'three_panel' ? `${st.threePanels} · ${formatSplitProportions(split)}` : formatSplitProportions(split)}</h3>{split.layout === 'three_panel' ? (() => { const fits = resolveThreePanelFits(split); return <p>{st.topImage}: {st[fits.topFit]} · {st.mainVideo}: {st[fits.centerFit]} · {st.bottomImage}: {st[fits.bottomFit]}</p> })() : <><p>{st.top}: {split.swap?st.broll:st.pundit} · {st.bottom}: {split.swap?st.pundit:st.broll}</p><p className="tabular-nums">{st[split.matchMode]} · {st.volume}: {Math.round(split.secondaryVolume*100)}%{syncOffset!==0?` · ${formatSplitSyncReadout(syncOffset,st,language)}`:""}</p></>}<ol className="list-decimal pl-5">{split.clips.map(c=><li key={c.id}>{c.label||t.sourceUrl} · {st[c.kind]}</li>)}</ol></section>})()}
             </div>
           </section>
 
           <aside className="relative min-h-0 min-w-0 overflow-hidden rounded-xl border border-border bg-card lg:col-start-2 lg:row-start-1 lg:flex lg:h-full lg:max-h-full lg:flex-col">
             <div className="shrink-0 border-b border-border px-4 py-3"><h2 className="font-display text-lg font-medium">{t.settings}</h2></div>
-            <div className="relative min-h-0 flex-1 overflow-y-auto px-4 py-4">
+            <div className="relative min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-4">
               <div className="space-y-4">
                 <Field>
                   <FieldTitle>{t.creationMode}</FieldTitle>
@@ -303,13 +317,15 @@ function JobDetail() {
 
                 <Field>
                   <FieldTitle>{t.outputFormat}</FieldTitle>
-                  <div className="mt-2 grid grid-cols-3 gap-1.5 rounded-lg bg-secondary p-1">
-                    <div className="flex min-w-0 flex-col items-center justify-center gap-1.5 rounded-md border border-accent/50 bg-accent/15 px-1 py-2.5 shadow-sm">
-                      <span aria-hidden="true" className={`block ${aspectShapes[snapshot.aspectRatio]} rounded-[3px] border-2 border-accent`} />
-                      <span className="font-mono text-xs font-semibold tabular-nums text-foreground">{snapshot.aspectRatio}</span>
+                  <div className="mt-2 flex min-h-11 min-w-0 items-center gap-3 rounded-md border border-border bg-muted/40 px-3 py-2">
+                    <span aria-hidden="true" className="grid size-8 shrink-0 place-items-center rounded border border-accent/40 bg-accent/15">
+                      <span className={`block ${aspectShapes[snapshot.aspectRatio]} rounded-[2px] border-2 border-accent`} />
+                    </span>
+                    <div className="min-w-0">
+                      <span className="block font-mono text-sm font-semibold tabular-nums text-foreground">{snapshot.aspectRatio}</span>
+                      <span className="block text-xs leading-relaxed text-muted-foreground">{aspectDescription(snapshot.aspectRatio, t)}</span>
                     </div>
                   </div>
-                  <p className="mt-2 truncate text-xs text-muted-foreground">{aspectDescription(snapshot.aspectRatio, t)}</p>
                 </Field>
 
                 {(usesFreeCrop || (snapshot.aspectRatio !== "16:9" && snapshot.reframe !== "free_crop" && !snapshot.twoSpeakers && !snapshot.facecam)) && <Field>
@@ -522,7 +538,7 @@ function JobDetail() {
                 </Field>}
               </div>
             </div>
-            <div className="shrink-0 border-t border-border bg-card/95 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur lg:sticky lg:bottom-0 lg:pb-3 supports-[backdrop-filter]:bg-card/80">
+            <div className="shrink-0 border-t border-border bg-card px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] lg:pb-3">
               <div className="flex flex-col gap-3">
                 <p className="text-xs leading-5 text-muted-foreground">
                   {snapshot.mode === "manual" ? t.manualSummary.replace("{count}", String(snapshot.ranges?.length ?? clipCount)) : t.autoSummary.replace("{count}", String(clipCount)).replace("{duration}", String(snapshot.targetDurationSec ?? ""))}
@@ -593,7 +609,7 @@ function JobDetail() {
                   <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
                     <div className="flex min-w-0 gap-3">
                       <CircleAlert aria-hidden="true" className="mt-0.5 size-5 shrink-0 text-destructive" />
-                      <div>
+                      <div className="min-w-0 flex-1">
                         <p className="font-medium">{t.status[snapshot.status]}</p>
                         <p className="mt-1 break-words text-sm text-muted-foreground">{snapshot.error || (snapshot.status === "failed" ? t.jobFailedFallback : t.jobCancelledFallback)}</p>
                       </div>

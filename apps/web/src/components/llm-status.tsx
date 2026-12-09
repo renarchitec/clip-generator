@@ -66,7 +66,7 @@ export function LlmStatus({ jobStatus, compact = false, prominent = false }: { j
   const detail = state === "failed" ? <span>{errorText} · {t.llmFailureTime.toLowerCase()} {failedAt}</span> : state === "ready" ? <span>{t.llmLastSuccess} {successAt}</span> : state === "untested" ? <span>{t.llmNotTested}</span> : state === "unavailable" ? <span>{t.apiError}</span> : null
 
   const configureLink = isDesktopBuild() && (state === "unconfigured" || state === "failed") && (
-    <Link to="/settings" className="font-medium underline underline-offset-2 focus-visible:outline-2">{t.desktop.configureLlmLink}</Link>
+    <Link to="/settings" className="shrink-0 whitespace-nowrap font-medium underline underline-offset-2 focus-visible:outline-2">{t.desktop.configureLlmLink}</Link>
   )
 
   const mobileStatusDrawerContent = (
@@ -124,10 +124,10 @@ export function LlmStatus({ jobStatus, compact = false, prominent = false }: { j
               <button
                 type="button"
                 aria-label={`${labels[state]}${state === "failed" ? `: ${errorText}` : ""}`}
-                className="inline-flex min-h-9 max-w-full items-center gap-2 rounded-md text-left text-xs text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex min-h-9 min-w-0 max-w-full items-center gap-2 rounded-md text-left text-xs text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <span className="shrink-0">{icon}</span>
-                <span className="font-medium">{labels[state]}</span>
+                <span className="shrink-0 font-medium">{labels[state]}</span>
                 {state === "failed" && <span className="min-w-0 truncate text-muted-foreground">{errorText} · {failedAt}</span>}
               </button>
             </DrawerTrigger>
@@ -135,21 +135,21 @@ export function LlmStatus({ jobStatus, compact = false, prominent = false }: { j
           </Drawer>
         )
       }
-      return <p role="status" className="flex items-center gap-2 text-xs text-destructive"><span className="shrink-0">{icon}</span><span className="font-medium">{labels[state]}</span>{state === "failed" && <span className="min-w-0 truncate text-muted-foreground">{errorText} · {failedAt}</span>}{sttStatus && <span className="text-muted-foreground">{sttStatus}</span>}{configureLink}</p>
+      return <p role="status" className="flex min-w-0 max-w-full items-center gap-2 text-xs text-destructive"><span className="shrink-0">{icon}</span><span className="shrink-0 font-medium">{labels[state]}</span>{state === "failed" && <span className="min-w-0 truncate text-muted-foreground">{errorText} · {failedAt}</span>}{sttStatus && <span className="shrink-0 text-muted-foreground">{sttStatus}</span>}{configureLink}</p>
     }
-    if (prominent) return <Alert variant="destructive" className="rounded-md py-2"><AlertDescription className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs"><span className="inline-flex items-center gap-2 font-medium">{icon}{labels[state]}</span>{state === "failed" && <span className="break-words">{errorText} · {failedAt}</span>}{sttStatus && <span className="text-muted-foreground">{sttStatus}</span>}{configureLink}</AlertDescription></Alert>
+    if (prominent) return <Alert variant="destructive" className="rounded-md py-2"><AlertDescription className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs"><span className="inline-flex shrink-0 items-center gap-2 font-medium">{icon}{labels[state]}</span>{state === "failed" && <span className="min-w-0 break-words">{errorText} · {failedAt}</span>}{sttStatus && <span className="min-w-0 break-words text-muted-foreground">{sttStatus}</span>}{configureLink}</AlertDescription></Alert>
     if (isMobile) {
       return (
-        <Alert variant="destructive" className="rounded-lg py-2.5">
-          <AlertDescription className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
-            <span className="inline-flex items-center gap-2 font-medium">{icon}{labels[state]}</span>
+        <Alert variant="destructive" className="w-full min-w-0 rounded-lg py-1.5">
+          <AlertDescription className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+            <span className="inline-flex shrink-0 items-center gap-1.5 font-medium">{icon}{labels[state]}</span>
             {state === "failed" && (
               <Drawer open={drawerOpen} onOpenChange={setDrawerOpen}>
                 <DrawerTrigger asChild>
                   <button
                     type="button"
                     aria-label={`${t.llmFailed}: ${errorText}, ${t.llmFailureTime.toLowerCase()} ${failedAt}`}
-                    className="max-w-full min-h-8 truncate rounded-sm text-left text-xs underline decoration-dotted underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className="min-h-11 min-w-0 max-w-full flex-1 basis-36 truncate rounded-sm text-left text-xs underline decoration-dotted underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     {errorText} · {t.llmFailureTime.toLowerCase()} {failedAt}
                   </button>
@@ -157,13 +157,35 @@ export function LlmStatus({ jobStatus, compact = false, prominent = false }: { j
                 {mobileStatusDrawerContent}
               </Drawer>
             )}
-            {sttStatus && <span className="text-muted-foreground">{sttStatus}</span>}
+            {sttStatus && <span className="min-w-0 break-words text-muted-foreground">{sttStatus}</span>}
             {configureLink}
           </AlertDescription>
         </Alert>
       )
     }
-    return <Alert variant="destructive" className="rounded-lg py-2.5"><AlertDescription className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm"><span className="inline-flex items-center gap-2 font-medium">{icon}{labels[state]}</span>{state === "failed" && <Tooltip><TooltipTrigger aria-label={`${t.llmFailed}: ${errorText}, ${t.llmFailureTime.toLowerCase()} ${failedAt}`} className="max-w-full cursor-help truncate rounded-sm text-left text-xs underline decoration-dotted underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{errorText} · {t.llmFailureTime.toLowerCase()} {failedAt}</TooltipTrigger><TooltipContent side="top" className="max-w-sm whitespace-normal">{errorText} · {t.llmFailureTime.toLowerCase()} {failedAt}</TooltipContent></Tooltip>}{sttStatus && <span className="text-muted-foreground">{sttStatus}</span>}{configureLink}</AlertDescription></Alert>
+    return (
+      <Alert variant="destructive" className="min-h-8 w-auto min-w-0 max-w-full items-center rounded-lg px-3 py-1">
+        <AlertDescription className="flex min-w-0 flex-nowrap items-center gap-x-2 text-xs">
+          <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap font-medium">{icon}{labels[state]}</span>
+          {state === "failed" && (
+            <Tooltip>
+              <TooltipTrigger
+                aria-label={`${t.llmFailed}: ${errorText}, ${t.llmFailureTime.toLowerCase()} ${failedAt}`}
+                className="min-h-6 min-w-0 flex-1 cursor-help truncate rounded-sm text-left text-xs underline decoration-dotted underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                {errorText} · {t.llmFailureTime.toLowerCase()} {failedAt}
+              </TooltipTrigger>
+              <TooltipContent side="top" className="max-w-sm whitespace-normal break-words">
+                {errorText} · {t.llmFailureTime.toLowerCase()} {failedAt}
+                {sttStatus && <> · {sttStatus}</>}
+              </TooltipContent>
+            </Tooltip>
+          )}
+          {sttStatus && <span className="hidden max-w-44 shrink-0 truncate text-muted-foreground xl:inline">{sttStatus}</span>}
+          {configureLink}
+        </AlertDescription>
+      </Alert>
+    )
   }
 
   if (compact) {
@@ -174,7 +196,7 @@ export function LlmStatus({ jobStatus, compact = false, prominent = false }: { j
             <button
               type="button"
               aria-label={`${labels[state]}${detail ? `, ${state === "ready" ? t.llmLastSuccess : ""} ${state === "ready" ? successAt : ""}` : ""}`}
-              className="inline-flex min-h-9 max-w-full items-center gap-1.5 rounded-md text-xs text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="inline-flex min-h-9 min-w-0 max-w-full items-center gap-1.5 rounded-md text-xs text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <span className={state === "ready" ? "text-accent" : undefined}>{icon}</span>
               <span className="truncate">{state === "ready" ? t.llmReady : labels[state]}</span>
@@ -184,7 +206,7 @@ export function LlmStatus({ jobStatus, compact = false, prominent = false }: { j
         </Drawer>
       )
     }
-    return <Tooltip><TooltipTrigger aria-label={`${labels[state]}${detail ? `, ${state === "ready" ? t.llmLastSuccess : ""} ${state === "ready" ? successAt : ""}` : ""}`} className="inline-flex min-h-8 max-w-full cursor-help items-center gap-1.5 text-xs text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><span className={state === "ready" ? "text-accent" : undefined}>{icon}</span><span className="truncate">{state === "ready" ? t.llmReady : labels[state]}</span></TooltipTrigger><TooltipContent side="top" className="max-w-sm whitespace-normal">{withSttStatus(labels[state])}{detail && <> · {detail}</>}</TooltipContent></Tooltip>
+    return <Tooltip><TooltipTrigger aria-label={`${labels[state]}${detail ? `, ${state === "ready" ? t.llmLastSuccess : ""} ${state === "ready" ? successAt : ""}` : ""}`} className="inline-flex min-h-8 min-w-0 max-w-full cursor-help items-center gap-1.5 text-xs text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><span className={state === "ready" ? "text-accent" : undefined}>{icon}</span><span className="truncate">{state === "ready" ? t.llmReady : labels[state]}</span></TooltipTrigger><TooltipContent side="top" className="max-w-sm whitespace-normal">{withSttStatus(labels[state])}{detail && <> · {detail}</>}</TooltipContent></Tooltip>
   }
 
   if (isMobile) {
@@ -194,9 +216,9 @@ export function LlmStatus({ jobStatus, compact = false, prominent = false }: { j
           <button
             type="button"
             aria-label={`${labels[state]}${detail ? `, ${state === "ready" ? t.llmLastSuccess : ""} ${state === "ready" ? successAt : ""}` : ""}`}
-            className="inline-flex max-w-full rounded-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="inline-flex min-w-0 max-w-full rounded-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
-            <Badge variant={state === "ready" ? "secondary" : "outline"} className="min-h-9 max-w-full gap-2 rounded-full px-3 text-xs font-normal">
+            <Badge variant={state === "ready" ? "secondary" : "outline"} className="min-h-9 min-w-0 max-w-full gap-2 rounded-full px-3 text-xs font-normal">
               {state === "unavailable" ? icon : state === "untested" ? icon : state === "ready" ? icon : <Cpu aria-hidden="true" className="size-3.5" />}
               <span className="truncate">{labels[state]}</span>
             </Badge>
@@ -207,5 +229,5 @@ export function LlmStatus({ jobStatus, compact = false, prominent = false }: { j
     )
   }
 
-  return <Tooltip><TooltipTrigger aria-label={`${labels[state]}${detail ? `, ${state === "ready" ? t.llmLastSuccess : ""} ${state === "ready" ? successAt : ""}` : ""}`} className="inline-flex max-w-full cursor-help rounded-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><Badge variant={state === "ready" ? "secondary" : "outline"} className="h-8 max-w-full gap-2 rounded-full px-3 text-xs font-normal">{state === "unavailable" ? icon : state === "untested" ? icon : state === "ready" ? icon : <Cpu aria-hidden="true" className="size-3.5"/>}<span className="truncate">{labels[state]}</span></Badge></TooltipTrigger><TooltipContent side="top" className="max-w-sm whitespace-normal">{withSttStatus(labels[state])}{detail && <> · {detail}</>}</TooltipContent></Tooltip>
+  return <Tooltip><TooltipTrigger aria-label={`${labels[state]}${detail ? `, ${state === "ready" ? t.llmLastSuccess : ""} ${state === "ready" ? successAt : ""}` : ""}`} className="inline-flex min-w-0 max-w-full cursor-help rounded-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><Badge variant={state === "ready" ? "secondary" : "outline"} className="h-8 min-w-0 max-w-full gap-2 rounded-full px-3 text-xs font-normal">{state === "unavailable" ? icon : state === "untested" ? icon : state === "ready" ? icon : <Cpu aria-hidden="true" className="size-3.5"/>}<span className="truncate">{labels[state]}</span></Badge></TooltipTrigger><TooltipContent side="top" className="max-w-sm whitespace-normal">{withSttStatus(labels[state])}{detail && <> · {detail}</>}</TooltipContent></Tooltip>
 }
