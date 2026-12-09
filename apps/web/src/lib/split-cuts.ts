@@ -7,9 +7,11 @@ import {
   type SplitScreenClipSource,
   type SplitScreenSegment,
 } from "./split-screen.ts"
+import { formatTimeInput, parseTimeInput } from "./time-input.ts"
 
 export const MIN_SEGMENT_SEC = 0.2
 export const MAX_SEGMENTS = 30
+export const MANUAL_MAX_STITCHED_SEC = 1800
 const MIN_SOURCE_SPAN_SEC = 0.05
 const DEFAULT_IMAGE_SEGMENT_SEC = 5
 const EPS = 1e-6
@@ -828,4 +830,456 @@ export function trimSecondarySegment(
     }
   }
   return next
+}
+
+export interface ManualRangePart {
+  id: string
+  start: string
+  end: string
+}
+
+export interface ManualRangeHydrateInput {
+  id?: string
+  start?: string | number
+  end?: string | number
+  parts?: ReadonlyArray<{ id?: string; start: string; end: string }>
+  secondStart?: string
+  secondEnd?: string
+  primarySegments?: ReadonlyArray<MediaCutSegment>
+}
+
+export interface ManualRangeValidationOptions {
+  dvrWindow?: { startSec: number; endSec: number } | null
+  isDemo?: boolean
+  demoMaxDurationSec?: number
+  demoMaxSourceSec?: number
+  sourceDurationSec?: number | null
+  maxParts?: number
+  maxStitchedSec?: number
+}
+
+export type ManualRowIssueCode =
+  | "empty"
+  | "max_parts"
+  | "overlap"
+  | "min_duration"
+  | "dvr_bounds"
+  | "format"
+  | "end_before_start"
+  | "source_bounds"
+  | "demo_duration"
+  | "demo_source"
+  | "max_duration"
+  | "missing"
+
+export interface ManualPartValidation {
+  index: number
+  id: string
+  startSec: number | null
+  endSec: number | null
+  startMissing: boolean
+  endMissing: boolean
+  startFormatInvalid: boolean
+  endFormatInvalid: boolean
+  endBeforeStart: boolean
+  minDurationInvalid: boolean
+  overlapWithPrev: boolean
+  startDvrInvalid: boolean
+  endDvrInvalid: boolean
+  sourceBoundsInvalid: boolean
+  demoSourceInvalid: boolean
+  valid: boolean
+}
+
+export interface ManualRangeValidation {
+  valid: boolean
+  parts: ManualPartValidation[]
+  segments: MediaCutSegment[] | null
+  startSec: number | null
+  endSec: number | null
+  stitchedDurationSec: number | null
+  exceedsMaxParts: boolean
+  exceedsMaxDuration: boolean
+  exceedsDemoDuration: boolean
+  exceedsDemoSource: boolean
+  exceedsSourceDuration: boolean
+  firstOverlapPartIndex: number | null
+  issue: ManualRowIssueCode | null
+}
+
+let manualIdSeq = 0
+
+export function createManualRangeId(prefix = "mr"): string {
+  const uuid = globalThis.crypto?.randomUUID?.()
+  if (uuid) return `${prefix}-${uuid}`
+  manualIdSeq += 1
+  return `${prefix}-${Date.now().toString(36)}-${manualIdSeq}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+function pickUniqueId(candidate: unknown, seen: Set<string>, makeId: () => string, fallbackPrefix: string): string {
+  const trimmed = typeof candidate === "string" ? candidate.trim() : ""
+  if (trimmed && !seen.has(trimmed)) {
+    seen.add(trimmed)
+    return trimmed
+  }
+  let next = makeId()
+  while (!next || seen.has(next)) {
+    next = createManualRangeId(fallbackPrefix)
+  }
+  seen.add(next)
+  return next
+}
+
+export function parseManualDvrTime(raw: string): number | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const parsed = parseTimeInput(trimmed)
+  if (parsed !== null) return parsed
+  const numeric = Number(trimmed)
+  return Number.isFinite(numeric) ? numeric : null
+}
+
+export function formatManualPartTime(sec: number, isLive = false): string {
+  return isLive ? String(sec) : formatTimeInput(sec, { preserveDecimals: true })
+}
+
+export function hydrateManualRangeParts(
+  row: ManualRangeHydrateInput,
+  options?: { isLive?: boolean; makeId?: () => string },
+): ManualRangePart[] {
+  const makeId = options?.makeId ?? (() => createManualRangeId("part"))
+  const fmt = (sec: number) => formatManualPartTime(sec, Boolean(options?.isLive))
+
+  if (Array.isArray(row.parts) && row.parts.length > 0) {
+    const seen = new Set<string>()
+    return row.parts.map((part) => ({
+      id: pickUniqueId(part.id, seen, makeId, "part"),
+      start: typeof part.start === "string" ? part.start : "",
+      end: typeof part.end === "string" ? part.end : "",
+    }))
+  }
+
+  if (row.secondStart !== undefined || row.secondEnd !== undefined) {
+    const start1 =
+      typeof row.start === "number" ? fmt(row.start) : typeof row.start === "string" ? row.start : ""
+    const end1 =
+      typeof row.end === "number" ? fmt(row.end) : typeof row.end === "string" ? row.end : ""
+    return [
+      { id: makeId(), start: start1, end: end1 },
+      { id: makeId(), start: row.secondStart ?? "", end: row.secondEnd ?? "" },
+    ]
+  }
+
+  if (Array.isArray(row.primarySegments) && row.primarySegments.length > 0) {
+    return row.primarySegments.map((seg) => ({
+      id: makeId(),
+      start: fmt(seg.startSec),
+      end: fmt(seg.endSec),
+    }))
+  }
+
+  const start =
+    typeof row.start === "number" ? fmt(row.start) : typeof row.start === "string" ? row.start : ""
+  const end =
+    typeof row.end === "number" ? fmt(row.end) : typeof row.end === "string" ? row.end : ""
+  return [{ id: makeId(), start, end }]
+}
+
+export function validateManualRangeParts(
+  parts: ReadonlyArray<{ id?: string; start: string; end: string }>,
+  options?: ManualRangeValidationOptions,
+): ManualRangeValidation {
+  const dvrWindow = options?.dvrWindow ?? null
+  const isDemo = Boolean(options?.isDemo)
+  const demoMaxDurationSec = options?.demoMaxDurationSec ?? 75
+  const demoMaxSourceSec = options?.demoMaxSourceSec ?? 7200
+  const sourceDurationSec =
+    typeof options?.sourceDurationSec === "number" &&
+    Number.isFinite(options.sourceDurationSec) &&
+    options.sourceDurationSec > 0
+      ? options.sourceDurationSec
+      : null
+  const maxParts = options?.maxParts ?? MAX_SEGMENTS
+  const maxStitchedSec = options?.maxStitchedSec ?? MANUAL_MAX_STITCHED_SEC
+  const parseManual = dvrWindow ? parseManualDvrTime : parseTimeInput
+
+  if (parts.length === 0) {
+    return {
+      valid: false,
+      parts: [],
+      segments: null,
+      startSec: null,
+      endSec: null,
+      stitchedDurationSec: null,
+      exceedsMaxParts: false,
+      exceedsMaxDuration: false,
+      exceedsDemoDuration: false,
+      exceedsDemoSource: false,
+      exceedsSourceDuration: false,
+      firstOverlapPartIndex: null,
+      issue: "empty",
+    }
+  }
+
+  const exceedsMaxParts = parts.length > maxParts
+  const partResults: ManualPartValidation[] = []
+  let firstOverlapPartIndex: number | null = null
+
+  for (let i = 0; i < parts.length; i += 1) {
+    const raw = parts[i]
+    const rawStart = raw.start ?? ""
+    const rawEnd = raw.end ?? ""
+    const startMissing = !rawStart.trim()
+    const endMissing = !rawEnd.trim()
+    const startSec = parseManual(rawStart)
+    const endSec = parseManual(rawEnd)
+
+    const startFormatInvalid = !dvrWindow && !startMissing && startSec === null
+    const endFormatInvalid = !dvrWindow && !endMissing && endSec === null
+    const startDvrInvalid = Boolean(
+      dvrWindow &&
+        ((!startMissing && startSec === null) ||
+          (startSec !== null && (startSec < dvrWindow.startSec || startSec > dvrWindow.endSec))),
+    )
+    const endDvrInvalid = Boolean(
+      dvrWindow &&
+        ((!endMissing && endSec === null) ||
+          (endSec !== null && (endSec < dvrWindow.startSec || endSec > dvrWindow.endSec))),
+    )
+
+    const endBeforeStart = startSec !== null && endSec !== null && endSec <= startSec
+    const minDurationInvalid =
+      startSec !== null &&
+      endSec !== null &&
+      endSec > startSec &&
+      (endSec - startSec < MIN_SEGMENT_SEC - EPS ||
+        primarySegmentFrames({ startSec, endSec }) < 6)
+
+    const prevEnd = i > 0 ? partResults[i - 1].endSec : null
+    const overlapWithPrev =
+      i > 0 && prevEnd !== null && startSec !== null && startSec < prevEnd - EPS
+    if (overlapWithPrev && firstOverlapPartIndex === null) {
+      firstOverlapPartIndex = i
+    }
+
+    const sourceBoundsInvalid = Boolean(
+      sourceDurationSec !== null &&
+        ((startSec !== null && startSec > sourceDurationSec + 0.001) ||
+          (endSec !== null && endSec > sourceDurationSec + 0.001)),
+    )
+    const demoSourceInvalid = Boolean(
+      isDemo && endSec !== null && endSec > demoMaxSourceSec + EPS,
+    )
+
+    const partValid =
+      !startMissing &&
+      !endMissing &&
+      !startFormatInvalid &&
+      !endFormatInvalid &&
+      !startDvrInvalid &&
+      !endDvrInvalid &&
+      !endBeforeStart &&
+      !minDurationInvalid &&
+      !overlapWithPrev &&
+      !sourceBoundsInvalid &&
+      !demoSourceInvalid &&
+      startSec !== null &&
+      endSec !== null &&
+      startSec >= 0
+
+    partResults.push({
+      index: i,
+      id: raw.id ?? String(i),
+      startSec,
+      endSec,
+      startMissing,
+      endMissing,
+      startFormatInvalid,
+      endFormatInvalid,
+      endBeforeStart,
+      minDurationInvalid,
+      overlapWithPrev,
+      startDvrInvalid,
+      endDvrInvalid,
+      sourceBoundsInvalid,
+      demoSourceInvalid,
+      valid: partValid,
+    })
+  }
+
+  const allPartsIndividuallyParsable = partResults.every(
+    (p) =>
+      p.startSec !== null &&
+      p.endSec !== null &&
+      p.startSec >= 0 &&
+      !p.endBeforeStart &&
+      !p.minDurationInvalid &&
+      !p.overlapWithPrev,
+  )
+
+  let stitchedDurationSec: number | null = null
+  let effectiveStitchedSec: number | null = null
+  let candidateSegments: MediaCutSegment[] | null = null
+
+  if (allPartsIndividuallyParsable) {
+    candidateSegments = partResults.map((p) => ({
+      startSec: round3(p.startSec!),
+      endSec: round3(p.endSec!),
+    }))
+    const rawSum = candidateSegments.reduce((sum, seg) => sum + (seg.endSec - seg.startSec), 0)
+    const frameRounded = primaryOutputDuration(candidateSegments)
+    stitchedDurationSec = frameRounded
+    effectiveStitchedSec = Math.max(rawSum, frameRounded)
+  }
+
+  const exceedsMaxDuration =
+    effectiveStitchedSec !== null && effectiveStitchedSec > maxStitchedSec + EPS
+  const exceedsDemoDuration = Boolean(
+    isDemo && effectiveStitchedSec !== null && effectiveStitchedSec > demoMaxDurationSec + EPS,
+  )
+  const exceedsDemoSource = partResults.some((p) => p.demoSourceInvalid)
+  const exceedsSourceDuration = partResults.some((p) => p.sourceBoundsInvalid)
+
+  let issue: ManualRowIssueCode | null = null
+  if (exceedsMaxParts) issue = "max_parts"
+  else if (firstOverlapPartIndex !== null) issue = "overlap"
+  else if (partResults.some((p) => p.minDurationInvalid)) issue = "min_duration"
+  else if (partResults.some((p) => p.startDvrInvalid || p.endDvrInvalid)) issue = "dvr_bounds"
+  else if (partResults.some((p) => p.startFormatInvalid || p.endFormatInvalid)) issue = "format"
+  else if (partResults.some((p) => p.endBeforeStart)) issue = "end_before_start"
+  else if (exceedsSourceDuration) issue = "source_bounds"
+  else if (exceedsDemoDuration) issue = "demo_duration"
+  else if (exceedsDemoSource) issue = "demo_source"
+  else if (exceedsMaxDuration) issue = "max_duration"
+  else if (partResults.some((p) => p.startMissing || p.endMissing)) issue = "missing"
+
+  const valid = issue === null && candidateSegments !== null && candidateSegments.length > 0
+  const segments = valid ? candidateSegments : null
+
+  return {
+    valid,
+    parts: partResults,
+    segments,
+    startSec: segments ? segments[0].startSec : null,
+    endSec: segments ? segments[segments.length - 1].endSec : null,
+    stitchedDurationSec,
+    exceedsMaxParts,
+    exceedsMaxDuration,
+    exceedsDemoDuration,
+    exceedsDemoSource,
+    exceedsSourceDuration,
+    firstOverlapPartIndex,
+    issue,
+  }
+}
+
+export function serializeManualRangeParts(
+  parts: ReadonlyArray<{ id?: string; start: string; end: string }>,
+  options?: ManualRangeValidationOptions,
+): { start: number; end: number; primarySegments?: MediaCutSegment[] } | null {
+  const result = validateManualRangeParts(parts, options)
+  if (!result.valid || !result.segments || result.startSec === null || result.endSec === null) {
+    return null
+  }
+  return {
+    start: result.startSec,
+    end: result.endSec,
+    ...(result.segments.length >= 2 ? { primarySegments: result.segments } : {}),
+  }
+}
+
+export type CombineManualRowsResult<TRow> =
+  | {
+      ok: true
+      row: TRow
+      parts: ManualRangePart[]
+      segments: MediaCutSegment[]
+    }
+  | {
+      ok: false
+      reason: "need_multiple" | "incomplete" | ManualRowIssueCode
+      overlapPartIndex?: number | null
+    }
+
+export function combineManualRangeRows<
+  TRow extends {
+    id: string
+    start: string
+    end: string
+    parts: ManualRangePart[]
+    title?: string
+    reason?: string
+    hookText?: string
+    primarySegments?: MediaCutSegment[]
+    splitTimeline?: SplitScreenSegment[]
+  },
+>(
+  rows: ReadonlyArray<TRow>,
+  options?: ManualRangeValidationOptions,
+): CombineManualRowsResult<TRow> {
+  if (rows.length < 2) {
+    return { ok: false, reason: "need_multiple" }
+  }
+  const parseManual = options?.dvrWindow ? parseManualDvrTime : parseTimeInput
+  const collected: Array<{ part: ManualRangePart; startSec: number; endSec: number }> = []
+
+  for (const row of rows) {
+    if (!row.parts.length) return { ok: false, reason: "incomplete" }
+    for (const part of row.parts) {
+      const startSec = parseManual(part.start)
+      const endSec = parseManual(part.end)
+      if (
+        startSec === null ||
+        endSec === null ||
+        startSec < 0 ||
+        endSec <= startSec ||
+        endSec - startSec < MIN_SEGMENT_SEC - EPS ||
+        primarySegmentFrames({ startSec, endSec }) < 6
+      ) {
+        return { ok: false, reason: "incomplete" }
+      }
+      collected.push({ part, startSec, endSec })
+    }
+  }
+
+  collected.sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec)
+  const seenPartIds = new Set<string>()
+  const sortedParts = collected.map((entry) => ({
+    id: pickUniqueId(entry.part.id, seenPartIds, () => createManualRangeId("part"), "part"),
+    start: entry.part.start,
+    end: entry.part.end,
+  }))
+
+  const validation = validateManualRangeParts(sortedParts, options)
+  if (!validation.valid || !validation.segments) {
+    return {
+      ok: false,
+      reason: validation.issue ?? "incomplete",
+      overlapPartIndex: validation.firstOverlapPartIndex,
+    }
+  }
+
+  const base = rows[0]
+  const firstTitle = rows.find((r) => r.title?.trim())?.title
+  const firstReason = rows.find((r) => r.reason?.trim())?.reason
+  const firstHook = rows.find((r) => r.hookText?.trim())?.hookText
+
+  const combined: TRow = {
+    ...base,
+    start: sortedParts[0].start,
+    end: sortedParts[sortedParts.length - 1].end,
+    parts: sortedParts,
+    primarySegments: validation.segments.length >= 2 ? validation.segments : undefined,
+    title: firstTitle ?? base.title,
+    reason: firstReason ?? base.reason,
+    hookText: firstHook ?? base.hookText,
+    splitTimeline: undefined,
+  }
+
+  return {
+    ok: true,
+    row: combined,
+    parts: sortedParts,
+    segments: validation.segments,
+  }
 }

@@ -39,6 +39,11 @@ import {
   isCompositionStaleError,
   isCaptionSourceIncompleteError,
   WORKSPACE_PREVIEW_SOURCE_PATH,
+  WORKSPACE_PREVIEW_MAX_SPAN_WEB_SEC,
+  WORKSPACE_PREVIEW_MAX_SPAN_DESKTOP_SEC,
+  isWorkspacePreviewSpanExceeded,
+  canApplyWorkspaceSplitCut,
+  resolveWorkspaceSplitResetState,
 } from './clip-editor.ts'
 import {
   EMPTY_EDITOR_HISTORY,
@@ -907,4 +912,111 @@ test('resolveEditorSourcePrepError maps safe errorCode to active locale and cove
     false,
   )
   assert.equal(sourcePrepMatchesTrim(legacyPartialPrep, 65.15, 400, 317.5), true)
+})
+
+test('URL Sync & Cut span guard, incomplete preview apply gate, and multi-part reset integrity', () => {
+  assert.equal(WORKSPACE_PREVIEW_MAX_SPAN_WEB_SEC, 900)
+  assert.equal(WORKSPACE_PREVIEW_MAX_SPAN_DESKTOP_SEC, 900)
+
+  // Web & Desktop URL span: under-cap (899s) & exact-cap (900s) allowed; over-cap (900.1s) blocked
+  assert.equal(isWorkspacePreviewSpanExceeded({ sourceKind: 'url', startSec: 10, endSec: 909, isDesktop: false }), false)
+  assert.equal(isWorkspacePreviewSpanExceeded({ sourceKind: 'url', startSec: 10, endSec: 910, isDesktop: false }), false)
+  assert.equal(isWorkspacePreviewSpanExceeded({ sourceKind: 'url', startSec: 10, endSec: 910.1, isDesktop: false }), true)
+  assert.equal(isWorkspacePreviewSpanExceeded({ sourceKind: 'url', startSec: 10, endSec: 910, isDesktop: true }), false)
+  assert.equal(isWorkspacePreviewSpanExceeded({ sourceKind: 'url', startSec: 10, endSec: 910.1, isDesktop: true }), true)
+
+  // Direct uploads and owned clips are exempt from URL span cap
+  assert.equal(isWorkspacePreviewSpanExceeded({ sourceKind: 'upload', startSec: 0, endSec: 2000, isDesktop: false }), false)
+  assert.equal(isWorkspacePreviewSpanExceeded({ sourceKind: 'clip', startSec: 0, endSec: 2000, isDesktop: false }), false)
+
+  // Incomplete / partial URL preview source blocks Apply; full coverage or direct source passes
+  const threeCuts = [
+    { startSec: 10, endSec: 25 },
+    { startSec: 80, endSec: 95 },
+    { startSec: 160, endSec: 180 },
+  ]
+  assert.deepEqual(
+    canApplyWorkspaceSplitCut({
+      sourceKind: 'url',
+      start: 10,
+      end: 180,
+      primarySegments: threeCuts,
+      sourceUrl: '/preview.mp4',
+      sourcePrep: { status: 'ready', rangeKey: '10:120', coveredStartSec: 10, coveredEndSec: 120 },
+      offset: 10,
+      duration: 110,
+      isDesktop: false,
+    }),
+    { ok: false, reason: 'source_incomplete' },
+  )
+  // Legacy unverified short reachedEof is also rejected when known source duration is longer
+  assert.deepEqual(
+    canApplyWorkspaceSplitCut({
+      sourceKind: 'url',
+      start: 10,
+      end: 180,
+      primarySegments: threeCuts,
+      sourceUrl: '/preview.mp4',
+      sourcePrep: { status: 'ready', rangeKey: '10:180', coveredStartSec: 10, coveredEndSec: 120, reachedEof: true },
+      offset: 10,
+      duration: 110,
+      sourceDurationSec: 600,
+      isDesktop: false,
+    }),
+    { ok: false, reason: 'source_incomplete' },
+  )
+  assert.deepEqual(
+    canApplyWorkspaceSplitCut({
+      sourceKind: 'url',
+      start: 10,
+      end: 180,
+      primarySegments: threeCuts,
+      sourceUrl: '/preview.mp4',
+      sourcePrep: { status: 'ready', rangeKey: '10:180', coveredStartSec: 10, coveredEndSec: 180 },
+      offset: 10,
+      duration: 170,
+      isDesktop: false,
+    }),
+    { ok: true },
+  )
+  assert.deepEqual(
+    canApplyWorkspaceSplitCut({
+      sourceKind: 'url',
+      start: 10,
+      end: 950,
+      primarySegments: [{ startSec: 10, endSec: 30 }, { startSec: 930, endSec: 950 }],
+      sourceUrl: '/preview.mp4',
+      sourcePrep: { status: 'ready', rangeKey: '10:950', coveredStartSec: 10, coveredEndSec: 950 },
+      offset: 10,
+      duration: 940,
+      isDesktop: false,
+    }),
+    { ok: false, reason: 'span_exceeded' },
+  )
+  assert.deepEqual(
+    canApplyWorkspaceSplitCut({
+      sourceKind: 'upload',
+      start: 10,
+      end: 2000,
+      primarySegments: [{ startSec: 10, endSec: 30 }, { startSec: 1980, endSec: 2000 }],
+      sourceUrl: null,
+      sourcePrep: null,
+      offset: 0,
+      duration: 0,
+      isDesktop: false,
+    }),
+    { ok: true },
+  )
+
+  // Reset restores opening 3-part cuts & timeline cleanly without wiping initial gaps
+  const resetState = resolveWorkspaceSplitResetState({
+    initialStart: 10,
+    initialEnd: 180,
+    initialPrimarySegments: threeCuts,
+    initialSplitTimeline: [{ atStart: 0, atEnd: 20, clipId: 'b1', sourceStartSec: 2 }],
+  })
+  assert.equal(resetState.start, 10)
+  assert.equal(resetState.end, 180)
+  assert.deepEqual(resetState.primarySegments, threeCuts)
+  assert.deepEqual(resetState.splitTimeline, [{ atStart: 0, atEnd: 20, clipId: 'b1', sourceStartSec: 2 }])
 })

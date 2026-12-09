@@ -67,5 +67,63 @@ assert.equal(loadReviewDraft(), null)
 // 3. Drop malformed
 store.set("clipper-review-draft", JSON.stringify({ mode: "invalid" }))
 assert.equal(loadReviewDraft(), null)
+store.set("clipper-review-draft", JSON.stringify({ ...sample, ranges: [{ start: "00:00", end: "00:10", parts: [] }] }))
+assert.equal(loadReviewDraft(), null)
+store.set("clipper-review-draft", JSON.stringify({ ...sample, ranges: [{ start: "00:00", end: "00:10", parts: [{ start: 10, end: "00:20" }] }] }))
+assert.equal(loadReviewDraft(), null)
+
+// 4. Multi-part draft & legacy backward compatibility
+const multiPartDraft: ReviewDraft = {
+  ...sample,
+  mode: "manual",
+  ranges: [
+    {
+      id: "range-1",
+      start: "00:10",
+      end: "02:30.125",
+      parts: [
+        { id: "p-1", start: "00:10", end: "00:25" },
+        { id: "p-2", start: "01:00", end: "01:15.5" },
+        { id: "p-3", start: "02:00", end: "02:30.125" },
+      ],
+      primarySegments: [
+        { startSec: 10, endSec: 25 },
+        { startSec: 60, endSec: 75.5 },
+        { startSec: 120, endSec: 150.125 },
+      ],
+      hookText: "Three highlights",
+    },
+  ],
+}
+saveReviewDraft(multiPartDraft)
+assert.deepEqual(loadReviewDraft(), multiPartDraft)
+
+// Legacy 2-part draft with blank secondStart/secondEnd stays readable
+const legacyTwoPart = {
+  ...sample,
+  mode: "manual" as const,
+  ranges: [{ start: "00:05", end: "00:20", secondStart: "", secondEnd: "" }],
+}
+store.set("clipper-review-draft", JSON.stringify(legacyTwoPart))
+assert.deepEqual(loadReviewDraft()?.ranges, legacyTwoPart.ranges)
+
+// Legacy numeric primarySegments (3+ parts) without parts field stays readable
+const legacyNumericMulti = {
+  ...sample,
+  mode: "manual" as const,
+  ranges: [
+    {
+      start: "00:05",
+      end: "01:20",
+      primarySegments: [
+        { startSec: 5, endSec: 15 },
+        { startSec: 30, endSec: 40 },
+        { startSec: 60, endSec: 80 },
+      ],
+    },
+  ],
+}
+store.set("clipper-review-draft", JSON.stringify(legacyNumericMulti))
+assert.deepEqual(loadReviewDraft()?.ranges, legacyNumericMulti.ranges)
 
 console.log("review-draft self-check passed")
