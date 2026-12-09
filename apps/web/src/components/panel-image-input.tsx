@@ -1,10 +1,19 @@
-import { useId, useRef, useState } from "react"
+import { useId, useRef, useState, type ClipboardEvent } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Check, Globe, ImageIcon, Images, LoaderCircle, Sparkles, Upload } from "lucide-react"
 import { api, listMedia, mediaFileUrl, uploadMedia } from "@/lib/api"
+import {
+  clipboardImageErrorMessage,
+  extractClipboardImagesFromDataTransfer,
+  MEDIA_IMAGE_MAX_BYTES,
+  prepareClipboardImages,
+  readClipboardImages,
+  validateClipboardImage,
+} from "@/lib/clipboard-image"
 import { panelImageAspectRatio, type MediaAssetResponse } from "@/lib/split-screen"
 import { Button } from "./ui/button"
 import { Input } from "./ui/input"
+import { PasteImageButton } from "./paste-image-button"
 import { useSplitText } from "./media-source-picker"
 import { WebImageSearchPanel } from "./web-image-search-panel"
 
@@ -32,6 +41,8 @@ export function PanelImageInput({
   const inputRef = useRef<HTMLInputElement>(null)
   const [mode, setMode] = useState<"existing" | "generate" | "web" | null>(defaultMode)
   const [prompt, setPrompt] = useState("")
+  const [pasting, setPasting] = useState(false)
+  const [pasteError, setPasteError] = useState("")
 
   const upload = useMutation({
     mutationFn: (file: File) => uploadMedia(file),
@@ -65,11 +76,84 @@ export function PanelImageInput({
     asset.mimeType.startsWith("image/"),
   )
   const invalidType = Boolean(upload.data && !upload.data.mimeType.startsWith("image/"))
-  const busy = upload.isPending || generate.isPending
+  const busy = upload.isPending || generate.isPending || pasting
   const hasUploadError = upload.isError || invalidType
+  const pasteMessages = {
+    unsupported: t.pasteImageUnsupported,
+    denied: t.pasteImageDenied,
+    empty: t.pasteImageEmpty,
+    failed: t.pasteImageFailed,
+  }
+
+  const uploadImageFile = (file: File) => {
+    setPasteError("")
+    const verdict = validateClipboardImage(file, MEDIA_IMAGE_MAX_BYTES)
+    if (verdict === "type") {
+      setPasteError(t.pasteImageBadType)
+      return
+    }
+    if (verdict === "size") {
+      setPasteError(t.pasteImageTooLarge)
+      return
+    }
+    upload.mutate(file, {
+      onSuccess: (asset) => {
+        if (asset.mimeType.startsWith("image/")) {
+          void client.invalidateQueries({ queryKey: ["media"] })
+          select(asset.id, asset.name || file.name)
+          setMode(null)
+        }
+      },
+    })
+  }
+
+  const handlePaste = (event: ClipboardEvent<HTMLDivElement>) => {
+    const raw = extractClipboardImagesFromDataTransfer(event.clipboardData, {
+      multiple: false,
+      target: event.target,
+    })
+    if (raw.length === 0) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (busy) return
+    setPasting(true)
+    setPasteError("")
+    void prepareClipboardImages(raw)
+      .then((files) => {
+        if (!files[0]) {
+          setPasteError(t.pasteImageFailed)
+          return
+        }
+        uploadImageFile(files[0])
+      })
+      .catch(() => {
+        setPasteError(t.pasteImageFailed)
+      })
+      .finally(() => setPasting(false))
+  }
+
+  const handlePasteClick = async () => {
+    if (busy) return
+    setPasting(true)
+    setPasteError("")
+    try {
+      const result = await readClipboardImages({ multiple: false })
+      if (!result.ok) {
+        setPasteError(clipboardImageErrorMessage(result.error, pasteMessages))
+        return
+      }
+      uploadImageFile(result.files[0])
+    } finally {
+      setPasting(false)
+    }
+  }
 
   return (
-    <div className="min-w-0 space-y-2 rounded-lg border border-border bg-secondary/35 p-2.5">
+    <div
+      tabIndex={-1}
+      onPaste={handlePaste}
+      className="@container min-w-0 space-y-2 rounded-lg border border-border bg-secondary/35 p-2.5 outline-none focus-within:border-ring/60"
+    >
       <div className="flex items-center gap-2.5">
         <div className="relative grid size-10 shrink-0 place-items-center overflow-hidden rounded-md border border-border/80 bg-background">
           {mediaId ? (
@@ -116,83 +200,99 @@ export function PanelImageInput({
         onChange={(event) => {
           const file = event.target.files?.[0]
           event.target.value = ""
-          if (file) {
-            upload.mutate(file, {
-              onSuccess: (asset) => {
-                if (asset.mimeType.startsWith("image/")) {
-                  void client.invalidateQueries({ queryKey: ["media"] })
-                  select(asset.id, asset.name || file.name)
-                  setMode(null)
-                }
-              },
-            })
-          }
+          if (file) uploadImageFile(file)
         }}
       />
 
-      <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          disabled={busy}
-          onClick={() => inputRef.current?.click()}
-          className="h-8 min-w-0 gap-1 px-2 text-xs"
-        >
-          {upload.isPending ? (
-            <LoaderCircle aria-hidden="true" className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
-          ) : (
-            <Upload aria-hidden="true" className="size-3.5 shrink-0" />
-          )}
-          <span className="truncate">{t.uploadImage}</span>
-        </Button>
+      <div className="flex flex-col gap-1.5 @[420px]:grid @[420px]:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)] @[420px]:items-center">
+        <div className="flex items-center gap-1.5 @[420px]:contents">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={busy}
+            onClick={() => inputRef.current?.click()}
+            className="min-h-11 min-w-0 flex-1 gap-1 px-2 text-xs sm:h-8 sm:min-h-0"
+          >
+            {upload.isPending ? (
+              <LoaderCircle aria-hidden="true" className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
+            ) : (
+              <Upload aria-hidden="true" className="size-3.5 shrink-0" />
+            )}
+            <span className="truncate">{t.uploadImage}</span>
+          </Button>
 
-        <Button
-          type="button"
-          variant={mode === "existing" ? "secondary" : "outline"}
-          size="sm"
-          aria-pressed={mode === "existing"}
-          disabled={busy}
-          onClick={() => setMode(mode === "existing" ? null : "existing")}
-          className={`h-8 min-w-0 gap-1 px-2 text-xs ${mode === "existing" ? "border-accent/60 bg-accent/15 text-foreground" : ""}`}
-        >
-          <Images aria-hidden="true" className="size-3.5 shrink-0" />
-          <span className="truncate">{t.existingImages}</span>
-        </Button>
+          <PasteImageButton
+            label={t.pasteImage}
+            busy={pasting}
+            disabled={busy}
+            onClick={() => void handlePasteClick()}
+            className="size-11 sm:size-8"
+            iconClassName="size-3.5"
+          />
+        </div>
 
-        <Button
-          type="button"
-          variant={mode === "web" ? "secondary" : "outline"}
-          size="sm"
-          aria-pressed={mode === "web"}
-          disabled={busy}
-          onClick={() => setMode(mode === "web" ? null : "web")}
-          className={`h-8 min-w-0 gap-1 px-2 text-xs ${mode === "web" ? "border-accent/60 bg-accent/15 text-foreground" : ""}`}
-        >
-          <Globe aria-hidden="true" className="size-3.5 shrink-0" />
-          <span className="truncate">{t.webImage}</span>
-        </Button>
+        <div className="grid grid-cols-3 gap-1.5 @[420px]:contents">
+          <Button
+            type="button"
+            variant={mode === "existing" ? "secondary" : "outline"}
+            size="sm"
+            aria-pressed={mode === "existing"}
+            disabled={busy}
+            onClick={() => {
+              setPasteError("")
+              setMode(mode === "existing" ? null : "existing")
+            }}
+            className={`min-h-11 min-w-0 gap-1 px-2 text-xs sm:h-8 sm:min-h-0 ${mode === "existing" ? "border-accent/60 bg-accent/15 text-foreground" : ""}`}
+          >
+            <Images aria-hidden="true" className="size-3.5 shrink-0" />
+            <span className="truncate">{t.existingImages}</span>
+          </Button>
 
-        <Button
-          type="button"
-          variant={mode === "generate" ? "secondary" : "outline"}
-          size="sm"
-          aria-pressed={mode === "generate"}
-          disabled={busy}
-          onClick={() => {
-            generate.reset()
-            setMode(mode === "generate" ? null : "generate")
-          }}
-          className={`h-8 min-w-0 gap-1 px-2 text-xs ${mode === "generate" ? "border-accent/60 bg-accent/15 text-foreground" : ""}`}
-        >
-          {generate.isPending ? (
-            <LoaderCircle aria-hidden="true" className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
-          ) : (
-            <Sparkles aria-hidden="true" className="size-3.5 shrink-0" />
-          )}
-          <span className="truncate">{t.generateShort}</span>
-        </Button>
+          <Button
+            type="button"
+            variant={mode === "web" ? "secondary" : "outline"}
+            size="sm"
+            aria-pressed={mode === "web"}
+            disabled={busy}
+            onClick={() => {
+              setPasteError("")
+              setMode(mode === "web" ? null : "web")
+            }}
+            className={`min-h-11 min-w-0 gap-1 px-2 text-xs sm:h-8 sm:min-h-0 ${mode === "web" ? "border-accent/60 bg-accent/15 text-foreground" : ""}`}
+          >
+            <Globe aria-hidden="true" className="size-3.5 shrink-0" />
+            <span className="truncate">{t.webImage}</span>
+          </Button>
+
+          <Button
+            type="button"
+            variant={mode === "generate" ? "secondary" : "outline"}
+            size="sm"
+            aria-pressed={mode === "generate"}
+            disabled={busy}
+            onClick={() => {
+              setPasteError("")
+              generate.reset()
+              setMode(mode === "generate" ? null : "generate")
+            }}
+            className={`min-h-11 min-w-0 gap-1 px-2 text-xs sm:h-8 sm:min-h-0 ${mode === "generate" ? "border-accent/60 bg-accent/15 text-foreground" : ""}`}
+          >
+            {generate.isPending ? (
+              <LoaderCircle aria-hidden="true" className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
+            ) : (
+              <Sparkles aria-hidden="true" className="size-3.5 shrink-0" />
+            )}
+            <span className="truncate">{t.generateShort}</span>
+          </Button>
+        </div>
       </div>
+
+      {pasteError && (
+        <p role="alert" className="text-xs text-destructive">
+          {pasteError}
+        </p>
+      )}
 
       {mode === "web" && (
         <WebImageSearchPanel

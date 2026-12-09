@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Film, ImagePlus, LoaderCircle, Trash2 } from "lucide-react"
-import { useRef, useState, type ChangeEvent } from "react"
+import { useRef, useState, type ChangeEvent, type ClipboardEvent } from "react"
 import { toast } from "sonner"
+import { PasteImageButton } from "@/components/paste-image-button"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button"
@@ -10,6 +11,14 @@ import { Input } from "@/components/ui/input"
 import { Skeleton } from "@/components/ui/skeleton"
 import { videoFormatBadge, WatermarkMedia } from "@/components/watermark-media"
 import { api } from "@/lib/api"
+import {
+  clipboardImageErrorMessage,
+  extractClipboardImagesFromDataTransfer,
+  prepareClipboardImages,
+  readClipboardImages,
+  validateClipboardImage,
+  WATERMARK_IMAGE_MAX_BYTES,
+} from "@/lib/clipboard-image"
 import { useT } from "@/lib/i18n"
 import {
   isVideoWatermark,
@@ -85,6 +94,7 @@ export function WatermarkManager({ selectedId, onSelect, onDeleted, compact = fa
   const inputRef = useRef<HTMLInputElement>(null)
   const [name, setName] = useState("")
   const [error, setError] = useState("")
+  const [pasting, setPasting] = useState(false)
   const library = useWatermarkLibrary()
   const upload = useWatermarkUpload()
   const remove = useMutation({
@@ -103,11 +113,32 @@ export function WatermarkManager({ selectedId, onSelect, onDeleted, compact = fa
   })
   const watermarks = library.data ?? []
 
-  const onFile = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0]
-    event.target.value = ""
-    if (!file) return
+  const busy = upload.isPending || pasting
+  const pasteMessages = {
+    unsupported: t.pasteImageUnsupported,
+    denied: t.pasteImageDenied,
+    empty: t.pasteImageEmpty,
+    failed: t.pasteImageFailed,
+  }
+
+  const uploadFile = async (file: File) => {
+    if (upload.isPending) return
+    if (watermarks.length >= 20) {
+      setError(t.watermarkLibraryLimitReached)
+      return
+    }
     setError("")
+    if (file.type.startsWith("image/")) {
+      const verdict = validateClipboardImage(file, WATERMARK_IMAGE_MAX_BYTES)
+      if (verdict === "type") {
+        setError(t.imageLibraryBadType)
+        return
+      }
+      if (verdict === "size") {
+        setError(t.watermarkImageTooLarge)
+        return
+      }
+    }
     try {
       const created = await upload.mutateAsync({ file, name: name.trim() || undefined })
       setName("")
@@ -118,7 +149,61 @@ export function WatermarkManager({ selectedId, onSelect, onDeleted, compact = fa
     }
   }
 
-  return <div className="space-y-3">
+  const onFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0]
+    event.target.value = ""
+    if (!file) return
+    await uploadFile(file)
+  }
+
+  const handlePaste = (event: ClipboardEvent<HTMLDivElement>) => {
+    const raw = extractClipboardImagesFromDataTransfer(event.clipboardData, {
+      multiple: false,
+      target: event.target,
+    })
+    if (raw.length === 0) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (busy) return
+    if (watermarks.length >= 20) {
+      setError(t.watermarkLibraryLimitReached)
+      return
+    }
+    setPasting(true)
+    setError("")
+    void prepareClipboardImages(raw)
+      .then((files) => {
+        if (!files[0]) {
+          setError(t.pasteImageFailed)
+          return
+        }
+        void uploadFile(files[0])
+      })
+      .catch(() => {
+        setError(t.pasteImageFailed)
+      })
+      .finally(() => setPasting(false))
+  }
+
+  const handlePasteClick = async () => {
+    if (busy || watermarks.length >= 20) return
+    setPasting(true)
+    setError("")
+    let file: File | null = null
+    try {
+      const result = await readClipboardImages({ multiple: false })
+      if (!result.ok) {
+        setError(clipboardImageErrorMessage(result.error, pasteMessages))
+        return
+      }
+      file = result.files[0] ?? null
+    } finally {
+      setPasting(false)
+    }
+    if (file) await uploadFile(file)
+  }
+
+  return <div tabIndex={-1} className="space-y-3 outline-none" onPaste={handlePaste}>
     {library.isPending ? <div className="grid grid-cols-3 gap-2">{Array.from({ length: 3 }).map((_, index) => <Skeleton key={index} className="aspect-square w-full rounded-lg"/>)}</div>
       : library.isError ? <Alert variant="destructive"><AlertDescription className="flex flex-wrap items-center justify-between gap-2"><span>{t.watermarkLibraryFailed}</span><Button size="sm" variant="outline" onClick={() => void library.refetch()}>{t.retry}</Button></AlertDescription></Alert>
         : watermarks.length === 0 ? <p className="rounded-lg border border-dashed border-border bg-secondary/20 px-3 py-4 text-center text-xs text-muted-foreground">{t.watermarkEmpty}</p>
@@ -138,7 +223,15 @@ export function WatermarkManager({ selectedId, onSelect, onDeleted, compact = fa
           })}</div>}
     <input ref={inputRef} type="file" accept="image/png,image/jpeg,image/webp,video/mp4,video/webm,video/quicktime,.mov" className="sr-only" onChange={(event) => void onFile(event)} aria-label={t.watermarkUploadNew}/>
     <div className="flex flex-wrap items-center gap-2">
-      <Button type="button" variant="outline" size="sm" className="min-h-10 max-w-full whitespace-normal sm:min-h-8" disabled={upload.isPending || watermarks.length >= 20} onClick={() => inputRef.current?.click()}>{upload.isPending ? <LoaderCircle aria-hidden="true" className="mr-1.5 size-3.5 animate-spin motion-reduce:animate-none"/> : <ImagePlus aria-hidden="true" className="mr-1.5 size-3.5"/>}{t.watermarkUploadNew}</Button>
+      <Button type="button" variant="outline" size="sm" className="min-h-11 max-w-full whitespace-normal sm:min-h-8" disabled={busy || watermarks.length >= 20} onClick={() => inputRef.current?.click()}>{upload.isPending ? <LoaderCircle aria-hidden="true" className="mr-1.5 size-3.5 animate-spin motion-reduce:animate-none"/> : <ImagePlus aria-hidden="true" className="mr-1.5 size-3.5"/>}{t.watermarkUploadNew}</Button>
+      <PasteImageButton
+        label={t.pasteImage}
+        busy={pasting}
+        disabled={busy || watermarks.length >= 20}
+        onClick={() => void handlePasteClick()}
+        className="size-11 sm:size-8"
+        iconClassName="size-3.5"
+      />
       {!compact && <Field className="order-last min-w-0 basis-full sm:order-none sm:flex-1"><Input aria-label={t.watermarkNameLabel} placeholder={t.watermarkNamePlaceholder} maxLength={80} value={name} onChange={(event) => setName(event.target.value)} className="h-9 rounded-md text-sm"/></Field>}
       <span className="text-xs tabular-nums text-muted-foreground">{watermarks.length}/20</span>
     </div>

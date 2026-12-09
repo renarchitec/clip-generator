@@ -167,5 +167,12 @@
   "newClip": "New clip",
   "invalidBroll": "Finish or remove the incomplete B-roll clip.",
   "allBrollDefault": "All B-roll (default)",
-  "allBrollDefaultHint": "Uses all B-roll clips automatically until you customize this moment."
+  "allBrollDefaultHint": "Uses all B-roll clips automatically until you customize this moment.",
+  "pasteImage": "Paste image",
+  "pasteImageEmpty": "No image found in clipboard.",
+  "pasteImageDenied": "Clipboard access was blocked. Press Cmd+V or Ctrl+V to paste.",
+  "pasteImageUnsupported": "Paste button is not supported here. Press Cmd+V or Ctrl+V instead.",
+  "pasteImageFailed": "Could not read the image from clipboard.",
+  "pasteImageBadType": "Choose or paste a PNG, JPG, or WebP image.",
+  "pasteImageTooLarge": "The image must be 15 MB or smaller."
 }
