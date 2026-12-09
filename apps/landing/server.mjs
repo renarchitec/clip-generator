@@ -52,6 +52,10 @@ const BLOG_TITLE = seoData.locales.en.blogMeta.title
 const BLOG_DESCRIPTION = seoData.locales.en.blogMeta.description
 const BLOG_OG_IMAGE_ALT = seoData.locales.en.blogOgImageAlt
 
+const CHANGELOG_TITLE = seoData.locales.id.changelogMeta.title
+const CHANGELOG_DESCRIPTION = seoData.locales.id.changelogMeta.description
+const CHANGELOG_OG_IMAGE_ALT = seoData.locales.id.changelogOgImageAlt
+
 const POST_CACHE_TTL_MS = 60_000
 const POST_FETCH_TIMEOUT_MS = 2_500
 const MAX_POST_CACHE_ENTRIES = 500
@@ -246,6 +250,28 @@ function buildHomeJsonLd(locale = 'id') {
 }
 
 const HOME_JSON_LD_ID = buildHomeJsonLd('id')
+
+function buildChangelogJsonLd(locale = 'id') {
+  const localeData = seoData.locales[locale] ?? seoData.locales.id
+  return {
+    '@context': 'https://schema.org',
+    '@type': 'CollectionPage',
+    '@id': `${SITE_URL}/changelog#collection`,
+    name: localeData.changelogMeta.title,
+    description: localeData.changelogMeta.description,
+    url: `${SITE_URL}/changelog`,
+    inLanguage: locale,
+    isPartOf: { '@id': `${SITE_URL}/#website` },
+    publisher: {
+      '@type': 'Organization',
+      '@id': `${SITE_URL}/#organization`,
+      name: seoData.site.appName,
+      url: `${SITE_URL}/`,
+    },
+  }
+}
+
+const CHANGELOG_JSON_LD_ID = buildChangelogJsonLd('id')
 
 function renderHtmlWithSeo(meta) {
   const {
@@ -565,6 +591,7 @@ async function getSitemapEntry() {
   const entries = [
     { loc: `${SITE_URL}/`, lastmod: null },
     { loc: `${SITE_URL}/blog`, lastmod: null },
+    { loc: `${SITE_URL}/changelog`, lastmod: null },
     ...posts.map((post) => ({ loc: post.url, lastmod: post.lastmod })),
   ]
 
@@ -600,7 +627,8 @@ function buildLlmsTxt(posts) {
     `- [Desktop Installers (GitHub Releases)](${site.releasesUrl}): Prebuilt macOS (\`.dmg\` for Apple Silicon and Intel) and 64-bit Windows (\`-setup.exe\` for Windows 10/11) installers, including unsigned-app open steps in the release notes.`,
     `- [Web Platform Demo](${site.webAppUrl}): Browser trial workspace with demo feature and clip-count limits (social account linking is disabled in demo mode).`,
     `- [GitHub Repository](${site.repoUrl}): MIT-licensed source code for local desktop builds and self-hosted web deployments.`,
-    `- [DartClip Blog](${SITE_URL}/blog): Release notes, 9:16 vertical framing tutorials, and short-form clip production guides.`,
+    `- [DartClip Blog](${SITE_URL}/blog): 9:16 vertical framing tutorials, workflow guides, and product articles (see the changelog for dated version history).`,
+    `- [DartClip Changelog](${SITE_URL}/changelog): Dated product release history, new features, improvements, and fixes.`,
     `- [Full LLM Reference](${SITE_URL}/llms-full.txt): Complete self-contained product reference, No-LLM vs BYOK capability list, local AI install prompt, system requirements, and FAQ.`,
     '',
     '## No-LLM Local Pipeline vs Optional LLM (BYOK)',
@@ -651,6 +679,7 @@ function buildLlmsFullTxt(posts) {
     '',
     `- [DartClip Home](${SITE_URL}/)`,
     `- [DartClip Blog](${SITE_URL}/blog)`,
+    `- [DartClip Changelog](${SITE_URL}/changelog)`,
     `- [Concise LLM Index](${SITE_URL}/llms.txt)`,
     `- [Full LLM Reference](${SITE_URL}/llms-full.txt)`,
     `- [Latest Desktop Installers (GitHub Releases)](${site.releasesUrl})`,
@@ -1489,6 +1518,22 @@ async function handleRequest(req, res) {
       ogType: 'website',
       ogImage: DEFAULT_OG_IMAGE,
       ogImageAlt: BLOG_OG_IMAGE_ALT,
+    })
+    sendText(req, res, 200, 'text/html; charset=utf-8', 'no-cache', html)
+    return
+  }
+
+  if (pathname === '/changelog' || pathname === '/changelog/') {
+    const html = renderHtmlWithSeo({
+      lang: 'id',
+      title: CHANGELOG_TITLE,
+      description: CHANGELOG_DESCRIPTION,
+      canonicalUrl: `${SITE_URL}/changelog`,
+      noIndex: false,
+      ogType: 'website',
+      ogImage: DEFAULT_OG_IMAGE,
+      ogImageAlt: CHANGELOG_OG_IMAGE_ALT,
+      jsonLd: CHANGELOG_JSON_LD_ID,
     })
     sendText(req, res, 200, 'text/html; charset=utf-8', 'no-cache', html)
     return

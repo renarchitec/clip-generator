@@ -1,0 +1,82 @@
+# Changelog
+
+## v0.1.31 - 2026-12-10
+
+### New Features
+
+- Add 20 new hook templates with live previews in the workspace, clip editor, and clip merge dialog.
+  <!-- id: Menambahkan 20 template hook baru lengkap dengan pratinjau langsung di ruang kerja, editor klip, dan dialog gabung klip. -->
+- Add a frame-accurate clip editor timeline with video filmstrips, editable timed captions, and motion presets.
+  <!-- id: Menambahkan linimasa editor klip presisi frame lengkap dengan filmstrip video, subtitle berwaktu yang bisa diedit, dan preset gerak. -->
+- Add multi-part manual moments with up to 30 segments per moment and the option to combine multiple moments into one clip.
+  <!-- id: Menambahkan momen manual multi-bagian hingga 30 segmen per momen serta opsi menggabungkan beberapa momen menjadi satu klip. -->
+- Publish direct desktop installer downloads and a one-click local setup prompt alongside the optional AI comparison on the landing page.
+  <!-- id: Menyediakan tautan unduh installer desktop langsung dan prompt pemasangan lokal satu klik di samping perbandingan AI opsional pada halaman utama. -->
+
+### Improvements
+
+- Move the public website to dartclip.app and the web studio to studio.dartclip.app with branded error pages and updated link previews.
+  <!-- id: Memindahkan situs publik ke dartclip.app dan studio web ke studio.dartclip.app lengkap dengan halaman galat bermerek dan pratinjau tautan terbaru. -->
+- Reuse downloaded source footage across overlapping cuts and when opening Auto mode clips in the Clip Editor.
+  <!-- id: Memakai ulang video sumber yang sudah diunduh untuk potongan yang beririsan dan saat membuka klip mode Auto di Editor Klip. -->
+- Prepare longer Sync & Cut preview ranges with scaled wait budgets so long source clips load more reliably.
+  <!-- id: Menyiapkan rentang pratinjau Sinkronisasi & Potong yang lebih panjang dengan batas waktu adaptif agar klip sumber panjang dimuat lebih stabil. -->
+
+### Fixes
+
+- Reject incomplete Sync & Cut source previews instead of caching truncated footage, and show clear failure reasons inline.
+  <!-- id: Menolak pratinjau sumber Sinkronisasi & Potong yang terpotong agar tidak tersimpan di cache, serta menampilkan alasan kegagalan secara jelas. -->
+- Edit and re-render merged clips in Clip Editor without URL errors, including clips merged in earlier versions.
+  <!-- id: Edit dan render ulang klip hasil gabung di Clip Editor tanpa error URL, termasuk klip yang sudah digabung di versi sebelumnya. -->
+
+## v0.1.30 - 2026-12-09
+
+### New Features
+
+- Paste images directly from the clipboard into B-clip and image upload controls.
+  <!-- id: Menempel gambar langsung dari clipboard ke kontrol unggah B-clip dan gambar. -->
+- Launch the public DartClip blog with search, category filters, and Indonesian and English reading support.
+  <!-- id: Meluncurkan blog publik DartClip lengkap dengan pencarian, filter kategori, serta dukungan baca Bahasa Indonesia dan Inggris. -->
+
+### Improvements
+
+- Improve search indexing and link preview cards across the landing site and blog pages.
+  <!-- id: Meningkatkan pengindeksan pencarian dan pratinjau tautan di seluruh halaman utama serta blog. -->
+
+### Fixes
+
+- Fix job details layout overflow and clipped video previews on narrower screens.
+  <!-- id: Memperbaiki luapan tata letak detail job dan pratinjau video yang terpotong pada layar lebih sempit. -->
+
+## v0.1.29 - 2026-12-07
+
+### Improvements
+
+- Keep cloud source previews private to the account that created them.
+  <!-- id: Menjaga pratinjau sumber di cloud tetap privat untuk akun pembuatnya. -->
+- Skip downloading unused B-roll footage and reuse matching Find Moment video segments.
+  <!-- id: Melewati unduhan B-roll yang tidak terpakai dan memakai ulang segmen video Find Moment yang sesuai. -->
+
+### Fixes
+
+- Stop bounded cuts from falling back to full video downloads on sources longer than 20 minutes.
+  <!-- id: Menghentikan potongan berbatas agar tidak beralih ke unduhan penuh untuk video sumber berdurasi lebih dari 20 menit. -->
+
+## v0.1.28 - 2026-12-07
+
+### New Features
+
+- Merge 2 to 10 finished clips with intro-hook options and stitch two ranges together before rendering.
+  <!-- id: Menggabungkan 2 hingga 10 klip jadi lengkap dengan opsi intro hook serta menyambung dua rentang sebelum render. -->
+- Open public self-hosted and local desktop build guides with English and Indonesian documentation.
+  <!-- id: Membuka panduan self-hosting dan build desktop lokal lengkap dengan dokumentasi Bahasa Inggris dan Indonesia. -->
+
+### Improvements
+
+- Reuse already downloaded media when running repeat renders on the same source video.
+  <!-- id: Memakai ulang media yang sudah diunduh saat menjalankan render ulang pada video sumber yang sama. -->
+
+### Fixes
+
+- Fix raw JSON appearing inside generated hook text.
+  <!-- id: Memperbaiki teks JSON mentah yang sempat muncul di dalam kalimat hook hasil generasi. -->

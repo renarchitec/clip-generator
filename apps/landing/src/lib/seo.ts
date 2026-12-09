@@ -58,6 +58,33 @@ export function getBlogOgImageAlt(locale: Locale): string {
   return seoData.locales[locale].blogOgImageAlt
 }
 
+export function getChangelogOgImageAlt(locale: Locale): string {
+  return seoData.locales[locale].changelogOgImageAlt
+}
+
+export function buildChangelogJsonLd(
+  locale: Locale,
+  siteUrl = SITE_CONFIG.siteUrl,
+): Record<string, unknown> {
+  const localeData = seoData.locales[locale]
+  return {
+    "@context": "https://schema.org",
+    "@type": "CollectionPage",
+    "@id": `${siteUrl}/changelog#collection`,
+    name: localeData.changelogMeta.title,
+    description: localeData.changelogMeta.description,
+    url: `${siteUrl}/changelog`,
+    inLanguage: locale,
+    isPartOf: { "@id": `${siteUrl}/#website` },
+    publisher: {
+      "@type": "Organization",
+      "@id": `${siteUrl}/#organization`,
+      name: SITE_CONFIG.appName,
+      url: `${siteUrl}/`,
+    },
+  }
+}
+
 export function resolveOgImageMeta(
   ogImage: string | null | undefined,
   ogImageAlt: string | null | undefined,

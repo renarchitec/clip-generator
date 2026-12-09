@@ -18,7 +18,7 @@ export interface NavbarProps {
 }
 
 const SECTION_NAV_ITEMS: readonly {
-  key: Exclude<keyof LandingCopy["nav"]["links"], "blog">
+  key: Exclude<keyof LandingCopy["nav"]["links"], "blog" | "changelog">
   sectionId: string
 }[] = [
   { key: "studio", sectionId: "studio" },
@@ -38,7 +38,7 @@ export function Navbar({
 }: NavbarProps) {
   const [mobileOpen, setMobileOpen] = useState(false)
   const menuButtonRef = useRef<HTMLButtonElement>(null)
-  const { isBlogActive, navigateToSection } = useHomeSectionNav()
+  const { isBlogActive, isChangelogActive, navigateToSection } = useHomeSectionNav()
 
   useEffect(() => {
     if (!mobileOpen) return
@@ -82,13 +82,13 @@ export function Navbar({
             />
           </a>
 
-          <nav aria-label="Primary" className="hidden items-center gap-1 lg:flex">
+          <nav aria-label="Primary" className="hidden items-center gap-0.5 lg:flex xl:gap-1">
             {SECTION_NAV_ITEMS.map((item) => (
               <a
                 key={item.key}
                 href={`/#${item.sectionId}`}
                 onClick={(event) => navigateToSection(event, item.sectionId)}
-                className="rounded-[8px] px-3 py-2 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--ink)]"
+                className="whitespace-nowrap rounded-[8px] px-2.5 py-2 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--ink)] xl:px-3"
               >
                 {copy.nav.links[item.key]}
               </a>
@@ -99,11 +99,23 @@ export function Navbar({
               aria-current={isBlogActive ? "page" : undefined}
               className={
                 isBlogActive
-                  ? "relative rounded-[8px] bg-[var(--surface-2)] px-3 py-2 text-sm font-semibold text-[var(--ink)] transition-colors after:pointer-events-none after:absolute after:inset-x-3 after:bottom-1 after:h-[1.5px] after:rounded-full after:bg-[var(--accent)]"
-                  : "rounded-[8px] px-3 py-2 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--ink)]"
+                  ? "relative whitespace-nowrap rounded-[8px] bg-[var(--surface-2)] px-2.5 py-2 text-sm font-semibold text-[var(--ink)] transition-colors after:pointer-events-none after:absolute after:inset-x-2.5 after:bottom-1 after:h-[1.5px] after:rounded-full after:bg-[var(--accent)] xl:px-3 xl:after:inset-x-3"
+                  : "whitespace-nowrap rounded-[8px] px-2.5 py-2 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--ink)] xl:px-3"
               }
             >
               {copy.nav.links.blog}
+            </Link>
+
+            <Link
+              to="/changelog"
+              aria-current={isChangelogActive ? "page" : undefined}
+              className={
+                isChangelogActive
+                  ? "relative whitespace-nowrap rounded-[8px] bg-[var(--surface-2)] px-2.5 py-2 text-sm font-semibold text-[var(--ink)] transition-colors after:pointer-events-none after:absolute after:inset-x-2.5 after:bottom-1 after:h-[1.5px] after:rounded-full after:bg-[var(--accent)] xl:px-3 xl:after:inset-x-3"
+                  : "whitespace-nowrap rounded-[8px] px-2.5 py-2 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--ink)] xl:px-3"
+              }
+            >
+              {copy.nav.links.changelog}
             </Link>
           </nav>
 
@@ -223,6 +235,19 @@ export function Navbar({
                 }
               >
                 {copy.nav.links.blog}
+              </Link>
+
+              <Link
+                to="/changelog"
+                aria-current={isChangelogActive ? "page" : undefined}
+                onClick={() => setMobileOpen(false)}
+                className={
+                  isChangelogActive
+                    ? "flex min-h-[44px] items-center rounded-[8px] border-l-2 border-[var(--accent)] bg-[var(--surface-2)] px-3 text-base font-semibold text-[var(--ink)] transition-colors"
+                    : "flex min-h-[44px] items-center rounded-[8px] px-3 text-base font-medium text-[var(--ink)] transition-colors hover:bg-[var(--surface-2)]"
+                }
+              >
+                {copy.nav.links.changelog}
               </Link>
             </nav>
 

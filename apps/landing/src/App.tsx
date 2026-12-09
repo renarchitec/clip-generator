@@ -70,6 +70,11 @@ const LazyBlogPostPage = lazyRouteComponent(
   "BlogPostPage",
 )
 
+const LazyChangelogPage = lazyRouteComponent(
+  () => import("./pages/ChangelogPage.tsx"),
+  "ChangelogPage",
+)
+
 const THEME_STORAGE_KEY = "dartclip-landing-theme"
 const LOCALE_STORAGE_KEY = "dartclip-landing-locale"
 
@@ -554,7 +559,18 @@ const blogPostRoute = createRoute({
   component: LazyBlogPostPage,
 })
 
-const routeTree = rootRoute.addChildren([homeRoute, blogIndexRoute, blogPostRoute])
+const changelogRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/changelog",
+  component: LazyChangelogPage,
+})
+
+const routeTree = rootRoute.addChildren([
+  homeRoute,
+  blogIndexRoute,
+  blogPostRoute,
+  changelogRoute,
+])
 
 export const router = createRouter({
   routeTree,

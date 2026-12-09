@@ -29,14 +29,23 @@ import {
 import {
   DEFAULT_OG_IMAGE_URL,
   buildArticleSeo,
+  buildChangelogJsonLd,
   buildHomeJsonLd,
   formatPostSeoTitle,
   getBlogOgImageAlt,
+  getChangelogOgImageAlt,
   getHomeOgImageAlt,
   getOgLocale,
   resolveOgImageMeta,
   serializeJsonLd,
 } from '../lib/seo.ts'
+import {
+  composeDesktopReleaseBody,
+  extractReleaseVersionFromTag,
+  findChangelogRelease,
+  formatEnglishReleaseNotes,
+  parseChangelog,
+} from '../lib/changelog.ts'
 
 function* collectStrings(value: unknown, path: string): Generator<[path: string, text: string]> {
   if (typeof value === 'string') {
@@ -404,9 +413,19 @@ test('web demo CTA, self-hosted option, system requirements, and FAQ copy are co
     assert.match(faqText, /media sosial|social/, `${locale}: FAQ mentions social account limit`)
     assert.ok(copy.faq.items.length >= 9, `${locale}: FAQ includes dedicated demo limits and release availability items`)
     assert.equal(copy.nav.links.blog, 'Blog', `${locale}: nav blog link`)
+    assert.equal(copy.nav.links.changelog, 'Changelog', `${locale}: nav changelog link`)
     assert.ok(copy.blog.metaTitle.trim(), `${locale}: blog metaTitle`)
     assert.ok(copy.blog.emptyTitle.trim(), `${locale}: blog emptyTitle`)
     assert.ok(copy.blog.notFoundPostTitle.trim(), `${locale}: blog notFoundPostTitle`)
+    assert.ok(copy.changelog.metaTitle.trim(), `${locale}: changelog metaTitle`)
+    assert.ok(copy.changelog.metaDescription.trim(), `${locale}: changelog metaDescription`)
+    assert.ok(copy.changelog.headingBefore.trim(), `${locale}: changelog headingBefore`)
+    assert.ok(copy.changelog.headingAccent.trim(), `${locale}: changelog headingAccent`)
+    assert.ok(copy.changelog.copyLinkLabel.trim(), `${locale}: changelog copyLinkLabel`)
+    assert.ok(copy.changelog.githubReleaseLabel.trim(), `${locale}: changelog githubReleaseLabel`)
+    assert.ok(copy.changelog.categories['New Features'].trim(), `${locale}: changelog New Features`)
+    assert.ok(copy.changelog.categories.Improvements.trim(), `${locale}: changelog Improvements`)
+    assert.ok(copy.changelog.categories.Fixes.trim(), `${locale}: changelog Fixes`)
   }
 })
 
@@ -490,6 +509,17 @@ test('client SEO helpers build localized Home JSON-LD graph and strip default po
   assert.ok(getHomeOgImageAlt('en').trim())
   assert.ok(getBlogOgImageAlt('id').trim())
   assert.ok(getBlogOgImageAlt('en').trim())
+  assert.ok(getChangelogOgImageAlt('id').trim())
+  assert.ok(getChangelogOgImageAlt('en').trim())
+
+  for (const locale of ['id', 'en'] as const) {
+    const changelogLd = buildChangelogJsonLd(locale)
+    assert.equal(changelogLd['@context'], 'https://schema.org')
+    assert.equal(changelogLd['@type'], 'CollectionPage')
+    assert.equal(changelogLd.url, `${SITE_CONFIG.siteUrl}/changelog`)
+    assert.equal(changelogLd.inLanguage, locale)
+    assert.equal(changelogLd.name, TRANSLATIONS[locale].changelog.metaTitle)
+  }
 
   for (const locale of ['id', 'en'] as const) {
     const homeGraph = buildHomeJsonLd(locale)
@@ -561,13 +591,162 @@ test('client SEO helpers build localized Home JSON-LD graph and strip default po
   assert.equal(JSON.parse(escaped).headline, 'Test </script><script>alert(1)</script>')
 })
 
-test('Dockerfile runtime stage copies every file required by server.mjs', () => {
+test('Dockerfile copies root CHANGELOG.md for Vite builder and every runtime file required by server.mjs', () => {
   const dockerfile = readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8')
+  const builderSection = dockerfile.split(/FROM\s+\S+\s+AS\s+builder/i)[1]?.split(/FROM\s+\S+\s+AS\s+runner/i)[0] ?? ''
+  assert.ok(builderSection, 'Dockerfile defines builder stage')
+  assert.match(builderSection, /COPY\s+--from=pruner\s+\/app\/CHANGELOG\.md\s+\.\/CHANGELOG\.md/)
+  assert.ok(
+    builderSection.indexOf('COPY --from=pruner /app/CHANGELOG.md ./CHANGELOG.md') <
+      builderSection.indexOf('RUN pnpm --filter @clipper/landing build'),
+    'Dockerfile copies CHANGELOG.md before running @clipper/landing build',
+  )
+
   const runnerStage = dockerfile.split(/FROM\s+\S+\s+AS\s+runner/i)[1] ?? ''
   assert.ok(runnerStage, 'Dockerfile defines runner stage')
   assert.match(runnerStage, /COPY\s+[^\n]*\/app\/apps\/landing\/dist\s+\.\/dist/)
   assert.match(runnerStage, /COPY\s+[^\n]*apps\/landing\/server\.mjs\s+\.\/server\.mjs/)
   assert.match(runnerStage, /COPY\s+[^\n]*apps\/landing\/seo-data\.json\s+\.\/seo-data\.json/)
+})
+
+test('changelog parser handles LF/CRLF, exact matches, malformed/duplicate rejection, EN/ID fallback, and release body composition', () => {
+  const sampleLf = [
+    '# Changelog',
+    '',
+    '## v0.2.0 - 2026-12-15',
+    '',
+    '### New Features',
+    '',
+    '- Export clips in 60 fps.',
+    '  <!-- id: Ekspor klip pada 60 fps. -->',
+    '- Untranslated bullet stays English.',
+    '',
+    '### Fixes',
+    '',
+    '- Keep audio synced on trimmed cuts.',
+    '  <!-- id: Jaga sinkronisasi audio pada potongan yang dipangkas. -->',
+    '',
+    '## v0.1.9 - 2026-12-11',
+    '',
+    '### Improvements',
+    '',
+    '- Faster thumbnail preview loading.',
+    '  <!-- id: Muat pratinjau thumbnail lebih cepat. -->',
+    '',
+    '## v0.1.8 - 2026-12-08',
+    '',
+    '### Fixes',
+    '',
+    '- Fix blank timeline ruler.',
+    '',
+  ].join('\n')
+
+  const sampleCrlf = sampleLf.replace(/\n/g, '\r\n')
+  const parsedLf = parseChangelog(sampleLf)
+  const parsedCrlf = parseChangelog(sampleCrlf)
+  assert.deepEqual(parsedCrlf, parsedLf)
+  assert.deepEqual(
+    parsedLf.map((entry) => entry.version),
+    ['0.2.0', '0.1.9', '0.1.8'],
+  )
+
+  // Latest, middle, final, and unknown version lookups.
+  const latest = findChangelogRelease(parsedLf, '0.2.0')
+  const middle = findChangelogRelease(parsedLf, '0.1.9')
+  const finalEntry = findChangelogRelease(parsedLf, '0.1.8')
+  assert.ok(latest && middle && finalEntry)
+  assert.equal(findChangelogRelease(parsedLf, '9.9.9'), undefined)
+  assert.equal(findChangelogRelease(parsedLf, 'v0.2.0'), undefined)
+
+  // EN/ID bullets and missing ID fallback.
+  assert.equal(latest.groups[0].items[0].en, 'Export clips in 60 fps.')
+  assert.equal(latest.groups[0].items[0].id, 'Ekspor klip pada 60 fps.')
+  assert.equal(latest.groups[0].items[1].en, 'Untranslated bullet stays English.')
+  assert.equal(latest.groups[0].items[1].id, undefined)
+
+  // Tag extraction.
+  assert.equal(extractReleaseVersionFromTag('desktop-v0.1.31'), '0.1.31')
+  assert.equal(extractReleaseVersionFromTag('desktop-v0.1.31-beta.1'), null)
+  assert.equal(extractReleaseVersionFromTag('v0.1.31'), null)
+
+  // Reject malformed and duplicate versions.
+  assert.throws(() => parseChangelog('# Changelog\n\n## 0.1.0 - 2026-12-10\n'), /Malformed release heading/)
+  assert.throws(() => parseChangelog('# Changelog\n\n## v0.1.0 - 2026-02-30\n'), /Invalid release date/)
+  assert.throws(
+    () => parseChangelog('# Changelog\n\n## v0.1.0 - 2026-12-10\n\n### Fixes\n\n- A.\n\n## v0.1.0 - 2026-12-09\n'),
+    /Duplicate release version/,
+  )
+  assert.throws(
+    () => parseChangelog('# Changelog\n\n## v0.1.0 - 2026-12-10\n\n### Random\n\n- A.\n'),
+    /Unsupported category heading/,
+  )
+
+  // Empty release notes fallback.
+  const emptyNotes = formatEnglishReleaseNotes({ version: '0.1.0', tag: 'desktop-v0.1.0', date: '2026-12-10', groups: [] })
+  assert.equal(emptyNotes, '')
+
+  // Formatted English notes and exact composition above "## Download DartClip".
+  const formatted = formatEnglishReleaseNotes(latest)
+  assert.equal(
+    formatted,
+    [
+      '## What changed',
+      '',
+      '### New Features',
+      '',
+      '- Export clips in 60 fps.',
+      '- Untranslated bullet stays English.',
+      '',
+      '### Fixes',
+      '',
+      '- Keep audio synced on trimmed cuts.',
+    ].join('\n'),
+  )
+
+  const installerFooter = '## Download DartClip\n\n- macOS\n\n### Unsigned beta installs\n\n- Steps.'
+  const withNotes = composeDesktopReleaseBody(formatted, installerFooter)
+  assert.ok(withNotes.startsWith('## What changed\n'))
+  assert.ok(withNotes.indexOf('## What changed') < withNotes.indexOf('## Download DartClip'))
+  assert.ok(withNotes.endsWith(installerFooter))
+
+  const withoutNotes = composeDesktopReleaseBody('', installerFooter)
+  assert.equal(withoutNotes, installerFooter)
+
+  // Verify root CHANGELOG.md and release-desktop.yml contract.
+  const rootChangelogRaw = readFileSync(new URL('../../../../CHANGELOG.md', import.meta.url), 'utf8')
+  assert.doesNotMatch(rootChangelogRaw, /\u2014| -- /)
+  assert.doesNotMatch(rootChangelogRaw, bannedCopy)
+
+  const rootReleases = parseChangelog(rootChangelogRaw)
+  assert.deepEqual(
+    rootReleases.map((entry) => [entry.version, entry.date]),
+    [
+      ['0.1.31', '2026-12-10'],
+      ['0.1.30', '2026-12-09'],
+      ['0.1.29', '2026-12-07'],
+      ['0.1.28', '2026-12-07'],
+    ],
+  )
+  for (const release of rootReleases) {
+    assert.ok(release.groups.length > 0, `v${release.version} has at least one group`)
+    for (const group of release.groups) {
+      for (const item of group.items) {
+        assert.ok(item.en.trim(), `v${release.version} EN bullet`)
+        assert.ok(item.id?.trim(), `v${release.version} ID translation`)
+      }
+    }
+  }
+
+  const workflowRaw = readFileSync(new URL('../../../../.github/workflows/release-desktop.yml', import.meta.url), 'utf8')
+  assert.match(workflowRaw, /id:\s*notes/)
+  assert.match(workflowRaw, /continue-on-error:\s*true/)
+  assert.match(workflowRaw, /RELEASE_TAG:\s*\$\{\{\s*steps\.meta\.outputs\.release_tag\s*\}\}/)
+  assert.match(workflowRaw, /randomUUID\(\)/)
+  assert.match(
+    workflowRaw,
+    /releaseBody:\s*\|\s*\n\s*\$\{\{\s*steps\.notes\.outputs\.markdown\s*\}\}\s*\n\s*\n\s*## Download DartClip/,
+  )
+  assert.match(workflowRaw, /### Unsigned beta installs/)
 })
 
 function extractMetaMap(html: string, attr: 'name' | 'property'): Map<string, string[]> {
@@ -750,6 +929,7 @@ test('server.mjs serves /llms.txt, /llms-full.txt, Home JSON-LD, OG tags, blog a
     assert.match(llmsRes.headers.get('cache-control') ?? '', /max-age=300/)
     const llmsText = await llmsRes.text()
     assert.match(llmsText, /^# DartClip\n/)
+    assert.match(llmsText, /https:\/\/dartclip\.app\/changelog/)
     assert.match(llmsText, /https:\/\/github\.com\/renarchitec\/clip-generator\/releases\/latest/)
     assert.match(llmsText, /https:\/\/dartclip\.app\/llms-full\.txt/)
     assert.match(llmsText, /No LLM required/i)
@@ -774,6 +954,7 @@ test('server.mjs serves /llms.txt, /llms-full.txt, Home JSON-LD, OG tags, blog a
     assert.equal(llmsFullRes.headers.get('content-type'), 'text/markdown; charset=utf-8')
     const llmsFullText = await llmsFullRes.text()
     assert.match(llmsFullText, /^# DartClip: Full Product Reference\n/)
+    assert.match(llmsFullText, /https:\/\/dartclip\.app\/changelog/)
     assert.match(llmsFullText, /https:\/\/github\.com\/renarchitec\/clip-generator\/releases\/latest/)
     assert.match(llmsFullText, /unsigned/i)
     assert.match(llmsFullText, /BYOK/)
@@ -845,6 +1026,40 @@ test('server.mjs serves /llms.txt, /llms-full.txt, Home JSON-LD, OG tags, blog a
     assert.deepEqual(blogPropMeta.get('og:image:height'), ['720'])
     assert.doesNotMatch(blogHtml, /application\/ld\+json/)
 
+    for (const changelogPath of ['/changelog', '/changelog/']) {
+      const changelogRes = await fetch(`${landing.baseUrl}${changelogPath}`)
+      assert.equal(changelogRes.status, 200, `GET ${changelogPath}`)
+      assert.equal(changelogRes.headers.get('content-type'), 'text/html; charset=utf-8')
+      const changelogHtml = await changelogRes.text()
+      assert.match(changelogHtml, /<html lang="id"/)
+      assert.match(changelogHtml, /<link rel="canonical" href="https:\/\/dartclip\.app\/changelog" \/>/)
+
+      const changelogPropMeta = extractMetaMap(changelogHtml, 'property')
+      assert.deepEqual(changelogPropMeta.get('og:type'), ['website'])
+      assert.deepEqual(changelogPropMeta.get('og:url'), ['https://dartclip.app/changelog'])
+      assert.deepEqual(changelogPropMeta.get('og:locale'), ['id_ID'])
+      assert.deepEqual(changelogPropMeta.get('og:locale:alternate'), ['en_US'])
+      assert.deepEqual(changelogPropMeta.get('og:image'), ['https://dartclip.app/demo/platform-demo-poster.jpg'])
+      assert.deepEqual(changelogPropMeta.get('og:image:alt'), [getChangelogOgImageAlt('id')])
+
+      const changelogLdMatches = [
+        ...changelogHtml.matchAll(
+          /<script type="application\/ld\+json" data-dartclip-seo="jsonld">([\s\S]*?)<\/script>/g,
+        ),
+      ]
+      assert.equal(changelogLdMatches.length, 1)
+      const parsedChangelogLd = JSON.parse(changelogLdMatches[0][1]) as Record<string, unknown>
+      assert.equal(parsedChangelogLd['@type'], 'CollectionPage')
+      assert.equal(parsedChangelogLd.url, 'https://dartclip.app/changelog')
+      assert.equal(parsedChangelogLd.inLanguage, 'id')
+
+      const changelogHead = await fetch(`${landing.baseUrl}${changelogPath}`, { method: 'HEAD' })
+      assert.equal(changelogHead.status, 200, `HEAD ${changelogPath}`)
+      assert.equal(changelogHead.headers.get('content-type'), 'text/html; charset=utf-8')
+      assert.equal(Number(changelogHead.headers.get('content-length')), Buffer.byteLength(changelogHtml, 'utf8'))
+      assert.equal(await changelogHead.text(), '')
+    }
+
     const postRes = await fetch(`${landing.baseUrl}/blog/custom-cover-post`)
     assert.equal(postRes.status, 200)
     const postHtml = await postRes.text()
@@ -876,6 +1091,7 @@ test('server.mjs serves /llms.txt, /llms-full.txt, Home JSON-LD, OG tags, blog a
     const sitemapRes = await fetch(`${landing.baseUrl}/sitemap.xml`)
     assert.equal(sitemapRes.status, 200)
     const sitemapXml = await sitemapRes.text()
+    assert.match(sitemapXml, /<loc>https:\/\/dartclip\.app\/changelog<\/loc>/)
     assert.match(sitemapXml, /<loc>https:\/\/dartclip\.app\/blog\/vertical-framing-guide<\/loc>/)
     assert.doesNotMatch(sitemapXml, /hidden-draft-notes/)
 
@@ -927,6 +1143,7 @@ test('server.mjs degrades cleanly to 200 OK product-only /llms.txt and /llms-ful
     assert.equal(llmsRes.headers.get('content-type'), 'text/markdown; charset=utf-8')
     const llmsText = await llmsRes.text()
     assert.match(llmsText, /^# DartClip\n/)
+    assert.match(llmsText, /https:\/\/dartclip\.app\/changelog/)
     assert.match(llmsText, /https:\/\/github\.com\/renarchitec\/clip-generator\/releases\/latest/)
     assert.doesNotMatch(llmsText, /\n## Blog\n/)
 
@@ -935,6 +1152,7 @@ test('server.mjs degrades cleanly to 200 OK product-only /llms.txt and /llms-ful
     assert.equal(llmsFullRes.headers.get('content-type'), 'text/markdown; charset=utf-8')
     const llmsFullText = await llmsFullRes.text()
     assert.match(llmsFullText, /^# DartClip: Full Product Reference\n/)
+    assert.match(llmsFullText, /https:\/\/dartclip\.app\/changelog/)
     assert.ok(llmsFullText.includes(TRANSLATIONS.en.download.aiInstall.command))
     assert.doesNotMatch(llmsFullText, /\n## Published Blog Articles\n/)
 
@@ -944,6 +1162,7 @@ test('server.mjs degrades cleanly to 200 OK product-only /llms.txt and /llms-ful
     const sitemapXml = await sitemapRes.text()
     assert.match(sitemapXml, /<loc>https:\/\/dartclip\.app\/<\/loc>/)
     assert.match(sitemapXml, /<loc>https:\/\/dartclip\.app\/blog<\/loc>/)
+    assert.match(sitemapXml, /<loc>https:\/\/dartclip\.app\/changelog<\/loc>/)
 
     assert.equal(landing.getStderr(), '')
   } finally {

@@ -45,7 +45,7 @@ type LlmModeColumn = {
 export type LandingCopy = {
   meta: { title: string; description: string }
   nav: {
-    brandLabel: string; links: Record<'studio' | 'demo' | 'comparison' | 'download' | 'faq' | 'blog', string>
+    brandLabel: string; links: Record<'studio' | 'demo' | 'comparison' | 'download' | 'faq' | 'blog' | 'changelog', string>
     downloadCta: string; webDemoCta: string; menuLabel: string; closeMenuLabel: string
     themeLightLabel: string; themeDarkLabel: string; langToggleLabel: string
   }
@@ -187,6 +187,30 @@ export type LandingCopy = {
     notFoundPostBody: string
     notFoundPostCta: string
   }
+  changelog: {
+    metaTitle: string
+    metaDescription: string
+    kicker: string
+    headingBefore: string
+    headingAccent: string
+    subheading: string
+    releasesCountSingular: string
+    releasesCountPlural: string
+    latestBadge: string
+    allReleasesCta: string
+    copyLinkLabel: string
+    copiedLinkLabel: string
+    githubReleaseLabel: string
+    githubReleaseTooltip: string
+    categories: Record<'New Features' | 'Improvements' | 'Fixes', string>
+    emptyTitle: string
+    emptyBody: string
+    emptyCta: string
+    errorTitle: string
+    errorBody: string
+    errorCta: string
+    homeCta: string
+  }
   errors: {
     notFound: {
       signalLabel: string
@@ -221,7 +245,7 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
   id: {
     meta: seoData.locales.id.meta,
     nav: {
-      brandLabel: 'DartClip', links: { studio: 'Studio', demo: 'Demo', comparison: 'Perbandingan', download: 'Unduh', faq: 'FAQ', blog: 'Blog' },
+      brandLabel: 'DartClip', links: { studio: 'Studio', demo: 'Demo', comparison: 'Perbandingan', download: 'Unduh', faq: 'FAQ', blog: 'Blog', changelog: 'Changelog' },
       downloadCta: 'Unduh Gratis', webDemoCta: 'Coba Demo Web', menuLabel: 'Menu', closeMenuLabel: 'Tutup menu',
       themeLightLabel: 'Pakai tema terang', themeDarkLabel: 'Pakai tema gelap', langToggleLabel: 'Switch to English',
     },
@@ -488,6 +512,34 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
       notFoundPostBody: 'Tautan ini mungkin sudah berubah atau belum memiliki artikel pada alamat tersebut.',
       notFoundPostCta: 'Lihat daftar artikel',
     },
+    changelog: {
+      metaTitle: seoData.locales.id.changelogMeta.title,
+      metaDescription: seoData.locales.id.changelogMeta.description,
+      kicker: 'Pembaruan Produk',
+      headingBefore: 'Riwayat rilis,',
+      headingAccent: 'versi demi versi.',
+      subheading: 'Setiap fitur baru, peningkatan alur kerja, dan perbaikan pada aplikasi desktop serta studio web DartClip dicatat berurutan di sini.',
+      releasesCountSingular: 'rilis',
+      releasesCountPlural: 'rilis',
+      latestBadge: 'Terbaru',
+      allReleasesCta: 'Rilis di GitHub',
+      copyLinkLabel: 'Salin tautan versi',
+      copiedLinkLabel: 'Tautan versi disalin',
+      githubReleaseLabel: 'Buka rilis di GitHub',
+      githubReleaseTooltip: 'Lihat di GitHub',
+      categories: {
+        'New Features': 'Fitur Baru',
+        Improvements: 'Peningkatan',
+        Fixes: 'Perbaikan',
+      },
+      emptyTitle: 'Belum ada catatan rilis',
+      emptyBody: 'Daftar pembaruan DartClip belum tersedia di halaman ini. Cek halaman GitHub Releases untuk installer dan riwayat rilis terbaru.',
+      emptyCta: 'Buka GitHub Releases',
+      errorTitle: 'Catatan rilis gagal dibaca',
+      errorBody: 'Format berkas changelog tidak dapat diproses saat ini. Kamu tetap bisa melihat seluruh catatan rilis di GitHub Releases.',
+      errorCta: 'Buka GitHub Releases',
+      homeCta: 'Kembali ke beranda',
+    },
     errors: {
       notFound: {
         signalLabel: 'NO SIGNAL',
@@ -520,7 +572,7 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
   en: {
     meta: seoData.locales.en.meta,
     nav: {
-      brandLabel: 'DartClip', links: { studio: 'Studio', demo: 'Demo', comparison: 'Compare', download: 'Download', faq: 'FAQ', blog: 'Blog' },
+      brandLabel: 'DartClip', links: { studio: 'Studio', demo: 'Demo', comparison: 'Compare', download: 'Download', faq: 'FAQ', blog: 'Blog', changelog: 'Changelog' },
       downloadCta: 'Download Free', webDemoCta: 'Try Web Demo', menuLabel: 'Menu', closeMenuLabel: 'Close menu',
       themeLightLabel: 'Use light theme', themeDarkLabel: 'Use dark theme', langToggleLabel: 'Ganti ke Bahasa Indonesia',
     },
@@ -786,6 +838,34 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
       notFoundPostTitle: 'Article not found',
       notFoundPostBody: 'This link may have changed or does not have an article at this address.',
       notFoundPostCta: 'Browse all articles',
+    },
+    changelog: {
+      metaTitle: seoData.locales.en.changelogMeta.title,
+      metaDescription: seoData.locales.en.changelogMeta.description,
+      kicker: 'Product Releases',
+      headingBefore: 'What shipped,',
+      headingAccent: 'release by release.',
+      subheading: 'Every new feature, workflow improvement, and fix across the DartClip desktop app and web studio, recorded in dated order.',
+      releasesCountSingular: 'release',
+      releasesCountPlural: 'releases',
+      latestBadge: 'Latest',
+      allReleasesCta: 'GitHub Releases',
+      copyLinkLabel: 'Copy release link',
+      copiedLinkLabel: 'Release link copied',
+      githubReleaseLabel: 'Open release on GitHub',
+      githubReleaseTooltip: 'View on GitHub',
+      categories: {
+        'New Features': 'New Features',
+        Improvements: 'Improvements',
+        Fixes: 'Fixes',
+      },
+      emptyTitle: 'No releases recorded yet',
+      emptyBody: 'Release entries are not available on this page right now. Visit GitHub Releases for desktop installers and version notes.',
+      emptyCta: 'Open GitHub Releases',
+      errorTitle: 'Could not read release notes',
+      errorBody: 'The changelog file could not be parsed right now. You can still read all release notes on GitHub Releases.',
+      errorCta: 'Open GitHub Releases',
+      homeCta: 'Back to home',
     },
     errors: {
       notFound: {
