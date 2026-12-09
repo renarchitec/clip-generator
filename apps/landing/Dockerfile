@@ -27,6 +27,7 @@ ENV VITE_ENABLE_APP_DOWNLOADS=$VITE_ENABLE_APP_DOWNLOADS
 ENV VITE_ENABLE_SELF_HOSTED=$VITE_ENABLE_SELF_HOSTED
 ENV VITE_CMS_URL=$VITE_CMS_URL
 COPY --from=pruner /app/out/full/ .
+COPY --from=pruner /app/CHANGELOG.md ./CHANGELOG.md
 RUN pnpm --filter @clipper/landing build
 
 FROM node:22-alpine AS runner

@@ -83,6 +83,35 @@ jobs:
           );
           EOF
 
+      - name: Resolve changelog notes
+        id: notes
+        continue-on-error: true
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+        run: |
+          node --experimental-strip-types --input-type=module <<'EOF'
+          import { randomUUID } from 'node:crypto';
+          import { appendFileSync, readFileSync } from 'node:fs';
+          try {
+            const { parseChangelog, findChangelogRelease, formatEnglishReleaseNotes } =
+              await import('./apps/landing/src/lib/changelog.ts');
+            const version = /^desktop-v(\d+\.\d+\.\d+)$/.exec(process.env.RELEASE_TAG ?? '')?.[1];
+            const release = version
+              ? findChangelogRelease(parseChangelog(readFileSync('CHANGELOG.md', 'utf8')), version)
+              : undefined;
+            const notes = release ? formatEnglishReleaseNotes(release).trim() : '';
+            if (notes) {
+              const delimiter = randomUUID();
+              appendFileSync(process.env.GITHUB_OUTPUT, `markdown<<${delimiter}\n${notes}\n${delimiter}\n`);
+            } else {
+              console.warn('::warning::No changelog notes for this release tag.');
+            }
+          } catch {
+            console.warn('::warning::Changelog unavailable. Using installer instructions only.');
+          }
+          EOF
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.rust_target }}
@@ -117,6 +146,8 @@ jobs:
           prerelease: ${{ inputs.prerelease == true }}
           args: ${{ matrix.args }}
           releaseBody: |
+            ${{ steps.notes.outputs.markdown }}
+
             ## Download DartClip
 
             - **macOS (Apple Silicon):** Download the ARM64 `.dmg` and drag DartClip into Applications.

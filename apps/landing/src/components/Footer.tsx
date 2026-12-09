@@ -15,7 +15,7 @@ export interface FooterProps {
 }
 
 const PRODUCT_SECTION_LINKS: readonly {
-  key: Exclude<keyof LandingCopy["nav"]["links"], "blog">
+  key: Exclude<keyof LandingCopy["nav"]["links"], "blog" | "changelog">
   sectionId: string
 }[] = [
   { key: "studio", sectionId: "studio" },
@@ -27,7 +27,7 @@ const PRODUCT_SECTION_LINKS: readonly {
 
 export function Footer({ copy, theme, flags, onOpenDonate }: FooterProps) {
   const { closing, footer, nav } = copy
-  const { isBlogActive, navigateToSection } = useHomeSectionNav()
+  const { isBlogActive, isChangelogActive, navigateToSection } = useHomeSectionNav()
 
   return (
     <>
@@ -154,6 +154,19 @@ export function Footer({ copy, theme, flags, onOpenDonate }: FooterProps) {
                       }
                     >
                       {nav.links.blog}
+                    </Link>
+                  </li>
+                  <li>
+                    <Link
+                      to="/changelog"
+                      aria-current={isChangelogActive ? "page" : undefined}
+                      className={
+                        isChangelogActive
+                          ? "inline-flex min-h-[44px] items-center font-semibold text-[var(--ink)] underline decoration-[var(--border-ui)] underline-offset-4 transition-colors md:min-h-[36px]"
+                          : "inline-flex min-h-[44px] items-center text-[var(--ink-subtle)] transition-colors hover:text-[var(--ink)] md:min-h-[36px]"
+                      }
+                    >
+                      {nav.links.changelog}
                     </Link>
                   </li>
                 </ul>

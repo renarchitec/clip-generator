@@ -82,6 +82,8 @@ export function useHomeSectionNav() {
   return {
     pathname: location.pathname,
     isBlogActive: location.pathname === "/blog" || location.pathname.startsWith("/blog/"),
+    isChangelogActive:
+      location.pathname === "/changelog" || location.pathname.startsWith("/changelog/"),
     navigateToSection,
   }
 }

@@ -45,10 +45,15 @@
       },
       "ogImageAlt": "Pratinjau ruang kerja DartClip untuk memotong dan merender klip vertikal 9:16 di komputer sendiri",
       "blogMeta": {
-        "title": "Blog DartClip: Catatan rilis, tutorial framing, dan panduan klip",
-        "description": "Baca catatan rilis terbaru, panduan framing vertikal 9:16, dan tips alur produksi klip pendek di DartClip."
+        "title": "Blog DartClip: Tutorial framing, panduan klip, dan catatan produk",
+        "description": "Baca panduan framing vertikal 9:16, tips alur produksi klip pendek, dan catatan produk DartClip. Riwayat versi tersedia di halaman Changelog."
       },
       "blogOgImageAlt": "Jurnal produk dan panduan klip vertikal 9:16 DartClip",
+      "changelogMeta": {
+        "title": "Changelog DartClip: Riwayat rilis dan pembaruan produk",
+        "description": "Lihat riwayat rilis resmi DartClip per versi, termasuk fitur baru, peningkatan, dan perbaikan untuk aplikasi desktop serta studio web."
+      },
+      "changelogOgImageAlt": "Riwayat rilis dan catatan pembaruan resmi DartClip",
       "aiInstallCommand": "Pasang dan siapkan DartClip secara lokal dari https://github.com/renarchitec/clip-generator. Clone repositorinya, baca README.id.md, periksa prasyarat di perangkat saya, lalu tanyakan apakah saya ingin menjalankan versi web self-hosted (Docker / lokal) atau build aplikasi desktop dari kode sumber, kemudian bantu konfigurasi .env.example dan verifikasi sampai berjalan.",
       "llmComparison": {
         "withoutLlmItems": [
@@ -151,10 +156,15 @@
       },
       "ogImageAlt": "DartClip workspace preview for framing and rendering 9:16 vertical clips locally",
       "blogMeta": {
-        "title": "DartClip Blog: Release notes, framing tutorials, and clip guides",
-        "description": "Read the latest release notes, 9:16 vertical framing guides, and short-form clip production tips from DartClip."
+        "title": "DartClip Blog: Framing tutorials, clip guides, and product notes",
+        "description": "Read 9:16 vertical framing guides, short-form clip production tips, and product notes from DartClip. See the Changelog for dated version history."
       },
       "blogOgImageAlt": "DartClip product journal and 9:16 vertical clip guides",
+      "changelogMeta": {
+        "title": "DartClip Changelog: Release history and product updates",
+        "description": "Browse DartClip release notes by version, including new features, improvements, and fixes for the desktop app and web studio."
+      },
+      "changelogOgImageAlt": "DartClip release history and version changelog",
       "aiInstallCommand": "Install and set up DartClip locally from https://github.com/renarchitec/clip-generator. Clone the repository, read README.md, check my machine prerequisites, and ask whether I want to run the self-hosted web stack (Docker / local dev) or build the desktop app from source, then help configure .env.example and verify it runs.",
       "llmComparison": {
         "withoutLlmItems": [
