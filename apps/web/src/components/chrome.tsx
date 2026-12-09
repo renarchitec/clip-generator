@@ -371,7 +371,7 @@ export function WorkspaceShell({ children, user }: { children: React.ReactNode; 
             </div>
           </div>
         )}
-        <main id="main-content" tabIndex={-1} className="mx-auto w-full max-w-none flex-1 px-3 pt-2 pb-[max(1rem,env(safe-area-inset-bottom))] sm:pb-[max(1.5rem,env(safe-area-inset-bottom))] md:pl-0 md:pr-3">
+        <main id="main-content" tabIndex={-1} className="mx-auto w-full max-w-none min-w-0 flex-1 px-3 pt-2 pb-[max(1rem,env(safe-area-inset-bottom))] sm:pb-[max(1.5rem,env(safe-area-inset-bottom))] md:pl-0 md:pr-3">
           <a href="#main-content" onClick={(event) => {
             if (!isDesktopBuild()) return
             // The desktop URL fragment belongs to the router, not the skip link.
