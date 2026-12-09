@@ -2,14 +2,14 @@ import { getRuntimeLandingConfig } from "./runtime-config.ts"
 import type { RuntimeLandingConfig } from "./runtime-config.ts"
 
 export interface LandingFeatureFlags {
-  /** Enables macOS & Windows installer CTAs, modal, and download-focused hero/nav/closing buttons. */
+  /** Enables macOS & Windows installer CTAs and download-focused hero/nav/closing buttons. */
   appDownloads: boolean
   /** Enables self-hosted CTA and public GitHub repository links across the landing page. */
   selfHosted: boolean
 }
 
 export const DEFAULT_FEATURE_FLAGS: Readonly<LandingFeatureFlags> = {
-  appDownloads: false,
+  appDownloads: true,
   selfHosted: true,
 }
 

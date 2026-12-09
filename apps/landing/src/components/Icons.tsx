@@ -875,3 +875,26 @@ export function JournalFrameIcon({ className, size = DEFAULT_SIZE }: IconProps) 
     </svg>
   )
 }
+
+export function KeyApiIcon({ className, size = DEFAULT_SIZE }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+      className={className}
+    >
+      <circle cx="8.5" cy="12" r="4.25" />
+      <path d="M12.75 12H21" />
+      <path d="M17.5 12v3" />
+      <path d="M20.5 12v2.25" />
+    </svg>
+  )
+}

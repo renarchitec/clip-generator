@@ -1,5 +1,4 @@
 import { SITE_CONFIG } from "../data/site-config.ts"
-import type { DownloadPlatform } from "../data/site-config.ts"
 import type { LandingCopy, Locale } from "../data/translations.ts"
 import { getDistributionMode } from "../lib/feature-flags.ts"
 import type { LandingFeatureFlags } from "../lib/feature-flags.ts"
@@ -18,7 +17,6 @@ export interface DownloadDonateSectionProps {
   download: LandingCopy["download"]
   donate: LandingCopy["donate"]
   flags: LandingFeatureFlags
-  onDownload: (platform: DownloadPlatform) => void
   onOpenDonate: () => void
 }
 
@@ -27,7 +25,6 @@ export function DownloadDonateSection({
   download,
   donate,
   flags,
-  onDownload,
   onOpenDonate,
 }: DownloadDonateSectionProps) {
   const mode = getDistributionMode(flags)
@@ -40,6 +37,8 @@ export function DownloadDonateSection({
       : isRepoOpen
         ? download.repoOpenNotice
         : download.demoNotice
+  const primaryDownloadCtaClass =
+    "mt-6 inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-[10px] bg-[var(--accent-solid)] px-4 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] active:opacity-90"
   const repoCtaClass =
     "mt-6 inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface-2)]/85 px-4 text-sm font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--accent-solid)] hover:text-[var(--accent-ink)] active:opacity-90"
 
@@ -78,7 +77,7 @@ export function DownloadDonateSection({
 
         <div className="mt-8 grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3 lg:items-stretch">
           {/* macOS Card */}
-          <Reveal delayMs={40} className="h-full">
+          <Reveal delayMs={40} className="h-full min-w-0">
             <div className="flex h-full flex-col justify-between rounded-[14px] border border-[var(--border)] bg-[var(--surface)] p-5 shadow-[var(--card-shadow)] sm:p-6">
               <div>
                 <div className="flex items-center justify-between gap-2">
@@ -87,16 +86,16 @@ export function DownloadDonateSection({
                   </span>
                   <span
                     className={`font-mono-spec rounded-[6px] px-2 py-0.5 text-[11px] ${
-                      isRepoOpen
+                      flags.appDownloads || isRepoOpen
                         ? "bg-[var(--accent-soft)] font-medium text-[var(--ink-subtle)]"
                         : "bg-[var(--surface-2)] text-[var(--ink-muted)]"
                     }`}
                   >
                     {flags.appDownloads
-                      ? SITE_CONFIG.version
+                      ? download.latestReleaseBadge
                       : isRepoOpen
                         ? download.localBuildBadge
-                        : download.comingSoonBadge}
+                        : download.disabledBadge}
                   </span>
                 </div>
 
@@ -114,15 +113,17 @@ export function DownloadDonateSection({
               </div>
 
               {flags.appDownloads ? (
-                <button
-                  type="button"
-                  onClick={() => onDownload("macos")}
+                <a
+                  href={SITE_CONFIG.downloads.macos.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
                   data-umami-event="cta_download_macos"
-                  className="mt-6 inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-[10px] bg-[var(--accent-solid)] px-4 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
+                  className={primaryDownloadCtaClass}
                 >
                   <AppleIcon size={16} />
                   <span>{download.macosCard.cta}</span>
-                </button>
+                  <ExternalLinkIcon size={14} />
+                </a>
               ) : isRepoOpen ? (
                 <a
                   href={desktopBuildUrl}
@@ -143,14 +144,14 @@ export function DownloadDonateSection({
                   className="mt-6 inline-flex min-h-[46px] w-full cursor-not-allowed items-center justify-center gap-2 rounded-[10px] border border-[var(--border)] bg-[var(--surface-2)]/70 px-4 text-sm font-semibold text-[var(--ink-muted)] opacity-75"
                 >
                   <AppleIcon size={16} />
-                  <span>{download.comingSoonCta}</span>
+                  <span>{download.disabledCta}</span>
                 </button>
               )}
             </div>
           </Reveal>
 
           {/* Windows Card */}
-          <Reveal delayMs={90} className="h-full">
+          <Reveal delayMs={90} className="h-full min-w-0">
             <div className="flex h-full flex-col justify-between rounded-[14px] border border-[var(--border)] bg-[var(--surface)] p-5 shadow-[var(--card-shadow)] sm:p-6">
               <div>
                 <div className="flex items-center justify-between gap-2">
@@ -159,16 +160,16 @@ export function DownloadDonateSection({
                   </span>
                   <span
                     className={`font-mono-spec rounded-[6px] px-2 py-0.5 text-[11px] ${
-                      isRepoOpen
+                      flags.appDownloads || isRepoOpen
                         ? "bg-[var(--accent-soft)] font-medium text-[var(--ink-subtle)]"
                         : "bg-[var(--surface-2)] text-[var(--ink-muted)]"
                     }`}
                   >
                     {flags.appDownloads
-                      ? SITE_CONFIG.version
+                      ? download.latestReleaseBadge
                       : isRepoOpen
                         ? download.localBuildBadge
-                        : download.comingSoonBadge}
+                        : download.disabledBadge}
                   </span>
                 </div>
 
@@ -186,15 +187,17 @@ export function DownloadDonateSection({
               </div>
 
               {flags.appDownloads ? (
-                <button
-                  type="button"
-                  onClick={() => onDownload("windows")}
+                <a
+                  href={SITE_CONFIG.downloads.windows.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
                   data-umami-event="cta_download_windows"
-                  className="mt-6 inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-[10px] bg-[var(--surface-2)] px-4 text-sm font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                  className={primaryDownloadCtaClass}
                 >
                   <WindowsIcon size={15} />
                   <span>{download.windowsCard.cta}</span>
-                </button>
+                  <ExternalLinkIcon size={14} />
+                </a>
               ) : isRepoOpen ? (
                 <a
                   href={desktopBuildUrl}
@@ -215,14 +218,14 @@ export function DownloadDonateSection({
                   className="mt-6 inline-flex min-h-[46px] w-full cursor-not-allowed items-center justify-center gap-2 rounded-[10px] border border-[var(--border)] bg-[var(--surface-2)]/70 px-4 text-sm font-semibold text-[var(--ink-muted)] opacity-75"
                 >
                   <WindowsIcon size={15} />
-                  <span>{download.comingSoonCta}</span>
+                  <span>{download.disabledCta}</span>
                 </button>
               )}
             </div>
           </Reveal>
 
           {/* Self-hosted Card */}
-          <Reveal delayMs={140} className="h-full md:col-span-2 lg:col-span-1">
+          <Reveal delayMs={140} className="h-full min-w-0 md:col-span-2 lg:col-span-1">
             <div className="flex h-full flex-col justify-between rounded-[14px] border border-[var(--border-strong)] bg-[var(--surface)] p-5 shadow-[var(--card-shadow)] sm:p-6">
               <div>
                 <div className="flex items-center justify-between gap-2">
@@ -236,7 +239,7 @@ export function DownloadDonateSection({
                         : "bg-[var(--surface-2)] text-[var(--ink-muted)]"
                     }`}
                   >
-                    {flags.selfHosted ? download.selfHostedCard.badge : download.comingSoonBadge}
+                    {flags.selfHosted ? download.selfHostedCard.badge : download.disabledBadge}
                   </span>
                 </div>
 
@@ -270,19 +273,25 @@ export function DownloadDonateSection({
                   className="mt-6 inline-flex min-h-[46px] w-full cursor-not-allowed items-center justify-center gap-2 rounded-[10px] border border-[var(--border)] bg-[var(--surface-2)]/70 px-4 text-sm font-semibold text-[var(--ink-muted)] opacity-75"
                 >
                   <ServerIcon size={15} />
-                  <span>{download.comingSoonCta}</span>
+                  <span>{download.disabledCta}</span>
                 </button>
               )}
             </div>
           </Reveal>
         </div>
 
-        {/* Jump link to dedicated Desktop System Requirements section */}
         <Reveal delayMs={160}>
-          <div className="mt-4 flex justify-end">
+          <div className="mt-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            {flags.appDownloads ? (
+              <p className="text-xs leading-relaxed text-[var(--ink-muted)]">
+                {download.releaseNotesHint}
+              </p>
+            ) : (
+              <span />
+            )}
             <a
               href="#requirements"
-              className="font-mono-spec inline-flex min-h-[36px] items-center gap-1.5 text-xs text-[var(--ink-muted)] underline-offset-4 transition-colors hover:text-[var(--ink)] hover:underline"
+              className="font-mono-spec inline-flex min-h-[36px] shrink-0 items-center gap-1.5 text-xs text-[var(--ink-muted)] underline-offset-4 transition-colors hover:text-[var(--ink)] hover:underline"
             >
               <span>{download.requirementsJumpLabel}</span>
               <span aria-hidden="true">↓</span>

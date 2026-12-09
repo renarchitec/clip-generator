@@ -1,7 +1,6 @@
 import { createContext, useCallback, useContext } from "react"
 import type { MouseEvent } from "react"
 import { useLocation, useNavigate } from "@tanstack/react-router"
-import type { DownloadPlatform } from "../data/site-config.ts"
 import type { LandingCopy, Locale } from "../data/translations.ts"
 import type { LandingFeatureFlags } from "./feature-flags.ts"
 import type { ThemeMode } from "../components/Navbar.tsx"
@@ -13,7 +12,6 @@ export interface LandingSiteContextValue {
   flags: LandingFeatureFlags
   toggleLocale: () => void
   toggleTheme: () => void
-  openDownload: (platform: DownloadPlatform) => void
   openDonate: () => void
 }
 

@@ -1,46 +1,13 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useRef } from "react"
 import type { ReactNode } from "react"
 import { SITE_CONFIG } from "../data/site-config.ts"
-import type { DownloadPlatform } from "../data/site-config.ts"
 import type { LandingCopy, Locale } from "../data/translations.ts"
 import {
-  AppleIcon,
-  CheckIcon,
   CloseIcon,
   CoffeeCupIcon,
-  CopyIcon,
   ExternalLinkIcon,
   GithubIcon,
-  WindowsIcon,
 } from "./Icons.tsx"
-
-const CLONE_COMMAND = `git clone ${SITE_CONFIG.repoUrl}.git`
-
-async function copyTextSafely(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-      await navigator.clipboard.writeText(text)
-      return true
-    }
-  } catch {
-    // Fallback below
-  }
-
-  try {
-    const textarea = document.createElement("textarea")
-    textarea.value = text
-    textarea.setAttribute("readonly", "")
-    textarea.style.position = "fixed"
-    textarea.style.opacity = "0"
-    document.body.appendChild(textarea)
-    textarea.select()
-    const ok = document.execCommand("copy")
-    document.body.removeChild(textarea)
-    return ok
-  } catch {
-    return false
-  }
-}
 
 interface ModalFrameProps {
   open: boolean
@@ -113,139 +80,6 @@ function ModalFrame({
         {children}
       </div>
     </div>
-  )
-}
-
-export interface DownloadDialogProps {
-  platform: DownloadPlatform | null
-  copy: LandingCopy["download"]
-  showRepoFallback?: boolean
-  onClose: () => void
-}
-
-export function DownloadDialog({
-  platform,
-  copy,
-  showRepoFallback = true,
-  onClose,
-}: DownloadDialogProps) {
-  const [copied, setCopied] = useState(false)
-
-  useEffect(() => {
-    setCopied(false)
-  }, [platform])
-
-  const config = platform ? SITE_CONFIG.downloads[platform] : null
-  const isReady = Boolean(config?.url)
-  const platformTitle = platform === "windows" ? copy.windowsCard.title : copy.macosCard.title
-
-  const handleCopyCommand = async () => {
-    const ok = await copyTextSafely(CLONE_COMMAND)
-    if (ok) {
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), 2400)
-    }
-  }
-
-  return (
-    <ModalFrame
-      open={platform !== null}
-      titleId="download-dialog-title"
-      closeLabel={copy.dialog.closeLabel}
-      onClose={onClose}
-    >
-      {platform && config && (
-        <div className="pr-10">
-          <div className="flex items-center gap-2.5">
-            <span className="inline-flex h-9 w-9 items-center justify-center rounded-[10px] bg-[var(--accent-soft)] text-[var(--accent)]">
-              {platform === "macos" ? <AppleIcon size={18} /> : <WindowsIcon size={17} />}
-            </span>
-            <div>
-              <h2
-                id="download-dialog-title"
-                className="font-display text-xl font-semibold leading-tight text-[var(--ink)]"
-              >
-                {copy.dialog.title}: {platformTitle}
-              </h2>
-              <p className="font-mono-spec text-xs text-[var(--ink-muted)]">
-                {SITE_CONFIG.version} · {config.arch}
-              </p>
-            </div>
-          </div>
-
-          <p className="mt-4 text-sm leading-relaxed text-[var(--ink-muted)]">
-            {isReady ? copy.dialog.subtitleReady : copy.dialog.subtitleNotReady}
-          </p>
-
-          {/* Release file telemetry box */}
-          <div className="mt-4 rounded-[12px] bg-[var(--surface-2)] p-3.5 font-mono-spec text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[var(--ink-muted)]">Target</span>
-              <span className="font-medium text-[var(--ink)]">{config.filename}</span>
-            </div>
-            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-2">
-              <span className="text-[var(--ink-muted)]">Arch</span>
-              <span className="text-[var(--ink)]">{config.arch}</span>
-            </div>
-          </div>
-
-          {isReady && config.url ? (
-            <div className="mt-5 flex flex-col gap-2.5 sm:flex-row">
-              <a
-                href={config.url}
-                download={config.filename}
-                data-umami-event={platform === "macos" ? "download_file_macos" : "download_file_windows"}
-                className="inline-flex min-h-[46px] flex-1 items-center justify-center gap-2 rounded-[10px] bg-[var(--accent-solid)] px-4 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
-              >
-                <span>
-                  {platform === "macos" ? copy.macosCard.cta : copy.windowsCard.cta}
-                </span>
-              </a>
-            </div>
-          ) : showRepoFallback ? (
-            <div className="mt-5 space-y-3">
-              {/* Clone command readout */}
-              <div className="rounded-[10px] bg-[var(--bg)] p-3">
-                <code className="font-mono-spec block overflow-x-auto text-xs text-[var(--ink)]">
-                  {CLONE_COMMAND}
-                </code>
-              </div>
-
-              <div className="flex flex-col gap-2.5 sm:flex-row">
-                <a
-                  href={SITE_CONFIG.repoUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex min-h-[46px] flex-1 items-center justify-center gap-2 rounded-[10px] bg-[var(--accent-solid)] px-4 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
-                >
-                  <GithubIcon size={16} />
-                  <span>{copy.dialog.repoCta}</span>
-                  <ExternalLinkIcon size={14} />
-                </a>
-
-                <button
-                  type="button"
-                  onClick={handleCopyCommand}
-                  className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-[10px] bg-[var(--surface-2)] px-4 text-sm font-medium text-[var(--ink)] transition-colors hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
-                >
-                  {copied ? (
-                    <>
-                      <CheckIcon size={15} className="text-[var(--accent)]" />
-                      <span>{copy.dialog.copiedLabel}</span>
-                    </>
-                  ) : (
-                    <>
-                      <CopyIcon size={15} />
-                      <span>{copy.dialog.copyCommandLabel}</span>
-                    </>
-                  )}
-                </button>
-              </div>
-            </div>
-          ) : null}
-        </div>
-      )}
-    </ModalFrame>
   )
 }
 

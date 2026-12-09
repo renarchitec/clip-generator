@@ -26,6 +26,12 @@ type SystemRequirementsPlatform = {
   note: string
 }
 type Comparison = { feature: string; dartclip: string; socialVisuals: string; opusClip: string; submagic: string }
+type LlmModeColumn = {
+  badge: string
+  title: string
+  summary: string
+  items: string[]
+}
 
 export type LandingCopy = {
   meta: { title: string; description: string }
@@ -92,13 +98,21 @@ export type LandingCopy = {
     columnHeaders: Comparison
     rows: Comparison[]
   }
+  llmComparison: {
+    kicker: string
+    heading: string
+    subheading: string
+    withoutLlm: LlmModeColumn
+    withLlm: LlmModeColumn
+    footnote: string
+  }
   download: {
     kicker: string; heading: string; subheading: string; repoOpenSubheading: string
     freeNote: string; demoNotice: string; repoOpenNotice: string
-    comingSoonBadge: string; comingSoonCta: string; localBuildBadge: string
+    latestReleaseBadge: string; disabledBadge: string; disabledCta: string; localBuildBadge: string
+    releaseNotesHint: string
     macosCard: DownloadCard; windowsCard: DownloadCard; selfHostedCard: SelfHostedCard
     requirementsJumpLabel: string
-    dialog: Record<'title' | 'subtitleNotReady' | 'subtitleReady' | 'repoCta' | 'copyCommandLabel' | 'copiedLabel' | 'closeLabel', string>
   }
   systemRequirements: {
     kicker: string
@@ -185,8 +199,8 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
       subheadline: 'Tempel URL YouTube, TikTok, atau Instagram. Pilih momennya, atur framing dan caption, lalu render di komputer sendiri tanpa langganan bulanan.',
       primaryCta: 'Unduh Gratis', secondaryCta: 'Coba Demo Web', watchDemoCta: 'Tonton video demo',
       repoAccessCta: 'Jalankan desktop lokal atau self-hosted dari GitHub',
-      metaLine: 'Gratis diunduh · Mac Apple Silicon · Windows 64-bit',
-      demoMetaLine: 'Demo web aktif sekarang · Aplikasi desktop & self-hosted segera hadir',
+      metaLine: 'Gratis diunduh · macOS (Apple Silicon & Intel) · Windows 64-bit',
+      demoMetaLine: 'Demo web aktif sekarang untuk uji coba alur kerja di browser',
       repoMetaLine: 'Demo web aktif · Repo GitHub terbuka untuk self-hosted & desktop lokal',
       monitorLabels: {
         scene: 'Klip contoh', source: 'Sumber', output: 'Hasil', realRenderBadge: 'Hasil render DartClip',
@@ -295,34 +309,68 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
       rows: [
         { feature: 'Pembayaran', dartclip: 'Gratis diunduh', socialVisuals: 'Sekali bayar', opusClip: 'Langganan bulanan', submagic: 'Langganan bulanan' },
         { feature: 'Akses', dartclip: 'Tetap di perangkatmu', socialVisuals: 'Lifetime', opusClip: 'Selama berlangganan', submagic: 'Selama berlangganan' },
-        { feature: 'Generate', dartclip: 'Tanpa limit paket', socialVisuals: 'Tanpa limit', opusClip: 'Kuota paket', submagic: 'Kuota paket' },
+        { feature: 'Generate', dartclip: 'Tanpa limit paket (Self-hosted LLM: BYOK)', socialVisuals: 'Tanpa limit', opusClip: 'Kuota paket', submagic: 'Kuota paket' },
         { feature: 'Proses video', dartclip: 'Di perangkat', socialVisuals: 'Di perangkat', opusClip: 'Cloud', submagic: 'Cloud' },
         { feature: 'Update', dartclip: 'Termasuk', socialVisuals: 'Termasuk', opusClip: 'Ikut paket', submagic: 'Ikut paket' },
       ],
-      footnote: 'Kuota dan fitur layanan pembanding mengikuti paket masing-masing. Untuk scan momen otomatis, kamu memakai API key penyedia AI milikmu sendiri.',
+      footnote: 'Kuota dan fitur layanan pembanding mengikuti paket masing-masing. Untuk fitur AI/LLM opsional di Self-hosted (maupun desktop), kamu memakai API key milikmu sendiri (BYOK).',
+    },
+    llmComparison: {
+      kicker: 'AI opsional · Tanpa kunci wajib',
+      heading: 'Tetap jalan penuh tanpa LLM. Tambahkan AI hanya saat butuh.',
+      subheading: 'LLM tidak wajib di DartClip. Seluruh alur potong, framing, subtitle, dan render lokal bekerja tanpa API key AI, sementara menyambungkan API key LLM sendiri menambahkan otomasi opsional.',
+      withoutLlm: {
+        badge: 'Tanpa API key AI',
+        title: 'Tanpa LLM',
+        summary: 'Semua proses edit, framing, dan render lokal berjalan penuh tanpa perlu menyambungkan API key AI.',
+        items: [
+          'Mode Manual: potong rentang waktu pilihan dari URL YouTube, siaran langsung DVR, atau file video lokal.',
+          'Semua mode Reframe dan Layout: potong tengah, pelacakan wajah di perangkat (tanpa LLM), isi buram, bilah hitam, Facecam Split, Split Screen manual, dan Three-Panel (unggah, tempel clipboard, atau pencarian web).',
+          'Pembakaran subtitle dan caption dari trek CC atau VTT YouTube yang sudah ada.',
+          'Teks hook manual, watermark gambar atau video, klip outro, serta normalisasi kenyaringan audio otomatis.',
+          'Clip Editor lengkap, Gabung Klip, dan Publikasi ke YouTube, Instagram, atau TikTok dengan caption manual (butuh akun terhubung dan internet untuk media daring serta publikasi).',
+        ],
+      },
+      withLlm: {
+        badge: 'Opsional · BYOK',
+        title: 'Dengan LLM',
+        summary: 'Hubungkan API key LLM milikmu sendiri (BYOK) kapan saja kamu butuh otomasi berbasis AI.',
+        items: [
+          'Auto & Review Moments: memindai transkrip VOD panjang untuk menemukan momen viral secara otomatis.',
+          'AI Find Moment: mencari adegan di dalam video atau B-roll lewat prompt bahasa alami (teks dan pengenalan frame).',
+          'Caption sosial, tagar, dan komentar tersemat otomatis setelah render, termasuk buat ulang per platform.',
+          'Enhance Brief: perapian prompt dan arahan brief otomatis di Workspace.',
+          'Pembuatan gambar AI untuk B-roll dan visual Three-Panel.',
+          'Split Screen Auto-Match: penempatan B-roll sesuai konteks (otomatis beralih ke mode berurutan tanpa LLM).',
+          'Teks hook otomatis: draf kalimat hook dari transkrip lewat AI (input manual tetap jalan tanpa LLM).',
+        ],
+      },
+      footnote: 'Catatan: Transkripsi speech-to-text (STT) untuk video lokal atau video tanpa subtitle YouTube dikonfigurasi terpisah dari LLM.',
     },
     download: {
       kicker: 'Desktop & Self-hosted', heading: 'Unduh DartClip atau jalankan sendiri',
-      subheading: 'Pilih installer desktop untuk render lokal, atau jalankan versi web secara self-hosted di server milikmu sendiri.',
+      subheading: 'Unduh installer desktop terbaru dari GitHub Releases untuk render lokal, atau jalankan versi web secara self-hosted di server milikmu sendiri.',
       repoOpenSubheading: 'Clone repositori GitHub untuk menjalankan aplikasi desktop di komputermu atau deploy versi web secara self-hosted di server sendiri.',
-      freeNote: 'Gratis diunduh dan dipakai saat ini. Tanpa paywall atau kredit bulanan yang hangus.',
-      demoNotice: 'Akses saat ini dibuka lewat Demo Platform Web terlebih dahulu. Aplikasi desktop dan opsi self-hosted sedang disiapkan untuk rilis berikutnya.',
-      repoOpenNotice: 'Repositori GitHub sudah terbuka dengan lisensi MIT. Clone untuk menjalankan aplikasi desktop secara lokal atau pasang self-hosted sekarang. Installer siap pakai menyusul.',
-      comingSoonBadge: 'Segera hadir',
-      comingSoonCta: 'Segera hadir',
+      freeNote: 'Gratis diunduh dari GitHub Releases. Tanpa paywall atau kredit bulanan yang hangus.',
+      demoNotice: 'Akses pada deployment ini dibuka lewat Demo Platform Web di browser.',
+      repoOpenNotice: 'Repositori GitHub terbuka dengan lisensi MIT. Clone untuk mem-build aplikasi desktop secara lokal atau pasang versi self-hosted di server sendiri.',
+      latestReleaseBadge: 'Rilis terbaru',
+      disabledBadge: 'Nonaktif',
+      disabledCta: 'Tidak tersedia',
       localBuildBadge: 'Dari repo',
+      releaseNotesHint: 'Catatan rilis GitHub menyertakan langkah membuka aplikasi desktop tanpa tanda tangan lokal di macOS dan Windows.',
       macosCard: {
         title: 'macOS',
-        description: 'Installer desktop untuk Mac dengan chip Apple Silicon.',
+        description: 'Installer .dmg untuk Mac Apple Silicon dan Intel di GitHub Releases. Panduan buka aplikasi tanpa tanda tangan tersedia di catatan rilis.',
         cta: 'Unduh untuk macOS',
-        localDescription: 'Clone repositori GitHub untuk build dan jalankan aplikasi desktop lokal di Mac. Installer siap pakai menyusul.',
+        localDescription: 'Clone repositori GitHub untuk build dan jalankan aplikasi desktop lokal di Mac Apple Silicon maupun Intel.',
         localCta: 'Panduan lokal macOS',
       },
       windowsCard: {
         title: 'Windows',
-        description: 'Installer desktop untuk Windows 10 atau 11, 64-bit.',
+        description: 'Installer -setup.exe untuk Windows 10 atau 11 (64-bit) di GitHub Releases. Panduan buka aplikasi tanpa tanda tangan tersedia di catatan rilis.',
         cta: 'Unduh untuk Windows',
-        localDescription: 'Clone repositori GitHub untuk build dan jalankan aplikasi desktop lokal di Windows 64-bit. Installer siap pakai menyusul.',
+        localDescription: 'Clone repositori GitHub untuk build dan jalankan aplikasi desktop lokal di Windows 64-bit.',
         localCta: 'Panduan lokal Windows',
       },
       selfHostedCard: {
@@ -333,11 +381,6 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
         cta: 'Panduan self-host di GitHub',
       },
       requirementsJumpLabel: 'Lihat kebutuhan sistem lengkap untuk desktop',
-      dialog: {
-        title: 'Installer DartClip', subtitleNotReady: 'Installer untuk platform ini belum dipublikasikan. Cek repositori untuk kabar rilis atau petunjuk build.',
-        subtitleReady: 'Installer untuk platform ini sudah tersedia.', repoCta: 'Buka repositori',
-        copyCommandLabel: 'Salin perintah', copiedLabel: 'Tersalin', closeLabel: 'Tutup',
-      },
     },
     systemRequirements: {
       kicker: 'Kebutuhan sistem',
@@ -353,19 +396,19 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
         macos: {
           minimum: [
             { label: 'Sistem operasi', value: 'macOS 13 Ventura atau lebih baru' },
-            { label: 'Prosesor', value: 'Apple Silicon (M1 / arm64)' },
-            { label: 'Memori (RAM)', value: '8 GB unified memory' },
+            { label: 'Prosesor', value: 'Apple Silicon (arm64) atau Intel 64-bit (x64)' },
+            { label: 'Memori (RAM)', value: '8 GB' },
             { label: 'Penyimpanan', value: '2 GB ruang kosong untuk aplikasi + ruang video sumber dan hasil' },
             { label: 'Jaringan', value: 'Koneksi internet untuk ambil video dari URL dan scan AI' },
           ],
           recommended: [
             { label: 'Sistem operasi', value: 'macOS 14 Sonoma atau versi terbaru' },
-            { label: 'Prosesor', value: 'Apple Silicon M2 Pro / M3 atau lebih tinggi' },
+            { label: 'Prosesor', value: 'Apple Silicon M2 Pro / M3 atau Intel multi-core 64-bit' },
             { label: 'Memori (RAM)', value: '16 GB atau lebih untuk video stream panjang' },
             { label: 'Penyimpanan', value: 'SSD dengan minimal 10 GB ruang kosong' },
             { label: 'Jaringan', value: 'Koneksi stabil untuk unduh stream panjang dan transkripsi' },
           ],
-          note: 'Mac Intel (x64) belum masuk target installer desktop saat ini.',
+          note: 'Tersedia installer .dmg terpisah untuk Apple Silicon (arm64) dan Intel (x64) di GitHub Releases. Langkah buka aplikasi tanpa tanda tangan tercantum di catatan rilis.',
         },
         windows: {
           minimum: [
@@ -382,7 +425,7 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
             { label: 'Penyimpanan', value: 'SSD dengan minimal 10 GB ruang kosong' },
             { label: 'Jaringan', value: 'Koneksi stabil untuk unduh stream panjang dan transkripsi' },
           ],
-          note: 'Hanya mendukung Windows 64-bit (x64). Sistem 32-bit tidak didukung.',
+          note: 'Mendukung Windows 64-bit (x64) lewat installer -setup.exe. Sistem 32-bit tidak didukung.',
         },
       },
     },
@@ -399,14 +442,14 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
     faq: {
       kicker: 'FAQ', heading: 'Yang sering ditanyakan',
       items: [
-        { question: 'DartClip benar-benar gratis?', answer: 'Ya. Saat ini DartClip gratis diunduh dan dipakai. Tidak ada paywall atau kredit bulanan yang hangus. Donasi sukarela membantu membiayai penandatanganan build, pengerjaan aplikasi inti, dan pemeliharaan. Penyedia model atau transkripsi yang kamu pilih bisa mengenakan biaya sendiri.' },
-        { question: 'Perlu API key untuk bikin klip?', answer: 'Pemilihan momen otomatis memakai akun penyedia AI dan API key milikmu sendiri. Kalau memilih rentang waktu manual dan memakai subtitle yang sudah ada, kamu tidak perlu API key sama sekali. Transkripsi audio otomatis bisa memerlukan kredensial terpisah.' },
+        { question: 'DartClip benar-benar gratis?', answer: 'Ya. Saat ini DartClip gratis diunduh dan dipakai. Tidak ada paywall atau kredit bulanan yang hangus. Donasi sukarela membantu membiayai penandatanganan build, pengerjaan aplikasi inti, dan pemeliharaan. Penyedia LLM atau transkripsi opsional yang kamu pilih bisa mengenakan biaya sendiri.' },
+        { question: 'Perlu API key atau LLM untuk bikin klip?', answer: 'Tidak wajib. Mode Manual, semua mode framing (termasuk pelacakan wajah di perangkat), subtitle bawaan YouTube, hook manual, watermark, outro, dan Clip Editor jalan tanpa API key LLM sama sekali. API key sendiri (BYOK) hanya dibutuhkan untuk fitur AI opsional seperti scan momen otomatis, AI Find Moment, caption sosial otomatis, Enhance Brief, pembuatan gambar AI, atau Auto-Match Split Screen. Transkripsi audio (STT) untuk video lokal atau video tanpa subtitle YouTube dikonfigurasi terpisah dari LLM.' },
         { question: 'Gimana kalau stream panjang tidak punya subtitle YouTube?', answer: 'Pilih mode Live Chat + Transkripsi. Kalau replay chat tersedia, DartClip mencari lonjakan aktivitas untuk menentukan bagian yang perlu ditranskrip otomatis. Kalau tidak ada replay chat atau petunjuk momen lain, DartClip tidak menjamin bisa memindai seluruh stream panjang.' },
-        { question: 'Apa bedanya aplikasi desktop dan opsi self-hosted?', answer: 'Aplikasi desktop memotong, mengatur framing, caption, dan render di komputermu. Untuk mempublikasikan, isi alamat aplikasi web di Pengaturan desktop lalu masuk. Kredensial developer YouTube, Instagram, dan TikTok disimpan di Pengaturan aplikasi web itu. Versi web self-hosted di server sendiri tetap dipakai bila kamu butuh sinkronisasi jumlah tayangan.' },
+        { question: 'Apa bedanya aplikasi desktop dan opsi self-hosted?', answer: 'Aplikasi desktop memotong, mengatur framing, caption, dan render di komputermu. Untuk mempublikasikan, isi alamat aplikasi web di Pengaturan desktop lalu masuk. Kredensial developer YouTube, Instagram, dan TikTok disimpan di Pengaturan aplikasi web itu. Versi web self-hosted di server sendiri tetap dipakai bila kamu butuh sinkronisasi jumlah tayangan, dan fitur LLM opsional di self-hosted memakai API key milikmu sendiri (BYOK).' },
         { question: 'Apakah ada versi web yang bisa dicoba langsung tanpa instalasi?', answer: 'Ya, tersedia Demo Platform Web yang bisa dibuka langsung di browser untuk mencoba alur kerja sebelum mengunduh desktop atau memasang self-hosted. Akun demo tidak bisa menghubungkan akun media sosial. Demi kestabilan server publik, mode demo menerapkan batas fitur dan batas jumlah klip yang bisa digenerate.' },
-        { question: 'Apa saja batasan di Demo Platform Web?', answer: 'Di mode demo web, jumlah klip yang bisa digenerate dibatasi dan sebagian fitur dibatasi demi menjaga kestabilan server publik. Selain itu, akun demo tidak bisa menghubungkan akun media sosial (YouTube, Instagram, atau TikTok) untuk publikasi langsung. Untuk akses penuh tanpa batas demo, kamu bisa clone repositori GitHub untuk menjalankan aplikasi desktop di komputermu atau pasang versi self-hosted di server sendiri.' },
-        { question: 'Bagaimana cara mengakses repositori self-hosted dan menjalankan aplikasi desktop secara lokal?', answer: 'Repositori GitHub DartClip sudah terbuka untuk publik dengan lisensi MIT. Kamu bisa clone repositorinya untuk memasang versi self-hosted di server sendiri atau mem-build dan menjalankan aplikasi desktop langsung di macOS dan Windows. Installer desktop siap pakai akan menyusul di rilis berikutnya.' },
-        { question: 'Komputer mana yang didukung aplikasi desktop?', answer: 'Target installer desktop adalah macOS di Apple Silicon (arm64, minimal macOS 13) dan Windows 10 atau 11 64-bit (x64), minimal RAM 8 GB (disarankan 16 GB). Mac Intel dan Windows 32-bit tidak termasuk target installer ini. Cek detail lengkapnya di bagian Kebutuhan sistem.' },
+        { question: 'Apa saja batasan di Demo Platform Web?', answer: 'Di mode demo web, jumlah klip yang bisa digenerate dibatasi dan sebagian fitur dibatasi demi menjaga kestabilan server publik. Selain itu, akun demo tidak bisa menghubungkan akun media sosial (YouTube, Instagram, atau TikTok) untuk publikasi langsung. Untuk akses penuh tanpa batas demo, unduh installer aplikasi desktop dari GitHub Releases atau pasang versi self-hosted di server sendiri.' },
+        { question: 'Bagaimana cara mengunduh aplikasi desktop atau menjalankan versi self-hosted?', answer: 'Installer desktop terbaru untuk macOS (Apple Silicon dan Intel .dmg) serta Windows 64-bit (-setup.exe) tersedia langsung di GitHub Releases, lengkap dengan panduan membuka aplikasi tanpa tanda tangan lokal di catatan rilis. Repositori GitHub juga terbuka dengan lisensi MIT bila kamu ingin clone untuk mem-build sendiri atau memasang versi self-hosted di server milikmu.' },
+        { question: 'Komputer mana yang didukung aplikasi desktop?', answer: 'Installer desktop mendukung macOS di Apple Silicon (arm64) maupun Intel (x64) serta Windows 10 atau 11 64-bit (x64), minimal RAM 8 GB (disarankan 16 GB). Windows 32-bit tidak didukung. Cek detail lengkapnya di bagian Kebutuhan sistem.' },
         { question: 'Proyek desktop disimpan di mana?', answer: 'DartClip menyimpan proyek desktop dan riwayatnya di komputermu, di ~/DartClip (folder DartClip di direktori home kamu). Render berjalan lokal, tapi pengambilan video dan layanan model atau transkrip yang kamu pilih tetap bisa memerlukan koneksi jaringan.' },
       ],
     },
@@ -485,8 +528,8 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
       subheadline: 'Paste a YouTube, TikTok, or Instagram URL. Pick the moment, set the framing and captions, then render locally with no monthly subscription.',
       primaryCta: 'Download Free', secondaryCta: 'Try Web Demo', watchDemoCta: 'Watch demo video',
       repoAccessCta: 'Run desktop locally or self-host from GitHub',
-      metaLine: 'Free to download · Apple Silicon Mac · 64-bit Windows',
-      demoMetaLine: 'Web demo live now · Desktop app & self-hosted coming soon',
+      metaLine: 'Free to download · macOS (Apple Silicon & Intel) · 64-bit Windows',
+      demoMetaLine: 'Web demo live now for trying the workflow in your browser',
       repoMetaLine: 'Web demo live · Public GitHub repo open for self-hosting & local desktop',
       monitorLabels: {
         scene: 'Sample clip', source: 'Source', output: 'Output', realRenderBadge: 'Rendered with DartClip',
@@ -595,34 +638,68 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
       rows: [
         { feature: 'Payment', dartclip: 'Free to download', socialVisuals: 'One-time fee', opusClip: 'Monthly subscription', submagic: 'Monthly subscription' },
         { feature: 'Access', dartclip: 'Stays on your device', socialVisuals: 'Lifetime', opusClip: 'While subscribed', submagic: 'While subscribed' },
-        { feature: 'Generate', dartclip: 'No plan limit', socialVisuals: 'Unlimited', opusClip: 'Plan quota', submagic: 'Plan quota' },
+        { feature: 'Generate', dartclip: 'No plan limit (Self-hosted LLM: BYOK)', socialVisuals: 'Unlimited', opusClip: 'Plan quota', submagic: 'Plan quota' },
         { feature: 'Video processing', dartclip: 'On device', socialVisuals: 'On device', opusClip: 'Cloud', submagic: 'Cloud' },
         { feature: 'Updates', dartclip: 'Included', socialVisuals: 'Included', opusClip: 'Tied to plan', submagic: 'Tied to plan' },
       ],
-      footnote: 'Quotas and features of compared services follow their respective plans. Auto moment scanning uses your own AI provider API key.',
+      footnote: 'Quotas and features of compared services follow their respective plans. Optional AI/LLM features on Self-hosted (and desktop) require your own API key (BYOK).',
+    },
+    llmComparison: {
+      kicker: 'Optional AI · No key required',
+      heading: 'Full local pipeline with no LLM. Add AI only when you want it.',
+      subheading: 'An LLM is not required to use DartClip. Local cutting, framing, captions, and rendering work with zero AI API key, while connecting your own LLM API key adds optional AI automation.',
+      withoutLlm: {
+        badge: 'No AI API key',
+        title: 'No LLM',
+        summary: 'The full local editing, framing, and rendering workflow runs without connecting any AI API key.',
+        items: [
+          'Manual Mode: cut custom time ranges from YouTube URLs, DVR livestreams, or local video files.',
+          'All Reframe and Layout modes: center crop, on-device face tracking (no LLM), blurred fill, black bars, Facecam Split, manual Split Screen, and Three-Panel (upload, clipboard paste, or web search).',
+          'Subtitle and caption burn-in from existing YouTube CC or VTT tracks.',
+          'Manual hook text, image or video watermarks, outro clips, and automatic audio loudness normalization.',
+          'Full Clip Editor, Merge Clips, and Publish to YouTube, Instagram, or TikTok with manual captions (connected accounts and internet required for remote media and publishing).',
+        ],
+      },
+      withLlm: {
+        badge: 'Optional · BYOK',
+        title: 'With LLM',
+        summary: 'Connect your own LLM API key (BYOK) whenever you want optional AI automation.',
+        items: [
+          'Auto and Review Moments: scan long VOD transcripts to surface viral moments automatically.',
+          'AI Find Moment: locate scenes across videos or B-roll with natural-language prompts (text and frame vision).',
+          'Automatic social captions, hashtags, and pinned comments after render, plus per-platform regeneration.',
+          'Enhance Brief: automatic prompt and brief refinement in the Workspace.',
+          'AI image generation for B-roll and Three-Panel visuals.',
+          'Split Screen Auto-Match: context-aware B-roll placement (automatically falls back to sequential mode without an LLM).',
+          'Auto hook text: AI-generated hook copy from the transcript (manual input still works without an LLM).',
+        ],
+      },
+      footnote: 'Note: Speech-to-text (STT) transcription for local videos or videos without YouTube captions is configured separately from LLM.',
     },
     download: {
       kicker: 'Desktop & Self-hosted', heading: 'Download DartClip or host it yourself',
-      subheading: 'Pick a desktop installer for local rendering, or run the full web workspace self-hosted on your own server.',
+      subheading: 'Download the latest desktop installer from GitHub Releases for local rendering, or run the full web workspace self-hosted on your own server.',
       repoOpenSubheading: 'Clone the GitHub repository to run the desktop app on your own computer or deploy the full web workspace on your own server.',
-      freeNote: 'Free to download and use right now. No paywall or expiring monthly credits.',
-      demoNotice: 'Access is currently open through the Web Platform Demo first. Desktop installers and self-hosting are being prepared for an upcoming release.',
-      repoOpenNotice: 'The GitHub repository is open under the MIT license. Clone it to run the desktop app locally or deploy self-hosted now. Prebuilt installers will follow.',
-      comingSoonBadge: 'Coming soon',
-      comingSoonCta: 'Coming soon',
+      freeNote: 'Free to download from GitHub Releases. No paywall or expiring monthly credits.',
+      demoNotice: 'Access on this deployment is open through the Web Platform Demo in your browser.',
+      repoOpenNotice: 'The GitHub repository is open under the MIT license. Clone it to build the desktop app locally or deploy self-hosted on your own server.',
+      latestReleaseBadge: 'Latest release',
+      disabledBadge: 'Disabled',
+      disabledCta: 'Unavailable',
       localBuildBadge: 'From repo',
+      releaseNotesHint: 'GitHub release notes include steps to open the unsigned desktop app on macOS and Windows.',
       macosCard: {
         title: 'macOS',
-        description: 'Desktop installer for Apple Silicon Macs.',
+        description: 'Desktop .dmg installers for Apple Silicon and Intel Macs on GitHub Releases. Unsigned-app open steps are included in the release notes.',
         cta: 'Download for macOS',
-        localDescription: 'Clone the GitHub repo to build and run the desktop app locally on Mac. Prebuilt installers will follow.',
+        localDescription: 'Clone the GitHub repo to build and run the desktop app locally on Apple Silicon or Intel Macs.',
         localCta: 'Local macOS guide',
       },
       windowsCard: {
         title: 'Windows',
-        description: 'Desktop installer for 64-bit Windows 10 or 11.',
+        description: 'Desktop -setup.exe installer for 64-bit Windows 10 or 11 on GitHub Releases. Unsigned-app open steps are included in the release notes.',
         cta: 'Download for Windows',
-        localDescription: 'Clone the GitHub repo to build and run the desktop app locally on 64-bit Windows. Prebuilt installers will follow.',
+        localDescription: 'Clone the GitHub repo to build and run the desktop app locally on 64-bit Windows.',
         localCta: 'Local Windows guide',
       },
       selfHostedCard: {
@@ -633,11 +710,6 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
         cta: 'Self-host guide on GitHub',
       },
       requirementsJumpLabel: 'View full desktop system requirements',
-      dialog: {
-        title: 'DartClip installer', subtitleNotReady: 'The installer for this platform has not been published yet. Check the repository for release updates or build instructions.',
-        subtitleReady: 'The installer for this platform is available.', repoCta: 'Open repository',
-        copyCommandLabel: 'Copy command', copiedLabel: 'Copied', closeLabel: 'Close',
-      },
     },
     systemRequirements: {
       kicker: 'System requirements',
@@ -653,19 +725,19 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
         macos: {
           minimum: [
             { label: 'Operating system', value: 'macOS 13 Ventura or later' },
-            { label: 'Processor', value: 'Apple Silicon (M1 / arm64)' },
-            { label: 'Memory (RAM)', value: '8 GB unified memory' },
+            { label: 'Processor', value: 'Apple Silicon (arm64) or 64-bit Intel (x64)' },
+            { label: 'Memory (RAM)', value: '8 GB' },
             { label: 'Storage', value: '2 GB free for the app + room for source videos and exports' },
             { label: 'Network', value: 'Internet access to fetch video URLs and run AI scans' },
           ],
           recommended: [
             { label: 'Operating system', value: 'macOS 14 Sonoma or latest release' },
-            { label: 'Processor', value: 'Apple Silicon M2 Pro / M3 or newer' },
+            { label: 'Processor', value: 'Apple Silicon M2 Pro / M3 or multi-core 64-bit Intel' },
             { label: 'Memory (RAM)', value: '16 GB or more for long streams' },
             { label: 'Storage', value: 'SSD with at least 10 GB free space' },
             { label: 'Network', value: 'Stable broadband for downloading long streams and transcription' },
           ],
-          note: 'Intel Macs (x64) are not targeted by the current desktop installers.',
+          note: 'Separate .dmg installers for Apple Silicon (arm64) and Intel (x64) are published on GitHub Releases. Steps to open the unsigned app are in the release notes.',
         },
         windows: {
           minimum: [
@@ -682,7 +754,7 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
             { label: 'Storage', value: 'SSD with at least 10 GB free space' },
             { label: 'Network', value: 'Stable broadband for downloading long streams and transcription' },
           ],
-          note: '64-bit (x64) Windows only. 32-bit systems are not supported.',
+          note: 'Supports 64-bit (x64) Windows via the -setup.exe installer. 32-bit systems are not supported.',
         },
       },
     },
@@ -699,14 +771,14 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
     faq: {
       kicker: 'FAQ', heading: 'Common questions',
       items: [
-        { question: 'Is DartClip really free?', answer: 'Yes. DartClip is free to download and use right now, with no paywall or expiring monthly credits. Optional donations help pay for signed builds, core app development, and maintenance. Your choice of model or transcription provider may charge separately.' },
-        { question: 'Do I need an API key to make clips?', answer: 'Automatic moment selection uses your own AI provider and API key. If you pick time ranges manually and use existing subtitles, you do not need an API key at all. Automatic audio transcription may require separate credentials.' },
+        { question: 'Is DartClip really free?', answer: 'Yes. DartClip is free to download and use right now, with no paywall or expiring monthly credits. Optional donations help pay for signed builds, core app development, and maintenance. Any optional LLM or transcription provider you choose may charge separately.' },
+        { question: 'Do I need an API key or LLM to make clips?', answer: 'No, an LLM API key is optional. Manual mode, all framing layouts (including on-device face tracking), existing YouTube captions, manual hooks, watermarks, outro, and the Clip Editor run with zero AI API key. Your own API key (BYOK) is only needed for optional AI features such as automatic moment scanning, AI Find Moment, auto social captions, Enhance Brief, AI image generation, or Split Screen Auto-Match. Speech-to-text (STT) transcription for local videos or videos without YouTube captions is configured separately from LLM.' },
         { question: 'What if a long stream has no YouTube subtitles?', answer: 'Choose Live Chat + Transcription mode. When a chat replay is available, DartClip looks for spikes in activity to decide which parts to transcribe automatically. Without a chat replay or other signals, DartClip may not be able to scan the full stream.' },
-        { question: 'How do the desktop app and self-hosted option differ?', answer: 'The desktop app cuts, frames, captions, and renders on your computer. To publish, enter your web app address in Desktop settings and sign in. Developer credentials for YouTube, Instagram, and TikTok are saved in that web app\'s Settings. Self-host the web app on your own server when you need view-count sync.' },
+        { question: 'How do the desktop app and self-hosted option differ?', answer: 'The desktop app cuts, frames, captions, and renders on your computer. To publish, enter your web app address in Desktop settings and sign in. Developer credentials for YouTube, Instagram, and TikTok are saved in that web app\'s Settings. Self-host the web app on your own server when you need view-count sync; optional LLM features on self-hosted also use your own API key (BYOK).' },
         { question: 'Can I try the web workspace before installing?', answer: 'Yes, the Web Platform Demo lets you test the workspace directly in your browser before downloading desktop or deploying self-hosted. Demo accounts cannot connect social accounts. To keep the public demo server stable, demo mode applies feature limits and caps how many clips can be generated.' },
-        { question: 'What are the limits on the Web Platform Demo?', answer: 'In web demo mode, the number of clips you can generate is capped and select features are restricted to keep the public server stable. Demo accounts also cannot connect social media accounts (YouTube, Instagram, or TikTok) for direct publishing. For full access without demo limits, clone the GitHub repository to run the desktop app on your computer or deploy the self-hosted version on your own server.' },
-        { question: 'How do I access the self-hosted repository and run the desktop app locally?', answer: 'The DartClip GitHub repository is open to the public under the MIT license. You can clone it to deploy the self-hosted web app on your own server or build and run the desktop app locally on macOS and Windows. Prebuilt desktop installers will follow in an upcoming release.' },
-        { question: 'Which computers are supported for the desktop app?', answer: 'Desktop installers target Apple Silicon Macs (arm64, macOS 13 or later) and 64-bit Windows 10 or 11 (x64) with at least 8 GB RAM (16 GB recommended). Intel Macs and 32-bit Windows are not supported. See the System requirements section for full specs.' },
+        { question: 'What are the limits on the Web Platform Demo?', answer: 'In web demo mode, the number of clips you can generate is capped and select features are restricted to keep the public server stable. Demo accounts also cannot connect social media accounts (YouTube, Instagram, or TikTok) for direct publishing. For full access without demo limits, download the desktop installer from GitHub Releases or deploy the self-hosted version on your own server.' },
+        { question: 'How do I download the desktop app or run self-hosted?', answer: 'Prebuilt desktop installers for macOS (Apple Silicon and Intel .dmg) and 64-bit Windows (-setup.exe) are available directly on GitHub Releases, with local unsigned-app open steps included in the release notes. The GitHub repository is also public under the MIT license if you prefer to clone it to build from source or deploy self-hosted on your own server.' },
+        { question: 'Which computers are supported for the desktop app?', answer: 'Desktop installers support macOS on both Apple Silicon (arm64) and Intel (x64), plus 64-bit Windows 10 or 11 (x64), with at least 8 GB RAM (16 GB recommended). 32-bit Windows is not supported. See the System requirements section for full specs.' },
         { question: 'Where are desktop projects stored?', answer: 'DartClip stores desktop projects and their history on your computer in ~/DartClip (the DartClip folder in your home directory). Rendering runs locally, but fetching video and using your chosen model or transcript service can still require a network connection.' },
       ],
     },
