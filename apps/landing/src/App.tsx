@@ -35,7 +35,7 @@ import {
 import { TRANSLATIONS } from "./data/translations.ts"
 import type { Locale } from "./data/translations.ts"
 import { DonateDialog } from "./components/ActionDialogs.tsx"
-import { ErrorBoundary, ErrorFallbackView } from "./components/ErrorBoundary.tsx"
+import { ErrorBoundary, RouteErrorFallback } from "./components/ErrorBoundary.tsx"
 import { ArchitectureSection } from "./components/ArchitectureSection.tsx"
 import { ClipStudio } from "./components/ClipStudio.tsx"
 import type {
@@ -559,7 +559,7 @@ const routeTree = rootRoute.addChildren([homeRoute, blogIndexRoute, blogPostRout
 export const router = createRouter({
   routeTree,
   defaultNotFoundComponent: NotFoundPage,
-  defaultErrorComponent: ErrorFallbackView,
+  defaultErrorComponent: RouteErrorFallback,
 })
 
 declare module "@tanstack/react-router" {

@@ -1,7 +1,8 @@
-import { Component, useEffect, useState } from "react"
+import { Component, useContext, useEffect, useState } from "react"
 import type { ErrorInfo, ReactNode } from "react"
 import { TRANSLATIONS } from "../data/translations.ts"
 import type { Locale } from "../data/translations.ts"
+import { LandingSiteContext } from "../lib/site-context.tsx"
 import { BroadcastErrorView } from "./BroadcastErrorView.tsx"
 import { MoonIcon, RefreshResetIcon, SunIcon } from "./Icons.tsx"
 import type { ThemeMode } from "./Navbar.tsx"
@@ -57,37 +58,82 @@ function syncErrorDocumentMeta(locale: Locale, title: string, description: strin
   }
 }
 
-export function ErrorFallbackView() {
-  const [theme, setTheme] = useState<ThemeMode>(readSafeTheme)
-  const [locale, setLocale] = useState<Locale>(readSafeLocale)
+export interface ErrorFallbackViewProps {
+  embedded?: boolean
+}
 
+export function ErrorFallbackView({ embedded = false }: ErrorFallbackViewProps) {
+  const siteCtx = useContext(LandingSiteContext)
+  const [theme, setTheme] = useState<ThemeMode>(readSafeTheme)
+  const [localLocale, setLocalLocale] = useState<Locale>(readSafeLocale)
+
+  const locale = embedded && siteCtx ? siteCtx.locale : localLocale
   const copy = TRANSLATIONS[locale]
   const errCopy = copy.errors.serverError
   const themeAriaLabel =
     theme === "dark" ? copy.nav.themeLightLabel : copy.nav.themeDarkLabel
 
   useEffect(() => {
+    if (embedded) return
     try {
       document.documentElement.classList.toggle("dark", theme === "dark")
       window.localStorage.setItem(THEME_STORAGE_KEY, theme)
     } catch {
       // Ignore storage write errors.
     }
-  }, [theme])
+  }, [embedded, theme])
 
   useEffect(() => {
-    try {
-      window.localStorage.setItem(LOCALE_STORAGE_KEY, locale)
-    } catch {
-      // Ignore storage write errors.
+    if (!embedded) {
+      try {
+        window.localStorage.setItem(LOCALE_STORAGE_KEY, locale)
+      } catch {
+        // Ignore storage write errors.
+      }
     }
     syncErrorDocumentMeta(locale, errCopy.metaTitle, errCopy.metaDescription)
-  }, [locale, errCopy.metaTitle, errCopy.metaDescription])
+  }, [embedded, locale, errCopy.metaTitle, errCopy.metaDescription])
 
   const handleReload = () => {
     if (typeof window !== "undefined") {
       window.location.reload()
     }
+  }
+
+  const errorContent = (
+    <BroadcastErrorView
+      variant="500"
+      role="alert"
+      timecode="00:05:00"
+      signalLabel={errCopy.signalLabel}
+      statusText={errCopy.statusText}
+      monitorFooter={errCopy.monitorFooter}
+      headingBefore={errCopy.headingBefore}
+      headingAccent={errCopy.headingAccent}
+      body={errCopy.body}
+      actions={
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+          <button
+            type="button"
+            onClick={handleReload}
+            className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-[10px] bg-[var(--accent-solid)] px-5 py-2.5 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] active:scale-[0.99]"
+          >
+            <RefreshResetIcon size={15} />
+            <span>{errCopy.reloadCta}</span>
+          </button>
+          <a
+            href="/"
+            className="inline-flex min-h-[46px] items-center justify-center rounded-[10px] border border-[var(--border-ui)] bg-[var(--surface)] px-5 py-2.5 text-sm font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--surface-2)] active:scale-[0.99]"
+          >
+            {errCopy.homeCta}
+          </a>
+        </div>
+      }
+    />
+  )
+
+  if (embedded) {
+    return <main id="main-content">{errorContent}</main>
   }
 
   return (
@@ -145,7 +191,7 @@ export function ErrorFallbackView() {
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={() => setLocale((prev) => (prev === "id" ? "en" : "id"))}
+              onClick={() => setLocalLocale((prev) => (prev === "id" ? "en" : "id"))}
               aria-label={copy.nav.langToggleLabel}
               title={copy.nav.langToggleLabel}
               data-tooltip={copy.nav.langToggleLabel}
@@ -175,37 +221,7 @@ export function ErrorFallbackView() {
       </header>
 
       <main id="main-content" className="flex flex-1 items-center">
-        <div className="w-full">
-          <BroadcastErrorView
-            variant="500"
-            role="alert"
-            timecode="00:05:00"
-            signalLabel={errCopy.signalLabel}
-            statusText={errCopy.statusText}
-            monitorFooter={errCopy.monitorFooter}
-            headingBefore={errCopy.headingBefore}
-            headingAccent={errCopy.headingAccent}
-            body={errCopy.body}
-            actions={
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-                <button
-                  type="button"
-                  onClick={handleReload}
-                  className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-[10px] bg-[var(--accent-solid)] px-5 py-2.5 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] active:scale-[0.99]"
-                >
-                  <RefreshResetIcon size={15} />
-                  <span>{errCopy.reloadCta}</span>
-                </button>
-                <a
-                  href="/"
-                  className="inline-flex min-h-[46px] items-center justify-center rounded-[10px] border border-[var(--border-ui)] bg-[var(--surface)] px-5 py-2.5 text-sm font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--surface-2)] active:scale-[0.99]"
-                >
-                  {errCopy.homeCta}
-                </a>
-              </div>
-            }
-          />
-        </div>
+        <div className="w-full">{errorContent}</div>
       </main>
 
       <footer className="border-t border-[var(--border)] bg-[var(--bg)] py-6">
@@ -215,6 +231,10 @@ export function ErrorFallbackView() {
       </footer>
     </div>
   )
+}
+
+export function RouteErrorFallback() {
+  return <ErrorFallbackView embedded />
 }
 
 interface ErrorBoundaryProps {

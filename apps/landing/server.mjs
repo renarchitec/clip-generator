@@ -788,9 +788,7 @@ export function renderError500Html() {
       (() => {
         try {
           const saved = localStorage.getItem('dartclip-landing-theme');
-          if (saved === 'light' || saved === 'dark') {
-            document.documentElement.dataset.theme = saved;
-          }
+          document.documentElement.dataset.theme = saved === 'light' ? 'light' : 'dark';
         } catch {}
       })();
     </script>
@@ -816,31 +814,6 @@ export function renderError500Html() {
         --accent-soft: rgba(228, 228, 231, 0.14);
         --stage-shadow: 0 24px 56px -22px rgba(0, 0, 0, 0.82), inset 0 1px 0 rgba(255, 255, 255, 0.05);
         color-scheme: dark;
-      }
-
-      @media (prefers-color-scheme: light) {
-        :root:not([data-theme="dark"]) {
-          --bg: #F7F7F8;
-          --surface: #FFFFFF;
-          --surface-2: #EFEFF1;
-          --stage: #ECECEF;
-          --stage-bar: #F5F5F7;
-          --stage-subbar: #EFEFF2;
-          --stage-surface: #FFFFFF;
-          --border: rgba(9, 9, 11, 0.08);
-          --border-strong: rgba(9, 9, 11, 0.14);
-          --border-ui: #85858F;
-          --ink: #09090B;
-          --ink-subtle: #27272A;
-          --ink-muted: #52525B;
-          --accent: #18181B;
-          --accent-solid: #18181B;
-          --accent-hover: #09090B;
-          --accent-ink: #FAFAFA;
-          --accent-soft: rgba(24, 24, 27, 0.10);
-          --stage-shadow: 0 24px 52px -22px rgba(9, 9, 11, 0.14), 0 4px 16px -6px rgba(9, 9, 11, 0.07), inset 0 1px 0 rgba(255, 255, 255, 0.85);
-          color-scheme: light;
-        }
       }
 
       :root[data-theme="light"] {

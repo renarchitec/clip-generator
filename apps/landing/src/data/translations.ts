@@ -186,10 +186,6 @@ export type LandingCopy = {
     notFoundPostTitle: string
     notFoundPostBody: string
     notFoundPostCta: string
-    notFoundRouteTitle: string
-    notFoundRouteBody: string
-    notFoundHomeCta: string
-    notFoundBlogCta: string
   }
   errors: {
     notFound: {
@@ -491,10 +487,6 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
       notFoundPostTitle: 'Artikel tidak ditemukan',
       notFoundPostBody: 'Tautan ini mungkin sudah berubah atau belum memiliki artikel pada alamat tersebut.',
       notFoundPostCta: 'Lihat daftar artikel',
-      notFoundRouteTitle: 'Halaman tidak ditemukan',
-      notFoundRouteBody: 'Alamat yang dibuka tidak tersedia di situs DartClip.',
-      notFoundHomeCta: 'Ke beranda',
-      notFoundBlogCta: 'Buka blog',
     },
     errors: {
       notFound: {
@@ -794,10 +786,6 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
       notFoundPostTitle: 'Article not found',
       notFoundPostBody: 'This link may have changed or does not have an article at this address.',
       notFoundPostCta: 'Browse all articles',
-      notFoundRouteTitle: 'Page not found',
-      notFoundRouteBody: 'The address you opened does not exist on the DartClip site.',
-      notFoundHomeCta: 'Go to home',
-      notFoundBlogCta: 'Open blog',
     },
     errors: {
       notFound: {
