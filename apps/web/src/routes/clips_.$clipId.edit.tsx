@@ -96,10 +96,13 @@ import {
   isCaptionSourceIncompleteError,
   isCompositionStaleError,
   isRangeCoveredBySource,
+  resolveEditorSourcePrepError,
   retainEditorSourcePreviews,
   secondaryRangeCovered,
   secondarySourceRangeKey,
   uncoveredSecondarySourceRanges,
+  type ClipEditorSourceErrorCode,
+  type EditorSourceErrorMessages,
   type EditorSourceFields,
   needsOriginalSourceClip,
   originalPreviewReady,
@@ -275,7 +278,11 @@ function EditorPage() {
 
 type MonitorView = "split" | "source" | "output"
 
-type SecondaryPrepFailure = { range: SecondarySourceRangeParam; error?: string }
+type SecondaryPrepFailure = {
+  range: SecondarySourceRangeParam
+  errorCode?: ClipEditorSourceErrorCode
+  error?: string
+}
 const editorSourceKey = (clipId: string, rangeKey: string, secondary?: SecondarySourceRangeParam | null) =>
   ["clip-editor-source", clipId, rangeKey, secondarySourceRangeKey(secondary)]
 
@@ -290,6 +297,22 @@ function Editor({ data }: { data: EditorData }) {
   const t = useT()
   const st = useSplitText()
   const { language } = useLanguage()
+  const sourceErrorMessages = useMemo<EditorSourceErrorMessages>(
+    () => ({
+      timeout: t.editorSourceErrorTimeout,
+      truncated: t.editorSourceErrorTruncated,
+      live_unsupported: t.editorSourceErrorLiveUnsupported,
+      invalid_range: t.editorSourceErrorInvalidRange,
+      download_failed: t.editorSourceErrorDownloadFailed,
+    }),
+    [
+      t.editorSourceErrorDownloadFailed,
+      t.editorSourceErrorInvalidRange,
+      t.editorSourceErrorLiveUnsupported,
+      t.editorSourceErrorTimeout,
+      t.editorSourceErrorTruncated,
+    ],
+  )
   const initialSourceWatermark = useMemo(
     () => normalizeSourceWatermark(data.settings.sourceWatermark),
     [data.settings.sourceWatermark],
@@ -1065,6 +1088,7 @@ function Editor({ data }: { data: EditorData }) {
       } else {
         next[clipId] = {
           range: pendingSecondaryRange,
+          errorCode: prep?.errorCode,
           error: prep?.error ?? sourceRangeQuery.error?.message,
         }
       }
@@ -2606,20 +2630,79 @@ function Editor({ data }: { data: EditorData }) {
                     {t.clipEditorSourceExpanding}
                   </span>
                 )}
-                {hasPlayableSource && sourcePrep?.status === "failed" && (
-                  <Button size="sm" variant="outline" className="min-h-11 sm:min-h-8"
-                    title={sourcePrep.error} disabled={sourcePrepMutation.isPending}
-                    onClick={() => sourcePrepMutation.mutate()}>
-                    {st.syncPrimaryUnavailable} · {t.retry}
-                  </Button>
-                )}
-                {failedSecondaryExpansion && (
-                    <Button size="sm" variant="outline" className="min-h-11 sm:min-h-8"
-                      title={failedSecondaryExpansion.error} disabled={secondaryPrepMutation.isPending}
-                      onClick={() => secondaryPrepMutation.mutate(failedSecondaryExpansion.range.clipId)}>
-                      {st.syncPreviewUnavailable} · {t.retry}
-                    </Button>
+                {hasPlayableSource &&
+                  (sourcePrep?.status === "failed" || sourcePrepMutation.isError) && (
+                    <span
+                      role="alert"
+                      className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted/60 px-2 py-0.5 text-xs text-foreground"
+                    >
+                      <CircleAlert
+                        aria-hidden="true"
+                        className="size-3.5 shrink-0 text-destructive"
+                      />
+                      <span>
+                        {sourcePrepMutation.error?.message ||
+                          resolveEditorSourcePrepError(
+                            sourcePrep,
+                            sourceErrorMessages,
+                            st.syncPrimaryUnavailable,
+                          )}
+                      </span>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            type="button"
+                            size="icon-xs"
+                            variant="ghost"
+                            aria-label={t.retry}
+                            className="size-11 sm:size-6"
+                            disabled={sourcePrepMutation.isPending}
+                            onClick={() => sourcePrepMutation.mutate()}
+                          >
+                            <RotateCcw aria-hidden="true" className="size-3" />
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent side="bottom">{t.retry}</TooltipContent>
+                      </Tooltip>
+                    </span>
                   )}
+                {failedSecondaryExpansion && (
+                  <span
+                    role="alert"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted/60 px-2 py-0.5 text-xs text-foreground"
+                  >
+                    <CircleAlert
+                      aria-hidden="true"
+                      className="size-3.5 shrink-0 text-destructive"
+                    />
+                    <span>
+                      {secondaryPrepMutation.error?.message ||
+                        resolveEditorSourcePrepError(
+                          failedSecondaryExpansion,
+                          sourceErrorMessages,
+                          st.syncPreviewUnavailable,
+                        )}
+                    </span>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button
+                          type="button"
+                          size="icon-xs"
+                          variant="ghost"
+                          aria-label={t.retry}
+                          className="size-11 sm:size-6"
+                          disabled={secondaryPrepMutation.isPending}
+                          onClick={() =>
+                            secondaryPrepMutation.mutate(failedSecondaryExpansion.range.clipId)
+                          }
+                        >
+                          <RotateCcw aria-hidden="true" className="size-3" />
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom">{t.retry}</TooltipContent>
+                    </Tooltip>
+                  </span>
+                )}
                 {layout && (
                   <div
                     role="group"
@@ -2762,7 +2845,12 @@ function Editor({ data }: { data: EditorData }) {
                             <p>
                               {sourcePrep?.status === "unavailable"
                                 ? t.clipEditorSourceUnavailable
-                                : sourcePrep?.error ?? t.clipEditorSourceFailed}
+                                : sourcePrepMutation.error?.message ||
+                                  resolveEditorSourcePrepError(
+                                    sourcePrep,
+                                    sourceErrorMessages,
+                                    t.clipEditorSourceFailed,
+                                  )}
                             </p>
                             {sourcePrep?.status === "failed" && (
                               <Button
@@ -2872,11 +2960,13 @@ function Editor({ data }: { data: EditorData }) {
                         primaryBlocked={blockRenderedFallback}
                         primaryPrep={sourcePrep}
                         primaryRetryPending={sourcePrepMutation.isPending}
+                        primaryRetryError={sourcePrepMutation.error?.message}
                         onRetryPrimary={() => sourcePrepMutation.mutate()}
                         secondarySource={secondarySource}
                         secondarySources={mergedSecondarySources}
                         secondarySegmentStartSec={secondarySegmentStartSec}
                         secondaryRetryPending={secondaryPrepMutation.isPending}
+                        secondaryRetryError={secondaryPrepMutation.error?.message}
                         onRetrySecondary={(retryClipId) =>
                           secondaryPrepMutation.mutate(
                             retryClipId ?? activeSecondaryClip.id,

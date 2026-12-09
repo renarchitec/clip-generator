@@ -3305,7 +3305,104 @@ pub struct EditorSourceResult {
     pub duration_sec: f64,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub reached_eof: bool,
 }
+
+pub fn editor_source_attempt_budget(span_sec: f64) -> std::time::Duration {
+    let span = if span_sec.is_finite() && span_sec > 0.0 {
+        span_sec
+    } else {
+        0.0
+    };
+    let secs = (60.0 + span * 0.7).ceil() as u64;
+    std::time::Duration::from_secs(secs.clamp(180, 1320))
+}
+
+pub fn editor_source_work_budget(span_sec: f64) -> std::time::Duration {
+    let attempt = editor_source_attempt_budget(span_sec).as_secs();
+    std::time::Duration::from_secs(attempt * 2 + 90)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditorSourceErrorKind {
+    Timeout,
+    Truncated,
+    LiveUnsupported,
+    InvalidRange,
+    DownloadFailed,
+    Cancelled,
+}
+
+impl EditorSourceErrorKind {
+    pub const fn as_code(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Truncated => "truncated",
+            Self::LiveUnsupported => "live_unsupported",
+            Self::InvalidRange => "invalid_range",
+            Self::DownloadFailed => "download_failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditorSourceStage {
+    Validate,
+    Direct,
+    Fallback,
+    Outer,
+}
+
+impl EditorSourceStage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Validate => "validate",
+            Self::Direct => "direct",
+            Self::Fallback => "fallback",
+            Self::Outer => "outer",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EditorSourceError {
+    pub kind: EditorSourceErrorKind,
+    pub stage: EditorSourceStage,
+    pub requested_sec: f64,
+    pub actual_sec: Option<f64>,
+    pub source_duration_sec: Option<f64>,
+    pub elapsed_sec: f64,
+    pub note: Option<&'static str>,
+}
+
+impl std::fmt::Display for EditorSourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "editor_source_error:kind={} stage={} requested={:.3} actual={} source={} elapsed={:.2}s",
+            self.kind.as_code(),
+            self.stage.as_str(),
+            self.requested_sec,
+            self.actual_sec
+                .map(|v| format!("{v:.3}"))
+                .unwrap_or_else(|| "none".to_owned()),
+            self.source_duration_sec
+                .map(|v| format!("{v:.3}"))
+                .unwrap_or_else(|| "none".to_owned()),
+            self.elapsed_sec,
+        )?;
+        if let Some(note) = self.note {
+            write!(f, " note={note}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for EditorSourceError {}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

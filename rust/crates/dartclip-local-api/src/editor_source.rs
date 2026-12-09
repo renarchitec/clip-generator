@@ -1,13 +1,19 @@
 use super::*;
 pub(crate) use dartclip_core::editor_source_cache::format_range_key;
 use dartclip_core::{
-    editor_source_cache::{fingerprint, CACHE_CAP, CACHE_DIRECTORY, CACHE_TTL},
-    models::EditorSourceRequest,
+    editor_source_cache::{
+        fingerprint, CACHE_CAP, CACHE_DIRECTORY, CACHE_TTL, EOF_TOLERANCE_SEC,
+    },
+    models::{
+        editor_source_work_budget, EditorSourceError, EditorSourceErrorKind, EditorSourceRequest,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    io::Write as _,
     path::{Path, PathBuf},
+    sync::Mutex,
     time::{Duration, Instant, SystemTime},
 };
 use uuid::Uuid;
@@ -15,12 +21,41 @@ use uuid::Uuid;
 const EDITOR_SOURCE_BUCKET: &str = ".editor-source";
 const CACHE_DIR: &str = "cache";
 const STAGING_DIR: &str = "staging";
+const FAILURE_LOG_DIR: &str = "logs";
+const FAILURE_LOG_FILE: &str = "editor-source.log";
+const FAILURE_LOG_BACKUP: &str = "editor-source.log.1";
+const MAX_FAILURE_LOG_BYTES: u64 = 256 * 1024;
 const STATE_TTL: Duration = Duration::from_secs(60 * 60);
 const STATE_CAP: usize = 200;
-const WORK_WAIT: Duration = Duration::from_secs(8 * 60);
 const SETTLE_AFTER_CANCEL: Duration = Duration::from_secs(120);
 const GENERIC_PREP_FAIL: &str = "Video sumber asli tidak dapat disiapkan. Coba lagi.";
 pub(crate) const MAX_SECONDARY_EDITOR_SPAN_SEC: f64 = 900.;
+
+static FAILURE_LOG_LOCK: Mutex<()> = Mutex::new(());
+
+fn work_wait(span_sec: f64) -> Duration {
+    editor_source_work_budget(span_sec) + Duration::from_secs(60)
+}
+
+fn safe_error_message(kind: EditorSourceErrorKind) -> &'static str {
+    match kind {
+        EditorSourceErrorKind::Timeout => {
+            "Waktu unduh pratinjau sumber habis untuk rentang ini. Coba rentang lebih pendek atau coba lagi."
+        }
+        EditorSourceErrorKind::Truncated => {
+            "Unduhan pratinjau terhenti sebelum mencakup rentang yang dipilih. Coba lagi untuk mengunduh ulang."
+        }
+        EditorSourceErrorKind::LiveUnsupported => {
+            "Siaran langsung atau rekaman yang belum selesai belum dapat dipratinjau di sini."
+        }
+        EditorSourceErrorKind::InvalidRange => {
+            "Rentang yang dipilih berada di luar durasi video sumber."
+        }
+        EditorSourceErrorKind::DownloadFailed | EditorSourceErrorKind::Cancelled => {
+            GENERIC_PREP_FAIL
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Store {
@@ -33,7 +68,18 @@ pub(crate) struct Store {
 
 struct PrepState {
     file_path: Option<String>,
+    error_code: Option<&'static str>,
+    error: Option<&'static str>,
     updated_at: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct TerminalFailure {
+    kind: EditorSourceErrorKind,
+    stage: &'static str,
+    actual_sec: Option<f64>,
+    elapsed_sec: f64,
+    note: &'static str,
 }
 
 struct SharedFlight {
@@ -50,8 +96,16 @@ struct CacheMeta {
     url: String,
     start_sec: f64,
     end_sec: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_start_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_end_sec: Option<f64>,
     duration_sec: f64,
     reached_eof: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    eof_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    secondary_clip_id: Option<String>,
 }
 
 impl CacheMeta {
@@ -62,6 +116,48 @@ impl CacheMeta {
             && self.end_sec > self.start_sec
             && self.duration_sec.is_finite()
             && self.duration_sec > 0.
+            && self.key_start_sec.is_some() == self.key_end_sec.is_some()
+    }
+
+    fn normalized(mut self, dir_fingerprint: &str) -> Option<Self> {
+        if !self.valid() {
+            return None;
+        }
+        let key_start = self.key_start_sec.unwrap_or(self.start_sec);
+        let key_end = self.key_end_sec.unwrap_or(self.end_sec);
+        if !key_start.is_finite()
+            || !key_end.is_finite()
+            || key_start < 0.
+            || key_end <= key_start
+            || round_sec(self.start_sec) != round_sec(key_start)
+            || self.end_sec > round_sec(key_end) + 0.002
+        {
+            return None;
+        }
+        let expected_fp = fingerprint(
+            &self.url,
+            key_start,
+            key_end,
+            self.secondary_clip_id.as_deref().filter(|s| !s.is_empty()),
+            None,
+        );
+        let fp_matches = expected_fp.eq_ignore_ascii_case(dir_fingerprint);
+        if (self.key_start_sec.is_some() || self.key_end_sec.is_some()) && !fp_matches {
+            return None;
+        }
+        let short_unverified = !self.eof_verified
+            && ((self.reached_eof && !fp_matches)
+                || self.duration_sec + EOF_TOLERANCE_SEC < key_end - key_start
+                || self.duration_sec + EOF_TOLERANCE_SEC < self.end_sec - self.start_sec);
+        let effective_end = round_sec(self.end_sec.min(self.start_sec + self.duration_sec));
+        if effective_end <= self.start_sec {
+            return None;
+        }
+        self.end_sec = effective_end;
+        if short_unverified {
+            self.reached_eof = false;
+        }
+        Some(self)
     }
 }
 
@@ -278,16 +374,19 @@ impl Store {
                 prep_state_key(clip_id, &fingerprint),
                 PrepState {
                     file_path: Some(relative),
+                    error_code: None,
+                    error: None,
                     updated_at: Instant::now(),
                 },
             );
-            let offset = meta.as_ref().map_or(start, |meta| meta.start_sec);
+            let offset = meta.as_ref().map_or(start, |m| m.start_sec);
+            let covered_end = meta.as_ref().map_or(end, |m| m.end_sec);
             let mut prep = json!({
                 "status": "ready", "rangeKey": range_key,
                 "coveredStartSec": offset,
-                "coveredEndSec": meta.as_ref().map_or(end, |meta| meta.end_sec),
+                "coveredEndSec": covered_end,
             });
-            if meta.is_some_and(|meta| meta.reached_eof) {
+            if meta.as_ref().is_some_and(|m| m.reached_eof) {
                 prep["reachedEof"] = json!(true);
             }
             return ResolvedSource {
@@ -297,11 +396,13 @@ impl Store {
             };
         }
 
-        let response = |error: Option<&str>| ResolvedSource {
+        let response = |failure: Option<(&str, &str)>| ResolvedSource {
             source_url: None,
             source_timeline_offset: Some(start),
-            source_prep: Some(match error {
-                Some(error) => json!({"status":"failed","rangeKey":range_key,"error":error}),
+            source_prep: Some(match failure {
+                Some((code, error)) => {
+                    json!({"status":"failed","rangeKey":range_key,"errorCode":code,"error":error})
+                }
                 None => json!({"status":"preparing","rangeKey":range_key}),
             }),
         };
@@ -328,17 +429,20 @@ impl Store {
             return response(None);
         }
         self.detach_slot(&slot);
-        if self
+        if let Some(failed) = self
             .states
             .get(&state_key)
-            .is_some_and(|state| state.file_path.is_none())
+            .filter(|state| state.file_path.is_none())
         {
             if !retry {
-                return response(Some(GENERIC_PREP_FAIL));
+                return response(Some((
+                    failed.error_code.unwrap_or("download_failed"),
+                    failed.error.unwrap_or(GENERIC_PREP_FAIL),
+                )));
             }
             self.states.remove(&state_key);
         }
-        if self.flights.contains_key(&download_fp) {
+        if self.flights.contains_key(&download_fp) || state.0.stop.is_cancelled() {
             return response(None);
         }
         let permit = match state.0.editor_source_slots.clone().try_acquire_owned() {
@@ -346,7 +450,8 @@ impl Store {
             Err(_) => return response(None),
         };
         self.states.remove(&state_key);
-        let cancel = CancellationToken::new();
+        let cancel = state.0.stop.child_token();
+        let secondary_owned = secondary_clip_id.map(str::to_owned);
         self.slot_flights.insert(slot.clone(), download_fp.clone());
         self.flights.insert(
             download_fp.clone(),
@@ -359,25 +464,53 @@ impl Store {
             },
         );
         let app = state.clone();
+        let run_id = Uuid::new_v4().to_string();
         let request = EditorSourceRequest {
             url: url.to_owned(),
             start_sec: dl_start,
             end_sec: dl_end,
-            out_path: staging_relative(&Uuid::new_v4().to_string()),
+            out_path: staging_relative(&run_id),
         };
         tokio::spawn(async move {
-            let result = run_prepare(&app, &request, &cancel).await;
+            let started = Instant::now();
+            let outcome = run_prepare(&app, &request, &cancel, started).await;
             let mut store = app.0.editor_source.write().await;
-            let meta = result.and_then(|staged| {
-                if cancel.is_cancelled() {
-                    return None;
+            let result = match outcome {
+                Ok(staged) => {
+                    if cancel.is_cancelled() {
+                        Err(None)
+                    } else {
+                        match store.promote(
+                            &app.0.config.clips_dir,
+                            &download_fp,
+                            &request,
+                            secondary_owned.as_deref(),
+                            staged,
+                        ) {
+                            Ok(meta) => Ok(meta),
+                            Err(_) => Err(Some(TerminalFailure {
+                                kind: EditorSourceErrorKind::DownloadFailed,
+                                stage: "promote",
+                                actual_sec: None,
+                                elapsed_sec: started.elapsed().as_secs_f64(),
+                                note: "promote_failed",
+                            })),
+                        }
+                    }
                 }
-                store
-                    .promote(&app.0.config.clips_dir, &download_fp, &request, staged)
-                    .ok()
-            });
+                Err(failure) => Err(failure),
+            };
+            if let Err(Some(failure)) = result {
+                append_failure_log(
+                    &app.0.config.data_dir,
+                    &run_id,
+                    &download_fp,
+                    &request,
+                    failure,
+                );
+            }
             drop(permit);
-            store.finish_flight(&download_fp, meta);
+            store.finish_flight(&download_fp, result);
         });
         response(None)
     }
@@ -395,15 +528,25 @@ impl Store {
         }
     }
 
-    fn finish_flight(&mut self, fingerprint: &str, meta: Option<CacheMeta>) {
+    fn finish_flight(
+        &mut self,
+        fingerprint: &str,
+        result: Result<CacheMeta, Option<TerminalFailure>>,
+    ) {
+        let (meta, failure) = match result {
+            Ok(meta) => (Some(meta), None),
+            Err(failure) => (None, failure),
+        };
         if let Some(flight) = self.flights.remove(fingerprint) {
             for (slot, state_key) in flight.waiters {
                 self.slot_flights.remove(&slot);
-                if meta.is_none() {
+                if let Some(failure) = failure {
                     self.states.insert(
                         state_key,
                         PrepState {
                             file_path: None,
+                            error_code: Some(failure.kind.as_code()),
+                            error: Some(safe_error_message(failure.kind)),
                             updated_at: Instant::now(),
                         },
                     );
@@ -486,8 +629,19 @@ impl Store {
         workspace: bool,
     ) -> Option<(String, String, Option<CacheMeta>)> {
         let index = self.cache_index.as_ref()?;
-        if let Some(relative) = self.read_cached_file(root, exact) {
-            return Some((exact.to_owned(), relative, index.get(exact).cloned()));
+        if let Some(meta) = index.get(exact) {
+            if meta.url == url
+                && (!workspace || meta.end_sec - meta.start_sec <= MAX_SECONDARY_EDITOR_SPAN_SEC)
+                && covers(meta.start_sec, meta.end_sec, start, end, meta.reached_eof)
+            {
+                if let Some(relative) = self.read_cached_file(root, exact) {
+                    return Some((exact.to_owned(), relative, Some(meta.clone())));
+                }
+            }
+        } else if !root.join(CACHE_DIRECTORY).join(exact).join("meta.json").exists() {
+            if let Some(relative) = self.read_cached_file(root, exact) {
+                return Some((exact.to_owned(), relative, None));
+            }
         }
         let mut candidates: Vec<_> = index
             .iter()
@@ -508,7 +662,19 @@ impl Store {
         }
         if end - start > 1800. {
             // The downloader can only serve the first 1800 seconds of wider requests.
-            let meta = index.get(download_fp)?.clone();
+            let meta = index
+                .get(download_fp)
+                .filter(|meta| {
+                    meta.url == url
+                        && covers(
+                            meta.start_sec,
+                            meta.end_sec,
+                            start,
+                            start + 1800.,
+                            meta.reached_eof,
+                        )
+                })?
+                .clone();
             return self
                 .read_cached_file(root, download_fp)
                 .map(|relative| (download_fp.to_owned(), relative, Some(meta)));
@@ -521,21 +687,30 @@ impl Store {
         root: &Path,
         fingerprint: &str,
         request: &EditorSourceRequest,
+        secondary_clip_id: Option<&str>,
         staged: StagedSource,
     ) -> std::io::Result<CacheMeta> {
         let relative = cache_relative(fingerprint);
         let cache_abs = root.join(relative);
         let cache_dir = cache_abs.parent().unwrap();
+        let key_start_sec = round_sec(request.start_sec);
+        let key_end_sec = round_sec(request.end_sec);
         let meta = CacheMeta {
             url: request.url.clone(),
-            start_sec: request.start_sec,
+            start_sec: key_start_sec,
             end_sec: round_sec(request.end_sec.min(request.start_sec + staged.duration_sec)),
+            key_start_sec: Some(key_start_sec),
+            key_end_sec: Some(key_end_sec),
             duration_sec: staged.duration_sec,
-            reached_eof: staged.duration_sec < request.end_sec - request.start_sec - 1.5,
+            reached_eof: staged.reached_eof,
+            eof_verified: true,
+            secondary_clip_id: secondary_clip_id
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
         };
         std::fs::create_dir_all(cache_dir)?;
+        std::fs::rename(&staged.path, &cache_abs)?;
         std::fs::write(cache_dir.join("meta.json"), serde_json::to_vec(&meta)?)?;
-        std::fs::rename(&staged.path, cache_abs)?;
         Ok(meta)
     }
 
@@ -582,6 +757,21 @@ impl Store {
     }
 
     fn prune_cache(&mut self, clips_dir: &Path) {
+        let staging_root = clips_dir.join(EDITOR_SOURCE_BUCKET).join(STAGING_DIR);
+        if let Ok(staging) = std::fs::read_dir(staging_root) {
+            for entry in staging.flatten() {
+                if let Ok(meta) = entry.path().symlink_metadata() {
+                    if !meta.file_type().is_symlink()
+                        && meta.is_dir()
+                        && SystemTime::now()
+                            .duration_since(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH))
+                            .is_ok_and(|age| age > Duration::from_secs(2 * 60 * 60))
+                    {
+                        let _ = std::fs::remove_dir_all(entry.path());
+                    }
+                }
+            }
+        }
         let cache_root = clips_dir.join(EDITOR_SOURCE_BUCKET).join(CACHE_DIR);
         let Ok(entries) = std::fs::read_dir(&cache_root) else {
             return;
@@ -643,19 +833,6 @@ impl Store {
             }
             ranked.remove(0);
         }
-        let staging_root = clips_dir.join(EDITOR_SOURCE_BUCKET).join(STAGING_DIR);
-        if let Ok(staging) = std::fs::read_dir(staging_root) {
-            for entry in staging.flatten() {
-                if let Ok(meta) = entry.metadata() {
-                    if SystemTime::now()
-                        .duration_since(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH))
-                        .is_ok_and(|age| age > Duration::from_secs(2 * 60 * 60))
-                    {
-                        let _ = std::fs::remove_dir_all(entry.path());
-                    }
-                }
-            }
-        }
     }
 
     fn prune_states(&mut self) {
@@ -690,14 +867,128 @@ fn hydrate_cache_index(root: &Path) -> HashMap<String, CacheMeta> {
             let meta: CacheMeta =
                 serde_json::from_slice(&std::fs::read(entry.path().join("meta.json")).ok()?)
                     .ok()?;
-            meta.valid().then_some((fingerprint, meta))
+            meta.normalized(&fingerprint).map(|meta| (fingerprint, meta))
         })
         .collect()
+}
+
+pub(crate) fn sanitize_failure_log_field(raw: &str) -> String {
+    let mut cleaned = Vec::new();
+    for token in raw.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if lower.contains("://")
+            || lower.starts_with("http:")
+            || lower.starts_with("https:")
+            || lower.contains("cookie")
+            || lower.contains("sig=")
+            || lower.contains("signature=")
+            || lower.contains("expire=")
+            || lower.contains("token=")
+            || lower.contains("key=")
+            || token.starts_with("--")
+            || token.contains('?')
+            || token.contains('/')
+            || token.contains('\\')
+        {
+            cleaned.push("[redacted]".to_owned());
+            continue;
+        }
+        let safe: String = token
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+            .collect();
+        if !safe.is_empty() {
+            cleaned.push(safe);
+        }
+    }
+    let joined = if cleaned.is_empty() {
+        "unknown".to_owned()
+    } else {
+        cleaned.join("_")
+    };
+    if joined.len() <= 96 {
+        joined
+    } else {
+        joined[..96].to_owned()
+    }
+}
+
+fn append_failure_log(
+    data_dir: &Path,
+    run_id: &str,
+    fingerprint: &str,
+    request: &EditorSourceRequest,
+    failure: TerminalFailure,
+) {
+    let _guard = FAILURE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let logs_dir = data_dir.join(FAILURE_LOG_DIR);
+    if std::fs::create_dir_all(&logs_dir).is_err() {
+        return;
+    }
+    if !logs_dir
+        .symlink_metadata()
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+    {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&logs_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let log_path = logs_dir.join(FAILURE_LOG_FILE);
+    if let Ok(meta) = log_path.symlink_metadata() {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return;
+        }
+    }
+    let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let requested_sec = (request.end_sec - request.start_sec).max(0.);
+    let actual = failure
+        .actual_sec
+        .map(|sec| format!("{sec:.3}"))
+        .unwrap_or_else(|| "none".to_owned());
+    let reason = sanitize_failure_log_field(failure.note);
+    let line = format!(
+        "{ts} run={run_id} fp={fingerprint} code={} stage={} window={:.3}..{:.3} requested_sec={requested_sec:.3} actual_sec={actual} elapsed_sec={:.2} reason={reason}\n",
+        failure.kind.as_code(),
+        failure.stage,
+        request.start_sec,
+        request.end_sec,
+        failure.elapsed_sec,
+    );
+    let existing_len = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+    if existing_len.saturating_add(line.len() as u64) > MAX_FAILURE_LOG_BYTES && existing_len > 0 {
+        let backup = logs_dir.join(FAILURE_LOG_BACKUP);
+        if backup
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return;
+        }
+        let _ = std::fs::rename(&log_path, &backup);
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut file) = opts.open(&log_path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = file.write_all(line.as_bytes());
+    }
 }
 
 struct StagedSource {
     path: PathBuf,
     duration_sec: f64,
+    reached_eof: bool,
     _dir: StagingDir,
 }
 
@@ -713,22 +1004,78 @@ async fn run_prepare(
     state: &AppState,
     request: &EditorSourceRequest,
     cancel: &CancellationToken,
-) -> Option<StagedSource> {
+    started: Instant,
+) -> Result<StagedSource, Option<TerminalFailure>> {
     let root = &state.0.config.clips_dir;
-    let staging_dir = root.join(&request.out_path).parent()?.to_owned();
-    std::fs::create_dir_all(&staging_dir).ok()?;
+    let fail = |kind, stage, actual_sec, note| {
+        Some(TerminalFailure {
+            kind,
+            stage,
+            actual_sec,
+            elapsed_sec: started.elapsed().as_secs_f64(),
+            note,
+        })
+    };
+    let Some(staging_dir) = root.join(&request.out_path).parent().map(Path::to_owned) else {
+        return Err(fail(
+            EditorSourceErrorKind::DownloadFailed,
+            "validate",
+            None,
+            "staging_path",
+        ));
+    };
+    if std::fs::create_dir_all(&staging_dir).is_err() {
+        return Err(fail(
+            EditorSourceErrorKind::DownloadFailed,
+            "validate",
+            None,
+            "staging_dir",
+        ));
+    }
     let dir = StagingDir(staging_dir);
     let (pipeline, _) = tokio::select! {
-        _ = cancel.cancelled() => return None,
-        result = state.pipeline() => result.ok()?,
+        _ = cancel.cancelled() => return Err(None),
+        result = state.pipeline() => match result {
+            Ok(pair) => pair,
+            Err(_) => return Err(fail(EditorSourceErrorKind::DownloadFailed, "validate", None, "tools_unavailable")),
+        },
     };
+    let wait = work_wait(request.end_sec - request.start_sec);
     let mut work = Box::pin(pipeline.run_editor_source(request, cancel));
-    let result = match tokio::time::timeout(WORK_WAIT, work.as_mut()).await {
-        Ok(result) => result.ok()?,
+    let result = match tokio::time::timeout(wait, work.as_mut()).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(err)) => {
+            if cancel.is_cancelled() {
+                return Err(None);
+            }
+            if let Some(typed) = err.downcast_ref::<EditorSourceError>() {
+                if typed.kind == EditorSourceErrorKind::Cancelled {
+                    return Err(None);
+                }
+                return Err(Some(TerminalFailure {
+                    kind: typed.kind,
+                    stage: typed.stage.as_str(),
+                    actual_sec: typed.actual_sec,
+                    elapsed_sec: started.elapsed().as_secs_f64(),
+                    note: typed.note.unwrap_or(typed.kind.as_code()),
+                }));
+            }
+            return Err(fail(
+                EditorSourceErrorKind::DownloadFailed,
+                "fallback",
+                None,
+                "pipeline_failed",
+            ));
+        }
         Err(_) => {
             cancel.cancel();
             let _ = tokio::time::timeout(SETTLE_AFTER_CANCEL, work).await;
-            return None;
+            return Err(fail(
+                EditorSourceErrorKind::Timeout,
+                "outer",
+                None,
+                "outer_work_wait_timeout",
+            ));
         }
     };
     if result.file != request.out_path
@@ -741,15 +1088,43 @@ async fn run_prepare(
         || result.width % 2 != 0
         || result.height % 2 != 0
     {
-        return None;
+        return Err(fail(
+            EditorSourceErrorKind::DownloadFailed,
+            "validate",
+            Some(result.duration_sec),
+            "invalid_dimensions",
+        ));
     }
-    let path = media::checked_path(root, &request.out_path).ok()?;
-    if path.metadata().ok()?.len() == 0 {
-        return None;
+    if !result.reached_eof
+        && result.duration_sec + EOF_TOLERANCE_SEC < request.end_sec - request.start_sec
+    {
+        return Err(fail(
+            EditorSourceErrorKind::Truncated,
+            "validate",
+            Some(result.duration_sec),
+            "short_unverified_output",
+        ));
     }
-    Some(StagedSource {
+    let Ok(path) = media::checked_path(root, &request.out_path) else {
+        return Err(fail(
+            EditorSourceErrorKind::DownloadFailed,
+            "validate",
+            Some(result.duration_sec),
+            "invalid_staged_path",
+        ));
+    };
+    if path.metadata().map(|m| m.len()).unwrap_or(0) == 0 {
+        return Err(fail(
+            EditorSourceErrorKind::DownloadFailed,
+            "validate",
+            Some(result.duration_sec),
+            "empty_staged_file",
+        ));
+    }
+    Ok(StagedSource {
         path,
         duration_sec: result.duration_sec,
+        reached_eof: result.reached_eof,
         _dir: dir,
     })
 }
@@ -811,8 +1186,12 @@ mod tests {
                     url: url.to_owned(),
                     start_sec: start,
                     end_sec: end,
+                    key_start_sec: None,
+                    key_end_sec: None,
                     duration_sec: end - start,
                     reached_eof: false,
+                    eof_verified: false,
+                    secondary_clip_id: None,
                 })
                 .unwrap(),
             )
@@ -889,7 +1268,7 @@ mod tests {
         assert_eq!(prep["status"], "preparing");
         assert!(token.is_cancelled());
         assert!(store.states.is_empty());
-        store.finish_flight(&fp, None);
+        store.finish_flight(&fp, Err(None));
         drop(permit);
         let prep = store
             .resolve_for_get(&state, "a", url, 300., 310., None)
@@ -950,8 +1329,12 @@ mod tests {
                     url: "https://youtube.test/v".to_owned(),
                     start_sec: 1.0,
                     end_sec: 9.0,
+                    key_start_sec: None,
+                    key_end_sec: None,
                     duration_sec: 8.0,
                     reached_eof: false,
+                    eof_verified: false,
+                    secondary_clip_id: None,
                 })
                 .unwrap(),
             )
@@ -974,5 +1357,202 @@ mod tests {
             .filter(|e| valid_fingerprint(&e.file_name().to_string_lossy()))
             .count();
         assert_eq!(valid_count, CACHE_CAP);
+    }
+
+    #[test]
+    fn prune_cache_cleans_stale_staging_even_when_cache_dir_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let staging_root = root.path().join(EDITOR_SOURCE_BUCKET).join(STAGING_DIR);
+        let stale = staging_root.join("stale-run");
+        let fresh = staging_root.join("fresh-run");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::create_dir_all(&fresh).unwrap();
+        let stale_file = std::fs::File::create(stale.join("source.mp4")).unwrap();
+        let _ = std::fs::File::create(fresh.join("source.mp4")).unwrap();
+        filetime_backdate(&stale, &stale_file, Duration::from_secs(3 * 3600));
+
+        let mut store = Store::default();
+        store.prune_cache(root.path());
+        assert!(!stale.exists(), "stale staging dir must be pruned without cache dir");
+        assert!(fresh.is_dir(), "fresh staging dir must be preserved");
+    }
+
+    fn filetime_backdate(dir: &Path, file: &std::fs::File, age: Duration) {
+        let past = SystemTime::now() - age;
+        file.set_modified(past).unwrap();
+        if let Ok(dir_handle) = std::fs::File::open(dir) {
+            let _ = dir_handle.set_modified(past);
+        }
+    }
+
+    #[test]
+    fn failure_log_sanitizes_secrets_and_rotates_when_bounded_size_exceeded() {
+        let raw = "https://googlevideo.com/videoplayback?expire=999&sig=TOPSECRET --cookies /Users/ren/cookies.txt token=abc123 direct_timeout";
+        let sanitized = sanitize_failure_log_field(raw);
+        assert!(!sanitized.contains("TOPSECRET"), "{sanitized}");
+        assert!(!sanitized.contains("googlevideo"), "{sanitized}");
+        assert!(!sanitized.contains("cookies.txt"), "{sanitized}");
+        assert!(!sanitized.contains("token="), "{sanitized}");
+        assert!(sanitized.contains("direct_timeout"), "{sanitized}");
+
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        let req = EditorSourceRequest {
+            url: "https://youtube.com/watch?v=secret_watch_id".to_owned(),
+            start_sec: 65.15,
+            end_sec: 965.15,
+            out_path: ".editor-source/staging/run/source.mp4".to_owned(),
+        };
+        for i in 0..2600 {
+            append_failure_log(
+                &data_dir,
+                &format!("run-{i:04}"),
+                "e0fb479fbe85d727c043d4ac5aadf7be",
+                &req,
+                TerminalFailure {
+                    kind: EditorSourceErrorKind::Truncated,
+                    stage: "fallback",
+                    actual_sec: Some(251.867),
+                    elapsed_sec: 150.25,
+                    note: "https://googlevideo.com/videoplayback?sig=LEAK --cookies /tmp/c.txt direct_truncated",
+                },
+            );
+        }
+        let log_path = data_dir.join(FAILURE_LOG_DIR).join(FAILURE_LOG_FILE);
+        let backup_path = data_dir.join(FAILURE_LOG_DIR).join(FAILURE_LOG_BACKUP);
+        assert!(log_path.is_file());
+        assert!(backup_path.is_file(), "log must rotate once cap is reached");
+        assert!(log_path.metadata().unwrap().len() <= MAX_FAILURE_LOG_BYTES);
+        assert!(backup_path.metadata().unwrap().len() <= MAX_FAILURE_LOG_BYTES);
+        let content = std::fs::read_to_string(&log_path).unwrap();
+        assert!(!content.contains("LEAK"));
+        assert!(!content.contains("secret_watch_id"));
+        assert!(content.contains("code=truncated"));
+        assert!(content.contains("actual_sec=251.867"));
+    }
+
+    #[tokio::test]
+    async fn legacy_unverified_short_eof_does_not_poison_exact_or_covering_lookups() {
+        let root = tempfile::tempdir().unwrap();
+        let state = app(root.path());
+        let url = "https://example.test/long-vod";
+        let fp_900 = source_fingerprint(url, 65.15, 965.15);
+        let file = state.0.config.clips_dir.join(cache_relative(&fp_900));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"partial-251s").unwrap();
+        std::fs::write(
+            file.with_file_name("meta.json"),
+            serde_json::to_vec(&CacheMeta {
+                url: url.to_owned(),
+                start_sec: 65.15,
+                end_sec: 317.017,
+                key_start_sec: None,
+                key_end_sec: None,
+                duration_sec: 251.867,
+                reached_eof: true,
+                eof_verified: false,
+                secondary_clip_id: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut store = Store::default();
+        let _hold = state
+            .0
+            .editor_source_slots
+            .clone()
+            .try_acquire_many_owned(4)
+            .unwrap();
+
+        let exact_900 = store
+            .resolve_for_get(&state, WORKSPACE_SCOPE, url, 65.15, 965.15, None)
+            .await;
+        assert_eq!(exact_900.source_url, None);
+        assert_eq!(exact_900.source_prep.unwrap()["status"], "preparing");
+
+        let wider = store
+            .resolve_for_get(&state, WORKSPACE_SCOPE, url, 70.0, 400.0, None)
+            .await;
+        assert_eq!(wider.source_url, None);
+        assert_eq!(wider.source_prep.unwrap()["status"], "preparing");
+
+        let genuinely_covered = store
+            .resolve_for_get(&state, WORKSPACE_SCOPE, url, 70.0, 150.0, None)
+            .await;
+        assert_eq!(
+            genuinely_covered.source_url,
+            Some(stream_path(WORKSPACE_SCOPE, &fp_900))
+        );
+        let prep = genuinely_covered.source_prep.unwrap();
+        assert_eq!(prep["status"], "ready");
+        assert_eq!(prep["coveredEndSec"], 317.017);
+        assert!(prep.get("reachedEof").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn app_stop_token_cancels_active_prep_and_cleans_staging() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("data/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(
+            bin.join("yt-dlp"),
+            "#!/bin/sh\nsleep 30\n",
+        )
+        .unwrap();
+        for name in ["ffprobe", "ffmpeg"] {
+            std::fs::write(bin.join(name), "#!/bin/sh\nexit 0\n").unwrap();
+        }
+        for name in ["yt-dlp", "ffprobe", "ffmpeg"] {
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let state = app(root.path());
+        let url = "https://youtube.com/watch?v=stop_cancel";
+        {
+            let mut store = state.0.editor_source.write().await;
+            let res = store.resolve(&state, WORKSPACE_SCOPE, url, (10.0, 40.0), None, false);
+            assert_eq!(res.source_prep.unwrap()["status"], "preparing");
+        }
+        let staging_root = state
+            .0
+            .config
+            .clips_dir
+            .join(EDITOR_SOURCE_BUCKET)
+            .join(STAGING_DIR);
+        for _ in 0..60 {
+            if std::fs::read_dir(&staging_root)
+                .ok()
+                .is_some_and(|mut d| d.next().is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        state.0.stop.cancel();
+        for _ in 0..80 {
+            if state.0.editor_source.read().await.flights.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(state.0.editor_source.read().await.flights.is_empty());
+        let remaining_staging = std::fs::read_dir(&staging_root)
+            .map(|d| d.count())
+            .unwrap_or(0);
+        assert_eq!(remaining_staging, 0, "staging run dir must be removed on stop");
+        assert!(
+            !state
+                .0
+                .config
+                .data_dir
+                .join(FAILURE_LOG_DIR)
+                .join(FAILURE_LOG_FILE)
+                .exists(),
+            "app stop cancellation must not record a terminal failure log"
+        );
     }
 }

@@ -9,6 +9,7 @@ import {
   type ClipEditorLastRender,
   type ClipEditorRenderProgress,
   type ClipEditorRenderStatus,
+  type ClipEditorSourceErrorCode,
   type ClipEditorSourcePrep,
   type EditorCaptionSource,
   type EditorCaptionSourceStatus,
@@ -18,6 +19,7 @@ import {
 export type {
   ClipActiveRenderSummary,
   ClipEditorRenderMode,
+  ClipEditorSourceErrorCode,
   WorkspacePreviewSourceClipInput,
   WorkspacePreviewSourceRequest,
   WorkspacePreviewSourceResponse,
@@ -92,6 +94,27 @@ export type LastRender = Omit<ClipEditorLastRender, "pendingSettings"> & {
   pendingSettings?: Settings
 }
 export type EditorSourcePrep = ClipEditorSourcePrep
+export type EditorSourceErrorMessages = Record<ClipEditorSourceErrorCode, string>
+
+const LEGACY_GENERIC_PREP_ERRORS = new Set([
+  "Video sumber asli tidak dapat disiapkan. Coba lagi.",
+])
+
+export function resolveEditorSourcePrepError(
+  prep: Pick<EditorSourcePrep, "errorCode" | "error"> | null | undefined,
+  messages: EditorSourceErrorMessages,
+  fallback?: string,
+): string | undefined {
+  if (!prep) return fallback
+  if (prep.errorCode && Object.hasOwn(messages, prep.errorCode)) {
+    return messages[prep.errorCode]
+  }
+  const raw = prep.error?.trim()
+  if (raw && LEGACY_GENERIC_PREP_ERRORS.has(raw)) {
+    return messages.download_failed
+  }
+  return raw || fallback
+}
 
 export const WORKSPACE_PREVIEW_SOURCE_PATH = "/editor/preview-source"
 
@@ -172,13 +195,22 @@ export function sourcePrepMatchesTrim(
   sourcePrep: EditorSourcePrep | null | undefined,
   trimStart: number,
   trimEnd: number,
+  sourceDurationSec?: number | null,
 ) {
   if (!sourcePrep) return true
   if (hasCoveredBounds(sourcePrep)) {
+    const knownDur =
+      typeof sourceDurationSec === "number" &&
+      Number.isFinite(sourceDurationSec) &&
+      sourceDurationSec > 0
+        ? sourceDurationSec
+        : null
+    const effectiveEof =
+      Boolean(sourcePrep.reachedEof) &&
+      (knownDur === null || sourcePrep.coveredEndSec + 1.5 >= knownDur)
     return (
       trimStart >= sourcePrep.coveredStartSec - COVERAGE_EPSILON_SEC &&
-      (trimEnd <= sourcePrep.coveredEndSec + COVERAGE_EPSILON_SEC ||
-        Boolean(sourcePrep.reachedEof))
+      (trimEnd <= sourcePrep.coveredEndSec + COVERAGE_EPSILON_SEC || effectiveEof)
     )
   }
   return sourcePrep.rangeKey === editorRangeKey(trimStart, trimEnd)
@@ -191,6 +223,7 @@ export function isRangeCoveredBySource(input: {
   duration: number
   trimStart: number
   trimEnd: number
+  sourceDurationSec?: number | null
 }): boolean {
   if (!input.sourceUrl) return false
   if (!validTrim(input.trimStart, input.trimEnd)) return false
@@ -202,11 +235,21 @@ export function isRangeCoveredBySource(input: {
     return false
   }
   if (hasCoveredBounds(input.sourcePrep)) {
-    return sourcePrepMatchesTrim(input.sourcePrep, input.trimStart, input.trimEnd)
+    return sourcePrepMatchesTrim(
+      input.sourcePrep,
+      input.trimStart,
+      input.trimEnd,
+      input.sourceDurationSec,
+    )
   }
   if (
     input.sourcePrep?.status === "ready" &&
-    sourcePrepMatchesTrim(input.sourcePrep, input.trimStart, input.trimEnd)
+    sourcePrepMatchesTrim(
+      input.sourcePrep,
+      input.trimStart,
+      input.trimEnd,
+      input.sourceDurationSec,
+    )
   ) {
     return true
   }
@@ -230,6 +273,7 @@ export function originalPreviewReady(input: {
   trimEnd: number
   offset?: number
   duration?: number
+  sourceDurationSec?: number | null
 }) {
   if (!input.sourceUrl) return false
   if (
@@ -238,7 +282,14 @@ export function originalPreviewReady(input: {
   ) {
     return false
   }
-  if (sourcePrepMatchesTrim(input.sourcePrep, input.trimStart, input.trimEnd)) {
+  if (
+    sourcePrepMatchesTrim(
+      input.sourcePrep,
+      input.trimStart,
+      input.trimEnd,
+      input.sourceDurationSec,
+    )
+  ) {
     return true
   }
   if (hasCoveredBounds(input.sourcePrep)) return false

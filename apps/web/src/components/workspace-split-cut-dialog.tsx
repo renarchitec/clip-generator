@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { CircleAlert, LoaderCircle, Scissors, Volume2, VolumeX } from "lucide-react"
+import { CircleAlert, LoaderCircle, RotateCcw, Scissors, Volume2, VolumeX } from "lucide-react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
   ResponsiveDialog,
   ResponsiveDialogContent,
@@ -31,6 +32,7 @@ import {
   firstSplitPreviewVideo,
   isRangeCoveredBySource,
   originalPreviewReady,
+  resolveEditorSourcePrepError,
   retainEditorSourcePreviews,
   sanitizeEditorPrimarySegments,
   sanitizeEditorSplitTimeline,
@@ -38,6 +40,8 @@ import {
   secondarySourceRangeKey,
   uncoveredSecondarySourceRanges,
   validTrim,
+  type ClipEditorSourceErrorCode,
+  type EditorSourceErrorMessages,
   type EditorSourceFields,
   type SecondarySourceRangeParam,
   type Settings,
@@ -97,7 +101,11 @@ type CutHistoryEntry = {
   splitTimeline: SplitScreenSegment[] | null | undefined
 }
 
-type SecondaryPrepFailure = { range: SecondarySourceRangeParam; error?: string }
+type SecondaryPrepFailure = {
+  range: SecondarySourceRangeParam
+  errorCode?: ClipEditorSourceErrorCode
+  error?: string
+}
 
 const MAX_CUT_HISTORY = 20
 
@@ -361,6 +369,7 @@ function WorkspaceSplitCutSession({
     trimEnd: committedSourceRange.end,
     offset,
     duration,
+    sourceDurationSec: normalizedPrimary.durationSec,
   })
   const hasPlayableSource =
     Boolean(sourceFields.sourceUrl) &&
@@ -392,6 +401,7 @@ function WorkspaceSplitCutSession({
       } else {
         next[clipId] = {
           range: pendingSecondaryRange,
+          errorCode: prep?.errorCode,
           error: prep?.error ?? previewQuery.error?.message,
         }
       }
@@ -464,6 +474,23 @@ function WorkspaceSplitCutSession({
     },
   })
 
+  const sourceErrorMessages = useMemo<EditorSourceErrorMessages>(
+    () => ({
+      timeout: t.editorSourceErrorTimeout,
+      truncated: t.editorSourceErrorTruncated,
+      live_unsupported: t.editorSourceErrorLiveUnsupported,
+      invalid_range: t.editorSourceErrorInvalidRange,
+      download_failed: t.editorSourceErrorDownloadFailed,
+    }),
+    [
+      t.editorSourceErrorDownloadFailed,
+      t.editorSourceErrorInvalidRange,
+      t.editorSourceErrorLiveUnsupported,
+      t.editorSourceErrorTimeout,
+      t.editorSourceErrorTruncated,
+    ],
+  )
+
   const commitSourceRange = useCallback(
     (nextStart: number, nextEnd: number) => {
       if (normalizedPrimary.kind !== "url") return
@@ -476,10 +503,12 @@ function WorkspaceSplitCutSession({
           duration,
           trimStart: nextStart,
           trimEnd: nextEnd,
+          sourceDurationSec: normalizedPrimary.durationSec,
         })
       ) {
         return
       }
+      retryPrimaryMutation.reset()
       setCommittedSourceRange((prev) =>
         editorRangeKey(prev.start, prev.end) === editorRangeKey(nextStart, nextEnd)
           ? prev
@@ -488,8 +517,10 @@ function WorkspaceSplitCutSession({
     },
     [
       duration,
+      normalizedPrimary.durationSec,
       normalizedPrimary.kind,
       offset,
+      retryPrimaryMutation,
       sourceFields.sourcePrep,
       sourceFields.sourceUrl,
     ],
@@ -959,15 +990,21 @@ function WorkspaceSplitCutSession({
             <CircleAlert aria-hidden="true" className="size-4" />
             <AlertDescription className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span>{previewQuery.error?.message || t.workspaceSplitCutError}</span>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="min-h-11 sm:min-h-8"
-                onClick={() => void previewQuery.refetch()}
-              >
-                {t.retry}
-              </Button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="icon-xs"
+                    aria-label={t.retry}
+                    className="size-11 sm:size-8"
+                    onClick={() => void previewQuery.refetch()}
+                  >
+                    <RotateCcw aria-hidden="true" className="size-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">{t.retry}</TooltipContent>
+              </Tooltip>
             </AlertDescription>
           </Alert>
         )}
@@ -992,54 +1029,128 @@ function WorkspaceSplitCutSession({
                     {t.clipEditorSourceExpanding}
                   </span>
                 )}
-                {hasPlayableSource && sourcePrep?.status === "failed" && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    className="min-h-11 text-xs sm:min-h-7"
-                    title={sourcePrep.error}
-                    disabled={retryPrimaryMutation.isPending}
-                    onClick={() => retryPrimaryMutation.mutate()}
-                  >
-                    {st.syncPrimaryUnavailable} · {t.retry}
-                  </Button>
-                )}
-                {failedSecondaryExpansion && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    className="min-h-11 text-xs sm:min-h-7"
-                    title={failedSecondaryExpansion.error}
-                    disabled={retrySecondaryMutation.isPending}
-                    onClick={() =>
-                      retrySecondaryMutation.mutate(failedSecondaryExpansion.range.clipId)
-                    }
-                  >
-                    {st.syncPreviewUnavailable} · {t.retry}
-                  </Button>
-                )}
               </div>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                onClick={() => {
-                  const nextMuted = !muted
-                  if (primaryVideoRef.current) primaryVideoRef.current.muted = nextMuted
-                  setMuted(nextMuted)
-                }}
-                aria-label={muted ? t.unmuteClip : t.muteClip}
-                className="size-11 text-muted-foreground hover:text-foreground sm:size-7"
-              >
-                {muted ? (
-                  <VolumeX className="size-3.5" aria-hidden="true" />
-                ) : (
-                  <Volume2 className="size-3.5" aria-hidden="true" />
-                )}
-              </Button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    onClick={() => {
+                      const nextMuted = !muted
+                      if (primaryVideoRef.current) primaryVideoRef.current.muted = nextMuted
+                      setMuted(nextMuted)
+                    }}
+                    aria-label={muted ? t.unmuteClip : t.muteClip}
+                    className="size-11 text-muted-foreground hover:text-foreground sm:size-7"
+                  >
+                    {muted ? (
+                      <VolumeX className="size-3.5" aria-hidden="true" />
+                    ) : (
+                      <Volume2 className="size-3.5" aria-hidden="true" />
+                    )}
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">
+                  {muted ? t.unmuteClip : t.muteClip}
+                </TooltipContent>
+              </Tooltip>
             </div>
+
+            {hasPlayableSource &&
+              (sourcePrep?.status === "failed" ||
+                retryPrimaryMutation.isError ||
+                (previewQuery.isError && !isExpandingSource)) && (
+                <div
+                  role="alert"
+                  className="flex items-center justify-between gap-2 border-b border-border bg-muted/60 px-3 py-1.5 text-xs text-foreground"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <CircleAlert
+                      aria-hidden="true"
+                      className="size-3.5 shrink-0 text-destructive"
+                    />
+                    <span className="min-w-0 leading-snug">
+                      {st.mainVideo}:{" "}
+                      {retryPrimaryMutation.error?.message ||
+                        (sourcePrep?.status === "failed"
+                          ? resolveEditorSourcePrepError(
+                              sourcePrep,
+                              sourceErrorMessages,
+                              st.syncPrimaryUnavailable,
+                            )
+                          : previewQuery.error?.message || t.workspaceSplitCutError)}
+                    </span>
+                  </div>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        type="button"
+                        size="icon-xs"
+                        variant="outline"
+                        aria-label={t.retry}
+                        className="size-11 shrink-0 sm:size-7"
+                        disabled={retryPrimaryMutation.isPending}
+                        onClick={() => {
+                          if (sourcePrep?.status === "failed") {
+                            retryPrimaryMutation.mutate()
+                          } else {
+                            retryPrimaryMutation.reset()
+                            void previewQuery.refetch()
+                          }
+                        }}
+                      >
+                        <RotateCcw aria-hidden="true" className="size-3.5" />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom">{t.retry}</TooltipContent>
+                  </Tooltip>
+                </div>
+              )}
+
+            {(failedSecondaryExpansion ||
+              (Boolean(secondarySource?.url) && retrySecondaryMutation.isError)) && (
+              <div
+                role="alert"
+                className="flex items-center justify-between gap-2 border-b border-border bg-muted/60 px-3 py-1.5 text-xs text-foreground"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <CircleAlert
+                    aria-hidden="true"
+                    className="size-3.5 shrink-0 text-destructive"
+                  />
+                  <span className="min-w-0 leading-snug">
+                    {st.broll}:{" "}
+                    {retrySecondaryMutation.error?.message ||
+                      resolveEditorSourcePrepError(
+                        failedSecondaryExpansion,
+                        sourceErrorMessages,
+                        st.syncPreviewUnavailable,
+                      )}
+                  </span>
+                </div>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      type="button"
+                      size="icon-xs"
+                      variant="outline"
+                      aria-label={t.retry}
+                      className="size-11 shrink-0 sm:size-7"
+                      disabled={retrySecondaryMutation.isPending}
+                      onClick={() => {
+                        const targetId =
+                          failedSecondaryExpansion?.range.clipId ?? activeSecondaryClip?.id
+                        if (targetId) retrySecondaryMutation.mutate(targetId)
+                      }}
+                    >
+                      <RotateCcw aria-hidden="true" className="size-3.5" />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">{t.retry}</TooltipContent>
+                </Tooltip>
+              </div>
+            )}
 
             <div className="relative flex min-h-[280px] flex-1 items-center justify-center bg-zinc-950 p-3 sm:min-h-[340px]">
               {!previewQuery.data && previewQuery.isPending ? (
@@ -1067,11 +1178,13 @@ function WorkspaceSplitCutSession({
                     primaryBlocked={primaryBlocked}
                     primaryPrep={sourcePrep}
                     primaryRetryPending={retryPrimaryMutation.isPending}
+                    primaryRetryError={retryPrimaryMutation.error?.message}
                     onRetryPrimary={() => retryPrimaryMutation.mutate()}
                     secondarySource={secondarySource}
                     secondarySources={mergedSecondarySources}
                     secondarySegmentStartSec={secondarySegmentStartSec}
                     secondaryRetryPending={retrySecondaryMutation.isPending}
+                    secondaryRetryError={retrySecondaryMutation.error?.message}
                     onRetrySecondary={(clipId) => {
                       if (clipId) retrySecondaryMutation.mutate(clipId)
                     }}

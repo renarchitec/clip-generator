@@ -11,7 +11,10 @@ import { loadSource } from '../testing/load-source.ts';
 const resolve = createRequire(import.meta.url).resolve;
 const {
   ClipEditorSourceService,
+  classifyEditorSourceFailure,
+  editorSourceErrorMessage,
   editorSourceStreamPath,
+  editorSourceWorkerWaitMs,
   paddedDownloadRange,
   prepStateKey,
   sourceFingerprint,
@@ -246,6 +249,7 @@ test('concurrent prepares for the same fingerprint share one queue job', async (
       durationSec: 10,
       width: 1280,
       height: 720,
+      reachedEof: true,
     };
   });
   const service = new ClipEditorSourceService(...[
@@ -382,6 +386,7 @@ test('staged worker file promotes to owner-readable cache after prepare', async 
       durationSec: 5,
       width: 640,
       height: 360,
+      reachedEof: true,
     };
   });
   const service = new ClipEditorSourceService(...[
@@ -587,8 +592,8 @@ test('workspace preview is authenticated, serves owned inputs, and scopes remote
     ...request, end: 3600, secondaryClips: [{ id: 'primary', ...primarySource, startSec: 10 }],
     secondaryRange: { clipId: 'primary', start: 20, end: 2000 }, retrySecondaryClipId: 'primary',
   })).json();
-  assert.equal(bounded.sourcePrep.rangeKey, '25:625');
-  assert.equal(bounded.secondarySources.primary.prep.rangeKey, '20:620');
+  assert.equal(bounded.sourcePrep.rangeKey, '25:925');
+  assert.equal(bounded.secondarySources.primary.prep.rangeKey, '20:920');
 });
 
 test('clip and workspace previews discover owner-scoped files seeded outside the service after boot', async (t) => {
@@ -994,19 +999,19 @@ test('same-owner GET and retry coalesce flights and hit Rust-shaped scoped prima
   assert.equal(stub.calls.length, 1);
 });
 
-test('ordinary primary allows >600s and >1800s capped hits while workspace and secondary reject >600s entries and flights', async (t) => {
+test('ordinary primary allows >900s and >1800s capped hits while workspace and secondary allow 900s and reject >900s entries and flights', async (t) => {
   const { rm } = await import('node:fs/promises');
   const clipsDir = await mkdtemp(join(tmpdir(), 'span-bounds-'));
   t.after(() => rm(clipsDir, { recursive: true, force: true }));
   const scope = workspaceScopeId('owner');
 
-  const wideUrl = 'https://youtube.test/wide-900';
+  const wideUrl = 'https://youtube.test/wide-1200';
   const wideFp = await writeScopedCacheEntry(clipsDir, {
     url: wideUrl,
     startSec: 0,
-    endSec: 900,
+    endSec: 1200,
     workspaceScope: scope,
-    durationSec: 900,
+    durationSec: 1200,
   });
 
   const cappedUrl = 'https://youtube.test/wide-2400';
@@ -1018,14 +1023,14 @@ test('ordinary primary allows >600s and >1800s capped hits while workspace and s
     durationSec: 1800,
   });
 
-  // Container muxing and ms rounding can push a 600s slice slightly past 600.0.
-  const toleranceUrl = 'https://youtube.test/tolerance-600';
+  // Container muxing and ms rounding can push a 900s slice slightly past 900.0.
+  const toleranceUrl = 'https://youtube.test/tolerance-900';
   const toleranceFp = await writeScopedCacheEntry(clipsDir, {
     url: toleranceUrl,
-    startSec: 10,
-    endSec: 610.001,
+    startSec: 65.15,
+    endSec: 965.151,
     workspaceScope: scope,
-    durationSec: 600.4,
+    durationSec: 900.4,
   });
 
   const queued: { url: string; startSec: number; endSec: number }[] = [];
@@ -1043,7 +1048,7 @@ test('ordinary primary allows >600s and >1800s capped hits while workspace and s
     { clipsDir }, queue, { close: async () => undefined },
   ] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
 
-  const primaryWide = await service.resolveForGet('clip-1', 'owner', wideUrl, 10, 750);
+  const primaryWide = await service.resolveForGet('clip-1', 'owner', wideUrl, 10, 1050);
   assert.equal(primaryWide.sourceUrl, editorSourceStreamPath('clip-1', wideFp));
   assert.equal(primaryWide.sourcePrep?.status, 'ready');
 
@@ -1052,10 +1057,10 @@ test('ordinary primary allows >600s and >1800s capped hits while workspace and s
   assert.equal(primaryCapped.sourcePrep?.status, 'ready');
 
   const wsTolerance = await service.resolveForGet(
-    scope, 'owner', toleranceUrl, 20, 80, undefined, workspaceSourceStreamPath,
+    scope, 'owner', toleranceUrl, 65.15, 965.15, undefined, workspaceSourceStreamPath,
   );
   assert.equal(wsTolerance.sourceUrl, workspaceSourceStreamPath(toleranceFp));
-  const secTolerance = await service.resolveForGet('clip-1', 'owner', toleranceUrl, 20, 80, 'b1');
+  const secTolerance = await service.resolveForGet('clip-1', 'owner', toleranceUrl, 65.15, 965.15, 'b1');
   assert.equal(secTolerance.sourceUrl, editorSourceStreamPath('clip-1', toleranceFp));
   assert.equal(queued.length, 0);
 
@@ -1071,30 +1076,30 @@ test('ordinary primary allows >600s and >1800s capped hits while workspace and s
 
   for (let i = 0; i < 50 && queued.length < 2; i++) await new Promise((done) => setTimeout(done, 5));
   assert.equal(queued.length, 2);
-  for (const job of queued) assert.ok(job.endSec - job.startSec <= 600);
+  for (const job of queued) assert.ok(job.endSec - job.startSec <= 900);
 
   const flightService = new ClipEditorSourceService(...[
     { clipsDir }, queue, { close: async () => undefined },
   ] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
   queued.length = 0;
   const flightUrl = 'https://youtube.test/active-wide-flight';
-  await flightService.resolveForGet('clip-wide', 'owner', flightUrl, 0, 900);
+  await flightService.resolveForGet('clip-wide', 'owner', flightUrl, 0, 1200);
   for (let i = 0; i < 50 && queued.length < 1; i++) await new Promise((done) => setTimeout(done, 5));
   assert.equal(queued.length, 1);
-  assert.deepEqual([queued[0].startSec, queued[0].endSec], [0, 900]);
+  assert.deepEqual([queued[0].startSec, queued[0].endSec], [0, 1200]);
 
-  await flightService.resolveForGet('clip-wide-2', 'owner', flightUrl, 50, 700);
+  await flightService.resolveForGet('clip-wide-2', 'owner', flightUrl, 50, 1000);
   await new Promise((done) => setTimeout(done, 15));
-  assert.equal(queued.length, 1, 'second ordinary primary coalesces onto >600s flight');
+  assert.equal(queued.length, 1, 'second ordinary primary coalesces onto >900s flight');
 
   await flightService.resolveForGet(scope, 'owner', flightUrl, 20, 60, undefined, workspaceSourceStreamPath);
   for (let i = 0; i < 50 && queued.length < 2; i++) await new Promise((done) => setTimeout(done, 5));
-  assert.equal(queued.length, 2, 'workspace preview rejects >600s active flight');
+  assert.equal(queued.length, 2, 'workspace preview rejects >900s active flight');
   assert.deepEqual([queued[1].startSec, queued[1].endSec], [5, 75]);
 
   await flightService.resolveForGet('clip-wide', 'owner', flightUrl, 100, 150, 'b1');
   for (let i = 0; i < 50 && queued.length < 3; i++) await new Promise((done) => setTimeout(done, 5));
-  assert.equal(queued.length, 3, 'secondary preview rejects >600s active flight');
+  assert.equal(queued.length, 3, 'secondary preview rejects >900s active flight');
   assert.deepEqual([queued[2].startSec, queued[2].endSec], [100, 150]);
 });
 
@@ -1364,7 +1369,7 @@ test('bounded prepares settle terminally as failed on oversized worker output or
 
   const oversizedWorkerUrl = 'https://youtube.test/oversized-worker';
   const oversizedWinnerUrl = 'https://youtube.test/oversized-winner';
-  const winnerFp = sourceFingerprint(oversizedWinnerUrl, 0, 600, 'b1', scope);
+  const winnerFp = sourceFingerprint(oversizedWinnerUrl, 0, 900, 'b1', scope);
 
   const jobCounts = new Map<string, number>();
   const queue = {
@@ -1376,20 +1381,20 @@ test('bounded prepares settle terminally as failed on oversized worker output or
           await mkdir(join(staged, '..'), { recursive: true });
           if (data.url === oversizedWorkerUrl) {
             await writeFile(staged, 'oversized-worker-mp4');
-            return { file: data.outPath, durationSec: 605, width: 1280, height: 720 };
+            return { file: data.outPath, durationSec: 905, width: 1280, height: 720 };
           }
           await writeScopedCacheEntry(clipsDir, {
             url: oversizedWinnerUrl,
             startSec: 0,
-            endSec: 600,
+            endSec: 900,
             secondaryClipId: 'b1',
             workspaceScope: scope,
-            durationSec: 620,
+            durationSec: 920,
             bytes: 'existing-oversized-winner-mp4',
             fingerprintOverride: winnerFp,
           });
           await writeFile(staged, 'compliant-staged-mp4');
-          return { file: data.outPath, durationSec: 600, width: 1280, height: 720 };
+          return { file: data.outPath, durationSec: 900, width: 1280, height: 720 };
         },
         getState: async () => 'completed',
         remove: async () => undefined,
@@ -1401,29 +1406,29 @@ test('bounded prepares settle terminally as failed on oversized worker output or
     { clipsDir }, queue, { close: async () => undefined },
   ] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
 
-  await service.resolveForGet(scope, 'owner', oversizedWorkerUrl, 0, 600, undefined, workspaceSourceStreamPath);
-  let wsPoll = await service.resolveForGet(scope, 'owner', oversizedWorkerUrl, 0, 600, undefined, workspaceSourceStreamPath);
+  await service.resolveForGet(scope, 'owner', oversizedWorkerUrl, 0, 900, undefined, workspaceSourceStreamPath);
+  let wsPoll = await service.resolveForGet(scope, 'owner', oversizedWorkerUrl, 0, 900, undefined, workspaceSourceStreamPath);
   for (let i = 0; i < 100 && wsPoll.sourcePrep?.status === 'preparing'; i++) {
     await new Promise((done) => setTimeout(done, 10));
-    wsPoll = await service.resolveForGet(scope, 'owner', oversizedWorkerUrl, 0, 600, undefined, workspaceSourceStreamPath);
+    wsPoll = await service.resolveForGet(scope, 'owner', oversizedWorkerUrl, 0, 900, undefined, workspaceSourceStreamPath);
   }
   assert.equal(wsPoll.sourcePrep?.status, 'failed');
   assert.equal(wsPoll.sourceUrl, null);
-  const wsRepeatPoll = await service.resolveForGet(scope, 'owner', oversizedWorkerUrl, 0, 600, undefined, workspaceSourceStreamPath);
+  const wsRepeatPoll = await service.resolveForGet(scope, 'owner', oversizedWorkerUrl, 0, 900, undefined, workspaceSourceStreamPath);
   assert.equal(wsRepeatPoll.sourcePrep?.status, 'failed');
   assert.equal(jobCounts.get(oversizedWorkerUrl), 1, 'subsequent polling must not re-enqueue oversized bounded prepare');
-  const workerFp = sourceFingerprint(oversizedWorkerUrl, 0, 600, undefined, scope);
+  const workerFp = sourceFingerprint(oversizedWorkerUrl, 0, 900, undefined, scope);
   await assert.rejects(stat(join(clipsDir, '.editor-source', 'cache', workerFp)), { code: 'ENOENT' });
 
-  await service.resolveForGet('clip-sec', 'owner', oversizedWinnerUrl, 0, 600, 'b1');
-  let secPoll = await service.resolveForGet('clip-sec', 'owner', oversizedWinnerUrl, 0, 600, 'b1');
+  await service.resolveForGet('clip-sec', 'owner', oversizedWinnerUrl, 0, 900, 'b1');
+  let secPoll = await service.resolveForGet('clip-sec', 'owner', oversizedWinnerUrl, 0, 900, 'b1');
   for (let i = 0; i < 100 && secPoll.sourcePrep?.status === 'preparing'; i++) {
     await new Promise((done) => setTimeout(done, 10));
-    secPoll = await service.resolveForGet('clip-sec', 'owner', oversizedWinnerUrl, 0, 600, 'b1');
+    secPoll = await service.resolveForGet('clip-sec', 'owner', oversizedWinnerUrl, 0, 900, 'b1');
   }
   assert.equal(secPoll.sourcePrep?.status, 'failed');
   assert.equal(secPoll.sourceUrl, null);
-  const secRepeatPoll = await service.resolveForGet('clip-sec', 'owner', oversizedWinnerUrl, 0, 600, 'b1');
+  const secRepeatPoll = await service.resolveForGet('clip-sec', 'owner', oversizedWinnerUrl, 0, 900, 'b1');
   assert.equal(secRepeatPoll.sourcePrep?.status, 'failed');
   assert.equal(jobCounts.get(oversizedWinnerUrl), 1, 'subsequent polling must not loop-download on oversized winner');
   assert.equal(
@@ -1728,7 +1733,7 @@ test('pre-upgrade same-owner secondary and EOF-clamped primary entries regenerat
           }
           if (data.url === primUrl) {
             await writeFile(staged, 'fresh-primary-mp4');
-            return { file: data.outPath, durationSec: 22, width: 1280, height: 720 };
+            return { file: data.outPath, durationSec: 22, width: 1280, height: 720, reachedEof: true };
           }
           await writeFile(staged, 'attacker-replacement-mp4');
           return { file: data.outPath, durationSec: 10, width: 1280, height: 720 };
@@ -1915,4 +1920,139 @@ test('pre-upgrade same-owner secondary and EOF-clamped primary entries regenerat
   assert.equal(remainingCacheEntries.includes('.evict-fresh'), true);
   assert.equal(remainingCacheEntries.some((entry) => entry.startsWith('.tmp-')), false);
   assert.equal(await readFile(outsideFile, 'utf8'), 'keep-outside-bytes');
+});
+
+test('scaled wait budgets, authoritative EOF rejection, worker error classification, and legacy partial eviction', async (t) => {
+  const { rm } = await import('node:fs/promises');
+  const clipsDir = await mkdtemp(join(tmpdir(), 'authoritative-eof-and-errors-'));
+  t.after(() => rm(clipsDir, { recursive: true, force: true }));
+  const scope = workspaceScopeId('owner');
+
+  assert.equal(editorSourceWorkerWaitMs(10, 40), (180 * 2 + 330) * 1000);
+  assert.equal(editorSourceWorkerWaitMs(65.15, 965.15), (690 * 2 + 330) * 1000);
+  assert.ok(editorSourceWorkerWaitMs(65.15, 965.15) >= 25 * 60 * 1000);
+  assert.equal(classifyEditorSourceFailure('editor_source_error:kind=truncated stage=fallback requested=900.000 actual=251.867 source=8818.233 elapsed=150.00s'), 'truncated');
+  assert.equal(classifyEditorSourceFailure('editor_source_error:kind=timeout stage=fallback'), 'timeout');
+  assert.equal(classifyEditorSourceFailure('editor_source_error:kind=live_unsupported stage=direct'), 'live_unsupported');
+  assert.equal(classifyEditorSourceFailure('editor_source_timeout'), 'timeout');
+
+  const cancelledKeys: string[] = [];
+  const truncatedUrl = 'https://youtube.test/truncated-251-of-900';
+  const timeoutUrl = 'https://youtube.test/wait-timeout';
+  const liveRejectUrl = 'https://youtube.test/worker-live-reject';
+  const legacyPartialUrl = 'https://youtube.test/legacy-partial-evict';
+  const legacyFp = sourceFingerprint(legacyPartialUrl, 65.15, 965.15, undefined, scope);
+
+  await writeScopedCacheEntry(clipsDir, {
+    url: legacyPartialUrl,
+    startSec: 65.15,
+    endSec: 317.017,
+    workspaceScope: scope,
+    fingerprintOverride: legacyFp,
+    bytes: 'legacy-truncated-251s',
+    rawMeta: JSON.stringify({
+      workspaceScope: scope,
+      url: legacyPartialUrl,
+      startSec: 65.15,
+      endSec: 317.017,
+      keyStartSec: 65.15,
+      keyEndSec: 965.15,
+      durationSec: 251.867,
+      reachedEof: true,
+    }),
+  });
+
+  let releaseLegacyRefresh: () => void = () => undefined;
+  const legacyGate = new Promise<void>((resolve) => { releaseLegacyRefresh = resolve; });
+
+  const queue = {
+    client: Promise.resolve({
+      set: async (key: string) => { cancelledKeys.push(key); },
+    }),
+    add: async (_name: string, data: { url: string; outPath: string }, { jobId }: { jobId: string }) => ({
+      id: jobId,
+      waitUntilFinished: async () => {
+        if (data.url === timeoutUrl) {
+          throw new Error(`Job wait ${jobId} timed out before finishing, no finish notification arrived`);
+        }
+        if (data.url === liveRejectUrl) {
+          throw new Error('editor_source_error:kind=live_unsupported stage=direct requested=30.000 actual=none source=none elapsed=1.20s');
+        }
+        const staged = join(clipsDir, data.outPath);
+        await mkdir(join(staged, '..'), { recursive: true });
+        if (data.url === truncatedUrl) {
+          await writeFile(staged, 'partial-251s-mp4');
+          return { file: data.outPath, durationSec: 251.867, width: 1280, height: 720, reachedEof: false };
+        }
+        await legacyGate;
+        await writeFile(staged, 'fresh-full-900s-mp4');
+        return { file: data.outPath, durationSec: 900, width: 1280, height: 720, reachedEof: false };
+      },
+      getState: async () => 'failed',
+      remove: async () => undefined,
+    }),
+  };
+
+  const service = new ClipEditorSourceService(...[
+    { clipsDir }, queue, { close: async () => undefined },
+  ] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
+
+  const narrowHit = await service.resolveForGet(
+    scope, 'owner', legacyPartialUrl, 70, 150, undefined, workspaceSourceStreamPath,
+  );
+  assert.equal(narrowHit.sourceUrl, workspaceSourceStreamPath(legacyFp));
+  assert.deepEqual(narrowHit.sourcePrep, {
+    status: 'ready',
+    rangeKey: '70:150',
+    coveredStartSec: 65.15,
+    coveredEndSec: 317.017,
+  });
+
+  const exactMiss = await service.resolveForGet(
+    scope, 'owner', legacyPartialUrl, 65.15, 965.15, undefined, workspaceSourceStreamPath,
+  );
+  assert.equal(exactMiss.sourceUrl, null);
+  assert.equal(exactMiss.sourcePrep?.status, 'preparing');
+  releaseLegacyRefresh();
+
+  let refreshed = await service.resolveForGet(
+    scope, 'owner', legacyPartialUrl, 65.15, 965.15, undefined, workspaceSourceStreamPath,
+  );
+  for (let i = 0; i < 100 && refreshed.sourcePrep?.status === 'preparing'; i++) {
+    await new Promise((done) => setTimeout(done, 10));
+    refreshed = await service.resolveForGet(
+      scope, 'owner', legacyPartialUrl, 65.15, 965.15, undefined, workspaceSourceStreamPath,
+    );
+  }
+  assert.equal(refreshed.sourcePrep?.status, 'ready');
+  assert.equal(refreshed.sourcePrep?.coveredEndSec, 965.15);
+  assert.equal(refreshed.sourcePrep?.reachedEof, undefined);
+  assert.equal(await readFile(join(clipsDir, '.editor-source', 'cache', legacyFp, 'source.mp4'), 'utf8'), 'fresh-full-900s-mp4');
+
+  await service.resolveForGet(scope, 'owner', truncatedUrl, 65.15, 965.15, undefined, workspaceSourceStreamPath);
+  let truncPoll = await service.resolveForGet(scope, 'owner', truncatedUrl, 65.15, 965.15, undefined, workspaceSourceStreamPath);
+  for (let i = 0; i < 100 && truncPoll.sourcePrep?.status === 'preparing'; i++) {
+    await new Promise((done) => setTimeout(done, 10));
+    truncPoll = await service.resolveForGet(scope, 'owner', truncatedUrl, 65.15, 965.15, undefined, workspaceSourceStreamPath);
+  }
+  assert.equal(truncPoll.sourcePrep?.status, 'failed');
+  assert.equal(truncPoll.sourcePrep?.errorCode, 'truncated');
+  assert.equal(truncPoll.sourcePrep?.error, editorSourceErrorMessage('truncated'));
+  const truncFp = sourceFingerprint(truncatedUrl, 65.15, 965.15, undefined, scope);
+  await assert.rejects(stat(join(clipsDir, '.editor-source', 'cache', truncFp)), { code: 'ENOENT' });
+
+  await service.resolveForGet(scope, 'owner', timeoutUrl, 10, 40, undefined, workspaceSourceStreamPath);
+  await service.resolveForGet(scope, 'owner', liveRejectUrl, 10, 40, undefined, workspaceSourceStreamPath);
+  let timeoutPoll = await service.resolveForGet(scope, 'owner', timeoutUrl, 10, 40, undefined, workspaceSourceStreamPath);
+  let livePoll = await service.resolveForGet(scope, 'owner', liveRejectUrl, 10, 40, undefined, workspaceSourceStreamPath);
+  for (let i = 0; i < 100 && (timeoutPoll.sourcePrep?.status === 'preparing' || livePoll.sourcePrep?.status === 'preparing'); i++) {
+    await new Promise((done) => setTimeout(done, 10));
+    timeoutPoll = await service.resolveForGet(scope, 'owner', timeoutUrl, 10, 40, undefined, workspaceSourceStreamPath);
+    livePoll = await service.resolveForGet(scope, 'owner', liveRejectUrl, 10, 40, undefined, workspaceSourceStreamPath);
+  }
+  assert.equal(timeoutPoll.sourcePrep?.status, 'failed');
+  assert.equal(timeoutPoll.sourcePrep?.errorCode, 'timeout');
+  assert.equal(livePoll.sourcePrep?.status, 'failed');
+  assert.equal(livePoll.sourcePrep?.errorCode, 'live_unsupported');
+  assert.equal(cancelledKeys.length, 1, 'only waitUntilFinished timeout should set cancel flag, not worker rejection');
 });

@@ -788,9 +788,17 @@ export interface EditorSourceJobResult {
   durationSec: number;
   width: number;
   height: number;
+  reachedEof?: boolean;
 }
 
 export type ClipEditorSourcePrepStatus = 'ready' | 'preparing' | 'failed' | 'unavailable';
+
+export type ClipEditorSourceErrorCode =
+  | 'timeout'
+  | 'truncated'
+  | 'live_unsupported'
+  | 'invalid_range'
+  | 'download_failed';
 
 export interface ClipEditorSourcePrep {
   status: ClipEditorSourcePrepStatus;
@@ -800,6 +808,7 @@ export interface ClipEditorSourcePrep {
   coveredStartSec?: number;
   coveredEndSec?: number;
   reachedEof?: boolean;
+  errorCode?: ClipEditorSourceErrorCode;
   error?: string;
 }
 

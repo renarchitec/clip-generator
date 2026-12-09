@@ -11,6 +11,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import type {
+  ClipEditorSourceErrorCode,
   ClipEditorSourcePrep,
   EditorSourceJobData,
   EditorSourceJobResult,
@@ -38,11 +39,10 @@ const STATE_TTL_MS = 60 * 60 * 1000;
 const STATE_CAP = 200;
 const MAX_CONCURRENT = 6;
 const MAX_CONCURRENT_PER_USER = 3;
-export const MAX_SECONDARY_EDITOR_SPAN_SEC = 600;
+export const MAX_SECONDARY_EDITOR_SPAN_SEC = 900;
 const BOUNDED_SPAN_ROUNDING_TOLERANCE_SEC = 0.002;
 const BOUNDED_DURATION_TOLERANCE_SEC = 1.5;
 const PREP_FAIL = 'Video sumber asli tidak dapat disiapkan. Coba lagi.';
-const WORKER_WAIT_MS = 8 * 60 * 1000;
 const JOB_SETTLE_MS = 2 * 60 * 1000;
 const JOB_ORPHAN_WATCH_MS = 2 * 60 * 1000;
 const JOB_SETTLE_POLL_MS = 500;
@@ -56,6 +56,7 @@ type PrepState = {
   fingerprint: string;
   rangeKey: string;
   status: ClipEditorSourcePrep['status'];
+  errorCode?: ClipEditorSourceErrorCode;
   error?: string;
   filePath?: string;
   url?: string;
@@ -73,7 +74,13 @@ type CacheMeta = {
   keyEndSec?: number;
   durationSec: number;
   reachedEof: boolean;
+  eofVerified?: boolean;
+  unverifiedShort?: boolean;
 };
+
+type PrepareOutcome =
+  | { ok: true; meta: CacheMeta }
+  | { ok: false; cancelled?: boolean; errorCode: ClipEditorSourceErrorCode };
 
 type StreamPathBuilder = (fingerprint: string) => string;
 
@@ -213,8 +220,10 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     this.pruneStates();
     const rangeKey = formatRangeKey(startSec, endSec);
     const fingerprint = sourceFingerprint(url, startSec, endSec, secondaryClipId, workspaceScope);
-    const pad = secondaryClipId === undefined ? Math.min(15, Math.max(0, 600 - (endSec - startSec))) : 0;
-    const [dlStart, dlEnd] = paddedDownloadRange(startSec, endSec, pad);
+    const pad = secondaryClipId === undefined
+      ? Math.min(15, Math.max(0, MAX_SECONDARY_EDITOR_SPAN_SEC - (endSec - startSec)))
+      : 0;
+    const [dlStart, dlEnd] = paddedDownloadRange(startSec, endSec, pad, MAX_SECONDARY_EDITOR_SPAN_SEC);
     const downloadFingerprint = sourceFingerprint(url, dlStart, dlEnd, secondaryClipId, workspaceScope);
     const slot = `${clipId}:${secondaryClipId === undefined ? 'primary' : `secondary:${secondaryClipId}`}`;
     const cacheHit = (cacheFingerprint: string, filePath: string, meta: CacheMeta): ResolveResult => {
@@ -242,7 +251,9 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     const lookupCache = async (): Promise<ResolveResult | null> => {
       if (this.getMatchingMeta(fingerprint, workspaceScope, url, boundedSpan)) {
         const exact = await this.revalidateCachedEntry(fingerprint, workspaceScope, url, boundedSpan);
-        if (exact) return cacheHit(fingerprint, exact.filePath, exact.meta);
+        if (exact && covers(exact.meta.startSec, exact.meta.endSec, startSec, endSec, exact.meta.reachedEof)) {
+          return cacheHit(fingerprint, exact.filePath, exact.meta);
+        }
       }
 
       const candidates = Array.from(this.cacheIndex)
@@ -259,7 +270,9 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
       // A request wider than the downloader limit can only expose its first section.
       if (endSec - startSec > 1800 && this.getMatchingMeta(downloadFingerprint, workspaceScope, url, boundedSpan)) {
         const capped = await this.revalidateCachedEntry(downloadFingerprint, workspaceScope, url, boundedSpan);
-        if (capped) return cacheHit(downloadFingerprint, capped.filePath, capped.meta);
+        if (capped && covers(capped.meta.startSec, capped.meta.endSec, dlStart, dlEnd, capped.meta.reachedEof)) {
+          return cacheHit(downloadFingerprint, capped.filePath, capped.meta);
+        }
       }
       return null;
     };
@@ -272,8 +285,17 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     }
 
     const preparing: ResolveResult = { sourceUrl: null, sourceTimelineOffset: startSec, sourcePrep: { status: 'preparing', rangeKey } };
-    const failed = (error: string | undefined): ResolveResult =>
-      ({ sourceUrl: null, sourceTimelineOffset: startSec, sourcePrep: { status: 'failed', rangeKey, error } });
+    const failed = (errorCode: ClipEditorSourceErrorCode | undefined, error: string | undefined): ResolveResult =>
+      ({
+        sourceUrl: null,
+        sourceTimelineOffset: startSec,
+        sourcePrep: {
+          status: 'failed',
+          rangeKey,
+          ...(errorCode ? { errorCode } : {}),
+          error,
+        },
+      });
     const stateKey = prepStateKey(clipId, fingerprint);
     const waiter: Waiter = { clipId, userId, fingerprint, rangeKey, boundedSpan };
     const flight = Array.from(this.flights).find(([key, candidate]) =>
@@ -291,7 +313,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     this.detachSlot(slot);
     const current = this.states.get(stateKey);
     if (current?.userId === userId && current.rangeKey === rangeKey && current.status === 'failed') {
-      if (!retry) return failed(current.error);
+      if (!retry) return failed(current.errorCode, current.error);
       this.states.delete(stateKey);
     }
     if (this.flights.has(downloadFingerprint) || this.flights.size >= MAX_CONCURRENT
@@ -314,21 +336,27 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     };
     this.flights.set(downloadFingerprint, next);
     this.slots.set(slot, next);
-    void this.runPrepare(downloadFingerprint, next).then((publishedMeta) => {
+    void this.runPrepare(downloadFingerprint, next).then((outcome) => {
       this.flights.delete(downloadFingerprint);
       for (const [key, bound] of Array.from(next.waiters)) {
         this.slots.delete(key);
-        if (!publishedMeta || (bound.boundedSpan && !withinBoundedCacheSpan(publishedMeta))) {
-          this.states.set(prepStateKey(bound.clipId, bound.fingerprint), {
-            clipId: bound.clipId,
-            userId: bound.userId,
-            fingerprint: bound.fingerprint,
-            rangeKey: bound.rangeKey,
-            status: 'failed',
-            error: PREP_FAIL,
-            updatedAt: Date.now(),
-          });
+        if (outcome.ok && (!bound.boundedSpan || withinBoundedCacheSpan(outcome.meta))) {
+          continue;
         }
+        if (!outcome.ok && outcome.cancelled) {
+          continue;
+        }
+        const errorCode: ClipEditorSourceErrorCode = outcome.ok ? 'invalid_range' : outcome.errorCode;
+        this.states.set(prepStateKey(bound.clipId, bound.fingerprint), {
+          clipId: bound.clipId,
+          userId: bound.userId,
+          fingerprint: bound.fingerprint,
+          rangeKey: bound.rangeKey,
+          status: 'failed',
+          errorCode,
+          error: editorSourceErrorMessage(errorCode),
+          updatedAt: Date.now(),
+        });
       }
     });
     return preparing;
@@ -444,7 +472,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
 
   private async runPrepare(
     fingerprint: string, flight: FingerprintFlight,
-  ): Promise<CacheMeta | null> {
+  ): Promise<PrepareOutcome> {
     const { runId, url, startSec, endSec, secondaryClipId, boundedSpan, controller, userId, workspaceScope } = flight;
     const { signal } = controller;
     let stagingDir: string | undefined;
@@ -453,7 +481,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
       const staging = await this.prepareStagingDirectory(runId);
       stagingDir = staging.absolute;
       const cookies = await this.ytdlpCookies?.payload(userId);
-      if (signal.aborted) return null;
+      if (signal.aborted) return { ok: false, cancelled: true, errorCode: 'download_failed' };
       const job = await this.queue.add('editor-source', {
         url, startSec, endSec, outPath: staging.outPath, ...cookies,
       }, {
@@ -463,26 +491,38 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
         removeOnFail: { age: 3600 },
       });
       flight.job = job;
+      const waitMs = editorSourceWorkerWaitMs(startSec, endSec);
       let cancelWait: () => void = () => undefined;
       try {
-        const cancelled = new Promise<null>((resolve) => {
-          cancelWait = () => resolve(null);
+        const cancelled = new Promise<{ kind: 'cancelled' }>((resolve) => {
+          cancelWait = () => resolve({ kind: 'cancelled' });
           signal.addEventListener('abort', cancelWait, { once: true });
           if (signal.aborted) cancelWait();
         });
-        const result = await Promise.race([cancelled, this.waitEditorSourceResult(job, staging.outPath)]);
-        if (signal.aborted) return null;
-        if (!result) throw new ServiceUnavailableException('editor_source_timeout');
+        const waited = await Promise.race([cancelled, this.waitEditorSourceResult(job, staging.outPath, waitMs)]);
+        if (signal.aborted || waited.kind === 'cancelled') {
+          return { ok: false, cancelled: true, errorCode: 'download_failed' };
+        }
+        if (waited.kind === 'failed') {
+          return { ok: false, errorCode: waited.errorCode };
+        }
+        const result = waited.result;
         if (!validEditorDimensions(result.width, result.height)) {
-          throw new ServiceUnavailableException('editor_source_invalid_dimensions');
+          return { ok: false, errorCode: 'download_failed' };
         }
         const stagedAbsolute = await resolveExistingMediaFile(this.config.clipsDir, staging.outPath);
         if (!stagedAbsolute || (await stat(stagedAbsolute)).size === 0) {
-          throw new ServiceUnavailableException('editor_source_missing_or_empty');
+          return { ok: false, errorCode: 'download_failed' };
+        }
+
+        const durationSec = result.durationSec;
+        const reachedEof = result.reachedEof === true;
+        if (!reachedEof && durationSec + BOUNDED_DURATION_TOLERANCE_SEC < endSec - startSec) {
+          this.logger.warn(`Editor source ${fingerprint} ditolak (truncated: ${durationSec}s < ${endSec - startSec}s)`);
+          return { ok: false, errorCode: 'truncated' };
         }
 
         const cacheRoot = await ensureMediaDirectory(this.config.clipsDir, 0o1777, EDITOR_SOURCE_BUCKET, CACHE_DIR);
-        const durationSec = result.durationSec;
         const keyStartSec = roundSec(startSec);
         const keyEndSec = roundSec(endSec);
         const meta: CacheMeta = {
@@ -494,21 +534,29 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
           keyStartSec,
           keyEndSec,
           durationSec,
-          reachedEof: durationSec < endSec - startSec - 1.5,
+          reachedEof,
+          eofVerified: true,
         };
         if (meta.endSec <= meta.startSec || !matchesDirectoryFingerprint(fingerprint, meta)) {
-          throw new ServiceUnavailableException('editor_source_empty_range');
+          return { ok: false, errorCode: 'invalid_range' };
         }
         if (boundedSpan && !withinBoundedCacheSpan(meta)) {
-          throw new ServiceUnavailableException('editor_source_duration_exceeded');
+          return { ok: false, errorCode: 'invalid_range' };
         }
-        return await this.publishCacheEntry(cacheRoot, fingerprint, stagedAbsolute, meta, boundedSpan, signal);
+        const published = await this.publishCacheEntry(cacheRoot, fingerprint, stagedAbsolute, meta, boundedSpan, signal);
+        if (!published) {
+          return { ok: false, cancelled: signal.aborted, errorCode: 'download_failed' };
+        }
+        return { ok: true, meta: published };
       } finally {
         signal.removeEventListener('abort', cancelWait);
       }
     } catch (error) {
-      this.logger.warn(`Editor source ${fingerprint} gagal: ${String(error)}`);
-      return null;
+      const reason = error instanceof Error ? error.message : String(error);
+      const errorCode = classifyEditorSourceFailure(reason);
+      const detail = error instanceof ServiceUnavailableException ? `: ${error.message}` : '';
+      this.logger.warn(`Editor source ${fingerprint} gagal (${errorCode})${detail}`);
+      return { ok: false, errorCode };
     } finally {
       const job = flight.job;
       if (job) {
@@ -540,9 +588,10 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
       await chmod(tempDir, 0o755);
       const tempVideo = path.join(tempDir, 'source.mp4');
       const tempMeta = path.join(tempDir, 'meta.json');
+      const persistedMeta = toStoredCacheMeta(meta);
       await copyFile(stagedAbsolute, tempVideo);
       await chmod(tempVideo, 0o644);
-      await writeFile(tempMeta, JSON.stringify(meta), { mode: 0o644 });
+      await writeFile(tempMeta, JSON.stringify(persistedMeta), { mode: 0o644 });
       await chmod(tempMeta, 0o644);
       if (signal.aborted) return null;
 
@@ -652,6 +701,11 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
   ): Promise<CacheMeta | null> {
     const winner = await this.openValidatedGeneration(fingerprint, false, false);
     if (winner && this.matchesScopedMeta(winner.meta, meta.workspaceScope!, meta.url, false)) {
+      const reqStart = meta.keyStartSec ?? meta.startSec;
+      const reqEnd = meta.keyEndSec ?? meta.endSec;
+      if (!covers(winner.meta.startSec, winner.meta.endSec, reqStart, reqEnd, winner.meta.reachedEof)) {
+        return null;
+      }
       if (boundedSpan && !withinBoundedCacheSpan(winner.meta)) {
         throw new ServiceUnavailableException('editor_source_duration_exceeded');
       }
@@ -1041,16 +1095,28 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
   private async waitEditorSourceResult(
     job: Job<EditorSourceJobData>,
     stagedRelative: string,
-  ): Promise<EditorSourceJobResult | null> {
+    waitMs: number,
+  ): Promise<
+    | { kind: 'ready'; result: EditorSourceJobResult }
+    | { kind: 'failed'; errorCode: ClipEditorSourceErrorCode }
+  > {
     try {
-      const value = await job.waitUntilFinished(this.events, WORKER_WAIT_MS);
+      const value = await job.waitUntilFinished(this.events, waitMs);
       const result = asEditorSourceResult(value);
-      if (!result || result.file !== stagedRelative) return null;
-      return result;
+      if (!result || result.file !== stagedRelative) {
+        return { kind: 'failed', errorCode: 'download_failed' };
+      }
+      return { kind: 'ready', result };
     } catch (error) {
-      this.logger.warn(`Editor source job ${job.id ?? '?'} timeout: ${String(error)}`);
-      await this.flagCancellation(job);
-      return null;
+      const reason = error instanceof Error ? error.message : String(error);
+      if (isBullMqWaitTimeout(reason)) {
+        this.logger.warn(`Editor source job ${job.id ?? '?'} wait timeout (${waitMs}ms)`);
+        await this.flagCancellation(job);
+        return { kind: 'failed', errorCode: 'timeout' };
+      }
+      const errorCode = classifyEditorSourceFailure(reason);
+      this.logger.warn(`Editor source job ${job.id ?? '?'} rejected (${errorCode})`);
+      return { kind: 'failed', errorCode };
     }
   }
 
@@ -1144,10 +1210,69 @@ function covers(start: number, end: number, reqStart: number, reqEnd: number, re
   return start <= reqStart + 0.05 && (end >= reqEnd - 0.05 || reachedEof);
 }
 
-export function paddedDownloadRange(start: number, end: number, pad = 15, maxSpan = 600): [number, number] {
+export function paddedDownloadRange(start: number, end: number, pad = 15, maxSpan = MAX_SECONDARY_EDITOR_SPAN_SEC): [number, number] {
   if (end - start >= maxSpan) return [roundSec(start), roundSec(Math.min(start + 1800, end))];
   const dlStart = Math.max(0, start - pad);
   return [roundSec(dlStart), roundSec(Math.min(dlStart + maxSpan, end + pad))];
+}
+
+export function editorSourceWorkerWaitMs(startSec: number, endSec: number): number {
+  const span = Number.isFinite(startSec) && Number.isFinite(endSec) && endSec > startSec
+    ? Math.min(1800, endSec - startSec)
+    : 0;
+  const attemptSec = Math.min(1320, Math.max(180, Math.ceil(60 + span * 0.7)));
+  return (attemptSec * 2 + 330) * 1000;
+}
+
+export function editorSourceErrorMessage(code: ClipEditorSourceErrorCode): string {
+  switch (code) {
+    case 'timeout':
+      return 'Waktu unduh pratinjau sumber habis untuk rentang ini. Coba rentang lebih pendek atau coba lagi.';
+    case 'truncated':
+      return 'Unduhan pratinjau terhenti sebelum mencakup rentang yang dipilih. Coba lagi untuk mengunduh ulang.';
+    case 'live_unsupported':
+      return 'Siaran langsung atau rekaman yang belum selesai belum dapat dipratinjau di sini.';
+    case 'invalid_range':
+      return 'Rentang yang dipilih berada di luar durasi video sumber.';
+    case 'download_failed':
+    default:
+      return PREP_FAIL;
+  }
+}
+
+export function classifyEditorSourceFailure(reason: string): ClipEditorSourceErrorCode {
+  const match = /editor_source_error:kind=([a-z_]+)/.exec(reason);
+  if (match) {
+    switch (match[1]) {
+      case 'timeout':
+        return 'timeout';
+      case 'truncated':
+        return 'truncated';
+      case 'live_unsupported':
+        return 'live_unsupported';
+      case 'invalid_range':
+        return 'invalid_range';
+      default:
+        return 'download_failed';
+    }
+  }
+  if (/editor_source_timeout|timed out before finishing|timed out after/i.test(reason)) {
+    return 'timeout';
+  }
+  if (/editor_source_truncated/i.test(reason)) {
+    return 'truncated';
+  }
+  if (/playable recording|match-filters|does not pass filter/i.test(reason)) {
+    return 'live_unsupported';
+  }
+  if (/editor_source_empty_range|editor_source_duration_exceeded|rentang video sumber tidak valid/i.test(reason)) {
+    return 'invalid_range';
+  }
+  return 'download_failed';
+}
+
+function isBullMqWaitTimeout(reason: string): boolean {
+  return /timed out before finishing/i.test(reason);
 }
 
 export function prepStateKey(clipId: string, fingerprint: string): string {
@@ -1238,19 +1363,31 @@ async function tryRenameUnoccupied(tempDir: string, targetDir: string): Promise<
   }
 }
 
+function toStoredCacheMeta(meta: CacheMeta): Omit<CacheMeta, 'unverifiedShort'> {
+  const { unverifiedShort: _ignored, ...stored } = meta;
+  return stored;
+}
+
 function isPreUpgradeSameOwnerMeta(existing: CacheMeta, expected: CacheMeta): boolean {
   if (!expected.workspaceScope
     || existing.workspaceScope !== expected.workspaceScope
     || existing.url !== expected.url) {
     return false;
   }
+  const keyStart = expected.keyStartSec ?? expected.startSec;
+  const keyEnd = expected.keyEndSec ?? expected.endSec;
+  if (existing.unverifiedShort
+    && (existing.secondaryClipId ?? undefined) === (expected.secondaryClipId ?? undefined)) {
+    const exStart = existing.keyStartSec ?? existing.startSec;
+    const exEnd = existing.keyEndSec ?? existing.endSec;
+    return Math.abs(exStart - keyStart) <= BOUNDED_SPAN_ROUNDING_TOLERANCE_SEC
+      && Math.abs(exEnd - keyEnd) <= BOUNDED_SPAN_ROUNDING_TOLERANCE_SEC;
+  }
   if (existing.keyStartSec !== undefined
     || existing.keyEndSec !== undefined
     || existing.secondaryClipId !== undefined) {
     return false;
   }
-  const keyStart = expected.keyStartSec ?? expected.startSec;
-  const keyEnd = expected.keyEndSec ?? expected.endSec;
   return Math.abs(existing.startSec - keyStart) <= BOUNDED_SPAN_ROUNDING_TOLERANCE_SEC
     && existing.endSec <= keyEnd + BOUNDED_SPAN_ROUNDING_TOLERANCE_SEC;
 }
@@ -1261,6 +1398,7 @@ function parseCacheMeta(raw: unknown): CacheMeta | null {
   if (typeof meta.url !== 'string' || !meta.url
     || (meta.workspaceScope !== undefined && typeof meta.workspaceScope !== 'string')
     || (meta.secondaryClipId !== undefined && (typeof meta.secondaryClipId !== 'string' || !meta.secondaryClipId))
+    || (meta.eofVerified !== undefined && typeof meta.eofVerified !== 'boolean')
     || typeof meta.startSec !== 'number' || typeof meta.endSec !== 'number' || typeof meta.durationSec !== 'number'
     || !Number.isFinite(meta.startSec) || !Number.isFinite(meta.endSec) || !Number.isFinite(meta.durationSec)
     || typeof meta.reachedEof !== 'boolean'
@@ -1281,15 +1419,25 @@ function parseCacheMeta(raw: unknown): CacheMeta | null {
     }
     keyBounds = { keyStartSec: meta.keyStartSec, keyEndSec: meta.keyEndSec };
   }
+  const keyStart = keyBounds?.keyStartSec ?? meta.startSec;
+  const keyEnd = keyBounds?.keyEndSec ?? meta.endSec;
+  const shortUnverified = meta.eofVerified !== true && (
+    meta.durationSec + BOUNDED_DURATION_TOLERANCE_SEC < keyEnd - keyStart
+    || meta.durationSec + BOUNDED_DURATION_TOLERANCE_SEC < meta.endSec - meta.startSec
+  );
+  const effectiveEndSec = roundSec(Math.min(meta.endSec, meta.startSec + meta.durationSec));
+  if (effectiveEndSec <= meta.startSec) return null;
   return {
     ...(meta.workspaceScope !== undefined ? { workspaceScope: meta.workspaceScope } : {}),
     ...(meta.secondaryClipId !== undefined ? { secondaryClipId: meta.secondaryClipId } : {}),
     url: meta.url,
     startSec: meta.startSec,
-    endSec: meta.endSec,
+    endSec: effectiveEndSec,
     ...keyBounds,
     durationSec: meta.durationSec,
-    reachedEof: meta.reachedEof,
+    reachedEof: shortUnverified ? false : meta.reachedEof,
+    ...(meta.eofVerified === true ? { eofVerified: true } : {}),
+    ...(shortUnverified ? { unverifiedShort: true } : {}),
   };
 }
 
@@ -1306,8 +1454,23 @@ function asEditorSourceResult(value: unknown): EditorSourceJobResult | null {
   const durationSec = (value as { durationSec?: unknown }).durationSec;
   const width = (value as { width?: unknown }).width;
   const height = (value as { height?: unknown }).height;
-  if (typeof file !== 'string' || typeof durationSec !== 'number' || !Number.isFinite(durationSec) || durationSec <= 0 || typeof width !== 'number' || typeof height !== 'number') {
+  const reachedEof = (value as { reachedEof?: unknown }).reachedEof;
+  if (
+    typeof file !== 'string'
+    || typeof durationSec !== 'number'
+    || !Number.isFinite(durationSec)
+    || durationSec <= 0
+    || typeof width !== 'number'
+    || typeof height !== 'number'
+    || (reachedEof !== undefined && typeof reachedEof !== 'boolean')
+  ) {
     return null;
   }
-  return { file, durationSec, width, height };
+  return {
+    file,
+    durationSec,
+    width,
+    height,
+    ...(reachedEof !== undefined ? { reachedEof } : {}),
+  };
 }

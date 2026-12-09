@@ -2368,11 +2368,7 @@ struct PreviewSeed<'a> {
 
 impl PreviewSeed<'_> {
     fn max_span(&self) -> f64 {
-        if self.workspace_scope.is_some() {
-            600.
-        } else {
-            900.
-        }
+        900.
     }
 }
 
@@ -2471,6 +2467,62 @@ fn parse_metadata_duration(value: &serde_json::Value) -> Option<f64> {
         _ => None,
     }
     .filter(|seconds| seconds.is_finite() && *seconds > 0.)
+}
+fn verify_editor_source_duration(
+    start: f64,
+    end: f64,
+    actual_sec: f64,
+    source_duration_sec: Option<f64>,
+) -> std::result::Result<bool, EditorSourceErrorKind> {
+    if !actual_sec.is_finite() || actual_sec <= 0. {
+        return Err(EditorSourceErrorKind::DownloadFailed);
+    }
+    let tol = editor_source_cache::EOF_TOLERANCE_SEC;
+    match source_duration_sec.filter(|d| d.is_finite() && *d > 0.) {
+        Some(vod_dur) => {
+            if vod_dur <= start + 0.05 {
+                return Err(EditorSourceErrorKind::InvalidRange);
+            }
+            let expected_span = (end.min(vod_dur) - start).max(0.);
+            if actual_sec + tol < expected_span {
+                return Err(EditorSourceErrorKind::Truncated);
+            }
+            Ok(end >= vod_dur - 0.05 && start + actual_sec + tol >= vod_dur)
+        }
+        None => {
+            if actual_sec + tol < end - start {
+                return Err(EditorSourceErrorKind::Truncated);
+            }
+            Ok(false)
+        }
+    }
+}
+fn classify_editor_source_err(err: &anyhow::Error) -> (EditorSourceErrorKind, &'static str) {
+    if let Some(typed) = err.downcast_ref::<EditorSourceError>() {
+        return (typed.kind, typed.note.unwrap_or(typed.kind.as_code()));
+    }
+    let msg = err.to_string();
+    if msg.contains("job cancelled") {
+        (EditorSourceErrorKind::Cancelled, "cancelled")
+    } else if msg.contains("timed out after") {
+        (EditorSourceErrorKind::Timeout, "timeout")
+    } else if msg.contains("playable recording")
+        || msg.contains("match-filters")
+        || msg.contains("does not pass filter")
+    {
+        (EditorSourceErrorKind::LiveUnsupported, "live_unsupported")
+    } else if msg.contains("403") {
+        (EditorSourceErrorKind::DownloadFailed, "http_403")
+    } else if msg.contains("section A/V tidak sinkron")
+        || msg.contains("out of sync")
+        || msg.contains("does not start at zero")
+    {
+        (EditorSourceErrorKind::DownloadFailed, "av_desync")
+    } else if msg.contains("tidak valid untuk browser") || msg.contains("empty editor preview") {
+        (EditorSourceErrorKind::DownloadFailed, "invalid_output")
+    } else {
+        (EditorSourceErrorKind::DownloadFailed, "tool_failed")
+    }
 }
 fn now_unix_ms() -> Option<u64> {
     SystemTime::now()
@@ -3053,74 +3105,409 @@ impl Pipeline {
         request: &EditorSourceRequest,
         cancel: &CancellationToken,
     ) -> Result<EditorSourceResult> {
-        check_cancel(cancel)?;
-        validate_url(&request.url)?;
+        let started = std::time::Instant::now();
         let (start, end) = (request.start_sec, request.end_sec);
+        let requested_sec = if start.is_finite() && end.is_finite() && end > start {
+            end - start
+        } else {
+            0.
+        };
+        let fail = |kind, stage, actual_sec, source_duration_sec, note| -> anyhow::Error {
+            EditorSourceError {
+                kind,
+                stage,
+                requested_sec,
+                actual_sec,
+                source_duration_sec,
+                elapsed_sec: started.elapsed().as_secs_f64(),
+                note,
+            }
+            .into()
+        };
+        if cancel.is_cancelled() {
+            return Err(fail(
+                EditorSourceErrorKind::Cancelled,
+                EditorSourceStage::Validate,
+                None,
+                None,
+                None,
+            ));
+        }
+        if validate_url(&request.url).is_err() {
+            return Err(fail(
+                EditorSourceErrorKind::DownloadFailed,
+                EditorSourceStage::Validate,
+                None,
+                None,
+                Some("invalid_url"),
+            ));
+        }
         if !start.is_finite()
             || !end.is_finite()
             || start < 0.
             || end <= start
-            || end - start > 1800.
+            || requested_sec > 1800.
         {
-            bail!("Rentang video sumber tidak valid");
+            return Err(fail(
+                EditorSourceErrorKind::InvalidRange,
+                EditorSourceStage::Validate,
+                None,
+                None,
+                Some("invalid_bounds"),
+            ));
         }
-        let relative = relative_output(&request.out_path.replace('\\', "/"))?;
-        fs::create_dir_all(&self.config.clips_dir)?;
-        let root = self.config.clips_dir.canonicalize()?;
-        let dest = destination_in(&root, &relative)?;
-        let tmp = tempfile::Builder::new()
+        let relative = relative_output(&request.out_path.replace('\\', "/")).map_err(|_| {
+            fail(
+                EditorSourceErrorKind::DownloadFailed,
+                EditorSourceStage::Validate,
+                None,
+                None,
+                Some("output_path"),
+            )
+        })?;
+        fs::create_dir_all(&self.config.clips_dir).map_err(|_| {
+            fail(
+                EditorSourceErrorKind::DownloadFailed,
+                EditorSourceStage::Validate,
+                None,
+                None,
+                Some("output_dir"),
+            )
+        })?;
+        let root = self.config.clips_dir.canonicalize().map_err(|_| {
+            fail(
+                EditorSourceErrorKind::DownloadFailed,
+                EditorSourceStage::Validate,
+                None,
+                None,
+                Some("output_root"),
+            )
+        })?;
+        let dest = destination_in(&root, &relative).map_err(|_| {
+            fail(
+                EditorSourceErrorKind::DownloadFailed,
+                EditorSourceStage::Validate,
+                None,
+                None,
+                Some("output_dest"),
+            )
+        })?;
+        let attempt_budget = editor_source_attempt_budget(requested_sec);
+        let total_budget = editor_source_work_budget(requested_sec);
+        let mut known_source_duration = None;
+        let direct_tmp = tempfile::Builder::new()
             .suffix(".mp4")
-            .tempfile_in(dest.parent().unwrap())?;
+            .tempfile_in(dest.parent().unwrap())
+            .map_err(|_| {
+                fail(
+                    EditorSourceErrorKind::DownloadFailed,
+                    EditorSourceStage::Direct,
+                    None,
+                    None,
+                    Some("temp_file"),
+                )
+            })?;
+        let (direct_kind, direct_note) = match self
+            .direct_editor_preview_with_meta(
+                &request.url,
+                (start, end),
+                direct_tmp.path(),
+                attempt_budget,
+                &mut known_source_duration,
+                cancel,
+            )
+            .await
+        {
+            Ok((info, reached_eof)) => {
+                direct_tmp.persist(&dest).map_err(|_| {
+                    fail(
+                        EditorSourceErrorKind::DownloadFailed,
+                        EditorSourceStage::Direct,
+                        Some(info.duration),
+                        known_source_duration,
+                        Some("persist_failed"),
+                    )
+                })?;
+                return Ok(EditorSourceResult {
+                    file: relative.to_string_lossy().replace('\\', "/"),
+                    duration_sec: info.duration,
+                    width: info.width,
+                    height: info.height,
+                    reached_eof,
+                });
+            }
+            Err(direct_err) => {
+                drop(direct_tmp);
+                if cancel.is_cancelled() {
+                    return Err(fail(
+                        EditorSourceErrorKind::Cancelled,
+                        EditorSourceStage::Direct,
+                        None,
+                        known_source_duration,
+                        None,
+                    ));
+                }
+                if let Some(typed) = direct_err.downcast_ref::<EditorSourceError>() {
+                    if matches!(
+                        typed.kind,
+                        EditorSourceErrorKind::Cancelled
+                            | EditorSourceErrorKind::LiveUnsupported
+                            | EditorSourceErrorKind::InvalidRange
+                    ) {
+                        return Err(EditorSourceError {
+                            elapsed_sec: started.elapsed().as_secs_f64(),
+                            ..*typed
+                        }
+                        .into());
+                    }
+                }
+                classify_editor_source_err(&direct_err)
+            }
+        };
+
+        let remaining = total_budget.saturating_sub(started.elapsed());
+        let fallback_budget = attempt_budget.min(remaining.saturating_sub(Duration::from_secs(30)));
+        if fallback_budget < Duration::from_secs(15) {
+            return Err(fail(
+                EditorSourceErrorKind::Timeout,
+                EditorSourceStage::Fallback,
+                None,
+                known_source_duration,
+                Some(direct_note),
+            ));
+        }
+        let dir = self.workdir("editor-source-").map_err(|_| {
+            fail(
+                EditorSourceErrorKind::DownloadFailed,
+                EditorSourceStage::Fallback,
+                None,
+                known_source_duration,
+                Some("workdir"),
+            )
+        })?;
+        let source = match self
+            .editor_source_section(
+                &request.url,
+                dir.path(),
+                (start, end),
+                fallback_budget,
+                cancel,
+            )
+            .await
+        {
+            Ok(path) => path,
+            Err(sec_err) => {
+                if cancel.is_cancelled() {
+                    return Err(fail(
+                        EditorSourceErrorKind::Cancelled,
+                        EditorSourceStage::Fallback,
+                        None,
+                        known_source_duration,
+                        None,
+                    ));
+                }
+                let (kind, note) = classify_editor_source_err(&sec_err);
+                let merged_note = if kind == EditorSourceErrorKind::Timeout
+                    && direct_kind == EditorSourceErrorKind::Timeout
+                {
+                    "direct_and_fallback_timeout"
+                } else {
+                    note
+                };
+                return Err(fail(
+                    kind,
+                    EditorSourceStage::Fallback,
+                    None,
+                    known_source_duration,
+                    Some(merged_note),
+                ));
+            }
+        };
+        let fallback_tmp = tempfile::Builder::new()
+            .suffix(".mp4")
+            .tempfile_in(dest.parent().unwrap())
+            .map_err(|_| {
+                fail(
+                    EditorSourceErrorKind::DownloadFailed,
+                    EditorSourceStage::Fallback,
+                    None,
+                    known_source_duration,
+                    Some("temp_file"),
+                )
+            })?;
+        let encode_budget =
+            Duration::from_secs(((30. + requested_sec * 0.35).ceil() as u64).clamp(120, 600));
         let info = match self
-            .direct_editor_preview(&request.url, (start, end), tmp.path(), cancel)
+            .remux_editor_preview(&source, requested_sec, fallback_tmp.path(), cancel)
             .await
         {
             Ok(info) => info,
             Err(_) => {
-                check_cancel(cancel)?;
-                let dir = self.workdir("editor-source-")?;
-                let source = self
-                    .section(
-                        &request.url,
-                        dir.path(),
-                        "editor-src",
-                        (start, end),
-                        // Keyframe-forced cut starts exactly at `start`; yt-dlp encodes it ultrafast.
-                        true,
-                        Duration::from_secs(240),
-                        Some(Duration::from_secs(150)),
+                if cancel.is_cancelled() {
+                    return Err(fail(
+                        EditorSourceErrorKind::Cancelled,
+                        EditorSourceStage::Fallback,
+                        None,
+                        known_source_duration,
+                        None,
+                    ));
+                }
+                match self
+                    .encode_local_preview(
+                        &source,
+                        0.,
+                        requested_sec,
+                        fallback_tmp.path(),
+                        encode_budget,
                         cancel,
                     )
-                    .await?;
-                match self
-                    .remux_editor_preview(&source, end - start, tmp.path(), cancel)
                     .await
                 {
                     Ok(info) => info,
-                    Err(_) => {
-                        check_cancel(cancel)?;
-                        self.encode_local_preview(
-                            &source,
-                            0.,
-                            end - start,
-                            tmp.path(),
-                            Duration::from_secs(240),
-                            cancel,
-                        )
-                        .await?
+                    Err(enc_err) => {
+                        let (kind, note) = classify_editor_source_err(&enc_err);
+                        return Err(fail(
+                            kind,
+                            EditorSourceStage::Fallback,
+                            None,
+                            known_source_duration,
+                            Some(note),
+                        ));
                     }
                 }
             }
         };
-        tmp.persist(&dest)?;
+        if known_source_duration.is_none()
+            && info.duration + editor_source_cache::EOF_TOLERANCE_SEC < requested_sec
+        {
+            known_source_duration = self
+                .source_duration_secs(&request.url, None, cancel)
+                .await
+                .map_err(|err| {
+                    let (kind, note) = classify_editor_source_err(&err);
+                    fail(
+                        kind,
+                        EditorSourceStage::Fallback,
+                        Some(info.duration),
+                        None,
+                        Some(note),
+                    )
+                })?;
+        }
+        let reached_eof =
+            match verify_editor_source_duration(start, end, info.duration, known_source_duration) {
+                Ok(eof) => eof,
+                Err(kind) => {
+                    return Err(fail(
+                        kind,
+                        EditorSourceStage::Fallback,
+                        Some(info.duration),
+                        known_source_duration,
+                        Some(direct_note),
+                    ));
+                }
+            };
+        fallback_tmp.persist(&dest).map_err(|_| {
+            fail(
+                EditorSourceErrorKind::DownloadFailed,
+                EditorSourceStage::Fallback,
+                Some(info.duration),
+                known_source_duration,
+                Some("persist_failed"),
+            )
+        })?;
         Ok(EditorSourceResult {
             file: relative.to_string_lossy().replace('\\', "/"),
             duration_sec: info.duration,
             width: info.width,
             height: info.height,
+            reached_eof,
         })
     }
 
+    async fn editor_source_section(
+        &self,
+        url: &str,
+        dir: &Path,
+        window: (f64, f64),
+        budget: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<PathBuf> {
+        let started = std::time::Instant::now();
+        let format = source_format("editor-src", true);
+        let cookies = self.effective_cookies_file();
+        let mut retried_403 = false;
+        loop {
+            let budget_left = budget.saturating_sub(started.elapsed());
+            if budget_left < Duration::from_secs(5) {
+                bail!("yt-dlp: timed out after {}s", budget.as_secs());
+            }
+            match self
+                .download_source_inner_with_options(
+                    url,
+                    dir,
+                    "editor-src",
+                    Some(window),
+                    true,
+                    false,
+                    false,
+                    format,
+                    cookies.as_deref(),
+                    budget_left,
+                    cancel,
+                )
+                .await
+            {
+                Ok(path) => return Ok(path),
+                Err(err) => {
+                    remove_prefix_files(dir, "editor-src");
+                    let msg = err.to_string();
+                    if cancel.is_cancelled() || msg.contains("job cancelled") {
+                        return Err(err);
+                    }
+                    if msg.contains("timed out after") {
+                        return Err(err);
+                    }
+                    if !retried_403
+                        && msg.contains("403")
+                        && budget.saturating_sub(started.elapsed()) >= Duration::from_secs(15)
+                    {
+                        retried_403 = true;
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        let budget_left = budget.saturating_sub(started.elapsed());
+        if budget_left < Duration::from_secs(15) {
+            bail!("yt-dlp: timed out after {}s", budget.as_secs());
+        }
+        match self
+            .download_source_inner_with_options(
+                url,
+                dir,
+                "editor-src",
+                Some(window),
+                true,
+                true,
+                false,
+                format,
+                cookies.as_deref(),
+                budget_left,
+                cancel,
+            )
+            .await
+        {
+            Ok(path) => Ok(path),
+            Err(err) => {
+                remove_prefix_files(dir, "editor-src");
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(test)]
     async fn direct_editor_preview(
         &self,
         url: &str,
@@ -3128,6 +3515,31 @@ impl Pipeline {
         dest: &Path,
         cancel: &CancellationToken,
     ) -> Result<tools::MediaInfo> {
+        let mut known_duration = None;
+        let (info, _) = self
+            .direct_editor_preview_with_meta(
+                url,
+                (start, end),
+                dest,
+                editor_source_attempt_budget(end - start),
+                &mut known_duration,
+                cancel,
+            )
+            .await?;
+        Ok(info)
+    }
+
+    async fn direct_editor_preview_with_meta(
+        &self,
+        url: &str,
+        (start, end): (f64, f64),
+        dest: &Path,
+        attempt_budget: Duration,
+        known_source_duration: &mut Option<f64>,
+        cancel: &CancellationToken,
+    ) -> Result<(tools::MediaInfo, bool)> {
+        let started = std::time::Instant::now();
+        let requested_sec = end - start;
         let result = tools::run(
             self.ytdlp().args([
                 "-j",
@@ -3146,13 +3558,39 @@ impl Pipeline {
         )
         .await?;
         let info: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+        if let Some(duration) = parse_metadata_duration(&info["duration"]) {
+            *known_source_duration = Some(duration);
+        }
         if info["is_live"].as_bool() == Some(true)
             || matches!(
                 info["live_status"].as_str(),
                 Some("is_live" | "is_upcoming" | "post_live")
             )
         {
-            bail!("editor preview requires a playable recording");
+            return Err(EditorSourceError {
+                kind: EditorSourceErrorKind::LiveUnsupported,
+                stage: EditorSourceStage::Direct,
+                requested_sec,
+                actual_sec: None,
+                source_duration_sec: *known_source_duration,
+                elapsed_sec: started.elapsed().as_secs_f64(),
+                note: Some("live_unsupported"),
+            }
+            .into());
+        }
+        if let Some(vod_dur) = *known_source_duration {
+            if vod_dur <= start + 0.05 {
+                return Err(EditorSourceError {
+                    kind: EditorSourceErrorKind::InvalidRange,
+                    stage: EditorSourceStage::Direct,
+                    requested_sec,
+                    actual_sec: None,
+                    source_duration_sec: Some(vod_dur),
+                    elapsed_sec: started.elapsed().as_secs_f64(),
+                    note: Some("start_past_eof"),
+                }
+                .into());
+            }
         }
         let formats = info["requested_formats"]
             .as_array()
@@ -3225,13 +3663,35 @@ impl Pipeline {
                 audio,
                 end - start,
                 dest,
-                Duration::from_secs(150),
+                attempt_budget,
                 cancel,
             )
             .await?;
         self.check_preview_starts(dest, result.has_audio, cancel)
             .await?;
-        Ok(result)
+        if known_source_duration.is_none()
+            && result.duration + editor_source_cache::EOF_TOLERANCE_SEC < requested_sec
+        {
+            *known_source_duration = self.source_duration_secs(url, None, cancel).await?;
+        }
+        let reached_eof =
+            match verify_editor_source_duration(start, end, result.duration, *known_source_duration)
+            {
+                Ok(eof) => eof,
+                Err(kind) => {
+                    return Err(EditorSourceError {
+                        kind,
+                        stage: EditorSourceStage::Direct,
+                        requested_sec,
+                        actual_sec: Some(result.duration),
+                        source_duration_sec: *known_source_duration,
+                        elapsed_sec: started.elapsed().as_secs_f64(),
+                        note: Some("direct_truncated"),
+                    }
+                    .into());
+                }
+            };
+        Ok((result, reached_eof))
     }
 
     async fn check_preview_starts(
@@ -3471,6 +3931,7 @@ impl Pipeline {
             .await?;
         let key_start_sec = editor_source_cache::round_sec(start);
         let key_end_sec = editor_source_cache::round_sec(covered_end);
+        let reached_eof = seed.reached_eof && covered_end >= end;
         let meta = CacheMeta {
             url: seed.url,
             start_sec: key_start_sec,
@@ -3478,7 +3939,8 @@ impl Pipeline {
             key_start_sec,
             key_end_sec,
             duration_sec: info.duration,
-            reached_eof: seed.reached_eof && covered_end >= end,
+            reached_eof,
+            eof_verified: reached_eof,
             secondary_clip_id: seed.secondary_id.filter(|id| !id.is_empty()),
             workspace_scope: seed.workspace_scope,
         };
@@ -11725,5 +12187,228 @@ printf '%s\n' '{"streams":[{"codec_type":"video","width":640,"height":360,"r_fra
             parse_metadata_duration(&serde_json::json!(" 300.25 ")),
             Some(300.25)
         );
+    }
+
+    #[test]
+    fn editor_source_deadlines_scale_with_span_and_clamp_bounds() {
+        assert_eq!(editor_source_attempt_budget(10.0), Duration::from_secs(180));
+        assert_eq!(editor_source_attempt_budget(120.0), Duration::from_secs(180));
+        assert_eq!(editor_source_attempt_budget(600.0), Duration::from_secs(480));
+        let nine_hundred = editor_source_attempt_budget(900.0);
+        assert!(
+            nine_hundred >= Duration::from_secs(600),
+            "900s direct attempt needs >=600s budget, got {nine_hundred:?}"
+        );
+        assert_eq!(nine_hundred, Duration::from_secs(690));
+        assert_eq!(editor_source_work_budget(900.0), Duration::from_secs(1470));
+        assert_eq!(editor_source_attempt_budget(1800.0), Duration::from_secs(1320));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_source_fallback_honors_scaled_budget_and_retries_immediate_403_once() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let attempts = dir.path().join("attempts.txt");
+        let mode_file = dir.path().join("mode.txt");
+        let ytdlp = dir.path().join("yt-dlp");
+        let ffprobe = dir.path().join("ffprobe");
+        fs::write(
+            &ytdlp,
+            format!(
+                r#"#!/bin/sh
+count=0
+if [ -f "{attempts}" ]; then count=$(cat "{attempts}"); fi
+count=$((count + 1))
+echo "$count" > "{attempts}"
+mode=$(cat "{mode}")
+if [ "$mode" = "timeout" ]; then
+  sleep 10
+  exit 0
+fi
+if [ "$mode" = "403_once" ] && [ "$count" -eq 1 ]; then
+  echo "HTTP Error 403: Forbidden https://googlevideo.com/videoplayback?sig=SECRET" >&2
+  exit 1
+fi
+out=''
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = '-o' ]; then out="$2"; shift; fi
+  shift
+done
+printf 'mp4' > "${{out%.*}}.mp4"
+"#,
+                attempts = attempts.display(),
+                mode = mode_file.display(),
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &ffprobe,
+            r#"#!/bin/sh
+case "$*" in
+  *v:0*stream=start_time*) echo '0.000';;
+  *a:0*stream=start_time*) echo '0.000';;
+  *) printf '%s\n' '{"streams":[{"codec_type":"video","width":640,"height":360,"r_frame_rate":"30/1","duration":"10.0"},{"codec_type":"audio","duration":"10.0"}]}';;
+esac
+"#,
+        )
+        .unwrap();
+        for bin in [&ytdlp, &ffprobe] {
+            fs::set_permissions(bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let pipeline = Pipeline::new(PipelineConfig::new(
+            ToolPaths {
+                ytdlp,
+                ffprobe,
+                ffmpeg: "unused".into(),
+            },
+            dir.path(),
+        ));
+
+        fs::write(&mode_file, "timeout").unwrap();
+        let started = std::time::Instant::now();
+        let err = pipeline
+            .editor_source_section(
+                "https://example.test/vod",
+                dir.path(),
+                (65.15, 965.15),
+                Duration::from_secs(6),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out after"));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "timeout should not multiply across stall/native retries"
+        );
+        assert_eq!(fs::read_to_string(&attempts).unwrap().trim(), "1");
+
+        let _ = fs::remove_file(&attempts);
+        fs::write(&mode_file, "403_once").unwrap();
+        let ok_path = pipeline
+            .editor_source_section(
+                "https://example.test/vod",
+                dir.path(),
+                (65.15, 75.15),
+                Duration::from_secs(20),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(ok_path.is_file());
+        assert_eq!(fs::read_to_string(&attempts).unwrap().trim(), "2");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_source_authoritative_eof_rejects_short_8818s_vod_and_sanitizes_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(
+            verify_editor_source_duration(65.15, 965.15, 251.866_666, Some(8818.233)),
+            Err(EditorSourceErrorKind::Truncated)
+        );
+        assert_eq!(
+            verify_editor_source_duration(65.15, 965.15, 251.866_666, None),
+            Err(EditorSourceErrorKind::Truncated)
+        );
+        assert_eq!(
+            verify_editor_source_duration(65.15, 965.15, 900.0, Some(8818.233)),
+            Ok(false)
+        );
+        assert_eq!(
+            verify_editor_source_duration(65.15, 965.15, 251.866_666, Some(317.0)),
+            Ok(true)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let ytdlp = dir.path().join("yt-dlp");
+        let ffmpeg = dir.path().join("ffmpeg");
+        let ffprobe = dir.path().join("ffprobe");
+        let vod_dur_file = dir.path().join("vod_dur.txt");
+        fs::write(&vod_dur_file, "8818.233").unwrap();
+        fs::write(
+            &ytdlp,
+            format!(
+                r#"#!/bin/sh
+dur=$(cat "{}")
+for arg in "$@"; do
+  if [ "$arg" = "-j" ]; then
+    printf '%s\n' "{{\"duration\":$dur,\"requested_formats\":[{{\"url\":\"https://cdn.test/v?sig=SECRET_URL\",\"protocol\":\"https\"}}]}}"
+    exit 0
+  fi
+done
+out=''
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = '-o' ]; then out="$2"; shift; fi
+  shift
+done
+printf 'partial-mp4' > "${{out%.*}}.mp4"
+"#,
+                vod_dur_file.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &ffmpeg,
+            r#"#!/bin/sh
+echo "https://googlevideo.com/videoplayback?sig=SECRET_FFMPEG --cookies /tmp/secret_cookies.txt" >&2
+for last do :; done
+printf 'partial-mp4' > "$last"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &ffprobe,
+            r#"#!/bin/sh
+case "$*" in
+  *v:0*stream=start_time*) echo '0.000';;
+  *a:0*stream=start_time*) echo '0.000';;
+  *) printf '%s\n' '{"streams":[{"codec_type":"video","codec_name":"h264","pix_fmt":"yuv420p","width":640,"height":360,"r_frame_rate":"30/1","duration":"251.866666"},{"codec_type":"audio","codec_name":"aac","duration":"251.866666"}],"format":{"duration":"251.866666"}}';;
+esac
+"#,
+        )
+        .unwrap();
+        for bin in [&ytdlp, &ffmpeg, &ffprobe] {
+            fs::set_permissions(bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let pipeline = Pipeline::new(PipelineConfig::new(
+            ToolPaths {
+                ytdlp,
+                ffprobe,
+                ffmpeg,
+            },
+            dir.path(),
+        ));
+        let req = EditorSourceRequest {
+            url: "https://youtube.com/watch?v=long8818".into(),
+            start_sec: 65.15,
+            end_sec: 965.15,
+            out_path: "staged/out.mp4".into(),
+        };
+        fs::create_dir_all(dir.path().join("staged")).unwrap();
+        let err = pipeline
+            .run_editor_source(&req, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(!msg.contains("SECRET_URL"), "{msg}");
+        assert!(!msg.contains("SECRET_FFMPEG"), "{msg}");
+        assert!(!msg.contains("secret_cookies"), "{msg}");
+        let typed = err.downcast_ref::<EditorSourceError>().unwrap();
+        assert_eq!(typed.kind, EditorSourceErrorKind::Truncated);
+        assert_eq!(typed.source_duration_sec, Some(8818.233));
+        assert!(!dir.path().join("staged/out.mp4").exists());
+
+        fs::write(&vod_dur_file, "317.0").unwrap();
+        let eof_res = pipeline
+            .run_editor_source(&req, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(eof_res.reached_eof);
+        assert!((eof_res.duration_sec - 251.866_666).abs() < 0.01);
+        assert!(dir.path().join("staged/out.mp4").is_file());
     }
 }
