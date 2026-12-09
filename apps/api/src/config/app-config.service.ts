@@ -42,7 +42,7 @@ export class AppConfig {
     );
     this.socialTokenKey = config.get<string>('SOCIAL_TOKEN_KEY') || undefined;
     this.publicWebUrl =
-      config.get<string>('PUBLIC_WEB_URL') ?? 'https://clipper.rencraft.site';
+      config.get<string>('PUBLIC_WEB_URL') ?? 'https://studio.dartclip.app';
     this.googleClientId = config.get<string>('GOOGLE_CLIENT_ID') || undefined;
     this.googleClientSecret =
       config.get<string>('GOOGLE_CLIENT_SECRET') || undefined;

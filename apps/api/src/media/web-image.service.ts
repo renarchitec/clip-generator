@@ -24,7 +24,7 @@ const SEARCH_TIMEOUT_MS = 7_000;
 const SEARXNG_TIMEOUT_MS = 6_000;
 const DOWNLOAD_TIMEOUT_MS = 15_000;
 const MAX_REDIRECTS = 4;
-const WIKIMEDIA_USER_AGENT = 'DartClip/1.0 (https://clipper.rencraft.site; contact@rencraft.site)';
+const WIKIMEDIA_USER_AGENT = 'DartClip/1.0 (https://dartclip.app; contact@rencraft.site)';
 const BROWSER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 

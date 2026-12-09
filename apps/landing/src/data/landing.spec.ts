@@ -328,7 +328,7 @@ test('blog search validation, CMS URL guards, Lexical fallback, and article SEO 
     { category: 'tutorials', tag: 'release', q: 'crop', page: 3 },
   )
 
-  assert.equal(isSafeUrl('https://dartclip.rencraft.site/blog', true), true)
+  assert.equal(isSafeUrl('https://dartclip.app/blog', true), true)
   assert.equal(isSafeUrl('mailto:team@rencraft.site', true), true)
   assert.equal(isSafeUrl('#section', true), true)
   assert.equal(isSafeUrl('/blog/intro', true), true)
@@ -373,7 +373,7 @@ test('blog search validation, CMS URL guards, Lexical fallback, and article SEO 
   assert.equal(getPostReadingMinutes(samplePost), 4)
   assert.equal(formatPostSeoTitle(samplePost), 'Rilis Awal | DartClip')
   const seo = buildArticleSeo(samplePost, 'id', 'Fallback')
-  assert.equal(seo.canonicalUrl, 'https://dartclip.rencraft.site/blog/rilis-awal')
+  assert.equal(seo.canonicalUrl, 'https://dartclip.app/blog/rilis-awal')
   assert.equal(seo.noIndex, true)
   assert.equal(seo.ogType, 'article')
   assert.equal(seo.ogImage, 'https://cms.spendly.ai.id/api/media/file/hero.jpg')
@@ -383,6 +383,6 @@ test('blog search validation, CMS URL guards, Lexical fallback, and article SEO 
     'id',
     'Fallback',
   )
-  assert.equal(unsafeCanonicalSeo.canonicalUrl, 'https://dartclip.rencraft.site/blog/rilis-awal')
+  assert.equal(unsafeCanonicalSeo.canonicalUrl, 'https://dartclip.app/blog/rilis-awal')
   assert.equal(unsafeCanonicalSeo.title, 'Judul Meta | DartClip')
 })

@@ -3,7 +3,7 @@ import type { DemoQuotaSummary, User } from "@/lib/api"
 
 export const DESKTOP_DOWNLOAD_URL =
   (import.meta.env.VITE_DESKTOP_DOWNLOAD_URL as string | undefined) ||
-  "https://dartclip.rencraft.site/#download"
+  "https://dartclip.app/#download"
 
 export interface WorkspaceUserContextValue {
   user: User | null

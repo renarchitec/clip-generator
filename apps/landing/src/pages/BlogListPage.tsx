@@ -488,7 +488,7 @@ export function BlogListPage() {
               </p>
 
               <div className="font-mono-spec mt-5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--ink-muted)]">
-                <span>dartclip.rencraft.site/blog</span>
+                <span>dartclip.app/blog</span>
                 <span aria-hidden="true">·</span>
                 <span>{locale.toUpperCase()}</span>
                 {postsQuery.isSuccess && totalDocs > 0 && (
