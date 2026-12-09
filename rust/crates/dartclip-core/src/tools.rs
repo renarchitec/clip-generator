@@ -697,6 +697,283 @@ pub(crate) async fn probe_media_cancel(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ProbedMediaTiming {
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub video_time_base: (u32, u32),
+    pub first_video_pts: i64,
+    pub end_video_pts: i64,
+    pub nominal_video_step_pts: i64,
+    pub format_start_us: i64,
+    pub has_audio: bool,
+    pub audio_bounds_sec: Option<(f64, f64)>,
+}
+
+fn parse_rational_u32(raw: &str) -> Option<(u32, u32)> {
+    let (num, den) = raw.trim().split_once('/')?;
+    let num = num.parse::<u32>().ok().filter(|n| *n > 0)?;
+    let den = den.parse::<u32>().ok().filter(|n| *n > 0)?;
+    Some((num, den))
+}
+
+fn supported_timing_container(format_name: Option<&str>) -> bool {
+    let Some(name) = format_name else {
+        return false;
+    };
+    name.split(',').map(str::trim).any(|token| {
+        matches!(
+            token.to_ascii_lowercase().as_str(),
+            "mp4" | "mov" | "matroska" | "webm"
+        )
+    })
+}
+
+fn verify_packet_timeline(
+    mut pkts: Vec<(i64, i64)>,
+    tb: (u32, u32),
+    default_step_pts: i64,
+    strict_unique: bool,
+) -> Option<(i64, i64, i64)> {
+    if pkts.is_empty() {
+        return None;
+    }
+    pkts.sort_by_key(|p| p.0);
+    let mut deltas = Vec::with_capacity(pkts.len().saturating_sub(1));
+    for pair in pkts.windows(2) {
+        let step = pair[1].0.checked_sub(pair[0].0)?;
+        if (strict_unique && step <= 0) || (!strict_unique && step < 0) {
+            return None;
+        }
+        if step > 0 {
+            deltas.push(step);
+        }
+    }
+    deltas.sort_unstable();
+    let nominal_step = deltas
+        .get(deltas.len() / 2)
+        .copied()
+        .unwrap_or_else(|| default_step_pts.max(1))
+        .max(1);
+    let ticks_per_sec = (f64::from(tb.1) / f64::from(tb.0)).round() as i64;
+    let max_unexplained_gap = (ticks_per_sec / 2).max(nominal_step.saturating_mul(4));
+    let max_raw_step = (ticks_per_sec.saturating_mul(2)).max(nominal_step.saturating_mul(16));
+    for pair in pkts.windows(2) {
+        let step = pair[1].0 - pair[0].0;
+        if step > max_raw_step {
+            return None;
+        }
+        let expected_dur = if pair[0].1 > 0 {
+            pair[0].1
+        } else {
+            nominal_step
+        };
+        let expected_next = pair[0].0.checked_add(expected_dur)?;
+        if (pair[1].0 - expected_next).abs() > max_unexplained_gap {
+            return None;
+        }
+    }
+    let first_pts = pkts[0].0;
+    let (last_pts, last_dur) = pkts[pkts.len() - 1];
+    let tail = if last_dur > 0 { last_dur } else { nominal_step };
+    let end_pts = last_pts.checked_add(tail.max(1))?;
+    if end_pts <= first_pts {
+        return None;
+    }
+    Some((first_pts, end_pts, nominal_step))
+}
+
+pub(crate) async fn probe_media_timing_cancel(
+    program: &Path,
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<Option<ProbedMediaTiming>> {
+    if cancel.is_cancelled() {
+        bail!("job cancelled");
+    }
+    let header_out = match run(
+        Command::new(program)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=index,codec_type,width,height,time_base,avg_frame_rate,r_frame_rate:format=format_name,start_time",
+                "-of",
+                "json",
+            ])
+            .arg(path),
+        Duration::from_secs(20),
+        cancel,
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(err) if cancel.is_cancelled() || err.to_string().contains("job cancelled") => {
+            bail!("job cancelled")
+        }
+        Err(_) => return Ok(None),
+    };
+    let Ok(info) = serde_json::from_slice::<Value>(&header_out.stdout) else {
+        return Ok(None);
+    };
+    if !supported_timing_container(info["format"]["format_name"].as_str()) {
+        return Ok(None);
+    }
+    let Some(streams) = info["streams"].as_array() else {
+        return Ok(None);
+    };
+    let Some(video) = streams.iter().find(|s| s["codec_type"] == "video") else {
+        return Ok(None);
+    };
+    let dim = |key: &str| {
+        video[key]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+    };
+    let (Some(width), Some(height)) = (dim("width"), dim("height")) else {
+        return Ok(None);
+    };
+    let Some(v_idx) = video["index"].as_u64() else {
+        return Ok(None);
+    };
+    let Some(video_tb) = video["time_base"].as_str().and_then(parse_rational_u32) else {
+        return Ok(None);
+    };
+    let rate = |key: &str| {
+        let s = video[key].as_str()?;
+        let n = if let Some((a, b)) = s.split_once('/') {
+            a.parse::<f64>().ok()? / b.parse::<f64>().ok()?
+        } else {
+            s.parse::<f64>().ok()?
+        };
+        (1. ..=240.).contains(&n).then_some(n)
+    };
+    let fps = rate("avg_frame_rate")
+        .or_else(|| rate("r_frame_rate"))
+        .unwrap_or(30.);
+    let audio_stream = streams.iter().find(|s| s["codec_type"] == "audio");
+    let audio_spec = match audio_stream {
+        Some(a) => {
+            let Some(idx) = a["index"].as_u64() else {
+                return Ok(None);
+            };
+            let Some(tb) = a["time_base"].as_str().and_then(parse_rational_u32) else {
+                return Ok(None);
+            };
+            Some((idx, tb))
+        }
+        None => None,
+    };
+
+    let pkt_out = match run(
+        Command::new(program)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "packet=codec_type,stream_index,pts,duration,flags",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path),
+        Duration::from_secs(30),
+        cancel,
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(err) if cancel.is_cancelled() || err.to_string().contains("job cancelled") => {
+            bail!("job cancelled")
+        }
+        Err(_) => return Ok(None),
+    };
+
+    let mut v_pkts = Vec::new();
+    let mut a_pkts = Vec::new();
+    let pkt_text = String::from_utf8_lossy(&pkt_out.stdout);
+    for raw_line in pkt_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split(',');
+        let (Some(_kind), Some(idx_s), Some(pts_s), Some(dur_s), Some(flags)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return Ok(None);
+        };
+        if flags.contains('D') {
+            continue;
+        }
+        let Ok(idx) = idx_s.trim().parse::<u64>() else {
+            return Ok(None);
+        };
+        if idx == v_idx {
+            let Ok(pts) = pts_s.trim().parse::<i64>() else {
+                return Ok(None);
+            };
+            let dur = dur_s.trim().parse::<i64>().unwrap_or(0).max(0);
+            v_pkts.push((pts, dur));
+        } else if let Some((a_idx, _)) = audio_spec {
+            if idx == a_idx {
+                let Ok(pts) = pts_s.trim().parse::<i64>() else {
+                    return Ok(None);
+                };
+                let dur = dur_s.trim().parse::<i64>().unwrap_or(0).max(0);
+                a_pkts.push((pts, dur));
+            }
+        }
+    }
+
+    let default_v_step =
+        ((f64::from(video_tb.1) / (f64::from(video_tb.0) * fps)).round() as i64).max(1);
+    let Some((first_video_pts, end_video_pts, nominal_video_step_pts)) =
+        verify_packet_timeline(v_pkts, video_tb, default_v_step, true)
+    else {
+        return Ok(None);
+    };
+
+    let audio_bounds_sec = if let Some((_, a_tb)) = audio_spec {
+        let default_a_step =
+            ((f64::from(a_tb.1) * 0.023 / f64::from(a_tb.0)).round() as i64).max(1);
+        let Some((first_a, end_a, _)) = verify_packet_timeline(a_pkts, a_tb, default_a_step, false)
+        else {
+            return Ok(None);
+        };
+        let scale = f64::from(a_tb.0) / f64::from(a_tb.1);
+        Some((first_a as f64 * scale, end_a as f64 * scale))
+    } else {
+        None
+    };
+
+    let v_scale = f64::from(video_tb.0) / f64::from(video_tb.1);
+    let min_stream_sec = (first_video_pts as f64 * v_scale)
+        .min(audio_bounds_sec.map_or(f64::INFINITY, |(a_start, _)| a_start));
+    let fmt_start_sec = crate::models::number(&info["format"]["start_time"])
+        .filter(|n| n.is_finite())
+        .unwrap_or(min_stream_sec);
+    let format_start_us = (fmt_start_sec * 1_000_000.0).round() as i64;
+
+    Ok(Some(ProbedMediaTiming {
+        width,
+        height,
+        fps,
+        video_time_base: video_tb,
+        first_video_pts,
+        end_video_pts,
+        nominal_video_step_pts,
+        format_start_us,
+        has_audio: audio_spec.is_some(),
+        audio_bounds_sec,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::allow_http_chunk;

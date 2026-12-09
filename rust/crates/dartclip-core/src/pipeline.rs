@@ -4,8 +4,8 @@ use crate::{
     llm::{self, LlmClient},
     models::*,
     render_source_cache::{
-        self, CacheKeyRequest, CacheLimits, CachePlan, RenderSourceCachePolicy,
-        RenderSourceCacheScope, RenderSourceRequestKind, RenderSourceRole,
+        self, CacheKeyRequest, CacheLimits, CachePlan, CoverageKind, RenderSourceCachePolicy,
+        RenderSourceCacheScope, RenderSourceRequestKind, RenderSourceRole, VerifiedCoverage,
     },
     source_watermark,
     split_screen::{self, PreparedBrollClip},
@@ -20,7 +20,7 @@ use std::{
     future::Future,
     path::{Component, Path, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{process::Command, task::JoinSet};
 pub use tokio_util::sync::CancellationToken;
@@ -139,12 +139,80 @@ pub struct MergeIntroHook {
     pub motion: HookMotion,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcquisitionOrigin {
+    CacheHitExact,
+    CacheHitSupersetSection,
+    CacheHitSupersetFull,
+    Downloaded,
+}
+
+impl AcquisitionOrigin {
+    pub(crate) fn is_cache_hit(self) -> bool {
+        !matches!(self, Self::Downloaded)
+    }
+
+    pub(crate) fn is_superset(self) -> bool {
+        matches!(
+            self,
+            Self::CacheHitSupersetSection | Self::CacheHitSupersetFull
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum AcquiredSourceTiming {
+    Verified(VerifiedCoverage),
+    LegacyOrigin { source_origin_sec: f64 },
+}
+
+impl AcquiredSourceTiming {
+    pub(crate) fn verified(&self) -> Option<&VerifiedCoverage> {
+        match self {
+            Self::Verified(cov) => Some(cov),
+            Self::LegacyOrigin { .. } => None,
+        }
+    }
+
+    pub(crate) fn playback_origin_sec(&self) -> f64 {
+        match self {
+            Self::Verified(cov) => cov.playback_origin_sec(),
+            Self::LegacyOrigin { source_origin_sec } => *source_origin_sec,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AcquiredMedia {
+    pub(crate) path: PathBuf,
+    pub(crate) timing: AcquiredSourceTiming,
+    pub(crate) origin: AcquisitionOrigin,
+}
+
+#[derive(Debug)]
+pub(crate) enum BrollDownloadOutcome {
+    ExactSection(PathBuf),
+    NeedsTrimOrFull {
+        path: PathBuf,
+        verified_coverage: Option<VerifiedCoverage>,
+    },
+}
+
+impl BrollDownloadOutcome {
+    #[cfg(test)]
+    pub(crate) fn is_exact_section(&self) -> bool {
+        matches!(self, Self::ExactSection(_))
+    }
+}
+
+#[derive(Clone)]
 struct PrimaryCutInput<'a> {
     video: &'a Path,
     start: f64,
     raw_span: f64,
     frames: u64,
     has_audio: bool,
+    verified_slice: Option<(VerifiedCoverage, f64, f64)>,
 }
 impl Pipeline {
     pub fn new(config: PipelineConfig) -> Self {
@@ -749,8 +817,27 @@ fn primary_cut_inputs<'a>(
     cuts: &[MediaCutSegment],
     origin: f64,
     info: tools::MediaInfo,
+    verified: Option<&VerifiedCoverage>,
     duration_tolerance: f64,
 ) -> Result<Vec<PrimaryCutInput<'a>>> {
+    if let Some(cov) = verified {
+        return cuts
+            .iter()
+            .map(|cut| {
+                if !cov.covers_window((cut.start_sec, cut.end_sec)) {
+                    bail!("primary cuts exceed source duration");
+                }
+                Ok(PrimaryCutInput {
+                    video,
+                    start: (cut.start_sec - cov.playback_origin_sec()).max(0.),
+                    raw_span: (cut.end_sec - cut.start_sec).max(0.001),
+                    frames: MediaCutSegment::frames(cut.start_sec, cut.end_sec),
+                    has_audio: cov.has_audio && info.has_audio,
+                    verified_slice: Some((cov.clone(), cut.start_sec, cut.end_sec)),
+                })
+            })
+            .collect();
+    }
     let end = origin + info.duration + duration_tolerance + 0.001;
     cuts.iter()
         .map(|cut| {
@@ -763,6 +850,7 @@ fn primary_cut_inputs<'a>(
                 raw_span: (cut.end_sec - cut.start_sec).max(0.001),
                 frames: MediaCutSegment::frames(cut.start_sec, cut.end_sec),
                 has_audio: info.has_audio,
+                verified_slice: None,
             })
         })
         .collect()
@@ -846,6 +934,7 @@ impl Pipeline {
     ) -> Result<()> {
         self.render_window(
             video,
+            None,
             moment,
             cues,
             out,
@@ -867,41 +956,94 @@ impl Pipeline {
         cancel: &CancellationToken,
     ) -> Result<f64> {
         let mut cmd = tools::ffmpeg_threaded(&self.config.tools.ffmpeg, self.config.filter_threads);
+        let any_verified = segments.iter().any(|s| s.verified_slice.is_some());
+        if any_verified {
+            cmd.arg("-copyts");
+        }
         let mut filters = Vec::new();
         let mut inputs = String::new();
         let mut total_frames = 0;
         let has_audio = segments.iter().any(|segment| segment.has_audio);
-        for (
-            i,
-            &PrimaryCutInput {
+        for (i, segment) in segments.iter().enumerate() {
+            let PrimaryCutInput {
                 video,
                 start,
                 raw_span,
                 frames,
                 has_audio: segment_has_audio,
-            },
-        ) in segments.iter().enumerate()
-        {
-            cmd.args([
-                "-ss",
-                &format!("{start:.6}"),
-                "-t",
-                &format!("{raw_span:.6}"),
-                "-i",
-            ])
-            .arg(video);
-            filters.push(format!(
-                "[{i}:v:0]trim=duration={raw_span:.6},setpts=PTS-STARTPTS,fps=30:start_time=0,tpad=stop_mode=clone:stop_duration=0.2,trim=end_frame={frames},setpts=PTS-STARTPTS[v{i}]"
-            ));
-            inputs.push_str(&format!("[v{i}]"));
-            if has_audio {
-                let samples = frames * 1470;
-                filters.push(if segment_has_audio {
-                    format!("[{i}:a:0]aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,atrim=duration={raw_span:.6},apad=whole_len={samples},atrim=end_sample={samples}[a{i}]")
-                } else {
-                    format!("anullsrc=r=44100:cl=stereo,atrim=end_sample={samples}[a{i}]")
-                });
-                inputs.push_str(&format!("[a{i}]"));
+                ref verified_slice,
+            } = *segment;
+            if let Some((cov, cut_start, cut_end)) = verified_slice {
+                let s_pts = cov
+                    .source_sec_to_file_pts_ceil(*cut_start)
+                    .context("invalid primary cut start")?;
+                let e_pts = cov
+                    .source_sec_to_file_pts_ceil(*cut_end)
+                    .context("invalid primary cut end")?;
+                let (preroll, read_span) = cov.preroll_seek_and_span(*cut_start, *cut_end);
+                if let Some(preroll) = preroll {
+                    cmd.args(["-ss", &format!("{preroll:.6}")]);
+                }
+                cmd.args(["-t", &format!("{read_span:.6}"), "-i"])
+                    .arg(video);
+                filters.push(format!(
+                    "[{i}:v:0]trim=start_pts={s_pts}:end_pts={e_pts},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=0.2,fps=30:start_time=0,trim=end_frame={frames},setpts=PTS-STARTPTS[v{i}]"
+                ));
+                inputs.push_str(&format!("[v{i}]"));
+                if has_audio {
+                    let samples = frames * 1470;
+                    filters.push(if segment_has_audio {
+                        let (a_start, a_end) = cov.audio_trim_bounds(*cut_start, *cut_end);
+                        format!("[{i}:a:0]atrim=start={a_start:.6}:end={a_end:.6},asetpts=PTS-STARTPTS,aresample=44100,aformat=channel_layouts=stereo,apad=whole_len={samples},atrim=end_sample={samples}[a{i}]")
+                    } else {
+                        format!("anullsrc=r=44100:cl=stereo,atrim=end_sample={samples}[a{i}]")
+                    });
+                    inputs.push_str(&format!("[a{i}]"));
+                }
+            } else if any_verified {
+                let preroll = (start - 2.0).max(0.0);
+                let read_span = (start - preroll) + raw_span + 1.0;
+                if preroll > 0.05 {
+                    cmd.args(["-ss", &format!("{preroll:.6}")]);
+                }
+                cmd.args(["-t", &format!("{read_span:.6}"), "-i"])
+                    .arg(video);
+                let end_rel = start + raw_span;
+                filters.push(format!(
+                    "[{i}:v:0]trim=start={start:.6}:end={end_rel:.6},setpts=PTS-STARTPTS,fps=30:start_time=0,tpad=stop_mode=clone:stop_duration=0.2,trim=end_frame={frames},setpts=PTS-STARTPTS[v{i}]"
+                ));
+                inputs.push_str(&format!("[v{i}]"));
+                if has_audio {
+                    let samples = frames * 1470;
+                    filters.push(if segment_has_audio {
+                        format!("[{i}:a:0]atrim=start={start:.6}:end={end_rel:.6},asetpts=PTS-STARTPTS,aresample=44100,aformat=channel_layouts=stereo,apad=whole_len={samples},atrim=end_sample={samples}[a{i}]")
+                    } else {
+                        format!("anullsrc=r=44100:cl=stereo,atrim=end_sample={samples}[a{i}]")
+                    });
+                    inputs.push_str(&format!("[a{i}]"));
+                }
+            } else {
+                cmd.args([
+                    "-ss",
+                    &format!("{start:.6}"),
+                    "-t",
+                    &format!("{raw_span:.6}"),
+                    "-i",
+                ])
+                .arg(video);
+                filters.push(format!(
+                    "[{i}:v:0]trim=duration={raw_span:.6},setpts=PTS-STARTPTS,fps=30:start_time=0,tpad=stop_mode=clone:stop_duration=0.2,trim=end_frame={frames},setpts=PTS-STARTPTS[v{i}]"
+                ));
+                inputs.push_str(&format!("[v{i}]"));
+                if has_audio {
+                    let samples = frames * 1470;
+                    filters.push(if segment_has_audio {
+                        format!("[{i}:a:0]aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,atrim=duration={raw_span:.6},apad=whole_len={samples},atrim=end_sample={samples}[a{i}]")
+                    } else {
+                        format!("anullsrc=r=44100:cl=stereo,atrim=end_sample={samples}[a{i}]")
+                    });
+                    inputs.push_str(&format!("[a{i}]"));
+                }
             }
             total_frames += frames;
         }
@@ -941,6 +1083,7 @@ impl Pipeline {
     async fn render_window(
         &self,
         video: &Path,
+        primary_verified: Option<&VerifiedCoverage>,
         moment: &Moment,
         cues: &[TranscriptCue],
         out: &Path,
@@ -972,7 +1115,8 @@ impl Pipeline {
         let mut stitched_frames = None;
         if let Some(cuts) = options.primary_segments.as_deref() {
             if !MediaCutSegment::valid_for(cuts, None)
-                || cuts[0].start_sec < options.timeline_offset - 0.001
+                || (primary_verified.is_none()
+                    && cuts[0].start_sec < options.timeline_offset - 0.001)
             {
                 bail!("invalid primary cuts");
             }
@@ -989,8 +1133,14 @@ impl Pipeline {
                     } else {
                         0.
                     };
-                    local =
-                        primary_cut_inputs(&video, cuts, options.timeline_offset, info, tolerance)?;
+                    local = primary_cut_inputs(
+                        &video,
+                        cuts,
+                        options.timeline_offset,
+                        info,
+                        primary_verified,
+                        tolerance,
+                    )?;
                     &local
                 };
                 let frames: u64 = inputs.iter().map(|i| i.frames).sum();
@@ -1017,6 +1167,36 @@ impl Pipeline {
         {
             bail!("invalid primary cuts");
         }
+        let verified_single = if stitched_moment.is_none() {
+            if let Some(cov) = primary_verified {
+                let eff_abs_end = if !editor_clock
+                    && cov.kind == CoverageKind::FullPlaybackZero
+                    && abs_end > cov.covered_end_sec
+                {
+                    cov.covered_end_sec
+                } else {
+                    abs_end
+                };
+                if !usable_duration(eff_abs_end - abs_start)
+                    || !cov.covers_window((abs_start, eff_abs_end))
+                {
+                    bail!("invalid clip range");
+                }
+                let s_pts = cov
+                    .source_sec_to_file_pts_ceil(abs_start)
+                    .context("invalid clip range")?;
+                let e_pts = cov
+                    .source_sec_to_file_pts_ceil(eff_abs_end)
+                    .context("invalid clip range")?;
+                let (a_start, a_end) = cov.audio_trim_bounds(abs_start, eff_abs_end);
+                let (preroll, read_span) = cov.preroll_seek_and_span(abs_start, eff_abs_end);
+                Some((s_pts, e_pts, a_start, a_end, preroll, read_span))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let target_frames = stitched_frames.unwrap_or(single_frames);
         let target_samples = target_frames * 1470;
         if !is_comp_prep {
@@ -1306,9 +1486,21 @@ impl Pipeline {
             speaker_segments: segments.clone(),
             split_timeline: resolved_split_timeline,
         };
-        let clean_reframe_graph = |reframe, norm_single: bool| {
+        let clean_reframe_graph = |reframe, norm_single: bool, use_verified_pts: bool| {
             let mut prefix = Vec::new();
-            let (in_v, in_v0) = if norm_single {
+            let v_slice = use_verified_pts.then_some(verified_single).flatten();
+            let (in_v, in_v0) = if let Some((s_pts, e_pts, ..)) = v_slice {
+                if norm_single {
+                    prefix.push(format!(
+                        "[0:v:0]trim=start_pts={s_pts}:end_pts={e_pts},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=0.2,fps=30:start_time=0,trim=end_frame={single_frames},setpts=PTS-STARTPTS[v0_norm]"
+                    ));
+                } else {
+                    prefix.push(format!(
+                        "[0:v:0]trim=start_pts={s_pts}:end_pts={e_pts},setpts=PTS-STARTPTS[v0_norm]"
+                    ));
+                }
+                ("[v0_norm]", "[v0_norm]")
+            } else if norm_single {
                 prefix.push(format!(
                     "[0:v:0]trim=duration={raw_span:.6},setpts=PTS-STARTPTS,fps=30:start_time=0,tpad=stop_mode=clone:stop_duration=0.2,trim=end_frame={single_frames},setpts=PTS-STARTPTS[v0_norm]"
                 ));
@@ -1367,7 +1559,11 @@ impl Pipeline {
                 };
                 let vf = standard_video_filter(&vf, None);
                 prefix.push(format!("{in_v}{vf}[base]"));
-                (prefix, "[base]".into(), (!norm_single).then_some(vf))
+                (
+                    prefix,
+                    "[base]".into(),
+                    (!norm_single && v_slice.is_none()).then_some(vf),
+                )
             }
         };
         if let Some(dest) = hook_cover.filter(|_| split.is_none() && !is_comp_prep) {
@@ -1376,7 +1572,7 @@ impl Pipeline {
             } else {
                 options.reframe
             };
-            let (graph, base, simple) = clean_reframe_graph(cover_reframe, false);
+            let (graph, base, simple) = clean_reframe_graph(cover_reframe, false, false);
             let complex = graph.join(";");
             let filter_args = match simple.as_deref() {
                 Some(vf) => ["-vf", vf, "-map", "0:v:0"],
@@ -1401,7 +1597,7 @@ impl Pipeline {
             check_cancel(cancel)?;
         }
         let (mut graph, mut base, mut simple) =
-            clean_reframe_graph(options.reframe, canonical_single);
+            clean_reframe_graph(options.reframe, canonical_single, true);
         if let Some(prep) = &options.composition_prep {
             let short = f64::from(prep.max_width.unwrap_or(540).clamp(180, 1080));
             let scale = (short / f64::from(w.min(h))).min(1.0);
@@ -1431,7 +1627,11 @@ impl Pipeline {
                 base = "[vout]".into();
             }
         }
-        let has_audio = if editor_clock || options.normalize_audio || broll.is_some() {
+        let has_audio = if verified_single.is_some()
+            || editor_clock
+            || options.normalize_audio
+            || broll.is_some()
+        {
             !tools::run(
                 Command::new(&self.config.tools.ffprobe)
                     .args([
@@ -1514,19 +1714,28 @@ impl Pipeline {
         let build = |with_marks: bool| {
             let mut cmd =
                 tools::ffmpeg_threaded(&self.config.tools.ffmpeg, self.config.filter_threads);
-            let seek_fmt = if editor_clock {
-                format!("{:.6}", moment.start)
+            cmd.current_dir(work.path());
+            if let Some((_, _, _, _, preroll, read_span)) = verified_single {
+                cmd.arg("-copyts");
+                if let Some(preroll) = preroll {
+                    cmd.args(["-ss", &format!("{preroll:.6}")]);
+                }
+                cmd.args(["-t", &format!("{read_span:.6}"), "-i"])
+                    .arg(&video);
             } else {
-                format!("{:.3}", moment.start)
-            };
-            let span_fmt = if editor_clock {
-                format!("{input_span:.6}")
-            } else {
-                format!("{duration:.3}")
-            };
-            cmd.current_dir(work.path())
-                .args(["-ss", &seek_fmt, "-t", &span_fmt, "-i"])
-                .arg(&video);
+                let seek_fmt = if editor_clock {
+                    format!("{:.6}", moment.start)
+                } else {
+                    format!("{:.3}", moment.start)
+                };
+                let span_fmt = if editor_clock {
+                    format!("{input_span:.6}")
+                } else {
+                    format!("{duration:.3}")
+                };
+                cmd.args(["-ss", &seek_fmt, "-t", &span_fmt, "-i"])
+                    .arg(&video);
+            }
             if let Some(paths) = panels {
                 for path in paths {
                     cmd.arg("-i").arg(path);
@@ -1602,13 +1811,27 @@ impl Pipeline {
                 } else {
                     String::new()
                 };
-                let a0_trim = if canonical_single {
-                    format!(",atrim=duration={raw_span:.6},apad=whole_len={target_samples},atrim=end_sample={target_samples}")
+                let a0_head = if let Some((_, _, a_start, a_end, ..)) = verified_single {
+                    let pad_tail = if canonical_single {
+                        format!(
+                            ",apad=whole_len={target_samples},atrim=end_sample={target_samples}"
+                        )
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "atrim=start={a_start:.6}:end={a_end:.6},asetpts=PTS-STARTPTS,aformat=sample_rates=44100:channel_layouts=stereo{pad_tail}"
+                    )
                 } else {
-                    String::new()
+                    let a0_trim = if canonical_single {
+                        format!(",atrim=duration={raw_span:.6},apad=whole_len={target_samples},atrim=end_sample={target_samples}")
+                    } else {
+                        String::new()
+                    };
+                    format!("aformat=sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS{a0_trim}")
                 };
                 if has_audio {
-                    chain.push(format!("[0:a:0]aformat=sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS{a0_trim}[a0];[1:a:0]aformat=sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS,volume={vol:.6}[a1];[a0][a1]amix=inputs=2:duration=first:dropout_transition=0:normalize=0{norm}{tail}[mixed]"));
+                    chain.push(format!("[0:a:0]{a0_head}[a0];[1:a:0]aformat=sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS,volume={vol:.6}[a1];[a0][a1]amix=inputs=2:duration=first:dropout_transition=0:normalize=0{norm}{tail}[mixed]"));
                 } else {
                     chain.push(format!(
                         "[1:a:0]asetpts=PTS-STARTPTS,volume={vol:.6}{tail}[mixed]"
@@ -1623,14 +1846,16 @@ impl Pipeline {
             } else {
                 cmd.args(["-filter_complex", &chain.join(";"), "-map", &label]);
             }
-            if editor_clock && mix_vol.is_none() && !has_audio {
+            let omit_audio =
+                (editor_clock || verified_single.is_some()) && mix_vol.is_none() && !has_audio;
+            if omit_audio {
                 cmd.arg("-an");
             } else {
                 cmd.args([
                     "-map",
                     if mix_vol.is_some() {
                         "[mixed]"
-                    } else if editor_clock {
+                    } else if editor_clock || verified_single.is_some() {
                         "0:a:0"
                     } else {
                         "0:a:0?"
@@ -1642,7 +1867,7 @@ impl Pipeline {
                 &self.config.video_encoder,
                 if is_comp_prep { "25" } else { "23" },
             );
-            if !(editor_clock && mix_vol.is_none() && !has_audio) {
+            if !omit_audio {
                 cmd.args([
                     "-c:a",
                     "aac",
@@ -1652,20 +1877,39 @@ impl Pipeline {
             }
             if mix_vol.is_none() {
                 if editor_clock && has_audio {
-                    let trim = if canonical_single {
-                        format!(",atrim=duration={raw_span:.6}")
-                    } else {
-                        String::new()
-                    };
                     let norm = if loudnorm {
                         ",loudnorm=I=-14:TP=-1.5:LRA=11"
                     } else {
                         ""
                     };
-                    let af = format!(
-                        "aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS{trim}{norm},aresample=44100,aformat=channel_layouts=stereo,apad=whole_len={target_samples},atrim=end_sample={target_samples}"
-                    );
+                    let af = if let Some((_, _, a_start, a_end, ..)) = verified_single {
+                        format!(
+                            "atrim=start={a_start:.6}:end={a_end:.6},asetpts=PTS-STARTPTS,aresample=44100,aformat=channel_layouts=stereo{norm},aresample=44100,aformat=channel_layouts=stereo,apad=whole_len={target_samples},atrim=end_sample={target_samples}"
+                        )
+                    } else {
+                        let trim = if canonical_single {
+                            format!(",atrim=duration={raw_span:.6}")
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            "aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS{trim}{norm},aresample=44100,aformat=channel_layouts=stereo,apad=whole_len={target_samples},atrim=end_sample={target_samples}"
+                        )
+                    };
                     cmd.args(["-af", &af, "-ar", "44100", "-ac", "2"]);
+                } else if let Some((_, _, a_start, a_end, ..)) =
+                    verified_single.filter(|_| has_audio)
+                {
+                    if loudnorm {
+                        let af = format!(
+                            "atrim=start={a_start:.6}:end={a_end:.6},asetpts=PTS-STARTPTS,loudnorm=I=-14:TP=-1.5:LRA=11"
+                        );
+                        cmd.args(["-af", &af, "-ar", "44100"]);
+                    } else {
+                        let af =
+                            format!("atrim=start={a_start:.6}:end={a_end:.6},asetpts=PTS-STARTPTS");
+                        cmd.args(["-af", &af]);
+                    }
                 } else {
                     let reset_pts = broll.is_some() && has_audio;
                     if loudnorm {
@@ -2137,6 +2381,12 @@ const FULL_FORMAT: &str = "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/
 const BROLL_SECTION_FORMAT: &str = "bv*[height<=1080][vcodec^=avc1][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[height<=1080][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/b[height<=1080][ext=mp4][protocol^=http]";
 const BROLL_FULL_FORMAT: &str = "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b[height<=1080]";
 const RENDER_FORCED_CUT_ARGS: &str = "ffmpeg_o:-preset veryfast";
+const RENDER_PRESERVED_COPY_ARGS: &str =
+    "ffmpeg_o:-copyts -start_at_zero -fps_mode:v passthrough -movie_timescale 282240000 -avoid_negative_ts disabled";
+const RENDER_PRESERVED_FORCED_CUT_ARGS: &str =
+    "ffmpeg_o:-copyts -start_at_zero -preset veryfast -fps_mode:v passthrough -enc_time_base:v -1 -movie_timescale 282240000 -avoid_negative_ts disabled";
+const EDIT_CLIP_COLD_PAD_SEC: f64 = 15.0;
+const EDIT_CLIP_MAX_PADDED_SPAN_SEC: f64 = 1800.0;
 const LIVE_MATCH_FILTER: &str = "!is_live & live_status != is_upcoming & live_status != post_live";
 const FULL_VIDEO_FALLBACK_MAX_SEC: f64 = 1200.;
 const FULL_VIDEO_TOO_LONG: &str = "sumber terlalu panjang untuk unduh video penuh";
@@ -2269,6 +2519,72 @@ fn manual_section_attempt_timeout(
         let remaining = remaining_budget(Some(deadline)).unwrap_or(timeout);
         timeout.min(cap).min(remaining)
     })
+}
+fn deadline_instant(deadline_ms: Option<u64>) -> Option<Instant> {
+    remaining_budget(deadline_ms).map(|rem| Instant::now() + rem)
+}
+fn legacy_section_cut_args(exact_cut: bool) -> String {
+    if exact_cut {
+        format!("--force-keyframes-at-cuts\0{RENDER_FORCED_CUT_ARGS}")
+    } else {
+        format!(
+            "stream-copy-first;desync-fallback:--force-keyframes-at-cuts\0{RENDER_FORCED_CUT_ARGS}"
+        )
+    }
+}
+fn preserved_pts_section_cut_args(exact_cut: bool) -> String {
+    if exact_cut {
+        format!(
+            "pts-preserved-v1;forced:--force-keyframes-at-cuts\0{RENDER_PRESERVED_FORCED_CUT_ARGS}"
+        )
+    } else {
+        format!(
+            "pts-preserved-v1;copy:{RENDER_PRESERVED_COPY_ARGS};desync-fallback:--force-keyframes-at-cuts\0{RENDER_PRESERVED_FORCED_CUT_ARGS}"
+        )
+    }
+}
+fn preserved_pts_strategy_name(forced: bool) -> &'static str {
+    if forced {
+        "ytdlp-ffmpeg-copyts-forced-v1"
+    } else {
+        "ytdlp-ffmpeg-copyts-v1"
+    }
+}
+fn compute_edit_clip_padded_window(
+    window: (f64, f64),
+    known_total_duration: Option<f64>,
+    deadline_ms: Option<u64>,
+) -> Option<(f64, f64)> {
+    let total = known_total_duration.filter(|d| d.is_finite() && *d > 0.)?;
+    if !window.0.is_finite() || !window.1.is_finite() || window.0 < 0. || window.1 <= window.0 {
+        return None;
+    }
+    if remaining_budget(deadline_ms).is_some_and(|rem| rem < Duration::from_secs(45)) {
+        return None;
+    }
+    let orig_span = window.1 - window.0;
+    if orig_span >= EDIT_CLIP_MAX_PADDED_SPAN_SEC || total < window.1 {
+        return None;
+    }
+    let max_padded_span =
+        (orig_span + 2. * EDIT_CLIP_COLD_PAD_SEC).min(EDIT_CLIP_MAX_PADDED_SPAN_SEC);
+    let mut pad_start = (window.0 - EDIT_CLIP_COLD_PAD_SEC).max(0.);
+    let mut pad_end = (window.1 + EDIT_CLIP_COLD_PAD_SEC).min(total);
+    if pad_end - pad_start > max_padded_span {
+        let excess = (pad_end - pad_start) - max_padded_span;
+        let trim_right = excess.min((pad_end - window.1).max(0.));
+        pad_end -= trim_right;
+        let rem_excess = (excess - trim_right).max(0.);
+        pad_start = (pad_start + rem_excess).min(window.0);
+    }
+    let pad_start = (pad_start * 1000.).round() / 1000.;
+    let pad_end = (pad_end * 1000.).round() / 1000.;
+    let orig_s = (window.0 * 1000.).round() / 1000.;
+    let orig_e = (window.1 * 1000.).round() / 1000.;
+    if pad_end <= pad_start || (pad_start >= orig_s - 0.001 && pad_end <= orig_e + 0.001) {
+        return None;
+    }
+    Some((pad_start, pad_end))
 }
 fn read_files(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<_> = fs::read_dir(dir)
@@ -2504,7 +2820,7 @@ impl Pipeline {
         end: Option<f64>,
         render_cache: Option<&RenderJobCacheCtx>,
         cancel: &CancellationToken,
-    ) -> Result<(PathBuf, bool)> {
+    ) -> Result<BrollDownloadOutcome> {
         validate_url(url)?;
         if start.is_some() || end.is_some() {
             let start = start.unwrap_or(0.);
@@ -2534,8 +2850,8 @@ impl Pipeline {
                     bail!("invalid B-roll download range");
                 }
                 let res = match render_cache {
-                    Some(ctx) => {
-                        self.render_section(
+                    Some(ctx) => self
+                        .render_section_acquired(
                             ctx,
                             RenderSourceRole::Secondary,
                             url,
@@ -2545,12 +2861,23 @@ impl Pipeline {
                             true,
                             Duration::from_secs(600),
                             None,
+                            None,
+                            None,
+                            || async {},
                             cancel,
                         )
                         .await
-                    }
-                    None => {
-                        self.section(
+                        .map(|acq| match (&acq.timing, acq.origin.is_superset()) {
+                            (AcquiredSourceTiming::LegacyOrigin { .. }, false) => {
+                                BrollDownloadOutcome::ExactSection(acq.path)
+                            }
+                            _ => BrollDownloadOutcome::NeedsTrimOrFull {
+                                path: acq.path,
+                                verified_coverage: acq.timing.verified().cloned(),
+                            },
+                        }),
+                    None => self
+                        .section(
                             url,
                             dir,
                             prefix,
@@ -2561,10 +2888,10 @@ impl Pipeline {
                             cancel,
                         )
                         .await
-                    }
+                        .map(BrollDownloadOutcome::ExactSection),
                 };
                 match res {
-                    Ok(path) => return Ok((path, true)),
+                    Ok(outcome) => return Ok(outcome),
                     Err(err) => {
                         let msg = err.to_string();
                         self.require_short_full_fallback(url, known_duration, &msg, cancel)
@@ -2582,25 +2909,35 @@ impl Pipeline {
             }
         }
         check_cancel(cancel)?;
-        let path = match render_cache {
+        match render_cache {
             Some(ctx) => {
-                self.render_download_full(
-                    ctx,
-                    RenderSourceRole::Secondary,
-                    url,
-                    dir,
-                    prefix,
-                    Duration::from_secs(900),
-                    cancel,
-                )
-                .await?
+                let acq = self
+                    .render_download_full_acquired(
+                        ctx,
+                        RenderSourceRole::Secondary,
+                        url,
+                        dir,
+                        prefix,
+                        Duration::from_secs(900),
+                        || async {},
+                        cancel,
+                    )
+                    .await?;
+                Ok(BrollDownloadOutcome::NeedsTrimOrFull {
+                    path: acq.path,
+                    verified_coverage: acq.timing.verified().cloned(),
+                })
             }
             None => {
-                self.download_source(url, dir, prefix, None, Duration::from_secs(900), cancel)
-                    .await?
+                let path = self
+                    .download_source(url, dir, prefix, None, Duration::from_secs(900), cancel)
+                    .await?;
+                Ok(BrollDownloadOutcome::NeedsTrimOrFull {
+                    path,
+                    verified_coverage: None,
+                })
             }
-        };
-        Ok((path, false))
+        }
     }
 
     pub(crate) async fn download_broll_image(
@@ -3357,6 +3694,7 @@ impl Pipeline {
                         None,
                         false,
                         false,
+                        false,
                         BROLL_SECTION_FORMAT,
                         cookies.as_deref(),
                         Duration::from_secs(600),
@@ -3513,6 +3851,12 @@ impl Pipeline {
     }
 
     fn resolve_render_cache_scope(&self, job: &JobData) -> Option<RenderSourceCacheScope> {
+        if matches!(
+            self.config.render_source_cache.scope,
+            Some(RenderSourceCacheScope::DesktopLocal)
+        ) {
+            return Some(RenderSourceCacheScope::DesktopLocal);
+        }
         if let Some(scope) = job
             .editor_source_cache_scope
             .as_deref()
@@ -3824,6 +4168,7 @@ impl Pipeline {
             section,
             false,
             false,
+            false,
             format,
             cookies.as_deref(),
             timeout,
@@ -3832,6 +4177,7 @@ impl Pipeline {
         .await
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn render_download_full(
         &self,
@@ -3843,13 +4189,62 @@ impl Pipeline {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<PathBuf> {
+        self.render_download_full_acquired(
+            cache_ctx,
+            role,
+            url,
+            dir,
+            prefix,
+            timeout,
+            || async {},
+            cancel,
+        )
+        .await
+        .map(|acq| acq.path)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn render_download_full_acquired<F, Fut>(
+        &self,
+        cache_ctx: &RenderJobCacheCtx,
+        role: RenderSourceRole,
+        url: &str,
+        dir: &Path,
+        prefix: &str,
+        timeout: Duration,
+        on_network_download: F,
+        cancel: &CancellationToken,
+    ) -> Result<AcquiredMedia>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = ()>,
+    {
         check_cancel(cancel)?;
         let format = render_source_format(role, false);
         let kind = RenderSourceRequestKind::Full;
+        let probe_full_timing = |path: PathBuf| async move {
+            let cov = render_source_cache::probe_verified_coverage(
+                &self.config.tools.ffprobe,
+                &path,
+                CoverageKind::FullPlaybackZero,
+                "full-playback-zero-v1",
+                None,
+                cancel,
+            )
+            .await?;
+            let timing = cov.map_or(
+                AcquiredSourceTiming::LegacyOrigin {
+                    source_origin_sec: 0.0,
+                },
+                AcquiredSourceTiming::Verified,
+            );
+            Ok::<(PathBuf, AcquiredSourceTiming), anyhow::Error>((path, timing))
+        };
         if timeout.is_zero() {
             render_source_cache::emit_event("bypass", None, role, &kind, "deadline_expired");
+            on_network_download().await;
             let cookies = self.effective_cookies_file();
-            return self
+            let raw = self
                 .download_source_inner_with_options(
                     url,
                     dir,
@@ -3857,12 +4252,19 @@ impl Pipeline {
                     None,
                     false,
                     false,
+                    false,
                     format,
                     cookies.as_deref(),
                     timeout,
                     cancel,
                 )
-                .await;
+                .await?;
+            let (path, timing) = probe_full_timing(raw).await?;
+            return Ok(AcquiredMedia {
+                path,
+                timing,
+                origin: AcquisitionOrigin::Downloaded,
+            });
         }
         let live_filter = if live::supports_url(url) {
             LIVE_MATCH_FILTER
@@ -3889,22 +4291,35 @@ impl Pipeline {
                 cookies_path,
             } => {
                 render_source_cache::emit_event("bypass", key_hex.as_deref(), role, &kind, reason);
-                self.download_source_inner_with_options(
-                    url,
-                    dir,
-                    prefix,
-                    None,
-                    false,
-                    false,
-                    format,
-                    cookies_path.as_deref(),
-                    timeout,
-                    cancel,
-                )
-                .await
+                on_network_download().await;
+                let raw = self
+                    .download_source_inner_with_options(
+                        url,
+                        dir,
+                        prefix,
+                        None,
+                        false,
+                        false,
+                        false,
+                        format,
+                        cookies_path.as_deref(),
+                        timeout,
+                        cancel,
+                    )
+                    .await?;
+                let (path, timing) = probe_full_timing(raw).await?;
+                Ok(AcquiredMedia {
+                    path,
+                    timing,
+                    origin: AcquisitionOrigin::Downloaded,
+                })
             }
-            CachePlan::Eligible { key_hex, snapshot } => {
-                if let Some(pinned) = render_source_cache::lookup_and_pin(
+            CachePlan::Eligible {
+                key_hex,
+                group_key_hex,
+                snapshot,
+            } => {
+                if let Some(hit) = render_source_cache::lookup_exact_with_meta(
                     &cache_ctx.root,
                     &cache_ctx.limits,
                     &key_hex,
@@ -3913,18 +4328,71 @@ impl Pipeline {
                     dir,
                     prefix,
                     &self.config.tools.ffprobe,
+                    true,
+                    "ok",
                     cancel,
                 )
                 .await?
                 {
-                    return Ok(pinned);
+                    let auth_ok = matches!(
+                        render_source_cache::plan_request(&key_req),
+                        CachePlan::Eligible {
+                            key_hex: post_key,
+                            snapshot: post_snapshot,
+                            ..
+                        } if post_key == key_hex && post_snapshot == snapshot
+                    );
+                    if auth_ok {
+                        let timing = match hit.coverage {
+                            Some(cov) => AcquiredSourceTiming::Verified(cov),
+                            None => probe_full_timing(hit.path.clone()).await?.1,
+                        };
+                        return Ok(AcquiredMedia {
+                            path: hit.path,
+                            timing,
+                            origin: AcquisitionOrigin::CacheHitExact,
+                        });
+                    }
+                    let _ = fs::remove_file(&hit.path);
+                    render_source_cache::emit_event(
+                        "bypass",
+                        Some(&key_hex),
+                        role,
+                        &kind,
+                        "auth_changed",
+                    );
+                    on_network_download().await;
+                    let cookies = self.effective_cookies_file();
+                    let raw = self
+                        .download_source_inner_with_options(
+                            url,
+                            dir,
+                            prefix,
+                            None,
+                            false,
+                            false,
+                            false,
+                            format,
+                            cookies.as_deref(),
+                            timeout,
+                            cancel,
+                        )
+                        .await?;
+                    let (path, timing) = probe_full_timing(raw).await?;
+                    return Ok(AcquiredMedia {
+                        path,
+                        timing,
+                        origin: AcquisitionOrigin::Downloaded,
+                    });
                 }
-                let path = self
+                on_network_download().await;
+                let raw = self
                     .download_source_inner_with_options(
                         url,
                         dir,
                         prefix,
                         None,
+                        false,
                         false,
                         false,
                         format,
@@ -3933,15 +4401,19 @@ impl Pipeline {
                         cancel,
                     )
                     .await?;
+                let (path, timing) = probe_full_timing(raw).await?;
                 match render_source_cache::plan_request(&key_req) {
                     CachePlan::Eligible {
                         key_hex: post_key,
                         snapshot: post_snapshot,
+                        ..
                     } if post_key == key_hex && post_snapshot == snapshot => {
-                        render_source_cache::store(
+                        render_source_cache::store_with_metadata(
                             &cache_ctx.root,
                             &cache_ctx.limits,
                             &key_hex,
+                            Some(&group_key_hex),
+                            timing.verified(),
                             role,
                             &kind,
                             &path,
@@ -3960,7 +4432,11 @@ impl Pipeline {
                         );
                     }
                 }
-                Ok(path)
+                Ok(AcquiredMedia {
+                    path,
+                    timing,
+                    origin: AcquisitionOrigin::Downloaded,
+                })
             }
         }
     }
@@ -3974,6 +4450,7 @@ impl Pipeline {
         section: Option<(f64, f64)>,
         force_keyframes: bool,
         native: bool,
+        preserve_pts: bool,
         format: &str,
         cookies_file: Option<&Path>,
         timeout: Duration,
@@ -4028,10 +4505,14 @@ impl Pipeline {
                 // yt-dlp's cut re-encode otherwise defaults to libx264 `-preset medium`, native or not.
                 let preset = if prefix == "editor-src" {
                     "ffmpeg_o:-preset ultrafast -crf 28"
+                } else if preserve_pts && !native {
+                    RENDER_PRESERVED_FORCED_CUT_ARGS
                 } else {
                     RENDER_FORCED_CUT_ARGS
                 };
                 cmd.args(["--force-keyframes-at-cuts", "--downloader-args", preset]);
+            } else if preserve_pts && !native && prefix != "editor-src" {
+                cmd.args(["--downloader-args", RENDER_PRESERVED_COPY_ARGS]);
             }
         }
         cmd.arg("-o")
@@ -4046,7 +4527,12 @@ impl Pipeline {
             if meta.has_audio {
                 let video = self.stream_start(&path, "v:0", cancel).await?;
                 let audio = self.stream_start(&path, "a:0", cancel).await?;
-                if video.zip(audio).is_some_and(|(v, a)| v - a > 0.05) {
+                let max_av_lead = if preserve_pts && !native {
+                    (1.0 / meta.fps.clamp(1.0, 240.0)) + 0.035
+                } else {
+                    0.05
+                };
+                if video.zip(audio).is_some_and(|(v, a)| v - a > max_av_lead) {
                     bail!("section A/V tidak sinkron (video mulai lebih lambat dari audio)");
                 }
             }
@@ -4157,6 +4643,7 @@ impl Pipeline {
         (watermark, duration)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn render_section(
         &self,
@@ -4171,6 +4658,46 @@ impl Pipeline {
         attempt_timeout: Option<Duration>,
         cancel: &CancellationToken,
     ) -> Result<PathBuf> {
+        self.render_section_acquired(
+            cache_ctx,
+            role,
+            url,
+            dir,
+            prefix,
+            window,
+            exact_cut,
+            timeout,
+            attempt_timeout,
+            None,
+            None,
+            || async {},
+            cancel,
+        )
+        .await
+        .map(|acq| acq.path)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn render_section_acquired<F, Fut>(
+        &self,
+        cache_ctx: &RenderJobCacheCtx,
+        role: RenderSourceRole,
+        url: &str,
+        dir: &Path,
+        prefix: &str,
+        window: (f64, f64),
+        exact_cut: bool,
+        timeout: Duration,
+        attempt_timeout: Option<Duration>,
+        cold_pad_total_duration: Option<f64>,
+        render_deadline_ms: Option<u64>,
+        on_network_download: F,
+        cancel: &CancellationToken,
+    ) -> Result<AcquiredMedia>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = ()>,
+    {
         check_cancel(cancel)?;
         let format = render_source_format(role, true);
         let Some(kind) = RenderSourceRequestKind::section(window) else {
@@ -4179,9 +4706,10 @@ impl Pipeline {
                 end: format!("{:.3}", window.1),
             };
             render_source_cache::emit_event("bypass", None, role, &fallback_kind, "invalid_range");
+            on_network_download().await;
             let cookies = self.effective_cookies_file();
-            return self
-                .section_with_options(
+            let (path, timing) = self
+                .download_unpadded_section_with_timing(
                     url,
                     dir,
                     prefix,
@@ -4193,13 +4721,19 @@ impl Pipeline {
                     attempt_timeout,
                     cancel,
                 )
-                .await;
+                .await?;
+            return Ok(AcquiredMedia {
+                path,
+                timing,
+                origin: AcquisitionOrigin::Downloaded,
+            });
         };
         if timeout.is_zero() || attempt_timeout.is_some_and(|d| d.is_zero()) {
             render_source_cache::emit_event("bypass", None, role, &kind, "deadline_expired");
+            on_network_download().await;
             let cookies = self.effective_cookies_file();
-            return self
-                .section_with_options(
+            let (path, timing) = self
+                .download_unpadded_section_with_timing(
                     url,
                     dir,
                     prefix,
@@ -4211,21 +4745,21 @@ impl Pipeline {
                     attempt_timeout,
                     cancel,
                 )
-                .await;
+                .await?;
+            return Ok(AcquiredMedia {
+                path,
+                timing,
+                origin: AcquisitionOrigin::Downloaded,
+            });
         }
-        let cut_args = if exact_cut {
-            format!("--force-keyframes-at-cuts\0{RENDER_FORCED_CUT_ARGS}")
-        } else {
-            format!(
-                "stream-copy-first;desync-fallback:--force-keyframes-at-cuts\0{RENDER_FORCED_CUT_ARGS}"
-            )
-        };
+        let preserved_cut_args = preserved_pts_section_cut_args(exact_cut);
+        let legacy_cut_args = legacy_section_cut_args(exact_cut);
         let live_filter = if live::supports_url(url) {
             LIVE_MATCH_FILTER
         } else {
             ""
         };
-        let key_req = CacheKeyRequest {
+        let preserved_key_req = CacheKeyRequest {
             scope: cache_ctx.scope.as_ref(),
             is_live_dvr: cache_ctx.is_live_dvr,
             url,
@@ -4233,50 +4767,461 @@ impl Pipeline {
             kind: kind.clone(),
             format_selector: format,
             force_keyframes: exact_cut,
-            cut_encode_args: &cut_args,
+            cut_encode_args: &preserved_cut_args,
             live_match_filter: live_filter,
             tools: &self.config.tools,
             policy: &self.config.render_source_cache,
         };
-        match render_source_cache::plan_request(&key_req) {
+        match render_source_cache::plan_request(&preserved_key_req) {
             CachePlan::Bypass {
                 key_hex,
                 reason,
                 cookies_path,
             } => {
                 render_source_cache::emit_event("bypass", key_hex.as_deref(), role, &kind, reason);
-                self.section_with_options(
-                    url,
-                    dir,
-                    prefix,
-                    window,
-                    exact_cut,
-                    format,
-                    cookies_path.as_deref(),
-                    timeout,
-                    attempt_timeout,
-                    cancel,
-                )
-                .await
+                on_network_download().await;
+                let (path, timing) = self
+                    .download_unpadded_section_with_timing(
+                        url,
+                        dir,
+                        prefix,
+                        window,
+                        exact_cut,
+                        format,
+                        cookies_path.as_deref(),
+                        timeout,
+                        attempt_timeout,
+                        cancel,
+                    )
+                    .await?;
+                Ok(AcquiredMedia {
+                    path,
+                    timing,
+                    origin: AcquisitionOrigin::Downloaded,
+                })
             }
-            CachePlan::Eligible { key_hex, snapshot } => {
-                if let Some(pinned) = render_source_cache::lookup_and_pin(
-                    &cache_ctx.root,
-                    &cache_ctx.limits,
-                    &key_hex,
+            CachePlan::Eligible {
+                key_hex: preserved_key_hex,
+                group_key_hex,
+                snapshot,
+            } => {
+                let Some(scope) = cache_ctx.scope.as_ref() else {
+                    render_source_cache::emit_event(
+                        "bypass",
+                        Some(&preserved_key_hex),
+                        role,
+                        &kind,
+                        "missing_scope",
+                    );
+                    on_network_download().await;
+                    let (path, timing) = self
+                        .download_unpadded_section_with_timing(
+                            url,
+                            dir,
+                            prefix,
+                            window,
+                            exact_cut,
+                            format,
+                            snapshot.cookies_path.as_deref(),
+                            timeout,
+                            attempt_timeout,
+                            cancel,
+                        )
+                        .await?;
+                    return Ok(AcquiredMedia {
+                        path,
+                        timing,
+                        origin: AcquisitionOrigin::Downloaded,
+                    });
+                };
+                let legacy_key_hex = render_source_cache::build_key_from_snapshot(
+                    scope,
+                    &snapshot,
+                    url,
                     role,
                     &kind,
-                    dir,
-                    prefix,
-                    &self.config.tools.ffprobe,
-                    cancel,
-                )
-                .await?
-                {
-                    return Ok(pinned);
+                    format,
+                    exact_cut,
+                    &legacy_cut_args,
+                    live_filter,
+                );
+                let auth_unchanged = || {
+                    matches!(
+                        render_source_cache::plan_request(&preserved_key_req),
+                        CachePlan::Eligible {
+                            key_hex: post_key,
+                            snapshot: post_snapshot,
+                            ..
+                        } if post_key == preserved_key_hex && post_snapshot == snapshot
+                    )
+                };
+
+                if cache_ctx.limits.max_bytes == 0 {
+                    render_source_cache::emit_event(
+                        "bypass",
+                        Some(&preserved_key_hex),
+                        role,
+                        &kind,
+                        "disabled",
+                    );
+                } else if cache_ctx.limits.ttl.is_zero() {
+                    render_source_cache::emit_event(
+                        "miss",
+                        Some(&preserved_key_hex),
+                        role,
+                        &kind,
+                        "expired",
+                    );
+                } else {
+                    // 1A. Exact PTS-preserved Section key hit.
+                    if let Some(hit) = render_source_cache::lookup_exact_with_meta(
+                        &cache_ctx.root,
+                        &cache_ctx.limits,
+                        &preserved_key_hex,
+                        role,
+                        &kind,
+                        dir,
+                        prefix,
+                        &self.config.tools.ffprobe,
+                        false,
+                        "exact",
+                        cancel,
+                    )
+                    .await?
+                    {
+                        if !auth_unchanged() {
+                            let _ = fs::remove_file(&hit.path);
+                            render_source_cache::emit_event(
+                                "bypass",
+                                Some(&preserved_key_hex),
+                                role,
+                                &kind,
+                                "auth_changed",
+                            );
+                            on_network_download().await;
+                            let cookies = self.effective_cookies_file();
+                            let (path, timing) = self
+                                .download_unpadded_section_with_timing(
+                                    url,
+                                    dir,
+                                    prefix,
+                                    window,
+                                    exact_cut,
+                                    format,
+                                    cookies.as_deref(),
+                                    timeout,
+                                    attempt_timeout,
+                                    cancel,
+                                )
+                                .await?;
+                            return Ok(AcquiredMedia {
+                                path,
+                                timing,
+                                origin: AcquisitionOrigin::Downloaded,
+                            });
+                        }
+                        if let Some(cov) = hit.coverage.filter(|cov| cov.covers_window(window)) {
+                            return Ok(AcquiredMedia {
+                                path: hit.path,
+                                timing: AcquiredSourceTiming::Verified(cov),
+                                origin: AcquisitionOrigin::CacheHitExact,
+                            });
+                        }
+                        let _ = fs::remove_file(&hit.path);
+                    }
+
+                    // 1B. Exact legacy Item 140 Section key hit.
+                    if let Some(hit) = render_source_cache::lookup_exact_with_meta(
+                        &cache_ctx.root,
+                        &cache_ctx.limits,
+                        &legacy_key_hex,
+                        role,
+                        &kind,
+                        dir,
+                        prefix,
+                        &self.config.tools.ffprobe,
+                        false,
+                        "exact",
+                        cancel,
+                    )
+                    .await?
+                    {
+                        if !auth_unchanged() {
+                            let _ = fs::remove_file(&hit.path);
+                            render_source_cache::emit_event(
+                                "bypass",
+                                Some(&legacy_key_hex),
+                                role,
+                                &kind,
+                                "auth_changed",
+                            );
+                            on_network_download().await;
+                            let cookies = self.effective_cookies_file();
+                            let (path, timing) = self
+                                .download_unpadded_section_with_timing(
+                                    url,
+                                    dir,
+                                    prefix,
+                                    window,
+                                    exact_cut,
+                                    format,
+                                    cookies.as_deref(),
+                                    timeout,
+                                    attempt_timeout,
+                                    cancel,
+                                )
+                                .await?;
+                            return Ok(AcquiredMedia {
+                                path,
+                                timing,
+                                origin: AcquisitionOrigin::Downloaded,
+                            });
+                        }
+                        return Ok(AcquiredMedia {
+                            path: hit.path,
+                            timing: AcquiredSourceTiming::LegacyOrigin {
+                                source_origin_sec: window.0,
+                            },
+                            origin: AcquisitionOrigin::CacheHitExact,
+                        });
+                    }
+
+                    let lookup_deadline = deadline_instant(render_deadline_ms);
+
+                    // 2. Bounded scan of verified superset Section entries sharing exact `group_key_hex`.
+                    if let Some(hit) = render_source_cache::lookup_superset_section_and_pin(
+                        &cache_ctx.root,
+                        &cache_ctx.limits,
+                        &group_key_hex,
+                        window,
+                        role,
+                        &kind,
+                        dir,
+                        prefix,
+                        &self.config.tools.ffprobe,
+                        lookup_deadline,
+                        cancel,
+                    )
+                    .await?
+                    {
+                        if !auth_unchanged() {
+                            let _ = fs::remove_file(&hit.path);
+                            render_source_cache::emit_event(
+                                "bypass",
+                                Some(&hit.key_hex),
+                                role,
+                                &kind,
+                                "auth_changed",
+                            );
+                            on_network_download().await;
+                            let cookies = self.effective_cookies_file();
+                            let (path, timing) = self
+                                .download_unpadded_section_with_timing(
+                                    url,
+                                    dir,
+                                    prefix,
+                                    window,
+                                    exact_cut,
+                                    format,
+                                    cookies.as_deref(),
+                                    timeout,
+                                    attempt_timeout,
+                                    cancel,
+                                )
+                                .await?;
+                            return Ok(AcquiredMedia {
+                                path,
+                                timing,
+                                origin: AcquisitionOrigin::Downloaded,
+                            });
+                        }
+                        if let Some(cov) = hit.coverage {
+                            return Ok(AcquiredMedia {
+                                path: hit.path,
+                                timing: AcquiredSourceTiming::Verified(cov),
+                                origin: AcquisitionOrigin::CacheHitSupersetSection,
+                            });
+                        }
+                        let _ = fs::remove_file(&hit.path);
+                    }
+
+                    // 3. Explicit exact lookup under existing Full policy request BEFORE any network download
+                    // and BEFORE the 1200s download guard.
+                    let full_format = render_source_format(role, false);
+                    let full_key_hex = render_source_cache::build_key_from_snapshot(
+                        scope,
+                        &snapshot,
+                        url,
+                        role,
+                        &RenderSourceRequestKind::Full,
+                        full_format,
+                        false,
+                        "",
+                        live_filter,
+                    );
+                    if let Some(hit) = render_source_cache::lookup_superset_full_and_pin(
+                        &cache_ctx.root,
+                        &cache_ctx.limits,
+                        &full_key_hex,
+                        window,
+                        role,
+                        &kind,
+                        dir,
+                        prefix,
+                        &self.config.tools.ffprobe,
+                        lookup_deadline,
+                        cancel,
+                    )
+                    .await?
+                    {
+                        if !auth_unchanged() {
+                            let _ = fs::remove_file(&hit.path);
+                            render_source_cache::emit_event(
+                                "bypass",
+                                Some(&full_key_hex),
+                                role,
+                                &kind,
+                                "auth_changed",
+                            );
+                            on_network_download().await;
+                            let cookies = self.effective_cookies_file();
+                            let (path, timing) = self
+                                .download_unpadded_section_with_timing(
+                                    url,
+                                    dir,
+                                    prefix,
+                                    window,
+                                    exact_cut,
+                                    format,
+                                    cookies.as_deref(),
+                                    timeout,
+                                    attempt_timeout,
+                                    cancel,
+                                )
+                                .await?;
+                            return Ok(AcquiredMedia {
+                                path,
+                                timing,
+                                origin: AcquisitionOrigin::Downloaded,
+                            });
+                        }
+                        if let Some(cov) = hit.coverage {
+                            return Ok(AcquiredMedia {
+                                path: hit.path,
+                                timing: AcquiredSourceTiming::Verified(cov),
+                                origin: AcquisitionOrigin::CacheHitSupersetFull,
+                            });
+                        }
+                        let _ = fs::remove_file(&hit.path);
+                    }
+
+                    render_source_cache::emit_event(
+                        "miss",
+                        Some(&preserved_key_hex),
+                        role,
+                        &kind,
+                        "not_found",
+                    );
                 }
-                let path = self
-                    .section_with_options(
+
+                check_cancel(cancel)?;
+                on_network_download().await;
+
+                // 4A. Bounded ±15s cold padding for eligible recorded-URL primary Edit Clip misses.
+                if let Some(padded_win) = compute_edit_clip_padded_window(
+                    window,
+                    cold_pad_total_duration,
+                    render_deadline_ms,
+                ) {
+                    if let Some(padded_kind) = RenderSourceRequestKind::section(padded_win) {
+                        match self
+                            .ffmpeg_only_preserved_section_or_legacy(
+                                url,
+                                dir,
+                                prefix,
+                                padded_win,
+                                exact_cut,
+                                true,
+                                format,
+                                snapshot.cookies_path.as_deref(),
+                                attempt_timeout.unwrap_or(timeout),
+                                cancel,
+                            )
+                            .await
+                        {
+                            Ok((padded_path, forced_used)) => {
+                                let strat = preserved_pts_strategy_name(forced_used);
+                                let probed_cov = render_source_cache::probe_verified_coverage(
+                                    &self.config.tools.ffprobe,
+                                    &padded_path,
+                                    CoverageKind::SectionPreservedPts,
+                                    strat,
+                                    Some(padded_win),
+                                    cancel,
+                                )
+                                .await?;
+                                if let Some(cov) =
+                                    probed_cov.filter(|cov| cov.covers_window(window))
+                                {
+                                    if auth_unchanged() {
+                                        let padded_key_hex =
+                                            render_source_cache::build_key_from_snapshot(
+                                                scope,
+                                                &snapshot,
+                                                url,
+                                                role,
+                                                &padded_kind,
+                                                format,
+                                                exact_cut,
+                                                &preserved_cut_args,
+                                                live_filter,
+                                            );
+                                        render_source_cache::store_with_metadata(
+                                            &cache_ctx.root,
+                                            &cache_ctx.limits,
+                                            &padded_key_hex,
+                                            Some(&group_key_hex),
+                                            Some(&cov),
+                                            role,
+                                            &padded_kind,
+                                            &padded_path,
+                                            &self.config.tools.ffprobe,
+                                            cancel,
+                                        )
+                                        .await?;
+                                    } else {
+                                        render_source_cache::emit_event(
+                                            "bypass",
+                                            Some(&preserved_key_hex),
+                                            role,
+                                            &padded_kind,
+                                            "auth_changed",
+                                        );
+                                    }
+                                    return Ok(AcquiredMedia {
+                                        path: padded_path,
+                                        timing: AcquiredSourceTiming::Verified(cov),
+                                        origin: AcquisitionOrigin::Downloaded,
+                                    });
+                                }
+                                remove_prefix_files(dir, prefix);
+                            }
+                            Err(padded_err) => {
+                                check_cancel(cancel)?;
+                                remove_prefix_files(dir, prefix);
+                                if remaining_budget(render_deadline_ms)
+                                    .is_some_and(|rem| rem < Duration::from_secs(15))
+                                {
+                                    return Err(padded_err);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4B. Unpadded Section download with PTS preservation and safe legacy exact-only fallback.
+                let (path, timing) = self
+                    .download_unpadded_section_with_timing(
                         url,
                         dir,
                         prefix,
@@ -4289,34 +5234,53 @@ impl Pipeline {
                         cancel,
                     )
                     .await?;
-                match render_source_cache::plan_request(&key_req) {
-                    CachePlan::Eligible {
-                        key_hex: post_key,
-                        snapshot: post_snapshot,
-                    } if post_key == key_hex && post_snapshot == snapshot => {
-                        render_source_cache::store(
-                            &cache_ctx.root,
-                            &cache_ctx.limits,
-                            &key_hex,
-                            role,
-                            &kind,
-                            &path,
-                            &self.config.tools.ffprobe,
-                            cancel,
-                        )
-                        .await?;
+                if auth_unchanged() {
+                    match &timing {
+                        AcquiredSourceTiming::Verified(cov) => {
+                            render_source_cache::store_with_metadata(
+                                &cache_ctx.root,
+                                &cache_ctx.limits,
+                                &preserved_key_hex,
+                                Some(&group_key_hex),
+                                Some(cov),
+                                role,
+                                &kind,
+                                &path,
+                                &self.config.tools.ffprobe,
+                                cancel,
+                            )
+                            .await?;
+                        }
+                        AcquiredSourceTiming::LegacyOrigin { .. } => {
+                            render_source_cache::store_with_metadata(
+                                &cache_ctx.root,
+                                &cache_ctx.limits,
+                                &legacy_key_hex,
+                                Some(&group_key_hex),
+                                None,
+                                role,
+                                &kind,
+                                &path,
+                                &self.config.tools.ffprobe,
+                                cancel,
+                            )
+                            .await?;
+                        }
                     }
-                    _ => {
-                        render_source_cache::emit_event(
-                            "bypass",
-                            Some(&key_hex),
-                            role,
-                            &kind,
-                            "auth_changed",
-                        );
-                    }
+                } else {
+                    render_source_cache::emit_event(
+                        "bypass",
+                        Some(&preserved_key_hex),
+                        role,
+                        &kind,
+                        "auth_changed",
+                    );
                 }
-                Ok(path)
+                Ok(AcquiredMedia {
+                    path,
+                    timing,
+                    origin: AcquisitionOrigin::Downloaded,
+                })
             }
         }
     }
@@ -4340,6 +5304,7 @@ impl Pipeline {
             prefix,
             window,
             exact_cut,
+            false,
             format,
             cookies.as_deref(),
             timeout,
@@ -4347,10 +5312,11 @@ impl Pipeline {
             cancel,
         )
         .await
+        .map(|(path, _, _)| path)
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn section_with_options(
+    async fn download_unpadded_section_with_timing(
         &self,
         url: &str,
         dir: &Path,
@@ -4362,12 +5328,166 @@ impl Pipeline {
         timeout: Duration,
         attempt_timeout: Option<Duration>,
         cancel: &CancellationToken,
-    ) -> Result<PathBuf> {
+    ) -> Result<(PathBuf, AcquiredSourceTiming)> {
+        let (path, used_native, forced_used) = self
+            .section_with_options(
+                url,
+                dir,
+                prefix,
+                window,
+                exact_cut,
+                true,
+                format,
+                cookies_file,
+                timeout,
+                attempt_timeout,
+                cancel,
+            )
+            .await?;
+        if !used_native {
+            let strat = preserved_pts_strategy_name(forced_used);
+            if let Some(cov) = render_source_cache::probe_verified_coverage(
+                &self.config.tools.ffprobe,
+                &path,
+                CoverageKind::SectionPreservedPts,
+                strat,
+                Some(window),
+                cancel,
+            )
+            .await?
+            .filter(|cov| cov.covers_window(window))
+            {
+                return Ok((path, AcquiredSourceTiming::Verified(cov)));
+            }
+            let fmt_start = self
+                .format_start_time_sec(&path, cancel)
+                .await
+                .unwrap_or(0.0);
+            if fmt_start >= 0.10 {
+                // Non-zero start_time without proven continuous PTS mapping: re-fetch rebased legacy section.
+                remove_prefix_files(dir, prefix);
+                let (legacy_path, _, _) = self
+                    .section_with_options(
+                        url,
+                        dir,
+                        prefix,
+                        window,
+                        exact_cut,
+                        false,
+                        format,
+                        cookies_file,
+                        timeout,
+                        attempt_timeout,
+                        cancel,
+                    )
+                    .await?;
+                return Ok((
+                    legacy_path,
+                    AcquiredSourceTiming::LegacyOrigin {
+                        source_origin_sec: window.0,
+                    },
+                ));
+            }
+        }
+        Ok((
+            path,
+            AcquiredSourceTiming::LegacyOrigin {
+                source_origin_sec: window.0,
+            },
+        ))
+    }
+
+    async fn format_start_time_sec(&self, path: &Path, cancel: &CancellationToken) -> Option<f64> {
+        let out = tools::run(
+            Command::new(&self.config.tools.ffprobe)
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=start_time",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(path),
+            Duration::from_secs(15),
+            cancel,
+        )
+        .await
+        .ok()?;
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|line| line.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn section_with_options(
+        &self,
+        url: &str,
+        dir: &Path,
+        prefix: &str,
+        window: (f64, f64),
+        exact_cut: bool,
+        preserve_pts: bool,
+        format: &str,
+        cookies_file: Option<&Path>,
+        timeout: Duration,
+        attempt_timeout: Option<Duration>,
+        cancel: &CancellationToken,
+    ) -> Result<(PathBuf, bool, bool)> {
         // Single-video sections can stream-copy unless their A/V start times diverge.
+        let attempt_timeout = attempt_timeout.unwrap_or(timeout);
+        if let Ok((p, forced_used)) = self
+            .ffmpeg_only_preserved_section_or_legacy(
+                url,
+                dir,
+                prefix,
+                window,
+                exact_cut,
+                preserve_pts,
+                format,
+                cookies_file,
+                attempt_timeout,
+                cancel,
+            )
+            .await
+        {
+            return Ok((p, false, forced_used));
+        }
+        check_cancel(cancel)?;
+        let path = self
+            .native_section_with_options(
+                url,
+                dir,
+                prefix,
+                window,
+                exact_cut,
+                format,
+                cookies_file,
+                attempt_timeout,
+                cancel,
+            )
+            .await?;
+        Ok((path, true, exact_cut))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ffmpeg_only_preserved_section_or_legacy(
+        &self,
+        url: &str,
+        dir: &Path,
+        prefix: &str,
+        window: (f64, f64),
+        exact_cut: bool,
+        preserve_pts: bool,
+        format: &str,
+        cookies_file: Option<&Path>,
+        attempt_timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<(PathBuf, bool)> {
         let mut force_keyframes = exact_cut;
         let mut retried_403 = false;
         let mut retried_stall = false;
-        let attempt_timeout = attempt_timeout.unwrap_or(timeout);
         loop {
             let result = self
                 .download_source_inner_with_options(
@@ -4377,6 +5497,7 @@ impl Pipeline {
                     Some(window),
                     force_keyframes,
                     false,
+                    preserve_pts,
                     format,
                     cookies_file,
                     attempt_timeout,
@@ -4384,7 +5505,7 @@ impl Pipeline {
                 )
                 .await;
             match result {
-                Ok(p) => return Ok(p),
+                Ok(p) => return Ok((p, force_keyframes)),
                 Err(e) => {
                     let artifacts = section_artifact_snapshot(dir, prefix);
                     remove_prefix_files(dir, prefix);
@@ -4404,22 +5525,10 @@ impl Pipeline {
                         retried_stall = true;
                         continue;
                     }
-                    break;
+                    return Err(e);
                 }
             }
         }
-        self.native_section_with_options(
-            url,
-            dir,
-            prefix,
-            window,
-            exact_cut,
-            format,
-            cookies_file,
-            attempt_timeout,
-            cancel,
-        )
-        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4448,6 +5557,7 @@ impl Pipeline {
                 Some(window),
                 exact_cut,
                 true,
+                false,
                 format,
                 cookies_file,
                 timeout,
@@ -4465,6 +5575,7 @@ impl Pipeline {
                     Some(window),
                     true,
                     true,
+                    false,
                     format,
                     cookies_file,
                     timeout,
@@ -5288,6 +6399,7 @@ impl Pipeline {
         let rendered = self
             .render_window(
                 &local,
+                None,
                 &window,
                 &cues,
                 &dest,
@@ -5370,10 +6482,10 @@ impl Pipeline {
         if job.live_stream_id.is_some() && (!manual || local.is_some()) {
             bail!("A YouTube DVR window requires a manual job with a YouTube URL.");
         }
-        let dvr = if local.is_none() {
-            let status = live::status(&self.config.tools, &job.url, cancel).await;
+        let (dvr, live_vod_duration) = if local.is_none() {
+            let probe = live::status_with_duration(&self.config.tools, &job.url, cancel).await;
             check_cancel(cancel)?;
-            let status = status.map_err(|err| {
+            let probe = probe.map_err(|err| {
                 if job.live_stream_id.is_some() {
                     let message = err.to_string().to_ascii_lowercase();
                     if message.contains("not currently live")
@@ -5384,7 +6496,7 @@ impl Pipeline {
                 }
                 err
             })?;
-            match (status, job.live_stream_id.as_deref()) {
+            match (probe.status, job.live_stream_id.as_deref()) {
                 (live::LiveStatus::IsUpcoming, _) => bail!(live::UPCOMING_ERROR),
                 (live::LiveStatus::IsLive, _) if !manual => bail!(live::LIVE_AUTO_ERROR),
                 (live::LiveStatus::IsLive, Some(id)) => {
@@ -5392,7 +6504,7 @@ impl Pipeline {
                     if dvr.id() != id {
                         bail!(live::ENDED_ERROR);
                     }
-                    Some(dvr)
+                    (Some(dvr), None)
                 }
                 (live::LiveStatus::IsLive, None) => {
                     bail!("Choose a range from the current YouTube DVR window before creating a live clip.");
@@ -5400,11 +6512,11 @@ impl Pipeline {
                 (_, Some(_)) => bail!(live::ENDED_ERROR),
                 (status, None) => {
                     status.require_recording()?;
-                    None
+                    (None, probe.recording_duration_sec)
                 }
             }
         } else {
-            None
+            (None, None)
         };
         let render_cache = RenderJobCacheCtx {
             scope: self.resolve_render_cache_scope(job),
@@ -5481,7 +6593,13 @@ impl Pipeline {
         let limit = (!manual).then_some(job.max_source_sec).flatten();
         let timeout = Duration::from_secs(1800);
         let local_job = local.is_some();
-        let mut full = local;
+        let mut full = local.map(|path| AcquiredMedia {
+            path,
+            timing: AcquiredSourceTiming::LegacyOrigin {
+                source_origin_sec: 0.0,
+            },
+            origin: AcquisitionOrigin::CacheHitExact,
+        });
         let needs_transcript = !manual
             || job.hook_text_override.is_none()
             || job.captions
@@ -5497,18 +6615,14 @@ impl Pipeline {
             "menyiapkan file video lokal".into()
         } else if dvr.is_some() {
             "menyiapkan rentang DVR".into()
-        } else if manual {
-            format!("mengunduh subtitle untuk {} rentang", valid_ranges.len())
-        } else if let Some(n) = limit {
-            format!("mengunduh 0-{n} detik")
         } else {
-            "mengunduh video".into()
+            "menyiapkan sumber video".into()
         };
         on_progress(stage("download", 0., message, None)).await;
         if !manual && !local_job {
-            full = Some(match limit {
+            let acquired = match limit {
                 Some(limit) => match self
-                    .render_section(
+                    .render_section_acquired(
                         &render_cache,
                         RenderSourceRole::Primary,
                         &job.url,
@@ -5518,40 +6632,76 @@ impl Pipeline {
                         split_config.is_some(),
                         timeout,
                         None,
+                        None,
+                        render_deadline_ms,
+                        || {
+                            on_progress(stage(
+                                "download",
+                                5.,
+                                "mengunduh sumber video".into(),
+                                None,
+                            ))
+                        },
                         cancel,
                     )
                     .await
                 {
-                    Ok(path) => path,
+                    Ok(acq) => acq,
                     Err(err) => {
                         let msg = err.to_string();
                         self.require_short_full_fallback(&job.url, None, &msg, cancel)
                             .await?;
-                        self.render_download_full(
+                        self.render_download_full_acquired(
                             &render_cache,
                             RenderSourceRole::Primary,
                             &job.url,
                             dir.path(),
                             "source",
                             timeout,
+                            || {
+                                on_progress(stage(
+                                    "download",
+                                    10.,
+                                    "section gagal, mengunduh sumber video penuh".into(),
+                                    None,
+                                ))
+                            },
                             cancel,
                         )
                         .await?
                     }
                 },
                 None => {
-                    self.render_download_full(
+                    self.render_download_full_acquired(
                         &render_cache,
                         RenderSourceRole::Primary,
                         &job.url,
                         dir.path(),
                         "source",
                         timeout,
+                        || {
+                            on_progress(stage(
+                                "download",
+                                5.,
+                                "mengunduh sumber video".into(),
+                                None,
+                            ))
+                        },
                         cancel,
                     )
                     .await?
                 }
-            });
+            };
+            if acquired.origin.is_cache_hit() {
+                on_progress(stage(
+                    "download",
+                    50.,
+                    "menggunakan sumber video tersimpan".into(),
+                    None,
+                ))
+                .await;
+            }
+            full = Some(acquired);
         }
         let existing_covers_all = manual
             && job.editor_caption_source.as_ref().is_some_and(|src| {
@@ -5580,6 +6730,13 @@ impl Pipeline {
             vec![]
         } else if manual && !job.captions && (split_config.is_some() || !needs_transcript) {
             if split_config.is_some_and(SplitScreenConfig::auto_match) || caption_cues {
+                on_progress(stage(
+                    "download",
+                    10.,
+                    format!("mengunduh subtitle untuk {} rentang", valid_ranges.len()),
+                    None,
+                ))
+                .await;
                 let fetched = self
                     .optional_cues(TranscriptSource::Auto, &job.url, dir.path(), cancel)
                     .await?;
@@ -5589,6 +6746,15 @@ impl Pipeline {
                 vec![]
             }
         } else {
+            if manual {
+                on_progress(stage(
+                    "download",
+                    10.,
+                    format!("mengunduh subtitle untuk {} rentang", valid_ranges.len()),
+                    None,
+                ))
+                .await;
+            }
             let fetched = self
                 .optional_cues(job.transcript_source, &job.url, dir.path(), cancel)
                 .await?;
@@ -5640,7 +6806,9 @@ impl Pipeline {
             let local_end = limit.map_or(info.duration, |l| f64::from(l).min(info.duration));
             cues = self
                 .local_cues(
-                    full.as_ref().context("missing primary source")?,
+                    full.as_ref()
+                        .map(|a| a.path.as_path())
+                        .context("missing primary source")?,
                     info,
                     limit.map(|limit| (0., f64::from(limit))),
                     &job.caption_language,
@@ -5667,7 +6835,7 @@ impl Pipeline {
                     job.transcript_source,
                     &job.url,
                     dir.path(),
-                    full.as_deref(),
+                    full.as_ref().map(|a| a.path.as_path()),
                     limit,
                     job.params.clip_count.saturating_mul(2).clamp(6, 10),
                     &job.caption_language,
@@ -5841,6 +7009,17 @@ impl Pipeline {
             .and_then(|o| resolve_asset(&root, &o.file_path));
         let mut clips = Vec::new();
         let mut cached = None;
+        let cold_pad_dur =
+            (manual && !local_job && dvr.is_none() && job.editor_timeline_version == Some(1))
+                .then(|| {
+                    job.primary_source
+                        .as_ref()
+                        .and_then(|s| s.duration_sec)
+                        .filter(|d| d.is_finite() && *d > 0.)
+                        .or(source_duration)
+                        .or(live_vod_duration)
+                })
+                .flatten();
         on_progress(stage("render", 0., format!("merender {total} clip"), None)).await;
         for (i, moment) in moments.iter_mut().enumerate() {
             check_cancel(cancel)?;
@@ -5857,7 +7036,7 @@ impl Pipeline {
                 || vec![(moment.start, moment.end)],
                 |cuts| primary_windows(cuts, max_span),
             );
-            let mut sections = Vec::new();
+            let mut sections: Vec<AcquiredMedia> = Vec::new();
             let downloads = full
                 .is_none()
                 .then(|| tempfile::tempdir_in(dir.path()))
@@ -5867,15 +7046,24 @@ impl Pipeline {
                 on_progress(stage(
                     "download",
                     percent,
-                    format!("mengunduh clip {n}/{total}"),
+                    format!("menyiapkan sumber klip {n}/{total}"),
                     None,
                 ))
                 .await;
+                let win_total = windows.len();
+                let mut hit_groups = 0usize;
+                let mut downloaded_groups = 0usize;
                 for (index, bounds) in windows.iter().copied().enumerate() {
                     let prefix = format!("section-{n:02}-{index:02}");
                     let attempt_timeout =
                         manual_section_attempt_timeout(bounds, timeout, render_deadline_ms);
                     if let Some(dvr) = &dvr {
+                        let dl_msg = if win_total > 1 {
+                            format!("mengunduh sumber video ({}/{win_total})", index + 1)
+                        } else {
+                            "mengunduh sumber video".into()
+                        };
+                        on_progress(stage("download", percent, dl_msg, None)).await;
                         match dvr
                             .capture(
                                 &self.config.tools,
@@ -5886,7 +7074,16 @@ impl Pipeline {
                             )
                             .await
                         {
-                            Ok(path) => sections.push(path),
+                            Ok(path) => {
+                                downloaded_groups += 1;
+                                sections.push(AcquiredMedia {
+                                    path,
+                                    timing: AcquiredSourceTiming::LegacyOrigin {
+                                        source_origin_sec: bounds.0,
+                                    },
+                                    origin: AcquisitionOrigin::Downloaded,
+                                });
+                            }
                             Err(err) => {
                                 check_cancel(cancel)?;
                                 if live::status(&self.config.tools, &job.url, cancel)
@@ -5899,8 +7096,13 @@ impl Pipeline {
                             }
                         }
                     } else {
+                        let dl_msg = if win_total > 1 {
+                            format!("mengunduh sumber video ({}/{win_total})", index + 1)
+                        } else {
+                            "mengunduh sumber video".into()
+                        };
                         match self
-                            .render_section(
+                            .render_section_acquired(
                                 &render_cache,
                                 RenderSourceRole::Primary,
                                 &job.url,
@@ -5910,11 +7112,33 @@ impl Pipeline {
                                 seed_previews || split_config.is_some() || cuts.is_some(),
                                 timeout,
                                 attempt_timeout,
+                                cold_pad_dur,
+                                render_deadline_ms,
+                                || on_progress(stage("download", percent, dl_msg, None)),
                                 cancel,
                             )
                             .await
                         {
-                            Ok(path) => sections.push(path),
+                            Ok(acq) => {
+                                if acq.origin.is_cache_hit() {
+                                    hit_groups += 1;
+                                    if win_total > 1 {
+                                        on_progress(stage(
+                                            "download",
+                                            percent,
+                                            format!(
+                                                "menggunakan sumber video tersimpan ({}/{win_total})",
+                                                index + 1
+                                            ),
+                                            None,
+                                        ))
+                                        .await;
+                                    }
+                                } else {
+                                    downloaded_groups += 1;
+                                }
+                                sections.push(acq);
+                            }
                             Err(e) => {
                                 check_cancel(cancel)?;
                                 let msg = e.to_string();
@@ -5937,46 +7161,93 @@ impl Pipeline {
                                     cancel,
                                 )
                                 .await?;
-                                on_progress(stage(
-                                    "download",
-                                    percent,
-                                    "section gagal, mengunduh video penuh".into(),
-                                    None,
-                                ))
-                                .await;
-                                full = Some(
-                                    self.render_download_full(
+                                let full_acq = self
+                                    .render_download_full_acquired(
                                         &render_cache,
                                         RenderSourceRole::Primary,
                                         &job.url,
                                         dir.path(),
                                         "source",
                                         timeout,
+                                        || {
+                                            on_progress(stage(
+                                                "download",
+                                                percent,
+                                                "section gagal, mengunduh sumber video penuh"
+                                                    .into(),
+                                                None,
+                                            ))
+                                        },
                                         cancel,
                                     )
-                                    .await?,
-                                );
+                                    .await?;
+                                if full_acq.origin.is_cache_hit() {
+                                    on_progress(stage(
+                                        "download",
+                                        percent,
+                                        "menggunakan sumber video tersimpan".into(),
+                                        None,
+                                    ))
+                                    .await;
+                                }
+                                full = Some(full_acq);
                                 sections.clear();
+                                hit_groups = 0;
+                                downloaded_groups = 0;
                                 break;
                             }
                         }
                     }
                 }
+                if !sections.is_empty() {
+                    if hit_groups > 0 && downloaded_groups == 0 {
+                        on_progress(stage(
+                            "download",
+                            percent,
+                            "menggunakan sumber video tersimpan".into(),
+                            None,
+                        ))
+                        .await;
+                    } else if hit_groups > 0 && downloaded_groups > 0 {
+                        on_progress(stage(
+                            "download",
+                            percent,
+                            format!(
+                                "sebagian menggunakan sumber video tersimpan ({hit_groups} tersimpan, {downloaded_groups} diunduh)"
+                            ),
+                            None,
+                        ))
+                        .await;
+                    }
+                }
             }
             let section = sections.first();
-            let video = section
+            let active_media = section
                 .or(full.as_ref())
                 .ok_or_else(|| anyhow!("sumber video tidak tersedia untuk render"))?;
-            let offset = section.map_or(0., |_| windows[0].0);
+            let video = active_media.path.as_path();
+            let offset = active_media
+                .timing
+                .playback_origin_sec()
+                .clamp(0., moment.start);
             let mut cluster_infos = Vec::new();
             let mut cluster_inputs = Vec::new();
             if let Some(mut remaining) = cuts.filter(|_| sections.len() > 1) {
-                for (path, &(start, end)) in sections.iter().zip(&windows) {
+                for (sec, &(_start, end)) in sections.iter().zip(&windows) {
                     let info =
-                        tools::probe_media_cancel(&self.config.tools.ffprobe, path, cancel).await?;
+                        tools::probe_media_cancel(&self.config.tools.ffprobe, &sec.path, cancel)
+                            .await?;
                     let count = remaining.partition_point(|cut| cut.end_sec <= end);
                     let (cluster, rest) = remaining.split_at(count);
-                    cluster_inputs.extend(primary_cut_inputs(path, cluster, start, info, 0.1)?);
+                    let sec_origin = sec.timing.playback_origin_sec().max(0.);
+                    cluster_inputs.extend(primary_cut_inputs(
+                        &sec.path,
+                        cluster,
+                        sec_origin,
+                        info,
+                        sec.timing.verified(),
+                        0.1,
+                    )?);
                     cluster_infos.push(info);
                     remaining = rest;
                 }
@@ -6042,21 +7313,39 @@ impl Pipeline {
                             ce,
                         )
                     } else if let Some(stt) = remote_stt {
-                        let (source, bounds, actual_end) = if let Some(path) = sections.get(index) {
-                            let cluster = cluster_infos.get(index);
-                            if cluster.is_some_and(|info| !info.has_audio) {
+                        let (source, bounds, actual_end) = if let Some(sec) = sections.get(index) {
+                            let info = if let Some(&info) = cluster_infos.get(index) {
+                                info
+                            } else {
+                                tools::probe_media_cancel(
+                                    &self.config.tools.ffprobe,
+                                    &sec.path,
+                                    cancel,
+                                )
+                                .await?
+                            };
+                            if !info.has_audio {
                                 range_stt_windows.push((start, end));
                                 continue;
                             }
-                            let span = cluster
-                                .map_or(end - start, |info| (end - start).min(info.duration));
+                            let origin = sec.timing.playback_origin_sec().max(0.);
+                            let rel_start = (start - origin).max(0.);
+                            let avail_end = match sec.timing.verified() {
+                                Some(cov) => cov.covered_end_sec.min(origin + info.duration),
+                                None => origin + info.duration,
+                            };
+                            let capped_end = end.min(avail_end);
+                            let rel_end = (capped_end - origin).max(rel_start);
                             (
-                                path,
-                                cluster.map(|info| (0., (end - start).min(info.duration))),
-                                start + span,
+                                sec.path.as_path(),
+                                Some((rel_start, rel_end)),
+                                start.max(capped_end),
                             )
                         } else {
-                            (video, Some((start, end)), end)
+                            let origin = active_media.timing.playback_origin_sec().max(0.);
+                            let rel_start = (start - origin).max(0.);
+                            let rel_end = (end - origin).max(rel_start);
+                            (video, Some((rel_start, rel_end)), end)
                         };
                         (
                             stt.media(
@@ -6264,6 +7553,7 @@ impl Pipeline {
             if let Some(b) = self
                 .render_window(
                     video,
+                    active_media.timing.verified(),
                     &window,
                     active_cues,
                     &clip,
@@ -6339,14 +7629,22 @@ impl Pipeline {
                 check_cancel(cancel)?;
             }
             if seed_previews && local_info.is_none() && dvr.is_none() {
+                let seed_win = section.map_or((moment.start, moment.end), |_| windows[0]);
+                let reached_eof = known_duration.or(live_vod_duration).is_some_and(|total| {
+                    active_media
+                        .timing
+                        .verified()
+                        .is_some_and(|cov| cov.covered_end_sec >= total - 0.5)
+                        && seed_win.1 >= total - 0.5
+                });
                 let seed = PreviewSeed {
                     url: &job.url,
                     path: video,
-                    input_origin: offset,
-                    window: section.map_or((moment.start, moment.end), |_| windows[0]),
+                    input_origin: active_media.timing.playback_origin_sec().max(0.),
+                    window: seed_win,
                     secondary_id: None,
                     workspace_scope: scope,
-                    reached_eof: false,
+                    reached_eof,
                 };
                 self.try_seed_editor_preview(
                     &root,
@@ -7066,7 +8364,7 @@ esac
         }
 
         fs::write(&log, "").unwrap();
-        let (_, downloaded_section) = pipeline
+        let downloaded_section = pipeline
             .download_broll(
                 "https://example.test/vod",
                 dir.path(),
@@ -7077,7 +8375,8 @@ esac
                 &CancellationToken::new(),
             )
             .await
-            .unwrap();
+            .unwrap()
+            .is_exact_section();
         assert!(downloaded_section);
         let calls = fs::read_to_string(&log).unwrap();
         assert_eq!(calls.lines().count(), 1);
@@ -7556,6 +8855,199 @@ esac
     }
 
     #[cfg(unix)]
+    fn install_pts_aware_fake_render_tools(
+        bin_dir: &Path,
+        state_dir: &Path,
+        video_log: &Path,
+        probe_log: &Path,
+        ffmpeg_log: &Path,
+    ) -> ToolPaths {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ytdlp = bin_dir.join("yt-dlp-pts");
+        let ffmpeg = bin_dir.join("ffmpeg-pts");
+        let ffprobe = bin_dir.join("ffprobe-pts");
+
+        fs::write(
+            &ytdlp,
+            format!(
+                r#"#!/bin/sh
+all_args="$*"
+skip=0
+is_json=0
+is_print=0
+print_fmt=''
+section=''
+copyts=0
+out=''
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --skip-download) skip=1; shift ;;
+    -j|--dump-single-json) is_json=1; shift ;;
+    --print) is_print=1; print_fmt="$2"; shift 2 ;;
+    --download-sections) section="$2"; shift 2 ;;
+    --downloader-args)
+      case "$2" in *-copyts*) copyts=1 ;; esac
+      shift 2 ;;
+    -o) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+dur=$(cat "{state_dir}/vod_duration" 2>/dev/null || echo "120")
+if [ "$skip" -eq 1 ]; then
+  printf '%s\n' "$all_args" >> "{probe_log}"
+  if [ "$is_print" -eq 1 ]; then
+    case "$print_fmt" in
+      *live_status*)
+        if [ "$dur" = "NA" ]; then
+          printf '%s\n' '{{"id":"yt123456789","live_status":"not_live","is_live":false,"duration":null}}'
+        else
+          printf '{{"id":"yt123456789","live_status":"not_live","is_live":false,"duration":%s}}\n' "$dur"
+        fi
+        ;;
+      *)
+        printf '%s\n' "$dur"
+        ;;
+    esac
+    exit 0
+  fi
+  if [ "$is_json" -eq 1 ]; then
+    printf '%s\n' '{{"protocol":"https","live_status":"not_live"}}'
+    exit 0
+  fi
+  if [ -n "$out" ]; then
+    base="${{out%.*}}"
+    printf 'WEBVTT\n\n00:00:01.000 --> 00:25:00.000\nhello world sample transcript line\n' > "${{base}}.en.vtt"
+  fi
+  exit 0
+fi
+printf '%s\n' "$all_args" >> "{video_log}"
+if [ -f "{state_dir}/fail_padded" ]; then
+  case "$section" in
+    "$(cat "{state_dir}/fail_padded")") exit 1 ;;
+  esac
+fi
+actual_dur="$dur"
+if [ "$actual_dur" = "NA" ]; then actual_dur="120"; fi
+dest="${{out%.*}}.mp4"
+if [ -n "$section" ] && [ "$copyts" -eq 1 ]; then
+  s=$(printf '%s' "$section" | sed -E 's/^\*([0-9.]+)-.*/\1/')
+  e=$(printf '%s' "$section" | sed -E 's/^\*[0-9.]+-([0-9.]+).*/\1/')
+  awk -v s="$s" -v e="$e" -v mx="$actual_dur" 'BEGIN {{
+    if (e > mx) e = mx;
+    fp = int(s * 15360 + 0.5);
+    ep = int(e * 15360 + 0.5);
+    fu = int(s * 1000000 + 0.5);
+    printf "PTSPEC:%d:%d:%d\n", fp, ep, fu;
+  }}' > "$dest"
+else
+  awk -v mx="$actual_dur" 'BEGIN {{
+    printf "PTSPEC:0:%d:0\n", int(mx * 15360 + 0.5);
+  }}' > "$dest"
+fi
+"#,
+                state_dir = state_dir.display(),
+                probe_log = probe_log.display(),
+                video_log = video_log.display(),
+            ),
+        )
+        .unwrap();
+
+        fs::write(
+            &ffmpeg,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> "{ffmpeg_log}"
+last=''
+for arg in "$@"; do last="$arg"; done
+case "$last" in
+  pipe:1|-) exit 0 ;;
+  *)
+    mkdir -p "$(dirname "$last")"
+    printf 'PTSPEC:0:153600:0\nrendered\n' > "$last"
+    ;;
+esac
+"#,
+                ffmpeg_log = ffmpeg_log.display(),
+            ),
+        )
+        .unwrap();
+
+        fs::write(
+            &ffprobe,
+            r#"#!/bin/sh
+last=''
+for arg in "$@"; do last="$arg"; done
+header=$(head -n 1 "$last" 2>/dev/null || true)
+case "$*" in
+  *stream=start_time*)
+    case "$header" in
+      PTSPEC:*)
+        fu=$(printf '%s' "$header" | cut -d: -f4)
+        awk -v fu="$fu" 'BEGIN { printf "%.6f\n", fu / 1000000.0 }'
+        ;;
+      *) echo '0.000' ;;
+    esac
+    exit 0
+    ;;
+  *a:0*stream=index*)
+    echo '1'
+    exit 0
+    ;;
+  *extradata_hash*)
+    printf '%s\n' '{"streams":[]}'
+    exit 0
+    ;;
+esac
+case "$header" in
+  PTSPEC:*)
+    fp=$(printf '%s' "$header" | cut -d: -f2)
+    ep=$(printf '%s' "$header" | cut -d: -f3)
+    fu=$(printf '%s' "$header" | cut -d: -f4)
+    case " $* " in
+      *"-of csv=p=0"*)
+        awk -v fp="$fp" -v ep="$ep" 'BEGIN {
+          step = 7680;
+          for (p = fp; p < ep; p += step) {
+            d = (p + step <= ep) ? step : (ep - p);
+            printf "video,0,%d,%d,K_\n", p, d;
+          }
+          af = int((fp / 15360.0) * 44100 + 0.5);
+          ae = int((ep / 15360.0) * 44100 + 0.5);
+          if (ae > af) {
+            printf "audio,1,%d,1024,K_\n", af;
+            if (ae - 1024 > af) printf "audio,1,%d,1024,K_\n", ae - 1024;
+          }
+        }'
+        ;;
+      *)
+        awk -v fp="$fp" -v ep="$ep" -v fu="$fu" 'BEGIN {
+          dur = (ep - fp) / 15360.0;
+          fs_sec = fu / 1000000.0;
+          printf "{\"format\":{\"format_name\":\"mov,mp4,m4a\",\"start_time\":\"%.6f\",\"duration\":\"%.6f\"},\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"width\":1920,\"height\":1080,\"r_frame_rate\":\"2/1\",\"avg_frame_rate\":\"2/1\",\"time_base\":\"1/15360\",\"duration\":\"%.6f\"},{\"index\":1,\"codec_type\":\"audio\",\"time_base\":\"1/44100\",\"duration\":\"%.6f\"}]}\n", fs_sec, dur, dur, dur;
+        }'
+        ;;
+    esac
+    ;;
+  *)
+    printf '%s\n' '{"streams":[{"codec_type":"video","width":1080,"height":1920,"r_frame_rate":"30/1","avg_frame_rate":"30/1","duration":"120.0"},{"codec_type":"audio","duration":"120.0"}],"format":{"duration":"120.0"}}'
+    ;;
+esac
+"#,
+        )
+        .unwrap();
+
+        for tool in [&ytdlp, &ffmpeg, &ffprobe] {
+            fs::set_permissions(tool, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        ToolPaths {
+            ffmpeg,
+            ffprobe,
+            ytdlp,
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn render_cache_reuses_downloads_across_watermark_retry_editor_auto_broll_and_multicut() {
         let dir = tempfile::tempdir().unwrap();
@@ -7938,6 +9430,272 @@ esac
                 "auto mode (maxSourceSec={max_sec:?}) must reuse source on second run"
             );
         }
+
+        // Superset Full (>1200s!) -> Edit Clip Section = 0 yt-dlp media downloads & 0 duration guard probes,
+        // plus Edit Clip +-15s cold padding -> outward trim hit & mixed multi-cluster honest progress.
+        let pts_state = dir.path().join("pts-state");
+        let pts_clips = dir.path().join("pts-clips");
+        let pts_video_log = dir.path().join("pts-video.log");
+        let pts_probe_log = dir.path().join("pts-probe.log");
+        let pts_ffmpeg_log = dir.path().join("pts-ffmpeg.log");
+        fs::create_dir_all(&pts_state).unwrap();
+        fs::create_dir_all(&pts_clips).unwrap();
+        let pts_tools = install_pts_aware_fake_render_tools(
+            &bin_dir,
+            &pts_state,
+            &pts_video_log,
+            &pts_probe_log,
+            &pts_ffmpeg_log,
+        );
+        let make_pts_pipeline = || {
+            let mut cfg = hermetic_cache_config(pts_tools.clone(), &pts_clips);
+            cfg.temp_root = Some(work_dir.clone());
+            Pipeline::new(cfg)
+        };
+
+        // 1. Uncapped Mode Auto on a 1500s (>1200s) VOD stores Full, then Edit Clip Section [200..215]
+        // hits local cached Full BEFORE the 1200s download guard with 0 media downloads and honest progress.
+        fs::write(pts_state.join("vod_duration"), "1500").unwrap();
+        let auto_long = JobData::from_json(serde_json::json!({
+            "jobId": "auto-long-1500",
+            "url": "https://www.youtube.com/watch?v=longvod1500",
+            "editorSourceCacheScope": "workspace:user-1",
+            "mode": "auto",
+            "captions": false,
+            "normalizeAudio": false,
+            "transcriptSource": "youtube",
+            "params": {"clipCount": 1, "targetDurationSec": 10}
+        }))
+        .unwrap();
+        make_pts_pipeline()
+            .with_llm(llm_client.clone())
+            .run_job(&auto_long, &CancellationToken::new(), |_| async {})
+            .await
+            .unwrap();
+        assert_eq!(count_lines(&pts_video_log), 1);
+
+        fs::write(&pts_video_log, "").unwrap();
+        fs::write(&pts_probe_log, "").unwrap();
+        let progress_seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let progress_rec = progress_seen.clone();
+        let edit_from_long_full = JobData::from_json(serde_json::json!({
+            "jobId": "edit-from-full-1500",
+            "url": "https://www.youtube.com/watch?v=longvod1500",
+            "editorSourceCacheScope": "workspace:user-1",
+            "mode": "manual",
+            "editorTimelineVersion": 1,
+            "captions": false,
+            "normalizeAudio": false,
+            "hookBanner": false,
+            "hookText": "",
+            "ranges": [{"start": 200.0, "end": 215.0, "title": "From Long Auto Full"}]
+        }))
+        .unwrap();
+        make_pts_pipeline()
+            .run_job(&edit_from_long_full, &CancellationToken::new(), move |p| {
+                let progress_rec = progress_rec.clone();
+                async move {
+                    progress_rec.lock().unwrap().push((p.stage, p.message));
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            count_lines(&pts_video_log),
+            0,
+            "Edit Clip must reuse cached >1200s Auto Full with 0 yt-dlp media downloads"
+        );
+        assert!(
+            !fs::read_to_string(&pts_probe_log)
+                .unwrap_or_default()
+                .contains("%(duration)s"),
+            "local Full hit must happen BEFORE require_short_full_fallback %(duration)s probe"
+        );
+        let msgs: Vec<String> = progress_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(st, _)| st == "download")
+            .map(|(_, m)| m.clone())
+            .collect();
+        assert!(
+            msgs.iter().any(|m| m == "menyiapkan sumber video"),
+            "{msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m == "menyiapkan sumber klip 1/1"),
+            "{msgs:?}"
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| m == "menggunakan sumber video tersimpan"),
+            "{msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| m.contains("mengunduh")),
+            "warm cache hit without subtitle fetch must emit zero download messages: {msgs:?}"
+        );
+
+        // 2. Cold Edit Clip +-15s padding on YouTube VOD (duration=120s):
+        // [30..40] downloads *15.000-55.000, then outward trim [20..50] hits superset Section with 0 downloads,
+        // and multi-cluster [22..28] + [85..95] reports mixed hit/download progress.
+        fs::write(pts_state.join("vod_duration"), "120").unwrap();
+        fs::write(&pts_video_log, "").unwrap();
+        let cold_pad_job = JobData::from_json(serde_json::json!({
+            "jobId": "edit-cold-pad-1",
+            "url": "https://www.youtube.com/watch?v=padvod12000",
+            "editorSourceCacheScope": "workspace:user-1",
+            "mode": "manual",
+            "editorTimelineVersion": 1,
+            "captions": false,
+            "normalizeAudio": false,
+            "hookBanner": false,
+            "hookText": "",
+            "ranges": [{"start": 30.0, "end": 40.0, "title": "Cold Padded"}]
+        }))
+        .unwrap();
+        make_pts_pipeline()
+            .run_job(&cold_pad_job, &CancellationToken::new(), |_| async {})
+            .await
+            .unwrap();
+        let pad_dl = fs::read_to_string(&pts_video_log).unwrap();
+        assert_eq!(count_lines(&pts_video_log), 1);
+        assert!(
+            pad_dl.contains("*15.000-55.000"),
+            "cold Edit Clip [30..40] with 120s VOD duration must pad to *15.000-55.000: {pad_dl}"
+        );
+
+        fs::write(&pts_video_log, "").unwrap();
+        let outward_job = JobData::from_json(serde_json::json!({
+            "jobId": "edit-outward-hit",
+            "url": "https://www.youtube.com/watch?v=padvod12000",
+            "editorSourceCacheScope": "workspace:user-1",
+            "mode": "manual",
+            "editorTimelineVersion": 1,
+            "captions": false,
+            "normalizeAudio": false,
+            "hookBanner": false,
+            "hookText": "",
+            "ranges": [{"start": 20.0, "end": 50.0, "title": "Outward Hit"}]
+        }))
+        .unwrap();
+        make_pts_pipeline()
+            .run_job(&outward_job, &CancellationToken::new(), |_| async {})
+            .await
+            .unwrap();
+        assert_eq!(
+            count_lines(&pts_video_log),
+            0,
+            "outward trim within +-15s cold-padded section must execute 0 media downloads"
+        );
+
+        // Multi-cluster: cluster 0 [22..28] hits [15..55], cluster 1 [85..95] downloads (*70.000-110.000).
+        let mixed_prog = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let mixed_rec = mixed_prog.clone();
+        let mixed_cluster_job = JobData::from_json(serde_json::json!({
+            "jobId": "edit-mixed-cluster",
+            "url": "https://www.youtube.com/watch?v=padvod12000",
+            "editorSourceCacheScope": "workspace:user-1",
+            "mode": "manual",
+            "editorTimelineVersion": 1,
+            "captions": false,
+            "normalizeAudio": false,
+            "hookBanner": false,
+            "hookText": "",
+            "ranges": [{
+                "start": 22.0,
+                "end": 95.0,
+                "primarySegments": [
+                    {"startSec": 22.0, "endSec": 28.0},
+                    {"startSec": 85.0, "endSec": 95.0}
+                ]
+            }]
+        }))
+        .unwrap();
+        make_pts_pipeline()
+            .run_job(&mixed_cluster_job, &CancellationToken::new(), move |p| {
+                let mixed_rec = mixed_rec.clone();
+                async move {
+                    if p.stage == "download" {
+                        mixed_rec.lock().unwrap().push(p.message);
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(count_lines(&pts_video_log), 1);
+        let mixed_msgs = mixed_prog.lock().unwrap().clone();
+        assert!(
+            mixed_msgs.iter().any(
+                |m| m == "sebagian menggunakan sumber video tersimpan (1 tersimpan, 1 diunduh)"
+            ),
+            "expected mixed multi-cluster cache summary, got {mixed_msgs:?}"
+        );
+
+        // Unknown duration, EOF clamping, failed padded attempt fallback, and tight deadline skip padding.
+        fs::write(pts_state.join("vod_duration"), "NA").unwrap();
+        fs::write(&pts_video_log, "").unwrap();
+        let unk_dur_job = JobData::from_json(serde_json::json!({
+            "jobId": "edit-unk-dur",
+            "url": "https://www.youtube.com/watch?v=unkdur12000",
+            "editorSourceCacheScope": "workspace:user-1",
+            "mode": "manual",
+            "editorTimelineVersion": 1,
+            "captions": false,
+            "normalizeAudio": false,
+            "hookBanner": false,
+            "hookText": "",
+            "ranges": [{"start": 30.0, "end": 40.0}]
+        }))
+        .unwrap();
+        make_pts_pipeline()
+            .run_job(&unk_dur_job, &CancellationToken::new(), |_| async {})
+            .await
+            .unwrap();
+        assert!(
+            fs::read_to_string(&pts_video_log)
+                .unwrap()
+                .contains("*30.000-40.000"),
+            "unknown duration must download unpadded original bounds"
+        );
+
+        fs::write(pts_state.join("vod_duration"), "120").unwrap();
+        fs::write(pts_state.join("fail_padded"), "*97.000-120.000").unwrap();
+        fs::write(&pts_video_log, "").unwrap();
+        let eof_fallback_job = JobData::from_json(serde_json::json!({
+            "jobId": "edit-eof-pad-fb",
+            "url": "https://www.youtube.com/watch?v=eofpad12000",
+            "editorSourceCacheScope": "workspace:user-1",
+            "mode": "manual",
+            "editorTimelineVersion": 1,
+            "captions": false,
+            "normalizeAudio": false,
+            "hookBanner": false,
+            "hookText": "",
+            "ranges": [{"start": 112.0, "end": 120.0}]
+        }))
+        .unwrap();
+        make_pts_pipeline()
+            .run_job(&eof_fallback_job, &CancellationToken::new(), |_| async {})
+            .await
+            .unwrap();
+        let eof_calls = fs::read_to_string(&pts_video_log).unwrap();
+        assert!(
+            eof_calls.contains("*97.000-120.000") && eof_calls.contains("*112.000-120.000"),
+            "EOF padded clamp *97.000-120.000 failure must fall back cleanly to unpadded *112.000-120.000: {eof_calls}"
+        );
+        let _ = fs::remove_file(pts_state.join("fail_padded"));
+
+        assert_eq!(
+            compute_edit_clip_padded_window(
+                (30.0, 40.0),
+                Some(120.0),
+                now_unix_ms().map(|now| now + 20_000),
+            ),
+            None,
+            "tight render deadline (<45s remaining) must skip cold padding"
+        );
+
         llm_task.abort();
     }
 
@@ -8133,6 +9891,190 @@ printf 'mp4' > "${{out%.*}}.mp4"
                 || fs::read_dir(ctx.root.join("entries")).unwrap().count() == 0,
             "mid-download cookie mutation must not publish mismatched cache entry"
         );
+
+        // Central DesktopLocal scope precedence: configured DesktopLocal MUST NOT be overridden
+        // by general job JSON `editorSourceCacheScope`, while ServerOwner scopes and cookies stay isolated
+        // across both Section and Full superset lookups.
+        let iso_state = dir.path().join("iso-state");
+        let iso_clips = dir.path().join("iso-clips");
+        let iso_video_log = dir.path().join("iso-video.log");
+        let iso_probe_log = dir.path().join("iso-probe.log");
+        let iso_ffmpeg_log = dir.path().join("iso-ffmpeg.log");
+        fs::create_dir_all(&iso_state).unwrap();
+        fs::create_dir_all(&iso_clips).unwrap();
+        fs::write(iso_state.join("vod_duration"), "120").unwrap();
+        let iso_tools = install_pts_aware_fake_render_tools(
+            &bin_dir,
+            &iso_state,
+            &iso_video_log,
+            &iso_probe_log,
+            &iso_ffmpeg_log,
+        );
+
+        let desktop_pipeline = {
+            let mut c = hermetic_cache_config(iso_tools.clone(), &iso_clips);
+            c.render_source_cache.scope = Some(RenderSourceCacheScope::DesktopLocal);
+            Pipeline::new(c)
+        };
+        for (jid, injected_scope, range) in [
+            ("desk-1", Some("workspace:untrusted-caller-a"), (10.0, 40.0)),
+            ("desk-2", Some("workspace:untrusted-caller-b"), (15.0, 25.0)),
+            ("desk-3", None, (18.0, 24.0)),
+        ] {
+            let mut raw = serde_json::json!({
+                "jobId": jid,
+                "url": "https://example.test/desktop-precedence",
+                "mode": "manual",
+                "captions": false,
+                "normalizeAudio": false,
+                "hookBanner": false,
+                "hookText": "",
+                "ranges": [{"start": range.0, "end": range.1}]
+            });
+            if let Some(sc) = injected_scope {
+                raw["editorSourceCacheScope"] = serde_json::json!(sc);
+            }
+            let job = JobData::from_json(raw).unwrap();
+            desktop_pipeline
+                .run_job(&job, &CancellationToken::new(), |_| async {})
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            count_lines(&iso_video_log),
+            1,
+            "DesktopLocal configured scope must take precedence over job JSON editorSourceCacheScope"
+        );
+
+        // Populate Full under ServerOwner("workspace:owner-a") + cookie_a; verify owner-b, Secondary role,
+        // and cookie_b NEVER reuse owner-a's cached Full for Section superset lookup.
+        fs::write(&iso_video_log, "").unwrap();
+        let server_p_a = {
+            let mut c = hermetic_cache_config(iso_tools.clone(), &iso_clips);
+            c.render_source_cache.cookie_source =
+                crate::render_source_cache::CookieSource::Fixed(Some(cookie_a.clone()));
+            Pipeline::new(c)
+        };
+        let ctx_owner_a = RenderJobCacheCtx {
+            scope: Some(RenderSourceCacheScope::ServerOwner(
+                "workspace:owner-a".into(),
+            )),
+            is_live_dvr: false,
+            root: render_source_cache::cache_root_for(
+                &iso_clips,
+                &server_p_a.config.render_source_cache,
+            ),
+            limits: CacheLimits::from_policy(&server_p_a.config.render_source_cache),
+        };
+        let full_work = tempfile::tempdir_in(&iso_clips).unwrap();
+        server_p_a
+            .render_download_full(
+                &ctx_owner_a,
+                RenderSourceRole::Primary,
+                "https://example.test/full-iso",
+                full_work.path(),
+                "full-a",
+                Duration::from_secs(30),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(count_lines(&iso_video_log), 1);
+
+        // Same owner + cookie_a -> Section hits cached Full (0 downloads).
+        server_p_a
+            .render_section(
+                &ctx_owner_a,
+                RenderSourceRole::Primary,
+                "https://example.test/full-iso",
+                full_work.path(),
+                "sec-a-hit",
+                (10.0, 20.0),
+                true,
+                Duration::from_secs(30),
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(count_lines(&iso_video_log), 1);
+
+        // Secondary role -> must NOT hit Primary Full.
+        server_p_a
+            .render_section(
+                &ctx_owner_a,
+                RenderSourceRole::Secondary,
+                "https://example.test/full-iso",
+                full_work.path(),
+                "sec-role-miss",
+                (10.0, 20.0),
+                true,
+                Duration::from_secs(30),
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(count_lines(&iso_video_log), 2);
+
+        // Different owner -> must NOT hit owner-a Full.
+        let ctx_owner_b = RenderJobCacheCtx {
+            scope: Some(RenderSourceCacheScope::ServerOwner(
+                "workspace:owner-b".into(),
+            )),
+            ..ctx_owner_a
+        };
+        server_p_a
+            .render_section(
+                &ctx_owner_b,
+                RenderSourceRole::Primary,
+                "https://example.test/full-iso",
+                full_work.path(),
+                "sec-owner-b-miss",
+                (10.0, 20.0),
+                true,
+                Duration::from_secs(30),
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(count_lines(&iso_video_log), 3);
+
+        // Same owner-a but rotated cookie_b -> must NOT hit cookie_a Full.
+        let server_p_cookie_b = {
+            let mut c = hermetic_cache_config(iso_tools, &iso_clips);
+            c.render_source_cache.cookie_source =
+                crate::render_source_cache::CookieSource::Fixed(Some(cookie_b));
+            Pipeline::new(c)
+        };
+        let ctx_owner_a_cb = RenderJobCacheCtx {
+            scope: Some(RenderSourceCacheScope::ServerOwner(
+                "workspace:owner-a".into(),
+            )),
+            is_live_dvr: false,
+            root: render_source_cache::cache_root_for(
+                &iso_clips,
+                &server_p_cookie_b.config.render_source_cache,
+            ),
+            limits: CacheLimits::from_policy(&server_p_cookie_b.config.render_source_cache),
+        };
+        server_p_cookie_b
+            .render_section(
+                &ctx_owner_a_cb,
+                RenderSourceRole::Primary,
+                "https://example.test/full-iso",
+                full_work.path(),
+                "sec-cookie-b-miss",
+                (10.0, 20.0),
+                true,
+                Duration::from_secs(30),
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(count_lines(&iso_video_log), 4);
     }
 
     #[cfg(unix)]
@@ -8257,6 +10199,30 @@ esac
             "warm run after fallback must execute 0 yt-dlp calls"
         );
 
+        // Native fallback output without proven source-PTS coverage MUST remain exact-only
+        // and NEVER be reused for a narrower subrange (102..108).
+        let w_sub = tempfile::tempdir_in(&clips_dir).unwrap();
+        p_desync
+            .render_section(
+                &ctx,
+                RenderSourceRole::Primary,
+                "https://example.test/desync",
+                w_sub.path(),
+                "section-sub",
+                (102., 108.),
+                false,
+                Duration::from_secs(30),
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            count_lines(&video_log),
+            6,
+            "unverified native fallback section must reject subrange reuse and fetch fresh media"
+        );
+
         // Pre-cancelled token must fail immediately and never return cached file.
         let cancelled = CancellationToken::new();
         cancelled.cancel();
@@ -8371,6 +10337,91 @@ printf 'full-video-bytes' > "${{out%.*}}.mp4"
             .await
             .unwrap();
         assert!(!ancillary_clips.join(".render-source-cache").exists());
+
+        // Corrupt superset candidate during run_job must invalidate the corrupt file, fall back
+        // to network download, emit "mengunduh sumber video", and NEVER emit "menggunakan sumber video tersimpan".
+        let cor_state = dir.path().join("cor-state");
+        let cor_clips = dir.path().join("cor-clips");
+        let cor_video_log = dir.path().join("cor-video.log");
+        let cor_probe_log = dir.path().join("cor-probe.log");
+        let cor_ffmpeg_log = dir.path().join("cor-ffmpeg.log");
+        fs::create_dir_all(&cor_state).unwrap();
+        fs::create_dir_all(&cor_clips).unwrap();
+        fs::write(cor_state.join("vod_duration"), "120").unwrap();
+        let cor_tools = install_pts_aware_fake_render_tools(
+            &bin_dir,
+            &cor_state,
+            &cor_video_log,
+            &cor_probe_log,
+            &cor_ffmpeg_log,
+        );
+        let p_cor = Pipeline::new({
+            let mut c = hermetic_cache_config(cor_tools, &cor_clips);
+            c.render_source_cache.scope = Some(RenderSourceCacheScope::DesktopLocal);
+            c
+        });
+        let seed_job = JobData::from_json(serde_json::json!({
+            "jobId": "cor-seed",
+            "url": "https://example.test/corrupt-superset",
+            "mode": "manual",
+            "captions": false,
+            "normalizeAudio": false,
+            "hookBanner": false,
+            "hookText": "",
+            "ranges": [{"start": 10.0, "end": 40.0}]
+        }))
+        .unwrap();
+        p_cor
+            .run_job(&seed_job, &CancellationToken::new(), |_| async {})
+            .await
+            .unwrap();
+        assert_eq!(count_lines(&cor_video_log), 1);
+
+        let entries_dir = cor_clips.join(".render-source-cache/v1/entries");
+        for entry in fs::read_dir(&entries_dir).unwrap().flatten() {
+            let mp4 = entry.path().join("media.mp4");
+            if mp4.is_file() {
+                fs::remove_file(&mp4).unwrap();
+                fs::write(&mp4, b"CORRUPTED_BYTES").unwrap();
+            }
+        }
+        let cor_msgs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let cor_rec = cor_msgs.clone();
+        let sub_job = JobData::from_json(serde_json::json!({
+            "jobId": "cor-recover",
+            "url": "https://example.test/corrupt-superset",
+            "mode": "manual",
+            "editorTimelineVersion": 1,
+            "captions": false,
+            "normalizeAudio": false,
+            "hookBanner": false,
+            "hookText": "",
+            "ranges": [{"start": 15.0, "end": 25.0}]
+        }))
+        .unwrap();
+        p_cor
+            .run_job(&sub_job, &CancellationToken::new(), move |p| {
+                let cor_rec = cor_rec.clone();
+                async move {
+                    if p.stage == "download" {
+                        cor_rec.lock().unwrap().push(p.message);
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(count_lines(&cor_video_log), 2);
+        let seen_cor = cor_msgs.lock().unwrap().clone();
+        assert!(
+            seen_cor.iter().any(|m| m == "mengunduh sumber video"),
+            "{seen_cor:?}"
+        );
+        assert!(
+            !seen_cor
+                .iter()
+                .any(|m| m.contains("menggunakan sumber video tersimpan")),
+            "corrupt candidate must never report a false cache hit: {seen_cor:?}"
+        );
     }
 
     #[cfg(unix)]
@@ -8717,7 +10768,7 @@ esac
         // Warm Secondary Full cache via untrimmed B-roll before verifying explicit-end refusal on the same URL.
         reset_logs();
         fs::write(state_dir.join("dur_print"), "3600\n").unwrap();
-        let (_, is_sec) = p
+        let is_sec = p
             .download_broll(
                 "https://example.test/watch?v=broll-long",
                 broll_work.path(),
@@ -8728,13 +10779,14 @@ esac
                 &CancellationToken::new(),
             )
             .await
-            .unwrap();
+            .unwrap()
+            .is_exact_section();
         assert!(!is_sec);
         assert_eq!(dur_probes(), 0);
         assert_eq!(full_downloads(), 1);
 
         reset_logs();
-        let (_, is_sec) = p
+        let is_sec = p
             .download_broll(
                 "https://example.test/watch?v=broll-bounded-ok",
                 broll_work.path(),
@@ -8745,7 +10797,8 @@ esac
                 &CancellationToken::new(),
             )
             .await
-            .unwrap();
+            .unwrap()
+            .is_exact_section();
         assert!(is_sec);
         assert_eq!(dur_probes(), 0);
         assert_eq!(full_downloads(), 0);
@@ -8776,7 +10829,7 @@ esac
         reset_logs();
         fs::write(state_dir.join("fail_section"), "1").unwrap();
         fs::write(state_dir.join("dur_print"), "1200\n").unwrap();
-        let (_, is_sec) = p
+        let is_sec = p
             .download_broll(
                 "https://example.test/watch?v=broll-1200",
                 broll_work.path(),
@@ -8787,7 +10840,8 @@ esac
                 &CancellationToken::new(),
             )
             .await
-            .unwrap();
+            .unwrap()
+            .is_exact_section();
         assert!(!is_sec);
         assert_eq!(dur_probes(), 1);
         assert_eq!(full_downloads(), 1);
@@ -8799,7 +10853,7 @@ esac
             r#"{"protocol":"https","duration":1200}"#,
         )
         .unwrap();
-        let (_, is_sec) = p
+        let is_sec = p
             .download_broll(
                 "https://example.test/watch?v=broll-start-1200",
                 broll_work.path(),
@@ -8810,7 +10864,8 @@ esac
                 &CancellationToken::new(),
             )
             .await
-            .unwrap();
+            .unwrap()
+            .is_exact_section();
         assert!(!is_sec);
         assert_eq!(dur_probes(), 0, "known metadata duration must be reused");
         assert_eq!(full_downloads(), 1);
@@ -8890,7 +10945,7 @@ esac
         reset_logs();
         fs::write(state_dir.join("fail_meta"), "1").unwrap();
         fs::write(state_dir.join("dur_print"), "1200\n").unwrap();
-        let (_, is_sec) = p
+        let is_sec = p
             .download_broll(
                 "https://example.test/watch?v=broll-unk-short",
                 broll_work.path(),
@@ -8901,7 +10956,8 @@ esac
                 &CancellationToken::new(),
             )
             .await
-            .unwrap();
+            .unwrap()
+            .is_exact_section();
         assert!(!is_sec);
         assert_eq!(dur_probes(), 1);
         assert_eq!(full_downloads(), 1);

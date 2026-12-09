@@ -2025,6 +2025,1437 @@ fi
         .join(&recover_res.clips[0].file);
     assert_eq!(framemd5(&recover_clip), cold_frames);
     assert_eq!(audio_hash(&recover_clip), cold_audio);
+
+    run_superset_pts_parity_matrix(root, &tools, &framemd5).await;
+}
+
+#[cfg(unix)]
+async fn run_superset_pts_parity_matrix(
+    base_root: &Path,
+    base_tools: &ToolPaths,
+    framemd5: &dyn Fn(&Path) -> String,
+) {
+    use dartclip_core::{
+        llm::{self, LlmClient},
+        models::MediaCutSegment,
+        render_source_cache::{CookieSource, RenderSourceCacheScope},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let root = base_root.join("superset-matrix");
+    let clips_dir = root.join("clips");
+    let work_dir = root.join("work");
+    std::fs::create_dir_all(&clips_dir).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    // 1. Build real lossless long-GOP fixtures with unique timestamp-dependent frames (testsrc)
+    // and gated 1000 Hz audio impulses strictly inside [6.50..7.00s) and [18.50..19.00s).
+    let src_cfr30 = root.join("master_cfr30.mp4");
+    execute(
+        ffmpeg(&base_tools.ffmpeg)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=s=360x640:r=30:d=24",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=0.75*sin(2*PI*1000*t)*(between(t\\,6.5\\,7.0)+between(t\\,18.5\\,19.0)):s=44100:c=stereo:d=24",
+                "-c:v",
+                "libx264",
+                "-crf",
+                "0",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "90",
+                "-video_track_timescale",
+                "15360",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "44100",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&src_cfr30),
+    );
+
+    // Separate video-only + audio-only adaptive tracks from the same lossless master.
+    let src_sep_v = root.join("master_sep_v.mp4");
+    let src_sep_a = root.join("master_sep_a.m4a");
+    execute(
+        ffmpeg(&base_tools.ffmpeg)
+            .args(["-i"])
+            .arg(&src_cfr30)
+            .args(["-an", "-c:v", "copy"])
+            .arg(&src_sep_v),
+    );
+    execute(
+        ffmpeg(&base_tools.ffmpeg)
+            .args(["-i"])
+            .arg(&src_cfr30)
+            .args(["-vn", "-c:a", "copy"])
+            .arg(&src_sep_a),
+    );
+
+    // Fractional 30000/1001 (~29.97 fps) long-GOP lossless fixture.
+    let src_ntsc = root.join("master_2997.mp4");
+    execute(
+        ffmpeg(&base_tools.ffmpeg)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=s=360x640:r=30000/1001:d=14",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=0.6*sin(2*PI*880*t)*between(t\\,6.5\\,7.0):s=44100:c=stereo:d=14",
+                "-c:v",
+                "libx264",
+                "-crf",
+                "0",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "90",
+                "-video_track_timescale",
+                "30000",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "44100",
+            ])
+            .arg(&src_ntsc),
+    );
+
+    // Non-zero stream start (`format.start_time ~ 1.477s`) lossless fixture.
+    let src_nonzero = root.join("master_nonzero.mp4");
+    execute(
+        ffmpeg(&base_tools.ffmpeg)
+            .args(["-i"])
+            .arg(&src_cfr30)
+            .args([
+                "-t",
+                "14",
+                "-c",
+                "copy",
+                "-output_ts_offset",
+                "1.477",
+                "-muxpreload",
+                "0",
+                "-muxdelay",
+                "0",
+            ])
+            .arg(&src_nonzero),
+    );
+
+    // No-audio lossless fixture and short 9.0s EOF fixture.
+    let src_noaudio = root.join("master_noaudio.mp4");
+    execute(
+        ffmpeg(&base_tools.ffmpeg)
+            .args(["-i"])
+            .arg(&src_cfr30)
+            .args(["-t", "14", "-an", "-c:v", "copy"])
+            .arg(&src_noaudio),
+    );
+    let src_short = root.join("master_short9.mp4");
+    execute(
+        ffmpeg(&base_tools.ffmpeg)
+            .args(["-i"])
+            .arg(&src_cfr30)
+            .args(["-t", "9", "-c", "copy"])
+            .arg(&src_short),
+    );
+
+    // Secondary B-roll fixture: BLUE on [0..4s), LIME on [4..12s).
+    let broll_blue = root.join("broll_blue.mp4");
+    let broll_lime = root.join("broll_lime.mp4");
+    let src_broll = root.join("master_broll.mp4");
+    for (p, color, dur) in [(&broll_blue, "blue", "4"), (&broll_lime, "lime", "8")] {
+        execute(
+            ffmpeg(&base_tools.ffmpeg)
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color={color}:s=360x320:r=30:d={dur}"),
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("anullsrc=r=44100:cl=stereo:d={dur}"),
+                    "-c:v",
+                    "libx264",
+                    "-crf",
+                    "0",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-g",
+                    "60",
+                    "-video_track_timescale",
+                    "15360",
+                    "-c:a",
+                    "aac",
+                    "-shortest",
+                ])
+                .arg(p),
+        );
+    }
+    let broll_concat = root.join("broll_concat.txt");
+    std::fs::write(
+        &broll_concat,
+        format!(
+            "file '{}'\nfile '{}'\n",
+            broll_blue.display(),
+            broll_lime.display()
+        ),
+    )
+    .unwrap();
+    execute(
+        ffmpeg(&base_tools.ffmpeg)
+            .args([
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                broll_concat.to_str().unwrap(),
+                "-c",
+                "copy",
+            ])
+            .arg(&src_broll),
+    );
+
+    // 2. Install transport-faithful yt-dlp harness recording and classifying every invocation:
+    //    `all_invocations.log` (every subprocess call) vs `media_downloads.log` (actual media downloads).
+    let all_log = root.join("all_ytdlp.log");
+    let media_log = root.join("media_ytdlp.log");
+    let probe_log = root.join("probe_ytdlp.log");
+    let ytdlp_pts = root.join("yt-dlp-lossless-pts");
+    std::fs::write(
+        &ytdlp_pts,
+        format!(
+            r#"#!/bin/sh
+set -e
+all_args="$*"
+printf '%s\n' "$all_args" >> "{all_log}"
+ffmpeg_bin=""
+section=""
+out=""
+skip=0
+is_json=0
+is_print=0
+print_fmt=""
+force_kf=0
+ff_o=""
+url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --ffmpeg-location) ffmpeg_bin="$2"; shift 2 ;;
+    --download-sections) section="$2"; shift 2 ;;
+    --skip-download) skip=1; shift ;;
+    -j|--dump-single-json) is_json=1; shift ;;
+    --print) is_print=1; print_fmt="$2"; shift 2 ;;
+    --force-keyframes-at-cuts) force_kf=1; shift ;;
+    --downloader-args)
+      case "$2" in
+        ffmpeg_o:*) ff_o="${{2#ffmpeg_o:}}" ;;
+      esac
+      shift 2 ;;
+    -o) out="$2"; shift 2 ;;
+    --) shift; url="$1"; shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+[ -n "$ffmpeg_bin" ] || ffmpeg_bin="{default_ffmpeg}"
+case "$url" in
+  *ntsc*) src="{ntsc}"; dur="14.0"; dual=0; has_a=1 ;;
+  *nonzero*) src="{nonzero}"; dur="14.0"; dual=0; has_a=1 ;;
+  *noaudio*) src="{noaudio}"; dur="14.0"; dual=0; has_a=0 ;;
+  *short9*) src="{short9}"; dur="9.0"; dual=0; has_a=1 ;;
+  *broll*) src="{broll}"; dur="12.0"; dual=0; has_a=1 ;;
+  *dual*) src="{sep_v}"; dur="24.0"; dual=1; has_a=1 ;;
+  *) src="{cfr30}"; dur="24.0"; dual=0; has_a=1 ;;
+esac
+if [ "$skip" -eq 1 ]; then
+  printf '%s\n' "$all_args" >> "{probe_log}"
+  if [ "$is_print" -eq 1 ]; then
+    case "$print_fmt" in
+      *live_status*)
+        printf '{{"id":"ytpad123456","live_status":"not_live","is_live":false,"duration":%s}}\n' "$dur"
+        ;;
+      *)
+        printf '%s\n' "$dur"
+        ;;
+    esac
+    exit 0
+  fi
+  if [ "$is_json" -eq 1 ]; then
+    printf '{{"protocol":"https","live_status":"not_live","duration":%s}}\n' "$dur"
+    exit 0
+  fi
+  if [ -n "$out" ]; then
+    printf 'WEBVTT\n\n00:00:00.500 --> 00:00:23.500\nSample transcript line for parity check\n' > "${{out%.*}}.en.vtt"
+  fi
+  exit 0
+fi
+printf '%s\n' "$all_args" >> "{media_log}"
+dest="${{out%.*}}.mp4"
+if [ -n "$section" ]; then
+  s=$(printf '%s' "$section" | sed -E 's/^\*([0-9.]+)-.*/\1/')
+  e=$(printf '%s' "$section" | sed -E 's/^\*[0-9.]+-([0-9.]+).*/\1/')
+  span=$(awk -v s="$s" -v e="$e" 'BEGIN {{ printf "%.6f", e - s }}')
+  # shellcheck disable=SC2086
+  if [ "$dual" -eq 1 ]; then
+    if [ "$force_kf" -eq 1 ]; then
+      "$ffmpeg_bin" -y -hide_banner -loglevel error -ss "$s" -t "$span" -i "{sep_v}" -ss "$s" -t "$span" -i "{sep_a}" -map 0:v:0 -map 1:a:0 $ff_o -c:v libx264 -crf 0 -pix_fmt yuv420p -c:a aac -b:a 192k -f mp4 "$dest"
+    else
+      "$ffmpeg_bin" -y -hide_banner -loglevel error -ss "$s" -t "$span" -i "{sep_v}" -ss "$s" -t "$span" -i "{sep_a}" -map 0:v:0 -map 1:a:0 $ff_o -c copy -f mp4 "$dest"
+    fi
+  elif [ "$force_kf" -eq 1 ]; then
+    if [ "$has_a" -eq 1 ]; then
+      "$ffmpeg_bin" -y -hide_banner -loglevel error -ss "$s" -t "$span" -i "$src" $ff_o -c:v libx264 -crf 0 -pix_fmt yuv420p -c:a aac -b:a 192k -f mp4 "$dest"
+    else
+      "$ffmpeg_bin" -y -hide_banner -loglevel error -ss "$s" -t "$span" -i "$src" $ff_o -c:v libx264 -crf 0 -pix_fmt yuv420p -f mp4 "$dest"
+    fi
+  else
+    "$ffmpeg_bin" -y -hide_banner -loglevel error -ss "$s" -t "$span" -i "$src" $ff_o -c copy -f mp4 "$dest"
+  fi
+else
+  if [ "$dual" -eq 1 ]; then
+    "$ffmpeg_bin" -y -hide_banner -loglevel error -i "{sep_v}" -i "{sep_a}" -map 0:v:0 -map 1:a:0 -c copy -f mp4 "$dest"
+  else
+    cp "$src" "$dest"
+  fi
+fi
+"#,
+            all_log = all_log.display(),
+            media_log = media_log.display(),
+            probe_log = probe_log.display(),
+            default_ffmpeg = base_tools.ffmpeg.display(),
+            cfr30 = src_cfr30.display(),
+            sep_v = src_sep_v.display(),
+            sep_a = src_sep_a.display(),
+            ntsc = src_ntsc.display(),
+            nonzero = src_nonzero.display(),
+            noaudio = src_noaudio.display(),
+            short9 = src_short.display(),
+            broll = src_broll.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ytdlp_pts, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut tools = base_tools.clone();
+    tools.ytdlp = ytdlp_pts;
+
+    let count_file = |p: &Path| -> usize {
+        std::fs::read_to_string(p)
+            .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0)
+    };
+    let reset_counts = || {
+        for p in [&all_log, &media_log, &probe_log] {
+            let _ = std::fs::write(p, "");
+        }
+    };
+
+    let make_pipeline = |scope: RenderSourceCacheScope| {
+        let mut cfg = PipelineConfig::new(tools.clone(), &clips_dir);
+        cfg.temp_root = Some(work_dir.clone());
+        cfg.font_dir = Some(fonts());
+        cfg.filter_threads = Some(1);
+        cfg.render_source_cache.scope = Some(scope);
+        cfg.render_source_cache.min_free_bytes_override = Some(0);
+        cfg.render_source_cache.cookie_source = CookieSource::Fixed(None);
+        cfg.render_source_cache.ytdlp_config_paths_override = Some(vec![]);
+        cfg.render_source_cache.external_auth_env_override = Some(false);
+        Pipeline::new(cfg)
+    };
+    let owner = || RenderSourceCacheScope::ServerOwner("workspace:superset-owner".into());
+
+    let render_local_reference =
+        |ref_id: &str,
+         local_src: &Path,
+         start: f64,
+         end: f64,
+         segments: Option<serde_json::Value>| {
+            let local_name = format!("refsrc-{ref_id}.mp4");
+            let staged_local = clips_dir.join(&local_name);
+            if !staged_local.exists() {
+                std::fs::copy(local_src, &staged_local).unwrap();
+            }
+            let mut range = serde_json::json!({
+                "start": start,
+                "end": end,
+                "title": "Ref"
+            });
+            if let Some(segs) = segments {
+                range["primarySegments"] = segs;
+            }
+            let job = JobData::from_json(serde_json::json!({
+                "jobId": format!("ref-{ref_id}"),
+                "primarySource": {"kind": "upload", "filePath": local_name},
+                "url": "",
+                "mode": "manual",
+                "editorTimelineVersion": 1,
+                "aspectRatio": "9:16",
+                "reframe": "center_crop",
+                "captions": false,
+                "normalizeAudio": false,
+                "hookBanner": false,
+                "hookText": "",
+                "ranges": [range]
+            }))
+            .unwrap();
+            let out_dir = clips_dir.join(format!("ref-{ref_id}"));
+            let p = make_pipeline(owner());
+            async move {
+                let res = p
+                    .run_job(&job, &CancellationToken::new(), |_| async {})
+                    .await
+                    .unwrap();
+                out_dir.join(&res.clips[0].file)
+            }
+        };
+
+    // Authoritative half-open `[cut_start, cut_end)` reference sliced directly from master integer PTS.
+    let direct_pts_ref_clip = |tag: &str,
+                               master: &Path,
+                               tb_den: i64,
+                               zero_pts: i64,
+                               zero_sec: f64,
+                               has_audio: bool,
+                               cuts: &[(f64, f64)]|
+     -> PathBuf {
+        let out = root.join(format!("authoritative-{tag}.mp4"));
+        let mut v_parts = Vec::new();
+        let mut a_parts = Vec::new();
+        let mut concat_in = String::new();
+        let mut total_frames = 0u64;
+        for (idx, &(cs, ce)) in cuts.iter().enumerate() {
+            let frames = MediaCutSegment::frames(cs, ce);
+            total_frames += frames;
+            let samples = frames * 1470;
+            let ceil_pts = |t: f64| -> i64 {
+                let ns = (t * 1_000_000_000.0).round() as i128;
+                let adj = ns.saturating_sub(2).max(0);
+                let sp = if adj == 0 {
+                    0
+                } else {
+                    (adj * i128::from(tb_den) + 999_999_999) / 1_000_000_000
+                };
+                (sp as i64) + zero_pts
+            };
+            let s_pts = ceil_pts(cs);
+            let e_pts = ceil_pts(ce);
+            v_parts.push(format!(
+                "[0:v:0]trim=start_pts={s_pts}:end_pts={e_pts},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=0.2,fps=30:start_time=0,trim=end_frame={frames},setpts=PTS-STARTPTS[sv{idx}]"
+            ));
+            concat_in.push_str(&format!("[sv{idx}]"));
+            if has_audio {
+                let as_sec = cs + zero_sec;
+                let ae_sec = ce + zero_sec;
+                a_parts.push(format!(
+                    "[0:a:0]atrim=start={as_sec:.6}:end={ae_sec:.6},asetpts=PTS-STARTPTS,aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_len={samples},atrim=end_sample={samples},asetpts=PTS-STARTPTS[sa{idx}]"
+                ));
+                concat_in.push_str(&format!("[sa{idx}]"));
+            }
+        }
+        let target_samples = total_frames * 1470;
+        if cuts.len() > 1 {
+            let stitched_mov = root.join(format!("authoritative-stitched-{tag}.mov"));
+            let mut st_graph = v_parts;
+            st_graph.extend(a_parts);
+            let mut st_cmd = ffmpeg(&base_tools.ffmpeg);
+            st_cmd.arg("-copyts").arg("-i").arg(master);
+            if has_audio {
+                st_graph.push(format!(
+                    "{concat_in}concat=n={}:v=1:a=1[cv][ca]",
+                    cuts.len()
+                ));
+                st_cmd.args([
+                    "-filter_complex",
+                    &st_graph.join(";"),
+                    "-map",
+                    "[cv]",
+                    "-map",
+                    "[ca]",
+                ]);
+            } else {
+                st_graph.push(format!("{concat_in}concat=n={}:v=1:a=0[cv]", cuts.len()));
+                st_cmd.args(["-filter_complex", &st_graph.join(";"), "-map", "[cv]"]);
+            }
+            st_cmd.args([
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "18",
+            ]);
+            if has_audio {
+                st_cmd.args(["-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2"]);
+            } else {
+                st_cmd.arg("-an");
+            }
+            st_cmd.args(["-sn", "-f", "mov"]).arg(&stitched_mov);
+            execute(&mut st_cmd);
+
+            let dur = total_frames as f64 / 30.0;
+            let mut fin_cmd = ffmpeg(&base_tools.ffmpeg);
+            fin_cmd
+                .args(["-ss", "0.000000", "-t", &format!("{dur:.6}"), "-i"])
+                .arg(&stitched_mov)
+                .args([
+                    "-vf",
+                    "setpts=PTS-STARTPTS,crop=w='min(in_w,ih*0.56250)':h='min(in_h,iw/0.56250)':x='(in_w-out_w)/2':y='(in_h-out_h)/2',scale=1080:1920,setsar=1",
+                    "-map",
+                    "0:v:0",
+                ]);
+            if has_audio {
+                let af = format!(
+                    "aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,aresample=44100,aformat=channel_layouts=stereo,apad=whole_len={target_samples},atrim=end_sample={target_samples}"
+                );
+                fin_cmd.args([
+                    "-map", "0:a:0", "-c:a", "aac", "-b:a", "128k", "-af", &af, "-ar", "44100",
+                    "-ac", "2",
+                ]);
+            } else {
+                fin_cmd.arg("-an");
+            }
+            fin_cmd
+                .args([
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    "23",
+                    "-frames:v",
+                    &total_frames.to_string(),
+                    "-movflags",
+                    "+faststart",
+                    "-sn",
+                    "-f",
+                    "mp4",
+                ])
+                .arg(&out);
+            execute(&mut fin_cmd);
+            return out;
+        }
+        let mut graph = v_parts;
+        graph.extend(a_parts);
+        graph.push(
+            "[sv0]setpts=PTS-STARTPTS,crop=w='min(in_w,ih*0.56250)':h='min(in_h,iw/0.56250)':x='(in_w-out_w)/2':y='(in_h-out_h)/2',scale=1080:1920,setsar=1[vout]".into(),
+        );
+        if has_audio {
+            graph.push(format!(
+                "[sa0]aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,apad=whole_len={target_samples},atrim=end_sample={target_samples}[aout]"
+            ));
+        }
+        let mut cmd = ffmpeg(&base_tools.ffmpeg);
+        cmd.arg("-copyts").arg("-i").arg(master).args([
+            "-filter_complex",
+            &graph.join(";"),
+            "-map",
+            "[vout]",
+        ]);
+        if has_audio {
+            cmd.args([
+                "-map", "[aout]", "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
+            ]);
+        } else {
+            cmd.arg("-an");
+        }
+        cmd.args([
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "23",
+            "-frames:v",
+            &total_frames.to_string(),
+            "-movflags",
+            "+faststart",
+            "-sn",
+            "-f",
+            "mp4",
+        ])
+        .arg(&out);
+        execute(&mut cmd);
+        out
+    };
+
+    let non_yt_url = "https://cdn.example.test/vod/cfr30.mp4";
+    reset_counts();
+    let cold_wide_job = JobData::from_json(serde_json::json!({
+        "jobId": "wide-sec-cold",
+        "url": non_yt_url,
+        "editorSourceCacheScope": "workspace:superset-owner",
+        "mode": "manual",
+        "captions": false,
+        "normalizeAudio": false,
+        "hookBanner": false,
+        "hookText": "",
+        "ranges": [{"start": 5.101, "end": 9.401, "title": "Wide Cold"}]
+    }))
+    .unwrap();
+    make_pipeline(owner())
+        .run_job(&cold_wide_job, &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(
+        count_file(&media_log),
+        1,
+        "1 cold wide section media download"
+    );
+
+    let local_caption_src = serde_json::json!({
+        "version": 1,
+        "coveredRanges": [{"startSec": 0.0, "endSec": 24.0}],
+        "cues": [{"id": "c1", "startSec": 6.25, "endSec": 7.60, "text": "exact parity"}]
+    });
+
+    for (idx, cut_start) in [6.200_f64, 6.201, 6.233, 6.267].into_iter().enumerate() {
+        let cut_end = cut_start + 1.500;
+        reset_counts();
+        let edit_job = JobData::from_json(serde_json::json!({
+            "jobId": format!("subframe-sec-{idx}"),
+            "url": non_yt_url,
+            "editorSourceCacheScope": "workspace:superset-owner",
+            "mode": "manual",
+            "editorTimelineVersion": 1,
+            "editorCaptionSource": local_caption_src,
+            "aspectRatio": "9:16",
+            "reframe": "center_crop",
+            "captions": false,
+            "normalizeAudio": false,
+            "hookBanner": false,
+            "hookText": "",
+            "ranges": [{"start": cut_start, "end": cut_end, "title": "Subframe Trim"}]
+        }))
+        .unwrap();
+        let res = make_pipeline(owner())
+            .run_job(&edit_job, &CancellationToken::new(), |_| async {})
+            .await
+            .unwrap();
+        assert_eq!(
+            count_file(&media_log),
+            0,
+            "sub-frame Edit Clip [{cut_start:.3}..{cut_end:.3}] must hit superset Section with 0 media downloads"
+        );
+        assert_eq!(
+            count_file(&all_log),
+            0,
+            "non-YouTube URL with covered editorCaptionSource must run 0 total yt-dlp subprocesses"
+        );
+        let clip_path = clips_dir
+            .join(format!("subframe-sec-{idx}"))
+            .join(&res.clips[0].file);
+        assert_eq!(count_video_frames(&tools, &clip_path), 45);
+        let ref_clip = direct_pts_ref_clip(
+            &format!("subframe-{idx}"),
+            &src_cfr30,
+            15360,
+            0,
+            0.0,
+            true,
+            &[(cut_start, cut_end)],
+        );
+        assert_eq!(
+            framemd5(&clip_path),
+            framemd5(&ref_clip),
+            "decoded framemd5 mismatch vs authoritative source-PTS reference at cut_start={cut_start:.3}"
+        );
+
+        // Verify audio alignment on [6.201..7.701]: 1000 Hz gated impulse is at [6.50..7.00s) ->
+        // clip-relative [0.299..0.799s). Silence before 0.24s and after 0.86s!
+        if (cut_start - 6.201).abs() < 1e-6 {
+            let pcm = decode_pcm_stereo_44k1(&base_tools.ffmpeg, &clip_path);
+            let stereo_samples = pcm.len() / 2;
+            assert!(
+                (stereo_samples as i64 - 45 * 1470).abs() <= 2048,
+                "expected ~66150 stereo samples, got {stereo_samples}"
+            );
+            let peak_range = |s_sec: f64, e_sec: f64| -> u16 {
+                let i0 = ((s_sec * 44100.0) as usize) * 2;
+                let i1 = (((e_sec * 44100.0) as usize) * 2).min(pcm.len());
+                pcm[i0..i1]
+                    .iter()
+                    .map(|v| v.unsigned_abs())
+                    .max()
+                    .unwrap_or(0)
+            };
+            assert!(
+                peak_range(0.02, 0.23) < 1800,
+                "pre-impulse lead must be silent, got peak {}",
+                peak_range(0.02, 0.23)
+            );
+            assert!(
+                peak_range(0.35, 0.74) > 12000,
+                "gated 1000 Hz impulse must land inside [0.35..0.74s], got peak {}",
+                peak_range(0.35, 0.74)
+            );
+            assert!(
+                peak_range(0.88, 1.45) < 1800,
+                "post-impulse tail must be silent, got peak {}",
+                peak_range(0.88, 1.45)
+            );
+        }
+    }
+
+    // Sub-second trim (0.40s = 12 frames) from verified wide Section -> 0 media downloads.
+    reset_counts();
+    let subsec_job = JobData::from_json(serde_json::json!({
+        "jobId": "subsec-trim",
+        "url": non_yt_url,
+        "editorSourceCacheScope": "workspace:superset-owner",
+        "mode": "manual",
+        "editorTimelineVersion": 1,
+        "editorCaptionSource": local_caption_src,
+        "captions": false,
+        "normalizeAudio": false,
+        "hookBanner": false,
+        "hookText": "",
+        "ranges": [{"start": 6.201, "end": 6.601, "title": "Sub-second"}]
+    }))
+    .unwrap();
+    let subsec_res = make_pipeline(owner())
+        .run_job(&subsec_job, &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(count_file(&media_log), 0);
+    let subsec_clip = clips_dir
+        .join("subsec-trim")
+        .join(&subsec_res.clips[0].file);
+    assert_eq!(count_video_frames(&tools, &subsec_clip), 12);
+
+    // Uncapped Mode Auto Full -> Edit Clip Section = 0 yt-dlp media downloads + exact framemd5/audio parity.
+    let auto_full_url = "https://cdn.example.test/vod/auto-full-cfr30.mp4";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = listener.local_addr().unwrap();
+    let llm_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0_u8; 8192];
+                let _ = socket.read(&mut buf).await;
+                let body = r#"{"choices":[{"message":{"content":"[{\"start\":6.0,\"end\":14.0,\"title\":\"Auto Pick\",\"reason\":\"good\",\"caption\":\"cap\",\"hashtags\":[\"tag\"]}]"}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    let llm_client = LlmClient::new(llm::LlmConfig {
+        primary: llm::LlmEndpoint {
+            base_url: format!("http://{llm_addr}/v1"),
+            api_key: "test-key".into(),
+            model: "test-model".into(),
+        },
+        refine: false,
+        ..Default::default()
+    })
+    .unwrap();
+
+    reset_counts();
+    let auto_job = JobData::from_json(serde_json::json!({
+        "jobId": "auto-uncapped-1",
+        "url": auto_full_url,
+        "editorSourceCacheScope": "workspace:superset-owner",
+        "mode": "auto",
+        "captions": false,
+        "normalizeAudio": false,
+        "hookBanner": false,
+        "transcriptSource": "youtube",
+        "params": {"clipCount": 1, "targetDurationSec": 10}
+    }))
+    .unwrap();
+    make_pipeline(owner())
+        .with_llm(llm_client.clone())
+        .run_job(&auto_job, &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(count_file(&media_log), 1, "Mode Auto downloads Full once");
+
+    reset_counts();
+    let auto_cap_src = serde_json::json!({
+        "version": 1,
+        "coveredRanges": [{"startSec": 0.0, "endSec": 24.0}],
+        "cues": [{"id": "c1", "startSec": 6.25, "endSec": 7.60, "text": "from full"}]
+    });
+    let edit_after_auto = JobData::from_json(serde_json::json!({
+        "jobId": "edit-after-auto-full",
+        "url": auto_full_url,
+        "editorSourceCacheScope": "workspace:superset-owner",
+        "mode": "manual",
+        "editorTimelineVersion": 1,
+        "editorCaptionSource": auto_cap_src,
+        "aspectRatio": "9:16",
+        "reframe": "center_crop",
+        "captions": false,
+        "normalizeAudio": false,
+        "hookBanner": false,
+        "hookText": "",
+        "ranges": [{"start": 6.201, "end": 7.701, "title": "Edit From Auto Full"}]
+    }))
+    .unwrap();
+    let edit_auto_res = make_pipeline(owner())
+        .run_job(&edit_after_auto, &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(
+        count_file(&media_log),
+        0,
+        "Edit Clip after Mode Auto Full must execute 0 yt-dlp media downloads"
+    );
+    assert_eq!(
+        count_file(&all_log),
+        0,
+        "Edit Clip after Mode Auto Full on non-YouTube URL with covered cues must execute 0 total yt-dlp calls"
+    );
+    let edit_auto_clip = clips_dir
+        .join("edit-after-auto-full")
+        .join(&edit_auto_res.clips[0].file);
+    let ref_6201 = clips_dir.join("subframe-sec-1").join("clip-01.mp4");
+    assert_eq!(count_video_frames(&tools, &edit_auto_clip), 45);
+    assert_eq!(
+        framemd5(&edit_auto_clip),
+        framemd5(&ref_6201),
+        "Edit Clip sliced from Mode Auto Full must match framemd5 of verified Section & authoritative PTS reference"
+    );
+
+    // Multi-cut <=15s single-cluster, >15s multi-cluster, and mixed Section + Full multi-cut.
+    let mixed_url = "https://cdn.example.test/vod/mixed-clusters.mp4";
+    let seed_sec_16_22 = JobData::from_json(serde_json::json!({
+        "jobId": "seed-sec-16-22",
+        "url": mixed_url,
+        "editorSourceCacheScope": "workspace:superset-owner",
+        "mode": "manual",
+        "captions": false,
+        "normalizeAudio": false,
+        "hookBanner": false,
+        "hookText": "",
+        "ranges": [{"start": 16.0, "end": 22.0}]
+    }))
+    .unwrap();
+    make_pipeline(owner())
+        .run_job(&seed_sec_16_22, &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+
+    // Multi-cut <=15s gap inside [16.0..22.0]: [16.4..17.2] + [18.2..19.2] (24 + 30 = 54 frames) -> 0 downloads!
+    reset_counts();
+    let mc_single_cluster = JobData::from_json(serde_json::json!({
+        "jobId": "mc-le-15s",
+        "url": mixed_url,
+        "editorSourceCacheScope": "workspace:superset-owner",
+        "mode": "manual",
+        "editorTimelineVersion": 1,
+        "aspectRatio": "9:16",
+        "reframe": "center_crop",
+        "captions": false,
+        "normalizeAudio": false,
+        "hookBanner": false,
+        "hookText": "",
+        "ranges": [{
+            "start": 16.4,
+            "end": 19.2,
+            "primarySegments": [
+                {"startSec": 16.4, "endSec": 17.2},
+                {"startSec": 18.2, "endSec": 19.2}
+            ]
+        }]
+    }))
+    .unwrap();
+    let mc_le_res = make_pipeline(owner())
+        .run_job(&mc_single_cluster, &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(count_file(&media_log), 0);
+    let mc_le_clip = clips_dir.join("mc-le-15s").join(&mc_le_res.clips[0].file);
+    assert_eq!(count_video_frames(&tools, &mc_le_clip), 54);
+    let ref_mc_le = direct_pts_ref_clip(
+        "mc-le-15s",
+        &src_cfr30,
+        15360,
+        0,
+        0.0,
+        true,
+        &[(16.4, 17.2), (18.2, 19.2)],
+    );
+    assert_eq!(framemd5(&mc_le_clip), framemd5(&ref_mc_le));
+
+    // 2) Seed Full [0..24s] on `mixed_url` via Auto, then run >15s gap multi-cut [1.0..2.0] + [18.2..19.2]:
+    //    Cluster 0 [1.0..2.0] misses Section [16..22] and hits Full (Step 3),
+    //    Cluster 1 [18.2..19.2] hits verified Section [16..22] (Step 2) -> MIXED Section + Full stitch with 0 downloads!
+    let seed_full_mixed = JobData::from_json(serde_json::json!({
+        "jobId": "seed-full-mixed",
+        "url": mixed_url,
+        "editorSourceCacheScope": "workspace:superset-owner",
+        "mode": "auto",
+        "captions": false,
+        "normalizeAudio": false,
+        "hookBanner": false,
+        "transcriptSource": "youtube",
+        "params": {"clipCount": 1, "targetDurationSec": 10}
+    }))
+    .unwrap();
+    make_pipeline(owner())
+        .with_llm(llm_client.clone())
+        .run_job(&seed_full_mixed, &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+
+    reset_counts();
+    let mc_mixed = JobData::from_json(serde_json::json!({
+        "jobId": "mc-mixed-sec-full",
+        "url": mixed_url,
+        "editorSourceCacheScope": "workspace:superset-owner",
+        "mode": "manual",
+        "editorTimelineVersion": 1,
+        "aspectRatio": "9:16",
+        "reframe": "center_crop",
+        "captions": false,
+        "normalizeAudio": false,
+        "hookBanner": false,
+        "hookText": "",
+        "ranges": [{
+            "start": 1.0,
+            "end": 19.2,
+            "primarySegments": [
+                {"startSec": 1.0, "endSec": 2.0},
+                {"startSec": 18.2, "endSec": 19.2}
+            ]
+        }]
+    }))
+    .unwrap();
+    let mc_mixed_res = make_pipeline(owner())
+        .run_job(&mc_mixed, &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(
+        count_file(&media_log),
+        0,
+        "mixed Full (cluster 0) + Section (cluster 1) multi-cut must do 0 media downloads"
+    );
+    let mc_mixed_clip = clips_dir
+        .join("mc-mixed-sec-full")
+        .join(&mc_mixed_res.clips[0].file);
+    assert_eq!(count_video_frames(&tools, &mc_mixed_clip), 60);
+    let ref_mc_mixed = direct_pts_ref_clip(
+        "mc-mixed",
+        &src_cfr30,
+        15360,
+        0,
+        0.0,
+        true,
+        &[(1.0, 2.0), (18.2, 19.2)],
+    );
+    assert_eq!(framemd5(&mc_mixed_clip), framemd5(&ref_mc_mixed));
+
+    // 30000/1001 NTSC, separate A/V tracks, no-audio, and short/EOF source.
+    for (case_tag, case_url, master, tb_den, zero_pts, zero_sec, has_a, wide_win, sub_win) in [
+        (
+            "ntsc2997",
+            "https://cdn.example.test/vod/ntsc.mp4",
+            &src_ntsc,
+            30000_i64,
+            0_i64,
+            0.0_f64,
+            true,
+            (4.0, 10.0),
+            (6.201, 7.701),
+        ),
+        (
+            "dual-av",
+            "https://cdn.example.test/vod/dual.mp4",
+            &src_cfr30,
+            15360_i64,
+            0_i64,
+            0.0_f64,
+            true,
+            (4.0, 10.0),
+            (6.201, 7.701),
+        ),
+        (
+            "noaudio",
+            "https://cdn.example.test/vod/noaudio.mp4",
+            &src_noaudio,
+            15360_i64,
+            0_i64,
+            0.0_f64,
+            false,
+            (4.0, 10.0),
+            (6.201, 7.701),
+        ),
+        (
+            "short-eof",
+            "https://cdn.example.test/vod/short9.mp4",
+            &src_short,
+            15360_i64,
+            0_i64,
+            0.0_f64,
+            true,
+            (5.0, 9.0),
+            (7.0, 9.0),
+        ),
+    ] {
+        reset_counts();
+        let cold = JobData::from_json(serde_json::json!({
+            "jobId": format!("cold-{case_tag}"),
+            "url": case_url,
+            "editorSourceCacheScope": "workspace:superset-owner",
+            "mode": "manual",
+            "captions": false,
+            "normalizeAudio": false,
+            "hookBanner": false,
+            "hookText": "",
+            "ranges": [{"start": wide_win.0, "end": wide_win.1}]
+        }))
+        .unwrap();
+        make_pipeline(owner())
+            .run_job(&cold, &CancellationToken::new(), |_| async {})
+            .await
+            .unwrap();
+        assert_eq!(count_file(&media_log), 1, "{case_tag} cold download");
+
+        reset_counts();
+        let warm = JobData::from_json(serde_json::json!({
+            "jobId": format!("warm-{case_tag}"),
+            "url": case_url,
+            "editorSourceCacheScope": "workspace:superset-owner",
+            "mode": "manual",
+            "editorTimelineVersion": 1,
+            "aspectRatio": "9:16",
+            "reframe": "center_crop",
+            "captions": false,
+            "normalizeAudio": false,
+            "hookBanner": false,
+            "hookText": "",
+            "ranges": [{"start": sub_win.0, "end": sub_win.1}]
+        }))
+        .unwrap();
+        let warm_res = make_pipeline(owner())
+            .run_job(&warm, &CancellationToken::new(), |_| async {})
+            .await
+            .unwrap();
+        assert_eq!(
+            count_file(&media_log),
+            0,
+            "{case_tag} superset subrange must hit with 0 media downloads"
+        );
+        let warm_clip = clips_dir
+            .join(format!("warm-{case_tag}"))
+            .join(&warm_res.clips[0].file);
+        let expected_frames = MediaCutSegment::frames(sub_win.0, sub_win.1);
+        assert_eq!(count_video_frames(&tools, &warm_clip), expected_frames);
+        let ref_clip = direct_pts_ref_clip(
+            case_tag,
+            master,
+            tb_den,
+            zero_pts,
+            zero_sec,
+            has_a,
+            &[sub_win],
+        );
+        assert_eq!(
+            framemd5(&warm_clip),
+            framemd5(&ref_clip),
+            "{case_tag} framemd5 mismatch against authoritative PTS reference"
+        );
+    }
+
+    // Nonzero stream start (`format.start_time ~ 1.477s`) Auto Full -> Edit Clip Section:
+    reset_counts();
+    let nz_url = "https://cdn.example.test/vod/nonzero.mp4";
+    let nz_auto = JobData::from_json(serde_json::json!({
+        "jobId": "nz-auto",
+        "url": nz_url,
+        "editorSourceCacheScope": "workspace:superset-owner",
+        "mode": "auto",
+        "captions": false,
+        "normalizeAudio": false,
+        "hookBanner": false,
+        "transcriptSource": "youtube",
+        "params": {"clipCount": 1, "targetDurationSec": 10}
+    }))
+    .unwrap();
+    make_pipeline(owner())
+        .with_llm(llm_client.clone())
+        .run_job(&nz_auto, &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(count_file(&media_log), 1);
+
+    reset_counts();
+    let nz_edit = JobData::from_json(serde_json::json!({
+        "jobId": "nz-edit",
+        "url": nz_url,
+        "editorSourceCacheScope": "workspace:superset-owner",
+        "mode": "manual",
+        "editorTimelineVersion": 1,
+        "aspectRatio": "9:16",
+        "reframe": "center_crop",
+        "captions": false,
+        "normalizeAudio": false,
+        "hookBanner": false,
+        "hookText": "",
+        "ranges": [{"start": 3.200, "end": 4.700}]
+    }))
+    .unwrap();
+    let nz_res = make_pipeline(owner())
+        .run_job(&nz_edit, &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(count_file(&media_log), 0);
+    let nz_clip = clips_dir.join("nz-edit").join(&nz_res.clips[0].file);
+    let nz_local_ref = render_local_reference("nz-local", &src_nonzero, 3.200, 4.700, None).await;
+    assert_eq!(count_video_frames(&tools, &nz_clip), 45);
+    assert_eq!(
+        framemd5(&nz_clip),
+        framemd5(&nz_local_ref),
+        "nonzero-start Full superset slice must match local playback-zero reference"
+    );
+
+    // Cold +-15s padded Edit Clip on YouTube URL -> outward left/right expansion with 0 media downloads.
+    reset_counts();
+    let yt_pad_url = "https://www.youtube.com/watch?v=ytpad123456";
+    let pad_cues = serde_json::json!({
+        "version": 1,
+        "coveredRanges": [{"startSec": 0.0, "endSec": 24.0}],
+        "cues": [{"id": "c1", "startSec": 6.3, "endSec": 7.6, "text": "PADDED CAPTION SYNC"}]
+    });
+    let cold_pad_edit = JobData::from_json(serde_json::json!({
+        "jobId": "yt-cold-pad",
+        "url": yt_pad_url,
+        "editorSourceCacheScope": "workspace:superset-owner",
+        "mode": "manual",
+        "editorTimelineVersion": 1,
+        "editorCaptionSource": pad_cues,
+        "captions": true,
+        "normalizeAudio": false,
+        "hookBanner": false,
+        "hookText": "",
+        "ranges": [{"start": 10.0, "end": 12.0}]
+    }))
+    .unwrap();
+    let cold_pad_res = make_pipeline(owner())
+        .run_job(&cold_pad_edit, &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(count_file(&media_log), 1);
+    assert!(
+        std::fs::read_to_string(&media_log)
+            .unwrap()
+            .contains("*0.000-24.000"),
+        "cold Edit Clip [10..12] on 24s YouTube VOD must pad +-15s clamped to *0.000-24.000"
+    );
+    let cold_pad_clip = clips_dir
+        .join("yt-cold-pad")
+        .join(&cold_pad_res.clips[0].file);
+    assert_eq!(count_video_frames(&tools, &cold_pad_clip), 60);
+
+    reset_counts();
+    let outward_edit = JobData::from_json(serde_json::json!({
+        "jobId": "yt-outward-expand",
+        "url": yt_pad_url,
+        "editorSourceCacheScope": "workspace:superset-owner",
+        "mode": "manual",
+        "editorTimelineVersion": 1,
+        "editorCaptionSource": pad_cues,
+        "captions": true,
+        "normalizeAudio": false,
+        "hookBanner": false,
+        "hookText": "",
+        "ranges": [{"start": 6.201, "end": 19.201}]
+    }))
+    .unwrap();
+    let outward_res = make_pipeline(owner())
+        .run_job(&outward_edit, &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(
+        count_file(&media_log),
+        0,
+        "left/right outward trim [6.201..19.201] after +-15s cold padding must do 0 yt-dlp media downloads"
+    );
+    assert_eq!(
+        count_file(&all_log),
+        1,
+        "YouTube URL on warm cache hit with covered cues must run only 1 --skip-download live status check"
+    );
+    let outward_clip = clips_dir
+        .join("yt-outward-expand")
+        .join(&outward_res.clips[0].file);
+    assert_eq!(count_video_frames(&tools, &outward_clip), 390);
+    assert_eq!(
+        outward_res.clips[0].transcript.as_deref(),
+        Some("PADDED CAPTION SYNC")
+    );
+
+    // Secondary B-roll superset reuse: wide B-roll [1.0..10.0] -> narrower [4.5..7.5] (LIME, not BLUE).
+    reset_counts();
+    let broll_url = "https://cdn.example.test/vod/broll.mp4";
+    let split_cold = JobData::from_json(serde_json::json!({
+        "jobId": "broll-superset-cold",
+        "url": non_yt_url,
+        "editorSourceCacheScope": "workspace:superset-owner",
+        "mode": "manual",
+        "editorTimelineVersion": 1,
+        "aspectRatio": "9:16",
+        "captions": false,
+        "normalizeAudio": false,
+        "hookBanner": false,
+        "hookText": "",
+        "splitScreen": {
+            "enabled": true,
+            "ratio": "50:50",
+            "clips": [{"id": "b1", "kind": "url", "url": broll_url, "startSec": 1.0, "endSec": 10.0}]
+        },
+        "ranges": [{
+            "start": 6.0,
+            "end": 8.0,
+            "splitTimeline": [{"atStart": 0.0, "atEnd": 2.0, "clipId": "b1", "sourceStartSec": 0.0, "sourceEndSec": 2.0}]
+        }]
+    }))
+    .unwrap();
+    make_pipeline(owner())
+        .run_job(&split_cold, &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(
+        count_file(&media_log),
+        1,
+        "primary hit cached [5.101..9.401], only B-roll [1..10] downloaded"
+    );
+
+    reset_counts();
+    let split_warm = JobData::from_json(serde_json::json!({
+        "jobId": "broll-superset-warm",
+        "url": non_yt_url,
+        "editorSourceCacheScope": "workspace:superset-owner",
+        "mode": "manual",
+        "editorTimelineVersion": 1,
+        "aspectRatio": "9:16",
+        "captions": false,
+        "normalizeAudio": false,
+        "hookBanner": false,
+        "hookText": "",
+        "splitScreen": {
+            "enabled": true,
+            "ratio": "50:50",
+            "clips": [{"id": "b1", "kind": "url", "url": broll_url, "startSec": 4.5, "endSec": 7.5}]
+        },
+        "ranges": [{
+            "start": 6.0,
+            "end": 8.0,
+            "splitTimeline": [{"atStart": 0.0, "atEnd": 2.0, "clipId": "b1", "sourceStartSec": 0.0, "sourceEndSec": 2.0}]
+        }]
+    }))
+    .unwrap();
+    let split_warm_res = make_pipeline(owner())
+        .run_job(&split_warm, &CancellationToken::new(), |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(
+        count_file(&media_log),
+        0,
+        "narrower B-roll trim [4.5..7.5] must hit cached B-roll Section [1.0..10.0] with 0 media downloads"
+    );
+    let split_warm_clip = clips_dir
+        .join("broll-superset-warm")
+        .join(&split_warm_res.clips[0].file);
+    let split_frame = frame(&tools, &split_warm_clip, "0.5");
+    // Bottom panel (y=1440) must be LIME ([0, 255, 0] from 4.5..7.5s), NEVER BLUE ([0, 0, 255] from 1.0s)!
+    assert_rgb(&split_frame, 540, 1440, [0, 255, 0]);
+
+    llm_task.abort();
+
+    // Real yt-dlp + local HTTP Range server smoke when a real yt-dlp binary is available.
+    let real_ytdlp = [
+        PathBuf::from("/Users/Ren/DartClip/bin/yt-dlp"),
+        PathBuf::from("yt-dlp"),
+    ]
+    .into_iter()
+    .find(|cand| {
+        Command::new(cand)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    });
+    if let Some(real_ytdlp) = real_ytdlp {
+        let http_bytes = std::sync::Arc::new(std::fs::read(&src_cfr30).unwrap());
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let served_bytes = http_bytes.clone();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = http_listener.accept().await else {
+                    break;
+                };
+                let data = served_bytes.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = vec![0_u8; 8192];
+                    let Ok(n) = stream.read(&mut req_buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let is_head = first_line.starts_with("HEAD ");
+                    let total = data.len();
+                    let range_hdr = req.lines().find_map(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        lower
+                            .strip_prefix("range: bytes=")
+                            .map(|v| v.trim().to_owned())
+                    });
+                    if let Some(r) = range_hdr {
+                        let (s_str, e_str) = r.split_once('-').unwrap_or(("0", ""));
+                        let s = s_str
+                            .parse::<usize>()
+                            .unwrap_or(0)
+                            .min(total.saturating_sub(1));
+                        let e = if e_str.is_empty() {
+                            total.saturating_sub(1)
+                        } else {
+                            e_str
+                                .parse::<usize>()
+                                .unwrap_or(total.saturating_sub(1))
+                                .min(total.saturating_sub(1))
+                        };
+                        let slice = if s <= e && s < total {
+                            &data[s..=e]
+                        } else {
+                            &[][..]
+                        };
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {s}-{e}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        if !is_head {
+                            let _ = stream.write_all(slice).await;
+                        }
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        if !is_head {
+                            let _ = stream.write_all(&data).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let http_clips = root.join("http-clips");
+        std::fs::create_dir_all(&http_clips).unwrap();
+        let mut real_tools = base_tools.clone();
+        real_tools.ytdlp = real_ytdlp;
+        let make_http_pipeline = || {
+            let mut cfg = PipelineConfig::new(real_tools.clone(), &http_clips);
+            cfg.temp_root = Some(work_dir.clone());
+            cfg.font_dir = Some(fonts());
+            cfg.filter_threads = Some(1);
+            cfg.render_source_cache.scope = Some(RenderSourceCacheScope::DesktopLocal);
+            cfg.render_source_cache.min_free_bytes_override = Some(0);
+            cfg.render_source_cache.cookie_source = CookieSource::Fixed(None);
+            cfg.render_source_cache.ytdlp_config_paths_override = Some(vec![]);
+            cfg.render_source_cache.external_auth_env_override = Some(false);
+            Pipeline::new(cfg)
+        };
+
+        let http_url = format!("http://{http_addr}/vod.mp4");
+        let http_cold = JobData::from_json(serde_json::json!({
+            "jobId": "http-real-cold",
+            "url": http_url,
+            "mode": "manual",
+            "captions": false,
+            "normalizeAudio": false,
+            "hookBanner": false,
+            "hookText": "",
+            "ranges": [{"start": 4.0, "end": 11.0}]
+        }))
+        .unwrap();
+        make_http_pipeline()
+            .run_job(&http_cold, &CancellationToken::new(), |_| async {})
+            .await
+            .unwrap();
+
+        // Shut down the HTTP server completely so ANY network access on the warm subrange render
+        // would immediately fail with Connection Refused!
+        server_task.abort();
+        let _ = server_task.await;
+
+        let http_warm = JobData::from_json(serde_json::json!({
+            "jobId": "http-real-warm-sub",
+            "url": http_url,
+            "mode": "manual",
+            "editorTimelineVersion": 1,
+            "aspectRatio": "9:16",
+            "reframe": "center_crop",
+            "captions": false,
+            "normalizeAudio": false,
+            "hookBanner": false,
+            "hookText": "",
+            "ranges": [{"start": 6.201, "end": 7.701}]
+        }))
+        .unwrap();
+        let http_warm_res = make_http_pipeline()
+            .run_job(&http_warm, &CancellationToken::new(), |_| async {})
+            .await
+            .unwrap();
+        let http_warm_clip = http_clips
+            .join("http-real-warm-sub")
+            .join(&http_warm_res.clips[0].file);
+        assert_eq!(count_video_frames(&real_tools, &http_warm_clip), 45);
+        // Verify audio impulse alignment on real yt-dlp HTTP preserved-PTS section too!
+        let http_pcm = decode_pcm_stereo_44k1(&base_tools.ffmpeg, &http_warm_clip);
+        let pre_peak = http_pcm[1000..20000]
+            .iter()
+            .map(|v| v.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        let imp_peak = http_pcm[32000..64000]
+            .iter()
+            .map(|v| v.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            pre_peak < 1800 && imp_peak > 12000,
+            "real yt-dlp HTTP superset slice must preserve exact audio impulse alignment (pre={pre_peak}, imp={imp_peak})"
+        );
+    }
 }
 
 #[cfg(unix)]
