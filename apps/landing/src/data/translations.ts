@@ -19,6 +19,14 @@ type DownloadCard = {
   localCta: string
 }
 type SelfHostedCard = { title: string; badge: string; arch: string; description: string; cta: string }
+type AiInstallPrompt = {
+  heading: string
+  badge: string
+  description: string
+  command: string
+  copyLabel: string
+  copiedLabel: string
+}
 type SystemSpecRow = { label: string; value: string }
 type SystemRequirementsPlatform = {
   minimum: SystemSpecRow[]
@@ -112,6 +120,7 @@ export type LandingCopy = {
     latestReleaseBadge: string; disabledBadge: string; disabledCta: string; localBuildBadge: string
     releaseNotesHint: string
     macosCard: DownloadCard; windowsCard: DownloadCard; selfHostedCard: SelfHostedCard
+    aiInstall: AiInstallPrompt
     requirementsJumpLabel: string
   }
   systemRequirements: {
@@ -379,6 +388,14 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
         arch: 'Versi web penuh · Penjadwalan & multi-akun',
         description: 'Jalankan workspace web penuh di server milikmu sendiri tanpa bergantung pada akses web terkelola. Cocok untuk tim, penjadwalan klip, dan publikasi multi-akun.',
         cta: 'Panduan self-host di GitHub',
+      },
+      aiInstall: {
+        heading: 'Pasang lokal pakai agen AI',
+        badge: 'Prompt agen AI',
+        description: 'Salin prompt ini ke Claude Code, Cursor, Codex, atau agen coding lainnya untuk clone dan jalankan DartClip di perangkatmu tanpa buka GitHub dulu.',
+        command: 'Pasang dan siapkan DartClip secara lokal dari https://github.com/renarchitec/clip-generator. Clone repositorinya, baca README.id.md, periksa prasyarat di perangkat saya, lalu tanyakan apakah saya ingin menjalankan versi web self-hosted (Docker / lokal) atau build aplikasi desktop dari kode sumber, kemudian bantu konfigurasi .env.example dan verifikasi sampai berjalan.',
+        copyLabel: 'Salin prompt pasang lokal AI',
+        copiedLabel: 'Prompt tersalin',
       },
       requirementsJumpLabel: 'Lihat kebutuhan sistem lengkap untuk desktop',
     },
@@ -708,6 +725,14 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
         arch: 'Full web workspace · Scheduling & multi-account',
         description: 'Run the complete web workspace on your own server instead of relying on hosted web access. Built for scheduling clips and multi-account publishing.',
         cta: 'Self-host guide on GitHub',
+      },
+      aiInstall: {
+        heading: 'Install locally with an AI agent',
+        badge: 'AI agent prompt',
+        description: 'Copy this prompt into Claude Code, Cursor, Codex, or another coding agent to clone and set up DartClip locally without opening GitHub first.',
+        command: 'Install and set up DartClip locally from https://github.com/renarchitec/clip-generator. Clone the repository, read README.md, check my machine prerequisites, and ask whether I want to run the self-hosted web stack (Docker / local dev) or build the desktop app from source, then help configure .env.example and verify it runs.',
+        copyLabel: 'Copy AI local install prompt',
+        copiedLabel: 'Prompt copied',
       },
       requirementsJumpLabel: 'View full desktop system requirements',
     },

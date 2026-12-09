@@ -179,7 +179,7 @@ export function Footer({ copy, theme, flags, onOpenDonate }: FooterProps) {
                   )}
                   <li>
                     <a
-                      href={flags.appDownloads ? SITE_CONFIG.webAppUrl : SITE_CONFIG.webDemoFooterUrl}
+                      href={SITE_CONFIG.webDemoFooterUrl}
                       target="_blank"
                       rel="noopener noreferrer"
                       data-umami-event="cta_web_demo_footer"

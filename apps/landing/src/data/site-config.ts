@@ -3,7 +3,6 @@ export type DownloadPlatform = 'macos' | 'windows'
 export type DownloadConfig = {
   url: string
   arch: string
-  ext: '.dmg' | '-setup.exe'
 }
 
 export type DonationChannel = {
@@ -48,12 +47,10 @@ export const SITE_CONFIG = {
     macos: {
       url: LATEST_RELEASE_URL,
       arch: 'Apple Silicon (arm64) & Intel (x64) · .dmg',
-      ext: '.dmg',
     },
     windows: {
       url: LATEST_RELEASE_URL,
       arch: 'Windows 10/11 (64-bit) · -setup.exe',
-      ext: '-setup.exe',
     },
   } as Record<DownloadPlatform, DownloadConfig>,
   donate: {

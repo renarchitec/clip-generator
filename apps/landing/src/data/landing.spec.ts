@@ -223,10 +223,15 @@ test('site config supplies exact GitHub Releases latest URL and localized repo g
   assert.equal(releasesUrl, expectedReleasesUrl)
   assert.equal(downloads.macos.url, expectedReleasesUrl)
   assert.equal(downloads.windows.url, expectedReleasesUrl)
+  assert.equal('ext' in downloads.macos, false)
+  assert.equal('ext' in downloads.windows, false)
   assert.match(downloads.macos.arch, /Apple Silicon.*Intel/i)
   assert.match(downloads.macos.arch, /\.dmg/)
   assert.match(downloads.windows.arch, /64-bit/i)
   assert.match(downloads.windows.arch, /-setup\.exe/)
+  assert.equal(new URL(webDemoFooterUrl).searchParams.get('src'), 'landing_footer')
+  const footerSource = readFileSync(new URL('../components/Footer.tsx', import.meta.url), 'utf8')
+  assert.match(footerSource, /href=\{SITE_CONFIG\.webDemoFooterUrl\}/)
   for (const link of [
     repoUrl,
     releasesUrl,
@@ -332,6 +337,21 @@ test('web demo CTA, self-hosted option, system requirements, and FAQ copy are co
     assert.ok(copy.webDemo.primaryCta.trim(), `${locale}: webDemo CTA`)
     assert.ok(copy.webDemo.highlights.length >= 2, `${locale}: webDemo highlights`)
     assert.ok(copy.download.selfHostedCard.cta.trim(), `${locale}: selfHostedCard CTA`)
+    assert.ok(copy.download.aiInstall.heading.trim(), `${locale}: aiInstall heading`)
+    assert.ok(copy.download.aiInstall.badge.trim(), `${locale}: aiInstall badge`)
+    assert.ok(copy.download.aiInstall.description.trim(), `${locale}: aiInstall description`)
+    assert.ok(copy.download.aiInstall.copyLabel.trim(), `${locale}: aiInstall copyLabel`)
+    assert.ok(copy.download.aiInstall.copiedLabel.trim(), `${locale}: aiInstall copiedLabel`)
+    assert.ok(
+      copy.download.aiInstall.command.includes(SITE_CONFIG.repoUrl),
+      `${locale}: aiInstall command includes GitHub repo URL`,
+    )
+    assert.match(
+      copy.download.aiInstall.command,
+      locale === 'id' ? /README\.id\.md/ : /README\.md/,
+      `${locale}: aiInstall command references localized README`,
+    )
+    assert.match(copy.download.aiInstall.command, /\.env\.example/, `${locale}: aiInstall command references .env.example`)
     assert.ok(copy.download.latestReleaseBadge.trim(), `${locale}: latestReleaseBadge`)
     assert.ok(copy.download.releaseNotesHint.trim(), `${locale}: releaseNotesHint`)
     assert.ok(copy.download.localBuildBadge.trim(), `${locale}: localBuildBadge`)

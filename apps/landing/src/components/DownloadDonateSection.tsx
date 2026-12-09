@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react"
 import { SITE_CONFIG } from "../data/site-config.ts"
 import type { LandingCopy, Locale } from "../data/translations.ts"
 import { getDistributionMode } from "../lib/feature-flags.ts"
@@ -6,11 +7,39 @@ import {
   AppleIcon,
   CheckIcon,
   CoffeeCupIcon,
+  CopyIcon,
   ExternalLinkIcon,
   ServerIcon,
+  TerminalPromptIcon,
   WindowsIcon,
 } from "./Icons.tsx"
 import { Reveal } from "./Reveal.tsx"
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // Fall back to execCommand when Clipboard API is unavailable.
+  }
+
+  try {
+    const textarea = document.createElement("textarea")
+    textarea.value = text
+    textarea.setAttribute("readonly", "")
+    textarea.style.position = "fixed"
+    textarea.style.opacity = "0"
+    document.body.appendChild(textarea)
+    textarea.select()
+    const ok = document.execCommand("copy")
+    document.body.removeChild(textarea)
+    return ok
+  } catch {
+    return false
+  }
+}
 
 export interface DownloadDonateSectionProps {
   locale: Locale
@@ -31,6 +60,31 @@ export function DownloadDonateSection({
   const isRepoOpen = mode === "repo-open"
   const desktopBuildUrl = SITE_CONFIG.repoGuides.desktopBuild[locale]
   const selfHostedGuideUrl = SITE_CONFIG.repoGuides.selfHosted[locale]
+  const [copiedAiInstall, setCopiedAiInstall] = useState(false)
+  const copyTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    setCopiedAiInstall(false)
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current)
+      }
+    }
+  }, [locale])
+
+  const handleCopyAiInstall = async () => {
+    const ok = await copyTextToClipboard(download.aiInstall.command)
+    if (!ok) return
+    setCopiedAiInstall(true)
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current)
+    }
+    copyTimerRef.current = window.setTimeout(() => setCopiedAiInstall(false), 2000)
+  }
+
+  const aiCopyLabel = copiedAiInstall
+    ? download.aiInstall.copiedLabel
+    : download.aiInstall.copyLabel
   const noticeText =
     mode === "installers"
       ? download.freeNote
@@ -279,6 +333,57 @@ export function DownloadDonateSection({
             </div>
           </Reveal>
         </div>
+
+        {flags.selfHosted && (
+          <Reveal delayMs={150}>
+            <div className="mt-5 rounded-[14px] border border-[var(--border)] bg-[var(--surface)] p-4 shadow-[var(--card-shadow)] sm:px-5 sm:py-4">
+              <div className="flex min-w-0 items-start gap-3.5">
+                <span
+                  aria-hidden="true"
+                  className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px] bg-[var(--surface-2)] text-[var(--ink)]"
+                >
+                  <TerminalPromptIcon size={18} />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                    <p className="font-display text-base font-semibold leading-snug text-[var(--ink)]">
+                      {download.aiInstall.heading}
+                    </p>
+                    <span className="font-mono-spec rounded-[6px] bg-[var(--surface-2)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-subtle)]">
+                      {download.aiInstall.badge}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-xs leading-relaxed text-[var(--ink-muted)]">
+                    {download.aiInstall.description}
+                  </p>
+                  <div className="mt-2.5 flex min-w-0 items-center gap-2">
+                    <code className="font-mono-spec min-w-0 flex-1 truncate rounded-[8px] border border-[var(--border)] bg-[var(--surface-2)]/85 px-3 py-2.5 text-xs text-[var(--ink-subtle)]">
+                      {download.aiInstall.command}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyAiInstall()}
+                      data-umami-event="cta_copy_ai_install"
+                      aria-label={aiCopyLabel}
+                      title={aiCopyLabel}
+                      data-tooltip={aiCopyLabel}
+                      className={
+                        copiedAiInstall
+                          ? "icon-tooltip icon-tooltip-end inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-[10px] border border-[var(--accent-solid)] bg-[var(--accent-solid)] text-[var(--accent-ink)] transition-colors"
+                          : "icon-tooltip icon-tooltip-end inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--ink)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--accent-solid)] hover:text-[var(--accent-ink)] active:scale-[0.96]"
+                      }
+                    >
+                      {copiedAiInstall ? <CheckIcon size={17} /> : <CopyIcon size={17} />}
+                    </button>
+                    <span className="sr-only" role="status" aria-live="polite">
+                      {copiedAiInstall ? download.aiInstall.copiedLabel : ""}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </Reveal>
+        )}
 
         <Reveal delayMs={160}>
           <div className="mt-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
