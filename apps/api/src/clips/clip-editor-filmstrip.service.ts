@@ -94,6 +94,7 @@ type QueuedExtraction = {
 @Injectable()
 export class ClipEditorFilmstripService {
   private readonly logger = new Logger(ClipEditorFilmstripService.name);
+  // shortcut: per-process HMAC secret and in-memory bindings/queue assume single-instance Cloud API; needs sticky sessions or Redis if horizontally scaled.
   private readonly secret = randomBytes(32);
   private readonly bindings = new Map<string, FilmstripBinding>();
   private readonly slotBindings = new Map<string, string>();

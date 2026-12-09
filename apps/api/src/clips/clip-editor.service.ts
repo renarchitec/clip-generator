@@ -134,7 +134,7 @@ type CompositionEntry = {
   code?: string;
   analysis?: EditorCompositionAnalysis;
   jobId?: string;
-  generations: Array<{ relativePath: string; dev: number; ino: number; size: number; mtimeSec: number }>;
+  generations: Array<{ relativePath: string; dev: number; ino: number; size: number; mtimeMs: number }>;
   updatedAt: number;
 };
 
@@ -145,6 +145,7 @@ export class ClipEditorService {
   private readonly renders = new Map<string, RenderState>();
   /** Source clips with a save in flight, so double submits cannot race. Each lock carries a safety timer. */
   private readonly savingClips = new Map<string, { timer: ReturnType<typeof setTimeout> }>();
+  // shortcut: in-memory caption/composition maps assume single-instance Cloud API; needs sticky sessions or Redis if horizontally scaled.
   private readonly captionFlights = new Map<string, CaptionPrepFlight>();
   private readonly captionStates = new Map<string, CaptionPrepOutcome>();
   private readonly compositions = new Map<string, CompositionEntry>();
@@ -706,7 +707,7 @@ export class ClipEditorService {
         settingsSignature: string;
         expectedFrames: number;
         primaryTimelineOffset: number;
-        generations: Array<{ relativePath: string; dev: number; ino: number; size: number; mtimeSec: number }>;
+        generations: Array<{ relativePath: string; dev: number; ino: number; size: number; mtimeMs: number }>;
         jobBase: Omit<EditorJob, 'jobId'>;
       }
   > {
@@ -772,13 +773,13 @@ export class ClipEditorService {
           ? preserved.splitTimeline
           : undefined;
 
-    const generations: Array<{ relativePath: string; dev: number; ino: number; size: number; mtimeSec: number }> = [];
+    const generations: Array<{ relativePath: string; dev: number; ino: number; size: number; mtimeMs: number }> = [];
     const inspectRel = async (relativePath: string) => {
       const abs = await resolveExistingMediaFile(this.config.clipsDir, relativePath);
       if (!abs) return null;
       const st = await lstat(abs).catch(() => null);
       if (!st || st.isSymbolicLink() || !st.isFile() || st.size <= 0) return null;
-      return { relativePath, dev: st.dev, ino: st.ino, size: st.size, mtimeSec: Math.trunc(st.mtimeMs) };
+      return { relativePath, dev: st.dev, ino: st.ino, size: st.size, mtimeMs: Math.trunc(st.mtimeMs) };
     };
 
     let localPrimary: PrimaryMediaSource;
@@ -802,7 +803,7 @@ export class ClipEditorService {
         dev: cached.dev,
         ino: cached.ino,
         size: cached.size,
-        mtimeSec: Math.trunc(cached.mtimeMs),
+        mtimeMs: Math.trunc(cached.mtimeMs),
       });
       primaryTimelineOffset = cached.startSec;
       localPrimary = {
@@ -877,7 +878,7 @@ export class ClipEditorService {
               dev: cachedSec.dev,
               ino: cachedSec.ino,
               size: cachedSec.size,
-              mtimeSec: Math.trunc(cachedSec.mtimeMs),
+              mtimeMs: Math.trunc(cachedSec.mtimeMs),
             });
             secondaryOffsets.set(c.id, cachedSec.startSec);
             localClips.push({
@@ -1065,7 +1066,7 @@ export class ClipEditorService {
         st.dev !== gen.dev ||
         st.ino !== gen.ino ||
         st.size !== gen.size ||
-        Math.trunc(st.mtimeMs) !== gen.mtimeSec
+        Math.trunc(st.mtimeMs) !== gen.mtimeMs
       ) {
         return null;
       }
