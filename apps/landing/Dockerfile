@@ -38,6 +38,7 @@ RUN apk add --no-cache libcap \
     && setcap 'cap_net_bind_service=+ep' /usr/local/bin/node
 COPY --from=builder --chown=node:node /app/apps/landing/dist ./dist
 COPY --chown=node:node apps/landing/server.mjs ./server.mjs
+COPY --chown=node:node apps/landing/seo-data.json ./seo-data.json
 USER node
 EXPOSE 80
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \

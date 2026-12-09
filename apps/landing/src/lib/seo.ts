@@ -1,4 +1,5 @@
 import { useEffect } from "react"
+import seoData from "../../seo-data.json" with { type: "json" }
 import { SITE_CONFIG } from "../data/site-config.ts"
 import type { Locale } from "../data/translations.ts"
 import { resolveAuthorInfo, resolveMediaAsset } from "./cms.ts"
@@ -11,13 +12,17 @@ export interface SeoConfig {
   canonicalUrl: string
   ogType?: "website" | "article"
   ogImage?: string | null
+  ogImageAlt?: string | null
   noIndex?: boolean
   publishedTime?: string | null
   modifiedTime?: string | null
   jsonLd?: Record<string, unknown> | null
 }
 
-export const DEFAULT_OG_IMAGE_URL = `${SITE_CONFIG.siteUrl}/demo/platform-demo-poster.jpg`
+export const DEFAULT_OG_IMAGE_URL = `${SITE_CONFIG.siteUrl}${seoData.site.defaultOgImage.path}`
+export const DEFAULT_OG_IMAGE_WIDTH = String(seoData.site.defaultOgImage.width)
+export const DEFAULT_OG_IMAGE_HEIGHT = String(seoData.site.defaultOgImage.height)
+export const DEFAULT_OG_IMAGE_TYPE = seoData.site.defaultOgImage.type
 
 const JSON_LD_SELECTOR = 'script[type="application/ld+json"][data-dartclip-seo="jsonld"]'
 
@@ -36,19 +41,130 @@ export function sanitizeHttpUrl(rawUrl: string | null | undefined): string | nul
   return null
 }
 
+export function getOgLocale(locale: Locale): {
+  primary: "id_ID" | "en_US"
+  alternate: "en_US" | "id_ID"
+} {
+  return locale === "id"
+    ? { primary: "id_ID", alternate: "en_US" }
+    : { primary: "en_US", alternate: "id_ID" }
+}
+
+export function getHomeOgImageAlt(locale: Locale): string {
+  return seoData.locales[locale].ogImageAlt
+}
+
+export function getBlogOgImageAlt(locale: Locale): string {
+  return seoData.locales[locale].blogOgImageAlt
+}
+
+export function resolveOgImageMeta(
+  ogImage: string | null | undefined,
+  ogImageAlt: string | null | undefined,
+  defaultOgImageUrl = DEFAULT_OG_IMAGE_URL,
+): {
+  url: string | null
+  alt: string | null
+  width: string | null
+  height: string | null
+  type: string | null
+} {
+  const url = sanitizeHttpUrl(ogImage)
+  if (!url) {
+    return { url: null, alt: null, width: null, height: null, type: null }
+  }
+  const isDefault = url === defaultOgImageUrl
+  const alt = typeof ogImageAlt === "string" && ogImageAlt.trim() ? ogImageAlt.trim() : null
+  return {
+    url,
+    alt,
+    width: isDefault ? DEFAULT_OG_IMAGE_WIDTH : null,
+    height: isDefault ? DEFAULT_OG_IMAGE_HEIGHT : null,
+    type: isDefault ? DEFAULT_OG_IMAGE_TYPE : null,
+  }
+}
+
+export function serializeJsonLd(payload: Record<string, unknown> | null | undefined): string {
+  if (!payload) return ""
+  // Escape closing script tags so post or FAQ content can never terminate the script element.
+  return JSON.stringify(payload).replace(/</g, "\\u003c")
+}
+
+export function buildHomeJsonLd(
+  locale: Locale,
+  siteUrl = SITE_CONFIG.siteUrl,
+): Record<string, unknown> {
+  const localeData = seoData.locales[locale]
+  return {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "Organization",
+        "@id": `${siteUrl}/#organization`,
+        name: SITE_CONFIG.appName,
+        url: siteUrl,
+        logo: `${siteUrl}${SITE_CONFIG.logoPath}`,
+        sameAs: [SITE_CONFIG.repoUrl],
+      },
+      {
+        "@type": "WebSite",
+        "@id": `${siteUrl}/#website`,
+        name: SITE_CONFIG.appName,
+        url: siteUrl,
+        inLanguage: ["id", "en"],
+        publisher: { "@id": `${siteUrl}/#organization` },
+      },
+      {
+        "@type": "SoftwareApplication",
+        "@id": `${siteUrl}/#software`,
+        name: SITE_CONFIG.appName,
+        url: siteUrl,
+        description: localeData.meta.description,
+        inLanguage: locale,
+        applicationCategory: "MultimediaApplication",
+        operatingSystem: SITE_CONFIG.operatingSystem,
+        offers: {
+          "@type": "Offer",
+          price: "0",
+          priceCurrency: "USD",
+        },
+        downloadUrl: SITE_CONFIG.releasesUrl,
+        codeRepository: SITE_CONFIG.repoUrl,
+        license: SITE_CONFIG.licenseUrl,
+        publisher: { "@id": `${siteUrl}/#organization` },
+      },
+      {
+        "@type": "FAQPage",
+        "@id": `${siteUrl}/#faq`,
+        inLanguage: locale,
+        mainEntity: localeData.faqItems.map((item) => ({
+          "@type": "Question",
+          name: item.question,
+          acceptedAnswer: {
+            "@type": "Answer",
+            text: item.answer,
+          },
+        })),
+      },
+    ],
+  }
+}
+
 function upsertMeta(attr: "name" | "property", key: string, value: string | null | undefined) {
-  const existing = document.head.querySelector<HTMLMetaElement>(`meta[${attr}="${key}"]`)
+  const matches = document.head.querySelectorAll<HTMLMetaElement>(`meta[${attr}="${key}"]`)
   const trimmed = typeof value === "string" ? value.trim() : ""
 
   if (!trimmed) {
-    existing?.remove()
+    for (const el of matches) el.remove()
     return
   }
 
-  const el = existing ?? document.createElement("meta")
+  const [first, ...duplicates] = matches
+  for (const dup of duplicates) dup.remove()
+  const el = first ?? document.createElement("meta")
   el.setAttribute(attr, key)
   el.setAttribute("content", trimmed)
-  if (!existing) {
+  if (!first) {
     document.head.appendChild(el)
   }
 }
@@ -68,19 +184,20 @@ function upsertCanonical(href: string) {
   }
 }
 
-function upsertJsonLd(payload: Record<string, unknown> | null | undefined) {
-  const existing = document.head.querySelector<HTMLScriptElement>(JSON_LD_SELECTOR)
-  if (!payload) {
-    existing?.remove()
+function upsertJsonLd(serialized: string) {
+  const matches = document.head.querySelectorAll<HTMLScriptElement>(JSON_LD_SELECTOR)
+  if (!serialized) {
+    for (const el of matches) el.remove()
     return
   }
 
-  const script = existing ?? document.createElement("script")
+  const [first, ...duplicates] = matches
+  for (const dup of duplicates) dup.remove()
+  const script = first ?? document.createElement("script")
   script.type = "application/ld+json"
   script.dataset.dartclipSeo = "jsonld"
-  // Escape closing script tags so post content can never terminate the script element.
-  script.textContent = JSON.stringify(payload).replace(/</g, "\\u003c")
-  if (!existing) {
+  script.textContent = serialized
+  if (!first) {
     document.head.appendChild(script)
   }
 }
@@ -105,12 +222,15 @@ export function buildArticleSeo(
   const canonicalUrl =
     sanitizeHttpUrl(post.canonicalUrl) ??
     `${SITE_CONFIG.siteUrl}/blog/${encodeURIComponent(post.slug)}`
-  const seoImage =
-    resolveMediaAsset(seoMeta?.image)?.url ||
-    resolveMediaAsset(post.coverImage)?.url ||
+  const fallbackAlt = post.title.trim()
+  const seoImageAsset =
+    resolveMediaAsset(seoMeta?.image, fallbackAlt) ||
+    resolveMediaAsset(post.coverImage, fallbackAlt) ||
     null
+  const seoImage = seoImageAsset?.url ?? null
+  const seoImageAlt = seoImageAsset?.alt ?? null
   const author = resolveAuthorInfo(post.author)
-  const headline = seoMeta?.title?.trim() || post.title.trim()
+  const headline = seoMeta?.title?.trim() || fallbackAlt
 
   const jsonLd: Record<string, unknown> = {
     "@context": "https://schema.org",
@@ -148,6 +268,7 @@ export function buildArticleSeo(
     canonicalUrl,
     ogType: "article",
     ogImage: seoImage,
+    ogImageAlt: seoImageAlt,
     noIndex: post.noIndex === true,
     publishedTime: post.publishedAt ?? null,
     modifiedTime: post.updatedAt ?? post.publishedAt ?? null,
@@ -156,6 +277,8 @@ export function buildArticleSeo(
 }
 
 export function usePageSeo(config: SeoConfig) {
+  const serializedJsonLd = serializeJsonLd(config.jsonLd)
+
   useEffect(() => {
     if (typeof document === "undefined") return
 
@@ -166,11 +289,14 @@ export function usePageSeo(config: SeoConfig) {
       canonicalUrl,
       ogType = "website",
       ogImage = null,
+      ogImageAlt = null,
       noIndex = false,
       publishedTime = null,
       modifiedTime = null,
-      jsonLd = null,
     } = config
+
+    const ogLocale = getOgLocale(locale)
+    const imageMeta = resolveOgImageMeta(ogImage, ogImageAlt)
 
     document.documentElement.lang = locale
     document.title = title
@@ -184,16 +310,23 @@ export function usePageSeo(config: SeoConfig) {
     upsertMeta("property", "og:type", ogType)
     upsertMeta("property", "og:url", canonicalUrl)
     upsertMeta("property", "og:site_name", SITE_CONFIG.appName)
-    upsertMeta("property", "og:image", ogImage)
+    upsertMeta("property", "og:locale", ogLocale.primary)
+    upsertMeta("property", "og:locale:alternate", ogLocale.alternate)
+    upsertMeta("property", "og:image", imageMeta.url)
+    upsertMeta("property", "og:image:alt", imageMeta.alt)
+    upsertMeta("property", "og:image:width", imageMeta.width)
+    upsertMeta("property", "og:image:height", imageMeta.height)
+    upsertMeta("property", "og:image:type", imageMeta.type)
     upsertMeta("property", "article:published_time", ogType === "article" ? publishedTime : null)
     upsertMeta("property", "article:modified_time", ogType === "article" ? modifiedTime : null)
 
-    upsertMeta("name", "twitter:card", ogImage ? "summary_large_image" : "summary")
+    upsertMeta("name", "twitter:card", imageMeta.url ? "summary_large_image" : "summary")
     upsertMeta("name", "twitter:title", title)
     upsertMeta("name", "twitter:description", description)
-    upsertMeta("name", "twitter:image", ogImage)
+    upsertMeta("name", "twitter:image", imageMeta.url)
+    upsertMeta("name", "twitter:image:alt", imageMeta.alt)
 
-    upsertJsonLd(jsonLd)
+    upsertJsonLd(serializedJsonLd)
 
     return () => {
       document.head.querySelector(JSON_LD_SELECTOR)?.remove()
@@ -205,9 +338,10 @@ export function usePageSeo(config: SeoConfig) {
     config.canonicalUrl,
     config.ogType,
     config.ogImage,
+    config.ogImageAlt,
     config.noIndex,
     config.publishedTime,
     config.modifiedTime,
-    config.jsonLd,
+    serializedJsonLd,
   ])
 }

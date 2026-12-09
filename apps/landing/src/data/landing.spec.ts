@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict'
-import { readFileSync, statSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createServer as createHttpServer } from 'node:http'
+import type { Server } from 'node:http'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import seoData from '../../seo-data.json' with { type: 'json' }
 import { SITE_CONFIG } from './site-config.ts'
 import * as studioPresets from './studio-presets.ts'
 import { TRANSLATIONS } from './translations.ts'
@@ -19,7 +26,17 @@ import {
   isSafeUrl,
   resolveCmsAssetUrl,
 } from '../lib/cms.ts'
-import { buildArticleSeo, formatPostSeoTitle } from '../lib/seo.ts'
+import {
+  DEFAULT_OG_IMAGE_URL,
+  buildArticleSeo,
+  buildHomeJsonLd,
+  formatPostSeoTitle,
+  getBlogOgImageAlt,
+  getHomeOgImageAlt,
+  getOgLocale,
+  resolveOgImageMeta,
+  serializeJsonLd,
+} from '../lib/seo.ts'
 
 function* collectStrings(value: unknown, path: string): Generator<[path: string, text: string]> {
   if (typeof value === 'string') {
@@ -41,7 +58,7 @@ function structure(value: unknown): unknown {
 
 const bannedCopy = /\b(?:ai[\s-]+powered|revolutionary|revolusioner|seamless|next[\s-]+gen(?:eration)?|cutting[\s-]+edge|ultimate|effortless|game[\s-]+changer|unlock|elevate|empower|canggih)\b/i
 
-for (const [name, data] of Object.entries({ id: TRANSLATIONS.id, en: TRANSLATIONS.en, studioPresets, siteConfig: SITE_CONFIG })) {
+for (const [name, data] of Object.entries({ id: TRANSLATIONS.id, en: TRANSLATIONS.en, studioPresets, siteConfig: SITE_CONFIG, seoData })) {
   test(`${name} copy has no em dashes, dash substitutes, or banned buzzwords`, () => {
     for (const [path, text] of collectStrings(data, name)) {
       assert.doesNotMatch(text, /\u2014| -- /, path)
@@ -455,6 +472,7 @@ test('blog search validation, CMS URL guards, Lexical fallback, and article SEO 
   assert.equal(seo.noIndex, true)
   assert.equal(seo.ogType, 'article')
   assert.equal(seo.ogImage, 'https://cms.spendly.ai.id/api/media/file/hero.jpg')
+  assert.equal(seo.ogImageAlt, 'Hero')
 
   const unsafeCanonicalSeo = buildArticleSeo(
     { ...samplePost, canonicalUrl: 'javascript:alert(1)', meta: { title: 'Judul Meta | DartClip' } },
@@ -463,4 +481,462 @@ test('blog search validation, CMS URL guards, Lexical fallback, and article SEO 
   )
   assert.equal(unsafeCanonicalSeo.canonicalUrl, 'https://dartclip.app/blog/rilis-awal')
   assert.equal(unsafeCanonicalSeo.title, 'Judul Meta | DartClip')
+})
+
+test('client SEO helpers build localized Home JSON-LD graph and strip default poster dimensions on custom cover images', () => {
+  assert.deepEqual(getOgLocale('id'), { primary: 'id_ID', alternate: 'en_US' })
+  assert.deepEqual(getOgLocale('en'), { primary: 'en_US', alternate: 'id_ID' })
+  assert.ok(getHomeOgImageAlt('id').trim())
+  assert.ok(getHomeOgImageAlt('en').trim())
+  assert.ok(getBlogOgImageAlt('id').trim())
+  assert.ok(getBlogOgImageAlt('en').trim())
+
+  for (const locale of ['id', 'en'] as const) {
+    const homeGraph = buildHomeJsonLd(locale)
+    assert.equal(homeGraph['@context'], 'https://schema.org')
+    const graph = homeGraph['@graph'] as Record<string, unknown>[]
+    assert.equal(graph.length, 4)
+
+    const org = graph.find((node) => node['@type'] === 'Organization')
+    const website = graph.find((node) => node['@type'] === 'WebSite')
+    const app = graph.find((node) => node['@type'] === 'SoftwareApplication')
+    const faq = graph.find((node) => node['@type'] === 'FAQPage')
+
+    assert.ok(org)
+    assert.equal(org.name, 'DartClip')
+    assert.equal(org.url, SITE_CONFIG.siteUrl)
+    assert.deepEqual(org.sameAs, [SITE_CONFIG.repoUrl])
+
+    assert.ok(website)
+    assert.equal(website.name, 'DartClip')
+    assert.equal(website.url, SITE_CONFIG.siteUrl)
+    assert.deepEqual(website.inLanguage, ['id', 'en'])
+
+    assert.ok(app)
+    assert.equal(app.name, 'DartClip')
+    assert.equal(app.applicationCategory, 'MultimediaApplication')
+    assert.equal(app.downloadUrl, SITE_CONFIG.releasesUrl)
+    assert.equal(app.codeRepository, SITE_CONFIG.repoUrl)
+    assert.equal(app.license, 'https://opensource.org/licenses/MIT')
+    assert.deepEqual(app.offers, { '@type': 'Offer', price: '0', priceCurrency: 'USD' })
+
+    assert.ok(faq)
+    assert.equal(faq.inLanguage, locale)
+    const entities = faq.mainEntity as { name: string; acceptedAnswer: { text: string } }[]
+    assert.equal(entities.length, 9)
+    assert.equal(entities[0].name, TRANSLATIONS[locale].faq.items[0].question)
+  }
+
+  const defaultPosterMeta = resolveOgImageMeta(DEFAULT_OG_IMAGE_URL, getHomeOgImageAlt('id'))
+  assert.deepEqual(defaultPosterMeta, {
+    url: DEFAULT_OG_IMAGE_URL,
+    alt: getHomeOgImageAlt('id'),
+    width: '1280',
+    height: '720',
+    type: 'image/jpeg',
+  })
+
+  const customCoverMeta = resolveOgImageMeta(
+    'https://cms.spendly.ai.id/api/media/file/custom-cover.webp',
+    'Custom cover',
+  )
+  assert.deepEqual(customCoverMeta, {
+    url: 'https://cms.spendly.ai.id/api/media/file/custom-cover.webp',
+    alt: 'Custom cover',
+    width: null,
+    height: null,
+    type: null,
+  })
+
+  assert.deepEqual(resolveOgImageMeta(null, 'Stale alt'), {
+    url: null,
+    alt: null,
+    width: null,
+    height: null,
+    type: null,
+  })
+
+  const escaped = serializeJsonLd({ headline: 'Test </script><script>alert(1)</script>' })
+  assert.doesNotMatch(escaped, /<\/script>/i)
+  assert.equal(JSON.parse(escaped).headline, 'Test </script><script>alert(1)</script>')
+})
+
+test('Dockerfile runtime stage copies every file required by server.mjs', () => {
+  const dockerfile = readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8')
+  const runnerStage = dockerfile.split(/FROM\s+\S+\s+AS\s+runner/i)[1] ?? ''
+  assert.ok(runnerStage, 'Dockerfile defines runner stage')
+  assert.match(runnerStage, /COPY\s+[^\n]*\/app\/apps\/landing\/dist\s+\.\/dist/)
+  assert.match(runnerStage, /COPY\s+[^\n]*apps\/landing\/server\.mjs\s+\.\/server\.mjs/)
+  assert.match(runnerStage, /COPY\s+[^\n]*apps\/landing\/seo-data\.json\s+\.\/seo-data\.json/)
+})
+
+function extractMetaMap(html: string, attr: 'name' | 'property'): Map<string, string[]> {
+  const map = new Map<string, string[]>()
+  const metaTagRe = /<meta\s+[^>]*>/gi
+  for (const [tag] of html.matchAll(metaTagRe)) {
+    const keyMatch = new RegExp(`${attr}="([^"]*)"`, 'i').exec(tag)
+    const contentMatch = /content="([^"]*)"/i.exec(tag)
+    if (!keyMatch || !contentMatch) continue
+    const list = map.get(keyMatch[1]) ?? []
+    list.push(contentMatch[1])
+    map.set(keyMatch[1], list)
+  }
+  return map
+}
+
+function listenOnEphemeralPort(server: Server): Promise<number> {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address()
+      if (!addr || typeof addr === 'string') {
+        reject(new Error('Expected TCP address info'))
+        return
+      }
+      resolve(addr.port)
+    })
+  })
+}
+
+function closeServer(server: Server): Promise<void> {
+  return new Promise((resolve) => server.close(() => resolve()))
+}
+
+async function startIsolatedLandingServer(envOverrides: Record<string, string>) {
+  const landingDir = fileURLToPath(new URL('../../', import.meta.url))
+  const runtimeDir = mkdtempSync(path.join(tmpdir(), 'dartclip-landing-runner-'))
+  mkdirSync(path.join(runtimeDir, 'dist', 'assets'), { recursive: true })
+
+  // Mirror the exact files copied into /app by apps/landing/Dockerfile runner stage.
+  copyFileSync(path.join(landingDir, 'server.mjs'), path.join(runtimeDir, 'server.mjs'))
+  copyFileSync(path.join(landingDir, 'seo-data.json'), path.join(runtimeDir, 'seo-data.json'))
+  copyFileSync(path.join(landingDir, 'index.html'), path.join(runtimeDir, 'dist', 'index.html'))
+  writeFileSync(path.join(runtimeDir, 'dist', 'assets', 'app.js'), 'export const ready = true;\n')
+
+  const child = spawn(process.execPath, [path.join(runtimeDir, 'server.mjs')], {
+    cwd: runtimeDir,
+    env: {
+      ...process.env,
+      HOSTNAME: '127.0.0.1',
+      PORT: '0',
+      ...envOverrides,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+
+  let stderr = ''
+  child.stderr.setEncoding('utf8')
+  child.stderr.on('data', (chunk: string) => {
+    stderr += chunk
+  })
+
+  const baseUrl = await new Promise<string>((resolve, reject) => {
+    let stdout = ''
+    const timeout = setTimeout(() => {
+      reject(new Error(`Timed out waiting for server.mjs startup. stderr: ${stderr}`))
+    }, 5_000)
+
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', (chunk: string) => {
+      stdout += chunk
+      const match = /listening on (http:\/\/127\.0\.0\.1:\d+)/.exec(stdout)
+      if (match) {
+        clearTimeout(timeout)
+        resolve(match[1])
+      }
+    })
+
+    child.once('exit', (code) => {
+      clearTimeout(timeout)
+      reject(new Error(`server.mjs exited early (${code}). stderr: ${stderr}`))
+    })
+  })
+
+  const stop = async () => {
+    if (child.exitCode === null) {
+      await new Promise<void>((resolve) => {
+        child.once('exit', () => resolve())
+        child.kill('SIGTERM')
+      })
+    }
+    rmSync(runtimeDir, { recursive: true, force: true })
+  }
+
+  return { baseUrl, stop, getStderr: () => stderr }
+}
+
+test('server.mjs serves /llms.txt, /llms-full.txt, Home JSON-LD, OG tags, blog article SEO, and core endpoints with live CMS', async () => {
+  let listFetchCount = 0
+
+  const mockCms = createHttpServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    if (url.pathname === '/api/public/sites/dartclip/posts') {
+      listFetchCount += 1
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(
+        JSON.stringify({
+          docs: [
+            {
+              id: 101,
+              slug: 'vertical-framing-guide',
+              title: 'Vertical 9:16 Framing Guide',
+              excerpt: 'Practical framing tips for facecam and gameplay clips.',
+              publishedAt: '2026-11-15T10:00:00.000Z',
+              updatedAt: '2026-11-20T12:00:00.000Z',
+              noIndex: false,
+            },
+            {
+              id: 102,
+              slug: 'vertical-framing-guide',
+              title: 'Duplicate Slug Entry',
+              excerpt: 'Should be deduplicated.',
+              noIndex: false,
+            },
+            {
+              id: 103,
+              slug: 'hidden-draft-notes',
+              title: 'Hidden NoIndex Notes',
+              excerpt: 'Should never appear in sitemap or llms endpoints.',
+              noIndex: true,
+            },
+          ],
+          totalPages: 1,
+          hasNextPage: false,
+        }),
+      )
+      return
+    }
+
+    if (url.pathname === '/api/public/sites/dartclip/posts/custom-cover-post') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(
+        JSON.stringify({
+          doc: {
+            id: 201,
+            slug: 'custom-cover-post',
+            title: 'Release Notes </script> Safeguard',
+            excerpt: 'Custom cover image without default poster dimensions.',
+            publishedAt: '2026-12-01T08:00:00.000Z',
+            updatedAt: '2026-12-02T09:00:00.000Z',
+            coverImage: {
+              url: '/api/media/file/custom-cover-1600x900.webp',
+              alt: 'Custom 1600x900 release cover',
+            },
+            author: { name: 'DartClip Team' },
+            noIndex: false,
+          },
+        }),
+      )
+      return
+    }
+
+    res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ message: 'Not Found' }))
+  })
+
+  const cmsPort = await listenOnEphemeralPort(mockCms)
+  const cmsUrl = `http://127.0.0.1:${cmsPort}`
+  const landing = await startIsolatedLandingServer({
+    CMS_URL: cmsUrl,
+    SITE_URL: 'https://dartclip.app',
+    ENABLE_APP_DOWNLOADS: 'true',
+    ENABLE_SELF_HOSTED: 'true',
+  })
+
+  try {
+    const llmsRes = await fetch(`${landing.baseUrl}/llms.txt`)
+    assert.equal(llmsRes.status, 200)
+    assert.equal(llmsRes.headers.get('content-type'), 'text/markdown; charset=utf-8')
+    assert.match(llmsRes.headers.get('cache-control') ?? '', /max-age=300/)
+    const llmsText = await llmsRes.text()
+    assert.match(llmsText, /^# DartClip\n/)
+    assert.match(llmsText, /https:\/\/github\.com\/renarchitec\/clip-generator\/releases\/latest/)
+    assert.match(llmsText, /https:\/\/dartclip\.app\/llms-full\.txt/)
+    assert.match(llmsText, /No LLM required/i)
+    assert.match(llmsText, /BYOK/)
+    assert.match(llmsText, /STT/)
+    assert.match(
+      llmsText,
+      /- \[Vertical 9:16 Framing Guide\]\(https:\/\/dartclip\.app\/blog\/vertical-framing-guide\): Practical framing tips for facecam and gameplay clips\./,
+    )
+    assert.doesNotMatch(llmsText, /hidden-draft-notes|Hidden NoIndex Notes|Duplicate Slug Entry/)
+    assert.doesNotMatch(llmsText, /\u2014| -- /)
+    assert.doesNotMatch(llmsText, bannedCopy)
+
+    const llmsHead = await fetch(`${landing.baseUrl}/llms.txt`, { method: 'HEAD' })
+    assert.equal(llmsHead.status, 200)
+    assert.equal(llmsHead.headers.get('content-type'), 'text/markdown; charset=utf-8')
+    assert.equal(Number(llmsHead.headers.get('content-length')), Buffer.byteLength(llmsText, 'utf8'))
+    assert.equal(await llmsHead.text(), '')
+
+    const llmsFullRes = await fetch(`${landing.baseUrl}/llms-full.txt`)
+    assert.equal(llmsFullRes.status, 200)
+    assert.equal(llmsFullRes.headers.get('content-type'), 'text/markdown; charset=utf-8')
+    const llmsFullText = await llmsFullRes.text()
+    assert.match(llmsFullText, /^# DartClip: Full Product Reference\n/)
+    assert.match(llmsFullText, /https:\/\/github\.com\/renarchitec\/clip-generator\/releases\/latest/)
+    assert.match(llmsFullText, /unsigned/i)
+    assert.match(llmsFullText, /BYOK/)
+    assert.match(llmsFullText, /STT/)
+    assert.ok(
+      llmsFullText.includes(TRANSLATIONS.en.download.aiInstall.command),
+      'llms-full.txt embeds exact AI local-install prompt',
+    )
+    for (const faqItem of TRANSLATIONS.en.faq.items) {
+      assert.ok(llmsFullText.includes(faqItem.question), `llms-full.txt includes FAQ: ${faqItem.question}`)
+    }
+    assert.match(llmsFullText, /### \[Vertical 9:16 Framing Guide\]\(https:\/\/dartclip\.app\/blog\/vertical-framing-guide\)/)
+    assert.match(llmsFullText, /Published: 2026-11-15 · Updated: 2026-11-20/)
+    assert.doesNotMatch(llmsFullText, /hidden-draft-notes|Hidden NoIndex Notes/)
+    assert.doesNotMatch(llmsFullText, /\u2014| -- /)
+    assert.doesNotMatch(llmsFullText, bannedCopy)
+
+    const llmsFullHead = await fetch(`${landing.baseUrl}/llms-full.txt`, { method: 'HEAD' })
+    assert.equal(llmsFullHead.status, 200)
+    assert.equal(llmsFullHead.headers.get('content-type'), 'text/markdown; charset=utf-8')
+    assert.equal(
+      Number(llmsFullHead.headers.get('content-length')),
+      Buffer.byteLength(llmsFullText, 'utf8'),
+    )
+    assert.equal(await llmsFullHead.text(), '')
+
+    const homeRes = await fetch(`${landing.baseUrl}/`)
+    assert.equal(homeRes.status, 200)
+    assert.equal(homeRes.headers.get('content-type'), 'text/html; charset=utf-8')
+    const homeHtml = await homeRes.text()
+    assert.match(homeHtml, /<html lang="id"/)
+
+    const homePropMeta = extractMetaMap(homeHtml, 'property')
+    assert.deepEqual(homePropMeta.get('og:locale'), ['id_ID'])
+    assert.deepEqual(homePropMeta.get('og:locale:alternate'), ['en_US'])
+    assert.deepEqual(homePropMeta.get('og:image'), ['https://dartclip.app/demo/platform-demo-poster.jpg'])
+    assert.deepEqual(homePropMeta.get('og:image:alt'), [getHomeOgImageAlt('id')])
+    assert.deepEqual(homePropMeta.get('og:image:width'), ['1280'])
+    assert.deepEqual(homePropMeta.get('og:image:height'), ['720'])
+    assert.deepEqual(homePropMeta.get('og:image:type'), ['image/jpeg'])
+
+    const jsonLdMatches = [
+      ...homeHtml.matchAll(
+        /<script type="application\/ld\+json" data-dartclip-seo="jsonld">([\s\S]*?)<\/script>/g,
+      ),
+    ]
+    assert.equal(jsonLdMatches.length, 1)
+    assert.doesNotMatch(jsonLdMatches[0][1], /</)
+    const parsedHomeLd = JSON.parse(jsonLdMatches[0][1]) as {
+      '@context': string
+      '@graph': Record<string, unknown>[]
+    }
+    assert.equal(parsedHomeLd['@context'], 'https://schema.org')
+    assert.deepEqual(
+      parsedHomeLd['@graph'].map((node) => node['@type']),
+      ['Organization', 'WebSite', 'SoftwareApplication', 'FAQPage'],
+    )
+    const faqNode = parsedHomeLd['@graph'][3] as { mainEntity: unknown[] }
+    assert.equal(faqNode.mainEntity.length, 9)
+
+    const blogRes = await fetch(`${landing.baseUrl}/blog`)
+    assert.equal(blogRes.status, 200)
+    const blogHtml = await blogRes.text()
+    assert.match(blogHtml, /<html lang="en"/)
+    const blogPropMeta = extractMetaMap(blogHtml, 'property')
+    assert.deepEqual(blogPropMeta.get('og:locale'), ['en_US'])
+    assert.deepEqual(blogPropMeta.get('og:locale:alternate'), ['id_ID'])
+    assert.deepEqual(blogPropMeta.get('og:image:width'), ['1280'])
+    assert.deepEqual(blogPropMeta.get('og:image:height'), ['720'])
+    assert.doesNotMatch(blogHtml, /application\/ld\+json/)
+
+    const postRes = await fetch(`${landing.baseUrl}/blog/custom-cover-post`)
+    assert.equal(postRes.status, 200)
+    const postHtml = await postRes.text()
+    const postPropMeta = extractMetaMap(postHtml, 'property')
+    assert.deepEqual(postPropMeta.get('og:type'), ['article'])
+    assert.deepEqual(postPropMeta.get('og:locale'), ['en_US'])
+    assert.deepEqual(postPropMeta.get('og:locale:alternate'), ['id_ID'])
+    assert.deepEqual(postPropMeta.get('og:image'), [`${cmsUrl}/api/media/file/custom-cover-1600x900.webp`])
+    assert.deepEqual(postPropMeta.get('og:image:alt'), ['Custom 1600x900 release cover'])
+    assert.equal(postPropMeta.get('og:image:width'), undefined)
+    assert.equal(postPropMeta.get('og:image:height'), undefined)
+    assert.equal(postPropMeta.get('og:image:type'), undefined)
+
+    const postLdMatches = [
+      ...postHtml.matchAll(
+        /<script type="application\/ld\+json" data-dartclip-seo="jsonld">([\s\S]*?)<\/script>/g,
+      ),
+    ]
+    assert.equal(postLdMatches.length, 1)
+    assert.doesNotMatch(postLdMatches[0][1], /</)
+    const parsedArticleLd = JSON.parse(postLdMatches[0][1]) as Record<string, unknown>
+    assert.equal(parsedArticleLd['@type'], 'Article')
+    assert.equal(parsedArticleLd.headline, 'Release Notes </script> Safeguard')
+
+    const robotsRes = await fetch(`${landing.baseUrl}/robots.txt`)
+    assert.equal(robotsRes.status, 200)
+    assert.match(await robotsRes.text(), /Sitemap: https:\/\/dartclip\.app\/sitemap\.xml/)
+
+    const sitemapRes = await fetch(`${landing.baseUrl}/sitemap.xml`)
+    assert.equal(sitemapRes.status, 200)
+    const sitemapXml = await sitemapRes.text()
+    assert.match(sitemapXml, /<loc>https:\/\/dartclip\.app\/blog\/vertical-framing-guide<\/loc>/)
+    assert.doesNotMatch(sitemapXml, /hidden-draft-notes/)
+
+    // Shared post-list cache served /llms.txt, /llms-full.txt, and /sitemap.xml from one CMS fetch.
+    assert.equal(listFetchCount, 1)
+
+    const configRes = await fetch(`${landing.baseUrl}/config.js`)
+    assert.equal(configRes.status, 200)
+    assert.match(await configRes.text(), /window\.__DARTCLIP_CONFIG__\s*=/)
+
+    const assetRes = await fetch(`${landing.baseUrl}/assets/app.js`)
+    assert.equal(assetRes.status, 200)
+    assert.match(assetRes.headers.get('cache-control') ?? '', /immutable/)
+
+    const missingPostRes = await fetch(`${landing.baseUrl}/blog/does-not-exist`)
+    assert.equal(missingPostRes.status, 404)
+    assert.match(await missingPostRes.text(), /noindex, nofollow/)
+
+    assert.equal(landing.getStderr(), '')
+  } finally {
+    await landing.stop()
+    await closeServer(mockCms)
+  }
+})
+
+test('server.mjs degrades cleanly to 200 OK product-only /llms.txt and /llms-full.txt when CMS is offline', async () => {
+  const closedServer = createHttpServer()
+  const closedPort = await listenOnEphemeralPort(closedServer)
+  await closeServer(closedServer)
+
+  const landing = await startIsolatedLandingServer({
+    CMS_URL: `http://127.0.0.1:${closedPort}`,
+    SITE_URL: 'https://dartclip.app',
+  })
+
+  try {
+    const llmsRes = await fetch(`${landing.baseUrl}/llms.txt`)
+    assert.equal(llmsRes.status, 200)
+    assert.equal(llmsRes.headers.get('content-type'), 'text/markdown; charset=utf-8')
+    const llmsText = await llmsRes.text()
+    assert.match(llmsText, /^# DartClip\n/)
+    assert.match(llmsText, /https:\/\/github\.com\/renarchitec\/clip-generator\/releases\/latest/)
+    assert.doesNotMatch(llmsText, /\n## Blog\n/)
+
+    const llmsFullRes = await fetch(`${landing.baseUrl}/llms-full.txt`)
+    assert.equal(llmsFullRes.status, 200)
+    assert.equal(llmsFullRes.headers.get('content-type'), 'text/markdown; charset=utf-8')
+    const llmsFullText = await llmsFullRes.text()
+    assert.match(llmsFullText, /^# DartClip: Full Product Reference\n/)
+    assert.ok(llmsFullText.includes(TRANSLATIONS.en.download.aiInstall.command))
+    assert.doesNotMatch(llmsFullText, /\n## Published Blog Articles\n/)
+
+    const sitemapRes = await fetch(`${landing.baseUrl}/sitemap.xml`)
+    assert.equal(sitemapRes.status, 200)
+    assert.equal(sitemapRes.headers.get('cache-control'), 'no-cache')
+    const sitemapXml = await sitemapRes.text()
+    assert.match(sitemapXml, /<loc>https:\/\/dartclip\.app\/<\/loc>/)
+    assert.match(sitemapXml, /<loc>https:\/\/dartclip\.app\/blog<\/loc>/)
+
+    assert.equal(landing.getStderr(), '')
+  } finally {
+    await landing.stop()
+  }
 })

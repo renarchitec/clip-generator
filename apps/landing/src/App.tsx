@@ -11,7 +11,12 @@ import {
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { SITE_CONFIG } from "./data/site-config.ts"
 import { getFeatureFlags } from "./lib/feature-flags.ts"
-import { DEFAULT_OG_IMAGE_URL, usePageSeo } from "./lib/seo.ts"
+import {
+  DEFAULT_OG_IMAGE_URL,
+  buildHomeJsonLd,
+  getHomeOgImageAlt,
+  usePageSeo,
+} from "./lib/seo.ts"
 import {
   LandingSiteContext,
   scrollToSectionId,
@@ -193,6 +198,8 @@ function HomePage() {
   const { locale, copy, flags, openDonate } = useLandingSite()
   const location = useLocation()
 
+  const homeJsonLd = useMemo(() => buildHomeJsonLd(locale), [locale])
+
   usePageSeo({
     locale,
     title: copy.meta.title,
@@ -200,6 +207,8 @@ function HomePage() {
     canonicalUrl: `${SITE_CONFIG.siteUrl}/`,
     ogType: "website",
     ogImage: DEFAULT_OG_IMAGE_URL,
+    ogImageAlt: getHomeOgImageAlt(locale),
+    jsonLd: homeJsonLd,
   })
 
   useEffect(() => {

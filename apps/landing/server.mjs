@@ -6,12 +6,15 @@ import { fileURLToPath } from 'node:url'
 
 const APP_DIR = path.dirname(fileURLToPath(import.meta.url))
 const DIST_DIR = path.resolve(APP_DIR, 'dist')
-const PORT = Number.parseInt(process.env.PORT ?? '', 10) || 80
-const HOSTNAME = process.env.HOSTNAME || '0.0.0.0'
-const SITE_SLUG = 'dartclip'
+const seoData = JSON.parse(readFileSync(new URL('./seo-data.json', import.meta.url), 'utf8'))
 
-const DEFAULT_SITE_URL = 'https://dartclip.app'
-const DEFAULT_CMS_URL = 'https://cms.spendly.ai.id'
+const parsedPort = Number.parseInt(process.env.PORT ?? '', 10)
+const PORT = Number.isInteger(parsedPort) && parsedPort >= 0 ? parsedPort : 80
+const HOSTNAME = process.env.HOSTNAME || '0.0.0.0'
+const SITE_SLUG = seoData.site.cmsSiteSlug
+
+const DEFAULT_SITE_URL = seoData.site.siteUrl
+const DEFAULT_CMS_URL = seoData.site.cmsUrl
 
 function normalizeBaseHttpUrl(rawUrl, fallback) {
   if (typeof rawUrl === 'string' && rawUrl.trim()) {
@@ -36,24 +39,27 @@ const CMS_URL = normalizeBaseHttpUrl(
   DEFAULT_CMS_URL,
 )
 
-const DEFAULT_OG_IMAGE = `${SITE_URL}/demo/platform-demo-poster.jpg`
+const DEFAULT_OG_IMAGE = `${SITE_URL}${seoData.site.defaultOgImage.path}`
+const DEFAULT_OG_IMAGE_WIDTH = String(seoData.site.defaultOgImage.width)
+const DEFAULT_OG_IMAGE_HEIGHT = String(seoData.site.defaultOgImage.height)
+const DEFAULT_OG_IMAGE_TYPE = seoData.site.defaultOgImage.type
 
-const HOME_TITLE = 'DartClip: Potong Video Panjang Jadi Klip Vertikal, Render Lokal Gratis'
-const HOME_DESCRIPTION =
-  'DartClip mengubah video YouTube, TikTok, dan Instagram menjadi klip vertikal 9:16 dengan reframe otomatis, facecam split, subtitle animasi, dan render langsung di komputermu. Gratis diunduh untuk macOS dan Windows.'
+const HOME_TITLE = seoData.locales.id.meta.title
+const HOME_DESCRIPTION = seoData.locales.id.meta.description
+const HOME_OG_IMAGE_ALT = seoData.locales.id.ogImageAlt
 
-const BLOG_TITLE = 'DartClip Blog: Release notes, framing tutorials, and clip guides'
-const BLOG_DESCRIPTION =
-  'Read the latest release notes, 9:16 vertical framing guides, and short-form clip production tips from DartClip.'
+const BLOG_TITLE = seoData.locales.en.blogMeta.title
+const BLOG_DESCRIPTION = seoData.locales.en.blogMeta.description
+const BLOG_OG_IMAGE_ALT = seoData.locales.en.blogOgImageAlt
 
 const POST_CACHE_TTL_MS = 60_000
 const POST_FETCH_TIMEOUT_MS = 2_500
 const MAX_POST_CACHE_ENTRIES = 500
 
-const SITEMAP_CACHE_TTL_MS = 5 * 60_000
-const SITEMAP_FALLBACK_TTL_MS = 15_000
-const SITEMAP_FETCH_TIMEOUT_MS = 3_000
-const SITEMAP_MAX_PAGES = 5
+const CMS_LIST_CACHE_TTL_MS = 5 * 60_000
+const CMS_LIST_FALLBACK_TTL_MS = 15_000
+const CMS_LIST_FETCH_TIMEOUT_MS = 3_000
+const CMS_LIST_MAX_PAGES = 5
 
 const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
@@ -97,8 +103,8 @@ const indexHtmlTemplate = readFileSync(path.join(DIST_DIR, 'index.html'), 'utf8'
 const SEO_MARKER_RE = /<!--\s*SEO_HEAD_START\s*-->[\s\S]*?<!--\s*SEO_HEAD_END\s*-->/
 
 const postCache = new Map()
-let sitemapCache = { xml: '', cacheControl: 'public, max-age=300', expiresAt: 0 }
-let inflightSitemapPromise = null
+let cmsPostsListCache = { posts: [], cmsHealthy: false, expiresAt: 0 }
+let inflightCmsPostsPromise = null
 
 function escapeHtml(value) {
   return String(value ?? '')
@@ -121,6 +127,14 @@ function escapeXml(value) {
 // Escape `<` so untrusted CMS strings cannot break out of `<script type="application/ld+json">`.
 function serializeJsonForScript(payload) {
   return JSON.stringify(payload).replace(/</g, '\\u003c')
+}
+
+function cleanInlineText(value) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim()
+}
+
+function escapeMarkdownLinkLabel(value) {
+  return cleanInlineText(value).replace(/([[\]\\])/g, '\\$1')
 }
 
 function validateHttpUrl(rawUrl) {
@@ -153,11 +167,78 @@ function resolveCmsMediaUrl(media, cmsBaseUrl) {
   return validateHttpUrl(trimmed)
 }
 
+function resolveCmsMediaAsset(media, fallbackAlt, cmsBaseUrl) {
+  const url = resolveCmsMediaUrl(media, cmsBaseUrl)
+  if (!url) return null
+  const rawAlt =
+    media && typeof media === 'object' && typeof media.alt === 'string' ? media.alt.trim() : ''
+  return { url, alt: rawAlt || fallbackAlt }
+}
+
 function toIsoDate(rawDate) {
   if (typeof rawDate !== 'string' || !rawDate.trim()) return null
   const parsed = new Date(rawDate)
   return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString()
 }
+
+function buildHomeJsonLd(locale = 'id') {
+  const localeData = seoData.locales[locale] ?? seoData.locales.id
+  return {
+    '@context': 'https://schema.org',
+    '@graph': [
+      {
+        '@type': 'Organization',
+        '@id': `${SITE_URL}/#organization`,
+        name: seoData.site.appName,
+        url: SITE_URL,
+        logo: `${SITE_URL}${seoData.site.logoPath}`,
+        sameAs: [seoData.site.repoUrl],
+      },
+      {
+        '@type': 'WebSite',
+        '@id': `${SITE_URL}/#website`,
+        name: seoData.site.appName,
+        url: SITE_URL,
+        inLanguage: ['id', 'en'],
+        publisher: { '@id': `${SITE_URL}/#organization` },
+      },
+      {
+        '@type': 'SoftwareApplication',
+        '@id': `${SITE_URL}/#software`,
+        name: seoData.site.appName,
+        url: SITE_URL,
+        description: localeData.meta.description,
+        inLanguage: locale,
+        applicationCategory: 'MultimediaApplication',
+        operatingSystem: seoData.site.operatingSystem,
+        offers: {
+          '@type': 'Offer',
+          price: '0',
+          priceCurrency: 'USD',
+        },
+        downloadUrl: seoData.site.releasesUrl,
+        codeRepository: seoData.site.repoUrl,
+        license: seoData.site.licenseUrl,
+        publisher: { '@id': `${SITE_URL}/#organization` },
+      },
+      {
+        '@type': 'FAQPage',
+        '@id': `${SITE_URL}/#faq`,
+        inLanguage: locale,
+        mainEntity: localeData.faqItems.map((item) => ({
+          '@type': 'Question',
+          name: item.question,
+          acceptedAnswer: {
+            '@type': 'Answer',
+            text: item.answer,
+          },
+        })),
+      },
+    ],
+  }
+}
+
+const HOME_JSON_LD_ID = buildHomeJsonLd('id')
 
 function renderHtmlWithSeo(meta) {
   const {
@@ -168,6 +249,7 @@ function renderHtmlWithSeo(meta) {
     noIndex = false,
     ogType = 'website',
     ogImage = null,
+    ogImageAlt = null,
     publishedTime = null,
     modifiedTime = null,
     jsonLd = null,
@@ -175,6 +257,12 @@ function renderHtmlWithSeo(meta) {
 
   const safeCanonical = canonicalUrl ? validateHttpUrl(canonicalUrl) : null
   const safeOgImage = ogImage ? validateHttpUrl(ogImage) : null
+  const isDefaultOgImage = Boolean(safeOgImage && safeOgImage === DEFAULT_OG_IMAGE)
+  const safeOgImageAlt =
+    safeOgImage && typeof ogImageAlt === 'string' && ogImageAlt.trim() ? ogImageAlt.trim() : null
+  const ogLocale = lang === 'id' ? 'id_ID' : 'en_US'
+  const ogLocaleAlternate = lang === 'id' ? 'en_US' : 'id_ID'
+
   const lines = [
     `<title>${escapeHtml(title)}</title>`,
     `<meta name="description" content="${escapeHtml(description)}" />`,
@@ -187,7 +275,9 @@ function renderHtmlWithSeo(meta) {
 
   lines.push(
     `<meta property="og:type" content="${escapeHtml(ogType)}" />`,
-    `<meta property="og:site_name" content="DartClip" />`,
+    `<meta property="og:site_name" content="${escapeHtml(seoData.site.appName)}" />`,
+    `<meta property="og:locale" content="${ogLocale}" />`,
+    `<meta property="og:locale:alternate" content="${ogLocaleAlternate}" />`,
     `<meta property="og:title" content="${escapeHtml(title)}" />`,
     `<meta property="og:description" content="${escapeHtml(description)}" />`,
   )
@@ -197,6 +287,16 @@ function renderHtmlWithSeo(meta) {
   }
   if (safeOgImage) {
     lines.push(`<meta property="og:image" content="${escapeHtml(safeOgImage)}" />`)
+    if (safeOgImageAlt) {
+      lines.push(`<meta property="og:image:alt" content="${escapeHtml(safeOgImageAlt)}" />`)
+    }
+    if (isDefaultOgImage) {
+      lines.push(
+        `<meta property="og:image:width" content="${escapeHtml(DEFAULT_OG_IMAGE_WIDTH)}" />`,
+        `<meta property="og:image:height" content="${escapeHtml(DEFAULT_OG_IMAGE_HEIGHT)}" />`,
+        `<meta property="og:image:type" content="${escapeHtml(DEFAULT_OG_IMAGE_TYPE)}" />`,
+      )
+    }
   }
   if (ogType === 'article' && publishedTime) {
     lines.push(`<meta property="article:published_time" content="${escapeHtml(publishedTime)}" />`)
@@ -212,6 +312,9 @@ function renderHtmlWithSeo(meta) {
   )
   if (safeOgImage) {
     lines.push(`<meta name="twitter:image" content="${escapeHtml(safeOgImage)}" />`)
+    if (safeOgImageAlt) {
+      lines.push(`<meta name="twitter:image:alt" content="${escapeHtml(safeOgImageAlt)}" />`)
+    }
   }
   if (jsonLd) {
     lines.push(
@@ -325,11 +428,13 @@ function buildArticleSeoMeta(doc, fallbackSlug) {
   const canonicalUrl =
     validateHttpUrl(doc.canonicalUrl) ||
     `${SITE_URL}/blog/${encodeURIComponent(doc.slug || fallbackSlug)}`
-  const ogImage =
-    resolveCmsMediaUrl(seoMeta?.image, CMS_URL) ||
-    resolveCmsMediaUrl(doc.coverImage, CMS_URL) ||
-    resolveCmsMediaUrl(doc.site?.defaultOgImage, CMS_URL) ||
+  const resolvedMedia =
+    resolveCmsMediaAsset(seoMeta?.image, rawTitle, CMS_URL) ||
+    resolveCmsMediaAsset(doc.coverImage, rawTitle, CMS_URL) ||
+    resolveCmsMediaAsset(doc.site?.defaultOgImage, rawTitle, CMS_URL) ||
     null
+  const ogImage = resolvedMedia?.url ?? null
+  const ogImageAlt = resolvedMedia?.alt ?? null
   const publishedTime = toIsoDate(doc.publishedAt)
   const modifiedTime = toIsoDate(doc.updatedAt) || publishedTime
   const authorName =
@@ -355,10 +460,10 @@ function buildArticleSeoMeta(doc, fallbackSlug) {
     ...(ogImage ? { image: [ogImage] } : {}),
     author: authorName
       ? { '@type': 'Person', name: authorName }
-      : { '@type': 'Organization', name: 'DartClip', url: `${SITE_URL}/` },
+      : { '@type': 'Organization', name: seoData.site.appName, url: `${SITE_URL}/` },
     publisher: {
       '@type': 'Organization',
-      name: 'DartClip',
+      name: seoData.site.appName,
       url: `${SITE_URL}/`,
     },
   }
@@ -371,23 +476,21 @@ function buildArticleSeoMeta(doc, fallbackSlug) {
     noIndex: doc.noIndex === true,
     ogType: 'article',
     ogImage,
+    ogImageAlt,
     publishedTime,
     modifiedTime,
     jsonLd,
   }
 }
 
-async function generateSitemapXml() {
-  const entries = [
-    { loc: `${SITE_URL}/`, lastmod: null },
-    { loc: `${SITE_URL}/blog`, lastmod: null },
-  ]
+async function fetchPublishedBlogPosts() {
+  const posts = []
   const seenSlugs = new Set()
-  const signal = AbortSignal.timeout(SITEMAP_FETCH_TIMEOUT_MS)
+  const signal = AbortSignal.timeout(CMS_LIST_FETCH_TIMEOUT_MS)
   let cmsHealthy = true
 
   try {
-    for (let page = 1; page <= SITEMAP_MAX_PAGES; page++) {
+    for (let page = 1; page <= CMS_LIST_MAX_PAGES; page++) {
       const url = `${CMS_URL}/api/public/sites/${SITE_SLUG}/posts?locale=en&limit=50&page=${page}`
       const res = await fetch(url, {
         method: 'GET',
@@ -405,9 +508,25 @@ async function generateSitemapXml() {
         const slug = typeof doc.slug === 'string' ? doc.slug.trim() : ''
         if (!slug || seenSlugs.has(slug)) continue
         seenSlugs.add(slug)
-        entries.push({
-          loc: `${SITE_URL}/blog/${encodeURIComponent(slug)}`,
-          lastmod: toIsoDate(doc.updatedAt) || toIsoDate(doc.publishedAt),
+        const seoMeta = doc.meta ?? doc.seo ?? null
+        const title = cleanInlineText(doc.title) || slug
+        const description = cleanInlineText(
+          (typeof seoMeta?.description === 'string' && seoMeta.description.trim()) ||
+            (typeof doc.excerpt === 'string' && doc.excerpt.trim()) ||
+            '',
+        )
+        const publishedAt = toIsoDate(doc.publishedAt)
+        const updatedAt = toIsoDate(doc.updatedAt)
+        const defaultUrl = `${SITE_URL}/blog/${encodeURIComponent(slug)}`
+        posts.push({
+          slug,
+          url: defaultUrl,
+          canonicalUrl: validateHttpUrl(doc.canonicalUrl) || defaultUrl,
+          title,
+          description,
+          publishedAt,
+          updatedAt,
+          lastmod: updatedAt || publishedAt,
         })
       }
       const totalPages = typeof data?.totalPages === 'number' ? data.totalPages : 1
@@ -416,6 +535,31 @@ async function generateSitemapXml() {
   } catch {
     cmsHealthy = seenSlugs.size > 0
   }
+
+  const ttl = cmsHealthy ? CMS_LIST_CACHE_TTL_MS : CMS_LIST_FALLBACK_TTL_MS
+  cmsPostsListCache = { posts, cmsHealthy, expiresAt: Date.now() + ttl }
+  return cmsPostsListCache
+}
+
+async function getPublishedBlogPosts() {
+  if (cmsPostsListCache.expiresAt > Date.now()) {
+    return cmsPostsListCache
+  }
+  if (!inflightCmsPostsPromise) {
+    inflightCmsPostsPromise = fetchPublishedBlogPosts().finally(() => {
+      inflightCmsPostsPromise = null
+    })
+  }
+  return inflightCmsPostsPromise
+}
+
+async function getSitemapEntry() {
+  const { posts, cmsHealthy } = await getPublishedBlogPosts()
+  const entries = [
+    { loc: `${SITE_URL}/`, lastmod: null },
+    { loc: `${SITE_URL}/blog`, lastmod: null },
+    ...posts.map((post) => ({ loc: post.url, lastmod: post.lastmod })),
+  ]
 
   const urlNodes = entries
     .map(({ loc, lastmod }) =>
@@ -426,22 +570,182 @@ async function generateSitemapXml() {
     .join('\n')
 
   const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urlNodes}\n</urlset>\n`
-  const ttl = cmsHealthy ? SITEMAP_CACHE_TTL_MS : SITEMAP_FALLBACK_TTL_MS
   const cacheControl = cmsHealthy ? 'public, max-age=300' : 'no-cache'
-  sitemapCache = { xml, cacheControl, expiresAt: Date.now() + ttl }
-  return sitemapCache
+  return { xml, cacheControl }
 }
 
-async function getSitemapEntry() {
-  if (sitemapCache.xml && sitemapCache.expiresAt > Date.now()) {
-    return sitemapCache
+function formatIsoDay(iso) {
+  return typeof iso === 'string' && iso.length >= 10 ? iso.slice(0, 10) : null
+}
+
+function buildLlmsTxt(posts) {
+  const { site } = seoData
+  const lines = [
+    `# ${site.appName}`,
+    '',
+    '> DartClip is a free desktop video clipper for macOS (Apple Silicon and Intel) and 64-bit Windows, with an MIT-licensed open-source repository and a self-hosted web workspace option. Local 9:16 video cutting, framing, captions, and rendering run on your computer without an LLM, and optional AI features connect through your own API key (BYOK).',
+    '',
+    'DartClip turns long YouTube, TikTok, Instagram, DVR livestream, and local videos into 9:16, 1:1, or 16:9 clips with on-device face tracking, Facecam Split, Split Screen, Three-Panel layouts, animated captions, hook cards, watermarks, outro clips, and loudness normalization. Desktop projects are stored locally in `~/DartClip`.',
+    '',
+    '## Core Links',
+    '',
+    `- [DartClip Home](${SITE_URL}/): Product overview, interactive 9:16 framing preview, and desktop downloads.`,
+    `- [Desktop Installers (GitHub Releases)](${site.releasesUrl}): Prebuilt macOS (\`.dmg\` for Apple Silicon and Intel) and 64-bit Windows (\`-setup.exe\` for Windows 10/11) installers, including unsigned-app open steps in the release notes.`,
+    `- [Web Platform Demo](${site.webAppUrl}): Browser trial workspace with demo feature and clip-count limits (social account linking is disabled in demo mode).`,
+    `- [GitHub Repository](${site.repoUrl}): MIT-licensed source code for local desktop builds and self-hosted web deployments.`,
+    `- [DartClip Blog](${SITE_URL}/blog): Release notes, 9:16 vertical framing tutorials, and short-form clip production guides.`,
+    `- [Full LLM Reference](${SITE_URL}/llms-full.txt): Complete self-contained product reference, No-LLM vs BYOK capability list, local AI install prompt, system requirements, and FAQ.`,
+    '',
+    '## No-LLM Local Pipeline vs Optional LLM (BYOK)',
+    '',
+    '- No LLM required: Manual time-range cutting, all reframe and layout modes (center crop, on-device face tracking without an LLM, blurred fill, black bars, Facecam Split, manual Split Screen, and Three-Panel), existing YouTube CC/VTT caption burn-in, manual hooks, image or video watermarks, outro clips, audio loudness normalization, Clip Editor, Merge Clips, and social publishing with manual captions.',
+    '- Optional LLM (BYOK): Connect your own LLM API key for Auto and Review Moments transcript scanning, AI Find Moment scene search, automatic social captions/hashtags/pinned comments, Enhance Brief, AI image generation for B-roll and Three-Panel visuals, Split Screen Auto-Match, and AI-drafted hook copy.',
+    `- Separate STT configuration: ${seoData.locales.en.llmComparison.footnote}`,
+  ]
+
+  if (posts.length > 0) {
+    lines.push('', '## Blog', '')
+    for (const post of posts) {
+      const label = escapeMarkdownLinkLabel(post.title)
+      if (post.description) {
+        lines.push(`- [${label}](${post.canonicalUrl}): ${post.description}`)
+      } else {
+        lines.push(`- [${label}](${post.canonicalUrl})`)
+      }
+    }
   }
-  if (!inflightSitemapPromise) {
-    inflightSitemapPromise = generateSitemapXml().finally(() => {
-      inflightSitemapPromise = null
-    })
+
+  lines.push('')
+  return lines.join('\n')
+}
+
+function formatRequirementsList(rows) {
+  return rows.map((row) => `- ${row.label}: ${row.value}`)
+}
+
+function buildLlmsFullTxt(posts) {
+  const { site } = seoData
+  const en = seoData.locales.en
+  const macReqs = en.systemRequirements.macos
+  const winReqs = en.systemRequirements.windows
+
+  const lines = [
+    `# ${site.appName}: Full Product Reference`,
+    '',
+    '> DartClip is a free desktop video clipper for macOS (Apple Silicon and Intel) and 64-bit Windows, with an MIT-licensed open-source repository and a self-hosted web workspace option. Local 9:16 video cutting, framing, captions, and rendering run on your computer without an LLM, and optional AI features connect through your own API key (BYOK).',
+    '',
+    '## Product Overview',
+    '',
+    '- Desktop App (macOS and Windows, free): Cut, reframe (9:16, 1:1, 16:9), caption, edit, merge, and render short-form clips directly on your own computer with no paywall, subscription, or expiring monthly credits. Desktop projects and history are stored locally in `~/DartClip`.',
+    '- Self-Hosted Web Workspace (MIT open-source): Deploy the full web stack on your own server for team workspaces, clip scheduling, multi-account YouTube, Instagram, and TikTok publishing, and view-count sync. Optional AI/LLM automation runs with your own API key (BYOK).',
+    `- Web Platform Demo (${site.webAppUrl}): Test the workspace in your browser before installing. Demo mode caps clip generation count, restricts select features to keep the public server stable, and disables social media account linking.`,
+    '',
+    '## Core Links',
+    '',
+    `- [DartClip Home](${SITE_URL}/)`,
+    `- [DartClip Blog](${SITE_URL}/blog)`,
+    `- [Concise LLM Index](${SITE_URL}/llms.txt)`,
+    `- [Full LLM Reference](${SITE_URL}/llms-full.txt)`,
+    `- [Latest Desktop Installers (GitHub Releases)](${site.releasesUrl})`,
+    `- [GitHub Repository](${site.repoUrl})`,
+    `- [Self-Hosting Guide](${site.repoGuides.selfHosted.en})`,
+    `- [Build Desktop From Source Guide](${site.repoGuides.desktopBuild.en})`,
+    `- [Web Platform Demo](${site.webAppUrl})`,
+    `- [Privacy Policy](${site.privacyUrl})`,
+    `- [Terms of Service](${site.termsUrl})`,
+    `- [Open-Source License (MIT)](${site.licenseUrl})`,
+    '',
+    '## No-LLM Local Capabilities vs Optional LLM (BYOK)',
+    '',
+    '### Works Without Any LLM API Key',
+    '',
+    ...en.llmComparison.withoutLlmItems.map((item) => `- ${item}`),
+    '',
+    '### Optional With Your Own LLM API Key (BYOK)',
+    '',
+    ...en.llmComparison.withLlmItems.map((item) => `- ${item}`),
+    '',
+    en.llmComparison.footnote,
+    '',
+    '## Desktop Installers (macOS and Windows)',
+    '',
+    `- Direct Releases page: ${site.releasesUrl}`,
+    `- macOS (${site.downloads.macos.arch}): Separate \`.dmg\` installers for Apple Silicon (\`arm64\`) and 64-bit Intel (\`x64\`).`,
+    `- Windows (${site.downloads.windows.arch}): \`-setup.exe\` installer for 64-bit Windows 10 (21H2+) and Windows 11 (\`x64\`). 32-bit Windows is not supported.`,
+    '- Unsigned-app release-notes note: Prebuilt desktop installers on GitHub Releases are currently unsigned; the GitHub release notes include step-by-step instructions to open the unsigned desktop app locally on macOS and Windows.',
+    '',
+    '## Self-Hosted Workspace & Local Install',
+    '',
+    `- Repository (${site.licenseUrl}): ${site.repoUrl}`,
+    `- Self-hosting instructions: ${site.repoGuides.selfHosted.en}`,
+    `- Desktop source build instructions: ${site.repoGuides.desktopBuild.en}`,
+    '- Self-hosted BYOK: Configure optional LLM and speech-to-text providers in `.env` (copied from `.env.example`) using your own API keys.',
+    '',
+    '### AI Agent Local Install Prompt',
+    '',
+    'Paste this prompt into Claude Code, Cursor, Codex, or another coding agent to clone and set up DartClip locally:',
+    '',
+    '```text',
+    en.aiInstallCommand,
+    '```',
+    '',
+    '## Desktop System Requirements',
+    '',
+    '### macOS',
+    '',
+    'Minimum:',
+    ...formatRequirementsList(macReqs.minimum),
+    '',
+    'Recommended:',
+    ...formatRequirementsList(macReqs.recommended),
+    '',
+    macReqs.note,
+    '',
+    '### Windows',
+    '',
+    'Minimum:',
+    ...formatRequirementsList(winReqs.minimum),
+    '',
+    'Recommended:',
+    ...formatRequirementsList(winReqs.recommended),
+    '',
+    winReqs.note,
+    '',
+    '## Frequently Asked Questions',
+  ]
+
+  en.faqItems.forEach((item, index) => {
+    lines.push('', `### ${index + 1}. ${item.question}`, '', item.answer)
+  })
+
+  if (posts.length > 0) {
+    lines.push('', '## Published Blog Articles')
+    for (const post of posts) {
+      const label = escapeMarkdownLinkLabel(post.title)
+      const pubDay = formatIsoDay(post.publishedAt)
+      const updDay = formatIsoDay(post.updatedAt)
+      const dateParts = []
+      if (pubDay) dateParts.push(`Published: ${pubDay}`)
+      if (updDay && updDay !== pubDay) dateParts.push(`Updated: ${updDay}`)
+
+      lines.push('', `### [${label}](${post.canonicalUrl})`)
+      if (dateParts.length > 0) {
+        lines.push(dateParts.join(' · '))
+      }
+      if (post.description) {
+        lines.push('', post.description)
+      }
+    }
   }
-  return inflightSitemapPromise
+
+  lines.push('')
+  return lines.join('\n')
+}
+
+function getLlmsCacheControl(cmsHealthy) {
+  return cmsHealthy
+    ? 'public, max-age=300, stale-while-revalidate=600'
+    : 'public, max-age=60, stale-while-revalidate=300'
 }
 
 function sendText(req, res, status, contentType, cacheControl, body, extraHeaders = {}) {
@@ -609,6 +913,32 @@ async function handleRequest(req, res) {
     return
   }
 
+  if (pathname === '/llms.txt') {
+    const { posts, cmsHealthy } = await getPublishedBlogPosts()
+    sendText(
+      req,
+      res,
+      200,
+      'text/markdown; charset=utf-8',
+      getLlmsCacheControl(cmsHealthy),
+      buildLlmsTxt(posts),
+    )
+    return
+  }
+
+  if (pathname === '/llms-full.txt') {
+    const { posts, cmsHealthy } = await getPublishedBlogPosts()
+    sendText(
+      req,
+      res,
+      200,
+      'text/markdown; charset=utf-8',
+      getLlmsCacheControl(cmsHealthy),
+      buildLlmsFullTxt(posts),
+    )
+    return
+  }
+
   if (pathname !== '/' && pathname !== '/index.html') {
     const relativeSubpath = pathname.replace(/^\/+/, '')
     const candidatePath = path.resolve(DIST_DIR, relativeSubpath)
@@ -642,6 +972,8 @@ async function handleRequest(req, res) {
       noIndex: false,
       ogType: 'website',
       ogImage: DEFAULT_OG_IMAGE,
+      ogImageAlt: HOME_OG_IMAGE_ALT,
+      jsonLd: HOME_JSON_LD_ID,
     })
     sendText(req, res, 200, 'text/html; charset=utf-8', 'no-cache', html)
     return
@@ -656,6 +988,7 @@ async function handleRequest(req, res) {
       noIndex: false,
       ogType: 'website',
       ogImage: DEFAULT_OG_IMAGE,
+      ogImageAlt: BLOG_OG_IMAGE_ALT,
     })
     sendText(req, res, 200, 'text/html; charset=utf-8', 'no-cache', html)
     return
@@ -693,6 +1026,7 @@ async function handleRequest(req, res) {
       noIndex: false,
       ogType: 'website',
       ogImage: DEFAULT_OG_IMAGE,
+      ogImageAlt: BLOG_OG_IMAGE_ALT,
     })
     sendText(req, res, 200, 'text/html; charset=utf-8', 'no-cache', html)
     return
@@ -719,7 +1053,9 @@ const server = createServer((req, res) => {
 })
 
 server.listen(PORT, HOSTNAME, () => {
-  process.stdout.write(`DartClip landing server listening on http://${HOSTNAME}:${PORT}\n`)
+  const addr = server.address()
+  const actualPort = typeof addr === 'object' && addr ? addr.port : PORT
+  process.stdout.write(`DartClip landing server listening on http://${HOSTNAME}:${actualPort}\n`)
 })
 
 function shutdown() {
