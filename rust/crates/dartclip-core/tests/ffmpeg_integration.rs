@@ -528,6 +528,8 @@ async fn editor_source_preview_matches_trimmed_manual_facecam_render() {
                 url: "https://example.test/original.mp4".into(),
                 start_sec: 0.5,
                 end_sec: 1.5,
+                segments: None,
+                editor_source_cache_scope: None,
                 out_path: preview_rel.into(),
             },
             &cancel,
@@ -1175,6 +1177,8 @@ async fn direct_editor_preview_starts_on_the_requested_frame_and_audio_in_one_en
                 url: "https://example.test/video".into(),
                 start_sec: 1.,
                 end_sec: 1.8,
+                segments: None,
+                editor_source_cache_scope: None,
                 out_path: "preview.mp4".into(),
             },
             &CancellationToken::new(),
@@ -5127,4 +5131,247 @@ async fn merged_clip_with_baked_intro_rerenders_from_master_without_stt_or_doubl
     assert!(sq_top[2] > 180 && sq_top[0] < 80, "square top edge clipped: {sq_top:?}");
 
     assert_eq!(std::fs::read(&master_path).unwrap(), master_bytes);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn multipart_six_segment_over_30m_editor_source_reuses_render_cache_and_maps_composition() {
+    use dartclip_core::{
+        models::MediaCutSegment,
+        render_source_cache::CookieSource,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut tools = tools(root).await;
+    let clips_dir = root.join("clips");
+    let work_dir = root.join("work");
+    std::fs::create_dir_all(&clips_dir).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let downloads_log = root.join("downloads.log");
+    let ytdlp = root.join("yt-dlp-multipart");
+    std::fs::write(
+        &ytdlp,
+        format!(
+            r#"#!/bin/sh
+ffmpeg_bin=""
+section=""
+out=""
+skip=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -j) printf '%s\n' '{{"protocol":"https","live_status":"not_live","duration":3600.0}}'; exit 0;;
+    --skip-download) skip=1; shift;;
+    --ffmpeg-location) ffmpeg_bin="$2"; shift 2;;
+    --download-sections) section="$2"; shift 2;;
+    -o) out="$2"; shift 2;;
+    *) shift;;
+  esac
+done
+[ -n "$ffmpeg_bin" ] || ffmpeg_bin=ffmpeg
+if [ -n "$skip" ]; then
+  printf '%s\n' '{{"protocol":"https","live_status":"not_live","duration":3600.0}}'
+  exit 0
+fi
+printf '%s\n' "$section" >> "{log}"
+dest="${{out%.*}}.mp4"
+start=$(printf '%s' "$section" | sed -E 's/^\*([0-9.]+)-.*/\1/')
+end=$(printf '%s' "$section" | sed -E 's/^\*[0-9.]+-([0-9.]+).*/\1/')
+dur=$(awk "BEGIN {{ printf \"%.3f\", $end - $start }}")
+color=$(awk "BEGIN {{
+  if ($start >= 3000) print \"blue\";
+  else if ($start >= 2400) print \"0x00ff00\";
+  else if ($start >= 1700) print \"magenta\";
+  else if ($start >= 1100) print \"cyan\";
+  else if ($start >= 600) print \"yellow\";
+  else print \"red\";
+}}")
+size=$(awk "BEGIN {{ if ($end > 3069.1) print \"640x360\"; else print \"320x180\"; }}")
+"$ffmpeg_bin" -y -hide_banner -loglevel error \
+  -f lavfi -i "color=c=${{color}}:s=${{size}}:r=30:d=${{dur}}" \
+  -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=${{dur}}" \
+  -c:v libx264 -pix_fmt yuv420p -g 15 -c:a aac -shortest "$dest"
+"#,
+            log = downloads_log.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ytdlp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tools.ytdlp = ytdlp;
+
+    let make_pipeline = || {
+        let mut cfg = PipelineConfig::new(tools.clone(), &clips_dir);
+        cfg.temp_root = Some(work_dir.clone());
+        cfg.font_dir = Some(fonts());
+        cfg.render_source_cache.min_free_bytes_override = Some(0);
+        cfg.render_source_cache.cookie_source = CookieSource::Fixed(None);
+        cfg.render_source_cache.ytdlp_config_paths_override = Some(vec![]);
+        cfg.render_source_cache.external_auth_env_override = Some(false);
+        Pipeline::new(cfg)
+    };
+    let dl_count = || {
+        std::fs::read_to_string(&downloads_log)
+            .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0)
+    };
+
+    let url = "https://example.test/six-part-long-vod";
+    let scope = "workspace:owner-6part";
+    let six_parts = vec![
+        MediaCutSegment { start_sec: 311.0, end_sec: 312.0 },
+        MediaCutSegment { start_sec: 642.0, end_sec: 643.0 },
+        MediaCutSegment { start_sec: 1180.0, end_sec: 1181.0 },
+        MediaCutSegment { start_sec: 1760.0, end_sec: 1761.0 },
+        MediaCutSegment { start_sec: 2480.0, end_sec: 2481.0 },
+        MediaCutSegment { start_sec: 3068.0, end_sec: 3069.0 },
+    ];
+    let cancel = CancellationToken::new();
+
+    // 1. Export render populates .render-source-cache/v1 for all 6 disjoint clusters across 311..3069s (>30m span).
+    let export_job = JobData::from_json(serde_json::json!({
+        "jobId": "export-6part",
+        "url": url,
+        "editorSourceCacheScope": scope,
+        "mode": "manual",
+        "aspectRatio": "9:16",
+        "reframe": "center_crop",
+        "captions": false,
+        "normalizeAudio": false,
+        "hookBanner": false,
+        "hookText": "",
+        "ranges": [{
+            "start": 311.0,
+            "end": 3069.0,
+            "title": "Six Part Clip",
+            "primarySegments": six_parts,
+        }]
+    }))
+    .unwrap();
+    make_pipeline()
+        .run_job(&export_job, &cancel, |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(dl_count(), 6, "initial 6-part export must fetch 6 cluster sections");
+
+    // 2. Warm multi-part editor-source reuses all 6 .render-source-cache/v1 entries with 0 network downloads
+    // and never clamps Part 5 (41:20 = 2480s) or Part 6 (51:08 = 3068s) at 1800s.
+    let preview = make_pipeline()
+        .run_editor_source(
+            &EditorSourceRequest {
+                url: url.into(),
+                start_sec: 311.0,
+                end_sec: 3069.0,
+                segments: Some(six_parts.clone()),
+                editor_source_cache_scope: Some(scope.into()),
+                out_path: ".editor-source/stitched-6part.mp4".into(),
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        dl_count(),
+        6,
+        "warm multi-part editor-source must reuse .render-source-cache/v1 with 0 downloads"
+    );
+    assert!(!preview.reached_eof);
+    assert!(
+        (preview.duration_sec - 6.0).abs() < 0.15,
+        "expected ~6.0s stitched proxy, got {}",
+        preview.duration_sec
+    );
+    let proxy_map = preview.proxy_segments.clone().expect("proxySegments");
+    assert_eq!(proxy_map.len(), 6);
+    assert_eq!(proxy_map[0].source_start_sec, 311.0);
+    assert_eq!(proxy_map[0].proxy_start_sec, 0.0);
+    assert_eq!(proxy_map[4].source_start_sec, 2480.0);
+    assert_eq!(proxy_map[4].proxy_start_sec, 4.0);
+    assert_eq!(proxy_map[5].source_start_sec, 3068.0);
+    assert_eq!(proxy_map[5].proxy_start_sec, 5.0);
+
+    let proxy_path = clips_dir.join(&preview.file);
+    let proxy_bytes = std::fs::read(&proxy_path).unwrap();
+    let atom = |tag: &[u8]| proxy_bytes.windows(4).position(|w| w == tag).unwrap();
+    assert!(atom(b"moov") < atom(b"mdat"), "stitched proxy must be +faststart");
+
+    let p1 = frame(&tools, &proxy_path, "0.5");
+    let p5 = frame(&tools, &proxy_path, "4.5");
+    let p6 = frame(&tools, &proxy_path, "5.5");
+    assert_rgb(&p1, p1.width() / 2, p1.height() / 2, [255, 0, 0]);
+    assert_rgb(&p5, p5.width() / 2, p5.height() / 2, [0, 255, 0]);
+    assert_rgb(&p6, p6.width() / 2, p6.height() / 2, [0, 0, 255]);
+
+    // 3. Composition preview maps canonical 311..3069s cuts onto proxy coordinates via primarySegmentMap.
+    let comp_job = JobData::from_json(serde_json::json!({
+        "jobId": "comp-6part",
+        "url": url,
+        "primarySource": {
+            "kind": "upload",
+            "filePath": ".editor-source/stitched-6part.mp4",
+            "durationSec": preview.duration_sec,
+        },
+        "mode": "manual",
+        "aspectRatio": "9:16",
+        "reframe": "center_crop",
+        "captions": false,
+        "normalizeAudio": false,
+        "hookBanner": false,
+        "hookText": "",
+        "ranges": [{
+            "start": 311.0,
+            "end": 3069.0,
+            "title": "Six Part Clip",
+            "primarySegments": six_parts,
+        }],
+        "editorCompositionPrep": {
+            "outPath": ".editor-composition/comp-6part.mp4",
+            "maxWidth": 540,
+            "primarySegmentMap": proxy_map,
+        }
+    }))
+    .unwrap();
+    let comp_res = make_pipeline()
+        .run_job(&comp_job, &cancel, |_| async {})
+        .await
+        .unwrap();
+    let comp_meta = comp_res.editor_composition.expect("editorComposition");
+    assert_eq!(comp_meta.frame_count, 180);
+    let comp_path = clips_dir.join(&comp_meta.file);
+    let comp_info = probe_media(&tools.ffprobe, &comp_path).await.unwrap();
+    assert!((comp_info.duration - 6.0).abs() < 0.15);
+    let c1 = frame(&tools, &comp_path, "0.5");
+    let c5 = frame(&tools, &comp_path, "4.5");
+    let c6 = frame(&tools, &comp_path, "5.5");
+    assert_rgb(&c1, c1.width() / 2, c1.height() / 2, [255, 0, 0]);
+    assert_rgb(&c5, c5.width() / 2, c5.height() / 2, [0, 255, 0]);
+    assert_rgb(&c6, c6.width() / 2, c6.height() / 2, [0, 0, 255]);
+
+    // 4. Expanding Part 6 fetches ONLY the uncovered 6th segment (even at different 640x360 resolution)
+    // while reusing cached Parts 1..5 without resolution concat errors.
+    let mut expanded_parts = six_parts.clone();
+    expanded_parts[5].end_sec = 3069.5;
+    let expanded_preview = make_pipeline()
+        .run_editor_source(
+            &EditorSourceRequest {
+                url: url.into(),
+                start_sec: 311.0,
+                end_sec: 3069.5,
+                segments: Some(expanded_parts),
+                editor_source_cache_scope: Some(scope.into()),
+                out_path: ".editor-source/stitched-6part-expanded.mp4".into(),
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        dl_count(),
+        7,
+        "expanding Part 6 must download only the 1 uncovered segment"
+    );
+    assert!((expanded_preview.duration_sec - 6.5).abs() < 0.15);
+    let exp_path = clips_dir.join(&expanded_preview.file);
+    let exp_p6 = frame(&tools, &exp_path, "6.2");
+    assert_rgb(&exp_p6, exp_p6.width() / 2, exp_p6.height() / 2, [0, 0, 255]);
 }

@@ -18,7 +18,14 @@ import {
 import { FileInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
 import { unlink } from 'node:fs/promises';
-import { CLIP_IMPORT_CHUNK_BYTES, type ClipEditorActiveRendersResponse, type UserRole } from '@clipper/shared';
+import {
+  CLIP_IMPORT_CHUNK_BYTES,
+  normalizeEditorSourceSegments,
+  parseEditorSegmentsQuery,
+  type ClipEditorActiveRendersResponse,
+  type MediaCutSegment,
+  type UserRole,
+} from '@clipper/shared';
 import { ClipEditorService } from './clip-editor.service';
 import { ClipEditorSourceService } from './clip-editor-source.service';
 import { ClipMergeService } from './clip-merge.service';
@@ -162,16 +169,27 @@ export class ClipsController {
     @Query('secondaryClipId') secondaryClipId?: string,
     @Query('secondaryStart') secondaryStart?: string,
     @Query('secondaryEnd') secondaryEnd?: string,
+    @Query('sourceSegments') sourceSegments?: string,
   ) {
     const range = parseSourceRangeQuery(sourceStart, sourceEnd);
+    const segments = parseSourceSegmentsQuery(sourceSegments);
+    if (range && segments) {
+      throw new BadRequestException('sourceSegments tidak dapat digabung dengan sourceStart dan sourceEnd.');
+    }
     if (secondaryClipId === undefined && secondaryStart === undefined && secondaryEnd === undefined) {
-      return this.editor.get(id, user.id, range);
+      return this.editor.get(id, user.id, range, undefined, segments);
     }
     if (typeof secondaryClipId !== 'string' || !secondaryClipId.trim()
       || secondaryStart === undefined || secondaryEnd === undefined) {
       throw new BadRequestException('secondaryClipId, secondaryStart, dan secondaryEnd harus diisi bersamaan.');
     }
-    return this.editor.get(id, user.id, range, { clipId: secondaryClipId, ...parseSourceRangePair(secondaryStart, secondaryEnd) });
+    return this.editor.get(
+      id,
+      user.id,
+      range,
+      { clipId: secondaryClipId, ...parseSourceRangePair(secondaryStart, secondaryEnd) },
+      segments,
+    );
   }
 
   @Get(':id/editor/source')
@@ -202,8 +220,8 @@ export class ClipsController {
     @Body() body: unknown,
     @CurrentUser() user: { id: string },
   ) {
-    const { range, secondaryClipId } = parseSourceRetryBody(body);
-    return this.editor.retrySource(id, user.id, range, secondaryClipId);
+    const { range, secondaryClipId, segments } = parseSourceRetryBody(body);
+    return this.editor.retrySource(id, user.id, range, secondaryClipId, segments);
   }
 
   @Get(':id/editor/filmstrip/:sourceKey/:tier/:page')
@@ -340,14 +358,48 @@ function parseSourceRangeQuery(
   return parseSourceRangePair(sourceStart, sourceEnd);
 }
 
-function parseSourceRetryBody(body: unknown): { range?: { start: number; end: number }; secondaryClipId?: string } {
+function parseSourceSegmentsQuery(sourceSegments: string | undefined): MediaCutSegment[] | undefined {
+  if (sourceSegments === undefined) return undefined;
+  const parsed = parseEditorSegmentsQuery(sourceSegments);
+  if (!parsed || parsed.length < 2) {
+    throw new BadRequestException('Rentang segmen pratinjau sumber tidak valid.');
+  }
+  return parsed;
+}
+
+function parseSourceRetryBody(body: unknown): {
+  range?: { start: number; end: number };
+  secondaryClipId?: string;
+  segments?: MediaCutSegment[];
+} {
   if (body === undefined) return {};
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw new BadRequestException('Body retry tidak valid.');
   }
-  const { start, end, secondaryClipId } = body as { start?: unknown; end?: unknown; secondaryClipId?: unknown };
+  const { start, end, secondaryClipId, segments } = body as {
+    start?: unknown;
+    end?: unknown;
+    secondaryClipId?: unknown;
+    segments?: unknown;
+  };
   if (secondaryClipId !== undefined) {
     if (typeof secondaryClipId !== 'string' || !secondaryClipId) throw new BadRequestException('ID video sekunder tidak valid.');
+  }
+  if (segments !== undefined) {
+    if (start !== undefined || end !== undefined) {
+      throw new BadRequestException('segments tidak dapat digabung dengan start dan end.');
+    }
+    if (secondaryClipId !== undefined) {
+      throw new BadRequestException('segments tidak didukung untuk sumber sekunder.');
+    }
+    if (!Array.isArray(segments) || segments.length < 2) {
+      throw new BadRequestException('Rentang segmen pratinjau sumber tidak valid.');
+    }
+    const normalized = normalizeEditorSourceSegments(segments as MediaCutSegment[]);
+    if (!normalized || normalized.length < 2) {
+      throw new BadRequestException('Rentang segmen pratinjau sumber tidak valid.');
+    }
+    return { segments: normalized };
   }
   if (start === undefined && end === undefined) return { secondaryClipId };
   if (typeof start !== 'number' || typeof end !== 'number') {

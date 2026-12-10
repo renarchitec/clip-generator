@@ -774,12 +774,22 @@ export interface CaptureFrameJobResult {
   sizeBytes: number;
 }
 
+/** Maps an absolute primary-source range onto its local time range inside a stitched preview proxy. */
+export interface EditorSourceSegmentMap {
+  sourceStartSec: number;
+  sourceEndSec: number;
+  proxyStartSec: number;
+  proxyEndSec: number;
+}
+
 export interface EditorSourceJobData {
   /** AES-GCM cookies.txt for yt-dlp; the worker bridge decrypts it per task. */
   ytdlpCookiesEnc?: string;
+  editorSourceCacheScope?: string;
   url: string;
   startSec: number;
   endSec: number;
+  segments?: MediaCutSegment[];
   outPath: string;
 }
 
@@ -789,6 +799,7 @@ export interface EditorSourceJobResult {
   width: number;
   height: number;
   reachedEof?: boolean;
+  proxySegments?: EditorSourceSegmentMap[];
 }
 
 export type ClipEditorSourcePrepStatus = 'ready' | 'preparing' | 'failed' | 'unavailable';
@@ -802,11 +813,13 @@ export type ClipEditorSourceErrorCode =
 
 export interface ClipEditorSourcePrep {
   status: ClipEditorSourcePrepStatus;
-  /** Trim window this preparation (or cache) belongs to. */
+  /** Trim window or multi-segment key this preparation (or cache) belongs to. */
   rangeKey: string;
   /** Bounds of the ready file in original source seconds. */
   coveredStartSec?: number;
   coveredEndSec?: number;
+  /** Explicit segment-to-proxy mapping when `sourceUrl` is a stitched multi-part preview proxy. */
+  coveredSegments?: EditorSourceSegmentMap[];
   reachedEof?: boolean;
   errorCode?: ClipEditorSourceErrorCode;
   error?: string;
@@ -880,6 +893,8 @@ export interface EditorFilmstripSource {
   durationSec: number;
   /** /api/clips/:id/editor/filmstrip/:sourceKey */
   url: string;
+  /** Present when the filmstrip source file is a stitched multi-part preview proxy. */
+  segmentMap?: EditorSourceSegmentMap[];
 }
 
 export interface EditorFilmstripSources {
@@ -918,6 +933,230 @@ export const EDITOR_CAPTION_SOURCE_MAX_BYTES = 1024 * 1024;
 export const EDITOR_ID_REGEX = /^[A-Za-z0-9_-]{1,64}$/;
 export const EDITOR_FILMSTRIP_KEY_REGEX = /^[0-9a-f]{64}$/;
 export const EDITOR_FILMSTRIP_SOURCE_KEY_REGEX = EDITOR_FILMSTRIP_KEY_REGEX;
+export const EDITOR_SOURCE_CLUSTER_GAP_SEC = 15;
+export const EDITOR_SOURCE_SINGLE_WINDOW_MAX_SEC = 900;
+
+function roundEditorMs(sec: number): number {
+  const rounded = Math.round(sec * 1000) / 1000;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+export function clusterEditorSourceSegments(
+  cuts: readonly MediaCutSegment[],
+  maxGapSec = EDITOR_SOURCE_CLUSTER_GAP_SEC,
+  maxWindowSec = EDITOR_SOURCE_SINGLE_WINDOW_MAX_SEC,
+): MediaCutSegment[] {
+  const valid = cuts
+    .filter(
+      (cut) =>
+        Number.isFinite(cut.startSec) &&
+        Number.isFinite(cut.endSec) &&
+        cut.startSec >= 0 &&
+        cut.endSec > cut.startSec,
+    )
+    .map((cut) => ({
+      startSec: roundEditorMs(cut.startSec),
+      endSec: roundEditorMs(cut.endSec),
+    }))
+    .sort((a, b) => a.startSec - b.startSec);
+  if (!valid.length) return [];
+  const clusters: MediaCutSegment[] = [{ ...valid[0] }];
+  for (let i = 1; i < valid.length; i += 1) {
+    const next = valid[i];
+    const last = clusters[clusters.length - 1];
+    const mergedEnd = Math.max(last.endSec, next.endSec);
+    if (next.startSec - last.endSec <= maxGapSec && mergedEnd - last.startSec <= maxWindowSec) {
+      last.endSec = mergedEnd;
+    } else {
+      clusters.push({ ...next });
+    }
+  }
+  return clusters;
+}
+
+export function editorSegmentsTotalDurationSec(segments: readonly MediaCutSegment[]): number {
+  return segments.reduce((sum, seg) => sum + Math.max(0, seg.endSec - seg.startSec), 0);
+}
+
+export function formatEditorSegmentsRangeKey(segments: readonly MediaCutSegment[]): string {
+  return segments
+    .map((seg) => `${roundEditorMs(seg.startSec)}:${roundEditorMs(seg.endSec)}`)
+    .join(',');
+}
+
+export function normalizeEditorSourceSegments(
+  segments: readonly MediaCutSegment[],
+  maxTotalSec = EDITOR_MAX_PREP_SPAN_SEC,
+): MediaCutSegment[] | null {
+  if (!Array.isArray(segments) || segments.length < 1 || segments.length > EDITOR_MAX_SEGMENTS) {
+    return null;
+  }
+  const out: MediaCutSegment[] = [];
+  let totalSec = 0;
+  for (let i = 0; i < segments.length; i += 1) {
+    const raw = segments[i];
+    if (!raw || !Number.isFinite(raw.startSec) || !Number.isFinite(raw.endSec) || raw.startSec < 0) {
+      return null;
+    }
+    if (i > 0 && raw.startSec < out[i - 1].endSec - 0.001) {
+      return null;
+    }
+    const startSec = roundEditorMs(i === 0 ? raw.startSec : Math.max(raw.startSec, out[i - 1].endSec));
+    const endSec = roundEditorMs(raw.endSec);
+    if (
+      endSec - startSec < EDITOR_MIN_SEGMENT_SEC - 1e-9 ||
+      editorSegmentFrames(startSec, endSec) < EDITOR_MIN_SEGMENT_FRAMES
+    ) {
+      return null;
+    }
+    totalSec += endSec - startSec;
+    out.push({ startSec, endSec });
+  }
+  if (totalSec <= 0 || totalSec > maxTotalSec + 1e-6) {
+    return null;
+  }
+  return out;
+}
+
+export function parseEditorSegmentsQuery(
+  raw: string,
+  maxTotalSec = EDITOR_MAX_PREP_SPAN_SEC,
+): MediaCutSegment[] | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parts = trimmed.split(',');
+  if (parts.length < 2 || parts.length > EDITOR_MAX_SEGMENTS) return null;
+  const parsed: MediaCutSegment[] = [];
+  for (const part of parts) {
+    const token = part.trim();
+    if (!/^\d+(?:\.\d+)?:\d+(?:\.\d+)?$/.test(token)) return null;
+    const [startRaw, endRaw] = token.split(':');
+    parsed.push({ startSec: Number(startRaw), endSec: Number(endRaw) });
+  }
+  return normalizeEditorSourceSegments(parsed, maxTotalSec);
+}
+
+export function buildEditorProxySegmentMap(
+  segments: readonly MediaCutSegment[],
+): EditorSourceSegmentMap[] {
+  const out: EditorSourceSegmentMap[] = [];
+  let cursorFrames = 0;
+  for (const seg of segments) {
+    const frames = editorSegmentFrames(seg.startSec, seg.endSec);
+    const proxyStartSec = Math.round((cursorFrames / EDITOR_TIMELINE_FPS) * 1_000_000) / 1_000_000;
+    cursorFrames += frames;
+    const proxyEndSec = Math.round((cursorFrames / EDITOR_TIMELINE_FPS) * 1_000_000) / 1_000_000;
+    out.push({
+      sourceStartSec: roundEditorMs(seg.startSec),
+      sourceEndSec: roundEditorMs(seg.endSec),
+      proxyStartSec,
+      proxyEndSec,
+    });
+  }
+  return out;
+}
+
+export function isValidEditorProxySegmentMap(
+  segmentMap: readonly EditorSourceSegmentMap[] | null | undefined,
+): segmentMap is readonly EditorSourceSegmentMap[] {
+  if (!Array.isArray(segmentMap) || segmentMap.length < 1 || segmentMap.length > EDITOR_MAX_SEGMENTS) {
+    return false;
+  }
+  for (let i = 0; i < segmentMap.length; i += 1) {
+    const seg = segmentMap[i];
+    if (
+      !seg ||
+      !Number.isFinite(seg.sourceStartSec) ||
+      !Number.isFinite(seg.sourceEndSec) ||
+      !Number.isFinite(seg.proxyStartSec) ||
+      !Number.isFinite(seg.proxyEndSec) ||
+      seg.sourceStartSec < 0 ||
+      seg.sourceEndSec <= seg.sourceStartSec ||
+      seg.proxyStartSec < 0 ||
+      seg.proxyEndSec <= seg.proxyStartSec
+    ) {
+      return false;
+    }
+    if (i > 0) {
+      const prev = segmentMap[i - 1];
+      if (seg.sourceStartSec < prev.sourceEndSec - 0.001 || seg.proxyStartSec < prev.proxyEndSec - 0.001) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+export function areSegmentsCoveredByProxyMap(
+  requested: readonly MediaCutSegment[],
+  covered: readonly EditorSourceSegmentMap[] | null | undefined,
+  epsSec = 0.05,
+): boolean {
+  if (!requested.length || !isValidEditorProxySegmentMap(covered)) return false;
+  return requested.every((req) =>
+    covered.some(
+      (cov) =>
+        cov.sourceStartSec <= req.startSec + epsSec && cov.sourceEndSec >= req.endSec - epsSec,
+    ),
+  );
+}
+
+export function mapSourceSecToProxySec(
+  segmentMap: readonly EditorSourceSegmentMap[] | null | undefined,
+  fallbackOffsetSec: number,
+  sourceSec: number,
+): number {
+  if (!segmentMap || segmentMap.length === 0) {
+    return Math.max(0, sourceSec - fallbackOffsetSec);
+  }
+  const first = segmentMap[0];
+  if (sourceSec <= first.sourceStartSec) {
+    return Math.max(0, first.proxyStartSec);
+  }
+  for (let i = 0; i < segmentMap.length; i += 1) {
+    const seg = segmentMap[i];
+    const isLast = i === segmentMap.length - 1;
+    if (sourceSec < seg.sourceStartSec) {
+      return Math.max(0, seg.proxyStartSec);
+    }
+    if (isLast ? sourceSec <= seg.sourceEndSec : sourceSec < seg.sourceEndSec) {
+      const proxySpan = Math.max(0, seg.proxyEndSec - seg.proxyStartSec);
+      const local = Math.max(0, Math.min(proxySpan, sourceSec - seg.sourceStartSec));
+      return seg.proxyStartSec + local;
+    }
+  }
+  const last = segmentMap[segmentMap.length - 1];
+  return Math.max(0, last.proxyEndSec);
+}
+
+export function mapProxySecToSourceSec(
+  segmentMap: readonly EditorSourceSegmentMap[] | null | undefined,
+  fallbackOffsetSec: number,
+  proxySec: number,
+): number {
+  if (!segmentMap || segmentMap.length === 0) {
+    return fallbackOffsetSec + Math.max(0, proxySec);
+  }
+  const t = Math.max(0, proxySec);
+  const first = segmentMap[0];
+  if (t <= first.proxyStartSec) {
+    return first.sourceStartSec;
+  }
+  for (let i = 0; i < segmentMap.length; i += 1) {
+    const seg = segmentMap[i];
+    const isLast = i === segmentMap.length - 1;
+    if (t < seg.proxyStartSec) {
+      return seg.sourceStartSec;
+    }
+    if (isLast ? t <= seg.proxyEndSec : t < seg.proxyEndSec) {
+      const sourceSpan = Math.max(0, seg.sourceEndSec - seg.sourceStartSec);
+      const local = Math.max(0, Math.min(sourceSpan, t - seg.proxyStartSec));
+      return seg.sourceStartSec + local;
+    }
+  }
+  const last = segmentMap[segmentMap.length - 1];
+  return last.sourceEndSec;
+}
 
 export function editorSegmentFrames(startSec: number, endSec: number): number {
   return Math.max(1, Math.floor((endSec - startSec) * EDITOR_TIMELINE_FPS + 0.5));
@@ -1249,9 +1488,11 @@ export interface ClipEditorResponse {
   sourceUrl: string | null;
   /**
    * Seconds on the original source timeline that map to `currentTime = 0` on `sourceUrl`.
-   * Set when `sourceUrl` is a trimmed section download; omit for full upload/clip files (offset 0).
+   * Set when `sourceUrl` is a trimmed section download; omit for full upload/clip files (offset 0) or when `sourceSegmentMap` is present.
    */
   sourceTimelineOffset?: number;
+  /** Explicit segment-to-proxy mapping when `sourceUrl` is a stitched multi-part preview proxy. */
+  sourceSegmentMap?: EditorSourceSegmentMap[];
   /** Async original-source preparation for remote URL jobs; null when a direct `sourceUrl` is already served. */
   sourcePrep?: ClipEditorSourcePrep | null;
   secondarySources?: Record<string, { url: string | null; timelineOffset?: number; prep?: ClipEditorSourcePrep | null }>;
@@ -1401,6 +1642,7 @@ export interface EditorCompositionPrepJob {
   maxWidth?: number;
   maxHeight?: number;
   primaryTimelineOffset?: number;
+  primarySegmentMap?: EditorSourceSegmentMap[];
 }
 
 export interface EditorCompositionJobResult {

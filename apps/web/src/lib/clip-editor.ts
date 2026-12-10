@@ -1,12 +1,21 @@
 import type { QueryClient } from "@tanstack/react-query"
 import type { AspectRatio, Clip, JobSnapshot } from "./api"
 import {
+  areSegmentsCoveredByProxyMap,
+  buildEditorProxySegmentMap,
+  clusterEditorSourceSegments,
   editorTotalFrames,
+  formatEditorSegmentsRangeKey,
+  isValidEditorProxySegmentMap,
+  mapProxySecToSourceSec,
+  mapSourceSecToProxySec,
+  normalizeEditorSourceSegments,
   type CaptionCueEdit,
   type ClipActiveRenderSummary,
   type ClipEditorActiveRender,
   type ClipEditorActiveRendersResponse,
   type ClipEditorLastRender,
+  type ClipEditorRenderMode,
   type ClipEditorRenderProgress,
   type ClipEditorRenderStatus,
   type ClipEditorSourceErrorCode,
@@ -14,12 +23,24 @@ import {
   type EditorCaptionSource,
   type EditorCaptionSourceStatus,
   type EditorFilmstripSources,
+  type EditorSourceSegmentMap,
   type MotionSegment,
 } from "@clipper/shared"
+export {
+  areSegmentsCoveredByProxyMap,
+  buildEditorProxySegmentMap,
+  clusterEditorSourceSegments,
+  formatEditorSegmentsRangeKey,
+  isValidEditorProxySegmentMap,
+  mapProxySecToSourceSec,
+  mapSourceSecToProxySec,
+  normalizeEditorSourceSegments,
+}
 export type {
   ClipActiveRenderSummary,
   ClipEditorRenderMode,
   ClipEditorSourceErrorCode,
+  EditorSourceSegmentMap,
   WorkspacePreviewSourceClipInput,
   WorkspacePreviewSourceRequest,
   WorkspacePreviewSourceResponse,
@@ -238,6 +259,7 @@ export type EditorData = {
   settings: Settings
   sourceUrl?: string | null
   sourceTimelineOffset?: number
+  sourceSegmentMap?: EditorSourceSegmentMap[]
   sourcePrep?: EditorSourcePrep | null
   secondarySources?: Record<string, SecondarySourcePreview>
   splitTimeline?: SplitScreenSegment[]
@@ -246,6 +268,57 @@ export type EditorData = {
   captionCues?: EditorCaptionSource
   captionSourceStatus?: EditorCaptionSourceStatus
   filmstrip?: EditorFilmstripSources
+}
+
+export type EditorSourceRequestPlan =
+  | { kind: "window"; start: number; end: number; rangeKey: string }
+  | { kind: "segments"; segments: MediaCutSegment[]; start: number; end: number; rangeKey: string }
+
+export function resolveEditorSourceRequestPlan(
+  start: number,
+  end: number,
+  primarySegments?: readonly MediaCutSegment[] | null,
+): EditorSourceRequestPlan {
+  const cuts = resolvePrimarySegments(start, end, primarySegments ? [...primarySegments] : undefined)
+  const clusters = clusterEditorSourceSegments(cuts)
+  if (clusters.length >= 2) {
+    const normalized = normalizeEditorSourceSegments(clusters)
+    if (normalized && normalized.length >= 2) {
+      return {
+        kind: "segments",
+        segments: normalized,
+        start: normalized[0].startSec,
+        end: normalized[normalized.length - 1].endSec,
+        rangeKey: formatEditorSegmentsRangeKey(normalized),
+      }
+    }
+  }
+  const winStart = cuts[0]?.startSec ?? start
+  let winEnd = cuts[cuts.length - 1]?.endSec ?? end
+  if (Number.isFinite(winStart) && Number.isFinite(winEnd) && winEnd - winStart > 1800) {
+    winEnd = winStart + 1800
+  }
+  return {
+    kind: "window",
+    start: winStart,
+    end: winEnd,
+    rangeKey: editorRangeKey(winStart, winEnd),
+  }
+}
+
+export function editorSourceRetryBody(
+  plan: EditorSourceRequestPlan,
+): { start: number; end: number } | { segments: MediaCutSegment[] } {
+  return plan.kind === "segments"
+    ? { segments: plan.segments }
+    : { start: plan.start, end: plan.end }
+}
+
+export function resolveActiveSourceSegmentMap(
+  fields?: Pick<EditorData, "sourceSegmentMap" | "sourcePrep"> | null,
+): EditorSourceSegmentMap[] | null {
+  const candidate = fields?.sourceSegmentMap ?? fields?.sourcePrep?.coveredSegments
+  return isValidEditorProxySegmentMap(candidate) ? [...candidate] : null
 }
 
 export function editorRangeKey(start: number, end: number) {
@@ -284,6 +357,29 @@ export function editorSourceQueryPath(
   return `/clips/${encodeURIComponent(clipId)}/editor?${params}`
 }
 
+export function editorSourcePlanQueryPath(
+  clipId: string,
+  plan: EditorSourceRequestPlan,
+  secondary?: SecondarySourceRangeParam | null,
+) {
+  if (plan.kind === "window") {
+    return editorSourceQueryPath(clipId, plan.start, plan.end, secondary)
+  }
+  const params = new URLSearchParams({
+    sourceSegments: plan.rangeKey,
+  })
+  if (
+    secondary &&
+    secondary.clipId.trim() &&
+    validTrim(secondary.start, secondary.end)
+  ) {
+    params.set("secondaryClipId", secondary.clipId)
+    params.set("secondaryStart", String(secondary.start))
+    params.set("secondaryEnd", String(secondary.end))
+  }
+  return `/clips/${encodeURIComponent(clipId)}/editor?${params}`
+}
+
 const COVERAGE_EPSILON_SEC = 0.05
 
 function hasCoveredBounds(prep?: EditorSourcePrep | null): prep is EditorSourcePrep & {
@@ -294,13 +390,31 @@ function hasCoveredBounds(prep?: EditorSourcePrep | null): prep is EditorSourceP
     Number.isFinite(prep.coveredEndSec)
 }
 
+function hasCoveredSegments(prep?: EditorSourcePrep | null): prep is EditorSourcePrep & {
+  coveredSegments: EditorSourceSegmentMap[]
+} {
+  return prep?.status === "ready" && isValidEditorProxySegmentMap(prep.coveredSegments)
+}
+
 export function sourcePrepMatchesTrim(
   sourcePrep: EditorSourcePrep | null | undefined,
   trimStart: number,
   trimEnd: number,
   sourceDurationSec?: number | null,
+  segments?: readonly MediaCutSegment[] | null,
 ) {
   if (!sourcePrep) return true
+  const requested =
+    segments && segments.length > 0
+      ? segments
+      : [{ startSec: trimStart, endSec: trimEnd }]
+  if (hasCoveredSegments(sourcePrep)) {
+    return areSegmentsCoveredByProxyMap(
+      requested,
+      sourcePrep.coveredSegments,
+      COVERAGE_EPSILON_SEC,
+    )
+  }
   if (hasCoveredBounds(sourcePrep)) {
     const knownDur =
       typeof sourceDurationSec === "number" &&
@@ -316,33 +430,54 @@ export function sourcePrepMatchesTrim(
       (trimEnd <= sourcePrep.coveredEndSec + COVERAGE_EPSILON_SEC || effectiveEof)
     )
   }
+  if (segments && segments.length >= 2) {
+    return (
+      sourcePrep.rangeKey === formatEditorSegmentsRangeKey(segments) ||
+      sourcePrep.rangeKey === editorRangeKey(trimStart, trimEnd)
+    )
+  }
   return sourcePrep.rangeKey === editorRangeKey(trimStart, trimEnd)
 }
 
 export function isRangeCoveredBySource(input: {
   sourceUrl?: string | null
   sourcePrep?: EditorSourcePrep | null
+  sourceSegmentMap?: readonly EditorSourceSegmentMap[] | null
   offset: number
   duration: number
   trimStart: number
   trimEnd: number
+  segments?: readonly MediaCutSegment[] | null
   sourceDurationSec?: number | null
 }): boolean {
   if (!input.sourceUrl) return false
   if (!validTrim(input.trimStart, input.trimEnd)) return false
-  if (input.offset === 0 && input.sourcePrep == null) return true
   if (
     input.sourcePrep?.status === "failed" ||
     input.sourcePrep?.status === "unavailable"
   ) {
     return false
   }
+  const coveredMap = isValidEditorProxySegmentMap(input.sourceSegmentMap)
+    ? input.sourceSegmentMap
+    : hasCoveredSegments(input.sourcePrep)
+      ? input.sourcePrep.coveredSegments
+      : null
+  if (coveredMap) {
+    const requested =
+      input.segments && input.segments.length > 0
+        ? input.segments
+        : [{ startSec: input.trimStart, endSec: input.trimEnd }]
+    return areSegmentsCoveredByProxyMap(requested, coveredMap, COVERAGE_EPSILON_SEC)
+  }
+  if (input.offset === 0 && input.sourcePrep == null) return true
   if (hasCoveredBounds(input.sourcePrep)) {
     return sourcePrepMatchesTrim(
       input.sourcePrep,
       input.trimStart,
       input.trimEnd,
       input.sourceDurationSec,
+      input.segments,
     )
   }
   if (
@@ -352,6 +487,7 @@ export function isRangeCoveredBySource(input: {
       input.trimStart,
       input.trimEnd,
       input.sourceDurationSec,
+      input.segments,
     )
   ) {
     return true
@@ -372,8 +508,10 @@ export function isRangeCoveredBySource(input: {
 export function originalPreviewReady(input: {
   sourceUrl?: string | null
   sourcePrep?: EditorSourcePrep | null
+  sourceSegmentMap?: readonly EditorSourceSegmentMap[] | null
   trimStart: number
   trimEnd: number
+  segments?: readonly MediaCutSegment[] | null
   offset?: number
   duration?: number
   sourceDurationSec?: number | null
@@ -385,12 +523,25 @@ export function originalPreviewReady(input: {
   ) {
     return false
   }
+  const coveredMap = isValidEditorProxySegmentMap(input.sourceSegmentMap)
+    ? input.sourceSegmentMap
+    : hasCoveredSegments(input.sourcePrep)
+      ? input.sourcePrep.coveredSegments
+      : null
+  if (coveredMap) {
+    const requested =
+      input.segments && input.segments.length > 0
+        ? input.segments
+        : [{ startSec: input.trimStart, endSec: input.trimEnd }]
+    return areSegmentsCoveredByProxyMap(requested, coveredMap, COVERAGE_EPSILON_SEC)
+  }
   if (
     sourcePrepMatchesTrim(
       input.sourcePrep,
       input.trimStart,
       input.trimEnd,
       input.sourceDurationSec,
+      input.segments,
     )
   ) {
     return true
@@ -411,7 +562,10 @@ export function originalPreviewReady(input: {
   return false
 }
 
-export type EditorSourceFields = Pick<EditorData, "sourceUrl" | "sourceTimelineOffset" | "sourcePrep" | "secondarySources">
+export type EditorSourceFields = Pick<
+  EditorData,
+  "sourceUrl" | "sourceTimelineOffset" | "sourceSegmentMap" | "sourcePrep" | "secondarySources"
+>
 
 export function retainEditorSourcePreviews(
   previous: EditorSourceFields,
@@ -428,6 +582,7 @@ export function retainEditorSourcePreviews(
   return {
     sourceUrl: primary.sourceUrl,
     sourceTimelineOffset: primary.sourceTimelineOffset,
+    ...(primary.sourceSegmentMap ? { sourceSegmentMap: primary.sourceSegmentMap } : {}),
     sourcePrep: primary.sourcePrep,
     secondarySources,
   }
@@ -480,8 +635,10 @@ export function cropSourceReadyForSave(input: {
   layout: Layout | null
   sourceUrl?: string | null
   sourcePrep?: EditorSourcePrep | null
+  sourceSegmentMap?: readonly EditorSourceSegmentMap[] | null
   trimStart: number
   trimEnd: number
+  segments?: readonly MediaCutSegment[] | null
 }) {
   if (!input.layout) return true
   return originalPreviewReady(input)
@@ -491,8 +648,10 @@ export function sourcePreviewBlocked(input: {
   layout: Layout | null
   sourceUrl?: string | null
   sourcePrep?: EditorSourcePrep | null
+  sourceSegmentMap?: readonly EditorSourceSegmentMap[] | null
   trimStart: number
   trimEnd: number
+  segments?: readonly MediaCutSegment[] | null
 }) {
   return Boolean(input.layout) && !originalPreviewReady(input)
 }
@@ -1007,6 +1166,105 @@ export type RenderProgress = ClipEditorRenderProgress
 export type RenderStatus = Omit<ClipEditorRenderStatus, "pendingSettings"> & {
   pendingSettings?: Settings
 }
+
+const CANCELLED_RENDER_ERRORS = new Set([
+  "Render cancelled.",
+  "Render dibatalkan.",
+])
+
+export function isCancelledRenderError(error?: string | null): boolean {
+  return Boolean(error && CANCELLED_RENDER_ERRORS.has(error.trim()))
+}
+
+/** Returns a pending render that owns the source clip's editable draft (`overwrite` only, never `new`). */
+export function resolveOverwritePendingRender(
+  data: Pick<EditorData, "activeRender" | "lastRender">,
+): (ActiveRender | LastRender) | null {
+  if (data.activeRender?.mode === "overwrite" && data.activeRender.pendingSettings) {
+    return data.activeRender
+  }
+  if (!data.activeRender && data.lastRender?.mode === "overwrite" && data.lastRender.pendingSettings) {
+    return data.lastRender
+  }
+  return null
+}
+
+/** Hydrates source clip draft settings from persisted settings or an `overwrite` render, isolating `new` copies. */
+export function resolveHydratedEditorSettings(
+  data: Pick<EditorData, "settings" | "activeRender" | "lastRender">,
+): { settings: Settings; hydratedRenderId: string | null } {
+  const pending = resolveOverwritePendingRender(data)
+  if (pending?.pendingSettings) {
+    return { settings: pending.pendingSettings, hydratedRenderId: pending.renderId }
+  }
+  return { settings: data.settings, hydratedRenderId: null }
+}
+
+export type FailedEditorRenderState = {
+  renderId?: string
+  mode: ClipEditorRenderMode
+  error?: string
+  fromLastRender: boolean
+  copySettings?: Settings
+}
+
+/** Resolves failed render banner state while keeping failed `new` copy payloads separate from Clip A's form. */
+export function resolveFailedEditorRender(input: {
+  activeRenderId: string | null
+  statusData?: RenderStatus | null
+  lastRender?: LastRender | null
+  lastAttemptMode: ClipEditorRenderMode
+  lastSubmittedCopySettings?: Settings | null
+}): FailedEditorRenderState | null {
+  if (input.activeRenderId && input.statusData?.status === "failed") {
+    const mode = input.statusData.mode ?? input.lastAttemptMode
+    const copySettings =
+      mode === "new"
+        ? (input.statusData.pendingSettings ?? input.lastSubmittedCopySettings ?? undefined)
+        : undefined
+    return {
+      renderId: input.activeRenderId,
+      mode,
+      error: input.statusData.error,
+      fromLastRender: false,
+      ...(copySettings ? { copySettings } : {}),
+    }
+  }
+  if (!input.activeRenderId && input.lastRender) {
+    const mode = input.lastRender.mode
+    const copySettings = mode === "new" ? input.lastRender.pendingSettings : undefined
+    return {
+      renderId: input.lastRender.renderId,
+      mode,
+      error: input.lastRender.error,
+      fromLastRender: true,
+      ...(copySettings ? { copySettings } : {}),
+    }
+  }
+  return null
+}
+
+export type FinishedRenderNavigation =
+  | { kind: "edit-copy"; clipId: string }
+  | { kind: "clips-list" }
+  | null
+
+/** Auto-navigates on render completion only when the save was initiated during the current editor visit. */
+export function shouldAutoNavigateFinishedRender(input: {
+  renderId: string
+  initiatedRenderId: string | null
+  outputClipId?: string | null
+  sourceClipId: string
+}): FinishedRenderNavigation {
+  if (!input.initiatedRenderId || input.initiatedRenderId !== input.renderId) {
+    return null
+  }
+  if (input.outputClipId && input.outputClipId !== input.sourceClipId) {
+    return { kind: "edit-copy", clipId: input.outputClipId }
+  }
+  return { kind: "clips-list" }
+}
+
 export const RENDER_POLL_MS = 2000
 export const cancelRenderPath = (clipId: string, renderId: string) =>
   `${renderStatusPath(clipId, renderId)}/cancel`
@@ -1063,10 +1321,104 @@ export function finishedRenderIds(
   return (previous?.clipIds ?? []).filter((id) => !now.has(id))
 }
 
+function scrubCachedEditorRenderData(
+  prev: EditorData | undefined,
+  input: {
+    renderId?: string
+    outcome: "done" | "failed" | "cancelled" | "lost"
+    mode?: ClipEditorRenderMode
+    error?: string
+    pendingSettings?: Settings
+  },
+): EditorData | undefined {
+  if (!prev) return prev
+  const clearActive =
+    !input.renderId || !prev.activeRender || prev.activeRender.renderId === input.renderId
+  const nextActive = clearActive ? null : prev.activeRender
+  let nextLast = prev.lastRender ?? null
+  if (input.outcome === "done" || input.outcome === "cancelled") {
+    nextLast = null
+  } else if (input.outcome === "lost") {
+    if (!input.renderId || nextLast?.renderId === input.renderId) {
+      nextLast = null
+    }
+  } else if (input.outcome === "failed" && input.renderId && input.mode) {
+    nextLast = {
+      renderId: input.renderId,
+      mode: input.mode,
+      status: "failed",
+      error: input.error ?? "",
+      ...(input.pendingSettings ? { pendingSettings: input.pendingSettings } : {}),
+    }
+  }
+  if (nextActive === prev.activeRender && nextLast === prev.lastRender) {
+    return prev
+  }
+  return {
+    ...prev,
+    activeRender: nextActive,
+    lastRender: nextLast,
+  }
+}
+
+/** Synchronously cleans source-clip active/last render cache entries on terminal render transitions. */
+export function settleEditorRenderCache(
+  client: QueryClient,
+  input: {
+    clipId: string
+    renderId?: string
+    outcome: "done" | "failed" | "cancelled" | "lost"
+    mode?: ClipEditorRenderMode
+    error?: string
+    pendingSettings?: Settings
+    userId?: string
+    removeStatusQuery?: boolean
+  },
+) {
+  client.setQueriesData<EditorData>(
+    { queryKey: ["clip-editor", input.clipId], exact: true },
+    (prev) => scrubCachedEditorRenderData(prev, input),
+  )
+  client.setQueriesData<EditorData>(
+    { queryKey: ["clip-editor-source", input.clipId] },
+    (prev) => scrubCachedEditorRenderData(prev, input),
+  )
+  if (input.removeStatusQuery && input.renderId) {
+    client.removeQueries({
+      queryKey: ["clip-editor", input.clipId, "render", input.renderId],
+      exact: true,
+    })
+  }
+  if (input.userId !== undefined) {
+    const rendersKey = editorRendersQueryKey(input.userId)
+    client.setQueryData<ActiveEditorRenders>(rendersKey, (prev) => {
+      if (!prev) return prev
+      const active = (prev.active ?? []).filter((entry) =>
+        input.renderId
+          ? entry.renderId !== input.renderId
+          : entry.clipId !== input.clipId,
+      )
+      const activeClipSet = new Set(active.map((entry) => entry.clipId))
+      const clipIds = (prev.clipIds ?? []).filter(
+        (id) => id !== input.clipId || activeClipSet.has(id),
+      )
+      return { ...prev, clipIds, active }
+    })
+  }
+}
+
 export function invalidateEditorRenderResults(client: QueryClient, finished: string[]) {
   void client.invalidateQueries({ queryKey: ["jobs"] })
   void client.invalidateQueries({ queryKey: ["clips"] })
   for (const id of finished) {
+    client.setQueriesData<EditorData>(
+      { queryKey: ["clip-editor", id], exact: true },
+      (prev) => (prev?.activeRender ? { ...prev, activeRender: null } : prev),
+    )
+    client.setQueriesData<EditorData>(
+      { queryKey: ["clip-editor-source", id] },
+      (prev) => (prev?.activeRender ? { ...prev, activeRender: null } : prev),
+    )
     void client.invalidateQueries({ queryKey: ["clip-editor", id] })
     void client.invalidateQueries({ queryKey: ["clip-editor-source", id] })
   }

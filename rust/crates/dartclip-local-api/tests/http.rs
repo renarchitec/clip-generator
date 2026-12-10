@@ -2301,7 +2301,7 @@ async fn split_editor_prepares_secondary_and_saves_sync_with_new_upload() {
     assert!(saved["settings"]["splitTimeline"].is_null());
     assert!(saved.get("splitTimeline").is_none());
     let render = accepted(api.post(editor).json(&json!({
-        "mode":"new","settings":{"start":0.2,"end":3.1}
+        "mode":"new","settings":{"start":0.2,"end":3.1,"splitTimeline":secondary}
     })))
     .await;
     let result = poll_editor_render(&api, "clip", render["renderId"].as_str().unwrap()).await;
@@ -2309,11 +2309,14 @@ async fn split_editor_prepares_secondary_and_saves_sync_with_new_upload() {
     assert_eq!(result["mode"], "new");
     let copy = result["clipId"].as_str().unwrap();
     assert_ne!(copy, "clip");
-    assert_eq!(
-        ok(api.get(&format!("/clips/{copy}/editor"))).await["clip"]["editorRevision"],
-        0
-    );
-    assert_eq!(ok(api.get(editor)).await["clip"]["editorRevision"], 3);
+    let copy_view = ok(api.get(&format!("/clips/{copy}/editor"))).await;
+    assert_eq!(copy_view["clip"]["editorRevision"], 0);
+    assert_eq!(copy_view["settings"]["splitTimeline"], secondary);
+    let source_after_copy = ok(api.get(editor)).await;
+    assert_eq!(source_after_copy["clip"]["editorRevision"], 3);
+    assert!(source_after_copy["settings"]["splitTimeline"].is_null());
+    assert!(source_after_copy["activeRender"].is_null());
+    assert!(source_after_copy["lastRender"].is_null());
     let mut events = response(api.get("/jobs/job/events"), StatusCode::OK).await;
     let snapshot = sse_frame(&mut events, &mut String::new()).await;
     assert_eq!(
@@ -3933,6 +3936,320 @@ async fn merged_clip_editor_master_lifecycle_legacy_adoption_cancel_and_missing_
     .await;
     assert!(!master_file.exists());
     assert_eq!(std::fs::read_to_string(&ytdlp_log).unwrap(), "");
+
+    api.stop();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn multipart_six_segment_over_30m_clip_prepares_proxy_filmstrip_composition_and_preserves_edl() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let clips_dir = dir.path().join("clips");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&clips_dir).unwrap();
+
+    let ffmpeg_bin = dartclip_core::tools::ensure_tool_installed(dir.path(), "ffmpeg")
+        .await
+        .expect("ffmpeg");
+    let ffprobe_bin = dartclip_core::tools::ensure_tool_installed(dir.path(), "ffprobe")
+        .await
+        .expect("ffprobe");
+    let bin_dir = data_dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let _ = std::os::unix::fs::symlink(&ffmpeg_bin, bin_dir.join("ffmpeg"));
+    let _ = std::os::unix::fs::symlink(&ffprobe_bin, bin_dir.join("ffprobe"));
+
+    let ytdlp_log = dir.path().join("ytdlp_sections.log");
+    std::fs::write(&ytdlp_log, "").unwrap();
+    let ytdlp_path = bin_dir.join("yt-dlp");
+    std::fs::write(
+        &ytdlp_path,
+        format!(
+            r#"#!/bin/sh
+all_args="$*"
+ffmpeg_bin=""
+section=""
+out=""
+skip=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -j) printf '%s\n' '{{"id":"dQw4w9WgXcQ","protocol":"https","live_status":"not_live","duration":3600.0}}'; exit 0;;
+    --print) printf '%s\n' '{{"id":"dQw4w9WgXcQ","live_status":"not_live","duration":3600.0}}'; exit 0;;
+    --skip-download) skip=1; shift;;
+    --ffmpeg-location) ffmpeg_bin="$2"; shift 2;;
+    --download-sections) section="$2"; shift 2;;
+    -o) out="$2"; shift 2;;
+    *) shift;;
+  esac
+done
+[ -n "$ffmpeg_bin" ] || ffmpeg_bin="{ff}"
+if [ -n "$skip" ]; then
+  printf '%s\n' '{{"id":"dQw4w9WgXcQ","protocol":"https","live_status":"not_live","duration":3600.0}}'
+  exit 0
+fi
+case "$all_args" in
+  *-copyts*) exit 1 ;;
+esac
+printf '%s\n' "$section" >> "{log}"
+dest="${{out%.*}}.mp4"
+start=$(printf '%s' "$section" | sed -E 's/^\*([0-9.]+)-.*/\1/')
+end=$(printf '%s' "$section" | sed -E 's/^\*[0-9.]+-([0-9.]+).*/\1/')
+dur=$(awk "BEGIN {{ printf \"%.3f\", $end - $start }}")
+"$ffmpeg_bin" -y -hide_banner -loglevel error \
+  -f lavfi -i "color=c=blue:s=320x180:r=30:d=${{dur}}" \
+  -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=${{dur}}" \
+  -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 15 -c:a aac -shortest "$dest"
+"#,
+            ff = ffmpeg_bin.display(),
+            log = ytdlp_log.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ytdlp_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    std::fs::create_dir_all(clips_dir.join("six-part-job")).unwrap();
+    let st = std::process::Command::new(&ffmpeg_bin)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=360x640:r=30:d=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=6",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ])
+        .arg(clips_dir.join("six-part-job/clip-01.mp4"))
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let six_parts = json!([
+        { "startSec": 311.0, "endSec": 312.0 },
+        { "startSec": 642.0, "endSec": 643.0 },
+        { "startSec": 1180.0, "endSec": 1181.0 },
+        { "startSec": 1760.0, "endSec": 1761.0 },
+        { "startSec": 2480.0, "endSec": 2481.0 },
+        { "startSec": 3068.0, "endSec": 3069.0 }
+    ]);
+    let ranges_json = json!([{
+        "start": 311.0,
+        "end": 3069.0,
+        "title": "Six Part Highlight",
+        "primarySegments": six_parts
+    }])
+    .to_string();
+
+    let api = Server::new(&dir).await;
+    {
+        let db = rusqlite::Connection::open(data_dir.join("dartclip.db")).unwrap();
+        db.execute(
+            "INSERT INTO jobs (id,url,mode,status,captions,normalize_audio,hook_banner,ranges_json,created_at,updated_at)
+             VALUES ('six-part-job',?1,'manual','done',0,0,0,?2,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+            rusqlite::params![SOURCE, ranges_json],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,hook_text,created_at)
+             VALUES ('six-part-clip','six-part-job','Six Part Highlight',311.0,317.0,'six-part-job/clip-01.mp4','Initial Hook','2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // 1. Opening editor prepares a stitched 6-part proxy covering all 6 segments (including Part 5 at 41:20
+    // and Part 6 at 51:08) without clamping to 1800s or downloading 30m of gaps.
+    let ready_view = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let v = ok(api.get("/clips/six-part-clip/editor")).await;
+            let status = v["sourcePrep"]["status"].as_str().unwrap_or_default();
+            if status == "ready" {
+                break v;
+            }
+            assert_ne!(status, "unavailable", "{v}");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let logged_sections: Vec<String> = std::fs::read_to_string(&ytdlp_log)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        logged_sections.len(),
+        6,
+        "must fetch only the 6 selected parts, never a 30m contiguous envelope: {logged_sections:?}"
+    );
+    assert!(
+        !logged_sections.iter().any(|s| s.contains("2111") || s.contains("311-3069") || s.contains("311.000-3069")),
+        "unexpected wide contiguous download: {logged_sections:?}"
+    );
+
+    assert!(
+        ready_view.get("sourceTimelineOffset").is_none() || ready_view["sourceTimelineOffset"].is_null(),
+        "stitched multi-part proxy must not expose flat sourceTimelineOffset: {ready_view}"
+    );
+    let seg_map = ready_view["sourceSegmentMap"].as_array().expect("sourceSegmentMap");
+    assert_eq!(seg_map.len(), 6);
+    assert_eq!(seg_map[0]["sourceStartSec"], 311.0);
+    assert_eq!(seg_map[0]["proxyStartSec"], 0.0);
+    assert_eq!(seg_map[4]["sourceStartSec"], 2480.0);
+    assert_eq!(seg_map[4]["proxyStartSec"], 4.0);
+    assert_eq!(seg_map[5]["sourceStartSec"], 3068.0);
+    assert_eq!(seg_map[5]["proxyStartSec"], 5.0);
+    assert_eq!(ready_view["sourcePrep"]["coveredSegments"], ready_view["sourceSegmentMap"]);
+    assert_eq!(
+        ready_view["filmstrip"]["primary"]["segmentMap"],
+        ready_view["sourceSegmentMap"]
+    );
+    assert_eq!(ready_view["filmstrip"]["primary"]["originSec"], 0.0);
+
+    let source_url = ready_view["sourceUrl"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("/api")
+        .unwrap();
+    let partial_proxy = response(
+        api.get(source_url).header("range", "bytes=0-15"),
+        StatusCode::PARTIAL_CONTENT,
+    )
+    .await;
+    assert_eq!(partial_proxy.bytes().await.unwrap().len(), 16);
+
+    // 2. Inward trim via ?sourceSegments=... reuses the covering stitched cache entry immediately with 0 downloads.
+    let inward_view = ok(api.get(
+        "/clips/six-part-clip/editor?sourceSegments=311.2:311.8,642:643,1180:1181,1760:1761,2480:2481,3068:3069",
+    ))
+    .await;
+    assert_eq!(inward_view["sourcePrep"]["status"], "ready");
+    assert_eq!(inward_view["sourceSegmentMap"], ready_view["sourceSegmentMap"]);
+    let post_inward_count = std::fs::read_to_string(&ytdlp_log)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    assert_eq!(post_inward_count, 6, "inward trim must reuse covering stitched proxy");
+
+    // 3. Composition preview renders against the stitched proxy via primarySegmentMap.
+    let comp_start = accepted(
+        api.post("/clips/six-part-clip/editor/composition-preview")
+            .json(&json!({
+                "baseRevision": 0,
+                "settings": {
+                    "start": 311.0,
+                    "end": 3069.0,
+                    "primarySegments": six_parts,
+                    "reframe": "blurred_fill"
+                }
+            })),
+    )
+    .await;
+    let comp_key = comp_start["key"].as_str().unwrap().to_owned();
+    let comp_ready = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let st = ok(api.get(&format!(
+                "/clips/six-part-clip/editor/composition-preview/{comp_key}"
+            )))
+            .await;
+            if st["status"] == "ready" {
+                break st;
+            }
+            assert_ne!(st["status"], "failed", "{st}");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(comp_ready["frameCount"], 180);
+
+    // 4. Overwrite save preserves canonical absolute primarySegments (311..3069s) on the persisted clip.
+    let ow = accepted(api.post("/clips/six-part-clip/editor").json(&json!({
+        "mode": "overwrite",
+        "settings": {
+            "start": 311.0,
+            "end": 3069.0,
+            "primarySegments": six_parts,
+            "hookText": "Updated 6-Part Hook"
+        }
+    })))
+    .await;
+    let ow_id = ow["renderId"].as_str().unwrap();
+    let ow_done = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let st = ok(api.get(&format!("/clips/six-part-clip/editor/renders/{ow_id}"))).await;
+            if st["status"].as_str() != Some("rendering") {
+                break st;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(ow_done["status"], "done", "{ow_done}");
+
+    let post_save_view = ok(api.get("/clips/six-part-clip/editor")).await;
+    assert_eq!(post_save_view["settings"]["start"], 311.0);
+    assert_eq!(post_save_view["settings"]["end"], 3069.0);
+    assert_eq!(post_save_view["settings"]["primarySegments"], six_parts);
+    assert_eq!(post_save_view["settings"]["hookText"], "Updated 6-Part Hook");
+
+    // 5. Clearing .editor-source/cache and retrying POST /editor/source/retry with { segments }
+    // rebuilds the stitched proxy straight from DesktopLocal .render-source-cache/v1 with 0 yt-dlp calls.
+    let count_before_retry = std::fs::read_to_string(&ytdlp_log)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    std::fs::remove_dir_all(clips_dir.join(".editor-source")).unwrap();
+    let retried = accepted(
+        api.post("/clips/six-part-clip/editor/source/retry")
+            .json(&json!({ "segments": six_parts })),
+    )
+    .await;
+    assert!(matches!(
+        retried["status"].as_str(),
+        Some("preparing" | "ready")
+    ));
+    let rebuilt_view = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let v = ok(api.get("/clips/six-part-clip/editor")).await;
+            let status = v["sourcePrep"]["status"].as_str().unwrap_or_default();
+            if status == "ready" {
+                break v;
+            }
+            assert_ne!(status, "unavailable", "{v}");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(rebuilt_view["sourceSegmentMap"].as_array().unwrap().len(), 6);
+    let count_after_retry = std::fs::read_to_string(&ytdlp_log)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    assert_eq!(
+        count_after_retry, count_before_retry,
+        "POST /editor/source/retry must reuse warm DesktopLocal .render-source-cache/v1 with 0 network downloads"
+    );
 
     api.stop();
 }

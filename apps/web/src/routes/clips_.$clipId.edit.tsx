@@ -88,22 +88,32 @@ import {
   conflictRenderId,
   cropMax,
   defaultLayout,
-  editorRangeKey,
   editorRendersQueryKey,
   cropSourceReadyForSave,
-  editorSourceQueryPath,
+  editorSourcePlanQueryPath,
+  editorSourceRetryBody,
   firstSplitPreviewVideo,
+  isCancelledRenderError,
   isCaptionSourceIncompleteError,
   isCompositionStaleError,
   isRangeCoveredBySource,
+  mapProxySecToSourceSec,
+  mapSourceSecToProxySec,
+  resolveActiveSourceSegmentMap,
   resolveEditorSourcePrepError,
+  resolveEditorSourceRequestPlan,
+  resolveFailedEditorRender,
+  resolveHydratedEditorSettings,
   retainEditorSourcePreviews,
   secondaryRangeCovered,
   secondarySourceRangeKey,
+  settleEditorRenderCache,
+  shouldAutoNavigateFinishedRender,
   uncoveredSecondarySourceRanges,
   type ClipEditorSourceErrorCode,
   type EditorSourceErrorMessages,
   type EditorSourceFields,
+  type EditorSourceRequestPlan,
   needsOriginalSourceClip,
   originalPreviewReady,
   sourcePreviewBlocked as isSourcePreviewBlocked,
@@ -224,7 +234,7 @@ function EditorPage() {
   const t = useT()
   const query = useQuery({
     queryKey: ["clip-editor", clipId],
-    queryFn: ({ signal }) => api<EditorData>(endpoint(clipId), { signal }),
+    queryFn: () => api<EditorData>(endpoint(clipId)),
     staleTime: 0,
     refetchOnMount: "always",
     refetchInterval: (state) =>
@@ -324,26 +334,25 @@ function Editor({ data }: { data: EditorData }) {
     }),
     [data.settings, initialSourceWatermark],
   )
-  const pendingSource = data.activeRender?.pendingSettings ?? data.lastRender?.pendingSettings
-  const hydratedSettings = useMemo<Settings>(
-    () =>
-      pendingSource
-        ? {
-            ...pendingSource,
-            sourceWatermark: normalizeSourceWatermark(pendingSource.sourceWatermark),
-          }
-        : initialSettings,
-    [pendingSource, initialSettings],
+  const { settings: rawHydratedSettings } = useMemo(
+    () => resolveHydratedEditorSettings(data),
+    [data],
   )
+  const hydratedSettings = useMemo<Settings>(
+    () => ({
+      ...rawHydratedSettings,
+      sourceWatermark: normalizeSourceWatermark(rawHydratedSettings.sourceWatermark),
+    }),
+    [rawHydratedSettings],
+  )
+  const hydratedSignature = useMemo(
+    () => JSON.stringify(hydratedSettings),
+    [hydratedSettings],
+  )
+  const lastHydratedSignatureRef = useRef(hydratedSignature)
 
   const form = useForm({ defaultValues: { settings: hydratedSettings } })
-  const lastHydratedRenderIdRef = useRef<string | null>(
-    data.activeRender?.pendingSettings
-      ? data.activeRender.renderId
-      : data.lastRender?.pendingSettings
-        ? data.lastRender.renderId
-        : null,
-  )
+  const formTouched = useStore(form.store, (state) => state.isTouched)
   const s = useStore(form.store, (state) => state.values.settings)
   const patch = useCallback(
     (changes: Partial<Settings>) =>
@@ -657,6 +666,9 @@ function Editor({ data }: { data: EditorData }) {
   )
 
   const activeRenderId = data.activeRender?.renderId
+  const initiatedRenderIdRef = useRef<string | null>(null)
+  const settledRenderIdsRef = useRef<Set<string>>(new Set())
+  const [copyDraftSettings, setCopyDraftSettings] = useState<Settings | null>(null)
   const [render, setRender] = useState<{ id: string } | null>(
     activeRenderId ? { id: activeRenderId } : null,
   )
@@ -664,7 +676,7 @@ function Editor({ data }: { data: EditorData }) {
     () => data.activeRender?.mode ?? data.lastRender?.mode ?? "overwrite",
   )
   useEffect(() => {
-    if (activeRenderId)
+    if (activeRenderId && !settledRenderIdsRef.current.has(activeRenderId))
       setRender((current) => current ?? { id: activeRenderId })
   }, [activeRenderId])
 
@@ -797,21 +809,51 @@ function Editor({ data }: { data: EditorData }) {
       : undefined
 
   const mutation = useMutation({
-    mutationFn: (mode: ClipEditorRenderMode) =>
-      api<{ renderId: string; status: "rendering" }>(endpoint(clip.id), {
+    mutationFn: ({
+      mode,
+      settingsOverride,
+    }: {
+      mode: ClipEditorRenderMode
+      settingsOverride?: Settings
+    }) => {
+      const targetSettings = settingsOverride
+        ? {
+            ...settingsOverride,
+            sourceWatermark: normalizeSourceWatermark(settingsOverride.sourceWatermark),
+          }
+        : s
+      const watermarkPayload = settingsOverride
+        ? prepareSourceWatermarkPayload(
+            targetSettings.sourceWatermark ?? null,
+            effectiveSourceInfo,
+            rawSourceUrl,
+          )
+        : preparedSourceWatermark
+      return api<{ renderId: string; status: "rendering" }>(endpoint(clip.id), {
         method: "POST",
         body: JSON.stringify({
           mode,
-          settings: prepareEditorSaveSettings(s, preparedSourceWatermark),
-          ...(activeCompositionKey ? { compositionPreviewKey: activeCompositionKey } : {}),
+          settings: prepareEditorSaveSettings(targetSettings, watermarkPayload),
+          ...(!settingsOverride && activeCompositionKey
+            ? { compositionPreviewKey: activeCompositionKey }
+            : {}),
         }),
-      }),
-    onMutate: (mode) => {
+      })
+    },
+    onMutate: ({ mode, settingsOverride }) => {
       setLastAttemptMode(mode)
+      if (mode === "new") {
+        const draft = settingsOverride ?? s
+        setCopyDraftSettings({
+          ...draft,
+          sourceWatermark: normalizeSourceWatermark(draft.sourceWatermark),
+        })
+      }
       setRender(null)
     },
     onSuccess: ({ renderId }) => {
-      lastHydratedRenderIdRef.current = renderId
+      initiatedRenderIdRef.current = renderId
+      settledRenderIdsRef.current.delete(renderId)
       setRender({ id: renderId })
       void client.invalidateQueries({ queryKey: editorRendersKey })
       void client.invalidateQueries({ queryKey: ["clip-editor", clip.id] })
@@ -829,6 +871,7 @@ function Editor({ data }: { data: EditorData }) {
       // Already rendering (e.g. from another tab): follow that render instead of failing.
       const id = conflictRenderId(error)
       if (id) {
+        settledRenderIdsRef.current.delete(id)
         setRender({ id })
         void client.invalidateQueries({ queryKey: editorRendersKey })
       }
@@ -851,7 +894,20 @@ function Editor({ data }: { data: EditorData }) {
     mutationFn: () =>
       api<RenderStatus>(cancelRenderPath(clip.id, render!.id), { method: "POST" }),
     onSuccess: (result) => {
+      if (render?.id) {
+        settledRenderIdsRef.current.add(render.id)
+        if (initiatedRenderIdRef.current === render.id) {
+          initiatedRenderIdRef.current = null
+        }
+      }
       client.setQueryData(["clip-editor", clip.id, "render", render?.id], result)
+      settleEditorRenderCache(client, {
+        clipId: clip.id,
+        renderId: render?.id,
+        outcome: "cancelled",
+        mode: result.mode,
+        userId: user?.id,
+      })
       void client.invalidateQueries({ queryKey: editorRendersKey })
       void client.invalidateQueries({ queryKey: ["clip-editor", clip.id] })
     },
@@ -861,8 +917,6 @@ function Editor({ data }: { data: EditorData }) {
   const renderProgress =
     status.data?.progress ??
     (render?.id === data.activeRender?.renderId ? data.activeRender?.progress : undefined)
-  const retryMode: ClipEditorRenderMode =
-    status.data?.mode ?? data.lastRender?.mode ?? lastAttemptMode
   const stageText = renderProgress
     ? ((t.stages as Record<string, string>)[renderProgress.stage] ?? renderProgress.stage)
     : ""
@@ -872,60 +926,124 @@ function Editor({ data }: { data: EditorData }) {
     (!!render && !statusLost && (!renderState || renderState === "rendering"))
 
   useEffect(() => {
+    if (!render || renderState !== "failed") return
+    settledRenderIdsRef.current.add(render.id)
+    const cancelled = isCancelledRenderError(status.data?.error)
+    const mode = status.data?.mode ?? lastAttemptMode
+    settleEditorRenderCache(client, {
+      clipId: clip.id,
+      renderId: render.id,
+      outcome: cancelled ? "cancelled" : "failed",
+      mode,
+      error: status.data?.error,
+      pendingSettings:
+        status.data?.pendingSettings ??
+        (mode === "new" ? (copyDraftSettings ?? undefined) : undefined),
+      userId: user?.id,
+    })
+    void client.invalidateQueries({ queryKey: editorRendersKey })
+    void client.invalidateQueries({ queryKey: ["clip-editor", clip.id] })
+  }, [
+    clip.id,
+    client,
+    copyDraftSettings,
+    editorRendersKey,
+    lastAttemptMode,
+    render,
+    renderState,
+    status.data?.error,
+    status.data?.mode,
+    status.data?.pendingSettings,
+    user?.id,
+  ])
+
+  useEffect(() => {
     if (!render || (renderState !== "done" && !statusLost)) return
+    const settledId = render.id
+    settledRenderIdsRef.current.add(settledId)
+    settleEditorRenderCache(client, {
+      clipId: clip.id,
+      renderId: settledId,
+      outcome: statusLost ? "lost" : "done",
+      mode: status.data?.mode ?? lastAttemptMode,
+      userId: user?.id,
+      removeStatusQuery: true,
+    })
     // Invalidate every cached clip query (incl. posters) so an overwrite shows the new render.
     void client.invalidateQueries()
     if (statusLost) return
-    toast.success(t.clipEditorSavedToast, { id: render.id })
-    const clipId = status.data?.clipId
-    if (clipId && clipId !== clip.id)
-      void navigate({ to: "/clips/$clipId/edit", params: { clipId } })
+    const navTarget = shouldAutoNavigateFinishedRender({
+      renderId: settledId,
+      initiatedRenderId: initiatedRenderIdRef.current,
+      outputClipId: status.data?.clipId,
+      sourceClipId: clip.id,
+    })
+    initiatedRenderIdRef.current = null
+    setCopyDraftSettings(null)
+    if (!navTarget) {
+      setRender(null)
+      return
+    }
+    toast.success(t.clipEditorSavedToast, { id: settledId })
+    if (navTarget.kind === "edit-copy")
+      void navigate({ to: "/clips/$clipId/edit", params: { clipId: navTarget.clipId } })
     else void navigate({ to: "/clips" })
   }, [
     render,
     renderState,
     statusLost,
     status.data?.clipId,
+    status.data?.mode,
+    lastAttemptMode,
     clip.id,
     client,
     navigate,
     t.clipEditorSavedToast,
+    user?.id,
   ])
 
   const needsOriginalSource = needsOriginalSourceClip(clip)
   const trimValid = validTrim(s.start, s.end)
-  const [committedSourceRange, setCommittedSourceRange] = useState(() => ({
-    start: hydratedSettings.start,
-    end: hydratedSettings.end,
-  }))
+  const [committedSourceRequest, setCommittedSourceRequest] = useState<EditorSourceRequestPlan>(() =>
+    resolveEditorSourceRequestPlan(
+      hydratedSettings.start,
+      hydratedSettings.end,
+      hydratedSettings.primarySegments,
+    ),
+  )
+  const defaultDataSourcePlan = useMemo(
+    () =>
+      resolveEditorSourceRequestPlan(
+        data.settings.start,
+        data.settings.end,
+        data.settings.primarySegments,
+      ),
+    [data.settings.end, data.settings.primarySegments, data.settings.start],
+  )
   const [secondaryQueue, setSecondaryQueue] = useState<SecondarySourceRangeParam[]>([])
   const [lastSecondaryRange, setLastSecondaryRange] = useState<SecondarySourceRangeParam | null>(null)
   const [secondaryFailures, setSecondaryFailures] = useState<Record<string, SecondaryPrepFailure>>({})
   const pendingSecondaryRange = secondaryQueue[0]
   const committedSecondaryRange = pendingSecondaryRange ?? lastSecondaryRange
-  const committedRangeKey = useMemo(
-    () => editorRangeKey(committedSourceRange.start, committedSourceRange.end),
-    [committedSourceRange.start, committedSourceRange.end],
-  )
+  const committedRangeKey = committedSourceRequest.rangeKey
   const hasRemoteSecondary = Object.values(data.secondarySources ?? {}).some((source) => source.prep)
   const rangeQueryEnabled =
     (needsOriginalSource || hasRemoteSecondary || Boolean(committedSecondaryRange)) &&
-    validTrim(committedSourceRange.start, committedSourceRange.end)
+    validTrim(committedSourceRequest.start, committedSourceRequest.end)
   const sourceRangeQuery = useQuery({
     queryKey: editorSourceKey(clip.id, committedRangeKey, committedSecondaryRange),
     queryFn: ({ signal }) =>
       api<EditorData>(
-        editorSourceQueryPath(
+        editorSourcePlanQueryPath(
           clip.id,
-          committedSourceRange.start,
-          committedSourceRange.end,
+          committedSourceRequest,
           committedSecondaryRange,
         ),
         { signal },
       ),
     enabled: rangeQueryEnabled,
     initialData: !committedSecondaryRange &&
-      committedRangeKey === editorRangeKey(data.settings.start, data.settings.end)
+      committedRangeKey === defaultDataSourcePlan.rangeKey
         ? data : undefined,
     staleTime: Infinity,
     placeholderData: (prev) => prev,
@@ -1027,14 +1145,25 @@ function Editor({ data }: { data: EditorData }) {
     : retainEditorSourcePreviews(retainedSources, latestSourceFields, requestedSecondaryId),
   [latestSourceFields, requestedSecondaryId, retainedSources, sourceRangeQuery.isPlaceholderData])
   const sourcePrep = latestSourceFields.sourcePrep
-  const offset =
-    sourceFields.sourceTimelineOffset ??
-    (sourceFields.sourceUrl ? 0 : clip.startSec)
+  const activeSegmentMap = useMemo(
+    () => resolveActiveSourceSegmentMap(sourceFields),
+    [sourceFields],
+  )
+  const offset = activeSegmentMap
+    ? 0
+    : sourceFields.sourceTimelineOffset ??
+      (sourceFields.sourceUrl ? 0 : clip.startSec)
+  const committedRequestSegments =
+    committedSourceRequest.kind === "segments"
+      ? committedSourceRequest.segments
+      : undefined
   const previewReady = originalPreviewReady({
     sourceUrl: sourceFields.sourceUrl,
     sourcePrep: sourceFields.sourcePrep,
-    trimStart: committedSourceRange.start,
-    trimEnd: committedSourceRange.end,
+    sourceSegmentMap: activeSegmentMap,
+    trimStart: committedSourceRequest.start,
+    trimEnd: committedSourceRequest.end,
+    segments: committedRequestSegments,
     offset,
     duration,
   })
@@ -1116,7 +1245,7 @@ function Editor({ data }: { data: EditorData }) {
       if (isCompositionMode || isSavedFallbackMode) {
         return Math.max(0, media.currentTime * 1000)
       }
-      const absSec = offset + media.currentTime
+      const absSec = mapProxySecToSourceSec(activeSegmentMap, offset, media.currentTime)
       const rel = primarySourceToOutput(resolvedPrimarySegments, absSec).outTime
       return Math.max(0, rel * 1000)
     }
@@ -1132,7 +1261,7 @@ function Editor({ data }: { data: EditorData }) {
     }
     frame = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(frame)
-  }, [isCompositionMode, isSavedFallbackMode, offset, playing, resolvedPrimarySegments, showHookPreview])
+  }, [activeSegmentMap, isCompositionMode, isSavedFallbackMode, offset, playing, resolvedPrimarySegments, showHookPreview])
   const hookMotion = useHookMotion(
     parseHookMotion(s.hookMotion),
     showHookPreview && Boolean(s.hookBanner),
@@ -1149,7 +1278,7 @@ function Editor({ data }: { data: EditorData }) {
         `/clips/${encodeURIComponent(clip.id)}/editor/source/retry`,
         {
           method: "POST",
-          body: JSON.stringify(committedSourceRange),
+          body: JSON.stringify(editorSourceRetryBody(committedSourceRequest)),
         },
       ),
     onSuccess: () => {
@@ -1191,45 +1320,49 @@ function Editor({ data }: { data: EditorData }) {
   })
 
   const commitSourceRange = useCallback(
-    (nextStart: number, nextEnd: number) => {
+    (
+      nextStart: number,
+      nextEnd: number,
+      nextSegments?: readonly MediaCutSegment[] | null,
+    ) => {
       if (!needsOriginalSource) return
       if (!validTrim(nextStart, nextEnd)) return
-      let reqStart = nextStart
-      let reqEnd = nextEnd
-      // Keep sparse EDL source requests within the 1,800s backend prep window by targeting the active cut.
-      if (reqEnd - reqStart > 1800) {
-        const mapped = primaryOutputToSource(resolvedPrimarySegments, cursorRef.current)
-        const activeSeg = resolvedPrimarySegments[mapped.segmentIndex] ?? resolvedPrimarySegments[0]
-        if (activeSeg) {
-          reqStart = activeSeg.startSec
-          reqEnd = Math.min(activeSeg.endSec, activeSeg.startSec + 1800)
-        }
-      }
+      const cuts = resolvePrimarySegments(
+        nextStart,
+        nextEnd,
+        nextSegments !== undefined
+          ? (nextSegments ? [...nextSegments] : undefined)
+          : (s.primarySegments ?? undefined),
+      )
       if (
         isRangeCoveredBySource({
           sourceUrl: sourceFields.sourceUrl,
           sourcePrep: sourceFields.sourcePrep,
+          sourceSegmentMap: activeSegmentMap,
           offset,
           duration,
-          trimStart: reqStart,
-          trimEnd: reqEnd,
+          trimStart: nextStart,
+          trimEnd: nextEnd,
+          segments: cuts,
+          sourceDurationSec: clip.primarySource?.durationSec,
         })
       ) {
         return
       }
-      setCommittedSourceRange((prev) =>
-        editorRangeKey(prev.start, prev.end) === editorRangeKey(reqStart, reqEnd)
-          ? prev
-          : { start: reqStart, end: reqEnd },
+      const nextPlan = resolveEditorSourceRequestPlan(nextStart, nextEnd, cuts)
+      setCommittedSourceRequest((prev) =>
+        prev.rangeKey === nextPlan.rangeKey ? prev : nextPlan,
       )
     },
     [
-      needsOriginalSource,
-      resolvedPrimarySegments,
-      sourceFields.sourceUrl,
-      sourceFields.sourcePrep,
-      offset,
+      activeSegmentMap,
+      clip.primarySource?.durationSec,
       duration,
+      needsOriginalSource,
+      offset,
+      s.primarySegments,
+      sourceFields.sourcePrep,
+      sourceFields.sourceUrl,
     ],
   )
 
@@ -1266,12 +1399,24 @@ function Editor({ data }: { data: EditorData }) {
         } else {
           const frame = Math.min(totalOutFrames, Math.max(0, secToFrame(clampedOut)))
           const mapped = outputFrameToSource(resolvedPrimarySegments, frame)
-          video.current.currentTime = Math.max(0, mapped.sourceTime - offset)
+          video.current.currentTime = mapSourceSecToProxySec(
+            activeSegmentMap,
+            offset,
+            mapped.sourceTime,
+          )
         }
       }
       setCursor(clampedOut)
     },
-    [isCompositionMode, isSavedFallbackMode, offset, resolvedPrimarySegments, totalOutDuration, totalOutFrames],
+    [
+      activeSegmentMap,
+      isCompositionMode,
+      isSavedFallbackMode,
+      offset,
+      resolvedPrimarySegments,
+      totalOutDuration,
+      totalOutFrames,
+    ],
   )
 
   // Unified primary 30fps gap-skipping playback clock for all non-split layouts (source & composition modes).
@@ -1300,7 +1445,7 @@ function Editor({ data }: { data: EditorData }) {
         return
       }
       if (media.playbackRate !== 1) media.playbackRate = 1
-      const absSec = offset + media.currentTime
+      const absSec = mapProxySecToSourceSec(activeSegmentMap, offset, media.currentTime)
       const mapped = sourceToOutputFrame(resolvedPrimarySegments, absSec)
       if (mapped.ended) {
         if (!media.paused) media.pause()
@@ -1312,7 +1457,11 @@ function Editor({ data }: { data: EditorData }) {
         if (lastGapJumpGen !== seekGenRef.current) {
           lastGapJumpGen = seekGenRef.current
           seekGenRef.current += 1
-          media.currentTime = Math.max(0, mapped.nextSegmentStartSource - offset)
+          media.currentTime = mapSourceSecToProxySec(
+            activeSegmentMap,
+            offset,
+            mapped.nextSegmentStartSource,
+          )
         }
         setCursor(mapped.outTime)
         return
@@ -1371,7 +1520,7 @@ function Editor({ data }: { data: EditorData }) {
       media.removeEventListener("ended", onStop)
       media.removeEventListener("seeked", syncClock)
     }
-  }, [isCompositionMode, isSavedFallbackMode, offset, resolvedPrimarySegments, showSplitPreview, sourceVideoSrc, totalOutDuration])
+  }, [activeSegmentMap, isCompositionMode, isSavedFallbackMode, offset, resolvedPrimarySegments, showSplitPreview, sourceVideoSrc, totalOutDuration])
 
   const togglePlay = useCallback(() => {
     const media = video.current
@@ -1388,6 +1537,7 @@ function Editor({ data }: { data: EditorData }) {
           trimStartSec: s.start,
           trimEndSec: s.end,
           primaryOffsetSec: offset,
+          primarySegmentMap: activeSegmentMap,
           secondaryKind: firstVideoClip.kind,
           secondaryStartSec: firstVideoClip.startSec,
           secondarySegmentStartSec,
@@ -1408,6 +1558,7 @@ function Editor({ data }: { data: EditorData }) {
       secondaryVideo.current?.pause()
     }
   }, [
+    activeSegmentMap,
     firstVideoClip,
     isCompositionMode,
     mergedSecondarySources,
@@ -1538,7 +1689,7 @@ function Editor({ data }: { data: EditorData }) {
         ...(nextSplitTimeline !== s.splitTimeline ? { splitTimeline: nextSplitTimeline } : {}),
       })
       if (commit) {
-        commitSourceRange(next.start, next.end)
+        commitSourceRange(next.start, next.end, normalized)
         if (showSplitPreview && splitScreen) {
           const outputDuration = primaryOutputDuration(next.segments)
           commitSecondaryCoverage(
@@ -1828,7 +1979,7 @@ function Editor({ data }: { data: EditorData }) {
       setSelectedSegmentIndex(entry.selectedSegmentIndex)
       setSelectedCueInstanceId(entry.selectedCueId)
       setSelectedMotionId(entry.selectedMotionId)
-      commitSourceRange(entry.start, entry.end)
+      commitSourceRange(entry.start, entry.end, entry.primarySegments)
       if (showSplitPreview && Array.isArray(entry.splitTimeline)) {
         commitSecondaryCoverage(entry.splitTimeline)
       }
@@ -1911,7 +2062,7 @@ function Editor({ data }: { data: EditorData }) {
     setSecondaryQueue([])
     setLastSecondaryRange(null)
     setSecondaryFailures({})
-    commitSourceRange(initialSettings.start, initialSettings.end)
+    commitSourceRange(initialSettings.start, initialSettings.end, null)
     seek(0)
   }, [
     captureHistorySnapshot,
@@ -2057,30 +2208,40 @@ function Editor({ data }: { data: EditorData }) {
     layout,
     sourceUrl: sourceFields.sourceUrl,
     sourcePrep: sourceFields.sourcePrep,
+    sourceSegmentMap: activeSegmentMap,
     trimStart: s.start,
     trimEnd: s.end,
+    segments: resolvedPrimarySegments,
   })
   const canSave = valid && sourceWatermarkValid && saveCropReady
   const dirty = settingsDiffer(initialSettings, s)
-  const incomingPendingRender = data.activeRender?.pendingSettings ? data.activeRender : null
+  const failedRender = resolveFailedEditorRender({
+    activeRenderId: render?.id ?? null,
+    statusData: status.data,
+    lastRender: data.lastRender,
+    lastAttemptMode,
+    lastSubmittedCopySettings: copyDraftSettings,
+  })
+  const canRetryFailedRender = failedRender?.copySettings
+    ? validTrim(failedRender.copySettings.start, failedRender.copySettings.end) && !rendering
+    : canSave && !rendering
   useEffect(() => {
-    if (!incomingPendingRender?.pendingSettings) return
-    if (incomingPendingRender.renderId === lastHydratedRenderIdRef.current) return
-    if (dirty) return
-    lastHydratedRenderIdRef.current = incomingPendingRender.renderId
-    const nextSettings: Settings = {
-      ...incomingPendingRender.pendingSettings,
-      sourceWatermark: normalizeSourceWatermark(incomingPendingRender.pendingSettings.sourceWatermark),
-    }
-    form.setFieldValue("settings", nextSettings)
-    const nextLayers = normalizeWatermarkSettingsList(nextSettings.watermark).map((layer) =>
+    if (hydratedSignature === lastHydratedSignatureRef.current) return
+    if (formTouched) return
+    lastHydratedSignatureRef.current = hydratedSignature
+    form.reset({ settings: hydratedSettings })
+    const nextLayers = normalizeWatermarkSettingsList(hydratedSettings.watermark).map((layer) =>
       toWatermarkLayer(layer),
     )
     watermarkLayersRef.current = nextLayers
     setWatermarkLayers(nextLayers)
     setSelectedLayerId(nextLayers[0]?.layerId ?? null)
-    setLastAttemptMode(incomingPendingRender.mode)
-  }, [dirty, form, incomingPendingRender])
+    commitSourceRange(
+      hydratedSettings.start,
+      hydratedSettings.end,
+      hydratedSettings.primarySegments,
+    )
+  }, [commitSourceRange, form, formTouched, hydratedSettings, hydratedSignature])
   const hookCharCount = (s.hookText ?? "").length
   const outputAspectRatio: AspectRatio =
     layout || showSplitPreview ? "9:16" : (s.aspectRatio ?? "9:16")
@@ -2149,7 +2310,8 @@ function Editor({ data }: { data: EditorData }) {
   ]
 
   const resetAll = () => {
-    form.setFieldValue("settings", initialSettings)
+    lastHydratedSignatureRef.current = JSON.stringify(initialSettings)
+    form.reset({ settings: initialSettings })
     const restored = normalizeWatermarkSettingsList(
       initialSettings.watermark,
     ).map((layer) => toWatermarkLayer(layer))
@@ -2164,7 +2326,13 @@ function Editor({ data }: { data: EditorData }) {
     setSecondaryQueue([])
     setLastSecondaryRange(null)
     setSecondaryFailures({})
-    commitSourceRange(initialSettings.start, initialSettings.end)
+    setCommittedSourceRequest(
+      resolveEditorSourceRequestPlan(
+        initialSettings.start,
+        initialSettings.end,
+        initialSettings.primarySegments,
+      ),
+    )
     seek(0)
   }
 
@@ -2352,8 +2520,10 @@ function Editor({ data }: { data: EditorData }) {
     layout,
     sourceUrl: sourceFields.sourceUrl,
     sourcePrep,
+    sourceSegmentMap: activeSegmentMap,
     trimStart: s.start,
     trimEnd: s.end,
+    segments: resolvedPrimarySegments,
   })
 
   return (
@@ -2425,7 +2595,7 @@ function Editor({ data }: { data: EditorData }) {
               variant="outline"
               size="sm"
               disabled={!canSave || rendering}
-              onClick={() => mutation.mutate("new")}
+              onClick={() => mutation.mutate({ mode: "new" })}
               className="h-8 gap-1.5 text-xs"
             >
               <CopyPlus className="size-3.5" aria-hidden="true" />
@@ -2536,14 +2706,14 @@ function Editor({ data }: { data: EditorData }) {
         </Alert>
       )}
 
-      {(renderState === "failed" || (!render && data.lastRender)) && (
+      {failedRender && (
         <Alert variant="destructive" className="shrink-0 py-2.5">
           <CircleAlert className="size-4" aria-hidden="true" />
           <AlertDescription className="flex flex-wrap items-center justify-between gap-2.5">
             <span className="min-w-0 flex-1 break-words">
-              {renderState === "failed"
-                ? (status.data?.error ?? t.clipEditorRenderFailed)
-                : `${t.clipEditorLastFailure} ${data.lastRender!.error}`}
+              {failedRender.fromLastRender
+                ? `${t.clipEditorLastFailure} ${failedRender.error ?? t.clipEditorRenderFailed}`
+                : (failedRender.error ?? t.clipEditorRenderFailed)}
             </span>
             <div className="flex shrink-0 flex-wrap items-center gap-1.5">
               {dirty && (
@@ -2563,8 +2733,15 @@ function Editor({ data }: { data: EditorData }) {
                 variant="outline"
                 size="sm"
                 className="min-h-11 text-xs sm:min-h-7 sm:h-7"
-                disabled={!canSave || rendering}
-                onClick={() => mutation.mutate(retryMode)}
+                disabled={!canRetryFailedRender}
+                onClick={() =>
+                  mutation.mutate({
+                    mode: failedRender.mode,
+                    ...(failedRender.copySettings
+                      ? { settingsOverride: failedRender.copySettings }
+                      : {}),
+                  })
+                }
               >
                 {t.retry}
               </Button>
@@ -2889,7 +3066,11 @@ function Editor({ data }: { data: EditorData }) {
                         setCursor(
                           sourceToOutputFrame(
                             resolvedPrimarySegments,
-                            offset + e.currentTarget.currentTime,
+                            mapProxySecToSourceSec(
+                              activeSegmentMap,
+                              offset,
+                              e.currentTarget.currentTime,
+                            ),
                           ).outTime,
                         )
                       }}
@@ -2975,6 +3156,7 @@ function Editor({ data }: { data: EditorData }) {
                         trimStartSec={s.start}
                         trimEndSec={s.end}
                         primaryOffsetSec={offset}
+                        primarySegmentMap={activeSegmentMap}
                         muted={muted}
                         onTogglePlay={togglePlay}
                         onPrimaryLoadedMetadata={(nextDur) => {
@@ -3036,7 +3218,11 @@ function Editor({ data }: { data: EditorData }) {
                           setCursor(
                             sourceToOutputFrame(
                               resolvedPrimarySegments,
-                              offset + e.currentTarget.currentTime,
+                              mapProxySecToSourceSec(
+                                activeSegmentMap,
+                                offset,
+                                e.currentTarget.currentTime,
+                              ),
                             ).outTime,
                           )
                         }}
@@ -3062,7 +3248,7 @@ function Editor({ data }: { data: EditorData }) {
             onSeek={seek}
             onStep={stepPlayhead}
             onChangeTrim={(changes) => patch(changes)}
-            onTrimCommit={({ start, end }) => commitSourceRange(start, end)}
+            onTrimCommit={({ start, end }) => commitSourceRange(start, end, null)}
             onSelectTab={setTab}
           />
         </div>
@@ -3660,7 +3846,7 @@ function Editor({ data }: { data: EditorData }) {
           type="button"
           variant="outline"
           disabled={!canSave || rendering}
-          onClick={() => mutation.mutate("new")}
+          onClick={() => mutation.mutate({ mode: "new" })}
           className="min-h-11 flex-1 gap-1.5 text-xs"
         >
           <CopyPlus className="size-4" aria-hidden="true" />
@@ -3698,7 +3884,7 @@ function Editor({ data }: { data: EditorData }) {
             <AlertDialogAction
               onClick={() => {
                 setConfirmOverwrite(false)
-                mutation.mutate("overwrite")
+                mutation.mutate({ mode: "overwrite" })
               }}
             >
               {t.clipEditorOverwriteConfirm}

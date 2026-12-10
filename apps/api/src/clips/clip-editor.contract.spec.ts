@@ -90,7 +90,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
         return { count: 1 };
       },
       create: async ({ data }: { data: typeof original }) => {
-        const copy = { ...original, ...data, id: 'copy-clip' };
+        const copy = { ...original, editorRevision: 0, ...data, id: 'copy-clip' };
         copies.push(copy);
         return { id: copy.id };
       },
@@ -1958,4 +1958,213 @@ test('legacy null-source merged clip adopts master lazily under concurrent GET/s
   );
   assert.equal(f.jobs.length, 1);
   assert.equal(prepCalls, 0);
+});
+
+test('save as new preserves original clip B-clip settings across active, failed, and completed renders', async (t) => {
+  const f = await fixture(t);
+  f.original.job.facecam = false;
+  const clipASplit: SplitScreenConfig = {
+    enabled: true, ratio: '50:50', swap: false, primaryFit: 'cover', secondaryFit: 'cover',
+    secondaryVolume: 0, matchMode: 'sequential',
+    clips: [{ id: 'b-clip-a', kind: 'upload', mediaId: 'media-a', label: 'Original B-roll' }],
+  };
+  const clipBSplit: SplitScreenConfig = {
+    enabled: true, ratio: '60:40', swap: true, primaryFit: 'cover', secondaryFit: 'contain_blur',
+    secondaryVolume: 0.4, matchMode: 'sequential',
+    clips: [{ id: 'b-clip-b', kind: 'upload', mediaId: 'media-b', label: 'Copy B-roll' }],
+  };
+  const clipATimeline = [{ atStart: 0, atEnd: 10, clipId: 'b-clip-a', sourceStartSec: 0, sourceEndSec: 10 }];
+  const clipBTimeline = [{ atStart: 0, atEnd: 10, clipId: 'b-clip-b', sourceStartSec: 2, sourceEndSec: 12 }];
+
+  const media = (f.service as unknown as { media: import('../media/media-resolver.service').MediaResolverService }).media;
+  media.resolveSplitScreen = async (_userId, raw) => {
+    const cfg = raw as SplitScreenConfig;
+    return {
+      ...cfg,
+      clips: cfg.clips.map((c) => ({ ...c, filePath: `resolved/${c.mediaId}.mp4` })),
+    };
+  };
+
+  // Seed Clip A with its own persisted B-clip settings via overwrite first.
+  const seeded = await saveAndWait(f, {
+    mode: 'overwrite',
+    settings: { start: 10, end: 20, hookText: 'Clip A Hook', splitScreen: clipASplit, splitTimeline: clipATimeline },
+  });
+  assert.equal(seeded.status, 'done');
+  assert.equal(f.original.editorRevision, 1);
+
+  // Failed Save as new with Clip B's B-clip leaves Clip A's persisted B-clip untouched.
+  f.fail();
+  const failedCopy = await saveAndWait(f, {
+    mode: 'new',
+    settings: { start: 10, end: 20, hookText: 'Clip B Hook', splitScreen: clipBSplit, splitTimeline: clipBTimeline },
+  });
+  assert.equal(failedCopy.status, 'failed');
+  assert.equal(failedCopy.mode, 'new');
+  const afterFailedView = await f.service.get('source-clip', 'owner');
+  assert.equal(afterFailedView.clip.editorRevision, 1);
+  assert.equal(afterFailedView.settings.hookText, 'Clip A Hook');
+  assert.deepEqual(afterFailedView.settings.splitScreen, clipASplit);
+  assert.deepEqual(afterFailedView.settings.splitTimeline, clipATimeline);
+  assert.equal(afterFailedView.lastRender?.mode, 'new');
+  assert.deepEqual(afterFailedView.lastRender?.pendingSettings?.splitScreen, clipBSplit);
+
+  // Active + completed Save as new creates Clip B with Clip B's B-clip while Clip A stays intact.
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolveGate) => { release = resolveGate; });
+  f.setQueueState('completed');
+  f.setResult(async () => { await gate; return { clips: [{ file: 'clip-01.mp4', start: 10, end: 20, title: 'Title' }] }; });
+  const startedCopy = await f.service.save('source-clip', 'owner', undefined, {
+    mode: 'new',
+    settings: { start: 10, end: 20, hookText: 'Clip B Hook', splitScreen: clipBSplit, splitTimeline: clipBTimeline },
+  });
+  const whileRenderingA = await f.service.get('source-clip', 'owner');
+  assert.equal(whileRenderingA.activeRender?.mode, 'new');
+  assert.deepEqual(whileRenderingA.settings.splitScreen, clipASplit);
+  assert.deepEqual(whileRenderingA.settings.splitTimeline, clipATimeline);
+
+  release();
+  for (let i = 0; i < 200; i++) {
+    const st = await f.service.getRenderStatus('source-clip', 'owner', startedCopy.renderId);
+    if (st.status !== 'rendering') {
+      assert.equal(st.status, 'done');
+      assert.equal(st.clipId, 'copy-clip');
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 5));
+  }
+
+  const finalA = await f.service.get('source-clip', 'owner');
+  assert.equal(finalA.clip.editorRevision, 1);
+  assert.equal(finalA.activeRender, null);
+  assert.equal(finalA.lastRender, null);
+  assert.equal(finalA.settings.hookText, 'Clip A Hook');
+  assert.deepEqual(finalA.settings.splitScreen, clipASplit);
+  assert.deepEqual(finalA.settings.splitTimeline, clipATimeline);
+
+  const finalB = await f.service.get('copy-clip', 'owner');
+  assert.equal(finalB.clip.editorRevision, 0);
+  assert.equal(finalB.settings.hookText, 'Clip B Hook');
+  assert.deepEqual(finalB.settings.splitScreen, clipBSplit);
+  assert.deepEqual(finalB.settings.splitTimeline, clipBTimeline);
+});
+
+test('multi-part 6-segment >30m clip wires sourceSegmentMap, filmstrip segmentMap, composition primarySegmentMap, and preserves canonical absolute EDL on save', async (t) => {
+  const { buildEditorProxySegmentMap, formatEditorSegmentsRangeKey } = loadSource<typeof import('@clipper/shared')>(
+    resolve('../../../../packages/shared/src/index.ts'),
+  );
+
+  const sixParts = [
+    { startSec: 311, endSec: 343 },
+    { startSec: 720, endSec: 752 },
+    { startSec: 1210, endSec: 1242 },
+    { startSec: 1750, endSec: 1782 },
+    { startSec: 2480, endSec: 2514 }, // Part 5 at 41:20
+    { startSec: 3068, endSec: 3110 }, // Part 6 at 51:08
+  ];
+  const proxyMap = buildEditorProxySegmentMap(sixParts);
+
+  const f = await fixture(t);
+  const proxyRel = '.editor-source/cache/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/source.mp4';
+  const proxyAbs = join(f.clipsDir, proxyRel);
+  await mkdir(join(proxyAbs, '..'), { recursive: true });
+  await writeFile(proxyAbs, 'proxy-mp4-bytes');
+  const proxyStat = await stat(proxyAbs);
+
+  f.original.startSec = 311;
+  f.original.endSec = 311 + 204;
+  f.original.job.url = 'https://youtube.com/watch?v=dQw4w9WgXcQ';
+  f.original.job.primarySource = null as unknown as typeof f.original.job.primarySource;
+  f.original.job.facecam = false;
+  f.original.job.reframe = 'blurred_fill';
+  f.original.job.ranges = [{ start: 311, end: 3110, primarySegments: sixParts }];
+  const media = (f.service as unknown as { media: { resolvePrimarySource: unknown } }).media;
+  media.resolvePrimarySource = async (_userId: string, url: string) => ({ url, primarySource: null });
+
+  let segmentsResolvedWith: unknown = null;
+  const editorSource = (f.service as unknown as { editorSource: Record<string, unknown> }).editorSource;
+  editorSource.resolveForGet = async () => {
+    throw new Error('multi-part clip must not call single-window resolveForGet');
+  };
+  editorSource.resolveSegmentsForGet = async (_clipId: string, _userId: string, _url: string, segs: unknown) => {
+    segmentsResolvedWith = segs;
+    return {
+      sourceUrl: '/clips/source-clip/editor/source/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      sourceSegmentMap: proxyMap,
+      sourcePrep: {
+        status: 'ready' as const,
+        rangeKey: formatEditorSegmentsRangeKey(sixParts),
+        coveredSegments: proxyMap,
+      },
+    };
+  };
+  editorSource.retryPrepareSegments = async (_clipId: string, _userId: string, _url: string, segs: unknown) => ({
+    status: 'preparing' as const,
+    rangeKey: formatEditorSegmentsRangeKey(segs as typeof sixParts),
+  });
+  editorSource.findCoveringCachedSourceForCuts = async () => ({
+    fingerprint: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    relativePath: proxyRel,
+    absolutePath: proxyAbs,
+    startSec: 0,
+    endSec: 3110,
+    durationSec: 204,
+    reachedEof: false,
+    dev: proxyStat.dev,
+    ino: proxyStat.ino,
+    size: proxyStat.size,
+    mtimeMs: proxyStat.mtimeMs,
+    proxySegments: proxyMap,
+  });
+
+  const view = await f.service.get('source-clip', 'owner');
+  assert.deepEqual(segmentsResolvedWith, sixParts);
+  assert.equal(view.sourceTimelineOffset, undefined);
+  assert.deepEqual(view.sourceSegmentMap, proxyMap);
+  assert.deepEqual(view.sourcePrep?.coveredSegments, proxyMap);
+  assert.equal(view.filmstrip?.primary?.originSec, 0);
+  assert.equal(view.filmstrip?.primary?.durationSec, 204);
+  assert.deepEqual(view.filmstrip?.primary?.segmentMap, proxyMap);
+
+  const retried = await f.service.retrySource('source-clip', 'owner', undefined, undefined, sixParts);
+  assert.equal(retried.status, 'preparing');
+  assert.equal(retried.rangeKey, formatEditorSegmentsRangeKey(sixParts));
+
+  // Composition preview attaches primarySegmentMap while keeping ranges[0] in canonical absolute source seconds
+  f.setResult(async () => ({
+    clips: [],
+    editorComposition: {
+      file: '.editor-composition/placeholder.mp4',
+      frameCount: 204 * 30,
+    },
+  }));
+  const compRes = await f.service.prepareCompositionPreview('source-clip', 'owner', 'member', {
+    baseRevision: 0,
+    settings: { start: 311, end: 3110, primarySegments: sixParts, reframe: 'blurred_fill' },
+  });
+  assert.equal(compRes.status, 'preparing');
+  const compJob = f.jobs.at(-1)!;
+  assert.deepEqual(compJob.editorCompositionPrep?.primarySegmentMap, proxyMap);
+  assert.equal(compJob.editorCompositionPrep?.primaryTimelineOffset, undefined);
+  assert.equal(compJob.ranges[0].start, 311);
+  assert.equal(compJob.ranges[0].end, 3110);
+  assert.deepEqual(compJob.ranges[0].primarySegments, sixParts);
+
+  // Overwrite save preserves canonical absolute primarySegments on render job & DB
+  f.setResult(async () => ({
+    clips: [{ file: 'clip-01.mp4', start: 311, end: 3110, title: '6-part' }],
+  }));
+  const saved = await saveAndWait(f, {
+    mode: 'overwrite',
+    settings: { start: 311, end: 3110, primarySegments: sixParts, reframe: 'center_crop' },
+  });
+  assert.equal(saved.status, 'done');
+  const renderJob = f.jobs.at(-1)!;
+  assert.equal(renderJob.ranges[0].start, 311);
+  assert.equal(renderJob.ranges[0].end, 3110);
+  assert.deepEqual(renderJob.ranges[0].primarySegments, sixParts);
+  assert.deepEqual(
+    (f.original.editorSettings as { settings: { primarySegments: unknown } }).settings.primarySegments,
+    sixParts,
+  );
 });

@@ -15,13 +15,13 @@ import type { Response } from 'express';
 import {
   ASPECT_RATIOS, CAPTION_LANGUAGES, DEFAULT_ASPECT, DEFAULT_CAPTION_LANGUAGE, DEFAULT_REFRAME,
   DEFAULT_TRANSCRIPT_SOURCE, EDITOR_ID_REGEX, REFRAME_MODES, TRANSCRIPT_SOURCES,
-  editorEffectiveCuts, editorTotalFrames, normalizeCaptionStyle,
+  clusterEditorSourceSegments, editorEffectiveCuts, editorTotalFrames, formatEditorSegmentsRangeKey, normalizeCaptionStyle, normalizeEditorSourceSegments,
   normalizeFreeCrop, normalizeSplitSyncOffset, normalizeHookMotion, normalizeHookTemplate, normalizeSourceWatermark, normalizeWorkspaceCaptionContext,
   reflowMotionSegments,
 } from '@clipper/shared';
 import type {
   ClipActiveRenderSummary, ClipEditorActiveRendersResponse, ClipEditorRenderMode, ClipEditorRenderProgress, ClipEditorRenderStatus, ClipEditorResponse, ClipEditorSettings, ClipResult,
-  EditorCaptionSource, EditorCaptionSourceStatus, EditorCompositionAnalysis, EditorCompositionPreview,
+  EditorCaptionSource, EditorCaptionSourceStatus, EditorCompositionAnalysis, EditorCompositionPreview, EditorSourceSegmentMap,
   JobData, JobResult, ManualRange, MediaCutSegment,
   ClipEditorSourcePrep, SplitScreenClipSource, PrimaryMediaSource, SaveClipEditorRequest, SaveClipEditorResponse, SplitScreenConfig, ThreePanelImageSource, UserRole,
 } from '@clipper/shared';
@@ -197,6 +197,7 @@ export class ClipEditorService {
     userId: string,
     sourceRange?: { start: number; end: number },
     secondaryRange?: SecondaryRange,
+    sourceSegments?: MediaCutSegment[],
   ): Promise<ClipEditorResponse> {
     const clip = await this.findOwned(id, userId);
     const { source, settings, range } = snapshot(clip);
@@ -209,16 +210,19 @@ export class ClipEditorService {
     }
     const directSourceUrl = await this.browserSourceUrl(source, userId, id, clip.jobId);
     const needsOriginal = needsPreparedOriginalSource(source);
-    const prepRange = resolveSourcePrepRange(settings, sourceRange);
+    const prepPlan = resolveSourcePrepPlan(settings, sourceRange, sourceSegments);
     const prepared = !directSourceUrl && needsOriginal
-      ? await this.editorSource.resolveForGet(id, userId, source.url, prepRange.start, prepRange.end)
+      ? prepPlan.kind === 'segments'
+        ? await this.editorSource.resolveSegmentsForGet(id, userId, source.url, prepPlan.segments)
+        : await this.editorSource.resolveForGet(id, userId, source.url, prepPlan.start, prepPlan.end)
       : null;
     const sourceUrl = directSourceUrl ?? prepared?.sourceUrl ?? null;
     const sourceTimelineOffset = directSourceUrl
       ? 0
       : prepared?.sourceTimelineOffset;
+    const sourceSegmentMap = directSourceUrl ? undefined : prepared?.sourceSegmentMap;
     const sourcePrep = directSourceUrl ? null : prepared?.sourcePrep ?? ((needsOriginal || isMergedMasterSource(source.primarySource))
-      ? { status: 'unavailable' as const, rangeKey: formatEditorRangeKey(prepRange.start, prepRange.end) }
+      ? { status: 'unavailable' as const, rangeKey: prepPlan.rangeKey }
       : null);
     const secondarySources = await this.secondarySources(id, userId, settings, range?.splitTimeline, secondaryRange);
     const captionState = this.resolveCaptionStateForGet(clip, userId, directSourceUrl, needsOriginal);
@@ -229,7 +233,8 @@ export class ClipEditorService {
       workspaceId: clip.workspaceId ?? clip.job.workspaceId ?? null,
       source,
       settings,
-      prepRange,
+      prepRange: { start: prepPlan.start, end: prepPlan.end },
+      ...(prepPlan.kind === 'segments' ? { prepSegments: prepPlan.segments } : {}),
       sourcePrepStatus: sourcePrep?.status ?? null,
       secondarySources,
       secondaryPrepRangeFor: (sec) =>
@@ -251,6 +256,7 @@ export class ClipEditorService {
       settings,
       sourceUrl,
       ...(sourceTimelineOffset !== undefined ? { sourceTimelineOffset } : {}),
+      ...(sourceSegmentMap ? { sourceSegmentMap } : {}),
       ...(sourcePrep ? { sourcePrep } : {}),
       ...(secondarySources ? { secondarySources } : {}),
       ...(settings.splitScreen?.enabled && settings.splitScreen.layout !== 'three_panel' && range?.splitTimeline?.length
@@ -641,7 +647,10 @@ export class ClipEditorService {
       editorCompositionPrep: {
         outPath: relativePath,
         maxWidth: 540,
-        ...(resolved.primaryTimelineOffset > 0 ? { primaryTimelineOffset: resolved.primaryTimelineOffset } : {}),
+        ...(!resolved.primarySegmentMap && resolved.primaryTimelineOffset > 0
+          ? { primaryTimelineOffset: resolved.primaryTimelineOffset }
+          : {}),
+        ...(resolved.primarySegmentMap ? { primarySegmentMap: resolved.primarySegmentMap } : {}),
       },
       renderBudgetMs: COMPOSITION_WAIT_MS,
     };
@@ -784,6 +793,7 @@ export class ClipEditorService {
         settingsSignature: string;
         expectedFrames: number;
         primaryTimelineOffset: number;
+        primarySegmentMap?: EditorSourceSegmentMap[];
         generations: Array<{ relativePath: string; dev: number; ino: number; size: number; mtimeMs: number }>;
         jobBase: Omit<EditorJob, 'jobId'>;
       }
@@ -868,6 +878,7 @@ export class ClipEditorService {
 
     let localPrimary: PrimaryMediaSource;
     let primaryTimelineOffset = 0;
+    let primarySegmentMap: EditorSourceSegmentMap[] | undefined;
     if (primarySource && primarySource.kind !== 'url') {
       if (!primarySource.filePath) return { unavailableCode: 'source_unavailable' };
       const gen = await inspectRel(primarySource.filePath);
@@ -875,12 +886,14 @@ export class ClipEditorService {
       generations.push(gen);
       localPrimary = primarySource;
     } else {
-      const cached = await this.editorSource.findCoveringCachedSource?.(
-        userId,
-        url,
-        edlCuts[0].startSec,
-        edlCuts[edlCuts.length - 1].endSec,
-      );
+      const cached =
+        (await this.editorSource.findCoveringCachedSourceForCuts?.(userId, url, edlCuts)) ??
+        (await this.editorSource.findCoveringCachedSource?.(
+          userId,
+          url,
+          edlCuts[0].startSec,
+          edlCuts[edlCuts.length - 1].endSec,
+        ));
       if (!cached) return { unavailableCode: 'source_preparing' };
       generations.push({
         relativePath: cached.relativePath,
@@ -889,7 +902,12 @@ export class ClipEditorService {
         size: cached.size,
         mtimeMs: Math.trunc(cached.mtimeMs),
       });
-      primaryTimelineOffset = cached.startSec;
+      if ('proxySegments' in cached && Array.isArray(cached.proxySegments)) {
+        primaryTimelineOffset = 0;
+        primarySegmentMap = cached.proxySegments;
+      } else {
+        primaryTimelineOffset = cached.startSec;
+      }
       localPrimary = {
         kind: 'upload',
         filePath: cached.relativePath,
@@ -1077,6 +1095,7 @@ export class ClipEditorService {
       settingsSignature,
       expectedFrames,
       primaryTimelineOffset,
+      ...(primarySegmentMap ? { primarySegmentMap } : {}),
       generations,
       jobBase,
     };
@@ -1204,17 +1223,29 @@ export class ClipEditorService {
     return Object.fromEntries(entries);
   }
 
-  async retrySource(id: string, userId: string, range?: { start: number; end: number }, secondaryClipId?: string): Promise<ClipEditorSourcePrep> {
+  async retrySource(
+    id: string,
+    userId: string,
+    range?: { start: number; end: number },
+    secondaryClipId?: string,
+    segments?: MediaCutSegment[],
+  ): Promise<ClipEditorSourcePrep> {
     const { settings, source, range: savedRange } = snapshot(await this.findOwned(id, userId));
     if (secondaryClipId !== undefined) {
+      if (segments !== undefined) {
+        throw new BadRequestException('segments tidak didukung untuk sumber sekunder.');
+      }
       const clip = secondaryVideos(settings).find((clip) => clip.id === secondaryClipId);
       if (clip?.kind !== 'url' || !clip.url) throw new NotFoundException('Video sekunder editor tidak tersedia.');
       const { start, end } = range ? clampSecondaryRange(clip, range) : secondaryPrepRange(settings, clip, savedRange?.splitTimeline);
       return this.editorSource.retryPrepare(id, userId, clip.url, start, end, clip.id);
     }
     if (!needsPreparedOriginalSource(source)) throw new NotFoundException('Video sumber editor tidak tersedia.');
-    const { start, end } = resolveSourcePrepRange(settings, range);
-    return this.editorSource.retryPrepare(id, userId, source.url, start, end);
+    const prepPlan = resolveSourcePrepPlan(settings, range, segments);
+    if (prepPlan.kind === 'segments') {
+      return this.editorSource.retryPrepareSegments(id, userId, source.url, prepPlan.segments);
+    }
+    return this.editorSource.retryPrepare(id, userId, source.url, prepPlan.start, prepPlan.end);
   }
 
   private lastFailure(id: string, userId: string): ClipEditorResponse['lastRender'] {
@@ -2062,6 +2093,53 @@ function formatEditorRangeKey(startSec: number, endSec: number): string {
   const start = Math.round(startSec * 1000) / 1000;
   const end = Math.round(endSec * 1000) / 1000;
   return `${start}:${end}`;
+}
+
+type SourcePrepPlan =
+  | { kind: 'window'; start: number; end: number; rangeKey: string }
+  | { kind: 'segments'; segments: MediaCutSegment[]; start: number; end: number; rangeKey: string };
+
+function resolveSourcePrepPlan(
+  settings: ClipEditorSettings,
+  sourceRange?: { start: number; end: number },
+  sourceSegments?: MediaCutSegment[],
+): SourcePrepPlan {
+  if (sourceRange && sourceSegments) {
+    throw new BadRequestException('sourceSegments tidak dapat digabung dengan sourceStart dan sourceEnd.');
+  }
+  if (sourceSegments) {
+    const normalized = normalizeEditorSourceSegments(sourceSegments);
+    if (!normalized || normalized.length < 2) {
+      throw new BadRequestException('Rentang segmen pratinjau sumber tidak valid.');
+    }
+    return {
+      kind: 'segments',
+      segments: normalized,
+      start: normalized[0].startSec,
+      end: normalized[normalized.length - 1].endSec,
+      rangeKey: formatEditorSegmentsRangeKey(normalized),
+    };
+  }
+  if (sourceRange) {
+    const { start, end } = resolveSourcePrepRange(settings, sourceRange);
+    return { kind: 'window', start, end, rangeKey: formatEditorRangeKey(start, end) };
+  }
+  const cuts = editorEffectiveCuts(settings.start, settings.end, settings.primarySegments);
+  const clusters = clusterEditorSourceSegments(cuts);
+  if (clusters.length >= 2) {
+    const normalized = normalizeEditorSourceSegments(clusters);
+    if (normalized && normalized.length >= 2) {
+      return {
+        kind: 'segments',
+        segments: normalized,
+        start: normalized[0].startSec,
+        end: normalized[normalized.length - 1].endSec,
+        rangeKey: formatEditorSegmentsRangeKey(normalized),
+      };
+    }
+  }
+  const { start, end } = resolveSourcePrepRange(settings);
+  return { kind: 'window', start, end, rangeKey: formatEditorRangeKey(start, end) };
 }
 
 function resolveSourcePrepRange(

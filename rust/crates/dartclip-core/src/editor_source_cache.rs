@@ -37,6 +37,10 @@ struct StoredCacheMeta {
     end_sec: f64,
     key_start_sec: Option<f64>,
     key_end_sec: Option<f64>,
+    #[serde(default)]
+    key_segments: Option<serde_json::Value>,
+    #[serde(default)]
+    proxy_segments: Option<serde_json::Value>,
     duration_sec: f64,
     #[serde(default)]
     reached_eof: bool,
@@ -178,7 +182,9 @@ pub fn find_verified_entries(
         let Ok(meta) = serde_json::from_slice::<StoredCacheMeta>(&bytes) else {
             continue;
         };
-        if meta.url != url
+        if meta.key_segments.is_some()
+            || meta.proxy_segments.is_some()
+            || meta.url != url
             || meta.secondary_clip_id.as_deref().filter(|s| !s.is_empty())
                 != secondary_clip_id.filter(|s| !s.is_empty())
             || meta.workspace_scope.as_deref() != workspace_scope
@@ -217,8 +223,21 @@ pub fn format_range_key(start: f64, end: f64) -> String {
     format!("{}:{}", round_sec(start), round_sec(end))
 }
 
+pub fn format_segments_range_key(segments: &[crate::models::MediaCutSegment]) -> String {
+    segments
+        .iter()
+        .map(|seg| format!("{}:{}", round_sec(seg.start_sec), round_sec(seg.end_sec)))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 pub(crate) fn round_sec(sec: f64) -> f64 {
-    (sec * 1000.).round() / 1000.
+    let r = (sec * 1000.).round() / 1000.;
+    if r == 0. {
+        0.
+    } else {
+        r
+    }
 }
 
 pub fn keyed_sha256_hex(secret: &[u8], parts: &[&[u8]]) -> String {
@@ -245,6 +264,26 @@ pub fn fingerprint(
         .chain_update(url.as_bytes())
         .chain_update([0])
         .chain_update(format_range_key(start, end).as_bytes())
+        .chain_update([0])
+        .chain_update(secondary_clip_id.unwrap_or_default().as_bytes());
+    if let Some(scope) = workspace_scope {
+        hash.update([0]);
+        hash.update(scope.as_bytes());
+    }
+    format!("{:x}", hash.finalize())[..32].to_owned()
+}
+
+pub fn fingerprint_segments(
+    url: &str,
+    segments: &[crate::models::MediaCutSegment],
+    secondary_clip_id: Option<&str>,
+    workspace_scope: Option<&str>,
+) -> String {
+    let mut hash = Sha256::new()
+        .chain_update(b"stitched-cuts\0")
+        .chain_update(url.as_bytes())
+        .chain_update([0])
+        .chain_update(format_segments_range_key(segments).as_bytes())
         .chain_update([0])
         .chain_update(secondary_clip_id.unwrap_or_default().as_bytes());
     if let Some(scope) = workspace_scope {
@@ -561,5 +600,94 @@ mod tests {
         let sym_root = tempfile::tempdir().unwrap();
         symlink(&target, sym_root.path().join(".locks")).unwrap();
         assert!(try_lock_seed_stripe(sym_root.path(), &fp_a1).is_err());
+    }
+
+    #[test]
+    fn segments_fingerprint_and_stitched_entry_isolation_hold_for_six_part_clip() {
+        use crate::models::{EditorSourceSegmentMap, MediaCutSegment};
+
+        let url = "https://youtube.test/v";
+        let six_parts = [
+            MediaCutSegment { start_sec: 311.0, end_sec: 348.0 },
+            MediaCutSegment { start_sec: 642.0, end_sec: 674.0 },
+            MediaCutSegment { start_sec: 1180.0, end_sec: 1212.0 },
+            MediaCutSegment { start_sec: 1760.0, end_sec: 1790.0 },
+            MediaCutSegment { start_sec: 2480.0, end_sec: 2514.0 },
+            MediaCutSegment { start_sec: 3068.0, end_sec: 3110.0 },
+        ];
+        assert_eq!(
+            format_segments_range_key(&six_parts),
+            "311:348,642:674,1180:1212,1760:1790,2480:2514,3068:3110"
+        );
+        let zero_neg = [
+            MediaCutSegment { start_sec: -0.0, end_sec: 1.5 },
+            MediaCutSegment { start_sec: 20.0, end_sec: 22.0 },
+        ];
+        assert_eq!(format_segments_range_key(&zero_neg), "0:1.5,20:22");
+
+        let fp_desktop = fingerprint_segments(url, &six_parts, None, None);
+        let fp_scoped = fingerprint_segments(url, &six_parts, None, Some("workspace:owner"));
+        let fp_window = fingerprint(url, 311.0, 3110.0, None, Some("workspace:owner"));
+        assert_eq!(fp_desktop.len(), 32);
+        assert_eq!(fp_scoped.len(), 32);
+        assert_ne!(fp_desktop, fp_scoped);
+        assert_ne!(fp_scoped, fp_window);
+
+        let proxy_map = EditorSourceSegmentMap::build_list(&six_parts);
+        assert_eq!(proxy_map.len(), 6);
+        assert_eq!(proxy_map[4].source_start_sec, 2480.0);
+        assert_eq!(proxy_map[4].proxy_start_sec, 131.0);
+        assert_eq!(proxy_map[5].source_start_sec, 3068.0);
+        assert_eq!(proxy_map[5].proxy_start_sec, 165.0);
+        assert_eq!(proxy_map[5].proxy_end_sec, 207.0);
+        assert!(EditorSourceSegmentMap::valid_list(&proxy_map));
+        assert!(EditorSourceSegmentMap::covers_cuts(&proxy_map, &six_parts, 0.05));
+
+        let clips_dir = tempfile::tempdir().unwrap();
+        let cache_root = clips_dir.path().join(CACHE_DIRECTORY);
+        let stitched_dir = cache_root.join(&fp_scoped);
+        fs::create_dir_all(&stitched_dir).unwrap();
+        fs::write(stitched_dir.join("source.mp4"), b"stitched-mp4").unwrap();
+        fs::write(
+            stitched_dir.join("meta.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "url": url,
+                "startSec": 0.0,
+                "endSec": 3110.0,
+                "durationSec": 204.0,
+                "reachedEof": false,
+                "workspaceScope": "workspace:owner",
+                "keySegments": six_parts,
+                "proxySegments": proxy_map,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let single_fp = fingerprint(url, 311.0, 348.0, None, Some("workspace:owner"));
+        let single_dir = cache_root.join(&single_fp);
+        fs::create_dir_all(&single_dir).unwrap();
+        fs::write(single_dir.join("source.mp4"), b"single-mp4").unwrap();
+        fs::write(
+            single_dir.join("meta.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "url": url,
+                "startSec": 311.0,
+                "endSec": 348.0,
+                "durationSec": 37.0,
+                "reachedEof": false,
+                "workspaceScope": "workspace:owner",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let verified = find_verified_entries(clips_dir.path(), url, None, Some("workspace:owner"));
+        assert_eq!(
+            verified.len(),
+            1,
+            "find_verified_entries must ignore stitched preview entries so caption STT never reads stitched proxies"
+        );
+        assert_eq!(verified[0].fingerprint, single_fp);
     }
 }

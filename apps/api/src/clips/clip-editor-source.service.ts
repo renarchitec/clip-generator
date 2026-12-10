@@ -10,11 +10,19 @@ import {
   ServiceUnavailableException,
   Optional,
 } from '@nestjs/common';
-import type {
-  ClipEditorSourceErrorCode,
-  ClipEditorSourcePrep,
-  EditorSourceJobData,
-  EditorSourceJobResult,
+import {
+  areSegmentsCoveredByProxyMap,
+  clusterEditorSourceSegments,
+  editorSegmentsTotalDurationSec,
+  formatEditorSegmentsRangeKey,
+  isValidEditorProxySegmentMap,
+  normalizeEditorSourceSegments,
+  type ClipEditorSourceErrorCode,
+  type ClipEditorSourcePrep,
+  type EditorSourceJobData,
+  type EditorSourceJobResult,
+  type EditorSourceSegmentMap,
+  type MediaCutSegment,
 } from '@clipper/shared';
 import type { Job, Queue, QueueEvents } from 'bullmq';
 import { createHash, randomUUID } from 'node:crypto';
@@ -72,6 +80,8 @@ type CacheMeta = {
   endSec: number;
   keyStartSec?: number;
   keyEndSec?: number;
+  keySegments?: MediaCutSegment[];
+  proxySegments?: EditorSourceSegmentMap[];
   durationSec: number;
   reachedEof: boolean;
   eofVerified?: boolean;
@@ -95,6 +105,7 @@ type FingerprintFlight = {
   url: string;
   startSec: number;
   endSec: number;
+  segments?: MediaCutSegment[];
   boundedSpan: boolean;
   runId: string;
   job?: Job<EditorSourceJobData>;
@@ -114,6 +125,10 @@ export type VerifiedCachedSource = {
   ino: number;
   size: number;
   mtimeMs: number;
+};
+
+export type VerifiedCoveringPrimarySource = VerifiedCachedSource & {
+  proxySegments?: EditorSourceSegmentMap[];
 };
 
 @Injectable()
@@ -154,10 +169,11 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     if (!scanned) await this.syncCacheIndex(true);
     const results: VerifiedCachedSource[] = [];
     for (const [fingerprint, meta] of Array.from(this.cacheIndex.entries())) {
+      if (isStitchedCacheMeta(meta)) continue;
       if (!this.matchesScopedMeta(meta, workspaceScope, url, boundedSpan)) continue;
       if ((meta.secondaryClipId ?? undefined) !== (secondaryClipId ?? undefined)) continue;
       const verified = await this.openValidatedGeneration(fingerprint, false, true);
-      if (!verified || !this.matchesScopedMeta(verified.meta, workspaceScope, url, boundedSpan)) continue;
+      if (!verified || isStitchedCacheMeta(verified.meta) || !this.matchesScopedMeta(verified.meta, workspaceScope, url, boundedSpan)) continue;
       if ((verified.meta.secondaryClipId ?? undefined) !== (secondaryClipId ?? undefined)) continue;
       results.push({
         fingerprint,
@@ -192,6 +208,95 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
       .filter((entry) => covers(entry.startSec, entry.endSec, startSec, clampedEnd, entry.reachedEof))
       .sort((a, b) => a.endSec - a.startSec - (b.endSec - b.startSec));
     return covering[0] ?? null;
+  }
+
+  async findCoveringCachedSourceForCuts(
+    userId: string,
+    url: string,
+    cuts: readonly MediaCutSegment[],
+  ): Promise<VerifiedCoveringPrimarySource | null> {
+    if (!userId.trim() || !url.trim() || !cuts.length) return null;
+    const workspaceScope = workspaceScopeId(userId);
+    const scanned = await this.refreshCacheState();
+    if (!scanned) await this.syncCacheIndex(true);
+
+    const clusters = clusterEditorSourceSegments(cuts);
+    const keySegs = clusters.length >= 2 ? clusters : cuts;
+    const exactFp = segmentsFingerprint(url, keySegs, undefined, workspaceScope);
+
+    const checkStitched = async (fp: string): Promise<VerifiedCoveringPrimarySource | null> => {
+      const verified = await this.openValidatedGeneration(fp, false, true);
+      if (
+        !verified ||
+        !isStitchedCacheMeta(verified.meta) ||
+        !this.matchesScopedMeta(verified.meta, workspaceScope, url, false) ||
+        verified.meta.secondaryClipId !== undefined ||
+        !areSegmentsCoveredByProxyMap(cuts, verified.meta.proxySegments)
+      ) {
+        return null;
+      }
+      return {
+        fingerprint: fp,
+        relativePath: verified.filePath,
+        absolutePath: verified.absolutePath,
+        startSec: 0,
+        endSec: verified.meta.endSec,
+        durationSec: verified.meta.durationSec,
+        reachedEof: verified.meta.reachedEof,
+        dev: verified.dev,
+        ino: verified.ino,
+        size: verified.size,
+        mtimeMs: verified.mtimeMs,
+        proxySegments: verified.meta.proxySegments,
+      };
+    };
+
+    const exactMeta = this.cacheIndex.get(exactFp);
+    if (exactMeta && isStitchedCacheMeta(exactMeta)) {
+      const hit = await checkStitched(exactFp);
+      if (hit) return hit;
+    }
+
+    const candidates = Array.from(this.cacheIndex.entries())
+      .filter(
+        ([, meta]) =>
+          isStitchedCacheMeta(meta) &&
+          this.matchesScopedMeta(meta, workspaceScope, url, false) &&
+          meta.secondaryClipId === undefined &&
+          areSegmentsCoveredByProxyMap(cuts, meta.proxySegments),
+      )
+      .sort(([, a], [, b]) => a.durationSec - b.durationSec);
+    for (const [fp] of candidates) {
+      const hit = await checkStitched(fp);
+      if (hit) return hit;
+    }
+
+    return this.findCoveringCachedSource(
+      userId,
+      url,
+      cuts[0].startSec,
+      cuts[cuts.length - 1].endSec,
+    );
+  }
+
+  async resolveSegmentsForGet(
+    clipId: string,
+    userId: string,
+    url: string,
+    segments: readonly MediaCutSegment[],
+    streamPathBuilder?: StreamPathBuilder,
+  ): Promise<ResolveResult> {
+    return this.resolveSegments(clipId, userId, url, segments, false, streamPathBuilder);
+  }
+
+  async retryPrepareSegments(
+    clipId: string,
+    userId: string,
+    url: string,
+    segments: readonly MediaCutSegment[],
+  ): Promise<ClipEditorSourcePrep> {
+    const result = await this.resolveSegments(clipId, userId, url, segments, true);
+    return result.sourcePrep!;
   }
 
   async resolveForGet(
@@ -249,28 +354,31 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
       };
     };
     const lookupCache = async (): Promise<ResolveResult | null> => {
-      if (this.getMatchingMeta(fingerprint, workspaceScope, url, boundedSpan)) {
+      const exactMeta = this.getMatchingMeta(fingerprint, workspaceScope, url, boundedSpan);
+      if (exactMeta && !isStitchedCacheMeta(exactMeta)) {
         const exact = await this.revalidateCachedEntry(fingerprint, workspaceScope, url, boundedSpan);
-        if (exact && covers(exact.meta.startSec, exact.meta.endSec, startSec, endSec, exact.meta.reachedEof)) {
+        if (exact && !isStitchedCacheMeta(exact.meta) && covers(exact.meta.startSec, exact.meta.endSec, startSec, endSec, exact.meta.reachedEof)) {
           return cacheHit(fingerprint, exact.filePath, exact.meta);
         }
       }
 
       const candidates = Array.from(this.cacheIndex)
-        .filter(([, meta]) => this.matchesScopedMeta(meta, workspaceScope, url, boundedSpan)
+        .filter(([, meta]) => !isStitchedCacheMeta(meta)
+          && this.matchesScopedMeta(meta, workspaceScope, url, boundedSpan)
           && covers(meta.startSec, meta.endSec, startSec, endSec, meta.reachedEof))
         .sort(([, a], [, b]) => a.endSec - a.startSec - (b.endSec - b.startSec));
       for (const [candidate] of candidates) {
         const verified = await this.revalidateCachedEntry(candidate, workspaceScope, url, boundedSpan);
-        if (verified && covers(verified.meta.startSec, verified.meta.endSec, startSec, endSec, verified.meta.reachedEof)) {
+        if (verified && !isStitchedCacheMeta(verified.meta) && covers(verified.meta.startSec, verified.meta.endSec, startSec, endSec, verified.meta.reachedEof)) {
           return cacheHit(candidate, verified.filePath, verified.meta);
         }
       }
 
       // A request wider than the downloader limit can only expose its first section.
-      if (endSec - startSec > 1800 && this.getMatchingMeta(downloadFingerprint, workspaceScope, url, boundedSpan)) {
+      const cappedMeta = this.getMatchingMeta(downloadFingerprint, workspaceScope, url, boundedSpan);
+      if (endSec - startSec > 1800 && cappedMeta && !isStitchedCacheMeta(cappedMeta)) {
         const capped = await this.revalidateCachedEntry(downloadFingerprint, workspaceScope, url, boundedSpan);
-        if (capped && covers(capped.meta.startSec, capped.meta.endSec, dlStart, dlEnd, capped.meta.reachedEof)) {
+        if (capped && !isStitchedCacheMeta(capped.meta) && covers(capped.meta.startSec, capped.meta.endSec, dlStart, dlEnd, capped.meta.reachedEof)) {
           return cacheHit(downloadFingerprint, capped.filePath, capped.meta);
         }
       }
@@ -300,6 +408,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     const waiter: Waiter = { clipId, userId, fingerprint, rangeKey, boundedSpan };
     const flight = Array.from(this.flights).find(([key, candidate]) =>
       !candidate.controller.signal.aborted
+      && !candidate.segments
       && candidate.workspaceScope === workspaceScope
       && candidate.url === url
       && (!boundedSpan || withinBoundedFlightSpan(candidate.startSec, candidate.endSec))
@@ -355,6 +464,232 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
           status: 'failed',
           errorCode,
           error: editorSourceErrorMessage(errorCode),
+          updatedAt: Date.now(),
+        });
+      }
+    });
+    return preparing;
+  }
+
+  private async resolveSegments(
+    clipId: string,
+    userId: string,
+    url: string,
+    rawSegments: readonly MediaCutSegment[],
+    retry: boolean,
+    streamPathBuilder: StreamPathBuilder = (fp) => editorSourceStreamPath(clipId, fp),
+  ): Promise<ResolveResult> {
+    if (!userId.trim()) throw new NotFoundException('Video sumber editor tidak tersedia.');
+    const segments = normalizeEditorSourceSegments(rawSegments);
+    if (!segments || segments.length < 2) {
+      return {
+        sourceUrl: null,
+        sourcePrep: {
+          status: 'failed',
+          rangeKey: formatEditorSegmentsRangeKey(rawSegments),
+          errorCode: 'invalid_range',
+          error: editorSourceErrorMessage('invalid_range'),
+        },
+      };
+    }
+    const workspaceScope = workspaceScopeId(userId);
+    const scanned = await this.refreshCacheState();
+    this.pruneStates();
+    const rangeKey = formatEditorSegmentsRangeKey(segments);
+    const fingerprint = segmentsFingerprint(url, segments, undefined, workspaceScope);
+    const firstStart = segments[0].startSec;
+    const lastEnd = segments[segments.length - 1].endSec;
+    const slot = `${clipId}:primary`;
+
+    const cacheHit = (cacheFingerprint: string, filePath: string, meta: CacheMeta): ResolveResult => {
+      this.detachSlot(slot);
+      this.states.set(prepStateKey(clipId, cacheFingerprint), {
+        clipId,
+        userId,
+        fingerprint: cacheFingerprint,
+        rangeKey,
+        status: 'ready',
+        filePath,
+        url,
+        boundedSpan: false,
+        updatedAt: Date.now(),
+      });
+      if (meta.proxySegments) {
+        return {
+          sourceUrl: streamPathBuilder(cacheFingerprint),
+          sourceSegmentMap: meta.proxySegments,
+          sourcePrep: {
+            status: 'ready',
+            rangeKey,
+            coveredSegments: meta.proxySegments,
+            ...(meta.reachedEof ? { reachedEof: true } : {}),
+          },
+        };
+      }
+      return {
+        sourceUrl: streamPathBuilder(cacheFingerprint),
+        sourceTimelineOffset: meta.startSec,
+        sourcePrep: {
+          status: 'ready',
+          rangeKey,
+          coveredStartSec: meta.startSec,
+          coveredEndSec: meta.endSec,
+          ...(meta.reachedEof ? { reachedEof: true } : {}),
+        },
+      };
+    };
+
+    const lookupCache = async (): Promise<ResolveResult | null> => {
+      const exactMeta = this.getMatchingMeta(fingerprint, workspaceScope, url, false);
+      if (exactMeta && isStitchedCacheMeta(exactMeta)) {
+        const exact = await this.revalidateCachedEntry(fingerprint, workspaceScope, url, false);
+        if (
+          exact &&
+          exact.meta.proxySegments &&
+          (exact.meta.reachedEof || areSegmentsCoveredByProxyMap(segments, exact.meta.proxySegments))
+        ) {
+          return cacheHit(fingerprint, exact.filePath, exact.meta);
+        }
+      }
+
+      const stitchedCandidates = Array.from(this.cacheIndex)
+        .filter(
+          ([, meta]) =>
+            isStitchedCacheMeta(meta) &&
+            meta.secondaryClipId === undefined &&
+            this.matchesScopedMeta(meta, workspaceScope, url, false) &&
+            areSegmentsCoveredByProxyMap(segments, meta.proxySegments),
+        )
+        .sort(([, a], [, b]) => a.durationSec - b.durationSec);
+      for (const [candidate] of stitchedCandidates) {
+        const verified = await this.revalidateCachedEntry(candidate, workspaceScope, url, false);
+        if (
+          verified &&
+          verified.meta.proxySegments &&
+          areSegmentsCoveredByProxyMap(segments, verified.meta.proxySegments)
+        ) {
+          return cacheHit(candidate, verified.filePath, verified.meta);
+        }
+      }
+
+      const windowCandidates = Array.from(this.cacheIndex)
+        .filter(
+          ([, meta]) =>
+            !isStitchedCacheMeta(meta) &&
+            meta.secondaryClipId === undefined &&
+            this.matchesScopedMeta(meta, workspaceScope, url, false) &&
+            covers(meta.startSec, meta.endSec, firstStart, lastEnd, meta.reachedEof),
+        )
+        .sort(([, a], [, b]) => a.endSec - a.startSec - (b.endSec - b.startSec));
+      for (const [candidate] of windowCandidates) {
+        const verified = await this.revalidateCachedEntry(candidate, workspaceScope, url, false);
+        if (
+          verified &&
+          !isStitchedCacheMeta(verified.meta) &&
+          verified.meta.secondaryClipId === undefined &&
+          covers(verified.meta.startSec, verified.meta.endSec, firstStart, lastEnd, verified.meta.reachedEof)
+        ) {
+          return cacheHit(candidate, verified.filePath, verified.meta);
+        }
+      }
+      return null;
+    };
+
+    const hit = await lookupCache();
+    if (hit) return hit;
+    if (!scanned) {
+      await this.syncCacheIndex(true);
+      const rescannedHit = await lookupCache();
+      if (rescannedHit) return rescannedHit;
+    }
+
+    const preparing: ResolveResult = {
+      sourceUrl: null,
+      sourcePrep: { status: 'preparing', rangeKey },
+    };
+    const failed = (
+      errorCode: ClipEditorSourceErrorCode | undefined,
+      error: string | undefined,
+    ): ResolveResult => ({
+      sourceUrl: null,
+      sourcePrep: {
+        status: 'failed',
+        rangeKey,
+        ...(errorCode ? { errorCode } : {}),
+        error,
+      },
+    });
+    const stateKey = prepStateKey(clipId, fingerprint);
+    const waiter: Waiter = { clipId, userId, fingerprint, rangeKey, boundedSpan: false };
+    const flight = Array.from(this.flights).find(([key, candidate]) => {
+      if (
+        candidate.controller.signal.aborted ||
+        candidate.workspaceScope !== workspaceScope ||
+        candidate.url !== url ||
+        candidate.secondaryClipId !== undefined
+      ) {
+        return false;
+      }
+      if (key === fingerprint) return true;
+      if (candidate.segments) {
+        return segments.every((req) =>
+          candidate.segments!.some(
+            (cov) => cov.startSec <= req.startSec + 0.05 && cov.endSec >= req.endSec - 0.05,
+          ),
+        );
+      }
+      return covers(candidate.startSec, candidate.endSec, firstStart, lastEnd);
+    })?.[1];
+    if (flight) {
+      if (this.slots.get(slot) !== flight) this.detachSlot(slot);
+      this.slots.set(slot, flight);
+      flight.waiters.set(slot, waiter);
+      return preparing;
+    }
+    this.detachSlot(slot);
+    const current = this.states.get(stateKey);
+    if (current?.userId === userId && current.rangeKey === rangeKey && current.status === 'failed') {
+      if (!retry) return failed(current.errorCode, current.error);
+      this.states.delete(stateKey);
+    }
+    if (
+      this.flights.has(fingerprint) ||
+      this.flights.size >= MAX_CONCURRENT ||
+      Array.from(this.flights.values()).filter((f) => f.userId === userId).length >=
+        MAX_CONCURRENT_PER_USER
+    ) {
+      return preparing;
+    }
+
+    this.states.delete(stateKey);
+    const next: FingerprintFlight = {
+      workspaceScope,
+      userId,
+      url,
+      startSec: firstStart,
+      endSec: lastEnd,
+      segments,
+      boundedSpan: false,
+      runId: randomUUID(),
+      waiters: new Map([[slot, waiter]]),
+      controller: new AbortController(),
+    };
+    this.flights.set(fingerprint, next);
+    this.slots.set(slot, next);
+    void this.runPrepare(fingerprint, next).then((outcome) => {
+      this.flights.delete(fingerprint);
+      for (const [key, bound] of Array.from(next.waiters)) {
+        this.slots.delete(key);
+        if (outcome.ok) continue;
+        if (outcome.cancelled) continue;
+        this.states.set(prepStateKey(bound.clipId, bound.fingerprint), {
+          clipId: bound.clipId,
+          userId: bound.userId,
+          fingerprint: bound.fingerprint,
+          rangeKey: bound.rangeKey,
+          status: 'failed',
+          errorCode: outcome.errorCode,
+          error: editorSourceErrorMessage(outcome.errorCode),
           updatedAt: Date.now(),
         });
       }
@@ -473,7 +808,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
   private async runPrepare(
     fingerprint: string, flight: FingerprintFlight,
   ): Promise<PrepareOutcome> {
-    const { runId, url, startSec, endSec, secondaryClipId, boundedSpan, controller, userId, workspaceScope } = flight;
+    const { runId, url, startSec, endSec, segments, secondaryClipId, boundedSpan, controller, userId, workspaceScope } = flight;
     const { signal } = controller;
     let stagingDir: string | undefined;
     let removed = false;
@@ -483,7 +818,13 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
       const cookies = await this.ytdlpCookies?.payload(userId);
       if (signal.aborted) return { ok: false, cancelled: true, errorCode: 'download_failed' };
       const job = await this.queue.add('editor-source', {
-        url, startSec, endSec, outPath: staging.outPath, ...cookies,
+        editorSourceCacheScope: workspaceScope,
+        url,
+        startSec,
+        endSec,
+        ...(segments ? { segments } : {}),
+        outPath: staging.outPath,
+        ...cookies,
       }, {
         jobId: `editor-source-${runId}`,
         attempts: 1,
@@ -491,7 +832,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
         removeOnFail: { age: 3600 },
       });
       flight.job = job;
-      const waitMs = editorSourceWorkerWaitMs(startSec, endSec);
+      const waitMs = editorSourceWorkerWaitMs(startSec, endSec, segments);
       let cancelWait: () => void = () => undefined;
       try {
         const cancelled = new Promise<{ kind: 'cancelled' }>((resolve) => {
@@ -517,26 +858,48 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
 
         const durationSec = result.durationSec;
         const reachedEof = result.reachedEof === true;
-        if (!reachedEof && durationSec + BOUNDED_DURATION_TOLERANCE_SEC < endSec - startSec) {
-          this.logger.warn(`Editor source ${fingerprint} ditolak (truncated: ${durationSec}s < ${endSec - startSec}s)`);
+        const expectedDurationSec = segments
+          ? editorSegmentsTotalDurationSec(segments)
+          : endSec - startSec;
+        if (!reachedEof && durationSec + BOUNDED_DURATION_TOLERANCE_SEC < expectedDurationSec) {
+          this.logger.warn(`Editor source ${fingerprint} ditolak (truncated: ${durationSec}s < ${expectedDurationSec}s)`);
           return { ok: false, errorCode: 'truncated' };
         }
 
         const cacheRoot = await ensureMediaDirectory(this.config.clipsDir, 0o1777, EDITOR_SOURCE_BUCKET, CACHE_DIR);
         const keyStartSec = roundSec(startSec);
         const keyEndSec = roundSec(endSec);
-        const meta: CacheMeta = {
-          workspaceScope,
-          ...(secondaryClipId ? { secondaryClipId } : {}),
-          url,
-          startSec: keyStartSec,
-          endSec: roundSec(Math.min(endSec, startSec + durationSec)),
-          keyStartSec,
-          keyEndSec,
-          durationSec,
-          reachedEof,
-          eofVerified: true,
-        };
+        let meta: CacheMeta;
+        if (segments) {
+          if (!isValidEditorProxySegmentMap(result.proxySegments) || result.proxySegments.length < 2) {
+            return { ok: false, errorCode: 'download_failed' };
+          }
+          const lastProxy = result.proxySegments[result.proxySegments.length - 1];
+          meta = {
+            workspaceScope,
+            url,
+            startSec: keyStartSec,
+            endSec: Math.max(keyStartSec + 0.001, roundSec(lastProxy.sourceEndSec)),
+            keySegments: segments.map((s) => ({ startSec: roundSec(s.startSec), endSec: roundSec(s.endSec) })),
+            proxySegments: [...result.proxySegments],
+            durationSec,
+            reachedEof,
+            eofVerified: true,
+          };
+        } else {
+          meta = {
+            workspaceScope,
+            ...(secondaryClipId ? { secondaryClipId } : {}),
+            url,
+            startSec: keyStartSec,
+            endSec: roundSec(Math.min(endSec, startSec + durationSec)),
+            keyStartSec,
+            keyEndSec,
+            durationSec,
+            reachedEof,
+            eofVerified: true,
+          };
+        }
         if (meta.endSec <= meta.startSec || !matchesDirectoryFingerprint(fingerprint, meta)) {
           return { ok: false, errorCode: 'invalid_range' };
         }
@@ -701,6 +1064,19 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
   ): Promise<CacheMeta | null> {
     const winner = await this.openValidatedGeneration(fingerprint, false, false);
     if (winner && this.matchesScopedMeta(winner.meta, meta.workspaceScope!, meta.url, false)) {
+      if (meta.keySegments) {
+        if (
+          !winner.meta.proxySegments ||
+          (!winner.meta.reachedEof && !areSegmentsCoveredByProxyMap(meta.keySegments, winner.meta.proxySegments))
+        ) {
+          return null;
+        }
+        await this.recordCacheRootMtime(cacheRoot);
+        return winner.meta;
+      }
+      if (isStitchedCacheMeta(winner.meta)) {
+        return null;
+      }
       const reqStart = meta.keyStartSec ?? meta.startSec;
       const reqEnd = meta.keyEndSec ?? meta.endSec;
       if (!covers(winner.meta.startSec, winner.meta.endSec, reqStart, reqEnd, winner.meta.reachedEof)) {
@@ -1195,11 +1571,13 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
 type ResolveResult = {
   sourceUrl: string | null;
   sourceTimelineOffset?: number;
+  sourceSegmentMap?: EditorSourceSegmentMap[];
   sourcePrep: ClipEditorSourcePrep | null;
 };
 
 function roundSec(sec: number): number {
-  return Math.round(sec * 1000) / 1000;
+  const r = Math.round(sec * 1000) / 1000;
+  return Object.is(r, -0) ? 0 : r;
 }
 
 function formatRangeKey(startSec: number, endSec: number): string {
@@ -1216,10 +1594,17 @@ export function paddedDownloadRange(start: number, end: number, pad = 15, maxSpa
   return [roundSec(dlStart), roundSec(Math.min(dlStart + maxSpan, end + pad))];
 }
 
-export function editorSourceWorkerWaitMs(startSec: number, endSec: number): number {
-  const span = Number.isFinite(startSec) && Number.isFinite(endSec) && endSec > startSec
-    ? Math.min(1800, endSec - startSec)
-    : 0;
+export function editorSourceWorkerWaitMs(
+  startSec: number,
+  endSec: number,
+  segments?: readonly MediaCutSegment[],
+): number {
+  const segSpan = segments && segments.length > 0 ? editorSegmentsTotalDurationSec(segments) : NaN;
+  const span = Number.isFinite(segSpan) && segSpan > 0
+    ? Math.min(1800, segSpan)
+    : Number.isFinite(startSec) && Number.isFinite(endSec) && endSec > startSec
+      ? Math.min(1800, endSec - startSec)
+      : 0;
   const attemptSec = Math.min(1320, Math.max(180, Math.ceil(60 + span * 0.7)));
   return (attemptSec * 2 + 330) * 1000;
 }
@@ -1303,6 +1688,27 @@ export function sourceFingerprint(url: string, startSec: number, endSec: number,
   return hash.digest('hex').slice(0, 32);
 }
 
+export function segmentsFingerprint(
+  url: string,
+  segments: readonly MediaCutSegment[],
+  secondaryClipId?: string,
+  workspaceScope?: string,
+): string {
+  const hash = createHash('sha256')
+    .update('stitched-cuts\0')
+    .update(url)
+    .update('\0')
+    .update(formatEditorSegmentsRangeKey(segments))
+    .update('\0')
+    .update(secondaryClipId ?? '');
+  if (workspaceScope) hash.update('\0').update(workspaceScope);
+  return hash.digest('hex').slice(0, 32);
+}
+
+function isStitchedCacheMeta(meta: CacheMeta): boolean {
+  return Boolean(meta.keySegments || meta.proxySegments);
+}
+
 function cacheFilePath(fingerprint: string): string {
   return `${EDITOR_SOURCE_BUCKET}/${CACHE_DIR}/${fingerprint}/source.mp4`;
 }
@@ -1327,12 +1733,19 @@ function withinBoundedFlightSpan(startSec: number, endSec: number): boolean {
 }
 
 function withinBoundedCacheSpan(meta: CacheMeta): boolean {
+  if (isStitchedCacheMeta(meta)) return false;
   return withinBoundedFlightSpan(meta.startSec, meta.endSec)
     && meta.durationSec <= MAX_SECONDARY_EDITOR_SPAN_SEC + BOUNDED_DURATION_TOLERANCE_SEC;
 }
 
 function matchesDirectoryFingerprint(fingerprint: string, meta: CacheMeta): boolean {
   if (!meta.workspaceScope) return false;
+  if (isStitchedCacheMeta(meta)) {
+    if (!meta.keySegments || !meta.proxySegments || meta.secondaryClipId !== undefined) {
+      return false;
+    }
+    return segmentsFingerprint(meta.url, meta.keySegments, undefined, meta.workspaceScope) === fingerprint;
+  }
   const keyStart = meta.keyStartSec ?? meta.startSec;
   const keyEnd = meta.keyEndSec ?? meta.endSec;
   return sourceFingerprint(meta.url, keyStart, keyEnd, meta.secondaryClipId, meta.workspaceScope) === fingerprint;
@@ -1369,6 +1782,9 @@ function toStoredCacheMeta(meta: CacheMeta): Omit<CacheMeta, 'unverifiedShort'> 
 }
 
 function isPreUpgradeSameOwnerMeta(existing: CacheMeta, expected: CacheMeta): boolean {
+  if (isStitchedCacheMeta(existing) || isStitchedCacheMeta(expected)) {
+    return false;
+  }
   if (!expected.workspaceScope
     || existing.workspaceScope !== expected.workspaceScope
     || existing.url !== expected.url) {
@@ -1408,6 +1824,43 @@ function parseCacheMeta(raw: unknown): CacheMeta | null {
   const hasKeyStart = meta.keyStartSec !== undefined;
   const hasKeyEnd = meta.keyEndSec !== undefined;
   if (hasKeyStart !== hasKeyEnd) return null;
+  const hasKeySegments = meta.keySegments !== undefined;
+  const hasProxySegments = meta.proxySegments !== undefined;
+  if (hasKeySegments !== hasProxySegments) return null;
+  if (hasKeyStart && hasKeySegments) return null;
+  if (hasKeySegments) {
+    if (meta.secondaryClipId !== undefined || !Array.isArray(meta.keySegments)) return null;
+    const normalizedKeySegments = normalizeEditorSourceSegments(meta.keySegments as MediaCutSegment[]);
+    if (
+      !normalizedKeySegments ||
+      normalizedKeySegments.length < 2 ||
+      !isValidEditorProxySegmentMap(meta.proxySegments as EditorSourceSegmentMap[]) ||
+      (meta.proxySegments as EditorSourceSegmentMap[]).length < 2
+    ) {
+      return null;
+    }
+    const proxySegments = (meta.proxySegments as EditorSourceSegmentMap[]).map((seg) => ({
+      sourceStartSec: seg.sourceStartSec,
+      sourceEndSec: seg.sourceEndSec,
+      proxyStartSec: seg.proxyStartSec,
+      proxyEndSec: seg.proxyEndSec,
+    }));
+    const lastProxy = proxySegments[proxySegments.length - 1];
+    if (!meta.reachedEof && meta.durationSec + BOUNDED_DURATION_TOLERANCE_SEC < lastProxy.proxyEndSec) {
+      return null;
+    }
+    return {
+      ...(meta.workspaceScope !== undefined ? { workspaceScope: meta.workspaceScope } : {}),
+      url: meta.url,
+      startSec: meta.startSec,
+      endSec: meta.endSec,
+      keySegments: normalizedKeySegments,
+      proxySegments,
+      durationSec: meta.durationSec,
+      reachedEof: meta.reachedEof,
+      ...(meta.eofVerified === true ? { eofVerified: true } : {}),
+    };
+  }
   let keyBounds: { keyStartSec: number; keyEndSec: number } | undefined;
   if (hasKeyStart) {
     if (typeof meta.keyStartSec !== 'number' || typeof meta.keyEndSec !== 'number'
@@ -1455,6 +1908,7 @@ function asEditorSourceResult(value: unknown): EditorSourceJobResult | null {
   const width = (value as { width?: unknown }).width;
   const height = (value as { height?: unknown }).height;
   const reachedEof = (value as { reachedEof?: unknown }).reachedEof;
+  const proxySegments = (value as { proxySegments?: unknown }).proxySegments;
   if (
     typeof file !== 'string'
     || typeof durationSec !== 'number'
@@ -1463,6 +1917,7 @@ function asEditorSourceResult(value: unknown): EditorSourceJobResult | null {
     || typeof width !== 'number'
     || typeof height !== 'number'
     || (reachedEof !== undefined && typeof reachedEof !== 'boolean')
+    || (proxySegments !== undefined && !isValidEditorProxySegmentMap(proxySegments as EditorSourceSegmentMap[]))
   ) {
     return null;
   }
@@ -1472,5 +1927,6 @@ function asEditorSourceResult(value: unknown): EditorSourceJobResult | null {
     width,
     height,
     ...(reachedEof !== undefined ? { reachedEof } : {}),
+    ...(proxySegments !== undefined ? { proxySegments: [...(proxySegments as EditorSourceSegmentMap[])] } : {}),
   };
 }

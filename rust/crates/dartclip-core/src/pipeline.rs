@@ -949,17 +949,19 @@ impl Pipeline {
         .map(|_| ())
     }
 
-    async fn stitch_primary_segments(
+    fn build_primary_stitch_command(
         &self,
         segments: &[PrimaryCutInput<'_>],
-        out: &Path,
-        cancel: &CancellationToken,
-    ) -> Result<f64> {
+        preview_canvas: Option<(u32, u32)>,
+    ) -> Result<(Command, u64, bool)> {
         let mut cmd = tools::ffmpeg_threaded(&self.config.tools.ffmpeg, self.config.filter_threads);
         let any_verified = segments.iter().any(|s| s.verified_slice.is_some());
         if any_verified {
             cmd.arg("-copyts");
         }
+        let scale_tail = preview_canvas
+            .map(|(tw, th)| format!(",scale={tw}:{th},format=yuv420p,setsar=1"))
+            .unwrap_or_default();
         let mut filters = Vec::new();
         let mut inputs = String::new();
         let mut total_frames = 0;
@@ -987,7 +989,7 @@ impl Pipeline {
                 cmd.args(["-t", &format!("{read_span:.6}"), "-i"])
                     .arg(video);
                 filters.push(format!(
-                    "[{i}:v:0]trim=start_pts={s_pts}:end_pts={e_pts},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=0.2,fps=30:start_time=0,trim=end_frame={frames},setpts=PTS-STARTPTS[v{i}]"
+                    "[{i}:v:0]trim=start_pts={s_pts}:end_pts={e_pts},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=0.2,fps=30:start_time=0,trim=end_frame={frames},setpts=PTS-STARTPTS{scale_tail}[v{i}]"
                 ));
                 inputs.push_str(&format!("[v{i}]"));
                 if has_audio {
@@ -1010,7 +1012,7 @@ impl Pipeline {
                     .arg(video);
                 let end_rel = start + raw_span;
                 filters.push(format!(
-                    "[{i}:v:0]trim=start={start:.6}:end={end_rel:.6},setpts=PTS-STARTPTS,fps=30:start_time=0,tpad=stop_mode=clone:stop_duration=0.2,trim=end_frame={frames},setpts=PTS-STARTPTS[v{i}]"
+                    "[{i}:v:0]trim=start={start:.6}:end={end_rel:.6},setpts=PTS-STARTPTS,fps=30:start_time=0,tpad=stop_mode=clone:stop_duration=0.2,trim=end_frame={frames},setpts=PTS-STARTPTS{scale_tail}[v{i}]"
                 ));
                 inputs.push_str(&format!("[v{i}]"));
                 if has_audio {
@@ -1032,7 +1034,7 @@ impl Pipeline {
                 ])
                 .arg(video);
                 filters.push(format!(
-                    "[{i}:v:0]trim=duration={raw_span:.6},setpts=PTS-STARTPTS,fps=30:start_time=0,tpad=stop_mode=clone:stop_duration=0.2,trim=end_frame={frames},setpts=PTS-STARTPTS[v{i}]"
+                    "[{i}:v:0]trim=duration={raw_span:.6},setpts=PTS-STARTPTS,fps=30:start_time=0,tpad=stop_mode=clone:stop_duration=0.2,trim=end_frame={frames},setpts=PTS-STARTPTS{scale_tail}[v{i}]"
                 ));
                 inputs.push_str(&format!("[v{i}]"));
                 if has_audio {
@@ -1054,6 +1056,17 @@ impl Pipeline {
             segments.len()
         ));
         cmd.args(["-filter_complex", &filters.join(";"), "-map", "[v]"]);
+        Ok((cmd, total_frames, has_audio))
+    }
+
+    async fn stitch_primary_segments(
+        &self,
+        segments: &[PrimaryCutInput<'_>],
+        out: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<f64> {
+        let (mut cmd, total_frames, has_audio) =
+            self.build_primary_stitch_command(segments, None)?;
         tools::video_encoder_intermediate(&mut cmd);
         if has_audio {
             cmd.args([
@@ -1069,6 +1082,47 @@ impl Pipeline {
         }
         tools::run(cmd.arg(out), self.config.render_timeout, cancel).await?;
         Ok(total_frames as f64 / 30.)
+    }
+
+    async fn stitch_editor_preview_segments(
+        &self,
+        segments: &[PrimaryCutInput<'_>],
+        canvas: (u32, u32),
+        out: &Path,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<tools::MediaInfo> {
+        let (mut cmd, _, has_audio) =
+            self.build_primary_stitch_command(segments, Some(canvas))?;
+        cmd.args(EDITOR_PREVIEW_VIDEO);
+        if has_audio {
+            cmd.args(["-map", "[a]", "-c:a", "aac", "-b:a", "128k"]);
+        }
+        cmd.args([
+            "-avoid_negative_ts",
+            "make_zero",
+            "-movflags",
+            "+faststart",
+            "-sn",
+            "-f",
+            "mp4",
+        ])
+        .arg(out);
+        tools::run(&mut cmd, timeout, cancel).await?;
+        let info = tools::probe_media_cancel(&self.config.tools.ffprobe, out, cancel).await?;
+        if info.duration <= 0.
+            || info.width == 0
+            || info.height == 0
+            || info.width % 2 != 0
+            || info.height % 2 != 0
+            || info.width > 1280
+            || info.height > 720
+        {
+            bail!("Output editor sumber tidak valid untuk browser");
+        }
+        self.check_preview_starts(out, info.has_audio, cancel)
+            .await?;
+        Ok(info)
     }
 }
 
@@ -1120,7 +1174,10 @@ impl Pipeline {
             {
                 bail!("invalid primary cuts");
             }
-            if cuts.len() > 1 || (cuts[0].start_sec, cuts[0].end_sec) != (abs_start, abs_end) {
+            if cluster_inputs.is_some()
+                || cuts.len() > 1
+                || (cuts[0].start_sec, cuts[0].end_sec) != (abs_start, abs_end)
+            {
                 let local;
                 let inputs = if let Some(inputs) = cluster_inputs {
                     inputs
@@ -2372,6 +2429,81 @@ impl PreviewSeed<'_> {
     }
 }
 
+fn preview_canvas_size(width: u32, height: u32) -> (u32, u32) {
+    let wf = width.max(2) as f64;
+    let hf = height.max(2) as f64;
+    let scale = (1280. / wf).min(720. / hf).min(1.);
+    let tw = (((wf * scale).round() as u32) / 2 * 2).clamp(2, 1280);
+    let th = (((hf * scale).round() as u32) / 2 * 2).clamp(2, 720);
+    (tw, th)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_single_editor_cache_seed(
+    root: &Path,
+    url: &str,
+    start: f64,
+    end: f64,
+    source_mp4: &Path,
+    duration_sec: f64,
+    reached_eof: bool,
+    workspace_scope: Option<&str>,
+) -> Result<()> {
+    if end <= start || !duration_sec.is_finite() || duration_sec <= 0. {
+        return Ok(());
+    }
+    let cache = destination_in(
+        root,
+        &Path::new(editor_source_cache::CACHE_DIRECTORY).join("placeholder"),
+    )?;
+    let cache = cache.parent().unwrap();
+    editor_source_cache::prune(cache)?;
+    let fingerprint = editor_source_cache::fingerprint(url, start, end, None, workspace_scope);
+    let target = cache.join(&fingerprint);
+    if target.exists() {
+        return Ok(());
+    }
+    let Some(_stripe_lock) = editor_source_cache::try_lock_seed_stripe(cache, &fingerprint)? else {
+        return Ok(());
+    };
+    if target.exists() {
+        return Ok(());
+    }
+    let dir = tempfile::Builder::new()
+        .prefix(".seed-")
+        .tempdir_in(cache)?;
+    let video = dir.path().join("source.mp4");
+    fs::copy(source_mp4, &video)?;
+    let key_start_sec = editor_source_cache::round_sec(start);
+    let key_end_sec = editor_source_cache::round_sec(end);
+    let meta = CacheMeta {
+        url,
+        start_sec: key_start_sec,
+        end_sec: editor_source_cache::round_sec(end.min(start + duration_sec)),
+        key_start_sec,
+        key_end_sec,
+        duration_sec,
+        reached_eof,
+        eof_verified: reached_eof,
+        secondary_clip_id: None,
+        workspace_scope,
+    };
+    if meta.end_sec <= meta.start_sec {
+        return Ok(());
+    }
+    let metadata = dir.path().join("meta.json");
+    fs::write(&metadata, serde_json::to_vec(&meta)?)?;
+    editor_source_cache::readable(dir.path(), 0o755)?;
+    editor_source_cache::readable(&metadata, 0o644)?;
+    editor_source_cache::readable(&video, 0o644)?;
+    match fs::rename(dir.path(), &target) {
+        Ok(()) => editor_source_cache::prune(cache)?,
+        Err(_) if target.is_dir() => {}
+        Err(err) => return Err(err.into()),
+    }
+    Ok(())
+}
+
 const SECTION_FORMAT: &str = "bv*[height<=1080][vcodec^=avc1][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[height<=1080][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[ext=mp4][protocol^=http]+ba[ext=mp4][protocol^=http]/b[ext=mp4][protocol^=http]";
 const FULL_FORMAT: &str = "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=mp4]/b[ext=mp4]/b";
 const BROLL_SECTION_FORMAT: &str = "bv*[height<=1080][vcodec^=avc1][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/bv*[height<=1080][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http]/b[height<=1080][ext=mp4][protocol^=http]";
@@ -3105,6 +3237,9 @@ impl Pipeline {
         request: &EditorSourceRequest,
         cancel: &CancellationToken,
     ) -> Result<EditorSourceResult> {
+        if request.segments.is_some() {
+            return self.run_editor_source_multipart(request, cancel).await;
+        }
         let started = std::time::Instant::now();
         let (start, end) = (request.start_sec, request.end_sec);
         let requested_sec = if start.is_finite() && end.is_finite() && end > start {
@@ -3234,6 +3369,7 @@ impl Pipeline {
                     width: info.width,
                     height: info.height,
                     reached_eof,
+                    proxy_segments: None,
                 });
             }
             Err(direct_err) => {
@@ -3422,7 +3558,817 @@ impl Pipeline {
             width: info.width,
             height: info.height,
             reached_eof,
+            proxy_segments: None,
         })
+    }
+
+    async fn run_editor_source_multipart(
+        &self,
+        request: &EditorSourceRequest,
+        cancel: &CancellationToken,
+    ) -> Result<EditorSourceResult> {
+        let started = std::time::Instant::now();
+        let raw_segments = request.segments.as_deref().unwrap_or_default();
+        let mut requested_sec = request.expected_duration_sec();
+        let make_err = |kind,
+                        stage,
+                        req_sec: f64,
+                        actual_sec,
+                        source_duration_sec,
+                        note|
+         -> anyhow::Error {
+            EditorSourceError {
+                kind,
+                stage,
+                requested_sec: req_sec,
+                actual_sec,
+                source_duration_sec,
+                elapsed_sec: started.elapsed().as_secs_f64(),
+                note,
+            }
+            .into()
+        };
+        if cancel.is_cancelled() {
+            return Err(make_err(
+                EditorSourceErrorKind::Cancelled,
+                EditorSourceStage::Validate,
+                requested_sec,
+                None,
+                None,
+                None,
+            ));
+        }
+        if validate_url(&request.url).is_err() {
+            return Err(make_err(
+                EditorSourceErrorKind::DownloadFailed,
+                EditorSourceStage::Validate,
+                requested_sec,
+                None,
+                None,
+                Some("invalid_url"),
+            ));
+        }
+        let Some(segments) = (raw_segments.len() >= 2)
+            .then(|| MediaCutSegment::canonicalize_list(raw_segments, None))
+            .flatten()
+        else {
+            return Err(make_err(
+                EditorSourceErrorKind::InvalidRange,
+                EditorSourceStage::Validate,
+                requested_sec,
+                None,
+                None,
+                Some("invalid_bounds"),
+            ));
+        };
+        let total_sec: f64 = segments.iter().map(|s| s.end_sec - s.start_sec).sum();
+        requested_sec = total_sec;
+        if !total_sec.is_finite() || total_sec <= 0. || total_sec > 1800. + 1e-6 {
+            return Err(make_err(
+                EditorSourceErrorKind::InvalidRange,
+                EditorSourceStage::Validate,
+                requested_sec,
+                None,
+                None,
+                Some("invalid_bounds"),
+            ));
+        }
+        let relative = relative_output(&request.out_path.replace('\\', "/")).map_err(|_| {
+            make_err(
+                EditorSourceErrorKind::DownloadFailed,
+                EditorSourceStage::Validate,
+                requested_sec,
+                None,
+                None,
+                Some("output_path"),
+            )
+        })?;
+        fs::create_dir_all(&self.config.clips_dir).map_err(|_| {
+            make_err(
+                EditorSourceErrorKind::DownloadFailed,
+                EditorSourceStage::Validate,
+                requested_sec,
+                None,
+                None,
+                Some("output_dir"),
+            )
+        })?;
+        let root = self.config.clips_dir.canonicalize().map_err(|_| {
+            make_err(
+                EditorSourceErrorKind::DownloadFailed,
+                EditorSourceStage::Validate,
+                requested_sec,
+                None,
+                None,
+                Some("output_root"),
+            )
+        })?;
+        let dest = destination_in(&root, &relative).map_err(|_| {
+            make_err(
+                EditorSourceErrorKind::DownloadFailed,
+                EditorSourceStage::Validate,
+                requested_sec,
+                None,
+                None,
+                Some("output_dest"),
+            )
+        })?;
+        let workdir = self.workdir("editor-source-multi-").map_err(|_| {
+            make_err(
+                EditorSourceErrorKind::DownloadFailed,
+                EditorSourceStage::Validate,
+                requested_sec,
+                None,
+                None,
+                Some("workdir"),
+            )
+        })?;
+        let render_cache = RenderJobCacheCtx {
+            scope: self.resolve_render_cache_scope_str(request.editor_source_cache_scope.as_deref()),
+            is_live_dvr: false,
+            root: render_source_cache::cache_root_for(&root, &self.config.render_source_cache),
+            limits: CacheLimits::from_policy(&self.config.render_source_cache),
+        };
+        let editor_cache_scope = match render_cache.scope.as_ref() {
+            Some(RenderSourceCacheScope::ServerOwner(scope)) => Some(scope.as_str()),
+            _ => None,
+        };
+        let verified_seeds = editor_source_cache::find_verified_entries(
+            &root,
+            &request.url,
+            None,
+            editor_cache_scope,
+        );
+        let total_budget = editor_source_work_budget(requested_sec);
+        let mut known_source_duration = None;
+
+        struct AcquiredPart {
+            path: PathBuf,
+            timing: AcquiredSourceTiming,
+            info: tools::MediaInfo,
+            effective_seg: MediaCutSegment,
+            reached_eof: bool,
+        }
+
+        let mut parts: Vec<AcquiredPart> = Vec::with_capacity(segments.len());
+        for (idx, seg) in segments.iter().copied().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(make_err(
+                    EditorSourceErrorKind::Cancelled,
+                    EditorSourceStage::Direct,
+                    requested_sec,
+                    None,
+                    known_source_duration,
+                    None,
+                ));
+            }
+            let prefix = format!("rsc-{idx:02}");
+            if let Ok(Some(acq)) = self
+                .lookup_render_cache_primary_section(
+                    &render_cache,
+                    &request.url,
+                    workdir.path(),
+                    &prefix,
+                    (seg.start_sec, seg.end_sec),
+                    cancel,
+                )
+                .await
+            {
+                if let Ok(info) =
+                    tools::probe_media_cancel(&self.config.tools.ffprobe, &acq.path, cancel).await
+                {
+                    if info.width > 0
+                        && info.height > 0
+                        && info.duration > 0.
+                        && primary_cut_inputs(
+                            &acq.path,
+                            &[seg],
+                            acq.timing.playback_origin_sec().max(0.),
+                            info,
+                            acq.timing.verified(),
+                            editor_source_cache::EOF_TOLERANCE_SEC,
+                        )
+                        .is_ok()
+                    {
+                        parts.push(AcquiredPart {
+                            path: acq.path,
+                            timing: acq.timing,
+                            info,
+                            effective_seg: seg,
+                            reached_eof: false,
+                        });
+                        continue;
+                    }
+                }
+            }
+            if let Some(seed) = verified_seeds.iter().find(|entry| {
+                entry.start_sec <= seg.start_sec + 0.05
+                    && (entry.end_sec >= seg.end_sec - 0.05 || entry.reached_eof)
+            }) {
+                if let Ok(info) =
+                    tools::probe_media_cancel(&self.config.tools.ffprobe, &seed.path, cancel).await
+                {
+                    if info.width > 0
+                        && info.height > 0
+                        && info.duration > 0.
+                        && seed.start_sec + info.duration + 0.1 >= seg.end_sec
+                    {
+                        parts.push(AcquiredPart {
+                            path: seed.path.clone(),
+                            timing: AcquiredSourceTiming::LegacyOrigin {
+                                source_origin_sec: seed.start_sec,
+                            },
+                            info,
+                            effective_seg: seg,
+                            reached_eof: seed.reached_eof,
+                        });
+                        continue;
+                    }
+                }
+            }
+            let dl_path = workdir.path().join(format!("net-{idx:02}.mp4"));
+            let (info, seg_eof) = self
+                .fetch_single_editor_source_segment(
+                    &request.url,
+                    (seg.start_sec, seg.end_sec),
+                    &dl_path,
+                    started,
+                    total_budget,
+                    requested_sec,
+                    &mut known_source_duration,
+                    cancel,
+                )
+                .await?;
+            let _ = persist_single_editor_cache_seed(
+                &root,
+                &request.url,
+                seg.start_sec,
+                seg.end_sec,
+                &dl_path,
+                info.duration,
+                seg_eof,
+                editor_cache_scope,
+            );
+            let effective_end = if seg_eof && info.duration + 0.05 < seg.end_sec - seg.start_sec {
+                crate::models::round_editor_ms(seg.start_sec + info.duration)
+            } else {
+                seg.end_sec
+            };
+            if effective_end - seg.start_sec < 0.2 - 1e-9
+                || MediaCutSegment::frames(seg.start_sec, effective_end) < 6
+            {
+                return Err(make_err(
+                    EditorSourceErrorKind::InvalidRange,
+                    EditorSourceStage::Validate,
+                    requested_sec,
+                    Some(info.duration),
+                    known_source_duration,
+                    Some("start_past_eof"),
+                ));
+            }
+            parts.push(AcquiredPart {
+                path: dl_path,
+                timing: AcquiredSourceTiming::LegacyOrigin {
+                    source_origin_sec: seg.start_sec,
+                },
+                info,
+                effective_seg: MediaCutSegment {
+                    start_sec: seg.start_sec,
+                    end_sec: effective_end,
+                },
+                reached_eof: seg_eof,
+            });
+        }
+
+        let mut max_w = 0u32;
+        let mut max_h = 0u32;
+        let mut cut_inputs = Vec::with_capacity(parts.len());
+        let mut effective_segments = Vec::with_capacity(parts.len());
+        let mut any_eof = false;
+        for part in &parts {
+            max_w = max_w.max(part.info.width);
+            max_h = max_h.max(part.info.height);
+            any_eof |= part.reached_eof;
+            effective_segments.push(part.effective_seg);
+            let inputs = primary_cut_inputs(
+                &part.path,
+                std::slice::from_ref(&part.effective_seg),
+                part.timing.playback_origin_sec().max(0.),
+                part.info,
+                part.timing.verified(),
+                editor_source_cache::EOF_TOLERANCE_SEC,
+            )
+            .map_err(|_| {
+                make_err(
+                    EditorSourceErrorKind::Truncated,
+                    EditorSourceStage::Validate,
+                    requested_sec,
+                    Some(part.info.duration),
+                    known_source_duration,
+                    Some("segment_coverage_short"),
+                )
+            })?;
+            cut_inputs.extend(inputs);
+        }
+
+        let canvas = preview_canvas_size(max_w, max_h);
+        let stitch_tmp = tempfile::Builder::new()
+            .suffix(".mp4")
+            .tempfile_in(dest.parent().unwrap())
+            .map_err(|_| {
+                make_err(
+                    EditorSourceErrorKind::DownloadFailed,
+                    EditorSourceStage::Fallback,
+                    requested_sec,
+                    None,
+                    known_source_duration,
+                    Some("temp_file"),
+                )
+            })?;
+        let encode_budget =
+            Duration::from_secs(((45. + requested_sec * 0.45).ceil() as u64).clamp(120, 600));
+        let out_info = self
+            .stitch_editor_preview_segments(
+                &cut_inputs,
+                canvas,
+                stitch_tmp.path(),
+                encode_budget,
+                cancel,
+            )
+            .await
+            .map_err(|err| {
+                if cancel.is_cancelled() {
+                    return make_err(
+                        EditorSourceErrorKind::Cancelled,
+                        EditorSourceStage::Fallback,
+                        requested_sec,
+                        None,
+                        known_source_duration,
+                        None,
+                    );
+                }
+                let (kind, note) = classify_editor_source_err(&err);
+                make_err(
+                    kind,
+                    EditorSourceStage::Fallback,
+                    requested_sec,
+                    None,
+                    known_source_duration,
+                    Some(note),
+                )
+            })?;
+        stitch_tmp.persist(&dest).map_err(|_| {
+            make_err(
+                EditorSourceErrorKind::DownloadFailed,
+                EditorSourceStage::Fallback,
+                requested_sec,
+                Some(out_info.duration),
+                known_source_duration,
+                Some("persist_failed"),
+            )
+        })?;
+        let proxy_segments = EditorSourceSegmentMap::build_list(&effective_segments);
+        Ok(EditorSourceResult {
+            file: relative.to_string_lossy().replace('\\', "/"),
+            duration_sec: out_info.duration,
+            width: out_info.width,
+            height: out_info.height,
+            reached_eof: any_eof,
+            proxy_segments: Some(proxy_segments),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_single_editor_source_segment(
+        &self,
+        url: &str,
+        (start, end): (f64, f64),
+        dest: &Path,
+        job_started: std::time::Instant,
+        total_budget: Duration,
+        total_requested_sec: f64,
+        known_source_duration: &mut Option<f64>,
+        cancel: &CancellationToken,
+    ) -> Result<(tools::MediaInfo, bool)> {
+        let seg_span = (end - start).max(0.2);
+        let fail = |kind, stage, actual_sec, src_dur, note| -> anyhow::Error {
+            EditorSourceError {
+                kind,
+                stage,
+                requested_sec: total_requested_sec,
+                actual_sec,
+                source_duration_sec: src_dur,
+                elapsed_sec: job_started.elapsed().as_secs_f64(),
+                note,
+            }
+            .into()
+        };
+        let remaining = total_budget.saturating_sub(job_started.elapsed());
+        if remaining < Duration::from_secs(15) {
+            return Err(fail(
+                EditorSourceErrorKind::Timeout,
+                EditorSourceStage::Direct,
+                None,
+                *known_source_duration,
+                Some("segment_budget_exhausted"),
+            ));
+        }
+        let attempt_budget = editor_source_attempt_budget(seg_span).min(remaining);
+        let direct_tmp = tempfile::Builder::new()
+            .suffix(".mp4")
+            .tempfile_in(dest.parent().unwrap())
+            .map_err(|_| {
+                fail(
+                    EditorSourceErrorKind::DownloadFailed,
+                    EditorSourceStage::Direct,
+                    None,
+                    *known_source_duration,
+                    Some("temp_file"),
+                )
+            })?;
+        let (direct_kind, direct_note) = match self
+            .direct_editor_preview_with_meta(
+                url,
+                (start, end),
+                direct_tmp.path(),
+                attempt_budget,
+                known_source_duration,
+                cancel,
+            )
+            .await
+        {
+            Ok((info, reached_eof)) => {
+                direct_tmp.persist(dest).map_err(|_| {
+                    fail(
+                        EditorSourceErrorKind::DownloadFailed,
+                        EditorSourceStage::Direct,
+                        Some(info.duration),
+                        *known_source_duration,
+                        Some("persist_failed"),
+                    )
+                })?;
+                return Ok((info, reached_eof));
+            }
+            Err(direct_err) => {
+                drop(direct_tmp);
+                if cancel.is_cancelled() {
+                    return Err(fail(
+                        EditorSourceErrorKind::Cancelled,
+                        EditorSourceStage::Direct,
+                        None,
+                        *known_source_duration,
+                        None,
+                    ));
+                }
+                if let Some(typed) = direct_err.downcast_ref::<EditorSourceError>() {
+                    if matches!(
+                        typed.kind,
+                        EditorSourceErrorKind::Cancelled
+                            | EditorSourceErrorKind::LiveUnsupported
+                            | EditorSourceErrorKind::InvalidRange
+                    ) {
+                        return Err(EditorSourceError {
+                            requested_sec: total_requested_sec,
+                            elapsed_sec: job_started.elapsed().as_secs_f64(),
+                            ..*typed
+                        }
+                        .into());
+                    }
+                }
+                classify_editor_source_err(&direct_err)
+            }
+        };
+
+        let remaining = total_budget.saturating_sub(job_started.elapsed());
+        let fallback_budget =
+            editor_source_attempt_budget(seg_span).min(remaining.saturating_sub(Duration::from_secs(15)));
+        if fallback_budget < Duration::from_secs(15) {
+            return Err(fail(
+                EditorSourceErrorKind::Timeout,
+                EditorSourceStage::Fallback,
+                None,
+                *known_source_duration,
+                Some(direct_note),
+            ));
+        }
+        let dir = self.workdir("editor-source-seg-").map_err(|_| {
+            fail(
+                EditorSourceErrorKind::DownloadFailed,
+                EditorSourceStage::Fallback,
+                None,
+                *known_source_duration,
+                Some("workdir"),
+            )
+        })?;
+        let source = match self
+            .editor_source_section(url, dir.path(), (start, end), fallback_budget, cancel)
+            .await
+        {
+            Ok(path) => path,
+            Err(sec_err) => {
+                if cancel.is_cancelled() {
+                    return Err(fail(
+                        EditorSourceErrorKind::Cancelled,
+                        EditorSourceStage::Fallback,
+                        None,
+                        *known_source_duration,
+                        None,
+                    ));
+                }
+                let (kind, note) = classify_editor_source_err(&sec_err);
+                let merged_note = if kind == EditorSourceErrorKind::Timeout
+                    && direct_kind == EditorSourceErrorKind::Timeout
+                {
+                    "direct_and_fallback_timeout"
+                } else {
+                    note
+                };
+                return Err(fail(
+                    kind,
+                    EditorSourceStage::Fallback,
+                    None,
+                    *known_source_duration,
+                    Some(merged_note),
+                ));
+            }
+        };
+        let fallback_tmp = tempfile::Builder::new()
+            .suffix(".mp4")
+            .tempfile_in(dest.parent().unwrap())
+            .map_err(|_| {
+                fail(
+                    EditorSourceErrorKind::DownloadFailed,
+                    EditorSourceStage::Fallback,
+                    None,
+                    *known_source_duration,
+                    Some("temp_file"),
+                )
+            })?;
+        let encode_budget =
+            Duration::from_secs(((30. + seg_span * 0.35).ceil() as u64).clamp(120, 600));
+        let info = match self
+            .remux_editor_preview(&source, seg_span, fallback_tmp.path(), cancel)
+            .await
+        {
+            Ok(info) => info,
+            Err(_) => {
+                if cancel.is_cancelled() {
+                    return Err(fail(
+                        EditorSourceErrorKind::Cancelled,
+                        EditorSourceStage::Fallback,
+                        None,
+                        *known_source_duration,
+                        None,
+                    ));
+                }
+                self.encode_local_preview(&source, 0., seg_span, fallback_tmp.path(), encode_budget, cancel)
+                    .await
+                    .map_err(|enc_err| {
+                        let (kind, note) = classify_editor_source_err(&enc_err);
+                        fail(
+                            kind,
+                            EditorSourceStage::Fallback,
+                            None,
+                            *known_source_duration,
+                            Some(note),
+                        )
+                    })?
+            }
+        };
+        if known_source_duration.is_none()
+            && info.duration + editor_source_cache::EOF_TOLERANCE_SEC < seg_span
+        {
+            *known_source_duration = self
+                .source_duration_secs(url, None, cancel)
+                .await
+                .map_err(|err| {
+                    let (kind, note) = classify_editor_source_err(&err);
+                    fail(
+                        kind,
+                        EditorSourceStage::Fallback,
+                        Some(info.duration),
+                        None,
+                        Some(note),
+                    )
+                })?;
+        }
+        let reached_eof =
+            verify_editor_source_duration(start, end, info.duration, *known_source_duration)
+                .map_err(|kind| {
+                    fail(
+                        kind,
+                        EditorSourceStage::Fallback,
+                        Some(info.duration),
+                        *known_source_duration,
+                        Some(direct_note),
+                    )
+                })?;
+        fallback_tmp.persist(dest).map_err(|_| {
+            fail(
+                EditorSourceErrorKind::DownloadFailed,
+                EditorSourceStage::Fallback,
+                Some(info.duration),
+                *known_source_duration,
+                Some("persist_failed"),
+            )
+        })?;
+        Ok((info, reached_eof))
+    }
+
+    async fn lookup_render_cache_primary_section(
+        &self,
+        cache_ctx: &RenderJobCacheCtx,
+        url: &str,
+        dir: &Path,
+        prefix: &str,
+        window: (f64, f64),
+        cancel: &CancellationToken,
+    ) -> Result<Option<AcquiredMedia>> {
+        check_cancel(cancel)?;
+        if cache_ctx.limits.max_bytes == 0 || cache_ctx.limits.ttl.is_zero() {
+            return Ok(None);
+        }
+        let Some(scope) = cache_ctx.scope.as_ref() else {
+            return Ok(None);
+        };
+        let Some(kind) = RenderSourceRequestKind::section(window) else {
+            return Ok(None);
+        };
+        let role = RenderSourceRole::Primary;
+        let format = render_source_format(role, true);
+        let live_filter = if live::supports_url(url) {
+            LIVE_MATCH_FILTER
+        } else {
+            ""
+        };
+        for exact_cut in [true, false] {
+            let preserved_cut_args = preserved_pts_section_cut_args(exact_cut);
+            let legacy_cut_args = legacy_section_cut_args(exact_cut);
+            let preserved_key_req = CacheKeyRequest {
+                scope: Some(scope),
+                is_live_dvr: cache_ctx.is_live_dvr,
+                url,
+                role,
+                kind: kind.clone(),
+                format_selector: format,
+                force_keyframes: exact_cut,
+                cut_encode_args: &preserved_cut_args,
+                live_match_filter: live_filter,
+                tools: &self.config.tools,
+                policy: &self.config.render_source_cache,
+            };
+            let CachePlan::Eligible {
+                key_hex: preserved_key_hex,
+                group_key_hex,
+                snapshot,
+            } = render_source_cache::plan_request(&preserved_key_req)
+            else {
+                return Ok(None);
+            };
+            let auth_unchanged = || {
+                matches!(
+                    render_source_cache::plan_request(&preserved_key_req),
+                    CachePlan::Eligible {
+                        key_hex: post_key,
+                        snapshot: post_snapshot,
+                        ..
+                    } if post_key == preserved_key_hex && post_snapshot == snapshot
+                )
+            };
+            if let Some(hit) = render_source_cache::lookup_exact_with_meta(
+                &cache_ctx.root,
+                &cache_ctx.limits,
+                &preserved_key_hex,
+                role,
+                &kind,
+                dir,
+                prefix,
+                &self.config.tools.ffprobe,
+                false,
+                "exact",
+                cancel,
+            )
+            .await?
+            {
+                if auth_unchanged() {
+                    if let Some(cov) = hit.coverage.filter(|cov| cov.covers_window(window)) {
+                        return Ok(Some(AcquiredMedia {
+                            path: hit.path,
+                            timing: AcquiredSourceTiming::Verified(cov),
+                            origin: AcquisitionOrigin::CacheHitExact,
+                        }));
+                    }
+                }
+                let _ = fs::remove_file(&hit.path);
+            }
+
+            let legacy_key_hex = render_source_cache::build_key_from_snapshot(
+                scope,
+                &snapshot,
+                url,
+                role,
+                &kind,
+                format,
+                exact_cut,
+                &legacy_cut_args,
+                live_filter,
+            );
+            if let Some(hit) = render_source_cache::lookup_exact_with_meta(
+                &cache_ctx.root,
+                &cache_ctx.limits,
+                &legacy_key_hex,
+                role,
+                &kind,
+                dir,
+                prefix,
+                &self.config.tools.ffprobe,
+                false,
+                "exact",
+                cancel,
+            )
+            .await?
+            {
+                if auth_unchanged() {
+                    return Ok(Some(AcquiredMedia {
+                        path: hit.path,
+                        timing: AcquiredSourceTiming::LegacyOrigin {
+                            source_origin_sec: window.0,
+                        },
+                        origin: AcquisitionOrigin::CacheHitExact,
+                    }));
+                }
+                let _ = fs::remove_file(&hit.path);
+            }
+
+            if let Some(hit) = render_source_cache::lookup_superset_section_and_pin(
+                &cache_ctx.root,
+                &cache_ctx.limits,
+                &group_key_hex,
+                window,
+                role,
+                &kind,
+                dir,
+                prefix,
+                &self.config.tools.ffprobe,
+                None,
+                cancel,
+            )
+            .await?
+            {
+                if auth_unchanged() {
+                    if let Some(cov) = hit.coverage {
+                        return Ok(Some(AcquiredMedia {
+                            path: hit.path,
+                            timing: AcquiredSourceTiming::Verified(cov),
+                            origin: AcquisitionOrigin::CacheHitSupersetSection,
+                        }));
+                    }
+                }
+                let _ = fs::remove_file(&hit.path);
+            }
+
+            if !exact_cut {
+                let full_format = render_source_format(role, false);
+                let full_key_hex = render_source_cache::build_key_from_snapshot(
+                    scope,
+                    &snapshot,
+                    url,
+                    role,
+                    &RenderSourceRequestKind::Full,
+                    full_format,
+                    false,
+                    "",
+                    live_filter,
+                );
+                if let Some(hit) = render_source_cache::lookup_superset_full_and_pin(
+                    &cache_ctx.root,
+                    &cache_ctx.limits,
+                    &full_key_hex,
+                    window,
+                    role,
+                    &kind,
+                    dir,
+                    prefix,
+                    &self.config.tools.ffprobe,
+                    None,
+                    cancel,
+                )
+                .await?
+                {
+                    if auth_unchanged() {
+                        if let Some(cov) = hit.coverage {
+                            return Ok(Some(AcquiredMedia {
+                                path: hit.path,
+                                timing: AcquiredSourceTiming::Verified(cov),
+                                origin: AcquisitionOrigin::CacheHitSupersetFull,
+                            }));
+                        }
+                    }
+                    let _ = fs::remove_file(&hit.path);
+                }
+            }
+        }
+        Ok(None)
     }
 
     async fn editor_source_section(
@@ -4313,16 +5259,21 @@ impl Pipeline {
     }
 
     fn resolve_render_cache_scope(&self, job: &JobData) -> Option<RenderSourceCacheScope> {
+        self.resolve_render_cache_scope_str(job.editor_source_cache_scope.as_deref())
+    }
+
+    fn resolve_render_cache_scope_str(
+        &self,
+        raw_scope: Option<&str>,
+    ) -> Option<RenderSourceCacheScope> {
         if matches!(
             self.config.render_source_cache.scope,
             Some(RenderSourceCacheScope::DesktopLocal)
         ) {
             return Some(RenderSourceCacheScope::DesktopLocal);
         }
-        if let Some(scope) = job
-            .editor_source_cache_scope
-            .as_deref()
-            .filter(|s| s.starts_with("workspace:") && s.len() > "workspace:".len())
+        if let Some(scope) =
+            raw_scope.filter(|s| s.starts_with("workspace:") && s.len() > "workspace:".len())
         {
             Some(RenderSourceCacheScope::ServerOwner(scope.to_owned()))
         } else {
@@ -6774,7 +7725,46 @@ impl Pipeline {
             bail!("invalid primaryTimelineOffset");
         }
         let range = &job.ranges[0];
-        if let Some(cuts) = &range.primary_segments {
+        let mut mapped_proxy_inputs: Option<Vec<PrimaryCutInput<'_>>> = None;
+        let mut effective_primary_segments = range.primary_segments.clone();
+        if let Some(seg_map) = prep.primary_segment_map.as_deref() {
+            if !EditorSourceSegmentMap::valid_list(seg_map) {
+                bail!("invalid primarySegmentMap");
+            }
+            let edl_cuts = MediaCutSegment::effective_cuts(
+                range.start,
+                range.end,
+                range.primary_segments.as_deref(),
+            );
+            if !MediaCutSegment::valid_for(&edl_cuts, None) {
+                bail!("invalid primary cuts");
+            }
+            let mut inputs = Vec::with_capacity(edl_cuts.len());
+            for cut in &edl_cuts {
+                let Some((proxy_start, requested_span)) =
+                    EditorSourceSegmentMap::map_cut_to_proxy(seg_map, *cut, 0.05)
+                else {
+                    bail!("composition_source_not_ready");
+                };
+                if proxy_start + requested_span > local_info.duration + 0.101 {
+                    bail!("invalid primary cuts");
+                }
+                let avail = (local_info.duration - proxy_start).max(0.);
+                if avail < 0.05 {
+                    bail!("invalid primary cuts");
+                }
+                inputs.push(PrimaryCutInput {
+                    video: &local,
+                    start: proxy_start,
+                    raw_span: requested_span.min(avail).max(0.001),
+                    frames: MediaCutSegment::frames(cut.start_sec, cut.end_sec),
+                    has_audio: local_info.has_audio,
+                    verified_slice: None,
+                });
+            }
+            effective_primary_segments = Some(edl_cuts);
+            mapped_proxy_inputs = Some(inputs);
+        } else if let Some(cuts) = &range.primary_segments {
             if !MediaCutSegment::valid_for(cuts, Some(offset + local_info.duration + 0.1)) {
                 bail!("invalid primary cuts");
             }
@@ -6821,9 +7811,19 @@ impl Pipeline {
                 None
             };
         let cues = cues_from_editor_caption_source(job.editor_caption_source.as_ref());
+        let using_segment_map = mapped_proxy_inputs.is_some();
+        let eff_offset = if using_segment_map { 0. } else { offset };
         let window = Moment {
-            start: (range.start - offset).max(0.),
-            end: ((range.end - offset).max(0.)).min(local_info.duration),
+            start: if using_segment_map {
+                range.start.max(0.)
+            } else {
+                (range.start - offset).max(0.)
+            },
+            end: if using_segment_map {
+                range.end.max(range.start)
+            } else {
+                ((range.end - offset).max(0.)).min(local_info.duration)
+            },
             title: String::new(),
             reason: String::new(),
             hook_text: None,
@@ -6845,8 +7845,8 @@ impl Pipeline {
             watermarks: vec![],
             source_watermark: None,
             normalize_audio: false,
-            timeline_offset: offset,
-            primary_segments: range.primary_segments.clone(),
+            timeline_offset: eff_offset,
+            primary_segments: effective_primary_segments,
             split_screen: prepared_split,
             split_timeline: range.split_timeline.clone(),
             panel_images,
@@ -6866,7 +7866,7 @@ impl Pipeline {
                 &cues,
                 &dest,
                 &opts,
-                None,
+                mapped_proxy_inputs.as_deref(),
                 None,
                 None,
                 EngagementOverlays::default(),
@@ -12386,6 +13386,8 @@ esac
             url: "https://youtube.com/watch?v=long8818".into(),
             start_sec: 65.15,
             end_sec: 965.15,
+            segments: None,
+            editor_source_cache_scope: None,
             out_path: "staged/out.mp4".into(),
         };
         fs::create_dir_all(dir.path().join("staged")).unwrap();

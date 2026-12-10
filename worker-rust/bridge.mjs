@@ -108,10 +108,19 @@ function decryptCookies(encoded) {
   return Buffer.concat([decipher.update(Buffer.from(data, 'base64url')), decipher.final()]);
 }
 
-function editorSourceWatchdogMs(startSec, endSec) {
-  const span = Number.isFinite(startSec) && Number.isFinite(endSec) && endSec > startSec
-    ? Math.min(1800, endSec - startSec)
-    : 0;
+function editorSourceWatchdogMs(startSec, endSec, segments) {
+  const segSpan = Array.isArray(segments) && segments.length > 0
+    ? segments.reduce((sum, seg) => {
+      const s = seg?.startSec;
+      const e = seg?.endSec;
+      return Number.isFinite(s) && Number.isFinite(e) && e > s ? sum + (e - s) : sum;
+    }, 0)
+    : NaN;
+  const span = Number.isFinite(segSpan) && segSpan > 0
+    ? Math.min(1800, segSpan)
+    : Number.isFinite(startSec) && Number.isFinite(endSec) && endSec > startSec
+      ? Math.min(1800, endSec - startSec)
+      : 0;
   const attemptSec = Math.min(1320, Math.max(180, Math.ceil(60 + span * 0.7)));
   return (attemptSec * 2 + 180) * 1000;
 }
@@ -207,7 +216,7 @@ async function runTask(task, job, cancelKey) {
     : task === 'source-info'
       ? setTimeout(() => stop('source_info_timeout'), 70_000)
     : task === 'editor-source'
-      ? setTimeout(() => stop('editor_source_timeout'), editorSourceWatchdogMs(jobData.startSec, jobData.endSec))
+      ? setTimeout(() => stop('editor_source_timeout'), editorSourceWatchdogMs(jobData.startSec, jobData.endSec, jobData.segments))
       : undefined;
   try {
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });

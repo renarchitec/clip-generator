@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef } from "react"
 import { useQueries } from "@tanstack/react-query"
+import { mapSourceSecToProxySec } from "@/lib/clip-editor"
 import { apiUrl } from "@/lib/desktop"
 import {
   chooseFilmstripTier,
@@ -163,7 +164,9 @@ export function EditorFilmstripTrack({
       if (absRight < visStart || absLeft > visEnd) continue
       const centerFraction = (i + 0.5) / slotCount
       const absSourceSec = sourceStartSec + centerFraction * safeDur
-      const localTimeSec = absSourceSec - source.originSec
+      const localTimeSec = source.segmentMap?.length
+        ? mapSourceSecToProxySec(source.segmentMap, source.originSec, absSourceSec)
+        : absSourceSec - source.originSec
       const pos = computeFilmstripCellPosition(localTimeSec, tier, source.durationSec)
       slots.push({
         index: i,
