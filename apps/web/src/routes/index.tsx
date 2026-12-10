@@ -427,9 +427,12 @@ function Dashboard() {
   const initialCustomMinutes = draft?.maxSourceSec && !SOURCE_PRESET_SECS.includes(draft.maxSourceSec)
     ? String(Math.min(maxCustomMinutes, Math.max(1, Math.round(draft.maxSourceSec / 60))))
     : "10"
-  const initialRanges: ClipRange[] = draft?.ranges?.length
-    ? hydrateClipRanges(draft.ranges, Boolean(draft.liveStreamId))
-    : [createEmptyClipRange()]
+  // Keep range and part IDs stable across renders so untouched useForm defaultValues do not loop.
+  const [initialRanges] = useState<ClipRange[]>(() =>
+    draft?.ranges?.length
+      ? hydrateClipRanges(draft.ranges, Boolean(draft.liveStreamId))
+      : [createEmptyClipRange()],
+  )
   const form = useForm({
     defaultValues: { freeCrop: normalizeFreeCrop(draft?.freeCrop), url: draft?.url ?? "", clipCount: isDemo ? Math.min(3, draft?.clipCount ?? 3) : (draft?.clipCount ?? 3), duration: initialDuration, customMinutes: initialCustomMinutes, ranges: initialRanges },
     validators: { onSubmit: ({ value }): string | undefined => {
