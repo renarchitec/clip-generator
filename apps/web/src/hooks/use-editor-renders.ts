@@ -7,7 +7,8 @@ import { useT } from '@/lib/i18n'
 import { useWorkspaceUser } from '@/lib/demo-context'
 import {
   ACTIVE_RENDERS_PATH, activeRendersInterval, editorRendersQueryKey, finishedRenderIds,
-  invalidateEditorRenderResults, type ActiveEditorRender, type ActiveEditorRenders,
+  invalidateEditorRenderResults, settleEditorRenderCache,
+  type ActiveEditorRender, type ActiveEditorRenders,
 } from '@/lib/clip-editor'
 
 const EMPTY: string[] = []
@@ -55,6 +56,17 @@ function useEditorRenders({ poll = false }: { poll?: boolean } = {}): ActiveEdit
       const previous = client.getQueryData<ActiveEditorRenders>(key)
       const next = await api<ActiveEditorRenders>(ACTIVE_RENDERS_PATH)
       const finishedSet = new Set(finishedRenderIds(previous, next))
+      for (const render of next.finished ?? []) {
+        const sourceId = render.sourceClipId ?? render.clipId
+        settleEditorRenderCache(client, {
+          clipId: sourceId,
+          renderId: render.renderId,
+          outcome: render.status === 'done' ? 'done' : 'failed',
+          mode: render.mode,
+          error: render.error,
+          removeStatusQuery: render.status === 'done',
+        })
+      }
       if (!firstPollDone.current) {
         firstPollDone.current = true
         for (const render of next.finished ?? []) markNotified(render.renderId)

@@ -93,13 +93,18 @@ import {
   cropSourceReadyForSave,
   editorSourceQueryPath,
   firstSplitPreviewVideo,
+  isCancelledRenderError,
   isCaptionSourceIncompleteError,
   isCompositionStaleError,
   isRangeCoveredBySource,
   resolveEditorSourcePrepError,
+  resolveFailedEditorRender,
+  resolveHydratedEditorSettings,
   retainEditorSourcePreviews,
   secondaryRangeCovered,
   secondarySourceRangeKey,
+  settleEditorRenderCache,
+  shouldAutoNavigateFinishedRender,
   uncoveredSecondarySourceRanges,
   type ClipEditorSourceErrorCode,
   type EditorSourceErrorMessages,
@@ -224,7 +229,7 @@ function EditorPage() {
   const t = useT()
   const query = useQuery({
     queryKey: ["clip-editor", clipId],
-    queryFn: ({ signal }) => api<EditorData>(endpoint(clipId), { signal }),
+    queryFn: () => api<EditorData>(endpoint(clipId)),
     staleTime: 0,
     refetchOnMount: "always",
     refetchInterval: (state) =>
@@ -324,26 +329,25 @@ function Editor({ data }: { data: EditorData }) {
     }),
     [data.settings, initialSourceWatermark],
   )
-  const pendingSource = data.activeRender?.pendingSettings ?? data.lastRender?.pendingSettings
-  const hydratedSettings = useMemo<Settings>(
-    () =>
-      pendingSource
-        ? {
-            ...pendingSource,
-            sourceWatermark: normalizeSourceWatermark(pendingSource.sourceWatermark),
-          }
-        : initialSettings,
-    [pendingSource, initialSettings],
+  const { settings: rawHydratedSettings } = useMemo(
+    () => resolveHydratedEditorSettings(data),
+    [data],
   )
+  const hydratedSettings = useMemo<Settings>(
+    () => ({
+      ...rawHydratedSettings,
+      sourceWatermark: normalizeSourceWatermark(rawHydratedSettings.sourceWatermark),
+    }),
+    [rawHydratedSettings],
+  )
+  const hydratedSignature = useMemo(
+    () => JSON.stringify(hydratedSettings),
+    [hydratedSettings],
+  )
+  const lastHydratedSignatureRef = useRef(hydratedSignature)
 
   const form = useForm({ defaultValues: { settings: hydratedSettings } })
-  const lastHydratedRenderIdRef = useRef<string | null>(
-    data.activeRender?.pendingSettings
-      ? data.activeRender.renderId
-      : data.lastRender?.pendingSettings
-        ? data.lastRender.renderId
-        : null,
-  )
+  const formTouched = useStore(form.store, (state) => state.isTouched)
   const s = useStore(form.store, (state) => state.values.settings)
   const patch = useCallback(
     (changes: Partial<Settings>) =>
@@ -657,6 +661,9 @@ function Editor({ data }: { data: EditorData }) {
   )
 
   const activeRenderId = data.activeRender?.renderId
+  const initiatedRenderIdRef = useRef<string | null>(null)
+  const settledRenderIdsRef = useRef<Set<string>>(new Set())
+  const [copyDraftSettings, setCopyDraftSettings] = useState<Settings | null>(null)
   const [render, setRender] = useState<{ id: string } | null>(
     activeRenderId ? { id: activeRenderId } : null,
   )
@@ -664,7 +671,7 @@ function Editor({ data }: { data: EditorData }) {
     () => data.activeRender?.mode ?? data.lastRender?.mode ?? "overwrite",
   )
   useEffect(() => {
-    if (activeRenderId)
+    if (activeRenderId && !settledRenderIdsRef.current.has(activeRenderId))
       setRender((current) => current ?? { id: activeRenderId })
   }, [activeRenderId])
 
@@ -797,21 +804,51 @@ function Editor({ data }: { data: EditorData }) {
       : undefined
 
   const mutation = useMutation({
-    mutationFn: (mode: ClipEditorRenderMode) =>
-      api<{ renderId: string; status: "rendering" }>(endpoint(clip.id), {
+    mutationFn: ({
+      mode,
+      settingsOverride,
+    }: {
+      mode: ClipEditorRenderMode
+      settingsOverride?: Settings
+    }) => {
+      const targetSettings = settingsOverride
+        ? {
+            ...settingsOverride,
+            sourceWatermark: normalizeSourceWatermark(settingsOverride.sourceWatermark),
+          }
+        : s
+      const watermarkPayload = settingsOverride
+        ? prepareSourceWatermarkPayload(
+            targetSettings.sourceWatermark ?? null,
+            effectiveSourceInfo,
+            rawSourceUrl,
+          )
+        : preparedSourceWatermark
+      return api<{ renderId: string; status: "rendering" }>(endpoint(clip.id), {
         method: "POST",
         body: JSON.stringify({
           mode,
-          settings: prepareEditorSaveSettings(s, preparedSourceWatermark),
-          ...(activeCompositionKey ? { compositionPreviewKey: activeCompositionKey } : {}),
+          settings: prepareEditorSaveSettings(targetSettings, watermarkPayload),
+          ...(!settingsOverride && activeCompositionKey
+            ? { compositionPreviewKey: activeCompositionKey }
+            : {}),
         }),
-      }),
-    onMutate: (mode) => {
+      })
+    },
+    onMutate: ({ mode, settingsOverride }) => {
       setLastAttemptMode(mode)
+      if (mode === "new") {
+        const draft = settingsOverride ?? s
+        setCopyDraftSettings({
+          ...draft,
+          sourceWatermark: normalizeSourceWatermark(draft.sourceWatermark),
+        })
+      }
       setRender(null)
     },
     onSuccess: ({ renderId }) => {
-      lastHydratedRenderIdRef.current = renderId
+      initiatedRenderIdRef.current = renderId
+      settledRenderIdsRef.current.delete(renderId)
       setRender({ id: renderId })
       void client.invalidateQueries({ queryKey: editorRendersKey })
       void client.invalidateQueries({ queryKey: ["clip-editor", clip.id] })
@@ -829,6 +866,7 @@ function Editor({ data }: { data: EditorData }) {
       // Already rendering (e.g. from another tab): follow that render instead of failing.
       const id = conflictRenderId(error)
       if (id) {
+        settledRenderIdsRef.current.delete(id)
         setRender({ id })
         void client.invalidateQueries({ queryKey: editorRendersKey })
       }
@@ -851,7 +889,20 @@ function Editor({ data }: { data: EditorData }) {
     mutationFn: () =>
       api<RenderStatus>(cancelRenderPath(clip.id, render!.id), { method: "POST" }),
     onSuccess: (result) => {
+      if (render?.id) {
+        settledRenderIdsRef.current.add(render.id)
+        if (initiatedRenderIdRef.current === render.id) {
+          initiatedRenderIdRef.current = null
+        }
+      }
       client.setQueryData(["clip-editor", clip.id, "render", render?.id], result)
+      settleEditorRenderCache(client, {
+        clipId: clip.id,
+        renderId: render?.id,
+        outcome: "cancelled",
+        mode: result.mode,
+        userId: user?.id,
+      })
       void client.invalidateQueries({ queryKey: editorRendersKey })
       void client.invalidateQueries({ queryKey: ["clip-editor", clip.id] })
     },
@@ -861,8 +912,6 @@ function Editor({ data }: { data: EditorData }) {
   const renderProgress =
     status.data?.progress ??
     (render?.id === data.activeRender?.renderId ? data.activeRender?.progress : undefined)
-  const retryMode: ClipEditorRenderMode =
-    status.data?.mode ?? data.lastRender?.mode ?? lastAttemptMode
   const stageText = renderProgress
     ? ((t.stages as Record<string, string>)[renderProgress.stage] ?? renderProgress.stage)
     : ""
@@ -872,24 +921,80 @@ function Editor({ data }: { data: EditorData }) {
     (!!render && !statusLost && (!renderState || renderState === "rendering"))
 
   useEffect(() => {
+    if (!render || renderState !== "failed") return
+    settledRenderIdsRef.current.add(render.id)
+    const cancelled = isCancelledRenderError(status.data?.error)
+    const mode = status.data?.mode ?? lastAttemptMode
+    settleEditorRenderCache(client, {
+      clipId: clip.id,
+      renderId: render.id,
+      outcome: cancelled ? "cancelled" : "failed",
+      mode,
+      error: status.data?.error,
+      pendingSettings:
+        status.data?.pendingSettings ??
+        (mode === "new" ? (copyDraftSettings ?? undefined) : undefined),
+      userId: user?.id,
+    })
+    void client.invalidateQueries({ queryKey: editorRendersKey })
+    void client.invalidateQueries({ queryKey: ["clip-editor", clip.id] })
+  }, [
+    clip.id,
+    client,
+    copyDraftSettings,
+    editorRendersKey,
+    lastAttemptMode,
+    render,
+    renderState,
+    status.data?.error,
+    status.data?.mode,
+    status.data?.pendingSettings,
+    user?.id,
+  ])
+
+  useEffect(() => {
     if (!render || (renderState !== "done" && !statusLost)) return
+    const settledId = render.id
+    settledRenderIdsRef.current.add(settledId)
+    settleEditorRenderCache(client, {
+      clipId: clip.id,
+      renderId: settledId,
+      outcome: statusLost ? "lost" : "done",
+      mode: status.data?.mode ?? lastAttemptMode,
+      userId: user?.id,
+      removeStatusQuery: true,
+    })
     // Invalidate every cached clip query (incl. posters) so an overwrite shows the new render.
     void client.invalidateQueries()
     if (statusLost) return
-    toast.success(t.clipEditorSavedToast, { id: render.id })
-    const clipId = status.data?.clipId
-    if (clipId && clipId !== clip.id)
-      void navigate({ to: "/clips/$clipId/edit", params: { clipId } })
+    const navTarget = shouldAutoNavigateFinishedRender({
+      renderId: settledId,
+      initiatedRenderId: initiatedRenderIdRef.current,
+      outputClipId: status.data?.clipId,
+      sourceClipId: clip.id,
+    })
+    initiatedRenderIdRef.current = null
+    setCopyDraftSettings(null)
+    if (!navTarget) {
+      setRender(null)
+      return
+    }
+    toast.success(t.clipEditorSavedToast, { id: settledId })
+    if (navTarget.kind === "edit-copy")
+      void navigate({ to: "/clips/$clipId/edit", params: { clipId: navTarget.clipId } })
     else void navigate({ to: "/clips" })
   }, [
     render,
     renderState,
     statusLost,
     status.data?.clipId,
+    status.data?.mode,
+    lastAttemptMode,
     clip.id,
     client,
     navigate,
     t.clipEditorSavedToast,
+    user?.id,
   ])
 
   const needsOriginalSource = needsOriginalSourceClip(clip)
@@ -2062,25 +2167,29 @@ function Editor({ data }: { data: EditorData }) {
   })
   const canSave = valid && sourceWatermarkValid && saveCropReady
   const dirty = settingsDiffer(initialSettings, s)
-  const incomingPendingRender = data.activeRender?.pendingSettings ? data.activeRender : null
+  const failedRender = resolveFailedEditorRender({
+    activeRenderId: render?.id ?? null,
+    statusData: status.data,
+    lastRender: data.lastRender,
+    lastAttemptMode,
+    lastSubmittedCopySettings: copyDraftSettings,
+  })
+  const canRetryFailedRender = failedRender?.copySettings
+    ? validTrim(failedRender.copySettings.start, failedRender.copySettings.end) && !rendering
+    : canSave && !rendering
   useEffect(() => {
-    if (!incomingPendingRender?.pendingSettings) return
-    if (incomingPendingRender.renderId === lastHydratedRenderIdRef.current) return
-    if (dirty) return
-    lastHydratedRenderIdRef.current = incomingPendingRender.renderId
-    const nextSettings: Settings = {
-      ...incomingPendingRender.pendingSettings,
-      sourceWatermark: normalizeSourceWatermark(incomingPendingRender.pendingSettings.sourceWatermark),
-    }
-    form.setFieldValue("settings", nextSettings)
-    const nextLayers = normalizeWatermarkSettingsList(nextSettings.watermark).map((layer) =>
+    if (hydratedSignature === lastHydratedSignatureRef.current) return
+    if (formTouched) return
+    lastHydratedSignatureRef.current = hydratedSignature
+    form.reset({ settings: hydratedSettings })
+    const nextLayers = normalizeWatermarkSettingsList(hydratedSettings.watermark).map((layer) =>
       toWatermarkLayer(layer),
     )
     watermarkLayersRef.current = nextLayers
     setWatermarkLayers(nextLayers)
     setSelectedLayerId(nextLayers[0]?.layerId ?? null)
-    setLastAttemptMode(incomingPendingRender.mode)
-  }, [dirty, form, incomingPendingRender])
+    commitSourceRange(hydratedSettings.start, hydratedSettings.end)
+  }, [commitSourceRange, form, formTouched, hydratedSettings, hydratedSignature])
   const hookCharCount = (s.hookText ?? "").length
   const outputAspectRatio: AspectRatio =
     layout || showSplitPreview ? "9:16" : (s.aspectRatio ?? "9:16")
@@ -2149,7 +2258,8 @@ function Editor({ data }: { data: EditorData }) {
   ]
 
   const resetAll = () => {
-    form.setFieldValue("settings", initialSettings)
+    lastHydratedSignatureRef.current = JSON.stringify(initialSettings)
+    form.reset({ settings: initialSettings })
     const restored = normalizeWatermarkSettingsList(
       initialSettings.watermark,
     ).map((layer) => toWatermarkLayer(layer))
@@ -2425,7 +2535,7 @@ function Editor({ data }: { data: EditorData }) {
               variant="outline"
               size="sm"
               disabled={!canSave || rendering}
-              onClick={() => mutation.mutate("new")}
+              onClick={() => mutation.mutate({ mode: "new" })}
               className="h-8 gap-1.5 text-xs"
             >
               <CopyPlus className="size-3.5" aria-hidden="true" />
@@ -2536,14 +2646,14 @@ function Editor({ data }: { data: EditorData }) {
         </Alert>
       )}
 
-      {(renderState === "failed" || (!render && data.lastRender)) && (
+      {failedRender && (
         <Alert variant="destructive" className="shrink-0 py-2.5">
           <CircleAlert className="size-4" aria-hidden="true" />
           <AlertDescription className="flex flex-wrap items-center justify-between gap-2.5">
             <span className="min-w-0 flex-1 break-words">
-              {renderState === "failed"
-                ? (status.data?.error ?? t.clipEditorRenderFailed)
-                : `${t.clipEditorLastFailure} ${data.lastRender!.error}`}
+              {failedRender.fromLastRender
+                ? `${t.clipEditorLastFailure} ${failedRender.error ?? t.clipEditorRenderFailed}`
+                : (failedRender.error ?? t.clipEditorRenderFailed)}
             </span>
             <div className="flex shrink-0 flex-wrap items-center gap-1.5">
               {dirty && (
@@ -2563,8 +2673,15 @@ function Editor({ data }: { data: EditorData }) {
                 variant="outline"
                 size="sm"
                 className="min-h-11 text-xs sm:min-h-7 sm:h-7"
-                disabled={!canSave || rendering}
-                onClick={() => mutation.mutate(retryMode)}
+                disabled={!canRetryFailedRender}
+                onClick={() =>
+                  mutation.mutate({
+                    mode: failedRender.mode,
+                    ...(failedRender.copySettings
+                      ? { settingsOverride: failedRender.copySettings }
+                      : {}),
+                  })
+                }
               >
                 {t.retry}
               </Button>
@@ -3660,7 +3777,7 @@ function Editor({ data }: { data: EditorData }) {
           type="button"
           variant="outline"
           disabled={!canSave || rendering}
-          onClick={() => mutation.mutate("new")}
+          onClick={() => mutation.mutate({ mode: "new" })}
           className="min-h-11 flex-1 gap-1.5 text-xs"
         >
           <CopyPlus className="size-4" aria-hidden="true" />
@@ -3698,7 +3815,7 @@ function Editor({ data }: { data: EditorData }) {
             <AlertDialogAction
               onClick={() => {
                 setConfirmOverwrite(false)
-                mutation.mutate("overwrite")
+                mutation.mutate({ mode: "overwrite" })
               }}
             >
               {t.clipEditorOverwriteConfirm}

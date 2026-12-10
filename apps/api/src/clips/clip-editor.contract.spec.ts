@@ -90,7 +90,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
         return { count: 1 };
       },
       create: async ({ data }: { data: typeof original }) => {
-        const copy = { ...original, ...data, id: 'copy-clip' };
+        const copy = { ...original, editorRevision: 0, ...data, id: 'copy-clip' };
         copies.push(copy);
         return { id: copy.id };
       },
@@ -1958,4 +1958,93 @@ test('legacy null-source merged clip adopts master lazily under concurrent GET/s
   );
   assert.equal(f.jobs.length, 1);
   assert.equal(prepCalls, 0);
+});
+
+test('save as new preserves original clip B-clip settings across active, failed, and completed renders', async (t) => {
+  const f = await fixture(t);
+  f.original.job.facecam = false;
+  const clipASplit: SplitScreenConfig = {
+    enabled: true, ratio: '50:50', swap: false, primaryFit: 'cover', secondaryFit: 'cover',
+    secondaryVolume: 0, matchMode: 'sequential',
+    clips: [{ id: 'b-clip-a', kind: 'upload', mediaId: 'media-a', label: 'Original B-roll' }],
+  };
+  const clipBSplit: SplitScreenConfig = {
+    enabled: true, ratio: '60:40', swap: true, primaryFit: 'cover', secondaryFit: 'contain_blur',
+    secondaryVolume: 0.4, matchMode: 'sequential',
+    clips: [{ id: 'b-clip-b', kind: 'upload', mediaId: 'media-b', label: 'Copy B-roll' }],
+  };
+  const clipATimeline = [{ atStart: 0, atEnd: 10, clipId: 'b-clip-a', sourceStartSec: 0, sourceEndSec: 10 }];
+  const clipBTimeline = [{ atStart: 0, atEnd: 10, clipId: 'b-clip-b', sourceStartSec: 2, sourceEndSec: 12 }];
+
+  const media = (f.service as unknown as { media: import('../media/media-resolver.service').MediaResolverService }).media;
+  media.resolveSplitScreen = async (_userId, raw) => {
+    const cfg = raw as SplitScreenConfig;
+    return {
+      ...cfg,
+      clips: cfg.clips.map((c) => ({ ...c, filePath: `resolved/${c.mediaId}.mp4` })),
+    };
+  };
+
+  // Seed Clip A with its own persisted B-clip settings via overwrite first.
+  const seeded = await saveAndWait(f, {
+    mode: 'overwrite',
+    settings: { start: 10, end: 20, hookText: 'Clip A Hook', splitScreen: clipASplit, splitTimeline: clipATimeline },
+  });
+  assert.equal(seeded.status, 'done');
+  assert.equal(f.original.editorRevision, 1);
+
+  // Failed Save as new with Clip B's B-clip leaves Clip A's persisted B-clip untouched.
+  f.fail();
+  const failedCopy = await saveAndWait(f, {
+    mode: 'new',
+    settings: { start: 10, end: 20, hookText: 'Clip B Hook', splitScreen: clipBSplit, splitTimeline: clipBTimeline },
+  });
+  assert.equal(failedCopy.status, 'failed');
+  assert.equal(failedCopy.mode, 'new');
+  const afterFailedView = await f.service.get('source-clip', 'owner');
+  assert.equal(afterFailedView.clip.editorRevision, 1);
+  assert.equal(afterFailedView.settings.hookText, 'Clip A Hook');
+  assert.deepEqual(afterFailedView.settings.splitScreen, clipASplit);
+  assert.deepEqual(afterFailedView.settings.splitTimeline, clipATimeline);
+  assert.equal(afterFailedView.lastRender?.mode, 'new');
+  assert.deepEqual(afterFailedView.lastRender?.pendingSettings?.splitScreen, clipBSplit);
+
+  // Active + completed Save as new creates Clip B with Clip B's B-clip while Clip A stays intact.
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolveGate) => { release = resolveGate; });
+  f.setQueueState('completed');
+  f.setResult(async () => { await gate; return { clips: [{ file: 'clip-01.mp4', start: 10, end: 20, title: 'Title' }] }; });
+  const startedCopy = await f.service.save('source-clip', 'owner', undefined, {
+    mode: 'new',
+    settings: { start: 10, end: 20, hookText: 'Clip B Hook', splitScreen: clipBSplit, splitTimeline: clipBTimeline },
+  });
+  const whileRenderingA = await f.service.get('source-clip', 'owner');
+  assert.equal(whileRenderingA.activeRender?.mode, 'new');
+  assert.deepEqual(whileRenderingA.settings.splitScreen, clipASplit);
+  assert.deepEqual(whileRenderingA.settings.splitTimeline, clipATimeline);
+
+  release();
+  for (let i = 0; i < 200; i++) {
+    const st = await f.service.getRenderStatus('source-clip', 'owner', startedCopy.renderId);
+    if (st.status !== 'rendering') {
+      assert.equal(st.status, 'done');
+      assert.equal(st.clipId, 'copy-clip');
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 5));
+  }
+
+  const finalA = await f.service.get('source-clip', 'owner');
+  assert.equal(finalA.clip.editorRevision, 1);
+  assert.equal(finalA.activeRender, null);
+  assert.equal(finalA.lastRender, null);
+  assert.equal(finalA.settings.hookText, 'Clip A Hook');
+  assert.deepEqual(finalA.settings.splitScreen, clipASplit);
+  assert.deepEqual(finalA.settings.splitTimeline, clipATimeline);
+
+  const finalB = await f.service.get('copy-clip', 'owner');
+  assert.equal(finalB.clip.editorRevision, 0);
+  assert.equal(finalB.settings.hookText, 'Clip B Hook');
+  assert.deepEqual(finalB.settings.splitScreen, clipBSplit);
+  assert.deepEqual(finalB.settings.splitTimeline, clipBTimeline);
 });

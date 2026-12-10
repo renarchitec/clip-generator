@@ -7,6 +7,7 @@ import {
   type ClipEditorActiveRender,
   type ClipEditorActiveRendersResponse,
   type ClipEditorLastRender,
+  type ClipEditorRenderMode,
   type ClipEditorRenderProgress,
   type ClipEditorRenderStatus,
   type ClipEditorSourceErrorCode,
@@ -1007,6 +1008,105 @@ export type RenderProgress = ClipEditorRenderProgress
 export type RenderStatus = Omit<ClipEditorRenderStatus, "pendingSettings"> & {
   pendingSettings?: Settings
 }
+
+const CANCELLED_RENDER_ERRORS = new Set([
+  "Render cancelled.",
+  "Render dibatalkan.",
+])
+
+export function isCancelledRenderError(error?: string | null): boolean {
+  return Boolean(error && CANCELLED_RENDER_ERRORS.has(error.trim()))
+}
+
+/** Returns a pending render that owns the source clip's editable draft (`overwrite` only, never `new`). */
+export function resolveOverwritePendingRender(
+  data: Pick<EditorData, "activeRender" | "lastRender">,
+): (ActiveRender | LastRender) | null {
+  if (data.activeRender?.mode === "overwrite" && data.activeRender.pendingSettings) {
+    return data.activeRender
+  }
+  if (!data.activeRender && data.lastRender?.mode === "overwrite" && data.lastRender.pendingSettings) {
+    return data.lastRender
+  }
+  return null
+}
+
+/** Hydrates source clip draft settings from persisted settings or an `overwrite` render, isolating `new` copies. */
+export function resolveHydratedEditorSettings(
+  data: Pick<EditorData, "settings" | "activeRender" | "lastRender">,
+): { settings: Settings; hydratedRenderId: string | null } {
+  const pending = resolveOverwritePendingRender(data)
+  if (pending?.pendingSettings) {
+    return { settings: pending.pendingSettings, hydratedRenderId: pending.renderId }
+  }
+  return { settings: data.settings, hydratedRenderId: null }
+}
+
+export type FailedEditorRenderState = {
+  renderId?: string
+  mode: ClipEditorRenderMode
+  error?: string
+  fromLastRender: boolean
+  copySettings?: Settings
+}
+
+/** Resolves failed render banner state while keeping failed `new` copy payloads separate from Clip A's form. */
+export function resolveFailedEditorRender(input: {
+  activeRenderId: string | null
+  statusData?: RenderStatus | null
+  lastRender?: LastRender | null
+  lastAttemptMode: ClipEditorRenderMode
+  lastSubmittedCopySettings?: Settings | null
+}): FailedEditorRenderState | null {
+  if (input.activeRenderId && input.statusData?.status === "failed") {
+    const mode = input.statusData.mode ?? input.lastAttemptMode
+    const copySettings =
+      mode === "new"
+        ? (input.statusData.pendingSettings ?? input.lastSubmittedCopySettings ?? undefined)
+        : undefined
+    return {
+      renderId: input.activeRenderId,
+      mode,
+      error: input.statusData.error,
+      fromLastRender: false,
+      ...(copySettings ? { copySettings } : {}),
+    }
+  }
+  if (!input.activeRenderId && input.lastRender) {
+    const mode = input.lastRender.mode
+    const copySettings = mode === "new" ? input.lastRender.pendingSettings : undefined
+    return {
+      renderId: input.lastRender.renderId,
+      mode,
+      error: input.lastRender.error,
+      fromLastRender: true,
+      ...(copySettings ? { copySettings } : {}),
+    }
+  }
+  return null
+}
+
+export type FinishedRenderNavigation =
+  | { kind: "edit-copy"; clipId: string }
+  | { kind: "clips-list" }
+  | null
+
+/** Auto-navigates on render completion only when the save was initiated during the current editor visit. */
+export function shouldAutoNavigateFinishedRender(input: {
+  renderId: string
+  initiatedRenderId: string | null
+  outputClipId?: string | null
+  sourceClipId: string
+}): FinishedRenderNavigation {
+  if (!input.initiatedRenderId || input.initiatedRenderId !== input.renderId) {
+    return null
+  }
+  if (input.outputClipId && input.outputClipId !== input.sourceClipId) {
+    return { kind: "edit-copy", clipId: input.outputClipId }
+  }
+  return { kind: "clips-list" }
+}
+
 export const RENDER_POLL_MS = 2000
 export const cancelRenderPath = (clipId: string, renderId: string) =>
   `${renderStatusPath(clipId, renderId)}/cancel`
@@ -1063,10 +1163,104 @@ export function finishedRenderIds(
   return (previous?.clipIds ?? []).filter((id) => !now.has(id))
 }
 
+function scrubCachedEditorRenderData(
+  prev: EditorData | undefined,
+  input: {
+    renderId?: string
+    outcome: "done" | "failed" | "cancelled" | "lost"
+    mode?: ClipEditorRenderMode
+    error?: string
+    pendingSettings?: Settings
+  },
+): EditorData | undefined {
+  if (!prev) return prev
+  const clearActive =
+    !input.renderId || !prev.activeRender || prev.activeRender.renderId === input.renderId
+  const nextActive = clearActive ? null : prev.activeRender
+  let nextLast = prev.lastRender ?? null
+  if (input.outcome === "done" || input.outcome === "cancelled") {
+    nextLast = null
+  } else if (input.outcome === "lost") {
+    if (!input.renderId || nextLast?.renderId === input.renderId) {
+      nextLast = null
+    }
+  } else if (input.outcome === "failed" && input.renderId && input.mode) {
+    nextLast = {
+      renderId: input.renderId,
+      mode: input.mode,
+      status: "failed",
+      error: input.error ?? "",
+      ...(input.pendingSettings ? { pendingSettings: input.pendingSettings } : {}),
+    }
+  }
+  if (nextActive === prev.activeRender && nextLast === prev.lastRender) {
+    return prev
+  }
+  return {
+    ...prev,
+    activeRender: nextActive,
+    lastRender: nextLast,
+  }
+}
+
+/** Synchronously cleans source-clip active/last render cache entries on terminal render transitions. */
+export function settleEditorRenderCache(
+  client: QueryClient,
+  input: {
+    clipId: string
+    renderId?: string
+    outcome: "done" | "failed" | "cancelled" | "lost"
+    mode?: ClipEditorRenderMode
+    error?: string
+    pendingSettings?: Settings
+    userId?: string
+    removeStatusQuery?: boolean
+  },
+) {
+  client.setQueriesData<EditorData>(
+    { queryKey: ["clip-editor", input.clipId], exact: true },
+    (prev) => scrubCachedEditorRenderData(prev, input),
+  )
+  client.setQueriesData<EditorData>(
+    { queryKey: ["clip-editor-source", input.clipId] },
+    (prev) => scrubCachedEditorRenderData(prev, input),
+  )
+  if (input.removeStatusQuery && input.renderId) {
+    client.removeQueries({
+      queryKey: ["clip-editor", input.clipId, "render", input.renderId],
+      exact: true,
+    })
+  }
+  if (input.userId !== undefined) {
+    const rendersKey = editorRendersQueryKey(input.userId)
+    client.setQueryData<ActiveEditorRenders>(rendersKey, (prev) => {
+      if (!prev) return prev
+      const active = (prev.active ?? []).filter((entry) =>
+        input.renderId
+          ? entry.renderId !== input.renderId
+          : entry.clipId !== input.clipId,
+      )
+      const activeClipSet = new Set(active.map((entry) => entry.clipId))
+      const clipIds = (prev.clipIds ?? []).filter(
+        (id) => id !== input.clipId || activeClipSet.has(id),
+      )
+      return { ...prev, clipIds, active }
+    })
+  }
+}
+
 export function invalidateEditorRenderResults(client: QueryClient, finished: string[]) {
   void client.invalidateQueries({ queryKey: ["jobs"] })
   void client.invalidateQueries({ queryKey: ["clips"] })
   for (const id of finished) {
+    client.setQueriesData<EditorData>(
+      { queryKey: ["clip-editor", id], exact: true },
+      (prev) => (prev?.activeRender ? { ...prev, activeRender: null } : prev),
+    )
+    client.setQueriesData<EditorData>(
+      { queryKey: ["clip-editor-source", id] },
+      (prev) => (prev?.activeRender ? { ...prev, activeRender: null } : prev),
+    )
     void client.invalidateQueries({ queryKey: ["clip-editor", id] })
     void client.invalidateQueries({ queryKey: ["clip-editor-source", id] })
   }

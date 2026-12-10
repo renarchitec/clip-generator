@@ -2301,7 +2301,7 @@ async fn split_editor_prepares_secondary_and_saves_sync_with_new_upload() {
     assert!(saved["settings"]["splitTimeline"].is_null());
     assert!(saved.get("splitTimeline").is_none());
     let render = accepted(api.post(editor).json(&json!({
-        "mode":"new","settings":{"start":0.2,"end":3.1}
+        "mode":"new","settings":{"start":0.2,"end":3.1,"splitTimeline":secondary}
     })))
     .await;
     let result = poll_editor_render(&api, "clip", render["renderId"].as_str().unwrap()).await;
@@ -2309,11 +2309,14 @@ async fn split_editor_prepares_secondary_and_saves_sync_with_new_upload() {
     assert_eq!(result["mode"], "new");
     let copy = result["clipId"].as_str().unwrap();
     assert_ne!(copy, "clip");
-    assert_eq!(
-        ok(api.get(&format!("/clips/{copy}/editor"))).await["clip"]["editorRevision"],
-        0
-    );
-    assert_eq!(ok(api.get(editor)).await["clip"]["editorRevision"], 3);
+    let copy_view = ok(api.get(&format!("/clips/{copy}/editor"))).await;
+    assert_eq!(copy_view["clip"]["editorRevision"], 0);
+    assert_eq!(copy_view["settings"]["splitTimeline"], secondary);
+    let source_after_copy = ok(api.get(editor)).await;
+    assert_eq!(source_after_copy["clip"]["editorRevision"], 3);
+    assert!(source_after_copy["settings"]["splitTimeline"].is_null());
+    assert!(source_after_copy["activeRender"].is_null());
+    assert!(source_after_copy["lastRender"].is_null());
     let mut events = response(api.get("/jobs/job/events"), StatusCode::OK).await;
     let snapshot = sse_frame(&mut events, &mut String::new()).await;
     assert_eq!(
