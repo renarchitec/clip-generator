@@ -721,6 +721,7 @@ test('changelog parser handles LF/CRLF, exact matches, malformed/duplicate rejec
   assert.deepEqual(
     rootReleases.map((entry) => [entry.version, entry.date]),
     [
+      ['0.1.33', '2026-12-10'],
       ['0.1.32', '2026-12-10'],
       ['0.1.31', '2026-12-10'],
       ['0.1.30', '2026-12-09'],

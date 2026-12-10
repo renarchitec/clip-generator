@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.33 - 2026-12-10
+
+### Fixes
+
+- Stitch multi-part Clip Editor previews from only the selected parts and reuse cached source footage instead of downloading a continuous 30-minute span, so clips spanning over 30 minutes load quickly without cutting off later parts.
+  <!-- id: Menyambung pratinjau multi-bagian di Clip Editor hanya dari bagian yang dipilih serta memakai ulang video sumber di cache tanpa mengunduh rentang utuh 30 menit, sehingga klip yang membentang lebih dari 30 menit dimuat cepat tanpa memotong bagian akhir. -->
+- Keep Save as new edits isolated from the original clip so B-clip, split-screen, and draft changes no longer leak back when reopening the source clip in Clip Editor.
+  <!-- id: Menjaga perubahan Simpan baru tetap terpisah dari klip asli agar pengaturan B-clip, split screen, dan status draf tidak bocor kembali saat klip sumber dibuka ulang di Clip Editor. -->
+
 ## v0.1.32 - 2026-12-10
 
 ### Fixes
