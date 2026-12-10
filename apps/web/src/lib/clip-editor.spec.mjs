@@ -44,6 +44,16 @@ import {
   isWorkspacePreviewSpanExceeded,
   canApplyWorkspaceSplitCut,
   resolveWorkspaceSplitResetState,
+  areSegmentsCoveredByProxyMap,
+  buildEditorProxySegmentMap,
+  clusterEditorSourceSegments,
+  editorSourcePlanQueryPath,
+  editorSourceRetryBody,
+  formatEditorSegmentsRangeKey,
+  mapProxySecToSourceSec,
+  mapSourceSecToProxySec,
+  resolveActiveSourceSegmentMap,
+  resolveEditorSourceRequestPlan,
 } from './clip-editor.ts'
 import {
   EMPTY_EDITOR_HISTORY,
@@ -1050,4 +1060,175 @@ test('URL Sync & Cut span guard, incomplete preview apply gate, and multi-part r
   assert.equal(resetState.end, 180)
   assert.deepEqual(resetState.primarySegments, threeCuts)
   assert.deepEqual(resetState.splitTimeline, [{ atStart: 0, atEnd: 20, clipId: 'b1', sourceStartSec: 2 }])
+})
+
+test('6-part >30m clip (311..3110s, 204s total) maps Parts 1-6 including 41:20 and 51:08 without 1800s clamping while preserving canonical EDL', () => {
+  const sixParts = [
+    { startSec: 311, endSec: 343 },
+    { startSec: 720, endSec: 752 },
+    { startSec: 1210, endSec: 1242 },
+    { startSec: 1750, endSec: 1782 },
+    { startSec: 2480, endSec: 2514 }, // 41:20..41:54
+    { startSec: 3068, endSec: 3110 }, // 51:08..51:50
+  ]
+  assert.deepEqual(clusterEditorSourceSegments(sixParts), sixParts)
+
+  const plan = resolveEditorSourceRequestPlan(311, 3110, sixParts)
+  assert.equal(plan.kind, 'segments')
+  assert.equal(plan.start, 311)
+  assert.equal(plan.end, 3110)
+  assert.equal(
+    plan.rangeKey,
+    '311:343,720:752,1210:1242,1750:1782,2480:2514,3068:3110',
+  )
+  assert.equal(
+    editorSourcePlanQueryPath('clip-6p', plan, { clipId: 'b1', start: 0, end: 30 }),
+    '/clips/clip-6p/editor?sourceSegments=311%3A343%2C720%3A752%2C1210%3A1242%2C1750%3A1782%2C2480%3A2514%2C3068%3A3110&secondaryClipId=b1&secondaryStart=0&secondaryEnd=30',
+  )
+  assert.deepEqual(editorSourceRetryBody(plan), { segments: sixParts })
+
+  const segmentMap = buildEditorProxySegmentMap(sixParts)
+  assert.deepEqual(segmentMap, [
+    { sourceStartSec: 311, sourceEndSec: 343, proxyStartSec: 0, proxyEndSec: 32 },
+    { sourceStartSec: 720, sourceEndSec: 752, proxyStartSec: 32, proxyEndSec: 64 },
+    { sourceStartSec: 1210, sourceEndSec: 1242, proxyStartSec: 64, proxyEndSec: 96 },
+    { sourceStartSec: 1750, sourceEndSec: 1782, proxyStartSec: 96, proxyEndSec: 128 },
+    { sourceStartSec: 2480, sourceEndSec: 2514, proxyStartSec: 128, proxyEndSec: 162 },
+    { sourceStartSec: 3068, sourceEndSec: 3110, proxyStartSec: 162, proxyEndSec: 204 },
+  ])
+
+  // Bidirectional coordinate mapping across all 6 parts, stitch seams, and Part 5 (41:20) & Part 6 (51:08)
+  assert.equal(mapSourceSecToProxySec(segmentMap, 0, 311), 0)
+  assert.equal(mapSourceSecToProxySec(segmentMap, 0, 2480), 128)
+  assert.equal(mapSourceSecToProxySec(segmentMap, 0, 2495), 143)
+  assert.equal(mapSourceSecToProxySec(segmentMap, 0, 3068), 162)
+  assert.equal(mapSourceSecToProxySec(segmentMap, 0, 3100), 194)
+  assert.equal(mapSourceSecToProxySec(segmentMap, 0, 3110), 204)
+
+  assert.equal(mapProxySecToSourceSec(segmentMap, 0, 0), 311)
+  assert.equal(mapProxySecToSourceSec(segmentMap, 0, 31.9), 342.9)
+  assert.equal(mapProxySecToSourceSec(segmentMap, 0, 32), 720) // Seamless seam transition
+  assert.equal(mapProxySecToSourceSec(segmentMap, 0, 128), 2480) // Part 5 at 41:20
+  assert.equal(mapProxySecToSourceSec(segmentMap, 0, 143), 2495)
+  assert.equal(mapProxySecToSourceSec(segmentMap, 0, 162), 3068) // Part 6 at 51:08
+  assert.equal(mapProxySecToSourceSec(segmentMap, 0, 204), 3110)
+
+  // Filmstrip cell sampling maps Part 5 (2497s) & Part 6 (3089s) into the 204s proxy sprite sheet
+  const filmstripLocalPart5 = mapSourceSecToProxySec(segmentMap, 0, 2497)
+  const filmstripLocalPart6 = mapSourceSecToProxySec(segmentMap, 0, 3089)
+  assert.equal(filmstripLocalPart5, 145)
+  assert.equal(filmstripLocalPart6, 183)
+  const cell5 = computeFilmstripCellPosition(filmstripLocalPart5, 2, 204)
+  const cell6 = computeFilmstripCellPosition(filmstripLocalPart6, 2, 204)
+  assert.ok(cell5.page >= 0 && cell6.page > cell5.page)
+
+  // Coverage, facecam crop readiness, and inward vs outward edit detection
+  const sourcePrep = {
+    status: 'ready',
+    rangeKey: formatEditorSegmentsRangeKey(sixParts),
+    coveredSegments: segmentMap,
+  }
+  assert.deepEqual(resolveActiveSourceSegmentMap({ sourcePrep }), segmentMap)
+  assert.equal(
+    originalPreviewReady({
+      sourceUrl: '/clips/clip-6p/editor/source/fp',
+      sourcePrep,
+      sourceSegmentMap: segmentMap,
+      trimStart: 311,
+      trimEnd: 3110,
+      segments: sixParts,
+      offset: 0,
+      duration: 204,
+    }),
+    true,
+  )
+  assert.equal(
+    cropSourceReadyForSave({
+      layout: defaultLayout,
+      sourceUrl: '/clips/clip-6p/editor/source/fp',
+      sourcePrep,
+      sourceSegmentMap: segmentMap,
+      trimStart: 311,
+      trimEnd: 3110,
+      segments: sixParts,
+    }),
+    true,
+  )
+  assert.equal(
+    sourcePreviewBlocked({
+      layout: defaultLayout,
+      sourceUrl: '/clips/clip-6p/editor/source/fp',
+      sourcePrep,
+      sourceSegmentMap: segmentMap,
+      trimStart: 311,
+      trimEnd: 3110,
+      segments: sixParts,
+    }),
+    false,
+  )
+
+  // Inward split/trim/delete stays covered without re-downloading
+  const inwardEdited = [
+    { startSec: 315, endSec: 340 },
+    { startSec: 2480, endSec: 2495 },
+    { startSec: 2500, endSec: 2514 },
+    { startSec: 3070, endSec: 3105 },
+  ]
+  assert.equal(areSegmentsCoveredByProxyMap(inwardEdited, segmentMap), true)
+  assert.equal(
+    isRangeCoveredBySource({
+      sourceUrl: '/clips/clip-6p/editor/source/fp',
+      sourcePrep,
+      sourceSegmentMap: segmentMap,
+      offset: 0,
+      duration: 204,
+      trimStart: 315,
+      trimEnd: 3105,
+      segments: inwardEdited,
+    }),
+    true,
+  )
+
+  // Outward expansion past 3110s is uncovered and triggers a fresh request
+  const outwardEdited = [...sixParts.slice(0, 5), { startSec: 3068, endSec: 3125 }]
+  assert.equal(
+    isRangeCoveredBySource({
+      sourceUrl: '/clips/clip-6p/editor/source/fp',
+      sourcePrep,
+      sourceSegmentMap: segmentMap,
+      offset: 0,
+      duration: 204,
+      trimStart: 311,
+      trimEnd: 3125,
+      segments: outwardEdited,
+    }),
+    false,
+  )
+
+  // Retain helper preserves sourceSegmentMap while expanding
+  const retained = retainEditorSourcePreviews(
+    { sourceUrl: '/clips/clip-6p/editor/source/fp', sourceSegmentMap: segmentMap, sourcePrep },
+    { sourceUrl: null, sourcePrep: { status: 'preparing', rangeKey: formatEditorSegmentsRangeKey(outwardEdited) } },
+  )
+  assert.equal(retained.sourceUrl, '/clips/clip-6p/editor/source/fp')
+  assert.deepEqual(retained.sourceSegmentMap, segmentMap)
+
+  // Save/Overwrite payload preserves canonical absolute primarySegments (never proxy coordinates)
+  const savedPayload = prepareEditorSaveSettings({
+    start: 311,
+    end: 3110,
+    primarySegments: sixParts,
+    hookText: '6-part clip',
+    hookBanner: true,
+    hookTemplate: 'bold',
+    hookMotion: { intro: 'fade', live: 'none' },
+    captions: true,
+    captionStyle: null,
+    facecam: false,
+    facecamLayout: null,
+    outro: null,
+  })
+  assert.equal(savedPayload.start, 311)
+  assert.equal(savedPayload.end, 3110)
+  assert.deepEqual(savedPayload.primarySegments, sixParts)
 })

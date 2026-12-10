@@ -7,8 +7,8 @@ use dartclip_core::{
     editor_source_cache::{self, keyed_sha256_hex},
     models::{
         valid_editor_id, EditorCaptionSource, EditorCompositionAnalysis, EditorCompositionPrepJob,
-        JobProgress, MediaCutSegment, MediaSourceKind, EDITOR_MAX_PREP_RANGES,
-        EDITOR_MAX_PREP_SPAN_SEC,
+        EditorSourceSegmentMap, JobProgress, MediaCutSegment, MediaSourceKind,
+        EDITOR_MAX_PREP_RANGES, EDITOR_MAX_PREP_SPAN_SEC,
     },
     tools::{self, ToolPaths},
 };
@@ -55,6 +55,7 @@ struct FilmstripBinding {
     secondary_clip_id: Option<String>,
     origin_sec: f64,
     duration_sec: f64,
+    segment_map: Option<Vec<EditorSourceSegmentMap>>,
     file_gen: FileGen,
     updated_at: Instant,
 }
@@ -164,6 +165,7 @@ impl NleStore {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_filmstrip_binding(
         &mut self,
         clip_id: &str,
@@ -172,6 +174,7 @@ impl NleStore {
         secondary_clip_id: Option<String>,
         origin_sec: f64,
         duration_sec: f64,
+        segment_map: Option<Vec<EditorSourceSegmentMap>>,
         file_gen: FileGen,
     ) -> Value {
         self.prune_bindings();
@@ -198,6 +201,7 @@ impl NleStore {
             secondary_clip_id,
             origin_sec,
             duration_sec,
+            segment_map,
             file_gen,
             updated_at: Instant::now(),
         };
@@ -233,12 +237,16 @@ impl NleStore {
 }
 
 fn binding_descriptor(b: &FilmstripBinding) -> Value {
-    json!({
+    let mut desc = json!({
         "sourceKey": b.source_key,
         "originSec": b.origin_sec,
         "durationSec": b.duration_sec,
         "url": format!("/api/clips/{}/editor/filmstrip/{}", b.clip_id, b.source_key),
-    })
+    });
+    if let Some(seg_map) = &b.segment_map {
+        desc["segmentMap"] = json!(seg_map);
+    }
+    desc
 }
 
 pub(crate) fn inspect_file_gen(
@@ -295,12 +303,13 @@ async fn probe_video_duration(state: &AppState, abs_path: &Path, hint: Option<f6
     (info.duration.is_finite() && info.duration > 0.).then_some(info.duration)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_filmstrip_for_view(
     state: &AppState,
     clip_id: &str,
     ctx: &editor::Context,
     local_primary_rel: Option<&str>,
-    prep_range: (f64, f64),
+    prep_target: &editor_source::PrepTarget,
     primary_prep_status: Option<&str>,
     secondary_sources: &serde_json::Map<String, Value>,
     secondary_query: Option<(&str, (f64, f64))>,
@@ -329,6 +338,7 @@ pub(crate) async fn resolve_filmstrip_for_view(
                             None,
                             0.,
                             dur,
+                            None,
                             gen,
                         );
                     out.insert("primary".into(), desc);
@@ -342,9 +352,9 @@ pub(crate) async fn resolve_filmstrip_for_view(
             .editor_source
             .write()
             .await
-            .find_covering(clips_dir, url, prep_range, None);
-        if let Some((_, rel, origin, dur)) = covering {
-            if let Some((_, gen)) = inspect_file_gen(clips_dir, &rel) {
+            .find_covering_for_target(clips_dir, url, prep_target);
+        if let Some(cov) = covering {
+            if let Some((_, gen)) = inspect_file_gen(clips_dir, &cov.relative_path) {
                 let desc = state
                     .0
                     .editor_nle
@@ -355,8 +365,9 @@ pub(crate) async fn resolve_filmstrip_for_view(
                         workspace_id.clone(),
                         "primary",
                         None,
-                        origin,
-                        dur,
+                        cov.origin_sec,
+                        cov.duration_sec,
+                        cov.segment_map,
                         gen,
                     );
                 out.insert("primary".into(), desc);
@@ -409,6 +420,7 @@ pub(crate) async fn resolve_filmstrip_for_view(
                                 Some(sec_id.to_owned()),
                                 0.,
                                 dur,
+                                None,
                                 gen,
                             );
                         sec_map.insert(sec_id.to_owned(), desc);
@@ -445,6 +457,7 @@ pub(crate) async fn resolve_filmstrip_for_view(
                             Some(sec_id.to_owned()),
                             origin,
                             dur,
+                            None,
                             gen,
                         );
                     sec_map.insert(sec_id.to_owned(), desc);
@@ -1453,7 +1466,9 @@ pub(crate) async fn prepare_composition_preview(
         out_path: relative_path.clone(),
         max_width: Some(540),
         max_height: None,
-        primary_timeline_offset: (plan.primary_offset > 0.).then_some(plan.primary_offset),
+        primary_timeline_offset: (plan.primary_segment_map.is_none() && plan.primary_offset > 0.)
+            .then_some(plan.primary_offset),
+        primary_segment_map: plan.primary_segment_map,
     });
 
     let cancel = state.0.stop.child_token();
@@ -1699,6 +1714,7 @@ struct ReadyCompositionPlan {
     settings_signature: String,
     expected_frames: u64,
     primary_offset: f64,
+    primary_segment_map: Option<Vec<EditorSourceSegmentMap>>,
     generations: Vec<FileGen>,
     job: JobData,
 }
@@ -1821,6 +1837,7 @@ async fn build_composition_plan(
 
     let mut generations: Vec<FileGen> = Vec::new();
     let mut primary_offset = 0.0;
+    let mut primary_segment_map: Option<Vec<EditorSourceSegmentMap>> = None;
     let primary_source_val: Value;
 
     if let Some(rel) = local_primary_rel {
@@ -1838,25 +1855,25 @@ async fn build_composition_plan(
         primary_source_val = p;
     } else if editor_source::needs_prepared_primary(&ctx.job["primarySource"]) {
         let url = ctx.job["url"].as_str().unwrap_or_default();
-        let covering =
-            state
-                .0
-                .editor_source
-                .write()
-                .await
-                .find_covering(clips_dir, url, (start, end), None);
-        let Some((_, rel, origin, dur)) = covering else {
+        let covering = state
+            .0
+            .editor_source
+            .write()
+            .await
+            .find_covering_for_cuts(clips_dir, url, &edl_cuts);
+        let Some(cov) = covering else {
             return Ok(CompositionPlanOutcome::Unavailable("source_preparing"));
         };
-        let Some((_, gen)) = inspect_file_gen(clips_dir, &rel) else {
+        let Some((_, gen)) = inspect_file_gen(clips_dir, &cov.relative_path) else {
             return Ok(CompositionPlanOutcome::Unavailable("source_preparing"));
         };
         generations.push(gen);
-        primary_offset = origin;
+        primary_offset = cov.origin_sec;
+        primary_segment_map = cov.segment_map;
         primary_source_val = json!({
             "kind": "upload",
-            "filePath": rel,
-            "durationSec": dur,
+            "filePath": cov.relative_path,
+            "durationSec": cov.duration_sec,
         });
     } else {
         return Ok(CompositionPlanOutcome::Unavailable("source_unavailable"));
@@ -2025,6 +2042,7 @@ async fn build_composition_plan(
         settings_signature,
         expected_frames,
         primary_offset,
+        primary_segment_map,
         generations,
         job,
     }))

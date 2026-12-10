@@ -286,6 +286,7 @@ pub(crate) fn routes() -> Router<AppState> {
 struct SourceRangeQuery {
     source_start: Option<String>,
     source_end: Option<String>,
+    source_segments: Option<String>,
     secondary_clip_id: Option<String>,
     secondary_start: Option<String>,
     secondary_end: Option<String>,
@@ -763,6 +764,7 @@ async fn view(
         query.source_start.as_deref(),
         query.source_end.as_deref(),
     )?;
+    let segments_query = editor_source::parse_segments_query(query.source_segments.as_deref())?;
     let secondary_query = match (
         query.secondary_clip_id.as_deref(),
         query.secondary_start.as_deref(),
@@ -820,10 +822,8 @@ async fn view(
             last_render,
         )
     };
-    let (start, end) = match range_query {
-        Some((start, end)) => (start, end),
-        None => editor_source::resolve_prep_range(&ctx.settings, None, None)?,
-    };
+    let prep_target =
+        editor_source::resolve_primary_prep_target(&ctx.settings, range_query, segments_query)?;
     let primary = &ctx.job["primarySource"];
     let mut body = json!({
         "clip": ctx.clip,
@@ -838,7 +838,7 @@ async fn view(
         let url = ctx.job["url"].as_str().unwrap_or_default();
         let mut store = state.0.editor_source.write().await;
         let resolved = store
-            .resolve_for_get(&state, &id, url, start, end, None)
+            .resolve_target_for_get(&state, &id, url, &prep_target)
             .await;
         if let Some(source_url) = resolved.source_url {
             body["sourceUrl"] = json!(source_url);
@@ -848,6 +848,9 @@ async fn view(
         if let Some(offset) = resolved.source_timeline_offset {
             body["sourceTimelineOffset"] = json!(offset);
         }
+        if let Some(seg_map) = resolved.source_segment_map {
+            body["sourceSegmentMap"] = json!(seg_map);
+        }
         if let Some(prep) = resolved.source_prep {
             body["sourcePrep"] = prep;
         }
@@ -855,9 +858,11 @@ async fn view(
         body["sourceUrl"] = Value::Null;
         body["sourcePrep"] = json!({
             "status":"unavailable",
-            "rangeKey": editor_source::format_range_key(start, end),
+            "rangeKey": prep_target.range_key(),
         });
-        body["sourceTimelineOffset"] = json!(start);
+        if let editor_source::PrepTarget::Window(start, _) = prep_target {
+            body["sourceTimelineOffset"] = json!(start);
+        }
     }
     for clip in secondary_videos(&ctx.settings).filter(|clip| clip["kind"] == "url") {
         let (Some(clip_id), Some(url)) = (clip["id"].as_str(), clip["url"].as_str()) else {
@@ -907,7 +912,7 @@ async fn view(
         &id,
         &ctx,
         local_path.as_deref(),
-        (start, end),
+        &prep_target,
         primary_prep_status,
         &secondary_sources,
         secondary_query,
@@ -1122,6 +1127,7 @@ async fn workspace_preview(
         PreviewSource::Local(url) => editor_source::ResolvedSource {
             source_url: Some(url),
             source_timeline_offset: Some(offset),
+            source_segment_map: None,
             source_prep: None,
         },
         PreviewSource::Remote { url, range } => store.resolve(
@@ -1280,7 +1286,18 @@ async fn retry_source(
     } else {
         None
     };
-    let (url, start, end, secondary_clip_id) = if let Some(value) = body.get("secondaryClipId") {
+    let requested_segments = editor_source::parse_segments_body(&body)?;
+    if requested.is_some() && requested_segments.is_some() {
+        return Err(ApiError::bad(
+            "segments tidak dapat digabung dengan start/end.",
+        ));
+    }
+    let prep = if let Some(value) = body.get("secondaryClipId") {
+        if requested_segments.is_some() {
+            return Err(ApiError::bad(
+                "segments tidak didukung untuk sumber sekunder.",
+            ));
+        }
         let clip_id = value
             .as_str()
             .filter(|id| !id.is_empty())
@@ -1293,25 +1310,31 @@ async fn retry_source(
             Some(bounds) => clamp_secondary_range(clip, bounds)?,
             None => secondary_prep_range(&ctx.settings, &ctx.range["splitTimeline"], clip)?,
         };
-        (url, start, end, Some(clip_id))
+        state
+            .0
+            .editor_source
+            .write()
+            .await
+            .retry_prepare(&state, &id, url, start, end, Some(clip_id))
+            .await
     } else {
         if !editor_source::needs_prepared_primary(&ctx.job["primarySource"]) {
             return Err(ApiError::missing());
         }
-        let (start, end) = match requested {
-            Some(bounds) => bounds,
-            None => editor_source::resolve_prep_range(&ctx.settings, None, None)?,
-        };
+        let target = editor_source::resolve_primary_prep_target(
+            &ctx.settings,
+            requested,
+            requested_segments,
+        )?;
         let url = ctx.job["url"].as_str().ok_or_else(ApiError::missing)?;
-        (url, start, end, None)
+        state
+            .0
+            .editor_source
+            .write()
+            .await
+            .retry_prepare_target(&state, &id, url, &target)
+            .await
     };
-    let prep = state
-        .0
-        .editor_source
-        .write()
-        .await
-        .retry_prepare(&state, &id, url, start, end, secondary_clip_id)
-        .await;
     let status = if prep["status"] == "ready" {
         StatusCode::OK
     } else {

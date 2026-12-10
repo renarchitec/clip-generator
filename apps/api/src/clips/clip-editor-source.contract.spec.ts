@@ -17,11 +17,15 @@ const {
   editorSourceWorkerWaitMs,
   paddedDownloadRange,
   prepStateKey,
+  segmentsFingerprint,
   sourceFingerprint,
   workspaceScopeId,
   workspaceSourceStreamPath,
 } = loadSource<typeof import('./clip-editor-source.service')>(
   resolve('./clip-editor-source.service.ts'),
+);
+const { buildEditorProxySegmentMap, formatEditorSegmentsRangeKey } = loadSource<typeof import('@clipper/shared')>(
+  resolve('../../../../packages/shared/src/index.ts'),
 );
 
 async function writeScopedCacheEntry(
@@ -2055,4 +2059,105 @@ test('scaled wait budgets, authoritative EOF rejection, worker error classificat
   assert.equal(livePoll.sourcePrep?.status, 'failed');
   assert.equal(livePoll.sourcePrep?.errorCode, 'live_unsupported');
   assert.equal(cancelledKeys.length, 1, 'only waitUntilFinished timeout should set cancel flag, not worker rejection');
+});
+
+test('multi-part 6-segment >30m clip (311..3110s, 204s total) budgets selected footage, publishes proxySegments without flat offset, and stays isolated from single-window lookups', async (t) => {
+  const { rm } = await import('node:fs/promises');
+  const clipsDir = await mkdtemp(join(tmpdir(), 'multipart-source-'));
+  t.after(() => rm(clipsDir, { recursive: true, force: true }));
+
+  const sixParts = [
+    { startSec: 311, endSec: 343 },
+    { startSec: 720, endSec: 752 },
+    { startSec: 1210, endSec: 1242 },
+    { startSec: 1750, endSec: 1782 },
+    { startSec: 2480, endSec: 2514 }, // Part 5 at 41:20
+    { startSec: 3068, endSec: 3110 }, // Part 6 at 51:08
+  ];
+  const expectedProxyMap = buildEditorProxySegmentMap(sixParts);
+  const url = 'https://youtube.test/v';
+  const scope = workspaceScopeId('owner');
+  const expectedFp = segmentsFingerprint(url, sixParts, undefined, scope);
+
+  // Budgeting uses 204s total selected footage instead of outer 2799s span (clamped to 1800s)
+  const multiWaitMs = editorSourceWorkerWaitMs(311, 3110, sixParts);
+  const clampedOuterWaitMs = editorSourceWorkerWaitMs(311, 3110);
+  assert.ok(multiWaitMs < clampedOuterWaitMs / 2, `expected ${multiWaitMs} << ${clampedOuterWaitMs}`);
+
+  const queuedJobs: Array<Record<string, unknown>> = [];
+  const queue = {
+    client: Promise.resolve({ set: async () => undefined }),
+    add: async (_name: string, data: Record<string, unknown>, { jobId }: { jobId: string }) => {
+      queuedJobs.push(data);
+      const staged = join(clipsDir, String(data.outPath));
+      await mkdir(join(staged, '..'), { recursive: true });
+      await writeFile(staged, 'stitched-204s-mp4');
+      return {
+        id: jobId,
+        data,
+        getState: async () => 'completed',
+        remove: async () => undefined,
+        waitUntilFinished: async () => ({
+          file: data.outPath,
+          durationSec: 204,
+          width: 1280,
+          height: 720,
+          reachedEof: false,
+          proxySegments: expectedProxyMap,
+        }),
+      };
+    },
+  };
+  const service = new ClipEditorSourceService(
+    ...[{ clipsDir }, queue, { close: async () => undefined }] as unknown as ConstructorParameters<
+      typeof ClipEditorSourceService
+    >,
+  );
+
+  const initial = await service.resolveSegmentsForGet('clip-6p', 'owner', url, sixParts);
+  assert.equal(initial.sourcePrep?.status, 'preparing');
+  assert.equal(initial.sourceTimelineOffset, undefined);
+
+  let ready = initial;
+  for (let i = 0; i < 100 && ready.sourcePrep?.status === 'preparing'; i++) {
+    await new Promise((done) => setTimeout(done, 10));
+    ready = await service.resolveSegmentsForGet('clip-6p', 'owner', url, sixParts);
+  }
+
+  assert.equal(queuedJobs.length, 1);
+  assert.equal(queuedJobs[0].editorSourceCacheScope, scope);
+  assert.deepEqual(queuedJobs[0].segments, sixParts);
+
+  assert.equal(ready.sourceUrl, editorSourceStreamPath('clip-6p', expectedFp));
+  assert.equal(ready.sourceTimelineOffset, undefined, 'stitched proxy must never expose flat sourceTimelineOffset');
+  assert.deepEqual(ready.sourceSegmentMap, expectedProxyMap);
+  assert.deepEqual(ready.sourcePrep, {
+    status: 'ready',
+    rangeKey: formatEditorSegmentsRangeKey(sixParts),
+    coveredSegments: expectedProxyMap,
+  });
+
+  // Inward trim/delete reuses the warm stitched proxy without re-queueing
+  const inwardCuts = [
+    { startSec: 315, endSec: 340 },
+    { startSec: 2485, endSec: 2510 },
+    { startSec: 3070, endSec: 3105 },
+  ];
+  const inwardHit = await service.resolveSegmentsForGet('clip-6p', 'owner', url, inwardCuts);
+  assert.equal(inwardHit.sourceUrl, editorSourceStreamPath('clip-6p', expectedFp));
+  assert.equal(inwardHit.sourceTimelineOffset, undefined);
+  assert.deepEqual(inwardHit.sourceSegmentMap, expectedProxyMap);
+  assert.equal(queuedJobs.length, 1);
+
+  const coveringForComp = await service.findCoveringCachedSourceForCuts('owner', url, inwardCuts);
+  assert.ok(coveringForComp);
+  assert.equal(coveringForComp.startSec, 0);
+  assert.equal(coveringForComp.durationSec, 204);
+  assert.deepEqual(coveringForComp.proxySegments, expectedProxyMap);
+
+  // Single-window lookups & caption-prep findVerifiedCachedSources strictly ignore stitched proxy entries
+  const verifiedSingleWindow = await service.findVerifiedCachedSources('owner', url);
+  assert.deepEqual(verifiedSingleWindow, []);
+  const singleCovering = await service.findCoveringCachedSource('owner', url, 311, 343);
+  assert.equal(singleCovering, null);
 });

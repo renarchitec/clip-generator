@@ -30,7 +30,9 @@ import {
   type EditorFilmstripSource,
   type EditorFilmstripSources,
   type EditorFilmstripTier,
+  type EditorSourceSegmentMap,
   type ManualRange,
+  type MediaCutSegment,
   type PrimaryMediaSource,
   type SplitScreenClipSource,
 } from '@clipper/shared';
@@ -77,6 +79,7 @@ type FilmstripBinding = {
   relativePath: string;
   originSec: number;
   durationSec: number;
+  segmentMap?: EditorSourceSegmentMap[];
   dev: number;
   ino: number;
   size: number;
@@ -122,6 +125,7 @@ export class ClipEditorFilmstripService {
     source: { url: string; primarySource: PrimaryMediaSource | null };
     settings: ClipEditorSettings;
     prepRange: { start: number; end: number };
+    prepSegments?: readonly MediaCutSegment[];
     sourcePrepStatus?: string | null;
     secondarySources?: ClipEditorResponse['secondarySources'];
     secondaryPrepRangeFor: (clip: SplitScreenClipSource) => { start: number; end: number };
@@ -134,6 +138,7 @@ export class ClipEditorFilmstripService {
       source,
       settings,
       prepRange,
+      prepSegments,
       sourcePrepStatus,
       secondarySources,
       secondaryPrepRangeFor,
@@ -148,6 +153,7 @@ export class ClipEditorFilmstripService {
       workspaceId,
       source,
       prepRange,
+      prepSegments,
       sourcePrepStatus,
     );
     if (primaryDescriptor) {
@@ -191,6 +197,7 @@ export class ClipEditorFilmstripService {
     workspaceId: string | null,
     source: { url: string; primarySource: PrimaryMediaSource | null },
     prepRange: { start: number; end: number },
+    prepSegments?: readonly MediaCutSegment[],
     prepStatus?: string | null,
   ): Promise<EditorFilmstripSource | null> {
     const slot = 'primary';
@@ -243,21 +250,27 @@ export class ClipEditorFilmstripService {
     }
 
     if (source.url) {
-      const cached = await this.editorSource.findCoveringCachedSource?.(
-        userId,
-        source.url,
-        prepRange.start,
-        prepRange.end,
-      );
+      const cached = prepSegments && prepSegments.length >= 2 && this.editorSource.findCoveringCachedSourceForCuts
+        ? await this.editorSource.findCoveringCachedSourceForCuts(userId, source.url, prepSegments)
+        : await this.editorSource.findCoveringCachedSource?.(
+            userId,
+            source.url,
+            prepRange.start,
+            prepRange.end,
+          );
       if (cached) {
+        const proxySegments = 'proxySegments' in cached && Array.isArray(cached.proxySegments)
+          ? cached.proxySegments
+          : undefined;
         return this.registerBinding({
           userId,
           workspaceId,
           clipId,
           slot,
           relativePath: cached.relativePath,
-          originSec: cached.startSec,
+          originSec: proxySegments ? 0 : cached.startSec,
           durationSec: cached.durationSec,
+          ...(proxySegments ? { segmentMap: proxySegments } : {}),
           dev: cached.dev,
           ino: cached.ino,
           size: cached.size,
@@ -385,6 +398,7 @@ export class ClipEditorFilmstripService {
     relativePath: string;
     originSec: number;
     durationSec: number;
+    segmentMap?: EditorSourceSegmentMap[];
     dev: number;
     ino: number;
     size: number;
@@ -418,6 +432,7 @@ export class ClipEditorFilmstripService {
       relativePath: input.relativePath,
       originSec: input.originSec,
       durationSec: input.durationSec,
+      ...(input.segmentMap ? { segmentMap: input.segmentMap } : {}),
       dev: input.dev,
       ino: input.ino,
       size: input.size,
@@ -883,6 +898,7 @@ function toDescriptor(binding: FilmstripBinding): EditorFilmstripSource {
     originSec: binding.originSec,
     durationSec: binding.durationSec,
     url: `/api/clips/${encodeURIComponent(binding.clipId)}/editor/filmstrip/${binding.sourceKey}`,
+    ...(binding.segmentMap ? { segmentMap: binding.segmentMap } : {}),
   };
 }
 

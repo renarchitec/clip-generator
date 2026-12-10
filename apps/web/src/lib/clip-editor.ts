@@ -1,7 +1,15 @@
 import type { QueryClient } from "@tanstack/react-query"
 import type { AspectRatio, Clip, JobSnapshot } from "./api"
 import {
+  areSegmentsCoveredByProxyMap,
+  buildEditorProxySegmentMap,
+  clusterEditorSourceSegments,
   editorTotalFrames,
+  formatEditorSegmentsRangeKey,
+  isValidEditorProxySegmentMap,
+  mapProxySecToSourceSec,
+  mapSourceSecToProxySec,
+  normalizeEditorSourceSegments,
   type CaptionCueEdit,
   type ClipActiveRenderSummary,
   type ClipEditorActiveRender,
@@ -15,12 +23,24 @@ import {
   type EditorCaptionSource,
   type EditorCaptionSourceStatus,
   type EditorFilmstripSources,
+  type EditorSourceSegmentMap,
   type MotionSegment,
 } from "@clipper/shared"
+export {
+  areSegmentsCoveredByProxyMap,
+  buildEditorProxySegmentMap,
+  clusterEditorSourceSegments,
+  formatEditorSegmentsRangeKey,
+  isValidEditorProxySegmentMap,
+  mapProxySecToSourceSec,
+  mapSourceSecToProxySec,
+  normalizeEditorSourceSegments,
+}
 export type {
   ClipActiveRenderSummary,
   ClipEditorRenderMode,
   ClipEditorSourceErrorCode,
+  EditorSourceSegmentMap,
   WorkspacePreviewSourceClipInput,
   WorkspacePreviewSourceRequest,
   WorkspacePreviewSourceResponse,
@@ -239,6 +259,7 @@ export type EditorData = {
   settings: Settings
   sourceUrl?: string | null
   sourceTimelineOffset?: number
+  sourceSegmentMap?: EditorSourceSegmentMap[]
   sourcePrep?: EditorSourcePrep | null
   secondarySources?: Record<string, SecondarySourcePreview>
   splitTimeline?: SplitScreenSegment[]
@@ -247,6 +268,57 @@ export type EditorData = {
   captionCues?: EditorCaptionSource
   captionSourceStatus?: EditorCaptionSourceStatus
   filmstrip?: EditorFilmstripSources
+}
+
+export type EditorSourceRequestPlan =
+  | { kind: "window"; start: number; end: number; rangeKey: string }
+  | { kind: "segments"; segments: MediaCutSegment[]; start: number; end: number; rangeKey: string }
+
+export function resolveEditorSourceRequestPlan(
+  start: number,
+  end: number,
+  primarySegments?: readonly MediaCutSegment[] | null,
+): EditorSourceRequestPlan {
+  const cuts = resolvePrimarySegments(start, end, primarySegments ? [...primarySegments] : undefined)
+  const clusters = clusterEditorSourceSegments(cuts)
+  if (clusters.length >= 2) {
+    const normalized = normalizeEditorSourceSegments(clusters)
+    if (normalized && normalized.length >= 2) {
+      return {
+        kind: "segments",
+        segments: normalized,
+        start: normalized[0].startSec,
+        end: normalized[normalized.length - 1].endSec,
+        rangeKey: formatEditorSegmentsRangeKey(normalized),
+      }
+    }
+  }
+  const winStart = cuts[0]?.startSec ?? start
+  let winEnd = cuts[cuts.length - 1]?.endSec ?? end
+  if (Number.isFinite(winStart) && Number.isFinite(winEnd) && winEnd - winStart > 1800) {
+    winEnd = winStart + 1800
+  }
+  return {
+    kind: "window",
+    start: winStart,
+    end: winEnd,
+    rangeKey: editorRangeKey(winStart, winEnd),
+  }
+}
+
+export function editorSourceRetryBody(
+  plan: EditorSourceRequestPlan,
+): { start: number; end: number } | { segments: MediaCutSegment[] } {
+  return plan.kind === "segments"
+    ? { segments: plan.segments }
+    : { start: plan.start, end: plan.end }
+}
+
+export function resolveActiveSourceSegmentMap(
+  fields?: Pick<EditorData, "sourceSegmentMap" | "sourcePrep"> | null,
+): EditorSourceSegmentMap[] | null {
+  const candidate = fields?.sourceSegmentMap ?? fields?.sourcePrep?.coveredSegments
+  return isValidEditorProxySegmentMap(candidate) ? [...candidate] : null
 }
 
 export function editorRangeKey(start: number, end: number) {
@@ -285,6 +357,29 @@ export function editorSourceQueryPath(
   return `/clips/${encodeURIComponent(clipId)}/editor?${params}`
 }
 
+export function editorSourcePlanQueryPath(
+  clipId: string,
+  plan: EditorSourceRequestPlan,
+  secondary?: SecondarySourceRangeParam | null,
+) {
+  if (plan.kind === "window") {
+    return editorSourceQueryPath(clipId, plan.start, plan.end, secondary)
+  }
+  const params = new URLSearchParams({
+    sourceSegments: plan.rangeKey,
+  })
+  if (
+    secondary &&
+    secondary.clipId.trim() &&
+    validTrim(secondary.start, secondary.end)
+  ) {
+    params.set("secondaryClipId", secondary.clipId)
+    params.set("secondaryStart", String(secondary.start))
+    params.set("secondaryEnd", String(secondary.end))
+  }
+  return `/clips/${encodeURIComponent(clipId)}/editor?${params}`
+}
+
 const COVERAGE_EPSILON_SEC = 0.05
 
 function hasCoveredBounds(prep?: EditorSourcePrep | null): prep is EditorSourcePrep & {
@@ -295,13 +390,31 @@ function hasCoveredBounds(prep?: EditorSourcePrep | null): prep is EditorSourceP
     Number.isFinite(prep.coveredEndSec)
 }
 
+function hasCoveredSegments(prep?: EditorSourcePrep | null): prep is EditorSourcePrep & {
+  coveredSegments: EditorSourceSegmentMap[]
+} {
+  return prep?.status === "ready" && isValidEditorProxySegmentMap(prep.coveredSegments)
+}
+
 export function sourcePrepMatchesTrim(
   sourcePrep: EditorSourcePrep | null | undefined,
   trimStart: number,
   trimEnd: number,
   sourceDurationSec?: number | null,
+  segments?: readonly MediaCutSegment[] | null,
 ) {
   if (!sourcePrep) return true
+  const requested =
+    segments && segments.length > 0
+      ? segments
+      : [{ startSec: trimStart, endSec: trimEnd }]
+  if (hasCoveredSegments(sourcePrep)) {
+    return areSegmentsCoveredByProxyMap(
+      requested,
+      sourcePrep.coveredSegments,
+      COVERAGE_EPSILON_SEC,
+    )
+  }
   if (hasCoveredBounds(sourcePrep)) {
     const knownDur =
       typeof sourceDurationSec === "number" &&
@@ -317,33 +430,54 @@ export function sourcePrepMatchesTrim(
       (trimEnd <= sourcePrep.coveredEndSec + COVERAGE_EPSILON_SEC || effectiveEof)
     )
   }
+  if (segments && segments.length >= 2) {
+    return (
+      sourcePrep.rangeKey === formatEditorSegmentsRangeKey(segments) ||
+      sourcePrep.rangeKey === editorRangeKey(trimStart, trimEnd)
+    )
+  }
   return sourcePrep.rangeKey === editorRangeKey(trimStart, trimEnd)
 }
 
 export function isRangeCoveredBySource(input: {
   sourceUrl?: string | null
   sourcePrep?: EditorSourcePrep | null
+  sourceSegmentMap?: readonly EditorSourceSegmentMap[] | null
   offset: number
   duration: number
   trimStart: number
   trimEnd: number
+  segments?: readonly MediaCutSegment[] | null
   sourceDurationSec?: number | null
 }): boolean {
   if (!input.sourceUrl) return false
   if (!validTrim(input.trimStart, input.trimEnd)) return false
-  if (input.offset === 0 && input.sourcePrep == null) return true
   if (
     input.sourcePrep?.status === "failed" ||
     input.sourcePrep?.status === "unavailable"
   ) {
     return false
   }
+  const coveredMap = isValidEditorProxySegmentMap(input.sourceSegmentMap)
+    ? input.sourceSegmentMap
+    : hasCoveredSegments(input.sourcePrep)
+      ? input.sourcePrep.coveredSegments
+      : null
+  if (coveredMap) {
+    const requested =
+      input.segments && input.segments.length > 0
+        ? input.segments
+        : [{ startSec: input.trimStart, endSec: input.trimEnd }]
+    return areSegmentsCoveredByProxyMap(requested, coveredMap, COVERAGE_EPSILON_SEC)
+  }
+  if (input.offset === 0 && input.sourcePrep == null) return true
   if (hasCoveredBounds(input.sourcePrep)) {
     return sourcePrepMatchesTrim(
       input.sourcePrep,
       input.trimStart,
       input.trimEnd,
       input.sourceDurationSec,
+      input.segments,
     )
   }
   if (
@@ -353,6 +487,7 @@ export function isRangeCoveredBySource(input: {
       input.trimStart,
       input.trimEnd,
       input.sourceDurationSec,
+      input.segments,
     )
   ) {
     return true
@@ -373,8 +508,10 @@ export function isRangeCoveredBySource(input: {
 export function originalPreviewReady(input: {
   sourceUrl?: string | null
   sourcePrep?: EditorSourcePrep | null
+  sourceSegmentMap?: readonly EditorSourceSegmentMap[] | null
   trimStart: number
   trimEnd: number
+  segments?: readonly MediaCutSegment[] | null
   offset?: number
   duration?: number
   sourceDurationSec?: number | null
@@ -386,12 +523,25 @@ export function originalPreviewReady(input: {
   ) {
     return false
   }
+  const coveredMap = isValidEditorProxySegmentMap(input.sourceSegmentMap)
+    ? input.sourceSegmentMap
+    : hasCoveredSegments(input.sourcePrep)
+      ? input.sourcePrep.coveredSegments
+      : null
+  if (coveredMap) {
+    const requested =
+      input.segments && input.segments.length > 0
+        ? input.segments
+        : [{ startSec: input.trimStart, endSec: input.trimEnd }]
+    return areSegmentsCoveredByProxyMap(requested, coveredMap, COVERAGE_EPSILON_SEC)
+  }
   if (
     sourcePrepMatchesTrim(
       input.sourcePrep,
       input.trimStart,
       input.trimEnd,
       input.sourceDurationSec,
+      input.segments,
     )
   ) {
     return true
@@ -412,7 +562,10 @@ export function originalPreviewReady(input: {
   return false
 }
 
-export type EditorSourceFields = Pick<EditorData, "sourceUrl" | "sourceTimelineOffset" | "sourcePrep" | "secondarySources">
+export type EditorSourceFields = Pick<
+  EditorData,
+  "sourceUrl" | "sourceTimelineOffset" | "sourceSegmentMap" | "sourcePrep" | "secondarySources"
+>
 
 export function retainEditorSourcePreviews(
   previous: EditorSourceFields,
@@ -429,6 +582,7 @@ export function retainEditorSourcePreviews(
   return {
     sourceUrl: primary.sourceUrl,
     sourceTimelineOffset: primary.sourceTimelineOffset,
+    ...(primary.sourceSegmentMap ? { sourceSegmentMap: primary.sourceSegmentMap } : {}),
     sourcePrep: primary.sourcePrep,
     secondarySources,
   }
@@ -481,8 +635,10 @@ export function cropSourceReadyForSave(input: {
   layout: Layout | null
   sourceUrl?: string | null
   sourcePrep?: EditorSourcePrep | null
+  sourceSegmentMap?: readonly EditorSourceSegmentMap[] | null
   trimStart: number
   trimEnd: number
+  segments?: readonly MediaCutSegment[] | null
 }) {
   if (!input.layout) return true
   return originalPreviewReady(input)
@@ -492,8 +648,10 @@ export function sourcePreviewBlocked(input: {
   layout: Layout | null
   sourceUrl?: string | null
   sourcePrep?: EditorSourcePrep | null
+  sourceSegmentMap?: readonly EditorSourceSegmentMap[] | null
   trimStart: number
   trimEnd: number
+  segments?: readonly MediaCutSegment[] | null
 }) {
   return Boolean(input.layout) && !originalPreviewReady(input)
 }

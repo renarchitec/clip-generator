@@ -5,9 +5,12 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useSplitText } from "@/components/media-source-picker"
 import {
   computeSecondaryPreviewTime,
+  mapProxySecToSourceSec,
+  mapSourceSecToProxySec,
   resolveEditorSourcePrepError,
   type EditorSourceErrorMessages,
   type EditorSourcePrep,
+  type EditorSourceSegmentMap,
   type SecondarySourcePreview,
 } from "@/lib/clip-editor"
 import { apiUrl } from "@/lib/desktop"
@@ -59,6 +62,7 @@ export function triggerSplitSecondaryPlay(input: {
   trimStartSec: number
   trimEndSec: number
   primaryOffsetSec: number
+  primarySegmentMap?: readonly EditorSourceSegmentMap[] | null
   secondaryKind: SplitScreenClipSource["kind"]
   secondaryStartSec?: number | null
   secondarySegmentStartSec: number
@@ -80,7 +84,11 @@ export function triggerSplitSecondaryPlay(input: {
       ? secondary.duration
       : input.secondaryDurationSec ?? null
 
-  const absPrimary = input.primaryOffsetSec + primary.currentTime
+  const absPrimary = mapProxySecToSourceSec(
+    input.primarySegmentMap,
+    input.primaryOffsetSec,
+    primary.currentTime,
+  )
   const target =
     input.primarySegments && input.secondarySegments && input.allClips
       ? (() => {
@@ -200,6 +208,7 @@ export function EditorSplitPreview({
   trimStartSec,
   trimEndSec,
   primaryOffsetSec,
+  primarySegmentMap,
   muted,
   onTogglePlay,
   onPrimaryLoadedMetadata,
@@ -231,6 +240,7 @@ export function EditorSplitPreview({
   trimStartSec: number
   trimEndSec: number
   primaryOffsetSec: number
+  primarySegmentMap?: readonly EditorSourceSegmentMap[] | null
   muted: boolean
   onTogglePlay: () => void
   onPrimaryLoadedMetadata: (duration: number) => void
@@ -355,7 +365,11 @@ export function EditorSplitPreview({
     const syncSecondaryNow = (forceSeek: boolean, overrideOutTime?: number) => {
       const secondary = secondaryVideoRef.current
 
-      const absPrimary = primaryOffsetSec + primary.currentTime
+      const absPrimary = mapProxySecToSourceSec(
+        primarySegmentMap,
+        primaryOffsetSec,
+        primary.currentTime,
+      )
       const outTime =
         overrideOutTime ?? primarySourceToOutput(resolvedPrimary, absPrimary).outTime
 
@@ -452,7 +466,11 @@ export function EditorSplitPreview({
 
     const checkPrimaryCutBoundary = (): boolean => {
       if (!useCutSync || resolvedPrimary.length === 0) return false
-      const absPrimary = primaryOffsetSec + primary.currentTime
+      const absPrimary = mapProxySecToSourceSec(
+        primarySegmentMap,
+        primaryOffsetSec,
+        primary.currentTime,
+      )
       const mapped = primarySourceToOutput(resolvedPrimary, absPrimary)
       if (mapped.ended) {
         primary.pause()
@@ -464,7 +482,11 @@ export function EditorSplitPreview({
       }
 
       if (mapped.inGap && mapped.nextSegmentStartSource != null) {
-        primary.currentTime = Math.max(0, mapped.nextSegmentStartSource - primaryOffsetSec)
+        primary.currentTime = mapSourceSecToProxySec(
+          primarySegmentMap,
+          primaryOffsetSec,
+          mapped.nextSegmentStartSource,
+        )
         callbacksRef.current.onPrimaryTimeUpdate(mapped.outTime)
         syncSecondaryNow(true, mapped.outTime)
         return false
@@ -539,6 +561,7 @@ export function EditorSplitPreview({
     isImageSecondary,
     primaryBlocked,
     primaryOffsetSec,
+    primarySegmentMap,
     primarySrc,
     primaryVideoRef,
     resolvedClips,
@@ -632,7 +655,11 @@ export function EditorSplitPreview({
         onPause={onPrimaryPause}
         onEnded={onPrimaryEnded}
         onTimeUpdate={(e) => {
-          const absSec = primaryOffsetSec + e.currentTarget.currentTime
+          const absSec = mapProxySecToSourceSec(
+            primarySegmentMap,
+            primaryOffsetSec,
+            e.currentTarget.currentTime,
+          )
           if (useCutSync) {
             onPrimaryTimeUpdate(primarySourceToOutput(resolvedPrimary, absSec).outTime)
           } else {

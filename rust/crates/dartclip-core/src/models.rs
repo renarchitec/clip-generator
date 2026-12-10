@@ -483,6 +483,161 @@ impl MediaCutSegment {
             .sum::<u64>() as f64
             / 30.
     }
+
+    pub fn cluster_editor_source_segments(cuts: &[Self]) -> Vec<Self> {
+        Self::cluster_with_limits(
+            cuts,
+            EDITOR_SOURCE_CLUSTER_GAP_SEC,
+            EDITOR_SOURCE_SINGLE_WINDOW_MAX_SEC,
+        )
+    }
+
+    pub fn cluster_with_limits(cuts: &[Self], max_gap_sec: f64, max_window_sec: f64) -> Vec<Self> {
+        let mut valid: Vec<Self> = cuts
+            .iter()
+            .copied()
+            .filter(|cut| {
+                cut.start_sec.is_finite()
+                    && cut.end_sec.is_finite()
+                    && cut.start_sec >= 0.
+                    && cut.end_sec > cut.start_sec
+            })
+            .map(|cut| Self {
+                start_sec: round_editor_ms(cut.start_sec),
+                end_sec: round_editor_ms(cut.end_sec),
+            })
+            .collect();
+        valid.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+        let mut clusters: Vec<Self> = Vec::with_capacity(valid.len());
+        for cut in valid {
+            match clusters.last_mut() {
+                Some(last) => {
+                    let merged_end = last.end_sec.max(cut.end_sec);
+                    if cut.start_sec - last.end_sec <= max_gap_sec
+                        && merged_end - last.start_sec <= max_window_sec
+                    {
+                        last.end_sec = merged_end;
+                    } else {
+                        clusters.push(cut);
+                    }
+                }
+                None => clusters.push(cut),
+            }
+        }
+        clusters
+    }
+}
+
+pub const EDITOR_SOURCE_CLUSTER_GAP_SEC: f64 = 15.0;
+pub const EDITOR_SOURCE_SINGLE_WINDOW_MAX_SEC: f64 = 900.0;
+
+pub fn round_editor_ms(sec: f64) -> f64 {
+    let rounded = (sec * 1000.).round() / 1000.;
+    if rounded == 0. {
+        0.
+    } else {
+        rounded
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EditorSourceSegmentMap {
+    pub source_start_sec: f64,
+    pub source_end_sec: f64,
+    pub proxy_start_sec: f64,
+    pub proxy_end_sec: f64,
+}
+
+impl EditorSourceSegmentMap {
+    pub fn build_list(segments: &[MediaCutSegment]) -> Vec<Self> {
+        let mut out = Vec::with_capacity(segments.len());
+        let mut cursor_frames = 0u64;
+        for seg in segments {
+            let frames = MediaCutSegment::frames(seg.start_sec, seg.end_sec);
+            let proxy_start_sec = ((cursor_frames as f64 / 30.) * 1_000_000.).round() / 1_000_000.;
+            cursor_frames += frames;
+            let proxy_end_sec = ((cursor_frames as f64 / 30.) * 1_000_000.).round() / 1_000_000.;
+            out.push(Self {
+                source_start_sec: round_editor_ms(seg.start_sec),
+                source_end_sec: round_editor_ms(seg.end_sec),
+                proxy_start_sec,
+                proxy_end_sec,
+            });
+        }
+        out
+    }
+
+    pub fn valid_list(list: &[Self]) -> bool {
+        (1..=30).contains(&list.len())
+            && list.iter().enumerate().all(|(i, seg)| {
+                seg.source_start_sec.is_finite()
+                    && seg.source_end_sec.is_finite()
+                    && seg.proxy_start_sec.is_finite()
+                    && seg.proxy_end_sec.is_finite()
+                    && seg.source_start_sec >= 0.
+                    && seg.source_end_sec > seg.source_start_sec
+                    && seg.proxy_start_sec >= 0.
+                    && seg.proxy_end_sec > seg.proxy_start_sec
+                    && (i == 0
+                        || (seg.source_start_sec >= list[i - 1].source_end_sec - 0.001
+                            && seg.proxy_start_sec >= list[i - 1].proxy_end_sec - 0.001))
+            })
+    }
+
+    pub fn covers_cuts(list: &[Self], cuts: &[MediaCutSegment], eps_sec: f64) -> bool {
+        !cuts.is_empty()
+            && Self::valid_list(list)
+            && cuts.iter().all(|req| {
+                list.iter().any(|cov| {
+                    cov.source_start_sec <= req.start_sec + eps_sec
+                        && cov.source_end_sec >= req.end_sec - eps_sec
+                })
+            })
+    }
+
+    pub fn map_cut_to_proxy(
+        list: &[Self],
+        cut: MediaCutSegment,
+        eps_sec: f64,
+    ) -> Option<(f64, f64)> {
+        let cov = list.iter().find(|cov| {
+            cov.source_start_sec <= cut.start_sec + eps_sec
+                && cov.source_end_sec >= cut.end_sec - eps_sec
+        })?;
+        let proxy_span = (cov.proxy_end_sec - cov.proxy_start_sec).max(0.);
+        let local_offset = (cut.start_sec - cov.source_start_sec)
+            .max(0.)
+            .min(proxy_span);
+        let proxy_start = cov.proxy_start_sec + local_offset;
+        let requested_span = (cut.end_sec - cut.start_sec).max(0.001);
+        Some((proxy_start, requested_span))
+    }
+
+    pub fn map_source_to_proxy(list: &[Self], source_sec: f64) -> f64 {
+        let Some(first) = list.first() else {
+            return source_sec.max(0.);
+        };
+        if source_sec <= first.source_start_sec {
+            return first.proxy_start_sec.max(0.);
+        }
+        for (i, seg) in list.iter().enumerate() {
+            let is_last = i + 1 == list.len();
+            if source_sec < seg.source_start_sec {
+                return seg.proxy_start_sec.max(0.);
+            }
+            if if is_last {
+                source_sec <= seg.source_end_sec
+            } else {
+                source_sec < seg.source_end_sec
+            } {
+                let proxy_span = (seg.proxy_end_sec - seg.proxy_start_sec).max(0.);
+                let local = (source_sec - seg.source_start_sec).clamp(0., proxy_span);
+                return (seg.proxy_start_sec + local).max(0.);
+            }
+        }
+        list.last().map_or(0., |last| last.proxy_end_sec.max(0.))
+    }
 }
 
 pub fn valid_editor_id(id: &str) -> bool {
@@ -1071,6 +1226,8 @@ pub struct EditorCompositionPrepJob {
     pub max_height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_timeline_offset: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_segment_map: Option<Vec<EditorSourceSegmentMap>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3295,7 +3452,32 @@ pub struct EditorSourceRequest {
     pub url: String,
     pub start_sec: f64,
     pub end_sec: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments: Option<Vec<MediaCutSegment>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_source_cache_scope: Option<String>,
     pub out_path: String,
+}
+
+impl EditorSourceRequest {
+    pub fn expected_duration_sec(&self) -> f64 {
+        if let Some(segs) = self.segments.as_deref().filter(|s| !s.is_empty()) {
+            segs.iter()
+                .map(|s| {
+                    if s.start_sec.is_finite() && s.end_sec.is_finite() && s.end_sec > s.start_sec {
+                        s.end_sec - s.start_sec
+                    } else {
+                        0.
+                    }
+                })
+                .sum()
+        } else if self.start_sec.is_finite() && self.end_sec.is_finite() && self.end_sec > self.start_sec
+        {
+            self.end_sec - self.start_sec
+        } else {
+            0.
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3307,6 +3489,8 @@ pub struct EditorSourceResult {
     pub height: u32,
     #[serde(default)]
     pub reached_eof: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_segments: Option<Vec<EditorSourceSegmentMap>>,
 }
 
 pub fn editor_source_attempt_budget(span_sec: f64) -> std::time::Duration {

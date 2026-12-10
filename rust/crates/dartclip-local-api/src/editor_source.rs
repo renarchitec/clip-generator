@@ -1,11 +1,14 @@
 use super::*;
-pub(crate) use dartclip_core::editor_source_cache::format_range_key;
+pub(crate) use dartclip_core::editor_source_cache::{format_range_key, format_segments_range_key};
 use dartclip_core::{
     editor_source_cache::{
-        fingerprint, CACHE_CAP, CACHE_DIRECTORY, CACHE_TTL, EOF_TOLERANCE_SEC,
+        fingerprint, fingerprint_segments, CACHE_CAP, CACHE_DIRECTORY, CACHE_TTL,
+        EOF_TOLERANCE_SEC,
     },
     models::{
         editor_source_work_budget, EditorSourceError, EditorSourceErrorKind, EditorSourceRequest,
+        EditorSourceSegmentMap, MediaCutSegment, EDITOR_MAX_PREP_SPAN_SEC,
+        EDITOR_MIN_SEGMENT_FRAMES,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -86,6 +89,7 @@ struct SharedFlight {
     url: String,
     start_sec: f64,
     end_sec: f64,
+    segments: Option<Vec<MediaCutSegment>>,
     cancel: CancellationToken,
     waiters: HashMap<String, String>,
 }
@@ -100,6 +104,10 @@ struct CacheMeta {
     key_start_sec: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key_end_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_segments: Option<Vec<MediaCutSegment>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy_segments: Option<Vec<EditorSourceSegmentMap>>,
     duration_sec: f64,
     reached_eof: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -109,6 +117,10 @@ struct CacheMeta {
 }
 
 impl CacheMeta {
+    fn is_stitched(&self) -> bool {
+        self.key_segments.is_some() || self.proxy_segments.is_some()
+    }
+
     fn valid(&self) -> bool {
         self.start_sec.is_finite()
             && self.start_sec >= 0.
@@ -117,11 +129,39 @@ impl CacheMeta {
             && self.duration_sec.is_finite()
             && self.duration_sec > 0.
             && self.key_start_sec.is_some() == self.key_end_sec.is_some()
+            && self.key_segments.is_some() == self.proxy_segments.is_some()
+            && !(self.key_start_sec.is_some() && self.key_segments.is_some())
     }
 
     fn normalized(mut self, dir_fingerprint: &str) -> Option<Self> {
         if !self.valid() {
             return None;
+        }
+        if self.is_stitched() {
+            if self
+                .secondary_clip_id
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+            {
+                return None;
+            }
+            let key_segs = self.key_segments.as_ref()?;
+            let proxy_segs = self.proxy_segments.as_ref()?;
+            if key_segs.len() < 2
+                || MediaCutSegment::canonicalize_list(key_segs, None).is_none()
+                || !EditorSourceSegmentMap::valid_list(proxy_segs)
+            {
+                return None;
+            }
+            let expected_fp = fingerprint_segments(&self.url, key_segs, None, None);
+            if !expected_fp.eq_ignore_ascii_case(dir_fingerprint) {
+                return None;
+            }
+            let last_proxy_end = proxy_segs.last()?.proxy_end_sec;
+            if !self.reached_eof && self.duration_sec + EOF_TOLERANCE_SEC < last_proxy_end {
+                return None;
+            }
+            return Some(self);
         }
         let key_start = self.key_start_sec.unwrap_or(self.start_sec);
         let key_end = self.key_end_sec.unwrap_or(self.end_sec);
@@ -164,7 +204,30 @@ impl CacheMeta {
 pub(crate) struct ResolvedSource {
     pub source_url: Option<String>,
     pub source_timeline_offset: Option<f64>,
+    pub source_segment_map: Option<Vec<EditorSourceSegmentMap>>,
     pub source_prep: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum PrepTarget {
+    Window(f64, f64),
+    Segments(Vec<MediaCutSegment>),
+}
+
+impl PrepTarget {
+    pub fn range_key(&self) -> String {
+        match self {
+            Self::Window(start, end) => format_range_key(*start, *end),
+            Self::Segments(segs) => format_segments_range_key(segs),
+        }
+    }
+}
+
+pub(crate) struct CoveringPrimarySource {
+    pub relative_path: String,
+    pub origin_sec: f64,
+    pub duration_sec: f64,
+    pub segment_map: Option<Vec<EditorSourceSegmentMap>>,
 }
 
 pub(crate) fn needs_prepared_primary(primary: &Value) -> bool {
@@ -272,6 +335,109 @@ pub(crate) fn parse_range_body(body: &Value) -> ApiResult<(f64, f64)> {
     Ok((start, end))
 }
 
+const EDITOR_MAX_SEGMENTS: usize = 30;
+const EDITOR_MIN_SEGMENT_SEC: f64 = 0.2;
+
+fn validate_requested_segments(raw: &[MediaCutSegment]) -> ApiResult<Vec<MediaCutSegment>> {
+    if !(2..=EDITOR_MAX_SEGMENTS).contains(&raw.len()) {
+        return Err(ApiError::bad("Rentang segmen pratinjau sumber tidak valid."));
+    }
+    let Some(canonical) = MediaCutSegment::canonicalize_list(raw, None) else {
+        return Err(ApiError::bad("Rentang segmen pratinjau sumber tidak valid."));
+    };
+    let mut total = 0.;
+    for seg in &canonical {
+        if seg.end_sec - seg.start_sec < EDITOR_MIN_SEGMENT_SEC - 1e-9
+            || MediaCutSegment::frames(seg.start_sec, seg.end_sec) < EDITOR_MIN_SEGMENT_FRAMES
+        {
+            return Err(ApiError::bad("Rentang segmen pratinjau sumber tidak valid."));
+        }
+        total += seg.end_sec - seg.start_sec;
+    }
+    if !total.is_finite() || total <= 0. || total > EDITOR_MAX_PREP_SPAN_SEC + 1e-6 {
+        return Err(ApiError::bad("Rentang segmen pratinjau sumber tidak valid."));
+    }
+    Ok(canonical
+        .into_iter()
+        .map(|seg| MediaCutSegment {
+            start_sec: round_sec(seg.start_sec),
+            end_sec: round_sec(seg.end_sec),
+        })
+        .collect())
+}
+
+pub(crate) fn parse_segments_query(raw: Option<&str>) -> ApiResult<Option<Vec<MediaCutSegment>>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad("Rentang segmen pratinjau sumber tidak valid."));
+    }
+    let parts: Vec<&str> = trimmed.split(',').collect();
+    if !(2..=EDITOR_MAX_SEGMENTS).contains(&parts.len()) {
+        return Err(ApiError::bad("Rentang segmen pratinjau sumber tidak valid."));
+    }
+    let mut parsed = Vec::with_capacity(parts.len());
+    for part in parts {
+        let token = part.trim();
+        let Some((s_raw, e_raw)) = token.split_once(':') else {
+            return Err(ApiError::bad("Rentang segmen pratinjau sumber tidak valid."));
+        };
+        if s_raw.is_empty()
+            || e_raw.is_empty()
+            || !s_raw.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            || !e_raw.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        {
+            return Err(ApiError::bad("Rentang segmen pratinjau sumber tidak valid."));
+        }
+        let start_sec = s_raw
+            .parse::<f64>()
+            .map_err(|_| ApiError::bad("Rentang segmen pratinjau sumber tidak valid."))?;
+        let end_sec = e_raw
+            .parse::<f64>()
+            .map_err(|_| ApiError::bad("Rentang segmen pratinjau sumber tidak valid."))?;
+        parsed.push(MediaCutSegment { start_sec, end_sec });
+    }
+    validate_requested_segments(&parsed).map(Some)
+}
+
+pub(crate) fn parse_segments_body(body: &Value) -> ApiResult<Option<Vec<MediaCutSegment>>> {
+    let Some(val) = body.get("segments").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let raw: Vec<MediaCutSegment> = serde_json::from_value(val.clone())
+        .map_err(|_| ApiError::bad("Rentang segmen pratinjau sumber tidak valid."))?;
+    validate_requested_segments(&raw).map(Some)
+}
+
+pub(crate) fn resolve_primary_prep_target(
+    settings: &Value,
+    range_query: Option<(f64, f64)>,
+    segments_query: Option<Vec<MediaCutSegment>>,
+) -> ApiResult<PrepTarget> {
+    if range_query.is_some() && segments_query.is_some() {
+        return Err(ApiError::bad(
+            "sourceSegments tidak dapat digabung dengan sourceStart/sourceEnd.",
+        ));
+    }
+    if let Some(segs) = segments_query {
+        return Ok(PrepTarget::Segments(segs));
+    }
+    if let Some((start, end)) = range_query {
+        return Ok(PrepTarget::Window(start, end));
+    }
+    let cuts = editor::effective_cuts_from_settings(settings);
+    let clusters = MediaCutSegment::cluster_editor_source_segments(&cuts);
+    if clusters.len() >= 2 {
+        if let Ok(validated) = validate_requested_segments(&clusters) {
+            return Ok(PrepTarget::Segments(validated));
+        }
+    }
+    let (start, end) = resolve_prep_range(settings, None, None)?;
+    Ok(PrepTarget::Window(start, end))
+}
+
 fn round_sec(sec: f64) -> f64 {
     (sec * 1000.).round() / 1000.
 }
@@ -295,6 +461,38 @@ fn covers(start: f64, end: f64, req_start: f64, req_end: f64, reached_eof: bool)
 }
 
 impl Store {
+    pub(crate) async fn resolve_target_for_get(
+        &mut self,
+        state: &AppState,
+        clip_id: &str,
+        url: &str,
+        target: &PrepTarget,
+    ) -> ResolvedSource {
+        match target {
+            PrepTarget::Window(start, end) => self.resolve(state, clip_id, url, (*start, *end), None, false),
+            PrepTarget::Segments(segs) => self.resolve_segments(state, clip_id, url, segs.clone(), false),
+        }
+    }
+
+    pub(crate) async fn retry_prepare_target(
+        &mut self,
+        state: &AppState,
+        clip_id: &str,
+        url: &str,
+        target: &PrepTarget,
+    ) -> Value {
+        match target {
+            PrepTarget::Window(start, end) => self
+                .resolve(state, clip_id, url, (*start, *end), None, true)
+                .source_prep
+                .unwrap_or_default(),
+            PrepTarget::Segments(segs) => self
+                .resolve_segments(state, clip_id, url, segs.clone(), true)
+                .source_prep
+                .unwrap_or_default(),
+        }
+    }
+
     pub(crate) async fn resolve_for_get(
         &mut self,
         state: &AppState,
@@ -392,6 +590,7 @@ impl Store {
             return ResolvedSource {
                 source_url: Some(stream_path(clip_id, &fingerprint)),
                 source_timeline_offset: Some(offset),
+                source_segment_map: None,
                 source_prep: Some(prep),
             };
         }
@@ -399,6 +598,7 @@ impl Store {
         let response = |failure: Option<(&str, &str)>| ResolvedSource {
             source_url: None,
             source_timeline_offset: Some(start),
+            source_segment_map: None,
             source_prep: Some(match failure {
                 Some((code, error)) => {
                     json!({"status":"failed","rangeKey":range_key,"errorCode":code,"error":error})
@@ -409,6 +609,7 @@ impl Store {
         let state_key = prep_state_key(clip_id, &exact);
         let covering = self.flights.iter().find_map(|(fp, flight)| {
             (!flight.cancel.is_cancelled()
+                && flight.segments.is_none()
                 && flight.url == url
                 && (!workspace
                     || flight.end_sec - flight.start_sec <= MAX_SECONDARY_EDITOR_SPAN_SEC)
@@ -459,6 +660,7 @@ impl Store {
                 url: url.to_owned(),
                 start_sec: dl_start,
                 end_sec: dl_end,
+                segments: None,
                 cancel: cancel.clone(),
                 waiters: HashMap::from([(slot, state_key)]),
             },
@@ -469,6 +671,8 @@ impl Store {
             url: url.to_owned(),
             start_sec: dl_start,
             end_sec: dl_end,
+            segments: None,
+            editor_source_cache_scope: None,
             out_path: staging_relative(&run_id),
         };
         tokio::spawn(async move {
@@ -511,6 +715,200 @@ impl Store {
             }
             drop(permit);
             store.finish_flight(&download_fp, result);
+        });
+        response(None)
+    }
+
+    fn resolve_segments(
+        &mut self,
+        state: &AppState,
+        clip_id: &str,
+        url: &str,
+        segments: Vec<MediaCutSegment>,
+        retry: bool,
+    ) -> ResolvedSource {
+        let root = &state.0.config.clips_dir;
+        self.prune_cache(root);
+        self.prune_states();
+        let exact = fingerprint_segments(url, &segments, None, None);
+        let range_key = format_segments_range_key(&segments);
+        let slot = format!("{clip_id}:primary");
+        let first_start = segments.first().map_or(0., |s| s.start_sec);
+        let last_end = segments.last().map_or(0., |s| s.end_sec);
+
+        if let Some((fingerprint, relative, meta)) =
+            self.find_segments_cache(root, &exact, url, &segments)
+        {
+            self.detach_slot(&slot);
+            self.states.insert(
+                prep_state_key(clip_id, &fingerprint),
+                PrepState {
+                    file_path: Some(relative),
+                    error_code: None,
+                    error: None,
+                    updated_at: Instant::now(),
+                },
+            );
+            if let Some(proxy_segs) = meta.proxy_segments.clone() {
+                let mut prep = json!({
+                    "status": "ready",
+                    "rangeKey": range_key,
+                    "coveredSegments": proxy_segs,
+                });
+                if meta.reached_eof {
+                    prep["reachedEof"] = json!(true);
+                }
+                return ResolvedSource {
+                    source_url: Some(stream_path(clip_id, &fingerprint)),
+                    source_timeline_offset: None,
+                    source_segment_map: Some(proxy_segs),
+                    source_prep: Some(prep),
+                };
+            }
+            let mut prep = json!({
+                "status": "ready",
+                "rangeKey": range_key,
+                "coveredStartSec": meta.start_sec,
+                "coveredEndSec": meta.end_sec,
+            });
+            if meta.reached_eof {
+                prep["reachedEof"] = json!(true);
+            }
+            return ResolvedSource {
+                source_url: Some(stream_path(clip_id, &fingerprint)),
+                source_timeline_offset: Some(meta.start_sec),
+                source_segment_map: None,
+                source_prep: Some(prep),
+            };
+        }
+
+        let response = |failure: Option<(&str, &str)>| ResolvedSource {
+            source_url: None,
+            source_timeline_offset: None,
+            source_segment_map: None,
+            source_prep: Some(match failure {
+                Some((code, error)) => {
+                    json!({"status":"failed","rangeKey":range_key,"errorCode":code,"error":error})
+                }
+                None => json!({"status":"preparing","rangeKey":range_key}),
+            }),
+        };
+        let state_key = prep_state_key(clip_id, &exact);
+        let covering = self.flights.iter().find_map(|(fp, flight)| {
+            if flight.cancel.is_cancelled() || flight.url != url {
+                return None;
+            }
+            let matches = fp == &exact
+                || flight.segments.as_ref().is_some_and(|f_segs| {
+                    segments.iter().all(|req| {
+                        f_segs.iter().any(|cov| {
+                            cov.start_sec <= req.start_sec + 0.05
+                                && cov.end_sec >= req.end_sec - 0.05
+                        })
+                    })
+                })
+                || (flight.segments.is_none()
+                    && covers(flight.start_sec, flight.end_sec, first_start, last_end, false));
+            matches.then(|| fp.clone())
+        });
+        if let Some(fp) = covering {
+            if self.slot_flights.get(&slot) != Some(&fp) {
+                self.detach_slot(&slot);
+            }
+            self.slot_flights.insert(slot.clone(), fp.clone());
+            self.flights
+                .get_mut(&fp)
+                .unwrap()
+                .waiters
+                .insert(slot, state_key);
+            return response(None);
+        }
+        self.detach_slot(&slot);
+        if let Some(failed) = self
+            .states
+            .get(&state_key)
+            .filter(|state| state.file_path.is_none())
+        {
+            if !retry {
+                return response(Some((
+                    failed.error_code.unwrap_or("download_failed"),
+                    failed.error.unwrap_or(GENERIC_PREP_FAIL),
+                )));
+            }
+            self.states.remove(&state_key);
+        }
+        if self.flights.contains_key(&exact) || state.0.stop.is_cancelled() {
+            return response(None);
+        }
+        let permit = match state.0.editor_source_slots.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => return response(None),
+        };
+        self.states.remove(&state_key);
+        let cancel = state.0.stop.child_token();
+        self.slot_flights.insert(slot.clone(), exact.clone());
+        self.flights.insert(
+            exact.clone(),
+            SharedFlight {
+                url: url.to_owned(),
+                start_sec: first_start,
+                end_sec: last_end,
+                segments: Some(segments.clone()),
+                cancel: cancel.clone(),
+                waiters: HashMap::from([(slot, state_key)]),
+            },
+        );
+        let app = state.clone();
+        let run_id = Uuid::new_v4().to_string();
+        let request = EditorSourceRequest {
+            url: url.to_owned(),
+            start_sec: first_start,
+            end_sec: last_end,
+            segments: Some(segments),
+            editor_source_cache_scope: None,
+            out_path: staging_relative(&run_id),
+        };
+        let flight_fp = exact;
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let outcome = run_prepare(&app, &request, &cancel, started).await;
+            let mut store = app.0.editor_source.write().await;
+            let result = match outcome {
+                Ok(staged) => {
+                    if cancel.is_cancelled() {
+                        Err(None)
+                    } else {
+                        match store.promote(
+                            &app.0.config.clips_dir,
+                            &flight_fp,
+                            &request,
+                            None,
+                            staged,
+                        ) {
+                            Ok(meta) => Ok(meta),
+                            Err(_) => Err(Some(TerminalFailure {
+                                kind: EditorSourceErrorKind::DownloadFailed,
+                                stage: "promote",
+                                actual_sec: None,
+                                elapsed_sec: started.elapsed().as_secs_f64(),
+                                note: "promote_failed",
+                            })),
+                        }
+                    }
+                }
+                Err(failure) => Err(failure),
+            };
+            if let Err(Some(failure)) = result {
+                append_failure_log(
+                    &app.0.config.data_dir,
+                    &run_id,
+                    &flight_fp,
+                    &request,
+                    failure,
+                );
+            }
+            drop(permit);
+            store.finish_flight(&flight_fp, result);
         });
         response(None)
     }
@@ -595,6 +993,143 @@ impl Store {
         Some((fp, rel, origin, dur))
     }
 
+    pub(crate) fn find_covering_for_target(
+        &mut self,
+        clips_dir: &Path,
+        url: &str,
+        target: &PrepTarget,
+    ) -> Option<CoveringPrimarySource> {
+        match target {
+            PrepTarget::Window(start, end) => {
+                let (_, rel, origin, dur) = self.find_covering(clips_dir, url, (*start, *end), None)?;
+                Some(CoveringPrimarySource {
+                    relative_path: rel,
+                    origin_sec: origin,
+                    duration_sec: dur,
+                    segment_map: None,
+                })
+            }
+            PrepTarget::Segments(segs) => self.find_covering_for_cuts(clips_dir, url, segs),
+        }
+    }
+
+    pub(crate) fn find_covering_for_cuts(
+        &mut self,
+        clips_dir: &Path,
+        url: &str,
+        cuts: &[MediaCutSegment],
+    ) -> Option<CoveringPrimarySource> {
+        if cuts.is_empty() {
+            return None;
+        }
+        let clusters = MediaCutSegment::cluster_editor_source_segments(cuts);
+        let exact_segs = if clusters.len() >= 2 { &clusters } else { cuts };
+        let exact = fingerprint_segments(url, exact_segs, None, None);
+        if let Some((_, rel, meta)) = self.find_segments_cache(clips_dir, &exact, url, cuts) {
+            if let Some(seg_map) = meta.proxy_segments {
+                return Some(CoveringPrimarySource {
+                    relative_path: rel,
+                    origin_sec: 0.,
+                    duration_sec: meta.duration_sec,
+                    segment_map: Some(seg_map),
+                });
+            }
+            return Some(CoveringPrimarySource {
+                relative_path: rel,
+                origin_sec: meta.start_sec,
+                duration_sec: meta.duration_sec,
+                segment_map: None,
+            });
+        }
+        let first_start = cuts.first()?.start_sec;
+        let last_end = cuts.last()?.end_sec;
+        let (_, rel, origin, dur) =
+            self.find_covering(clips_dir, url, (first_start, last_end), None)?;
+        Some(CoveringPrimarySource {
+            relative_path: rel,
+            origin_sec: origin,
+            duration_sec: dur,
+            segment_map: None,
+        })
+    }
+
+    fn find_segments_cache(
+        &mut self,
+        root: &Path,
+        exact: &str,
+        url: &str,
+        segments: &[MediaCutSegment],
+    ) -> Option<(String, String, CacheMeta)> {
+        let modified_at = std::fs::metadata(root.join(CACHE_DIRECTORY))
+            .and_then(|meta| meta.modified())
+            .ok();
+        if self.cache_modified_at == modified_at {
+            if let Some(found) = self.find_indexed_segments_cache(root, exact, url, segments) {
+                return Some(found);
+            }
+        }
+        self.cache_modified_at = modified_at;
+        self.cache_index = Some(hydrate_cache_index(root));
+        self.find_indexed_segments_cache(root, exact, url, segments)
+    }
+
+    fn find_indexed_segments_cache(
+        &self,
+        root: &Path,
+        exact: &str,
+        url: &str,
+        segments: &[MediaCutSegment],
+    ) -> Option<(String, String, CacheMeta)> {
+        let index = self.cache_index.as_ref()?;
+        if let Some(meta) = index.get(exact) {
+            if meta.url == url
+                && meta.proxy_segments.as_deref().is_some_and(|proxy| {
+                    meta.reached_eof || EditorSourceSegmentMap::covers_cuts(proxy, segments, 0.05)
+                })
+            {
+                if let Some(relative) = self.read_cached_file(root, exact) {
+                    return Some((exact.to_owned(), relative, meta.clone()));
+                }
+            }
+        }
+        let mut stitched_candidates: Vec<_> = index
+            .iter()
+            .filter(|(_, meta)| {
+                meta.url == url
+                    && meta
+                        .proxy_segments
+                        .as_deref()
+                        .is_some_and(|proxy| EditorSourceSegmentMap::covers_cuts(proxy, segments, 0.05))
+            })
+            .collect();
+        stitched_candidates.sort_by(|(_, a), (_, b)| a.duration_sec.total_cmp(&b.duration_sec));
+        for (fp, meta) in stitched_candidates {
+            if let Some(relative) = self.read_cached_file(root, fp) {
+                return Some((fp.clone(), relative, meta.clone()));
+            }
+        }
+        let first_start = segments.first()?.start_sec;
+        let last_end = segments.last()?.end_sec;
+        let mut window_candidates: Vec<_> = index
+            .iter()
+            .filter(|(_, meta)| {
+                !meta.is_stitched()
+                    && meta.secondary_clip_id.is_none()
+                    && meta.url == url
+                    && covers(meta.start_sec, meta.end_sec, first_start, last_end, meta.reached_eof)
+            })
+            .collect();
+        window_candidates.sort_by(|(_, a), (_, b)| {
+            (a.end_sec - a.start_sec).total_cmp(&(b.end_sec - b.start_sec))
+        });
+        for (fp, meta) in window_candidates {
+            if let Some(relative) = self.read_cached_file(root, fp) {
+                return Some((fp.clone(), relative, meta.clone()));
+            }
+        }
+        None
+    }
+
     fn find_cache(
         &mut self,
         root: &Path,
@@ -630,7 +1165,8 @@ impl Store {
     ) -> Option<(String, String, Option<CacheMeta>)> {
         let index = self.cache_index.as_ref()?;
         if let Some(meta) = index.get(exact) {
-            if meta.url == url
+            if !meta.is_stitched()
+                && meta.url == url
                 && (!workspace || meta.end_sec - meta.start_sec <= MAX_SECONDARY_EDITOR_SPAN_SEC)
                 && covers(meta.start_sec, meta.end_sec, start, end, meta.reached_eof)
             {
@@ -646,7 +1182,8 @@ impl Store {
         let mut candidates: Vec<_> = index
             .iter()
             .filter(|(_, meta)| {
-                meta.url == url
+                !meta.is_stitched()
+                    && meta.url == url
                     && (!workspace
                         || meta.end_sec - meta.start_sec <= MAX_SECONDARY_EDITOR_SPAN_SEC)
                     && covers(meta.start_sec, meta.end_sec, start, end, meta.reached_eof)
@@ -665,7 +1202,8 @@ impl Store {
             let meta = index
                 .get(download_fp)
                 .filter(|meta| {
-                    meta.url == url
+                    !meta.is_stitched()
+                        && meta.url == url
                         && covers(
                             meta.start_sec,
                             meta.end_sec,
@@ -695,18 +1233,45 @@ impl Store {
         let cache_dir = cache_abs.parent().unwrap();
         let key_start_sec = round_sec(request.start_sec);
         let key_end_sec = round_sec(request.end_sec);
-        let meta = CacheMeta {
-            url: request.url.clone(),
-            start_sec: key_start_sec,
-            end_sec: round_sec(request.end_sec.min(request.start_sec + staged.duration_sec)),
-            key_start_sec: Some(key_start_sec),
-            key_end_sec: Some(key_end_sec),
-            duration_sec: staged.duration_sec,
-            reached_eof: staged.reached_eof,
-            eof_verified: true,
-            secondary_clip_id: secondary_clip_id
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned),
+        let meta = if let Some(req_segs) = &request.segments {
+            let proxy_segments = staged.proxy_segments.ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "missing proxy_segments on stitched source",
+                )
+            })?;
+            let effective_end = proxy_segments
+                .last()
+                .map_or(key_end_sec, |last| round_sec(last.source_end_sec));
+            CacheMeta {
+                url: request.url.clone(),
+                start_sec: key_start_sec,
+                end_sec: effective_end.max(key_start_sec + 0.001),
+                key_start_sec: None,
+                key_end_sec: None,
+                key_segments: Some(req_segs.clone()),
+                proxy_segments: Some(proxy_segments),
+                duration_sec: staged.duration_sec,
+                reached_eof: staged.reached_eof,
+                eof_verified: true,
+                secondary_clip_id: None,
+            }
+        } else {
+            CacheMeta {
+                url: request.url.clone(),
+                start_sec: key_start_sec,
+                end_sec: round_sec(request.end_sec.min(request.start_sec + staged.duration_sec)),
+                key_start_sec: Some(key_start_sec),
+                key_end_sec: Some(key_end_sec),
+                key_segments: None,
+                proxy_segments: None,
+                duration_sec: staged.duration_sec,
+                reached_eof: staged.reached_eof,
+                eof_verified: true,
+                secondary_clip_id: secondary_clip_id
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned),
+            }
         };
         std::fs::create_dir_all(cache_dir)?;
         std::fs::rename(&staged.path, &cache_abs)?;
@@ -943,7 +1508,7 @@ fn append_failure_log(
         }
     }
     let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let requested_sec = (request.end_sec - request.start_sec).max(0.);
+    let requested_sec = request.expected_duration_sec();
     let actual = failure
         .actual_sec
         .map(|sec| format!("{sec:.3}"))
@@ -989,6 +1554,7 @@ struct StagedSource {
     path: PathBuf,
     duration_sec: f64,
     reached_eof: bool,
+    proxy_segments: Option<Vec<EditorSourceSegmentMap>>,
     _dir: StagingDir,
 }
 
@@ -1040,7 +1606,8 @@ async fn run_prepare(
             Err(_) => return Err(fail(EditorSourceErrorKind::DownloadFailed, "validate", None, "tools_unavailable")),
         },
     };
-    let wait = work_wait(request.end_sec - request.start_sec);
+    let expected_sec = request.expected_duration_sec();
+    let wait = work_wait(expected_sec);
     let mut work = Box::pin(pipeline.run_editor_source(request, cancel));
     let result = match tokio::time::timeout(wait, work.as_mut()).await {
         Ok(Ok(result)) => result,
@@ -1095,14 +1662,25 @@ async fn run_prepare(
             "invalid_dimensions",
         ));
     }
-    if !result.reached_eof
-        && result.duration_sec + EOF_TOLERANCE_SEC < request.end_sec - request.start_sec
-    {
+    if !result.reached_eof && result.duration_sec + EOF_TOLERANCE_SEC < expected_sec {
         return Err(fail(
             EditorSourceErrorKind::Truncated,
             "validate",
             Some(result.duration_sec),
             "short_unverified_output",
+        ));
+    }
+    if request.segments.is_some()
+        && !result
+            .proxy_segments
+            .as_deref()
+            .is_some_and(EditorSourceSegmentMap::valid_list)
+    {
+        return Err(fail(
+            EditorSourceErrorKind::DownloadFailed,
+            "validate",
+            Some(result.duration_sec),
+            "invalid_proxy_segments",
         ));
     }
     let Ok(path) = media::checked_path(root, &request.out_path) else {
@@ -1125,6 +1703,7 @@ async fn run_prepare(
         path,
         duration_sec: result.duration_sec,
         reached_eof: result.reached_eof,
+        proxy_segments: result.proxy_segments,
         _dir: dir,
     })
 }
@@ -1188,6 +1767,8 @@ mod tests {
                     end_sec: end,
                     key_start_sec: None,
                     key_end_sec: None,
+                    key_segments: None,
+                    proxy_segments: None,
                     duration_sec: end - start,
                     reached_eof: false,
                     eof_verified: false,
@@ -1241,6 +1822,7 @@ mod tests {
                 url: url.to_owned(),
                 start_sec: 0.,
                 end_sec: 200.,
+                segments: None,
                 cancel: token.clone(),
                 waiters: HashMap::new(),
             },
@@ -1331,6 +1913,8 @@ mod tests {
                     end_sec: 9.0,
                     key_start_sec: None,
                     key_end_sec: None,
+                    key_segments: None,
+                    proxy_segments: None,
                     duration_sec: 8.0,
                     reached_eof: false,
                     eof_verified: false,
@@ -1401,6 +1985,8 @@ mod tests {
             url: "https://youtube.com/watch?v=secret_watch_id".to_owned(),
             start_sec: 65.15,
             end_sec: 965.15,
+            segments: None,
+            editor_source_cache_scope: None,
             out_path: ".editor-source/staging/run/source.mp4".to_owned(),
         };
         for i in 0..2600 {
@@ -1448,6 +2034,8 @@ mod tests {
                 end_sec: 317.017,
                 key_start_sec: None,
                 key_end_sec: None,
+                key_segments: None,
+                proxy_segments: None,
                 duration_sec: 251.867,
                 reached_eof: true,
                 eof_verified: false,

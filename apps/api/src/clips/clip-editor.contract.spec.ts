@@ -2048,3 +2048,123 @@ test('save as new preserves original clip B-clip settings across active, failed,
   assert.deepEqual(finalB.settings.splitScreen, clipBSplit);
   assert.deepEqual(finalB.settings.splitTimeline, clipBTimeline);
 });
+
+test('multi-part 6-segment >30m clip wires sourceSegmentMap, filmstrip segmentMap, composition primarySegmentMap, and preserves canonical absolute EDL on save', async (t) => {
+  const { buildEditorProxySegmentMap, formatEditorSegmentsRangeKey } = loadSource<typeof import('@clipper/shared')>(
+    resolve('../../../../packages/shared/src/index.ts'),
+  );
+
+  const sixParts = [
+    { startSec: 311, endSec: 343 },
+    { startSec: 720, endSec: 752 },
+    { startSec: 1210, endSec: 1242 },
+    { startSec: 1750, endSec: 1782 },
+    { startSec: 2480, endSec: 2514 }, // Part 5 at 41:20
+    { startSec: 3068, endSec: 3110 }, // Part 6 at 51:08
+  ];
+  const proxyMap = buildEditorProxySegmentMap(sixParts);
+
+  const f = await fixture(t);
+  const proxyRel = '.editor-source/cache/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/source.mp4';
+  const proxyAbs = join(f.clipsDir, proxyRel);
+  await mkdir(join(proxyAbs, '..'), { recursive: true });
+  await writeFile(proxyAbs, 'proxy-mp4-bytes');
+  const proxyStat = await stat(proxyAbs);
+
+  f.original.startSec = 311;
+  f.original.endSec = 311 + 204;
+  f.original.job.url = 'https://youtube.com/watch?v=dQw4w9WgXcQ';
+  f.original.job.primarySource = null as unknown as typeof f.original.job.primarySource;
+  f.original.job.facecam = false;
+  f.original.job.reframe = 'blurred_fill';
+  f.original.job.ranges = [{ start: 311, end: 3110, primarySegments: sixParts }];
+  const media = (f.service as unknown as { media: { resolvePrimarySource: unknown } }).media;
+  media.resolvePrimarySource = async (_userId: string, url: string) => ({ url, primarySource: null });
+
+  let segmentsResolvedWith: unknown = null;
+  const editorSource = (f.service as unknown as { editorSource: Record<string, unknown> }).editorSource;
+  editorSource.resolveForGet = async () => {
+    throw new Error('multi-part clip must not call single-window resolveForGet');
+  };
+  editorSource.resolveSegmentsForGet = async (_clipId: string, _userId: string, _url: string, segs: unknown) => {
+    segmentsResolvedWith = segs;
+    return {
+      sourceUrl: '/clips/source-clip/editor/source/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      sourceSegmentMap: proxyMap,
+      sourcePrep: {
+        status: 'ready' as const,
+        rangeKey: formatEditorSegmentsRangeKey(sixParts),
+        coveredSegments: proxyMap,
+      },
+    };
+  };
+  editorSource.retryPrepareSegments = async (_clipId: string, _userId: string, _url: string, segs: unknown) => ({
+    status: 'preparing' as const,
+    rangeKey: formatEditorSegmentsRangeKey(segs as typeof sixParts),
+  });
+  editorSource.findCoveringCachedSourceForCuts = async () => ({
+    fingerprint: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    relativePath: proxyRel,
+    absolutePath: proxyAbs,
+    startSec: 0,
+    endSec: 3110,
+    durationSec: 204,
+    reachedEof: false,
+    dev: proxyStat.dev,
+    ino: proxyStat.ino,
+    size: proxyStat.size,
+    mtimeMs: proxyStat.mtimeMs,
+    proxySegments: proxyMap,
+  });
+
+  const view = await f.service.get('source-clip', 'owner');
+  assert.deepEqual(segmentsResolvedWith, sixParts);
+  assert.equal(view.sourceTimelineOffset, undefined);
+  assert.deepEqual(view.sourceSegmentMap, proxyMap);
+  assert.deepEqual(view.sourcePrep?.coveredSegments, proxyMap);
+  assert.equal(view.filmstrip?.primary?.originSec, 0);
+  assert.equal(view.filmstrip?.primary?.durationSec, 204);
+  assert.deepEqual(view.filmstrip?.primary?.segmentMap, proxyMap);
+
+  const retried = await f.service.retrySource('source-clip', 'owner', undefined, undefined, sixParts);
+  assert.equal(retried.status, 'preparing');
+  assert.equal(retried.rangeKey, formatEditorSegmentsRangeKey(sixParts));
+
+  // Composition preview attaches primarySegmentMap while keeping ranges[0] in canonical absolute source seconds
+  f.setResult(async () => ({
+    clips: [],
+    editorComposition: {
+      file: '.editor-composition/placeholder.mp4',
+      frameCount: 204 * 30,
+    },
+  }));
+  const compRes = await f.service.prepareCompositionPreview('source-clip', 'owner', 'member', {
+    baseRevision: 0,
+    settings: { start: 311, end: 3110, primarySegments: sixParts, reframe: 'blurred_fill' },
+  });
+  assert.equal(compRes.status, 'preparing');
+  const compJob = f.jobs.at(-1)!;
+  assert.deepEqual(compJob.editorCompositionPrep?.primarySegmentMap, proxyMap);
+  assert.equal(compJob.editorCompositionPrep?.primaryTimelineOffset, undefined);
+  assert.equal(compJob.ranges[0].start, 311);
+  assert.equal(compJob.ranges[0].end, 3110);
+  assert.deepEqual(compJob.ranges[0].primarySegments, sixParts);
+
+  // Overwrite save preserves canonical absolute primarySegments on render job & DB
+  f.setResult(async () => ({
+    clips: [{ file: 'clip-01.mp4', start: 311, end: 3110, title: '6-part' }],
+  }));
+  const saved = await saveAndWait(f, {
+    mode: 'overwrite',
+    settings: { start: 311, end: 3110, primarySegments: sixParts, reframe: 'center_crop' },
+  });
+  assert.equal(saved.status, 'done');
+  const renderJob = f.jobs.at(-1)!;
+  assert.equal(renderJob.ranges[0].start, 311);
+  assert.equal(renderJob.ranges[0].end, 3110);
+  assert.deepEqual(renderJob.ranges[0].primarySegments, sixParts);
+  assert.deepEqual(
+    (f.original.editorSettings as { settings: { primarySegments: unknown } }).settings.primarySegments,
+    sixParts,
+  );
+});
