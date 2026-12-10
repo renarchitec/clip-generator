@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.32 - 2026-12-10
+
+### Fixes
+
+- Fix a workspace crash on launch (React error #185) when starting with clean storage or saved two-part manual drafts from earlier versions.
+  <!-- id: Memperbaiki crash ruang kerja saat aplikasi dibuka (React error #185) pada penyimpanan kosong atau draf manual dua bagian dari versi sebelumnya. -->
+
 ## v0.1.31 - 2026-12-10
 
 ### New Features
