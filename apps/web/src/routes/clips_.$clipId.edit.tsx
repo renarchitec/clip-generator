@@ -3066,7 +3066,11 @@ function Editor({ data }: { data: EditorData }) {
                         setCursor(
                           sourceToOutputFrame(
                             resolvedPrimarySegments,
-                            offset + e.currentTarget.currentTime,
+                            mapProxySecToSourceSec(
+                              activeSegmentMap,
+                              offset,
+                              e.currentTarget.currentTime,
+                            ),
                           ).outTime,
                         )
                       }}
@@ -3214,7 +3218,11 @@ function Editor({ data }: { data: EditorData }) {
                           setCursor(
                             sourceToOutputFrame(
                               resolvedPrimarySegments,
-                              offset + e.currentTarget.currentTime,
+                              mapProxySecToSourceSec(
+                                activeSegmentMap,
+                                offset,
+                                e.currentTarget.currentTime,
+                              ),
                             ).outTime,
                           )
                         }}
