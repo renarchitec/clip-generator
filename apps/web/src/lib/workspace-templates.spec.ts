@@ -13,6 +13,7 @@ import {
 import {
   areTemplateSettingsEqual,
   buildTemplateSummaryChips,
+  canonicalizeTemplateSettings,
   resolveTemplateForWorkspace,
   type WorkspaceTemplateSettings,
 } from "./workspace-templates.ts"
@@ -281,4 +282,94 @@ test("hookTemplates exposes 29 localized styles (9 classic + 20 tactile) and pre
     { isDemo: false, maxTargetDurationSec: 180, maxCustomMinutes: 600 },
   )
   assert.equal(resolved.settings.hookTemplate, "drop_sticker")
+})
+
+test("workspace templates preserve explicit watermarks OFF, empty/non-empty brief, and normalize legacy missing fields", () => {
+  const explicitOffWithBrief: WorkspaceTemplateSettings = {
+    ...baseSettings,
+    reviewFirst: false,
+    watermarks: [],
+    outroId: null,
+    description: "  Highlight contrarian takes  ",
+  }
+  const resolvedOff = resolveTemplateForWorkspace(explicitOffWithBrief, {
+    isDemo: false,
+    maxTargetDurationSec: 180,
+    maxCustomMinutes: 600,
+    watermarkIds: new Set(["wm-1", "wm-default"]),
+    outroIds: new Set(["outro-1"]),
+  })
+  assert.equal(resolvedOff.settings.reviewFirst, false)
+  assert.deepEqual(resolvedOff.settings.watermarks, [])
+  assert.equal(resolvedOff.settings.outroId, null)
+  assert.equal(resolvedOff.skippedWatermarks, 0)
+  assert.equal(resolvedOff.skippedOutro, false)
+  assert.equal(resolvedOff.settings.description, "Highlight contrarian takes")
+  assert.equal(areTemplateSettingsEqual(baseSettings, explicitOffWithBrief), false)
+
+  const emptyBrief: WorkspaceTemplateSettings = {
+    ...explicitOffWithBrief,
+    description: "   ",
+  }
+  assert.equal(canonicalizeTemplateSettings(emptyBrief).description, "")
+  assert.equal(areTemplateSettingsEqual(explicitOffWithBrief, emptyBrief), false)
+
+  const summaryLabels = {
+    auto: "Auto",
+    manual: "Manual",
+    facecam: "Facecam",
+    twoSpeakers: "2 Speakers",
+    splitScreen: "Split",
+    captions: "Captions",
+    hook: "Hook",
+    watermark: "WM",
+    outro: "Outro",
+    brief: "Brief",
+    hashtags: "Hashtags",
+    reframe: {
+      center_crop: "Center",
+      face_tracking: "Active speaker",
+      blurred_fill: "Blurred",
+      black_bars: "Bars",
+    },
+  }
+  const offChips = buildTemplateSummaryChips(resolvedOff.settings, summaryLabels)
+  assert.equal(offChips.includes("WM"), false)
+  assert.equal(offChips.includes("Outro"), false)
+  assert.equal(offChips.includes("Brief"), true)
+  const emptyBriefChips = buildTemplateSummaryChips(canonicalizeTemplateSettings(emptyBrief), summaryLabels)
+  assert.equal(emptyBriefChips.includes("Brief"), false)
+
+  const legacyPartial = {
+    mode: "auto",
+    reviewFirst: false,
+    clipCount: 3,
+    targetDurationSec: 45,
+    maxSourceSec: null,
+    aspectRatio: "9:16",
+    reframe: "center_crop",
+    twoSpeakers: false,
+    facecam: false,
+    splitScreen: null,
+    captions: true,
+    captionStyle: null,
+    captionLanguage: "auto",
+    transcriptSource: "youtube",
+    hookBanner: true,
+    hookTemplate: "editorial",
+    hookMotion: { entrance: "none", exit: "none" },
+    normalizeAudio: true,
+  } as unknown as WorkspaceTemplateSettings
+  const resolvedLegacy = resolveTemplateForWorkspace(legacyPartial, {
+    isDemo: false,
+    maxTargetDurationSec: 180,
+    maxCustomMinutes: 600,
+    watermarkIds: new Set(["wm-1"]),
+    outroIds: new Set(["outro-1"]),
+  })
+  assert.deepEqual(resolvedLegacy.settings.watermarks, [])
+  assert.equal(resolvedLegacy.settings.outroId, null)
+  assert.equal(resolvedLegacy.settings.description, "")
+  assert.deepEqual(resolvedLegacy.settings.customHashtags, [])
+  assert.equal(resolvedLegacy.settings.sourceWatermark, null)
 })
