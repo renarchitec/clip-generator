@@ -11,9 +11,10 @@ import { normalizeFreeCrop, type FreeCrop } from "./free-crop.ts"
 import type { AspectRatio, CaptionLanguage, MaxSourceSec, Reframe, TranscriptSource } from "@/lib/api"
 import type { CaptionStyle } from "@/lib/caption-style"
 
-import {parseHookTemplate} from "./hook-template.ts"
-import {parseHookMotion} from "./hook-motion.ts"
-import {normalizeSourceWatermark, type SourceWatermarkConfig} from "./source-watermark.ts"
+import { parseHookTemplate } from "./hook-template.ts"
+import { parseHookMotion } from "./hook-motion.ts"
+import { normalizeSourceWatermark, type SourceWatermarkConfig } from "./source-watermark.ts"
+import { clampWatermark, WATERMARK_MAX_PER_JOB, type WatermarkSettings } from "./watermark.ts"
 export type ReviewDraftPart = {
   id?: string
   start: string
@@ -59,7 +60,10 @@ export type ReviewDraft = import("./api").SourceSettings & {
   captionLanguage?: CaptionLanguage
   transcriptSource?: TranscriptSource
   captionStyle?: CaptionStyle
+  watermarks?: WatermarkSettings[]
   sourceWatermark?: SourceWatermarkConfig | null
+  outroId?: string | null
+  activeTemplateId?: string | null
   customHashtags?: string
   ranges: ReviewDraftRange[]
   reviewFirst: boolean
@@ -73,13 +77,49 @@ export type ReviewDraft = import("./api").SourceSettings & {
 
 const KEY = "clipper-review-draft"
 
+function parseDraftWatermarks(raw: unknown): WatermarkSettings[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  return raw
+    .filter(
+      (item): item is WatermarkSettings =>
+        Boolean(
+          item &&
+            typeof item === "object" &&
+            typeof item.watermarkId === "string" &&
+            item.watermarkId.trim().length > 0 &&
+            Number.isFinite(item.x) &&
+            Number.isFinite(item.y) &&
+            Number.isFinite(item.scale) &&
+            Number.isFinite(item.opacity),
+        ),
+    )
+    .slice(0, WATERMARK_MAX_PER_JOB)
+    .map((item) => clampWatermark({ ...item, watermarkId: item.watermarkId.trim() }))
+}
+
+function parseDraftNullableId(raw: unknown): string | null | undefined {
+  if (raw === undefined) return undefined
+  if (raw === null) return null
+  if (typeof raw === "string") {
+    const trimmed = raw.trim()
+    return trimmed.length > 0 ? trimmed : null
+  }
+  return undefined
+}
+
 // ponytail: loose shape check instead of a schema; a corrupt entry is dropped wholesale.
 export function loadReviewDraft(): ReviewDraft | null {
   if (typeof window === "undefined") return null
   try {
     const raw = window.sessionStorage.getItem(KEY)
     if (!raw) return null
-    const { liveStreamId, ...d } = JSON.parse(raw) as ReviewDraft
+    const {
+      liveStreamId,
+      watermarks: rawWatermarks,
+      outroId: rawOutroId,
+      activeTemplateId: rawActiveTemplateId,
+      ...d
+    } = JSON.parse(raw) as ReviewDraft
     if (typeof d.url !== "string" || (d.mode !== "auto" && d.mode !== "manual")) return null
     if (!Array.isArray(d.cueRanges) || d.cueRanges.some((r) => typeof r?.start !== "number" || typeof r?.end !== "number")) return null
     if (d.cueRanges.length > 10) return null
@@ -116,8 +156,13 @@ export function loadReviewDraft(): ReviewDraft | null {
     ) return null
     if (d.freeCrop != null) d.freeCrop = normalizeFreeCrop(d.freeCrop)
     if (!["center_crop", "face_tracking", "blurred_fill", "black_bars", "free_crop"].includes(d.reframe)) return null
+    const reviewFirst = typeof d.reviewFirst === "boolean" ? d.reviewFirst : true
+    const watermarks = parseDraftWatermarks(rawWatermarks)
+    const outroId = parseDraftNullableId(rawOutroId)
+    const activeTemplateId = parseDraftNullableId(rawActiveTemplateId)
     return {
       ...d,
+      description: typeof d.description === "string" ? d.description.slice(0, 500) : "",
       ...(typeof liveStreamId === "string" && /^[\w-]{11}\.\d{1,12}$/.test(liveStreamId) ? { liveStreamId } : {}),
       ...(d.hookTemplate ? {hookTemplate:parseHookTemplate(d.hookTemplate)} : {}),
       ...(typeof d.hookBanner === "boolean" ? { hookBanner: d.hookBanner } : {}),
@@ -133,10 +178,18 @@ export function loadReviewDraft(): ReviewDraft | null {
       maxSourceSec: d.maxSourceSec === null || d.maxSourceSec === undefined ? null : Number.isInteger(d.maxSourceSec) && d.maxSourceSec >= 60 && d.maxSourceSec <= 36000 ? d.maxSourceSec : null,
       captionLanguage: d.captionLanguage === "id" || d.captionLanguage === "en" ? d.captionLanguage : "auto",
       transcriptSource: d.transcriptSource === "youtube" || d.transcriptSource === "auto" || d.transcriptSource === "live_chat_stt" ? d.transcriptSource : "youtube",
+      ...(watermarks !== undefined ? { watermarks } : {}),
       ...(d.sourceWatermark ? { sourceWatermark: normalizeSourceWatermark(d.sourceWatermark, { stripResolved: true }) } : {}),
+      ...(outroId !== undefined ? { outroId } : {}),
+      ...(activeTemplateId !== undefined ? { activeTemplateId } : {}),
       customHashtags: typeof d.customHashtags === "string" ? d.customHashtags.slice(0, 500) : "",
-      reviewJobId: typeof d.reviewJobId === "string" && d.reviewJobId.trim() ? d.reviewJobId : null,
-      selectedCandidates: Array.isArray(d.selectedCandidates) ? d.selectedCandidates.filter((i) => Number.isInteger(i)) : [],
+      reviewFirst,
+      previewId: reviewFirst && typeof d.previewId === "string" && d.previewId.trim() ? d.previewId : null,
+      reviewJobId: reviewFirst && typeof d.reviewJobId === "string" && d.reviewJobId.trim() ? d.reviewJobId : null,
+      selectedCandidates: reviewFirst && Array.isArray(d.selectedCandidates) ? d.selectedCandidates.filter((i) => Number.isInteger(i)) : [],
+      cueRanges: reviewFirst ? d.cueRanges : [],
+      selectedCueStart: reviewFirst && typeof d.selectedCueStart === "number" && Number.isFinite(d.selectedCueStart) ? d.selectedCueStart : null,
+      selectedCueEnd: reviewFirst && typeof d.selectedCueEnd === "number" && Number.isFinite(d.selectedCueEnd) ? d.selectedCueEnd : null,
     }
   } catch {
     return null
@@ -145,7 +198,23 @@ export function loadReviewDraft(): ReviewDraft | null {
 
 export function saveReviewDraft(draft: ReviewDraft) {
   try {
-    window.sessionStorage.setItem(KEY, JSON.stringify(draft))
+    const normalized: ReviewDraft = {
+      ...draft,
+      ...(draft.watermarks !== undefined
+        ? { watermarks: draft.watermarks.slice(0, WATERMARK_MAX_PER_JOB).map(clampWatermark) }
+        : {}),
+      ...(draft.reviewFirst
+        ? {}
+        : {
+            previewId: null,
+            reviewJobId: null,
+            selectedCandidates: [],
+            cueRanges: [],
+            selectedCueStart: null,
+            selectedCueEnd: null,
+          }),
+    }
+    window.sessionStorage.setItem(KEY, JSON.stringify(normalized))
   } catch {}
 }
 

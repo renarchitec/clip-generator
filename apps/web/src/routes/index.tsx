@@ -404,11 +404,17 @@ function Dashboard() {
   const [captionStyle, setCaptionStyle] = useState<CaptionStyle>(() => normalizeCaptionStyle(draft?.captionStyle))
   const [customHashtagsInput, setCustomHashtagsInput] = useState(() => draft?.customHashtags ?? "")
   const parsedCustomHashtags = parseCustomHashtags(customHashtagsInput)
-  const [watermarkLayers, setWatermarkLayers] = useState<WatermarkLayer[]>([])
-  const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null)
+  const [initialWatermarkLayers] = useState<WatermarkLayer[]>(() =>
+    draft?.watermarks ? draft.watermarks.map((wm) => toWatermarkLayer(wm)) : [],
+  )
+  const [watermarkLayers, setWatermarkLayers] = useState<WatermarkLayer[]>(initialWatermarkLayers)
+  const [selectedLayerId, setSelectedLayerId] = useState<string | null>(
+    initialWatermarkLayers[0]?.layerId ?? null,
+  )
   const [watermarkError, setWatermarkError] = useState("")
   const [sourceWatermark, setSourceWatermark] = useState<SourceWatermarkConfig | null>(() => normalizeSourceWatermark(draft?.sourceWatermark, { stripResolved: true }))
-  const [outroId, setOutroId] = useState<string | null>(null)
+  const [outroId, setOutroId] = useState<string | null>(draft?.outroId ?? null)
+  const [activeTemplateId, setActiveTemplateId] = useState<string | null>(draft?.activeTemplateId ?? null)
   const [stageView, setStageView] = useState<"layout" | "source" | "frame">("layout")
   const [showSafeZone, setShowSafeZone] = useState(false)
   const [showHookPreview, setShowHookPreview] = useState(false)
@@ -640,6 +646,18 @@ function Dashboard() {
     url: formValues.url, aspectRatio: "16:9", reframe: "free_crop", liveStreamId: freeCropLiveId, sourcePreview: true, twoSpeakers: false, facecam: false,
   }, framePreview.parsedSec ?? suggestedFrameSec)
   const initializedPreview = useRef<string | null>(draft?.previewId ?? null)
+  const clearReviewSessionState = () => {
+    setPreviewId(null)
+    setReviewJobId(null)
+    setSelectedCandidates([])
+    setCueRanges([])
+    setSelectedCueStart(null)
+    setSelectedCueEnd(null)
+    setQueuedMoments([])
+    setSubmittingMomentKeys([])
+    setPreviewExpired(false)
+    initializedPreview.current = null
+  }
   const { from, edit: editJobId, job: selectedJobId } = useSearch({ from: "/" })
   const prefillJobId = editJobId ?? from
   const prefillKey = prefillJobId ? `${editJobId ? "edit" : "from"}:${prefillJobId}` : null
@@ -719,6 +737,7 @@ function Dashboard() {
     setSourceWatermark(normalizeSourceWatermark(job.sourceWatermark, { stripResolved: true }))
     outroPrefilled.current = true
     setOutroId(job.outro?.outroId ?? null)
+    setActiveTemplateId(null)
     if (job.ranges?.length) {
       form.setFieldValue(
         "ranges",
@@ -735,17 +754,20 @@ function Dashboard() {
   const chosenOutro = outros.data?.find((item) => item.id === outroId)
   const outroRef = useRef<{ outroId: string } | null>(null)
   outroRef.current = chosenOutro ? { outroId: chosenOutro.id } : null
-  const outroPrefilled = useRef(false)
+  const outroPrefilled = useRef(!prefillJobId && draft?.outroId !== undefined)
   const defaultsAppliedInRenderRef = useRef(false)
+  const pendingInitialHydrationCommitRef = useRef(false)
+  const skipNextDraftSaveRef = useRef(false)
   useEffect(() => {
-    if (outroPrefilled.current || !outroDefaults.isSuccess || !outros.isSuccess) return
+    if (prefillJobId || outroPrefilled.current || !outroDefaults.isSuccess || !outros.isSuccess) return
     outroPrefilled.current = true
     const saved = outroDefaults.data.default
     if (!saved || !outros.data.some((item) => item.id === saved.outroId)) return
     defaultsAppliedInRenderRef.current = true
+    if (outroId === null) pendingInitialHydrationCommitRef.current = true
     appliedBaselineRef.current = null
     setOutroId((current) => current ?? saved.outroId)
-  }, [outroDefaults.isSuccess, outroDefaults.data, outros.isSuccess, outros.data])
+  }, [prefillJobId, outroId, outroDefaults.isSuccess, outroDefaults.data, outros.isSuccess, outros.data])
   useEffect(() => {
     if (outroId && outros.isSuccess && !outros.data.some((item) => item.id === outroId)) setOutroId(outros.data[0]?.id ?? null)
   }, [outroId, outros.isSuccess, outros.data])
@@ -782,6 +804,7 @@ function Dashboard() {
   const hasSavedWatermarkDefault = (watermarkDefaults.data?.defaults.length ?? 0) > 0
   const activeChromaKey: WatermarkChromaKey = activeSelectedLayer?.chromaKey ? clampChromaKey(activeSelectedLayer.chromaKey) : DEFAULT_CHROMA_KEY
   const updateWatermarkLayer = (layerId: string, updater: (layer: WatermarkLayer) => WatermarkSettings) => {
+    watermarkPrefilled.current = true
     setWatermarkLayers((current) =>
       current.map((layer) => (layer.layerId === layerId ? { ...clampWatermark(updater(layer)), layerId: layer.layerId } : layer)),
     )
@@ -794,6 +817,7 @@ function Dashboard() {
     })
   }
   const toggleWatermarkEnabled = (checked: boolean) => {
+    watermarkPrefilled.current = true
     setWatermarkError("")
     if (!checked) {
       setWatermarkLayers([])
@@ -814,6 +838,7 @@ function Dashboard() {
   const addWatermarkLayer = () => {
     const library = watermarks.data ?? []
     if (watermarkLayers.length >= WATERMARK_MAX_PER_JOB || library.length === 0) return
+    watermarkPrefilled.current = true
     const usedIds = new Set(watermarkLayers.map((layer) => layer.watermarkId))
     const nextAsset = library.find((item) => !usedIds.has(item.id)) ?? library[0]
     const nextPos =
@@ -825,6 +850,7 @@ function Dashboard() {
     setSelectedLayerId(created.layerId)
   }
   const moveWatermarkLayer = (layerId: string, direction: -1 | 1) => {
+    watermarkPrefilled.current = true
     setWatermarkLayers((current) => {
       const index = current.findIndex((layer) => layer.layerId === layerId)
       const target = index + direction
@@ -836,6 +862,7 @@ function Dashboard() {
     })
   }
   const removeWatermarkLayer = (layerId: string) => {
+    watermarkPrefilled.current = true
     setWatermarkLayers((current) => {
       const index = current.findIndex((layer) => layer.layerId === layerId)
       if (index < 0) return current
@@ -871,15 +898,16 @@ function Dashboard() {
   }
   const watermarkRef = useRef<WatermarkDefaultValue>(serializedWatermark)
   watermarkRef.current = serializedWatermark
-  const watermarkPrefilled = useRef(false)
+  const watermarkPrefilled = useRef(!prefillJobId && draft?.watermarks !== undefined)
   useEffect(() => {
-    if (watermarkPrefilled.current || !watermarkDefaults.isSuccess || !watermarks.isSuccess) return
+    if (prefillJobId || watermarkPrefilled.current || !watermarkDefaults.isSuccess || !watermarks.isSuccess) return
     watermarkPrefilled.current = true
     const validDefaults = watermarkDefaults.data.defaults.filter((settings) =>
       watermarks.data.some((item) => item.id === settings.watermarkId),
     )
     if (validDefaults.length === 0) return
     defaultsAppliedInRenderRef.current = true
+    if (watermarkLayers.length === 0) pendingInitialHydrationCommitRef.current = true
     appliedBaselineRef.current = null
     setWatermarkLayers((current) => {
       if (current.length > 0) return current
@@ -887,7 +915,7 @@ function Dashboard() {
       setSelectedLayerId(restored[0]?.layerId ?? null)
       return restored
     })
-  }, [watermarkDefaults.isSuccess, watermarkDefaults.data, watermarks.isSuccess, watermarks.data])
+  }, [prefillJobId, watermarkLayers.length, watermarkDefaults.isSuccess, watermarkDefaults.data, watermarks.isSuccess, watermarks.data])
   useEffect(() => {
     if (!watermarks.isSuccess) return
     const library = watermarks.data
@@ -937,7 +965,6 @@ function Dashboard() {
     hydrated: workspacesHydrated,
     registerPresetGetter,
   } = useWorkspaces()
-  const [activeTemplateId, setActiveTemplateId] = useState<string | null>(null)
   const initialPresetResolvedRef = useRef(false)
   const appliedBaselineRef = useRef<WorkspaceTemplateSettings | null>(null)
   const lastWorkspaceIdRef = useRef<string | null>(null)
@@ -1056,6 +1083,9 @@ function Dashboard() {
     }
     setMode(next.mode)
     setReviewFirst(next.reviewFirst)
+    if (!next.reviewFirst) {
+      clearReviewSessionState()
+    }
     form.setFieldValue("clipCount", next.clipCount)
     form.setFieldValue("duration", next.targetDurationSec)
     setMaxSourceChoice(resolved.maxSourceChoice)
@@ -1131,6 +1161,7 @@ function Dashboard() {
     lastWorkspaceIdRef.current = activeWorkspaceId
     if (from || editJobId || draft) return
     if (activeWorkspace?.preset) {
+      pendingInitialHydrationCommitRef.current = true
       applyPresetSettings(activeWorkspace.preset, { silent: true, source: "workspace" })
       if (workspaceEngagement.hookDisplayMode) setHookDisplayMode(workspaceEngagement.hookDisplayMode)
       if (workspaceEngagement.hookOverlayDuration !== undefined) {
@@ -1146,6 +1177,7 @@ function Dashboard() {
     if (workspaceEngagement.microPrompt) setMicroPrompt(workspaceEngagement.microPrompt)
     const defaultTpl = workspaceTemplates.data?.find((item) => item.isDefault)
     if (defaultTpl) {
+      pendingInitialHydrationCommitRef.current = true
       applyWorkspaceTemplate(defaultTpl, { silent: true })
     }
   }, [
@@ -1275,16 +1307,46 @@ function Dashboard() {
       void client.invalidateQueries({ queryKey: ["auth", "me"] })
     }
   }, [reviewJobData?.status, isDemo, client])
+  const draftWatermarks = useMemo(
+    () =>
+      watermarks.isSuccess
+        ? appliedWatermarkLayers.map(({ layer }) => stripLayerId(layer))
+        : watermarkLayers
+            .filter((layer) => layer.watermarkId !== "")
+            .map((layer) => clampWatermark(stripLayerId(layer))),
+    [watermarks.isSuccess, appliedWatermarkLayers, watermarkLayers],
+  )
+  const draftOutroId = outros.isSuccess ? (chosenOutro?.id ?? null) : outroId
   useEffect(() => {
-    if (!reviewFirst || editJobId) return
-    saveReviewDraft({ primarySource,splitScreen,
+    if (editJobId) return
+    if (skipNextDraftSaveRef.current) {
+      skipNextDraftSaveRef.current = false
+      return
+    }
+    if (from && prefilledKeyRef.current !== prefillKey && source.isPending) return
+    if (pendingInitialHydrationCommitRef.current) {
+      pendingInitialHydrationCommitRef.current = false
+      return
+    }
+    if (!draft && !from && !initialPresetResolvedRef.current) return
+    const watermarkReady =
+      watermarkPrefilled.current ||
+      (!prefillJobId && initialPresetResolvedRef.current && !watermarks.isPending && !watermarkDefaults.isPending)
+    const outroReady =
+      outroPrefilled.current ||
+      (!prefillJobId && initialPresetResolvedRef.current && !outros.isPending && !outroDefaults.isPending)
+    saveReviewDraft({
+      primarySource,
+      splitScreen,
       url: formValues.url,
       liveStreamId: previousLiveId,
       mode,
       reframe,
       freeCrop,
       captions,
-      hookBanner, hookTemplate, hookMotion: hookMotionPair,
+      hookBanner,
+      hookTemplate,
+      hookMotion: hookMotionPair,
       hookDisplayMode,
       hookOverlayDuration,
       ...(microPrompt ? { microPrompt } : {}),
@@ -1293,25 +1355,87 @@ function Dashboard() {
       twoSpeakers,
       facecam,
       aspectRatio,
-      maxSourceSec: maxSourceChoice === "full" ? null : maxSourceChoice === "custom" ? Number(formValues.customMinutes) * 60 : Number(maxSourceChoice),
+      maxSourceSec:
+        maxSourceChoice === "full"
+          ? null
+          : maxSourceChoice === "custom"
+            ? Number(formValues.customMinutes) * 60
+            : Number(maxSourceChoice),
       clipCount: formValues.clipCount,
       duration: formValues.duration,
       description,
       captionLanguage,
       transcriptSource,
       captionStyle,
+      ...(watermarkReady ? { watermarks: draftWatermarks } : {}),
       sourceWatermark,
+      ...(outroReady ? { outroId: draftOutroId } : {}),
+      activeTemplateId,
       customHashtags: customHashtagsInput,
       ranges: formValues.ranges,
       reviewFirst,
-      previewId,
-      reviewJobId,
-      selectedCandidates,
-      cueRanges,
-      selectedCueStart,
-      selectedCueEnd,
+      previewId: reviewFirst ? previewId : null,
+      reviewJobId: reviewFirst ? reviewJobId : null,
+      selectedCandidates: reviewFirst ? selectedCandidates : [],
+      cueRanges: reviewFirst ? cueRanges : [],
+      selectedCueStart: reviewFirst ? selectedCueStart : null,
+      selectedCueEnd: reviewFirst ? selectedCueEnd : null,
     })
-  }, [hookTemplate,hookMotionPair,hookDisplayMode,hookOverlayDuration,microPrompt,clipGoal,primarySource,splitScreen,formValues.url, formValues.customMinutes, formValues.clipCount, formValues.duration, formValues.ranges, mode, reframe, freeCrop, captions, hookBanner, normalizeAudio, twoSpeakers, facecam, aspectRatio, maxSourceChoice, description, captionLanguage, transcriptSource, captionStyle, sourceWatermark, customHashtagsInput, reviewFirst, previewId, reviewJobId, selectedCandidates, cueRanges, selectedCueStart, selectedCueEnd, previousLiveId, editJobId])
+  }, [
+    hookTemplate,
+    hookMotionPair,
+    hookDisplayMode,
+    hookOverlayDuration,
+    microPrompt,
+    clipGoal,
+    primarySource,
+    splitScreen,
+    formValues.url,
+    formValues.customMinutes,
+    formValues.clipCount,
+    formValues.duration,
+    formValues.ranges,
+    mode,
+    reframe,
+    freeCrop,
+    captions,
+    hookBanner,
+    normalizeAudio,
+    twoSpeakers,
+    facecam,
+    aspectRatio,
+    maxSourceChoice,
+    description,
+    captionLanguage,
+    transcriptSource,
+    captionStyle,
+    draftWatermarks,
+    sourceWatermark,
+    draftOutroId,
+    activeTemplateId,
+    customHashtagsInput,
+    reviewFirst,
+    previewId,
+    reviewJobId,
+    selectedCandidates,
+    cueRanges,
+    selectedCueStart,
+    selectedCueEnd,
+    previousLiveId,
+    editJobId,
+    from,
+    prefillJobId,
+    prefillKey,
+    source.isPending,
+    draft,
+    workspacesHydrated,
+    workspacesPending,
+    workspaceTemplates.isPending,
+    watermarks.isPending,
+    watermarkDefaults.isPending,
+    outros.isPending,
+    outroDefaults.isPending,
+  ])
   const hasTerminalJob = jobs.data?.some((job) => ["done", "failed", "cancelled"].includes(job.status)) ?? false
   const activeJobs = jobs.data?.filter((job) => ["queued", "running"].includes(job.status)) ?? []
   const visibleActiveJobs = activeJobs.filter((job) => matchesWorkspaceFilter(job.workspaceId, activeWorkspaceId))
@@ -1356,6 +1480,7 @@ function Dashboard() {
         body: JSON.stringify({ ...body, existingClips }),
       }),
     onSuccess: (updated) => {
+      skipNextDraftSaveRef.current = true
       clearReviewDraft()
       setManualTouched({})
       setManualSubmitted(false)
@@ -1390,6 +1515,7 @@ function Dashboard() {
   const create = useMutation({
     mutationFn: (body: JobInput) => api<Job>("/jobs", { method: "POST", body: JSON.stringify(body) }),
     onSuccess: (job) => {
+      skipNextDraftSaveRef.current = true
       clearReviewDraft()
       setManualTouched({})
       setManualSubmitted(false)
@@ -3569,13 +3695,7 @@ function Dashboard() {
                           if (isDemo) return
                           setReviewFirst(checked)
                           if (!checked) {
-                            setPreviewId(null)
-                            setReviewJobId(null)
-                            setQueuedMoments([])
-                            setSubmittingMomentKeys([])
-                            setPreviewExpired(false)
-                            initializedPreview.current = null
-                            clearReviewDraft()
+                            clearReviewSessionState()
                           }
                         },
                       }]
@@ -4277,14 +4397,14 @@ function Dashboard() {
              )}
            </Field>
            <Field className="relative rounded-lg border border-border/80 bg-secondary/20 p-3">
-             <div className="relative flex items-center justify-between gap-2"><FieldLabel htmlFor="outro-enabled">{t.outro}</FieldLabel><Switch id="outro-enabled" aria-label={t.outro} checked={!!outroId} disabled={outros.isPending || !outros.data?.length} onCheckedChange={(checked) => { const saved = outroDefaults.data?.default?.outroId; setOutroId(checked ? (outros.data?.find((item) => item.id === saved)?.id ?? outros.data?.[0]?.id ?? null) : null) }}/></div>
+             <div className="relative flex items-center justify-between gap-2"><FieldLabel htmlFor="outro-enabled">{t.outro}</FieldLabel><Switch id="outro-enabled" aria-label={t.outro} checked={!!outroId} disabled={outros.isPending || !outros.data?.length} onCheckedChange={(checked) => { outroPrefilled.current = true; const saved = outroDefaults.data?.default?.outroId; setOutroId(checked ? (outros.data?.find((item) => item.id === saved)?.id ?? outros.data?.[0]?.id ?? null) : null) }}/></div>
              <FieldDescription>{t.outroEnableHint}</FieldDescription>
              {outros.isSuccess && outros.data.length === 0 && <p className="mt-2 text-xs text-muted-foreground">{t.outroEmpty} <Link to="/settings" search={{}} className="font-medium text-accent underline-offset-2 hover:underline">{t.outroLibraryLink}</Link></p>}
              {outros.isError && <p role="alert" className="mt-2 text-xs text-destructive">{t.outroLibraryFailed}</p>}
              {outroId && chosenOutro && <div className="mt-3 flex items-start gap-3">
                <OutroPreview outro={chosenOutro} className="h-16 w-24"/>
                <div className="min-w-0 flex-1 space-y-2">
-                 <Select value={chosenOutro.id} onValueChange={setOutroId}><SelectTrigger aria-label={t.outroSelectLabel} className="h-9 w-full rounded-md"><SelectValue placeholder={t.outroNone}/></SelectTrigger><SelectContent>{outros.data?.map((item) => <SelectItem key={item.id} value={item.id}>{item.name} · {formatOutroDuration(item.durationSec)}</SelectItem>)}</SelectContent></Select>
+                 <Select value={chosenOutro.id} onValueChange={(nextId) => { outroPrefilled.current = true; setOutroId(nextId) }}><SelectTrigger aria-label={t.outroSelectLabel} className="h-9 w-full rounded-md"><SelectValue placeholder={t.outroNone}/></SelectTrigger><SelectContent>{outros.data?.map((item) => <SelectItem key={item.id} value={item.id}>{item.name} · {formatOutroDuration(item.durationSec)}</SelectItem>)}</SelectContent></Select>
                  <p className="text-xs leading-relaxed text-muted-foreground">{t.outroDurationHint.replace("{duration}", String(Number(chosenOutro.durationSec.toFixed(1))))}</p>
                </div>
              </div>}

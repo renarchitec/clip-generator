@@ -126,4 +126,111 @@ const legacyNumericMulti = {
 store.set("clipper-review-draft", JSON.stringify(legacyNumericMulti))
 assert.deepEqual(loadReviewDraft()?.ranges, legacyNumericMulti.ranges)
 
+// 5. Watermarks, outroId, clip brief (description), and reviewFirst: false persistence
+// Legacy draft without watermarks/outroId keeps them undefined so default prefill can run
+store.set("clipper-review-draft", JSON.stringify(sample))
+const legacyLoaded = loadReviewDraft()
+assert.ok(legacyLoaded)
+assert.equal(legacyLoaded.watermarks, undefined)
+assert.equal("watermarks" in legacyLoaded, false)
+assert.equal(legacyLoaded.outroId, undefined)
+assert.equal("outroId" in legacyLoaded, false)
+
+// Explicit watermark OFF ([]) and outro OFF (null) stay explicit across direct-render (reviewFirst: false)
+const directPresetOffDraft: ReviewDraft = {
+  ...sample,
+  reviewFirst: false,
+  description: "Prioritize key Q&A moments and punchlines",
+  watermarks: [],
+  outroId: null,
+  activeTemplateId: "tpl-clean",
+  previewId: "stale-prev",
+  reviewJobId: "stale-job",
+  selectedCandidates: [0, 1],
+  cueRanges: [{ start: 5, end: 15, hookText: "stale" }],
+  selectedCueStart: 2,
+  selectedCueEnd: 6,
+}
+saveReviewDraft(directPresetOffDraft)
+const loadedDirectOff = loadReviewDraft()
+assert.ok(loadedDirectOff)
+assert.equal(loadedDirectOff.reviewFirst, false)
+assert.equal(loadedDirectOff.description, "Prioritize key Q&A moments and punchlines")
+assert.deepEqual(loadedDirectOff.watermarks, [])
+assert.equal(loadedDirectOff.outroId, null)
+assert.equal(loadedDirectOff.activeTemplateId, "tpl-clean")
+assert.equal(loadedDirectOff.previewId, null)
+assert.equal(loadedDirectOff.reviewJobId, null)
+assert.deepEqual(loadedDirectOff.selectedCandidates, [])
+assert.deepEqual(loadedDirectOff.cueRanges, [])
+assert.equal(loadedDirectOff.selectedCueStart, null)
+assert.equal(loadedDirectOff.selectedCueEnd, null)
+
+// Raw stored session with reviewFirst: false also strips stale review session IDs on load
+store.set(
+  "clipper-review-draft",
+  JSON.stringify({
+    ...sample,
+    reviewFirst: false,
+    description: "",
+    watermarks: [],
+    outroId: "  ",
+    previewId: "raw-stale-prev",
+    reviewJobId: "raw-stale-job",
+    selectedCandidates: [1],
+    cueRanges: [{ start: 10, end: 20 }],
+    selectedCueStart: 0,
+    selectedCueEnd: 3,
+  }),
+)
+const loadedRawDirectEmptyBrief = loadReviewDraft()
+assert.ok(loadedRawDirectEmptyBrief)
+assert.equal(loadedRawDirectEmptyBrief.reviewFirst, false)
+assert.equal(loadedRawDirectEmptyBrief.description, "")
+assert.deepEqual(loadedRawDirectEmptyBrief.watermarks, [])
+assert.equal(loadedRawDirectEmptyBrief.outroId, null)
+assert.equal(loadedRawDirectEmptyBrief.previewId, null)
+assert.equal(loadedRawDirectEmptyBrief.reviewJobId, null)
+assert.deepEqual(loadedRawDirectEmptyBrief.selectedCandidates, [])
+assert.deepEqual(loadedRawDirectEmptyBrief.cueRanges, [])
+assert.equal(loadedRawDirectEmptyBrief.selectedCueStart, null)
+assert.equal(loadedRawDirectEmptyBrief.selectedCueEnd, null)
+
+// Enabled watermarks strip ephemeral layerId, clamp bounds, and preserve selected outroId
+store.set(
+  "clipper-review-draft",
+  JSON.stringify({
+    ...sample,
+    description: "Keep brand intro",
+    watermarks: [
+      { layerId: "ephemeral-ui-1", watermarkId: "wm-1", x: 1.5, y: -0.2, scale: 0.25, opacity: 0.9 },
+      {
+        layerId: "ephemeral-ui-2",
+        watermarkId: "wm-video",
+        x: 0.5,
+        y: 0.8,
+        scale: 0.01,
+        opacity: 0.05,
+        chromaKey: { enabled: true, color: "#00ff00", similarity: 0.2, blend: 0.1 },
+      },
+    ],
+    outroId: "outro-99",
+  }),
+)
+const loadedWithAssets = loadReviewDraft()
+assert.ok(loadedWithAssets)
+assert.equal(loadedWithAssets.description, "Keep brand intro")
+assert.equal(loadedWithAssets.outroId, "outro-99")
+assert.deepEqual(loadedWithAssets.watermarks, [
+  { watermarkId: "wm-1", x: 1, y: 0, scale: 0.25, opacity: 0.9 },
+  {
+    watermarkId: "wm-video",
+    x: 0.5,
+    y: 0.8,
+    scale: 0.03,
+    opacity: 0.1,
+    chromaKey: { enabled: true, color: "#00FF00", similarity: 0.2, blend: 0.1 },
+  },
+])
+
 console.log("review-draft self-check passed")
