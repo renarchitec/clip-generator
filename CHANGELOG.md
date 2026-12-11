@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.1.34 - 2026-12-11
+
+### New Features
+
+- Add an optional Loop B-roll toggle in Sync & Cut and Clip Editor so trimmed B-roll clips repeat across longer main videos in preview, timeline, and rendered output, with synced audio and offset support.
+  <!-- id: Menambahkan tombol Ulangi B-roll opsional di Sinkronisasi & Potong dan Clip Editor agar klip B-roll yang dipangkas berulang sepanjang video utama yang lebih panjang pada pratinjau, linimasa, dan hasil render, dengan audio yang tetap sinkron serta dukungan offset. -->
+
+### Fixes
+
+- Keep explicit watermark-off, outro-off, and clip brief settings intact when applying or updating presets, navigating away from Workspace, or reloading the app.
+  <!-- id: Menjaga pengaturan watermark mati, outro mati, dan arahan klip yang dipilih secara eksplisit tetap utuh saat menerapkan atau memperbarui preset, berpindah dari Ruang Kerja, atau memuat ulang aplikasi. -->
+- Fix composition preview origin alignment for split-screen edits with non-zero cached source offsets.
+  <!-- id: Memperbaiki keselarasan titik asal pratinjau komposisi pada edit split screen dengan offset sumber cache yang bukan nol. -->
+
 ## v0.1.33 - 2026-12-10
 
 ### Fixes
