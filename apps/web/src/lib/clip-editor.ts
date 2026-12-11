@@ -889,18 +889,20 @@ export function sanitizeEditorOutro(
   return id ? { outroId: id } : null
 }
 
-/** Strips transient clip filePath and omits zero or three-panel syncOffsetSec. */
+/** Strips transient clip filePath and omits zero/false or three-panel syncOffsetSec and loopSecondary. */
 export function sanitizeEditorSplitScreen(
   split: Settings["splitScreen"],
 ): SplitScreenConfig | null | undefined {
   if (split === undefined) return undefined
   if (split === null) return null
-  const { syncOffsetSec: rawSync, clips, ...rest } = split
+  const { syncOffsetSec: rawSync, loopSecondary: rawLoop, clips, ...rest } = split
   const sync = split.layout === "three_panel" ? 0 : clampSplitSyncOffset(rawSync)
+  const loop = split.layout !== "three_panel" && rawLoop === true
   const cleanClips = (clips ?? []).map(({ filePath: _filePath, ...clip }) => clip)
   return {
     ...rest,
     ...(sync !== 0 ? { syncOffsetSec: sync } : {}),
+    ...(loop ? { loopSecondary: true } : {}),
     clips: cleanClips,
   }
 }
@@ -909,6 +911,7 @@ export type SecondaryPreviewTime = {
   elementTime: number
   state: "waiting" | "playing" | "ended"
   waitRemainingSec: number
+  cycleIndex?: number
 }
 
 export function firstSplitPreviewVideo(
@@ -934,6 +937,7 @@ export function computeSecondaryPreviewTime(input: {
   secondaryEndSec?: number | null
   secondaryTimelineOffset?: number | null
   syncOffsetSec?: number | null
+  loopSecondary?: boolean | null
   secondaryDurationSec?: number | null
 }): SecondaryPreviewTime {
   const tClip = Math.max(0, input.primaryTimeSec - input.trimStartSec)
@@ -953,14 +957,6 @@ export function computeSecondaryPreviewTime(input: {
   const sync = clampSplitSyncOffset(input.syncOffsetSec)
   const clipTime = tClip - sync
 
-  if (clipTime < 0) {
-    return {
-      elementTime: round3(baseElementTime),
-      state: "waiting",
-      waitRemainingSec: round3(-clipTime),
-    }
-  }
-
   const duration =
     typeof input.secondaryDurationSec === "number" &&
     Number.isFinite(input.secondaryDurationSec) &&
@@ -974,6 +970,51 @@ export function computeSecondaryPreviewTime(input: {
   const end = Math.min(duration, configuredEnd)
   const available = end - baseElementTime
   const trimDuration = (input.trimEndSec ?? input.trimStartSec) - input.trimStartSec
+
+  if (input.loopSecondary) {
+    const roundFrames = (sec: number) => {
+      if (!Number.isFinite(sec) || sec === 0) return 0
+      return (sec < 0 ? -1 : 1) * Math.floor(Math.abs(sec) * 30 + 0.5)
+    }
+    const effectiveDur = Number.isFinite(available) && available > 0
+      ? (trimDuration > 0 ? Math.min(trimDuration, available) : available)
+      : trimDuration
+    const cycleFrames = Math.max(0, roundFrames(effectiveDur))
+    const offsetFrames = roundFrames(sync)
+    if (cycleFrames > 0) {
+      const primaryFrames = Math.max(1, roundFrames(trimDuration > 0 ? trimDuration : effectiveDur))
+      const outputEnded = trimDuration > 0 && tClip >= trimDuration
+      const framePos = tClip * 30
+      const n = outputEnded
+        ? primaryFrames - 1
+        : Math.min(primaryFrames - 1, Math.max(0, Math.floor(framePos + 1e-7)))
+      const subFrame = outputEnded ? 0 : Math.max(0, Math.min(1 - 1e-6, framePos - n))
+      if (n < offsetFrames) {
+        return {
+          elementTime: round3(baseElementTime),
+          state: outputEnded ? "ended" : "waiting",
+          waitRemainingSec: outputEnded ? 0 : round3(Math.max(0, offsetFrames / 30 - tClip)),
+          cycleIndex: -1,
+        }
+      }
+      const rel = n - offsetFrames
+      const p = ((rel % cycleFrames) + cycleFrames) % cycleFrames
+      return {
+        elementTime: round3(baseElementTime + (p + subFrame) / 30),
+        state: outputEnded ? "ended" : "playing",
+        waitRemainingSec: 0,
+        cycleIndex: Math.floor(rel / cycleFrames),
+      }
+    }
+  }
+
+  if (clipTime < 0) {
+    return {
+      elementTime: round3(baseElementTime),
+      state: "waiting",
+      waitRemainingSec: round3(-clipTime),
+    }
+  }
   if (sync === 0 && segmentStart === 0 && available > 0 && trimDuration > available + 1e-6 && clipTime >= available) {
     return {
       elementTime: round3(baseElementTime + (clipTime % available)),

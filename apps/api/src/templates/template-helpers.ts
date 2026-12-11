@@ -279,9 +279,11 @@ export function sanitizeTemplateSplitScreen(
   }
 
   const syncOffsetSec = layout ? undefined : normalizeSplitSyncOffset(obj.syncOffsetSec);
+  const loopSecondary = !layout && obj.loopSecondary === true ? true : undefined;
   return {
     ...(layout ? { layout } : {}),
     ...(syncOffsetSec !== undefined ? { syncOffsetSec } : {}),
+    ...(loopSecondary ? { loopSecondary: true } : {}),
     enabled,
     ratio,
     ...(topPct !== undefined ? { topPct } : {}),

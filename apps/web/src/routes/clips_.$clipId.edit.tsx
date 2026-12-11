@@ -187,6 +187,8 @@ import {
 import { cn } from "@/lib/utils"
 import {
   formatSplitProportions,
+  isSplitLoopSecondaryEffective,
+  resolveSplitLoopSecondary,
   resolveSplitSyncOffset,
   type MediaCutSegment,
   type SplitScreenSegment,
@@ -400,6 +402,7 @@ function Editor({ data }: { data: EditorData }) {
             effectiveSplitTimeline,
             splitScreen.clips,
             totalOutDuration,
+            { loopSecondary: isSplitLoopSecondaryEffective(splitScreen) },
           )
         : [],
     [showSplitPreview, splitScreen, effectiveSplitTimeline, totalOutDuration],
@@ -1545,6 +1548,7 @@ function Editor({ data }: { data: EditorData }) {
           secondaryTimelineOffset: secondarySource?.timelineOffset,
           secondaryDurationSec: firstVideoClip.durationSec,
           syncOffsetSec: resolveSplitSyncOffset(splitScreen),
+          loopSecondary: isSplitLoopSecondaryEffective(splitScreen),
           secondaryVolume: splitScreen.secondaryVolume,
           muted,
           primarySegments: resolvedPrimarySegments,
@@ -2371,6 +2375,7 @@ function Editor({ data }: { data: EditorData }) {
           ? {
               swap: splitScreen.swap,
               syncOffsetSec,
+              loopSecondary: isSplitLoopSecondaryEffective(splitScreen),
               segments: resolvedSecondarySegments,
               maxDurationByClipId: maxSecondaryDurationByClipId,
               onChangeSegments: (next) => applySecondarySegments(next, false),
@@ -3341,6 +3346,16 @@ function Editor({ data }: { data: EditorData }) {
                         <SplitSyncOffsetControl
                           value={resolveSplitSyncOffset(splitScreen)}
                           disabled={rendering}
+                          loopSecondary={resolveSplitLoopSecondary(splitScreen)}
+                          loopDisabled={splitScreen.clips.every((clip) => clip.mediaType === "image")}
+                          onLoopChange={(next) =>
+                            patch({
+                              splitScreen: {
+                                ...splitScreen,
+                                loopSecondary: next ? true : undefined,
+                              },
+                            })
+                          }
                           onChange={(nextOffset) =>
                             patch({
                               splitScreen: {

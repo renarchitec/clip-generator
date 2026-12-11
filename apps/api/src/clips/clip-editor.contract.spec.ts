@@ -10,7 +10,7 @@ import { loadSource } from '../testing/load-source.ts';
 
 const resolve = createRequire(import.meta.url).resolve;
 const { ClipsController } = loadSource<typeof import('./clips.controller')>(resolve('./clips.controller.ts'));
-const { ClipEditorService } = loadSource<typeof import('./clip-editor.service')>(resolve('./clip-editor.service.ts'));
+const { ClipEditorService, normalizeCompositionAnalysisOrigins } = loadSource<typeof import('./clip-editor.service')>(resolve('./clip-editor.service.ts'));
 const { parseClipEditorRequest } = loadSource<typeof import('./clip-editor-settings')>(resolve('./clip-editor-settings.ts'));
 const { JobEventsService } = loadSource<typeof import('../queue/job-events.service')>(resolve('../queue/job-events.service.ts'));
 const { computePendingClipsCount } = loadSource<typeof import('../queue/queue.constants')>(resolve('../queue/queue.constants.ts'));
@@ -349,15 +349,28 @@ test('offset-only edits preserve the existing split timeline through save and sn
   media.resolveSplitScreen = async (_, config) => config as SplitScreenConfig;
   f.setResult(async () => ({ clips: [{ ...result.clips[0], start: 10, end: 20 }] }));
   assert.equal((await saveAndWait(f, {
-    mode: 'overwrite', settings: { start: 10, end: 20, splitScreen: { ...split, syncOffsetSec: 1.25 } },
+    mode: 'overwrite', settings: { start: 10, end: 20, splitScreen: { ...split, syncOffsetSec: 1.25, loopSecondary: true } },
   })).status, 'done');
   assert.deepEqual(f.jobs[0].ranges?.[0].splitTimeline, timeline);
   assert.equal((await f.service.get('source-clip', 'owner')).settings.splitScreen?.syncOffsetSec, 1.25);
+  assert.equal((await f.service.get('source-clip', 'owner')).settings.splitScreen?.loopSecondary, true);
 
   f.setResult(async () => result);
   assert.equal((await saveAndWait(f)).status, 'done');
   assert.equal(f.jobs[1].ranges?.[0].splitTimeline, undefined);
   assert.equal(f.jobs[1].splitScreen?.syncOffsetSec, 1.25);
+  assert.equal(f.jobs[1].splitScreen?.loopSecondary, true);
+});
+
+test('composition analysis restores original B-roll coordinates after a nonzero proxy origin', () => {
+  const shifts = new Map([['b1', 12]]);
+  const normalized = normalizeCompositionAnalysisOrigins({
+    splitTimeline: [{ atStart: 0, atEnd: 2, clipId: 'b1', sourceStartSec: 3, sourceEndSec: 4 }],
+  }, shifts);
+  assert.equal(normalized?.splitTimeline?.[0].sourceStartSec, 15);
+  assert.equal(normalized?.splitTimeline?.[0].sourceEndSec, 16);
+  const empty = normalizeCompositionAnalysisOrigins({ splitTimeline: [{ atStart: 0, atEnd: 1, clipId: 'b1', sourceStartSec: 1 }] }, new Map());
+  assert.equal(empty?.splitTimeline?.[0].sourceStartSec, 1);
 });
 
 test('editor persists both cut tracks, computes kept duration, and clears an explicit null timeline', async (t) => {

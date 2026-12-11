@@ -1,5 +1,6 @@
 import { useEffect, useId, useState } from "react"
-import { RotateCcw } from "lucide-react"
+import { Repeat, RotateCcw } from "lucide-react"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
@@ -53,12 +54,18 @@ export function SplitSyncOffsetControl({
   compact = false,
   disabled = false,
   className,
+  loopSecondary = false,
+  onLoopChange,
+  loopDisabled = false,
 }: {
   value: number
   onChange: (next: number) => void
   compact?: boolean
   disabled?: boolean
   className?: string
+  loopSecondary?: boolean
+  onLoopChange?: (next: boolean) => void
+  loopDisabled?: boolean
 }) {
   const st = useSplitText()
   const { language } = useLanguage()
@@ -94,21 +101,46 @@ export function SplitSyncOffsetControl({
         className,
       )}
     >
-      <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
         <legend className="text-xs font-medium text-foreground">
           {st.syncOffset}
         </legend>
-        <span
-          data-testid="split-sync-readout"
-          className={cn(
-            "font-mono text-xs tabular-nums",
-            isShifted
-              ? "font-medium text-[#087f68] dark:text-[#5CE1C4]"
-              : "text-muted-foreground",
+        <div className="flex items-center gap-1.5">
+          {onLoopChange && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  data-testid="split-loop-secondary"
+                  aria-label={st.loopSecondary}
+                  aria-pressed={loopSecondary}
+                  disabled={disabled || loopDisabled}
+                  onClick={() => onLoopChange(!loopSecondary)}
+                  className={cn(
+                    "inline-flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-md border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 sm:size-8",
+                    loopSecondary
+                      ? "border-[#087f68] bg-[#087f68]/12 text-[#087f68] hover:bg-[#087f68]/20 dark:border-[#5CE1C4] dark:text-[#5CE1C4] dark:hover:bg-[#5CE1C4]/15"
+                      : "border-border bg-background text-muted-foreground hover:bg-muted hover:text-foreground",
+                  )}
+                >
+                  <Repeat aria-hidden="true" className="size-3.5" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent>{st.loopSecondaryHint}</TooltipContent>
+            </Tooltip>
           )}
-        >
-          {readout}
-        </span>
+          <span
+            data-testid="split-sync-readout"
+            className={cn(
+              "font-mono text-xs tabular-nums",
+              isShifted
+                ? "font-medium text-[#087f68] dark:text-[#5CE1C4]"
+                : "text-muted-foreground",
+            )}
+          >
+            {readout}
+          </span>
+        </div>
       </div>
 
       <p className="text-[11px] leading-relaxed text-muted-foreground">

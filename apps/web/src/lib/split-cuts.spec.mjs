@@ -787,3 +787,98 @@ test('createManualRangeId and hydrateManualRangeParts never collide across reloa
     ],
   )
 })
+
+test('loopSecondary builds one finite cycle and wraps with signed offsets', () => {
+  const video = { id: 'b1', kind: 'upload', label: 'B', durationSec: 2, mediaType: 'video' }
+  const packed = resolveSecondarySegments(null, [video], 10, { loopSecondary: true })
+  assert.deepEqual(packed, [{ atStart: 0, atEnd: 2, clipId: 'b1', sourceStartSec: 0 }])
+  const legacy = resolveSecondarySegments(null, [video], 10)
+  assert.equal(legacy[0].atEnd, 10)
+
+  const base = {
+    clipDurationSec: 5,
+    segments: [{ atStart: 0, atEnd: 2, clipId: 'b1', sourceStartSec: 0 }],
+    clips: [video],
+    loopSecondary: true,
+  }
+  assert.deepEqual(computeSecondaryTrackPreviewTime({ ...base, outTimeSec: 0, syncOffsetSec: 0 }), {
+    clipId: 'b1', segmentIndex: 0, elementTime: 0, state: 'playing', waitRemainingSec: 0, cycleIndex: 0,
+  })
+  assert.deepEqual(computeSecondaryTrackPreviewTime({ ...base, outTimeSec: 2, syncOffsetSec: 0 }), {
+    clipId: 'b1', segmentIndex: 0, elementTime: 0, state: 'playing', waitRemainingSec: 0, cycleIndex: 1,
+  })
+  assert.deepEqual(computeSecondaryTrackPreviewTime({ ...base, outTimeSec: 2.5, syncOffsetSec: 0 }), {
+    clipId: 'b1', segmentIndex: 0, elementTime: 0.5, state: 'playing', waitRemainingSec: 0, cycleIndex: 1,
+  })
+  assert.deepEqual(computeSecondaryTrackPreviewTime({ ...base, outTimeSec: 0.5, syncOffsetSec: 1 }), {
+    clipId: 'b1', segmentIndex: 0, elementTime: 0, state: 'waiting', waitRemainingSec: 0.5, cycleIndex: -1,
+  })
+  assert.deepEqual(computeSecondaryTrackPreviewTime({ ...base, outTimeSec: 0, syncOffsetSec: -0.5 }), {
+    clipId: 'b1', segmentIndex: 0, elementTime: 0.5, state: 'playing', waitRemainingSec: 0, cycleIndex: 0,
+  })
+  assert.equal(
+    computeSecondaryTrackPreviewTime({ ...base, outTimeSec: 1, syncOffsetSec: 400 }).state,
+    'waiting',
+  )
+  assert.deepEqual(
+    computeSecondaryTrackPreviewTime({ ...base, outTimeSec: 2.05, clipDurationSec: 2.1, syncOffsetSec: 0 }),
+    { clipId: 'b1', segmentIndex: 0, elementTime: 0.05, state: 'playing', waitRemainingSec: 0, cycleIndex: 1 },
+  )
+
+  const multi = [
+    { atStart: 0, atEnd: 1, clipId: 'a', sourceStartSec: 0 },
+    { atStart: 1, atEnd: 2, clipId: 'b', sourceStartSec: 0 },
+  ]
+  const clips = [
+    { id: 'a', kind: 'upload', durationSec: 8, mediaType: 'video' },
+    { id: 'b', kind: 'upload', durationSec: 8, mediaType: 'video' },
+  ]
+  const multiBase = { clipDurationSec: 6, segments: multi, clips, loopSecondary: true, syncOffsetSec: 0 }
+  assert.deepEqual(computeSecondaryTrackPreviewTime({ ...multiBase, outTimeSec: 1 }), {
+    clipId: 'b', segmentIndex: 1, elementTime: 0, state: 'playing', waitRemainingSec: 0, cycleIndex: 0,
+  })
+  assert.deepEqual(computeSecondaryTrackPreviewTime({ ...multiBase, outTimeSec: 2 }), {
+    clipId: 'a', segmentIndex: 0, elementTime: 0, state: 'playing', waitRemainingSec: 0, cycleIndex: 1,
+  })
+
+  const same = [
+    { atStart: 0, atEnd: 1, clipId: 'b1', sourceStartSec: 0, sourceEndSec: 1 },
+    { atStart: 1, atEnd: 2, clipId: 'b1', sourceStartSec: 4, sourceEndSec: 5 },
+  ]
+  const sameBase = {
+    clipDurationSec: 6,
+    segments: same,
+    clips: [{ id: 'b1', kind: 'upload', durationSec: 20, mediaType: 'video' }],
+    loopSecondary: true,
+    syncOffsetSec: 0,
+  }
+  assert.deepEqual(computeSecondaryTrackPreviewTime({ ...sameBase, outTimeSec: 1 }), {
+    clipId: 'b1', segmentIndex: 1, elementTime: 4, state: 'playing', waitRemainingSec: 0, cycleIndex: 0,
+  })
+  assert.deepEqual(computeSecondaryTrackPreviewTime({ ...sameBase, outTimeSec: 2 }), {
+    clipId: 'b1', segmentIndex: 0, elementTime: 0, state: 'playing', waitRemainingSec: 0, cycleIndex: 1,
+  })
+
+  const trimmed = computeSecondaryTrackPreviewTime({
+    outTimeSec: 1,
+    clipDurationSec: 4,
+    segments: [{ atStart: 0, atEnd: 5, clipId: 'b1', sourceStartSec: 0, sourceEndSec: 1 }],
+    clips: [{ id: 'b1', kind: 'upload', durationSec: 10, mediaType: 'video' }],
+    loopSecondary: true,
+    syncOffsetSec: 0,
+  })
+  assert.deepEqual(trimmed, {
+    clipId: 'b1', segmentIndex: 0, elementTime: 0, state: 'playing', waitRemainingSec: 0, cycleIndex: 1,
+  })
+
+  const off = { outTimeSec: 0.4, clipDurationSec: 5, segments: base.segments, clips: [video], syncOffsetSec: 0 }
+  assert.deepEqual(
+    computeSecondaryTrackPreviewTime(off),
+    computeSecondaryTrackPreviewTime({ ...off, loopSecondary: false }),
+  )
+  const image = computeSecondaryTrackPreviewTime({
+    ...base,
+    clips: [{ ...video, mediaType: 'image' }],
+  })
+  assert.equal(image.cycleIndex, undefined)
+})

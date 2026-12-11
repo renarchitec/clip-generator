@@ -395,6 +395,14 @@ pub(crate) fn resolve_split(db: &Connection, config: &Value, opts: &SplitOpts) -
             out["syncOffsetSec"] = json!(rounded);
         }
     }
+    if !three && !config["loopSecondary"].is_null() {
+        let loop_secondary = config["loopSecondary"]
+            .as_bool()
+            .ok_or_else(|| ApiError::bad("Invalid split screen settings"))?;
+        if loop_secondary {
+            out["loopSecondary"] = json!(true);
+        }
+    }
     if let Some(layout) = config["layout"].as_str() {
         out["layout"] = json!(layout);
     }

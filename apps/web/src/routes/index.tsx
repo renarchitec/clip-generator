@@ -2457,6 +2457,9 @@ function Dashboard() {
             onChangeSyncOffset={(syncOffsetSec) =>
               setSplit((current) => ({ ...current, syncOffsetSec: syncOffsetSec || undefined }))
             }
+            onChangeLoopSecondary={(loopSecondary) =>
+              setSplit((current) => ({ ...current, loopSecondary: loopSecondary || undefined }))
+            }
             attachImage={(id, mediaId, label) => setSplit((current) => attachReviewImage(current, id, mediaId, label))}
             onUpsertClip={(clip) => setSplit((current) => upsertReviewClip(current, clip))}
             onRemoveClip={(clipId) => setSplit((current) => removeReviewClip(current, clipId))}
@@ -4651,6 +4654,7 @@ function Dashboard() {
             setSplit((current) => ({
               ...current,
               syncOffsetSec: result.syncOffsetSec || undefined,
+              loopSecondary: result.loopSecondary || undefined,
             }))
           }}
         />

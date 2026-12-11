@@ -98,6 +98,14 @@ pub(crate) fn sanitize_settings(mut value: Value) -> ApiResult<Value> {
     if let Some(crop) = value.get_mut("freeCrop") {
         *crop = json!(dartclip_core::models::FreeCrop::from_value(crop));
     }
+    if let Some(split) = value.get_mut("splitScreen").and_then(Value::as_object_mut) {
+        let is_three = split.get("layout").and_then(Value::as_str) == Some("three_panel");
+        if !is_three && split.get("loopSecondary").and_then(Value::as_bool) == Some(true) {
+            split.insert("loopSecondary".into(), json!(true));
+        } else {
+            split.remove("loopSecondary");
+        }
+    }
     Ok(value)
 }
 

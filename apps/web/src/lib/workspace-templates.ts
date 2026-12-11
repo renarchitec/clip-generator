@@ -16,6 +16,7 @@ import { normalizeSourceWatermark, type SourceWatermarkConfig } from "./source-w
 import {
   defaultSplit,
   formatSplitProportions,
+  resolveSplitLoopSecondary,
   resolveSplitSyncOffset,
   resolveThreePanelFrames,
   type SplitScreenConfig,
@@ -84,6 +85,7 @@ function stableNormalizeSplit(split: SplitScreenConfig | null | undefined): Spli
   if (!split) return null
   if (!split.enabled && (!split.clips || split.clips.length === 0)) return null
   const syncOffsetSec = resolveSplitSyncOffset(split)
+  const loopSecondary = resolveSplitLoopSecondary(split)
   return {
     ...(split.layout === "three_panel" ? { layout: "three_panel" as const } : {}),
     enabled: Boolean(split.enabled),
@@ -98,6 +100,7 @@ function stableNormalizeSplit(split: SplitScreenConfig | null | undefined): Spli
     ...(split.layout === "three_panel" ? threePanelFrameFields(split) : {}),
     secondaryVolume: Math.round((split.secondaryVolume ?? 0) * 100) / 100,
     ...(syncOffsetSec !== 0 ? { syncOffsetSec } : {}),
+    ...(loopSecondary ? { loopSecondary: true } : {}),
     matchMode: split.matchMode,
     clips: (split.clips ?? []).map((clip) => ({
       id: clip.id,

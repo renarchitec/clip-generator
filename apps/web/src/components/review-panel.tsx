@@ -219,6 +219,7 @@ type ReviewPanelProps = {
   sourceUrl?: string
   splitScreen?: SplitScreenConfig
   onChangeSyncOffset?: (syncOffsetSec: number) => void
+  onChangeLoopSecondary?: (loopSecondary: boolean) => void
   attachImage: (key: string, mediaId: string, label: string) => void
   onUpsertClip?: (clip: SplitScreenClipSource) => void
   onRemoveClip?: (clipId: string) => void
@@ -268,6 +269,7 @@ export function ReviewPanel({
   onUpsertClip,
   onRemoveClip,
   onChangeSyncOffset,
+  onChangeLoopSecondary,
   splitScreen,
   preview,
   clipGoal,
@@ -986,6 +988,7 @@ export function ReviewPanel({
       }))
     }
     onChangeSyncOffset?.(result.syncOffsetSec)
+    onChangeLoopSecondary?.(result.loopSecondary)
   }
 
   useEffect(() => {

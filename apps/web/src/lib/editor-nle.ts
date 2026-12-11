@@ -603,10 +603,25 @@ export function needsCompositionPreviewForMotion(settings: {
   facecam?: boolean
   facecamLayout?: unknown | null
   twoSpeakers?: boolean
-  splitScreen?: { enabled?: boolean; layout?: string } | null
+  splitScreen?: {
+    enabled?: boolean
+    layout?: string
+    loopSecondary?: boolean
+    clips?: ReadonlyArray<{ mediaType?: string }>
+  } | null
+  sourcesReady?: boolean
 }): boolean {
   if (!settings.motionSegments || settings.motionSegments.length === 0) return false
   if (settings.splitScreen?.enabled && settings.splitScreen.layout === "three_panel") return true
+  if (
+    settings.splitScreen?.enabled &&
+    settings.splitScreen.layout !== "three_panel" &&
+    settings.splitScreen.loopSecondary === true &&
+    (settings.splitScreen.clips?.some((clip) => clip.mediaType !== "image") ?? true) &&
+    (settings.sourcesReady ?? true)
+  ) {
+    return true
+  }
   if (settings.facecam && !settings.facecamLayout) return true
   if (settings.twoSpeakers && !settings.facecamLayout && !settings.splitScreen?.enabled) return true
   if (

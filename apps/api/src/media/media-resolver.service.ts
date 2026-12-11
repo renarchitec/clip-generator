@@ -88,6 +88,10 @@ export class MediaResolverService {
       throw new BadRequestException('Offset sinkronisasi split screen tidak valid.');
     }
     const syncOffsetSec = isThreePanel ? undefined : normalizeSplitSyncOffset(offset);
+    if (!isThreePanel && config.loopSecondary !== undefined && typeof config.loopSecondary !== 'boolean') {
+      throw new BadRequestException('Pengaturan loop split screen tidak valid.');
+    }
+    const loopSecondary = !isThreePanel && config.loopSecondary === true ? true : undefined;
     if (isThreePanel) {
       if ((topPct !== undefined && (!Number.isInteger(topPct) || topPct < SPLIT_THREE_PANEL_MIN_SIDE_PCT || topPct > SPLIT_THREE_PANEL_MAX_SIDE_PCT)) ||
           (bottomPct !== undefined && (!Number.isInteger(bottomPct) || bottomPct < SPLIT_THREE_PANEL_MIN_SIDE_PCT || bottomPct > SPLIT_THREE_PANEL_MAX_SIDE_PCT))) {
@@ -148,6 +152,7 @@ export class MediaResolverService {
       enabled: true, ratio, swap, primaryFit, secondaryFit, ...panelFits, ...panelFrames, matchMode,
       secondaryVolume: Math.max(0, Math.min(1, secondaryVolume)),
       ...(syncOffsetSec !== undefined ? { syncOffsetSec } : {}),
+      ...(loopSecondary ? { loopSecondary: true } : {}),
       clips: resolved,
     };
   }

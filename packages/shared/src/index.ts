@@ -1293,6 +1293,8 @@ export interface SplitScreenConfig {
   secondaryVolume: number;
   /** Positive values delay the secondary video. Negative values advance it. */
   syncOffsetSec?: number;
+  /** Repeat the secondary B-roll cycle across the full primary duration (two-panel video only). */
+  loopSecondary?: boolean;
   matchMode: SplitMatchMode;
   clips: SplitScreenClipSource[];
 }

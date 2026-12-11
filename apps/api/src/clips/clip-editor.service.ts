@@ -143,6 +143,7 @@ type CompositionEntry = {
   code?: string;
   analysis?: EditorCompositionAnalysis;
   jobId?: string;
+  secondaryTrimShifts?: Map<string, number>;
   generations: Array<{ relativePath: string; dev: number; ino: number; size: number; mtimeMs: number }>;
   updatedAt: number;
 };
@@ -665,6 +666,7 @@ export class ClipEditorService {
       frameCount: resolved.expectedFrames,
       status: 'preparing',
       jobId: auxJobId,
+      secondaryTrimShifts: resolved.secondaryTrimShifts,
       generations: resolved.generations,
       updatedAt: Date.now(),
     };
@@ -794,6 +796,7 @@ export class ClipEditorService {
         expectedFrames: number;
         primaryTimelineOffset: number;
         primarySegmentMap?: EditorSourceSegmentMap[];
+        secondaryTrimShifts?: Map<string, number>;
         generations: Array<{ relativePath: string; dev: number; ino: number; size: number; mtimeMs: number }>;
         jobBase: Omit<EditorJob, 'jobId'>;
       }
@@ -917,6 +920,7 @@ export class ClipEditorService {
 
     let localSplit: SplitScreenConfig | null = null;
     let rebasedSplitTimeline = splitTimeline ? splitTimeline.map((s) => ({ ...s })) : undefined;
+    let secondaryTrimShifts: Map<string, number> | undefined;
     let resolvedRanges: ManualRange[];
 
     if (splitScreen?.enabled) {
@@ -956,7 +960,7 @@ export class ClipEditorService {
         localSplit = { ...splitScreen, clips: localClips };
       } else {
         const localClips: SplitScreenClipSource[] = [];
-        const secondaryOffsets = new Map<string, number>();
+        secondaryTrimShifts = new Map<string, number>();
         for (const c of splitScreen.clips) {
           if (c.kind !== 'url') {
             if (!c.filePath) return { unavailableCode: 'secondary_source_unavailable' };
@@ -982,7 +986,10 @@ export class ClipEditorService {
               size: cachedSec.size,
               mtimeMs: Math.trunc(cachedSec.mtimeMs),
             });
-            secondaryOffsets.set(c.id, cachedSec.startSec);
+            const { localStartSec, localEndSec, trimShift } = computeSecondaryCompositionBounds(c, cachedSec.startSec);
+            if (trimShift > 0) {
+              secondaryTrimShifts.set(c.id, trimShift);
+            }
             localClips.push({
               id: c.id,
               kind: 'upload',
@@ -990,25 +997,13 @@ export class ClipEditorService {
               label: c.label,
               ...(c.description !== undefined ? { description: c.description } : {}),
               filePath: cachedSec.relativePath,
-              startSec: Math.max(0, (c.startSec ?? cachedSec.startSec) - cachedSec.startSec),
-              ...(c.endSec != null
-                ? { endSec: Math.max(0.05, c.endSec - cachedSec.startSec) }
-                : {}),
+              startSec: localStartSec,
+              ...(localEndSec !== undefined ? { endSec: localEndSec } : {}),
             });
           }
         }
-        if (rebasedSplitTimeline && secondaryOffsets.size > 0) {
-          rebasedSplitTimeline = rebasedSplitTimeline.map((seg) => {
-            const off = secondaryOffsets.get(seg.clipId);
-            if (!off) return seg;
-            return {
-              ...seg,
-              sourceStartSec: Math.max(0, (seg.sourceStartSec ?? off) - off),
-              ...(seg.sourceEndSec !== undefined
-                ? { sourceEndSec: Math.max(0.05, seg.sourceEndSec - off) }
-                : {}),
-            };
-          });
+        if (rebasedSplitTimeline && secondaryTrimShifts.size > 0) {
+          rebasedSplitTimeline = rebaseSplitTimelineForComposition(rebasedSplitTimeline, secondaryTrimShifts);
         }
         localSplit = { ...splitScreen, clips: localClips };
         resolvedRanges = [
@@ -1096,6 +1091,7 @@ export class ClipEditorService {
       expectedFrames,
       primaryTimelineOffset,
       ...(primarySegmentMap ? { primarySegmentMap } : {}),
+      ...(secondaryTrimShifts && secondaryTrimShifts.size > 0 ? { secondaryTrimShifts } : {}),
       generations,
       jobBase,
     };
@@ -1128,7 +1124,7 @@ export class ClipEditorService {
         throw new Error('composition_invalid_output');
       }
       entry.frameCount = comp.frameCount;
-      entry.analysis = comp.analysis;
+      entry.analysis = normalizeCompositionAnalysisOrigins(comp.analysis, entry.secondaryTrimShifts);
       const verified = await this.verifyCompositionOutput(entry);
       if (!verified) {
         throw new Error('composition_file_missing');
@@ -1999,11 +1995,13 @@ function publicSource(source: PrimaryMediaSource | null): EditorSource['primaryS
 
 function publicSplit(split: SplitScreenConfig | null): ClipEditorSettings['splitScreen'] {
   if (!split) return null;
-  const { syncOffsetSec: offset, clips, ...settings } = split;
+  const { syncOffsetSec: offset, loopSecondary: rawLoop, clips, ...settings } = split;
   const syncOffsetSec = split.layout === 'three_panel' ? undefined : normalizeSplitSyncOffset(offset);
+  const loopSecondary = split.layout !== 'three_panel' && rawLoop === true ? true : undefined;
   return {
     ...settings,
     ...(syncOffsetSec !== undefined ? { syncOffsetSec } : {}),
+    ...(loopSecondary ? { loopSecondary: true } : {}),
     clips: clips.map(({ filePath: _path, ...reference }) => reference),
   };
 }
@@ -2071,6 +2069,63 @@ export function clampSecondaryRange(clip: Pick<SplitScreenClipSource, 'startSec'
   const end = Math.min(clip.endSec ?? Infinity, requested.end, start + MAX_SECONDARY_EDITOR_SPAN_SEC);
   if (end <= start) throw new BadRequestException('Rentang pratinjau video sekunder di luar sumber.');
   return { start, end };
+}
+
+export function computeSecondaryCompositionBounds(
+  clip: Pick<SplitScreenClipSource, 'startSec' | 'endSec'>,
+  cacheStartSec: number,
+): { localStartSec: number; localEndSec?: number; trimShift: number } {
+  const clipOrigin = Math.max(0, clip.startSec ?? 0);
+  const cacheOrigin = Math.max(0, cacheStartSec);
+  const localStartSec = Math.max(0, Math.round((clipOrigin - cacheOrigin) * 1000) / 1000);
+  const localEndSec =
+    clip.endSec != null
+      ? Math.max(localStartSec + 0.05, Math.round((clip.endSec - cacheOrigin) * 1000) / 1000)
+      : undefined;
+  const trimShift = Math.max(0, Math.round((cacheOrigin - clipOrigin) * 1000) / 1000);
+  return { localStartSec, localEndSec, trimShift };
+}
+
+export function rebaseSplitTimelineForComposition(
+  timeline: NonNullable<ManualRange['splitTimeline']>,
+  trimShifts: ReadonlyMap<string, number>,
+): NonNullable<ManualRange['splitTimeline']> {
+  if (trimShifts.size === 0) return timeline;
+  return timeline.map((seg) => {
+    const shift = trimShifts.get(seg.clipId);
+    if (!shift || shift <= 0) return seg;
+    const nextStart = Math.max(0, Math.round(((seg.sourceStartSec ?? shift) - shift) * 1000) / 1000);
+    return {
+      ...seg,
+      sourceStartSec: nextStart,
+      ...(seg.sourceEndSec !== undefined
+        ? { sourceEndSec: Math.max(nextStart + 0.05, Math.round((seg.sourceEndSec - shift) * 1000) / 1000) }
+        : {}),
+    };
+  });
+}
+
+export function normalizeCompositionAnalysisOrigins(
+  analysis: EditorCompositionAnalysis | undefined,
+  trimShifts?: ReadonlyMap<string, number>,
+): EditorCompositionAnalysis | undefined {
+  if (!analysis || !trimShifts || trimShifts.size === 0 || !analysis.splitTimeline?.length) {
+    return analysis;
+  }
+  return {
+    ...analysis,
+    splitTimeline: analysis.splitTimeline.map((seg) => {
+      const shift = trimShifts.get(seg.clipId);
+      if (!shift || shift <= 0) return seg;
+      return {
+        ...seg,
+        sourceStartSec: Math.round(((seg.sourceStartSec ?? 0) + shift) * 1000) / 1000,
+        ...(seg.sourceEndSec !== undefined
+          ? { sourceEndSec: Math.round((seg.sourceEndSec + shift) * 1000) / 1000 }
+          : {}),
+      };
+    }),
+  };
 }
 
 export function secondaryPrepRange(

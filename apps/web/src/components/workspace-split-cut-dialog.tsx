@@ -67,6 +67,7 @@ import {
 } from "@/lib/split-cuts"
 import {
   clampSplitSyncOffset,
+  resolveSplitLoopSecondary,
   resolveSplitSyncOffset,
   type MediaCutSegment,
   type PrimaryMediaSource,
@@ -81,6 +82,7 @@ export type WorkspaceSplitCutResult = {
   primarySegments?: MediaCutSegment[]
   splitTimeline?: SplitScreenSegment[]
   syncOffsetSec: number
+  loopSecondary: boolean
 }
 
 export type WorkspaceSplitCutDialogProps = {
@@ -214,6 +216,7 @@ function WorkspaceSplitCutSession({
     openingState.splitTimeline,
   )
   const [syncOffsetSec, setSyncOffsetSec] = useState(() => resolveSplitSyncOffset(splitScreen))
+  const [loopSecondary, setLoopSecondary] = useState(() => resolveSplitLoopSecondary(splitScreen))
 
   const [cursor, setCursor] = useState(0)
   const cursorRef = useRef(cursor)
@@ -232,9 +235,15 @@ function WorkspaceSplitCutSession({
     () => splitScreen.clips.filter(isValidClipSource),
     [splitScreen.clips],
   )
+  const loopActive = loopSecondary && validSecondaryClips.some((clip) => clip.mediaType !== "image")
   const effectiveSplitScreen = useMemo<SplitScreenConfig>(
-    () => ({ ...splitScreen, clips: validSecondaryClips, syncOffsetSec }),
-    [splitScreen, syncOffsetSec, validSecondaryClips],
+    () => ({
+      ...splitScreen,
+      clips: validSecondaryClips,
+      syncOffsetSec,
+      ...(loopActive ? { loopSecondary: true } : { loopSecondary: undefined }),
+    }),
+    [loopActive, splitScreen, syncOffsetSec, validSecondaryClips],
   )
   const resolvedPrimarySegments = useMemo(
     () => resolvePrimarySegments(start, end, primarySegments),
@@ -245,8 +254,11 @@ function WorkspaceSplitCutSession({
     [resolvedPrimarySegments],
   )
   const resolvedSecondarySegments = useMemo(
-    () => resolveSecondarySegments(splitTimeline, validSecondaryClips, totalOutDuration),
-    [splitTimeline, validSecondaryClips, totalOutDuration],
+    () =>
+      resolveSecondarySegments(splitTimeline, validSecondaryClips, totalOutDuration, {
+        loopSecondary: loopActive,
+      }),
+    [loopActive, splitTimeline, validSecondaryClips, totalOutDuration],
   )
   const firstVideo = useMemo(
     () => firstSplitPreviewVideo(validSecondaryClips, resolvedSecondarySegments),
@@ -943,6 +955,7 @@ function WorkspaceSplitCutSession({
     () => ({
       swap: splitScreen.swap,
       syncOffsetSec,
+      loopSecondary: loopActive,
       primarySegments: resolvedPrimarySegments,
       secondarySegments: resolvedSecondarySegments,
       totalOutDuration,
@@ -979,6 +992,7 @@ function WorkspaceSplitCutSession({
       handleSplitAtPlayhead,
       handleUndoCut,
       hasCuts,
+      loopActive,
       maxPrimarySourceSec,
       maxSecondaryDurationByClipId,
       pushCutHistory,
@@ -1056,6 +1070,7 @@ function WorkspaceSplitCutSession({
       primarySegments: cleanPrimary ?? undefined,
       splitTimeline: cleanTimeline ?? undefined,
       syncOffsetSec: clampSplitSyncOffset(syncOffsetSec),
+      loopSecondary: loopActive,
     })
     onOpenChange(false)
   }
@@ -1317,10 +1332,16 @@ function WorkspaceSplitCutSession({
                 <Separator />
               </>
             )}
-            <SplitSyncOffsetControl value={syncOffsetSec} onChange={setSyncOffsetSec} />
-            {multiRangeNote && (
+            <SplitSyncOffsetControl
+              value={syncOffsetSec}
+              onChange={setSyncOffsetSec}
+              loopSecondary={loopSecondary}
+              loopDisabled={!validSecondaryClips.some((clip) => clip.mediaType !== "image")}
+              onLoopChange={setLoopSecondary}
+            />
+            {(multiRangeNote || loopSecondary) && (
               <p className="rounded-md border border-border/70 bg-muted/40 px-2.5 py-2 text-[11px] leading-relaxed text-muted-foreground">
-                {t.workspaceSplitCutMultiRangeNote}
+                {multiRangeNote ? t.workspaceSplitCutMultiRangeNote : t.workspaceSplitCutLoopNote}
               </p>
             )}
             <p className="mt-auto hidden text-[11px] leading-relaxed text-muted-foreground md:block">
