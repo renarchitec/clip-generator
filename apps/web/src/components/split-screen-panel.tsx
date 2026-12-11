@@ -6,6 +6,7 @@ import {
   applyTwoPanelTopPct,
   defaultSplit,
   isDefaultThreePanelFrame,
+  resolveSplitLoopSecondary,
   resolveSplitSyncOffset,
   resolveThreePanelFits,
   resolveThreePanelFrames,
@@ -597,6 +598,8 @@ export function SplitScreenPanel({
             <SplitSyncOffsetControl
               compact
               value={resolveSplitSyncOffset(v)}
+              loopSecondary={resolveSplitLoopSecondary(v)}
+              onLoopChange={(next) => patch({ loopSecondary: next ? true : undefined })}
               onChange={(nextOffset) =>
                 patch({ syncOffsetSec: nextOffset === 0 ? undefined : nextOffset })
               }

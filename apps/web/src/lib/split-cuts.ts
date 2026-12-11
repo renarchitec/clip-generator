@@ -17,7 +17,10 @@ const DEFAULT_IMAGE_SEGMENT_SEC = 5
 const EPS = 1e-6
 const FRAME_SEC = 1 / 30
 
-function effectiveClipDuration(clip: SplitScreenClipSource): number | null {
+function effectiveClipDuration(
+  clip: SplitScreenClipSource,
+  knownDurations?: Record<string, number> | null,
+): number | null {
   const startSec =
     typeof clip.startSec === "number" && Number.isFinite(clip.startSec) && clip.startSec > 0
       ? clip.startSec
@@ -37,10 +40,20 @@ function effectiveClipDuration(clip: SplitScreenClipSource): number | null {
     const remaining = clip.durationSec - startSec
     return remaining > 0 ? remaining : clip.durationSec
   }
+  const known = knownDurations?.[clip.id]
+  if (typeof known === "number" && Number.isFinite(known) && known > 0) {
+    return known
+  }
   if (clip.mediaType === "image") {
     return DEFAULT_IMAGE_SEGMENT_SEC
   }
   return null
+}
+
+export function roundFramesHalfAwayFromZero(seconds: number): number {
+  if (!Number.isFinite(seconds) || seconds === 0) return 0
+  const sign = seconds < 0 ? -1 : 1
+  return sign * Math.floor(Math.abs(seconds) * 30 + 0.5)
 }
 
 export function hasSecondarySourceEnd(start: number, end?: number): end is number {
@@ -217,10 +230,16 @@ export function primarySourceToOutput(
   }
 }
 
+export interface ResolveSecondarySegmentsOptions {
+  loopSecondary?: boolean | null
+  knownDurations?: Record<string, number> | null
+}
+
 export function resolveSecondarySegments(
   splitTimeline: SplitScreenSegment[] | null | undefined,
   clips: SplitScreenClipSource[],
   clipDuration: number,
+  options?: ResolveSecondarySegmentsOptions,
 ): SplitScreenSegment[] {
   const dur = Math.max(
     MIN_SEGMENT_SEC,
@@ -229,6 +248,9 @@ export function resolveSecondarySegments(
       : MIN_SEGMENT_SEC,
   )
   const clipIds = new Set(clips.map((c) => c.id))
+  const loopActive = Boolean(
+    options?.loopSecondary && clips.some((c) => c.mediaType !== "image"),
+  )
 
   if (Array.isArray(splitTimeline) && splitTimeline.length > 0) {
     const sorted = splitTimeline
@@ -244,68 +266,110 @@ export function resolveSecondarySegments(
       .sort((a, b) => a.atStart - b.atStart)
 
     const clean: SplitScreenSegment[] = []
-    for (const seg of sorted) {
-      if (clean.length >= MAX_SEGMENTS) break
-      const prevEnd = clean.length > 0 ? clean[clean.length - 1].atEnd : 0
-      const atStart = round3(Math.max(prevEnd, seg.atStart))
-      const clippedEnd = round3(Math.min(dur, seg.atEnd))
-      const atEnd = clippedEnd - atStart >= MIN_SEGMENT_SEC - EPS ? clippedEnd : round3(seg.atEnd)
-      if (clippedEnd - atStart < MIN_SEGMENT_SEC - FRAME_SEC / 2 - 0.001) continue
-      if (atEnd - atStart < MIN_SEGMENT_SEC - EPS) continue
-      const sourceStartSec = Math.max(0, Number.isFinite(seg.sourceStartSec) ? seg.sourceStartSec! : 0)
-      const sourceEndSec = hasSecondarySourceEnd(sourceStartSec, seg.sourceEndSec) ? seg.sourceEndSec : undefined
-      clean.push({
-        atStart,
-        atEnd,
-        clipId: seg.clipId,
-        sourceStartSec,
-        ...(sourceEndSec !== undefined ? { sourceEndSec } : {}),
-        ...(seg.reason ? { reason: seg.reason } : {}),
-      })
+    if (loopActive) {
+      let cursor = 0
+      for (const seg of sorted) {
+        if (clean.length >= MAX_SEGMENTS) break
+        const span = round3(seg.atEnd - seg.atStart)
+        if (span < MIN_SEGMENT_SEC - EPS) continue
+        const atStart = cursor
+        const atEnd = round3(cursor + span)
+        cursor = atEnd
+        const sourceStartSec = Math.max(0, Number.isFinite(seg.sourceStartSec) ? seg.sourceStartSec! : 0)
+        const sourceEndSec = hasSecondarySourceEnd(sourceStartSec, seg.sourceEndSec) ? seg.sourceEndSec : undefined
+        clean.push({
+          atStart,
+          atEnd,
+          clipId: seg.clipId,
+          sourceStartSec,
+          ...(sourceEndSec !== undefined ? { sourceEndSec } : {}),
+          ...(seg.reason ? { reason: seg.reason } : {}),
+        })
+      }
+      if (clean.length > 0) return clean
+    } else {
+      for (const seg of sorted) {
+        if (clean.length >= MAX_SEGMENTS) break
+        const prevEnd = clean.length > 0 ? clean[clean.length - 1].atEnd : 0
+        const atStart = round3(Math.max(prevEnd, seg.atStart))
+        const clippedEnd = round3(Math.min(dur, seg.atEnd))
+        const atEnd = clippedEnd - atStart >= MIN_SEGMENT_SEC - EPS ? clippedEnd : round3(seg.atEnd)
+        if (clippedEnd - atStart < MIN_SEGMENT_SEC - FRAME_SEC / 2 - 0.001) continue
+        if (atEnd - atStart < MIN_SEGMENT_SEC - EPS) continue
+        const sourceStartSec = Math.max(0, Number.isFinite(seg.sourceStartSec) ? seg.sourceStartSec! : 0)
+        const sourceEndSec = hasSecondarySourceEnd(sourceStartSec, seg.sourceEndSec) ? seg.sourceEndSec : undefined
+        clean.push({
+          atStart,
+          atEnd,
+          clipId: seg.clipId,
+          sourceStartSec,
+          ...(sourceEndSec !== undefined ? { sourceEndSec } : {}),
+          ...(seg.reason ? { reason: seg.reason } : {}),
+        })
+      }
+      if (clean.length > 0) return clean
     }
-    if (clean.length > 0) return clean
   }
 
   const validClips = clips.filter((c) => isValidClipSource(c))
   const fallbackClips = validClips.length > 0 ? validClips : clips
   if (fallbackClips.length === 0) return []
-  if (fallbackClips.length === 1) {
+  if (!loopActive && fallbackClips.length === 1) {
     return [{ atStart: 0, atEnd: dur, clipId: fallbackClips[0].id, sourceStartSec: 0 }]
   }
 
-  // Mirror Rust build_sequential_timeline: play each clip for its duration and cycle;
-  // fall back to equal slots only when total B-roll exceeds clipDuration or any duration is unknown.
-  const durations = fallbackClips.map(effectiveClipDuration)
+  // Mirror Rust build_sequential_timeline / build_single_pass_timeline.
+  const durations = fallbackClips.map((c) =>
+    effectiveClipDuration(c, loopActive ? options?.knownDurations : undefined),
+  )
   const allDurationsKnown = durations.every((d): d is number => d !== null && d > 0)
   const totalKnownDur = allDurationsKnown
     ? durations.reduce((sum, d) => sum + d, 0)
     : Infinity
 
   if (allDurationsKnown && totalKnownDur <= dur + EPS) {
-    const cycled: SplitScreenSegment[] = []
-    let cursor = 0
-    let idx = 0
-    while (cursor < dur - EPS && cycled.length < MAX_SEGMENTS) {
-      const clipIdx = idx % fallbackClips.length
-      const span = Math.max(FRAME_SEC, durations[clipIdx])
-      const nextEnd =
-        cycled.length === MAX_SEGMENTS - 1 ? dur : round3(Math.min(dur, cursor + span))
-      if (nextEnd - cursor < MIN_SEGMENT_SEC - EPS) {
-        if (cycled.length > 0) {
-          cycled[cycled.length - 1] = { ...cycled[cycled.length - 1], atEnd: dur }
-        }
-        break
+    if (loopActive) {
+      const singlePass: SplitScreenSegment[] = []
+      let cursor = 0
+      for (let i = 0; i < fallbackClips.length && singlePass.length < MAX_SEGMENTS; i++) {
+        const span = Math.max(FRAME_SEC, durations[i])
+        const nextEnd = round3(Math.min(dur, cursor + span))
+        if (nextEnd <= cursor + EPS) continue
+        singlePass.push({
+          atStart: cursor,
+          atEnd: nextEnd,
+          clipId: fallbackClips[i].id,
+          sourceStartSec: 0,
+        })
+        cursor = nextEnd
       }
-      cycled.push({
-        atStart: cursor,
-        atEnd: nextEnd,
-        clipId: fallbackClips[clipIdx].id,
-        sourceStartSec: 0,
-      })
-      cursor = nextEnd
-      idx += 1
+      if (singlePass.length > 0) return singlePass
+    } else {
+      const cycled: SplitScreenSegment[] = []
+      let cursor = 0
+      let idx = 0
+      while (cursor < dur - EPS && cycled.length < MAX_SEGMENTS) {
+        const clipIdx = idx % fallbackClips.length
+        const span = Math.max(FRAME_SEC, durations[clipIdx])
+        const nextEnd =
+          cycled.length === MAX_SEGMENTS - 1 ? dur : round3(Math.min(dur, cursor + span))
+        if (nextEnd - cursor < MIN_SEGMENT_SEC - EPS) {
+          if (cycled.length > 0) {
+            cycled[cycled.length - 1] = { ...cycled[cycled.length - 1], atEnd: dur }
+          }
+          break
+        }
+        cycled.push({
+          atStart: cursor,
+          atEnd: nextEnd,
+          clipId: fallbackClips[clipIdx].id,
+          sourceStartSec: 0,
+        })
+        cursor = nextEnd
+        idx += 1
+      }
+      if (cycled.length > 0) return cycled
     }
-    if (cycled.length > 0) return cycled
   }
 
   const maxSlots = Math.max(
@@ -332,9 +396,10 @@ export function resolveSecondarySegments(
 export interface SecondaryTrackPreviewInput {
   outTimeSec: number
   clipDurationSec: number
-  segments: SplitScreenSegment[]
+  segments?: SplitScreenSegment[] | null
   clips: SplitScreenClipSource[]
   syncOffsetSec?: number | null
+  loopSecondary?: boolean | null
   secondarySources?: Record<string, SecondarySourcePreview> | null
   secondaryDurations?: Record<string, number> | null
 }
@@ -345,6 +410,16 @@ export interface SecondaryTrackPreviewTime {
   elementTime: number
   state: "waiting" | "playing" | "ended"
   waitRemainingSec: number
+  cycleIndex?: number
+}
+
+interface LoopCycleSlice {
+  segmentIndex: number
+  clipId: string
+  sourceStart: number
+  frames: number
+  prefixStart: number
+  prefixEnd: number
 }
 
 /** Mirrors Rust shifted_broll_spans + render_broll_track for multi-segment secondary preview sync. */
@@ -358,7 +433,12 @@ export function computeSecondaryTrackPreviewTime(
   const outputEnded = requestedTime >= clipDur
   const outTime = outputEnded ? Math.max(0, clipDur - FRAME_SEC) : requestedTime
   const sync = clampSplitSyncOffset(input.syncOffsetSec)
-  const segs = resolveSecondarySegments(input.segments, input.clips, clipDur)
+  const loopRequested = Boolean(
+    input.loopSecondary && input.clips.some((c) => c.mediaType !== "image"),
+  )
+  const segs = resolveSecondarySegments(input.segments, input.clips, clipDur, {
+    loopSecondary: loopRequested,
+  })
   if (segs.length === 0) {
     return {
       clipId: null,
@@ -366,6 +446,7 @@ export function computeSecondaryTrackPreviewTime(
       elementTime: 0,
       state: "ended",
       waitRemainingSec: 0,
+      ...(loopRequested ? { cycleIndex: 0 } : {}),
     }
   }
 
@@ -402,6 +483,7 @@ export function computeSecondaryTrackPreviewTime(
         ? clip.endSec - timelineOffset
         : Infinity
     return {
+      isImage: clip?.mediaType === "image",
       baseStart,
       timelineOffset,
       mediaEndElem: Math.min(mediaDur, configuredEnd),
@@ -417,6 +499,85 @@ export function computeSecondaryTrackPreviewTime(
     )
   const elementTime = (sourceTime: number, media: ReturnType<typeof resolveMedia>) =>
     Math.max(0, media.baseStart + sourceTime - media.timelineOffset)
+
+  if (loopRequested && segs.some((seg) => !resolveMedia(seg.clipId).isImage)) {
+    const slices: LoopCycleSlice[] = []
+    let cycleFrames = 0
+    for (let i = 0; i < segs.length; i++) {
+      const seg = segs[i]
+      const requestedLen = Math.max(0, seg.atEnd - seg.atStart)
+      if (requestedLen <= 1e-4) continue
+      const media = resolveMedia(seg.clipId)
+      let sourceStart = 0
+      let effectiveLen = requestedLen
+      if (!media.isImage) {
+        const trimmedEof = Number.isFinite(media.mediaEndElem)
+          ? Math.max(0, media.mediaEndElem - (media.baseStart - media.timelineOffset))
+          : Infinity
+        if (trimmedEof <= 1e-4) continue
+        sourceStart = Number.isFinite(trimmedEof)
+          ? Math.min(Math.max(0, trimmedEof - 0.05), Math.max(0, seg.sourceStartSec ?? 0))
+          : Math.max(0, seg.sourceStartSec ?? 0)
+        const explicitCap = seg.sourceEndSec != null ? Math.max(0, seg.sourceEndSec - sourceStart) : Infinity
+        const eofCap = Number.isFinite(trimmedEof) ? Math.max(0, trimmedEof - sourceStart) : Infinity
+        effectiveLen = Math.min(requestedLen, explicitCap, eofCap)
+      }
+      if (effectiveLen <= 1e-4) continue
+      const frames = Math.max(1, roundFramesHalfAwayFromZero(effectiveLen))
+      slices.push({
+        segmentIndex: i,
+        clipId: seg.clipId,
+        sourceStart,
+        frames,
+        prefixStart: cycleFrames,
+        prefixEnd: cycleFrames + frames,
+      })
+      cycleFrames += frames
+    }
+
+    if (cycleFrames > 0) {
+      const primaryFrames = Math.max(1, roundFramesHalfAwayFromZero(clipDur))
+      const offsetFrames = roundFramesHalfAwayFromZero(sync)
+      const framePosition = requestedTime * 30
+      const n = outputEnded
+        ? primaryFrames - 1
+        : Math.min(primaryFrames - 1, Math.max(0, Math.floor(framePosition + 1e-7)))
+      const subFrame = outputEnded
+        ? 0
+        : Math.max(0, Math.min(1 - 1e-6, framePosition - n))
+
+      if (n < offsetFrames) {
+        const firstSlice = slices[0]
+        const m0 = resolveMedia(firstSlice.clipId)
+        return {
+          clipId: firstSlice.clipId,
+          segmentIndex: firstSlice.segmentIndex,
+          elementTime: round3(elementTime(firstSlice.sourceStart, m0)),
+          state: outputEnded ? "ended" : "waiting",
+          waitRemainingSec: outputEnded ? 0 : round3(Math.max(0, offsetFrames / 30 - requestedTime)),
+          cycleIndex: -1,
+        }
+      }
+
+      const rel = n - offsetFrames
+      const p = ((rel % cycleFrames) + cycleFrames) % cycleFrames
+      const cycleIndex = Math.floor(rel / cycleFrames)
+      const active =
+        slices.find((s) => p >= s.prefixStart && p < s.prefixEnd) ??
+        slices[slices.length - 1]
+      const localFrame = p - active.prefixStart
+      const m = resolveMedia(active.clipId)
+      const seekSourceSec = active.sourceStart + (localFrame + subFrame) / 30
+      return {
+        clipId: active.clipId,
+        segmentIndex: active.segmentIndex,
+        elementTime: round3(elementTime(seekSourceSec, m)),
+        state: outputEnded ? "ended" : "playing",
+        waitRemainingSec: 0,
+        cycleIndex,
+      }
+    }
+  }
 
   if (sync > 0 && outTime < sync - EPS) {
     const m = resolveMedia(first.clipId)

@@ -1328,6 +1328,12 @@ pub struct SplitScreenConfig {
     pub secondary_volume: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync_offset_sec: Option<f64>,
+    #[serde(
+        default,
+        rename = "loopSecondary",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub loop_secondary: bool,
     pub match_mode: SplitMatchMode,
     pub clips: Vec<SplitScreenClipSource>,
 }
@@ -1339,6 +1345,10 @@ impl SplitScreenConfig {
 
     pub fn three_panel(&self) -> bool {
         self.layout.as_deref() == Some("three_panel")
+    }
+
+    pub fn loop_secondary_active(&self) -> bool {
+        !self.three_panel() && self.loop_secondary
     }
 
     pub fn sync_offset(&self) -> f64 {

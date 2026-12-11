@@ -85,6 +85,46 @@ pub fn build_sequential_timeline(
     segments
 }
 
+pub fn build_single_pass_timeline(
+    clip_dur: f64,
+    catalog: &[BrollCatalogItem],
+) -> Vec<SplitScreenSegment> {
+    let items: Vec<_> = catalog.iter().filter(|item| usable_broll(item)).collect();
+    if items.is_empty() || !clip_dur.is_finite() || clip_dur <= 0. {
+        return vec![];
+    }
+    let total: f64 = items
+        .iter()
+        .map(|item| effective_broll_duration(item))
+        .sum();
+    let equal = total > clip_dur;
+    let mut segments = Vec::new();
+    let mut start = 0.;
+    for (i, item) in items.iter().enumerate() {
+        let end = if equal {
+            if i + 1 == items.len() {
+                clip_dur
+            } else {
+                clip_dur * ((i + 1) as f64 / items.len() as f64)
+            }
+        } else {
+            (start + effective_broll_duration(item).max(1. / 30.)).min(clip_dur)
+        };
+        if end > start {
+            segments.push(SplitScreenSegment {
+                at_start: start,
+                at_end: end,
+                clip_id: item.id.clone(),
+                source_start_sec: Some(0.),
+                source_end_sec: None,
+                reason: None,
+            });
+            start = end;
+        }
+    }
+    segments
+}
+
 pub fn normalize_split_timeline(
     raw: Vec<SplitScreenSegment>,
     clip_dur: f64,
@@ -94,11 +134,22 @@ pub fn normalize_split_timeline(
 }
 
 pub(crate) fn normalize_split_timeline_with_options(
+    raw: Vec<SplitScreenSegment>,
+    clip_dur: f64,
+    catalog: &[BrollCatalogItem],
+    min_segment_sec: f64,
+    manual: bool,
+) -> Vec<SplitScreenSegment> {
+    normalize_split_timeline_for_mode(raw, clip_dur, catalog, min_segment_sec, manual, false)
+}
+
+pub(crate) fn normalize_split_timeline_for_mode(
     mut raw: Vec<SplitScreenSegment>,
     clip_dur: f64,
     catalog: &[BrollCatalogItem],
     min_segment_sec: f64,
     manual: bool,
+    loop_active: bool,
 ) -> Vec<SplitScreenSegment> {
     if !clip_dur.is_finite() || clip_dur <= 0. {
         return vec![];
@@ -115,9 +166,11 @@ pub(crate) fn normalize_split_timeline_with_options(
         if !seg.at_start.is_finite() || !seg.at_end.is_finite() {
             continue;
         }
-        let previous_end = segments.last().map_or(0., |prev| prev.at_end);
-        seg.at_start = seg.at_start.clamp(previous_end, clip_dur);
-        seg.at_end = seg.at_end.clamp(0., clip_dur);
+        if !loop_active {
+            let previous_end = segments.last().map_or(0., |prev| prev.at_end);
+            seg.at_start = seg.at_start.clamp(previous_end, clip_dur);
+            seg.at_end = seg.at_end.clamp(0., clip_dur);
+        }
         if seg.at_end <= seg.at_start {
             continue;
         }
@@ -138,7 +191,11 @@ pub(crate) fn normalize_split_timeline_with_options(
         segments.push(seg);
     }
     if segments.is_empty() {
-        return build_sequential_timeline(clip_dur, catalog, 0.);
+        return if loop_active {
+            build_single_pass_timeline(clip_dur, catalog)
+        } else {
+            build_sequential_timeline(clip_dur, catalog, 0.)
+        };
     }
     let longest = segments
         .iter()
@@ -154,13 +211,23 @@ pub(crate) fn normalize_split_timeline_with_options(
             (i == longest || s.at_end - s.at_start >= min_segment_sec - frame_slack).then_some(s)
         })
         .collect();
-    segments[0].at_start = 0.;
-    for i in 1..segments.len() {
-        segments[i - 1].at_end = segments[i].at_start;
-    }
-    let last = segments.last_mut().unwrap();
-    if last.source_end_sec.is_none() {
-        last.at_end = clip_dur;
+    if loop_active {
+        let mut cursor = 0.;
+        for seg in &mut segments {
+            let span = (seg.at_end - seg.at_start).max(0.);
+            seg.at_start = cursor;
+            seg.at_end = cursor + span;
+            cursor = seg.at_end;
+        }
+    } else {
+        segments[0].at_start = 0.;
+        for i in 1..segments.len() {
+            segments[i - 1].at_end = segments[i].at_start;
+        }
+        let last = segments.last_mut().unwrap();
+        if last.source_end_sec.is_none() {
+            last.at_end = clip_dur;
+        }
     }
     segments
 }

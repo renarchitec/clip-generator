@@ -153,6 +153,14 @@ test('sanitizeTemplateSettings keeps three-panel banner zoom/pan clamped and dro
   const two = sanitizeTemplateSettings({ aspectRatio: '9:16', splitScreen: { enabled: true, clips: [], ...frames } });
   assert.equal(two.splitScreen?.topZoom, undefined);
   assert.equal(two.splitScreen?.bottomPanY, undefined);
+  assert.equal(sanitizeTemplateSettings({
+    aspectRatio: '9:16',
+    splitScreen: { enabled: true, loopSecondary: true, clips: [{ id: 'b1', kind: 'upload', mediaId: 'm1' }] },
+  }).splitScreen?.loopSecondary, true);
+  assert.equal(sanitizeTemplateSettings({
+    aspectRatio: '9:16',
+    splitScreen: { enabled: true, loopSecondary: false, clips: [{ id: 'b1', kind: 'upload', mediaId: 'm1' }] },
+  }).splitScreen?.loopSecondary, undefined);
 });
 
 test('sanitizeTemplateSettings disables portrait-only options for 16:9', () => {

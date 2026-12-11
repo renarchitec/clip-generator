@@ -785,6 +785,174 @@ fn shifted_broll_spans(
     spans
 }
 
+pub fn quantize_offset_frames(seconds: f64) -> i64 {
+    if !seconds.is_finite() || seconds == 0. {
+        return 0;
+    }
+    (seconds * 30.).round() as i64
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LoopCycleSlice<'a> {
+    pub clip_id: &'a str,
+    pub source_start: f64,
+    pub frames: u64,
+    pub prefix_start: u64,
+    pub prefix_end: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum LoopFragmentKey {
+    LeadHold,
+    FullSlice(usize),
+    PartialHead,
+    PartialTail,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LoopRenderFragment<'a> {
+    pub key: LoopFragmentKey,
+    pub clip_id: &'a str,
+    pub source_start: f64,
+    pub frames: u64,
+    pub hold: bool,
+}
+
+pub(crate) fn build_loop_base_cycle<'a>(
+    segments: &'a [SplitScreenSegment],
+    prepared_map: &HashMap<String, PreparedBrollClip>,
+) -> Result<Vec<LoopCycleSlice<'a>>> {
+    let mut slices = Vec::new();
+    let mut prefix = 0_u64;
+    for seg in segments {
+        let clip = prepared_map
+            .get(&seg.clip_id)
+            .ok_or_else(|| anyhow!("unknown B-roll clip {}", seg.clip_id))?;
+        let requested = (seg.at_end - seg.at_start).max(0.);
+        if requested <= 1e-4 {
+            continue;
+        }
+        let (source_start, effective_len) = if clip.is_image {
+            (0., requested)
+        } else {
+            let eof = clip.duration_sec.max(0.);
+            if eof <= 1e-4 {
+                continue;
+            }
+            let raw_start = seg
+                .source_start_sec
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.)
+                .max(0.);
+            let source_start = raw_start.min((eof - 0.05).max(0.));
+            let explicit_cap = seg
+                .source_end_sec
+                .filter(|v| v.is_finite())
+                .map(|end| (end - source_start).max(0.));
+            let eof_cap = (eof - source_start).max(0.);
+            let mut len = requested.min(eof_cap);
+            if let Some(cap) = explicit_cap {
+                len = len.min(cap);
+            }
+            (source_start, len)
+        };
+        if effective_len <= 1e-4 {
+            continue;
+        }
+        let frames = (effective_len * 30.).round().max(1.) as u64;
+        slices.push(LoopCycleSlice {
+            clip_id: &seg.clip_id,
+            source_start,
+            frames,
+            prefix_start: prefix,
+            prefix_end: prefix + frames,
+        });
+        prefix += frames;
+    }
+    if slices.is_empty() {
+        bail!("invalid B-roll loop cycle");
+    }
+    Ok(slices)
+}
+
+pub(crate) fn expand_loop_cycle_plan<'a>(
+    slices: &[LoopCycleSlice<'a>],
+    total_frames: u64,
+    offset_frames: i64,
+) -> Vec<LoopRenderFragment<'a>> {
+    let cycle_frames = slices.last().map_or(0, |s| s.prefix_end);
+    if cycle_frames == 0 || total_frames == 0 {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    let lead_frames = if offset_frames > 0 {
+        (offset_frames as u64).min(total_frames)
+    } else {
+        0
+    };
+    if lead_frames > 0 {
+        out.push(LoopRenderFragment {
+            key: LoopFragmentKey::LeadHold,
+            clip_id: slices[0].clip_id,
+            source_start: slices[0].source_start,
+            frames: lead_frames,
+            hold: true,
+        });
+    }
+    let mut remaining = total_frames - lead_frames;
+    if remaining == 0 {
+        return out;
+    }
+
+    let c_i64 = cycle_frames as i64;
+    let rel0 = lead_frames as i64 - offset_frames;
+    let p0 = (((rel0 % c_i64) + c_i64) % c_i64) as u64;
+    let mut idx = slices
+        .iter()
+        .position(|s| p0 >= s.prefix_start && p0 < s.prefix_end)
+        .unwrap_or(0);
+    let local_offset = p0 - slices[idx].prefix_start;
+
+    if local_offset > 0 {
+        let avail = slices[idx].frames - local_offset;
+        let take = remaining.min(avail);
+        out.push(LoopRenderFragment {
+            key: LoopFragmentKey::PartialHead,
+            clip_id: slices[idx].clip_id,
+            source_start: slices[idx].source_start + (local_offset as f64 / 30.),
+            frames: take,
+            hold: false,
+        });
+        remaining -= take;
+        idx = (idx + 1) % slices.len();
+    }
+
+    while remaining > 0 {
+        let s = &slices[idx];
+        if remaining >= s.frames {
+            out.push(LoopRenderFragment {
+                key: LoopFragmentKey::FullSlice(idx),
+                clip_id: s.clip_id,
+                source_start: s.source_start,
+                frames: s.frames,
+                hold: false,
+            });
+            remaining -= s.frames;
+            idx = (idx + 1) % slices.len();
+        } else {
+            out.push(LoopRenderFragment {
+                key: LoopFragmentKey::PartialTail,
+                clip_id: s.clip_id,
+                source_start: s.source_start,
+                frames: remaining,
+                hold: false,
+            });
+            remaining = 0;
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn render_broll_track(
     segments: &[SplitScreenSegment],
@@ -794,6 +962,7 @@ pub async fn render_broll_track(
     fit: SplitPanelFit,
     clip_dur: f64,
     sync_offset_sec: f64,
+    loop_secondary: bool,
     need_audio: bool,
     out_path: &Path,
     tools: &ToolPaths,
@@ -806,6 +975,150 @@ pub async fn render_broll_track(
     }
     let piece_dir = tempfile::tempdir_in(out_path.parent().context("no B-roll output directory")?)?;
     let mut list = String::from("ffconcat version 1.0\n");
+
+    let has_video = segments
+        .iter()
+        .any(|seg| prepared_map.get(&seg.clip_id).is_some_and(|c| !c.is_image));
+    if loop_secondary && has_video {
+        let total_frames = (clip_dur * 30.).round().max(1.) as u64;
+        let offset_frames = quantize_offset_frames(sync_offset_sec);
+        let slices = build_loop_base_cycle(segments, prepared_map)?;
+        let fragments = expand_loop_cycle_plan(&slices, total_frames, offset_frames);
+        let mut encoded_pieces: HashMap<LoopFragmentKey, String> = HashMap::new();
+        let mut audio_cache: HashMap<String, bool> = HashMap::new();
+
+        for frag in &fragments {
+            let duration = frag.frames as f64 / 30.;
+            let piece_name = if let Some(existing) = encoded_pieces.get(&frag.key) {
+                existing.clone()
+            } else {
+                let name = match frag.key {
+                    LoopFragmentKey::LeadHold => "piece-lead.mov".to_owned(),
+                    LoopFragmentKey::PartialHead => "piece-head.mov".to_owned(),
+                    LoopFragmentKey::FullSlice(i) => format!("piece-full-{i}.mov"),
+                    LoopFragmentKey::PartialTail => "piece-tail.mov".to_owned(),
+                };
+                let clip = prepared_map
+                    .get(frag.clip_id)
+                    .ok_or_else(|| anyhow!("unknown B-roll clip {}", frag.clip_id))?;
+                let mut cmd = tools::ffmpeg_threaded(&tools.ffmpeg, filter_threads);
+                let norm = if clip.is_image {
+                    "trim=end_frame=1,setpts=PTS-STARTPTS"
+                } else {
+                    "setpts=PTS-STARTPTS,fps=30"
+                };
+                let mut graph = format!("[0:v:0]{norm}[norm];");
+                graph.push_str(&fit_panel_filter("[norm]", w, h, fit, "[fit]"));
+                if clip.is_image {
+                    cmd.arg("-i").arg(&clip.path);
+                    graph.push_str(&format!(
+                        ";[fit]format=yuv420p,loop=loop={}:size=1:start=0,settb=1/30,setpts=N[v]",
+                        frag.frames - 1
+                    ));
+                    if need_audio {
+                        tools::silence(&mut cmd, duration + 0.1);
+                        graph.push_str(&format!(
+                            ";[1:a:0]aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,atrim=end_sample={}[a]",
+                            frag.frames * 1470
+                        ));
+                    }
+                } else {
+                    let last_frame = (clip.duration_sec - 1. / 30.).max(0.);
+                    let seek_start = secondary_seek(frag.source_start.min(last_frame), clip);
+                    cmd.args(["-ss", &format!("{seek_start:.6}"), "-i"])
+                        .arg(&clip.path);
+                    graph.push_str(";[fit]");
+                    if frag.hold {
+                        graph.push_str("trim=end_frame=1,");
+                    } else {
+                        graph.push_str(&format!("trim=duration={duration:.6},"));
+                    }
+                    graph.push_str(&format!(
+                        "tpad=stop_mode=clone:stop_duration={duration:.6},trim=end_frame={},setpts=PTS-STARTPTS[v]",
+                        frag.frames
+                    ));
+                    if need_audio {
+                        graph.push(';');
+                        let has_audio = if !frag.hold && frag.source_start < clip.duration_sec {
+                            if let Some(&cached) = audio_cache.get(frag.clip_id) {
+                                cached
+                            } else {
+                                let probed = tools::probe_media_cancel(
+                                    &tools.ffprobe,
+                                    &clip.path,
+                                    cancel,
+                                )
+                                .await?
+                                .has_audio;
+                                audio_cache.insert(frag.clip_id.to_owned(), probed);
+                                probed
+                            }
+                        } else {
+                            false
+                        };
+                        if has_audio {
+                            graph.push_str(&format!(
+                                "[0:a:0]aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,atrim=0:{duration:.6},apad=whole_dur={duration:.6},atrim=end_sample={}[a]",
+                                frag.frames * 1470
+                            ));
+                        } else {
+                            tools::silence(&mut cmd, duration + 0.1);
+                            graph.push_str(&format!(
+                                "[1:a:0]aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,atrim=end_sample={}[a]",
+                                frag.frames * 1470
+                            ));
+                        }
+                    }
+                }
+                cmd.args(["-filter_complex", &graph, "-map", "[v]"]);
+                if clip.is_image {
+                    cmd.args(["-r", "30"]);
+                }
+                tools::video_encoder_intermediate(&mut cmd);
+                if need_audio {
+                    cmd.args([
+                        "-map",
+                        "[a]",
+                        "-c:a",
+                        "pcm_s16le",
+                        "-ac",
+                        "2",
+                        "-ar",
+                        "44100",
+                    ]);
+                }
+                tools::run(
+                    cmd.args(["-t", &format!("{duration:.6}")])
+                        .arg(piece_dir.path().join(&name)),
+                    timeout,
+                    cancel,
+                )
+                .await?;
+                encoded_pieces.insert(frag.key, name.clone());
+                name
+            };
+            list.push_str(&format!("file {piece_name}\nduration {duration:.6}\n"));
+        }
+
+        let exact_dur = total_frames as f64 / 30.;
+        let list_path = piece_dir.path().join("pieces.ffconcat");
+        fs::write(&list_path, list)?;
+        let mut cmd = tools::ffmpeg(&tools.ffmpeg);
+        cmd.args(["-f", "concat", "-i"])
+            .arg(list_path)
+            .args(["-map", "0:v:0", "-c:v", "copy"]);
+        if need_audio {
+            cmd.args(["-map", "0:a:0", "-c:a", "aac", "-ac", "2", "-ar", "44100"]);
+        }
+        tools::run(
+            cmd.args(["-t", &format!("{exact_dur:.6}")]).arg(out_path),
+            timeout,
+            cancel,
+        )
+        .await?;
+        return Ok(());
+    }
+
     let mut prev_frame = 0;
     let total_frames = (clip_dur * 30. - 1e-6).ceil() as u64;
     let spans = shifted_broll_spans(segments, clip_dur, sync_offset_sec);
@@ -1449,6 +1762,7 @@ mod tests {
                 SplitPanelFit::Cover,
                 3.,
                 offset,
+                false,
                 true,
                 &out,
                 &tools,
@@ -1578,6 +1892,7 @@ mod tests {
             SplitPanelFit::Cover,
             4.,
             0.,
+            false,
             true,
             &out,
             &tools,
@@ -2301,5 +2616,85 @@ mod tests {
             .run_job(&missing, &cancel, |_| std::future::ready(()))
             .await
             .is_err());
+    }
+
+    fn prepared(id: &str, duration_sec: f64) -> PreparedBrollClip {
+        PreparedBrollClip {
+            id: id.into(),
+            label: id.into(),
+            description: None,
+            path: format!("{id}.mp4").into(),
+            duration_sec,
+            source_start_sec: 0.,
+            fps: 30.,
+            is_image: false,
+        }
+    }
+
+    fn seg(id: &str, at_start: f64, at_end: f64, source_start: f64, source_end: Option<f64>) -> SplitScreenSegment {
+        SplitScreenSegment {
+            at_start,
+            at_end,
+            clip_id: id.into(),
+            source_start_sec: Some(source_start),
+            source_end_sec: source_end,
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn loop_cycle_quantizes_offsets_and_expands_mid_cycle_fragments() {
+        assert_eq!(quantize_offset_frames(0.5), 15);
+        assert_eq!(quantize_offset_frames(-0.5), -15);
+        assert_eq!(quantize_offset_frames(1. / 60.), 1);
+        assert_eq!(30 * 1470, 44_100);
+
+        let mut prepared_map = HashMap::new();
+        prepared_map.insert("a".into(), prepared("a", 4.));
+        prepared_map.insert("b".into(), prepared("b", 3.));
+        let segments = vec![
+            seg("a", 0., 2., 0., Some(1.)),
+            seg("b", 2., 2.5, 0.5, None),
+        ];
+        let slices = build_loop_base_cycle(&segments, &prepared_map).unwrap();
+        assert_eq!(slices[0].frames, 30);
+        assert_eq!(slices[1].frames, 15);
+        assert_eq!(slices[1].prefix_end, 45);
+
+        let lead = expand_loop_cycle_plan(&slices, 60, 15);
+        assert_eq!(lead[0].key, LoopFragmentKey::LeadHold);
+        assert!(lead[0].hold);
+        assert_eq!(lead[0].frames, 15);
+        assert_eq!(lead.iter().map(|f| f.frames).sum::<u64>(), 60);
+
+        let negative = expand_loop_cycle_plan(&slices, 20, -15);
+        assert!(!negative[0].hold);
+        assert_eq!(negative[0].key, LoopFragmentKey::PartialHead);
+        assert_eq!(negative[0].frames, 15);
+        assert!((negative[0].source_start - 0.5).abs() < 1e-9);
+        assert_eq!(negative[1].key, LoopFragmentKey::PartialTail);
+        assert_eq!(negative[1].frames, 5);
+        assert_eq!(negative.iter().map(|f| f.frames).sum::<u64>(), 20);
+
+        let short = expand_loop_cycle_plan(&slices, 50, 0);
+        assert_eq!(short.iter().map(|f| f.frames).sum::<u64>(), 50);
+        assert_eq!(short.last().unwrap().key, LoopFragmentKey::PartialTail);
+        assert_eq!(short.last().unwrap().frames, 5);
+    }
+
+    #[test]
+    fn loop_secondary_defaults_off_and_stays_off_for_three_panel() {
+        let off: crate::models::SplitScreenConfig =
+            serde_json::from_value(json!({"enabled": true})).unwrap();
+        assert!(!off.loop_secondary_active());
+        let on: crate::models::SplitScreenConfig =
+            serde_json::from_value(json!({"enabled": true, "loopSecondary": true})).unwrap();
+        assert!(on.loop_secondary_active());
+        let three: crate::models::SplitScreenConfig = serde_json::from_value(
+            json!({"enabled": true, "layout": "three_panel", "loopSecondary": true}),
+        )
+        .unwrap();
+        assert!(three.loop_secondary);
+        assert!(!three.loop_secondary_active());
     }
 }

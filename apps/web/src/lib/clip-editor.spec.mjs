@@ -411,7 +411,15 @@ test('prepareEditorSaveSettings preserves splitScreen, strips clip filePath, and
   })
   assert.equal('syncOffsetSec' in sanitizeEditorSplitScreen({ ...split, syncOffsetSec: 0 }), false)
   assert.equal('syncOffsetSec' in sanitizeEditorSplitScreen({ ...split, layout: 'three_panel' }), false)
+  assert.equal(sanitizeEditorSplitScreen({ ...split, loopSecondary: true }).loopSecondary, true)
+  assert.equal('loopSecondary' in sanitizeEditorSplitScreen({ ...split, loopSecondary: false }), false)
+  assert.equal('loopSecondary' in sanitizeEditorSplitScreen({ ...split, layout: 'three_panel', loopSecondary: true }), false)
   assert.equal(settingsDiffer(base, { ...base, splitScreen: { ...split, syncOffsetSec: -0.5 } }), true)
+  assert.equal(settingsDiffer(base, { ...base, splitScreen: { ...split, loopSecondary: true } }), true)
+  assert.deepEqual(computeSecondaryPreviewTime({
+    primaryTimeSec: 12, trimStartSec: 10, trimEndSec: 20, secondaryKind: 'upload',
+    secondaryStartSec: 0, secondaryDurationSec: 2, syncOffsetSec: 0, loopSecondary: true,
+  }), { elementTime: 0, state: 'playing', waitRemainingSec: 0, cycleIndex: 1 })
 })
 
 test('sourcePrepMatchesTrim and isRangeCoveredBySource use covered bounds, reachedEof, and loaded video span', () => {
@@ -811,6 +819,14 @@ test('motion math across all 5 presets, CSS transform, reflow on cut, and compos
   assert.equal(needsCompositionPreviewForMotion({ motionSegments: motion, reframe: 'face_tracking' }), true)
   assert.equal(needsCompositionPreviewForMotion({ motionSegments: motion, reframe: 'center_crop' }), false)
   assert.equal(needsCompositionPreviewForMotion({ motionSegments: null, reframe: 'face_tracking' }), false)
+  const loopSplit = { enabled: true, loopSecondary: true, clips: [{ id: 'b', mediaType: 'video' }] }
+  assert.equal(needsCompositionPreviewForMotion({ motionSegments: motion, splitScreen: loopSplit, sourcesReady: true }), true)
+  assert.equal(needsCompositionPreviewForMotion({ motionSegments: motion, splitScreen: loopSplit, sourcesReady: false }), false)
+  assert.equal(needsCompositionPreviewForMotion({
+    motionSegments: motion,
+    splitScreen: { ...loopSplit, layout: 'three_panel' },
+    sourcesReady: true,
+  }), true)
   assert.equal(isCompositionStaleError({ status: 409, body: { code: 'composition_stale' } }), true)
   assert.equal(isCaptionSourceIncompleteError({ status: 422, body: { code: 'caption_source_incomplete' } }), true)
 })

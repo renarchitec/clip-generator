@@ -130,6 +130,8 @@ export interface SplitScreenConfig {
   secondaryVolume: number
   /** Secondary shift in seconds (-300..300; positive starts later, negative earlier). */
   syncOffsetSec?: number
+  /** Repeat the secondary B-roll cycle across the full primary duration (two-panel video only). */
+  loopSecondary?: boolean
   matchMode: SplitMatchMode
   clips: SplitScreenClipSource[]
 }
@@ -146,6 +148,22 @@ export function resolveSplitSyncOffset(
 ): number {
   if (!config || config.layout === "three_panel") return 0
   return clampSplitSyncOffset(config.syncOffsetSec)
+}
+
+export function resolveSplitLoopSecondary(
+  config?: Pick<SplitScreenConfig, "layout" | "loopSecondary"> | null,
+): boolean {
+  if (!config || config.layout === "three_panel") return false
+  return config.loopSecondary === true
+}
+
+export function isSplitLoopSecondaryEffective(
+  config?: Pick<SplitScreenConfig, "layout" | "loopSecondary" | "clips"> | null,
+): boolean {
+  return (
+    resolveSplitLoopSecondary(config) &&
+    Boolean(config?.clips?.some((clip) => clip.mediaType !== "image"))
+  )
 }
 
 export function splitScreenRatioTopFraction(ratio: SplitScreenRatio): number {

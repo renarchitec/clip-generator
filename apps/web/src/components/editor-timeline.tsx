@@ -17,6 +17,7 @@ import {
   Pause,
   Play,
   Redo2,
+  Repeat,
   RotateCcw,
   Scissors,
   SlidersHorizontal,
@@ -72,6 +73,7 @@ export type TimelineMode = "normal" | "motion"
 export type SplitCutTimelineProps = {
   swap: boolean
   syncOffsetSec: number
+  loopSecondary?: boolean
   primarySegments: MediaCutSegment[]
   secondarySegments: SplitScreenSegment[]
   totalOutDuration: number
@@ -114,6 +116,7 @@ export type NleTimelineProps = {
   secondary?: {
     swap: boolean
     syncOffsetSec: number
+    loopSecondary?: boolean
     segments: SplitScreenSegment[]
     maxDurationByClipId?: Record<string, number>
     onChangeSegments: (next: SplitScreenSegment[]) => void
@@ -270,6 +273,7 @@ export function EditorTimeline({
   const hasSecondary = Boolean(nle?.secondary || splitCut)
   const secondarySwap = nle ? Boolean(nle.secondary?.swap) : Boolean(splitCut?.swap)
   const secondarySyncOffset = nle ? (nle.secondary?.syncOffsetSec ?? 0) : (splitCut?.syncOffsetSec ?? 0)
+  const secondaryLoop = nle ? Boolean(nle.secondary?.loopSecondary) : Boolean(splitCut?.loopSecondary)
   const secondarySegments = useMemo(
     () => (nle ? (nle.secondary?.segments ?? []) : (splitCut?.secondarySegments ?? [])),
     [nle, splitCut?.secondarySegments],
@@ -1055,6 +1059,29 @@ export function EditorTimeline({
               )}
             </div>
           )}
+
+          {secondaryLoop && (() => {
+            const cycleVisualEnd = secondarySegments.reduce(
+              (max, seg) => Math.max(max, seg.atEnd + secondarySyncOffset),
+              Number.NEGATIVE_INFINITY,
+            )
+            if (!Number.isFinite(cycleVisualEnd) || cycleVisualEnd >= totalDurationSec - 1e-3) return null
+            const startSec = Math.max(0, cycleVisualEnd)
+            const leftPx = startSec * pxPerSecond
+            const widthPx = Math.max(0, (totalDurationSec - startSec) * pxPerSecond)
+            if (widthPx < 2) return null
+            return (
+              <div
+                aria-hidden="true"
+                style={{ left: `${leftPx}px`, width: `${widthPx}px` }}
+                className="pointer-events-none absolute inset-y-1 z-0 flex items-center justify-center overflow-hidden rounded-md border border-dashed border-amber-700/40 bg-amber-500/10 dark:border-amber-400/40 dark:bg-amber-400/10"
+              >
+                {widthPx >= 28 && (
+                  <Repeat className="size-3.5 text-amber-800/80 dark:text-amber-300/80" />
+                )}
+              </div>
+            )
+          })()}
 
           {secondarySegments.map((seg, index) => {
             const visStart = Math.max(0, seg.atStart + secondarySyncOffset)

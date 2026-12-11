@@ -112,6 +112,32 @@ test('sync offset validates for two-panel jobs, rounds to milliseconds, and stri
   assert.equal(sanitizeTemplateSplitScreen({ ...split, layout: 'three_panel', syncOffsetSec: -1 }, '9:16')?.syncOffsetSec, undefined);
 });
 
+test('loopSecondary is a strict boolean, omitted when false, and ignored for three panels', async () => {
+  const { resolver } = fixture();
+  const validate = (patch: Record<string, unknown>) => pipe.transform({
+    mode: 'manual', primarySource: primary, splitScreen: { ...split, ...patch },
+  }, { type: 'body', metatype: CreateJobDto });
+  for (const loopSecondary of ['true', 1, 0]) {
+    await assert.rejects(validate({ loopSecondary }), BadRequestException);
+    await assert.rejects(resolver.resolveSplitScreen(userId, { ...split, loopSecondary: loopSecondary as never }, opts), BadRequestException);
+  }
+  const on = await resolver.resolveSplitScreen(userId, (await validate({ loopSecondary: true })).splitScreen, opts);
+  assert.equal(on?.loopSecondary, true);
+  const off = await resolver.resolveSplitScreen(userId, (await validate({ loopSecondary: false })).splitScreen, opts);
+  assert.equal(Object.hasOwn(off!, 'loopSecondary'), false);
+  const absent = await resolver.resolveSplitScreen(userId, (await validate({})).splitScreen, opts);
+  assert.equal(Object.hasOwn(absent!, 'loopSecondary'), false);
+  const three = await resolver.resolveSplitScreen(
+    userId,
+    (await validate({ layout: 'three_panel', clips: [], loopSecondary: true })).splitScreen,
+    { ...opts, allowPartialThreePanel: true },
+  );
+  assert.equal(Object.hasOwn(three!, 'loopSecondary'), false);
+  assert.equal(sanitizeTemplateSplitScreen({ ...split, loopSecondary: true }, '9:16')?.loopSecondary, true);
+  assert.equal(sanitizeTemplateSplitScreen({ ...split, loopSecondary: false }, '9:16')?.loopSecondary, undefined);
+  assert.equal(sanitizeTemplateSplitScreen({ ...split, layout: 'three_panel', loopSecondary: true }, '9:16')?.loopSecondary, undefined);
+});
+
 test('MediaService rejects size/quota violations and removes temp files', async () => {
   const root = await mkdtemp(join(tmpdir(), 'clip-media-'));
   const prisma = { mediaAsset: { count: async () => MEDIA_MAX_PER_USER } };

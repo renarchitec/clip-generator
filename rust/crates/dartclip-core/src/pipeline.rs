@@ -1439,6 +1439,7 @@ impl Pipeline {
                 split.config.secondary_fit,
                 duration,
                 split.config.sync_offset(),
+                split.config.loop_secondary_active(),
                 vol > 0.001,
                 &path,
                 &self.config.tools,
@@ -2961,16 +2962,34 @@ impl Pipeline {
         manual: Option<&[SplitScreenSegment]>,
         cancel: &CancellationToken,
     ) -> Result<Vec<SplitScreenSegment>> {
+        let loop_active = split.config.loop_secondary_active()
+            && split.catalog.iter().any(|item| !item.is_image);
         if let Some(segments) = manual.filter(|s| !s.is_empty()) {
-            return Ok(llm::normalize_split_timeline_with_options(
+            return Ok(llm::normalize_split_timeline_for_mode(
                 segments.to_vec(),
                 end - start,
                 &split.catalog,
                 0.2,
                 true,
+                loop_active,
             ));
         }
         let offset = split.config.sync_offset();
+        if loop_active {
+            if split.catalog.len() > 1 {
+                if let Some(llm) = self
+                    .llm
+                    .as_ref()
+                    .filter(|_| split.config.auto_match() && !cues.is_empty())
+                {
+                    let result = tokio::select! { biased; _ = cancel.cancelled() => bail!("job cancelled"), result = llm.plan_split_screen_timeline(start, end, cues, &split.catalog) => result };
+                    if let Some(timeline) = result.filter(|s| !s.is_empty()) {
+                        return Ok(timeline);
+                    }
+                }
+            }
+            return Ok(llm::build_single_pass_timeline(end - start, &split.catalog));
+        }
         if offset.abs() > 1e-4 && split.catalog.len() == 1 && !split.catalog[0].is_image {
             return Ok(llm::build_sequential_timeline(
                 end - start,
@@ -7255,8 +7274,19 @@ impl Pipeline {
                             .clips
                             .get(&split.catalog[0].id)
                             .context("missing B-roll source")?;
-                        let secondary_seek =
-                            split_screen::secondary_seek(-split.config.sync_offset(), first);
+                        let offset = split.config.sync_offset();
+                        let desired_seek = if split.config.loop_secondary_active() && !first.is_image {
+                            let c_frames = (first.duration_sec * 30.).round().max(1.) as i64;
+                            let o_frames = split_screen::quantize_offset_frames(offset);
+                            if o_frames > 0 {
+                                0.
+                            } else {
+                                (((-o_frames) % c_frames + c_frames) % c_frames) as f64 / 30.
+                            }
+                        } else {
+                            -offset
+                        };
+                        let secondary_seek = split_screen::secondary_seek(desired_seek, first);
                         (first.path.clone(), None, secondary_seek, first.is_image)
                     };
                 let layout = split_screen::split_panel_dims_for(&split.config);

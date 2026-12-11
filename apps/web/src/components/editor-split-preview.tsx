@@ -23,6 +23,7 @@ import {
   resolveSecondarySegments,
 } from "@/lib/split-cuts"
 import {
+  isSplitLoopSecondaryEffective,
   resolveSplitSyncOffset,
   resolveTwoPanelPcts,
   sourceVideo,
@@ -70,6 +71,7 @@ export function triggerSplitSecondaryPlay(input: {
   secondaryTimelineOffset?: number | null
   secondaryDurationSec?: number | null
   syncOffsetSec: number
+  loopSecondary?: boolean
   secondaryVolume: number
   muted: boolean
   primarySegments?: MediaCutSegment[]
@@ -101,6 +103,7 @@ export function triggerSplitSecondaryPlay(input: {
             segments: input.secondarySegments,
             clips: input.allClips,
             syncOffsetSec: input.syncOffsetSec,
+            loopSecondary: input.loopSecondary,
             secondarySources: input.secondarySources,
             secondaryDurations:
               activeId && duration != null ? { [activeId]: duration } : undefined,
@@ -116,6 +119,7 @@ export function triggerSplitSecondaryPlay(input: {
           secondaryEndSec: input.secondaryEndSec,
           secondaryTimelineOffset: input.secondaryTimelineOffset,
           syncOffsetSec: input.syncOffsetSec,
+          loopSecondary: input.loopSecondary,
           secondaryDurationSec: duration,
         })
 
@@ -271,6 +275,7 @@ export function EditorSplitPreview({
   )
   const { topPct, bottomPct } = resolveTwoPanelPcts(splitScreen)
   const syncOffsetSec = resolveSplitSyncOffset(splitScreen)
+  const loopSecondary = isSplitLoopSecondaryEffective({ ...splitScreen, clips: allClips?.length ? allClips : splitScreen.clips })
 
   const useCutSync = Boolean(primarySegments && primarySegments.length > 0)
   const resolvedPrimary = useMemo(
@@ -286,8 +291,11 @@ export function EditorSplitPreview({
     [allClips, splitScreen.clips],
   )
   const resolvedSecondary = useMemo(
-    () => resolveSecondarySegments(secondarySegments, resolvedClips, totalOutDuration),
-    [secondarySegments, resolvedClips, totalOutDuration],
+    () =>
+      resolveSecondarySegments(secondarySegments, resolvedClips, totalOutDuration, {
+        loopSecondary,
+      }),
+    [loopSecondary, secondarySegments, resolvedClips, totalOutDuration],
   )
   const resolvedSecondarySources = useMemo(() => {
     if (secondarySources) return secondarySources
@@ -331,6 +339,7 @@ export function EditorSplitPreview({
   const audioRef = useRef({ muted, volume: secondaryVolume, silent: true })
   const secondaryDurationsRef = useRef<Record<string, number>>({})
   const lastSecondarySegRef = useRef<number>(-1)
+  const lastCycleRef = useRef<number | null>(null)
   const callbacksRef = useRef({ onPrimaryTimeUpdate, onPrimaryEnded })
   callbacksRef.current = { onPrimaryTimeUpdate, onPrimaryEnded }
 
@@ -389,6 +398,7 @@ export function EditorSplitPreview({
             segments: resolvedSecondary,
             clips: resolvedClips,
             syncOffsetSec,
+            loopSecondary,
             secondarySources: resolvedSecondarySources,
             secondaryDurations: secondaryDurationsRef.current,
           })
@@ -405,6 +415,7 @@ export function EditorSplitPreview({
               secondaryEndSec: activeClip.endSec,
               secondaryTimelineOffset: activeSecondarySource?.timelineOffset ?? 0,
               syncOffsetSec,
+              loopSecondary,
               secondaryDurationSec: activeDur ?? activeClip.durationSec,
             }),
           }
@@ -418,6 +429,9 @@ export function EditorSplitPreview({
 
       const segChanged = target.segmentIndex !== lastSecondarySegRef.current
       lastSecondarySegRef.current = target.segmentIndex
+      const cycleChanged =
+        typeof target.cycleIndex === "number" && lastCycleRef.current !== target.cycleIndex
+      lastCycleRef.current = typeof target.cycleIndex === "number" ? target.cycleIndex : null
 
       updateBadge(target.state, target.waitRemainingSec)
       const audio = audioRef.current
@@ -438,7 +452,7 @@ export function EditorSplitPreview({
           target.elementTime,
           target.state === "ended" && !useCutSync,
         )
-        if (forceSeek || segChanged || Math.abs(secondary.currentTime - desired) > 0.03) {
+        if (forceSeek || segChanged || cycleChanged || Math.abs(secondary.currentTime - desired) > 0.03) {
           secondary.currentTime = desired
         }
         return
@@ -448,6 +462,7 @@ export function EditorSplitPreview({
       if (
         forceSeek ||
         segChanged ||
+        cycleChanged ||
         Math.abs(secondary.currentTime - desired) > DRIFT_TOLERANCE_SEC
       ) {
         secondary.currentTime = desired
@@ -505,7 +520,7 @@ export function EditorSplitPreview({
         return
       }
       if (primary.playbackRate !== 1) primary.playbackRate = 1
-      if (now - lastDriftCheck >= DRIFT_CHECK_MS) {
+      if (loopSecondary || now - lastDriftCheck >= DRIFT_CHECK_MS) {
         lastDriftCheck = now
         syncSecondaryNow(false)
       }
@@ -559,6 +574,7 @@ export function EditorSplitPreview({
     activeClip,
     activeSecondarySource?.timelineOffset,
     isImageSecondary,
+    loopSecondary,
     primaryBlocked,
     primaryOffsetSec,
     primarySegmentMap,

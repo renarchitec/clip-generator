@@ -276,6 +276,11 @@ export class SplitScreenDto {
   @Max(SPLIT_SYNC_OFFSET_MAX)
   syncOffsetSec?: number;
 
+  @ValidateIf((config: SplitScreenDto) => config.layout !== 'three_panel')
+  @IsOptional()
+  @IsBoolean()
+  loopSecondary?: boolean;
+
   @ValidateIf((config: SplitScreenDto) => config.enabled)
   @IsIn(SPLIT_MATCH_MODES)
   matchMode: SplitMatchMode;

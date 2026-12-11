@@ -86,6 +86,7 @@ pub(crate) struct CompositionEntry {
     pub status: &'static str,
     pub code: Option<String>,
     pub analysis: Option<EditorCompositionAnalysis>,
+    pub secondary_trim_shifts: HashMap<String, f64>,
     pub generations: Vec<FileGen>,
     pub cancel: Option<CancellationToken>,
     pub updated_at: Instant,
@@ -1482,6 +1483,7 @@ pub(crate) async fn prepare_composition_preview(
         status: "preparing",
         code: None,
         analysis: None,
+        secondary_trim_shifts: plan.secondary_trim_shifts,
         generations: plan.generations,
         cancel: Some(cancel.clone()),
         updated_at: Instant::now(),
@@ -1521,7 +1523,10 @@ pub(crate) async fn prepare_composition_preview(
             match res {
                 Ok(comp) => {
                     current.frame_count = comp.frame_count;
-                    current.analysis = comp.analysis;
+                    current.analysis = normalize_composition_analysis_origins(
+                        comp.analysis,
+                        &current.secondary_trim_shifts,
+                    );
                     if verify_composition_entry(&bg_state.0.config.clips_dir, current).is_some() {
                         current.status = "ready";
                     } else {
@@ -1715,8 +1720,53 @@ struct ReadyCompositionPlan {
     expected_frames: u64,
     primary_offset: f64,
     primary_segment_map: Option<Vec<EditorSourceSegmentMap>>,
+    secondary_trim_shifts: HashMap<String, f64>,
     generations: Vec<FileGen>,
     job: JobData,
+}
+
+pub(crate) fn compute_secondary_composition_bounds(
+    clip_start_sec: Option<f64>,
+    clip_end_sec: Option<f64>,
+    cache_origin_sec: f64,
+) -> (f64, Option<f64>, f64) {
+    let round3 = |v: f64| (v * 1000.).round() / 1000.;
+    let clip_origin = clip_start_sec.filter(|v| v.is_finite()).unwrap_or(0.).max(0.);
+    let cache_origin = if cache_origin_sec.is_finite() {
+        cache_origin_sec.max(0.)
+    } else {
+        0.
+    };
+    let local_start = round3((clip_origin - cache_origin).max(0.));
+    let local_end = clip_end_sec
+        .filter(|v| v.is_finite())
+        .map(|e| round3(e - cache_origin).max(local_start + 0.05));
+    let trim_shift = round3((cache_origin - clip_origin).max(0.));
+    (local_start, local_end, trim_shift)
+}
+
+pub(crate) fn normalize_composition_analysis_origins(
+    mut analysis: Option<EditorCompositionAnalysis>,
+    trim_shifts: &HashMap<String, f64>,
+) -> Option<EditorCompositionAnalysis> {
+    if trim_shifts.is_empty() {
+        return analysis;
+    }
+    let round3 = |v: f64| (v * 1000.).round() / 1000.;
+    if let Some(ref mut a) = analysis {
+        if let Some(ref mut timeline) = a.split_timeline {
+            for seg in timeline.iter_mut() {
+                if let Some(&shift) = trim_shifts.get(&seg.clip_id).filter(|&&s| s > 0.) {
+                    seg.source_start_sec =
+                        Some(round3(seg.source_start_sec.unwrap_or(0.) + shift));
+                    if let Some(end) = seg.source_end_sec {
+                        seg.source_end_sec = Some(round3(end + shift));
+                    }
+                }
+            }
+        }
+    }
+    analysis
 }
 
 enum CompositionPlanOutcome {
@@ -1887,6 +1937,7 @@ async fn build_composition_plan(
         r
     });
 
+    let mut sec_offsets: HashMap<String, f64> = HashMap::new();
     if split["enabled"] == true {
         if three_panel {
             if let Some(clips) = split["clips"].as_array() {
@@ -1915,7 +1966,6 @@ async fn build_composition_plan(
                 }
             }
         } else {
-            let mut sec_offsets: HashMap<String, f64> = HashMap::new();
             if let Some(clips) = split.get_mut("clips").and_then(Value::as_array_mut) {
                 for c in clips.iter_mut() {
                     let sec_id = c["id"].as_str().unwrap_or_default().to_owned();
@@ -1955,9 +2005,17 @@ async fn build_composition_plan(
                             ));
                         };
                         generations.push(gen);
-                        sec_offsets.insert(sec_id.clone(), origin);
-                        let reb_start = (c["startSec"].as_f64().unwrap_or(origin) - origin).max(0.);
-                        let reb_end = c["endSec"].as_f64().map(|e| (e - origin).max(0.05));
+                        let (reb_start, reb_end, trim_shift) =
+                            compute_secondary_composition_bounds(
+                                c["startSec"].as_f64(),
+                                c["endSec"].as_f64(),
+                                origin,
+                            );
+                        if trim_shift > 0. {
+                            sec_offsets.insert(sec_id.clone(), trim_shift);
+                        }
+                        let media_type = c["mediaType"].clone();
+                        let description = c["description"].clone();
                         *c = json!({
                             "id": sec_id,
                             "kind": "upload",
@@ -1965,23 +2023,32 @@ async fn build_composition_plan(
                             "filePath": rel,
                             "startSec": reb_start,
                         });
+                        if !media_type.is_null() {
+                            c["mediaType"] = media_type;
+                        }
+                        if !description.is_null() {
+                            c["description"] = description;
+                        }
                         if let Some(re) = reb_end {
                             c["endSec"] = json!(re);
                         }
                     }
                 }
             }
-            if !split_timeline.is_null() {
+            if !split_timeline.is_null() && !sec_offsets.is_empty() {
                 let mut rebased = split_timeline.clone();
                 if let Some(arr) = rebased.as_array_mut() {
+                    let round3 = |v: f64| (v * 1000.).round() / 1000.;
                     for seg in arr.iter_mut() {
                         if let Some(cid) = seg["clipId"].as_str() {
-                            if let Some(&off) = sec_offsets.get(cid) {
-                                let rs =
-                                    (seg["sourceStartSec"].as_f64().unwrap_or(off) - off).max(0.);
+                            if let Some(&shift) = sec_offsets.get(cid).filter(|&&s| s > 0.) {
+                                let rs = round3(
+                                    (seg["sourceStartSec"].as_f64().unwrap_or(shift) - shift)
+                                        .max(0.),
+                                );
                                 seg["sourceStartSec"] = json!(rs);
                                 if let Some(re) = seg["sourceEndSec"].as_f64() {
-                                    seg["sourceEndSec"] = json!((re - off).max(0.05));
+                                    seg["sourceEndSec"] = json!(round3(re - shift).max(rs + 0.05));
                                 }
                             }
                         }
@@ -2043,7 +2110,50 @@ async fn build_composition_plan(
         expected_frames,
         primary_offset,
         primary_segment_map,
+        secondary_trim_shifts: sec_offsets,
         generations,
         job,
     }))
+}
+
+#[cfg(test)]
+mod composition_origin_tests {
+    use super::normalize_composition_analysis_origins;
+    use dartclip_core::models::{EditorCompositionAnalysis, SplitScreenSegment};
+    use std::collections::HashMap;
+
+    #[test]
+    fn published_analysis_shifts_proxy_offsets_back_to_source_coordinates() {
+        let mut shifts = HashMap::new();
+        shifts.insert("b1".into(), 12.);
+        let analysis = EditorCompositionAnalysis {
+            split_timeline: Some(vec![SplitScreenSegment {
+                at_start: 0.,
+                at_end: 2.,
+                clip_id: "b1".into(),
+                source_start_sec: Some(3.),
+                source_end_sec: Some(4.),
+                reason: None,
+            }]),
+            ..EditorCompositionAnalysis::default()
+        };
+        let normalized = normalize_composition_analysis_origins(Some(analysis), &shifts).unwrap();
+        let seg = &normalized.split_timeline.unwrap()[0];
+        assert_eq!(seg.source_start_sec, Some(15.));
+        assert_eq!(seg.source_end_sec, Some(16.));
+
+        let unchanged = EditorCompositionAnalysis {
+            split_timeline: Some(vec![SplitScreenSegment {
+                at_start: 0.,
+                at_end: 1.,
+                clip_id: "b1".into(),
+                source_start_sec: Some(1.),
+                source_end_sec: None,
+                reason: None,
+            }]),
+            ..EditorCompositionAnalysis::default()
+        };
+        let same = normalize_composition_analysis_origins(Some(unchanged), &HashMap::new()).unwrap();
+        assert_eq!(same.split_timeline.unwrap()[0].source_start_sec, Some(1.));
+    }
 }
