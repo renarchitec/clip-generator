@@ -355,7 +355,7 @@ function JobItem({ job, view, selecting, checked, unavailable, deleting, stoppin
         : job.status === "failed"
           ? "text-red-300"
           : "text-zinc-200"
-    const ageLabel = compactRelativeAge(job.createdAt, locale)
+    const ageLabel = relativeAge(job.createdAt, locale, "narrow")
     const activeStage = job.status === "running" && job.stage ? t.stages[job.stage] : statusText
 
     return <li className={cn(
@@ -368,7 +368,7 @@ function JobItem({ job, view, selecting, checked, unavailable, deleting, stoppin
           <JobPreview job={job} />
           <span className={cn(
             "pointer-events-none absolute top-1.5 z-10 inline-flex max-w-[calc(100%-0.75rem)] items-center rounded bg-zinc-950/85 px-1.5 py-0.5 text-[10px] font-semibold leading-tight backdrop-blur-xs",
-            selecting ? "left-7 max-w-[calc(100%-2.125rem)]" : "left-1.5",
+            selecting ? "left-9 max-w-[calc(100%-2.625rem)]" : "left-1.5",
             statusOverlayClass,
           )}>
             <span className="truncate">{statusText}</span>
@@ -384,7 +384,7 @@ function JobItem({ job, view, selecting, checked, unavailable, deleting, stoppin
       {selecting && (
         <Tooltip>
           <TooltipTrigger asChild>
-            <label className={cn("absolute top-0 left-0 z-20 flex size-11 items-start justify-start p-1.5", unavailable || deleting ? "cursor-not-allowed" : "cursor-pointer")}>
+            <label className={cn("absolute top-0 left-0 z-20 flex size-8 items-start justify-start p-1.5", unavailable || deleting ? "cursor-not-allowed" : "cursor-pointer")}>
               <input type="checkbox" className="peer absolute inset-0 size-full cursor-pointer disabled:cursor-not-allowed opacity-0"
                 checked={checked} disabled={Boolean(unavailable) || deleting}
                 aria-label={selectLabel} aria-describedby={unavailable ? hintId : undefined}
@@ -408,13 +408,13 @@ function JobItem({ job, view, selecting, checked, unavailable, deleting, stoppin
             <time dateTime={job.createdAt} className="shrink-0 whitespace-nowrap">{ageLabel}</time>
           </>}
         </div>
-        <div className="flex shrink-0 items-center gap-0.5">
+        <div className="flex shrink-0 items-center gap-1 sm:gap-0.5">
           <MoveJobWorkspaceMenu jobId={job.id} workspaceId={job.workspaceId}
-            className="relative size-5 rounded-md p-0 text-muted-foreground hover:text-foreground sm:size-5 [&_svg]:size-3.5 after:absolute after:-inset-[13px] after:content-[''] sm:after:inset-0 focus-visible:ring-ring" />
+            className="size-7 rounded-md p-0 text-muted-foreground hover:text-foreground sm:size-5 [&_svg]:size-3.5 focus-visible:ring-ring" />
           {active && (
             <JobsIconButton label={stopLabel} data-testid={`jobs-list-cancel-${job.id}`} disabled={stopPending} onClick={onStop}
               className={cn(
-                "relative size-5 rounded-md p-0 sm:size-5 [&_svg]:size-3.5 after:absolute after:-inset-[13px] after:content-[''] sm:after:inset-0",
+                "size-7 rounded-md p-0 sm:size-5 [&_svg]:size-3.5",
                 job.clipsCount === 0 && "text-destructive hover:text-destructive dark:hover:text-destructive",
               )}>
               <StopIcon aria-hidden="true" className={cn(stopping && "motion-safe:animate-spin")} />
@@ -494,15 +494,6 @@ function JobItem({ job, view, selecting, checked, unavailable, deleting, stoppin
       </JobsIconButton>
     )}
   </li>
-}
-
-function compactRelativeAge(value: string, locale: string) {
-  const timestamp = Date.parse(value)
-  if (Number.isNaN(timestamp)) return ""
-  const seconds = Math.round((timestamp - Date.now()) / 1000)
-  const units: [Intl.RelativeTimeFormatUnit, number][] = [["year", 31_536_000], ["month", 2_592_000], ["day", 86_400], ["hour", 3_600], ["minute", 60]]
-  const [unit, divisor] = units.find(([, size]) => Math.abs(seconds) >= size) ?? ["minute", 60]
-  return new Intl.RelativeTimeFormat(locale, { numeric: "auto", style: "narrow" }).format(Math.round(seconds / divisor), unit)
 }
 
 function compactSourceDetail(url: string): string | null {
