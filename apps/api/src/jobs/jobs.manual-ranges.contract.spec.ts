@@ -71,7 +71,7 @@ test('web review panel sends candidate title, reason, and edited hook text', asy
   assert.match(panel, /reason:\s*candidate\.reason/);
   assert.match(panel, /clip-hook-candidate-/);
   assert.match(panel, /clip-hook-cue-/);
-  assert.match(panel, /cueRanges\.map\(\(range\)\s*=>\s*buildCueRange\(range\)\)/);
+  assert.match(panel, /ungroupedCueRanges\.map\(\(range\)\s*=>\s*buildCueRange\(range\)\)/);
   assert.match(form, /range-hook-/);
   assert.match(form, /hookText\?\.trim\(\) \? \{ hookText: hookText\.trim\(\) \}/);
 });
