@@ -1,3 +1,4 @@
+import { BadRequestException } from '@nestjs/common';
 import {
   ASPECT_RATIOS,
   CAPTION_LANGUAGES,
@@ -300,8 +301,24 @@ export function sanitizeTemplateSplitScreen(
   };
 }
 
-export function sanitizeTemplateSettings(raw: unknown): WorkspaceTemplateSettings {
+export function sanitizeTemplateSettings(
+  raw: unknown,
+  options?: { strictFreeCropWrite?: boolean },
+): WorkspaceTemplateSettings {
   const obj = asRecord(raw) ?? {};
+
+  if (
+    options?.strictFreeCropWrite &&
+    obj.freeCrop &&
+    typeof obj.freeCrop === 'object' &&
+    !Array.isArray(obj.freeCrop) &&
+    'layers' in obj.freeCrop &&
+    normalizeFreeCrop(obj.freeCrop) === null
+  ) {
+    throw new BadRequestException(
+      'freeCrop.layers must contain 1 to 4 valid normalized crop layers.',
+    );
+  }
 
   const mode: JobMode = obj.mode === 'manual' ? 'manual' : 'auto';
   const reviewFirst = typeof obj.reviewFirst === 'boolean' ? obj.reviewFirst : true;

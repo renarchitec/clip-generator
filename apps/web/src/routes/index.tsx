@@ -2450,6 +2450,8 @@ function Dashboard() {
       background={
         <WorkspaceLayoutPreview
           sourceVideoUrl={videoSrc || cropSourcePreview.video?.url || undefined}
+          sourceWidth={videoSrc ? undefined : cropSourcePreview.video?.sourceWidth}
+          sourceHeight={videoSrc ? undefined : cropSourcePreview.video?.sourceHeight}
           layout={workspaceLayout}
           splitScreen={splitScreen}
           layeredFreeCrop={splitLayeredFreeCrop}

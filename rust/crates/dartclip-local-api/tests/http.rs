@@ -4830,6 +4830,30 @@ async fn layered_free_crop_http_parity_and_panel_images() {
     .await;
     assert_eq!(ws["preset"]["freeCrop"], layered);
 
+    // Malformed layered writes rejected on templates & workspaces; non-free_crop omits freeCrop
+    let bad_tpl = api
+        .post("/templates")
+        .json(&json!({ "name": "Bad Tpl", "settings": { "reframe": "free_crop", "freeCrop": { "layers": [] } } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_tpl.status(), StatusCode::BAD_REQUEST);
+
+    let bad_ws = api
+        .post("/workspaces")
+        .json(&json!({ "name": "Bad WS", "preset": { "reframe": "free_crop", "freeCrop": { "layers": [] } } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ws.status(), StatusCode::BAD_REQUEST);
+
+    let center_tpl = created(api.post("/templates").json(&json!({
+        "name": "Center Tpl",
+        "settings": { "reframe": "center_crop", "freeCrop": layered }
+    })))
+    .await;
+    assert!(center_tpl["settings"].get("freeCrop").is_none());
+
     // 3. Clip editor exposes read-only panelImages without filePath and rejects malformed layered freeCrop
     let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
     let now_str = "2026-01-01T00:00:00Z";

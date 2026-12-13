@@ -242,7 +242,7 @@ fn option<'a>(value: &'a Value, field: &str, allowed: &[&str]) -> ApiResult<Opti
 
 fn clean_preset(db: &Connection, mut preset: Value) -> ApiResult<Value> {
     if !preset.is_null() {
-        preset = templates::sanitize_settings(preset)?;
+        preset = templates::sanitize_settings_write(preset)?;
         let engagement = engagement_fields(&preset)?;
         let fields = preset.as_object_mut().unwrap();
         let has_fields = !fields.is_empty();

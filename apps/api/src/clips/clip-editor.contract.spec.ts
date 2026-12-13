@@ -2501,4 +2501,33 @@ test('clip editor validates layered freeCrop, hashes order/geometry changes, and
     0,
   );
   assert.equal(mergedSnap.settings.freeCrop, null);
+
+  // Unified layered write contract: reject clamped-zero width and strip unknown extra keys.
+  assert.throws(
+    () => parseClipEditorRequest({
+      mode: 'overwrite',
+      settings: {
+        start: 0,
+        end: 10,
+        reframe: 'free_crop',
+        freeCrop: {
+          layers: [{ x: 1, y: 0, width: 0.0000001, height: 0.5, outX: 0, outY: 0, outWidth: 1, outHeight: 1 }],
+        },
+      },
+    }),
+    httpStatus(400),
+  );
+  const stripped = parseClipEditorRequest({
+    mode: 'overwrite',
+    settings: {
+      start: 0,
+      end: 10,
+      reframe: 'free_crop',
+      freeCrop: {
+        extraRoot: true,
+        layers: [{ ...layer1, name: 'bg' }],
+      },
+    },
+  });
+  assert.deepEqual(stripped.settings.freeCrop, { layers: [layer1] });
 });

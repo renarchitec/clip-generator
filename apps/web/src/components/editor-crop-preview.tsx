@@ -411,6 +411,8 @@ export function LayeredFreeCropCanvas({
   layers,
   targetWidth,
   targetHeight,
+  sourceWidth,
+  sourceHeight,
   mediaSrc,
   className,
   onClick,
@@ -420,6 +422,8 @@ export function LayeredFreeCropCanvas({
   layers: readonly FreeCropLayer[]
   targetWidth: number
   targetHeight: number
+  sourceWidth?: number
+  sourceHeight?: number
   mediaSrc?: string
   className?: string
   onClick?: () => void
@@ -453,6 +457,8 @@ export function LayeredFreeCropCanvas({
         targetHeight,
         canvas.width,
         canvas.height,
+        sourceWidth,
+        sourceHeight,
       )
     }
     drawRef.current = draw
@@ -496,7 +502,7 @@ export function LayeredFreeCropCanvas({
       for (const name of events) media.removeEventListener(name, draw)
       media.removeEventListener("play", onPlay)
     }
-  }, [video, targetWidth, targetHeight, mediaSrc])
+  }, [video, targetWidth, targetHeight, sourceWidth, sourceHeight, mediaSrc])
 
   useEffect(() => { drawRef.current?.() }, [layers])
 

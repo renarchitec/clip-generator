@@ -90,12 +90,33 @@ fn strip_server_fields(value: &mut Value) {
     }
 }
 
+pub(crate) fn sanitize_settings_write(value: Value) -> ApiResult<Value> {
+    if !value.is_object() {
+        return Err(ApiError::bad("Template settings must be an object"));
+    }
+    if let Some(crop) = value.get("freeCrop") {
+        if crop.as_object().is_some_and(|obj| obj.contains_key("layers"))
+            && dartclip_core::models::FreeCrop::from_value(crop).is_none()
+        {
+            return Err(ApiError::bad(
+                "freeCrop.layers must contain 1 to 4 valid normalized crop layers",
+            ));
+        }
+    }
+    sanitize_settings(value)
+}
+
 pub(crate) fn sanitize_settings(mut value: Value) -> ApiResult<Value> {
     if !value.is_object() {
         return Err(ApiError::bad("Template settings must be an object"));
     }
     strip_server_fields(&mut value);
-    if let Some(crop) = value.get_mut("freeCrop") {
+    let is_free_crop = value.get("reframe").and_then(Value::as_str) == Some("free_crop");
+    if !is_free_crop {
+        if let Some(fields) = value.as_object_mut() {
+            fields.remove("freeCrop");
+        }
+    } else if let Some(crop) = value.get_mut("freeCrop") {
         *crop = json!(dartclip_core::models::FreeCrop::from_value(crop));
     }
     if let Some(split) = value.get_mut("splitScreen").and_then(Value::as_object_mut) {
@@ -196,7 +217,7 @@ async fn create(
         return Err(ApiError::bad("Request body must be an object"));
     }
     let template_name = name(&raw["name"])?;
-    let mut settings = sanitize_settings(raw["settings"].clone())?;
+    let mut settings = sanitize_settings_write(raw["settings"].clone())?;
     let make_default = match raw["isDefault"].as_bool() {
         Some(value) => value,
         None if raw["isDefault"].is_null() => false,
@@ -246,7 +267,7 @@ async fn update(
         None => existing.name,
     };
     let mut settings = match raw.get("settings") {
-        Some(value) => sanitize_settings(value.clone())?,
+        Some(value) => sanitize_settings_write(value.clone())?,
         None => existing.settings,
     };
     prune_assets(&db, &mut settings)?;

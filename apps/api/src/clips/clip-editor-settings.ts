@@ -26,6 +26,7 @@ import {
   normalizeCaptionStyle,
   normalizeCustomHashtags,
   normalizeFreeCrop,
+  normalizeFreeCropLayer,
   normalizeHookMotion,
   normalizeSplitSyncOffset,
 } from '@clipper/shared';
@@ -54,7 +55,7 @@ const freeCropLayerSchema = z.object({
   outY: unit,
   outWidth: unit.gt(0),
   outHeight: unit.gt(0),
-}).strict().superRefine((layer, ctx) => {
+}).superRefine((layer, ctx) => {
   if (layer.x + layer.width > 1 + FREE_CROP_BOUNDARY_EPSILON) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['width'], message: 'x + width must be <= 1.' });
   }
@@ -67,11 +68,14 @@ const freeCropLayerSchema = z.object({
   if (layer.outY + layer.outHeight > 1 + FREE_CROP_BOUNDARY_EPSILON) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['outHeight'], message: 'outY + outHeight must be <= 1.' });
   }
+  if (!normalizeFreeCropLayer(layer)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Layer geometry must have positive width and height inside [0, 1].' });
+  }
 });
 
 const freeCropSchema = z.union([
-  z.object({ centerX: unit, centerY: unit, scale: z.number().finite().min(1).max(8) }).strict(),
-  z.object({ layers: z.array(freeCropLayerSchema).min(1).max(FREE_CROP_MAX_LAYERS) }).strict(),
+  z.object({ centerX: unit, centerY: unit, scale: z.number().finite().min(1).max(8) }),
+  z.object({ layers: z.array(freeCropLayerSchema).min(1).max(FREE_CROP_MAX_LAYERS) }),
 ]);
 
 const time = z.number().finite().nonnegative();
@@ -386,9 +390,22 @@ function normalizeValidatedSettings(
     }
   }
 
+  let normalizedFreeCrop: ClipEditorSettings['freeCrop'] | undefined = undefined;
+  if (rest.freeCrop !== undefined) {
+    if (rest.freeCrop === null) {
+      normalizedFreeCrop = null;
+    } else {
+      const parsed = normalizeFreeCrop(rest.freeCrop);
+      if (!parsed) {
+        throw new BadRequestException('settings.freeCrop: Invalid freeCrop geometry.');
+      }
+      normalizedFreeCrop = parsed;
+    }
+  }
+
   return {
     ...rest,
-    ...(rest.freeCrop !== undefined ? { freeCrop: rest.freeCrop === null ? null : normalizeFreeCrop(rest.freeCrop) } : {}),
+    ...(normalizedFreeCrop !== undefined ? { freeCrop: normalizedFreeCrop } : {}),
     ...(normalizedPrimarySegments !== undefined ? { primarySegments: normalizedPrimarySegments } : {}),
     ...(normalizedCaptionCueEdits !== undefined ? { captionCueEdits: normalizedCaptionCueEdits } : {}),
     ...(normalizedMotionSegments !== undefined ? { motionSegments: normalizedMotionSegments } : {}),

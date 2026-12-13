@@ -1213,11 +1213,13 @@ function Editor({ data }: { data: EditorData }) {
     sourceFields.sourcePrep?.status !== "unavailable"
   const rawSourceReady = (previewReady || availableRawSource) && sourceFields.sourceUrl !== brokenRawSource
   const hasPlayableSource = availableRawSource && sourceFields.sourceUrl !== brokenRawSource
-  const canvasEditActive = Boolean(layeredCrop && canvasEditing && rawSourceReady)
+  const canvasEditActive = Boolean(
+    layeredCrop && canvasEditing && rawSourceReady && timelineMode !== "motion",
+  )
   const blockRenderedFallback =
     !layeredCrop && (Boolean(layout) || showSplitPreview) && !rawSourceReady
   const isCompositionMode = Boolean(
-    !(canvasEditing && rawSourceReady) &&
+    !canvasEditActive &&
     needsCompositionPreview &&
       compositionPreview?.status === "ready" &&
       compositionPreview.url,
@@ -1576,7 +1578,7 @@ function Editor({ data }: { data: EditorData }) {
       media.removeEventListener("ended", onStop)
       media.removeEventListener("seeked", syncClock)
     }
-  }, [activeSegmentMap, isCompositionMode, isSavedFallbackMode, offset, resolvedPrimarySegments, showSplitPreview, sourceVideoSrc, totalOutDuration])
+  }, [activeSegmentMap, canvasEditActive, isCompositionMode, isSavedFallbackMode, isThreePanelSplit, offset, resolvedPrimarySegments, showSplitPreview, sourceVideoSrc, totalOutDuration])
 
   const togglePlay = useCallback(() => {
     const media = video.current
@@ -1639,7 +1641,7 @@ function Editor({ data }: { data: EditorData }) {
     if (video.current) {
       video.current.muted = muted
     }
-  }, [muted, sourceVideoSrc, showSplitPreview])
+  }, [muted, sourceVideoSrc, showSplitPreview, canvasEditActive, isThreePanelSplit])
 
   const stepPlayhead = useCallback(
     (delta: number) => {
@@ -2534,7 +2536,10 @@ function Editor({ data }: { data: EditorData }) {
     () => ({
       clipId: clip.id,
       mode: timelineMode,
-      onChangeMode: setTimelineMode,
+      onChangeMode: (nextMode) => {
+        if (nextMode === "motion") setCanvasEditing(false)
+        setTimelineMode(nextMode)
+      },
       expanded: timelineExpanded,
       onToggleExpanded: () => setTimelineExpanded((v) => !v),
       primarySegments: resolvedPrimarySegments,
@@ -3429,6 +3434,7 @@ function Editor({ data }: { data: EditorData }) {
                       <video
                         ref={video}
                         src={sourceVideoSrc}
+                        muted={muted}
                         playsInline
                         preload="auto"
                         onClick={togglePlay}

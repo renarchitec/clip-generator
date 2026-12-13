@@ -23,6 +23,8 @@ import { PostGenerateFeedback } from "@/components/feedback"
 import { useLanguage, useT } from "@/lib/i18n"
 import { getCurrentUser } from "@/lib/auth"
 import { sourceLabel } from "@/lib/format"
+import { WorkspaceLayoutPreview } from "@/components/workspace-layout-preview"
+import { resolveWorkspaceLayout } from "@/lib/workspace-layout"
 import { FreeCropSource } from "@/components/free-crop-monitor"
 import {
   DEFAULT_FREE_CROP,
@@ -266,6 +268,24 @@ function JobDetail() {
                     targetWidth={freeCropTarget?.width}
                     targetHeight={freeCropTarget?.height}
                     crop={freeCrop}
+                    renderOutput={
+                      snapshot.splitScreen?.enabled && isLayeredFreeCrop(freeCrop)
+                        ? (primaryPanel) => (
+                            <WorkspaceLayoutPreview
+                              layout={resolveWorkspaceLayout({
+                                aspectRatio: snapshot.aspectRatio,
+                                reframe: snapshot.reframe,
+                                twoSpeakers: snapshot.twoSpeakers,
+                                facecam: snapshot.facecam,
+                                splitScreen: snapshot.splitScreen!,
+                              })}
+                              splitScreen={snapshot.splitScreen!}
+                              layeredFreeCrop={freeCrop}
+                              primaryPanel={primaryPanel}
+                            />
+                          )
+                        : undefined
+                    }
                   />
                 </div>
               ) : (

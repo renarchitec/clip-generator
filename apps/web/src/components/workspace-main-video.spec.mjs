@@ -33,4 +33,14 @@ test('layered primary panel renders from one hidden video + canvas sized to pixe
   assert.match(route, /data-testid="inspector-split-free-canvas-toggle"[\s\S]*?aria-pressed=/)
   // Clearing layered mode on Split Screen restores stored primaryFit (never rewrites it).
   assert.match(route, /form\.setFieldValue\("freeCrop", null\)\s*\n\s*setReframe\("center_crop"\)/)
+  // Layered 3-panel banner slots and seam handles use pixel-derived panelMetrics; passive playback + shared Tooltip exist.
+  assert.match(preview, /panelMetrics\.topStylePct/)
+  assert.match(preview, /panelMetrics\.bottomStylePct/)
+  assert.match(preview, /data-testid="layered-primary-play-toggle"/)
+  assert.doesNotMatch(preview, /data-testid="split-primary-free-canvas-toggle"\s*\n\s*title=/)
+  // Read-only narrow-viewport Source/Canvas switch and Job Details Split Screen bounds.
+  const monitor = readFileSync(new URL('./free-crop-monitor.tsx', import.meta.url), 'utf8')
+  const jobRoute = readFileSync(new URL('../routes/jobs.$jobId.tsx', import.meta.url), 'utf8')
+  assert.match(monitor, /!onChange && "@min-\[420px\]\/crop:hidden"/)
+  assert.match(jobRoute, /<WorkspaceLayoutPreview/)
 })

@@ -9,6 +9,8 @@ import {
   Layers,
   Minus,
   Move,
+  Pause,
+  Play,
   Plus,
   RotateCcw,
   UserRound,
@@ -24,6 +26,7 @@ import { MediaSourcePicker, useSplitText } from "@/components/media-source-picke
 import { PanelImageInput } from "@/components/panel-image-input"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -84,6 +87,8 @@ export type WorkspaceLayoutChoice =
 
 type Props = {
   sourceVideoUrl?: string
+  sourceWidth?: number
+  sourceHeight?: number
   layout: WorkspaceLayoutSpec
   splitScreen: SplitScreenConfig
   layeredFreeCrop?: LayeredFreeCrop | null
@@ -101,15 +106,27 @@ function WorkspaceLayeredPrimaryVideo({
   layers,
   targetWidth,
   targetHeight,
+  sourceWidth,
+  sourceHeight,
   ariaLabel,
 }: {
   src: string
   layers: LayeredFreeCrop["layers"]
   targetWidth: number
   targetHeight: number
+  sourceWidth?: number
+  sourceHeight?: number
   ariaLabel: string
 }) {
+  const t = useT()
   const videoRef = useRef<HTMLVideoElement>(null)
+  const [playing, setPlaying] = useState(false)
+  const togglePlayback = () => {
+    const media = videoRef.current
+    if (!media) return
+    if (media.paused || media.ended) void media.play().catch(() => {})
+    else media.pause()
+  }
   return (
     <div className="absolute inset-0 bg-black">
       <video
@@ -120,6 +137,9 @@ function WorkspaceLayeredPrimaryVideo({
         playsInline
         preload="auto"
         aria-hidden="true"
+        onPlay={() => setPlaying(true)}
+        onPause={() => setPlaying(false)}
+        onEnded={() => setPlaying(false)}
         className="pointer-events-none absolute size-0 opacity-0"
       />
       <LayeredFreeCropCanvas
@@ -128,9 +148,29 @@ function WorkspaceLayeredPrimaryVideo({
         layers={layers}
         targetWidth={targetWidth}
         targetHeight={targetHeight}
+        sourceWidth={sourceWidth}
+        sourceHeight={sourceHeight}
+        onClick={togglePlayback}
         ariaLabel={ariaLabel}
         className="size-full object-contain"
       />
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <button
+            type="button"
+            data-testid="layered-primary-play-toggle"
+            aria-label={playing ? t.freeCropPause : t.freeCropPlay}
+            aria-pressed={playing}
+            onClick={togglePlayback}
+            className="absolute bottom-1.5 left-1.5 z-[4] grid size-7 place-items-center rounded-full border border-white/25 bg-black/70 text-white shadow-xs backdrop-blur-[2px] outline-none transition-colors hover:border-accent hover:bg-black/85 focus-visible:ring-2 focus-visible:ring-accent max-sm:size-11"
+          >
+            {playing ? <Pause aria-hidden="true" className="size-3.5" /> : <Play aria-hidden="true" className="size-3.5" />}
+          </button>
+        </TooltipTrigger>
+        <TooltipContent side="right">
+          {playing ? t.freeCropPause : t.freeCropPlay}
+        </TooltipContent>
+      </Tooltip>
     </div>
   )
 }
@@ -523,7 +563,7 @@ function TwoPanelSlot({
   onToggleFit?: () => void
   onTitleClick?: () => void
   brollAction?: { label: string; onClick: () => void }
-  layeredPrimary?: { src?: string; crop: LayeredFreeCrop; width: number; height: number } | null
+  layeredPrimary?: { src?: string; crop: LayeredFreeCrop; width: number; height: number; sourceWidth?: number; sourceHeight?: number } | null
   primaryPanel?: ReactNode
   onToggleFreeCanvas?: () => void
 }) {
@@ -545,6 +585,8 @@ function TwoPanelSlot({
           layers={layeredPrimary.crop.layers}
           targetWidth={layeredPrimary.width}
           targetHeight={layeredPrimary.height}
+          sourceWidth={layeredPrimary.sourceWidth}
+          sourceHeight={layeredPrimary.sourceHeight}
           ariaLabel={title}
         />
       ))}
@@ -614,21 +656,27 @@ function TwoPanelSlot({
             </span>
           )}
           {onToggleFreeCanvas && (
-            <button
-              type="button"
-              data-testid="split-primary-free-canvas-toggle"
-              title={layeredPrimary ? t.freeCanvasDisable : t.freeCanvasEnable}
-              aria-label={layeredPrimary ? t.freeCanvasDisable : t.freeCanvasEnable}
-              aria-pressed={Boolean(layeredPrimary)}
-              onClick={onToggleFreeCanvas}
-              className={`grid size-6 place-items-center rounded-full border shadow-xs backdrop-blur-[2px] outline-none transition-colors focus-visible:ring-1 focus-visible:ring-accent max-sm:size-11 ${
-                layeredPrimary
-                  ? "border-accent bg-accent text-accent-foreground"
-                  : "border-white/20 bg-black/55 text-zinc-200 hover:border-accent/80 hover:text-white"
-              }`}
-            >
-              <Layers aria-hidden="true" className="size-3" />
-            </button>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  data-testid="split-primary-free-canvas-toggle"
+                  aria-label={layeredPrimary ? t.freeCanvasDisable : t.freeCanvasEnable}
+                  aria-pressed={Boolean(layeredPrimary)}
+                  onClick={onToggleFreeCanvas}
+                  className={`grid size-6 place-items-center rounded-full border shadow-xs backdrop-blur-[2px] outline-none transition-colors focus-visible:ring-1 focus-visible:ring-accent max-sm:size-11 ${
+                    layeredPrimary
+                      ? "border-accent bg-accent text-accent-foreground"
+                      : "border-white/20 bg-black/55 text-zinc-200 hover:border-accent/80 hover:text-white"
+                  }`}
+                >
+                  <Layers aria-hidden="true" className="size-3" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">
+                {layeredPrimary ? t.freeCanvasDisable : t.freeCanvasEnable}
+              </TooltipContent>
+            </Tooltip>
           )}
         </div>
         {brollAction && (
@@ -926,6 +974,8 @@ function BrollEditorDialogBody({
 
 export function WorkspaceLayoutPreview({
   sourceVideoUrl,
+  sourceWidth,
+  sourceHeight,
   layout,
   splitScreen,
   layeredFreeCrop,
@@ -962,6 +1012,8 @@ export function WorkspaceLayoutPreview({
     const editingPct = editingPanelSide === "top" ? topPct : bottomPct
     const editingLabel = editingPanelSide === "top" ? st.topImage : st.bottomImage
     const fitLabelOf = (fit: SplitPanelFit) => (fit === "contain_blur" ? st.contain_blur : st.cover)
+    const panelMetrics = splitScreenPanelMetrics(splitScreen)
+    const threeLayered = Boolean(layeredFreeCrop)
 
     const toggleThreeFit = (which: "topFit" | "primaryFit" | "bottomFit") => {
       if (!onChangeSplitScreen) return
@@ -1158,8 +1210,14 @@ export function WorkspaceLayoutPreview({
           : ""
       }`
 
+      const slotStylePct = threeLayered
+        ? side === "top"
+          ? panelMetrics.topStylePct
+          : panelMetrics.bottomStylePct
+        : pct
+
       return (
-        <div style={{ height: `${pct}%` }} className={slotClass} data-testid={`three-panel-banner-${side}`}>
+        <div style={{ height: `${slotStylePct}%` }} className={slotClass} data-testid={`three-panel-banner-${side}`}>
           {interactive ? (
             <button
               type="button"
@@ -1185,8 +1243,6 @@ export function WorkspaceLayoutPreview({
     }
 
     const centerFitLabel = fitLabelOf(centerFit)
-    const panelMetrics = splitScreenPanelMetrics(splitScreen)
-    const threeLayered = Boolean(layeredFreeCrop)
 
     return (
       <>
@@ -1207,6 +1263,8 @@ export function WorkspaceLayoutPreview({
                 layers={layeredFreeCrop.layers}
                 targetWidth={panelMetrics.primaryWidth}
                 targetHeight={panelMetrics.primaryHeight}
+                sourceWidth={sourceWidth}
+                sourceHeight={sourceHeight}
                 ariaLabel={st.mainVideo}
               />
             ) : sourceVideoUrl && (
@@ -1265,21 +1323,27 @@ export function WorkspaceLayoutPreview({
                 </span>
               )}
               {onTogglePrimaryFreeCanvas && (
-                <button
-                  type="button"
-                  data-testid="split-primary-free-canvas-toggle"
-                  title={threeLayered ? t.freeCanvasDisable : t.freeCanvasEnable}
-                  aria-label={threeLayered ? t.freeCanvasDisable : t.freeCanvasEnable}
-                  aria-pressed={threeLayered}
-                  onClick={onTogglePrimaryFreeCanvas}
-                  className={`grid size-6 place-items-center rounded-full border shadow-xs backdrop-blur-[2px] outline-none transition-colors focus-visible:ring-1 focus-visible:ring-accent max-sm:size-11 ${
-                    threeLayered
-                      ? "border-accent bg-accent text-accent-foreground"
-                      : "border-white/20 bg-black/55 text-zinc-200 hover:border-accent/80 hover:text-white"
-                  }`}
-                >
-                  <Layers aria-hidden="true" className="size-3" />
-                </button>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      data-testid="split-primary-free-canvas-toggle"
+                      aria-label={threeLayered ? t.freeCanvasDisable : t.freeCanvasEnable}
+                      aria-pressed={threeLayered}
+                      onClick={onTogglePrimaryFreeCanvas}
+                      className={`grid size-6 place-items-center rounded-full border shadow-xs backdrop-blur-[2px] outline-none transition-colors focus-visible:ring-1 focus-visible:ring-accent max-sm:size-11 ${
+                        threeLayered
+                          ? "border-accent bg-accent text-accent-foreground"
+                          : "border-white/20 bg-black/55 text-zinc-200 hover:border-accent/80 hover:text-white"
+                      }`}
+                    >
+                      <Layers aria-hidden="true" className="size-3" />
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">
+                    {threeLayered ? t.freeCanvasDisable : t.freeCanvasEnable}
+                  </TooltipContent>
+                </Tooltip>
               )}
             </div>
           </div>
@@ -1289,7 +1353,7 @@ export function WorkspaceLayoutPreview({
             <>
               <SplitSeamHandle
                 containerRef={containerRef}
-                topStylePct={topPct}
+                topStylePct={threeLayered ? panelMetrics.topStylePct : topPct}
                 valuePct={topPct}
                 minPct={SPLIT_THREE_PANEL_MIN_SIDE_PCT}
                 maxPct={SPLIT_THREE_PANEL_MAX_SIDE_PCT}
@@ -1303,7 +1367,11 @@ export function WorkspaceLayoutPreview({
               />
               <SplitSeamHandle
                 containerRef={containerRef}
-                topStylePct={topPct + middlePct}
+                topStylePct={
+                  threeLayered
+                    ? panelMetrics.topStylePct + panelMetrics.middleStylePct
+                    : topPct + middlePct
+                }
                 valuePct={bottomPct}
                 minPct={SPLIT_THREE_PANEL_MIN_SIDE_PCT}
                 maxPct={SPLIT_THREE_PANEL_MAX_SIDE_PCT}
@@ -1401,6 +1469,8 @@ export function WorkspaceLayoutPreview({
             crop: layeredFreeCrop,
             width: panelMetrics.primaryWidth,
             height: panelMetrics.primaryHeight,
+            sourceWidth,
+            sourceHeight,
           }
         : null
     const topStyleHeight = twoLayered ? panelMetrics.topStylePct : topPct

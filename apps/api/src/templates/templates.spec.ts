@@ -267,4 +267,15 @@ test('sanitizeTemplateSettings preserves layered and legacy freeCrop and drops m
 
   const bad = sanitizeTemplateSettings({ reframe: 'free_crop', freeCrop: { layers: [] } });
   assert.equal(bad.freeCrop, null);
+
+  assert.throws(
+    () => sanitizeTemplateSettings({ reframe: 'free_crop', freeCrop: { layers: [] } }, { strictFreeCropWrite: true }),
+    /1 to 4 valid normalized crop layers/,
+  );
+  assert.throws(
+    () => sanitizeTemplateSettings({ reframe: 'center_crop', freeCrop: { layers: [] } }, { strictFreeCropWrite: true }),
+    /1 to 4 valid normalized crop layers/,
+  );
+  const nonFreeCrop = sanitizeTemplateSettings({ reframe: 'center_crop', freeCrop: layered }, { strictFreeCropWrite: true });
+  assert.equal('freeCrop' in nonFreeCrop, false);
 });

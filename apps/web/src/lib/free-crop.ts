@@ -193,8 +193,8 @@ export function seedInitialFreeCropLayer(options: {
     return { x: 0, y: 0, width: 1, height: 1, outX: 0, outY: 0, outWidth: 1, outHeight: 1 }
   }
   const win = freeCropWindow(options.legacyCrop ?? DEFAULT_FREE_CROP, sourceRatio, targetRatio)
-  const [x, width] = clampAxis(win.centerX - win.width / 2, win.width)
-  const [y, height] = clampAxis(win.centerY - win.height / 2, win.height)
+  const [x, width] = clampAxis(win.centerX - win.width / 2, win.width, 1e-4)
+  const [y, height] = clampAxis(win.centerY - win.height / 2, win.height, 1e-4)
   return { x, y, width, height, outX: 0, outY: 0, outWidth: 1, outHeight: 1 }
 }
 
@@ -350,29 +350,38 @@ export function drawLayeredFreeCropFrame(
   targetHeight: number,
   canvasWidth: number,
   canvasHeight: number,
+  canonicalSourceWidth?: number,
+  canonicalSourceHeight?: number,
 ): FreeCropLayerPlacement[] {
   ctx.fillStyle = "#000000"
   ctx.fillRect(0, 0, canvasWidth, canvasHeight)
 
-  const srcW = media.videoWidth
-  const srcH = media.videoHeight
-  if (!srcW || !srcH || !targetWidth || !targetHeight || !canvasWidth || !canvasHeight) {
+  const proxyW = media.videoWidth
+  const proxyH = media.videoHeight
+  if (!proxyW || !proxyH || !targetWidth || !targetHeight || !canvasWidth || !canvasHeight) {
     return []
   }
+
+  const snapW = canonicalSourceWidth && canonicalSourceWidth > 0 ? canonicalSourceWidth : proxyW
+  const snapH = canonicalSourceHeight && canonicalSourceHeight > 0 ? canonicalSourceHeight : proxyH
+  const normW = normalizeEvenDimension(snapW)
+  const normH = normalizeEvenDimension(snapH)
+  const srcScaleX = proxyW / normW
+  const srcScaleY = proxyH / normH
 
   const scaleX = canvasWidth / targetWidth
   const scaleY = canvasHeight / targetHeight
   const placements: FreeCropLayerPlacement[] = []
 
   for (const layer of layers) {
-    const placement = computeFreeCropLayerPlacement(layer, srcW, srcH, targetWidth, targetHeight)
+    const placement = computeFreeCropLayerPlacement(layer, snapW, snapH, targetWidth, targetHeight)
     placements.push(placement)
     ctx.drawImage(
       media,
-      placement.source.x,
-      placement.source.y,
-      placement.source.width,
-      placement.source.height,
+      placement.source.x * srcScaleX,
+      placement.source.y * srcScaleY,
+      placement.source.width * srcScaleX,
+      placement.source.height * srcScaleY,
       placement.draw.x * scaleX,
       placement.draw.y * scaleY,
       placement.draw.width * scaleX,

@@ -450,10 +450,10 @@ pub(crate) fn layered_free_crop_graph(
         let y0 = layer.y;
         let y1 = (layer.y + layer.height).min(1.0);
 
-        let sx_expr = format!("clip(2*floor({x0:.10}*iw/2+0.5),0,iw-2)");
-        let sw_expr = format!("clip(2*floor({x1:.10}*iw/2+0.5),{sx_expr}+2,iw)-({sx_expr})");
-        let sy_expr = format!("clip(2*floor({y0:.10}*ih/2+0.5),0,ih-2)");
-        let sh_expr = format!("clip(2*floor({y1:.10}*ih/2+0.5),{sy_expr}+2,ih)-({sy_expr})");
+        let sx_expr = format!("clip(2*floor({x0}*iw/2+0.5),0,iw-2)");
+        let sw_expr = format!("clip(2*floor({x1}*iw/2+0.5),{sx_expr}+2,iw)-({sx_expr})");
+        let sy_expr = format!("clip(2*floor({y0}*ih/2+0.5),0,ih-2)");
+        let sh_expr = format!("clip(2*floor({y1}*ih/2+0.5),{sy_expr}+2,ih)-({sy_expr})");
 
         let layer_in = format!("[{namespace}s{}]", idx + 1);
         let layer_scaled = format!("[{namespace}l{idx}]");
@@ -7514,8 +7514,8 @@ impl Pipeline {
                 file: relative.to_string_lossy().replace('\\', "/"),
                 width: proxy_info.width,
                 height: proxy_info.height,
-                source_width: Some(info.width),
-                source_height: Some(info.height),
+                source_width: Some(info.display_width),
+                source_height: Some(info.display_height),
                 at_sec: request.at_sec,
             });
         }
@@ -7612,8 +7612,8 @@ impl Pipeline {
                     file: relative.to_string_lossy().replace('\\', "/"),
                     width,
                     height,
-                    source_width: Some(info.width),
-                    source_height: Some(info.height),
+                    source_width: Some(info.display_width),
+                    source_height: Some(info.display_height),
                     at_sec: request.at_sec,
                 });
             }
@@ -7667,8 +7667,8 @@ impl Pipeline {
             file: relative.to_string_lossy().replace('\\', "/"),
             width,
             height,
-            source_width: Some(info.width),
-            source_height: Some(info.height),
+            source_width: Some(info.display_width),
+            source_height: Some(info.display_height),
             at_sec: request.at_sec,
         })
     }
@@ -14036,5 +14036,30 @@ esac
             yellow_px.0 > 180 && yellow_px.1 > 180 && yellow_px.2 < 60,
             "expected yellow 4th layer: {yellow_px:?}"
         );
+    }
+
+    #[test]
+    fn layered_free_crop_graph_preserves_f64_roundtrip_and_canonical_display_dims() {
+        let layer = FreeCropLayer {
+            x: 0.104687499999,
+            y: 0.12,
+            width: 0.08,
+            height: 0.28,
+            out_x: 0.0,
+            out_y: 0.0,
+            out_width: 1.0,
+            out_height: 1.0,
+        };
+        let graph = layered_free_crop_graph("[0:v]", &[layer], 1080, 1920, "[out]", "rt_").join(";");
+        assert!(
+            graph.contains("0.104687499999*iw/2+0.5"),
+            "expected full f64 round-trip precision in FFmpeg graph: {graph}"
+        );
+        let p = compute_free_crop_layer_placement(&layer, 1920, 1080, 1080, 1920);
+        assert_eq!(p.source.x, 200);
+        // Canonical display dimensions account for SAR and 90-degree rotation.
+        assert_eq!(tools::canonical_display_dimensions(1920, 1080, 1.0, 1.0, 90), (1080, 1920));
+        assert_eq!(tools::canonical_display_dimensions(1440, 1080, 4.0, 3.0, 0), (1920, 1080));
+        assert_eq!(tools::canonical_display_dimensions(1921, 1081, 1.0, 1.0, 0), (1920, 1080));
     }
 }

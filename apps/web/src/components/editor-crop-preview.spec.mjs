@@ -78,6 +78,31 @@ test("layered canvas draws each layer contain-in-slot from ONE video with even-p
   }
   // Z-order: array is back-to-front.
   assert.deepEqual(reorderFreeCropLayers(["a", "b", "c"], 0, 2), ["b", "c", "a"])
+  // Canonical 1920x1080 source with 1280x720 proxy: drawW matches 234px export (vs 232px on raw proxy) and projects onto proxy.
+  const proxyCalls = []
+  const proxyCtx = { fillStyle: "", fillRect() {}, drawImage: (...args) => proxyCalls.push(args.slice(1)) }
+  const proxyMedia = { videoWidth: 1280, videoHeight: 720 }
+  const narrowLayer = { x: 0.07, y: 0.12, width: 0.08, height: 0.28, outX: 0.67, outY: 0.05, outWidth: 0.28, outHeight: 0.24 }
+  const proxyPlacements = drawLayeredFreeCropFrame(proxyCtx, proxyMedia, [narrowLayer], 1080, 1920, 540, 960, 1920, 1080)
+  assert.equal(proxyPlacements[0].draw.width, 234)
+  assert.ok(Math.abs(proxyCalls[0][0] - proxyPlacements[0].source.x * (1280 / 1920)) < 1e-6)
+  const rawProxyPlacements = drawLayeredFreeCropFrame(proxyCtx, proxyMedia, [narrowLayer], 1080, 1920, 540, 960)
+  assert.equal(rawProxyPlacements[0].draw.width, 232)
+  // Full precision tie-break: x=0.104687499999 on 1920 snaps to 200 (matching Rust f64 Display).
+  const rtPlacement = drawLayeredFreeCropFrame(
+    proxyCtx,
+    { videoWidth: 1920, videoHeight: 1080 },
+    [{ ...narrowLayer, x: 0.104687499999 }],
+    1080,
+    1920,
+    540,
+    960,
+  )
+  assert.equal(rtPlacement[0].source.x, 200)
+  // Zoomed 8x legacy crop preserves exact 3.955% width centered at 0.5 without inflating to 8%.
+  const zoomedSeed = seedInitialFreeCropLayer({ legacyCrop: { centerX: 0.5, centerY: 0.5, scale: 8 }, sourceRatio: 16 / 9, targetWidth: 1080, targetHeight: 1920 })
+  assert.ok(Math.abs(zoomedSeed.width - (9 / 16) / (16 / 9) / 8) < 0.0005)
+  assert.ok(Math.abs((zoomedSeed.x + zoomedSeed.width / 2) - 0.5) < 0.0005)
   // Nudge clamps inside [0,1].
   assert.equal(moveFreeCropRect(layers[1], "output", 1, 1).outX + layers[1].outWidth, 1)
 })

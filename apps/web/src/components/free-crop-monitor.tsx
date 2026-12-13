@@ -34,6 +34,8 @@ type Props = {
   aspectRatio: AspectRatio
   targetWidth?: number
   targetHeight?: number
+  sourceWidth?: number
+  sourceHeight?: number
   crop?: FreeCrop | null
   onChange?: (crop: FreeCrop) => void
   onExitLayered?: () => void
@@ -51,6 +53,8 @@ function FreeCropMonitor({
   aspectRatio,
   targetWidth,
   targetHeight,
+  sourceWidth,
+  sourceHeight,
   crop,
   onChange,
   onExitLayered,
@@ -95,6 +99,8 @@ function FreeCropMonitor({
         crop={crop}
         targetWidth={outW}
         targetHeight={outH}
+        sourceWidth={sourceWidth}
+        sourceHeight={sourceHeight}
         outputAspectRatio={aspectRatio}
         onChange={onChange}
         onExitLayered={onExitLayered ?? (() => onChange?.(DEFAULT_FREE_CROP))}
@@ -311,6 +317,8 @@ export function LayeredFreeCropEditor({
   crop,
   targetWidth,
   targetHeight,
+  sourceWidth,
+  sourceHeight,
   outputAspectRatio,
   onChange,
   onExitLayered,
@@ -327,6 +335,8 @@ export function LayeredFreeCropEditor({
   crop: LayeredFreeCrop
   targetWidth: number
   targetHeight: number
+  sourceWidth?: number
+  sourceHeight?: number
   outputAspectRatio: AspectRatio
   onChange?: (crop: FreeCrop) => void
   onExitLayered?: () => void
@@ -369,6 +379,8 @@ export function LayeredFreeCropEditor({
         layers={displayLayers}
         targetWidth={targetWidth}
         targetHeight={targetHeight}
+        sourceWidth={sourceWidth}
+        sourceHeight={sourceHeight}
         ariaLabel={t.freeCanvasOutputView}
       />
       {sourceRatio > 0 && (
@@ -393,8 +405,13 @@ export function LayeredFreeCropEditor({
 
   return (
     <div data-testid="layered-free-crop-monitor" className="@container/crop flex h-full min-h-0 w-full flex-col">
-      {onChange && (
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card px-2 py-1.5">
+      <div
+        className={cn(
+          "flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card px-2 py-1.5",
+          !onChange && "@min-[420px]/crop:hidden",
+        )}
+      >
+        {onChange ? (
           <FreeCropLayerStrip
             layers={layers}
             activeIndex={safeIdx}
@@ -418,31 +435,35 @@ export function LayeredFreeCropEditor({
             onReset={onExitLayered}
             disabled={!ready}
           />
-          <div className="flex items-center gap-1">
-            <div className="flex items-center rounded-md border border-border bg-muted/40 p-0.5 @min-[420px]/crop:hidden" role="group" aria-label={t.freeCanvas}>
-              {([
-                ["source", Crop, t.freeCanvasSourceView],
-                ["output", Tv, t.freeCanvasOutputView],
-              ] as const).map(([id, Icon, label]) => (
-                <Tooltip key={id}>
-                  <TooltipTrigger asChild>
-                    <Button
-                      type="button"
-                      size="icon"
-                      variant={mobileView === id ? "default" : "ghost"}
-                      aria-label={label}
-                      aria-pressed={mobileView === id}
-                      data-testid={`free-crop-view-${id}`}
-                      onClick={() => setMobileView(id)}
-                      className="size-11"
-                    >
-                      <Icon aria-hidden="true" className="size-4" />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent side="bottom">{label}</TooltipContent>
-                </Tooltip>
-              ))}
-            </div>
+        ) : (
+          <span className="text-xs font-medium text-muted-foreground">{t.freeCanvas}</span>
+        )}
+        <div className="flex items-center gap-1">
+          <div className="flex items-center rounded-md border border-border bg-muted/40 p-0.5 @min-[420px]/crop:hidden" role="group" aria-label={t.freeCanvas}>
+            {([
+              ["source", Crop, t.freeCanvasSourceView],
+              ["output", Tv, t.freeCanvasOutputView],
+            ] as const).map(([id, Icon, label]) => (
+              <Tooltip key={id}>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant={mobileView === id ? "default" : "ghost"}
+                    aria-label={label}
+                    aria-pressed={mobileView === id}
+                    data-testid={`free-crop-view-${id}`}
+                    onClick={() => setMobileView(id)}
+                    className="size-11"
+                  >
+                    <Icon aria-hidden="true" className="size-4" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">{label}</TooltipContent>
+              </Tooltip>
+            ))}
+          </div>
+          {onChange && (
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
@@ -467,9 +488,9 @@ export function LayeredFreeCropEditor({
                 {editOutputHandles ? t.freeCanvasDoneEditing : t.freeCanvasEditMode}
               </TooltipContent>
             </Tooltip>
-          </div>
+          )}
         </div>
-      )}
+      </div>
 
       <div className="relative grid min-h-0 flex-1 grid-cols-1 gap-2 bg-zinc-950 p-2 @min-[420px]/crop:grid-cols-2">
         <div
@@ -548,6 +569,8 @@ export function FreeCropSource({
   aspectRatio,
   targetWidth,
   targetHeight,
+  sourceWidth,
+  sourceHeight,
   crop,
   onChange,
   onExitLayered,
@@ -581,6 +604,8 @@ export function FreeCropSource({
         aspectRatio={aspectRatio}
         targetWidth={targetWidth}
         targetHeight={targetHeight}
+        sourceWidth={sourceWidth ?? (src ? undefined : video?.sourceWidth)}
+        sourceHeight={sourceHeight ?? (src ? undefined : video?.sourceHeight)}
         crop={crop}
         onChange={onChange}
         onExitLayered={onExitLayered}
