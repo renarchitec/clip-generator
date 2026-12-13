@@ -519,4 +519,33 @@ test('JobsService.bulkDelete: kegagalan DB/izin menjaga MP4 tetap utuh, retry be
   assert.equal(unrelatedDeleted, true);
   assert.deepEqual(await readdir(raceDir), [], 'restoring journal perms reconciles older pending staged MP4');
   assert.ok(!(await readdir(dir)).includes('.bulk-delete-pending.json'));
+
+  // 8. Failed delete followed by a competing delete committing before rollback cleanup must unlink staged MP4, not restore it.
+  const rbDir = join(dir, 'rollback-compete');
+  await mkdir(rbDir, { recursive: true });
+  await writeFile(join(rbDir, 'clip.mp4'), 'rollback-compete-mp4');
+  let rbJobExists = true;
+  const txRb = {
+    $queryRaw: async (strings: TemplateStringsArray) => {
+      const sql = strings.join('?');
+      if (sql.includes('FOR UPDATE NOWAIT')) return rbJobExists ? [{ id: 'rb-job' }] : [];
+      return rbJobExists ? [{ status: 'done' }] : [];
+    },
+    clip: { findMany: async () => [{ id: 'c-rb', filePath: 'rollback-compete/clip.mp4' }] },
+    job: {
+      delete: async () => {
+        // Simulate first delete failing and a competing delete committing before rollback cleanup acquires its lock.
+        rbJobExists = false;
+        throw new Error('forced rollback with competing commit');
+      },
+    },
+  };
+  const rbService = new JobsService(...[
+    { $transaction: async <T>(fn: (db: typeof txRb) => Promise<T>) => fn(txRb) },
+    { close: () => undefined },
+    { clipsDir: dir },
+  ] as unknown as ConstructorParameters<typeof JobsService>);
+  await assert.rejects(rbService.bulkDelete('owner', ['rb-job']), /forced rollback with competing commit/);
+  assert.deepEqual(await readdir(rbDir), [], 'rollback cleanup must unlink staged MP4 when competing delete already committed');
+  assert.ok(!(await readdir(dir)).includes('.bulk-delete-pending.json'));
 });

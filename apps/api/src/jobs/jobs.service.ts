@@ -1112,11 +1112,8 @@ export class JobsService {
         if (!stagedPaths.has(entry.stagedPath)) cleared.add(entry.stagedPath);
       }
       for (const entry of [...staged].reverse()) {
-        try {
-          await rename(entry.stagedPath, entry.origPath);
+        if (await this.reconcileSinglePendingEntry(entry)) {
           cleared.add(entry.stagedPath);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'ENOENT') cleared.add(entry.stagedPath);
         }
       }
       if (cleared.size > 0) {
