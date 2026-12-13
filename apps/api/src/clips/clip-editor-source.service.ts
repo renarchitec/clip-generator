@@ -892,9 +892,13 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
             endSec: Math.max(keyStartSec + 0.001, roundSec(lastProxy.sourceEndSec)),
             keySegments: segments.map((s) => ({ startSec: roundSec(s.startSec), endSec: roundSec(s.endSec) })),
             proxySegments: [...result.proxySegments],
-            ...(result.sourceDisplayWidth ? { sourceDisplayWidth: result.sourceDisplayWidth } : {}),
-            ...(result.sourceDisplayHeight ? { sourceDisplayHeight: result.sourceDisplayHeight } : {}),
-            ...(result.sourceDisplayWidth && result.sourceDisplayHeight ? { sourceDisplayPreEncode: true } : {}),
+            ...(result.sourceDisplayPreEncode === true && result.sourceDisplayWidth && result.sourceDisplayHeight
+              ? {
+                  sourceDisplayWidth: result.sourceDisplayWidth,
+                  sourceDisplayHeight: result.sourceDisplayHeight,
+                  sourceDisplayPreEncode: true,
+                }
+              : {}),
             durationSec,
             reachedEof,
             eofVerified: true,
@@ -908,9 +912,13 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
             endSec: roundSec(Math.min(endSec, startSec + durationSec)),
             keyStartSec,
             keyEndSec,
-            ...(result.sourceDisplayWidth ? { sourceDisplayWidth: result.sourceDisplayWidth } : {}),
-            ...(result.sourceDisplayHeight ? { sourceDisplayHeight: result.sourceDisplayHeight } : {}),
-            ...(result.sourceDisplayWidth && result.sourceDisplayHeight ? { sourceDisplayPreEncode: true } : {}),
+            ...(result.sourceDisplayPreEncode === true && result.sourceDisplayWidth && result.sourceDisplayHeight
+              ? {
+                  sourceDisplayWidth: result.sourceDisplayWidth,
+                  sourceDisplayHeight: result.sourceDisplayHeight,
+                  sourceDisplayPreEncode: true,
+                }
+              : {}),
             durationSec,
             reachedEof,
             eofVerified: true,
@@ -1874,6 +1882,9 @@ function parseCacheMeta(raw: unknown): CacheMeta | null {
       endSec: meta.endSec,
       keySegments: normalizedKeySegments,
       proxySegments,
+      ...(meta.sourceDisplayPreEncode === true && typeof meta.sourceDisplayWidth === 'number' && meta.sourceDisplayWidth > 0 ? { sourceDisplayWidth: meta.sourceDisplayWidth } : {}),
+      ...(meta.sourceDisplayPreEncode === true && typeof meta.sourceDisplayHeight === 'number' && meta.sourceDisplayHeight > 0 ? { sourceDisplayHeight: meta.sourceDisplayHeight } : {}),
+      ...(meta.sourceDisplayPreEncode === true ? { sourceDisplayPreEncode: true } : {}),
       durationSec: meta.durationSec,
       reachedEof: meta.reachedEof,
       ...(meta.eofVerified === true ? { eofVerified: true } : {}),
@@ -1930,6 +1941,7 @@ function asEditorSourceResult(value: unknown): EditorSourceJobResult | null {
   const height = (value as { height?: unknown }).height;
   const sourceDisplayWidth = (value as { sourceDisplayWidth?: unknown }).sourceDisplayWidth;
   const sourceDisplayHeight = (value as { sourceDisplayHeight?: unknown }).sourceDisplayHeight;
+  const sourceDisplayPreEncode = (value as { sourceDisplayPreEncode?: unknown }).sourceDisplayPreEncode;
   const reachedEof = (value as { reachedEof?: unknown }).reachedEof;
   const proxySegments = (value as { proxySegments?: unknown }).proxySegments;
   if (
@@ -1951,6 +1963,7 @@ function asEditorSourceResult(value: unknown): EditorSourceJobResult | null {
     height,
     ...(typeof sourceDisplayWidth === 'number' && Number.isFinite(sourceDisplayWidth) && sourceDisplayWidth > 0 ? { sourceDisplayWidth } : {}),
     ...(typeof sourceDisplayHeight === 'number' && Number.isFinite(sourceDisplayHeight) && sourceDisplayHeight > 0 ? { sourceDisplayHeight } : {}),
+    ...(sourceDisplayPreEncode === true ? { sourceDisplayPreEncode: true } : {}),
     ...(reachedEof !== undefined ? { reachedEof } : {}),
     ...(proxySegments !== undefined ? { proxySegments: [...(proxySegments as EditorSourceSegmentMap[])] } : {}),
   };

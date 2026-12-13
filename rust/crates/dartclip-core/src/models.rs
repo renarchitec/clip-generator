@@ -3988,6 +3988,8 @@ pub struct EditorSourceResult {
     pub source_display_width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_display_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_display_pre_encode: bool,
     #[serde(default)]
     pub reached_eof: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

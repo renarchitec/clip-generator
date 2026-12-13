@@ -966,6 +966,7 @@ export interface EditorSourceJobResult {
   height: number;
   sourceDisplayWidth?: number;
   sourceDisplayHeight?: number;
+  sourceDisplayPreEncode?: boolean;
   reachedEof?: boolean;
   proxySegments?: EditorSourceSegmentMap[];
 }

@@ -267,12 +267,14 @@ export function buildFreeCropPreset(
   }
 }
 
+const MAX_MOVED_ORIGIN = 0.9999
+
 function clampMovedOrigin(next: number, extent: number): number {
-  const maxOrigin = Math.max(0, 1 - extent)
+  const maxOrigin = Math.min(MAX_MOVED_ORIGIN, Math.max(0, 1 - extent))
   const clamped = Math.min(maxOrigin, Math.max(0, next))
   const rounded = roundCoord(clamped)
-  if (rounded + extent <= 1) return rounded
-  return Math.max(0, Math.floor(maxOrigin * 10000) / 10000)
+  if (rounded < 1 && rounded + extent <= 1) return rounded
+  return Math.min(MAX_MOVED_ORIGIN, Math.max(0, Math.floor(maxOrigin * 10000) / 10000))
 }
 
 export function moveFreeCropRect(

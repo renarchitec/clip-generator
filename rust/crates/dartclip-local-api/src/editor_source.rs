@@ -1287,9 +1287,16 @@ impl Store {
                 key_end_sec: None,
                 key_segments: Some(req_segs.clone()),
                 proxy_segments: Some(proxy_segments),
-                source_display_width: staged.source_display_width,
-                source_display_height: staged.source_display_height,
-                source_display_pre_encode: staged.source_display_width.is_some()
+                source_display_width: staged
+                    .source_display_pre_encode
+                    .then_some(staged.source_display_width)
+                    .flatten(),
+                source_display_height: staged
+                    .source_display_pre_encode
+                    .then_some(staged.source_display_height)
+                    .flatten(),
+                source_display_pre_encode: staged.source_display_pre_encode
+                    && staged.source_display_width.is_some()
                     && staged.source_display_height.is_some(),
                 duration_sec: staged.duration_sec,
                 reached_eof: staged.reached_eof,
@@ -1305,9 +1312,16 @@ impl Store {
                 key_end_sec: Some(key_end_sec),
                 key_segments: None,
                 proxy_segments: None,
-                source_display_width: staged.source_display_width,
-                source_display_height: staged.source_display_height,
-                source_display_pre_encode: staged.source_display_width.is_some()
+                source_display_width: staged
+                    .source_display_pre_encode
+                    .then_some(staged.source_display_width)
+                    .flatten(),
+                source_display_height: staged
+                    .source_display_pre_encode
+                    .then_some(staged.source_display_height)
+                    .flatten(),
+                source_display_pre_encode: staged.source_display_pre_encode
+                    && staged.source_display_width.is_some()
                     && staged.source_display_height.is_some(),
                 duration_sec: staged.duration_sec,
                 reached_eof: staged.reached_eof,
@@ -1601,6 +1615,7 @@ struct StagedSource {
     proxy_segments: Option<Vec<EditorSourceSegmentMap>>,
     source_display_width: Option<u32>,
     source_display_height: Option<u32>,
+    source_display_pre_encode: bool,
     _dir: StagingDir,
 }
 
@@ -1752,6 +1767,7 @@ async fn run_prepare(
         proxy_segments: result.proxy_segments,
         source_display_width: result.source_display_width,
         source_display_height: result.source_display_height,
+        source_display_pre_encode: result.source_display_pre_encode,
         _dir: dir,
     })
 }

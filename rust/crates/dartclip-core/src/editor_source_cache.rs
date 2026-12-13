@@ -54,6 +54,12 @@ struct StoredCacheMeta {
     eof_verified: bool,
     secondary_clip_id: Option<String>,
     workspace_scope: Option<String>,
+    #[serde(default)]
+    source_display_width: Option<u32>,
+    #[serde(default)]
+    source_display_height: Option<u32>,
+    #[serde(default)]
+    source_display_pre_encode: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -127,6 +133,9 @@ pub struct VerifiedCacheEntry {
     pub end_sec: f64,
     pub duration_sec: f64,
     pub reached_eof: bool,
+    pub source_display_width: Option<u32>,
+    pub source_display_height: Option<u32>,
+    pub source_display_pre_encode: bool,
 }
 
 pub fn find_verified_entries(
@@ -219,6 +228,17 @@ pub fn find_verified_entries(
             end_sec: meta.start_sec + meta.duration_sec.min(effective_end - meta.start_sec + 0.5),
             duration_sec: meta.duration_sec,
             reached_eof: effective_eof,
+            source_display_width: meta
+                .source_display_pre_encode
+                .then_some(meta.source_display_width)
+                .flatten(),
+            source_display_height: meta
+                .source_display_pre_encode
+                .then_some(meta.source_display_height)
+                .flatten(),
+            source_display_pre_encode: meta.source_display_pre_encode
+                && meta.source_display_width.is_some()
+                && meta.source_display_height.is_some(),
         });
     }
     out.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));

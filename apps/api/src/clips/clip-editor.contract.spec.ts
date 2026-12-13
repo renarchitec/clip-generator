@@ -2562,3 +2562,15 @@ test('clip editor validates layered freeCrop, hashes order/geometry changes, and
   });
   assert.deepEqual(mixedValid.settings.freeCrop, { layers: [layer1] });
 });
+
+test('stitched editor source cache metadata preserves verified sourceDisplayWidth/Height', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const src = await readFile(new URL('./clip-editor-source.service.ts', import.meta.url), 'utf8');
+  const stitchedStart = src.indexOf('if (hasKeySegments)');
+  const stitchedEnd = src.indexOf('let keyBounds:', stitchedStart);
+  assert.ok(stitchedStart > 0 && stitchedEnd > stitchedStart);
+  const stitchedBranch = src.slice(stitchedStart, stitchedEnd);
+  assert.match(stitchedBranch, /sourceDisplayPreEncode === true/);
+  assert.match(stitchedBranch, /sourceDisplayWidth/);
+  assert.match(stitchedBranch, /sourceDisplayHeight/);
+});

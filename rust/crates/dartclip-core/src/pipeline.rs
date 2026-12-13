@@ -2656,13 +2656,62 @@ fn preview_canvas_size(width: u32, height: u32) -> (u32, u32) {
     (tw, th)
 }
 
-/// Extracts canonical render-quality square-pixel display dimensions from yt-dlp `-j` JSON,
-/// preferring the highest video format up to 1080p (matching `SECTION_FORMAT`) before falling
-/// back to requested formats or top-level width/height.
+/// Picks the best render-quality video format URL (up to 1080p, matching `SECTION_FORMAT`)
+/// from yt-dlp `-j` JSON so `ffprobe` can read true coded dimensions, SAR, and rotation.
+fn select_render_quality_video_url<'a>(
+    info: &'a serde_json::Value,
+    requested_formats: &'a [serde_json::Value],
+) -> Option<&'a str> {
+    let valid_url = |obj: &'a serde_json::Value| -> Option<&'a str> {
+        let u = obj["url"].as_str()?;
+        let proto = obj["protocol"].as_str();
+        if proto.is_none() || matches!(proto, Some("http" | "https")) {
+            Some(u)
+        } else {
+            None
+        }
+    };
+    if let Some(formats) = info["formats"].as_array() {
+        let candidates: Vec<(u64, u32, &'a str)> = formats
+            .iter()
+            .filter(|f| f["vcodec"].as_str() != Some("none"))
+            .filter_map(|f| {
+                let url = valid_url(f)?;
+                let w = f["width"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)?;
+                let h = f["height"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)?;
+                Some(((w as u64) * (h as u64), h, url))
+            })
+            .collect();
+        if let Some((_, _, url)) = candidates
+            .iter()
+            .copied()
+            .filter(|(_, h, _)| *h <= 1080)
+            .max_by_key(|(area, _, _)| *area)
+        {
+            return Some(url);
+        }
+        if let Some((_, _, url)) = candidates.into_iter().max_by_key(|(area, _, _)| *area) {
+            return Some(url);
+        }
+    }
+    requested_formats
+        .first()
+        .and_then(valid_url)
+        .or_else(|| valid_url(info))
+}
+
+/// Fallback when ffprobe on the stream URL fails: derives canonical dimensions from yt-dlp JSON,
+/// honoring `aspect_ratio` when provided so anamorphic streams do not collapse to coded width.
 fn canonical_ytdlp_source_dimensions(info: &serde_json::Value) -> Option<(u32, u32)> {
     let read_pair = |obj: &serde_json::Value| -> Option<(u32, u32)> {
         let w = obj["width"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)?;
         let h = obj["height"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)?;
+        if let Some(ar) = obj["aspect_ratio"].as_f64().filter(|r| r.is_finite() && *r > 0.0) {
+            let sar = (ar * h as f64) / w as f64;
+            if sar.is_finite() && sar > 0.0 {
+                return Some(tools::canonical_display_dimensions(w, h, sar, 1.0, 0));
+            }
+        }
         Some(tools::canonical_display_dimensions(w, h, 1.0, 1.0, 0))
     };
     if let Some(formats) = info["formats"].as_array() {
@@ -2706,6 +2755,7 @@ fn persist_single_editor_cache_seed(
     duration_sec: f64,
     reached_eof: bool,
     workspace_scope: Option<&str>,
+    source_display_dims: Option<(u32, u32)>,
 ) -> Result<()> {
     if end <= start || !duration_sec.is_finite() || duration_sec <= 0. {
         return Ok(());
@@ -2745,9 +2795,9 @@ fn persist_single_editor_cache_seed(
         eof_verified: reached_eof,
         secondary_clip_id: None,
         workspace_scope,
-        source_display_width: None,
-        source_display_height: None,
-        source_display_pre_encode: false,
+        source_display_width: source_display_dims.map(|(w, _)| w),
+        source_display_height: source_display_dims.map(|(_, h)| h),
+        source_display_pre_encode: source_display_dims.is_some(),
     };
     if meta.end_sec <= meta.start_sec {
         return Ok(());
@@ -3701,14 +3751,14 @@ impl Pipeline {
                         Some("persist_failed"),
                     )
                 })?;
-                let (src_dw, src_dh) = source_dims.unwrap_or((info.display_width, info.display_height));
                 return Ok(EditorSourceResult {
                     file: relative.to_string_lossy().replace('\\', "/"),
                     duration_sec: info.duration,
                     width: info.width,
                     height: info.height,
-                    source_display_width: Some(src_dw),
-                    source_display_height: Some(src_dh),
+                    source_display_width: source_dims.map(|(w, _)| w),
+                    source_display_height: source_dims.map(|(_, h)| h),
+                    source_display_pre_encode: source_dims.is_some(),
                     reached_eof,
                     proxy_segments: None,
                 });
@@ -3897,14 +3947,14 @@ impl Pipeline {
                 Some("persist_failed"),
             )
         })?;
-        let (src_dw, src_dh) = pre_encode_dims.unwrap_or((info.display_width, info.display_height));
         Ok(EditorSourceResult {
             file: relative.to_string_lossy().replace('\\', "/"),
             duration_sec: info.duration,
             width: info.width,
             height: info.height,
-            source_display_width: Some(src_dw),
-            source_display_height: Some(src_dh),
+            source_display_width: pre_encode_dims.map(|(w, _)| w),
+            source_display_height: pre_encode_dims.map(|(_, h)| h),
+            source_display_pre_encode: pre_encode_dims.is_some(),
             reached_eof,
             proxy_segments: None,
         })
@@ -4050,6 +4100,7 @@ impl Pipeline {
             path: PathBuf,
             timing: AcquiredSourceTiming,
             info: tools::MediaInfo,
+            source_display_dims: Option<(u32, u32)>,
             effective_seg: MediaCutSegment,
             reached_eof: bool,
         }
@@ -4098,6 +4149,7 @@ impl Pipeline {
                             path: acq.path,
                             timing: acq.timing,
                             info,
+                            source_display_dims: Some((info.display_width, info.display_height)),
                             effective_seg: seg,
                             reached_eof: false,
                         });
@@ -4117,12 +4169,18 @@ impl Pipeline {
                         && info.duration > 0.
                         && seed.start_sec + info.duration + 0.1 >= seg.end_sec
                     {
+                        let seed_dims = if seed.source_display_pre_encode {
+                            seed.source_display_width.zip(seed.source_display_height)
+                        } else {
+                            None
+                        };
                         parts.push(AcquiredPart {
                             path: seed.path.clone(),
                             timing: AcquiredSourceTiming::LegacyOrigin {
                                 source_origin_sec: seed.start_sec,
                             },
                             info,
+                            source_display_dims: seed_dims,
                             effective_seg: seg,
                             reached_eof: seed.reached_eof,
                         });
@@ -4131,7 +4189,7 @@ impl Pipeline {
                 }
             }
             let dl_path = workdir.path().join(format!("net-{idx:02}.mp4"));
-            let (info, seg_eof) = self
+            let (info, seg_eof, source_dims) = self
                 .fetch_single_editor_source_segment(
                     &request.url,
                     (seg.start_sec, seg.end_sec),
@@ -4152,6 +4210,7 @@ impl Pipeline {
                 info.duration,
                 seg_eof,
                 editor_cache_scope,
+                source_dims,
             );
             let effective_end = if seg_eof && info.duration + 0.05 < seg.end_sec - seg.start_sec {
                 crate::models::round_editor_ms(seg.start_sec + info.duration)
@@ -4176,6 +4235,7 @@ impl Pipeline {
                     source_origin_sec: seg.start_sec,
                 },
                 info,
+                source_display_dims: source_dims,
                 effective_seg: MediaCutSegment {
                     start_sec: seg.start_sec,
                     end_sec: effective_end,
@@ -4186,16 +4246,19 @@ impl Pipeline {
 
         let mut max_w = 0u32;
         let mut max_h = 0u32;
-        let mut max_display_w = 0u32;
-        let mut max_display_h = 0u32;
+        let mut verified_display_dims: Option<(u32, u32)> = None;
         let mut cut_inputs = Vec::with_capacity(parts.len());
         let mut effective_segments = Vec::with_capacity(parts.len());
         let mut any_eof = false;
         for part in &parts {
             max_w = max_w.max(part.info.width);
             max_h = max_h.max(part.info.height);
-            max_display_w = max_display_w.max(part.info.display_width);
-            max_display_h = max_display_h.max(part.info.display_height);
+            if let Some((dw, dh)) = part.source_display_dims {
+                verified_display_dims = Some(match verified_display_dims {
+                    Some((pw, ph)) => (pw.max(dw), ph.max(dh)),
+                    None => (dw, dh),
+                });
+            }
             any_eof |= part.reached_eof;
             effective_segments.push(part.effective_seg);
             let inputs = primary_cut_inputs(
@@ -4276,18 +4339,14 @@ impl Pipeline {
             )
         })?;
         let proxy_segments = EditorSourceSegmentMap::build_list(&effective_segments);
-        let (src_dw, src_dh) = if max_display_w > 0 && max_display_h > 0 {
-            (max_display_w, max_display_h)
-        } else {
-            (out_info.display_width, out_info.display_height)
-        };
         Ok(EditorSourceResult {
             file: relative.to_string_lossy().replace('\\', "/"),
             duration_sec: out_info.duration,
             width: out_info.width,
             height: out_info.height,
-            source_display_width: Some(src_dw),
-            source_display_height: Some(src_dh),
+            source_display_width: verified_display_dims.map(|(w, _)| w),
+            source_display_height: verified_display_dims.map(|(_, h)| h),
+            source_display_pre_encode: verified_display_dims.is_some(),
             reached_eof: any_eof,
             proxy_segments: Some(proxy_segments),
         })
@@ -4304,7 +4363,7 @@ impl Pipeline {
         total_requested_sec: f64,
         known_source_duration: &mut Option<f64>,
         cancel: &CancellationToken,
-    ) -> Result<(tools::MediaInfo, bool)> {
+    ) -> Result<(tools::MediaInfo, bool, Option<(u32, u32)>)> {
         let seg_span = (end - start).max(0.2);
         let fail = |kind, stage, actual_sec, src_dur, note| -> anyhow::Error {
             EditorSourceError {
@@ -4352,7 +4411,7 @@ impl Pipeline {
             )
             .await
         {
-            Ok((mut info, reached_eof, source_dims)) => {
+            Ok((info, reached_eof, source_dims)) => {
                 direct_tmp.persist(dest).map_err(|_| {
                     fail(
                         EditorSourceErrorKind::DownloadFailed,
@@ -4362,11 +4421,7 @@ impl Pipeline {
                         Some("persist_failed"),
                     )
                 })?;
-                if let Some((dw, dh)) = source_dims {
-                    info.display_width = dw;
-                    info.display_height = dh;
-                }
-                return Ok((info, reached_eof));
+                return Ok((info, reached_eof, source_dims));
             }
             Err(direct_err) => {
                 drop(direct_tmp);
@@ -4465,6 +4520,10 @@ impl Pipeline {
             })?;
         let encode_budget =
             Duration::from_secs(((30. + seg_span * 0.35).ceil() as u64).clamp(120, 600));
+        let pre_encode_dims = tools::probe_media_cancel(&self.config.tools.ffprobe, &source, cancel)
+            .await
+            .ok()
+            .map(|s| (s.display_width, s.display_height));
         let info = match self
             .remux_editor_preview(&source, seg_span, fallback_tmp.path(), cancel)
             .await
@@ -4538,7 +4597,7 @@ impl Pipeline {
                 Some("persist_failed"),
             )
         })?;
-        Ok((info, reached_eof))
+        Ok((info, reached_eof, pre_encode_dims))
     }
 
     async fn lookup_render_cache_primary_section(
@@ -4969,18 +5028,19 @@ impl Pipeline {
         } else {
             "0:a:0?"
         };
-        let mut source_dims = canonical_ytdlp_source_dimensions(&info);
+        let mut source_dims = None;
+        if let Some(probe_url) = select_render_quality_video_url(&info, formats) {
+            source_dims = tools::probe_media_cancel(
+                &self.config.tools.ffprobe,
+                Path::new(probe_url),
+                cancel,
+            )
+            .await
+            .ok()
+            .map(|s| (s.display_width, s.display_height));
+        }
         if source_dims.is_none() {
-            if let Some(video_url) = formats.first().and_then(|f| f["url"].as_str()) {
-                source_dims = tools::probe_media_cancel(
-                    &self.config.tools.ffprobe,
-                    Path::new(video_url),
-                    cancel,
-                )
-                .await
-                .ok()
-                .map(|s| (s.display_width, s.display_height));
-            }
+            source_dims = canonical_ytdlp_source_dimensions(&info);
         }
         let result = self
             .encode_editor_preview(cmd, audio, end - start, dest, attempt_budget, cancel)
@@ -14200,6 +14260,7 @@ esac
             height: encoded.height,
             source_display_width: Some(pre.display_width),
             source_display_height: Some(pre.display_height),
+            source_display_pre_encode: true,
             reached_eof: true,
             proxy_segments: None,
         };
@@ -14207,5 +14268,48 @@ esac
         assert_eq!(result.height, 720);
         assert_eq!(result.source_display_width, Some(1920));
         assert_eq!(result.source_display_height, Some(1080));
+        assert!(result.source_display_pre_encode);
+
+        // Warm segment seed preserves verified 1920x1080 source display dims even though stored file is 1280x720.
+        persist_single_editor_cache_seed(
+            dir.path(),
+            "https://example.com/vod",
+            0.0,
+            0.5,
+            &proxy,
+            encoded.duration,
+            true,
+            Some("workspace:test"),
+            Some((pre.display_width, pre.display_height)),
+        )
+        .unwrap();
+        let seeds = editor_source_cache::find_verified_entries(
+            dir.path(),
+            "https://example.com/vod",
+            None,
+            Some("workspace:test"),
+        );
+        assert_eq!(seeds.len(), 1);
+        assert!(seeds[0].source_display_pre_encode);
+        assert_eq!(seeds[0].source_display_width, Some(1920));
+        assert_eq!(seeds[0].source_display_height, Some(1080));
+
+        // Anamorphic 1440x1080 SAR 4:3 input resolves to canonical square-pixel 1920x1080 via ffprobe.
+        let anamorphic = dir.path().join("anamorphic_1440x1080.mp4");
+        let st_sar = std::process::Command::new(&pipe.config.tools.ffmpeg)
+            .args([
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=1440x1080:r=30:d=0.5,setsar=4/3",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            ])
+            .arg(&anamorphic)
+            .status()
+            .unwrap();
+        assert!(st_sar.success());
+        let sar_info = tools::probe_media_cancel(&pipe.config.tools.ffprobe, &anamorphic, &cancel)
+            .await
+            .unwrap();
+        assert_eq!((sar_info.width, sar_info.height), (1440, 1080));
+        assert_eq!((sar_info.display_width, sar_info.display_height), (1920, 1080));
     }
 }

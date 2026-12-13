@@ -122,6 +122,11 @@ test("layered canvas draws each layer contain-in-slot from ONE video with even-p
   assert.ok(movedSrc.x + movedSrc.width <= 1)
   const normalized = normalizeFreeCrop({ layers: [layers[0], movedSrc] })
   assert.ok(normalized && "layers" in normalized && normalized.layers.length === 2)
+  // Tiny extent (1e-17) moved right/bottom never yields origin === 1 and survives normalizeFreeCrop.
+  const tiny = { x: 0.5, y: 0.5, width: 1e-17, height: 1e-17, outX: 0.5, outY: 0.5, outWidth: 1e-17, outHeight: 1e-17 }
+  const movedTiny = moveFreeCropRect(moveFreeCropRect(tiny, "output", 1, 1), "source", 1, 1)
+  assert.ok(movedTiny.x < 1 && movedTiny.y < 1 && movedTiny.outX < 1 && movedTiny.outY < 1)
+  assert.ok(normalizeFreeCrop({ layers: [movedTiny] }) !== null)
 })
 
 test("brand overlay isolation and 14% safe zone stay intact", async () => {
