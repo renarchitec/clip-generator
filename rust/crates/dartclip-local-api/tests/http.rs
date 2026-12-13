@@ -1964,13 +1964,15 @@ async fn bulk_clip_actions_move_filter_publish_and_delete() {
         );
         assert!(!locked_mp4.exists(), "retry after restoring perms must remove locked.mp4");
 
-        // Post-staging recovery: journal cleans committed staged MP4 once writable and restores aborted job's staged MP4.
+        // Post-staging recovery: journal cleans committed staged MP4 once writable, restores aborted MP4, and drops unused pre-rename intent.
         let real_locked_dir = locked_dir.canonicalize().unwrap();
         let committed_staged = real_locked_dir.join("committed.mp4.deleting.test");
         std::fs::write(&committed_staged, b"committed-staged").unwrap();
         let aborted_orig = real_locked_dir.join("aborted.mp4");
         let aborted_staged = real_locked_dir.join("aborted.mp4.deleting.test");
         std::fs::write(&aborted_staged, b"aborted-staged").unwrap();
+        let intent_orig = real_locked_dir.join("intent-only.mp4");
+        std::fs::write(&intent_orig, b"intent-only").unwrap();
         let journal = root.join(".bulk-delete-pending.json");
         std::fs::write(
             &journal,
@@ -1984,11 +1986,20 @@ async fn bulk_clip_actions_move_filter_publish_and_delete() {
                     "jobId": "job",
                     "origPath": aborted_orig,
                     "stagedPath": aborted_staged,
+                },
+                {
+                    "jobId": "job",
+                    "origPath": intent_orig,
+                    "stagedPath": real_locked_dir.join("intent-only.mp4.deleting.never-renamed"),
                 }
             ])
             .to_string(),
         )
         .unwrap();
+        // Temporarily inaccessible dir (chmod 0o000): lookup PermissionDenied must preserve journal entries.
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _ = ok(api.post(jobs_delete).json(&json!({"jobIds":["missing"]}))).await;
+        assert!(journal.is_file(), "inaccessible dir lookup must preserve journal");
         std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
         let _ = ok(api.post(jobs_delete).json(&json!({"jobIds":["missing"]}))).await;
         assert!(committed_staged.is_file(), "unwritable dir keeps staged file in journal");
@@ -1997,6 +2008,7 @@ async fn bulk_clip_actions_move_filter_publish_and_delete() {
         let _ = ok(api.post(jobs_delete).json(&json!({"jobIds":["missing"]}))).await;
         assert!(!committed_staged.exists(), "reconcile removes committed staged MP4 once writable");
         assert!(aborted_orig.is_file(), "reconcile restores aborted job MP4 to original path");
+        assert!(intent_orig.is_file(), "unused pre-rename intent must not remove original MP4");
         assert!(!aborted_staged.exists());
         assert!(!journal.exists(), "journal removed once empty");
     }

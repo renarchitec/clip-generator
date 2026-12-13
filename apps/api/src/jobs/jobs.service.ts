@@ -964,6 +964,7 @@ export class JobsService {
   }
 
   private journalQueue: Promise<unknown> = Promise.resolve();
+  private readonly inFlightBulkDeleteJobs = new Set<string>();
 
   /** Hapus massal job terminal milik user; job aktif, asing, atau hilang dilewati tanpa membedakan. */
   async bulkDelete(userId: string, jobIds: string[], role?: UserRole): Promise<BulkDeleteJobsResponse> {
@@ -1006,6 +1007,23 @@ export class JobsService {
     });
   }
 
+  private async checkPendingJobState(jobId: string): Promise<'exists' | 'missing' | 'skip'> {
+    if (this.inFlightBulkDeleteJobs.has(jobId)) return 'skip';
+    try {
+      if (typeof this.prisma.$transaction === 'function') {
+        const rows = await this.prisma.$transaction(async (tx) =>
+          tx.$queryRaw<{ id: string }[]>`SELECT id FROM "jobs" WHERE id = ${jobId} FOR UPDATE NOWAIT`,
+        );
+        return rows.length > 0 ? 'exists' : 'missing';
+      }
+      const found = await this.prisma.job.findUnique({ where: { id: jobId }, select: { id: true } });
+      return found ? 'exists' : 'missing';
+    } catch {
+      // Lock contention (55P03) or transient DB error: preserve entry for later reconciliation.
+      return 'skip';
+    }
+  }
+
   /** Reconcile staged MP4 files left behind by post-commit I/O errors or crashes before commit. */
   async reconcilePendingJobDeletes(): Promise<void> {
     const entries = await this.withJournalLock(() => readPendingJournal(this.config.clipsDir));
@@ -1020,13 +1038,22 @@ export class JobsService {
 
     const resolved = new Set<string>();
     for (const entry of entries) {
+      if (this.inFlightBulkDeleteJobs.has(entry.jobId)) continue;
       if (!isStrictlyUnder(realRoot, entry.stagedPath) || !isStrictlyUnder(realRoot, entry.origPath)) {
         resolved.add(entry.stagedPath);
         continue;
       }
-      const existing = await this.prisma.job.findUnique({ where: { id: entry.jobId }, select: { id: true } });
-      if (!existing) {
-        const filePath = await resolveRealClipPath(this.config.clipsDir, entry.stagedPath, 'file').catch(() => null);
+      const state = await this.checkPendingJobState(entry.jobId);
+      if (state === 'skip') continue;
+
+      if (state === 'missing') {
+        let filePath: string | null;
+        try {
+          filePath = await resolveRealClipPath(this.config.clipsDir, entry.stagedPath, 'file');
+        } catch {
+          // Transient lookup error (e.g. EACCES): preserve entry for later retry.
+          continue;
+        }
         if (!filePath) {
           resolved.add(entry.stagedPath);
           continue;
@@ -1038,12 +1065,25 @@ export class JobsService {
           if ((error as NodeJS.ErrnoException).code === 'ENOENT') resolved.add(entry.stagedPath);
         }
       } else {
-        const stagedFile = await resolveRealClipPath(this.config.clipsDir, entry.stagedPath, 'file').catch(() => null);
+        let stagedFile: string | null;
+        try {
+          stagedFile = await resolveRealClipPath(this.config.clipsDir, entry.stagedPath, 'file');
+        } catch {
+          continue;
+        }
         if (!stagedFile) {
+          // Rename never occurred or staged file already gone: drop unused intent cleanly.
           resolved.add(entry.stagedPath);
           continue;
         }
-        const origExists = await lstat(entry.origPath).then(() => true, () => false);
+        let origExists: boolean;
+        try {
+          await lstat(entry.origPath);
+          origExists = true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') origExists = false;
+          else continue;
+        }
         if (origExists) {
           resolved.add(entry.stagedPath);
           continue;
@@ -1062,90 +1102,106 @@ export class JobsService {
     }
   }
 
-  /** Satu transaksi per job: kunci baris, cek ulang status terminal, stage MP4 reversibel, commit DB lalu bersihkan file. */
+  /** Satu transaksi per job: kunci baris, catat intent ke jurnal, stage MP4 reversibel, commit DB lalu bersihkan file. */
   private async removeTerminal(id: string, userId: string, role?: UserRole): Promise<boolean> {
+    this.inFlightBulkDeleteJobs.add(id);
+    const planned: PendingStagedDelete[] = [];
     const staged: PendingStagedDelete[] = [];
     const restoreStaged = async () => {
-      const restored = new Set<string>();
+      const stagedPaths = new Set(staged.map((entry) => entry.stagedPath));
+      const cleared = new Set<string>();
+      for (const entry of planned) {
+        if (!stagedPaths.has(entry.stagedPath)) cleared.add(entry.stagedPath);
+      }
       for (const entry of [...staged].reverse()) {
         try {
           await rename(entry.stagedPath, entry.origPath);
-          restored.add(entry.stagedPath);
+          cleared.add(entry.stagedPath);
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'ENOENT') restored.add(entry.stagedPath);
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') cleared.add(entry.stagedPath);
         }
       }
-      if (restored.size > 0) {
-        await this.updatePendingJournal((current) => current.filter((item) => !restored.has(item.stagedPath))).catch(() => undefined);
+      if (cleared.size > 0) {
+        await this.updatePendingJournal((current) => current.filter((item) => !cleared.has(item.stagedPath))).catch(() => undefined);
       }
     };
 
-    let clips: Array<{ id: string; filePath: string }> | null;
     try {
-      clips = await this.prisma.$transaction(async (tx) => {
-        if (isDemoRole(role)) await lockDemoAccount(tx, userId);
-        const [job] = await tx.$queryRaw<{ status: JobStatus }[]>`
-          SELECT status FROM "jobs" WHERE id = ${id} AND "userId" = ${userId} FOR UPDATE`;
-        if (!job || !TERMINAL_STATUSES.includes(job.status)) return null;
-
-        if (isDemoRole(role)) {
-          // Legacy demo accounts derive the lifetime receipt from clips; persist it before they disappear.
-          const receipt = await demoClipReceipt(tx, userId);
-          if (receipt !== null) {
-            await tx.user.updateMany({ where: { id: userId, demoClipFilePath: null }, data: { demoClipFilePath: receipt } });
-          }
-        }
-
-        const jobClips = await tx.clip.findMany({ where: { jobId: id }, select: { id: true, filePath: true } });
-        const nonce = randomUUID();
-        for (const clip of jobClips) {
-          const orig = await resolveRealClipPath(this.config.clipsDir, clip.filePath, 'file');
-          if (!orig) continue;
-          const dest = `${orig}.deleting.${nonce}`;
-          try {
-            await rename(orig, dest);
-            staged.push({ jobId: id, origPath: orig, stagedPath: dest });
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-          }
-        }
-        if (staged.length > 0) {
-          await this.updatePendingJournal((current) => [...current, ...staged]);
-        }
-        await tx.job.delete({ where: { id } });
-        return jobClips;
-      });
-    } catch (error) {
-      await restoreStaged();
-      throw error;
-    }
-    if (!clips) return false;
-
-    const cleaned = new Set<string>();
-    for (const entry of staged) {
+      let clips: Array<{ id: string; filePath: string }> | null;
       try {
-        await unlink(entry.stagedPath);
-        cleaned.add(entry.stagedPath);
+        clips = await this.prisma.$transaction(async (tx) => {
+          if (isDemoRole(role)) await lockDemoAccount(tx, userId);
+          const [job] = await tx.$queryRaw<{ status: JobStatus }[]>`
+            SELECT status FROM "jobs" WHERE id = ${id} AND "userId" = ${userId} FOR UPDATE`;
+          if (!job || !TERMINAL_STATUSES.includes(job.status)) return null;
+
+          if (isDemoRole(role)) {
+            // Legacy demo accounts derive the lifetime receipt from clips; persist it before they disappear.
+            const receipt = await demoClipReceipt(tx, userId);
+            if (receipt !== null) {
+              await tx.user.updateMany({ where: { id: userId, demoClipFilePath: null }, data: { demoClipFilePath: receipt } });
+            }
+          }
+
+          const jobClips = await tx.clip.findMany({ where: { jobId: id }, select: { id: true, filePath: true } });
+          const nonce = randomUUID();
+          for (const clip of jobClips) {
+            const orig = await resolveRealClipPath(this.config.clipsDir, clip.filePath, 'file');
+            if (!orig) continue;
+            planned.push({ jobId: id, origPath: orig, stagedPath: `${orig}.deleting.${nonce}` });
+          }
+          if (planned.length > 0) {
+            await this.updatePendingJournal((current) => [...current, ...planned]);
+          }
+          for (const entry of planned) {
+            try {
+              await rename(entry.origPath, entry.stagedPath);
+              staged.push(entry);
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+            }
+          }
+          await tx.job.delete({ where: { id } });
+          return jobClips;
+        });
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        await restoreStaged();
+        throw error;
+      }
+      if (!clips) return false;
+
+      const stagedPaths = new Set(staged.map((entry) => entry.stagedPath));
+      const cleaned = new Set<string>();
+      for (const entry of planned) {
+        if (!stagedPaths.has(entry.stagedPath)) cleaned.add(entry.stagedPath);
+      }
+      for (const entry of staged) {
+        try {
+          await unlink(entry.stagedPath);
           cleaned.add(entry.stagedPath);
-        } else {
-          this.logger?.warn?.(`Deferred cleanup for staged clip ${entry.stagedPath}: ${(error as Error).message}`);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+            cleaned.add(entry.stagedPath);
+          } else {
+            this.logger?.warn?.(`Deferred cleanup for staged clip ${entry.stagedPath}: ${(error as Error).message}`);
+          }
         }
       }
+      if (cleaned.size > 0) {
+        await this.updatePendingJournal((current) => current.filter((item) => !cleaned.has(item.stagedPath))).catch(() => undefined);
+      }
+      await removeMergedMasterFile(this.config.clipsDir, id);
+      for (const clip of clips) {
+        const thumbnail = await resolveRealClipPath(this.config.clipsDir, hookThumbnailFilePath(clip.filePath), 'file').catch(() => null);
+        if (thumbnail) await unlink(thumbnail).catch(() => undefined);
+        const coverDir = await resolveRealClipPath(this.config.clipsDir, join('covers', clip.id), 'dir').catch(() => null);
+        if (coverDir) await rm(coverDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+      this.jobEvents.close(id);
+      return true;
+    } finally {
+      this.inFlightBulkDeleteJobs.delete(id);
     }
-    if (cleaned.size > 0) {
-      await this.updatePendingJournal((current) => current.filter((item) => !cleaned.has(item.stagedPath))).catch(() => undefined);
-    }
-    await removeMergedMasterFile(this.config.clipsDir, id);
-    for (const clip of clips) {
-      const thumbnail = await resolveRealClipPath(this.config.clipsDir, hookThumbnailFilePath(clip.filePath), 'file').catch(() => null);
-      if (thumbnail) await unlink(thumbnail).catch(() => undefined);
-      const coverDir = await resolveRealClipPath(this.config.clipsDir, join('covers', clip.id), 'dir').catch(() => null);
-      if (coverDir) await rm(coverDir, { recursive: true, force: true }).catch(() => undefined);
-    }
-    this.jobEvents.close(id);
-    return true;
   }
 }
 

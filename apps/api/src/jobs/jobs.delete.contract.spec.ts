@@ -313,27 +313,54 @@ test('JobsService.bulkDelete: kegagalan DB/izin menjaga MP4 tetap utuh, retry be
   assert.deepEqual(await dirService.bulkDelete('owner', ['done']), { deletedCount: 1, jobIds: ['done'] });
   assert.equal(await readFile(join(otherJobDir, 'valid.mp4'), 'utf8'), 'other-job-clip');
 
-  // 5. Post-staging unwritable dir: DB commits, journal keeps staged entry, and next call reconciles once writable.
+  // 5. Post-staging unwritable dir, EACCES lookup preservation, pre-rename intent, and concurrent in-flight coordination.
   const postDir = join(dir, 'post-stage');
   await mkdir(postDir, { recursive: true });
   await writeFile(join(postDir, 'post.mp4'), 'post-stage-mp4');
   let postDeleted = false;
+  let inflightDeleted = false;
+  let releaseInflight!: () => void;
+  const inflightPaused = new Promise<void>((resolve) => { releaseInflight = resolve; });
+  let inflightEntered!: () => void;
+  const inflightAtDelete = new Promise<void>((resolve) => { inflightEntered = resolve; });
+
   const txPost = {
-    $queryRaw: async () => (postDeleted ? [] : [{ status: 'done' }]),
-    clip: { findMany: async () => [{ id: 'c-post', filePath: 'post-stage/post.mp4' }] },
+    $queryRaw: async (strings: TemplateStringsArray, ...values: string[]) => {
+      const sql = strings.join('?');
+      const id = values[0];
+      if (sql.includes('FOR UPDATE NOWAIT')) {
+        if (id === 'still-present' || (id === 'inflight-job' && !inflightDeleted) || (id === 'post-job' && !postDeleted)) {
+          return [{ id }];
+        }
+        return [];
+      }
+      if (id === 'post-job' && !postDeleted) return [{ status: 'done' }];
+      if (id === 'inflight-job' && !inflightDeleted) return [{ status: 'done' }];
+      return [];
+    },
+    clip: {
+      findMany: async ({ where }: { where: { jobId: string } }) =>
+        where.jobId === 'post-job'
+          ? [{ id: 'c-post', filePath: 'post-stage/post.mp4' }]
+          : where.jobId === 'inflight-job'
+            ? [{ id: 'c-inflight', filePath: 'post-stage/inflight.mp4' }]
+            : [],
+    },
     job: {
-      delete: async () => {
-        postDeleted = true;
-        await chmod(postDir, 0o555);
+      delete: async ({ where }: { where: { id: string } }) => {
+        if (where.id === 'post-job') {
+          postDeleted = true;
+          await chmod(postDir, 0o555);
+        } else if (where.id === 'inflight-job') {
+          inflightEntered();
+          await inflightPaused;
+          inflightDeleted = true;
+        }
       },
     },
   };
   const postPrisma = {
     $transaction: async <T>(fn: (db: typeof txPost) => Promise<T>) => fn(txPost),
-    job: {
-      findUnique: async ({ where }: { where: { id: string } }) =>
-        where.id === 'still-present' ? { id: 'still-present' } : null,
-    },
   };
   const postService = new JobsService(...[
     postPrisma,
@@ -345,24 +372,49 @@ test('JobsService.bulkDelete: kegagalan DB/izin menjaga MP4 tetap utuh, retry be
     const stagedFiles = (await readdir(postDir)).filter((f) => f.includes('.deleting.'));
     assert.equal(stagedFiles.length, 1, 'staged MP4 remains while dir is unwritable');
     assert.ok((await readdir(dir)).includes('.bulk-delete-pending.json'), 'journal must retain pending cleanup entry');
+    // Temporarily inaccessible directory (chmod 0o000): lookup EACCES must preserve journal entry, not drop it.
+    await chmod(postDir, 0o000);
+    assert.deepEqual(await postService.bulkDelete('owner', ['missing']), { deletedCount: 0, jobIds: [] });
+    assert.ok((await readdir(dir)).includes('.bulk-delete-pending.json'), 'EACCES lookup must preserve journal entry');
   } finally {
     await chmod(postDir, 0o755);
   }
-  // Also seed an aborted pre-commit crash entry whose job still exists in DB.
+  // Seed an aborted pre-commit crash entry AND a pre-rename intent entry (stagedPath absent, origPath intact).
   const abortedOrig = join(postDir, 'aborted.mp4');
   const abortedStaged = `${abortedOrig}.deleting.crash`;
   await writeFile(abortedStaged, 'aborted-mp4');
+  const intentOrig = join(postDir, 'intent-only.mp4');
+  await writeFile(intentOrig, 'intent-only-mp4');
   const currentJournal = JSON.parse(await readFile(join(dir, '.bulk-delete-pending.json'), 'utf8'));
   const realPostDir = await import('node:fs/promises').then((m) => m.realpath(postDir));
-  currentJournal.push({
-    jobId: 'still-present',
-    origPath: join(realPostDir, 'aborted.mp4'),
-    stagedPath: join(realPostDir, 'aborted.mp4.deleting.crash'),
-  });
+  currentJournal.push(
+    {
+      jobId: 'still-present',
+      origPath: join(realPostDir, 'aborted.mp4'),
+      stagedPath: join(realPostDir, 'aborted.mp4.deleting.crash'),
+    },
+    {
+      jobId: 'still-present',
+      origPath: join(realPostDir, 'intent-only.mp4'),
+      stagedPath: join(realPostDir, 'intent-only.mp4.deleting.never-renamed'),
+    },
+  );
   await writeFile(join(dir, '.bulk-delete-pending.json'), JSON.stringify(currentJournal), 'utf8');
 
   assert.deepEqual(await postService.bulkDelete('owner', ['missing']), { deletedCount: 0, jobIds: [] });
-  assert.deepEqual(await readdir(postDir), ['aborted.mp4'], 'reconcile unlinks committed staged MP4 and restores aborted MP4');
+  assert.deepEqual((await readdir(postDir)).sort(), ['aborted.mp4', 'intent-only.mp4']);
   assert.equal(await readFile(abortedOrig, 'utf8'), 'aborted-mp4');
+  assert.equal(await readFile(intentOrig, 'utf8'), 'intent-only-mp4');
   assert.ok(!(await readdir(dir)).includes('.bulk-delete-pending.json'), 'journal removed once fully reconciled');
+
+  // Concurrent second bulkDelete must NOT restore an in-flight delete's staged MP4.
+  await writeFile(join(postDir, 'inflight.mp4'), 'inflight-mp4');
+  const firstReq = postService.bulkDelete('owner', ['inflight-job']);
+  await inflightAtDelete;
+  assert.deepEqual(await postService.bulkDelete('owner', ['missing']), { deletedCount: 0, jobIds: [] });
+  assert.ok(!(await readdir(postDir)).includes('inflight.mp4'), 'concurrent reconcile must not restore in-flight staged file');
+  releaseInflight();
+  assert.deepEqual(await firstReq, { deletedCount: 1, jobIds: ['inflight-job'] });
+  assert.deepEqual((await readdir(postDir)).sort(), ['aborted.mp4', 'intent-only.mp4']);
+  assert.ok(!(await readdir(dir)).includes('.bulk-delete-pending.json'));
 });
