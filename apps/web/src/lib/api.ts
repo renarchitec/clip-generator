@@ -1,23 +1,23 @@
 import {
-  CLIP_BULK_MAX,
+  CLIP_BULK_MAX, JOB_BULK_MAX,
   CLIP_IMPORT_CHUNK_BYTES, CLIP_IMPORT_MAX_BYTES,
   CLIP_MERGE_HOOK_TEXT_MAX, CLIP_MERGE_MAX, CLIP_MERGE_MIN, CLIP_MERGE_TITLE_MAX,
   DEFAULT_MERGE_INTRO_HOOK_MODE, MERGE_INTRO_HOOK_MODES,
-  type BulkDeleteClipsResponse, type BulkMoveClipsWorkspaceResponse,
+  type BulkDeleteClipsResponse, type BulkDeleteJobsResponse, type BulkMoveClipsWorkspaceResponse,
   type Clip as SharedClip,
   type ClipCandidateEngagement, type ClipGoal, type ClipSelectionInput,
   type ClipImportChunkResponse, type ClipImportInitResponse, type ClipImportResponse, type ClipRemoteLink,
-  type ClipPublicationSummary, type HookPresentationSettings, type PublicationResponse,
+  type ClipPublicationSummary, type HookPresentationSettings, type JobListPreviewClip, type PublicationResponse,
   type ImageGenSettings, type ImageGenSettingsPatch,
   type MergeClipsRequest, type MergeClipsStartResponse, type MergeClipsStatusResponse, type MergeIntroHookMode,
   type MicroPromptConfig, type PlatformCaptions, type SocialAccountResponse, type SplitPart,
   type CreateWorkspacePayload, type UpdateWorkspacePayload, type WorkspaceEngagementSettings, type WorkspaceResponse,
 } from "@clipper/shared"
 export {
-  CLIP_BULK_MAX,
+  CLIP_BULK_MAX, JOB_BULK_MAX,
   CLIP_MERGE_HOOK_TEXT_MAX, CLIP_MERGE_MAX, CLIP_MERGE_MIN, CLIP_MERGE_TITLE_MAX,
   DEFAULT_MERGE_INTRO_HOOK_MODE, MERGE_INTRO_HOOK_MODES,
-  type BulkDeleteClipsResponse, type BulkMoveClipsWorkspaceResponse,
+  type BulkDeleteClipsResponse, type BulkDeleteJobsResponse, type BulkMoveClipsWorkspaceResponse,
   type CreateWorkspacePayload, type UpdateWorkspacePayload,
   type MergeClipsRequest, type MergeClipsStartResponse, type MergeClipsStatusResponse, type MergeIntroHookMode,
   type SharedClip, type SplitPart,
@@ -92,7 +92,7 @@ export type JobInput = SourceSettings & ClipSelectionInput & { url: string; live
 export type PreviewInput = Pick<JobInput, keyof SourceSettings | keyof ClipSelectionInput | "url" | "description" | "clipCount" | "maxSourceSec" | "targetDurationSec" | "transcriptSource">
 export type JobPreviewCandidate = ClipCandidateEngagement & { splitTimeline?: SplitScreenSegment[]; start: number; end: number; title: string; reason: string; viralScore?: number | null; hookText?: string | null }
 export type JobPreview = SourceSettings & { id: string; url: string; clipGoal?: ClipGoal; transcriptSource?: TranscriptSource; status: "queued" | "running" | "done" | "failed"; error: string | null; brollSummaries?: Record<string,string> | null; candidates: JobPreviewCandidate[] | null; cues: { start: number; end: number; text: string }[] | null }
-export type Job = SourceSettings & WorkspaceEngagementSettings & { id: string; url: string; workspaceId?: string | null; clipGoal?: ClipGoal; liveStreamId?: string | null; runSeq?: number; mode: string; reframe: Reframe; freeCrop?: import("./free-crop").FreeCrop | null; captions: boolean; hookBanner?: boolean; hookMotion?: import("./hook-motion").HookMotionPair; normalizeAudio?: boolean; twoSpeakers: boolean; facecam: boolean; aspectRatio: AspectRatio; maxSourceSec: MaxSourceSec; clipCount: number; targetDurationSec: number; description: string | null; captionLanguage?: CaptionLanguage; transcriptSource?: TranscriptSource; captionStyle?: CaptionStyle | null; customHashtags?: string[]; watermark?: JobWatermarkValue; sourceWatermark?: SourceWatermarkConfig | null; status: JobStatus; stage: "download" | "transcribe" | "select" | "render" | "save" | null; progress: number; message: string | null; error: string | null; createdAt: string; startedAt: string | null; finishedAt: string | null; clipsCount: number }
+export type Job = SourceSettings & WorkspaceEngagementSettings & { id: string; url: string; workspaceId?: string | null; clipGoal?: ClipGoal; liveStreamId?: string | null; runSeq?: number; mode: string; reframe: Reframe; freeCrop?: import("./free-crop").FreeCrop | null; captions: boolean; hookBanner?: boolean; hookMotion?: import("./hook-motion").HookMotionPair; normalizeAudio?: boolean; twoSpeakers: boolean; facecam: boolean; aspectRatio: AspectRatio; maxSourceSec: MaxSourceSec; clipCount: number; targetDurationSec: number; description: string | null; captionLanguage?: CaptionLanguage; transcriptSource?: TranscriptSource; captionStyle?: CaptionStyle | null; customHashtags?: string[]; watermark?: JobWatermarkValue; sourceWatermark?: SourceWatermarkConfig | null; status: JobStatus; stage: "download" | "transcribe" | "select" | "render" | "save" | null; progress: number; message: string | null; error: string | null; createdAt: string; startedAt: string | null; finishedAt: string | null; clipsCount: number; previewClip?: JobListPreviewClip | null }
 export type PublishMode = "direct" | "inbox"
 export type PublicationStatus = "scheduled" | "queued" | "uploading" | "processing" | "published" | "failed" | "cancelled"
 export const UPLOADING_PUBLICATION_STATUSES: readonly PublicationStatus[] = ["queued", "uploading", "processing"]
@@ -546,6 +546,12 @@ export const bulkDeleteClips = (clipIds: string[]) =>
   api<BulkDeleteClipsResponse>("/clips/bulk-delete", {
     method: "POST",
     body: JSON.stringify({ clipIds }),
+  })
+
+export const bulkDeleteJobs = (jobIds: string[]) =>
+  api<BulkDeleteJobsResponse>("/jobs/bulk-delete", {
+    method: "POST",
+    body: JSON.stringify({ jobIds }),
   })
 
 export const mergeClips = (body: MergeClipsRequest) =>

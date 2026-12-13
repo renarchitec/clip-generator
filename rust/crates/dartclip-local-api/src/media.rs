@@ -208,13 +208,15 @@ async fn recent(
     Ok(Json(rows))
 }
 
-const CLIP_BULK_MAX: usize = 100;
+/// Shared `CLIP_BULK_MAX` / `JOB_BULK_MAX` from `@clipper/shared`.
+const BULK_MAX: usize = 100;
 
-fn bulk_clip_ids(raw: &Value) -> ApiResult<Vec<&str>> {
-    let entries = raw["clipIds"]
+/// Validates a bulk ID list: 1..=100 non-blank strings, trimmed and deduped in request order.
+pub(crate) fn bulk_ids<'a>(raw: &'a Value, key: &str) -> ApiResult<Vec<&'a str>> {
+    let entries = raw[key]
         .as_array()
-        .filter(|entries| (1..=CLIP_BULK_MAX).contains(&entries.len()))
-        .ok_or_else(|| ApiError::bad(format!("clipIds must contain 1 to {CLIP_BULK_MAX} IDs")))?;
+        .filter(|entries| (1..=BULK_MAX).contains(&entries.len()))
+        .ok_or_else(|| ApiError::bad(format!("{key} must contain 1 to {BULK_MAX} IDs")))?;
     let mut seen = HashSet::new();
     let mut ids = Vec::new();
     for entry in entries {
@@ -222,7 +224,7 @@ fn bulk_clip_ids(raw: &Value) -> ApiResult<Vec<&str>> {
             .as_str()
             .map(str::trim)
             .filter(|id| !id.is_empty())
-            .ok_or_else(|| ApiError::bad("clipIds must contain non-empty strings"))?;
+            .ok_or_else(|| ApiError::bad(format!("{key} must contain non-empty strings")))?;
         if seen.insert(id) {
             ids.push(id);
         }
@@ -235,7 +237,7 @@ async fn bulk_move_workspace(
     body: Result<Json<Value>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
     let Json(raw) = body.map_err(ApiError::bad)?;
-    let ids = bulk_clip_ids(&raw)?;
+    let ids = bulk_ids(&raw, "clipIds")?;
     let value = raw
         .get("workspaceId")
         .filter(|value| value.as_str() != Some(""))
@@ -272,7 +274,7 @@ async fn bulk_delete(
     body: Result<Json<Value>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
     let Json(raw) = body.map_err(ApiError::bad)?;
-    let ids = bulk_clip_ids(&raw)?;
+    let ids = bulk_ids(&raw, "clipIds")?;
     let root = &state.0.config.clips_dir;
     let mut db = state.db();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;

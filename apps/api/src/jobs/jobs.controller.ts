@@ -17,7 +17,7 @@ import type { AuthUser } from '../auth/auth.types';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { JobEventsService } from '../queue/job-events.service';
 import { CreateJobDto } from './dto/create-job.dto';
-import { SetJobWorkspaceDto } from './dto/set-job-workspace.dto';
+import { BulkDeleteJobsDto, SetJobWorkspaceDto } from './dto/set-job-workspace.dto';
 import { UpdateJobDto } from './dto/update-job.dto';
 import { JobsService } from './jobs.service';
 import { LiveSourceService } from './live-source.service';
@@ -55,6 +55,13 @@ export class JobsController {
       live === '1' ? this.liveSource.probe(url.trim(), user.id) : undefined,
     ]);
     return { ...channel, ...source };
+  }
+
+  /** Hapus massal job terminal (done/failed/cancelled); ID aktif, asing, atau hilang dilewati. */
+  @Post('bulk-delete')
+  @HttpCode(200)
+  bulkDelete(@Body() dto: BulkDeleteJobsDto, @CurrentUser() user: AuthUser) {
+    return this.jobs.bulkDelete(user.id, dto.jobIds, user.role);
   }
 
   @Get(':id')

@@ -1,5 +1,6 @@
 import { normalizeHookTemplate } from '@clipper/shared';
 import { YtdlpCookiesService } from '../ytdlp-cookies/ytdlp-cookies.service';
+import { normalizeBulkJobId } from './dto/set-job-workspace.dto';
 import {
   BadRequestException,
   Injectable,
@@ -11,10 +12,12 @@ import {
 import { InjectQueue } from '@nestjs/bullmq';
 import { JobStatus, Prisma, type Job } from '@prisma/client';
 import { Queue } from 'bullmq';
-import { rm, unlink } from 'node:fs/promises';
-import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { lstat, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { join, sep } from 'node:path';
 import type {
   AspectRatio,
+  BulkDeleteJobsResponse,
   CaptionLanguage,
   CaptionStyle,
   ClipActiveRenderSummary,
@@ -50,7 +53,8 @@ import { readClipHookSettings } from '../clips/clip-hook-settings';
 import { primarySegmentsSchema, splitPartsSchema, validateAndNormalizeSplitParts, validSecondarySourceEnd } from '../clips/clip-editor-settings';
 import { hookThumbnailFilePath, removeMergedMasterFile, resolveClipPath } from '../clips/clip-path';
 import { CLIP_PUBLICATION_SELECT } from '../clips/clip-publications';
-import { lockDemoAccount } from '../demo/demo-clip-quota';
+import { demoClipReceipt, lockDemoAccount } from '../demo/demo-clip-quota';
+import { isDemoRole } from '../demo/demo-policy';
 import { DemoService } from '../demo/demo.service';
 import { latestPerAccount } from '../publish/publish-helpers';
 import { AppConfig } from '../config/app-config.service';
@@ -366,12 +370,21 @@ export class JobsService {
       where: { userId, ...workspaceFilter(options.workspaceId) },
       orderBy: { createdAt: 'desc' },
       ...(options.take ? { take: options.take } : {}),
-      include: { _count: { select: { clips: true } } },
+      include: {
+        _count: { select: { clips: true } },
+        clips: {
+          where: { deletedAt: null },
+          orderBy: [{ startSec: 'asc' }, { id: 'asc' }],
+          take: 1,
+          select: { id: true, editorRevision: true },
+        },
+      },
     });
 
-    return jobs.map(({ _count, ...job }) => ({
+    return jobs.map(({ _count, clips, ...job }) => ({
       ...job,
       clipsCount: _count.clips,
+      previewClip: clips[0] ?? null,
     }));
   }
 
@@ -949,7 +962,315 @@ export class JobsService {
     }
     this.jobEvents.close(id);
   }
+
+  private journalQueue: Promise<unknown> = Promise.resolve();
+  private readonly inFlightBulkDeleteJobs = new Set<string>();
+
+  /** Hapus massal job terminal milik user; job aktif, asing, atau hilang dilewati tanpa membedakan. */
+  async bulkDelete(userId: string, jobIds: string[], role?: UserRole): Promise<BulkDeleteJobsResponse> {
+    if (!Array.isArray(jobIds) || jobIds.length === 0) {
+      throw new BadRequestException('jobIds must contain non-empty strings without control characters.');
+    }
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of jobIds) {
+      const normalized = typeof raw === 'string' ? normalizeBulkJobId(raw) : null;
+      if (!normalized) {
+        throw new BadRequestException('jobIds must contain non-empty strings without control characters.');
+      }
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        ids.push(normalized);
+      }
+    }
+    await this.reconcilePendingJobDeletes();
+    const deleted: string[] = [];
+    for (const id of ids) {
+      if (await this.removeTerminal(id, userId, role)) deleted.push(id);
+    }
+    return { deletedCount: deleted.length, jobIds: deleted };
+  }
+
+  private withJournalLock<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.journalQueue.then(fn, fn);
+    this.journalQueue = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  private async updatePendingJournal(
+    updater: (entries: PendingStagedDelete[]) => PendingStagedDelete[],
+  ): Promise<void> {
+    await this.withJournalLock(async () => {
+      const current = await readPendingJournal(this.config.clipsDir);
+      const next = updater(current);
+      await writePendingJournal(this.config.clipsDir, next);
+    });
+  }
+
+  /** Reconcile staged MP4 files left behind by post-commit I/O errors or crashes before commit. */
+  async reconcilePendingJobDeletes(): Promise<void> {
+    const entries = await this.withJournalLock(() => readPendingJournal(this.config.clipsDir));
+    if (entries.length === 0) return;
+
+    let realRoot: string;
+    try {
+      realRoot = await realpath(this.config.clipsDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+
+    const resolved = new Set<string>();
+    for (const entry of entries) {
+      if (this.inFlightBulkDeleteJobs.has(entry.jobId)) continue;
+      if (!isStrictlyUnder(realRoot, entry.stagedPath) || !isStrictlyUnder(realRoot, entry.origPath)) {
+        resolved.add(entry.stagedPath);
+        continue;
+      }
+
+      this.inFlightBulkDeleteJobs.add(entry.jobId);
+      try {
+        const done = await this.reconcileSinglePendingEntry(entry);
+        if (done) resolved.add(entry.stagedPath);
+      } finally {
+        this.inFlightBulkDeleteJobs.delete(entry.jobId);
+      }
+    }
+
+    if (resolved.size > 0) {
+      await this.updatePendingJournal((current) => current.filter((item) => !resolved.has(item.stagedPath)));
+    }
+  }
+
+  /** Hold the job row lock through the filesystem restore/unlink so a competing delete cannot commit in between. */
+  private async reconcileSinglePendingEntry(entry: PendingStagedDelete): Promise<boolean> {
+    const actOnState = async (exists: boolean): Promise<boolean> => {
+      if (!exists) {
+        let filePath: string | null;
+        try {
+          filePath = await resolveRealClipPath(this.config.clipsDir, entry.stagedPath, 'file');
+        } catch {
+          return false;
+        }
+        if (!filePath) return true;
+        try {
+          await unlink(filePath);
+          return true;
+        } catch (error) {
+          return (error as NodeJS.ErrnoException).code === 'ENOENT';
+        }
+      }
+
+      let stagedFile: string | null;
+      try {
+        stagedFile = await resolveRealClipPath(this.config.clipsDir, entry.stagedPath, 'file');
+      } catch {
+        return false;
+      }
+      if (!stagedFile) return true;
+      let origExists: boolean;
+      try {
+        await lstat(entry.origPath);
+        origExists = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') origExists = false;
+        else return false;
+      }
+      if (origExists) return true;
+      try {
+        await rename(stagedFile, entry.origPath);
+        return true;
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code === 'ENOENT';
+      }
+    };
+
+    try {
+      if (typeof this.prisma.$transaction === 'function') {
+        return await this.prisma.$transaction(async (tx) => {
+          const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "jobs" WHERE id = ${entry.jobId} FOR UPDATE NOWAIT`;
+          return actOnState(rows.length > 0);
+        });
+      }
+      const found = await this.prisma.job.findUnique({ where: { id: entry.jobId }, select: { id: true } });
+      return actOnState(Boolean(found));
+    } catch {
+      // Lock contention (55P03) or transient DB error: preserve entry for later reconciliation.
+      return false;
+    }
+  }
+
+  /** Satu transaksi per job: kunci baris, catat intent ke jurnal, stage MP4 reversibel, commit DB lalu bersihkan file. */
+  private async removeTerminal(id: string, userId: string, role?: UserRole): Promise<boolean> {
+    this.inFlightBulkDeleteJobs.add(id);
+    const planned: PendingStagedDelete[] = [];
+    const staged: PendingStagedDelete[] = [];
+    const restoreStaged = async () => {
+      const stagedPaths = new Set(staged.map((entry) => entry.stagedPath));
+      const cleared = new Set<string>();
+      for (const entry of planned) {
+        if (!stagedPaths.has(entry.stagedPath)) cleared.add(entry.stagedPath);
+      }
+      for (const entry of [...staged].reverse()) {
+        if (await this.reconcileSinglePendingEntry(entry)) {
+          cleared.add(entry.stagedPath);
+        }
+      }
+      if (cleared.size > 0) {
+        await this.updatePendingJournal((current) => current.filter((item) => !cleared.has(item.stagedPath))).catch(() => undefined);
+      }
+    };
+
+    try {
+      let clips: Array<{ id: string; filePath: string }> | null;
+      try {
+        clips = await this.prisma.$transaction(async (tx) => {
+          if (isDemoRole(role)) await lockDemoAccount(tx, userId);
+          const [job] = await tx.$queryRaw<{ status: JobStatus }[]>`
+            SELECT status FROM "jobs" WHERE id = ${id} AND "userId" = ${userId} FOR UPDATE`;
+          if (!job || !TERMINAL_STATUSES.includes(job.status)) return null;
+
+          if (isDemoRole(role)) {
+            // Legacy demo accounts derive the lifetime receipt from clips; persist it before they disappear.
+            const receipt = await demoClipReceipt(tx, userId);
+            if (receipt !== null) {
+              await tx.user.updateMany({ where: { id: userId, demoClipFilePath: null }, data: { demoClipFilePath: receipt } });
+            }
+          }
+
+          const jobClips = await tx.clip.findMany({ where: { jobId: id }, select: { id: true, filePath: true } });
+          const nonce = randomUUID();
+          for (const clip of jobClips) {
+            const orig = await resolveRealClipPath(this.config.clipsDir, clip.filePath, 'file');
+            if (!orig) continue;
+            planned.push({ jobId: id, origPath: orig, stagedPath: `${orig}.deleting.${nonce}` });
+          }
+          if (planned.length > 0) {
+            await this.updatePendingJournal((current) => [...current, ...planned]);
+          }
+          for (const entry of planned) {
+            try {
+              await rename(entry.origPath, entry.stagedPath);
+              staged.push(entry);
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+            }
+          }
+          await tx.job.delete({ where: { id } });
+          return jobClips;
+        });
+      } catch (error) {
+        await restoreStaged();
+        throw error;
+      }
+      if (!clips) return false;
+
+      const stagedPaths = new Set(staged.map((entry) => entry.stagedPath));
+      const cleaned = new Set<string>();
+      for (const entry of planned) {
+        if (!stagedPaths.has(entry.stagedPath)) cleaned.add(entry.stagedPath);
+      }
+      for (const entry of staged) {
+        try {
+          await unlink(entry.stagedPath);
+          cleaned.add(entry.stagedPath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+            cleaned.add(entry.stagedPath);
+          } else {
+            this.logger?.warn?.(`Deferred cleanup for staged clip ${entry.stagedPath}: ${(error as Error).message}`);
+          }
+        }
+      }
+      if (cleaned.size > 0) {
+        await this.updatePendingJournal((current) => current.filter((item) => !cleaned.has(item.stagedPath))).catch(() => undefined);
+      }
+      await removeMergedMasterFile(this.config.clipsDir, id);
+      for (const clip of clips) {
+        const thumbnail = await resolveRealClipPath(this.config.clipsDir, hookThumbnailFilePath(clip.filePath), 'file').catch(() => null);
+        if (thumbnail) await unlink(thumbnail).catch(() => undefined);
+        const coverDir = await resolveRealClipPath(this.config.clipsDir, join('covers', clip.id), 'dir').catch(() => null);
+        if (coverDir) await rm(coverDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+      this.jobEvents.close(id);
+      return true;
+    } finally {
+      this.inFlightBulkDeleteJobs.delete(id);
+    }
+  }
 }
+
+type PendingStagedDelete = { jobId: string; origPath: string; stagedPath: string };
+const PENDING_DELETE_JOURNAL = '.bulk-delete-pending.json';
+
+function isStrictlyUnder(realRoot: string, candidate: string): boolean {
+  return candidate.startsWith(realRoot + sep);
+}
+
+async function readPendingJournal(clipsDir: string): Promise<PendingStagedDelete[]> {
+  let raw: string;
+  try {
+    raw = await readFile(join(clipsDir, PENDING_DELETE_JOURNAL), 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed)) {
+    throw new Error('Corrupt bulk-delete recovery journal');
+  }
+  return parsed.filter(
+    (item): item is PendingStagedDelete =>
+      Boolean(item) &&
+      typeof item.jobId === 'string' &&
+      typeof item.origPath === 'string' &&
+      typeof item.stagedPath === 'string',
+  );
+}
+
+async function writePendingJournal(clipsDir: string, entries: PendingStagedDelete[]): Promise<void> {
+  const target = join(clipsDir, PENDING_DELETE_JOURNAL);
+  if (entries.length === 0) {
+    await unlink(target).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    return;
+  }
+  const tmp = `${target}.${randomUUID()}.tmp`;
+  await writeFile(tmp, JSON.stringify(entries), 'utf8');
+  await rename(tmp, target);
+}
+
+async function resolveRealClipPath(clipsDir: string, filePath: string, kind: 'file' | 'dir'): Promise<string | null> {
+  let realRoot: string;
+  try {
+    realRoot = await realpath(clipsDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  const lexical = resolveClipPath(clipsDir, filePath) ?? resolveClipPath(realRoot, filePath);
+  if (!lexical) return null;
+  let realTarget: string;
+  try {
+    realTarget = await realpath(lexical);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  if (!isStrictlyUnder(realRoot, realTarget)) return null;
+  let info;
+  try {
+    info = await lstat(realTarget);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  if (kind === 'file' ? !info.isFile() : !info.isDirectory()) return null;
+  return realTarget;
+}
+
+const TERMINAL_STATUSES: JobStatus[] = [JobStatus.done, JobStatus.failed, JobStatus.cancelled];
 
 type JobWithClipPublications = Prisma.JobGetPayload<{
   include: { clips: { include: { publications: typeof CLIP_PUBLICATION_SELECT } } };

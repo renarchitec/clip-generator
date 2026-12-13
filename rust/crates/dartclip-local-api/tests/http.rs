@@ -1866,6 +1866,239 @@ async fn bulk_clip_actions_move_filter_publish_and_delete() {
             .unwrap(),
         0
     );
+
+    std::fs::create_dir(root.join(".merged-masters")).unwrap();
+    for file in [
+        "old.mp4",
+        "old.mp4.hook.png",
+        ".merged-masters/failed.mp4",
+        ".merged-masters/active.mp4",
+    ] {
+        std::fs::write(root.join(file), b"fixture").unwrap();
+    }
+    db.execute_batch("INSERT INTO jobs (id,workspace_id,url,status,created_at,updated_at) VALUES ('failed',NULL,'source','failed','2026-01-02','2026-01-02'), ('queued',NULL,'source','queued','2026-01-03','2026-01-03');
+        INSERT INTO clips (id,job_id,workspace_id,title,start_sec,end_sec,file_path,created_at) VALUES ('old','failed',NULL,'Old',0,1,'old.mp4','2026-01-02');
+        INSERT INTO editor_clips (clip_id,settings) VALUES ('old','{}');").unwrap();
+    let listed = ok(api.get("/jobs")).await;
+    let preview = |id: &str| {
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|job| job["id"] == id)
+            .unwrap()["previewClip"]
+            .clone()
+    };
+    assert_eq!(preview("job"), json!({"id":"keep","editorRevision":0}));
+    assert_eq!(preview("failed"), json!({"id":"old","editorRevision":0}));
+    assert_eq!(preview("queued"), Value::Null);
+
+    let jobs_delete = "/jobs/bulk-delete";
+    for job_ids in [
+        json!([]),
+        json!([1]),
+        json!(["  "]),
+        json!(["\u{0085}"]),
+        json!(["abc\0def"]),
+        json!(["job", "abc\0def"]),
+        json!(null),
+        json!(vec!["job"; 101]),
+    ] {
+        response(
+            api.post(jobs_delete).json(&json!({"jobIds":job_ids})),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    assert!(root.join("keep.mp4").is_file(), "bad bulk request must not delete files");
+    // Forced SQLite delete error on second job must roll back DB and leave all MP4 files intact.
+    db.execute_batch(
+        "CREATE TRIGGER fail_second_job_delete BEFORE DELETE ON jobs
+         WHEN OLD.id = 'failed'
+         BEGIN SELECT RAISE(ABORT, 'forced delete failure'); END;",
+    )
+    .unwrap();
+    response(
+        api.post(jobs_delete).json(&json!({"jobIds":["job","failed"]})),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+    .await;
+    db.execute_batch("DROP TRIGGER fail_second_job_delete;").unwrap();
+    assert!(root.join("keep.mp4").is_file(), "rollback must preserve keep.mp4");
+    assert!(root.join("old.mp4").is_file(), "rollback must preserve old.mp4");
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM jobs WHERE id IN ('job','failed')", [], |r| r.get::<_, i64>(0)).unwrap(),
+        2
+    );
+    // Unwritable clip directory must return 500, preserve DB rows and MP4, and succeed on retry after restoring perms.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked_dir = root.join("locked-bulk");
+        std::fs::create_dir_all(&locked_dir).unwrap();
+        let locked_mp4 = locked_dir.join("locked.mp4");
+        std::fs::write(&locked_mp4, b"locked-fixture").unwrap();
+        db.execute_batch(
+            "INSERT INTO jobs (id,url,status,created_at,updated_at) VALUES ('locked-job','source','done','2026-01-01','2026-01-01');
+             INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,created_at) VALUES ('locked-clip','locked-job','Locked',1,2,'locked-bulk/locked.mp4','2026-01-01');",
+        )
+        .unwrap();
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let res = api
+            .post(jobs_delete)
+            .json(&json!({"jobIds":["job","locked-job"]}))
+            .send()
+            .await
+            .unwrap();
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(root.join("keep.mp4").is_file(), "failed batch must restore earlier staged MP4");
+        assert!(locked_mp4.is_file(), "unwritable dir must preserve locked.mp4");
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM jobs WHERE id IN ('job','locked-job')", [], |r| r.get::<_, i64>(0)).unwrap(),
+            2
+        );
+        assert_eq!(
+            ok(api.post(jobs_delete).json(&json!({"jobIds":["locked-job"]}))).await,
+            json!({"deletedCount":1,"jobIds":["locked-job"]})
+        );
+        assert!(!locked_mp4.exists(), "retry after restoring perms must remove locked.mp4");
+
+        // Post-staging recovery: journal cleans committed staged MP4 once writable, restores aborted MP4, and drops unused pre-rename intent.
+        let real_locked_dir = locked_dir.canonicalize().unwrap();
+        let committed_staged = real_locked_dir.join("committed.mp4.deleting.test");
+        std::fs::write(&committed_staged, b"committed-staged").unwrap();
+        let aborted_orig = real_locked_dir.join("aborted.mp4");
+        let aborted_staged = real_locked_dir.join("aborted.mp4.deleting.test");
+        std::fs::write(&aborted_staged, b"aborted-staged").unwrap();
+        let intent_orig = real_locked_dir.join("intent-only.mp4");
+        std::fs::write(&intent_orig, b"intent-only").unwrap();
+        let journal = root.join(".bulk-delete-pending.json");
+        std::fs::write(
+            &journal,
+            json!([
+                {
+                    "jobId": "already-deleted-job",
+                    "origPath": real_locked_dir.join("committed.mp4"),
+                    "stagedPath": committed_staged,
+                },
+                {
+                    "jobId": "job",
+                    "origPath": aborted_orig,
+                    "stagedPath": aborted_staged,
+                },
+                {
+                    "jobId": "job",
+                    "origPath": intent_orig,
+                    "stagedPath": real_locked_dir.join("intent-only.mp4.deleting.never-renamed"),
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        // Temporarily inaccessible dir (chmod 0o000): lookup PermissionDenied must preserve journal entries.
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _ = ok(api.post(jobs_delete).json(&json!({"jobIds":["missing"]}))).await;
+        assert!(journal.is_file(), "inaccessible dir lookup must preserve journal");
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let _ = ok(api.post(jobs_delete).json(&json!({"jobIds":["missing"]}))).await;
+        assert!(committed_staged.is_file(), "unwritable dir keeps staged file in journal");
+        assert!(journal.is_file(), "journal stays while cleanup cannot finish");
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = ok(api.post(jobs_delete).json(&json!({"jobIds":["missing"]}))).await;
+        assert!(!committed_staged.exists(), "reconcile removes committed staged MP4 once writable");
+        assert!(aborted_orig.is_file(), "reconcile restores aborted job MP4 to original path");
+        assert!(intent_orig.is_file(), "unused pre-rename intent must not remove original MP4");
+        assert!(!aborted_staged.exists());
+        assert!(!journal.exists(), "journal removed once empty");
+
+        // Unreadable journal file (chmod 0o000) must fail closed with 500 without clobbering pending state.
+        let preserved_staged = real_locked_dir.join("preserved.mp4.deleting.old");
+        std::fs::write(&preserved_staged, b"preserved-staged").unwrap();
+        std::fs::write(
+            &journal,
+            json!([{
+                "jobId": "already-deleted-job",
+                "origPath": real_locked_dir.join("preserved.mp4"),
+                "stagedPath": preserved_staged,
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO jobs (id,url,status,created_at,updated_at) VALUES ('unrelated-job','source','done','2026-01-01','2026-01-01')",
+            [],
+        )
+        .unwrap();
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable_res = api
+            .post(jobs_delete)
+            .json(&json!({"jobIds":["unrelated-job"]}))
+            .send()
+            .await
+            .unwrap();
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(unreadable_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM jobs WHERE id='unrelated-job'", [], |r| r.get::<_, i64>(0)).unwrap(),
+            1,
+            "unrelated delete must not commit when journal is unreadable"
+        );
+        assert_eq!(
+            ok(api.post(jobs_delete).json(&json!({"jobIds":["unrelated-job"]}))).await,
+            json!({"deletedCount":1,"jobIds":["unrelated-job"]})
+        );
+        assert!(!preserved_staged.exists(), "restoring journal perms reconciles preserved staged MP4");
+        assert!(!journal.exists());
+    }
+    response(
+        api.post(jobs_delete)
+            .header("content-type", "application/json")
+            .body("{"),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(
+        ok(api
+            .post(jobs_delete)
+            .json(&json!({"jobIds":vec!["missing"; 100]})))
+        .await,
+        json!({"deletedCount":0,"jobIds":[]})
+    );
+    let bulk = json!({"jobIds":["job"," failed ","active","queued","missing","job"]});
+    assert_eq!(
+        ok(api.post(jobs_delete).json(&bulk)).await,
+        json!({"deletedCount":2,"jobIds":["job","failed"]})
+    );
+    assert_eq!(
+        ok(api.post(jobs_delete).json(&bulk)).await,
+        json!({"deletedCount":0,"jobIds":[]})
+    );
+    for file in [
+        "keep.mp4",
+        "old.mp4",
+        "old.mp4.hook.png",
+        ".merged-masters/failed.mp4",
+    ] {
+        assert!(!root.join(file).exists(), "{file}");
+    }
+    assert!(root.join(".merged-masters/active.mp4").is_file());
+    assert_eq!(
+        db.query_row(
+            "SELECT (SELECT COUNT(*) FROM jobs), (SELECT COUNT(*) FROM clips), (SELECT COUNT(*) FROM editor_clips)",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+        )
+        .unwrap(),
+        (2, 0, 0)
+    );
+    response(api.delete("/jobs/job"), StatusCode::NOT_FOUND).await;
+    response(api.delete("/jobs/queued"), StatusCode::NO_CONTENT).await;
+    response(api.get("/jobs/queued"), StatusCode::NOT_FOUND).await;
+    db.execute_batch("INSERT INTO jobs (id,url,status,created_at,updated_at) VALUES ('job','source','done','2026-01-01','2026-01-01');
+        INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,created_at) VALUES ('keep','job','Keep',2,3,'keep.mp4','2026-01-01');").unwrap();
+    std::fs::write(root.join("keep.mp4"), b"fixture").unwrap();
+
     response(api.delete("/workspaces/target"), StatusCode::NO_CONTENT).await;
     let uncategorized = ok(api.get("/clips?workspaceId=uncategorized")).await;
     assert_eq!(uncategorized["items"][0]["id"], "keep");

@@ -113,27 +113,31 @@ function WorkspaceMoveMenu({
 
   return (
     <DropdownMenu modal={false}>
-      <DropdownMenuTrigger asChild>
-        {variant === "icon" ? (
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            disabled={isPending}
-            aria-label={w.moveToWorkspace}
-            title={w.moveToWorkspace}
-            className={cn(
-              "size-11 shrink-0 rounded-lg text-muted-foreground hover:text-foreground sm:size-8",
-              className,
-            )}
-          >
-            {isPending ? (
-              <LoaderCircle aria-hidden="true" className="size-4 animate-spin motion-reduce:animate-none" />
-            ) : (
-              <FolderInput aria-hidden="true" className="size-4" />
-            )}
-          </Button>
-        ) : variant === "row" ? (
+      {variant === "icon" ? (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <DropdownMenuTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                disabled={isPending}
+                aria-label={w.moveToWorkspace}
+                className={cn("size-11 rounded-lg text-muted-foreground hover:text-foreground sm:size-8", className)}
+              >
+                {isPending ? (
+                  <LoaderCircle aria-hidden="true" className="size-4 animate-spin motion-reduce:animate-none" />
+                ) : (
+                  <FolderInput aria-hidden="true" className="size-4" />
+                )}
+              </Button>
+            </DropdownMenuTrigger>
+          </TooltipTrigger>
+          <TooltipContent sideOffset={4}>{w.moveToWorkspace}</TooltipContent>
+        </Tooltip>
+      ) : (
+        <DropdownMenuTrigger asChild>
+          {variant === "row" ? (
           <Button
             type="button"
             variant="outline"
@@ -178,8 +182,9 @@ function WorkspaceMoveMenu({
             <span className="truncate">{currentWorkspace ? currentWorkspace.name : w.uncategorized}</span>
             <ChevronDown aria-hidden="true" className="size-3 shrink-0 opacity-65" />
           </Button>
-        )}
-      </DropdownMenuTrigger>
+          )}
+        </DropdownMenuTrigger>
+      )}
       <DropdownMenuContent align="end" className="w-[min(16rem,calc(100vw-2rem))]">
         <DropdownMenuLabel className="text-xs">{w.moveToWorkspace}</DropdownMenuLabel>
         <p className="px-2 pb-1.5 text-[11px] leading-snug text-muted-foreground">{hint}</p>
