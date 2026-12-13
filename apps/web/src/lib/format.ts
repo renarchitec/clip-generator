@@ -11,13 +11,13 @@ export function sourceLabel(url: string) {
   }
 }
 
-export function relativeAge(value: string, locale: string) {
+export function relativeAge(value: string, locale: string, style: Intl.RelativeTimeFormatStyle = "long") {
   const timestamp = Date.parse(value)
   if (Number.isNaN(timestamp)) return ""
   const seconds = Math.round((timestamp - Date.now()) / 1000)
   const units: [Intl.RelativeTimeFormatUnit, number][] = [["year", 31_536_000], ["month", 2_592_000], ["day", 86_400], ["hour", 3_600], ["minute", 60]]
   const [unit, divisor] = units.find(([, size]) => Math.abs(seconds) >= size) ?? ["minute", 60]
-  return new Intl.RelativeTimeFormat(locale, { numeric: "auto" }).format(Math.round(seconds / divisor), unit)
+  return new Intl.RelativeTimeFormat(locale, { numeric: "auto", style }).format(Math.round(seconds / divisor), unit)
 }
 
 export function toDatetimeLocalValue(date: Date): string {

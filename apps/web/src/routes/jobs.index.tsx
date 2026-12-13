@@ -19,7 +19,7 @@ import { relativeAge, sourceLabel } from "@/lib/format"
 import { useLanguage, useT } from "@/lib/i18n"
 import { useSidebarState } from "@/lib/sidebar"
 import { cn } from "@/lib/utils"
-import { useWorkspaces, WORKSPACE_UNCATEGORIZED } from "@/lib/workspaces"
+import { useWorkspaces, WORKSPACE_UNCATEGORIZED, workspaceColorDotClass } from "@/lib/workspaces"
 
 export const Route = createFileRoute("/jobs/")({
   beforeLoad: async ({ location }) => {
@@ -214,7 +214,7 @@ function JobsCollection() {
       </Alert>
     ) : jobs.data?.length ? (
       <ul className={view === "card"
-        ? "grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3"
+        ? "grid min-w-0 grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 lg:gap-2.5 2xl:grid-cols-6"
         : "divide-y divide-border border-y border-border"}>
         {jobs.data.map((job) => {
           const eligible = canDeleteJob(job)
@@ -325,6 +325,7 @@ function JobItem({ job, view, selecting, checked, unavailable, deleting, stoppin
 }) {
   const t = useT()
   const locale = useLanguage().language
+  const { workspacesById } = useWorkspaces()
   const hintId = useId()
   const card = view === "card"
   const active = job.status === "queued" || job.status === "running"
@@ -342,15 +343,102 @@ function JobItem({ job, view, selecting, checked, unavailable, deleting, stoppin
     ? t.finishJobWithCount.replace("{count}", String(job.clipsCount)) : t.cancelGenerate
   const StopIcon = stopping ? LoaderCircle : job.clipsCount > 0 ? CheckCircle2 : Square
 
+  if (card) {
+    const workspace = job.workspaceId ? workspacesById.get(job.workspaceId) : undefined
+    const workspaceDot = workspace ? workspaceColorDotClass(workspace.color) : null
+    const workspaceName = workspace ? workspace.name : t.workspaces.uncategorized
+    const statusText = t.status[job.status]
+    const statusOverlayClass = job.status === "done"
+      ? "text-emerald-300"
+      : active
+        ? "text-sky-300"
+        : job.status === "failed"
+          ? "text-red-300"
+          : "text-zinc-200"
+    const ageLabel = relativeAge(job.createdAt, locale, "narrow")
+    const activeStage = job.status === "running" && job.stage ? t.stages[job.stage] : statusText
+
+    return <li className={cn(
+      "group relative flex min-w-0 flex-col rounded-lg border border-border bg-card transition-colors hover:border-ring/60",
+      checked && "border-amber-600 bg-secondary/40 ring-1 ring-amber-600 dark:border-amber-500 dark:ring-amber-500",
+    )}>
+      <Link to="/jobs/$jobId" params={{ jobId: job.id }} aria-describedby={selecting && unavailable ? hintId : undefined}
+        className="flex min-w-0 flex-col rounded-t-[7px] outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+        <span className="relative block aspect-video min-w-0 overflow-hidden rounded-t-[7px] bg-secondary">
+          <JobPreview job={job} />
+          <span className={cn(
+            "pointer-events-none absolute top-1.5 z-10 inline-flex max-w-[calc(100%-0.75rem)] items-center rounded bg-zinc-950/85 px-1.5 py-0.5 text-[10px] font-semibold leading-tight backdrop-blur-xs",
+            selecting ? "left-9 max-w-[calc(100%-2.625rem)]" : "left-1.5",
+            statusOverlayClass,
+          )}>
+            <span className="truncate">{statusText}</span>
+          </span>
+          <span className="pointer-events-none absolute right-1.5 bottom-1.5 z-10 inline-flex items-center rounded bg-zinc-950/85 px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-tight tabular-nums text-zinc-50 backdrop-blur-xs">
+            <span aria-hidden="true">{active ? `${progress}%` : job.clipsCount}</span>
+            <span className="sr-only">{active ? `${activeStage}, ${progress}%` : clipSummary}</span>
+          </span>
+        </span>
+        <span className="block truncate px-2 pt-1 text-xs font-semibold leading-tight text-foreground">{title}</span>
+      </Link>
+
+      {selecting && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <label className={cn("absolute top-0 left-0 z-20 flex size-8 items-start justify-start p-1.5", unavailable || deleting ? "cursor-not-allowed" : "cursor-pointer")}>
+              <input type="checkbox" className="peer absolute inset-0 size-full cursor-pointer disabled:cursor-not-allowed opacity-0"
+                checked={checked} disabled={Boolean(unavailable) || deleting}
+                aria-label={selectLabel} aria-describedby={unavailable ? hintId : undefined}
+                onChange={(event) => onSelect(event.target.checked)} />
+              <span aria-hidden="true" className="pointer-events-none grid size-4 place-items-center rounded border border-white/70 bg-zinc-950/80 text-transparent backdrop-blur-xs peer-checked:border-amber-500 peer-checked:bg-amber-500 peer-checked:text-zinc-950 peer-disabled:opacity-55 peer-focus-visible:ring-2 peer-focus-visible:ring-white peer-focus-visible:ring-offset-1 peer-focus-visible:ring-offset-zinc-950">
+                <Check className="size-3 stroke-[2.75]" />
+              </span>
+            </label>
+          </TooltipTrigger>
+          <TooltipContent sideOffset={3}>{unavailable ?? selectLabel}</TooltipContent>
+        </Tooltip>
+      )}
+      {selecting && unavailable && <span id={hintId} className="sr-only">{unavailable}</span>}
+
+      <div className="mt-0.5 flex min-w-0 items-center justify-between gap-1 px-2 pb-1.5">
+        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden text-[11px] leading-tight text-muted-foreground">
+          {workspaceDot && <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", workspaceDot)} />}
+          <span className="min-w-0 truncate">{workspaceName}</span>
+          {ageLabel && <>
+            <span aria-hidden="true" className="shrink-0">·</span>
+            <time dateTime={job.createdAt} className="shrink-0 whitespace-nowrap">{ageLabel}</time>
+          </>}
+        </div>
+        <div className="flex shrink-0 items-center gap-1 sm:gap-0.5">
+          <MoveJobWorkspaceMenu jobId={job.id} workspaceId={job.workspaceId}
+            className="size-7 rounded-md p-0 text-muted-foreground hover:text-foreground sm:size-5 [&_svg]:size-3.5 focus-visible:ring-ring" />
+          {active && (
+            <JobsIconButton label={stopLabel} data-testid={`jobs-list-cancel-${job.id}`} disabled={stopPending} onClick={onStop}
+              className={cn(
+                "size-7 rounded-md p-0 sm:size-5 [&_svg]:size-3.5",
+                job.clipsCount === 0 && "text-destructive hover:text-destructive dark:hover:text-destructive",
+              )}>
+              <StopIcon aria-hidden="true" className={cn(stopping && "motion-safe:animate-spin")} />
+            </JobsIconButton>
+          )}
+        </div>
+      </div>
+
+      {active && (
+        <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 h-1 overflow-hidden rounded-b-[7px] bg-muted-foreground/20">
+          <div className="h-full bg-sky-600 dark:bg-sky-400 motion-safe:transition-[width]" style={{ width: `${progress}%` }} />
+        </div>
+      )}
+    </li>
+  }
+
   return <li className={cn(
-    "grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center",
-    card ? "gap-x-1 rounded-xl border border-border bg-card p-2" : "gap-x-1 px-1 py-1 sm:gap-x-2 sm:px-2",
+    "grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-x-1 px-1 py-1 sm:gap-x-2 sm:px-2",
     checked && "bg-secondary ring-1 ring-inset ring-ring",
   )}>
     {selecting && (
       <Tooltip>
         <TooltipTrigger asChild>
-          <label className={cn("relative col-start-1 row-start-2 grid size-11 place-items-center", !card && "sm:row-start-1", unavailable || deleting ? "cursor-not-allowed" : "cursor-pointer")}>
+          <label className={cn("relative col-start-1 row-start-2 grid size-11 place-items-center sm:row-start-1", unavailable || deleting ? "cursor-not-allowed" : "cursor-pointer")}>
             <input type="checkbox" className="peer absolute inset-0 size-full cursor-pointer disabled:cursor-not-allowed opacity-0"
               checked={checked} disabled={Boolean(unavailable) || deleting}
               aria-label={selectLabel} aria-describedby={unavailable ? hintId : undefined}
@@ -365,18 +453,16 @@ function JobItem({ job, view, selecting, checked, unavailable, deleting, stoppin
     )}
     <Link to="/jobs/$jobId" params={{ jobId: job.id }} aria-describedby={selecting && unavailable ? hintId : undefined}
       className={cn(
-        "group col-span-full row-start-1 grid min-w-0 rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-        card ? "gap-3 pb-2" : "gap-2 px-2 py-3 hover:bg-secondary/50 sm:items-center sm:gap-4 sm:py-4",
-        !card && (selecting ? "sm:col-span-1 sm:col-start-2" : "sm:col-span-2"),
-        !card && "sm:grid-cols-[minmax(0,1fr)_minmax(7rem,auto)] xl:grid-cols-[minmax(0,1fr)_minmax(13rem,auto)]",
+        "group col-span-full row-start-1 grid min-w-0 gap-2 rounded-lg px-2 py-3 outline-none hover:bg-secondary/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:items-center sm:gap-4 sm:py-4",
+        selecting ? "sm:col-span-1 sm:col-start-2" : "sm:col-span-2",
+        "sm:grid-cols-[minmax(0,1fr)_minmax(7rem,auto)] xl:grid-cols-[minmax(0,1fr)_minmax(13rem,auto)]",
       )}>
-      {card && <JobPreview job={job} />}
-      <span className={cn("grid min-w-0 gap-1", card && "px-2")}>
+      <span className="grid min-w-0 gap-1">
         <span className="truncate text-sm font-semibold">{title}</span>
         {!syntheticTitle && title !== job.url && <span className="truncate text-xs text-muted-foreground">{job.url}</span>}
         <WorkspaceBadge workspaceId={job.workspaceId} showUncategorized className="mt-1 min-w-0 justify-self-start" />
       </span>
-      <span className={cn("grid min-w-0 gap-1.5", card && "px-2")}>
+      <span className="grid min-w-0 gap-1.5">
         <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs">
           <span className={cn("min-w-0 rounded border px-1.5 py-0.5 font-medium wrap-anywhere",
             job.status === "failed" ? "border-destructive/45 text-destructive" : active ? "border-accent/50 text-accent" : "border-border text-muted-foreground")}>
@@ -400,10 +486,10 @@ function JobItem({ job, view, selecting, checked, unavailable, deleting, stoppin
     </Link>
     {selecting && unavailable && <span id={hintId} className="sr-only">{unavailable}</span>}
     <MoveJobWorkspaceMenu jobId={job.id} workspaceId={job.workspaceId}
-      className={cn("col-start-3 row-start-2 sm:size-11 focus-visible:ring-ring", !card && "sm:row-start-1")} />
+      className="col-start-3 row-start-2 sm:row-start-1 sm:size-11 focus-visible:ring-ring" />
     {active && (
       <JobsIconButton label={stopLabel} data-testid={`jobs-list-cancel-${job.id}`} disabled={stopPending} onClick={onStop}
-        className={cn("col-start-4 row-start-2", !card && "sm:row-start-1", job.clipsCount === 0 && "text-destructive hover:text-destructive dark:hover:text-destructive")}>
+        className={cn("col-start-4 row-start-2 sm:row-start-1", job.clipsCount === 0 && "text-destructive hover:text-destructive dark:hover:text-destructive")}>
         <StopIcon aria-hidden="true" className={cn(stopping && "motion-safe:animate-spin")} />
       </JobsIconButton>
     )}
@@ -448,8 +534,8 @@ function JobPreview({ job }: { job: Job }) {
     return () => observer.disconnect()
   }, [preview?.id, visible])
 
-  return <span ref={frame} aria-hidden="true" className="relative grid aspect-video min-w-0 place-items-center overflow-hidden rounded-lg bg-secondary text-muted-foreground">
-    <Icon className="size-8" />
+  return <span ref={frame} aria-hidden="true" className="relative grid size-full min-w-0 place-items-center overflow-hidden bg-secondary text-muted-foreground">
+    <Icon className="size-6" />
     {src && src !== failedSrc && <img src={src} alt="" loading="lazy" decoding="async" referrerPolicy="no-referrer"
       onError={() => setFailedSrc(src)} className={cn("absolute inset-0 size-full bg-secondary object-contain", !preview && "object-cover")} />}
   </span>
