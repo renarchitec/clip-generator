@@ -4,8 +4,10 @@ import {
   MANUAL_MAX_STITCHED_SEC,
   MAX_SEGMENTS,
   MIN_SEGMENT_SEC,
+  buildReviewSplitParts,
   combineManualRangeRows,
   computeSecondaryTrackPreviewTime,
+  computeSplitPartsPreviewTime,
   createManualRangeId,
   deletePrimarySegment,
   deleteSecondarySegment,
@@ -13,6 +15,7 @@ import {
   primaryOutputDuration,
   primaryOutputToSource,
   primarySourceToOutput,
+  remapSplitPartsAfterPrimaryEdit,
   resolvePrimarySegments,
   resolveSecondarySegments,
   serializeManualRangeParts,
@@ -21,6 +24,7 @@ import {
   trimPrimarySegment,
   trimSecondarySegment,
   validateManualRangeParts,
+  validateReviewMergeMembers,
 } from './split-cuts.ts'
 import { formatTimeInput, parseTimeInput } from './time-input.ts'
 import {
@@ -881,4 +885,188 @@ test('loopSecondary builds one finite cycle and wraps with signed offsets', () =
     clips: [{ ...video, mediaType: 'image' }],
   })
   assert.equal(image.cycleIndex, undefined)
+})
+
+test('validateReviewMergeMembers sorts chronologically, permits touching, rejects overlap naming both members, >30 cuts, and demo caps', () => {
+  const touching = validateReviewMergeMembers([
+    { id: 'cand:1', label: 'Second', start: 20, end: 30, title: 'B', hookText: 'Hook B' },
+    { id: 'cand:0', label: 'First', start: 10, end: 20, title: 'A', hookText: 'Hook A' },
+  ])
+  assert.equal(touching.ok, true)
+  assert.deepEqual(touching.primarySegments, [
+    { startSec: 10, endSec: 20 },
+    { startSec: 20, endSec: 30 },
+  ])
+  assert.equal(touching.defaultTitle, 'A')
+  assert.equal(touching.defaultHookText, 'Hook A')
+
+  const overlap = validateReviewMergeMembers([
+    { id: 'cand:0', label: 'Intro', start: 10, end: 25 },
+    { id: 'cand:1', label: 'Climax', start: 24.5, end: 40 },
+  ])
+  assert.equal(overlap.ok, false)
+  assert.equal(overlap.issue, 'overlap')
+  assert.deepEqual(overlap.conflictMembers, ['Intro', 'Climax'])
+
+  const thirtyOneCuts = Array.from({ length: 31 }, (_, i) => ({
+    id: `cand:${i}`,
+    label: `M${i}`,
+    start: i * 2,
+    end: i * 2 + 1,
+  }))
+  assert.equal(validateReviewMergeMembers(thirtyOneCuts).issue, 'max_parts')
+
+  const demoOver75 = validateReviewMergeMembers(
+    [
+      { id: 'cand:0', label: 'A', start: 0, end: 40 },
+      { id: 'cand:1', label: 'B', start: 100, end: 140 },
+    ],
+    { isDemo: true },
+  )
+  assert.equal(demoOver75.ok, false)
+  assert.equal(demoOver75.issue, 'demo_duration')
+})
+
+test('buildReviewSplitParts and computeSplitPartsPreviewTime handle interleaved keep-mode mixed video/still/empty and shared mode', () => {
+  const splitScreen = {
+    enabled: true,
+    layout: 'two_panel',
+    ratio: '50:50',
+    swap: false,
+    primaryFit: 'cover',
+    secondaryFit: 'cover',
+    secondaryVolume: 0,
+    matchMode: 'auto',
+    clips: [
+      { id: 'v1', kind: 'upload', mediaType: 'video', mediaId: 'm1', label: 'Vid', durationSec: 10 },
+      { id: 'img1', kind: 'upload', mediaType: 'image', mediaId: 'm2', label: 'Still' },
+    ],
+  }
+  const members = [
+    {
+      id: 'cand:0',
+      label: 'A',
+      start: 10,
+      end: 52,
+      primarySegments: [
+        { startSec: 10, endSec: 12 },
+        { startSec: 50, endSec: 52 },
+      ],
+      splitTimeline: [{ atStart: 0, atEnd: 4, clipId: 'v1', sourceStartSec: 1 }],
+      syncOffsetSec: 0.5,
+      loopSecondary: true,
+    },
+    {
+      id: 'cand:1',
+      label: 'B',
+      start: 30,
+      end: 33,
+      splitTimeline: [],
+    },
+  ]
+  const merged = validateReviewMergeMembers(members)
+  assert.equal(merged.ok, true)
+
+  const keepParts = buildReviewSplitParts({
+    splitScreen,
+    scope: 'keep',
+    primarySegments: merged.primarySegments,
+    cutOwners: merged.cutOwners,
+    members,
+  })
+  assert.equal(keepParts.length, 2)
+  assert.deepEqual(keepParts[0].primaryCutIndices, [0, 2])
+  assert.equal(keepParts[0].kind, 'broll')
+  assert.equal(keepParts[0].syncOffsetSec, 0.5)
+  assert.equal(keepParts[0].loopSecondary, true)
+  assert.deepEqual(keepParts[1], { primaryCutIndices: [1], kind: 'empty' })
+
+  // Part 0 cut 0: outTime 1.0 -> partLocal 1.0 -> with syncOffset 0.5, playing at sourceStart 1 + 0.5 = 1.5
+  const atCut0 = computeSplitPartsPreviewTime({
+    outTimeSec: 1.0,
+    primarySegments: merged.primarySegments,
+    splitParts: keepParts,
+    clips: splitScreen.clips,
+  })
+  assert.equal(atCut0.kind, 'broll')
+  assert.equal(atCut0.partIndex, 0)
+  assert.equal(atCut0.elementTime, 1.5)
+
+  // Part 1 cut 1 (outTime 2.5): empty part consumes full primary duration with blank/silent secondary
+  const atCut1 = computeSplitPartsPreviewTime({
+    outTimeSec: 2.5,
+    primarySegments: merged.primarySegments,
+    splitParts: keepParts,
+    clips: splitScreen.clips,
+  })
+  assert.equal(atCut1.kind, 'empty')
+  assert.equal(atCut1.partIndex, 1)
+
+  // Part 0 cut 2 (outTime 5.5 -> 2s + 3s + 0.5s): partLocal = 2.0 + 0.5 = 2.5 -> no phase reset across gap
+  const atCut2 = computeSplitPartsPreviewTime({
+    outTimeSec: 5.5,
+    primarySegments: merged.primarySegments,
+    splitParts: keepParts,
+    clips: splitScreen.clips,
+  })
+  assert.equal(atCut2.kind, 'broll')
+  assert.equal(atCut2.partIndex, 0)
+  assert.equal(atCut2.partLocalTimeSec, 2.5)
+
+  // Shared mode builds single full-duration entry
+  const sharedParts = buildReviewSplitParts({
+    splitScreen,
+    scope: 'shared',
+    primarySegments: merged.primarySegments,
+    cutOwners: merged.cutOwners,
+    members,
+    sharedTimeline: [{ atStart: 0, atEnd: 7, clipId: 'img1', sourceStartSec: 0 }],
+  })
+  assert.equal(sharedParts.length, 1)
+  assert.deepEqual(sharedParts[0].primaryCutIndices, [0, 1, 2])
+  assert.equal(sharedParts[0].kind, 'broll')
+})
+
+test('remapSplitPartsAfterPrimaryEdit maps descendants, removes deleted parts, and flags cross-part ambiguity', () => {
+  const prevPrimary = [
+    { startSec: 10, endSec: 20 },
+    { startSec: 40, endSec: 50 },
+  ]
+  const prevParts = [
+    { primaryCutIndices: [0], kind: 'broll', splitTimeline: [{ atStart: 0, atEnd: 10, clipId: 'v1', sourceStartSec: 0 }] },
+    { primaryCutIndices: [1], kind: 'empty' },
+  ]
+  // Split first cut into two descendants -> both map to part 0
+  const splitRes = remapSplitPartsAfterPrimaryEdit({
+    previousPrimarySegments: prevPrimary,
+    nextPrimarySegments: [
+      { startSec: 10, endSec: 14 },
+      { startSec: 15, endSec: 20 },
+      { startSec: 40, endSec: 50 },
+    ],
+    previousSplitParts: prevParts,
+  })
+  assert.deepEqual(splitRes.ambiguousCutIndices, [])
+  assert.deepEqual(splitRes.splitParts[0].primaryCutIndices, [0, 1])
+  assert.deepEqual(splitRes.splitParts[1].primaryCutIndices, [2])
+
+  // Delete all cuts of part 1 -> removes part 1 cleanly
+  const delRes = remapSplitPartsAfterPrimaryEdit({
+    previousPrimarySegments: prevPrimary,
+    nextPrimarySegments: [{ startSec: 10, endSec: 20 }],
+    previousSplitParts: prevParts,
+  })
+  assert.deepEqual(delRes.ambiguousCutIndices, [])
+  assert.equal(delRes.splitParts.length, 1)
+  assert.deepEqual(delRes.splitParts[0].primaryCutIndices, [0])
+
+  // Cut spanning outside bounds / across parts -> flagged as ambiguous
+  const ambigRes = remapSplitPartsAfterPrimaryEdit({
+    previousPrimarySegments: prevPrimary,
+    nextPrimarySegments: [
+      { startSec: 10, endSec: 45 },
+    ],
+    previousSplitParts: prevParts,
+  })
+  assert.deepEqual(ambigRes.ambiguousCutIndices, [0])
 })

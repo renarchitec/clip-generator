@@ -161,12 +161,15 @@ import {
   type EditorFilmstripSources,
   type MotionSegment,
 } from "@/lib/editor-nle-types"
+import type { SplitPart } from "@clipper/shared"
 import {
   deletePrimarySegment,
   deleteSecondarySegment,
   primaryOutputDuration,
   primaryOutputToSource,
   primarySourceToOutput,
+  remapSplitPartsAfterPrimaryEdit,
+  resolveActiveSplitPartAtOutputTime,
   resolvePrimarySegments,
   resolveSecondarySegments,
   splitPrimaryAtOutputTime,
@@ -367,12 +370,19 @@ function Editor({ data }: { data: EditorData }) {
   const isTwoPanelSplit = Boolean(
     splitScreen?.enabled && splitScreen.layout !== "three_panel",
   )
+  const activeSplitParts = useMemo(
+    () => (Array.isArray(s.splitParts) && s.splitParts.length > 0 ? s.splitParts : null),
+    [s.splitParts],
+  )
+  const [ambiguousCutIndices, setAmbiguousCutIndices] = useState<number[]>([])
   const effectiveSplitTimeline =
-    s.splitTimeline !== undefined
-      ? s.splitTimeline
-      : s.start === data.settings.start && s.end === data.settings.end
-        ? data.splitTimeline
-        : undefined
+    activeSplitParts
+      ? activeSplitParts.find((part): part is Extract<SplitPart, { kind: "broll" }> => part.kind === "broll")?.splitTimeline
+      : s.splitTimeline !== undefined
+        ? s.splitTimeline
+        : s.start === data.settings.start && s.end === data.settings.end
+          ? data.splitTimeline
+          : undefined
   const firstVideo = useMemo(
     () =>
       firstSplitPreviewVideo(
@@ -709,6 +719,7 @@ function Editor({ data }: { data: EditorData }) {
       end: s.end,
       primarySegments: s.primarySegments ?? null,
       splitTimeline: s.splitTimeline ?? null,
+      splitParts: s.splitParts ?? null,
       reframe: s.reframe ?? null,
       freeCrop: s.freeCrop ?? null,
       aspectRatio: s.aspectRatio ?? null,
@@ -728,6 +739,7 @@ function Editor({ data }: { data: EditorData }) {
     s.freeCrop,
     s.primarySegments,
     s.reframe,
+    s.splitParts,
     s.splitScreen,
     s.splitTimeline,
     s.start,
@@ -1553,6 +1565,7 @@ function Editor({ data }: { data: EditorData }) {
           muted,
           primarySegments: resolvedPrimarySegments,
           secondarySegments: resolvedSecondarySegments,
+          splitParts: activeSplitParts,
           allClips: splitScreen.clips,
           secondarySources: mergedSecondarySources,
         })
@@ -1604,6 +1617,7 @@ function Editor({ data }: { data: EditorData }) {
       end: s.end,
       primarySegments: s.primarySegments,
       splitTimeline: s.splitTimeline,
+      splitParts: s.splitParts,
       captionCueEdits: s.captionCueEdits,
       motionSegments: s.motionSegments,
       selectedTrack,
@@ -1617,6 +1631,7 @@ function Editor({ data }: { data: EditorData }) {
       s.end,
       s.motionSegments,
       s.primarySegments,
+      s.splitParts,
       s.splitTimeline,
       s.start,
       selectedCueInstanceId,
@@ -1663,7 +1678,7 @@ function Editor({ data }: { data: EditorData }) {
           ? reflowMotionSegments(s.motionSegments, resolvedPrimarySegments, next.segments)
           : s.motionSegments
       const nextSplitTimeline =
-        !options?.skipReflow && showSplitPreview && Array.isArray(s.splitTimeline)
+        !options?.skipReflow && showSplitPreview && !activeSplitParts && Array.isArray(s.splitTimeline)
           ? reflowSecondarySegmentsOnPrimaryChange(
               s.splitTimeline,
               resolvedPrimarySegments,
@@ -1671,6 +1686,20 @@ function Editor({ data }: { data: EditorData }) {
               resolveSplitSyncOffset(splitScreen),
             )
           : s.splitTimeline
+
+      let nextSplitParts = s.splitParts
+      if (!options?.skipReflow && activeSplitParts) {
+        const remapped = remapSplitPartsAfterPrimaryEdit({
+          previousPrimarySegments: resolvedPrimarySegments,
+          nextPrimarySegments: next.segments,
+          previousSplitParts: activeSplitParts,
+          clips: splitScreen?.clips ?? [],
+        })
+        setAmbiguousCutIndices(remapped.ambiguousCutIndices)
+        if (remapped.ambiguousCutIndices.length === 0) {
+          nextSplitParts = remapped.splitParts.length > 0 ? remapped.splitParts : null
+        }
+      }
 
       if (commit && (options?.historyBefore || dragBeforeSnapshotRef.current)) {
         const before = options?.historyBefore ?? dragBeforeSnapshotRef.current!
@@ -1682,6 +1711,7 @@ function Editor({ data }: { data: EditorData }) {
           primarySegments: normalized,
           motionSegments: nextMotion,
           splitTimeline: nextSplitTimeline,
+          splitParts: nextSplitParts,
         })
       }
 
@@ -1691,6 +1721,7 @@ function Editor({ data }: { data: EditorData }) {
         primarySegments: normalized,
         ...(nextMotion !== s.motionSegments ? { motionSegments: nextMotion } : {}),
         ...(nextSplitTimeline !== s.splitTimeline ? { splitTimeline: nextSplitTimeline } : {}),
+        ...(nextSplitParts !== s.splitParts ? { splitParts: nextSplitParts } : {}),
       })
       if (commit) {
         commitSourceRange(next.start, next.end, normalized)
@@ -1722,8 +1753,33 @@ function Editor({ data }: { data: EditorData }) {
     ],
   )
 
+  const activePartLookup = useMemo(
+    () =>
+      activeSplitParts
+        ? resolveActiveSplitPartAtOutputTime(resolvedPrimarySegments, activeSplitParts, cursor)
+        : null,
+    [activeSplitParts, cursor, resolvedPrimarySegments],
+  )
+
   const applySecondarySegments = useCallback(
     (next: SplitScreenSegment[], commit: boolean) => {
+      if (activeSplitParts && activePartLookup && activePartLookup.part.kind === "broll") {
+        const nextParts: SplitPart[] = activeSplitParts.map((part, idx) =>
+          idx === activePartLookup.partIndex && part.kind === "broll"
+            ? { ...part, splitTimeline: next }
+            : part,
+        )
+        if (commit && dragBeforeSnapshotRef.current) {
+          const before = dragBeforeSnapshotRef.current
+          dragBeforeSnapshotRef.current = null
+          pushHistory(before, { ...before, splitParts: nextParts })
+        }
+        patch({ splitParts: nextParts })
+        if (commit) {
+          commitSecondaryCoverage(next, activePartLookup.partDurationSec)
+        }
+        return
+      }
       if (commit && dragBeforeSnapshotRef.current) {
         const before = dragBeforeSnapshotRef.current
         dragBeforeSnapshotRef.current = null
@@ -1734,7 +1790,7 @@ function Editor({ data }: { data: EditorData }) {
         commitSecondaryCoverage(next)
       }
     },
-    [commitSecondaryCoverage, patch, pushHistory],
+    [activePartLookup, activeSplitParts, commitSecondaryCoverage, patch, pushHistory],
   )
 
   const syncOffsetSec = resolveSplitSyncOffset(splitScreen)
@@ -1976,6 +2032,7 @@ function Editor({ data }: { data: EditorData }) {
         end: entry.end,
         primarySegments: entry.primarySegments,
         splitTimeline: entry.splitTimeline,
+        ...(entry.splitParts !== undefined ? { splitParts: entry.splitParts } : {}),
         captionCueEdits: entry.captionCueEdits,
         motionSegments: entry.motionSegments,
       })
@@ -2061,7 +2118,9 @@ function Editor({ data }: { data: EditorData }) {
       end: initialSettings.end,
       primarySegments: startedUncut ? undefined : null,
       splitTimeline: startedUncut ? undefined : null,
+      splitParts: initialSettings.splitParts ?? (s.splitParts ? null : undefined),
     })
+    setAmbiguousCutIndices([])
     setSelectedSegmentIndex(0)
     setSecondaryQueue([])
     setLastSecondaryRange(null)
@@ -2217,7 +2276,7 @@ function Editor({ data }: { data: EditorData }) {
     trimEnd: s.end,
     segments: resolvedPrimarySegments,
   })
-  const canSave = valid && sourceWatermarkValid && saveCropReady
+  const canSave = valid && sourceWatermarkValid && saveCropReady && ambiguousCutIndices.length === 0
   const dirty = settingsDiffer(initialSettings, s)
   const failedRender = resolveFailedEditorRender({
     activeRenderId: render?.id ?? null,
@@ -3142,6 +3201,7 @@ function Editor({ data }: { data: EditorData }) {
                         allClips={splitScreen.clips}
                         primarySegments={resolvedPrimarySegments}
                         secondarySegments={resolvedSecondarySegments}
+                        splitParts={activeSplitParts}
                         primarySrc={sourceVideoSrc}
                         primaryBlocked={blockRenderedFallback}
                         primaryPrep={sourcePrep}
@@ -3341,22 +3401,170 @@ function Editor({ data }: { data: EditorData }) {
                       </>
                     )}
 
-                    {firstVideoClip && (
+                    {activeSplitParts && (
+                      <div className="space-y-2 rounded-md border border-border/70 bg-secondary/20 p-2.5 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <span className="font-medium text-foreground">
+                            {t.editorSplitPartsLabel}
+                          </span>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={rendering}
+                            data-testid="editor-clear-split-parts"
+                            onClick={() => {
+                              const before = captureHistorySnapshot()
+                              pushHistory(before, { ...before, splitParts: null })
+                              patch({ splitParts: null })
+                              setAmbiguousCutIndices([])
+                            }}
+                            className="h-7 px-2 text-[11px] text-muted-foreground hover:text-destructive"
+                          >
+                            {t.editorSplitPartClear}
+                          </Button>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5" role="group" aria-label={t.editorSplitPartsLabel}>
+                          {activeSplitParts.map((part, pIdx) => {
+                            const isCurrent = activePartLookup?.partIndex === pIdx
+                            const label =
+                              activeSplitParts.length === 1
+                                ? t.editorSplitPartShared
+                                : t.reviewPartLabel.replace("{n}", String(pIdx + 1))
+                            return (
+                              <Button
+                                key={`part-tab-${pIdx}`}
+                                type="button"
+                                size="sm"
+                                variant={isCurrent ? "default" : "outline"}
+                                aria-pressed={isCurrent}
+                                data-testid={`editor-split-part-${pIdx}`}
+                                onClick={() => {
+                                  const firstIdx = part.primaryCutIndices[0] ?? 0
+                                  let outSec = 0
+                                  for (let i = 0; i < firstIdx && i < resolvedPrimarySegments.length; i += 1) {
+                                    outSec += primaryOutputDuration([resolvedPrimarySegments[i]])
+                                  }
+                                  seek(outSec)
+                                }}
+                                className="min-h-9 px-2.5 text-[11px] sm:h-7 sm:min-h-7"
+                              >
+                                {label}
+                                {part.kind === "empty" ? ` · ${t.editorSplitPartEmpty}` : ""}
+                              </Button>
+                            )
+                          })}
+                        </div>
+                        {activePartLookup?.part.kind === "empty" && (
+                          <p className="text-[11px] text-muted-foreground">
+                            {t.editorSplitPartEmpty}
+                          </p>
+                        )}
+                        {ambiguousCutIndices.length > 0 && (
+                          <Alert variant="destructive" className="py-2">
+                            <AlertDescription className="space-y-2 text-xs">
+                              <p>{t.editorSplitPartAmbiguous}</p>
+                              <div className="flex flex-wrap gap-1.5">
+                                {activeSplitParts.map((_, pIdx) => (
+                                  <Button
+                                    key={`assign-part-${pIdx}`}
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() => {
+                                      const nextParts: SplitPart[] = activeSplitParts.map((part, idx) =>
+                                        idx === pIdx
+                                          ? {
+                                              ...part,
+                                              primaryCutIndices: Array.from(
+                                                new Set([...part.primaryCutIndices, ...ambiguousCutIndices]),
+                                              ).sort((a, b) => a - b),
+                                            }
+                                          : part,
+                                      )
+                                      patch({ splitParts: nextParts })
+                                      setAmbiguousCutIndices([])
+                                    }}
+                                    className="h-7 px-2 text-[11px]"
+                                  >
+                                    {t.editorSplitPartAssignTo.replace("{n}", String(pIdx + 1))}
+                                  </Button>
+                                ))}
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="secondary"
+                                  onClick={() => {
+                                    const firstBroll = activeSplitParts.find(
+                                      (part): part is Extract<SplitPart, { kind: "broll" }> =>
+                                        part.kind === "broll",
+                                    )
+                                    const allIndices = resolvedPrimarySegments.map((_, i) => i)
+                                    const sharedPart: SplitPart = firstBroll
+                                      ? {
+                                          ...firstBroll,
+                                          primaryCutIndices: allIndices,
+                                        }
+                                      : { primaryCutIndices: allIndices, kind: "empty" }
+                                    patch({ splitParts: [sharedPart] })
+                                    setAmbiguousCutIndices([])
+                                  }}
+                                  className="h-7 px-2 text-[11px]"
+                                >
+                                  {t.editorSplitPartSwitchShared}
+                                </Button>
+                              </div>
+                            </AlertDescription>
+                          </Alert>
+                        )}
+                      </div>
+                    )}
+
+                    {firstVideoClip && (!activeSplitParts || activePartLookup?.part.kind === "broll") && (
                       <>
                         <SplitSyncOffsetControl
-                          value={resolveSplitSyncOffset(splitScreen)}
+                          value={
+                            activePartLookup?.part.kind === "broll"
+                              ? (activePartLookup.part.syncOffsetSec ?? 0)
+                              : resolveSplitSyncOffset(splitScreen)
+                          }
                           disabled={rendering}
-                          loopSecondary={resolveSplitLoopSecondary(splitScreen)}
+                          loopSecondary={
+                            activePartLookup?.part.kind === "broll"
+                              ? Boolean(activePartLookup.part.loopSecondary)
+                              : resolveSplitLoopSecondary(splitScreen)
+                          }
                           loopDisabled={splitScreen.clips.every((clip) => clip.mediaType === "image")}
-                          onLoopChange={(next) =>
+                          onLoopChange={(next) => {
+                            if (activeSplitParts && activePartLookup?.part.kind === "broll") {
+                              const nextParts: SplitPart[] = activeSplitParts.map((part, idx) =>
+                                idx === activePartLookup.partIndex && part.kind === "broll"
+                                  ? { ...part, loopSecondary: next ? true : undefined }
+                                  : part,
+                              )
+                              patch({ splitParts: nextParts })
+                              return
+                            }
                             patch({
                               splitScreen: {
                                 ...splitScreen,
                                 loopSecondary: next ? true : undefined,
                               },
                             })
-                          }
-                          onChange={(nextOffset) =>
+                          }}
+                          onChange={(nextOffset) => {
+                            if (activeSplitParts && activePartLookup?.part.kind === "broll") {
+                              const nextParts: SplitPart[] = activeSplitParts.map((part, idx) =>
+                                idx === activePartLookup.partIndex && part.kind === "broll"
+                                  ? {
+                                      ...part,
+                                      syncOffsetSec: nextOffset === 0 ? undefined : nextOffset,
+                                    }
+                                  : part,
+                              )
+                              patch({ splitParts: nextParts })
+                              return
+                            }
                             patch({
                               splitScreen: {
                                 ...splitScreen,
@@ -3364,7 +3572,7 @@ function Editor({ data }: { data: EditorData }) {
                                   nextOffset === 0 ? undefined : nextOffset,
                               },
                             })
-                          }
+                          }}
                         />
 
                         <Separator />

@@ -1248,3 +1248,75 @@ test('6-part >30m clip (311..3110s, 204s total) maps Parts 1-6 including 41:20 a
   assert.equal(savedPayload.end, 3110)
   assert.deepEqual(savedPayload.primarySegments, sixParts)
 })
+
+test('splitParts save serialization, explicit null clearing, dirty check, and sparse Workspace sourceSegmentMap', () => {
+  const splitScreen = {
+    enabled: true,
+    layout: 'two_panel',
+    ratio: '50:50',
+    swap: false,
+    primaryFit: 'cover',
+    secondaryFit: 'cover',
+    secondaryVolume: 0,
+    matchMode: 'auto',
+    clips: [{ id: 'b1', kind: 'upload', mediaType: 'video', mediaId: 'm1', label: 'B1', durationSec: 20 }],
+  }
+  const baseSettings = {
+    start: 10,
+    end: 120,
+    primarySegments: [
+      { startSec: 10, endSec: 25 },
+      { startSec: 100, endSec: 120 },
+    ],
+    splitScreen,
+    splitTimeline: [{ atStart: 0, atEnd: 35, clipId: 'b1', sourceStartSec: 0 }],
+    splitParts: [
+      { primaryCutIndices: [0], kind: 'broll', splitTimeline: [{ atStart: 0, atEnd: 15, clipId: 'b1', sourceStartSec: 0 }], syncOffsetSec: 1, loopSecondary: true },
+      { primaryCutIndices: [1], kind: 'empty' },
+    ],
+    hookText: null,
+    hookBanner: false,
+    hookTemplate: 'editorial',
+    hookMotion: { entrance: 'none', exit: 'none' },
+    captions: true,
+    captionStyle: null,
+    facecam: false,
+    facecamLayout: null,
+    outro: null,
+  }
+
+  // Non-null splitParts is authoritative and omits splitTimeline on save
+  const savedWithParts = prepareEditorSaveSettings(baseSettings)
+  assert.equal(savedWithParts.splitTimeline, undefined)
+  assert.equal(savedWithParts.splitParts.length, 2)
+  assert.equal(savedWithParts.splitParts[0].kind, 'broll')
+  assert.equal(savedWithParts.splitParts[1].kind, 'empty')
+
+  // Explicit splitParts: null is preserved on save to clear splitParts
+  const cleared = { ...baseSettings, splitParts: null }
+  const savedCleared = prepareEditorSaveSettings(cleared)
+  assert.equal(savedCleared.splitParts, null)
+  assert.equal(settingsDiffer(baseSettings, cleared), true)
+
+  // Sparse merged clip (>900s outer span) passes canApplyWorkspaceSplitCut when sourceSegmentMap covers both cuts
+  const sparseCuts = [
+    { startSec: 10, endSec: 30 },
+    { startSec: 1200, endSec: 1220 },
+  ]
+  const sparseMap = buildEditorProxySegmentMap(sparseCuts)
+  assert.deepEqual(
+    canApplyWorkspaceSplitCut({
+      sourceKind: 'url',
+      start: 10,
+      end: 1220,
+      primarySegments: sparseCuts,
+      sourceUrl: '/api/editor/preview-source/fp',
+      sourcePrep: { status: 'ready', rangeKey: formatEditorSegmentsRangeKey(sparseCuts), coveredSegments: sparseMap },
+      sourceSegmentMap: sparseMap,
+      offset: 0,
+      duration: 40,
+      isDesktop: false,
+    }),
+    { ok: true },
+  )
+})

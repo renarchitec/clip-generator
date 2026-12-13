@@ -46,10 +46,12 @@ import {
   CheckCircle2,
   CircleAlert,
   Clock,
+  Combine,
   Film,
   Flame,
   Globe,
   ImageIcon,
+  Layers,
   ListChecks,
   LoaderCircle,
   Plus,
@@ -57,6 +59,7 @@ import {
   Scissors,
   Sparkles,
   Square,
+  Ungroup,
   X,
 } from "lucide-react"
 import {
@@ -75,13 +78,32 @@ import {
   ResponsiveDialogContent,
   ResponsiveDialogTitle,
 } from "@/components/ui/responsive-dialog"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
   CANDIDATE_SORT_OPTIONS,
   primarySubScoreForGoal,
   sortReviewCandidates,
   type CandidateSortOption,
 } from "@/lib/engagement"
-import { momentKey, type MomentState, type ReviewMomentRange } from "@/lib/review-moments"
+import type {
+  ReviewMemberId,
+  ReviewMergedGroupDraft,
+  ReviewMomentEditDraft,
+  ReviewPanelDraftState,
+} from "@/lib/review-draft"
+import {
+  mergedGroupKey,
+  reviewRangeKey,
+  type MomentState,
+  type MomentTimingInput,
+  type ReviewMomentRange,
+} from "@/lib/review-moments"
+import {
+  buildReviewSplitParts,
+  validateReviewMergeMembers,
+  type ReviewMergeIssueCode,
+  type ReviewMergeMemberInput,
+} from "@/lib/split-cuts"
 import type { JobPreview } from "@/lib/api"
 import type { useT } from "@/lib/i18n"
 
@@ -191,6 +213,7 @@ type ClipDialogState = {
   target:
     | { kind: "candidate"; index: number; duration: number }
     | { kind: "cue"; cueKey: string; duration: number }
+    | { kind: "group"; groupId: string; duration: number }
   title: string
   fallbackLabel: string
   initialClip: SplitScreenClipSource
@@ -200,6 +223,7 @@ type ClipDialogState = {
 type PanelTarget =
   | { kind: "candidate"; index: number }
   | { kind: "cue"; cueKey: string }
+  | { kind: "group"; groupId: string }
 
 type PanelPickerState = {
   target: PanelTarget
@@ -229,6 +253,11 @@ type ReviewPanelProps = {
   error: string
   t: ReturnType<typeof useT>
   maxSelectable: number
+  maxOutputClips?: number
+  isDemo?: boolean
+  sourceDurationSec?: number | null
+  initialReviewState?: ReviewPanelDraftState | null
+  onReviewStateChange?: (state: ReviewPanelDraftState | null) => void
   selectedCandidates: number[]
   setSelectedCandidates: React.Dispatch<React.SetStateAction<number[]>>
   selectedCueStart: number | null
@@ -240,8 +269,8 @@ type ReviewPanelProps = {
   onHookPreview?: (text: string | null) => void
   createPending: boolean
   renderSelected: (ranges: ReviewRange[]) => void
-  renderMoment?: (range: ReviewRange) => void
-  getMomentState?: (moment: { start: number; end: number }) => MomentState
+  renderMoment?: (range: ReviewRange, customKey?: string) => void
+  getMomentState?: (moment: MomentTimingInput) => MomentState
   onRemoveQueuedMoment?: (key: string) => void
   onClearQueue?: () => void
   canGenerateSingle?: boolean
@@ -277,6 +306,11 @@ export function ReviewPanel({
   error,
   t,
   maxSelectable,
+  maxOutputClips: maxOutputClipsProp,
+  isDemo = false,
+  sourceDurationSec = null,
+  initialReviewState = null,
+  onReviewStateChange,
   selectedCandidates,
   setSelectedCandidates,
   selectedCueStart,
@@ -309,28 +343,129 @@ export function ReviewPanel({
   startReviewPending = false,
   startReviewDisabled = false,
 }: ReviewPanelProps) {
-  const [edits, setEdits] = useState<Record<number, SplitScreenSegment[]>>({})
+  const maxOutputClips = maxOutputClipsProp ?? maxSelectable
+  const matchedDraft =
+    initialReviewState && preview?.id && initialReviewState.previewId === preview.id
+      ? initialReviewState
+      : initialReviewState && !preview?.id
+        ? initialReviewState
+        : null
+
+  const [mergedGroups, setMergedGroups] = useState<ReviewMergedGroupDraft[]>(
+    () => matchedDraft?.groups ?? [],
+  )
+  const [mergeError, setMergeError] = useState<string>("")
+  const [mergeAnnouncement, setMergeAnnouncement] = useState<string>("")
+  const [edits, setEdits] = useState<Record<number, SplitScreenSegment[]>>(() => {
+    const out: Record<number, SplitScreenSegment[]> = {}
+    for (const [k, v] of Object.entries(matchedDraft?.candidateEdits ?? {})) {
+      if (v.splitTimeline) out[Number(k)] = v.splitTimeline
+    }
+    return out
+  })
   const [rangeEdits, setRangeEdits] = useState<
     Record<number, { start: number; end: number; primarySegments?: MediaCutSegment[] | null }>
-  >({})
-  const [hookEdits, setHookEdits] = useState<Record<number, string>>({})
+  >(() => {
+    const out: Record<number, { start: number; end: number; primarySegments?: MediaCutSegment[] | null }> = {}
+    for (const [k, v] of Object.entries(matchedDraft?.candidateEdits ?? {})) {
+      if (v.start !== undefined && v.end !== undefined) {
+        out[Number(k)] = { start: v.start, end: v.end, primarySegments: v.primarySegments }
+      }
+    }
+    return out
+  })
+  const [candidateSyncOffsets, setCandidateSyncOffsets] = useState<Record<number, number>>(() => {
+    const out: Record<number, number> = {}
+    for (const [k, v] of Object.entries(matchedDraft?.candidateEdits ?? {})) {
+      if (v.syncOffsetSec !== undefined) out[Number(k)] = v.syncOffsetSec
+    }
+    return out
+  })
+  const [candidateLoops, setCandidateLoops] = useState<Record<number, boolean>>(() => {
+    const out: Record<number, boolean> = {}
+    for (const [k, v] of Object.entries(matchedDraft?.candidateEdits ?? {})) {
+      if (v.loopSecondary !== undefined) out[Number(k)] = v.loopSecondary
+    }
+    return out
+  })
+  const [hookEdits, setHookEdits] = useState<Record<number, string>>(() => {
+    const out: Record<number, string> = {}
+    for (const [k, v] of Object.entries(matchedDraft?.candidateEdits ?? {})) {
+      if (v.hookText !== undefined) out[Number(k)] = v.hookText
+    }
+    return out
+  })
   const [activeHook, setActiveHook] = useState<string | null>(null)
   const [candidateSort, setCandidateSort] = useState<CandidateSortOption>("best_for_goal")
-  const [cueEdits, setCueEdits] = useState<Record<string, SplitScreenSegment[]>>({})
+  const [cueEdits, setCueEdits] = useState<Record<string, SplitScreenSegment[]>>(() => {
+    const out: Record<string, SplitScreenSegment[]> = {}
+    for (const [k, v] of Object.entries(matchedDraft?.cueEdits ?? {})) {
+      if (v.splitTimeline) out[k] = v.splitTimeline
+    }
+    return out
+  })
   const [cueCutEdits, setCueCutEdits] = useState<
     Record<string, { start: number; end: number; primarySegments?: MediaCutSegment[] | null }>
-  >({})
-  const [candidatePanels, setCandidatePanels] = useState<Record<number, ThreePanelImages>>({})
-  const [cuePanels, setCuePanels] = useState<Record<string, ThreePanelImages>>({})
+  >(() => {
+    const out: Record<string, { start: number; end: number; primarySegments?: MediaCutSegment[] | null }> = {}
+    for (const [k, v] of Object.entries(matchedDraft?.cueEdits ?? {})) {
+      if (v.start !== undefined && v.end !== undefined) {
+        out[k] = { start: v.start, end: v.end, primarySegments: v.primarySegments }
+      }
+    }
+    return out
+  })
+  const [cueSyncOffsets, setCueSyncOffsets] = useState<Record<string, number>>(() => {
+    const out: Record<string, number> = {}
+    for (const [k, v] of Object.entries(matchedDraft?.cueEdits ?? {})) {
+      if (v.syncOffsetSec !== undefined) out[k] = v.syncOffsetSec
+    }
+    return out
+  })
+  const [cueLoops, setCueLoops] = useState<Record<string, boolean>>(() => {
+    const out: Record<string, boolean> = {}
+    for (const [k, v] of Object.entries(matchedDraft?.cueEdits ?? {})) {
+      if (v.loopSecondary !== undefined) out[k] = v.loopSecondary
+    }
+    return out
+  })
+  const [candidatePanels, setCandidatePanels] = useState<Record<number, ThreePanelImages>>(() => {
+    const out: Record<number, ThreePanelImages> = {}
+    for (const [k, v] of Object.entries(matchedDraft?.candidateEdits ?? {})) {
+      if (v.panelImages) out[Number(k)] = v.panelImages
+    }
+    return out
+  })
+  const [cuePanels, setCuePanels] = useState<Record<string, ThreePanelImages>>(() => {
+    const out: Record<string, ThreePanelImages> = {}
+    for (const [k, v] of Object.entries(matchedDraft?.cueEdits ?? {})) {
+      if (v.panelImages) out[k] = v.panelImages
+    }
+    return out
+  })
   const [panelPending, setPanelPending] = useState<Record<string, boolean>>({})
   const [panelErrors, setPanelErrors] = useState<Record<string, string>>({})
   const [panelPicker, setPanelPicker] = useState<PanelPickerState | null>(null)
   const [clipDialog, setClipDialog] = useState<ClipDialogState | null>(null)
   const [splitCutTarget, setSplitCutTarget] = useState<
-    | { kind: "candidate"; index: number; title: string }
-    | { kind: "cue"; cueKey: string; title: string }
+    | { kind: "candidate"; index: number; title: string; isolated?: boolean }
+    | { kind: "cue"; cueKey: string; title: string; isolated?: boolean }
+    | { kind: "group"; groupId: string; title: string }
     | null
   >(null)
+  const lastDialogTriggerRef = useRef<HTMLElement | null>(null)
+  const captureDialogTrigger = () => {
+    if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+      lastDialogTriggerRef.current = document.activeElement
+    }
+  }
+  const restoreDialogTriggerFocus = () => {
+    const el = lastDialogTriggerRef.current
+    lastDialogTriggerRef.current = null
+    if (el && el.isConnected) {
+      window.requestAnimationFrame(() => el.focus())
+    }
+  }
   const queryClient = useQueryClient()
   const candidates = preview?.candidates ?? []
   const cues = preview?.cues ?? []
@@ -342,6 +477,91 @@ export function ReviewPanel({
   const [pending, setPending] = useState<string | null>(null)
   const [failed, setFailed] = useState<string | null>(null)
   type Candidate = (typeof candidates)[number]
+
+  useEffect(() => {
+    if (!onReviewStateChange || !preview?.id) return
+    const candIndices = new Set<number>([
+      ...Object.keys(edits).map(Number),
+      ...Object.keys(rangeEdits).map(Number),
+      ...Object.keys(hookEdits).map(Number),
+      ...Object.keys(candidateSyncOffsets).map(Number),
+      ...Object.keys(candidateLoops).map(Number),
+      ...Object.keys(candidatePanels).map(Number),
+    ])
+    const candidateEditsDraft: Record<number, ReviewMomentEditDraft> = {}
+    for (const idx of candIndices) {
+      const entry: ReviewMomentEditDraft = {}
+      if (rangeEdits[idx]) {
+        entry.start = rangeEdits[idx].start
+        entry.end = rangeEdits[idx].end
+        if (rangeEdits[idx].primarySegments !== undefined) {
+          entry.primarySegments = rangeEdits[idx].primarySegments
+        }
+      }
+      if (edits[idx]) entry.splitTimeline = edits[idx]
+      if (candidateSyncOffsets[idx] !== undefined) entry.syncOffsetSec = candidateSyncOffsets[idx]
+      if (candidateLoops[idx] !== undefined) entry.loopSecondary = candidateLoops[idx]
+      if (candidatePanels[idx]) entry.panelImages = candidatePanels[idx]
+      if (hookEdits[idx] !== undefined) entry.hookText = hookEdits[idx]
+      if (Object.keys(entry).length > 0) candidateEditsDraft[idx] = entry
+    }
+
+    const cueKeys = new Set<string>([
+      ...Object.keys(cueEdits),
+      ...Object.keys(cueCutEdits),
+      ...Object.keys(cueSyncOffsets),
+      ...Object.keys(cueLoops),
+      ...Object.keys(cuePanels),
+    ])
+    const cueEditsDraft: Record<string, ReviewMomentEditDraft> = {}
+    for (const key of cueKeys) {
+      const entry: ReviewMomentEditDraft = {}
+      if (cueCutEdits[key]) {
+        entry.start = cueCutEdits[key].start
+        entry.end = cueCutEdits[key].end
+        if (cueCutEdits[key].primarySegments !== undefined) {
+          entry.primarySegments = cueCutEdits[key].primarySegments
+        }
+      }
+      if (cueEdits[key]) entry.splitTimeline = cueEdits[key]
+      if (cueSyncOffsets[key] !== undefined) entry.syncOffsetSec = cueSyncOffsets[key]
+      if (cueLoops[key] !== undefined) entry.loopSecondary = cueLoops[key]
+      if (cuePanels[key]) entry.panelImages = cuePanels[key]
+      if (Object.keys(entry).length > 0) cueEditsDraft[key] = entry
+    }
+
+    const hasAnyState =
+      mergedGroups.length > 0 ||
+      Object.keys(candidateEditsDraft).length > 0 ||
+      Object.keys(cueEditsDraft).length > 0
+    onReviewStateChange(
+      hasAnyState
+        ? {
+            previewId: preview.id,
+            groups: mergedGroups,
+            ...(Object.keys(candidateEditsDraft).length > 0
+              ? { candidateEdits: candidateEditsDraft }
+              : {}),
+            ...(Object.keys(cueEditsDraft).length > 0 ? { cueEdits: cueEditsDraft } : {}),
+          }
+        : null,
+    )
+  }, [
+    candidateLoops,
+    candidatePanels,
+    candidateSyncOffsets,
+    cueCutEdits,
+    cueEdits,
+    cueLoops,
+    cuePanels,
+    cueSyncOffsets,
+    edits,
+    hookEdits,
+    mergedGroups,
+    onReviewStateChange,
+    preview?.id,
+    rangeEdits,
+  ])
 
   const isThreePanel = Boolean(splitScreen?.enabled && splitScreen.layout === "three_panel")
   const isTwoPanel = Boolean(splitScreen?.enabled && splitScreen.layout !== "three_panel")
@@ -382,6 +602,7 @@ export function ReviewPanel({
     clipId: string,
     nextEdits: Record<number, SplitScreenSegment[]>,
     nextCueEdits: Record<string, SplitScreenSegment[]>,
+    nextGroups: ReviewMergedGroupDraft[] = mergedGroups,
   ) => {
     if (!onRemoveClip || !isReviewOwnedClip(clipId)) return
     const usedByCandidate = candidates.some((c, idx) => {
@@ -393,7 +614,10 @@ export function ReviewPanel({
       const segs = nextCueEdits[cueRangeKey(r)] ?? []
       return segs.some((s) => s.clipId === clipId)
     })
-    if (!usedByCandidate && !usedByCue) {
+    const usedByGroup = nextGroups.some((g) =>
+      (g.sharedTimeline ?? []).some((s) => s.clipId === clipId),
+    )
+    if (!usedByCandidate && !usedByCue && !usedByGroup) {
       onRemoveClip(clipId)
     }
   }
@@ -409,7 +633,7 @@ export function ReviewPanel({
       const nextEdits = { ...edits, [target.index]: nextSegs }
       setEdits(nextEdits)
       maybePruneClip(clipId, nextEdits, cueEdits)
-    } else {
+    } else if (target.kind === "cue") {
       const nextSegs = removeClipFromTimeline(
         filterExisting(cueEdits[target.cueKey]),
         clipId,
@@ -417,6 +641,17 @@ export function ReviewPanel({
       const nextCueEdits = { ...cueEdits, [target.cueKey]: nextSegs }
       setCueEdits(nextCueEdits)
       maybePruneClip(clipId, edits, nextCueEdits)
+    } else {
+      const nextGroups = mergedGroups.map((g) =>
+        g.id === target.groupId
+          ? {
+              ...g,
+              sharedTimeline: removeClipFromTimeline(filterExisting(g.sharedTimeline), clipId),
+            }
+          : g,
+      )
+      setMergedGroups(nextGroups)
+      maybePruneClip(clipId, edits, cueEdits, nextGroups)
     }
   }
 
@@ -426,6 +661,7 @@ export function ReviewPanel({
     defaultLabel: string,
   ) => {
     if (!splitScreen?.enabled || splitScreen.clips.length >= SPLIT_SCREEN_MAX_CLIPS) return
+    captureDialogTrigger()
     setClipDialog({
       target,
       title,
@@ -444,6 +680,7 @@ export function ReviewPanel({
     title: string,
     clip: SplitScreenClipSource,
   ) => {
+    captureDialogTrigger()
     setClipDialog({
       target,
       title,
@@ -475,12 +712,23 @@ export function ReviewPanel({
             )
           }
         }
-      } else {
+      } else if (target.kind === "cue") {
         const current = filterExisting(cueEdits[target.cueKey])
         setCueEdits((prev) => ({
           ...prev,
           [target.cueKey]: appendClipToTimeline(current, savedClip.id, target.duration),
         }))
+      } else {
+        setMergedGroups((prev) =>
+          prev.map((g) => {
+            if (g.id !== target.groupId) return g
+            const current = filterExisting(g.sharedTimeline)
+            return {
+              ...g,
+              sharedTimeline: appendClipToTimeline(current, savedClip.id, target.duration),
+            }
+          }),
+        )
       }
     }
   }
@@ -527,10 +775,18 @@ export function ReviewPanel({
   const clipsFull = (splitScreen?.clips.length ?? 0) >= SPLIT_SCREEN_MAX_CLIPS
 
   const panelSlotKey = (target: PanelTarget, side: PanelSide) =>
-    target.kind === "candidate" ? `cand-${target.index}-${side}` : `cue-${target.cueKey}-${side}`
+    target.kind === "candidate"
+      ? `cand-${target.index}-${side}`
+      : target.kind === "cue"
+        ? `cue-${target.cueKey}-${side}`
+        : `grp-${target.groupId}-${side}`
 
   const getMomentPanels = (target: PanelTarget): ThreePanelImages | undefined =>
-    target.kind === "candidate" ? candidatePanels[target.index] : cuePanels[target.cueKey]
+    target.kind === "candidate"
+      ? candidatePanels[target.index]
+      : target.kind === "cue"
+        ? cuePanels[target.cueKey]
+        : mergedGroups.find((g) => g.id === target.groupId)?.sharedPanelImages
 
   const setMomentPanelImage = (
     target: PanelTarget,
@@ -549,11 +805,19 @@ export function ReviewPanel({
           ? curr
           : [...curr, target.index],
       )
-    } else {
+    } else if (target.kind === "cue") {
       setCuePanels((prev) => ({
         ...prev,
         [target.cueKey]: { ...prev[target.cueKey], [side]: source },
       }))
+    } else {
+      setMergedGroups((prev) =>
+        prev.map((g) =>
+          g.id === target.groupId
+            ? { ...g, sharedPanelImages: { ...g.sharedPanelImages, [side]: source } }
+            : g,
+        ),
+      )
     }
     const slotKey = panelSlotKey(target, side)
     setPanelErrors((prev) => {
@@ -580,8 +844,20 @@ export function ReviewPanel({
     }
     if (target.kind === "candidate") {
       setCandidatePanels((prev) => prune(prev, target.index))
-    } else {
+    } else if (target.kind === "cue") {
       setCuePanels((prev) => prune(prev, target.cueKey))
+    } else {
+      setMergedGroups((prev) =>
+        prev.map((g) => {
+          if (g.id !== target.groupId || !g.sharedPanelImages?.[side]) return g
+          const nextEntry: ThreePanelImages = { ...g.sharedPanelImages }
+          delete nextEntry[side]
+          return {
+            ...g,
+            sharedPanelImages: nextEntry.top || nextEntry.bottom ? nextEntry : undefined,
+          }
+        }),
+      )
     }
   }
 
@@ -643,16 +919,6 @@ export function ReviewPanel({
   }
 
   const anyPanelPending = Object.values(panelPending).some(Boolean)
-  const selectedThreePanelEntries = [
-    ...selectedCandidates.flatMap((index) =>
-      candidates[index] ? [{ panelImages: candidatePanels[index] }] : [],
-    ),
-    ...cueRanges.map((range) => ({ panelImages: cuePanels[cueRangeKey(range)] })),
-  ]
-  const threePanelReady =
-    !isThreePanel ||
-    !splitScreen ||
-    hasCompleteThreePanelImages(splitScreen, selectedThreePanelEntries)
 
   const renderThreePanelControls = (
     target: PanelTarget,
@@ -667,7 +933,12 @@ export function ReviewPanel({
     const topKey = panelSlotKey(target, "top")
     const bottomKey = panelSlotKey(target, "bottom")
     const anySlotBusy = Boolean(panelPending[topKey] || panelPending[bottomKey])
-    const testPrefix = target.kind === "candidate" ? `cand-${target.index}` : `cue-${target.cueKey}`
+    const testPrefix =
+      target.kind === "candidate"
+        ? `cand-${target.index}`
+        : target.kind === "cue"
+          ? `cue-${target.cueKey}`
+          : `grp-${target.groupId}`
 
     return (
       <div className="space-y-2 border-t border-border/60 bg-card/40 px-3 py-2.5 text-xs">
@@ -775,7 +1046,8 @@ export function ReviewPanel({
                     variant="outline"
                     data-testid={`three-panel-web-${testPrefix}-${side}`}
                     disabled={busy}
-                    onClick={() =>
+                    onClick={() => {
+                      captureDialogTrigger()
                       setPanelPicker({
                         target,
                         side,
@@ -783,7 +1055,7 @@ export function ReviewPanel({
                         defaultMode: "web",
                         initialQuery: suggestedQuery,
                       })
-                    }
+                    }}
                     className="h-7 gap-1 px-2 text-[11px]"
                   >
                     <Globe aria-hidden="true" className="size-3" />
@@ -795,7 +1067,8 @@ export function ReviewPanel({
                     variant="outline"
                     data-testid={`three-panel-pick-${testPrefix}-${side}`}
                     disabled={busy}
-                    onClick={() =>
+                    onClick={() => {
+                      captureDialogTrigger()
                       setPanelPicker({
                         target,
                         side,
@@ -803,7 +1076,7 @@ export function ReviewPanel({
                         defaultMode: "existing",
                         initialQuery: suggestedQuery,
                       })
-                    }
+                    }}
                     className="h-7 px-2 text-[11px]"
                   >
                     {effective ? st.changeImage : st.chooseImage}
@@ -972,7 +1245,13 @@ export function ReviewPanel({
         ...prev,
         [idx]: result.splitTimeline ?? [],
       }))
-    } else {
+      setCandidateSyncOffsets((prev) => ({ ...prev, [idx]: result.syncOffsetSec }))
+      setCandidateLoops((prev) => ({ ...prev, [idx]: result.loopSecondary }))
+      if (!splitCutTarget.isolated) {
+        onChangeSyncOffset?.(result.syncOffsetSec)
+        onChangeLoopSecondary?.(result.loopSecondary)
+      }
+    } else if (splitCutTarget.kind === "cue") {
       const key = splitCutTarget.cueKey
       setCueCutEdits((prev) => ({
         ...prev,
@@ -986,9 +1265,180 @@ export function ReviewPanel({
         ...prev,
         [key]: result.splitTimeline ?? [],
       }))
+      setCueSyncOffsets((prev) => ({ ...prev, [key]: result.syncOffsetSec }))
+      setCueLoops((prev) => ({ ...prev, [key]: result.loopSecondary }))
+      if (!splitCutTarget.isolated) {
+        onChangeSyncOffset?.(result.syncOffsetSec)
+        onChangeLoopSecondary?.(result.loopSecondary)
+      }
+    } else {
+      const groupId = splitCutTarget.groupId
+      setMergedGroups((prev) =>
+        prev.map((g) =>
+          g.id === groupId
+            ? {
+                ...g,
+                sharedTimeline: result.splitTimeline ?? [],
+                sharedSyncOffsetSec: result.syncOffsetSec,
+                sharedLoopSecondary: result.loopSecondary,
+              }
+            : g,
+        ),
+      )
     }
-    onChangeSyncOffset?.(result.syncOffsetSec)
-    onChangeLoopSecondary?.(result.loopSecondary)
+  }
+
+  const formatMergeIssue = (
+    issue: ReviewMergeIssueCode,
+    conflictMembers?: [string, string],
+  ): string => {
+    if (issue === "overlap") {
+      return t.reviewMergeErrorOverlap
+        .replace("{first}", conflictMembers?.[0] ?? "1")
+        .replace("{second}", conflictMembers?.[1] ?? "2")
+    }
+    if (issue === "max_parts") return t.reviewMergeErrorMaxCuts
+    if (issue === "min_duration") return t.reviewMergeErrorMinDuration
+    if (issue === "source_bounds") return t.reviewMergeErrorSourceBounds
+    if (issue === "demo_duration") return t.reviewMergeErrorDemoDuration
+    if (issue === "demo_source") return t.reviewMergeErrorDemoSource
+    return t.reviewMergeErrorMaxDuration
+  }
+
+  const buildMemberInput = (memberId: ReviewMemberId): ReviewMergeMemberInput | null => {
+    if (memberId.startsWith("cand:")) {
+      const idx = Number(memberId.slice(5))
+      const candidate = candidates[idx]
+      if (!candidate) return null
+      const cutEdit = rangeEdits[idx]
+      const start = cutEdit?.start ?? candidate.start
+      const end = cutEdit?.end ?? candidate.end
+      return {
+        id: memberId,
+        label: candidate.title || `${formatMomentTime(start)}-${formatMomentTime(end)}`,
+        start,
+        end,
+        title: candidate.title,
+        hookText: candidateHook(candidate, idx),
+        primarySegments: cutEdit?.primarySegments ?? undefined,
+        splitTimeline: isTwoPanel ? timeline(candidate, idx) : undefined,
+        syncOffsetSec: candidateSyncOffsets[idx],
+        loopSecondary: candidateLoops[idx],
+        panelImages: isThreePanel ? candidatePanels[idx] : undefined,
+      }
+    }
+    const cueKey = memberId.slice(4)
+    const range = cueRanges.find((r) => cueRangeKey(r) === cueKey)
+    if (!range) return null
+    const cutEdit = cueCutEdits[cueKey]
+    const start = cutEdit?.start ?? range.start
+    const end = cutEdit?.end ?? range.end
+    const label = `${formatMomentTime(start)}-${formatMomentTime(end)}`
+    return {
+      id: memberId,
+      label,
+      start,
+      end,
+      hookText: range.hookText?.trim() ?? "",
+      primarySegments: cutEdit?.primarySegments ?? undefined,
+      splitTimeline: isTwoPanel ? cueTimeline(range) : undefined,
+      syncOffsetSec: cueSyncOffsets[cueKey],
+      loopSecondary: cueLoops[cueKey],
+      panelImages: isThreePanel ? cuePanels[cueKey] : undefined,
+    }
+  }
+
+  const activeMergedGroups = mergedGroups
+    .map((group) => {
+      const members = group.memberIds
+        .map((id) => buildMemberInput(id))
+        .filter((m): m is ReviewMergeMemberInput => m !== null)
+      if (members.length < 2) return null
+      const validation = validateReviewMergeMembers(members, {
+        sourceDurationSec,
+        isDemo,
+      })
+      return { group, members, validation }
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null)
+
+  const groupedMemberIds = new Set<ReviewMemberId>(
+    activeMergedGroups.flatMap(({ group }) => group.memberIds),
+  )
+  const ungroupedSelectedCandidates = selectedCandidates.filter(
+    (idx) => !groupedMemberIds.has(`cand:${idx}`),
+  )
+  const ungroupedCueRanges = cueRanges.filter(
+    (range) => !groupedMemberIds.has(`cue:${cueRangeKey(range)}`),
+  )
+  const ungroupedMemberIds: ReviewMemberId[] = [
+    ...ungroupedSelectedCandidates.map((idx): ReviewMemberId => `cand:${idx}`),
+    ...ungroupedCueRanges.map((range): ReviewMemberId => `cue:${cueRangeKey(range)}`),
+  ]
+  const outputClipCount =
+    activeMergedGroups.length + ungroupedSelectedCandidates.length + ungroupedCueRanges.length
+
+  const buildMergedGroupRange = (
+    item: (typeof activeMergedGroups)[number],
+  ): ReviewRange | null => {
+    if (!item.validation.ok) return null
+    const { group, members, validation } = item
+    const splitParts = buildReviewSplitParts({
+      splitScreen,
+      scope: group.splitScope,
+      primarySegments: validation.primarySegments,
+      cutOwners: validation.cutOwners,
+      members,
+      sharedTimeline: filterExisting(group.sharedTimeline),
+      sharedSyncOffsetSec: group.sharedSyncOffsetSec,
+      sharedLoopSecondary: group.sharedLoopSecondary,
+      sharedPanelImages: group.sharedPanelImages,
+    })
+    const effectiveTitle = group.title.trim() || validation.defaultTitle
+    const effectiveHook = group.hookCleared
+      ? ""
+      : group.hookText.trim()
+    return {
+      start: validation.start,
+      end: validation.end,
+      primarySegments: validation.primarySegments,
+      ...(effectiveTitle ? { title: effectiveTitle } : {}),
+      ...(effectiveHook ? { hookText: effectiveHook } : {}),
+      ...(splitParts && splitParts.length > 0 ? { splitParts } : {}),
+    }
+  }
+
+  const handleMergeSelected = () => {
+    setMergeError("")
+    const members = ungroupedMemberIds
+      .map((id) => buildMemberInput(id))
+      .filter((m): m is ReviewMergeMemberInput => m !== null)
+    const validation = validateReviewMergeMembers(members, {
+      sourceDurationSec,
+      isDemo,
+    })
+    if (!validation.ok) {
+      setMergeError(formatMergeIssue(validation.issue, validation.conflictMembers))
+      return
+    }
+    const newGroup: ReviewMergedGroupDraft = {
+      id: `grp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      memberIds: validation.orderedMembers.map((m) => m.id as ReviewMemberId),
+      title: validation.defaultTitle,
+      hookText: validation.defaultHookText,
+      hookCleared: false,
+      splitScope: "keep",
+    }
+    setMergedGroups((prev) => [...prev, newGroup])
+    setMergeAnnouncement(
+      `${t.reviewMergedClipBadge}: ${validation.primarySegments.length} ${t.reviewMergedCutCount.replace("{count}", String(validation.primarySegments.length))}`,
+    )
+  }
+
+  const handleUnmergeGroup = (groupId: string) => {
+    setMergeError("")
+    setMergedGroups((prev) => prev.filter((g) => g.id !== groupId))
+    setMergeAnnouncement(t.reviewUnmerge)
   }
 
   useEffect(() => {
@@ -1026,9 +1476,10 @@ export function ReviewPanel({
     momentState: MomentState,
     testIdSuffix: string,
     panelTarget?: PanelTarget,
+    customKey?: string,
   ) => {
     if (!renderMoment) return null
-    const key = momentKey(range.start, range.end)
+    const key = customKey ?? reviewRangeKey(range)
     const mediaReady = isMomentMediaReady(range.panelImages)
     const momentPanelBusy = panelTarget
       ? Boolean(
@@ -1128,7 +1579,7 @@ export function ReviewPanel({
             data-testid={`moment-generate-${testIdSuffix}`}
             disabled={actionDisabled}
             title={disabledTitle}
-            onClick={() => renderMoment(range)}
+            onClick={() => renderMoment(range, customKey)}
             className="h-8 gap-1 px-2.5 text-xs sm:h-7"
           >
             <RotateCcw aria-hidden="true" className="size-3" />
@@ -1156,7 +1607,7 @@ export function ReviewPanel({
             data-testid={`moment-generate-${testIdSuffix}`}
             disabled={actionDisabled}
             title={disabledTitle}
-            onClick={() => renderMoment(range)}
+            onClick={() => renderMoment(range, customKey)}
             className="h-8 gap-1 px-2.5 text-xs sm:h-7"
           >
             <RotateCcw aria-hidden="true" className="size-3" />
@@ -1174,7 +1625,7 @@ export function ReviewPanel({
         data-testid={`moment-generate-${testIdSuffix}`}
         disabled={actionDisabled}
         title={disabledTitle}
-        onClick={() => renderMoment(range)}
+        onClick={() => renderMoment(range, customKey)}
         className="h-8 gap-1.5 px-2.5 text-xs sm:h-7"
       >
         <Film aria-hidden="true" className="size-3" />
@@ -1645,13 +2096,14 @@ export function ReviewPanel({
                                 data-testid={`review-sync-cut-${index}`}
                                 disabled={!canOpenSplitCut}
                                 title={!hasValidPrimarySource ? t.workspaceSplitCutNeedSource : undefined}
-                                onClick={() =>
+                                onClick={() => {
+                                  captureDialogTrigger()
                                   setSplitCutTarget({
                                     kind: "candidate",
                                     index,
                                     title: candidate.title,
                                   })
-                                }
+                                }}
                                 className="min-h-11 gap-1 px-2 text-xs sm:h-7"
                               >
                                 <Scissors aria-hidden="true" className="size-3" />
@@ -1792,15 +2244,496 @@ export function ReviewPanel({
                   {t.selectedMoments}
                 </p>
                 <Badge variant="secondary" className="h-5 rounded-full px-1.5 font-mono text-[10px] font-normal tabular-nums">
-                  {selectedCount}/{maxSelectable}
+                  {outputClipCount}/{maxOutputClips}
                 </Badge>
               </div>
-              {selectedCount > maxSelectable && (
+              <span className="sr-only" aria-live="polite">
+                {mergeAnnouncement}
+              </span>
+              {outputClipCount > maxOutputClips && (
                 <p role="alert" className="text-xs text-destructive">
-                  {t.selectedMomentsOverLimit.replace("{max}", String(maxSelectable))}
+                  {isDemo && maxOutputClips === 1 && ungroupedMemberIds.length >= 2
+                    ? t.reviewDemoMergeHint
+                    : t.selectedMomentsOverLimit.replace("{max}", String(maxOutputClips))}
                 </p>
               )}
-              {selectedCandidates.map((index) => {
+              {activeMergedGroups.length > 0 && (
+                <Accordion
+                  key={`merged-groups-${preview?.id ?? "merged"}`}
+                  type="multiple"
+                  className="space-y-2"
+                >
+                  {activeMergedGroups.map((item, groupIdx) => {
+                    const { group, members, validation } = item
+                    const mergedRange = buildMergedGroupRange(item)
+                    const groupTitle = group.title.trim() || (validation.ok ? validation.defaultTitle : "") || t.reviewMergedClipBadge
+                    const stitchedDuration = validation.ok ? validation.stitchedDurationSec : 0
+                    const cutCount = validation.ok ? validation.primarySegments.length : 0
+                    const groupKey =
+                      validation.ok
+                        ? mergedGroupKey(group.memberIds, validation.primarySegments)
+                        : group.id
+                    const groupState: MomentState =
+                      getMomentState && mergedRange
+                        ? getMomentState({
+                            start: mergedRange.start,
+                            end: mergedRange.end,
+                            primarySegments: mergedRange.primarySegments,
+                            memberIds: group.memberIds,
+                          })
+                        : { status: "idle" }
+                    const groupThreePanelEntries =
+                      group.splitScope === "shared"
+                        ? [{ panelImages: group.sharedPanelImages }]
+                        : members.map((m) => ({ panelImages: m.panelImages }))
+                    const groupThreePanelReady =
+                      !isThreePanel ||
+                      !splitScreen ||
+                      hasCompleteThreePanelImages(splitScreen, groupThreePanelEntries)
+                    const groupMissingMedia =
+                      (isTwoPanel && !splitScreen?.clips.length) ||
+                      (isThreePanel && !groupThreePanelReady)
+                    const sharedSegments = filterExisting(group.sharedTimeline)
+                    const sharedCutCount = countWorkspaceSplitEdits(
+                      validation.ok ? validation.primarySegments : undefined,
+                      sharedSegments,
+                    )
+                    const sharedTarget: ClipDialogState["target"] = {
+                      kind: "group",
+                      groupId: group.id,
+                      duration: Math.max(0.1, stitchedDuration),
+                    }
+                    const groupPanelTarget: PanelTarget = { kind: "group", groupId: group.id }
+                    const groupInvalidError = !validation.ok
+                      ? formatMergeIssue(validation.issue, validation.conflictMembers)
+                      : ""
+
+                    return (
+                      <AccordionItem
+                        key={group.id}
+                        value={`merged-${group.id}`}
+                        data-testid={`review-merged-item-${groupIdx}`}
+                        className={`overflow-hidden rounded-lg border ${
+                          groupInvalidError
+                            ? "border-destructive/60 bg-destructive/5"
+                            : "border-primary/40 bg-card"
+                        }`}
+                      >
+                        <div className="flex items-stretch">
+                          <AccordionTrigger
+                            data-testid={`review-merged-trigger-${groupIdx}`}
+                            className="min-h-11 items-start rounded-none px-2.5 py-2.5 text-left text-xs hover:bg-secondary/35 sm:min-h-0"
+                          >
+                            <span className="min-w-0 flex-1 space-y-1">
+                              <span className="flex flex-wrap items-center gap-1.5">
+                                <Badge variant="secondary" className="h-5 gap-1 rounded px-1.5 text-[10px] font-medium">
+                                  <Layers aria-hidden="true" className="size-2.5 shrink-0" />
+                                  {t.reviewMergedClipBadge}
+                                </Badge>
+                                <span className="line-clamp-1 break-words font-medium text-foreground">
+                                  {groupTitle}
+                                </span>
+                              </span>
+                              <span className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums text-muted-foreground">
+                                {validation.ok && (
+                                  <>
+                                    <span>{t.reviewMergedCutCount.replace("{count}", String(cutCount))}</span>
+                                    <span aria-hidden="true">·</span>
+                                    <span>{formatMomentTime(stitchedDuration)}</span>
+                                  </>
+                                )}
+                                {renderMomentHeaderStatus(groupState, groupMissingMedia)}
+                              </span>
+                            </span>
+                          </AccordionTrigger>
+                          <div className="flex shrink-0 items-center border-l border-border/50 px-1">
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="icon-xs"
+                                  data-testid={`review-unmerge-${groupIdx}`}
+                                  aria-label={t.reviewUnmerge}
+                                  className="size-11 shrink-0 text-muted-foreground hover:text-foreground sm:size-7"
+                                  onClick={() => handleUnmergeGroup(group.id)}
+                                >
+                                  <Ungroup aria-hidden="true" className="size-3.5" />
+                                </Button>
+                              </TooltipTrigger>
+                              <TooltipContent side="left">{t.reviewUnmerge}</TooltipContent>
+                            </Tooltip>
+                          </div>
+                        </div>
+                        <AccordionContent className="pb-0">
+                          {groupInvalidError && (
+                            <p role="alert" className="border-t border-destructive/30 bg-destructive/10 px-2.5 py-2 text-xs text-destructive">
+                              {groupInvalidError}
+                            </p>
+                          )}
+                          {validation.ok && (
+                            <div className="flex flex-wrap gap-1 border-t border-border/60 bg-secondary/20 px-2.5 py-2">
+                              {validation.primarySegments.map((seg, segIdx) => (
+                                <span
+                                  key={`${seg.startSec}-${seg.endSec}-${segIdx}`}
+                                  className="inline-flex items-center rounded border border-border/70 bg-background px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground"
+                                >
+                                  {formatMomentTime(seg.startSec)}-{formatMomentTime(seg.endSec)}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                          <div className="border-t border-border/60 px-2.5 py-2">
+                            <div className="mb-1 flex items-center justify-between gap-2">
+                              <label
+                                htmlFor={`merged-title-${group.id}`}
+                                className="text-[11px] font-medium text-foreground"
+                              >
+                                {t.reviewMergedTitleLabel}
+                              </label>
+                              <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+                                {Array.from(group.title).length}/120
+                              </span>
+                            </div>
+                            <Input
+                              id={`merged-title-${group.id}`}
+                              type="text"
+                              maxLength={120}
+                              value={group.title}
+                              placeholder={t.reviewMergedTitlePlaceholder}
+                              data-testid={`merged-title-${groupIdx}`}
+                              onChange={(event) => {
+                                const val = Array.from(event.target.value).slice(0, 120).join("")
+                                setMergedGroups((prev) =>
+                                  prev.map((g) => (g.id === group.id ? { ...g, title: val } : g)),
+                                )
+                              }}
+                              className="h-9 min-h-11 rounded-md bg-background text-xs sm:min-h-9"
+                            />
+                          </div>
+                          <ClipHookField
+                            id={`clip-hook-merged-${groupIdx}`}
+                            label={t.clipHookLabel}
+                            placeholder={t.clipHookPlaceholder}
+                            value={group.hookText}
+                            onFocus={() => setActiveHook(group.hookText)}
+                            onChange={(value) => {
+                              setMergedGroups((prev) =>
+                                prev.map((g) =>
+                                  g.id === group.id
+                                    ? { ...g, hookText: value, hookCleared: value.trim() === "" }
+                                    : g,
+                                ),
+                              )
+                              setActiveHook(value)
+                            }}
+                          />
+                          {renderMoment && mergedRange && (
+                            <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-border/50 bg-secondary/15 px-2.5 py-1.5">
+                              {renderMomentActions(
+                                mergedRange,
+                                groupState,
+                                `merged-${groupIdx}`,
+                                group.splitScope === "shared" ? groupPanelTarget : undefined,
+                                groupKey,
+                              )}
+                            </div>
+                          )}
+                          {isTwoPanel && splitScreen && validation.ok && (
+                            <div className="space-y-2 border-t border-border/60 bg-card/40 px-2.5 py-2.5 text-xs">
+                              <div
+                                role="group"
+                                aria-label={st.broll}
+                                className="flex flex-wrap gap-1.5"
+                              >
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant={group.splitScope === "keep" ? "default" : "outline"}
+                                  aria-pressed={group.splitScope === "keep"}
+                                  data-testid={`merged-scope-keep-${groupIdx}`}
+                                  onClick={() =>
+                                    setMergedGroups((prev) =>
+                                      prev.map((g) =>
+                                        g.id === group.id ? { ...g, splitScope: "keep" } : g,
+                                      ),
+                                    )
+                                  }
+                                  className="min-h-11 flex-1 px-2.5 text-xs sm:h-8 sm:min-h-8"
+                                >
+                                  {t.reviewBrollScopeKeep}
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant={group.splitScope === "shared" ? "default" : "outline"}
+                                  aria-pressed={group.splitScope === "shared"}
+                                  data-testid={`merged-scope-shared-${groupIdx}`}
+                                  onClick={() =>
+                                    setMergedGroups((prev) =>
+                                      prev.map((g) =>
+                                        g.id === group.id ? { ...g, splitScope: "shared" } : g,
+                                      ),
+                                    )
+                                  }
+                                  className="min-h-11 flex-1 px-2.5 text-xs sm:h-8 sm:min-h-8"
+                                >
+                                  {t.reviewBrollScopeShared}
+                                </Button>
+                              </div>
+
+                              {group.splitScope === "keep" ? (
+                                <div className="space-y-1.5">
+                                  {validation.orderedMembers.map((member, mIdx) => {
+                                    const memberSegs = filterExisting(member.splitTimeline ?? undefined)
+                                    const memberTarget: ClipDialogState["target"] = member.id.startsWith("cand:")
+                                      ? {
+                                          kind: "candidate",
+                                          index: Number(member.id.slice(5)),
+                                          duration: Math.max(0.1, member.end - member.start),
+                                        }
+                                      : {
+                                          kind: "cue",
+                                          cueKey: member.id.slice(4),
+                                          duration: Math.max(0.1, member.end - member.start),
+                                        }
+                                    return (
+                                      <div
+                                        key={member.id}
+                                        data-testid={`merged-part-${groupIdx}-${mIdx}`}
+                                        className="space-y-1.5 rounded-md border border-border/70 bg-background/70 p-2"
+                                      >
+                                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                          <span className="min-w-0 truncate font-medium text-foreground">
+                                            {t.reviewPartLabel.replace("{n}", String(mIdx + 1))}: {member.label}
+                                          </span>
+                                          <div className="flex shrink-0 items-center gap-1">
+                                            {hasTwoPanelVideo && (
+                                              <Tooltip>
+                                                <TooltipTrigger asChild>
+                                                  <Button
+                                                    type="button"
+                                                    size="icon-xs"
+                                                    variant="outline"
+                                                    disabled={!canOpenSplitCut}
+                                                    aria-label={t.workspaceSplitCutAction}
+                                                    className="size-11 sm:size-7"
+                                                    onClick={() => {
+                                                      captureDialogTrigger()
+                                                      if (memberTarget.kind === "candidate") {
+                                                        setSplitCutTarget({
+                                                          kind: "candidate",
+                                                          index: memberTarget.index,
+                                                          title: member.label,
+                                                          isolated: true,
+                                                        })
+                                                      } else {
+                                                        setSplitCutTarget({
+                                                          kind: "cue",
+                                                          cueKey: memberTarget.cueKey,
+                                                          title: member.label,
+                                                          isolated: true,
+                                                        })
+                                                      }
+                                                    }}
+                                                  >
+                                                    <Scissors aria-hidden="true" className="size-3.5" />
+                                                  </Button>
+                                                </TooltipTrigger>
+                                                <TooltipContent>{t.workspaceSplitCutAction}</TooltipContent>
+                                              </Tooltip>
+                                            )}
+                                            {onUpsertClip && (
+                                              <Tooltip>
+                                                <TooltipTrigger asChild>
+                                                  <Button
+                                                    type="button"
+                                                    size="icon-xs"
+                                                    variant="outline"
+                                                    disabled={clipsFull}
+                                                    aria-label={st.reviewAddClip}
+                                                    className="size-11 sm:size-7"
+                                                    onClick={() =>
+                                                      openAddClipDialog(memberTarget, member.label, member.label)
+                                                    }
+                                                  >
+                                                    <Plus aria-hidden="true" className="size-3.5" />
+                                                  </Button>
+                                                </TooltipTrigger>
+                                                <TooltipContent>{st.reviewAddClip}</TooltipContent>
+                                              </Tooltip>
+                                            )}
+                                          </div>
+                                        </div>
+                                        {memberSegs.length > 0 ? (
+                                          <div className="flex flex-wrap items-center gap-1.5">
+                                            {renderMomentClipChips(memberSegs, memberTarget, member.label)}
+                                          </div>
+                                        ) : (
+                                          <p
+                                            data-testid={`merged-part-empty-${groupIdx}-${mIdx}`}
+                                            className="text-[11px] text-muted-foreground"
+                                          >
+                                            {t.reviewEmptyBrollNotice}
+                                          </p>
+                                        )}
+                                      </div>
+                                    )
+                                  })}
+                                </div>
+                              ) : (
+                                <div className="space-y-2">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {renderMomentClipChips(sharedSegments, sharedTarget, groupTitle)}
+                                    {hasTwoPanelVideo && (
+                                      <Tooltip>
+                                        <TooltipTrigger asChild>
+                                          <Button
+                                            type="button"
+                                            size="sm"
+                                            variant="outline"
+                                            data-testid={`merged-shared-sync-cut-${groupIdx}`}
+                                            disabled={!canOpenSplitCut}
+                                            aria-label={t.reviewSharedBrollSyncCut}
+                                            onClick={() => {
+                                              captureDialogTrigger()
+                                              setSplitCutTarget({
+                                                kind: "group",
+                                                groupId: group.id,
+                                                title: groupTitle,
+                                              })
+                                            }}
+                                            className="min-h-11 gap-1 px-2 text-xs sm:h-7 sm:min-h-7"
+                                          >
+                                            <Scissors aria-hidden="true" className="size-3.5" />
+                                            {sharedCutCount > 0 && (
+                                              <Badge variant="secondary" className="h-4 px-1 font-mono text-[10px] tabular-nums">
+                                                {sharedCutCount}
+                                              </Badge>
+                                            )}
+                                          </Button>
+                                        </TooltipTrigger>
+                                        <TooltipContent>{t.reviewSharedBrollSyncCut}</TooltipContent>
+                                      </Tooltip>
+                                    )}
+                                    {onUpsertClip && (
+                                      <Tooltip>
+                                        <TooltipTrigger asChild>
+                                          <Button
+                                            type="button"
+                                            size="icon-xs"
+                                            variant="outline"
+                                            data-testid={`merged-shared-add-clip-${groupIdx}`}
+                                            disabled={clipsFull}
+                                            aria-label={t.reviewSharedBrollAdd}
+                                            onClick={() =>
+                                              openAddClipDialog(sharedTarget, groupTitle, groupTitle)
+                                            }
+                                            className="size-11 sm:size-7"
+                                          >
+                                            <Plus aria-hidden="true" className="size-3.5" />
+                                          </Button>
+                                        </TooltipTrigger>
+                                        <TooltipContent>{t.reviewSharedBrollAdd}</TooltipContent>
+                                      </Tooltip>
+                                    )}
+                                  </div>
+                                  <SplitTimelineEditor
+                                    clips={splitScreen.clips}
+                                    duration={Math.max(0.1, stitchedDuration)}
+                                    value={sharedSegments}
+                                    onChange={(nextSegs) =>
+                                      setMergedGroups((prev) =>
+                                        prev.map((g) =>
+                                          g.id === group.id ? { ...g, sharedTimeline: nextSegs } : g,
+                                        ),
+                                      )
+                                    }
+                                  />
+                                </div>
+                              )}
+                            </div>
+                          )}
+                          {isThreePanel && splitScreen && validation.ok && (
+                            <div className="space-y-2 border-t border-border/60 bg-card/40 px-2.5 py-2.5 text-xs">
+                              <div
+                                role="group"
+                                aria-label={st.threePanels}
+                                className="flex flex-wrap gap-1.5"
+                              >
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant={group.splitScope === "keep" ? "default" : "outline"}
+                                  aria-pressed={group.splitScope === "keep"}
+                                  data-testid={`merged-banners-keep-${groupIdx}`}
+                                  onClick={() =>
+                                    setMergedGroups((prev) =>
+                                      prev.map((g) =>
+                                        g.id === group.id ? { ...g, splitScope: "keep" } : g,
+                                      ),
+                                    )
+                                  }
+                                  className="min-h-11 flex-1 px-2.5 text-xs sm:h-8 sm:min-h-8"
+                                >
+                                  {t.reviewBannersScopeKeep}
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant={group.splitScope === "shared" ? "default" : "outline"}
+                                  aria-pressed={group.splitScope === "shared"}
+                                  data-testid={`merged-banners-shared-${groupIdx}`}
+                                  onClick={() =>
+                                    setMergedGroups((prev) =>
+                                      prev.map((g) =>
+                                        g.id === group.id ? { ...g, splitScope: "shared" } : g,
+                                      ),
+                                    )
+                                  }
+                                  className="min-h-11 flex-1 px-2.5 text-xs sm:h-8 sm:min-h-8"
+                                >
+                                  {t.reviewBannersScopeShared}
+                                </Button>
+                              </div>
+                              {group.splitScope === "shared" ? (
+                                renderThreePanelControls(
+                                  groupPanelTarget,
+                                  { start: validation.start, end: validation.end, title: groupTitle },
+                                  groupTitle,
+                                  true,
+                                )
+                              ) : (
+                                <div className="space-y-2">
+                                  {validation.orderedMembers.map((member, mIdx) => {
+                                    const memberPanelTarget: PanelTarget = member.id.startsWith("cand:")
+                                      ? { kind: "candidate", index: Number(member.id.slice(5)) }
+                                      : { kind: "cue", cueKey: member.id.slice(4) }
+                                    return (
+                                      <div key={member.id} className="rounded-md border border-border/60">
+                                        <p className="px-2.5 pt-2 text-[11px] font-medium text-foreground">
+                                          {t.reviewPartLabel.replace("{n}", String(mIdx + 1))}: {member.label}
+                                        </p>
+                                        {renderThreePanelControls(
+                                          memberPanelTarget,
+                                          { start: member.start, end: member.end, title: member.label },
+                                          member.label,
+                                          true,
+                                        )}
+                                      </div>
+                                    )
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </AccordionContent>
+                      </AccordionItem>
+                    )
+                  })}
+                </Accordion>
+              )}
+              {ungroupedSelectedCandidates.map((index) => {
                 const candidate = candidates[index]
                 const effectiveRange = candidate ? buildCandidateRange(candidate, index) : null
                 return candidate && effectiveRange ? (
@@ -1822,7 +2755,7 @@ export function ReviewPanel({
                       size="icon-xs"
                       aria-label={t.removeRange}
                       title={t.removeRange}
-                      className="size-7 shrink-0 text-muted-foreground hover:text-destructive"
+                      className="size-11 shrink-0 text-muted-foreground hover:text-destructive sm:size-7"
                       onClick={() =>
                         setSelectedCandidates((current) => current.filter((item) => item !== index))
                       }
@@ -1832,15 +2765,16 @@ export function ReviewPanel({
                   </div>
                 ) : null
               })}
-              {cueRanges.length > 0 && (
+              {ungroupedCueRanges.length > 0 && (
                 <Accordion
                   key={`cue-ranges-${preview?.id ?? "custom"}`}
                   type="multiple"
                   className="space-y-2"
                 >
-                  {cueRanges.map((range, index) => {
+                  {ungroupedCueRanges.map((range, index) => {
                     const cueKey = cueRangeKey(range)
-                    const duplicateCount = cueRanges
+                    const originalCueIndex = cueRanges.indexOf(range)
+                    const duplicateCount = ungroupedCueRanges
                       .slice(0, index)
                       .filter((item) => cueRangeKey(item) === cueKey).length
                     const cueItemId = duplicateCount === 0 ? cueKey : `${cueKey}-${duplicateCount}`
@@ -1900,7 +2834,9 @@ export function ReviewPanel({
                               title={t.removeRange}
                               className="size-11 shrink-0 text-muted-foreground hover:text-destructive sm:size-7"
                               onClick={() =>
-                                setCueRanges((current) => current.filter((_, item) => item !== index))
+                                setCueRanges((current) =>
+                                  current.filter((_, item) => item !== originalCueIndex),
+                                )
                               }
                             >
                               <X aria-hidden="true" className="size-3.5" />
@@ -1917,7 +2853,7 @@ export function ReviewPanel({
                             onChange={(value) => {
                               setCueRanges((current) =>
                                 current.map((item, itemIndex) =>
-                                  itemIndex === index ? { ...item, hookText: value } : item,
+                                  itemIndex === originalCueIndex ? { ...item, hookText: value } : item,
                                 ),
                               )
                               setActiveHook(value)
@@ -1940,13 +2876,14 @@ export function ReviewPanel({
                                     data-testid={`review-cue-sync-cut-${index}`}
                                     disabled={!canOpenSplitCut}
                                     title={!hasValidPrimarySource ? t.workspaceSplitCutNeedSource : undefined}
-                                    onClick={() =>
+                                    onClick={() => {
+                                      captureDialogTrigger()
                                       setSplitCutTarget({
                                         kind: "cue",
                                         cueKey,
                                         title: rangeLabel,
                                       })
-                                    }
+                                    }}
                                     className="min-h-11 gap-1 px-2 text-xs sm:h-7"
                                   >
                                     <Scissors aria-hidden="true" className="size-3" />
@@ -1999,63 +2936,115 @@ export function ReviewPanel({
         )}
       </div>
 
-      {preview?.status === "done" && (
-        <div className="shrink-0 space-y-2 border-t border-border bg-card/95 px-3.5 py-3 backdrop-blur supports-[backdrop-filter]:bg-card/80">
-          {isThreePanel && selectedCount > 0 && !threePanelReady && (
-            <p role="status" className="text-xs text-amber-700 dark:text-amber-300">
-              {st.needMomentPanelImages}
-            </p>
-          )}
-          <Button
-            type="button"
-            className="h-10 w-full rounded-md"
-            disabled={
-              !!pending ||
-              anyPanelPending ||
-              (isTwoPanel && !splitScreen?.clips.length) ||
-              (isThreePanel && selectedCount > 0 && !threePanelReady) ||
-              selectedCount < 1 ||
-              selectedCount > maxSelectable ||
-              createPending
-            }
-            onClick={() =>
-              renderSelected([
-                ...selectedCandidates.flatMap((index) => {
-                  const candidate = candidates[index]
-                  return candidate ? [buildCandidateRange(candidate, index)] : []
-                }),
-                ...cueRanges.map((range) => buildCueRange(range)),
-              ])
-            }
-          >
-            {createPending && <LoaderCircle className="mr-2 size-4 animate-spin" />}
-            {t.renderClips.replace("{count}", String(selectedCount))}
-          </Button>
-          {canCancelSession && (
-            <Button
-              type="button"
-              variant={sessionClipsCount > 0 ? "secondary" : "outline"}
-              data-testid="review-footer-cancel"
-              className={
-                sessionClipsCount > 0
-                  ? "h-10 w-full gap-1.5 rounded-md"
-                  : "h-10 w-full gap-1.5 rounded-md border-destructive/35 text-destructive hover:bg-destructive/10 hover:text-destructive"
-              }
-              disabled={cancelSessionPending}
-              onClick={onCancelSessionJob}
-            >
-              {cancelSessionPending ? (
-                <LoaderCircle aria-hidden="true" className="size-4 animate-spin" />
-              ) : sessionClipsCount > 0 ? (
-                <CheckCircle2 aria-hidden="true" className="size-4 shrink-0" />
-              ) : (
-                <Square aria-hidden="true" className="size-4 shrink-0" />
+      {preview?.status === "done" && (() => {
+        const hasInvalidGroup = activeMergedGroups.some((item) => !item.validation.ok)
+        const allThreePanelEntries = [
+          ...activeMergedGroups.flatMap((item) =>
+            item.group.splitScope === "shared"
+              ? [{ panelImages: item.group.sharedPanelImages }]
+              : item.members.map((m) => ({ panelImages: m.panelImages })),
+          ),
+          ...ungroupedSelectedCandidates.flatMap((index) =>
+            candidates[index] ? [{ panelImages: candidatePanels[index] }] : [],
+          ),
+          ...ungroupedCueRanges.map((range) => ({ panelImages: cuePanels[cueRangeKey(range)] })),
+        ]
+        const footerThreePanelReady =
+          !isThreePanel ||
+          !splitScreen ||
+          hasCompleteThreePanelImages(splitScreen, allThreePanelEntries)
+
+        return (
+          <div className="shrink-0 space-y-2 border-t border-border bg-card/95 px-3.5 py-3 backdrop-blur supports-[backdrop-filter]:bg-card/80">
+            {mergeError && (
+              <p role="alert" data-testid="review-merge-error" className="text-xs text-destructive">
+                {mergeError}
+              </p>
+            )}
+            {isThreePanel && outputClipCount > 0 && !footerThreePanelReady && (
+              <p role="status" className="text-xs text-amber-700 dark:text-amber-300">
+                {st.needMomentPanelImages}
+              </p>
+            )}
+            <div className="flex flex-wrap items-center gap-2">
+              {ungroupedMemberIds.length >= 2 && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="icon"
+                      data-testid="review-merge-selected"
+                      aria-label={t.reviewMergeSelected}
+                      onClick={handleMergeSelected}
+                      className="size-11 shrink-0 rounded-md sm:size-10"
+                    >
+                      <Combine aria-hidden="true" className="size-4" />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="top">{t.reviewMergeSelected}</TooltipContent>
+                </Tooltip>
               )}
-              {cancelSessionLabel}
-            </Button>
-          )}
-        </div>
-      )}
+              <Button
+                type="button"
+                data-testid="review-render-cta"
+                className="h-11 min-w-0 flex-1 rounded-md sm:h-10"
+                disabled={
+                  !!pending ||
+                  anyPanelPending ||
+                  hasInvalidGroup ||
+                  (isTwoPanel && !splitScreen?.clips.length) ||
+                  (isThreePanel && outputClipCount > 0 && !footerThreePanelReady) ||
+                  outputClipCount < 1 ||
+                  outputClipCount > maxOutputClips ||
+                  createPending
+                }
+                onClick={() => {
+                  const groupPayloads = activeMergedGroups
+                    .map((item) => buildMergedGroupRange(item))
+                    .filter((r): r is ReviewRange => r !== null)
+                  renderSelected([
+                    ...groupPayloads,
+                    ...ungroupedSelectedCandidates.flatMap((index) => {
+                      const candidate = candidates[index]
+                      return candidate ? [buildCandidateRange(candidate, index)] : []
+                    }),
+                    ...ungroupedCueRanges.map((range) => buildCueRange(range)),
+                  ])
+                }}
+              >
+                {createPending && <LoaderCircle className="mr-2 size-4 animate-spin" />}
+                {outputClipCount === 1
+                  ? t.reviewRenderClipSingle
+                  : t.renderClips.replace("{count}", String(outputClipCount))}
+              </Button>
+            </div>
+            {canCancelSession && (
+              <Button
+                type="button"
+                variant={sessionClipsCount > 0 ? "secondary" : "outline"}
+                data-testid="review-footer-cancel"
+                className={
+                  sessionClipsCount > 0
+                    ? "h-10 w-full gap-1.5 rounded-md"
+                    : "h-10 w-full gap-1.5 rounded-md border-destructive/35 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                }
+                disabled={cancelSessionPending}
+                onClick={onCancelSessionJob}
+              >
+                {cancelSessionPending ? (
+                  <LoaderCircle aria-hidden="true" className="size-4 animate-spin" />
+                ) : sessionClipsCount > 0 ? (
+                  <CheckCircle2 aria-hidden="true" className="size-4 shrink-0" />
+                ) : (
+                  <Square aria-hidden="true" className="size-4 shrink-0" />
+                )}
+                {cancelSessionLabel}
+              </Button>
+            )}
+          </div>
+        )
+      })()}
 
       {panelPicker && splitScreen && (() => {
         const current = effectivePanelImage(
@@ -2065,11 +3054,20 @@ export function ReviewPanel({
         )
         const pct = panelPicker.side === "top" ? threePcts.topPct : threePcts.bottomPct
         const sideLabel = panelPicker.side === "top" ? st.topImage : st.bottomImage
+        const targetKey =
+          panelPicker.target.kind === "candidate"
+            ? String(panelPicker.target.index)
+            : panelPicker.target.kind === "cue"
+              ? panelPicker.target.cueKey
+              : panelPicker.target.groupId
         return (
           <ResponsiveDialog
             open
             onOpenChange={(open) => {
-              if (!open) setPanelPicker(null)
+              if (!open) {
+                setPanelPicker(null)
+                restoreDialogTriggerFocus()
+              }
             }}
           >
             <ResponsiveDialogContent className="max-w-lg space-y-3">
@@ -2077,7 +3075,7 @@ export function ReviewPanel({
                 {sideLabel} · {panelPicker.title}
               </ResponsiveDialogTitle>
               <PanelImageInput
-                key={`${panelPicker.target.kind}-${panelPicker.target.kind === "candidate" ? panelPicker.target.index : panelPicker.target.cueKey}-${panelPicker.side}-${panelPicker.defaultMode}`}
+                key={`${panelPicker.target.kind}-${targetKey}-${panelPicker.side}-${panelPicker.defaultMode}`}
                 label={sideLabel}
                 pct={pct}
                 name={current?.label}
@@ -2087,6 +3085,7 @@ export function ReviewPanel({
                 select={(id, name) => {
                   setMomentPanelImage(panelPicker.target, panelPicker.side, id, name)
                   setPanelPicker(null)
+                  restoreDialogTriggerFocus()
                 }}
               />
             </ResponsiveDialogContent>
@@ -2098,7 +3097,10 @@ export function ReviewPanel({
         <ReviewClipDialog
           open
           onOpenChange={(open) => {
-            if (!open) setClipDialog(null)
+            if (!open) {
+              setClipDialog(null)
+              restoreDialogTriggerFocus()
+            }
           }}
           title={clipDialog.title}
           fallbackLabel={clipDialog.fallbackLabel}
@@ -2115,31 +3117,73 @@ export function ReviewPanel({
       )}
 
       {splitCutTarget && splitScreen && primarySource && (() => {
-        const current =
-          splitCutTarget.kind === "candidate"
-            ? candidates[splitCutTarget.index]
-              ? buildCandidateRange(candidates[splitCutTarget.index], splitCutTarget.index)
-              : null
-            : (() => {
-                const match = cueRanges.find((r) => cueRangeKey(r) === splitCutTarget.cueKey)
-                return match ? buildCueRange(match) : null
-              })()
-        if (!current) return null
+        let initialStart = 0
+        let initialEnd = 0
+        let initialPrimarySegments: MediaCutSegment[] | undefined
+        let initialSplitTimeline: SplitScreenSegment[] | undefined
+        let initialSyncOffsetSec: number | undefined
+        let initialLoopSecondary: boolean | undefined
+        let isolatedScope = false
+
+        if (splitCutTarget.kind === "candidate") {
+          const cand = candidates[splitCutTarget.index]
+          if (!cand) return null
+          const current = buildCandidateRange(cand, splitCutTarget.index)
+          initialStart = current.start
+          initialEnd = current.end
+          initialPrimarySegments = current.primarySegments
+          initialSplitTimeline = current.splitTimeline
+          initialSyncOffsetSec = candidateSyncOffsets[splitCutTarget.index]
+          initialLoopSecondary = candidateLoops[splitCutTarget.index]
+          isolatedScope = Boolean(
+            splitCutTarget.isolated || groupedMemberIds.has(`cand:${splitCutTarget.index}`),
+          )
+        } else if (splitCutTarget.kind === "cue") {
+          const match = cueRanges.find((r) => cueRangeKey(r) === splitCutTarget.cueKey)
+          if (!match) return null
+          const current = buildCueRange(match)
+          initialStart = current.start
+          initialEnd = current.end
+          initialPrimarySegments = current.primarySegments
+          initialSplitTimeline = current.splitTimeline
+          initialSyncOffsetSec = cueSyncOffsets[splitCutTarget.cueKey]
+          initialLoopSecondary = cueLoops[splitCutTarget.cueKey]
+          isolatedScope = Boolean(
+            splitCutTarget.isolated || groupedMemberIds.has(`cue:${splitCutTarget.cueKey}`),
+          )
+        } else {
+          const match = activeMergedGroups.find((item) => item.group.id === splitCutTarget.groupId)
+          if (!match || !match.validation.ok) return null
+          initialStart = match.validation.start
+          initialEnd = match.validation.end
+          initialPrimarySegments = match.validation.primarySegments
+          initialSplitTimeline = filterExisting(match.group.sharedTimeline)
+          initialSyncOffsetSec = match.group.sharedSyncOffsetSec
+          initialLoopSecondary = match.group.sharedLoopSecondary
+          isolatedScope = true
+        }
+
         return (
           <WorkspaceSplitCutDialog
             open
             onOpenChange={(open) => {
-              if (!open) setSplitCutTarget(null)
+              if (!open) {
+                setSplitCutTarget(null)
+                restoreDialogTriggerFocus()
+              }
             }}
             title={splitCutTarget.title}
             primarySource={primarySource}
             sourceUrl={sourceUrl}
             splitScreen={splitScreen}
-            initialStart={current.start}
-            initialEnd={current.end}
-            initialPrimarySegments={current.primarySegments}
-            initialSplitTimeline={current.splitTimeline}
-            multiRangeNote={selectedCount > 1 || candidates.length + cueRanges.length > 1}
+            initialStart={initialStart}
+            initialEnd={initialEnd}
+            initialPrimarySegments={initialPrimarySegments}
+            initialSplitTimeline={initialSplitTimeline}
+            initialSyncOffsetSec={initialSyncOffsetSec}
+            initialLoopSecondary={initialLoopSecondary}
+            isolatedScope={isolatedScope}
+            multiRangeNote={outputClipCount > 1 || candidates.length + cueRanges.length > 1}
             onApply={handleApplySplitCut}
           />
         )

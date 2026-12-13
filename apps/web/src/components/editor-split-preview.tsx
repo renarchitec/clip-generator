@@ -15,8 +15,10 @@ import {
 } from "@/lib/clip-editor"
 import { apiUrl } from "@/lib/desktop"
 import { useLanguage, useT } from "@/lib/i18n"
+import type { SplitPart } from "@clipper/shared"
 import {
   computeSecondaryTrackPreviewTime,
+  computeSplitPartsPreviewTime,
   primaryOutputDuration,
   primarySourceToOutput,
   resolvePrimarySegments,
@@ -76,6 +78,7 @@ export function triggerSplitSecondaryPlay(input: {
   muted: boolean
   primarySegments?: MediaCutSegment[]
   secondarySegments?: SplitScreenSegment[]
+  splitParts?: SplitPart[] | null
   allClips?: SplitScreenClipSource[]
   secondarySources?: Record<string, SecondarySourcePreview>
 }) {
@@ -92,36 +95,58 @@ export function triggerSplitSecondaryPlay(input: {
     primary.currentTime,
   )
   const target =
-    input.primarySegments && input.secondarySegments && input.allClips
+    input.primarySegments && input.splitParts && input.splitParts.length > 0 && input.allClips
       ? (() => {
-          const totalOut = primaryOutputDuration(input.primarySegments)
           const mapped = primarySourceToOutput(input.primarySegments, absPrimary)
           const activeId = secondary.dataset.clipId
-          return computeSecondaryTrackPreviewTime({
+          const res = computeSplitPartsPreviewTime({
             outTimeSec: mapped.outTime,
-            clipDurationSec: totalOut,
-            segments: input.secondarySegments,
+            primarySegments: input.primarySegments,
+            splitParts: input.splitParts,
             clips: input.allClips,
-            syncOffsetSec: input.syncOffsetSec,
-            loopSecondary: input.loopSecondary,
             secondarySources: input.secondarySources,
             secondaryDurations:
               activeId && duration != null ? { [activeId]: duration } : undefined,
           })
+          if (!res || res.kind !== "broll") return null
+          return res
         })()
-      : computeSecondaryPreviewTime({
-          primaryTimeSec: absPrimary,
-          trimStartSec: input.trimStartSec,
-          trimEndSec: input.trimEndSec,
-          secondaryKind: input.secondaryKind,
-          secondaryStartSec: input.secondaryStartSec,
-          secondarySegmentStartSec: input.secondarySegmentStartSec,
-          secondaryEndSec: input.secondaryEndSec,
-          secondaryTimelineOffset: input.secondaryTimelineOffset,
-          syncOffsetSec: input.syncOffsetSec,
-          loopSecondary: input.loopSecondary,
-          secondaryDurationSec: duration,
-        })
+      : input.primarySegments && input.secondarySegments && input.allClips
+        ? (() => {
+            const totalOut = primaryOutputDuration(input.primarySegments)
+            const mapped = primarySourceToOutput(input.primarySegments, absPrimary)
+            const activeId = secondary.dataset.clipId
+            return computeSecondaryTrackPreviewTime({
+              outTimeSec: mapped.outTime,
+              clipDurationSec: totalOut,
+              segments: input.secondarySegments,
+              clips: input.allClips,
+              syncOffsetSec: input.syncOffsetSec,
+              loopSecondary: input.loopSecondary,
+              secondarySources: input.secondarySources,
+              secondaryDurations:
+                activeId && duration != null ? { [activeId]: duration } : undefined,
+            })
+          })()
+        : computeSecondaryPreviewTime({
+            primaryTimeSec: absPrimary,
+            trimStartSec: input.trimStartSec,
+            trimEndSec: input.trimEndSec,
+            secondaryKind: input.secondaryKind,
+            secondaryStartSec: input.secondaryStartSec,
+            secondarySegmentStartSec: input.secondarySegmentStartSec,
+            secondaryEndSec: input.secondaryEndSec,
+            secondaryTimelineOffset: input.secondaryTimelineOffset,
+            syncOffsetSec: input.syncOffsetSec,
+            loopSecondary: input.loopSecondary,
+            secondaryDurationSec: duration,
+          })
+
+  if (!target) {
+    secondary.pause()
+    applySecondaryAudio(secondary, input.secondaryVolume, input.muted, true, false)
+    return
+  }
 
   if ("clipId" in target && target.clipId !== secondary.dataset.clipId) return
   const silent = target.state !== "playing"
@@ -197,6 +222,7 @@ export function EditorSplitPreview({
   allClips,
   primarySegments,
   secondarySegments,
+  splitParts,
   primarySrc,
   primaryBlocked = false,
   primaryPrep,
@@ -229,6 +255,7 @@ export function EditorSplitPreview({
   allClips?: SplitScreenClipSource[]
   primarySegments?: MediaCutSegment[]
   secondarySegments?: SplitScreenSegment[]
+  splitParts?: SplitPart[] | null
   primarySrc?: string
   primaryBlocked?: boolean
   primaryPrep?: EditorSourcePrep | null
@@ -257,6 +284,8 @@ export function EditorSplitPreview({
   const st = useSplitText()
   const t = useT()
   const { language } = useLanguage()
+  const [emptyPartActive, setEmptyPartActive] = useState(false)
+  const hasSplitParts = Boolean(splitParts && splitParts.length > 0)
   const sourceErrorMessages = useMemo<EditorSourceErrorMessages>(
     () => ({
       timeout: t.editorSourceErrorTimeout,
@@ -390,6 +419,83 @@ export function EditorSplitPreview({
       if (activeDur != null) {
         secondaryDurationsRef.current[activeClip.id] = activeDur
       }
+
+      if (hasSplitParts && splitParts) {
+        const partTarget = computeSplitPartsPreviewTime({
+          outTimeSec: outTime,
+          primarySegments: resolvedPrimary,
+          splitParts,
+          clips: resolvedClips,
+          secondarySources: resolvedSecondarySources,
+          secondaryDurations: secondaryDurationsRef.current,
+        })
+        if (!partTarget || partTarget.kind !== "broll") {
+          setEmptyPartActive(true)
+          if (secondary && !secondary.paused) secondary.pause()
+          const audio = audioRef.current
+          audio.silent = true
+          if (secondary) {
+            applySecondaryAudio(secondary, audio.volume, audio.muted, true, autoplayMutedRef.current)
+          }
+          return
+        }
+        setEmptyPartActive(false)
+        if (partTarget.clipId && partTarget.clipId !== activeClip.id) {
+          lastSecondarySegRef.current = partTarget.segmentIndex
+          setActiveSecondaryClipId(partTarget.clipId)
+          return
+        }
+        if (isImageSecondary || !secondaryUrl || !secondary || secondary.readyState < 1) return
+
+        const segChanged = partTarget.segmentIndex !== lastSecondarySegRef.current
+        lastSecondarySegRef.current = partTarget.segmentIndex
+        const cycleChanged =
+          typeof partTarget.cycleIndex === "number" && lastCycleRef.current !== partTarget.cycleIndex
+        lastCycleRef.current = typeof partTarget.cycleIndex === "number" ? partTarget.cycleIndex : null
+
+        updateBadge(partTarget.state, partTarget.waitRemainingSec)
+        const audio = audioRef.current
+        audio.silent = partTarget.state !== "playing"
+        applySecondaryAudio(
+          secondary,
+          audio.volume,
+          audio.muted,
+          audio.silent,
+          autoplayMutedRef.current,
+        )
+
+        const isPrimaryPlaying = !primary.paused && !primary.ended
+        if (!isPrimaryPlaying || partTarget.state !== "playing") {
+          if (!secondary.paused) secondary.pause()
+          const desired = clampVideoTargetTime(secondary, partTarget.elementTime, false)
+          if (forceSeek || segChanged || cycleChanged || Math.abs(secondary.currentTime - desired) > 0.03) {
+            secondary.currentTime = desired
+          }
+          return
+        }
+
+        const desired = clampVideoTargetTime(secondary, partTarget.elementTime, false)
+        if (
+          forceSeek ||
+          segChanged ||
+          cycleChanged ||
+          Math.abs(secondary.currentTime - desired) > DRIFT_TOLERANCE_SEC
+        ) {
+          secondary.currentTime = desired
+        }
+        if (secondary.paused) {
+          const playPromise = secondary.play()
+          if (playPromise && typeof playPromise.catch === "function") {
+            playPromise.catch(() => {
+              autoplayMutedRef.current = true
+              secondary.muted = true
+              void secondary.play().catch(() => {})
+            })
+          }
+        }
+        return
+      }
+      if (emptyPartActive) setEmptyPartActive(false)
 
       const target = useCutSync
         ? computeSecondaryTrackPreviewTime({
@@ -703,7 +809,15 @@ export function EditorSplitPreview({
         className="relative w-full overflow-hidden bg-zinc-950"
         style={{ height: `${pct}%` }}
       >
-        {isImageSecondary && secondaryUrl ? (
+        {emptyPartActive ? (
+          <div
+            data-testid="split-preview-empty-part"
+            onClick={onTogglePlay}
+            className="flex size-full cursor-pointer items-center justify-center bg-black px-4 text-center text-[11px] text-white/60"
+          >
+            {t.editorSplitPartEmpty}
+          </div>
+        ) : isImageSecondary && secondaryUrl ? (
           <>
             {fit === "contain_blur" && (
               <img

@@ -21,6 +21,39 @@ export type ReviewDraftPart = {
   end: string
 }
 
+export type ReviewMemberId = `cand:${number}` | `cue:${string}`
+
+export type ReviewMomentEditDraft = {
+  start?: number
+  end?: number
+  primarySegments?: import("./split-screen").MediaCutSegment[] | null
+  splitTimeline?: import("./split-screen").SplitScreenSegment[]
+  syncOffsetSec?: number
+  loopSecondary?: boolean
+  panelImages?: import("./split-screen").ThreePanelImages
+  hookText?: string
+}
+
+export type ReviewMergedGroupDraft = {
+  id: string
+  memberIds: ReviewMemberId[]
+  title: string
+  hookText: string
+  hookCleared?: boolean
+  splitScope: "keep" | "shared"
+  sharedTimeline?: import("./split-screen").SplitScreenSegment[]
+  sharedSyncOffsetSec?: number
+  sharedLoopSecondary?: boolean
+  sharedPanelImages?: import("./split-screen").ThreePanelImages
+}
+
+export type ReviewPanelDraftState = {
+  previewId: string
+  groups: ReviewMergedGroupDraft[]
+  candidateEdits?: Record<number, ReviewMomentEditDraft>
+  cueEdits?: Record<string, ReviewMomentEditDraft>
+}
+
 export type ReviewDraftRange = {
   id?: string
   start: string
@@ -73,6 +106,7 @@ export type ReviewDraft = import("./api").SourceSettings & {
   cueRanges: { start: number; end: number; hookText?: string }[]
   selectedCueStart: number | null
   selectedCueEnd: number | null
+  reviewState?: ReviewPanelDraftState | null
 }
 
 const KEY = "clipper-review-draft"
@@ -105,6 +139,145 @@ function parseDraftNullableId(raw: unknown): string | null | undefined {
     return trimmed.length > 0 ? trimmed : null
   }
   return undefined
+}
+
+function isReviewMemberId(raw: unknown): raw is ReviewMemberId {
+  return (
+    typeof raw === "string" &&
+    (/^cand:\d+$/.test(raw) || (raw.startsWith("cue:") && raw.length > 4))
+  )
+}
+
+function parseReviewMomentEditDraft(raw: unknown): ReviewMomentEditDraft | null {
+  if (!raw || typeof raw !== "object") return null
+  const entry = raw as Record<string, unknown>
+  const out: ReviewMomentEditDraft = {}
+  if (typeof entry.start === "number" && Number.isFinite(entry.start) && entry.start >= 0) {
+    out.start = entry.start
+  }
+  if (typeof entry.end === "number" && Number.isFinite(entry.end) && entry.end > 0) {
+    out.end = entry.end
+  }
+  if (entry.primarySegments === null) {
+    out.primarySegments = null
+  } else if (Array.isArray(entry.primarySegments)) {
+    out.primarySegments = entry.primarySegments.filter(
+      (s): s is import("./split-screen").MediaCutSegment =>
+        Boolean(
+          s &&
+            typeof s === "object" &&
+            typeof (s as { startSec?: unknown }).startSec === "number" &&
+            typeof (s as { endSec?: unknown }).endSec === "number" &&
+            Number.isFinite((s as { startSec: number }).startSec) &&
+            Number.isFinite((s as { endSec: number }).endSec),
+        ),
+    )
+  }
+  if (Array.isArray(entry.splitTimeline)) {
+    out.splitTimeline = entry.splitTimeline.filter(
+      (s): s is import("./split-screen").SplitScreenSegment =>
+        Boolean(
+          s &&
+            typeof s === "object" &&
+            typeof (s as { clipId?: unknown }).clipId === "string" &&
+            typeof (s as { atStart?: unknown }).atStart === "number" &&
+            typeof (s as { atEnd?: unknown }).atEnd === "number",
+        ),
+    )
+  }
+  if (typeof entry.syncOffsetSec === "number" && Number.isFinite(entry.syncOffsetSec)) {
+    out.syncOffsetSec = entry.syncOffsetSec
+  }
+  if (typeof entry.loopSecondary === "boolean") {
+    out.loopSecondary = entry.loopSecondary
+  }
+  if (entry.panelImages && typeof entry.panelImages === "object") {
+    out.panelImages = entry.panelImages as import("./split-screen").ThreePanelImages
+  }
+  if (typeof entry.hookText === "string") {
+    out.hookText = entry.hookText.slice(0, 80)
+  }
+  return Object.keys(out).length > 0 ? out : null
+}
+
+function parseReviewPanelDraftState(
+  raw: unknown,
+  expectedPreviewId: string | null,
+): ReviewPanelDraftState | null {
+  if (!expectedPreviewId || !raw || typeof raw !== "object") return null
+  const state = raw as Record<string, unknown>
+  if (typeof state.previewId !== "string" || state.previewId !== expectedPreviewId) return null
+
+  const groups: ReviewMergedGroupDraft[] = []
+  if (Array.isArray(state.groups)) {
+    const seenGroupIds = new Set<string>()
+    for (const item of state.groups) {
+      if (!item || typeof item !== "object") continue
+      const g = item as Record<string, unknown>
+      if (typeof g.id !== "string" || !g.id.trim() || seenGroupIds.has(g.id)) continue
+      if (!Array.isArray(g.memberIds)) continue
+      const memberIds = Array.from(new Set(g.memberIds.filter(isReviewMemberId)))
+      if (memberIds.length < 2) continue
+      seenGroupIds.add(g.id)
+      const splitScope = g.splitScope === "shared" ? "shared" : "keep"
+      const sharedTimeline = Array.isArray(g.sharedTimeline)
+        ? g.sharedTimeline.filter(
+            (s): s is import("./split-screen").SplitScreenSegment =>
+              Boolean(
+                s &&
+                  typeof s === "object" &&
+                  typeof (s as { clipId?: unknown }).clipId === "string" &&
+                  typeof (s as { atStart?: unknown }).atStart === "number" &&
+                  typeof (s as { atEnd?: unknown }).atEnd === "number",
+              ),
+          )
+        : undefined
+      groups.push({
+        id: g.id,
+        memberIds,
+        title: typeof g.title === "string" ? g.title.slice(0, 120) : "",
+        hookText: typeof g.hookText === "string" ? g.hookText.slice(0, 80) : "",
+        ...(typeof g.hookCleared === "boolean" ? { hookCleared: g.hookCleared } : {}),
+        splitScope,
+        ...(sharedTimeline ? { sharedTimeline } : {}),
+        ...(typeof g.sharedSyncOffsetSec === "number" && Number.isFinite(g.sharedSyncOffsetSec)
+          ? { sharedSyncOffsetSec: g.sharedSyncOffsetSec }
+          : {}),
+        ...(typeof g.sharedLoopSecondary === "boolean"
+          ? { sharedLoopSecondary: g.sharedLoopSecondary }
+          : {}),
+        ...(g.sharedPanelImages && typeof g.sharedPanelImages === "object"
+          ? { sharedPanelImages: g.sharedPanelImages as import("./split-screen").ThreePanelImages }
+          : {}),
+      })
+    }
+  }
+
+  const candidateEdits: Record<number, ReviewMomentEditDraft> = {}
+  if (state.candidateEdits && typeof state.candidateEdits === "object") {
+    for (const [key, val] of Object.entries(state.candidateEdits as Record<string, unknown>)) {
+      const idx = Number(key)
+      if (!Number.isInteger(idx) || idx < 0) continue
+      const parsed = parseReviewMomentEditDraft(val)
+      if (parsed) candidateEdits[idx] = parsed
+    }
+  }
+
+  const cueEdits: Record<string, ReviewMomentEditDraft> = {}
+  if (state.cueEdits && typeof state.cueEdits === "object") {
+    for (const [key, val] of Object.entries(state.cueEdits as Record<string, unknown>)) {
+      if (!key.trim()) continue
+      const parsed = parseReviewMomentEditDraft(val)
+      if (parsed) cueEdits[key] = parsed
+    }
+  }
+
+  return {
+    previewId: expectedPreviewId,
+    groups,
+    ...(Object.keys(candidateEdits).length > 0 ? { candidateEdits } : {}),
+    ...(Object.keys(cueEdits).length > 0 ? { cueEdits } : {}),
+  }
 }
 
 // ponytail: loose shape check instead of a schema; a corrupt entry is dropped wholesale.
@@ -160,6 +333,8 @@ export function loadReviewDraft(): ReviewDraft | null {
     const watermarks = parseDraftWatermarks(rawWatermarks)
     const outroId = parseDraftNullableId(rawOutroId)
     const activeTemplateId = parseDraftNullableId(rawActiveTemplateId)
+    const resolvedPreviewId = reviewFirst && typeof d.previewId === "string" && d.previewId.trim() ? d.previewId : null
+    const reviewState = parseReviewPanelDraftState(d.reviewState, resolvedPreviewId)
     return {
       ...d,
       description: typeof d.description === "string" ? d.description.slice(0, 500) : "",
@@ -184,12 +359,13 @@ export function loadReviewDraft(): ReviewDraft | null {
       ...(activeTemplateId !== undefined ? { activeTemplateId } : {}),
       customHashtags: typeof d.customHashtags === "string" ? d.customHashtags.slice(0, 500) : "",
       reviewFirst,
-      previewId: reviewFirst && typeof d.previewId === "string" && d.previewId.trim() ? d.previewId : null,
+      previewId: resolvedPreviewId,
       reviewJobId: reviewFirst && typeof d.reviewJobId === "string" && d.reviewJobId.trim() ? d.reviewJobId : null,
       selectedCandidates: reviewFirst && Array.isArray(d.selectedCandidates) ? d.selectedCandidates.filter((i) => Number.isInteger(i)) : [],
       cueRanges: reviewFirst ? d.cueRanges : [],
       selectedCueStart: reviewFirst && typeof d.selectedCueStart === "number" && Number.isFinite(d.selectedCueStart) ? d.selectedCueStart : null,
       selectedCueEnd: reviewFirst && typeof d.selectedCueEnd === "number" && Number.isFinite(d.selectedCueEnd) ? d.selectedCueEnd : null,
+      ...(reviewState ? { reviewState } : {}),
     }
   } catch {
     return null
@@ -198,13 +374,21 @@ export function loadReviewDraft(): ReviewDraft | null {
 
 export function saveReviewDraft(draft: ReviewDraft) {
   try {
+    const validReviewState =
+      draft.reviewFirst &&
+      draft.previewId &&
+      draft.reviewState &&
+      draft.reviewState.previewId === draft.previewId
+        ? draft.reviewState
+        : undefined
+    const { reviewState: _rawReviewState, ...restDraft } = draft
     const normalized: ReviewDraft = {
-      ...draft,
+      ...restDraft,
       ...(draft.watermarks !== undefined
         ? { watermarks: draft.watermarks.slice(0, WATERMARK_MAX_PER_JOB).map(clampWatermark) }
         : {}),
       ...(draft.reviewFirst
-        ? {}
+        ? { ...(validReviewState ? { reviewState: validReviewState } : {}) }
         : {
             previewId: null,
             reviewJobId: null,

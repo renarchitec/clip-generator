@@ -1,4 +1,6 @@
 import type { JobRangePayload, JobSnapshot } from "@/lib/api"
+import type { MediaCutSegment } from "./split-screen.ts"
+import { primaryOutputDuration } from "./split-cuts.ts"
 
 export type ReviewMomentRange = JobRangePayload
 
@@ -14,6 +16,15 @@ export type ClipTimingLike = {
   startSec: number
   endSec: number
   deletedAt?: string | null
+  manualRangeIndex?: number | null
+}
+
+export type MomentTimingInput = {
+  start: number
+  end: number
+  primarySegments?: ReadonlyArray<MediaCutSegment> | null
+  memberIds?: ReadonlyArray<string> | null
+  manualRangeIndex?: number | null
 }
 
 export type MomentState<TClip extends ClipTimingLike = ClipTimingLike> = {
@@ -22,33 +33,91 @@ export type MomentState<TClip extends ClipTimingLike = ClipTimingLike> = {
   clip?: TClip
 }
 
+const round1 = (n: number) => Math.round(n * 10) / 10
+
 /** Stable identifier for a review moment rounded to 0.1s precision. */
 export function momentKey(start: number, end: number): string {
-  const round = (n: number) => Math.round(n * 10) / 10
-  return `${round(start)}-${round(end)}`
+  return `${round1(start)}-${round1(end)}`
+}
+
+/** Canonical key for multi-cut or single ranges so stitched ranges never collide with single members. */
+export function reviewRangeKey(range: {
+  start: number
+  end: number
+  primarySegments?: ReadonlyArray<MediaCutSegment> | null
+}): string {
+  if (range.primarySegments && range.primarySegments.length > 1) {
+    const cuts = range.primarySegments
+      .map((seg) => `${round1(seg.startSec)}-${round1(seg.endSec)}`)
+      .join("+")
+    return `cuts:${cuts}`
+  }
+  return momentKey(range.start, range.end)
+}
+
+/** Group key derived from stable member IDs and canonical primary cuts. */
+export function mergedGroupKey(
+  memberIds: ReadonlyArray<string>,
+  primarySegments: ReadonlyArray<MediaCutSegment>,
+): string {
+  const sortedMembers = [...memberIds].sort().join(",")
+  const cuts = primarySegments
+    .map((seg) => `${round1(seg.startSec)}-${round1(seg.endSec)}`)
+    .join("+")
+  return `group:${sortedMembers}:${cuts}`
 }
 
 /**
  * Find the best matching active clip for a review moment within tolerance (default 1.5s
- * to accommodate ffmpeg keyframe / caption boundary rounding). Ties break toward the
- * latest clip so regenerations surface the newest clip.
+ * to accommodate ffmpeg keyframe / caption boundary rounding). For stitched multi-cut
+ * ranges, checks job/run slot (manualRangeIndex) first, then firstStart + stitchedDuration.
+ * Ties break toward the latest clip so regenerations surface the newest clip.
  */
 export function findMatchingClip<T extends ClipTimingLike>(
-  moment: { start: number; end: number },
+  moment: MomentTimingInput,
   clips: ReadonlyArray<T>,
   toleranceSec = 1.5,
 ): T | undefined {
+  if (typeof moment.manualRangeIndex === "number" && moment.manualRangeIndex >= 0) {
+    let slotMatch: T | undefined
+    for (const clip of clips) {
+      if (clip.deletedAt) continue
+      if (clip.manualRangeIndex === moment.manualRangeIndex) {
+        slotMatch = clip
+      }
+    }
+    if (slotMatch) return slotMatch
+  }
+
+  const isMultiCut = Boolean(moment.primarySegments && moment.primarySegments.length > 1)
+  const expectedStart = isMultiCut ? moment.primarySegments![0].startSec : moment.start
+  const expectedEnd = isMultiCut
+    ? expectedStart + primaryOutputDuration([...moment.primarySegments!])
+    : moment.end
+
   let best: T | undefined
   let bestDelta = Number.POSITIVE_INFINITY
   for (const clip of clips) {
     if (clip.deletedAt) continue
-    const startDelta = Math.abs(clip.startSec - moment.start)
-    const endDelta = Math.abs(clip.endSec - moment.end)
-    if (startDelta > toleranceSec || endDelta > toleranceSec) continue
-    const totalDelta = startDelta + endDelta
-    if (totalDelta <= bestDelta) {
-      bestDelta = totalDelta
-      best = clip
+    const startDelta = Math.abs(clip.startSec - expectedStart)
+    const endDelta = Math.abs(clip.endSec - expectedEnd)
+    if (startDelta <= toleranceSec && endDelta <= toleranceSec) {
+      const totalDelta = startDelta + endDelta
+      if (totalDelta <= bestDelta) {
+        bestDelta = totalDelta
+        best = clip
+      }
+      continue
+    }
+    if (!isMultiCut) continue
+    const outerStartDelta = Math.abs(clip.startSec - moment.start)
+    const outerEndDelta = Math.abs(clip.endSec - moment.end)
+    if (outerStartDelta <= toleranceSec && outerEndDelta <= toleranceSec) {
+      const totalDelta = outerStartDelta + outerEndDelta + 0.01
+      if (totalDelta <= bestDelta) {
+        bestDelta = totalDelta
+        best = clip
+      }
     }
   }
   return best
@@ -59,7 +128,7 @@ export function activeRunMomentKeys(
 ): Set<string> {
   if (!job || (job.status !== "queued" && job.status !== "running")) return new Set()
   if (job.mode !== "manual" || !Array.isArray(job.ranges)) return new Set()
-  return new Set(job.ranges.map((range) => momentKey(range.start, range.end)))
+  return new Set(job.ranges.map((range) => reviewRangeKey(range)))
 }
 
 export function failedRunMomentKeys(
@@ -67,7 +136,7 @@ export function failedRunMomentKeys(
 ): Set<string> {
   if (!job || job.status !== "failed") return new Set()
   if (job.mode !== "manual" || !Array.isArray(job.ranges)) return new Set()
-  return new Set(job.ranges.map((range) => momentKey(range.start, range.end)))
+  return new Set(job.ranges.map((range) => reviewRangeKey(range)))
 }
 
 export function enqueueMoment<TRange>(
@@ -88,26 +157,36 @@ export function removeQueuedMoment<TRange>(
 }
 
 export function resolveMomentState<TClip extends ClipTimingLike>(input: {
-  moment: { start: number; end: number }
+  moment: MomentTimingInput
   clips: ReadonlyArray<TClip>
   activeJobKeys: ReadonlySet<string>
   failedJobKeys: ReadonlySet<string>
   submittingKeys: ReadonlySet<string>
   queuedKeys: ReadonlyArray<string>
 }): MomentState<TClip> {
-  const key = momentKey(input.moment.start, input.moment.end)
+  const rangeKey = reviewRangeKey(input.moment)
+  const groupKey =
+    input.moment.memberIds &&
+    input.moment.memberIds.length >= 2 &&
+    input.moment.primarySegments &&
+    input.moment.primarySegments.length > 0
+      ? mergedGroupKey(input.moment.memberIds, input.moment.primarySegments)
+      : null
+  const keysToCheck = groupKey ? [groupKey, rangeKey] : [rangeKey]
   const clip = findMatchingClip(input.moment, input.clips)
 
-  if (input.submittingKeys.has(key) || input.activeJobKeys.has(key)) {
+  if (keysToCheck.some((k) => input.submittingKeys.has(k) || input.activeJobKeys.has(k))) {
     return { status: "generating", ...(clip ? { clip } : {}) }
   }
 
-  const queueIndex = input.queuedKeys.indexOf(key)
-  if (queueIndex !== -1) {
-    return { status: "queued", queuePosition: queueIndex + 1, ...(clip ? { clip } : {}) }
+  for (const k of keysToCheck) {
+    const queueIndex = input.queuedKeys.indexOf(k)
+    if (queueIndex !== -1) {
+      return { status: "queued", queuePosition: queueIndex + 1, ...(clip ? { clip } : {}) }
+    }
   }
 
-  if (input.failedJobKeys.has(key)) {
+  if (keysToCheck.some((k) => input.failedJobKeys.has(k))) {
     return { status: "failed", ...(clip ? { clip } : {}) }
   }
 

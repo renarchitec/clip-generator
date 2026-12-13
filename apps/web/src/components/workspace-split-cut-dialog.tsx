@@ -31,7 +31,9 @@ import {
   canApplyWorkspaceSplitCut,
   editorRangeKey,
   firstSplitPreviewVideo,
+  formatEditorSegmentsRangeKey,
   isRangeCoveredBySource,
+  mapSourceSecToProxySec,
   originalPreviewReady,
   resolveEditorSourcePrepError,
   resolveWorkspaceSplitResetState,
@@ -96,6 +98,9 @@ export type WorkspaceSplitCutDialogProps = {
   initialEnd: number
   initialPrimarySegments?: MediaCutSegment[]
   initialSplitTimeline?: SplitScreenSegment[]
+  initialSyncOffsetSec?: number
+  initialLoopSecondary?: boolean
+  isolatedScope?: boolean
   multiRangeNote?: boolean
   onApply: (result: WorkspaceSplitCutResult) => void
 }
@@ -181,6 +186,9 @@ function WorkspaceSplitCutSession({
   initialEnd,
   initialPrimarySegments,
   initialSplitTimeline,
+  initialSyncOffsetSec,
+  initialLoopSecondary,
+  isolatedScope = false,
   multiRangeNote = false,
   onApply,
 }: WorkspaceSplitCutDialogProps) {
@@ -215,8 +223,16 @@ function WorkspaceSplitCutSession({
   const [splitTimeline, setSplitTimeline] = useState<SplitScreenSegment[] | null | undefined>(
     openingState.splitTimeline,
   )
-  const [syncOffsetSec, setSyncOffsetSec] = useState(() => resolveSplitSyncOffset(splitScreen))
-  const [loopSecondary, setLoopSecondary] = useState(() => resolveSplitLoopSecondary(splitScreen))
+  const [syncOffsetSec, setSyncOffsetSec] = useState(() =>
+    initialSyncOffsetSec !== undefined
+      ? clampSplitSyncOffset(initialSyncOffsetSec)
+      : resolveSplitSyncOffset(splitScreen),
+  )
+  const [loopSecondary, setLoopSecondary] = useState(() =>
+    initialLoopSecondary !== undefined
+      ? Boolean(initialLoopSecondary)
+      : resolveSplitLoopSecondary(splitScreen),
+  )
 
   const [cursor, setCursor] = useState(0)
   const cursorRef = useRef(cursor)
@@ -298,6 +314,7 @@ function WorkspaceSplitCutSession({
   const [committedSourceRange, setCommittedSourceRange] = useState(() => ({
     start: safeInitStart,
     end: safeInitEnd,
+    segments: openingResolvedPrimary,
   }))
   const [secondaryQueue, setSecondaryQueue] = useState<SecondarySourceRangeParam[]>([])
   const [lastSecondaryRange, setLastSecondaryRange] = useState<SecondarySourceRangeParam | null>(null)
@@ -305,8 +322,11 @@ function WorkspaceSplitCutSession({
   const pendingSecondaryRange = secondaryQueue[0]
   const committedSecondaryRange = pendingSecondaryRange ?? lastSecondaryRange
   const committedRangeKey = useMemo(
-    () => editorRangeKey(committedSourceRange.start, committedSourceRange.end),
-    [committedSourceRange.start, committedSourceRange.end],
+    () =>
+      committedSourceRange.segments.length > 1
+        ? formatEditorSegmentsRangeKey(committedSourceRange.segments)
+        : editorRangeKey(committedSourceRange.start, committedSourceRange.end),
+    [committedSourceRange.end, committedSourceRange.segments, committedSourceRange.start],
   )
 
   const primaryKey = `${normalizedPrimary.kind}:${normalizedPrimary.url ?? normalizedPrimary.mediaId ?? normalizedPrimary.clipId ?? ""}`
@@ -323,6 +343,9 @@ function WorkspaceSplitCutSession({
       primarySource: normalizedPrimary,
       start: committedSourceRange.start,
       end: committedSourceRange.end,
+      ...(committedSourceRange.segments.length > 1
+        ? { primarySegments: committedSourceRange.segments }
+        : {}),
       secondaryClips: previewSecondaryClips,
       syncOffsetSec,
       ...(resolvedSecondarySegments.length ? { splitTimeline: resolvedSecondarySegments } : {}),
@@ -332,6 +355,7 @@ function WorkspaceSplitCutSession({
     [
       committedSecondaryRange,
       committedSourceRange.end,
+      committedSourceRange.segments,
       committedSourceRange.start,
       normalizedPrimary,
       previewSecondaryClips,
@@ -393,11 +417,14 @@ function WorkspaceSplitCutSession({
   )
   const sourcePrep = latestSourceFields.sourcePrep
   const offset = sourceFields.sourceTimelineOffset ?? 0
+  const primarySegmentMap = sourceFields.sourceSegmentMap ?? null
   const previewReady = originalPreviewReady({
     sourceUrl: sourceFields.sourceUrl,
     sourcePrep: sourceFields.sourcePrep,
+    sourceSegmentMap: primarySegmentMap,
     trimStart: committedSourceRange.start,
     trimEnd: committedSourceRange.end,
+    segments: committedSourceRange.segments,
     offset,
     duration,
     sourceDurationSec: normalizedPrimary.durationSec,
@@ -523,34 +550,46 @@ function WorkspaceSplitCutSession({
   )
 
   const commitSourceRange = useCallback(
-    (nextStart: number, nextEnd: number) => {
+    (nextStart: number, nextEnd: number, nextSegments?: MediaCutSegment[] | null) => {
       if (normalizedPrimary.kind !== "url") return
       if (!validTrim(nextStart, nextEnd)) return
+      const resolvedNext = resolvePrimarySegments(nextStart, nextEnd, nextSegments)
       if (
         isRangeCoveredBySource({
           sourceUrl: sourceFields.sourceUrl,
           sourcePrep: sourceFields.sourcePrep,
+          sourceSegmentMap: primarySegmentMap,
           offset,
           duration,
           trimStart: nextStart,
           trimEnd: nextEnd,
+          segments: resolvedNext,
           sourceDurationSec: normalizedPrimary.durationSec,
         })
       ) {
         return
       }
       retryPrimaryMutation.reset()
-      setCommittedSourceRange((prev) =>
-        editorRangeKey(prev.start, prev.end) === editorRangeKey(nextStart, nextEnd)
+      setCommittedSourceRange((prev) => {
+        const prevKey =
+          prev.segments.length > 1
+            ? formatEditorSegmentsRangeKey(prev.segments)
+            : editorRangeKey(prev.start, prev.end)
+        const nextKey =
+          resolvedNext.length > 1
+            ? formatEditorSegmentsRangeKey(resolvedNext)
+            : editorRangeKey(nextStart, nextEnd)
+        return prevKey === nextKey
           ? prev
-          : { start: nextStart, end: nextEnd },
-      )
+          : { start: nextStart, end: nextEnd, segments: resolvedNext }
+      })
     },
     [
       duration,
       normalizedPrimary.durationSec,
       normalizedPrimary.kind,
       offset,
+      primarySegmentMap,
       retryPrimaryMutation,
       sourceFields.sourcePrep,
       sourceFields.sourceUrl,
@@ -583,11 +622,14 @@ function WorkspaceSplitCutSession({
       const clampedOut = Math.max(0, Math.min(totalOutDuration, targetSec))
       const mapped = primaryOutputToSource(resolvedPrimarySegments, clampedOut)
       if (primaryVideoRef.current) {
-        primaryVideoRef.current.currentTime = Math.max(0, mapped.sourceTime - offset)
+        primaryVideoRef.current.currentTime = Math.max(
+          0,
+          mapSourceSecToProxySec(primarySegmentMap, offset, mapped.sourceTime),
+        )
       }
       setCursor(clampedOut)
     },
-    [offset, resolvedPrimarySegments, totalOutDuration],
+    [offset, primarySegmentMap, resolvedPrimarySegments, totalOutDuration],
   )
 
   const togglePlay = useCallback(() => {
@@ -605,6 +647,7 @@ function WorkspaceSplitCutSession({
           trimStartSec: start,
           trimEndSec: end,
           primaryOffsetSec: offset,
+          primarySegmentMap,
           secondaryKind: firstVideoClip.kind,
           secondaryStartSec: firstVideoClip.startSec,
           secondarySegmentStartSec,
@@ -669,7 +712,7 @@ function WorkspaceSplitCutSession({
       setEnd(next.end)
       setPrimarySegments(next.segments.length === 1 ? undefined : next.segments)
       if (commit) {
-        commitSourceRange(next.start, next.end)
+        commitSourceRange(next.start, next.end, next.segments)
         const outputDuration = primaryOutputDuration(next.segments)
         commitSecondaryCoverage(
           resolveSecondarySegments(splitTimeline, validSecondaryClips, outputDuration),
@@ -785,7 +828,7 @@ function WorkspaceSplitCutSession({
     setEnd(prevEntry.end)
     setPrimarySegments(prevEntry.primarySegments)
     setSplitTimeline(prevEntry.splitTimeline)
-    commitSourceRange(prevEntry.start, prevEntry.end)
+    commitSourceRange(prevEntry.start, prevEntry.end, prevEntry.primarySegments)
     if (Array.isArray(prevEntry.splitTimeline)) {
       commitSecondaryCoverage(prevEntry.splitTimeline)
     }
@@ -833,11 +876,23 @@ function WorkspaceSplitCutSession({
     setEnd(openingState.end)
     setPrimarySegments(openingState.primarySegments)
     setSplitTimeline(openingState.splitTimeline)
+    if (isolatedScope) {
+      setSyncOffsetSec(
+        initialSyncOffsetSec !== undefined
+          ? clampSplitSyncOffset(initialSyncOffsetSec)
+          : resolveSplitSyncOffset(splitScreen),
+      )
+      setLoopSecondary(
+        initialLoopSecondary !== undefined
+          ? Boolean(initialLoopSecondary)
+          : resolveSplitLoopSecondary(splitScreen),
+      )
+    }
     setSelectedSegmentIndex(0)
     setSecondaryQueue([])
     setLastSecondaryRange(null)
     setSecondaryFailures({})
-    commitSourceRange(openingState.start, openingState.end)
+    commitSourceRange(openingState.start, openingState.end, openingState.primarySegments)
     if (openingState.splitTimeline?.length) {
       commitSecondaryCoverage(
         openingState.splitTimeline,
@@ -1015,6 +1070,7 @@ function WorkspaceSplitCutSession({
         primarySegments: resolvedPrimarySegments,
         sourceUrl: sourceFields.sourceUrl,
         sourcePrep: sourceFields.sourcePrep,
+        sourceSegmentMap: primarySegmentMap,
         offset,
         duration,
         sourceDurationSec: maxPrimarySourceSec,
@@ -1296,6 +1352,7 @@ function WorkspaceSplitCutSession({
                     trimStartSec={start}
                     trimEndSec={end}
                     primaryOffsetSec={offset}
+                    primarySegmentMap={primarySegmentMap}
                     muted={muted}
                     onTogglePlay={togglePlay}
                     onPrimaryLoadedMetadata={(d) => {
@@ -1339,9 +1396,11 @@ function WorkspaceSplitCutSession({
               loopDisabled={!validSecondaryClips.some((clip) => clip.mediaType !== "image")}
               onLoopChange={setLoopSecondary}
             />
-            {(multiRangeNote || loopSecondary) && (
+            {((!isolatedScope && multiRangeNote) || loopSecondary) && (
               <p className="rounded-md border border-border/70 bg-muted/40 px-2.5 py-2 text-[11px] leading-relaxed text-muted-foreground">
-                {multiRangeNote ? t.workspaceSplitCutMultiRangeNote : t.workspaceSplitCutLoopNote}
+                {!isolatedScope && multiRangeNote
+                  ? t.workspaceSplitCutMultiRangeNote
+                  : t.workspaceSplitCutLoopNote}
               </p>
             )}
             <p className="mt-auto hidden text-[11px] leading-relaxed text-muted-foreground md:block">

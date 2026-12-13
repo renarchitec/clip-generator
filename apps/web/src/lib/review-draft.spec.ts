@@ -233,4 +233,52 @@ assert.deepEqual(loadedWithAssets.watermarks, [
   },
 ])
 
+// 5. Review merge groups & per-moment edits persist by previewId and reset on preview change
+const mergedDraft: ReviewDraft = {
+  ...sample,
+  previewId: "prev-merge-1",
+  reviewState: {
+    previewId: "prev-merge-1",
+    groups: [
+      {
+        id: "grp-1",
+        memberIds: ["cand:0", "cue:40-55"],
+        title: "Combined Highlight",
+        hookText: "",
+        hookCleared: true,
+        splitScope: "keep",
+        sharedTimeline: [{ atStart: 0, atEnd: 25, clipId: "b1", sourceStartSec: 0 }],
+        sharedSyncOffsetSec: -1.5,
+        sharedLoopSecondary: true,
+      },
+    ],
+    candidateEdits: {
+      0: {
+        start: 10,
+        end: 20,
+        syncOffsetSec: 2,
+        loopSecondary: true,
+        splitTimeline: [{ atStart: 0, atEnd: 10, clipId: "b2", sourceStartSec: 1 }],
+      },
+    },
+    cueEdits: {
+      "40-55": {
+        syncOffsetSec: 0,
+        loopSecondary: false,
+      },
+    },
+  },
+}
+saveReviewDraft(mergedDraft)
+const reloadedMerged = loadReviewDraft()
+assert.deepEqual(reloadedMerged?.reviewState, mergedDraft.reviewState)
+
+// Preview ID change drops stale reviewState cleanly
+saveReviewDraft({ ...mergedDraft, previewId: "prev-merge-2" })
+assert.equal(loadReviewDraft()?.reviewState, undefined)
+
+// Turning off reviewFirst clears reviewState
+saveReviewDraft({ ...mergedDraft, reviewFirst: false })
+assert.equal(loadReviewDraft()?.reviewState, undefined)
+
 console.log("review-draft self-check passed")
