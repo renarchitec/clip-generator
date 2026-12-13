@@ -437,8 +437,8 @@ Seluruh aplikasi di-deploy pada VPS tunggal di bawah project Dokploy `clipper`.
 
 | Service | Tipe | Image / Build | Volume Mount | Domain / Routing | Catatan |
 | --- | --- | --- | --- | --- | --- |
-| `clipper-api` | Application | Dockerfile `apps/api` | Bind `/srv/storage/clips` → `/data/clips` | `https://api-clipper.rencraft.site` | Menjalankan `prisma migrate deploy` saat boot |
-| `clipper-web` | Application | Dockerfile `apps/web` | — | `https://clipper.rencraft.site` | Server srvx TanStack Start, reverse proxy `/api/*` |
+| `clipper-api` | Application | Dockerfile `apps/api` | Bind `/srv/storage/clips` → `/data/clips` | `https://studio.dartclip.app/api/*` (proksi utama via Studio; host langsung lama `https://api-clipper.rencraft.site` hanya untuk klien desktop lama bila masih dipakai) | Menjalankan `prisma migrate deploy` saat boot |
+| `clipper-web` | Application | Dockerfile `apps/web` | — | `https://studio.dartclip.app` | Server srvx TanStack Start, reverse proxy `/api/*` |
 | `clipper-landing` | Application | Dockerfile `apps/landing/Dockerfile` (build context `.` root repo) | — | `https://dartclip.app` | SPA Vite + server Node 22 `server.mjs`; tahap `builder` menyalin `CHANGELOG.md` dari root repo |
 | `clipper-worker` | Application | Image Rust dari `worker-rust/Dockerfile` | Bind `/srv/storage/clips` → `/data/clips` | Tanpa domain eksternal | CLI Rust + bridge BullMQ; perlu untuk Split Screen/media lokal |
 | `clipper-telegram-bot` | Application | Dockerfile `apps/telegram-bot` (build context root) | — | Tanpa domain (long polling keluar ke Telegram) | Satu replika saja (dua instance long polling bentrok); env bot di tabel di bawah |
@@ -461,7 +461,7 @@ Akses jaringan publik dilindungi menggunakan **Cloudflare Tunnel** yang mengarah
 | `PORT` | API, web | Port listener HTTP (default 3000) |
 | `ALLOW_REGISTRATION` | API | Boolean (`true`/`false`), membuka pendaftaran pengguna tambahan |
 | `SOCIAL_TOKEN_KEY` | API | Kunci AES-256 32 byte dalam base64 atau hex untuk enkripsi token akun sosial dan rahasia aplikasi yang disimpan dari Settings. Wajib saat menyimpan secret baru |
-| `PUBLIC_WEB_URL` | API | Opsional; origin web untuk callback/redirect OAuth (default `https://clipper.rencraft.site`). Desktop tidak memakai nilai ini |
+| `PUBLIC_WEB_URL` | API | Opsional; origin web untuk callback/redirect OAuth (default `https://studio.dartclip.app`). Desktop tidak memakai nilai ini |
 | `GOOGLE_CLIENT_ID` | API | Opsional; fallback client ID YouTube bila Settings YouTube belum lengkap |
 | `GOOGLE_CLIENT_SECRET` | API | Opsional; fallback client secret YouTube bila Settings YouTube belum lengkap |
 | `INSTAGRAM_CLIENT_ID` | API | Opsional; fallback client ID Instagram bila Settings Instagram belum lengkap |
@@ -472,7 +472,7 @@ Akses jaringan publik dilindungi menggunakan **Cloudflare Tunnel** yang mengarah
 | `API_INTERNAL_URL` | Web | URL upstream API untuk reverse proxy server (mis. `http://clipper-api:3000`) |
 | `TELEGRAM_BOT_TOKEN` | Bot Telegram | Token dari @BotFather |
 | `TELEGRAM_ALLOWED_USER_IDS` | Bot Telegram | ID pengguna Telegram yang dilayani, numerik dipisah koma |
-| `DARTCLIP_MCP_URL` | Bot Telegram | URL MCP, mis. `https://clipper.rencraft.site/api/mcp` (atau `http://clipper-api:3000/api/mcp` internal); origin-nya juga dipakai untuk unduh klip |
+| `DARTCLIP_MCP_URL` | Bot Telegram | URL MCP, mis. `https://studio.dartclip.app/api/mcp` (atau `http://clipper-api:3000/api/mcp` internal); origin-nya juga dipakai untuk unduh klip |
 | `DARTCLIP_API_TOKEN` | Bot Telegram | Token API `dc_…` dari `/settings` milik akun yang dipakai bot |
 | `BOT_LANGUAGE` | Bot Telegram | `id` (default) atau `en` |
 | `LLM_BASE_URL` | Worker, bot Telegram | URL endpoint OpenAI-compatible (mis. OpenRouter / OpenCode Go) |
