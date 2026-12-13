@@ -618,18 +618,41 @@ export function uncoveredSecondarySourceRanges(
   clips: SplitScreenClipSource[],
   outputDuration: number,
   sources: Record<string, SecondarySourcePreview>,
+  options?: { syncOffsetSec?: number | null; loopSecondary?: boolean | null },
 ): SecondarySourceRangeParam[] {
+  const sync = clampSplitSyncOffset(options?.syncOffsetSec)
+  const loopActive = Boolean(options?.loopSecondary && clips.some((clip) => clip.mediaType !== "image"))
   const byClip = new Map<string, SecondarySourceRangeParam>()
   for (const [index, segment] of segments.entries()) {
     const clip = clips.find((clip) => clip.id === segment.clipId)
     if (clip?.kind !== "url" || clip.mediaType === "image") continue
     const origin = Math.max(0, clip.startSec ?? 0)
-    const start = origin + Math.max(0, segment.sourceStartSec ?? 0)
     const renderStart = index === 0 ? 0 : segment.atStart
-    const renderEnd = segments[index + 1]?.atStart ?? outputDuration
-    const requestedEnd = segment.sourceEndSec == null
-      ? start + renderEnd - renderStart
-      : origin + segment.sourceEndSec
+    const nominalEnd =
+      segments[index + 1]?.atStart ??
+      (segment.sourceEndSec == null
+        ? Math.max(outputDuration - Math.min(0, sync), segment.atEnd)
+        : segment.atEnd)
+    let start = origin + Math.max(0, segment.sourceStartSec ?? 0)
+    let requestedEnd =
+      segment.sourceEndSec == null
+        ? start + Math.max(0, nominalEnd - renderStart)
+        : origin + segment.sourceEndSec
+    if (!loopActive) {
+      const spanStart = renderStart + sync
+      const spanEnd = Math.min(outputDuration, nominalEnd + sync)
+      const visStart = Math.max(0, spanStart)
+      if (spanEnd <= visStart + 1e-6) {
+        if (!(index === 0 && sync > 0 && outputDuration > 0)) continue
+        requestedEnd = Math.min(requestedEnd, start + 1)
+      } else {
+        const skipped = Math.max(0, -spanStart)
+        start += skipped
+        if (segment.sourceEndSec == null) {
+          requestedEnd = start + (spanEnd - visStart)
+        }
+      }
+    }
     const end = Math.min(clip.endSec ?? Infinity, requestedEnd)
     if (!validTrim(start, end)) continue
     const previous = byClip.get(clip.id)

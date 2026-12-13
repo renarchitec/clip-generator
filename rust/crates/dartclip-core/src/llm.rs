@@ -168,8 +168,13 @@ pub(crate) fn normalize_split_timeline_for_mode(
         }
         if !loop_active {
             let previous_end = segments.last().map_or(0., |prev| prev.at_end);
-            seg.at_start = seg.at_start.clamp(previous_end, clip_dur);
-            seg.at_end = seg.at_end.clamp(0., clip_dur);
+            if manual {
+                seg.at_start = seg.at_start.max(previous_end).max(0.);
+                seg.at_end = seg.at_end.max(0.);
+            } else {
+                seg.at_start = seg.at_start.clamp(previous_end, clip_dur);
+                seg.at_end = seg.at_end.clamp(0., clip_dur);
+            }
         }
         if seg.at_end <= seg.at_start {
             continue;
@@ -226,7 +231,11 @@ pub(crate) fn normalize_split_timeline_for_mode(
         }
         let last = segments.last_mut().unwrap();
         if last.source_end_sec.is_none() {
-            last.at_end = clip_dur;
+            last.at_end = if manual {
+                last.at_end.max(clip_dur)
+            } else {
+                clip_dur
+            };
         }
     }
     segments
@@ -336,6 +345,66 @@ mod split_timeline_tests {
                 vec![segment("a", 0., 9., 0.)]
             );
         }
+    }
+
+    #[test]
+    fn manual_non_loop_preserves_unshifted_windows_and_open_final_end() {
+        let catalog = [item("a", 30.), item("b", 30.)];
+        let raw = vec![segment("a", 0., 4., 0.), segment("b", 4., 10., 10.)];
+        let normalized = normalize_split_timeline_for_mode(raw, 3., &catalog, 0.2, true, false);
+        assert_eq!(
+            normalized,
+            vec![segment("a", 0., 4., 0.), segment("b", 4., 10., 10.)]
+        );
+
+        let open_single = normalize_split_timeline_for_mode(
+            vec![segment("a", 0., 10., 0.)],
+            7.,
+            &catalog,
+            0.2,
+            true,
+            false,
+        );
+        assert_eq!(open_single, vec![segment("a", 0., 10., 0.)]);
+
+        let extended_open = normalize_split_timeline_for_mode(
+            vec![segment("a", 0., 4., 0.)],
+            7.,
+            &catalog,
+            0.2,
+            true,
+            false,
+        );
+        assert_eq!(extended_open, vec![segment("a", 0., 7., 0.)]);
+
+        let capped = SplitScreenSegment {
+            clip_id: "a".into(),
+            at_start: 0.,
+            at_end: 10.,
+            source_start_sec: Some(1.),
+            source_end_sec: Some(6.),
+            reason: None,
+        };
+        let normalized_capped = normalize_split_timeline_for_mode(
+            vec![capped.clone()],
+            7.,
+            &catalog,
+            0.2,
+            true,
+            false,
+        );
+        assert_eq!(normalized_capped, vec![capped]);
+
+        // Non-manual (auto) normalization retains clip_dur clamping.
+        let auto_clamped = normalize_split_timeline_for_mode(
+            vec![segment("a", 0., 4., 0.), segment("b", 4., 10., 10.)],
+            3.,
+            &catalog,
+            0.2,
+            false,
+            false,
+        );
+        assert_eq!(auto_clamped, vec![segment("a", 0., 3., 0.)]);
     }
 }
 

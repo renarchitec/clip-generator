@@ -390,6 +390,7 @@ export function EditorSplitPreview({
 
     let rafId = 0
     let lastDriftCheck = 0
+    let programmaticPrimarySeek = false
 
     const updateBadge = (state: "waiting" | "playing" | "ended", waitRemainingSec: number) => {
       const roundedWait = Math.round(waitRemainingSec * 10) / 10
@@ -603,13 +604,15 @@ export function EditorSplitPreview({
       }
 
       if (mapped.inGap && mapped.nextSegmentStartSource != null) {
-        primary.currentTime = mapSourceSecToProxySec(
+        const nextProxyTime = mapSourceSecToProxySec(
           primarySegmentMap,
           primaryOffsetSec,
           mapped.nextSegmentStartSource,
         )
+        programmaticPrimarySeek = Math.abs(primary.currentTime - nextProxyTime) > 1e-4
+        primary.currentTime = nextProxyTime
         callbacksRef.current.onPrimaryTimeUpdate(mapped.outTime)
-        syncSecondaryNow(true, mapped.outTime)
+        syncSecondaryNow(false, mapped.outTime)
         return false
       }
 
@@ -620,6 +623,9 @@ export function EditorSplitPreview({
       if (primary.paused || primary.ended) {
         rafId = 0
         return
+      }
+      if (programmaticPrimarySeek && !primary.seeking) {
+        programmaticPrimarySeek = false
       }
       if (checkPrimaryCutBoundary()) {
         rafId = 0
@@ -645,11 +651,20 @@ export function EditorSplitPreview({
     const onPauseOrEnded = () => {
       window.cancelAnimationFrame(rafId)
       rafId = 0
+      programmaticPrimarySeek = false
       secondaryVideoRef.current?.pause()
       syncSecondaryNow(true)
     }
 
     const onForceSync = () => syncSecondaryNow(true)
+    const onPrimarySeeked = () => {
+      if (programmaticPrimarySeek) {
+        programmaticPrimarySeek = false
+        syncSecondaryNow(false)
+        return
+      }
+      syncSecondaryNow(true)
+    }
 
     syncSecondaryNow(true)
     if (!primary.paused && !primary.ended) startLoop()
@@ -657,7 +672,7 @@ export function EditorSplitPreview({
     primary.addEventListener("play", startLoop)
     primary.addEventListener("pause", onPauseOrEnded)
     primary.addEventListener("ended", onPauseOrEnded)
-    primary.addEventListener("seeked", onForceSync)
+    primary.addEventListener("seeked", onPrimarySeeked)
     primary.addEventListener("loadedmetadata", onForceSync)
     primary.addEventListener("loadeddata", onForceSync)
     const secondary = secondaryVideoRef.current
@@ -669,7 +684,7 @@ export function EditorSplitPreview({
       primary.removeEventListener("play", startLoop)
       primary.removeEventListener("pause", onPauseOrEnded)
       primary.removeEventListener("ended", onPauseOrEnded)
-      primary.removeEventListener("seeked", onForceSync)
+      primary.removeEventListener("seeked", onPrimarySeeked)
       primary.removeEventListener("loadedmetadata", onForceSync)
       primary.removeEventListener("loadeddata", onForceSync)
       primary.playbackRate = 1

@@ -408,6 +408,39 @@ test('editor persists both cut tracks, computes kept duration, and clears an exp
   assert.equal(cleared.settings.splitTimeline, null);
   assert.equal(cleared.splitTimeline, undefined);
   assert.equal(f.jobs[1].ranges?.[0].primarySegments, undefined);
+
+  // Overwrite and Save as new keep explicit B array with later-than-primary coordinates and signed offset across outer trim changes
+  const lateB = [
+    { atStart: 0, atEnd: 4, clipId: 'b1', sourceStartSec: 0 },
+    { atStart: 4, atEnd: 10, clipId: 'b1', sourceStartSec: 10 },
+  ];
+  const splitWithNegOffset = { ...f.original.job.splitScreen, syncOffsetSec: -2 };
+  assert.equal((await saveAndWait(f, {
+    mode: 'overwrite',
+    settings: {
+      start: 13,
+      end: 16,
+      primarySegments: [{ startSec: 13, endSec: 14 }, { startSec: 15, endSec: 16 }],
+      splitScreen: splitWithNegOffset,
+      splitTimeline: lateB,
+    },
+  })).status, 'done');
+  assert.deepEqual(f.jobs[2].ranges?.[0].splitTimeline, lateB);
+  assert.equal(f.jobs[2].splitScreen?.syncOffsetSec, -2);
+  const afterOverwrite = await f.service.get('source-clip', 'owner');
+  assert.deepEqual(afterOverwrite.settings.splitTimeline, lateB);
+
+  assert.equal((await saveAndWait(f, {
+    mode: 'new',
+    settings: {
+      start: 14,
+      end: 17,
+      splitScreen: splitWithNegOffset,
+      splitTimeline: lateB,
+    },
+  })).status, 'done');
+  assert.deepEqual(f.jobs[3].ranges?.[0].splitTimeline, lateB);
+  assert.equal(f.jobs[3].splitScreen?.syncOffsetSec, -2);
 });
 
 test('editor rejects invalid cut timing, duration bounds, and secondary references', async (t) => {

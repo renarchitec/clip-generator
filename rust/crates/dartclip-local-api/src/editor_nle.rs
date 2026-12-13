@@ -2117,20 +2117,23 @@ async fn build_composition_plan(
                     }
                 }
                 ranges[0]["splitParts"] = rebased;
-            } else if !split_timeline.is_null() && !sec_offsets.is_empty() {
+            } else if !split_timeline.is_null() {
                 let mut rebased = split_timeline.clone();
-                if let Some(arr) = rebased.as_array_mut() {
-                    let round3 = |v: f64| (v * 1000.).round() / 1000.;
-                    for seg in arr.iter_mut() {
-                        if let Some(cid) = seg["clipId"].as_str() {
-                            if let Some(&shift) = sec_offsets.get(cid).filter(|&&s| s > 0.) {
-                                let rs = round3(
-                                    (seg["sourceStartSec"].as_f64().unwrap_or(shift) - shift)
-                                        .max(0.),
-                                );
-                                seg["sourceStartSec"] = json!(rs);
-                                if let Some(re) = seg["sourceEndSec"].as_f64() {
-                                    seg["sourceEndSec"] = json!(round3(re - shift).max(rs + 0.05));
+                if !sec_offsets.is_empty() {
+                    if let Some(arr) = rebased.as_array_mut() {
+                        let round3 = |v: f64| (v * 1000.).round() / 1000.;
+                        for seg in arr.iter_mut() {
+                            if let Some(cid) = seg["clipId"].as_str() {
+                                if let Some(&shift) = sec_offsets.get(cid).filter(|&&s| s > 0.) {
+                                    let rs = round3(
+                                        (seg["sourceStartSec"].as_f64().unwrap_or(shift) - shift)
+                                            .max(0.),
+                                    );
+                                    seg["sourceStartSec"] = json!(rs);
+                                    if let Some(re) = seg["sourceEndSec"].as_f64() {
+                                        seg["sourceEndSec"] =
+                                            json!(round3(re - shift).max(rs + 0.05));
+                                    }
                                 }
                             }
                         }

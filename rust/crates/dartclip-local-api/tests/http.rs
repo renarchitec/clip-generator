@@ -2317,6 +2317,71 @@ async fn split_editor_prepares_secondary_and_saves_sync_with_new_upload() {
     assert!(source_after_copy["settings"]["splitTimeline"].is_null());
     assert!(source_after_copy["activeRender"].is_null());
     assert!(source_after_copy["lastRender"].is_null());
+
+    // Overwrite & Save as new retain unchanged explicit B coordinates (including > primary duration)
+    // and signed offset across outer primary trim changes, and Desktop composition preserves the plan
+    // even when local upload B has zero proxy-origin shifts.
+    let late_b = json!([
+        {"atStart":0,"atEnd":4,"clipId":"b1","sourceStartSec":0},
+        {"atStart":4,"atEnd":10,"clipId":"b1","sourceStartSec":1}
+    ]);
+    let mut split_neg = split.clone();
+    split_neg["syncOffsetSec"] = json!(-2.0);
+    let render = accepted(api.post(editor).json(&json!({
+        "mode":"overwrite",
+        "settings":{
+            "start":0.4,"end":2.6,
+            "primarySegments":[{"startSec":0.4,"endSec":1.2},{"startSec":1.8,"endSec":2.6}],
+            "splitScreen":split_neg,
+            "splitTimeline":late_b
+        }
+    })))
+    .await;
+    let result = poll_editor_render(&api, "clip", render["renderId"].as_str().unwrap()).await;
+    assert_eq!(result["status"], "done", "{result}");
+    let after_late = ok(api.get(editor)).await;
+    assert_eq!(after_late["settings"]["start"], 0.4);
+    assert_eq!(after_late["settings"]["end"], 2.6);
+    assert_eq!(after_late["settings"]["splitScreen"]["syncOffsetSec"], -2.0);
+    assert_eq!(after_late["settings"]["splitTimeline"], late_b);
+
+    let render_copy = accepted(api.post(editor).json(&json!({
+        "mode":"new",
+        "settings":{
+            "start":0.5,"end":2.5,
+            "splitScreen":split_neg,
+            "splitTimeline":late_b
+        }
+    })))
+    .await;
+    let result_copy =
+        poll_editor_render(&api, "clip", render_copy["renderId"].as_str().unwrap()).await;
+    assert_eq!(result_copy["status"], "done", "{result_copy}");
+    let late_copy_id = result_copy["clipId"].as_str().unwrap();
+    let late_copy_view = ok(api.get(&format!("/clips/{late_copy_id}/editor"))).await;
+    assert_eq!(late_copy_view["settings"]["splitTimeline"], late_b);
+    assert_eq!(late_copy_view["settings"]["splitScreen"]["syncOffsetSec"], -2.0);
+
+    // Composition preview with local upload B (zero sec_offsets) must still populate ranges[0].splitTimeline.
+    let comp_req = api
+        .post("/clips/clip/editor/composition-preview")
+        .json(&json!({
+            "baseRevision": 4,
+            "settings": {
+                "start": 0.4,
+                "end": 2.6,
+                "primarySegments": [{"startSec": 0.4, "endSec": 1.2}, {"startSec": 1.8, "endSec": 2.6}],
+                "splitScreen": split_neg,
+                "splitTimeline": late_b
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(comp_req.status(), StatusCode::ACCEPTED);
+    let comp_json: Value = comp_req.json().await.unwrap();
+    let comp_key = comp_json["key"].as_str().unwrap();
+    assert!(comp_key.starts_with("comp_"));
     let mut events = response(api.get("/jobs/job/events"), StatusCode::OK).await;
     let snapshot = sse_frame(&mut events, &mut String::new()).await;
     assert_eq!(
@@ -2326,7 +2391,7 @@ async fn split_editor_prepares_secondary_and_saves_sync_with_new_upload() {
             .iter()
             .find(|clip| clip["id"] == "clip")
             .unwrap()["editorRevision"],
-        3
+        4
     );
     api.stop();
 }

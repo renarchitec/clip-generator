@@ -3444,4 +3444,140 @@ mod tests {
         let b1 = sample_rgb(banner_out.clone(), "1.50").await;
         assert!(b1[0] > 200 && b1[1] > 200 && b1[2] < 40, "banner part 1 should be yellow: {b1:?}");
     }
+
+    #[tokio::test]
+    async fn independent_broll_continuity_offset_loop_and_swap_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = ToolPaths {
+            ffmpeg: "ffmpeg".into(),
+            ffprobe: "ffprobe".into(),
+            ytdlp: "unused".into(),
+        };
+        if [&tools.ffmpeg, &tools.ffprobe].iter().any(|path| {
+            !std::process::Command::new(path)
+                .arg("-version")
+                .output()
+                .is_ok_and(|output| output.status.success())
+        }) {
+            return;
+        }
+        let cancel = CancellationToken::new();
+        let timeout = Duration::from_secs(60);
+
+        // Synthetic 10s B-roll: 0..4s red, 4..7s lime, 7..10s blue with 440Hz audio.
+        let b_path = dir.path().join("broll_10s.mov");
+        tools::run(
+            tools::ffmpeg(&tools.ffmpeg)
+                .args([
+                    "-f", "lavfi", "-i", "color=red:s=64x64:r=30:d=4",
+                    "-f", "lavfi", "-i", "color=lime:s=64x64:r=30:d=3",
+                    "-f", "lavfi", "-i", "color=blue:s=64x64:r=30:d=3",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=10",
+                    "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+                    "-map", "[v]", "-map", "3:a",
+                    "-c:v", "libx264", "-c:a", "pcm_s16le",
+                ])
+                .arg(&b_path),
+            timeout,
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+        let clips = HashMap::from([(
+            "b1".into(),
+            PreparedBrollClip {
+                id: "b1".into(),
+                label: "B1".into(),
+                description: None,
+                path: b_path,
+                duration_sec: 10.,
+                source_start_sec: 0.,
+                fps: 30.,
+                is_image: false,
+            },
+        )]);
+
+        let sample_rgb = |video: &Path, at_sec: &str| -> (u8, u8, u8) {
+            let out = std::process::Command::new(&tools.ffmpeg)
+                .args([
+                    "-v", "error", "-ss", at_sec, "-i", video.to_str().unwrap(),
+                    "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(out.stdout.len() >= 3);
+            (out.stdout[0], out.stdout[1], out.stdout[2])
+        };
+
+        // 1. 7s middle-cut fixture with untouched explicit B [0,10): exact 210 frames,
+        //    B at 3.8s is red (source 3.8s) and at 4.2s is lime (source 4.2s, NOT blue 7.2s).
+        let explicit = vec![seg("b1", 0., 10., 0., None)];
+        let out_7s = dir.path().join("out_7s.mov");
+        render_broll_track(
+            &explicit, &clips, 64, 64, SplitPanelFit::Cover,
+            7., 0., false, true, &out_7s, &tools, None, timeout, &cancel,
+        )
+        .await
+        .unwrap();
+        let probe_frames = std::process::Command::new(&tools.ffprobe)
+            .args([
+                "-v", "error", "-count_frames", "-select_streams", "v:0",
+                "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0",
+                out_7s.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let frames: u64 = String::from_utf8_lossy(&probe_frames.stdout).trim().parse().unwrap();
+        assert_eq!(frames, 210);
+        let before_join = sample_rgb(&out_7s, "3.8");
+        let after_join = sample_rgb(&out_7s, "4.2");
+        assert!(before_join.0 > 180 && before_join.1 < 80, "expected red before join: {before_join:?}");
+        assert!(after_join.1 > 180 && after_join.2 < 80, "expected lime after join: {after_join:?}");
+
+        // 2. Signed -2s offset on 3s output brings late segment [4,10) (source 7..10 = blue) into [2,3).
+        let late_segs = vec![
+            seg("b1", 0., 4., 0., None),
+            seg("b1", 4., 10., 7., None),
+        ];
+        let out_neg = dir.path().join("out_neg.mov");
+        render_broll_track(
+            &late_segs, &clips, 64, 64, SplitPanelFit::Cover,
+            3., -2., false, true, &out_neg, &tools, None, timeout, &cancel,
+        )
+        .await
+        .unwrap();
+        let at_2_5 = sample_rgb(&out_neg, "2.5");
+        assert!(at_2_5.2 > 180 && at_2_5.0 < 80, "expected blue late segment at 2.5s: {at_2_5:?}");
+
+        // 3. Preserved 10s loop cycle with -3s offset on 3s output plays source 5.0s (lime) at 2.0s.
+        let out_loop = dir.path().join("out_loop.mov");
+        render_broll_track(
+            &explicit, &clips, 64, 64, SplitPanelFit::Cover,
+            3., -3., true, false, &out_loop, &tools, None, timeout, &cancel,
+        )
+        .await
+        .unwrap();
+        let loop_at_2 = sample_rgb(&out_loop, "2.0");
+        assert!(loop_at_2.1 > 180 && loop_at_2.0 < 80, "expected lime at 2.0s (source 5.0s): {loop_at_2:?}");
+
+        // 4. Both swap stack orders place primary/secondary in the expected panel without changing duration.
+        let normal_cfg = crate::models::SplitScreenConfig {
+            enabled: true,
+            swap: false,
+            ..Default::default()
+        };
+        let swapped_cfg = crate::models::SplitScreenConfig {
+            enabled: true,
+            swap: true,
+            ..Default::default()
+        };
+        let layout_normal = split_panel_dims_for(&normal_cfg);
+        let layout_swapped = split_panel_dims_for(&swapped_cfg);
+        assert!(layout_normal.primary_on_top);
+        assert!(stack_panels(layout_normal).starts_with("[primary][secondary]"));
+        assert!(!layout_swapped.primary_on_top);
+        assert!(stack_panels(layout_swapped).starts_with("[secondary][primary]"));
+    }
 }

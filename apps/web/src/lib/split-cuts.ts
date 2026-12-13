@@ -295,9 +295,7 @@ export function resolveSecondarySegments(
         if (clean.length >= MAX_SEGMENTS) break
         const prevEnd = clean.length > 0 ? clean[clean.length - 1].atEnd : 0
         const atStart = round3(Math.max(prevEnd, seg.atStart))
-        const clippedEnd = round3(Math.min(dur, seg.atEnd))
-        const atEnd = clippedEnd - atStart >= MIN_SEGMENT_SEC - EPS ? clippedEnd : round3(seg.atEnd)
-        if (clippedEnd - atStart < MIN_SEGMENT_SEC - FRAME_SEC / 2 - 0.001) continue
+        const atEnd = round3(seg.atEnd)
         if (atEnd - atStart < MIN_SEGMENT_SEC - EPS) continue
         const sourceStartSec = Math.max(0, Number.isFinite(seg.sourceStartSec) ? seg.sourceStartSec! : 0)
         const sourceEndSec = hasSecondarySourceEnd(sourceStartSec, seg.sourceEndSec) ? seg.sourceEndSec : undefined
@@ -394,6 +392,49 @@ export function resolveSecondarySegments(
   }
   if (sequential.length > 0) return sequential
   return [{ atStart: 0, atEnd: dur, clipId: fallbackClips[0].id, sourceStartSec: 0 }]
+}
+
+/**
+ * Keeps explicit B plans untouched across primary edits, carries inherited GET plans before a trim
+ * drops them, and freezes duration-sensitive implicit plans (multi-source, loop, or negative offset)
+ * on the first real primary duration change.
+ */
+export function preserveSplitTimelineOnPrimaryEdit(input: {
+  rawSplitTimeline: SplitScreenSegment[] | null | undefined
+  effectiveSplitTimeline?: SplitScreenSegment[] | null
+  resolvedSecondary: SplitScreenSegment[]
+  clips: SplitScreenClipSource[]
+  prevDurationSec: number
+  nextDurationSec: number
+  loopSecondary?: boolean
+  syncOffsetSec?: number | null
+  trimChanged?: boolean
+}): SplitScreenSegment[] | null | undefined {
+  const { rawSplitTimeline, effectiveSplitTimeline, resolvedSecondary } = input
+  if (rawSplitTimeline === null || Array.isArray(rawSplitTimeline)) {
+    return rawSplitTimeline
+  }
+  if (
+    input.trimChanged &&
+    Array.isArray(effectiveSplitTimeline) &&
+    effectiveSplitTimeline.length > 0
+  ) {
+    return effectiveSplitTimeline.map((seg) => ({ ...seg }))
+  }
+  if (Math.abs(input.nextDurationSec - input.prevDurationSec) <= 1e-4) {
+    return rawSplitTimeline
+  }
+  const validClips = input.clips.filter((c) => isValidClipSource(c))
+  const activeClips = validClips.length > 0 ? validClips : input.clips
+  const loopActive = Boolean(
+    input.loopSecondary && activeClips.some((c) => c.mediaType !== "image"),
+  )
+  const sync = clampSplitSyncOffset(input.syncOffsetSec)
+  const durationSensitive = activeClips.length > 1 || loopActive || sync < 0
+  if (!durationSensitive || resolvedSecondary.length === 0) {
+    return rawSplitTimeline
+  }
+  return resolvedSecondary.map((seg) => ({ ...seg }))
 }
 
 export interface SecondaryTrackPreviewInput {
@@ -599,7 +640,7 @@ export function computeSecondaryTrackPreviewTime(
     const spanStart = (i === 0 ? 0 : seg.atStart) + sync
     const renderEnd = i < lastIndex
       ? segs[i + 1].atStart
-      : seg.sourceEndSec == null ? clipDur : seg.atEnd
+      : seg.sourceEndSec == null ? Math.max(clipDur, seg.atEnd) : seg.atEnd
     const spanEnd = Math.min(clipDur, renderEnd + sync)
     const visStart = Math.max(0, spanStart)
     if (spanEnd <= visStart + EPS) continue
@@ -667,7 +708,7 @@ export function computeSecondaryTrackPreviewTime(
   const m = resolveMedia(last.clipId)
   const lastSourceStart = usableStart(last, m)
   const lastRenderStart = lastIndex === 0 ? 0 : last.atStart
-  const lastRenderEnd = last.sourceEndSec == null ? clipDur : last.atEnd
+  const lastRenderEnd = last.sourceEndSec == null ? Math.max(clipDur, last.atEnd) : last.atEnd
   const lastSourceEnd = Math.min(last.sourceEndSec ?? Infinity, lastSourceStart + lastRenderEnd - lastRenderStart)
   const endElem = Math.min(
     m.mediaEndElem,
@@ -1906,24 +1947,21 @@ export function remapSplitPartsAfterPrimaryEdit(input: {
     return { splitParts: [], ambiguousCutIndices: [] }
   }
 
-  // Shared single-part plan keeps ownership over all primary cuts automatically.
+  // Shared single-part plan keeps ownership over all primary cuts and preserves raw B-roll plan.
   if (previousSplitParts.length === 1) {
     const only = previousSplitParts[0]
     const allIndices = nextPrimarySegments.map((_, i) => i)
-    if (only.kind === "broll") {
-      const nextDuration = primaryOutputDuration([...nextPrimarySegments])
-      const reflowed =
-        clips.length > 0
-          ? resolveSecondarySegments(only.splitTimeline, clips, nextDuration, {
-              loopSecondary: Boolean(only.loopSecondary),
-            })
-          : only.splitTimeline
+    if (only.kind === "broll" && only.splitTimeline.length === 0 && clips.length > 0) {
+      const prevDuration = primaryOutputDuration([...previousPrimarySegments])
+      const frozen = resolveSecondarySegments(undefined, clips, prevDuration, {
+        loopSecondary: Boolean(only.loopSecondary),
+      })
       return {
         splitParts: [
           {
             ...only,
             primaryCutIndices: allIndices,
-            splitTimeline: reflowed.length > 0 ? reflowed : only.splitTimeline,
+            splitTimeline: frozen,
           },
         ],
         ambiguousCutIndices: [],
@@ -1978,18 +2016,18 @@ export function remapSplitPartsAfterPrimaryEdit(input: {
   previousSplitParts.forEach((part, partIdx) => {
     const indices = nextIndicesByPart.get(partIdx)
     if (!indices || indices.length === 0) return
-    if (part.kind === "broll") {
-      const partDuration = primaryOutputDuration(indices.map((i) => nextPrimarySegments[i]))
-      const reflowed =
-        clips.length > 0
-          ? resolveSecondarySegments(part.splitTimeline, clips, partDuration, {
-              loopSecondary: Boolean(part.loopSecondary),
-            })
-          : part.splitTimeline
+    if (part.kind === "broll" && part.splitTimeline.length === 0 && clips.length > 0) {
+      const prevDuration = primaryOutputDuration(
+        part.primaryCutIndices
+          .map((i) => previousPrimarySegments[i])
+          .filter((seg): seg is MediaCutSegment => Boolean(seg)),
+      )
       rebuilt.push({
         ...part,
         primaryCutIndices: indices,
-        splitTimeline: reflowed.length > 0 ? reflowed : part.splitTimeline,
+        splitTimeline: resolveSecondarySegments(undefined, clips, prevDuration, {
+          loopSecondary: Boolean(part.loopSecondary),
+        }),
       })
     } else {
       rebuilt.push({
