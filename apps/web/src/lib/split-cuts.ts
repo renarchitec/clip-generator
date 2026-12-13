@@ -2040,3 +2040,17 @@ export function remapSplitPartsAfterPrimaryEdit(input: {
   rebuilt.sort((a, b) => a.primaryCutIndices[0] - b.primaryCutIndices[0])
   return { splitParts: rebuilt, ambiguousCutIndices }
 }
+
+/** Timed 3-panel banners: the `banners` part owning the primary cut under the output playhead, else null. */
+export function activeSplitPartBanners(
+  splitParts: readonly SplitPart[] | null | undefined,
+  primarySegments: MediaCutSegment[],
+  outTimeSec: number,
+): Extract<SplitPart, { kind: "banners" }>["panelImages"] | null {
+  if (!splitParts?.length) return null
+  const cutIdx = primaryOutputToSource(primarySegments, Math.max(0, outTimeSec)).segmentIndex
+  for (const part of splitParts) {
+    if (part.kind === "banners" && part.primaryCutIndices.includes(cutIdx)) return part.panelImages ?? null
+  }
+  return null
+}

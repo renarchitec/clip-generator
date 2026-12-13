@@ -61,7 +61,14 @@ import {SplitTimelineEditor} from '@/components/split-timeline-editor'
 import {ReviewClipDialog} from '@/components/review-clip-dialog'
 import {MediaSourcePicker,useSplitText} from '@/components/media-source-picker'
 import { FreeCropSource } from "@/components/free-crop-monitor"
-import { DEFAULT_FREE_CROP, normalizeFreeCrop } from "@/lib/free-crop"
+import {
+  createAddedFreeCropLayer,
+  DEFAULT_FREE_CROP,
+  isLayeredFreeCropActive,
+  normalizeFreeCrop,
+  resolveFreeCropTargetSize,
+  seedInitialFreeCropLayer,
+} from "@/lib/free-crop"
 import {OutputLayoutMenu,WorkspaceLayoutPreview,useWorkspaceLayoutLabel,type WorkspaceLayoutChoice} from "@/components/workspace-layout-preview"
 import {resolveWorkspaceLayout} from "@/lib/workspace-layout"
 import { createFileRoute, Link, redirect, useNavigate, useSearch } from "@tanstack/react-router"
@@ -639,7 +646,7 @@ function Dashboard() {
       return dvrWindow ? parseManualDvrTime(start) : parseTimeInput(start)
     })
     .find((start): start is number => start !== null)
-  const freeCropLiveId = reframe === "free_crop" ? dvrWindow?.id : undefined
+  const freeCropLiveId = reframe === "free_crop" || splitScreen.enabled ? dvrWindow?.id : undefined
   const suggestedFrameSec = freeCropLiveId && dvrWindow
     ? (firstManualStart !== undefined && firstManualStart >= dvrWindow.startSec && firstManualStart < dvrWindow.endSec
       ? firstManualStart : Math.max(dvrWindow.startSec, dvrWindow.endSec - 3))
@@ -2269,13 +2276,51 @@ function Dashboard() {
         return
     }
   }
+  const [splitCanvasEditing, setSplitCanvasEditing] = useState(false)
+  const splitLayeredFreeCrop =
+    aspectRatio === "9:16" && splitScreen.enabled && isLayeredFreeCropActive(reframe, freeCrop)
+      ? freeCrop
+      : null
+  const freeCropTarget = useMemo(
+    () => resolveFreeCropTargetSize(aspectRatio, splitScreen),
+    [aspectRatio, splitScreen],
+  )
+  const toggleSplitPrimaryFreeCanvas = () => {
+    if (!splitScreen.enabled) return
+    if (splitLayeredFreeCrop) {
+      form.setFieldValue("freeCrop", null)
+      setReframe("center_crop")
+      setSplitCanvasEditing(false)
+      return
+    }
+    if (splitCanvasEditing) {
+      setSplitCanvasEditing(false)
+      return
+    }
+    setStageView("layout")
+    setSplitCanvasEditing(true)
+  }
+  const seedSplitCanvas = (sourceRatio: number) => {
+    if (!splitCanvasEditing || splitLayeredFreeCrop || !splitScreen.enabled) return
+    const layer1 = seedInitialFreeCropLayer({
+      primaryFit: splitScreen.primaryFit,
+      sourceRatio,
+      targetWidth: freeCropTarget.width,
+      targetHeight: freeCropTarget.height,
+    })
+    const layer2 = createAddedFreeCropLayer([layer1], sourceRatio, freeCropTarget.width, freeCropTarget.height)
+    setReframe("free_crop")
+    form.setFieldValue("freeCrop", { layers: layer2 ? [layer1, layer2] : [layer1] })
+  }
   const workspaceLayout = useMemo(
     () => resolveWorkspaceLayout({ aspectRatio, reframe, twoSpeakers, facecam, splitScreen }),
     [aspectRatio, reframe, twoSpeakers, facecam, splitScreen],
   )
   const workspaceLayoutLabel = useWorkspaceLayoutLabel(workspaceLayout)
   const frameUnavailable = momentDetectionUnavailable && (!freeCropLiveId || !!liveSourceBlock)
-  const cropEditing = workspaceLayout.kind === "free_crop" && stageView === "layout"
+  const cropEditing =
+    (workspaceLayout.kind === "free_crop" || (splitScreen.enabled && aspectRatio === "9:16" && splitCanvasEditing)) &&
+    stageView === "layout"
   const requestedCropSource = useRef<string | null>(null)
   useEffect(() => {
     if (!cropEditing || videoSrc || frameUnavailable || framePreview.running || cropSourcePreview.running ||
@@ -2375,10 +2420,10 @@ function Dashboard() {
     setError("")
   }
 
-  const outputOverlay = (
+  const renderOutputOverlay = (overCrop: boolean) => (
     <WatermarkOverlay
       embedded
-      overCrop={cropEditing}
+      overCrop={overCrop}
       aspectRatio={aspectRatio}
       layers={appliedWatermarkLayers}
       selectedLayerId={activeSelectedLayer?.layerId ?? null}
@@ -2404,9 +2449,10 @@ function Dashboard() {
       onSourceWatermarkChange={setSourceWatermark}
       background={
         <WorkspaceLayoutPreview
-          sourceVideoUrl={videoSrc || undefined}
+          sourceVideoUrl={videoSrc || cropSourcePreview.video?.url || undefined}
           layout={workspaceLayout}
           splitScreen={splitScreen}
+          layeredFreeCrop={splitLayeredFreeCrop}
           targetDurationSec={formValues.duration}
           onChangeSplitScreen={(next) => {
             if (next.enabled) {
@@ -2415,6 +2461,7 @@ function Dashboard() {
             }
             setSplit(next)
           }}
+          onTogglePrimaryFreeCanvas={toggleSplitPrimaryFreeCanvas}
           onSelectPanelImage={(side, id, name) =>
             setSplit((current) => setPanelImage(current, side, id, name))
           }
@@ -2437,6 +2484,7 @@ function Dashboard() {
       }
     />
   )
+  const outputOverlay = renderOutputOverlay(cropEditing)
 
   return <WorkspaceShell user={user}>
     <DesktopToolsBanner />
@@ -2480,6 +2528,7 @@ function Dashboard() {
             onRemoveClip={(clipId) => setSplit((current) => removeReviewClip(current, clipId))}
             key={previewId}
             splitScreen={splitScreen}
+            freeCrop={splitLayeredFreeCrop}
             preview={preview.data}
             clipGoal={clipGoal}
             loading={createPreview.isPending || (!!previewId && preview.isPending) || preview.data?.status === "queued" || preview.data?.status === "running"}
@@ -3405,8 +3454,32 @@ function Dashboard() {
                     </Button>
                   </OutputLayoutMenu>
                 )}
+                {splitLayeredFreeCrop && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        type="button"
+                        variant={splitCanvasEditing ? "default" : "outline"}
+                        size="icon"
+                        data-testid="workspace-split-canvas-edit-toggle"
+                        aria-label={splitCanvasEditing ? t.freeCanvasDoneEditing : t.freeCanvasEditMode}
+                        aria-pressed={splitCanvasEditing}
+                        onClick={() => {
+                          setStageView("layout")
+                          setSplitCanvasEditing((v) => !v)
+                        }}
+                        className="size-11 shrink-0 sm:size-8"
+                      >
+                        <Layers aria-hidden="true" className="size-3.5" />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom">
+                      {splitCanvasEditing ? t.freeCanvasDoneEditing : t.freeCanvasEditMode}
+                    </TooltipContent>
+                  </Tooltip>
+                )}
               </div>
-              <div className={`flex items-center justify-center p-4 ${cropEditing ? "h-[320px] shrink-0 sm:h-[420px] lg:h-auto lg:min-h-0 lg:flex-1" : outputWellHeightClass}`}>
+                <div className={`flex items-center justify-center p-4 ${cropEditing ? "h-[520px] shrink-0 sm:h-[460px] lg:h-auto lg:min-h-0 lg:flex-1" : outputWellHeightClass}`}>
                 {cropEditing ? (
                   <FreeCropSource
                     src={videoSrc}
@@ -3414,9 +3487,26 @@ function Dashboard() {
                     blocked={frameUnavailable}
                     busy={framePreview.running}
                     aspectRatio={aspectRatio}
+                    targetWidth={freeCropTarget.width}
+                    targetHeight={freeCropTarget.height}
                     crop={freeCrop}
-                    onChange={(crop) => form.setFieldValue("freeCrop", crop)}
+                    onChange={splitScreen.enabled && !splitLayeredFreeCrop ? undefined : (crop) => form.setFieldValue("freeCrop", crop)}
+                    onSourceLoad={splitCanvasEditing && !splitLayeredFreeCrop ? seedSplitCanvas : undefined}
+                    fallback={renderOutputOverlay(false)}
+                    onExitLayered={
+                      splitLayeredFreeCrop
+                        ? toggleSplitPrimaryFreeCanvas
+                        : () => form.setFieldValue("freeCrop", DEFAULT_FREE_CROP)
+                    }
                     overlay={outputOverlay}
+                    renderOutput={splitLayeredFreeCrop ? (primaryPanel) => (
+                      <WorkspaceLayoutPreview
+                        layout={workspaceLayout}
+                        splitScreen={splitScreen}
+                        layeredFreeCrop={splitLayeredFreeCrop}
+                        primaryPanel={primaryPanel}
+                      />
+                    ) : undefined}
                   />
                 ) : outputOverlay}
               </div>
@@ -3650,6 +3740,62 @@ function Dashboard() {
                 ))}
               </RadioGroup>
               {reframeDisabled && <FieldDescription>{t.reframeIgnored}</FieldDescription>}
+              {splitScreen.enabled && aspectRatio === "9:16" && (
+                <div className="mt-2 flex items-center justify-between gap-2 rounded-md border border-border bg-card/60 px-2.5 py-2">
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-foreground">{t.freeCanvasPrimaryPanel}</p>
+                    <p className="text-[11px] text-muted-foreground">
+                      {splitLayeredFreeCrop
+                        ? t.freeCanvasLayersSummary.replace("{count}", String(splitLayeredFreeCrop.layers.length))
+                        : t.freeCanvasHint}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {splitLayeredFreeCrop && (
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            type="button"
+                            size="icon"
+                            variant={splitCanvasEditing ? "default" : "outline"}
+                            aria-label={splitCanvasEditing ? t.freeCanvasDoneEditing : t.freeCanvasEditMode}
+                            aria-pressed={splitCanvasEditing}
+                            onClick={() => {
+                              setStageView("layout")
+                              setSplitCanvasEditing((v) => !v)
+                            }}
+                            className="size-11 sm:size-8"
+                          >
+                            <Pencil aria-hidden="true" className="size-3.5" />
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent side="bottom">
+                          {splitCanvasEditing ? t.freeCanvasDoneEditing : t.freeCanvasEditMode}
+                        </TooltipContent>
+                      </Tooltip>
+                    )}
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button
+                          type="button"
+                          size="icon"
+                          variant={splitLayeredFreeCrop ? "default" : "outline"}
+                          data-testid="inspector-split-free-canvas-toggle"
+                          aria-label={splitLayeredFreeCrop ? t.freeCanvasDisable : t.freeCanvasEnable}
+                          aria-pressed={Boolean(splitLayeredFreeCrop)}
+                          onClick={toggleSplitPrimaryFreeCanvas}
+                          className="size-11 sm:size-8"
+                        >
+                          <Layers aria-hidden="true" className="size-3.5" />
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom">
+                        {splitLayeredFreeCrop ? t.freeCanvasDisable : t.freeCanvasEnable}
+                      </TooltipContent>
+                    </Tooltip>
+                  </div>
+                </div>
+              )}
             </Field>
             <Field>
               <FieldLabel>{t.processingOptions}</FieldLabel>
@@ -4641,6 +4787,7 @@ function Dashboard() {
           primarySource={primarySource}
           sourceUrl={formValues.url.trim()}
           splitScreen={splitScreen}
+          freeCrop={splitLayeredFreeCrop}
           initialStart={startSec}
           initialEnd={endSec}
           initialPrimarySegments={initialPrimary}

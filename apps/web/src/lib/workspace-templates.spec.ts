@@ -390,3 +390,26 @@ test("workspace templates preserve explicit watermarks OFF, empty/non-empty brie
   assert.deepEqual(resolvedLegacy.settings.customHashtags, [])
   assert.equal(resolvedLegacy.settings.sourceWatermark, null)
 })
+
+test("layered free crop survives template canonicalization and adds a split canvas chip", () => {
+  const layered: WorkspaceTemplateSettings = {
+    ...baseSettings,
+    facecam: false,
+    reframe: "free_crop",
+    freeCrop: {
+      layers: [
+        { x: 0, y: 0, width: 1, height: 1, outX: 0, outY: 0, outWidth: 1, outHeight: 1 },
+        { x: 0.6, y: 0.1, width: 0.3, height: 0.3, outX: 0.62, outY: 0.05, outWidth: 0.33, outHeight: 0.26 },
+      ],
+    },
+    splitScreen: { ...(baseSettings.splitScreen ?? {}), enabled: true } as WorkspaceTemplateSettings["splitScreen"],
+  }
+  const canonical = canonicalizeTemplateSettings(layered)
+  assert.equal((canonical.freeCrop as { layers: unknown[] }).layers.length, 2)
+  const chips = buildTemplateSummaryChips(layered, {
+    auto: "Auto", manual: "Manual", facecam: "Facecam", twoSpeakers: "2 Speakers", splitScreen: "Split",
+    captions: "Captions", hook: "Hook", watermark: "WM", outro: "Outro", brief: "Brief", hashtags: "Hashtags",
+    reframe: { center_crop: "Center", face_tracking: "Active speaker", blurred_fill: "Blurred", black_bars: "Bars", free_crop: "Canvas" },
+  })
+  assert.ok(chips.includes("Canvas"))
+})

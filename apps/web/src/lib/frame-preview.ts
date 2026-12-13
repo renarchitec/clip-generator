@@ -1,7 +1,7 @@
 import { apiUrl } from "@/lib/desktop"
 import { useMutation, useQuery } from "@tanstack/react-query"
 import { useEffect, useState } from "react"
-import type { FreeCrop } from "./free-crop"
+import { normalizeFreeCrop, type FreeCrop } from "./free-crop"
 import { api, type AspectRatio, type Reframe } from "@/lib/api"
 import { formatTimeInput, parseTimeInput } from "./time-input"
 
@@ -27,7 +27,7 @@ export function formatFrameTime(seconds: number): string {
 
 const frameKey = (params: FrameParams) => JSON.stringify(
   params.sourcePreview ? [params.url.trim(), params.primarySource, params.liveStreamId, "source"] :
-    [params.url.trim(), params.aspectRatio, params.reframe, params.freeCrop, params.twoSpeakers, params.facecam, params.primarySource, params.splitScreen, params.liveStreamId],
+    [params.url.trim(), params.aspectRatio, params.reframe, normalizeFreeCrop(params.freeCrop), params.twoSpeakers, params.facecam, params.primarySource, params.splitScreen, params.liveStreamId],
 )
 const statusOf = (error: unknown) => (error as { status?: number } | null)?.status
 
@@ -50,7 +50,7 @@ export function useFramePreview(params: FrameParams, suggestedSec: number) {
         splitScreen: variables.params.splitScreen,
         aspectRatio: variables.params.aspectRatio,
         reframe: variables.params.reframe,
-        freeCrop: variables.params.freeCrop,
+        freeCrop: normalizeFreeCrop(variables.params.freeCrop),
         twoSpeakers: variables.params.twoSpeakers,
         facecam: variables.params.facecam,
         sourcePreview: variables.params.sourcePreview,

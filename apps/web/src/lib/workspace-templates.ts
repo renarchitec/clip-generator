@@ -7,7 +7,7 @@ import {
   type HookOverlayDuration,
   type MicroPromptConfig,
 } from "./engagement.ts"
-import { normalizeFreeCrop, type FreeCrop } from "./free-crop.ts"
+import { isLayeredFreeCropActive, normalizeFreeCrop, type FreeCrop } from "./free-crop.ts"
 import type { AspectRatio, CaptionLanguage, MaxSourceSec, Reframe, TranscriptSource } from "./api.ts"
 import { DEFAULT_CAPTION_STYLE, normalizeCaptionStyle, type CaptionStyle } from "./caption-style.ts"
 import { parseHookTemplate, type HookTemplate } from "./hook-template.ts"
@@ -282,6 +282,9 @@ export function buildTemplateSummaryChips(
   if (settings.aspectRatio === "9:16") {
     if (settings.splitScreen?.enabled) {
       chips.push(`${labels.splitScreen} ${formatSplitProportions(settings.splitScreen)}`)
+      if (isLayeredFreeCropActive(settings.reframe, settings.freeCrop)) {
+        chips.push(labels.reframe.free_crop ?? "free_crop")
+      }
     } else if (settings.facecam) {
       chips.push(labels.facecam)
     } else if (settings.twoSpeakers) {

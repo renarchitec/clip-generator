@@ -26,6 +26,7 @@ import {
   trimSecondarySegment,
   validateManualRangeParts,
   validateReviewMergeMembers,
+  activeSplitPartBanners,
 } from './split-cuts.ts'
 import { formatTimeInput, parseTimeInput } from './time-input.ts'
 import {
@@ -1357,4 +1358,16 @@ test('remapSplitPartsAfterPrimaryEdit maps descendants, removes deleted parts, a
     kind: 'banners',
     panelImages: { top: { kind: 'upload', mediaType: 'image', mediaId: 't1' } },
   })
+})
+
+test('activeSplitPartBanners maps output time to the banners part owning that primary cut', () => {
+  const segs = [{ startSec: 10, endSec: 14 }, { startSec: 30, endSec: 33 }]
+  const parts = [
+    { kind: 'banners', primaryCutIndices: [0], panelImages: { top: { mediaId: 'a' } } },
+    { kind: 'broll', primaryCutIndices: [1], splitTimeline: [] },
+  ]
+  assert.deepEqual(activeSplitPartBanners(parts, segs, 1), { top: { mediaId: 'a' } })
+  assert.equal(activeSplitPartBanners(parts, segs, 5), null)
+  assert.equal(activeSplitPartBanners(null, segs, 1), null)
+  assert.equal(activeSplitPartBanners([{ kind: 'banners', primaryCutIndices: [0] }], segs, 0), null)
 })

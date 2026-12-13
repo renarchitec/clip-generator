@@ -25,6 +25,7 @@ import {
   type EditorFilmstripSources,
   type EditorSourceSegmentMap,
   type MotionSegment,
+  type PublicThreePanelImages,
   type SplitPart,
 } from "@clipper/shared"
 export {
@@ -53,6 +54,7 @@ import {
   resolvePrimarySegments,
 } from "./split-cuts.ts"
 import { sanitizeCaptionCueEdits, sanitizeMotionSegments } from "./editor-nle.ts"
+import { normalizeFreeCrop } from "./free-crop.ts"
 import type { SourceWatermarkConfig } from "./source-watermark"
 import {
   clampSplitSyncOffset,
@@ -274,6 +276,8 @@ export type EditorData = {
   sourcePrep?: EditorSourcePrep | null
   secondarySources?: Record<string, SecondarySourcePreview>
   splitTimeline?: SplitScreenSegment[]
+  /** Read-only saved range banners for 3-panel Split Screen preview. */
+  panelImages?: PublicThreePanelImages | null
   activeRender?: ActiveRender | null
   lastRender?: LastRender | null
   captionCues?: EditorCaptionSource
@@ -1291,6 +1295,7 @@ export function prepareEditorSaveSettings(
     ...(splitParts !== undefined ? { splitParts } : {}),
     ...(captionCueEdits !== undefined ? { captionCueEdits } : {}),
     ...(motionSegments !== undefined ? { motionSegments } : {}),
+    ...(settings.freeCrop !== undefined ? { freeCrop: normalizeFreeCrop(settings.freeCrop) } : {}),
     watermark: sanitizeEditorWatermarks(settings.watermark),
     sourceWatermark,
     outro: sanitizeEditorOutro(settings.outro),
