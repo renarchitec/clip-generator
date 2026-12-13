@@ -93,6 +93,7 @@ import {
   loadReviewDraft,
   saveReviewDraft,
   type ReviewDraftRange,
+  type ReviewPanelDraftState,
 } from "@/lib/review-draft"
 import {
   isWorkspacePreviewSpanExceeded,
@@ -118,9 +119,10 @@ import {
   effectiveDemoClipsRemaining,
   enqueueMoment,
   failedRunMomentKeys,
-  momentKey,
   removeQueuedMoment,
   resolveMomentState,
+  reviewRangeKey,
+  type MomentTimingInput,
   type QueuedMoment,
 } from "@/lib/review-moments"
 import { WatermarkOverlay } from "@/components/watermark-overlay"
@@ -372,6 +374,7 @@ function Dashboard() {
   const [selectedCueStart, setSelectedCueStart] = useState<number | null>(draft?.selectedCueStart ?? null)
   const [selectedCueEnd, setSelectedCueEnd] = useState<number | null>(draft?.selectedCueEnd ?? null)
   const [cueRanges, setCueRanges] = useState<{ start: number; end: number; hookText?: string }[]>(draft?.cueRanges ?? [])
+  const [reviewState, setReviewState] = useState<ReviewPanelDraftState | null>(draft?.reviewState ?? null)
   const [activeManualIndex, setActiveManualIndex] = useState<number | null>(null)
   const [manualSplitCutIndex, setManualSplitCutIndex] = useState<number | null>(null)
   const [manualTouched, setManualTouched] = useState<Record<string, boolean>>({})
@@ -616,7 +619,8 @@ function Dashboard() {
     [reviewJobData],
   )
   const demoClipsAvailable = effectiveDemoClipsRemaining(demoRemainingClips, reviewJobData, queuedMoments.length)
-  const maxSelectable = isDemo ? Math.min(baseMaxSelectable, demoClipsAvailable ?? 3) : baseMaxSelectable
+  const maxOutputClips = isDemo ? Math.min(baseMaxSelectable, demoClipsAvailable ?? 3) : baseMaxSelectable
+  const maxSelectable = mode === "auto" && reviewFirst ? baseMaxSelectable : maxOutputClips
   const reviewRef = useRef<HTMLDivElement>(null)
   const preview = useQuery({
     queryKey: ["previews", previewId],
@@ -653,6 +657,7 @@ function Dashboard() {
     setCueRanges([])
     setSelectedCueStart(null)
     setSelectedCueEnd(null)
+    setReviewState(null)
     setQueuedMoments([])
     setSubmittingMomentKeys([])
     setPreviewExpired(false)
@@ -1380,6 +1385,7 @@ function Dashboard() {
       cueRanges: reviewFirst ? cueRanges : [],
       selectedCueStart: reviewFirst ? selectedCueStart : null,
       selectedCueEnd: reviewFirst ? selectedCueEnd : null,
+      reviewState: reviewFirst ? reviewState : null,
     })
   }, [
     hookTemplate,
@@ -1421,6 +1427,7 @@ function Dashboard() {
     cueRanges,
     selectedCueStart,
     selectedCueEnd,
+    reviewState,
     previousLiveId,
     editJobId,
     from,
@@ -1454,6 +1461,7 @@ function Dashboard() {
       setCueRanges([])
       setSelectedCueStart(null)
       setSelectedCueEnd(null)
+      setReviewState(null)
       initializedPreview.current = null
       setPreviewId(id)
       void client.invalidateQueries({ queryKey: ["auth", "me"] })
@@ -1953,12 +1961,12 @@ function Dashboard() {
   const renderSelected = (selectedRanges: RangePayload[]) => {
     if (generationLocked.current || momentDetectionUnavailable) return
     setError("")
-    if (isDemo && maxSelectable <= 0) {
+    if (isDemo && maxOutputClips <= 0) {
       setError(t.demoClipsExhausted)
       return
     }
-    if (!selectedRanges.length || selectedRanges.length > maxSelectable || selectedRanges.some(({ start, end }) => !Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start)) {
-      setError(selectedRanges.length > maxSelectable ? t.selectedMomentsOverLimit.replace("{max}", String(maxSelectable)) : t.rangesInvalid)
+    if (!selectedRanges.length || selectedRanges.length > maxOutputClips || selectedRanges.some(({ start, end }) => !Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start)) {
+      setError(selectedRanges.length > maxOutputClips ? t.selectedMomentsOverLimit.replace("{max}", String(maxOutputClips)) : t.rangesInvalid)
       return
     }
     const invalidSource = sourceError(formValues.url, { ranges: selectedRanges }); if (invalidSource) { setError(invalidSource); return }
@@ -1969,7 +1977,7 @@ function Dashboard() {
     }
     appendOrCreateReviewJob.mutate({
       ranges: selectedRanges,
-      keys: selectedRanges.map((range) => momentKey(range.start, range.end)),
+      keys: selectedRanges.map((range) => reviewRangeKey(range)),
       targetJobId: reviewJobId,
     })
   }
@@ -2013,7 +2021,7 @@ function Dashboard() {
   const failedJobMomentKeys = useMemo(() => failedRunMomentKeys(reviewJobData), [reviewJobData])
   const submittingMomentKeySet = useMemo(() => new Set(submittingMomentKeys), [submittingMomentKeys])
   const queuedMomentKeys = useMemo(() => queuedMoments.map((item) => item.key), [queuedMoments])
-  const getMomentState = (moment: { start: number; end: number }) =>
+  const getMomentState = (moment: MomentTimingInput) =>
     resolveMomentState({
       moment,
       clips: reviewJobActiveClips,
@@ -2032,7 +2040,7 @@ function Dashboard() {
     setError(message)
     toast.error(message)
   }
-  const renderMoment = (range: RangePayload) => {
+  const renderMoment = (range: RangePayload, customKey?: string) => {
     if (isEditing || createPreview.isPending || unrelatedActiveJob || momentDetectionUnavailable) return
     setError("")
     if (isDemo && (demoClipsAvailable ?? 0) <= 0) {
@@ -2052,7 +2060,7 @@ function Dashboard() {
       reportMomentError(isDemo ? t.demoDurationHint : t.durationInvalid)
       return
     }
-    const key = momentKey(range.start, range.end)
+    const key = customKey ?? reviewRangeKey(range)
     if (submittingMomentKeySet.has(key) || activeJobMomentKeys.has(key)) return
 
     if (reviewJobIsActive || appendOrCreateReviewJob.isPending) {
@@ -2320,7 +2328,14 @@ function Dashboard() {
       : aspectRatio === "1:1"
         ? "h-[300px] shrink-0 sm:h-[340px] lg:h-auto lg:min-h-0 lg:flex-1"
         : "h-[240px] shrink-0 sm:h-[280px] lg:h-auto lg:min-h-0 lg:flex-1"
-  const reviewSelectedTotal = selectedCandidates.length + cueRanges.length
+  const reviewSelectedTotal = (() => {
+    const activeGroups =
+      reviewState && reviewState.previewId === previewId ? reviewState.groups : []
+    const groupedIds = new Set(activeGroups.flatMap((g) => g.memberIds))
+    const ungroupedCands = selectedCandidates.filter((idx) => !groupedIds.has(`cand:${idx}`)).length
+    const ungroupedCues = cueRanges.filter((r) => !groupedIds.has(`cue:${r.start}-${r.end}`)).length
+    return activeGroups.length + ungroupedCands + ungroupedCues
+  })()
   const dvrSpan = dvrWindow ? dvrWindow.endSec - dvrWindow.startSec : 0
   const liveOffset = (value: string) => {
     if (!dvrWindow || !value.trim()) return value
@@ -2446,7 +2461,7 @@ function Dashboard() {
             </Badge>
           ) : reviewFirst && preview.data?.status === "done" ? (
             <Badge variant="secondary" className="shrink-0 rounded-full font-mono text-[10px] font-normal tabular-nums">
-              {reviewSelectedTotal}/{maxSelectable}
+              {reviewSelectedTotal}/{maxOutputClips}
             </Badge>
           ) : null}
         </div>
@@ -2471,6 +2486,11 @@ function Dashboard() {
             error={previewExpired ? t.previewExpired : createPreview.isError || preview.isError || preview.data?.status === "failed" ? preview.data?.error || t.previewFailed : ""}
             t={t}
             maxSelectable={maxSelectable}
+            maxOutputClips={maxOutputClips}
+            isDemo={isDemo}
+            sourceDurationSec={manualSourceDurationSec}
+            initialReviewState={reviewState}
+            onReviewStateChange={setReviewState}
             selectedCandidates={selectedCandidates}
             setSelectedCandidates={setSelectedCandidates}
             selectedCueStart={selectedCueStart}

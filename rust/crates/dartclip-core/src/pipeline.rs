@@ -283,7 +283,9 @@ pub struct RenderOptions {
     pub primary_segments: Option<Vec<MediaCutSegment>>,
     pub split_screen: Option<Arc<PreparedSplitScreen>>,
     pub split_timeline: Option<Vec<SplitScreenSegment>>,
+    pub split_parts: Option<Vec<SplitPart>>,
     pub panel_images: Option<[PathBuf; 2]>,
+    pub panel_part_images: Option<Vec<[PathBuf; 2]>>,
     pub exact_range: bool,
     pub editor_timeline_version: Option<u8>,
     pub editor_caption_source: Option<EditorCaptionSource>,
@@ -317,7 +319,9 @@ impl Default for RenderOptions {
             primary_segments: None,
             split_screen: None,
             split_timeline: None,
+            split_parts: None,
             panel_images: None,
+            panel_part_images: None,
             exact_range: false,
             editor_timeline_version: None,
             editor_caption_source: None,
@@ -1409,45 +1413,76 @@ impl Pipeline {
         let mut broll = None;
         let mut resolved_split_timeline = None;
         if let (Some(split), Some(layout)) = (split, layout) {
-            let match_start = if stitched_moment.is_some() {
-                0.
-            } else {
-                abs_start
-            };
-            let locked_split = options
-                .composition_analysis
-                .as_ref()
-                .and_then(|a| a.split_timeline.as_deref())
-                .or(options.split_timeline.as_deref());
-            let segments = self
-                .split_timeline(
-                    split,
-                    (match_start, match_start + duration),
-                    stitched_cues.as_deref().unwrap_or(cues),
-                    locked_split,
+            let path = work.path().join("broll_track.mp4");
+            let vol = split.config.secondary_volume.clamp(0., 1.);
+            if let Some(parts) = options.split_parts.as_deref().filter(|p| !p.is_empty()) {
+                let cut_frames: Vec<u64> = options
+                    .primary_segments
+                    .as_deref()
+                    .filter(|c| !c.is_empty())
+                    .map_or_else(
+                        || vec![MediaCutSegment::frames(moment.start, moment.end)],
+                        |cuts| {
+                            cuts.iter()
+                                .map(|c| MediaCutSegment::frames(c.start_sec, c.end_sec))
+                                .collect()
+                        },
+                    );
+                split_screen::render_broll_parts_track(
+                    parts,
+                    &cut_frames,
+                    &split.catalog,
+                    &split.clips,
+                    layout.secondary_w,
+                    layout.secondary_h,
+                    split.config.secondary_fit,
+                    vol > 0.001,
+                    &path,
+                    &self.config.tools,
+                    self.config.filter_threads,
+                    self.config.render_timeout,
                     cancel,
                 )
                 .await?;
-            resolved_split_timeline = Some(segments.clone());
-            let path = work.path().join("broll_track.mp4");
-            let vol = split.config.secondary_volume.clamp(0., 1.);
-            split_screen::render_broll_track(
-                &segments,
-                &split.clips,
-                layout.secondary_w,
-                layout.secondary_h,
-                split.config.secondary_fit,
-                duration,
-                split.config.sync_offset(),
-                split.config.loop_secondary_active(),
-                vol > 0.001,
-                &path,
-                &self.config.tools,
-                self.config.filter_threads,
-                self.config.render_timeout,
-                cancel,
-            )
-            .await?;
+            } else {
+                let match_start = if stitched_moment.is_some() {
+                    0.
+                } else {
+                    abs_start
+                };
+                let locked_split = options
+                    .composition_analysis
+                    .as_ref()
+                    .and_then(|a| a.split_timeline.as_deref())
+                    .or(options.split_timeline.as_deref());
+                let segments = self
+                    .split_timeline(
+                        split,
+                        (match_start, match_start + duration),
+                        stitched_cues.as_deref().unwrap_or(cues),
+                        locked_split,
+                        cancel,
+                    )
+                    .await?;
+                resolved_split_timeline = Some(segments.clone());
+                split_screen::render_broll_track(
+                    &segments,
+                    &split.clips,
+                    layout.secondary_w,
+                    layout.secondary_h,
+                    split.config.secondary_fit,
+                    duration,
+                    split.config.sync_offset(),
+                    split.config.loop_secondary_active(),
+                    vol > 0.001,
+                    &path,
+                    &self.config.tools,
+                    self.config.filter_threads,
+                    self.config.render_timeout,
+                    cancel,
+                )
+                .await?;
+            }
             if let Some(dest) = hook_cover.filter(|_| !is_comp_prep) {
                 if split_screen::extract_split_cover_frame(
                     &self.config.tools.ffmpeg,
@@ -1468,6 +1503,73 @@ impl Pipeline {
             }
             broll = Some((path, vol));
         }
+        let mut timed_panel_paths: Option<[PathBuf; 2]> = None;
+        if let (Some(split), Some(per_cut_pairs)) = (
+            split.filter(|s| s.config.three_panel()),
+            options.panel_part_images.as_deref().filter(|p| !p.is_empty()),
+        ) {
+            let cut_frames: Vec<u64> = options
+                .primary_segments
+                .as_deref()
+                .filter(|c| !c.is_empty())
+                .map_or_else(
+                    || vec![MediaCutSegment::frames(moment.start, moment.end)],
+                    |cuts| {
+                        cuts.iter()
+                            .map(|c| MediaCutSegment::frames(c.start_sec, c.end_sec))
+                            .collect()
+                    },
+                );
+            let coalesce_runs = |side: usize| -> Vec<(PathBuf, u64)> {
+                let mut runs: Vec<(PathBuf, u64)> = Vec::new();
+                for (pair, &frames) in per_cut_pairs.iter().zip(cut_frames.iter()) {
+                    if let Some(last) = runs.last_mut().filter(|(p, _)| *p == pair[side]) {
+                        last.1 += frames;
+                    } else {
+                        runs.push((pair[side].clone(), frames));
+                    }
+                }
+                runs
+            };
+            let (top_h, _center_h, bottom_h) =
+                split_screen::three_panel_dims(split.config.top_pct, split.config.bottom_pct);
+            let (top_fit, _center_fit, bottom_fit) = split.config.three_panel_fits();
+            let (top_frame, bottom_frame) = split.config.three_panel_frames();
+            let top_track = work.path().join("panel_top_track.mp4");
+            let bottom_track = work.path().join("panel_bottom_track.mp4");
+            split_screen::render_three_panel_banner_track(
+                &coalesce_runs(0),
+                1080,
+                top_h,
+                top_fit,
+                top_frame,
+                &top_track,
+                &self.config.tools,
+                self.config.filter_threads,
+                self.config.render_timeout,
+                cancel,
+            )
+            .await?;
+            split_screen::render_three_panel_banner_track(
+                &coalesce_runs(1),
+                1080,
+                bottom_h,
+                bottom_fit,
+                bottom_frame,
+                &bottom_track,
+                &self.config.tools,
+                self.config.filter_threads,
+                self.config.render_timeout,
+                cancel,
+            )
+            .await?;
+            timed_panel_paths = Some([top_track, bottom_track]);
+        }
+        let timed_panels = timed_panel_paths.is_some();
+        let active_panels = timed_panel_paths
+            .as_ref()
+            .map(|[a, b]| [a.as_path(), b.as_path()])
+            .or(panels);
         if let (Some(dest), Some(paths), Some(split)) =
             (hook_cover.filter(|_| !is_comp_prep), panels, split)
         {
@@ -1570,8 +1672,15 @@ impl Pipeline {
                 let (g, base) = manual_facecam_graph_from(in_v, layout, w, h);
                 prefix.extend(g);
                 (prefix, base, None)
-            } else if let Some(split) = split.filter(|_| panels.is_some()) {
-                prefix.extend(split_screen::three_panel_graph_from(in_v, &split.config));
+            } else if let Some(split) = split.filter(|_| active_panels.is_some()) {
+                if timed_panels {
+                    prefix.extend(split_screen::three_panel_graph_from_timed(
+                        in_v,
+                        &split.config,
+                    ));
+                } else {
+                    prefix.extend(split_screen::three_panel_graph_from(in_v, &split.config));
+                }
                 (prefix, "[stacked]".into(), None)
             } else if let (Some(split), Some(layout)) = (split, layout) {
                 let sec_tail = if editor_clock {
@@ -1794,7 +1903,7 @@ impl Pipeline {
                 cmd.args(["-ss", &seek_fmt, "-t", &span_fmt, "-i"])
                     .arg(&video);
             }
-            if let Some(paths) = panels {
+            if let Some(paths) = active_panels {
                 for path in paths {
                     cmd.arg("-i").arg(path);
                 }
@@ -1802,7 +1911,7 @@ impl Pipeline {
             if let Some((path, _)) = &broll {
                 cmd.arg("-i").arg(path);
             }
-            let first_wm_idx = if panels.is_some() {
+            let first_wm_idx = if active_panels.is_some() {
                 3
             } else if broll.is_some() {
                 2
@@ -2541,6 +2650,32 @@ fn explicit_manual_broll_ids(
     }
     let mut allowed = HashSet::new();
     for (_, range) in ranges {
+        if let Some(parts) = range.split_parts.as_deref().filter(|p| !p.is_empty()) {
+            for part in parts {
+                match part {
+                    SplitPart::Broll { split_timeline, .. } => {
+                        if split_timeline.is_empty() {
+                            return None;
+                        }
+                        for seg in split_timeline {
+                            if seg.clip_id.is_empty()
+                                || !split.clips.iter().any(|clip| clip.id == seg.clip_id)
+                                || !seg.at_start.is_finite()
+                                || !seg.at_end.is_finite()
+                                || seg.at_start < 0.
+                                || seg.at_end <= seg.at_start
+                            {
+                                return None;
+                            }
+                            allowed.insert(seg.clip_id.clone());
+                        }
+                    }
+                    SplitPart::Empty { .. } => {}
+                    SplitPart::Banners { .. } => return None,
+                }
+            }
+            continue;
+        }
         let timeline = range.split_timeline.as_deref().filter(|t| !t.is_empty())?;
         let mut starts_at_zero = false;
         for seg in timeline {
@@ -2952,6 +3087,39 @@ impl Pipeline {
             "bottom",
         )?;
         Ok([top, bottom])
+    }
+
+    fn resolve_three_panel_part_images(
+        &self,
+        split: &PreparedSplitScreen,
+        parts: &[SplitPart],
+        cut_count: usize,
+    ) -> Result<([PathBuf; 2], Option<Vec<[PathBuf; 2]>>)> {
+        let mut per_cut: Vec<Option<[PathBuf; 2]>> = vec![None; cut_count];
+        for part in parts {
+            let SplitPart::Banners {
+                primary_cut_indices,
+                panel_images,
+            } = part
+            else {
+                bail!("three-panel splitParts permits only banners entries");
+            };
+            let resolved = self.resolve_three_panel_images(split, panel_images.as_ref())?;
+            for &idx in primary_cut_indices {
+                if idx >= cut_count {
+                    bail!("splitParts primaryCutIndex {idx} out of range");
+                }
+                per_cut[idx] = Some(resolved.clone());
+            }
+        }
+        let pairs: Vec<[PathBuf; 2]> = per_cut
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| p.with_context(|| format!("missing banners splitPart for cut {i}")))
+            .collect::<Result<Vec<_>>>()?;
+        let first = pairs[0].clone();
+        let all_same = pairs.iter().all(|p| *p == first);
+        Ok((first, (!all_same).then_some(pairs)))
     }
 
     async fn split_timeline(
@@ -7834,11 +8002,41 @@ impl Pipeline {
                 cancel,
             )
             .await?;
-        let panel_images =
+        let validated_split_parts = if let Some(parts) = range.split_parts.as_deref() {
+            let edl_cuts = MediaCutSegment::effective_cuts(
+                range.start,
+                range.end,
+                effective_primary_segments.as_deref(),
+            );
+            Some(SplitPart::validate_and_normalize(
+                parts,
+                &edl_cuts,
+                split_config,
+                false,
+            )?)
+        } else {
+            None
+        };
+        let (panel_images, panel_part_images) =
             if let Some(split) = prepared_split.as_deref().filter(|s| s.config.three_panel()) {
-                Some(self.resolve_three_panel_images(split, range.panel_images.as_ref())?)
+                if let Some(parts) = validated_split_parts.as_deref() {
+                    let cut_count = MediaCutSegment::effective_cuts(
+                        range.start,
+                        range.end,
+                        effective_primary_segments.as_deref(),
+                    )
+                    .len();
+                    let (first, timed) =
+                        self.resolve_three_panel_part_images(split, parts, cut_count)?;
+                    (Some(first), timed)
+                } else {
+                    (
+                        Some(self.resolve_three_panel_images(split, range.panel_images.as_ref())?),
+                        None,
+                    )
+                }
             } else {
-                None
+                (None, None)
             };
         let cues = cues_from_editor_caption_source(job.editor_caption_source.as_ref());
         let using_segment_map = mapped_proxy_inputs.is_some();
@@ -7879,7 +8077,9 @@ impl Pipeline {
             primary_segments: effective_primary_segments,
             split_screen: prepared_split,
             split_timeline: range.split_timeline.clone(),
+            split_parts: validated_split_parts,
             panel_images,
+            panel_part_images,
             exact_range: true,
             editor_timeline_version: Some(1),
             editor_caption_source: None,
@@ -8267,9 +8467,10 @@ impl Pipeline {
         .await;
         check_cancel(cancel)?;
         let needs_split_cues = split_config.is_some_and(SplitScreenConfig::auto_match)
-            && valid_ranges
-                .iter()
-                .any(|(_, range)| range.split_timeline.as_ref().is_none_or(Vec::is_empty));
+            && valid_ranges.iter().any(|(_, range)| {
+                range.split_timeline.as_ref().is_none_or(Vec::is_empty)
+                    && range.split_parts.as_ref().is_none_or(Vec::is_empty)
+            });
         let requires_manual_stt = !existing_covers_all
             && (job.captions
                 || (dvr.is_none() && split_config.is_none() && job.hook_text_override.is_none()));
@@ -8448,16 +8649,56 @@ impl Pipeline {
                 cancel,
             )
             .await?;
+        let per_moment_split_parts: Option<Vec<Option<Vec<SplitPart>>>> = if manual {
+            let mut validated = Vec::with_capacity(moments.len());
+            for i in 0..moments.len() {
+                let range = valid_ranges[i].1;
+                if let Some(parts) = range.split_parts.as_deref() {
+                    let cuts = MediaCutSegment::effective_cuts(
+                        range.start,
+                        range.end,
+                        range.primary_segments.as_deref(),
+                    );
+                    validated.push(Some(SplitPart::validate_and_normalize(
+                        parts,
+                        &cuts,
+                        split_config,
+                        false,
+                    )?));
+                } else {
+                    validated.push(None);
+                }
+            }
+            Some(validated)
+        } else {
+            None
+        };
         let per_moment_panels =
             if let Some(split) = prepared_split.as_deref().filter(|s| s.config.three_panel()) {
                 let mut resolved = Vec::with_capacity(moments.len());
                 for i in 0..moments.len() {
-                    let overrides = if manual {
-                        valid_ranges[i].1.panel_images.as_ref()
+                    if let Some(parts) = per_moment_split_parts
+                        .as_ref()
+                        .and_then(|v| v[i].as_deref())
+                    {
+                        let range = valid_ranges[i].1;
+                        let cut_count = MediaCutSegment::effective_cuts(
+                            range.start,
+                            range.end,
+                            range.primary_segments.as_deref(),
+                        )
+                        .len();
+                        resolved.push(
+                            self.resolve_three_panel_part_images(split, parts, cut_count)?,
+                        );
                     } else {
-                        None
-                    };
-                    resolved.push(self.resolve_three_panel_images(split, overrides)?);
+                        let overrides = if manual {
+                            valid_ranges[i].1.panel_images.as_ref()
+                        } else {
+                            None
+                        };
+                        resolved.push((self.resolve_three_panel_images(split, overrides)?, None));
+                    }
                 }
                 Some(resolved)
             } else {
@@ -8486,7 +8727,9 @@ impl Pipeline {
             primary_segments: None,
             split_screen: prepared_split,
             split_timeline: None,
+            split_parts: None,
             panel_images: None,
+            panel_part_images: None,
             exact_range,
             editor_timeline_version: job.editor_timeline_version,
             editor_caption_source: job.editor_caption_source.clone(),
@@ -8755,6 +8998,9 @@ impl Pipeline {
             } else {
                 None
             };
+            opts.split_parts = per_moment_split_parts
+                .as_ref()
+                .and_then(|v| v[i].clone());
             opts.caption_cue_edits = if manual {
                 valid_ranges[i].1.caption_cue_edits.clone()
             } else {
@@ -8765,9 +9011,11 @@ impl Pipeline {
             } else {
                 None
             };
-            opts.panel_images = per_moment_panels.as_ref().map(|panels| panels[i].clone());
-            let match_needs_cues =
-                needs_split_cues && opts.split_timeline.as_ref().is_none_or(Vec::is_empty);
+            opts.panel_images = per_moment_panels.as_ref().map(|panels| panels[i].0.clone());
+            opts.panel_part_images = per_moment_panels.as_ref().and_then(|panels| panels[i].1.clone());
+            let match_needs_cues = needs_split_cues
+                && opts.split_timeline.as_ref().is_none_or(Vec::is_empty)
+                && opts.split_parts.as_ref().is_none_or(Vec::is_empty);
             let mut window = Moment {
                 start: moment.start - offset,
                 end: moment.end - offset,
@@ -9166,6 +9414,7 @@ impl Pipeline {
                 selection_reason: moment.selection_reason.clone(),
                 hook_variants: moment.hook_variants.clone(),
                 micro_prompt_badge: badge_override.cloned(),
+                manual_range_index: manual.then(|| valid_ranges[i].0),
                 editor_caption_source: resolved_caption_source,
                 ..Default::default()
             };

@@ -193,6 +193,30 @@ export class MediaResolverService {
 
     return Promise.all(
       ranges.map(async (range) => {
+        if (range.splitParts?.length) {
+          const resolvedParts = await Promise.all(
+            range.splitParts.map(async (part) => {
+              if (part.kind !== 'banners') {
+                throw new BadRequestException('Layout tiga panel hanya mengizinkan bagian banners.');
+              }
+              const top = part.panelImages?.top ? await resolveImage(part.panelImages.top) : undefined;
+              const bottom = part.panelImages?.bottom ? await resolveImage(part.panelImages.bottom) : undefined;
+              if (!(top ?? globalTop) || !(bottom ?? globalBottom)) {
+                throw new BadRequestException('Setiap momen pada layout tiga panel membutuhkan gambar atas dan bawah.');
+              }
+              const panelImages: ThreePanelImages | undefined = top || bottom
+                ? { ...(top ? { top } : {}), ...(bottom ? { bottom } : {}) }
+                : undefined;
+              return {
+                kind: 'banners' as const,
+                primaryCutIndices: [...part.primaryCutIndices],
+                ...(panelImages ? { panelImages } : {}),
+              };
+            }),
+          );
+          const { panelImages: _old, ...rest } = range;
+          return { ...rest, splitParts: resolvedParts };
+        }
         const top = range.panelImages?.top ? await resolveImage(range.panelImages.top) : undefined;
         const bottom = range.panelImages?.bottom ? await resolveImage(range.panelImages.bottom) : undefined;
         if (!(top ?? globalTop) || !(bottom ?? globalBottom)) {

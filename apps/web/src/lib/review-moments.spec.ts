@@ -5,9 +5,11 @@ import {
   enqueueMoment,
   failedRunMomentKeys,
   findMatchingClip,
+  mergedGroupKey,
   momentKey,
   removeQueuedMoment,
   resolveMomentState,
+  reviewRangeKey,
 } from "./review-moments.ts"
 
 // 1. Stable moment keys with 0.1s rounding
@@ -129,6 +131,63 @@ assert.equal(
     1,
   ),
   2,
+)
+
+// 7. Merged group keys stay separate from member keys and match stitched outputs
+const mergedSegments = [
+  { startSec: 10, endSec: 20 },
+  { startSec: 100, endSec: 115 },
+]
+const grpKey = mergedGroupKey(["cand:0", "cue:100-115"], mergedSegments)
+const rangeKey = reviewRangeKey({ start: 10, end: 115, primarySegments: mergedSegments })
+assert.notEqual(grpKey, momentKey(10, 20))
+assert.notEqual(rangeKey, momentKey(10, 20))
+assert.notEqual(rangeKey, momentKey(100, 115))
+
+// Active run with stitched range marks group as generating without affecting individual members
+const stitchedRunKeys = activeRunMomentKeys({
+  status: "running",
+  mode: "manual",
+  ranges: [{ start: 10, end: 115, primarySegments: mergedSegments }],
+})
+assert.equal(
+  resolveMomentState({
+    moment: { start: 10, end: 115, primarySegments: mergedSegments, memberIds: ["cand:0", "cue:100-115"] },
+    clips: [],
+    activeJobKeys: stitchedRunKeys,
+    failedJobKeys: new Set(),
+    submittingKeys: new Set(),
+    queuedKeys: [],
+  }).status,
+  "generating",
+)
+assert.equal(
+  resolveMomentState({
+    moment: { start: 10, end: 20 },
+    clips: [],
+    activeJobKeys: stitchedRunKeys,
+    failedJobKeys: new Set(),
+    submittingKeys: new Set(),
+    queuedKeys: [],
+  }).status,
+  "idle",
+)
+
+// Stitched clip matches by firstStart + stitchedDuration (10..35) or manualRangeIndex slot
+const stitchedClips = [
+  { id: "c-member", startSec: 10, endSec: 20, deletedAt: null },
+  { id: "c-stitched", startSec: 10, endSec: 35, deletedAt: null, manualRangeIndex: 0 },
+]
+assert.equal(
+  findMatchingClip({ start: 10, end: 115, primarySegments: mergedSegments }, stitchedClips)?.id,
+  "c-stitched",
+)
+assert.equal(
+  findMatchingClip(
+    { start: 10, end: 115, primarySegments: mergedSegments, manualRangeIndex: 0 },
+    [{ id: "c-slot", startSec: 0, endSec: 25, deletedAt: null, manualRangeIndex: 0 }],
+  )?.id,
+  "c-slot",
 )
 
 console.log("review-moments self-check passed")

@@ -494,6 +494,11 @@ function JobDetail() {
                       return (
                         <li key={`${range.start}-${range.end}-${index}`} className="flex items-start justify-between gap-3 rounded-lg border border-border/70 bg-card px-3 py-2 text-sm">
                           <span className="min-w-0 flex-1">
+                            {range.title && (
+                              <span className="mb-0.5 block truncate text-xs font-medium text-foreground">
+                                {range.title}
+                              </span>
+                            )}
                             {segments ? (
                               <span className="block space-y-1">
                                 <span className="block break-words font-mono text-xs tabular-nums text-foreground">

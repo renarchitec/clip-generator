@@ -1,4 +1,4 @@
-import { normalizeEditorCaptionText } from "@clipper/shared"
+import { normalizeEditorCaptionText, type SplitPart } from "@clipper/shared"
 import {
   CAPTION_EDIT_MAX_COUNT,
   FILMSTRIP_CELLS_PER_PAGE,
@@ -1155,6 +1155,7 @@ export type EditorHistorySnapshot = {
   end: number
   primarySegments: MediaCutSegment[] | null | undefined
   splitTimeline: SplitScreenSegment[] | null | undefined
+  splitParts?: SplitPart[] | null | undefined
   captionCueEdits: CaptionCueEdit[] | null | undefined
   motionSegments: MotionSegment[] | null | undefined
   selectedTrack: "primary" | "secondary"
@@ -1177,6 +1178,7 @@ function historyDataEqual(a: EditorHistorySnapshot, b: EditorHistorySnapshot): b
     a.end === b.end &&
     JSON.stringify(a.primarySegments ?? null) === JSON.stringify(b.primarySegments ?? null) &&
     JSON.stringify(a.splitTimeline ?? null) === JSON.stringify(b.splitTimeline ?? null) &&
+    JSON.stringify(a.splitParts ?? null) === JSON.stringify(b.splitParts ?? null) &&
     JSON.stringify(a.captionCueEdits ?? null) === JSON.stringify(b.captionCueEdits ?? null) &&
     JSON.stringify(a.motionSegments ?? null) === JSON.stringify(b.motionSegments ?? null)
   )

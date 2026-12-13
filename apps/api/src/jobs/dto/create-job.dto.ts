@@ -1,6 +1,6 @@
-import { CLIP_GOALS, HOOK_MOTION_PRESETS, HOOK_TEMPLATES, type ClipCandidateScores, type ClipGoal, type HookMotionPreset, type HookTemplate, type HookVariant, type MicroPromptConfig } from '@clipper/shared';
+import { CLIP_GOALS, HOOK_MOTION_PRESETS, HOOK_TEMPLATES, type ClipCandidateScores, type ClipGoal, type HookMotionPreset, type HookTemplate, type HookVariant, type MicroPromptConfig, type SplitPart } from '@clipper/shared';
 import { SplitScreenSegmentDto, ThreePanelImagesDto } from '../../media/media.dto';
-import { registerDecorator, ValidationArguments, ValidationOptions } from 'class-validator';
+import { registerDecorator, ValidateIf, ValidationArguments, ValidationOptions } from 'class-validator';
 import { Type } from 'class-transformer';
 import { ApiExtraModels, ApiPropertyOptional } from '@nestjs/swagger';
 import { ClipSelectionDto } from './clip-selection.dto';
@@ -142,6 +142,10 @@ export class ManualRangeDto {
   @ValidateNested()
   @Type(() => ThreePanelImagesDto)
   panelImages?: ThreePanelImagesDto;
+
+  @ValidateIf((o: ManualRangeDto) => o.splitParts !== undefined)
+  @IsArray()
+  splitParts?: SplitPart[];
 }
 
 /** Pengaturan chroma key (greenscreen) untuk video watermark. */

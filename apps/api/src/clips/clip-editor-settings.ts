@@ -17,13 +17,16 @@ import {
   MOTION_EASINGS,
   MOTION_PRESETS,
   REFRAME_MODES,
+  SPLIT_SYNC_OFFSET_MAX,
+  SPLIT_SYNC_OFFSET_MIN,
   TRANSCRIPT_SOURCES,
   editorSegmentFrames,
   normalizeCaptionStyle,
   normalizeCustomHashtags,
   normalizeHookMotion,
+  normalizeSplitSyncOffset,
 } from '@clipper/shared';
-import type { ClipEditorSettings, MediaCutSegment, SaveClipEditorRequest } from '@clipper/shared';
+import type { ClipEditorSettings, MediaCutSegment, SaveClipEditorRequest, SplitPart, SplitScreenConfig } from '@clipper/shared';
 import { CreateJobDto } from '../jobs/dto/create-job.dto';
 import { watermarkListSchema, watermarkSettingsSchema } from '../watermarks/watermark-helpers';
 import { hookDisplayModeSchema, hookOverlayDurationSchema, microPromptSchema } from '../workspaces/engagement-settings';
@@ -64,6 +67,179 @@ const splitTimelineSchema = z.array(z.object({
   .min(1).max(30).refine((cuts) => validCuts(cuts.map(({ atStart, atEnd }) => [atStart, atEnd])),
     'Secondary cuts must be sorted, at least 0.2 seconds long, and non-overlapping.');
 
+const primaryCutIndicesSchema = z.array(z.number().int().nonnegative())
+  .min(1)
+  .max(30)
+  .refine(
+    (indices) => indices.every((idx, i) => i === 0 || idx > indices[i - 1]),
+    'primaryCutIndices must be unique and strictly ascending.',
+  );
+
+const threePanelImageSourceSchema = z.object({
+  kind: z.literal('upload'),
+  mediaType: z.literal('image'),
+  mediaId: z.string().trim().min(1),
+  label: z.string().max(200).optional(),
+}).strict();
+
+const threePanelImagesSchema = z.object({
+  top: threePanelImageSourceSchema.optional(),
+  bottom: threePanelImageSourceSchema.optional(),
+}).strict();
+
+const brollSplitPartSchema = z.object({
+  kind: z.literal('broll'),
+  primaryCutIndices: primaryCutIndicesSchema,
+  splitTimeline: splitTimelineSchema,
+  syncOffsetSec: z.number().finite().min(SPLIT_SYNC_OFFSET_MIN).max(SPLIT_SYNC_OFFSET_MAX).optional(),
+  loopSecondary: z.boolean().optional(),
+}).strict();
+
+const emptySplitPartSchema = z.object({
+  kind: z.literal('empty'),
+  primaryCutIndices: primaryCutIndicesSchema,
+}).strict();
+
+const bannersSplitPartSchema = z.object({
+  kind: z.literal('banners'),
+  primaryCutIndices: primaryCutIndicesSchema,
+  panelImages: threePanelImagesSchema.optional(),
+}).strict();
+
+export const splitPartsSchema = z.array(
+  z.discriminatedUnion('kind', [
+    brollSplitPartSchema,
+    emptySplitPartSchema,
+    bannersSplitPartSchema,
+  ]),
+).min(1).max(30);
+
+export function validateAndNormalizeSplitParts(
+  parts: SplitPart[],
+  primaryCuts: readonly MediaCutSegment[],
+  splitScreen: Pick<SplitScreenConfig, 'enabled' | 'layout' | 'clips'> | null | undefined,
+): SplitPart[] {
+  if (!splitScreen?.enabled) {
+    throw new BadRequestException('splitParts requires splitScreen to be enabled.');
+  }
+  const cutCount = primaryCuts.length;
+  if (cutCount < 1 || cutCount > 30) {
+    throw new BadRequestException('Primary cuts count must be between 1 and 30.');
+  }
+  if (parts.length < 1 || parts.length > 30) {
+    throw new BadRequestException('splitParts must contain between 1 and 30 entries.');
+  }
+
+  const seen = new Set<number>();
+  let prevFirst = -1;
+  for (let i = 0; i < parts.length; i++) {
+    const indices = parts[i].primaryCutIndices;
+    if (!indices.length) {
+      throw new BadRequestException(`splitParts.${i}: primaryCutIndices must not be empty.`);
+    }
+    if (indices[0] <= prevFirst) {
+      throw new BadRequestException('splitParts entries must be sorted by their first primaryCutIndex.');
+    }
+    prevFirst = indices[0];
+    for (let j = 0; j < indices.length; j++) {
+      const idx = indices[j];
+      if (!Number.isInteger(idx) || idx < 0 || idx >= cutCount) {
+        throw new BadRequestException(`splitParts.${i}: primaryCutIndex ${idx} is out of range.`);
+      }
+      if (j > 0 && idx <= indices[j - 1]) {
+        throw new BadRequestException(`splitParts.${i}: primaryCutIndices must be strictly ascending.`);
+      }
+      if (seen.has(idx)) {
+        throw new BadRequestException(`splitParts: primaryCutIndex ${idx} is duplicated.`);
+      }
+      seen.add(idx);
+    }
+  }
+  if (seen.size !== cutCount) {
+    throw new BadRequestException('splitParts must partition all primary cuts exactly once.');
+  }
+
+  const isThreePanel = splitScreen.layout === 'three_panel';
+  const clipIds = new Set(splitScreen.clips.map((c) => c.id));
+
+  return parts.map((part, i): SplitPart => {
+    if (isThreePanel) {
+      if (part.kind !== 'banners') {
+        throw new BadRequestException(`splitParts.${i}: three-panel layout permits only banners entries.`);
+      }
+      const panelImages = part.panelImages && (part.panelImages.top || part.panelImages.bottom)
+        ? {
+            ...(part.panelImages.top ? { top: part.panelImages.top } : {}),
+            ...(part.panelImages.bottom ? { bottom: part.panelImages.bottom } : {}),
+          }
+        : undefined;
+      return {
+        kind: 'banners',
+        primaryCutIndices: [...part.primaryCutIndices],
+        ...(panelImages ? { panelImages } : {}),
+      };
+    }
+
+    if (part.kind === 'banners') {
+      throw new BadRequestException(`splitParts.${i}: banners entries are only valid for three-panel layout.`);
+    }
+    if (part.kind === 'empty') {
+      return {
+        kind: 'empty',
+        primaryCutIndices: [...part.primaryCutIndices],
+      };
+    }
+
+    const partFrames = part.primaryCutIndices.reduce(
+      (sum, idx) => sum + editorSegmentFrames(primaryCuts[idx].startSec, primaryCuts[idx].endSec),
+      0,
+    );
+    const partDurationSec = partFrames / 30;
+    const loopSecondary = part.loopSecondary === true;
+    const syncOffsetSec = part.syncOffsetSec !== undefined
+      ? normalizeSplitSyncOffset(part.syncOffsetSec)
+      : undefined;
+
+    const normalizedTimeline = part.splitTimeline.map((seg, segIdx) => {
+      if (!clipIds.has(seg.clipId)) {
+        throw new BadRequestException(`splitParts.${i}.splitTimeline.${segIdx}: unknown secondary clipId "${seg.clipId}".`);
+      }
+      let atEnd = seg.atEnd;
+      if (!loopSecondary) {
+        if (seg.atStart >= partDurationSec - 1e-6) {
+          throw new BadRequestException(
+            `splitParts.${i}.splitTimeline.${segIdx}: atStart (${seg.atStart}) exceeds part duration (${partDurationSec.toFixed(3)}s).`,
+          );
+        }
+        if (atEnd > partDurationSec) {
+          atEnd = Math.round(partDurationSec * 1000) / 1000;
+        }
+        if (atEnd - seg.atStart < 0.2 - 1e-9) {
+          throw new BadRequestException(
+            `splitParts.${i}.splitTimeline.${segIdx}: segment duration after clamping to part duration is shorter than 0.2s.`,
+          );
+        }
+      }
+      return {
+        clipId: seg.clipId,
+        atStart: seg.atStart,
+        atEnd,
+        ...(seg.sourceStartSec !== undefined ? { sourceStartSec: seg.sourceStartSec } : {}),
+        ...(seg.sourceEndSec !== undefined ? { sourceEndSec: seg.sourceEndSec } : {}),
+        ...(seg.reason !== undefined ? { reason: seg.reason } : {}),
+      };
+    });
+
+    return {
+      kind: 'broll',
+      primaryCutIndices: [...part.primaryCutIndices],
+      splitTimeline: normalizedTimeline,
+      ...(syncOffsetSec !== undefined ? { syncOffsetSec } : {}),
+      ...(loopSecondary ? { loopSecondary: true } : {}),
+    };
+  });
+}
+
 const captionCueEditSchema = z.object({
   cueId: z.string().regex(EDITOR_ID_REGEX, 'Invalid cueId.'),
   startSec: time.optional(),
@@ -86,6 +262,7 @@ const settingsSchema = z.object({
   end: z.number().finite().positive(),
   primarySegments: primarySegmentsSchema.nullable().optional(),
   splitTimeline: splitTimelineSchema.nullable().optional(),
+  splitParts: splitPartsSchema.nullable().optional(),
   captionCueEdits: z.array(captionCueEditSchema).max(EDITOR_CAPTION_EDIT_MAX).nullable().optional(),
   motionSegments: z.array(motionSegmentSchema).max(EDITOR_MAX_MOTION_SEGMENTS).nullable().optional(),
   reframe: z.enum(REFRAME_MODES).optional(),
@@ -118,7 +295,11 @@ const settingsSchema = z.object({
 }).strict().refine(({ start, end, primarySegments }) => {
   if (primarySegments != null) return true;
   return end - start >= 0.2 - 1e-9 && editorSegmentFrames(start, end) >= EDITOR_MIN_SEGMENT_FRAMES;
-}, { path: ['end'], message: 'End must be at least 0.2 seconds (6 frames) after start.' });
+}, { path: ['end'], message: 'End must be at least 0.2 seconds (6 frames) after start.' })
+  .refine(({ splitParts, splitTimeline }) => !(splitParts != null && splitTimeline != null), {
+    path: ['splitParts'],
+    message: 'splitParts and splitTimeline are mutually exclusive.',
+  });
 
 const requestSchema = z.object({
   mode: z.enum(['overwrite', 'new']),

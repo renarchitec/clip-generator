@@ -2404,6 +2404,241 @@ pub struct ThreePanelImages {
     pub bottom: Option<ThreePanelImageSource>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum SplitPart {
+    #[serde(rename_all = "camelCase")]
+    Broll {
+        primary_cut_indices: Vec<usize>,
+        split_timeline: Vec<SplitScreenSegment>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sync_offset_sec: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        loop_secondary: Option<bool>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Empty {
+        primary_cut_indices: Vec<usize>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Banners {
+        primary_cut_indices: Vec<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        panel_images: Option<ThreePanelImages>,
+    },
+}
+
+impl SplitPart {
+    pub fn primary_cut_indices(&self) -> &[usize] {
+        match self {
+            Self::Broll {
+                primary_cut_indices,
+                ..
+            }
+            | Self::Empty {
+                primary_cut_indices,
+            }
+            | Self::Banners {
+                primary_cut_indices,
+                ..
+            } => primary_cut_indices,
+        }
+    }
+
+    pub fn validate_and_normalize(
+        parts: &[Self],
+        primary_cuts: &[MediaCutSegment],
+        split_screen: Option<&SplitScreenConfig>,
+        reject_client_file_paths: bool,
+    ) -> Result<Vec<Self>> {
+        let Some(split) = split_screen.filter(|s| s.enabled) else {
+            bail!("splitParts requires splitScreen to be enabled");
+        };
+        let cut_count = primary_cuts.len();
+        if !(1..=30).contains(&cut_count) {
+            bail!("primary cuts count must be between 1 and 30");
+        }
+        if !(1..=30).contains(&parts.len()) {
+            bail!("splitParts must contain between 1 and 30 entries");
+        }
+
+        let mut seen = vec![false; cut_count];
+        let mut prev_first: Option<usize> = None;
+        for (i, part) in parts.iter().enumerate() {
+            let indices = part.primary_cut_indices();
+            if indices.is_empty() || indices.len() > 30 {
+                bail!("splitParts[{i}]: primaryCutIndices must contain between 1 and 30 entries");
+            }
+            if let Some(prev) = prev_first {
+                if indices[0] <= prev {
+                    bail!("splitParts entries must be sorted by their first primaryCutIndex");
+                }
+            }
+            prev_first = Some(indices[0]);
+            for (j, &idx) in indices.iter().enumerate() {
+                if idx >= cut_count {
+                    bail!("splitParts[{i}]: primaryCutIndex {idx} is out of range");
+                }
+                if j > 0 && idx <= indices[j - 1] {
+                    bail!("splitParts[{i}]: primaryCutIndices must be strictly ascending");
+                }
+                if seen[idx] {
+                    bail!("splitParts: primaryCutIndex {idx} is duplicated");
+                }
+                seen[idx] = true;
+            }
+        }
+        if seen.iter().any(|&v| !v) {
+            bail!("splitParts must partition all primary cuts exactly once");
+        }
+
+        let is_three_panel = split.three_panel();
+        let clip_ids: std::collections::HashSet<&str> =
+            split.clips.iter().map(|c| c.id.as_str()).collect();
+        let mut out = Vec::with_capacity(parts.len());
+
+        for (i, part) in parts.iter().enumerate() {
+            match part {
+                Self::Banners {
+                    primary_cut_indices,
+                    panel_images,
+                } => {
+                    if !is_three_panel {
+                        bail!("splitParts[{i}]: banners entries are only valid for three-panel layout");
+                    }
+                    if reject_client_file_paths {
+                        if let Some(imgs) = panel_images {
+                            for side in [&imgs.top, &imgs.bottom].into_iter().flatten() {
+                                if side.file_path.as_deref().is_some_and(|p| !p.is_empty()) {
+                                    bail!("splitParts[{i}]: client-supplied filePath is not allowed");
+                                }
+                                if side.kind != MediaSourceKind::Upload
+                                    || side.media_type != MediaType::Image
+                                    || side.media_id.as_deref().map(str::trim).unwrap_or("").is_empty()
+                                {
+                                    bail!("splitParts[{i}]: invalid three-panel image source");
+                                }
+                            }
+                        }
+                    }
+                    let cleaned = panel_images.as_ref().and_then(|imgs| {
+                        if imgs.top.is_none() && imgs.bottom.is_none() {
+                            None
+                        } else {
+                            Some(imgs.clone())
+                        }
+                    });
+                    out.push(Self::Banners {
+                        primary_cut_indices: primary_cut_indices.clone(),
+                        panel_images: cleaned,
+                    });
+                }
+                Self::Empty {
+                    primary_cut_indices,
+                } => {
+                    if is_three_panel {
+                        bail!("splitParts[{i}]: three-panel layout permits only banners entries");
+                    }
+                    out.push(Self::Empty {
+                        primary_cut_indices: primary_cut_indices.clone(),
+                    });
+                }
+                Self::Broll {
+                    primary_cut_indices,
+                    split_timeline,
+                    sync_offset_sec,
+                    loop_secondary,
+                } => {
+                    if is_three_panel {
+                        bail!("splitParts[{i}]: three-panel layout permits only banners entries");
+                    }
+                    if !(1..=30).contains(&split_timeline.len()) {
+                        bail!("splitParts[{i}]: splitTimeline must contain between 1 and 30 segments");
+                    }
+                    let norm_offset = match *sync_offset_sec {
+                        Some(v) => {
+                            if !v.is_finite() || !(-300.0..=300.0).contains(&v) {
+                                bail!("splitParts[{i}]: syncOffsetSec must be between -300 and 300");
+                            }
+                            let rounded = (v * 100.).round() / 100.;
+                            (rounded.abs() >= 1e-4).then_some(rounded)
+                        }
+                        None => None,
+                    };
+                    let loop_flag = loop_secondary.unwrap_or(false);
+                    let part_frames: u64 = primary_cut_indices
+                        .iter()
+                        .map(|&idx| {
+                            MediaCutSegment::frames(
+                                primary_cuts[idx].start_sec,
+                                primary_cuts[idx].end_sec,
+                            )
+                        })
+                        .sum();
+                    let part_dur = part_frames as f64 / 30.;
+                    let mut norm_timeline = Vec::with_capacity(split_timeline.len());
+                    for (seg_idx, seg) in split_timeline.iter().enumerate() {
+                        if seg.clip_id.is_empty() || !clip_ids.contains(seg.clip_id.as_str()) {
+                            bail!("splitParts[{i}].splitTimeline[{seg_idx}]: unknown secondary clipId");
+                        }
+                        if !seg.at_start.is_finite()
+                            || !seg.at_end.is_finite()
+                            || seg.at_start < 0.
+                            || seg.at_end < 0.
+                            || seg.at_end - seg.at_start < 0.2 - 1e-9
+                        {
+                            bail!("splitParts[{i}].splitTimeline[{seg_idx}]: invalid segment bounds");
+                        }
+                        if seg_idx > 0
+                            && seg.at_start < split_timeline[seg_idx - 1].at_end - 0.001
+                        {
+                            bail!("splitParts[{i}].splitTimeline[{seg_idx}]: segments must be sorted and non-overlapping");
+                        }
+                        if let Some(s) = seg.source_start_sec {
+                            if !s.is_finite() || s < 0. {
+                                bail!("splitParts[{i}].splitTimeline[{seg_idx}]: invalid sourceStartSec");
+                            }
+                        }
+                        if let Some(e) = seg.source_end_sec {
+                            let s = seg.source_start_sec.unwrap_or(0.);
+                            if !e.is_finite() || e <= s + 0.05 {
+                                bail!("splitParts[{i}].splitTimeline[{seg_idx}]: sourceEndSec must be > sourceStartSec + 0.05");
+                            }
+                        }
+                        let mut at_end = seg.at_end;
+                        if !loop_flag {
+                            if seg.at_start >= part_dur - 1e-6 {
+                                bail!("splitParts[{i}].splitTimeline[{seg_idx}]: atStart exceeds part duration");
+                            }
+                            if at_end > part_dur {
+                                at_end = (part_dur * 1000.).round() / 1000.;
+                            }
+                            if at_end - seg.at_start < 0.2 - 1e-9 {
+                                bail!("splitParts[{i}].splitTimeline[{seg_idx}]: segment shorter than 0.2s after clamping to part duration");
+                            }
+                        }
+                        norm_timeline.push(SplitScreenSegment {
+                            at_start: seg.at_start,
+                            at_end,
+                            clip_id: seg.clip_id.clone(),
+                            source_start_sec: seg.source_start_sec,
+                            source_end_sec: seg.source_end_sec,
+                            reason: seg.reason.clone(),
+                        });
+                    }
+                    out.push(Self::Broll {
+                        primary_cut_indices: primary_cut_indices.clone(),
+                        split_timeline: norm_timeline,
+                        sync_offset_sec: norm_offset,
+                        loop_secondary: loop_flag.then_some(true),
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManualRange {
@@ -2433,6 +2668,8 @@ pub struct ManualRange {
     pub split_timeline: Option<Vec<SplitScreenSegment>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub panel_images: Option<ThreePanelImages>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split_parts: Option<Vec<SplitPart>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caption_cue_edits: Option<Vec<CaptionCueEdit>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2482,6 +2719,28 @@ impl ManualRange {
             MotionSegment::validate_list(&segments, total_frames)?;
             (!segments.is_empty()).then_some(segments)
         };
+        let split_timeline: Option<Vec<SplitScreenSegment>> =
+            serde_json::from_value(first(v, &["splitTimeline", "split_timeline"]).clone()).ok();
+        let panel_images: Option<ThreePanelImages> =
+            serde_json::from_value(first(v, &["panelImages", "panel_images"]).clone()).ok();
+        let raw_split_parts = first(v, &["splitParts", "split_parts"]);
+        let split_parts = if raw_split_parts.is_null() {
+            None
+        } else {
+            let parts: Vec<SplitPart> =
+                serde_json::from_value(raw_split_parts.clone()).context("invalid splitParts")?;
+            if parts.is_empty() || parts.len() > 30 {
+                bail!("splitParts must contain between 1 and 30 entries");
+            }
+            if split_timeline.as_ref().is_some_and(|t| !t.is_empty())
+                || panel_images
+                    .as_ref()
+                    .is_some_and(|p| p.top.is_some() || p.bottom.is_some())
+            {
+                bail!("splitParts is mutually exclusive with splitTimeline and panelImages");
+            }
+            Some(parts)
+        };
         Ok(Self {
             start,
             end,
@@ -2501,14 +2760,9 @@ impl ManualRange {
                 &["hookVariants", "hook_variants"],
             )),
             micro_prompt_badge: MicroPromptBadge::from_payload(v),
-            split_timeline: serde_json::from_value(
-                first(v, &["splitTimeline", "split_timeline"]).clone(),
-            )
-            .ok(),
-            panel_images: serde_json::from_value(
-                first(v, &["panelImages", "panel_images"]).clone(),
-            )
-            .ok(),
+            split_timeline,
+            panel_images,
+            split_parts,
             caption_cue_edits,
             motion_segments,
         })
@@ -3176,6 +3430,12 @@ pub struct ClipResult {
     pub micro_prompt_badge: Option<MicroPromptBadge>,
     #[serde(alias = "platform_captions", skip_serializing_if = "Option::is_none")]
     pub platform_captions: Option<PlatformCaptions>,
+    #[serde(
+        default,
+        alias = "manual_range_index",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub manual_range_index: Option<usize>,
     #[serde(
         default,
         alias = "editor_caption_source",

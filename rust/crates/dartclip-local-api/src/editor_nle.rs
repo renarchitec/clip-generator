@@ -1697,6 +1697,7 @@ pub(crate) fn compute_composition_signature(
     s: &Value,
     public_split: &Value,
     split_timeline: &Value,
+    split_parts: &Value,
 ) -> String {
     let payload = json!({
         "clipId": clip_id,
@@ -1710,6 +1711,7 @@ pub(crate) fn compute_composition_signature(
         "facecamLayout": s["facecamLayout"],
         "splitScreen": public_split,
         "splitTimeline": split_timeline,
+        "splitParts": split_parts,
     });
     keyed_sha256_hex(b"composition-sig-v1", &[payload.to_string().as_bytes()])
 }
@@ -1790,7 +1792,14 @@ async fn build_composition_plan(
     let start = edl_cuts[0].start_sec;
     let end = edl_cuts.last().unwrap().end_sec;
 
-    let (local_primary_rel, mut split, three_panel, resolved_three_ranges, split_timeline) = {
+    let (
+        local_primary_rel,
+        mut split,
+        three_panel,
+        resolved_three_ranges,
+        split_timeline,
+        split_parts,
+    ) = {
         let db = state.db();
         let known_duration = ctx.job["primarySource"]["durationSec"].as_f64();
         if known_duration.is_some_and(|d| end > d + 0.001) {
@@ -1824,6 +1833,27 @@ async fn build_composition_plan(
                 }
             }
         }
+        let split_cfg: Option<dartclip_core::models::SplitScreenConfig> =
+            if split["enabled"] == true {
+                serde_json::from_value(split.clone()).ok()
+            } else {
+                None
+            };
+        let split_parts = if !s["splitParts"].is_null() {
+            let parts: Vec<dartclip_core::models::SplitPart> =
+                serde_json::from_value(s["splitParts"].clone())
+                    .map_err(|_| ApiError::bad("Invalid splitParts"))?;
+            let normalized = dartclip_core::models::SplitPart::validate_and_normalize(
+                &parts,
+                &edl_cuts,
+                split_cfg.as_ref(),
+                true,
+            )
+            .map_err(|e| ApiError::bad(format!("Invalid splitParts: {e}")))?;
+            json!(normalized)
+        } else {
+            Value::Null
+        };
         let mut base_ranges = json!([{
             "start": start,
             "end": end,
@@ -1832,7 +1862,9 @@ async fn build_composition_plan(
             base_ranges[0]["primarySegments"] = json!(edl_cuts);
         }
         let resolved_three = if split["enabled"] == true && three_panel {
-            if let Some(images) = ctx.range.get("panelImages") {
+            if !split_parts.is_null() {
+                base_ranges[0]["splitParts"] = split_parts.clone();
+            } else if let Some(images) = ctx.range.get("panelImages") {
                 base_ranges[0]["panelImages"] = images.clone();
             }
             match jobs::resolve_three_panel_ranges(&db, &base_ranges, &split) {
@@ -1852,7 +1884,8 @@ async fn build_composition_plan(
                 .as_array()
                 .is_some_and(|cs| cs.iter().any(|c| c["id"] == *cid))
         };
-        let split_timeline = if valid_split && !s["splitTimeline"].is_null() {
+        let split_timeline = if valid_split && split_parts.is_null() && !s["splitTimeline"].is_null()
+        {
             let cuts: Vec<dartclip_core::models::SplitScreenSegment> =
                 serde_json::from_value(s["splitTimeline"].clone())
                     .map_err(|_| ApiError::bad("Invalid splitTimeline"))?;
@@ -1871,6 +1904,7 @@ async fn build_composition_plan(
             three_panel,
             resolved_three,
             split_timeline,
+            split_parts,
         )
     };
 
@@ -1883,6 +1917,7 @@ async fn build_composition_plan(
         s,
         &public_split,
         &split_timeline,
+        &split_parts,
     );
 
     let mut generations: Vec<FileGen> = Vec::new();
@@ -1965,6 +2000,20 @@ async fn build_composition_plan(
                     generations.push(gen);
                 }
             }
+            if let Some(parts) = ranges[0]["splitParts"].as_array() {
+                for part in parts {
+                    for side in ["top", "bottom"] {
+                        if let Some(fp) = part["panelImages"][side]["filePath"].as_str() {
+                            let Some((_, gen)) = inspect_file_gen(clips_dir, fp) else {
+                                return Ok(CompositionPlanOutcome::Unavailable(
+                                    "three_panel_incomplete",
+                                ));
+                            };
+                            generations.push(gen);
+                        }
+                    }
+                }
+            }
         } else {
             if let Some(clips) = split.get_mut("clips").and_then(Value::as_array_mut) {
                 for c in clips.iter_mut() {
@@ -2035,7 +2084,40 @@ async fn build_composition_plan(
                     }
                 }
             }
-            if !split_timeline.is_null() && !sec_offsets.is_empty() {
+            if !split_parts.is_null() {
+                let mut rebased = split_parts.clone();
+                if !sec_offsets.is_empty() {
+                    let round3 = |v: f64| (v * 1000.).round() / 1000.;
+                    if let Some(parts) = rebased.as_array_mut() {
+                        for part in parts.iter_mut() {
+                            if part["kind"] != "broll" {
+                                continue;
+                            }
+                            if let Some(arr) = part["splitTimeline"].as_array_mut() {
+                                for seg in arr.iter_mut() {
+                                    if let Some(cid) = seg["clipId"].as_str() {
+                                        if let Some(&shift) =
+                                            sec_offsets.get(cid).filter(|&&s| s > 0.)
+                                        {
+                                            let rs = round3(
+                                                (seg["sourceStartSec"].as_f64().unwrap_or(shift)
+                                                    - shift)
+                                                    .max(0.),
+                                            );
+                                            seg["sourceStartSec"] = json!(rs);
+                                            if let Some(re) = seg["sourceEndSec"].as_f64() {
+                                                seg["sourceEndSec"] =
+                                                    json!(round3(re - shift).max(rs + 0.05));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ranges[0]["splitParts"] = rebased;
+            } else if !split_timeline.is_null() && !sec_offsets.is_empty() {
                 let mut rebased = split_timeline.clone();
                 if let Some(arr) = rebased.as_array_mut() {
                     let round3 = |v: f64| (v * 1000.).round() / 1000.;

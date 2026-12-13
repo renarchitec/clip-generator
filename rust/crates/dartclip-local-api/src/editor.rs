@@ -4,9 +4,10 @@ use axum::{
     http::HeaderMap,
 };
 use dartclip_core::models::{
-    valid_editor_id, CaptionCueEdit, ClipGoal, EditorCaptionSource, HookDisplayMode,
+    valid_editor_id, CaptionCueEdit, ClipGoal, ClipResult, EditorCaptionSource, HookDisplayMode,
     HookOverlayDuration, HookTemplate, JobProgress, MediaCutSegment, MicroPromptBadge,
-    MotionSegment, ShareSaveAction, SplitScreenSegment, EDITOR_MIN_SEGMENT_FRAMES,
+    MotionSegment, ShareSaveAction, SplitPart, SplitScreenConfig, SplitScreenSegment,
+    EDITOR_MIN_SEGMENT_FRAMES,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::time::{Duration, Instant};
@@ -320,6 +321,7 @@ const KEYS: &[&str] = &[
     "splitScreen",
     "primarySegments",
     "splitTimeline",
+    "splitParts",
     "captionCueEdits",
     "motionSegments",
 ];
@@ -457,6 +459,7 @@ pub(crate) fn load(state: &AppState, db: &Connection, id: &str) -> ApiResult<Con
     for key in [
         "primarySegments",
         "splitTimeline",
+        "splitParts",
         "captionCueEdits",
         "motionSegments",
     ] {
@@ -494,9 +497,21 @@ pub(crate) fn load(state: &AppState, db: &Connection, id: &str) -> ApiResult<Con
 }
 
 fn original_range(job: &Value, clip: &Value, has_snapshot: bool) -> Value {
+    original_range_with_index(job, clip, has_snapshot, None)
+}
+
+fn original_range_with_index(
+    job: &Value,
+    clip: &Value,
+    has_snapshot: bool,
+    manual_range_index: Option<usize>,
+) -> Value {
     let Some(ranges) = job["ranges"].as_array() else {
         return Value::Null;
     };
+    if let Some(idx) = manual_range_index.filter(|&i| i < ranges.len()) {
+        return ranges[idx].clone();
+    }
     let same_start = ranges.iter().filter(|range| {
         range["start"]
             .as_f64()
@@ -539,6 +554,79 @@ fn original_range(job: &Value, clip: &Value, has_snapshot: bool) -> Value {
         })
         .cloned()
         .unwrap_or_default()
+}
+
+pub(crate) fn snapshot_initial_clip_settings(
+    db: &Connection,
+    clip_id: &str,
+    job_id: &str,
+    clip: &ClipResult,
+) -> ApiResult<()> {
+    let job = db::snapshot(db, job_id)?;
+    if clip_merge::is_merged_master(&job["primarySource"]) {
+        return Ok(());
+    }
+    let clip_json = json!({
+        "title": clip.title,
+        "startSec": clip.start,
+        "endSec": clip.end,
+        "hookText": clip.hook_text,
+    });
+    let mut settings = json!({
+        "start": clip.start,
+        "end": clip.end,
+        "hookText": clip.hook_text,
+    });
+    for &key in KEYS {
+        settings[key] = job[key].clone();
+    }
+    if let Some(badge) = &clip.micro_prompt_badge {
+        settings["microPrompt"] = json!(badge);
+    }
+    if settings["hookTemplate"].is_null() {
+        settings["hookTemplate"] = json!("editorial");
+    }
+    if !settings["hookMotion"].is_object() {
+        settings["hookMotion"] = json!({"entrance": "none", "exit": "none"});
+    }
+    if job["watermarks"].as_array().is_some_and(|a| !a.is_empty()) {
+        settings["watermark"] = job["watermarks"].clone();
+    }
+    let mut range = original_range_with_index(&job, &clip_json, false, clip.manual_range_index);
+    public(&mut range);
+    for key in [
+        "primarySegments",
+        "splitTimeline",
+        "splitParts",
+        "captionCueEdits",
+        "motionSegments",
+    ] {
+        if let Some(val) = range.get(key).filter(|v| v.is_array()) {
+            settings[key] = val.clone();
+        }
+    }
+    if let Some((start, end)) = settings["primarySegments"]
+        .as_array()
+        .filter(|cuts| !cuts.is_empty())
+        .map(|cuts| (cuts[0]["startSec"].clone(), cuts[cuts.len() - 1]["endSec"].clone()))
+    {
+        settings["start"] = start;
+        settings["end"] = end;
+    }
+    settings["editorRange"] = json!({
+        "primarySegments": range["primarySegments"],
+        "splitTimeline": range["splitTimeline"],
+        "splitParts": range["splitParts"],
+        "panelImages": range["panelImages"],
+        "captionCueEdits": range["captionCueEdits"],
+        "motionSegments": range["motionSegments"],
+    });
+    public(&mut settings);
+    db.execute(
+        "INSERT OR IGNORE INTO editor_clips(clip_id,settings) VALUES(?1,?2)",
+        params![clip_id, settings.to_string()],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn primary_local_source(
@@ -969,6 +1057,8 @@ struct WorkspacePreview {
     start: f64,
     end: f64,
     #[serde(default)]
+    primary_segments: Option<Vec<MediaCutSegment>>,
+    #[serde(default)]
     secondary_clips: Vec<Value>,
     sync_offset_sec: Option<f64>,
     #[serde(default)]
@@ -1019,7 +1109,20 @@ async fn workspace_preview(
     let Json(request) = body.map_err(ApiError::bad)?;
     let valid_range =
         |start: f64, end: f64| start.is_finite() && end.is_finite() && start >= 0. && end > start;
-    if !valid_range(request.start, request.end)
+    let canonical_primary = if let Some(raw_cuts) = request.primary_segments.as_deref() {
+        let Some(cuts) = MediaCutSegment::canonicalize_list(raw_cuts, None) else {
+            return Err(ApiError::bad("Invalid workspace preview primarySegments"));
+        };
+        Some(cuts)
+    } else {
+        None
+    };
+    let (eff_start, eff_end) = if let Some(cuts) = canonical_primary.as_deref() {
+        (cuts[0].start_sec, cuts.last().unwrap().end_sec)
+    } else {
+        (request.start, request.end)
+    };
+    if !valid_range(eff_start, eff_end)
         || request.secondary_clips.len() > 10
         || request.split_timeline.len() > 30
     {
@@ -1092,12 +1195,15 @@ async fn workspace_preview(
     let (primary, secondary) = {
         let db = state.db();
         let primary = workspace_source(&state, &db, &request.primary_source, || {
-            Ok((request.start, request.end))
+            Ok((eff_start, eff_end))
         })?;
-        let settings = json!({
-            "start": request.start, "end": request.end,
+        let mut settings = json!({
+            "start": eff_start, "end": eff_end,
             "splitScreen": { "syncOffsetSec": request.sync_offset_sec.unwrap_or(0.).clamp(-300., 300.) },
         });
+        if let Some(cuts) = &canonical_primary {
+            settings["primarySegments"] = json!(cuts);
+        }
         let timeline = json!(timeline);
         let mut secondary = Vec::new();
         for clip in request
@@ -1123,7 +1229,41 @@ async fn workspace_preview(
     };
 
     let mut store = state.0.editor_source.write().await;
-    let mut resolve = |source, offset, clip_id, retry| match source {
+    let primary_retry = request.retry && request.retry_secondary_clip_id.is_none();
+    let primary = match primary {
+        PreviewSource::Local(url) => editor_source::ResolvedSource {
+            source_url: Some(url),
+            source_timeline_offset: Some(0.),
+            source_segment_map: None,
+            source_prep: None,
+        },
+        PreviewSource::Remote { url, range } => {
+            let clusters = canonical_primary
+                .as_deref()
+                .filter(|cuts| cuts.len() >= 2)
+                .map(MediaCutSegment::cluster_editor_source_segments)
+                .filter(|c| c.len() >= 2);
+            if let Some(segs) = clusters {
+                store.resolve_segments(
+                    &state,
+                    editor_source::WORKSPACE_SCOPE,
+                    &url,
+                    segs,
+                    primary_retry,
+                )
+            } else {
+                store.resolve(
+                    &state,
+                    editor_source::WORKSPACE_SCOPE,
+                    &url,
+                    range,
+                    None,
+                    primary_retry,
+                )
+            }
+        }
+    };
+    let mut resolve_sec = |source, offset, clip_id, retry| match source {
         PreviewSource::Local(url) => editor_source::ResolvedSource {
             source_url: Some(url),
             source_timeline_offset: Some(offset),
@@ -1139,20 +1279,17 @@ async fn workspace_preview(
             retry,
         ),
     };
-    let primary = resolve(
-        primary,
-        0.,
-        None,
-        request.retry && request.retry_secondary_clip_id.is_none(),
-    );
     let mut result = json!({
         "sourceUrl": primary.source_url, "sourceTimelineOffset": primary.source_timeline_offset,
         "sourcePrep": primary.source_prep,
     });
+    if let Some(map) = primary.source_segment_map {
+        result["sourceSegmentMap"] = json!(map);
+    }
     if !secondary.is_empty() {
         let mut sources = serde_json::Map::new();
         for (id, offset, source) in secondary {
-            let resolved = resolve(
+            let resolved = resolve_sec(
                 source,
                 offset,
                 Some(id),
@@ -1199,7 +1336,7 @@ pub(crate) fn secondary_prep_range(
     clip: &Value,
 ) -> ApiResult<(f64, f64)> {
     let start = clip["startSec"].as_f64().unwrap_or(0.);
-    let margin = settings["splitScreen"]["syncOffsetSec"]
+    let mut margin = settings["splitScreen"]["syncOffsetSec"]
         .as_f64()
         .unwrap_or(0.)
         .abs()
@@ -1212,20 +1349,50 @@ pub(crate) fn secondary_prep_range(
                 .sum()
         },
     );
-    let segment_end = timeline
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|segment| segment["clipId"] == clip["id"])
-        .filter_map(|cut| {
-            cut["sourceEndSec"].as_f64().or_else(|| {
-                Some(
-                    cut["sourceStartSec"].as_f64().unwrap_or(0.) + cut["atEnd"].as_f64()?
-                        - cut["atStart"].as_f64()?,
-                )
+    let mut segment_end = 0.0_f64;
+    if let Some(parts) = settings["splitParts"].as_array().filter(|p| !p.is_empty()) {
+        for part in parts {
+            if part["kind"] != "broll" {
+                continue;
+            }
+            let mut touches = false;
+            if let Some(segs) = part["splitTimeline"].as_array() {
+                for cut in segs {
+                    if cut["clipId"] != clip["id"] {
+                        continue;
+                    }
+                    touches = true;
+                    if let Some(end) = cut["sourceEndSec"].as_f64().or_else(|| {
+                        Some(
+                            cut["sourceStartSec"].as_f64().unwrap_or(0.) + cut["atEnd"].as_f64()?
+                                - cut["atStart"].as_f64()?,
+                        )
+                    }) {
+                        segment_end = segment_end.max(end);
+                    }
+                }
+            }
+            if touches {
+                let offset = part["syncOffsetSec"].as_f64().unwrap_or(0.).abs() + 15.;
+                margin = margin.max(offset);
+            }
+        }
+    } else {
+        segment_end = timeline
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|segment| segment["clipId"] == clip["id"])
+            .filter_map(|cut| {
+                cut["sourceEndSec"].as_f64().or_else(|| {
+                    Some(
+                        cut["sourceStartSec"].as_f64().unwrap_or(0.) + cut["atEnd"].as_f64()?
+                            - cut["atStart"].as_f64()?,
+                    )
+                })
             })
-        })
-        .fold(0., f64::max);
+            .fold(0., f64::max);
+    }
     let end = start + (duration.max(segment_end) + margin).max(15.);
     clamp_secondary_range(clip, (start, end))
 }
@@ -1449,9 +1616,11 @@ pub(crate) fn validate_and_merge_settings_patch(ctx: &Context, patch: &Value) ->
             "captionStyle" | "sourceWatermark" | "outro" | "splitScreen" => {
                 val.is_null() || val.is_object()
             }
-            "primarySegments" | "splitTimeline" | "captionCueEdits" | "motionSegments" => {
-                val.is_null() || val.is_array()
-            }
+            "primarySegments"
+            | "splitTimeline"
+            | "splitParts"
+            | "captionCueEdits"
+            | "motionSegments" => val.is_null() || val.is_array(),
             "watermark" => val.is_null() || val.is_object() || val.is_array(),
             _ => false,
         };
@@ -1459,6 +1628,14 @@ pub(crate) fn validate_and_merge_settings_patch(ctx: &Context, patch: &Value) ->
             return Err(ApiError::bad(format!("Invalid editor setting: {key}")));
         }
         s[key] = val.clone();
+    }
+
+    if fields.get("splitParts").is_some_and(|v| !v.is_null())
+        && fields.get("splitTimeline").is_some_and(|v| !v.is_null())
+    {
+        return Err(ApiError::bad(
+            "splitParts and splitTimeline are mutually exclusive",
+        ));
     }
 
     if let Some(raw_edits) = fields.get("captionCueEdits") {
@@ -1583,6 +1760,7 @@ fn prepare(
     ctx: &Context,
     s: &mut Value,
     timeline_patch: Option<&Value>,
+    split_parts_patch: Option<&Value>,
     composition_preview_key: Option<&str>,
     render_id: &str,
 ) -> ApiResult<JobData> {
@@ -1662,7 +1840,7 @@ fn prepare(
     for &key in KEYS {
         if !matches!(
             key,
-            "primarySegments" | "splitTimeline" | "captionCueEdits" | "motionSegments"
+            "primarySegments" | "splitTimeline" | "splitParts" | "captionCueEdits" | "motionSegments"
         ) {
             raw[key] = s[key].clone()
         }
@@ -1707,6 +1885,51 @@ fn prepare(
         },
     )?;
     let three_panel = split["layout"] == "three_panel";
+    let split_cfg: Option<SplitScreenConfig> = if split["enabled"] == true {
+        serde_json::from_value(split.clone()).ok()
+    } else {
+        None
+    };
+    let same_trim = Some(start) == ctx.settings["start"].as_f64()
+        && Some(end) == ctx.settings["end"].as_f64()
+        && s.get("primarySegments") == ctx.settings.get("primarySegments");
+    let resolved_split_parts: Option<Value> = if let Some(patch) = split_parts_patch {
+        if patch.is_null() {
+            Some(Value::Null)
+        } else {
+            let parts: Vec<SplitPart> = serde_json::from_value(patch.clone())
+                .map_err(|_| ApiError::bad("Invalid splitParts"))?;
+            let normalized = SplitPart::validate_and_normalize(
+                &parts,
+                &edl_cuts,
+                split_cfg.as_ref(),
+                true,
+            )
+            .map_err(|e| ApiError::bad(format!("Invalid splitParts: {e}")))?;
+            Some(json!(normalized))
+        }
+    } else if timeline_patch.is_some_and(|v| !v.is_null()) {
+        None
+    } else if same_trim && split["enabled"] == true {
+        ctx.range["splitParts"]
+            .as_array()
+            .filter(|parts| !parts.is_empty())
+            .and_then(|_| {
+                let parts: Vec<SplitPart> =
+                    serde_json::from_value(ctx.range["splitParts"].clone()).ok()?;
+                let normalized = SplitPart::validate_and_normalize(
+                    &parts,
+                    &edl_cuts,
+                    split_cfg.as_ref(),
+                    false,
+                )
+                .ok()?;
+                Some(json!(normalized))
+            })
+    } else {
+        None
+    };
+    let has_active_split_parts = resolved_split_parts.as_ref().is_some_and(|v| !v.is_null());
     if let Some(clips) = split.get_mut("clips").and_then(Value::as_array_mut) {
         for c in clips.iter_mut() {
             if c["kind"] != "url" {
@@ -1719,11 +1942,25 @@ fn prepare(
             }
         }
         if three_panel {
-            if let Some(images) = ctx.range.get("panelImages") {
+            if let Some(parts) = resolved_split_parts.as_ref().filter(|v| !v.is_null()) {
+                raw["ranges"][0]["splitParts"] = parts.clone();
+            } else if let Some(images) = ctx.range.get("panelImages") {
                 raw["ranges"][0]["panelImages"] = images.clone();
             }
             raw["ranges"] = jobs::resolve_three_panel_ranges(db, &raw["ranges"], &split)?;
         }
+    }
+    if let Some(parts) = resolved_split_parts {
+        if !parts.is_null() {
+            if !three_panel {
+                raw["ranges"][0]["splitParts"] = parts.clone();
+            }
+            s["splitParts"] = parts;
+        } else {
+            s["splitParts"] = Value::Null;
+        }
+    } else {
+        s.as_object_mut().unwrap().remove("splitParts");
     }
     let valid_split = split["enabled"] == true && !three_panel;
     let owns_clip = |id: &Value| {
@@ -1731,7 +1968,9 @@ fn prepare(
             .as_array()
             .is_some_and(|clips| clips.iter().any(|clip| clip["id"] == *id))
     };
-    let timeline = if let Some(patch) = timeline_patch {
+    let timeline = if has_active_split_parts {
+        None
+    } else if let Some(patch) = timeline_patch {
         if !patch.is_null() {
             let cuts: Vec<SplitScreenSegment> = serde_json::from_value(patch.clone())
                 .map_err(|_| ApiError::bad("Invalid splitTimeline"))?;
@@ -1797,6 +2036,7 @@ fn prepare(
             s,
             &s["splitScreen"],
             s.get("splitTimeline").unwrap_or(&Value::Null),
+            s.get("splitParts").unwrap_or(&Value::Null),
         );
         editor_nle::verify_composition_key_for_save(state, clip_id, revision, &sig, comp_key)?
     } else {
@@ -1807,6 +2047,7 @@ fn prepare(
     s["editorRange"] = json!({
         "primarySegments": range["primarySegments"],
         "splitTimeline": range["splitTimeline"],
+        "splitParts": range["splitParts"],
         "panelImages": range["panelImages"],
         "captionCueEdits": range["captionCueEdits"],
         "motionSegments": range["motionSegments"],
@@ -1879,6 +2120,7 @@ async fn save(
             &ctx,
             &mut s,
             fields.get("splitTimeline"),
+            fields.get("splitParts"),
             composition_preview_key,
             &render_id,
         )?;

@@ -21,6 +21,7 @@ import {
 } from '@clipper/shared';
 import { CLIP_PUBLICATION_SELECT } from '../clips/clip-publications';
 import { sanitizeEditorCaptionSource } from '../clips/clip-editor-nle.helpers';
+import { buildInitialClipEditorSnapshot } from '../clips/clip-editor.service';
 import { readClipHookSettings } from '../clips/clip-hook-settings';
 import { demoClipReceipt, lockDemoAccount } from '../demo/demo-clip-quota';
 import { DEMO_CLIP_QUOTA_EXHAUSTED } from '../demo/demo-policy';
@@ -186,6 +187,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
         startSec: clip.start,
         endSec: clip.end,
         filePath,
+        manualRangeIndex: clip.manualRangeIndex,
         ...sanitizeClipSocialMetadata(clip),
         platformCaptions: platformCaptionsJson(sanitizePlatformCaptions(clip.platformCaptions)) ?? Prisma.DbNull,
         ...sanitizeClipRetentionMetadata(clip),
@@ -233,7 +235,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
 
       const existing = await tx.job.findUnique({
         where: { id: jobId },
-        select: { workspaceId: true, clips: { select: { id: true, filePath: true, deletedAt: true } } },
+        include: { clips: { select: { id: true, filePath: true, deletedAt: true } } },
       });
       const byFilePath = new Map(existing?.clips.map((clip) => [clip.filePath, clip]));
       // A demo receipt survives hard deletion, so only update its existing clip.
@@ -241,11 +243,31 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
         ? clips.slice(0, 1)
         : clips.filter((clip) => clip.filePath === receipt && byFilePath.has(clip.filePath));
 
-      for (const clip of accepted) {
+      for (const { manualRangeIndex, ...clip } of accepted) {
         const found = byFilePath.get(clip.filePath);
 
         if (!found) {
-          const created = await tx.clip.create({ data: { ...clip, jobId, workspaceId: existing?.workspaceId ?? null } });
+          const initialSnapshot = existing
+            ? buildInitialClipEditorSnapshot(
+                existing,
+                {
+                  title: clip.title,
+                  startSec: clip.startSec,
+                  endSec: clip.endSec,
+                  hookText: clip.hookText ?? null,
+                  engagement: (clip.engagement ?? null) as Prisma.JsonValue,
+                },
+                manualRangeIndex,
+              )
+            : undefined;
+          const created = await tx.clip.create({
+            data: {
+              ...clip,
+              ...(initialSnapshot ? { editorSettings: initialSnapshot as unknown as Prisma.InputJsonValue } : {}),
+              jobId,
+              workspaceId: existing?.workspaceId ?? null,
+            },
+          });
           byFilePath.set(clip.filePath, {
             id: created.id,
             filePath: clip.filePath,
@@ -343,9 +365,27 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
       });
       if (found) return;
 
-      const job = await tx.job.findUnique({ where: { id: jobId }, select: { workspaceId: true } });
+      const job = await tx.job.findUnique({ where: { id: jobId } });
       if (!job) return;
-      await tx.clip.create({ data: { ...data, jobId, workspaceId: job.workspaceId ?? null } });
+      const initialSnapshot = buildInitialClipEditorSnapshot(
+        job,
+        {
+          title: data.title,
+          startSec: data.startSec,
+          endSec: data.endSec,
+          hookText: data.hookText ?? null,
+          engagement: (data.engagement ?? null) as Prisma.JsonValue,
+        },
+        clip.manualRangeIndex,
+      );
+      await tx.clip.create({
+        data: {
+          ...data,
+          editorSettings: initialSnapshot as unknown as Prisma.InputJsonValue,
+          jobId,
+          workspaceId: job.workspaceId ?? null,
+        },
+      });
     });
   }
 

@@ -25,6 +25,7 @@ import {
   type EditorFilmstripSources,
   type EditorSourceSegmentMap,
   type MotionSegment,
+  type SplitPart,
 } from "@clipper/shared"
 export {
   areSegmentsCoveredByProxyMap,
@@ -105,6 +106,7 @@ export type Settings = Pick<
   splitScreen?: SplitScreenConfig | null
   primarySegments?: MediaCutSegment[] | null
   splitTimeline?: SplitScreenSegment[] | null
+  splitParts?: SplitPart[] | null
   captionCueEdits?: CaptionCueEdit[] | null
   motionSegments?: MotionSegment[] | null
 }
@@ -168,6 +170,7 @@ export function canApplyWorkspaceSplitCut(input: {
   primarySegments?: MediaCutSegment[] | null
   sourceUrl?: string | null
   sourcePrep?: EditorSourcePrep | null
+  sourceSegmentMap?: readonly EditorSourceSegmentMap[] | null
   offset: number
   duration: number
   sourceDurationSec?: number | null
@@ -182,23 +185,31 @@ export function canApplyWorkspaceSplitCut(input: {
   if (input.sourceKind !== "url") {
     return { ok: true }
   }
-  if (
-    isWorkspacePreviewSpanExceeded({
-      sourceKind: input.sourceKind,
-      startSec: outStart,
-      endSec: outEnd,
-      isDesktop: input.isDesktop,
-    })
-  ) {
+  const hasSparseProxyMap = Boolean(
+    isValidEditorProxySegmentMap(input.sourceSegmentMap) ||
+      (Array.isArray(input.sourcePrep?.coveredSegments) && input.sourcePrep.coveredSegments.length > 0),
+  )
+  const spanCap = workspacePreviewSpanCapSec(input.isDesktop)
+  const spanExceeded = hasSparseProxyMap
+    ? resolved.some((seg) => seg.endSec - seg.startSec > spanCap + 1e-6)
+    : isWorkspacePreviewSpanExceeded({
+        sourceKind: input.sourceKind,
+        startSec: outStart,
+        endSec: outEnd,
+        isDesktop: input.isDesktop,
+      })
+  if (spanExceeded) {
     return { ok: false, reason: "span_exceeded" }
   }
   const covered = isRangeCoveredBySource({
     sourceUrl: input.sourceUrl,
     sourcePrep: input.sourcePrep,
+    sourceSegmentMap: input.sourceSegmentMap,
     offset: input.offset,
     duration: input.duration,
     trimStart: outStart,
     trimEnd: outEnd,
+    segments: resolved,
     sourceDurationSec: input.sourceDurationSec,
   })
   if (!covered) {
@@ -1126,6 +1137,81 @@ export function sanitizeEditorSplitTimeline(
   return clean.length > 0 ? clean : null
 }
 
+/** Sanitizes authoritative splitParts; preserves null when explicitly cleared and omits when undefined. */
+export function sanitizeEditorSplitParts(
+  raw: Settings["splitParts"],
+  splitScreen: SplitScreenConfig | null | undefined,
+): SplitPart[] | null | undefined {
+  if (raw === undefined) return undefined
+  if (raw === null) return null
+  if (!Array.isArray(raw) || raw.length === 0) return null
+  const isThreePanel = splitScreen?.enabled && splitScreen.layout === "three_panel"
+  const clips = splitScreen?.enabled && !isThreePanel ? splitScreen.clips : []
+  const clipIds = new Set(clips.map((clip) => clip.id))
+  const clean: SplitPart[] = []
+  for (const entry of raw) {
+    if (!entry || !Array.isArray(entry.primaryCutIndices) || entry.primaryCutIndices.length === 0) {
+      continue
+    }
+    const indices = Array.from(
+      new Set(
+        entry.primaryCutIndices.filter((idx) => Number.isInteger(idx) && idx >= 0),
+      ),
+    ).sort((a, b) => a - b)
+    if (indices.length === 0) continue
+    if (entry.kind === "empty") {
+      if (isThreePanel) continue
+      clean.push({ primaryCutIndices: indices, kind: "empty" })
+    } else if (entry.kind === "banners") {
+      if (splitScreen?.enabled && !isThreePanel) continue
+      const top = entry.panelImages?.top?.mediaId
+        ? {
+            kind: "upload" as const,
+            mediaType: "image" as const,
+            mediaId: entry.panelImages.top.mediaId,
+            ...(entry.panelImages.top.label ? { label: entry.panelImages.top.label } : {}),
+          }
+        : undefined
+      const bottom = entry.panelImages?.bottom?.mediaId
+        ? {
+            kind: "upload" as const,
+            mediaType: "image" as const,
+            mediaId: entry.panelImages.bottom.mediaId,
+            ...(entry.panelImages.bottom.label ? { label: entry.panelImages.bottom.label } : {}),
+          }
+        : undefined
+      clean.push({
+        primaryCutIndices: indices,
+        kind: "banners",
+        ...(top || bottom ? { panelImages: { ...(top ? { top } : {}), ...(bottom ? { bottom } : {}) } } : {}),
+      })
+    } else if (entry.kind === "broll") {
+      if (isThreePanel) continue
+      const sanitizedTimeline = sanitizeEditorSplitTimeline(entry.splitTimeline)
+      const filtered =
+        sanitizedTimeline && splitScreen !== undefined
+          ? sanitizedTimeline.filter((cut) => clipIds.has(cut.clipId))
+          : sanitizedTimeline
+      if (!filtered || filtered.length === 0) {
+        clean.push({ primaryCutIndices: indices, kind: "empty" })
+        continue
+      }
+      const syncOffsetSec = clampSplitSyncOffset(entry.syncOffsetSec)
+      const loopSecondary = Boolean(entry.loopSecondary)
+      clean.push({
+        primaryCutIndices: indices,
+        kind: "broll",
+        splitTimeline: filtered,
+        ...(syncOffsetSec !== 0 ? { syncOffsetSec } : {}),
+        ...(loopSecondary ? { loopSecondary: true } : {}),
+      })
+    }
+  }
+  if (clean.length === 0) return null
+  clean.sort((a, b) => a.primaryCutIndices[0] - b.primaryCutIndices[0])
+  return clean
+}
+
 /** Builds the strict payload expected by POST /api/clips/:id/editor on both cloud and desktop APIs. */
 export function prepareEditorSaveSettings(
   settings: Settings,
@@ -1141,7 +1227,11 @@ export function prepareEditorSaveSettings(
     settings.start,
     settings.end,
   )
-  let splitTimeline = sanitizeEditorSplitTimeline(settings.splitTimeline)
+  const splitParts = sanitizeEditorSplitParts(settings.splitParts, splitScreen)
+  let splitTimeline =
+    Array.isArray(splitParts) && splitParts.length > 0
+      ? undefined
+      : sanitizeEditorSplitTimeline(settings.splitTimeline)
   if (splitTimeline && splitScreen !== undefined) {
     const clips = splitScreen?.enabled && splitScreen.layout !== "three_panel" ? splitScreen.clips : []
     splitTimeline = splitTimeline.filter((cut) => clips.some((clip) => clip.id === cut.clipId))
@@ -1150,6 +1240,7 @@ export function prepareEditorSaveSettings(
   const {
     primarySegments: _rawPrimarySegments,
     splitTimeline: _rawSplitTimeline,
+    splitParts: _rawSplitParts,
     captionCueEdits: _rawCaptionCueEdits,
     motionSegments: _rawMotionSegments,
     ...restSettings
@@ -1174,6 +1265,7 @@ export function prepareEditorSaveSettings(
     ...(splitScreen !== undefined ? { splitScreen } : {}),
     ...(primarySegments !== undefined ? { primarySegments } : {}),
     ...(splitTimeline !== undefined ? { splitTimeline } : {}),
+    ...(splitParts !== undefined ? { splitParts } : {}),
     ...(captionCueEdits !== undefined ? { captionCueEdits } : {}),
     ...(motionSegments !== undefined ? { motionSegments } : {}),
     watermark: sanitizeEditorWatermarks(settings.watermark),
@@ -1189,6 +1281,7 @@ export function settingsDiffer(initial: Settings, current: Settings): boolean {
   const norm = (obj: Record<string, unknown>) => {
     const {
       primarySegments,
+      splitParts,
       captionCueEdits,
       motionSegments,
       ...rest
@@ -1196,6 +1289,7 @@ export function settingsDiffer(initial: Settings, current: Settings): boolean {
     return {
       ...rest,
       primarySegments: primarySegments ?? null,
+      splitParts: splitParts ?? null,
       captionCueEdits: captionCueEdits ?? null,
       motionSegments: motionSegments ?? null,
     }
