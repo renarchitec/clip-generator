@@ -112,6 +112,8 @@ struct CacheMeta {
     source_display_width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_display_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    source_display_pre_encode: bool,
     duration_sec: f64,
     reached_eof: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -597,8 +599,14 @@ impl Store {
                 source_url: Some(stream_path(clip_id, &fingerprint)),
                 source_timeline_offset: Some(offset),
                 source_segment_map: None,
-                source_display_width: meta.as_ref().and_then(|m| m.source_display_width),
-                source_display_height: meta.as_ref().and_then(|m| m.source_display_height),
+                source_display_width: meta
+                    .as_ref()
+                    .filter(|m| m.source_display_pre_encode)
+                    .and_then(|m| m.source_display_width),
+                source_display_height: meta
+                    .as_ref()
+                    .filter(|m| m.source_display_pre_encode)
+                    .and_then(|m| m.source_display_height),
                 source_prep: Some(prep),
             };
         }
@@ -772,8 +780,14 @@ impl Store {
                     source_url: Some(stream_path(clip_id, &fingerprint)),
                     source_timeline_offset: None,
                     source_segment_map: Some(proxy_segs),
-                    source_display_width: meta.source_display_width,
-                    source_display_height: meta.source_display_height,
+                    source_display_width: meta
+                        .source_display_pre_encode
+                        .then_some(meta.source_display_width)
+                        .flatten(),
+                    source_display_height: meta
+                        .source_display_pre_encode
+                        .then_some(meta.source_display_height)
+                        .flatten(),
                     source_prep: Some(prep),
                 };
             }
@@ -790,8 +804,14 @@ impl Store {
                 source_url: Some(stream_path(clip_id, &fingerprint)),
                 source_timeline_offset: Some(meta.start_sec),
                 source_segment_map: None,
-                source_display_width: meta.source_display_width,
-                source_display_height: meta.source_display_height,
+                source_display_width: meta
+                    .source_display_pre_encode
+                    .then_some(meta.source_display_width)
+                    .flatten(),
+                source_display_height: meta
+                    .source_display_pre_encode
+                    .then_some(meta.source_display_height)
+                    .flatten(),
                 source_prep: Some(prep),
             };
         }
@@ -1269,6 +1289,8 @@ impl Store {
                 proxy_segments: Some(proxy_segments),
                 source_display_width: staged.source_display_width,
                 source_display_height: staged.source_display_height,
+                source_display_pre_encode: staged.source_display_width.is_some()
+                    && staged.source_display_height.is_some(),
                 duration_sec: staged.duration_sec,
                 reached_eof: staged.reached_eof,
                 eof_verified: true,
@@ -1285,6 +1307,8 @@ impl Store {
                 proxy_segments: None,
                 source_display_width: staged.source_display_width,
                 source_display_height: staged.source_display_height,
+                source_display_pre_encode: staged.source_display_width.is_some()
+                    && staged.source_display_height.is_some(),
                 duration_sec: staged.duration_sec,
                 reached_eof: staged.reached_eof,
                 eof_verified: true,
@@ -1795,6 +1819,7 @@ mod tests {
                     proxy_segments: None,
                     source_display_width: None,
                     source_display_height: None,
+                    source_display_pre_encode: false,
                     duration_sec: end - start,
                     reached_eof: false,
                     eof_verified: false,
@@ -1943,6 +1968,7 @@ mod tests {
                     proxy_segments: None,
                     source_display_width: None,
                     source_display_height: None,
+                    source_display_pre_encode: false,
                     duration_sec: 8.0,
                     reached_eof: false,
                     eof_verified: false,
@@ -2066,6 +2092,7 @@ mod tests {
                 proxy_segments: None,
                 source_display_width: None,
                 source_display_height: None,
+                source_display_pre_encode: false,
                 duration_sec: 251.867,
                 reached_eof: true,
                 eof_verified: false,

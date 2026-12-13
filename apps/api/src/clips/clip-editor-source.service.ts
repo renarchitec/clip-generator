@@ -84,6 +84,7 @@ type CacheMeta = {
   proxySegments?: EditorSourceSegmentMap[];
   sourceDisplayWidth?: number;
   sourceDisplayHeight?: number;
+  sourceDisplayPreEncode?: boolean;
   durationSec: number;
   reachedEof: boolean;
   eofVerified?: boolean;
@@ -893,6 +894,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
             proxySegments: [...result.proxySegments],
             ...(result.sourceDisplayWidth ? { sourceDisplayWidth: result.sourceDisplayWidth } : {}),
             ...(result.sourceDisplayHeight ? { sourceDisplayHeight: result.sourceDisplayHeight } : {}),
+            ...(result.sourceDisplayWidth && result.sourceDisplayHeight ? { sourceDisplayPreEncode: true } : {}),
             durationSec,
             reachedEof,
             eofVerified: true,
@@ -908,6 +910,7 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
             keyEndSec,
             ...(result.sourceDisplayWidth ? { sourceDisplayWidth: result.sourceDisplayWidth } : {}),
             ...(result.sourceDisplayHeight ? { sourceDisplayHeight: result.sourceDisplayHeight } : {}),
+            ...(result.sourceDisplayWidth && result.sourceDisplayHeight ? { sourceDisplayPreEncode: true } : {}),
             durationSec,
             reachedEof,
             eofVerified: true,
@@ -1902,8 +1905,9 @@ function parseCacheMeta(raw: unknown): CacheMeta | null {
     startSec: meta.startSec,
     endSec: effectiveEndSec,
     ...keyBounds,
-    ...(typeof meta.sourceDisplayWidth === 'number' && meta.sourceDisplayWidth > 0 ? { sourceDisplayWidth: meta.sourceDisplayWidth } : {}),
-    ...(typeof meta.sourceDisplayHeight === 'number' && meta.sourceDisplayHeight > 0 ? { sourceDisplayHeight: meta.sourceDisplayHeight } : {}),
+    ...(meta.sourceDisplayPreEncode === true && typeof meta.sourceDisplayWidth === 'number' && meta.sourceDisplayWidth > 0 ? { sourceDisplayWidth: meta.sourceDisplayWidth } : {}),
+    ...(meta.sourceDisplayPreEncode === true && typeof meta.sourceDisplayHeight === 'number' && meta.sourceDisplayHeight > 0 ? { sourceDisplayHeight: meta.sourceDisplayHeight } : {}),
+    ...(meta.sourceDisplayPreEncode === true ? { sourceDisplayPreEncode: true } : {}),
     durationSec: meta.durationSec,
     reachedEof: shortUnverified ? false : meta.reachedEof,
     ...(meta.eofVerified === true ? { eofVerified: true } : {}),

@@ -27,6 +27,12 @@ pub(crate) struct CacheMeta<'a> {
     pub(crate) secondary_clip_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) workspace_scope: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) source_display_width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) source_display_height: Option<u32>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) source_display_pre_encode: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

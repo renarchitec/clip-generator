@@ -2656,6 +2656,46 @@ fn preview_canvas_size(width: u32, height: u32) -> (u32, u32) {
     (tw, th)
 }
 
+/// Extracts canonical render-quality square-pixel display dimensions from yt-dlp `-j` JSON,
+/// preferring the highest video format up to 1080p (matching `SECTION_FORMAT`) before falling
+/// back to requested formats or top-level width/height.
+fn canonical_ytdlp_source_dimensions(info: &serde_json::Value) -> Option<(u32, u32)> {
+    let read_pair = |obj: &serde_json::Value| -> Option<(u32, u32)> {
+        let w = obj["width"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)?;
+        let h = obj["height"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)?;
+        Some(tools::canonical_display_dimensions(w, h, 1.0, 1.0, 0))
+    };
+    if let Some(formats) = info["formats"].as_array() {
+        let video_dims: Vec<(u32, u32)> = formats
+            .iter()
+            .filter(|f| f["vcodec"].as_str() != Some("none"))
+            .filter_map(read_pair)
+            .collect();
+        if let Some(best_1080) = video_dims
+            .iter()
+            .copied()
+            .filter(|(_, h)| *h <= 1080)
+            .max_by_key(|(w, h)| (*h as u64) * (*w as u64))
+        {
+            return Some(best_1080);
+        }
+        if let Some(best_any) = video_dims
+            .into_iter()
+            .max_by_key(|(w, h)| (*h as u64) * (*w as u64))
+        {
+            return Some(best_any);
+        }
+    }
+    if let Some(req) = info["requested_formats"].as_array() {
+        for f in req {
+            if let Some(dims) = read_pair(f) {
+                return Some(dims);
+            }
+        }
+    }
+    read_pair(info)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn persist_single_editor_cache_seed(
     root: &Path,
@@ -2705,6 +2745,9 @@ fn persist_single_editor_cache_seed(
         eof_verified: reached_eof,
         secondary_clip_id: None,
         workspace_scope,
+        source_display_width: None,
+        source_display_height: None,
+        source_display_pre_encode: false,
     };
     if meta.end_sec <= meta.start_sec {
         return Ok(());
@@ -3648,7 +3691,7 @@ impl Pipeline {
             )
             .await
         {
-            Ok((info, reached_eof)) => {
+            Ok((info, reached_eof, source_dims)) => {
                 direct_tmp.persist(&dest).map_err(|_| {
                     fail(
                         EditorSourceErrorKind::DownloadFailed,
@@ -3658,13 +3701,14 @@ impl Pipeline {
                         Some("persist_failed"),
                     )
                 })?;
+                let (src_dw, src_dh) = source_dims.unwrap_or((info.display_width, info.display_height));
                 return Ok(EditorSourceResult {
                     file: relative.to_string_lossy().replace('\\', "/"),
                     duration_sec: info.duration,
                     width: info.width,
                     height: info.height,
-                    source_display_width: Some(info.display_width),
-                    source_display_height: Some(info.display_height),
+                    source_display_width: Some(src_dw),
+                    source_display_height: Some(src_dh),
                     reached_eof,
                     proxy_segments: None,
                 });
@@ -3770,6 +3814,10 @@ impl Pipeline {
             })?;
         let encode_budget =
             Duration::from_secs(((30. + requested_sec * 0.35).ceil() as u64).clamp(120, 600));
+        let pre_encode_dims = tools::probe_media_cancel(&self.config.tools.ffprobe, &source, cancel)
+            .await
+            .ok()
+            .map(|s| (s.display_width, s.display_height));
         let info = match self
             .remux_editor_preview(&source, requested_sec, fallback_tmp.path(), cancel)
             .await
@@ -3849,13 +3897,14 @@ impl Pipeline {
                 Some("persist_failed"),
             )
         })?;
+        let (src_dw, src_dh) = pre_encode_dims.unwrap_or((info.display_width, info.display_height));
         Ok(EditorSourceResult {
             file: relative.to_string_lossy().replace('\\', "/"),
             duration_sec: info.duration,
             width: info.width,
             height: info.height,
-            source_display_width: Some(info.display_width),
-            source_display_height: Some(info.display_height),
+            source_display_width: Some(src_dw),
+            source_display_height: Some(src_dh),
             reached_eof,
             proxy_segments: None,
         })
@@ -4137,12 +4186,16 @@ impl Pipeline {
 
         let mut max_w = 0u32;
         let mut max_h = 0u32;
+        let mut max_display_w = 0u32;
+        let mut max_display_h = 0u32;
         let mut cut_inputs = Vec::with_capacity(parts.len());
         let mut effective_segments = Vec::with_capacity(parts.len());
         let mut any_eof = false;
         for part in &parts {
             max_w = max_w.max(part.info.width);
             max_h = max_h.max(part.info.height);
+            max_display_w = max_display_w.max(part.info.display_width);
+            max_display_h = max_display_h.max(part.info.display_height);
             any_eof |= part.reached_eof;
             effective_segments.push(part.effective_seg);
             let inputs = primary_cut_inputs(
@@ -4223,13 +4276,18 @@ impl Pipeline {
             )
         })?;
         let proxy_segments = EditorSourceSegmentMap::build_list(&effective_segments);
+        let (src_dw, src_dh) = if max_display_w > 0 && max_display_h > 0 {
+            (max_display_w, max_display_h)
+        } else {
+            (out_info.display_width, out_info.display_height)
+        };
         Ok(EditorSourceResult {
             file: relative.to_string_lossy().replace('\\', "/"),
             duration_sec: out_info.duration,
             width: out_info.width,
             height: out_info.height,
-            source_display_width: Some(out_info.display_width),
-            source_display_height: Some(out_info.display_height),
+            source_display_width: Some(src_dw),
+            source_display_height: Some(src_dh),
             reached_eof: any_eof,
             proxy_segments: Some(proxy_segments),
         })
@@ -4294,7 +4352,7 @@ impl Pipeline {
             )
             .await
         {
-            Ok((info, reached_eof)) => {
+            Ok((mut info, reached_eof, source_dims)) => {
                 direct_tmp.persist(dest).map_err(|_| {
                     fail(
                         EditorSourceErrorKind::DownloadFailed,
@@ -4304,6 +4362,10 @@ impl Pipeline {
                         Some("persist_failed"),
                     )
                 })?;
+                if let Some((dw, dh)) = source_dims {
+                    info.display_width = dw;
+                    info.display_height = dh;
+                }
                 return Ok((info, reached_eof));
             }
             Err(direct_err) => {
@@ -4766,7 +4828,7 @@ impl Pipeline {
         cancel: &CancellationToken,
     ) -> Result<tools::MediaInfo> {
         let mut known_duration = None;
-        let (info, _) = self
+        let (info, _, _) = self
             .direct_editor_preview_with_meta(
                 url,
                 (start, end),
@@ -4787,7 +4849,7 @@ impl Pipeline {
         attempt_budget: Duration,
         known_source_duration: &mut Option<f64>,
         cancel: &CancellationToken,
-    ) -> Result<(tools::MediaInfo, bool)> {
+    ) -> Result<(tools::MediaInfo, bool, Option<(u32, u32)>)> {
         let started = std::time::Instant::now();
         let requested_sec = end - start;
         let result = tools::run(
@@ -4907,6 +4969,19 @@ impl Pipeline {
         } else {
             "0:a:0?"
         };
+        let mut source_dims = canonical_ytdlp_source_dimensions(&info);
+        if source_dims.is_none() {
+            if let Some(video_url) = formats.first().and_then(|f| f["url"].as_str()) {
+                source_dims = tools::probe_media_cancel(
+                    &self.config.tools.ffprobe,
+                    Path::new(video_url),
+                    cancel,
+                )
+                .await
+                .ok()
+                .map(|s| (s.display_width, s.display_height));
+            }
+        }
         let result = self
             .encode_editor_preview(cmd, audio, end - start, dest, attempt_budget, cancel)
             .await?;
@@ -4937,7 +5012,7 @@ impl Pipeline {
                 .into());
             }
         };
-        Ok((result, reached_eof))
+        Ok((result, reached_eof, source_dims))
     }
 
     async fn check_preview_starts(
@@ -5165,6 +5240,11 @@ impl Pipeline {
             .prefix(".seed-")
             .tempdir_in(cache)?;
         let video = dir.path().join("source.mp4");
+        let pre_encode_dims =
+            tools::probe_media_cancel(&self.config.tools.ffprobe, seed.path, cancel)
+                .await
+                .ok()
+                .map(|s| (s.display_width, s.display_height));
         let info = self
             .encode_local_preview(
                 seed.path,
@@ -5178,6 +5258,7 @@ impl Pipeline {
         let key_start_sec = editor_source_cache::round_sec(start);
         let key_end_sec = editor_source_cache::round_sec(covered_end);
         let reached_eof = seed.reached_eof && covered_end >= end;
+        let (src_dw, src_dh) = pre_encode_dims.unwrap_or((info.display_width, info.display_height));
         let meta = CacheMeta {
             url: seed.url,
             start_sec: key_start_sec,
@@ -5189,6 +5270,9 @@ impl Pipeline {
             eof_verified: reached_eof,
             secondary_clip_id: seed.secondary_id.filter(|id| !id.is_empty()),
             workspace_scope: seed.workspace_scope,
+            source_display_width: Some(src_dw),
+            source_display_height: Some(src_dh),
+            source_display_pre_encode: pre_encode_dims.is_some(),
         };
         if meta.end_sec <= meta.start_sec {
             return Ok(());
@@ -14067,5 +14151,61 @@ esac
         assert_eq!(tools::canonical_display_dimensions(1920, 1080, 1.0, 1.0, 90), (1080, 1920));
         assert_eq!(tools::canonical_display_dimensions(1440, 1080, 4.0, 3.0, 0), (1920, 1080));
         assert_eq!(tools::canonical_display_dimensions(1921, 1081, 1.0, 1.0, 0), (1920, 1080));
+        // yt-dlp metadata selects render-quality 1080p dimensions even when preview picks 480p.
+        let ytdlp_meta = serde_json::json!({
+            "width": 854,
+            "height": 480,
+            "formats": [
+                { "vcodec": "avc1", "width": 854, "height": 480 },
+                { "vcodec": "avc1", "width": 1920, "height": 1080 },
+                { "vcodec": "none", "width": null, "height": null }
+            ]
+        });
+        assert_eq!(canonical_ytdlp_source_dimensions(&ytdlp_meta), Some((1920, 1080)));
+    }
+
+    #[tokio::test]
+    async fn editor_preview_downscale_preserves_pre_encode_source_display_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let Ok(tools_paths) = ToolPaths::for_merge(dir.path()) else {
+            return;
+        };
+        let src = dir.path().join("source_1080p.mp4");
+        let status = std::process::Command::new(&tools_paths.ffmpeg)
+            .args([
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=1920x1080:r=30:d=0.5",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let cancel = CancellationToken::new();
+        let pre = tools::probe_media_cancel(&tools_paths.ffprobe, &src, &cancel)
+            .await
+            .unwrap();
+        assert_eq!((pre.display_width, pre.display_height), (1920, 1080));
+        let proxy = dir.path().join("proxy_720p.mp4");
+        let pipe = Pipeline::new(PipelineConfig::new(tools_paths, dir.path()));
+        let encoded = pipe
+            .encode_local_preview(&src, 0.0, 0.5, &proxy, Duration::from_secs(30), &cancel)
+            .await
+            .unwrap();
+        assert_eq!((encoded.width, encoded.height), (1280, 720));
+        let result = EditorSourceResult {
+            file: "proxy_720p.mp4".into(),
+            duration_sec: encoded.duration,
+            width: encoded.width,
+            height: encoded.height,
+            source_display_width: Some(pre.display_width),
+            source_display_height: Some(pre.display_height),
+            reached_eof: true,
+            proxy_segments: None,
+        };
+        assert_eq!(result.width, 1280);
+        assert_eq!(result.height, 720);
+        assert_eq!(result.source_display_width, Some(1920));
+        assert_eq!(result.source_display_height, Some(1080));
     }
 }

@@ -111,6 +111,17 @@ test("layered canvas draws each layer contain-in-slot from ONE video with even-p
   assert.equal(editor480[0].draw.width, 234)
   // Nudge clamps inside [0,1].
   assert.equal(moveFreeCropRect(layers[1], "output", 1, 1).outX + layers[1].outWidth, 1)
+  // High-precision extent dragged to right/bottom edge never exceeds 1 after rounding and survives normalizeFreeCrop.
+  const { normalizeFreeCrop } = await import("../lib/free-crop.ts")
+  const hiPrec = { x: 0.1, y: 0.1, width: 0.28004, height: 0.28004, outX: 0.1, outY: 0.1, outWidth: 0.28004, outHeight: 0.28004 }
+  const movedOut = moveFreeCropRect(hiPrec, "output", 1, 1)
+  const movedSrc = moveFreeCropRect(movedOut, "source", 1, 1)
+  assert.equal(movedSrc.outWidth, 0.28004)
+  assert.equal(movedSrc.width, 0.28004)
+  assert.ok(movedSrc.outX + movedSrc.outWidth <= 1)
+  assert.ok(movedSrc.x + movedSrc.width <= 1)
+  const normalized = normalizeFreeCrop({ layers: [layers[0], movedSrc] })
+  assert.ok(normalized && "layers" in normalized && normalized.layers.length === 2)
 })
 
 test("brand overlay isolation and 14% safe zone stay intact", async () => {

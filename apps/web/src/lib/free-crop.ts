@@ -267,6 +267,14 @@ export function buildFreeCropPreset(
   }
 }
 
+function clampMovedOrigin(next: number, extent: number): number {
+  const maxOrigin = Math.max(0, 1 - extent)
+  const clamped = Math.min(maxOrigin, Math.max(0, next))
+  const rounded = roundCoord(clamped)
+  if (rounded + extent <= 1) return rounded
+  return Math.max(0, Math.floor(maxOrigin * 10000) / 10000)
+}
+
 export function moveFreeCropRect(
   layer: FreeCropLayer,
   space: "source" | "output",
@@ -274,12 +282,12 @@ export function moveFreeCropRect(
   dy: number,
 ): FreeCropLayer {
   if (space === "source") {
-    const x = roundCoord(Math.min(Math.max(0, 1 - layer.width), Math.max(0, layer.x + dx)))
-    const y = roundCoord(Math.min(Math.max(0, 1 - layer.height), Math.max(0, layer.y + dy)))
+    const x = clampMovedOrigin(layer.x + dx, layer.width)
+    const y = clampMovedOrigin(layer.y + dy, layer.height)
     return { ...layer, x, y }
   }
-  const outX = roundCoord(Math.min(Math.max(0, 1 - layer.outWidth), Math.max(0, layer.outX + dx)))
-  const outY = roundCoord(Math.min(Math.max(0, 1 - layer.outHeight), Math.max(0, layer.outY + dy)))
+  const outX = clampMovedOrigin(layer.outX + dx, layer.outWidth)
+  const outY = clampMovedOrigin(layer.outY + dy, layer.outHeight)
   return { ...layer, outX, outY }
 }
 
