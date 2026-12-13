@@ -1289,11 +1289,13 @@ fn bulk_delete_lock() -> &'static std::sync::Mutex<()> {
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
-fn read_pending_journal(root: &Path) -> Vec<PendingStagedDelete> {
+fn read_pending_journal(root: &Path) -> std::io::Result<Vec<PendingStagedDelete>> {
     let path = root.join(PENDING_DELETE_JOURNAL);
     match std::fs::read_to_string(path) {
-        Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-        Err(_) => Vec::new(),
+        Ok(raw) => serde_json::from_str(&raw)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err),
     }
 }
 
@@ -1321,20 +1323,22 @@ fn update_pending_journal(
     updater: impl FnOnce(Vec<PendingStagedDelete>) -> Vec<PendingStagedDelete>,
 ) -> std::io::Result<()> {
     let _guard = journal_lock().lock().unwrap();
-    let next = updater(read_pending_journal(root));
+    let next = updater(read_pending_journal(root)?);
     write_pending_journal(root, &next)
 }
 
-fn reconcile_pending_job_deletes(root: &Path, db: &rusqlite::Connection) {
+fn reconcile_pending_job_deletes(root: &Path, db: &rusqlite::Connection) -> ApiResult<()> {
     let entries = {
         let _guard = journal_lock().lock().unwrap();
-        read_pending_journal(root)
+        read_pending_journal(root)?
     };
     if entries.is_empty() {
-        return;
+        return Ok(());
     }
-    let Ok(real_root) = root.canonicalize() else {
-        return;
+    let real_root = match root.canonicalize() {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
     };
     let mut resolved = std::collections::HashSet::new();
     for entry in &entries {
@@ -1410,6 +1414,7 @@ fn reconcile_pending_job_deletes(root: &Path, db: &rusqlite::Connection) {
                 .collect()
         });
     }
+    Ok(())
 }
 
 /// Validates bulk job IDs with the same whitespace and control-char policy as Cloud.
@@ -1445,7 +1450,7 @@ async fn bulk_delete(
     let _bulk_guard = bulk_delete_lock().lock().unwrap();
     let root = &state.0.config.clips_dir;
     let mut db = state.db();
-    reconcile_pending_job_deletes(root, &db);
+    reconcile_pending_job_deletes(root, &db)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut jobs = Vec::new();
     {

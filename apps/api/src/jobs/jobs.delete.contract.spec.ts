@@ -417,4 +417,106 @@ test('JobsService.bulkDelete: kegagalan DB/izin menjaga MP4 tetap utuh, retry be
   assert.deepEqual(await firstReq, { deletedCount: 1, jobIds: ['inflight-job'] });
   assert.deepEqual((await readdir(postDir)).sort(), ['aborted.mp4', 'intent-only.mp4']);
   assert.ok(!(await readdir(dir)).includes('.bulk-delete-pending.json'));
+
+  // 6. Competing delete waiting behind recovery must observe the restored file only AFTER recovery's row lock commits.
+  const raceDir = join(dir, 'race-recover');
+  await mkdir(raceDir, { recursive: true });
+  const realRaceDir = await import('node:fs/promises').then((m) => m.realpath(raceDir));
+  const raceOrig = join(realRaceDir, 'race.mp4');
+  const raceStaged = join(realRaceDir, 'race.mp4.deleting.aborted');
+  await writeFile(raceStaged, 'race-mp4');
+  await writeFile(
+    join(dir, '.bulk-delete-pending.json'),
+    JSON.stringify([{ jobId: 'race-job', origPath: raceOrig, stagedPath: raceStaged }]),
+    'utf8',
+  );
+  const events: string[] = [];
+  let rowLock: Promise<void> = Promise.resolve();
+  let raceDeleted = false;
+  const racePrisma = {
+    $transaction: async <T>(fn: (db: {
+      $queryRaw: (strings: TemplateStringsArray, ...values: string[]) => Promise<Array<{ id?: string; status?: string }>>;
+      clip: { findMany: () => Promise<Array<{ id: string; filePath: string }>> };
+      job: { delete: () => Promise<void> };
+    }) => Promise<T>) => {
+      let release!: () => void;
+      const prev = rowLock;
+      rowLock = new Promise<void>((resolve) => { release = resolve; });
+      await prev;
+      try {
+        const tx = {
+          $queryRaw: async (strings: TemplateStringsArray) => {
+            const sql = strings.join('?');
+            if (sql.includes('FOR UPDATE NOWAIT')) {
+              events.push('recover-lock');
+              return raceDeleted ? [] : [{ id: 'race-job' }];
+            }
+            events.push('delete-lock');
+            return raceDeleted ? [] : [{ status: 'done' }];
+          },
+          clip: { findMany: async () => [{ id: 'c-race', filePath: 'race-recover/race.mp4' }] },
+          job: {
+            delete: async () => {
+              events.push('delete-commit');
+              raceDeleted = true;
+            },
+          },
+        };
+        const res = await fn(tx);
+        if (events[events.length - 1] === 'recover-lock') {
+          assert.ok((await readdir(raceDir)).includes('race.mp4'), 'restore must complete while holding row lock');
+          events.push('recover-release');
+        }
+        return res;
+      } finally {
+        release();
+      }
+    },
+  };
+  const raceServiceA = new JobsService(...[racePrisma, { close: () => undefined }, { clipsDir: dir }] as unknown as ConstructorParameters<typeof JobsService>);
+  const raceServiceB = new JobsService(...[racePrisma, { close: () => undefined }, { clipsDir: dir }] as unknown as ConstructorParameters<typeof JobsService>);
+  const [resA, resB] = await Promise.all([
+    raceServiceA.reconcilePendingJobDeletes(),
+    raceServiceB.bulkDelete('owner', ['race-job']),
+  ]);
+  void resA;
+  assert.deepEqual(resB, { deletedCount: 1, jobIds: ['race-job'] });
+  assert.ok(events.indexOf('recover-lock') < events.indexOf('recover-release'));
+  assert.ok(events.indexOf('recover-release') < events.indexOf('delete-lock'));
+  assert.ok(events.indexOf('delete-lock') < events.indexOf('delete-commit'));
+  assert.deepEqual(await readdir(raceDir), [], 'competing delete must remove restored MP4 with no orphan left behind');
+  assert.ok(!(await readdir(dir)).includes('.bulk-delete-pending.json'));
+
+  // 7. Unreadable journal file (chmod 0o000) must fail closed without clobbering older pending entries.
+  const journalPath = join(dir, '.bulk-delete-pending.json');
+  const unreadableStaged = join(realRaceDir, 'unreadable-pending.mp4.deleting.old');
+  await writeFile(unreadableStaged, 'pending-mp4');
+  await writeFile(
+    journalPath,
+    JSON.stringify([{ jobId: 'already-gone', origPath: join(realRaceDir, 'unreadable-pending.mp4'), stagedPath: unreadableStaged }]),
+    'utf8',
+  );
+  let unrelatedDeleted = false;
+  const txUnrelated = {
+    $queryRaw: async (strings: TemplateStringsArray) =>
+      strings.join('?').includes('FOR UPDATE NOWAIT') ? [] : (unrelatedDeleted ? [] : [{ status: 'done' }]),
+    clip: { findMany: async () => [] },
+    job: { delete: async () => { unrelatedDeleted = true; } },
+  };
+  const unrelatedService = new JobsService(...[
+    { $transaction: async <T>(fn: (db: typeof txUnrelated) => Promise<T>) => fn(txUnrelated) },
+    { close: () => undefined },
+    { clipsDir: dir },
+  ] as unknown as ConstructorParameters<typeof JobsService>);
+  await chmod(journalPath, 0o000);
+  try {
+    await assert.rejects(unrelatedService.bulkDelete('owner', ['unrelated-job']));
+    assert.equal(unrelatedDeleted, false, 'unrelated delete must fail closed when journal is unreadable');
+  } finally {
+    await chmod(journalPath, 0o644);
+  }
+  assert.deepEqual(await unrelatedService.bulkDelete('owner', ['unrelated-job']), { deletedCount: 1, jobIds: ['unrelated-job'] });
+  assert.equal(unrelatedDeleted, true);
+  assert.deepEqual(await readdir(raceDir), [], 'restoring journal perms reconciles older pending staged MP4');
+  assert.ok(!(await readdir(dir)).includes('.bulk-delete-pending.json'));
 });

@@ -2011,6 +2011,45 @@ async fn bulk_clip_actions_move_filter_publish_and_delete() {
         assert!(intent_orig.is_file(), "unused pre-rename intent must not remove original MP4");
         assert!(!aborted_staged.exists());
         assert!(!journal.exists(), "journal removed once empty");
+
+        // Unreadable journal file (chmod 0o000) must fail closed with 500 without clobbering pending state.
+        let preserved_staged = real_locked_dir.join("preserved.mp4.deleting.old");
+        std::fs::write(&preserved_staged, b"preserved-staged").unwrap();
+        std::fs::write(
+            &journal,
+            json!([{
+                "jobId": "already-deleted-job",
+                "origPath": real_locked_dir.join("preserved.mp4"),
+                "stagedPath": preserved_staged,
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO jobs (id,url,status,created_at,updated_at) VALUES ('unrelated-job','source','done','2026-01-01','2026-01-01')",
+            [],
+        )
+        .unwrap();
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable_res = api
+            .post(jobs_delete)
+            .json(&json!({"jobIds":["unrelated-job"]}))
+            .send()
+            .await
+            .unwrap();
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(unreadable_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM jobs WHERE id='unrelated-job'", [], |r| r.get::<_, i64>(0)).unwrap(),
+            1,
+            "unrelated delete must not commit when journal is unreadable"
+        );
+        assert_eq!(
+            ok(api.post(jobs_delete).json(&json!({"jobIds":["unrelated-job"]}))).await,
+            json!({"deletedCount":1,"jobIds":["unrelated-job"]})
+        );
+        assert!(!preserved_staged.exists(), "restoring journal perms reconciles preserved staged MP4");
+        assert!(!journal.exists());
     }
     response(
         api.post(jobs_delete)

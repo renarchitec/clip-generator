@@ -1007,23 +1007,6 @@ export class JobsService {
     });
   }
 
-  private async checkPendingJobState(jobId: string): Promise<'exists' | 'missing' | 'skip'> {
-    if (this.inFlightBulkDeleteJobs.has(jobId)) return 'skip';
-    try {
-      if (typeof this.prisma.$transaction === 'function') {
-        const rows = await this.prisma.$transaction(async (tx) =>
-          tx.$queryRaw<{ id: string }[]>`SELECT id FROM "jobs" WHERE id = ${jobId} FOR UPDATE NOWAIT`,
-        );
-        return rows.length > 0 ? 'exists' : 'missing';
-      }
-      const found = await this.prisma.job.findUnique({ where: { id: jobId }, select: { id: true } });
-      return found ? 'exists' : 'missing';
-    } catch {
-      // Lock contention (55P03) or transient DB error: preserve entry for later reconciliation.
-      return 'skip';
-    }
-  }
-
   /** Reconcile staged MP4 files left behind by post-commit I/O errors or crashes before commit. */
   async reconcilePendingJobDeletes(): Promise<void> {
     const entries = await this.withJournalLock(() => readPendingJournal(this.config.clipsDir));
@@ -1032,8 +1015,9 @@ export class JobsService {
     let realRoot: string;
     try {
       realRoot = await realpath(this.config.clipsDir);
-    } catch {
-      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
     }
 
     const resolved = new Set<string>();
@@ -1043,62 +1027,76 @@ export class JobsService {
         resolved.add(entry.stagedPath);
         continue;
       }
-      const state = await this.checkPendingJobState(entry.jobId);
-      if (state === 'skip') continue;
 
-      if (state === 'missing') {
-        let filePath: string | null;
-        try {
-          filePath = await resolveRealClipPath(this.config.clipsDir, entry.stagedPath, 'file');
-        } catch {
-          // Transient lookup error (e.g. EACCES): preserve entry for later retry.
-          continue;
-        }
-        if (!filePath) {
-          resolved.add(entry.stagedPath);
-          continue;
-        }
-        try {
-          await unlink(filePath);
-          resolved.add(entry.stagedPath);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'ENOENT') resolved.add(entry.stagedPath);
-        }
-      } else {
-        let stagedFile: string | null;
-        try {
-          stagedFile = await resolveRealClipPath(this.config.clipsDir, entry.stagedPath, 'file');
-        } catch {
-          continue;
-        }
-        if (!stagedFile) {
-          // Rename never occurred or staged file already gone: drop unused intent cleanly.
-          resolved.add(entry.stagedPath);
-          continue;
-        }
-        let origExists: boolean;
-        try {
-          await lstat(entry.origPath);
-          origExists = true;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'ENOENT') origExists = false;
-          else continue;
-        }
-        if (origExists) {
-          resolved.add(entry.stagedPath);
-          continue;
-        }
-        try {
-          await rename(stagedFile, entry.origPath);
-          resolved.add(entry.stagedPath);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'ENOENT') resolved.add(entry.stagedPath);
-        }
+      this.inFlightBulkDeleteJobs.add(entry.jobId);
+      try {
+        const done = await this.reconcileSinglePendingEntry(entry);
+        if (done) resolved.add(entry.stagedPath);
+      } finally {
+        this.inFlightBulkDeleteJobs.delete(entry.jobId);
       }
     }
 
     if (resolved.size > 0) {
       await this.updatePendingJournal((current) => current.filter((item) => !resolved.has(item.stagedPath)));
+    }
+  }
+
+  /** Hold the job row lock through the filesystem restore/unlink so a competing delete cannot commit in between. */
+  private async reconcileSinglePendingEntry(entry: PendingStagedDelete): Promise<boolean> {
+    const actOnState = async (exists: boolean): Promise<boolean> => {
+      if (!exists) {
+        let filePath: string | null;
+        try {
+          filePath = await resolveRealClipPath(this.config.clipsDir, entry.stagedPath, 'file');
+        } catch {
+          return false;
+        }
+        if (!filePath) return true;
+        try {
+          await unlink(filePath);
+          return true;
+        } catch (error) {
+          return (error as NodeJS.ErrnoException).code === 'ENOENT';
+        }
+      }
+
+      let stagedFile: string | null;
+      try {
+        stagedFile = await resolveRealClipPath(this.config.clipsDir, entry.stagedPath, 'file');
+      } catch {
+        return false;
+      }
+      if (!stagedFile) return true;
+      let origExists: boolean;
+      try {
+        await lstat(entry.origPath);
+        origExists = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') origExists = false;
+        else return false;
+      }
+      if (origExists) return true;
+      try {
+        await rename(stagedFile, entry.origPath);
+        return true;
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code === 'ENOENT';
+      }
+    };
+
+    try {
+      if (typeof this.prisma.$transaction === 'function') {
+        return await this.prisma.$transaction(async (tx) => {
+          const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "jobs" WHERE id = ${entry.jobId} FOR UPDATE NOWAIT`;
+          return actOnState(rows.length > 0);
+        });
+      }
+      const found = await this.prisma.job.findUnique({ where: { id: entry.jobId }, select: { id: true } });
+      return actOnState(Boolean(found));
+    } catch {
+      // Lock contention (55P03) or transient DB error: preserve entry for later reconciliation.
+      return false;
     }
   }
 
@@ -1213,21 +1211,24 @@ function isStrictlyUnder(realRoot: string, candidate: string): boolean {
 }
 
 async function readPendingJournal(clipsDir: string): Promise<PendingStagedDelete[]> {
+  let raw: string;
   try {
-    const raw = await readFile(join(clipsDir, PENDING_DELETE_JOURNAL), 'utf8');
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is PendingStagedDelete =>
-        Boolean(item) &&
-        typeof item.jobId === 'string' &&
-        typeof item.origPath === 'string' &&
-        typeof item.stagedPath === 'string',
-    );
+    raw = await readFile(join(clipsDir, PENDING_DELETE_JOURNAL), 'utf8');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    return [];
+    throw error;
   }
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed)) {
+    throw new Error('Corrupt bulk-delete recovery journal');
+  }
+  return parsed.filter(
+    (item): item is PendingStagedDelete =>
+      Boolean(item) &&
+      typeof item.jobId === 'string' &&
+      typeof item.origPath === 'string' &&
+      typeof item.stagedPath === 'string',
+  );
 }
 
 async function writePendingJournal(clipsDir: string, entries: PendingStagedDelete[]): Promise<void> {
