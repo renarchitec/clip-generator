@@ -4,13 +4,14 @@ use axum::{
     response::sse::{Event, KeepAlive, Sse},
 };
 use dartclip_core::models::{AspectRatio, ClipResult, JobMode, MediaSourceKind, TranscriptSource};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::convert::Infallible;
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/jobs", get(list).post(create))
         .route("/api/jobs/source-info", get(source_info::handler))
+        .route("/api/jobs/bulk-delete", post(bulk_delete))
         .route("/api/jobs/{id}", get(detail).patch(update).delete(remove))
         .route(
             "/api/jobs/{id}/workspace",
@@ -1265,6 +1266,69 @@ async fn remove(State(state): State<AppState>, Param(id): Param<String>) -> ApiR
         .remove(&run_key(&id, run_seq));
     state.0.job_events_tx.write().unwrap().remove(&id);
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Deletes terminal jobs only; active, missing and repeated IDs are skipped without error.
+async fn bulk_delete(
+    State(state): State<AppState>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let Json(raw) = body.map_err(ApiError::bad)?;
+    let ids = media::bulk_ids(&raw, "jobIds")?;
+    let root = &state.0.config.clips_dir;
+    let mut db = state.db();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut jobs = Vec::new();
+    {
+        let mut select = tx.prepare(
+            "SELECT run_seq FROM jobs WHERE id=?1 AND status IN ('done','failed','cancelled')",
+        )?;
+        let mut clips = tx.prepare("SELECT id,file_path FROM clips WHERE job_id=?1")?;
+        for id in ids {
+            let Some(run_seq) = select
+                .query_row([id], |row| row.get::<_, i64>(0))
+                .optional()?
+            else {
+                continue;
+            };
+            let clips = clips
+                .query_map([id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            jobs.push((id, run_seq, clips));
+        }
+    }
+    for (_, _, clips) in &jobs {
+        for (_, path) in clips {
+            media::remove_file(root, path)?;
+        }
+    }
+    {
+        let mut delete = tx.prepare("DELETE FROM jobs WHERE id=?1")?;
+        for (id, _, _) in &jobs {
+            delete.execute([id])?;
+        }
+    }
+    tx.commit()?;
+    let mut job_ids = Vec::new();
+    for (id, run_seq, clips) in jobs {
+        clip_merge::remove_merged_master(root, id);
+        for (clip_id, path) in clips {
+            media::remove_thumbnail(root, &clip_id, &path);
+        }
+        state
+            .0
+            .job_cancel_tokens
+            .write()
+            .unwrap()
+            .remove(&run_key(id, run_seq));
+        state.0.job_events_tx.write().unwrap().remove(id);
+        job_ids.push(id);
+    }
+    Ok(Json(
+        json!({"deletedCount": job_ids.len(), "jobIds": job_ids}),
+    ))
 }
 
 pub(crate) fn spawn_worker(state: &AppState, mut rx: mpsc::UnboundedReceiver<JobData>) {

@@ -299,6 +299,10 @@ pub(crate) fn attach_clips(db: &Connection, job: &mut Value) -> ApiResult<()> {
         0
     });
     job["clipsCount"] = json!(clips.len());
+    job["previewClip"] = clips.first().map_or(
+        Value::Null,
+        |clip| json!({"id": clip["id"], "editorRevision": clip["editorRevision"]}),
+    );
     job["clips"] = json!(clips);
     Ok(())
 }

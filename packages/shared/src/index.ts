@@ -2083,6 +2083,20 @@ export interface BulkDeleteClipsResponse {
   clipIds: string[];
 }
 
+export const JOB_BULK_MAX = 100;
+
+/** Only terminal jobs (done, failed, cancelled) are deleted; skipped IDs are omitted from `jobIds`. */
+export interface BulkDeleteJobsResponse {
+  deletedCount: number;
+  jobIds: string[];
+}
+
+/** First visible clip of a job in `GET /api/jobs`, enough to build a stream or thumbnail URL. */
+export interface JobListPreviewClip {
+  id: string;
+  editorRevision: number;
+}
+
 export interface ClipImportInitResponse {
   uploadId: string;
   chunkSize: number;

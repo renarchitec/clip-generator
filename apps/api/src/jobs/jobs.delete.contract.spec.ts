@@ -5,10 +5,18 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { BadRequestException, ValidationPipe } from '@nestjs/common';
+import { JOB_BULK_MAX } from '@clipper/shared';
+import { loadSource } from '../testing/load-source.ts';
 
 const root = join(process.cwd(), '../..');
+const resolve = createRequire(import.meta.url).resolve;
+const { JobsService } = loadSource<typeof import('./jobs.service')>(resolve('./jobs.service.ts'));
+const { BulkDeleteJobsDto } = loadSource<typeof import('./dto/set-job-workspace.dto')>(resolve('./dto/set-job-workspace.dto.ts'));
 
 test('endpoint DELETE /api/jobs/:id ada dan mengembalikan 204', async () => {
   const controller = await readFile(
@@ -81,4 +89,135 @@ test('schema.prisma: klip terhapus cascade saat job dihapus', async () => {
     'utf8',
   );
   assert.match(schema, /job\s+Job\s+@relation\([^)]*onDelete:\s*Cascade\)/);
+});
+
+test('POST /api/jobs/bulk-delete mendahului rute :id dan memvalidasi jobIds', async () => {
+  const controller = await readFile(resolve('./jobs.controller.ts'), 'utf8');
+  assert.match(controller, /@Post\('bulk-delete'\)\s*@HttpCode\(200\)[\s\S]*@Get\(':id'\)[\s\S]*@Delete\(':id'\)\s*@HttpCode\(204\)/);
+
+  const pipe = new ValidationPipe({ whitelist: true, transform: true });
+  const parse = (body: unknown) => pipe.transform(body, { type: 'body', metatype: BulkDeleteJobsDto });
+  for (const jobIds of [undefined, [], [''], [1], 'one', Array(JOB_BULK_MAX + 1).fill('one')]) {
+    await assert.rejects(parse({ jobIds }), BadRequestException);
+  }
+  assert.equal((await parse({ jobIds: ['one'] })).jobIds.length, 1);
+  assert.equal((await parse({ jobIds: Array(JOB_BULK_MAX).fill('one') })).jobIds.length, JOB_BULK_MAX);
+});
+
+function bulkFixture(dir: string, user: { demoClipFilePath: string | null }) {
+  const jobs = new Map([
+    ['done', { userId: 'owner', status: 'done' }],
+    ['failed', { userId: 'owner', status: 'failed' }],
+    ['running', { userId: 'owner', status: 'running' }],
+    ['queued', { userId: 'owner', status: 'queued' }],
+    ['foreign', { userId: 'other', status: 'done' }],
+  ]);
+  const clips = [
+    { id: 'c1', jobId: 'done', filePath: 'c1.mp4', createdAt: 1 },
+    { id: 'c2', jobId: 'done', filePath: 'missing.mp4', createdAt: 2 },
+    { id: 'c3', jobId: 'running', filePath: 'c3.mp4', createdAt: 3 },
+  ];
+  const locks: string[] = [];
+  const closed: string[] = [];
+  const tx = {
+    $queryRaw: async (strings: TemplateStringsArray, ...values: string[]) => {
+      if (strings.join('?').includes('"users"')) { locks.push(`user:${values[0]}`); return []; }
+      const [id, userId] = values;
+      const job = jobs.get(id);
+      return job && job.userId === userId ? [{ status: job.status }] : [];
+    },
+    user: {
+      findUnique: async () => ({ demoClipFilePath: user.demoClipFilePath }),
+      updateMany: async ({ where, data }: { where: { demoClipFilePath: null }; data: { demoClipFilePath: string } }) => {
+        assert.equal(where.demoClipFilePath, null);
+        if (user.demoClipFilePath !== null) return { count: 0 };
+        // Receipt must be stored while the clip evidence still exists.
+        assert.ok(clips.some((clip) => clip.filePath === data.demoClipFilePath));
+        user.demoClipFilePath = data.demoClipFilePath;
+        return { count: 1 };
+      },
+    },
+    clip: {
+      findFirst: async () => {
+        const owned = clips.filter((clip) => jobs.get(clip.jobId)?.userId === 'owner');
+        return owned.sort((a, b) => a.createdAt - b.createdAt)[0] ?? null;
+      },
+      findMany: async ({ where, select }: { where: { jobId: string }; select: unknown }) => {
+        assert.deepEqual(select, { id: true, filePath: true });
+        return clips.filter((clip) => clip.jobId === where.jobId).map(({ id, filePath }) => ({ id, filePath }));
+      },
+    },
+    job: {
+      delete: async ({ where }: { where: { id: string } }) => {
+        jobs.delete(where.id);
+        for (let i = clips.length - 1; i >= 0; i--) if (clips[i].jobId === where.id) clips.splice(i, 1);
+      },
+    },
+  };
+  const prisma = { $transaction: async <T>(fn: (db: typeof tx) => Promise<T>) => fn(tx) };
+  const service = new JobsService(...[
+    prisma, { close: (id: string) => closed.push(id) }, { clipsDir: dir },
+  ] as unknown as ConstructorParameters<typeof JobsService>);
+  return { service, jobs, clips, locks, closed };
+}
+
+test('JobsService.bulkDelete: hanya job terminal milik user; aktif/asing/hilang dilewati', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'job-bulk-delete-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(join(dir, 'covers/c1'), { recursive: true });
+  await mkdir(join(dir, '.merged-masters'));
+  for (const file of ['c1.mp4', 'c1.mp4.hook.png', 'c3.mp4', 'covers/c1/cover.png', '.merged-masters/done.mp4', '.merged-masters/running.mp4']) {
+    await writeFile(join(dir, file), 'fixture');
+  }
+  const f = bulkFixture(dir, { demoClipFilePath: null });
+
+  await assert.rejects(f.service.bulkDelete('owner', [' ']), BadRequestException);
+  assert.deepEqual(await f.service.bulkDelete('owner', [' done ', 'running', 'queued', 'foreign', 'missing', 'failed', 'done']), {
+    deletedCount: 2, jobIds: ['done', 'failed'],
+  });
+  assert.deepEqual([...f.jobs.keys()].sort(), ['foreign', 'queued', 'running']);
+  assert.deepEqual(f.closed, ['done', 'failed']);
+  assert.deepEqual(f.locks, [], 'non-demo deletes skip the demo account lock');
+  assert.deepEqual((await readdir(dir)).sort(), ['.merged-masters', 'c3.mp4', 'covers']);
+  assert.deepEqual(await readdir(join(dir, '.merged-masters')), ['running.mp4']);
+  assert.deepEqual(await readdir(join(dir, 'covers')), []);
+
+  assert.deepEqual(await f.service.bulkDelete('owner', ['done', 'foreign']), { deletedCount: 0, jobIds: [] });
+});
+
+test('JobsService.bulkDelete: demo menyimpan receipt klip seumur hidup sebelum klip terhapus', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'job-bulk-demo-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const legacyUser = { demoClipFilePath: null as string | null };
+  const legacy = bulkFixture(dir, legacyUser);
+  assert.deepEqual(await legacy.service.bulkDelete('owner', ['done'], 'demo'), { deletedCount: 1, jobIds: ['done'] });
+  assert.equal(legacyUser.demoClipFilePath, 'c1.mp4');
+  assert.deepEqual(legacy.locks, ['user:owner']);
+
+  const recordedUser = { demoClipFilePath: 'first.mp4' as string | null };
+  const recorded = bulkFixture(dir, recordedUser);
+  assert.deepEqual(await recorded.service.bulkDelete('owner', ['done', 'running'], 'demo'), { deletedCount: 1, jobIds: ['done'] });
+  assert.equal(recordedUser.demoClipFilePath, 'first.mp4');
+});
+
+test('JobsService.findAll: previewClip ringan tanpa filePath dan clipsCount tetap', async () => {
+  const service = new JobsService(...[
+    { job: { findMany: async ({ include }: { include: { clips: unknown } }) => {
+      assert.deepEqual(include.clips, {
+        where: { deletedAt: null },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        take: 1,
+        select: { id: true, editorRevision: true },
+      });
+      return [
+        { id: 'a', _count: { clips: 2 }, clips: [{ id: 'clip-a', editorRevision: 3 }] },
+        { id: 'b', _count: { clips: 0 }, clips: [] },
+      ];
+    } } },
+  ] as unknown as ConstructorParameters<typeof JobsService>);
+  assert.deepEqual(await service.findAll('owner'), [
+    { id: 'a', clipsCount: 2, previewClip: { id: 'clip-a', editorRevision: 3 } },
+    { id: 'b', clipsCount: 0, previewClip: null },
+  ]);
 });

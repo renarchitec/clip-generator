@@ -15,6 +15,7 @@ import { rm, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import type {
   AspectRatio,
+  BulkDeleteJobsResponse,
   CaptionLanguage,
   CaptionStyle,
   ClipActiveRenderSummary,
@@ -50,7 +51,8 @@ import { readClipHookSettings } from '../clips/clip-hook-settings';
 import { primarySegmentsSchema, splitPartsSchema, validateAndNormalizeSplitParts, validSecondarySourceEnd } from '../clips/clip-editor-settings';
 import { hookThumbnailFilePath, removeMergedMasterFile, resolveClipPath } from '../clips/clip-path';
 import { CLIP_PUBLICATION_SELECT } from '../clips/clip-publications';
-import { lockDemoAccount } from '../demo/demo-clip-quota';
+import { demoClipReceipt, lockDemoAccount } from '../demo/demo-clip-quota';
+import { isDemoRole } from '../demo/demo-policy';
 import { DemoService } from '../demo/demo.service';
 import { latestPerAccount } from '../publish/publish-helpers';
 import { AppConfig } from '../config/app-config.service';
@@ -366,12 +368,21 @@ export class JobsService {
       where: { userId, ...workspaceFilter(options.workspaceId) },
       orderBy: { createdAt: 'desc' },
       ...(options.take ? { take: options.take } : {}),
-      include: { _count: { select: { clips: true } } },
+      include: {
+        _count: { select: { clips: true } },
+        clips: {
+          where: { deletedAt: null },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+          take: 1,
+          select: { id: true, editorRevision: true },
+        },
+      },
     });
 
-    return jobs.map(({ _count, ...job }) => ({
+    return jobs.map(({ _count, clips, ...job }) => ({
       ...job,
       clipsCount: _count.clips,
+      previewClip: clips[0] ?? null,
     }));
   }
 
@@ -949,7 +960,59 @@ export class JobsService {
     }
     this.jobEvents.close(id);
   }
+
+  /** Hapus massal job terminal milik user; job aktif, asing, atau hilang dilewati tanpa membedakan. */
+  async bulkDelete(userId: string, jobIds: string[], role?: UserRole): Promise<BulkDeleteJobsResponse> {
+    const ids = [...new Set(jobIds.map((id) => id.trim()))];
+    if (ids.includes('')) throw new BadRequestException('jobIds must contain non-empty strings.');
+    const deleted: string[] = [];
+    for (const id of ids) {
+      if (await this.removeTerminal(id, userId, role)) deleted.push(id);
+    }
+    return { deletedCount: deleted.length, jobIds: deleted };
+  }
+
+  /** Satu transaksi per job: kunci baris, cek ulang status terminal, hapus file lalu baris DB. */
+  private async removeTerminal(id: string, userId: string, role?: UserRole): Promise<boolean> {
+    const clips = await this.prisma.$transaction(async (tx) => {
+      if (isDemoRole(role)) await lockDemoAccount(tx, userId);
+      const [job] = await tx.$queryRaw<{ status: JobStatus }[]>`
+        SELECT status FROM "jobs" WHERE id = ${id} AND "userId" = ${userId} FOR UPDATE`;
+      if (!job || !TERMINAL_STATUSES.includes(job.status)) return null;
+
+      if (isDemoRole(role)) {
+        // Legacy demo accounts derive the lifetime receipt from clips; persist it before they disappear.
+        const receipt = await demoClipReceipt(tx, userId);
+        if (receipt !== null) {
+          await tx.user.updateMany({ where: { id: userId, demoClipFilePath: null }, data: { demoClipFilePath: receipt } });
+        }
+      }
+
+      const clips = await tx.clip.findMany({ where: { jobId: id }, select: { id: true, filePath: true } });
+      for (const clip of clips) {
+        const target = resolveClipPath(this.config.clipsDir, clip.filePath);
+        if (!target) continue;
+        await unlink(target).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== 'ENOENT') throw error;
+        });
+      }
+      await tx.job.delete({ where: { id } });
+      return clips;
+    });
+    if (!clips) return false;
+
+    await removeMergedMasterFile(this.config.clipsDir, id);
+    for (const clip of clips) {
+      const thumbnail = resolveClipPath(this.config.clipsDir, hookThumbnailFilePath(clip.filePath));
+      if (thumbnail) await unlink(thumbnail).catch(() => undefined);
+      await rm(join(this.config.clipsDir, 'covers', clip.id), { recursive: true, force: true }).catch(() => undefined);
+    }
+    this.jobEvents.close(id);
+    return true;
+  }
 }
+
+const TERMINAL_STATUSES: JobStatus[] = [JobStatus.done, JobStatus.failed, JobStatus.cancelled];
 
 type JobWithClipPublications = Prisma.JobGetPayload<{
   include: { clips: { include: { publications: typeof CLIP_PUBLICATION_SELECT } } };

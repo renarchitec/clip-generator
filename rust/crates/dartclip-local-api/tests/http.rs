@@ -1866,6 +1866,95 @@ async fn bulk_clip_actions_move_filter_publish_and_delete() {
             .unwrap(),
         0
     );
+
+    std::fs::create_dir(root.join(".merged-masters")).unwrap();
+    for file in [
+        "old.mp4",
+        "old.mp4.hook.png",
+        ".merged-masters/failed.mp4",
+        ".merged-masters/active.mp4",
+    ] {
+        std::fs::write(root.join(file), b"fixture").unwrap();
+    }
+    db.execute_batch("INSERT INTO jobs (id,workspace_id,url,status,created_at,updated_at) VALUES ('failed',NULL,'source','failed','2026-01-02','2026-01-02'), ('queued',NULL,'source','queued','2026-01-03','2026-01-03');
+        INSERT INTO clips (id,job_id,workspace_id,title,start_sec,end_sec,file_path,created_at) VALUES ('old','failed',NULL,'Old',0,1,'old.mp4','2026-01-02');
+        INSERT INTO editor_clips (clip_id,settings) VALUES ('old','{}');").unwrap();
+    let listed = ok(api.get("/jobs")).await;
+    let preview = |id: &str| {
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|job| job["id"] == id)
+            .unwrap()["previewClip"]
+            .clone()
+    };
+    assert_eq!(preview("job"), json!({"id":"keep","editorRevision":0}));
+    assert_eq!(preview("failed"), json!({"id":"old","editorRevision":0}));
+    assert_eq!(preview("queued"), Value::Null);
+
+    let jobs_delete = "/jobs/bulk-delete";
+    for job_ids in [
+        json!([]),
+        json!([1]),
+        json!(["  "]),
+        json!(null),
+        json!(vec!["job"; 101]),
+    ] {
+        response(
+            api.post(jobs_delete).json(&json!({"jobIds":job_ids})),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    response(
+        api.post(jobs_delete)
+            .header("content-type", "application/json")
+            .body("{"),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(
+        ok(api
+            .post(jobs_delete)
+            .json(&json!({"jobIds":vec!["missing"; 100]})))
+        .await,
+        json!({"deletedCount":0,"jobIds":[]})
+    );
+    let bulk = json!({"jobIds":["job"," failed ","active","queued","missing","job"]});
+    assert_eq!(
+        ok(api.post(jobs_delete).json(&bulk)).await,
+        json!({"deletedCount":2,"jobIds":["job","failed"]})
+    );
+    assert_eq!(
+        ok(api.post(jobs_delete).json(&bulk)).await,
+        json!({"deletedCount":0,"jobIds":[]})
+    );
+    for file in [
+        "keep.mp4",
+        "old.mp4",
+        "old.mp4.hook.png",
+        ".merged-masters/failed.mp4",
+    ] {
+        assert!(!root.join(file).exists(), "{file}");
+    }
+    assert!(root.join(".merged-masters/active.mp4").is_file());
+    assert_eq!(
+        db.query_row(
+            "SELECT (SELECT COUNT(*) FROM jobs), (SELECT COUNT(*) FROM clips), (SELECT COUNT(*) FROM editor_clips)",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+        )
+        .unwrap(),
+        (2, 0, 0)
+    );
+    response(api.delete("/jobs/job"), StatusCode::NOT_FOUND).await;
+    response(api.delete("/jobs/queued"), StatusCode::NO_CONTENT).await;
+    response(api.get("/jobs/queued"), StatusCode::NOT_FOUND).await;
+    db.execute_batch("INSERT INTO jobs (id,url,status,created_at,updated_at) VALUES ('job','source','done','2026-01-01','2026-01-01');
+        INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,created_at) VALUES ('keep','job','Keep',2,3,'keep.mp4','2026-01-01');").unwrap();
+    std::fs::write(root.join("keep.mp4"), b"fixture").unwrap();
+
     response(api.delete("/workspaces/target"), StatusCode::NO_CONTENT).await;
     let uncategorized = ok(api.get("/clips?workspaceId=uncategorized")).await;
     assert_eq!(uncategorized["items"][0]["id"], "keep");
