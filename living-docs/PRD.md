@@ -58,7 +58,7 @@ Kebutuhan utama:
 
 ## 6. Alur utama
 
-1. **Masuk / Daftar** — buka `clipper.rencraft.site`, daftar akun pertama atau masuk dengan email dan password. Sesi disimpan di cookie `clipper_session` (httpOnly, 30 hari).
+1. **Masuk / Daftar** — buka `studio.dartclip.app`, daftar akun pertama atau masuk dengan email dan password. Sesi disimpan di cookie `clipper_session` (httpOnly, 30 hari).
 2. **Cek Kesiapan LLM** — dashboard menampilkan indikator status LLM (online/offline, model, keberhasilan panggilan terakhir).
 3. **Buat job atau Tinjau Momen** — pilih Video A (utama/komentator) di Workspace (`/`): URL YouTube, TikTok, atau Instagram; unggahan baru atau video dari pustaka lokal; atau klip DartClip milik sendiri. Pustaka menerima MP4, MOV, dan WebM hingga 100 MiB (104.857.600 byte), maksimal 60 menit per video dan 50 file per pengguna:
    - **Mode otomatis langsung:** LLM memilih momen berdasarkan tujuan klip (jangkauan, debat/komentar, bagikan/simpan, atau ikuti serial) serta niche, gaya bahasa brand, dan handle yang diatur di workspace. Momen memberi hook dan konteks dalam 3 detik pertama serta berhenti setelah payoff. Worker mengurutkan hasil sesuai tujuan. Refinement LLM (`LLM_REFINE`, default aktif) dan snap ke batas cue/kalimat merapikan batas kandidat sebelum render. Rentang manual/transkrip pilihan pengguna tidak ikut dirapikan.
@@ -338,7 +338,7 @@ Semua endpoint berawalan `/api`. Sesi diautentikasi lewat cookie `clipper_sessio
 ## 12. Batasan dan Dependensi Eksternal
 
 - **Dokploy & Docker:** Lingkungan orkestrasi kontainer di VPS tunggal dengan database PostgreSQL dan Redis terkelola.
-- **Cloudflare Tunnel:** Menyediakan akses publik HTTPS yang aman ke domain `clipper.rencraft.site` (Web) dan `api-clipper.rencraft.site` (API internal/eksternal).
+- **Cloudflare Tunnel:** Menyediakan akses publik HTTPS yang aman ke domain `studio.dartclip.app` (Web) dengan rute API utama `studio.dartclip.app/api/*` (serta host langsung lama `api-clipper.rencraft.site` hanya bila masih dipakai klien lama).
 - **yt-dlp dan STT:** yt-dlp mengambil media URL dan subtitle yang tersedia. Sumber lokal dan audio potongan live dapat ditranskripsi melalui layanan STT yang kompatibel dengan API OpenAI. Klip live memerlukan format DVR YouTube yang dapat dijangkau. Setelah tayang ulang tersedia, URL replay dapat dipakai sebagai sumber biasa. Retry job live memakai posisi DVR yang sama selama rentang itu masih tersedia pada siaran tersebut.
 - **OpenAI-compatible LLM:** Wajib terhubung ke penyedia LLM untuk menjalankan mode otomatis.
 - **YuNet:** Worker Rust memakai deteksi wajah YuNet untuk mode berbasis wajah, termasuk `face_tracking`.
