@@ -2656,12 +2656,33 @@ fn preview_canvas_size(width: u32, height: u32) -> (u32, u32) {
     (tw, th)
 }
 
-/// Picks the best render-quality video format URL (up to 1080p, matching `SECTION_FORMAT`)
-/// from yt-dlp `-j` JSON so `ffprobe` can read true coded dimensions, SAR, and rotation.
-fn select_render_quality_video_url<'a>(
+fn sanitized_http_headers(
+    format: &serde_json::Value,
+    info: &serde_json::Value,
+) -> Option<String> {
+    let headers = format["http_headers"]
+        .as_object()
+        .or_else(|| info["http_headers"].as_object())?;
+    let mut http_headers = String::new();
+    for (name, value) in headers {
+        if ["User-Agent", "Referer", "Origin"]
+            .iter()
+            .any(|allowed| name.eq_ignore_ascii_case(allowed))
+        {
+            if let Some(value) = value.as_str().filter(|value| !value.contains(['\r', '\n'])) {
+                http_headers.push_str(&format!("{name}: {value}\r\n"));
+            }
+        }
+    }
+    (!http_headers.is_empty()).then_some(http_headers)
+}
+
+/// Picks the best render-quality video format URL and sanitized headers (up to 1080p, matching
+/// `SECTION_FORMAT`) from yt-dlp `-j` JSON so `ffprobe` can read true coded dims, SAR, and rotation.
+fn select_render_quality_video_stream<'a>(
     info: &'a serde_json::Value,
     requested_formats: &'a [serde_json::Value],
-) -> Option<&'a str> {
+) -> Option<(&'a str, Option<String>)> {
     let valid_url = |obj: &'a serde_json::Value| -> Option<&'a str> {
         let u = obj["url"].as_str()?;
         let proto = obj["protocol"].as_str();
@@ -2672,47 +2693,49 @@ fn select_render_quality_video_url<'a>(
         }
     };
     if let Some(formats) = info["formats"].as_array() {
-        let candidates: Vec<(u64, u32, &'a str)> = formats
+        let candidates: Vec<(u64, u32, &'a str, &'a serde_json::Value)> = formats
             .iter()
             .filter(|f| f["vcodec"].as_str() != Some("none"))
             .filter_map(|f| {
                 let url = valid_url(f)?;
                 let w = f["width"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)?;
                 let h = f["height"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)?;
-                Some(((w as u64) * (h as u64), h, url))
+                Some(((w as u64) * (h as u64), h, url, f))
             })
             .collect();
-        if let Some((_, _, url)) = candidates
+        if let Some((_, _, url, fmt)) = candidates
             .iter()
             .copied()
-            .filter(|(_, h, _)| *h <= 1080)
-            .max_by_key(|(area, _, _)| *area)
+            .filter(|(_, h, _, _)| *h <= 1080)
+            .max_by_key(|(area, _, _, _)| *area)
         {
-            return Some(url);
+            return Some((url, sanitized_http_headers(fmt, info)));
         }
-        if let Some((_, _, url)) = candidates.into_iter().max_by_key(|(area, _, _)| *area) {
-            return Some(url);
+        if let Some((_, _, url, fmt)) = candidates.into_iter().max_by_key(|(area, _, _, _)| *area) {
+            return Some((url, sanitized_http_headers(fmt, info)));
         }
     }
     requested_formats
         .first()
-        .and_then(valid_url)
-        .or_else(|| valid_url(info))
+        .and_then(|fmt| valid_url(fmt).map(|u| (u, sanitized_http_headers(fmt, info))))
+        .or_else(|| valid_url(info).map(|u| (u, sanitized_http_headers(info, info))))
 }
 
-/// Fallback when ffprobe on the stream URL fails: derives canonical dimensions from yt-dlp JSON,
-/// honoring `aspect_ratio` when provided so anamorphic streams do not collapse to coded width.
+/// Fallback when ffprobe on the stream URL fails: derives canonical dimensions ONLY when yt-dlp
+/// provides explicit `aspect_ratio` evidence. Never guesses square pixels from coded width/height.
 fn canonical_ytdlp_source_dimensions(info: &serde_json::Value) -> Option<(u32, u32)> {
     let read_pair = |obj: &serde_json::Value| -> Option<(u32, u32)> {
         let w = obj["width"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)?;
         let h = obj["height"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)?;
-        if let Some(ar) = obj["aspect_ratio"].as_f64().filter(|r| r.is_finite() && *r > 0.0) {
-            let sar = (ar * h as f64) / w as f64;
-            if sar.is_finite() && sar > 0.0 {
-                return Some(tools::canonical_display_dimensions(w, h, sar, 1.0, 0));
-            }
+        let ar = obj["aspect_ratio"]
+            .as_f64()
+            .filter(|r| r.is_finite() && *r > 0.0)?;
+        let sar = (ar * h as f64) / w as f64;
+        if sar.is_finite() && sar > 0.0 {
+            Some(tools::canonical_display_dimensions(w, h, sar, 1.0, 0))
+        } else {
+            None
         }
-        Some(tools::canonical_display_dimensions(w, h, 1.0, 1.0, 0))
     };
     if let Some(formats) = info["formats"].as_array() {
         let video_dims: Vec<(u32, u32)> = formats
@@ -4980,26 +5003,8 @@ impl Pipeline {
             if !matches!(format["protocol"].as_str(), Some("http" | "https")) {
                 bail!("editor source is not a progressive HTTP stream");
             }
-            if let Some(headers) = format["http_headers"]
-                .as_object()
-                .or_else(|| info["http_headers"].as_object())
-            {
-                let mut http_headers = String::new();
-                for (name, value) in headers {
-                    if ["User-Agent", "Referer", "Origin"]
-                        .iter()
-                        .any(|allowed| name.eq_ignore_ascii_case(allowed))
-                    {
-                        if let Some(value) =
-                            value.as_str().filter(|value| !value.contains(['\r', '\n']))
-                        {
-                            http_headers.push_str(&format!("{name}: {value}\r\n"));
-                        }
-                    }
-                }
-                if !http_headers.is_empty() {
-                    cmd.arg("-headers").arg(http_headers);
-                }
+            if let Some(http_headers) = sanitized_http_headers(format, &info) {
+                cmd.arg("-headers").arg(http_headers);
             }
             cmd.args([
                 "-protocol_whitelist",
@@ -5029,10 +5034,11 @@ impl Pipeline {
             "0:a:0?"
         };
         let mut source_dims = None;
-        if let Some(probe_url) = select_render_quality_video_url(&info, formats) {
-            source_dims = tools::probe_media_cancel(
+        if let Some((probe_url, probe_headers)) = select_render_quality_video_stream(&info, formats) {
+            source_dims = tools::probe_media_with_headers(
                 &self.config.tools.ffprobe,
                 Path::new(probe_url),
+                probe_headers.as_deref(),
                 cancel,
             )
             .await
@@ -14211,17 +14217,26 @@ esac
         assert_eq!(tools::canonical_display_dimensions(1920, 1080, 1.0, 1.0, 90), (1080, 1920));
         assert_eq!(tools::canonical_display_dimensions(1440, 1080, 4.0, 3.0, 0), (1920, 1080));
         assert_eq!(tools::canonical_display_dimensions(1921, 1081, 1.0, 1.0, 0), (1920, 1080));
-        // yt-dlp metadata selects render-quality 1080p dimensions even when preview picks 480p.
-        let ytdlp_meta = serde_json::json!({
+        // yt-dlp fallback without aspect_ratio must return None (never guess square pixels);
+        // with explicit aspect_ratio it returns canonical display dims up to 1080p.
+        let ytdlp_no_ar = serde_json::json!({
+            "width": 1440,
+            "height": 1080,
+            "formats": [
+                { "vcodec": "avc1", "width": 1440, "height": 1080 }
+            ]
+        });
+        assert_eq!(canonical_ytdlp_source_dimensions(&ytdlp_no_ar), None);
+        let ytdlp_with_ar = serde_json::json!({
             "width": 854,
             "height": 480,
             "formats": [
-                { "vcodec": "avc1", "width": 854, "height": 480 },
-                { "vcodec": "avc1", "width": 1920, "height": 1080 },
+                { "vcodec": "avc1", "width": 854, "height": 480, "aspect_ratio": 16.0 / 9.0 },
+                { "vcodec": "avc1", "width": 1440, "height": 1080, "aspect_ratio": 16.0 / 9.0 },
                 { "vcodec": "none", "width": null, "height": null }
             ]
         });
-        assert_eq!(canonical_ytdlp_source_dimensions(&ytdlp_meta), Some((1920, 1080)));
+        assert_eq!(canonical_ytdlp_source_dimensions(&ytdlp_with_ar), Some((1920, 1080)));
     }
 
     #[tokio::test]
@@ -14311,5 +14326,59 @@ esac
             .unwrap();
         assert_eq!((sar_info.width, sar_info.height), (1440, 1080));
         assert_eq!((sar_info.display_width, sar_info.display_height), (1920, 1080));
+
+        // Referer-gated HTTP stream: ffprobe without headers gets 403; with sanitized Referer succeeds -> 1920x1080.
+        let payload = std::sync::Arc::new(std::fs::read(&anamorphic).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_payload = payload.clone();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let data = srv_payload.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let has_referer = req
+                        .lines()
+                        .any(|l| l.to_ascii_lowercase().starts_with("referer: https://allowed.example/"));
+                    if !has_referer {
+                        let _ = sock.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        return;
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&data).await;
+                });
+            }
+        });
+        let gated_url = format!("http://{addr}/video.mp4");
+        let ytdlp_gated = serde_json::json!({
+            "url": gated_url,
+            "protocol": "http",
+            "width": 1440,
+            "height": 1080,
+            "http_headers": { "Referer": "https://allowed.example/" }
+        });
+        let (sel_url, sel_headers) =
+            select_render_quality_video_stream(&ytdlp_gated, std::slice::from_ref(&ytdlp_gated))
+                .unwrap();
+        assert!(sel_headers.as_deref().is_some_and(|h| h.contains("Referer: https://allowed.example/")));
+        assert!(tools::probe_media_with_headers(&pipe.config.tools.ffprobe, Path::new(sel_url), None, &cancel).await.is_err());
+        let gated_info = tools::probe_media_with_headers(
+            &pipe.config.tools.ffprobe,
+            Path::new(sel_url),
+            sel_headers.as_deref(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!((gated_info.display_width, gated_info.display_height), (1920, 1080));
+        server.abort();
     }
 }

@@ -719,7 +719,28 @@ pub(crate) async fn probe_media_cancel(
     path: &Path,
     cancel: &CancellationToken,
 ) -> Result<MediaInfo> {
-    let output=run(Command::new(program).args(["-v","error","-show_entries","stream=codec_type,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,duration:stream_tags=rotate:stream_side_data=rotation:format=duration","-of","json"]).arg(path),Duration::from_secs(20),cancel).await?;
+    probe_media_with_headers(program, path, None, cancel).await
+}
+pub(crate) async fn probe_media_with_headers(
+    program: &Path,
+    path: &Path,
+    http_headers: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<MediaInfo> {
+    let mut cmd = Command::new(program);
+    cmd.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "stream=codec_type,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,duration:stream_tags=rotate:stream_side_data=rotation:format=duration",
+        "-of",
+        "json",
+    ]);
+    if let Some(headers) = http_headers.filter(|h| !h.is_empty()) {
+        cmd.args(["-protocol_whitelist", "http,https,tcp,tls", "-headers", headers]);
+    }
+    cmd.arg(path);
+    let output = run(&mut cmd, Duration::from_secs(20), cancel).await?;
     let info: Value = serde_json::from_slice(&output.stdout)?;
     let streams = info["streams"]
         .as_array()
