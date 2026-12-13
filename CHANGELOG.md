@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.37 - 2026-12-13
+
+### Improvements
+
+- Compact the `/jobs` Card View into a denser responsive 2-to-6 column grid (`2` mobile, `3` sm, `4` tablet, `5` desktop, `6` wide) with high-contrast thumbnail corner overlays for status and clip count, a compact 2-line footer, and cleanly separated mobile touch hit targets while preserving List View and bulk selection.
+  <!-- id: Memadatkan tampilan Kartu `/jobs` menjadi grid responsif 2 hingga 6 kolom (`2` ponsel, `3` sm, `4` tablet, `5` desktop, `6` layar lebar) dengan overlay sudut thumbnail berkontras tinggi untuk status dan jumlah klip, footer ringkas 2 baris, serta area sentuh mobile yang terpisah rapi tanpa mengubah tampilan Daftar maupun pemilihan massal. -->
+- Update remaining `rencraft.site` URLs across the app, desktop defaults, and documentation to `dartclip.app` and `studio.dartclip.app`.
+  <!-- id: Memperbarui sisa URL `rencraft.site` di seluruh aplikasi, setelan bawaan desktop, dan dokumentasi ke `dartclip.app` dan `studio.dartclip.app`. -->
+
 ## v0.1.36 - 2026-12-13
 
 ### New Features
