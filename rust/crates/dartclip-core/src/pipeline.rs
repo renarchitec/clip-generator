@@ -2721,53 +2721,6 @@ fn select_render_quality_video_stream<'a>(
         .or_else(|| valid_url(info).map(|u| (u, sanitized_http_headers(info, info))))
 }
 
-/// Fallback when ffprobe on the stream URL fails: derives canonical dimensions ONLY when yt-dlp
-/// provides explicit `aspect_ratio` evidence. Never guesses square pixels from coded width/height.
-fn canonical_ytdlp_source_dimensions(info: &serde_json::Value) -> Option<(u32, u32)> {
-    let read_pair = |obj: &serde_json::Value| -> Option<(u32, u32)> {
-        let w = obj["width"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)?;
-        let h = obj["height"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)?;
-        let ar = obj["aspect_ratio"]
-            .as_f64()
-            .filter(|r| r.is_finite() && *r > 0.0)?;
-        let sar = (ar * h as f64) / w as f64;
-        if sar.is_finite() && sar > 0.0 {
-            Some(tools::canonical_display_dimensions(w, h, sar, 1.0, 0))
-        } else {
-            None
-        }
-    };
-    if let Some(formats) = info["formats"].as_array() {
-        let video_dims: Vec<(u32, u32)> = formats
-            .iter()
-            .filter(|f| f["vcodec"].as_str() != Some("none"))
-            .filter_map(read_pair)
-            .collect();
-        if let Some(best_1080) = video_dims
-            .iter()
-            .copied()
-            .filter(|(_, h)| *h <= 1080)
-            .max_by_key(|(w, h)| (*h as u64) * (*w as u64))
-        {
-            return Some(best_1080);
-        }
-        if let Some(best_any) = video_dims
-            .into_iter()
-            .max_by_key(|(w, h)| (*h as u64) * (*w as u64))
-        {
-            return Some(best_any);
-        }
-    }
-    if let Some(req) = info["requested_formats"].as_array() {
-        for f in req {
-            if let Some(dims) = read_pair(f) {
-                return Some(dims);
-            }
-        }
-    }
-    read_pair(info)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn persist_single_editor_cache_seed(
     root: &Path,
@@ -4923,6 +4876,28 @@ impl Pipeline {
         Ok(info)
     }
 
+    /// Probes the selected render-quality stream URL with sanitized HTTP headers to obtain
+    /// verified canonical square-pixel display dimensions (SAR + rotation). Returns `None`
+    /// whenever ffprobe fails: yt-dlp's `aspect_ratio` is auto-synthesized from coded
+    /// width/height and must never be promoted as verified display geometry.
+    async fn probe_remote_source_display_dimensions(
+        &self,
+        info: &serde_json::Value,
+        formats: &[serde_json::Value],
+        cancel: &CancellationToken,
+    ) -> Option<(u32, u32)> {
+        let (probe_url, probe_headers) = select_render_quality_video_stream(info, formats)?;
+        tools::probe_media_with_headers(
+            &self.config.tools.ffprobe,
+            Path::new(probe_url),
+            probe_headers.as_deref(),
+            cancel,
+        )
+        .await
+        .ok()
+        .map(|s| (s.display_width, s.display_height))
+    }
+
     async fn direct_editor_preview_with_meta(
         &self,
         url: &str,
@@ -5033,21 +5008,9 @@ impl Pipeline {
         } else {
             "0:a:0?"
         };
-        let mut source_dims = None;
-        if let Some((probe_url, probe_headers)) = select_render_quality_video_stream(&info, formats) {
-            source_dims = tools::probe_media_with_headers(
-                &self.config.tools.ffprobe,
-                Path::new(probe_url),
-                probe_headers.as_deref(),
-                cancel,
-            )
-            .await
-            .ok()
-            .map(|s| (s.display_width, s.display_height));
-        }
-        if source_dims.is_none() {
-            source_dims = canonical_ytdlp_source_dimensions(&info);
-        }
+        let source_dims = self
+            .probe_remote_source_display_dimensions(&info, formats, cancel)
+            .await;
         let result = self
             .encode_editor_preview(cmd, audio, end - start, dest, attempt_budget, cancel)
             .await?;
@@ -14217,26 +14180,6 @@ esac
         assert_eq!(tools::canonical_display_dimensions(1920, 1080, 1.0, 1.0, 90), (1080, 1920));
         assert_eq!(tools::canonical_display_dimensions(1440, 1080, 4.0, 3.0, 0), (1920, 1080));
         assert_eq!(tools::canonical_display_dimensions(1921, 1081, 1.0, 1.0, 0), (1920, 1080));
-        // yt-dlp fallback without aspect_ratio must return None (never guess square pixels);
-        // with explicit aspect_ratio it returns canonical display dims up to 1080p.
-        let ytdlp_no_ar = serde_json::json!({
-            "width": 1440,
-            "height": 1080,
-            "formats": [
-                { "vcodec": "avc1", "width": 1440, "height": 1080 }
-            ]
-        });
-        assert_eq!(canonical_ytdlp_source_dimensions(&ytdlp_no_ar), None);
-        let ytdlp_with_ar = serde_json::json!({
-            "width": 854,
-            "height": 480,
-            "formats": [
-                { "vcodec": "avc1", "width": 854, "height": 480, "aspect_ratio": 16.0 / 9.0 },
-                { "vcodec": "avc1", "width": 1440, "height": 1080, "aspect_ratio": 16.0 / 9.0 },
-                { "vcodec": "none", "width": null, "height": null }
-            ]
-        });
-        assert_eq!(canonical_ytdlp_source_dimensions(&ytdlp_with_ar), Some((1920, 1080)));
     }
 
     #[tokio::test]
@@ -14334,7 +14277,7 @@ esac
         let srv_payload = payload.clone();
         let server = tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            for _ in 0..4 {
+            for _ in 0..8 {
                 let Ok((mut sock, _)) = listener.accept().await else { break };
                 let data = srv_payload.clone();
                 tokio::spawn(async move {
@@ -14370,15 +14313,41 @@ esac
                 .unwrap();
         assert!(sel_headers.as_deref().is_some_and(|h| h.contains("Referer: https://allowed.example/")));
         assert!(tools::probe_media_with_headers(&pipe.config.tools.ffprobe, Path::new(sel_url), None, &cancel).await.is_err());
-        let gated_info = tools::probe_media_with_headers(
-            &pipe.config.tools.ffprobe,
-            Path::new(sel_url),
-            sel_headers.as_deref(),
-            &cancel,
-        )
-        .await
-        .unwrap();
-        assert_eq!((gated_info.display_width, gated_info.display_height), (1920, 1080));
+        let gated_dims = pipe
+            .probe_remote_source_display_dimensions(
+                &ytdlp_gated,
+                std::slice::from_ref(&ytdlp_gated),
+                &cancel,
+            )
+            .await;
+        assert_eq!(gated_dims, Some((1920, 1080)));
+        // When remote ffprobe fails (e.g. 403), yt-dlp's auto-synthesized aspect_ratio: 1.33
+        // must never be promoted to verified source display dimensions.
+        let ytdlp_failing_with_ar = serde_json::json!({
+            "url": gated_url,
+            "protocol": "http",
+            "width": 1440,
+            "height": 1080,
+            "aspect_ratio": 1.33,
+            "formats": [
+                {
+                    "url": gated_url,
+                    "protocol": "http",
+                    "vcodec": "avc1",
+                    "width": 1440,
+                    "height": 1080,
+                    "aspect_ratio": 1.33
+                }
+            ]
+        });
+        let unverified_dims = pipe
+            .probe_remote_source_display_dimensions(
+                &ytdlp_failing_with_ar,
+                std::slice::from_ref(&ytdlp_failing_with_ar),
+                &cancel,
+            )
+            .await;
+        assert_eq!(unverified_dims, None);
         server.abort();
     }
 }
