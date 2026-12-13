@@ -299,10 +299,22 @@ pub(crate) fn attach_clips(db: &Connection, job: &mut Value) -> ApiResult<()> {
         0
     });
     job["clipsCount"] = json!(clips.len());
-    job["previewClip"] = clips.first().map_or(
-        Value::Null,
-        |clip| json!({"id": clip["id"], "editorRevision": clip["editorRevision"]}),
-    );
+    job["previewClip"] = clips
+        .iter()
+        .min_by(|a, b| {
+            let a_start = a["startSec"].as_f64().unwrap_or(f64::INFINITY);
+            let b_start = b["startSec"].as_f64().unwrap_or(f64::INFINITY);
+            a_start.total_cmp(&b_start).then_with(|| {
+                a["id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["id"].as_str().unwrap_or(""))
+            })
+        })
+        .map_or(
+            Value::Null,
+            |clip| json!({"id": clip["id"], "editorRevision": clip["editorRevision"]}),
+        );
     job["clips"] = json!(clips);
     Ok(())
 }

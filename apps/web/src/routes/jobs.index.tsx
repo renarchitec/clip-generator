@@ -54,6 +54,7 @@ function JobsCollection() {
   const [selecting, setSelecting] = useState(false)
   const [selection, setSelection] = useState<Set<string>>(() => new Set())
   const [confirmation, setConfirmation] = useState<string[] | null>(null)
+  const listViewTrigger = useRef<HTMLButtonElement>(null)
   const selectTrigger = useRef<HTMLButtonElement>(null)
   const deleteTrigger = useRef<HTMLButtonElement>(null)
 
@@ -101,11 +102,27 @@ function JobsCollection() {
     )
   }, [jobs.data, jobs.isSuccess])
 
+  function focusFallbackControl() {
+    if (selectTrigger.current && !selectTrigger.current.disabled) selectTrigger.current.focus()
+    else listViewTrigger.current?.focus()
+  }
+
   function exitSelection() {
     setSelecting(false)
     setSelection(new Set())
-    selectTrigger.current?.focus()
+    focusFallbackControl()
   }
+
+  const prevJobCount = useRef<number>(0)
+  useEffect(() => {
+    const count = jobs.data?.length ?? 0
+    if (prevJobCount.current > 0 && count === 0 && !selecting) {
+      if (document.activeElement === document.body || document.activeElement === selectTrigger.current) {
+        listViewTrigger.current?.focus()
+      }
+    }
+    prevJobCount.current = count
+  }, [selecting, jobs.data?.length])
 
   useEffect(() => {
     if (!selecting || confirmation) return
@@ -177,7 +194,7 @@ function JobsCollection() {
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <div role="group" aria-label={copy.viewLabel} className="flex items-center gap-0.5 rounded-lg border border-border bg-card p-0.5">
-          <JobsIconButton label={copy.listView} aria-pressed={view === "list"} onClick={() => changeView("list")}><List aria-hidden="true" /></JobsIconButton>
+          <JobsIconButton ref={listViewTrigger} label={copy.listView} aria-pressed={view === "list"} onClick={() => changeView("list")}><List aria-hidden="true" /></JobsIconButton>
           <JobsIconButton label={copy.cardView} aria-pressed={view === "card"} onClick={() => changeView("card")}><LayoutGrid aria-hidden="true" /></JobsIconButton>
         </div>
         <JobsIconButton ref={selectTrigger} label={copy.selectMode} aria-pressed={selecting} onClick={() => selecting ? exitSelection() : setSelecting(true)}
@@ -263,7 +280,7 @@ function JobsCollection() {
           event.preventDefault()
           const trigger = deleteTrigger.current
           if (trigger && !trigger.disabled) trigger.focus()
-          else selectTrigger.current?.focus()
+          else focusFallbackControl()
         }}>
         <DialogTitle>{(confirmed.length === 1 ? copy.deleteTitleOne : copy.deleteTitleMany).replace("{count}", String(confirmed.length))}</DialogTitle>
         <DialogDescription>
@@ -315,6 +332,12 @@ function JobItem({ job, view, selecting, checked, unavailable, deleting, stoppin
   const syntheticTitle = job.url === "Merged clips" ? t.jobList.mergedSource : job.url === "Desktop upload" ? t.jobList.desktopSource : null
   const title = job.primarySource?.label || syntheticTitle || sourceLabel(job.url)
   const mode = job.mode === "auto" ? t.autoMode : job.mode === "manual" ? t.manualMode : null
+  const clipSummary = (job.clipsCount === 1 ? t.jobList.clipOne : t.jobList.clipMany).replace("{count}", String(job.clipsCount))
+  const sourceDetail = !syntheticTitle && title !== job.url ? compactSourceDetail(job.url) : null
+  const selectLabel = t.jobList.selectJob.replace(
+    "{title}",
+    [title, sourceDetail, clipSummary, relativeAge(job.createdAt, locale)].filter(Boolean).join(", "),
+  )
   const stopLabel = stopping ? t.cancelling : job.clipsCount > 0
     ? t.finishJobWithCount.replace("{count}", String(job.clipsCount)) : t.cancelGenerate
   const StopIcon = stopping ? LoaderCircle : job.clipsCount > 0 ? CheckCircle2 : Square
@@ -330,14 +353,14 @@ function JobItem({ job, view, selecting, checked, unavailable, deleting, stoppin
           <label className={cn("relative col-start-1 row-start-2 grid size-11 place-items-center", !card && "sm:row-start-1", unavailable || deleting ? "cursor-not-allowed" : "cursor-pointer")}>
             <input type="checkbox" className="peer absolute inset-0 size-full cursor-pointer disabled:cursor-not-allowed opacity-0"
               checked={checked} disabled={Boolean(unavailable) || deleting}
-              aria-label={t.jobList.selectJob.replace("{title}", title)} aria-describedby={unavailable ? hintId : undefined}
+              aria-label={selectLabel} aria-describedby={unavailable ? hintId : undefined}
               onChange={(event) => onSelect(event.target.checked)} />
             <span aria-hidden="true" className="pointer-events-none grid size-5 place-items-center rounded border border-muted-foreground bg-card text-transparent peer-checked:border-primary peer-checked:bg-primary peer-checked:text-primary-foreground peer-disabled:opacity-50 peer-focus-visible:ring-2 peer-focus-visible:ring-ring peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-background">
               <Check className="size-3.5" />
             </span>
           </label>
         </TooltipTrigger>
-        <TooltipContent sideOffset={3}>{unavailable ?? t.jobList.selectJob.replace("{title}", title)}</TooltipContent>
+        <TooltipContent sideOffset={3}>{unavailable ?? selectLabel}</TooltipContent>
       </Tooltip>
     )}
     <Link to="/jobs/$jobId" params={{ jobId: job.id }} aria-describedby={selecting && unavailable ? hintId : undefined}
@@ -385,6 +408,17 @@ function JobItem({ job, view, selecting, checked, unavailable, deleting, stoppin
       </JobsIconButton>
     )}
   </li>
+}
+
+function compactSourceDetail(url: string): string | null {
+  try {
+    const parsed = new URL(url)
+    const detail = `${parsed.pathname === "/" ? "" : parsed.pathname}${parsed.search}`.trim()
+    if (!detail) return null
+    return detail.length > 48 ? `${detail.slice(0, 45)}...` : detail
+  } catch {
+    return url.length > 48 ? `${url.slice(0, 45)}...` : url
+  }
 }
 
 function JobPreview({ job }: { job: Job }) {

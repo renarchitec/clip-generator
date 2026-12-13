@@ -1898,6 +1898,9 @@ async fn bulk_clip_actions_move_filter_publish_and_delete() {
         json!([]),
         json!([1]),
         json!(["  "]),
+        json!(["\u{0085}"]),
+        json!(["abc\0def"]),
+        json!(["job", "abc\0def"]),
         json!(null),
         json!(vec!["job"; 101]),
     ] {
@@ -1907,6 +1910,26 @@ async fn bulk_clip_actions_move_filter_publish_and_delete() {
         )
         .await;
     }
+    assert!(root.join("keep.mp4").is_file(), "bad bulk request must not delete files");
+    // Forced SQLite delete error on second job must roll back DB and leave all MP4 files intact.
+    db.execute_batch(
+        "CREATE TRIGGER fail_second_job_delete BEFORE DELETE ON jobs
+         WHEN OLD.id = 'failed'
+         BEGIN SELECT RAISE(ABORT, 'forced delete failure'); END;",
+    )
+    .unwrap();
+    response(
+        api.post(jobs_delete).json(&json!({"jobIds":["job","failed"]})),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+    .await;
+    db.execute_batch("DROP TRIGGER fail_second_job_delete;").unwrap();
+    assert!(root.join("keep.mp4").is_file(), "rollback must preserve keep.mp4");
+    assert!(root.join("old.mp4").is_file(), "rollback must preserve old.mp4");
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM jobs WHERE id IN ('job','failed')", [], |r| r.get::<_, i64>(0)).unwrap(),
+        2
+    );
     response(
         api.post(jobs_delete)
             .header("content-type", "application/json")

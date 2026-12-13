@@ -1,5 +1,6 @@
 import { normalizeHookTemplate } from '@clipper/shared';
 import { YtdlpCookiesService } from '../ytdlp-cookies/ytdlp-cookies.service';
+import { normalizeBulkJobId } from './dto/set-job-workspace.dto';
 import {
   BadRequestException,
   Injectable,
@@ -11,8 +12,8 @@ import {
 import { InjectQueue } from '@nestjs/bullmq';
 import { JobStatus, Prisma, type Job } from '@prisma/client';
 import { Queue } from 'bullmq';
-import { rm, unlink } from 'node:fs/promises';
-import { join } from 'node:path';
+import { realpath, rm, unlink } from 'node:fs/promises';
+import { join, sep } from 'node:path';
 import type {
   AspectRatio,
   BulkDeleteJobsResponse,
@@ -372,7 +373,7 @@ export class JobsService {
         _count: { select: { clips: true } },
         clips: {
           where: { deletedAt: null },
-          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+          orderBy: [{ startSec: 'asc' }, { id: 'asc' }],
           take: 1,
           select: { id: true, editorRevision: true },
         },
@@ -963,8 +964,21 @@ export class JobsService {
 
   /** Hapus massal job terminal milik user; job aktif, asing, atau hilang dilewati tanpa membedakan. */
   async bulkDelete(userId: string, jobIds: string[], role?: UserRole): Promise<BulkDeleteJobsResponse> {
-    const ids = [...new Set(jobIds.map((id) => id.trim()))];
-    if (ids.includes('')) throw new BadRequestException('jobIds must contain non-empty strings.');
+    if (!Array.isArray(jobIds) || jobIds.length === 0) {
+      throw new BadRequestException('jobIds must contain non-empty strings without control characters.');
+    }
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of jobIds) {
+      const normalized = typeof raw === 'string' ? normalizeBulkJobId(raw) : null;
+      if (!normalized) {
+        throw new BadRequestException('jobIds must contain non-empty strings without control characters.');
+      }
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        ids.push(normalized);
+      }
+    }
     const deleted: string[] = [];
     for (const id of ids) {
       if (await this.removeTerminal(id, userId, role)) deleted.push(id);
@@ -972,9 +986,9 @@ export class JobsService {
     return { deletedCount: deleted.length, jobIds: deleted };
   }
 
-  /** Satu transaksi per job: kunci baris, cek ulang status terminal, hapus file lalu baris DB. */
+  /** Satu transaksi per job: kunci baris, cek ulang status terminal, validasi path lalu commit DB sebelum unlink. */
   private async removeTerminal(id: string, userId: string, role?: UserRole): Promise<boolean> {
-    const clips = await this.prisma.$transaction(async (tx) => {
+    const committed = await this.prisma.$transaction(async (tx) => {
       if (isDemoRole(role)) await lockDemoAccount(tx, userId);
       const [job] = await tx.$queryRaw<{ status: JobStatus }[]>`
         SELECT status FROM "jobs" WHERE id = ${id} AND "userId" = ${userId} FOR UPDATE`;
@@ -989,27 +1003,51 @@ export class JobsService {
       }
 
       const clips = await tx.clip.findMany({ where: { jobId: id }, select: { id: true, filePath: true } });
+      const targets: string[] = [];
       for (const clip of clips) {
-        const target = resolveClipPath(this.config.clipsDir, clip.filePath);
-        if (!target) continue;
-        await unlink(target).catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== 'ENOENT') throw error;
-        });
+        const target = await resolveRealClipPath(this.config.clipsDir, clip.filePath);
+        if (target) targets.push(target);
       }
       await tx.job.delete({ where: { id } });
-      return clips;
+      return { clips, targets };
     });
-    if (!clips) return false;
+    if (!committed) return false;
 
+    for (const target of committed.targets) {
+      await unlink(target).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+    }
     await removeMergedMasterFile(this.config.clipsDir, id);
-    for (const clip of clips) {
-      const thumbnail = resolveClipPath(this.config.clipsDir, hookThumbnailFilePath(clip.filePath));
+    for (const clip of committed.clips) {
+      const thumbnail = await resolveRealClipPath(this.config.clipsDir, hookThumbnailFilePath(clip.filePath)).catch(() => null);
       if (thumbnail) await unlink(thumbnail).catch(() => undefined);
       await rm(join(this.config.clipsDir, 'covers', clip.id), { recursive: true, force: true }).catch(() => undefined);
     }
     this.jobEvents.close(id);
     return true;
   }
+}
+
+async function resolveRealClipPath(clipsDir: string, filePath: string): Promise<string | null> {
+  const lexical = resolveClipPath(clipsDir, filePath);
+  if (!lexical) return null;
+  let realRoot: string;
+  try {
+    realRoot = await realpath(clipsDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  let realTarget: string;
+  try {
+    realTarget = await realpath(lexical);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  if (realTarget !== realRoot && !realTarget.startsWith(realRoot + sep)) return null;
+  return realTarget;
 }
 
 const TERMINAL_STATUSES: JobStatus[] = [JobStatus.done, JobStatus.failed, JobStatus.cancelled];

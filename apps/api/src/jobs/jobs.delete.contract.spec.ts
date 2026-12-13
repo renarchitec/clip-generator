@@ -6,7 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BadRequestException, ValidationPipe } from '@nestjs/common';
@@ -97,7 +97,7 @@ test('POST /api/jobs/bulk-delete mendahului rute :id dan memvalidasi jobIds', as
 
   const pipe = new ValidationPipe({ whitelist: true, transform: true });
   const parse = (body: unknown) => pipe.transform(body, { type: 'body', metatype: BulkDeleteJobsDto });
-  for (const jobIds of [undefined, [], [''], [1], 'one', Array(JOB_BULK_MAX + 1).fill('one')]) {
+  for (const jobIds of [undefined, [], [''], ['  '], ['\u0085'], ['abc\0def'], ['one', 'abc\0def'], [1], 'one', Array(JOB_BULK_MAX + 1).fill('one')]) {
     await assert.rejects(parse({ jobIds }), BadRequestException);
   }
   assert.equal((await parse({ jobIds: ['one'] })).jobIds.length, 1);
@@ -172,6 +172,10 @@ test('JobsService.bulkDelete: hanya job terminal milik user; aktif/asing/hilang 
   const f = bulkFixture(dir, { demoClipFilePath: null });
 
   await assert.rejects(f.service.bulkDelete('owner', [' ']), BadRequestException);
+  await assert.rejects(f.service.bulkDelete('owner', ['\u0085']), BadRequestException);
+  await assert.rejects(f.service.bulkDelete('owner', ['abc\0def']), BadRequestException);
+  await assert.rejects(f.service.bulkDelete('owner', ['done', 'abc\0def']), BadRequestException);
+  assert.ok(f.jobs.has('done'), 'malformed late ID must reject before deleting earlier jobs');
   assert.deepEqual(await f.service.bulkDelete('owner', [' done ', 'running', 'queued', 'foreign', 'missing', 'failed', 'done']), {
     deletedCount: 2, jobIds: ['done', 'failed'],
   });
@@ -206,7 +210,7 @@ test('JobsService.findAll: previewClip ringan tanpa filePath dan clipsCount teta
     { job: { findMany: async ({ include }: { include: { clips: unknown } }) => {
       assert.deepEqual(include.clips, {
         where: { deletedAt: null },
-        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        orderBy: [{ startSec: 'asc' }, { id: 'asc' }],
         take: 1,
         select: { id: true, editorRevision: true },
       });
@@ -220,4 +224,42 @@ test('JobsService.findAll: previewClip ringan tanpa filePath dan clipsCount teta
     { id: 'a', clipsCount: 2, previewClip: { id: 'clip-a', editorRevision: 3 } },
     { id: 'b', clipsCount: 0, previewClip: null },
   ]);
+});
+
+test('JobsService.bulkDelete: kegagalan transaksi DB menjaga MP4 tetap utuh dan symlink keluar ditolak', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'job-bulk-rollback-'));
+  const outside = await mkdtemp(join(tmpdir(), 'job-bulk-outside-'));
+  t.after(() => Promise.all([rm(dir, { recursive: true, force: true }), rm(outside, { recursive: true, force: true })]));
+  await writeFile(join(dir, 'c1.mp4'), 'primary-mp4');
+  const outsideFile = join(outside, 'secret.mp4');
+  await writeFile(outsideFile, 'do-not-delete');
+  await symlink(outsideFile, join(dir, 'escape.mp4'));
+
+  // Forced DB failure during job.delete must leave MP4 untouched on disk.
+  const txFail = {
+    $queryRaw: async () => [{ status: 'done' }],
+    clip: { findMany: async () => [{ id: 'c1', filePath: 'c1.mp4' }] },
+    job: { delete: async () => { throw new Error('forced db failure'); } },
+  };
+  const failingService = new JobsService(...[
+    { $transaction: async <T>(fn: (db: typeof txFail) => Promise<T>) => fn(txFail) },
+    { close: () => undefined },
+    { clipsDir: dir },
+  ] as unknown as ConstructorParameters<typeof JobsService>);
+  await assert.rejects(failingService.bulkDelete('owner', ['done']), /forced db failure/);
+  assert.equal(await readFile(join(dir, 'c1.mp4'), 'utf8'), 'primary-mp4');
+
+  // Symlink escaping clipsDir must not be unlinked even when DB delete commits.
+  const txEscape = {
+    $queryRaw: async () => [{ status: 'done' }],
+    clip: { findMany: async () => [{ id: 'c-esc', filePath: 'escape.mp4' }] },
+    job: { delete: async () => undefined },
+  };
+  const escapeService = new JobsService(...[
+    { $transaction: async <T>(fn: (db: typeof txEscape) => Promise<T>) => fn(txEscape) },
+    { close: () => undefined },
+    { clipsDir: dir },
+  ] as unknown as ConstructorParameters<typeof JobsService>);
+  assert.deepEqual(await escapeService.bulkDelete('owner', ['done']), { deletedCount: 1, jobIds: ['done'] });
+  assert.equal(await readFile(outsideFile, 'utf8'), 'do-not-delete');
 });

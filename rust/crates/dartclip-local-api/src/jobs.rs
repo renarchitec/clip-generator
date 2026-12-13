@@ -1268,13 +1268,38 @@ async fn remove(State(state): State<AppState>, Param(id): Param<String>) -> ApiR
     Ok(StatusCode::NO_CONTENT)
 }
 
+const JOB_BULK_MAX: usize = 100;
+
+/// Validates bulk job IDs with the same whitespace and control-char policy as Cloud.
+fn bulk_job_ids(raw: &Value) -> ApiResult<Vec<&str>> {
+    let entries = raw["jobIds"]
+        .as_array()
+        .filter(|entries| (1..=JOB_BULK_MAX).contains(&entries.len()))
+        .ok_or_else(|| ApiError::bad(format!("jobIds must contain 1 to {JOB_BULK_MAX} IDs")))?;
+    let mut seen = std::collections::HashSet::new();
+    let mut ids = Vec::new();
+    for entry in entries {
+        let id = entry
+            .as_str()
+            .map(|value| value.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n')))
+            .filter(|id| !id.is_empty() && !id.chars().any(char::is_control))
+            .ok_or_else(|| {
+                ApiError::bad("jobIds must contain non-empty strings without control characters")
+            })?;
+        if seen.insert(id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
 /// Deletes terminal jobs only; active, missing and repeated IDs are skipped without error.
 async fn bulk_delete(
     State(state): State<AppState>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
     let Json(raw) = body.map_err(ApiError::bad)?;
-    let ids = media::bulk_ids(&raw, "jobIds")?;
+    let ids = bulk_job_ids(&raw)?;
     let root = &state.0.config.clips_dir;
     let mut db = state.db();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1301,7 +1326,10 @@ async fn bulk_delete(
     }
     for (_, _, clips) in &jobs {
         for (_, path) in clips {
-            media::remove_file(root, path)?;
+            match media::checked_path(root, path) {
+                Ok(_) | Err(ApiError(StatusCode::NOT_FOUND, _)) => {}
+                Err(err) => return Err(err),
+            }
         }
     }
     {
@@ -1313,6 +1341,9 @@ async fn bulk_delete(
     tx.commit()?;
     let mut job_ids = Vec::new();
     for (id, run_seq, clips) in jobs {
+        for (_, path) in &clips {
+            let _ = media::remove_file(root, path);
+        }
         clip_merge::remove_merged_master(root, id);
         for (clip_id, path) in clips {
             media::remove_thumbnail(root, &clip_id, &path);
