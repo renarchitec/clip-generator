@@ -263,7 +263,7 @@ Semua endpoint berawalan `/api`. Sesi diautentikasi lewat cookie `clipper_sessio
 | `/api/workspaces/:id` | PATCH / DELETE | Ubah sebagian metadata atau preset (200), atau hapus workspace (204) | Sesi (hanya pemilik) |
 | `/api/jobs` | POST | Membuat job baru dengan `workspaceId` opsional | Sesi |
 | `/api/jobs` | GET | Mengambil daftar job milik pengguna dengan filter `workspaceId` opsional, jumlah klip, serta `previewClip` opsional yang berisi `id` dan `editorRevision` atau `null` | Sesi |
-| `/api/jobs/bulk-delete` | POST | Menghapus permanen hingga 100 job terminal beserta klipnya. Body `{ jobIds }`, respons HTTP 200 `{ deletedCount, jobIds }` berisi hasil penghapusan | Sesi (hanya pemilik) |
+| `/api/jobs/bulk-delete` | POST | Menghapus permanen hingga 100 job terminal beserta klipnya. Body `{ jobIds }` (trim spasi ASCII, tolak kosong/karakter kontrol seperti NUL dan U+0085 dengan HTTP 400 sebelum menulis DB). File MP4 di-stage secara reversibel sebelum commit DB sehingga kegagalan DB/izin mengembalikan HTTP 500 dengan baris DB dan MP4 tetap utuh dan siap dicoba ulang; sukses mengembalikan HTTP 200 `{ deletedCount, jobIds }` | Sesi (hanya pemilik) |
 | `/api/jobs/:id` | GET | Mengambil detail job beserta daftar klip miliknya | Sesi (hanya pemilik) |
 | `/api/jobs/:id` | PATCH | Mengubah konfigurasi dan menjalankan ulang job yang sama; `existingClips=replace\|keep`, `runSeq` naik, run lama dihentikan | Sesi (hanya pemilik) |
 | `/api/jobs/:id/workspace` | PATCH | Memindahkan job dan klipnya ke `workspaceId` baru atau Uncategorized (`null`), dengan respons snapshot job (200) | Sesi (hanya pemilik) |

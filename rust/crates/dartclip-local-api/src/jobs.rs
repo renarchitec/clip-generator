@@ -1324,26 +1324,54 @@ async fn bulk_delete(
             jobs.push((id, run_seq, clips));
         }
     }
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let restore = |staged: &[(PathBuf, PathBuf)]| {
+        for (orig, tmp) in staged.iter().rev() {
+            let _ = std::fs::rename(tmp, orig);
+        }
+    };
     for (_, _, clips) in &jobs {
         for (_, path) in clips {
-            match media::checked_path(root, path) {
-                Ok(_) | Err(ApiError(StatusCode::NOT_FOUND, _)) => {}
-                Err(err) => return Err(err),
+            let orig = match media::checked_path(root, path) {
+                Ok(path) => path,
+                Err(ApiError(StatusCode::NOT_FOUND, _)) => continue,
+                Err(err) => {
+                    restore(&staged);
+                    return Err(err);
+                }
+            };
+            let mut tmp_name = orig.file_name().unwrap_or_default().to_os_string();
+            tmp_name.push(format!(".deleting.{nonce}"));
+            let tmp = orig.with_file_name(tmp_name);
+            match std::fs::rename(&orig, &tmp) {
+                Ok(()) => staged.push((orig, tmp)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    restore(&staged);
+                    return Err(err.into());
+                }
             }
         }
     }
-    {
-        let mut delete = tx.prepare("DELETE FROM jobs WHERE id=?1")?;
-        for (id, _, _) in &jobs {
-            delete.execute([id])?;
+    let delete_res: rusqlite::Result<()> = (|| {
+        {
+            let mut delete = tx.prepare("DELETE FROM jobs WHERE id=?1")?;
+            for (id, _, _) in &jobs {
+                delete.execute([id])?;
+            }
         }
+        tx.commit()
+    })();
+    if let Err(err) = delete_res {
+        restore(&staged);
+        return Err(err.into());
     }
-    tx.commit()?;
+    for (_, tmp) in staged {
+        let _ = std::fs::remove_file(tmp);
+    }
     let mut job_ids = Vec::new();
     for (id, run_seq, clips) in jobs {
-        for (_, path) in &clips {
-            let _ = media::remove_file(root, path);
-        }
         clip_merge::remove_merged_master(root, id);
         for (clip_id, path) in clips {
             media::remove_thumbnail(root, &clip_id, &path);

@@ -12,7 +12,8 @@ import {
 import { InjectQueue } from '@nestjs/bullmq';
 import { JobStatus, Prisma, type Job } from '@prisma/client';
 import { Queue } from 'bullmq';
-import { realpath, rm, unlink } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { realpath, rename, rm, unlink } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import type {
   AspectRatio,
@@ -986,43 +987,62 @@ export class JobsService {
     return { deletedCount: deleted.length, jobIds: deleted };
   }
 
-  /** Satu transaksi per job: kunci baris, cek ulang status terminal, validasi path lalu commit DB sebelum unlink. */
+  /** Satu transaksi per job: kunci baris, cek ulang status terminal, stage MP4 reversibel, commit DB lalu bersihkan file. */
   private async removeTerminal(id: string, userId: string, role?: UserRole): Promise<boolean> {
-    const committed = await this.prisma.$transaction(async (tx) => {
-      if (isDemoRole(role)) await lockDemoAccount(tx, userId);
-      const [job] = await tx.$queryRaw<{ status: JobStatus }[]>`
-        SELECT status FROM "jobs" WHERE id = ${id} AND "userId" = ${userId} FOR UPDATE`;
-      if (!job || !TERMINAL_STATUSES.includes(job.status)) return null;
+    const staged: Array<{ orig: string; staged: string }> = [];
+    const restoreStaged = async () => {
+      for (const entry of [...staged].reverse()) {
+        await rename(entry.staged, entry.orig).catch(() => undefined);
+      }
+    };
 
-      if (isDemoRole(role)) {
-        // Legacy demo accounts derive the lifetime receipt from clips; persist it before they disappear.
-        const receipt = await demoClipReceipt(tx, userId);
-        if (receipt !== null) {
-          await tx.user.updateMany({ where: { id: userId, demoClipFilePath: null }, data: { demoClipFilePath: receipt } });
+    let clips: Array<{ id: string; filePath: string }> | null;
+    try {
+      clips = await this.prisma.$transaction(async (tx) => {
+        if (isDemoRole(role)) await lockDemoAccount(tx, userId);
+        const [job] = await tx.$queryRaw<{ status: JobStatus }[]>`
+          SELECT status FROM "jobs" WHERE id = ${id} AND "userId" = ${userId} FOR UPDATE`;
+        if (!job || !TERMINAL_STATUSES.includes(job.status)) return null;
+
+        if (isDemoRole(role)) {
+          // Legacy demo accounts derive the lifetime receipt from clips; persist it before they disappear.
+          const receipt = await demoClipReceipt(tx, userId);
+          if (receipt !== null) {
+            await tx.user.updateMany({ where: { id: userId, demoClipFilePath: null }, data: { demoClipFilePath: receipt } });
+          }
         }
-      }
 
-      const clips = await tx.clip.findMany({ where: { jobId: id }, select: { id: true, filePath: true } });
-      const targets: string[] = [];
-      for (const clip of clips) {
-        const target = await resolveRealClipPath(this.config.clipsDir, clip.filePath);
-        if (target) targets.push(target);
-      }
-      await tx.job.delete({ where: { id } });
-      return { clips, targets };
-    });
-    if (!committed) return false;
-
-    for (const target of committed.targets) {
-      await unlink(target).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== 'ENOENT') throw error;
+        const jobClips = await tx.clip.findMany({ where: { jobId: id }, select: { id: true, filePath: true } });
+        const nonce = randomUUID();
+        for (const clip of jobClips) {
+          const orig = await resolveRealClipPath(this.config.clipsDir, clip.filePath);
+          if (!orig) continue;
+          const dest = `${orig}.deleting.${nonce}`;
+          try {
+            await rename(orig, dest);
+            staged.push({ orig, staged: dest });
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          }
+        }
+        await tx.job.delete({ where: { id } });
+        return jobClips;
       });
+    } catch (error) {
+      await restoreStaged();
+      throw error;
+    }
+    if (!clips) return false;
+
+    for (const entry of staged) {
+      await unlink(entry.staged).catch(() => undefined);
     }
     await removeMergedMasterFile(this.config.clipsDir, id);
-    for (const clip of committed.clips) {
+    for (const clip of clips) {
       const thumbnail = await resolveRealClipPath(this.config.clipsDir, hookThumbnailFilePath(clip.filePath)).catch(() => null);
       if (thumbnail) await unlink(thumbnail).catch(() => undefined);
-      await rm(join(this.config.clipsDir, 'covers', clip.id), { recursive: true, force: true }).catch(() => undefined);
+      const coverDir = await resolveRealClipPath(this.config.clipsDir, join('covers', clip.id)).catch(() => null);
+      if (coverDir) await rm(coverDir, { recursive: true, force: true }).catch(() => undefined);
     }
     this.jobEvents.close(id);
     return true;

@@ -6,7 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BadRequestException, ValidationPipe } from '@nestjs/common';
@@ -226,16 +226,25 @@ test('JobsService.findAll: previewClip ringan tanpa filePath dan clipsCount teta
   ]);
 });
 
-test('JobsService.bulkDelete: kegagalan transaksi DB menjaga MP4 tetap utuh dan symlink keluar ditolak', async (t) => {
+test('JobsService.bulkDelete: kegagalan DB/izin menjaga MP4 tetap utuh, retry berhasil, dan symlink perantara ditolak', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'job-bulk-rollback-'));
   const outside = await mkdtemp(join(tmpdir(), 'job-bulk-outside-'));
-  t.after(() => Promise.all([rm(dir, { recursive: true, force: true }), rm(outside, { recursive: true, force: true })]));
+  const lockedSubdir = join(dir, 'locked');
+  t.after(async () => {
+    await chmod(lockedSubdir, 0o755).catch(() => undefined);
+    await Promise.all([rm(dir, { recursive: true, force: true }), rm(outside, { recursive: true, force: true })]);
+  });
   await writeFile(join(dir, 'c1.mp4'), 'primary-mp4');
+  await mkdir(lockedSubdir, { recursive: true });
+  await writeFile(join(lockedSubdir, 'locked.mp4'), 'locked-mp4');
   const outsideFile = join(outside, 'secret.mp4');
   await writeFile(outsideFile, 'do-not-delete');
-  await symlink(outsideFile, join(dir, 'escape.mp4'));
+  // Intermediate directory symlink: lexical resolveClipPath would have unlinked outside/secret.mp4.
+  await symlink(outside, join(dir, 'escapeDir'));
+  await mkdir(join(dir, 'covers'), { recursive: true });
+  await symlink(outside, join(dir, 'covers', 'c-esc'));
 
-  // Forced DB failure during job.delete must leave MP4 untouched on disk.
+  // 1. Forced DB failure during job.delete must restore staged MP4 back to original path.
   const txFail = {
     $queryRaw: async () => [{ status: 'done' }],
     clip: { findMany: async () => [{ id: 'c1', filePath: 'c1.mp4' }] },
@@ -249,10 +258,34 @@ test('JobsService.bulkDelete: kegagalan transaksi DB menjaga MP4 tetap utuh dan 
   await assert.rejects(failingService.bulkDelete('owner', ['done']), /forced db failure/);
   assert.equal(await readFile(join(dir, 'c1.mp4'), 'utf8'), 'primary-mp4');
 
-  // Symlink escaping clipsDir must not be unlinked even when DB delete commits.
+  // 2. Unwritable clip directory must fail before DB commit, preserve row + MP4, and succeed on retry once writable.
+  let lockedDeleted = false;
+  const txLocked = {
+    $queryRaw: async () => (lockedDeleted ? [] : [{ status: 'done' }]),
+    clip: { findMany: async () => [{ id: 'c-lock', filePath: 'locked/locked.mp4' }] },
+    job: { delete: async () => { lockedDeleted = true; } },
+  };
+  const lockedService = new JobsService(...[
+    { $transaction: async <T>(fn: (db: typeof txLocked) => Promise<T>) => fn(txLocked) },
+    { close: () => undefined },
+    { clipsDir: dir },
+  ] as unknown as ConstructorParameters<typeof JobsService>);
+  await chmod(lockedSubdir, 0o555);
+  try {
+    await assert.rejects(lockedService.bulkDelete('owner', ['done']));
+    assert.equal(lockedDeleted, false, 'DB row must remain intact when clip dir is unwritable');
+    assert.equal(await readFile(join(lockedSubdir, 'locked.mp4'), 'utf8'), 'locked-mp4');
+  } finally {
+    await chmod(lockedSubdir, 0o755);
+  }
+  assert.deepEqual(await lockedService.bulkDelete('owner', ['done']), { deletedCount: 1, jobIds: ['done'] });
+  assert.equal(lockedDeleted, true);
+  assert.deepEqual(await readdir(lockedSubdir), []);
+
+  // 3. Intermediate symlink escaping clipsDir (clip MP4 and cover dir) must not be unlinked.
   const txEscape = {
     $queryRaw: async () => [{ status: 'done' }],
-    clip: { findMany: async () => [{ id: 'c-esc', filePath: 'escape.mp4' }] },
+    clip: { findMany: async () => [{ id: 'c-esc', filePath: 'escapeDir/secret.mp4' }] },
     job: { delete: async () => undefined },
   };
   const escapeService = new JobsService(...[

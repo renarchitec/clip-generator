@@ -1930,6 +1930,40 @@ async fn bulk_clip_actions_move_filter_publish_and_delete() {
         db.query_row("SELECT COUNT(*) FROM jobs WHERE id IN ('job','failed')", [], |r| r.get::<_, i64>(0)).unwrap(),
         2
     );
+    // Unwritable clip directory must return 500, preserve DB rows and MP4, and succeed on retry after restoring perms.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked_dir = root.join("locked-bulk");
+        std::fs::create_dir_all(&locked_dir).unwrap();
+        let locked_mp4 = locked_dir.join("locked.mp4");
+        std::fs::write(&locked_mp4, b"locked-fixture").unwrap();
+        db.execute_batch(
+            "INSERT INTO jobs (id,url,status,created_at,updated_at) VALUES ('locked-job','source','done','2026-01-01','2026-01-01');
+             INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,created_at) VALUES ('locked-clip','locked-job','Locked',1,2,'locked-bulk/locked.mp4','2026-01-01');",
+        )
+        .unwrap();
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let res = api
+            .post(jobs_delete)
+            .json(&json!({"jobIds":["job","locked-job"]}))
+            .send()
+            .await
+            .unwrap();
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(root.join("keep.mp4").is_file(), "failed batch must restore earlier staged MP4");
+        assert!(locked_mp4.is_file(), "unwritable dir must preserve locked.mp4");
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM jobs WHERE id IN ('job','locked-job')", [], |r| r.get::<_, i64>(0)).unwrap(),
+            2
+        );
+        assert_eq!(
+            ok(api.post(jobs_delete).json(&json!({"jobIds":["locked-job"]}))).await,
+            json!({"deletedCount":1,"jobIds":["locked-job"]})
+        );
+        assert!(!locked_mp4.exists(), "retry after restoring perms must remove locked.mp4");
+    }
     response(
         api.post(jobs_delete)
             .header("content-type", "application/json")
