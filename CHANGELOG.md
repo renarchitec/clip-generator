@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.1.35 - 2026-12-13
+
+### New Features
+
+- Merge 2 or more selected Review Moments (up to 30 cuts) into a single clip before rendering, with editable title and hook, overlap and quota validation, persistent drafts, and reversible unmerge.
+  <!-- id: Menggabungkan 2 atau lebih momen Tinjau Momen terpilih (hingga 30 potongan) menjadi satu klip sebelum render, lengkap dengan judul dan hook yang bisa diedit, validasi tumpang tindih dan kuota, draf persisten, serta pisah kembali yang dapat dibatalkan. -->
+- Add per-moment and shared Split Screen B-clip programs on merged Review clips to preserve each moment's B-roll (mixed videos or stills, independent sync offsets and loops, silent empty gaps, and per-part three-panel banners) or switch to shared B-roll without losing member selections, alongside sparse (>900s) Sync & Cut previews and durable per-clip editor snapshots across Review appends.
+  <!-- id: Menambahkan program B-clip Layar Terbagi per momen maupun bersama pada klip gabungan Tinjau Momen untuk mempertahankan B-roll tiap momen (campuran video atau gambar, offset sinkronisasi dan pengulangan independen, jeda kosong senyap, serta banner tiga panel per bagian) atau beralih ke B-roll bersama tanpa kehilangan pilihan anggota, disertai pratinjau Sinkronisasi & Potong jarak jauh (>900 detik) dan snapshot editor per klip yang tahan terhadap penambahan Tinjau Momen. -->
+
+### Fixes
+
+- Keep Split Screen B-roll independent when cutting, trimming, or deleting segments on the primary or top track in Clip Editor and Workspace Sync & Cut, removing primary-to-B reflow, preserving offset-visible segments and loop phase, fixing swapped I/O shortcut routing, eliminating automatic join B-roll stutter, and ensuring Desktop composition forwards local B-roll timelines.
+  <!-- id: Menjaga B-roll Layar Terbagi tetap independen saat memotong, memangkas, atau menghapus segmen pada jalur utama atau jalur atas di Clip Editor dan Sinkronisasi & Potong Ruang Kerja, menghapus reflow dari jalur utama ke B-roll, mempertahankan segmen terlihat akibat offset serta fase pengulangan, memperbaiki pintasan I/O saat jalur ditukar, menghilangkan tersendatnya B-roll pada sambungan otomatis, dan memastikan komposisi Desktop meneruskan linimasa B-roll lokal. -->
+
 ## v0.1.34 - 2026-12-11
 
 ### New Features
