@@ -12,6 +12,7 @@ import {
   deletePrimarySegment,
   deleteSecondarySegment,
   hydrateManualRangeParts,
+  preserveSplitTimelineOnPrimaryEdit,
   primaryOutputDuration,
   primaryOutputToSource,
   primarySourceToOutput,
@@ -31,7 +32,6 @@ import {
   buildPrimaryTimelineMap,
   outputFrameToSource,
   primarySegmentFrames,
-  reflowSecondarySegmentsOnPrimaryChange,
   sourceToOutputFrame,
 } from './editor-nle.ts'
 
@@ -483,19 +483,225 @@ test('unified 30fps primary cut math preserves 1x source playback, single-clip r
   assert.equal(nextFrame.segmentIndex, 1)
   assert.equal(nextFrame.sourceTime, 20)
 
-  // Reflow explicit secondary B-roll across primary removal preserves source offsets
-  const explicitBroll = [
-    { atStart: 0, atEnd: 5, clipId: 'b1', sourceStartSec: 0, sourceEndSec: 5 },
+  // Independent B-roll continuity across primary middle cut (10s -> 7s): at 4.0s join, primary jumps to 107s while B continues at 4.0s
+  const primaryMiddleCut = [
+    { startSec: 100, endSec: 104 },
+    { startSec: 107, endSec: 110 },
   ]
-  const reflowedBroll = reflowSecondarySegmentsOnPrimaryChange(
-    explicitBroll,
-    split,
-    deleted.segments,
-    0,
+  const explicitBroll = [{ atStart: 0, atEnd: 10, clipId: 'b1', sourceStartSec: 0 }]
+  const bClips = [{ id: 'b1', kind: 'upload', durationSec: 30 }]
+  const preserved = preserveSplitTimelineOnPrimaryEdit({
+    rawSplitTimeline: explicitBroll,
+    resolvedSecondary: explicitBroll,
+    clips: bClips,
+    prevDurationSec: 10,
+    nextDurationSec: primaryOutputDuration(primaryMiddleCut),
+  })
+  assert.deepEqual(preserved, explicitBroll)
+  assert.equal(outputFrameToSource(primaryMiddleCut, 120).sourceTime, 107)
+  const bAtJoin = computeSecondaryTrackPreviewTime({
+    outTimeSec: 4,
+    clipDurationSec: 7,
+    segments: preserved,
+    clips: bClips,
+  })
+  assert.equal(bAtJoin.elementTime, 4)
+  assert.equal(bAtJoin.state, 'playing')
+})
+
+test('independent split-screen cuts preserve B playback across primary trims, offsets, loops, and short tails', () => {
+  const clips1 = [{ id: 'b1', kind: 'upload', durationSec: 30 }]
+  const clips2 = [
+    { id: 'b1', kind: 'upload', durationSec: 20 },
+    { id: 'b2', kind: 'upload', durationSec: 20 },
+  ]
+
+  // Head/middle/tail primary deletions keep explicit B opening at 0s and continuous across joins
+  const fullExplicit = [{ atStart: 0, atEnd: 10, clipId: 'b1', sourceStartSec: 0 }]
+  for (const [label, outDur, probeOut, expectedElem] of [
+    ['middle-cut', 7, 4, 4],
+    ['head-cut', 6, 0, 0],
+    ['tail-cut', 6, 5.5, 5.5],
+    ['6-frame-tail', 0.2, 0.1, 0.1],
+  ]) {
+    const kept = preserveSplitTimelineOnPrimaryEdit({
+      rawSplitTimeline: fullExplicit,
+      resolvedSecondary: fullExplicit,
+      clips: clips1,
+      prevDurationSec: 10,
+      nextDurationSec: outDur,
+    })
+    assert.deepEqual(kept, fullExplicit, label)
+    const sample = computeSecondaryTrackPreviewTime({
+      outTimeSec: probeOut,
+      clipDurationSec: outDur,
+      segments: kept,
+      clips: clips1,
+    })
+    assert.equal(sample.elementTime, expectedElem, label)
+    assert.equal(sample.state, 'playing', label)
+  }
+
+  // Plain single-source implicit loop-off needs no materialization and plays [0, 7)
+  const plainImplicit = preserveSplitTimelineOnPrimaryEdit({
+    rawSplitTimeline: undefined,
+    resolvedSecondary: resolveSecondarySegments(undefined, clips1, 10),
+    clips: clips1,
+    prevDurationSec: 10,
+    nextDurationSec: 7,
+    loopSecondary: false,
+    syncOffsetSec: 0,
+  })
+  assert.equal(plainImplicit, undefined)
+  assert.equal(
+    computeSecondaryTrackPreviewTime({ outTimeSec: 4, clipDurationSec: 7, segments: plainImplicit, clips: clips1 }).elementTime,
+    4,
   )
-  assert.deepEqual(reflowedBroll, [
-    { atStart: 0, atEnd: 3, clipId: 'b1', sourceStartSec: 2, sourceEndSec: 5 },
-  ])
+
+  // Explicit intentional B cuts & sourceEndSec caps stay intact across primary trim
+  const cappedExplicit = [
+    { atStart: 0, atEnd: 4, clipId: 'b1', sourceStartSec: 2, sourceEndSec: 5 },
+    { atStart: 4, atEnd: 10, clipId: 'b2', sourceStartSec: 10, sourceEndSec: 14 },
+  ]
+  const resolvedCapped = resolveSecondarySegments(cappedExplicit, clips2, 3)
+  assert.deepEqual(resolvedCapped, cappedExplicit)
+  assert.equal(
+    computeSecondaryTrackPreviewTime({ outTimeSec: 3.5, clipDurationSec: 7, segments: cappedExplicit, clips: clips2 }).state,
+    'ended',
+  )
+
+  // Two-source implicit plan freezes pre-edit sequence on primary duration change
+  const twoSourcePre = resolveSecondarySegments(undefined, clips2, 10)
+  const twoSourceFrozen = preserveSplitTimelineOnPrimaryEdit({
+    rawSplitTimeline: undefined,
+    resolvedSecondary: twoSourcePre,
+    clips: clips2,
+    prevDurationSec: 10,
+    nextDurationSec: 7,
+  })
+  assert.deepEqual(twoSourceFrozen, twoSourcePre)
+  const twoSourceAt4 = computeSecondaryTrackPreviewTime({
+    outTimeSec: 4,
+    clipDurationSec: 7,
+    segments: twoSourceFrozen,
+    clips: clips2,
+  })
+  assert.equal(twoSourceAt4.clipId, 'b1')
+  assert.equal(twoSourceAt4.elementTime, 4)
+
+  // Non-loop -2s offset brings late segment [4,10) into [2,3) and preserves <0.2s visible tail
+  const lateSegs = [
+    { atStart: 0, atEnd: 4, clipId: 'b1', sourceStartSec: 0 },
+    { atStart: 4, atEnd: 10, clipId: 'b2', sourceStartSec: 10 },
+  ]
+  const lateSample = computeSecondaryTrackPreviewTime({
+    outTimeSec: 2.5,
+    clipDurationSec: 3,
+    segments: lateSegs,
+    clips: clips2,
+    syncOffsetSec: -2,
+  })
+  assert.equal(lateSample.clipId, 'b2')
+  assert.equal(lateSample.elementTime, 10.5)
+  assert.equal(lateSample.state, 'playing')
+
+  const tinyTail = computeSecondaryTrackPreviewTime({
+    outTimeSec: 2.05,
+    clipDurationSec: 2.1,
+    segments: lateSegs,
+    clips: clips2,
+    syncOffsetSec: -2,
+  })
+  assert.equal(tinyTail.clipId, 'b2')
+  assert.equal(tinyTail.elementTime, 10.05)
+  assert.equal(tinyTail.state, 'playing')
+
+  // Open final span with negative offset does not introduce early hold after primary-only trim
+  const openNeg = computeSecondaryTrackPreviewTime({
+    outTimeSec: 5.5,
+    clipDurationSec: 7,
+    segments: fullExplicit,
+    clips: clips1,
+    syncOffsetSec: -2,
+  })
+  assert.equal(openNeg.elementTime, 7.5)
+  assert.equal(openNeg.state, 'playing')
+
+  // Positive delay waits then plays from source 0
+  const posWait = computeSecondaryTrackPreviewTime({
+    outTimeSec: 0.5,
+    clipDurationSec: 7,
+    segments: fullExplicit,
+    clips: clips1,
+    syncOffsetSec: 1.5,
+  })
+  assert.equal(posWait.state, 'waiting')
+  const posPlay = computeSecondaryTrackPreviewTime({
+    outTimeSec: 2.5,
+    clipDurationSec: 7,
+    segments: fullExplicit,
+    clips: clips1,
+    syncOffsetSec: 1.5,
+  })
+  assert.equal(posPlay.elementTime, 1)
+  assert.equal(posPlay.state, 'playing')
+
+  // Negative phase on implicit and explicit loop preserves 10s base cycle when shortened to 3s
+  const loopPre = resolveSecondarySegments(undefined, clips1, 10, { loopSecondary: true })
+  const loopFrozen = preserveSplitTimelineOnPrimaryEdit({
+    rawSplitTimeline: undefined,
+    resolvedSecondary: loopPre,
+    clips: clips1,
+    prevDurationSec: 10,
+    nextDurationSec: 3,
+    loopSecondary: true,
+    syncOffsetSec: -3,
+  })
+  assert.deepEqual(loopFrozen, loopPre)
+  const loopImplicitSample = computeSecondaryTrackPreviewTime({
+    outTimeSec: 2,
+    clipDurationSec: 3,
+    segments: loopFrozen,
+    clips: clips1,
+    loopSecondary: true,
+    syncOffsetSec: -3,
+  })
+  assert.equal(loopImplicitSample.elementTime, 5)
+  const loopExplicitSample = computeSecondaryTrackPreviewTime({
+    outTimeSec: 2,
+    clipDurationSec: 3,
+    segments: fullExplicit,
+    clips: clips1,
+    loopSecondary: true,
+    syncOffsetSec: -3,
+  })
+  assert.equal(loopExplicitSample.elementTime, 5)
+
+  // Explicit null clear stays null; inherited GET timeline is carried when trim changes
+  assert.equal(
+    preserveSplitTimelineOnPrimaryEdit({
+      rawSplitTimeline: null,
+      effectiveSplitTimeline: fullExplicit,
+      resolvedSecondary: fullExplicit,
+      clips: clips1,
+      prevDurationSec: 10,
+      nextDurationSec: 7,
+      trimChanged: true,
+    }),
+    null,
+  )
+  assert.deepEqual(
+    preserveSplitTimelineOnPrimaryEdit({
+      rawSplitTimeline: undefined,
+      effectiveSplitTimeline: fullExplicit,
+      resolvedSecondary: fullExplicit,
+      clips: clips1,
+      prevDurationSec: 10,
+      nextDurationSec: 7,
+      trimChanged: true,
+    }),
+    fullExplicit,
+  )
 })
 
 test('manual multi-part validator, serializer, and lossless hydration cover 3-30 parts, ms precision, and legacy drafts', () => {
@@ -1069,4 +1275,86 @@ test('remapSplitPartsAfterPrimaryEdit maps descendants, removes deleted parts, a
     previousSplitParts: prevParts,
   })
   assert.deepEqual(ambigRes.ambiguousCutIndices, [0])
+
+  // Single B-roll part with multiple primary cuts preserves raw splitTimeline, syncOffsetSec, and loopSecondary across primary middle cut
+  const bClips = [
+    { id: 'v1', kind: 'upload', durationSec: 30 },
+    { id: 'v2', kind: 'upload', durationSec: 30 },
+  ]
+  const rawTimeline = [
+    { atStart: 0, atEnd: 4, clipId: 'v1', sourceStartSec: 0 },
+    { atStart: 4, atEnd: 10, clipId: 'v2', sourceStartSec: 10 },
+  ]
+  const singlePart = [
+    {
+      primaryCutIndices: [0, 1],
+      kind: 'broll',
+      splitTimeline: rawTimeline,
+      syncOffsetSec: -2,
+      loopSecondary: true,
+    },
+  ]
+  const singleRes = remapSplitPartsAfterPrimaryEdit({
+    previousPrimarySegments: [
+      { startSec: 100, endSec: 105 },
+      { startSec: 105, endSec: 110 },
+    ],
+    nextPrimarySegments: [
+      { startSec: 100, endSec: 102 },
+      { startSec: 108, endSec: 109 },
+    ],
+    previousSplitParts: singlePart,
+    clips: bClips,
+  })
+  assert.deepEqual(singleRes.ambiguousCutIndices, [])
+  assert.deepEqual(singleRes.splitParts, [
+    {
+      primaryCutIndices: [0, 1],
+      kind: 'broll',
+      splitTimeline: rawTimeline,
+      syncOffsetSec: -2,
+      loopSecondary: true,
+    },
+  ])
+
+  // Multi-part (broll + empty + banners): shrinking part 0 keeps its raw B-roll plan intact; deleting part 1 removes only part 1
+  const multiPrev = [
+    { startSec: 0, endSec: 10 },
+    { startSec: 20, endSec: 25 },
+    { startSec: 40, endSec: 45 },
+  ]
+  const multiParts = [
+    {
+      primaryCutIndices: [0],
+      kind: 'broll',
+      splitTimeline: rawTimeline,
+      syncOffsetSec: -2,
+      loopSecondary: false,
+    },
+    { primaryCutIndices: [1], kind: 'empty' },
+    { primaryCutIndices: [2], kind: 'banners', panelImages: { top: { kind: 'upload', mediaType: 'image', mediaId: 't1' } } },
+  ]
+  const multiRes = remapSplitPartsAfterPrimaryEdit({
+    previousPrimarySegments: multiPrev,
+    nextPrimarySegments: [
+      { startSec: 0, endSec: 3 },
+      { startSec: 40, endSec: 45 },
+    ],
+    previousSplitParts: multiParts,
+    clips: bClips,
+  })
+  assert.deepEqual(multiRes.ambiguousCutIndices, [])
+  assert.equal(multiRes.splitParts.length, 2)
+  assert.deepEqual(multiRes.splitParts[0], {
+    primaryCutIndices: [0],
+    kind: 'broll',
+    splitTimeline: rawTimeline,
+    syncOffsetSec: -2,
+    loopSecondary: false,
+  })
+  assert.deepEqual(multiRes.splitParts[1], {
+    primaryCutIndices: [1],
+    kind: 'banners',
+    panelImages: { top: { kind: 'upload', mediaType: 'image', mediaId: 't1' } },
+  })
 })

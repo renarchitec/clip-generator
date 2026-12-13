@@ -60,6 +60,7 @@ import { useRuntime } from "@/lib/use-runtime"
 import {
   deletePrimarySegment,
   deleteSecondarySegment,
+  preserveSplitTimelineOnPrimaryEdit,
   primaryOutputDuration,
   primaryOutputToSource,
   resolvePrimarySegments,
@@ -603,6 +604,7 @@ function WorkspaceSplitCutSession({
         validSecondaryClips,
         outputDuration,
         mergedSecondarySources,
+        { syncOffsetSec, loopSecondary: loopActive },
       )
       const failed = (range: SecondarySourceRangeParam) =>
         secondarySourceRangeKey(secondaryFailures[range.clipId]?.range) ===
@@ -614,7 +616,7 @@ function WorkspaceSplitCutSession({
       )
       setSecondaryQueue(ranges.filter((range) => !failed(range)))
     },
-    [mergedSecondarySources, secondaryFailures, totalOutDuration, validSecondaryClips],
+    [loopActive, mergedSecondarySources, secondaryFailures, syncOffsetSec, totalOutDuration, validSecondaryClips],
   )
 
   const seek = useCallback(
@@ -708,19 +710,42 @@ function WorkspaceSplitCutSession({
 
   const applyPrimarySegments = useCallback(
     (next: { segments: MediaCutSegment[]; start: number; end: number }, commit: boolean) => {
+      const outputDuration = primaryOutputDuration(next.segments)
+      const nextSplitTimeline = preserveSplitTimelineOnPrimaryEdit({
+        rawSplitTimeline: splitTimeline,
+        resolvedSecondary: resolvedSecondarySegments,
+        clips: validSecondaryClips,
+        prevDurationSec: totalOutDuration,
+        nextDurationSec: outputDuration,
+        loopSecondary: loopActive,
+        syncOffsetSec,
+      })
       setStart(next.start)
       setEnd(next.end)
       setPrimarySegments(next.segments.length === 1 ? undefined : next.segments)
+      if (nextSplitTimeline !== splitTimeline) {
+        setSplitTimeline(nextSplitTimeline ?? undefined)
+      }
       if (commit) {
         commitSourceRange(next.start, next.end, next.segments)
-        const outputDuration = primaryOutputDuration(next.segments)
         commitSecondaryCoverage(
-          resolveSecondarySegments(splitTimeline, validSecondaryClips, outputDuration),
+          resolveSecondarySegments(nextSplitTimeline, validSecondaryClips, outputDuration, {
+            loopSecondary: loopActive,
+          }),
           outputDuration,
         )
       }
     },
-    [commitSecondaryCoverage, commitSourceRange, splitTimeline, validSecondaryClips],
+    [
+      commitSecondaryCoverage,
+      commitSourceRange,
+      loopActive,
+      resolvedSecondarySegments,
+      splitTimeline,
+      syncOffsetSec,
+      totalOutDuration,
+      validSecondaryClips,
+    ],
   )
 
   const applySecondarySegments = useCallback(

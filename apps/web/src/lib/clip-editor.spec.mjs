@@ -1320,3 +1320,90 @@ test('splitParts save serialization, explicit null clearing, dirty check, and sp
     { ok: true },
   )
 })
+
+test('primary-only save retains unchanged B windows, preserves null clear, and queues late-visible offset B URLs', () => {
+  const splitScreen = {
+    enabled: true,
+    ratio: '50:50',
+    swap: false,
+    primaryFit: 'cover',
+    secondaryFit: 'cover',
+    secondaryVolume: 0.5,
+    syncOffsetSec: -2,
+    matchMode: 'sequential',
+    clips: [
+      { id: 'b1', kind: 'url', url: 'https://www.youtube.com/watch?v=secondary1' },
+      { id: 'b2', kind: 'url', url: 'https://www.youtube.com/watch?v=secondary2' },
+    ],
+  }
+  const bTimeline = [
+    { atStart: 0, atEnd: 4, clipId: 'b1', sourceStartSec: 0 },
+    { atStart: 4, atEnd: 10, clipId: 'b2', sourceStartSec: 10 },
+  ]
+  const base = {
+    start: 100,
+    end: 110,
+    primarySegments: [
+      { startSec: 100, endSec: 104 },
+      { startSec: 107, endSec: 110 },
+    ],
+    splitScreen,
+    splitTimeline: bTimeline,
+    hookText: 'Split edit',
+    hookBanner: false,
+    hookTemplate: 'bold',
+    hookMotion: { intro: 'none', live: 'none' },
+    captions: false,
+    captionStyle: null,
+    facecam: false,
+    facecamLayout: null,
+    outro: null,
+  }
+  const saved = prepareEditorSaveSettings(base)
+  assert.deepEqual(saved.splitTimeline, bTimeline)
+
+  const cleared = prepareEditorSaveSettings({ ...base, splitTimeline: null })
+  assert.equal(cleared.splitTimeline, null)
+
+  // Signed -2s offset shifts b2 [4,10) into [2,3) on a 3s output and queues its URL range [10,11]
+  assert.deepEqual(
+    uncoveredSecondarySourceRanges(bTimeline, splitScreen.clips, 3, {}, { syncOffsetSec: -2 }),
+    [
+      { clipId: 'b1', start: 2, end: 4 },
+      { clipId: 'b2', start: 10, end: 11 },
+    ],
+  )
+  // Without negative offset, b2 [4,10) is outside 3s output and is not queued
+  assert.deepEqual(
+    uncoveredSecondarySourceRanges(bTimeline, splitScreen.clips, 3, {}, { syncOffsetSec: 0 }),
+    [{ clipId: 'b1', start: 0, end: 3 }],
+  )
+
+  // Atomic undo/redo retains planned splitTimeline across primary edits and cancel restores pre-drag snapshot
+  const beforeSnap = {
+    start: 100,
+    end: 110,
+    primarySegments: undefined,
+    splitTimeline: undefined,
+    captionCueEdits: undefined,
+    motionSegments: undefined,
+    selectedTrack: 'primary',
+    selectedSegmentIndex: 0,
+    selectedCueId: null,
+    selectedMotionId: null,
+    cursor: 0,
+  }
+  const afterSnap = {
+    ...beforeSnap,
+    end: 107,
+    primarySegments: [{ startSec: 100, endSec: 104 }, { startSec: 107, endSec: 110 }],
+    splitTimeline: bTimeline,
+  }
+  const h1 = pushHistorySnapshot(EMPTY_EDITOR_HISTORY, beforeSnap, afterSnap)
+  const undone = undoHistory(h1, afterSnap)
+  assert.ok(undone)
+  assert.equal(undone.restored.splitTimeline, undefined)
+  const redone = redoHistory(undone.nextState, undone.restored)
+  assert.ok(redone)
+  assert.deepEqual(redone.restored.splitTimeline, bTimeline)
+})
