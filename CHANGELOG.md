@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.36 - 2026-12-13
+
+### New Features
+
+- Add Multi-Crop Free Canvas and Picture-in-Picture layouts with up to 4 independent crop layers from the primary video, supporting free canvas placement, resizing, z-order controls, and quick presets (Stack, Side-by-Side, PiP) in standalone Free Crop (9:16, 1:1, 16:9) and inside the Primary Video panel of 2-panel and 3-panel Split Screen across Workspace, Sync & Cut, and Clip Editor (including live 3-panel Clip Editor preview), backed by a single-decode FFmpeg compositor with even-pixel preview and render parity across Cloud and Desktop.
+  <!-- id: Menambahkan tata letak Multi-Crop Free Canvas dan Picture-in-Picture hingga 4 lapisan crop independen dari video utama, mendukung penempatan kanvas bebas, pengubahan ukuran, pengaturan urutan lapisan, serta preset cepat (Tumpuk, Berdampingan, PiP) pada Free Crop mandiri (9:16, 1:1, 16:9) maupun di dalam panel Video Utama pada Layar Terbagi 2-panel dan 3-panel di Ruang Kerja, Sinkronisasi & Potong, serta Clip Editor (termasuk pratinjau langsung 3-panel di Clip Editor), didukung kompositor FFmpeg dekode tunggal dengan paritas piksel genap antara pratinjau dan hasil render di Cloud maupun Desktop. -->
+- Add an icon-first List and Card view switcher on `/jobs` (persisted in `localStorage`) with lazy clip poster and YouTube thumbnails, plus multi-select mode (up to 100 terminal jobs) and bulk delete (`POST /api/jobs/bulk-delete`) with confirmation dialog, write-ahead reversible file staging, and Cloud/Desktop parity.
+  <!-- id: Menambahkan pengalih tampilan Daftar dan Kartu berbasis ikon di `/jobs` (tersimpan di `localStorage`) dengan poster klip dan thumbnail YouTube yang dimuat bertahap, serta mode pilih banyak (hingga 100 job selesai/gagal/dibatalkan) dan hapus massal (`POST /api/jobs/bulk-delete`) dengan dialog konfirmasi, staging berkas yang dapat dibatalkan, serta paritas Cloud dan Desktop. -->
+
 ## v0.1.35 - 2026-12-13
 
 ### New Features
