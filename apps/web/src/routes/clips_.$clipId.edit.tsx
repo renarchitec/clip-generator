@@ -34,6 +34,8 @@ import {
   Layers,
   LoaderCircle,
   PanelTop,
+  Plus,
+  RefreshCw,
   RotateCcw,
   Save,
   Scan,
@@ -65,6 +67,7 @@ import {
   type TimelineMode,
 } from "@/components/editor-timeline"
 import { useSplitText } from "@/components/media-source-picker"
+import { ReviewClipDialog } from "@/components/review-clip-dialog"
 import {
   SplitSegmentClipControl,
   SplitSyncOffsetControl,
@@ -98,6 +101,8 @@ import { getCurrentUser } from "@/lib/auth"
 import { api, clipStreamUrl, fetchSourceInfo, type ApiError, type AspectRatio } from "@/lib/api"
 import {
   CROP_PRESETS,
+  WORKSPACE_PREVIEW_SOURCE_PATH,
+  addEditorBrollClip,
   cancelRenderPath,
   conflictRenderId,
   cropMax,
@@ -113,12 +118,14 @@ import {
   isRangeCoveredBySource,
   mapProxySecToSourceSec,
   mapSourceSecToProxySec,
+  replaceEditorBrollClip,
   resolveActiveSourceSegmentMap,
   resolveEditorSourcePrepError,
   resolveEditorSourceRequestPlan,
   resolveFailedEditorRender,
   resolveHydratedEditorSettings,
   retainEditorSourcePreviews,
+  secondaryClipSourceIdentity,
   secondaryRangeCovered,
   secondarySourceRangeKey,
   settleEditorRenderCache,
@@ -140,9 +147,13 @@ import {
   type CropPresetId,
   type EditorData,
   type RenderStatus,
+  type SecondarySourcePreview,
   type SecondarySourceRangeParam,
   type Settings,
+  type WorkspacePreviewSourceClipInput,
+  type WorkspacePreviewSourceResponse,
 } from "@/lib/clip-editor"
+import { createSplitClipId } from "@/lib/review-image"
 import { useWorkspaceUser } from "@/lib/demo-context"
 import {
   EMPTY_EDITOR_HISTORY,
@@ -204,11 +215,14 @@ import {
 } from "@/lib/source-watermark"
 import { cn } from "@/lib/utils"
 import {
+  SPLIT_SCREEN_MAX_CLIPS,
+  clampSplitSyncOffset,
   formatSplitProportions,
   isSplitLoopSecondaryEffective,
   resolveSplitLoopSecondary,
   resolveSplitSyncOffset,
   type MediaCutSegment,
+  type SplitScreenClipSource,
   type SplitScreenSegment,
 } from "@/lib/split-screen"
 import {
@@ -395,19 +409,101 @@ function Editor({ data }: { data: EditorData }) {
       : null
   const [canvasEditing, setCanvasEditing] = useState(false)
   const [brokenRawSource, setBrokenRawSource] = useState<string | null>(null)
+  const [brollDialog, setBrollDialog] = useState<{
+    mode: "replace" | "add"
+    targetClipId?: string
+    initialClip: SplitScreenClipSource
+  } | null>(null)
+  const brollTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const [draftSecondarySources, setDraftSecondarySources] = useState<
+    Record<string, SecondarySourcePreview>
+  >({})
+  const [draftBrollPrep, setDraftBrollPrep] = useState<{
+    status: "idle" | "preparing" | "error"
+    clipId?: string
+    clip?: SplitScreenClipSource
+    message?: string
+  }>({ status: "idle" })
+  const draftBrollPollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const draftBrollPrepGenRef = useRef(0)
+  useEffect(
+    () => () => {
+      draftBrollPrepGenRef.current += 1
+      if (draftBrollPollTimerRef.current) clearTimeout(draftBrollPollTimerRef.current)
+    },
+    [],
+  )
+  const initialClipIdentities = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const c of data.settings.splitScreen?.clips ?? []) {
+      map.set(c.id, secondaryClipSourceIdentity(c))
+    }
+    return map
+  }, [data.settings.splitScreen?.clips])
   const activeSplitParts = useMemo(
     () => (Array.isArray(s.splitParts) && s.splitParts.length > 0 ? s.splitParts : null),
     [s.splitParts],
   )
   const [ambiguousCutIndices, setAmbiguousCutIndices] = useState<number[]>([])
+  const resolvedPrimarySegments = useMemo(
+    () => resolvePrimarySegments(s.start, s.end, s.primarySegments),
+    [s.start, s.end, s.primarySegments],
+  )
+  const totalOutDuration = useMemo(
+    () => primaryOutputDuration(resolvedPrimarySegments),
+    [resolvedPrimarySegments],
+  )
+  const video = useRef<HTMLVideoElement>(null)
+  const secondaryVideo = useRef<HTMLVideoElement>(null)
+  const primaryTimelineMap = useMemo(
+    () => buildPrimaryTimelineMap(resolvedPrimarySegments),
+    [resolvedPrimarySegments],
+  )
+  const totalOutFrames = Math.max(6, primaryTimelineMap.totalFrames)
+  // Unified 30fps output-relative cursor (0 .. totalOutDuration) across ALL clip layouts.
+  const [cursor, setCursor] = useState(0)
+  const cursorRef = useRef(cursor)
+  cursorRef.current = cursor
+  const seekGenRef = useRef(0)
+
+  const activePartLookup = useMemo(
+    () =>
+      activeSplitParts
+        ? resolveActiveSplitPartAtOutputTime(resolvedPrimarySegments, activeSplitParts, cursor)
+        : null,
+    [activeSplitParts, cursor, resolvedPrimarySegments],
+  )
+  const activeBrollPart =
+    activePartLookup?.part.kind === "broll" ? activePartLookup.part : null
+  const persistedResolvedSplitTimeline = useMemo(() => {
+    if (s.resolvedSplitTimeline !== undefined) {
+      return s.resolvedSplitTimeline?.length ? s.resolvedSplitTimeline : undefined
+    }
+    if (s.start === data.settings.start && s.end === data.settings.end) {
+      return data.resolvedSplitTimeline?.length
+        ? data.resolvedSplitTimeline
+        : data.settings.resolvedSplitTimeline?.length
+          ? data.settings.resolvedSplitTimeline
+          : undefined
+    }
+    return undefined
+  }, [
+    data.resolvedSplitTimeline,
+    data.settings.end,
+    data.settings.resolvedSplitTimeline,
+    data.settings.start,
+    s.end,
+    s.resolvedSplitTimeline,
+    s.start,
+  ])
   const effectiveSplitTimeline =
     activeSplitParts
-      ? activeSplitParts.find((part): part is Extract<SplitPart, { kind: "broll" }> => part.kind === "broll")?.splitTimeline
+      ? activeBrollPart?.splitTimeline
       : s.splitTimeline !== undefined
         ? s.splitTimeline
-        : s.start === data.settings.start && s.end === data.settings.end
+        : s.start === data.settings.start && s.end === data.settings.end && data.splitTimeline?.length
           ? data.splitTimeline
-          : undefined
+          : persistedResolvedSplitTimeline
   const firstVideo = useMemo(
     () =>
       firstSplitPreviewVideo(
@@ -422,39 +518,48 @@ function Editor({ data }: { data: EditorData }) {
   const showSplitPreview = Boolean(
     isTwoPanelSplit && activeSecondaryClip && !layout,
   )
-  const resolvedPrimarySegments = useMemo(
-    () => resolvePrimarySegments(s.start, s.end, s.primarySegments),
-    [s.start, s.end, s.primarySegments],
-  )
-  const totalOutDuration = useMemo(
-    () => primaryOutputDuration(resolvedPrimarySegments),
-    [resolvedPrimarySegments],
-  )
-  const resolvedSecondarySegments = useMemo(
-    () =>
-      showSplitPreview && splitScreen
-        ? resolveSecondarySegments(
-            effectiveSplitTimeline,
-            splitScreen.clips,
-            totalOutDuration,
-            { loopSecondary: isSplitLoopSecondaryEffective(splitScreen) },
-          )
-        : [],
-    [showSplitPreview, splitScreen, effectiveSplitTimeline, totalOutDuration],
-  )
-
-  const video = useRef<HTMLVideoElement>(null)
-  const secondaryVideo = useRef<HTMLVideoElement>(null)
-  const primaryTimelineMap = useMemo(
-    () => buildPrimaryTimelineMap(resolvedPrimarySegments),
-    [resolvedPrimarySegments],
-  )
-  const totalOutFrames = Math.max(6, primaryTimelineMap.totalFrames)
-  // Unified 30fps output-relative cursor (0 .. totalOutDuration) across ALL clip layouts.
-  const [cursor, setCursor] = useState(0)
-  const cursorRef = useRef(cursor)
-  cursorRef.current = cursor
-  const seekGenRef = useRef(0)
+  const activePartSyncOffset = activeBrollPart
+    ? clampSplitSyncOffset(activeBrollPart.syncOffsetSec)
+    : resolveSplitSyncOffset(splitScreen)
+  const activePartLoop = activeBrollPart
+    ? Boolean(
+        activeBrollPart.loopSecondary &&
+          (splitScreen?.clips ?? []).some((c) => c.mediaType !== "image"),
+      )
+    : isSplitLoopSecondaryEffective(splitScreen)
+  const activeSecondaryDuration = activePartLookup
+    ? activePartLookup.partDurationSec
+    : totalOutDuration
+  const activeSecondaryCursor = activePartLookup
+    ? activePartLookup.partLocalTimeSec
+    : cursor
+  const resolvedSecondarySegments = useMemo(() => {
+    if (!showSplitPreview || !splitScreen) return []
+    if (activeSplitParts) {
+      if (!activeBrollPart) return []
+      return resolveSecondarySegments(
+        activeBrollPart.splitTimeline,
+        splitScreen.clips,
+        activeSecondaryDuration,
+        { loopSecondary: activePartLoop },
+      )
+    }
+    return resolveSecondarySegments(
+      effectiveSplitTimeline,
+      splitScreen.clips,
+      totalOutDuration,
+      { loopSecondary: activePartLoop },
+    )
+  }, [
+    activeBrollPart,
+    activePartLoop,
+    activeSecondaryDuration,
+    activeSplitParts,
+    effectiveSplitTimeline,
+    showSplitPreview,
+    splitScreen,
+    totalOutDuration,
+  ])
 
   const [timelineMode, setTimelineMode] = useState<TimelineMode>("normal")
   const [timelineExpanded, setTimelineExpanded] = useState(false)
@@ -744,6 +849,7 @@ function Editor({ data }: { data: EditorData }) {
       end: s.end,
       primarySegments: s.primarySegments ?? null,
       splitTimeline: s.splitTimeline ?? null,
+      resolvedSplitTimeline: s.resolvedSplitTimeline ?? null,
       splitParts: s.splitParts ?? null,
       reframe: s.reframe ?? null,
       freeCrop: s.freeCrop ?? null,
@@ -764,6 +870,7 @@ function Editor({ data }: { data: EditorData }) {
     s.freeCrop,
     s.primarySegments,
     s.reframe,
+    s.resolvedSplitTimeline,
     s.splitParts,
     s.splitScreen,
     s.splitTimeline,
@@ -1106,7 +1213,27 @@ function Editor({ data }: { data: EditorData }) {
       secondary: { ...(prev?.secondary ?? {}), ...(next.secondary ?? {}) },
     }))
   }, [data.filmstrip, latestSourceFields.filmstrip])
-  const effectiveFilmstrip = latestSourceFields.filmstrip ?? data.filmstrip ?? retainedFilmstrip ?? null
+  const effectiveFilmstrip = useMemo(() => {
+    const raw = latestSourceFields.filmstrip ?? data.filmstrip ?? retainedFilmstrip ?? null
+    if (!raw?.secondary || !splitScreen?.clips?.length) return raw
+    const filteredSecondary: NonNullable<EditorFilmstripSources["secondary"]> = {}
+    for (const [clipId, strip] of Object.entries(raw.secondary)) {
+      const currentClip = splitScreen.clips.find((c) => c.id === clipId)
+      if (
+        currentClip &&
+        initialClipIdentities.get(clipId) === secondaryClipSourceIdentity(currentClip)
+      ) {
+        filteredSecondary[clipId] = strip
+      }
+    }
+    return { ...raw, secondary: filteredSecondary }
+  }, [
+    data.filmstrip,
+    initialClipIdentities,
+    latestSourceFields.filmstrip,
+    retainedFilmstrip,
+    splitScreen?.clips,
+  ])
 
   const [localPreparedCaptions, setLocalPreparedCaptions] = useState<EditorCaptionSource | null>(null)
   const captionSource = useMemo<EditorCaptionSource | null>(() => {
@@ -1248,7 +1375,21 @@ function Editor({ data }: { data: EditorData }) {
     (sourceRangeQuery.isPlaceholderData ||
       sourcePrep?.status === "preparing" ||
       hasPreparingSecondary(latestSourceFields))
-  const mergedSecondarySources = sourceFields.secondarySources ?? {}
+  const mergedSecondarySources = useMemo(() => {
+    const saved = sourceFields.secondarySources ?? {}
+    const out: Record<string, SecondarySourcePreview> = {}
+    for (const c of splitScreen?.clips ?? []) {
+      if (draftSecondarySources[c.id]) {
+        out[c.id] = draftSecondarySources[c.id]
+      } else if (
+        saved[c.id] &&
+        initialClipIdentities.get(c.id) === secondaryClipSourceIdentity(c)
+      ) {
+        out[c.id] = saved[c.id]
+      }
+    }
+    return out
+  }, [draftSecondarySources, initialClipIdentities, sourceFields.secondarySources, splitScreen?.clips])
   const secondarySource = activeSecondaryClip
     ? (mergedSecondarySources[activeSecondaryClip.id] ?? null)
     : null
@@ -1414,15 +1555,15 @@ function Editor({ data }: { data: EditorData }) {
   )
 
   const commitSecondaryCoverage = useCallback(
-    (segments: SplitScreenSegment[], outputDuration = totalOutDuration) => {
+    (segments: SplitScreenSegment[], outputDuration = activeSecondaryDuration) => {
       const ranges = uncoveredSecondarySourceRanges(
         segments,
         splitScreen?.clips ?? [],
         outputDuration,
         mergedSecondarySources,
         {
-          syncOffsetSec: resolveSplitSyncOffset(splitScreen),
-          loopSecondary: isSplitLoopSecondaryEffective(splitScreen),
+          syncOffsetSec: activePartSyncOffset,
+          loopSecondary: activePartLoop,
         },
       )
       const failed = (range: SecondarySourceRangeParam) =>
@@ -1431,14 +1572,37 @@ function Editor({ data }: { data: EditorData }) {
         .map(({ clipId }) => [clipId, secondaryFailures[clipId]])))
       setSecondaryQueue(ranges.filter((range) => !failed(range)))
     },
-    [splitScreen, mergedSecondarySources, secondaryFailures, totalOutDuration],
+    [
+      activePartLoop,
+      activePartSyncOffset,
+      activeSecondaryDuration,
+      mergedSecondarySources,
+      secondaryFailures,
+      splitScreen?.clips,
+    ],
   )
   const checkedSavedSecondaryCoverage = useRef(false)
   useEffect(() => {
-    if (checkedSavedSecondaryCoverage.current || !showSplitPreview || !data.settings.splitTimeline?.length) return
+    if (
+      checkedSavedSecondaryCoverage.current ||
+      !showSplitPreview ||
+      (!data.settings.splitTimeline?.length &&
+        !persistedResolvedSplitTimeline?.length &&
+        !activeSplitParts?.length)
+    ) {
+      return
+    }
     checkedSavedSecondaryCoverage.current = true
-    commitSecondaryCoverage(resolvedSecondarySegments)
-  }, [commitSecondaryCoverage, data.settings.splitTimeline, resolvedSecondarySegments, showSplitPreview])
+    commitSecondaryCoverage(resolvedSecondarySegments, activeSecondaryDuration)
+  }, [
+    activeSecondaryDuration,
+    activeSplitParts,
+    commitSecondaryCoverage,
+    data.settings.splitTimeline,
+    persistedResolvedSplitTimeline,
+    resolvedSecondarySegments,
+    showSplitPreview,
+  ])
 
   const seek = useCallback(
     (targetOutSec: number, overridePrimarySegments?: MediaCutSegment[]) => {
@@ -1662,6 +1826,8 @@ function Editor({ data }: { data: EditorData }) {
       primarySegments: s.primarySegments,
       splitTimeline: s.splitTimeline,
       splitParts: s.splitParts,
+      splitScreen: s.splitScreen,
+      resolvedSplitTimeline: s.resolvedSplitTimeline,
       captionCueEdits: s.captionCueEdits,
       motionSegments: s.motionSegments,
       selectedTrack,
@@ -1675,7 +1841,9 @@ function Editor({ data }: { data: EditorData }) {
       s.end,
       s.motionSegments,
       s.primarySegments,
+      s.resolvedSplitTimeline,
       s.splitParts,
+      s.splitScreen,
       s.splitTimeline,
       s.start,
       selectedCueInstanceId,
@@ -1821,14 +1989,6 @@ function Editor({ data }: { data: EditorData }) {
     ],
   )
 
-  const activePartLookup = useMemo(
-    () =>
-      activeSplitParts
-        ? resolveActiveSplitPartAtOutputTime(resolvedPrimarySegments, activeSplitParts, cursor)
-        : null,
-    [activeSplitParts, cursor, resolvedPrimarySegments],
-  )
-
   const applySecondarySegments = useCallback(
     (
       next: SplitScreenSegment[],
@@ -1844,9 +2004,9 @@ function Editor({ data }: { data: EditorData }) {
         if (commit && (options?.historyBefore || dragBeforeSnapshotRef.current)) {
           const before = options?.historyBefore ?? dragBeforeSnapshotRef.current!
           dragBeforeSnapshotRef.current = null
-          pushHistory(before, { ...before, splitParts: nextParts })
+          pushHistory(before, { ...before, splitParts: nextParts, resolvedSplitTimeline: null })
         }
-        patch({ splitParts: nextParts })
+        patch({ splitParts: nextParts, resolvedSplitTimeline: null })
         if (commit) {
           commitSecondaryCoverage(next, activePartLookup.partDurationSec)
         }
@@ -1855,9 +2015,9 @@ function Editor({ data }: { data: EditorData }) {
       if (commit && (options?.historyBefore || dragBeforeSnapshotRef.current)) {
         const before = options?.historyBefore ?? dragBeforeSnapshotRef.current!
         dragBeforeSnapshotRef.current = null
-        pushHistory(before, { ...before, splitTimeline: next })
+        pushHistory(before, { ...before, splitTimeline: next, resolvedSplitTimeline: null })
       }
-      patch({ splitTimeline: next })
+      patch({ splitTimeline: next, resolvedSplitTimeline: null })
       if (commit) {
         commitSecondaryCoverage(next)
       }
@@ -1865,19 +2025,26 @@ function Editor({ data }: { data: EditorData }) {
     [activePartLookup, activeSplitParts, commitSecondaryCoverage, patch, pushHistory],
   )
 
-  const syncOffsetSec = resolveSplitSyncOffset(splitScreen)
+  const syncOffsetSec = activePartSyncOffset
   const canSplitAtPlayhead = useMemo(() => {
     if (selectedTrack === "secondary" && showSplitPreview) {
-      return splitSecondaryAtOutputTime(resolvedSecondarySegments, cursor, syncOffsetSec) !== null
+      return (
+        splitSecondaryAtOutputTime(
+          resolvedSecondarySegments,
+          activeSecondaryCursor,
+          activePartSyncOffset,
+        ) !== null
+      )
     }
     return splitPrimaryAtOutputTime(resolvedPrimarySegments, cursor) !== null
   }, [
+    activePartSyncOffset,
+    activeSecondaryCursor,
     cursor,
     resolvedPrimarySegments,
     resolvedSecondarySegments,
     selectedTrack,
     showSplitPreview,
-    syncOffsetSec,
   ])
 
   const canDeleteSelected = useMemo(() => {
@@ -1910,10 +2077,11 @@ function Editor({ data }: { data: EditorData }) {
   const handleSplitAtPlayhead = useCallback(() => {
     if (rendering) return
     if (selectedTrack === "secondary" && showSplitPreview) {
+      const splitCursor = activePartLookup ? activePartLookup.partLocalTimeSec : cursorRef.current
       const next = splitSecondaryAtOutputTime(
         resolvedSecondarySegments,
-        cursorRef.current,
-        syncOffsetSec,
+        splitCursor,
+        activePartSyncOffset,
       )
       if (!next) return
       const before = captureHistorySnapshot()
@@ -2110,6 +2278,10 @@ function Editor({ data }: { data: EditorData }) {
         primarySegments: entry.primarySegments,
         splitTimeline: entry.splitTimeline,
         ...(entry.splitParts !== undefined ? { splitParts: entry.splitParts } : {}),
+        ...(entry.splitScreen !== undefined ? { splitScreen: entry.splitScreen } : {}),
+        ...(entry.resolvedSplitTimeline !== undefined
+          ? { resolvedSplitTimeline: entry.resolvedSplitTimeline }
+          : {}),
         captionCueEdits: entry.captionCueEdits,
         motionSegments: entry.motionSegments,
       })
@@ -2169,17 +2341,192 @@ function Editor({ data }: { data: EditorData }) {
     if (selectedTrack === "secondary") {
       return Math.min(Math.max(0, selectedSegmentIndex), resolvedSecondarySegments.length - 1)
     }
-    const trackTime = Math.max(0, cursor - syncOffsetSec)
+    const trackTime = Math.max(0, activeSecondaryCursor - activePartSyncOffset)
     const covering = resolvedSecondarySegments.findIndex(
       (seg) => trackTime >= seg.atStart && trackTime <= seg.atEnd,
     )
     return covering >= 0 ? covering : 0
-  }, [cursor, resolvedSecondarySegments, selectedSegmentIndex, selectedTrack, syncOffsetSec])
+  }, [
+    activePartSyncOffset,
+    activeSecondaryCursor,
+    resolvedSecondarySegments,
+    selectedSegmentIndex,
+    selectedTrack,
+  ])
 
   const activeSecondarySegment =
     activeSecondarySegmentIndex >= 0
       ? resolvedSecondarySegments[activeSecondarySegmentIndex]
       : null
+
+  const prepareDraftBrollSource = useCallback(
+    async (
+      clipToPrep: SplitScreenClipSource,
+      context?: {
+        splitTimeline?: SplitScreenSegment[] | null
+        splitParts?: SplitPart[] | null
+        syncOffsetSec?: number
+      },
+    ) => {
+      if (clipToPrep.kind !== "url") {
+        setDraftSecondarySources((prev) => {
+          if (!(clipToPrep.id in prev)) return prev
+          const next = { ...prev }
+          delete next[clipToPrep.id]
+          return next
+        })
+        setDraftBrollPrep({ status: "idle" })
+        return
+      }
+      const gen = ++draftBrollPrepGenRef.current
+      if (draftBrollPollTimerRef.current) clearTimeout(draftBrollPollTimerRef.current)
+      setDraftBrollPrep({ status: "preparing", clipId: clipToPrep.id, clip: clipToPrep })
+
+      const clipInput: WorkspacePreviewSourceClipInput = {
+        id: clipToPrep.id,
+        kind: clipToPrep.kind,
+        ...(clipToPrep.mediaType ? { mediaType: clipToPrep.mediaType } : {}),
+        ...(clipToPrep.url ? { url: clipToPrep.url } : {}),
+        ...(clipToPrep.mediaId ? { mediaId: clipToPrep.mediaId } : {}),
+        ...(clipToPrep.clipId ? { clipId: clipToPrep.clipId } : {}),
+        ...(clipToPrep.startSec != null ? { startSec: clipToPrep.startSec } : {}),
+        ...(clipToPrep.endSec != null ? { endSec: clipToPrep.endSec } : {}),
+        ...(clipToPrep.durationSec != null ? { durationSec: clipToPrep.durationSec } : {}),
+      }
+
+      const pollOnce = async () => {
+        if (draftBrollPrepGenRef.current !== gen) return
+        try {
+          const res = await api<WorkspacePreviewSourceResponse>(WORKSPACE_PREVIEW_SOURCE_PATH, {
+            method: "POST",
+            body: JSON.stringify({
+              secondaryClips: [clipInput],
+              syncOffsetSec: context?.syncOffsetSec ?? activePartSyncOffset,
+              ...(context?.splitParts?.length
+                ? { splitParts: context.splitParts }
+                : context?.splitTimeline?.length
+                  ? { splitTimeline: context.splitTimeline }
+                  : {}),
+            }),
+          })
+          if (draftBrollPrepGenRef.current !== gen) return
+          const preview = res.secondarySources?.[clipToPrep.id]
+          if (preview?.prep?.status === "preparing") {
+            setDraftSecondarySources((prev) => ({ ...prev, [clipToPrep.id]: preview }))
+            draftBrollPollTimerRef.current = setTimeout(() => void pollOnce(), 2000)
+            return
+          }
+          if (preview?.url && preview.prep?.status !== "failed") {
+            setDraftSecondarySources((prev) => ({ ...prev, [clipToPrep.id]: preview }))
+            setDraftBrollPrep({ status: "idle" })
+            return
+          }
+          setDraftBrollPrep({
+            status: "error",
+            clipId: clipToPrep.id,
+            clip: clipToPrep,
+            message: t.editorBrollDraftError,
+          })
+        } catch (err) {
+          if (draftBrollPrepGenRef.current !== gen) return
+          setDraftBrollPrep({
+            status: "error",
+            clipId: clipToPrep.id,
+            clip: clipToPrep,
+            message: err instanceof Error && err.message ? err.message : t.editorBrollDraftError,
+          })
+        }
+      }
+
+      await pollOnce()
+    },
+    [activePartSyncOffset, t.editorBrollDraftError],
+  )
+
+  const handleSaveEditorBrollClip = useCallback(
+    (savedClip: SplitScreenClipSource) => {
+      if (!brollDialog || !splitScreen) return
+      const before = captureHistorySnapshot()
+      if (brollDialog.mode === "replace" && brollDialog.targetClipId) {
+        const res = replaceEditorBrollClip({
+          splitScreen,
+          splitTimeline: s.splitTimeline,
+          splitParts: s.splitParts,
+          resolvedSplitTimeline: persistedResolvedSplitTimeline,
+          targetClipId: brollDialog.targetClipId,
+          replacementClip: savedClip,
+        })
+        pushHistory(before, {
+          ...before,
+          splitScreen: res.splitScreen,
+          splitTimeline: res.splitTimeline,
+          splitParts: res.splitParts,
+          resolvedSplitTimeline: res.resolvedSplitTimeline,
+        })
+        patch({
+          splitScreen: res.splitScreen,
+          splitTimeline: res.splitTimeline,
+          ...(res.splitParts !== undefined ? { splitParts: res.splitParts } : {}),
+          resolvedSplitTimeline: res.resolvedSplitTimeline,
+        })
+        const keptClip = { ...savedClip, id: brollDialog.targetClipId }
+        void prepareDraftBrollSource(keptClip, {
+          splitTimeline: res.splitTimeline,
+          splitParts: res.splitParts,
+          syncOffsetSec: activePartSyncOffset,
+        })
+        return
+      }
+      const res = addEditorBrollClip({
+        splitScreen,
+        splitTimeline: s.splitTimeline,
+        splitParts: s.splitParts,
+        resolvedSecondary: resolvedSecondarySegments,
+        newClip: savedClip,
+        activePartIndex: activePartLookup?.partIndex ?? null,
+        activePartDurationSec: activeSecondaryDuration,
+        activeSegmentIndex: activeSecondarySegmentIndex,
+        totalOutDurationSec: totalOutDuration,
+      })
+      pushHistory(before, {
+        ...before,
+        splitScreen: res.splitScreen,
+        splitTimeline: res.splitTimeline,
+        splitParts: res.splitParts,
+        resolvedSplitTimeline: res.resolvedSplitTimeline,
+      })
+      patch({
+        splitScreen: res.splitScreen,
+        splitTimeline: res.splitTimeline,
+        ...(res.splitParts !== undefined ? { splitParts: res.splitParts } : {}),
+        resolvedSplitTimeline: res.resolvedSplitTimeline,
+      })
+      setSelectedTrack("secondary")
+      setSelectedSegmentIndex(res.selectedSegmentIndex)
+      void prepareDraftBrollSource(savedClip, {
+        splitTimeline: res.splitTimeline,
+        splitParts: res.splitParts,
+        syncOffsetSec: activePartSyncOffset,
+      })
+    },
+    [
+      activePartLookup?.partIndex,
+      activePartSyncOffset,
+      activeSecondaryDuration,
+      activeSecondarySegmentIndex,
+      brollDialog,
+      captureHistorySnapshot,
+      patch,
+      persistedResolvedSplitTimeline,
+      prepareDraftBrollSource,
+      pushHistory,
+      resolvedSecondarySegments,
+      s.splitParts,
+      s.splitTimeline,
+      splitScreen,
+      totalOutDuration,
+    ],
+  )
 
   const handleChangeSecondarySegmentClip = useCallback(
     (nextClipId: string) => {
@@ -2192,16 +2539,14 @@ function Editor({ data }: { data: EditorData }) {
         const { sourceEndSec: _prevEnd, ...rest } = seg
         return { ...rest, clipId: nextClipId, sourceStartSec: 0 }
       })
-      pushHistory(before, { ...before, splitTimeline: next })
       setSelectedTrack("secondary")
       setSelectedSegmentIndex(activeSecondarySegmentIndex)
-      applySecondarySegments(next, true)
+      applySecondarySegments(next, true, { historyBefore: before })
     },
     [
       activeSecondarySegmentIndex,
       applySecondarySegments,
       captureHistorySnapshot,
-      pushHistory,
       resolvedSecondarySegments,
     ],
   )
@@ -2224,6 +2569,8 @@ function Editor({ data }: { data: EditorData }) {
     setSecondaryQueue([])
     setLastSecondaryRange(null)
     setSecondaryFailures({})
+    setDraftSecondarySources({})
+    setDraftBrollPrep({ status: "idle" })
     commitSourceRange(initialSettings.start, initialSettings.end, null)
     seek(0)
   }, [
@@ -2515,6 +2862,8 @@ function Editor({ data }: { data: EditorData }) {
     setSecondaryQueue([])
     setLastSecondaryRange(null)
     setSecondaryFailures({})
+    setDraftSecondarySources({})
+    setDraftBrollPrep({ status: "idle" })
     setCommittedSourceRequest(
       resolveEditorSourceRequestPlan(
         initialSettings.start,
@@ -2549,8 +2898,8 @@ function Editor({ data }: { data: EditorData }) {
         showSplitPreview && splitScreen
           ? {
               swap: splitScreen.swap,
-              syncOffsetSec,
-              loopSecondary: isSplitLoopSecondaryEffective(splitScreen),
+              syncOffsetSec: activePartSyncOffset,
+              loopSecondary: activePartLoop,
               segments: resolvedSecondarySegments,
               maxDurationByClipId: maxSecondaryDurationByClipId,
               onChangeSegments: (next) => applySecondarySegments(next, false),
@@ -3724,18 +4073,141 @@ function Editor({ data }: { data: EditorData }) {
                       </Badge>
                     </div>
 
-                    {splitScreen.clips.length > 1 && activeSecondarySegment && (
-                      <>
-                        <SplitSegmentClipControl
-                          clips={splitScreen.clips}
-                          segment={activeSecondarySegment}
-                          segmentIndex={activeSecondarySegmentIndex}
-                          disabled={rendering}
-                          onChangeClipId={handleChangeSecondarySegmentClip}
-                        />
-                        <Separator />
-                      </>
-                    )}
+                    {(() => {
+                      const currentClipId =
+                        activeSecondarySegment?.clipId ?? activeSecondaryClip?.id ?? splitScreen.clips[0]?.id
+                      const currentClip =
+                        splitScreen.clips.find((c) => c.id === currentClipId) ??
+                        activeSecondaryClip ??
+                        splitScreen.clips[0] ??
+                        null
+                      const canAddClip = splitScreen.clips.length < SPLIT_SCREEN_MAX_CLIPS
+                      const addLabel = canAddClip
+                        ? t.editorAddBroll
+                        : t.editorBrollSourceMaxReached.replace("{max}", String(SPLIT_SCREEN_MAX_CLIPS))
+                      return (
+                        <div className="space-y-2">
+                          <div className="flex items-end gap-1.5">
+                            <div className="min-w-0 flex-1">
+                              {splitScreen.clips.length > 1 && activeSecondarySegment ? (
+                                <SplitSegmentClipControl
+                                  clips={splitScreen.clips}
+                                  segment={activeSecondarySegment}
+                                  segmentIndex={activeSecondarySegmentIndex}
+                                  disabled={rendering}
+                                  onChangeClipId={handleChangeSecondarySegmentClip}
+                                />
+                              ) : currentClip ? (
+                                <div className="min-w-0 space-y-1">
+                                  <span className="text-xs font-medium text-foreground">
+                                    {st.segmentClip}
+                                  </span>
+                                  <div className="flex h-11 items-center gap-2 rounded-md border border-border bg-secondary/30 px-2.5 text-xs sm:h-9">
+                                    <span className="truncate font-medium text-foreground">
+                                      {currentClip.label.trim() || st.broll}
+                                    </span>
+                                  </div>
+                                </div>
+                              ) : null}
+                            </div>
+                            {currentClip && (
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="icon-sm"
+                                    disabled={rendering}
+                                    data-testid="editor-replace-broll"
+                                    aria-label={t.editorReplaceBroll}
+                                    onClick={(event) => {
+                                      brollTriggerRef.current = event.currentTarget
+                                      setBrollDialog({
+                                        mode: "replace",
+                                        targetClipId: currentClip.id,
+                                        initialClip: currentClip,
+                                      })
+                                    }}
+                                    className="size-11 shrink-0 sm:size-9"
+                                  >
+                                    <RefreshCw aria-hidden="true" className="size-4" />
+                                  </Button>
+                                </TooltipTrigger>
+                                <TooltipContent side="top">{t.editorReplaceBroll}</TooltipContent>
+                              </Tooltip>
+                            )}
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <span className="inline-flex shrink-0">
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="icon-sm"
+                                    disabled={rendering || !canAddClip}
+                                    data-testid="editor-add-broll"
+                                    aria-label={addLabel}
+                                    onClick={(event) => {
+                                      brollTriggerRef.current = event.currentTarget
+                                      setBrollDialog({
+                                        mode: "add",
+                                        initialClip: {
+                                          id: createSplitClipId(),
+                                          kind: "upload",
+                                          label: "",
+                                        },
+                                      })
+                                    }}
+                                    className="size-11 shrink-0 sm:size-9"
+                                  >
+                                    <Plus aria-hidden="true" className="size-4" />
+                                  </Button>
+                                </span>
+                              </TooltipTrigger>
+                              <TooltipContent side="top">{addLabel}</TooltipContent>
+                            </Tooltip>
+                          </div>
+                          {draftBrollPrep.status === "preparing" && (
+                            <p
+                              role="status"
+                              className="flex items-center gap-1.5 rounded-md border border-border/70 bg-muted/40 px-2.5 py-1.5 text-[11px] text-muted-foreground"
+                            >
+                              <LoaderCircle
+                                aria-hidden="true"
+                                className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none"
+                              />
+                              <span>{t.editorBrollDraftPreparing}</span>
+                            </p>
+                          )}
+                          {draftBrollPrep.status === "error" && (
+                            <Alert variant="destructive" className="py-2">
+                              <AlertDescription className="flex items-center justify-between gap-2 text-xs">
+                                <span>{draftBrollPrep.message || t.editorBrollDraftError}</span>
+                                {draftBrollPrep.clip && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-7 shrink-0 px-2 text-[11px]"
+                                    onClick={() => {
+                                      if (draftBrollPrep.clip) {
+                                        void prepareDraftBrollSource(draftBrollPrep.clip, {
+                                          splitTimeline: s.splitTimeline,
+                                          splitParts: s.splitParts,
+                                          syncOffsetSec: activePartSyncOffset,
+                                        })
+                                      }
+                                    }}
+                                  >
+                                    {t.clipEditorSourceRetry}
+                                  </Button>
+                                )}
+                              </AlertDescription>
+                            </Alert>
+                          )}
+                        </div>
+                      )
+                    })()}
+                    <Separator />
 
                     {activeSplitParts && (
                       <div className="space-y-2 rounded-md border border-border/70 bg-secondary/20 p-2.5 text-xs">
@@ -3886,6 +4358,7 @@ function Editor({ data }: { data: EditorData }) {
                                 ...splitScreen,
                                 loopSecondary: next ? true : undefined,
                               },
+                              resolvedSplitTimeline: null,
                             })
                           }}
                           onChange={(nextOffset) => {
@@ -3907,6 +4380,7 @@ function Editor({ data }: { data: EditorData }) {
                                 syncOffsetSec:
                                   nextOffset === 0 ? undefined : nextOffset,
                               },
+                              resolvedSplitTimeline: null,
                             })
                           }}
                         />
@@ -4428,6 +4902,26 @@ function Editor({ data }: { data: EditorData }) {
           {t.clipEditorOverwrite}
         </Button>
       </div>
+
+      {brollDialog && (
+        <ReviewClipDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) {
+              setBrollDialog(null)
+              requestAnimationFrame(() => brollTriggerRef.current?.focus())
+            }
+          }}
+          title={
+            brollDialog.mode === "replace" ? t.editorReplaceBroll : t.editorAddBroll
+          }
+          fallbackLabel={brollDialog.initialClip.label || st.broll}
+          durationSec={activeSecondaryDuration}
+          initialClip={brollDialog.initialClip}
+          isEditing={brollDialog.mode === "replace"}
+          onSave={handleSaveEditorBrollClip}
+        />
+      )}
 
       {/* Overwrite Confirmation Dialog */}
       <AlertDialog open={confirmOverwrite} onOpenChange={setConfirmOverwrite}>

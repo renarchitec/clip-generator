@@ -26,6 +26,7 @@ import {
 import { Separator } from "@/components/ui/separator"
 import { api } from "@/lib/api"
 import { isValidClipSource } from "@/lib/review-image"
+import type { SplitPart } from "@clipper/shared"
 import {
   WORKSPACE_PREVIEW_SOURCE_PATH,
   canApplyWorkspaceSplitCut,
@@ -39,6 +40,7 @@ import {
   resolveWorkspaceSplitResetState,
   retainEditorSourcePreviews,
   sanitizeEditorPrimarySegments,
+  sanitizeEditorSplitParts,
   sanitizeEditorSplitTimeline,
   secondaryRangeCovered,
   secondarySourceRangeKey,
@@ -64,6 +66,9 @@ import {
   preserveSplitTimelineOnPrimaryEdit,
   primaryOutputDuration,
   primaryOutputToSource,
+  primarySegmentDuration,
+  remapSplitPartsAfterPrimaryEdit,
+  resolveActiveSplitPartAtOutputTime,
   resolvePrimarySegments,
   resolveSecondarySegments,
   splitPrimaryAtOutputTime,
@@ -85,6 +90,7 @@ export type WorkspaceSplitCutResult = {
   end: number
   primarySegments?: MediaCutSegment[]
   splitTimeline?: SplitScreenSegment[]
+  splitParts?: SplitPart[]
   syncOffsetSec: number
   loopSecondary: boolean
 }
@@ -101,9 +107,11 @@ export type WorkspaceSplitCutDialogProps = {
   initialEnd: number
   initialPrimarySegments?: MediaCutSegment[]
   initialSplitTimeline?: SplitScreenSegment[]
+  initialSplitParts?: SplitPart[]
   initialSyncOffsetSec?: number
   initialLoopSecondary?: boolean
   isolatedScope?: boolean
+  readOnlyPrimary?: boolean
   multiRangeNote?: boolean
   onApply: (result: WorkspaceSplitCutResult) => void
 }
@@ -113,6 +121,7 @@ type CutHistoryEntry = {
   end: number
   primarySegments: MediaCutSegment[] | null | undefined
   splitTimeline: SplitScreenSegment[] | null | undefined
+  splitParts?: SplitPart[]
 }
 
 type SecondaryPrepFailure = {
@@ -146,10 +155,25 @@ function toPreviewClipInput(clip: SplitScreenClipSource): WorkspacePreviewSource
 export function countWorkspaceSplitEdits(
   primarySegments?: MediaCutSegment[] | null,
   splitTimeline?: SplitScreenSegment[] | null,
+  splitParts?: SplitPart[] | null,
 ): number {
   let count = 0
   if (Array.isArray(primarySegments) && primarySegments.length > 1) {
     count += primarySegments.length - 1
+  }
+  if (Array.isArray(splitParts) && splitParts.length > 0) {
+    for (const part of splitParts) {
+      if (part.kind !== "broll") continue
+      if (part.splitTimeline.length > 1) {
+        count += part.splitTimeline.length - 1
+      } else if (part.splitTimeline.length === 1) {
+        const only = part.splitTimeline[0]
+        if (only.sourceEndSec != null || (only.sourceStartSec ?? 0) > 0) {
+          count += 1
+        }
+      }
+    }
+    return count
   }
   if (Array.isArray(splitTimeline) && splitTimeline.length > 0) {
     if (splitTimeline.length > 1) {
@@ -190,9 +214,11 @@ function WorkspaceSplitCutSession({
   initialEnd,
   initialPrimarySegments,
   initialSplitTimeline,
+  initialSplitParts,
   initialSyncOffsetSec,
   initialLoopSecondary,
   isolatedScope = false,
+  readOnlyPrimary = false,
   multiRangeNote = false,
   onApply,
 }: WorkspaceSplitCutDialogProps) {
@@ -225,7 +251,10 @@ function WorkspaceSplitCutSession({
     openingState.primarySegments,
   )
   const [splitTimeline, setSplitTimeline] = useState<SplitScreenSegment[] | null | undefined>(
-    openingState.splitTimeline,
+    () => (initialSplitParts?.length ? undefined : openingState.splitTimeline),
+  )
+  const [splitParts, setSplitParts] = useState<SplitPart[] | undefined>(() =>
+    initialSplitParts?.length ? initialSplitParts : undefined,
   )
   const [syncOffsetSec, setSyncOffsetSec] = useState(() =>
     initialSyncOffsetSec !== undefined
@@ -244,7 +273,9 @@ function WorkspaceSplitCutSession({
   const [duration, setDuration] = useState(0)
   const [playing, setPlaying] = useState(false)
   const [muted, setMuted] = useState(false)
-  const [selectedTrack, setSelectedTrack] = useState<SplitTrackId>("primary")
+  const [selectedTrack, setSelectedTrack] = useState<SplitTrackId>(
+    readOnlyPrimary ? "secondary" : "primary",
+  )
   const [selectedSegmentIndex, setSelectedSegmentIndex] = useState(0)
   const [cutHistory, setCutHistory] = useState<CutHistoryEntry[]>([])
 
@@ -273,13 +304,51 @@ function WorkspaceSplitCutSession({
     () => primaryOutputDuration(resolvedPrimarySegments),
     [resolvedPrimarySegments],
   )
-  const resolvedSecondarySegments = useMemo(
+  const activePartLookup = useMemo(
     () =>
-      resolveSecondarySegments(splitTimeline, validSecondaryClips, totalOutDuration, {
-        loopSecondary: loopActive,
-      }),
-    [loopActive, splitTimeline, validSecondaryClips, totalOutDuration],
+      splitParts?.length
+        ? resolveActiveSplitPartAtOutputTime(resolvedPrimarySegments, splitParts, cursor)
+        : null,
+    [cursor, resolvedPrimarySegments, splitParts],
   )
+  const activeBrollPart =
+    activePartLookup?.part.kind === "broll" ? activePartLookup.part : null
+  const activePartSyncOffset = activeBrollPart
+    ? clampSplitSyncOffset(activeBrollPart.syncOffsetSec)
+    : syncOffsetSec
+  const hasSecondaryVideo = validSecondaryClips.some((clip) => clip.mediaType !== "image")
+  const activePartLoop = activeBrollPart
+    ? Boolean(activeBrollPart.loopSecondary && hasSecondaryVideo)
+    : loopActive
+  const activeSecondaryDuration = activePartLookup
+    ? activePartLookup.partDurationSec
+    : totalOutDuration
+  const activeSecondaryCursor = activePartLookup
+    ? activePartLookup.partLocalTimeSec
+    : cursor
+  const resolvedSecondarySegments = useMemo(() => {
+    if (splitParts?.length) {
+      if (!activeBrollPart) return []
+      return resolveSecondarySegments(
+        activeBrollPart.splitTimeline,
+        validSecondaryClips,
+        activeSecondaryDuration,
+        { loopSecondary: activePartLoop },
+      )
+    }
+    return resolveSecondarySegments(splitTimeline, validSecondaryClips, totalOutDuration, {
+      loopSecondary: loopActive,
+    })
+  }, [
+    activeBrollPart,
+    activePartLoop,
+    activeSecondaryDuration,
+    loopActive,
+    splitParts,
+    splitTimeline,
+    totalOutDuration,
+    validSecondaryClips,
+  ])
   const firstVideo = useMemo(
     () => firstSplitPreviewVideo(validSecondaryClips, resolvedSecondarySegments),
     [validSecondaryClips, resolvedSecondarySegments],
@@ -288,7 +357,7 @@ function WorkspaceSplitCutSession({
   const secondarySegmentStartSec = firstVideo?.sourceStartSec ?? 0
   const activeSecondaryClip = firstVideoClip ?? validSecondaryClips[0] ?? null
 
-  const normalizedPrimary = useMemo<WorkspacePreviewSourceRequest["primarySource"]>(() => {
+  const normalizedPrimary = useMemo<NonNullable<WorkspacePreviewSourceRequest["primarySource"]>>(() => {
     if (primarySource.kind === "upload") {
       return {
         kind: "upload",
@@ -351,12 +420,17 @@ function WorkspaceSplitCutSession({
         ? { primarySegments: committedSourceRange.segments }
         : {}),
       secondaryClips: previewSecondaryClips,
-      syncOffsetSec,
-      ...(resolvedSecondarySegments.length ? { splitTimeline: resolvedSecondarySegments } : {}),
+      syncOffsetSec: activePartSyncOffset,
+      ...(splitParts?.length
+        ? { splitParts }
+        : resolvedSecondarySegments.length
+          ? { splitTimeline: resolvedSecondarySegments }
+          : {}),
       ...(committedSecondaryRange ? { secondaryRange: committedSecondaryRange } : {}),
       ...overrides,
     }),
     [
+      activePartSyncOffset,
       committedSecondaryRange,
       committedSourceRange.end,
       committedSourceRange.segments,
@@ -364,7 +438,7 @@ function WorkspaceSplitCutSession({
       normalizedPrimary,
       previewSecondaryClips,
       resolvedSecondarySegments,
-      syncOffsetSec,
+      splitParts,
     ],
   )
 
@@ -707,13 +781,32 @@ function WorkspaceSplitCutSession({
   const pushCutHistory = useCallback(() => {
     setCutHistory((prev) => [
       ...prev.slice(-(MAX_CUT_HISTORY - 1)),
-      { start, end, primarySegments, splitTimeline },
+      { start, end, primarySegments, splitTimeline, splitParts },
     ])
-  }, [end, primarySegments, splitTimeline, start])
+  }, [end, primarySegments, splitParts, splitTimeline, start])
 
   const applyPrimarySegments = useCallback(
     (next: { segments: MediaCutSegment[]; start: number; end: number }, commit: boolean) => {
+      if (readOnlyPrimary) return
       const outputDuration = primaryOutputDuration(next.segments)
+      if (splitParts?.length) {
+        const remapped = remapSplitPartsAfterPrimaryEdit({
+          previousPrimarySegments: resolvedPrimarySegments,
+          nextPrimarySegments: next.segments,
+          previousSplitParts: splitParts,
+          clips: validSecondaryClips,
+        })
+        setStart(next.start)
+        setEnd(next.end)
+        setPrimarySegments(next.segments.length === 1 ? undefined : next.segments)
+        if (remapped.splitParts.length > 0) {
+          setSplitParts(remapped.splitParts)
+        }
+        if (commit) {
+          commitSourceRange(next.start, next.end, next.segments)
+        }
+        return
+      }
       const nextSplitTimeline = preserveSplitTimelineOnPrimaryEdit({
         rawSplitTimeline: splitTimeline,
         resolvedSecondary: resolvedSecondarySegments,
@@ -743,7 +836,10 @@ function WorkspaceSplitCutSession({
       commitSecondaryCoverage,
       commitSourceRange,
       loopActive,
+      readOnlyPrimary,
+      resolvedPrimarySegments,
       resolvedSecondarySegments,
+      splitParts,
       splitTimeline,
       syncOffsetSec,
       totalOutDuration,
@@ -753,24 +849,52 @@ function WorkspaceSplitCutSession({
 
   const applySecondarySegments = useCallback(
     (next: SplitScreenSegment[], commit: boolean) => {
+      if (splitParts?.length && activePartLookup && activePartLookup.part.kind === "broll") {
+        const nextParts: SplitPart[] = splitParts.map((part, idx) =>
+          idx === activePartLookup.partIndex && part.kind === "broll"
+            ? { ...part, splitTimeline: next }
+            : part,
+        )
+        setSplitParts(nextParts)
+        setSplitTimeline(undefined)
+        if (commit) {
+          commitSecondaryCoverage(next, activePartLookup.partDurationSec)
+        }
+        return
+      }
       setSplitTimeline(next)
       if (commit) {
         commitSecondaryCoverage(next)
       }
     },
-    [commitSecondaryCoverage],
+    [activePartLookup, commitSecondaryCoverage, splitParts],
   )
 
   const canSplitAtPlayhead = useMemo(() => {
     if (selectedTrack === "primary") {
+      if (readOnlyPrimary) return false
       return splitPrimaryAtOutputTime(resolvedPrimarySegments, cursor) !== null
     }
-    return splitSecondaryAtOutputTime(resolvedSecondarySegments, cursor, syncOffsetSec) !== null
-  }, [cursor, resolvedPrimarySegments, resolvedSecondarySegments, selectedTrack, syncOffsetSec])
+    return (
+      splitSecondaryAtOutputTime(
+        resolvedSecondarySegments,
+        activeSecondaryCursor,
+        activePartSyncOffset,
+      ) !== null
+    )
+  }, [
+    activePartSyncOffset,
+    activeSecondaryCursor,
+    cursor,
+    readOnlyPrimary,
+    resolvedPrimarySegments,
+    resolvedSecondarySegments,
+    selectedTrack,
+  ])
 
   const canDeleteSelected =
     selectedTrack === "primary"
-      ? resolvedPrimarySegments.length > 1
+      ? !readOnlyPrimary && resolvedPrimarySegments.length > 1
       : resolvedSecondarySegments.length > 1
 
   const hasCuts = useMemo(() => {
@@ -782,12 +906,22 @@ function WorkspaceSplitCutSession({
           Math.abs(seg.endSec - openingResolvedPrimary[idx].endSec) <= 0.001,
       )
     const timelineMatchesOpening =
-      JSON.stringify(splitTimeline ?? null) === JSON.stringify(openingState.splitTimeline ?? null)
+      JSON.stringify(splitTimeline ?? null) ===
+        JSON.stringify((initialSplitParts?.length ? undefined : openingState.splitTimeline) ?? null) &&
+      JSON.stringify(splitParts ?? null) === JSON.stringify(initialSplitParts ?? null)
     return !primaryMatchesOpening || !timelineMatchesOpening
-  }, [openingResolvedPrimary, openingState.splitTimeline, resolvedPrimarySegments, splitTimeline])
+  }, [
+    initialSplitParts,
+    openingResolvedPrimary,
+    openingState.splitTimeline,
+    resolvedPrimarySegments,
+    splitParts,
+    splitTimeline,
+  ])
 
   const handleSplitAtPlayhead = useCallback(() => {
     if (selectedTrack === "primary") {
+      if (readOnlyPrimary) return
       const next = splitPrimaryAtOutputTime(resolvedPrimarySegments, cursorRef.current)
       if (!next) return
       pushCutHistory()
@@ -797,26 +931,30 @@ function WorkspaceSplitCutSession({
       )
       return
     }
+    const splitCursor = activePartLookup ? activePartLookup.partLocalTimeSec : cursorRef.current
     const next = splitSecondaryAtOutputTime(
       resolvedSecondarySegments,
-      cursorRef.current,
-      syncOffsetSec,
+      splitCursor,
+      activePartSyncOffset,
     )
     if (!next) return
     pushCutHistory()
     applySecondarySegments(next, false)
   }, [
+    activePartLookup,
+    activePartSyncOffset,
     applyPrimarySegments,
     applySecondarySegments,
     pushCutHistory,
+    readOnlyPrimary,
     resolvedPrimarySegments,
     resolvedSecondarySegments,
     selectedTrack,
-    syncOffsetSec,
   ])
 
   const handleDeleteSelected = useCallback(() => {
     if (selectedTrack === "primary") {
+      if (readOnlyPrimary) return
       const res = deletePrimarySegment(resolvedPrimarySegments, selectedSegmentIndex)
       if (!res) return
       pushCutHistory()
@@ -829,7 +967,7 @@ function WorkspaceSplitCutSession({
     const next = deleteSecondarySegment(
       resolvedSecondarySegments,
       selectedSegmentIndex,
-      totalOutDuration,
+      activeSecondaryDuration,
       true,
     )
     if (!next) return
@@ -837,15 +975,16 @@ function WorkspaceSplitCutSession({
     applySecondarySegments(next, true)
     setSelectedSegmentIndex(Math.min(selectedSegmentIndex, next.length - 1))
   }, [
+    activeSecondaryDuration,
     applyPrimarySegments,
     applySecondarySegments,
     pushCutHistory,
+    readOnlyPrimary,
     resolvedPrimarySegments,
     resolvedSecondarySegments,
     seek,
     selectedSegmentIndex,
     selectedTrack,
-    totalOutDuration,
   ])
 
   const handleUndoCut = useCallback(() => {
@@ -856,6 +995,7 @@ function WorkspaceSplitCutSession({
     setEnd(prevEntry.end)
     setPrimarySegments(prevEntry.primarySegments)
     setSplitTimeline(prevEntry.splitTimeline)
+    setSplitParts(prevEntry.splitParts)
     commitSourceRange(prevEntry.start, prevEntry.end, prevEntry.primarySegments)
     if (Array.isArray(prevEntry.splitTimeline)) {
       commitSecondaryCoverage(prevEntry.splitTimeline)
@@ -868,12 +1008,18 @@ function WorkspaceSplitCutSession({
     if (selectedTrack === "secondary") {
       return Math.min(Math.max(0, selectedSegmentIndex), resolvedSecondarySegments.length - 1)
     }
-    const trackTime = Math.max(0, cursor - syncOffsetSec)
+    const trackTime = Math.max(0, activeSecondaryCursor - activePartSyncOffset)
     const covering = resolvedSecondarySegments.findIndex(
       (seg) => trackTime >= seg.atStart && trackTime <= seg.atEnd,
     )
     return covering >= 0 ? covering : 0
-  }, [cursor, resolvedSecondarySegments, selectedSegmentIndex, selectedTrack, syncOffsetSec])
+  }, [
+    activePartSyncOffset,
+    activeSecondaryCursor,
+    resolvedSecondarySegments,
+    selectedSegmentIndex,
+    selectedTrack,
+  ])
 
   const activeSecondarySegment =
     activeSecondarySegmentIndex >= 0
@@ -903,7 +1049,8 @@ function WorkspaceSplitCutSession({
     setStart(openingState.start)
     setEnd(openingState.end)
     setPrimarySegments(openingState.primarySegments)
-    setSplitTimeline(openingState.splitTimeline)
+    setSplitTimeline(initialSplitParts?.length ? undefined : openingState.splitTimeline)
+    setSplitParts(initialSplitParts?.length ? initialSplitParts : undefined)
     if (isolatedScope) {
       setSyncOffsetSec(
         initialSyncOffsetSec !== undefined
@@ -1037,8 +1184,8 @@ function WorkspaceSplitCutSession({
   const splitCutTimelineProps = useMemo<SplitCutTimelineProps>(
     () => ({
       swap: splitScreen.swap,
-      syncOffsetSec,
-      loopSecondary: loopActive,
+      syncOffsetSec: activePartSyncOffset,
+      loopSecondary: activePartLoop,
       primarySegments: resolvedPrimarySegments,
       secondarySegments: resolvedSecondarySegments,
       totalOutDuration,
@@ -1051,6 +1198,7 @@ function WorkspaceSplitCutSession({
       canUndo: cutHistory.length > 0,
       hasCuts,
       onSelectSegment: (track, index) => {
+        if (readOnlyPrimary && track === "primary") return
         setSelectedTrack(track)
         setSelectedSegmentIndex(index)
       },
@@ -1065,6 +1213,8 @@ function WorkspaceSplitCutSession({
       onCommitSecondarySegments: (next) => applySecondarySegments(next, true),
     }),
     [
+      activePartLoop,
+      activePartSyncOffset,
       applyPrimarySegments,
       applySecondarySegments,
       canDeleteSelected,
@@ -1075,16 +1225,15 @@ function WorkspaceSplitCutSession({
       handleSplitAtPlayhead,
       handleUndoCut,
       hasCuts,
-      loopActive,
       maxPrimarySourceSec,
       maxSecondaryDurationByClipId,
       pushCutHistory,
+      readOnlyPrimary,
       resolvedPrimarySegments,
       resolvedSecondarySegments,
       selectedSegmentIndex,
       selectedTrack,
       splitScreen.swap,
-      syncOffsetSec,
       totalOutDuration,
     ],
   )
@@ -1141,7 +1290,10 @@ function WorkspaceSplitCutSession({
   const handleApply = () => {
     if (!canApply) return
     const cleanPrimary = sanitizeEditorPrimarySegments(primarySegments, start, end)
-    const cleanTimeline = sanitizeEditorSplitTimeline(splitTimeline)
+    const cleanParts = splitParts?.length
+      ? sanitizeEditorSplitParts(splitParts, effectiveSplitScreen)
+      : undefined
+    const cleanTimeline = cleanParts?.length ? undefined : sanitizeEditorSplitTimeline(splitTimeline)
     const outStart =
       Array.isArray(cleanPrimary) && cleanPrimary.length > 0 ? cleanPrimary[0].startSec : start
     const outEnd =
@@ -1153,6 +1305,7 @@ function WorkspaceSplitCutSession({
       end: outEnd,
       primarySegments: cleanPrimary ?? undefined,
       splitTimeline: cleanTimeline ?? undefined,
+      splitParts: cleanParts ?? undefined,
       syncOffsetSec: clampSplitSyncOffset(syncOffsetSec),
       loopSecondary: loopActive,
     })
@@ -1366,6 +1519,7 @@ function WorkspaceSplitCutSession({
                     allClips={validSecondaryClips}
                     primarySegments={resolvedPrimarySegments}
                     secondarySegments={resolvedSecondarySegments}
+                    splitParts={splitParts}
                     primarySrc={primarySrc}
                     primaryBlocked={primaryBlocked}
                     primaryPrep={sourcePrep}
@@ -1404,6 +1558,36 @@ function WorkspaceSplitCutSession({
 
           {/* Sync Offset Control Panel */}
           <aside className="flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-3.5">
+            {splitParts && splitParts.length > 1 && (
+              <div className="space-y-1.5 rounded-md border border-border/70 bg-secondary/20 p-2 text-xs">
+                <span className="font-medium text-foreground">{t.editorSplitPartsLabel}</span>
+                <div className="flex flex-wrap gap-1.5" role="group" aria-label={t.editorSplitPartsLabel}>
+                  {splitParts.map((part, pIdx) => {
+                    const isCurrent = activePartLookup?.partIndex === pIdx
+                    return (
+                      <Button
+                        key={`ws-part-tab-${pIdx}`}
+                        type="button"
+                        size="sm"
+                        variant={isCurrent ? "default" : "outline"}
+                        aria-pressed={isCurrent}
+                        onClick={() => {
+                          const firstIdx = part.primaryCutIndices[0] ?? 0
+                          let outSec = 0
+                          for (let i = 0; i < firstIdx && i < resolvedPrimarySegments.length; i += 1) {
+                            outSec += primarySegmentDuration(resolvedPrimarySegments[i], true)
+                          }
+                          seek(outSec)
+                        }}
+                        className="h-7 px-2 text-[11px]"
+                      >
+                        {t.reviewPartLabel.replace("{n}", String(pIdx + 1))}
+                      </Button>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
             {validSecondaryClips.length > 1 && activeSecondarySegment && (
               <>
                 <SplitSegmentClipControl
@@ -1412,7 +1596,7 @@ function WorkspaceSplitCutSession({
                   segmentIndex={activeSecondarySegmentIndex}
                   onChangeClipId={handleChangeSecondarySegmentClip}
                 />
-                {splitScreen.matchMode === "auto" && !splitTimeline && (
+                {splitScreen.matchMode === "auto" && !splitTimeline && !splitParts?.length && (
                   <p className="rounded-md border border-border/70 bg-muted/40 px-2.5 py-2 text-[11px] leading-relaxed text-muted-foreground">
                     {st.syncAutoMatchHint}
                   </p>
@@ -1421,15 +1605,40 @@ function WorkspaceSplitCutSession({
               </>
             )}
             <SplitSyncOffsetControl
-              value={syncOffsetSec}
-              onChange={setSyncOffsetSec}
-              loopSecondary={loopSecondary}
-              loopDisabled={!validSecondaryClips.some((clip) => clip.mediaType !== "image")}
-              onLoopChange={setLoopSecondary}
+              value={activePartSyncOffset}
+              onChange={(nextVal) => {
+                if (splitParts?.length && activePartLookup && activePartLookup.part.kind === "broll") {
+                  const clamped = clampSplitSyncOffset(nextVal)
+                  setSplitParts((prev) =>
+                    prev?.map((part, idx) =>
+                      idx === activePartLookup.partIndex && part.kind === "broll"
+                        ? { ...part, ...(clamped !== 0 ? { syncOffsetSec: clamped } : { syncOffsetSec: undefined }) }
+                        : part,
+                    ),
+                  )
+                } else {
+                  setSyncOffsetSec(nextVal)
+                }
+              }}
+              loopSecondary={activePartLoop}
+              loopDisabled={!hasSecondaryVideo || (Boolean(splitParts?.length) && !activeBrollPart)}
+              onLoopChange={(nextLoop) => {
+                if (splitParts?.length && activePartLookup && activePartLookup.part.kind === "broll") {
+                  setSplitParts((prev) =>
+                    prev?.map((part, idx) =>
+                      idx === activePartLookup.partIndex && part.kind === "broll"
+                        ? { ...part, ...(nextLoop ? { loopSecondary: true } : { loopSecondary: undefined }) }
+                        : part,
+                    ),
+                  )
+                } else {
+                  setLoopSecondary(nextLoop)
+                }
+              }}
             />
-            {((!isolatedScope && multiRangeNote) || loopSecondary) && (
+            {((!isolatedScope && !splitParts?.length && multiRangeNote) || activePartLoop) && (
               <p className="rounded-md border border-border/70 bg-muted/40 px-2.5 py-2 text-[11px] leading-relaxed text-muted-foreground">
-                {!isolatedScope && multiRangeNote
+                {!isolatedScope && !splitParts?.length && multiRangeNote
                   ? t.workspaceSplitCutMultiRangeNote
                   : t.workspaceSplitCutLoopNote}
               </p>

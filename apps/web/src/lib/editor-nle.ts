@@ -24,7 +24,7 @@ import {
   type MotionPreset,
   type MotionSegment,
 } from "./editor-nle-types.ts"
-import type { MediaCutSegment, SplitScreenSegment } from "./split-screen.ts"
+import type { MediaCutSegment, SplitScreenConfig, SplitScreenSegment } from "./split-screen.ts"
 
 const EPS = 1e-6
 const SOURCE_FRAME_EPS = 1e-4
@@ -1088,6 +1088,8 @@ export type EditorHistorySnapshot = {
   primarySegments: MediaCutSegment[] | null | undefined
   splitTimeline: SplitScreenSegment[] | null | undefined
   splitParts?: SplitPart[] | null | undefined
+  splitScreen?: SplitScreenConfig | null | undefined
+  resolvedSplitTimeline?: SplitScreenSegment[] | null | undefined
   captionCueEdits: CaptionCueEdit[] | null | undefined
   motionSegments: MotionSegment[] | null | undefined
   selectedTrack: "primary" | "secondary"
@@ -1111,6 +1113,8 @@ function historyDataEqual(a: EditorHistorySnapshot, b: EditorHistorySnapshot): b
     JSON.stringify(a.primarySegments ?? null) === JSON.stringify(b.primarySegments ?? null) &&
     JSON.stringify(a.splitTimeline ?? null) === JSON.stringify(b.splitTimeline ?? null) &&
     JSON.stringify(a.splitParts ?? null) === JSON.stringify(b.splitParts ?? null) &&
+    JSON.stringify(a.splitScreen ?? null) === JSON.stringify(b.splitScreen ?? null) &&
+    JSON.stringify(a.resolvedSplitTimeline ?? null) === JSON.stringify(b.resolvedSplitTimeline ?? null) &&
     JSON.stringify(a.captionCueEdits ?? null) === JSON.stringify(b.captionCueEdits ?? null) &&
     JSON.stringify(a.motionSegments ?? null) === JSON.stringify(b.motionSegments ?? null)
   )

@@ -1393,18 +1393,198 @@ export function serializeManualRangeParts(
   }
 }
 
+export type CombineManualRowsOptions = ManualRangeValidationOptions & {
+  splitScreen?: SplitScreenConfig | null
+}
+
+export interface ManualCutOwner {
+  rowId: string
+  localCutIndex: number
+}
+
+export interface ManualMergeHistoryEntry<TRow> {
+  mergedRowId: string
+  mergedPartIds: string[]
+  mergedPrimarySegments: MediaCutSegment[]
+  originalRows: TRow[]
+}
+
 export type CombineManualRowsResult<TRow> =
   | {
       ok: true
       row: TRow
       parts: ManualRangePart[]
       segments: MediaCutSegment[]
+      cutOwners: ManualCutOwner[]
+      historyEntry: ManualMergeHistoryEntry<TRow>
     }
   | {
       ok: false
       reason: "need_multiple" | "incomplete" | ManualRowIssueCode
       overlapPartIndex?: number | null
     }
+
+function buildManualRowSplitParts(
+  rows: ReadonlyArray<{
+    id: string
+    splitTimeline?: SplitScreenSegment[]
+    splitParts?: SplitPart[] | null
+    panelImages?: ThreePanelImages
+  }>,
+  cutOwners: ReadonlyArray<ManualCutOwner>,
+  mergedSegments: ReadonlyArray<MediaCutSegment>,
+  splitScreen: SplitScreenConfig,
+): SplitPart[] | null {
+  if (!splitScreen.enabled || mergedSegments.length === 0) return null
+
+  const isThreePanel = splitScreen.layout === "three_panel"
+  const validClips = isThreePanel ? [] : splitScreen.clips.filter(isValidClipSource)
+  const validClipIds = new Set(validClips.map((c) => c.id))
+  const globalSyncOffset = clampSplitSyncOffset(splitScreen.syncOffsetSec)
+  const globalLoop = Boolean(splitScreen.loopSecondary)
+
+  // Map each source row's local cut index -> global merged cut index.
+  const rowLocalToGlobal = new Map<string, Map<number, number>>()
+  cutOwners.forEach((owner, globalIdx) => {
+    let map = rowLocalToGlobal.get(owner.rowId)
+    if (!map) {
+      map = new Map<number, number>()
+      rowLocalToGlobal.set(owner.rowId, map)
+    }
+    map.set(owner.localCutIndex, globalIdx)
+  })
+
+  const parts: SplitPart[] = []
+
+  for (const row of rows) {
+    const localMap = rowLocalToGlobal.get(row.id)
+    if (!localMap || localMap.size === 0) continue
+
+    const allRowGlobalIndices = Array.from(localMap.values()).sort((a, b) => a - b)
+
+    if (Array.isArray(row.splitParts) && row.splitParts.length > 0) {
+      const coveredLocal = new Set<number>()
+      for (const existing of row.splitParts) {
+        const remappedIndices = existing.primaryCutIndices
+          .map((localIdx) => {
+            coveredLocal.add(localIdx)
+            return localMap.get(localIdx)
+          })
+          .filter((idx): idx is number => idx !== undefined)
+          .sort((a, b) => a - b)
+        if (remappedIndices.length === 0) continue
+
+        if (isThreePanel) {
+          if (existing.kind === "banners") {
+            const hasPanels = Boolean(existing.panelImages?.top || existing.panelImages?.bottom)
+            parts.push({
+              primaryCutIndices: remappedIndices,
+              kind: "banners",
+              ...(hasPanels ? { panelImages: existing.panelImages } : {}),
+            })
+          } else {
+            const hasPanels = Boolean(row.panelImages?.top || row.panelImages?.bottom)
+            parts.push({
+              primaryCutIndices: remappedIndices,
+              kind: "banners",
+              ...(hasPanels ? { panelImages: row.panelImages } : {}),
+            })
+          }
+          continue
+        }
+
+        if (existing.kind === "empty") {
+          parts.push({ primaryCutIndices: remappedIndices, kind: "empty" })
+        } else if (existing.kind === "broll") {
+          const filtered = existing.splitTimeline.filter((seg) => validClipIds.has(seg.clipId))
+          if (filtered.length === 0) {
+            parts.push({ primaryCutIndices: remappedIndices, kind: "empty" })
+            continue
+          }
+          const partHasVideo = filtered.some((seg) => {
+            const clip = validClips.find((c) => c.id === seg.clipId)
+            return clip && clip.mediaType !== "image"
+          })
+          const syncOffsetSec = clampSplitSyncOffset(existing.syncOffsetSec)
+          const loopSecondary = Boolean(existing.loopSecondary && partHasVideo)
+          parts.push({
+            primaryCutIndices: remappedIndices,
+            kind: "broll",
+            splitTimeline: filtered.map((seg) => ({ ...seg })),
+            ...(syncOffsetSec !== 0 ? { syncOffsetSec } : {}),
+            ...(loopSecondary ? { loopSecondary: true } : {}),
+          })
+        } else {
+          // Banners part under two-panel layout becomes empty.
+          parts.push({ primaryCutIndices: remappedIndices, kind: "empty" })
+        }
+      }
+
+      const uncoveredGlobal = Array.from(localMap.entries())
+        .filter(([localIdx]) => !coveredLocal.has(localIdx))
+        .map(([, globalIdx]) => globalIdx)
+        .sort((a, b) => a - b)
+      if (uncoveredGlobal.length > 0) {
+        if (isThreePanel) {
+          const hasPanels = Boolean(row.panelImages?.top || row.panelImages?.bottom)
+          parts.push({
+            primaryCutIndices: uncoveredGlobal,
+            kind: "banners",
+            ...(hasPanels ? { panelImages: row.panelImages } : {}),
+          })
+        } else {
+          parts.push({ primaryCutIndices: uncoveredGlobal, kind: "empty" })
+        }
+      }
+      continue
+    }
+
+    if (isThreePanel) {
+      const hasPanels = Boolean(row.panelImages?.top || row.panelImages?.bottom)
+      parts.push({
+        primaryCutIndices: allRowGlobalIndices,
+        kind: "banners",
+        ...(hasPanels ? { panelImages: row.panelImages } : {}),
+      })
+      continue
+    }
+
+    const partDuration = primaryOutputDuration(
+      allRowGlobalIndices.map((idx) => mergedSegments[idx]),
+    )
+    const rawTimeline = (row.splitTimeline ?? []).filter((seg) => validClipIds.has(seg.clipId))
+    const activeClips = rawTimeline.length > 0
+      ? rawTimeline
+          .map((seg) => validClips.find((c) => c.id === seg.clipId))
+          .filter((c): c is SplitScreenClipSource => Boolean(c))
+      : validClips
+    const partHasVideo = activeClips.some((c) => c.mediaType !== "image")
+    const loopSecondary = Boolean(globalLoop && partHasVideo)
+    const resolved =
+      validClips.length > 0
+        ? resolveSecondarySegments(
+            rawTimeline.length > 0 ? rawTimeline : undefined,
+            validClips,
+            partDuration,
+            { loopSecondary },
+          )
+        : []
+    if (resolved.length === 0) {
+      parts.push({ primaryCutIndices: allRowGlobalIndices, kind: "empty" })
+      continue
+    }
+    parts.push({
+      primaryCutIndices: allRowGlobalIndices,
+      kind: "broll",
+      splitTimeline: resolved,
+      ...(globalSyncOffset !== 0 ? { syncOffsetSec: globalSyncOffset } : {}),
+      ...(loopSecondary ? { loopSecondary: true } : {}),
+    })
+  }
+
+  parts.sort((a, b) => a.primaryCutIndices[0] - b.primaryCutIndices[0])
+  return parts
+}
 
 export function combineManualRangeRows<
   TRow extends {
@@ -1417,20 +1597,29 @@ export function combineManualRangeRows<
     hookText?: string
     primarySegments?: MediaCutSegment[]
     splitTimeline?: SplitScreenSegment[]
+    splitParts?: SplitPart[] | null
+    panelImages?: ThreePanelImages
   },
 >(
   rows: ReadonlyArray<TRow>,
-  options?: ManualRangeValidationOptions,
+  options?: CombineManualRowsOptions,
 ): CombineManualRowsResult<TRow> {
   if (rows.length < 2) {
     return { ok: false, reason: "need_multiple" }
   }
   const parseManual = options?.dvrWindow ? parseManualDvrTime : parseTimeInput
-  const collected: Array<{ part: ManualRangePart; startSec: number; endSec: number }> = []
+  const collected: Array<{
+    rowId: string
+    localCutIndex: number
+    part: ManualRangePart
+    startSec: number
+    endSec: number
+  }> = []
 
   for (const row of rows) {
     if (!row.parts.length) return { ok: false, reason: "incomplete" }
-    for (const part of row.parts) {
+    for (let localCutIndex = 0; localCutIndex < row.parts.length; localCutIndex += 1) {
+      const part = row.parts[localCutIndex]
       const startSec = parseManual(part.start)
       const endSec = parseManual(part.end)
       if (
@@ -1443,7 +1632,7 @@ export function combineManualRangeRows<
       ) {
         return { ok: false, reason: "incomplete" }
       }
-      collected.push({ part, startSec, endSec })
+      collected.push({ rowId: row.id, localCutIndex, part, startSec, endSec })
     }
   }
 
@@ -1454,6 +1643,10 @@ export function combineManualRangeRows<
     start: entry.part.start,
     end: entry.part.end,
   }))
+  const cutOwners: ManualCutOwner[] = collected.map((entry) => ({
+    rowId: entry.rowId,
+    localCutIndex: entry.localCutIndex,
+  }))
 
   const validation = validateManualRangeParts(sortedParts, options)
   if (!validation.valid || !validation.segments) {
@@ -1462,6 +1655,14 @@ export function combineManualRangeRows<
       reason: validation.issue ?? "incomplete",
       overlapPartIndex: validation.firstOverlapPartIndex,
     }
+  }
+
+  const maxParts = options?.maxParts ?? MAX_SEGMENTS
+  const splitParts = options?.splitScreen?.enabled
+    ? buildManualRowSplitParts(rows, cutOwners, validation.segments, options.splitScreen)
+    : null
+  if (splitParts && splitParts.length > maxParts) {
+    return { ok: false, reason: "max_parts" }
   }
 
   const base = rows[0]
@@ -1478,7 +1679,41 @@ export function combineManualRangeRows<
     title: firstTitle ?? base.title,
     reason: firstReason ?? base.reason,
     hookText: firstHook ?? base.hookText,
-    splitTimeline: undefined,
+    ...(splitParts
+      ? {
+          splitParts,
+          splitTimeline: undefined,
+          panelImages: undefined,
+        }
+      : {
+          splitParts: undefined,
+          splitTimeline: undefined,
+        }),
+  }
+
+  const historyEntry: ManualMergeHistoryEntry<TRow> = {
+    mergedRowId: combined.id,
+    mergedPartIds: sortedParts.map((part) => part.id),
+    mergedPrimarySegments: validation.segments.map((seg) => ({ ...seg })),
+    originalRows: rows.map((row) => ({
+      ...row,
+      parts: row.parts.map((part) => ({ ...part })),
+      ...(row.primarySegments ? { primarySegments: row.primarySegments.map((seg) => ({ ...seg })) } : {}),
+      ...(row.splitTimeline ? { splitTimeline: row.splitTimeline.map((seg) => ({ ...seg })) } : {}),
+      ...(row.splitParts
+        ? {
+            splitParts: row.splitParts.map((part) =>
+              part.kind === "broll"
+                ? {
+                    ...part,
+                    primaryCutIndices: [...part.primaryCutIndices],
+                    splitTimeline: part.splitTimeline.map((seg) => ({ ...seg })),
+                  }
+                : { ...part, primaryCutIndices: [...part.primaryCutIndices] },
+            ),
+          }
+        : {}),
+    })),
   }
 
   return {
@@ -1486,7 +1721,455 @@ export function combineManualRangeRows<
     row: combined,
     parts: sortedParts,
     segments: validation.segments,
+    cutOwners,
+    historyEntry,
   }
+}
+
+/**
+ * Slices a secondary B-roll timeline at [windowStartSec, windowEndSec] on the 30fps output clock,
+ * rebasing output timing to 0 and advancing source trims / loop phase across syncOffsetSec and loop wraps.
+ */
+export function sliceSecondaryTimelineForWindow(input: {
+  timeline: ReadonlyArray<SplitScreenSegment>
+  clips: ReadonlyArray<SplitScreenClipSource>
+  windowStartSec: number
+  windowEndSec: number
+  syncOffsetSec?: number | null
+  loopSecondary?: boolean | null
+}): SplitScreenSegment[] {
+  const winStart = Math.max(0, round3(input.windowStartSec))
+  const winEnd = Math.max(winStart, round3(input.windowEndSec))
+  const winDur = round3(winEnd - winStart)
+  if (winDur < MIN_SEGMENT_SEC - EPS || input.timeline.length === 0) return []
+
+  const clipMap = new Map(input.clips.map((c) => [c.id, c]))
+  const sync = clampSplitSyncOffset(input.syncOffsetSec)
+  const loopActive = Boolean(
+    input.loopSecondary && input.clips.some((c) => c.mediaType !== "image"),
+  )
+
+  const sorted = [...input.timeline]
+    .filter(
+      (seg) =>
+        Number.isFinite(seg.atStart) &&
+        Number.isFinite(seg.atEnd) &&
+        seg.atEnd - seg.atStart >= MIN_SEGMENT_SEC - EPS,
+    )
+    .sort((a, b) => a.atStart - b.atStart)
+  if (sorted.length === 0) return []
+
+  const makeSlice = (
+    seg: SplitScreenSegment,
+    outStart: number,
+    outEnd: number,
+    advanceSec: number,
+  ): SplitScreenSegment | null => {
+    const atStart = round3(Math.max(0, outStart))
+    const atEnd = round3(Math.min(winDur, outEnd))
+    if (atEnd - atStart < MIN_SEGMENT_SEC - EPS) return null
+    const clip = clipMap.get(seg.clipId)
+    const isImage = clip?.mediaType === "image"
+    const baseSourceStart = Math.max(
+      0,
+      Number.isFinite(seg.sourceStartSec) ? seg.sourceStartSec! : 0,
+    )
+    const sourceStartSec = isImage ? 0 : round3(baseSourceStart + Math.max(0, advanceSec))
+    const sourceEndSec =
+      !isImage && hasSecondarySourceEnd(sourceStartSec, seg.sourceEndSec)
+        ? seg.sourceEndSec
+        : undefined
+    return {
+      atStart,
+      atEnd,
+      clipId: seg.clipId,
+      sourceStartSec,
+      ...(sourceEndSec !== undefined ? { sourceEndSec } : {}),
+      ...(seg.reason ? { reason: seg.reason } : {}),
+    }
+  }
+
+  if (loopActive) {
+    // Build compact 30fps base cycle matching computeSecondaryTrackPreviewTime.
+    const cycle: Array<{ seg: SplitScreenSegment; startSec: number; endSec: number }> = []
+    let cursorFrames = 0
+    for (const seg of sorted) {
+      const frames = Math.max(1, roundFramesHalfAwayFromZero(seg.atEnd - seg.atStart))
+      cycle.push({
+        seg,
+        startSec: cursorFrames / 30,
+        endSec: (cursorFrames + frames) / 30,
+      })
+      cursorFrames += frames
+    }
+    const cycleDur = cursorFrames / 30
+    if (cycleDur <= EPS) return []
+
+    const out: SplitScreenSegment[] = []
+    // Output t in [winStart, winEnd] maps to track time t_track = t - sync.
+    // Waiting region when t < sync (positive pre-roll): B-roll starts at t = max(winStart, sync).
+    const activeStartOut = Math.max(winStart, sync)
+    if (activeStartOut >= winEnd - MIN_SEGMENT_SEC + EPS) return []
+
+    let outCursor = activeStartOut
+    let guard = 0
+    while (outCursor < winEnd - EPS && out.length < MAX_SEGMENTS && guard < 256) {
+      guard += 1
+      const trackTime = outCursor - sync
+      const cyclePos = ((trackTime % cycleDur) + cycleDur) % cycleDur
+      const entry =
+        cycle.find((item) => cyclePos >= item.startSec - EPS && cyclePos < item.endSec - EPS) ??
+        cycle[0]
+      const offsetInSeg = Math.max(0, cyclePos - entry.startSec)
+      const remainingInSeg = Math.max(FRAME_SEC, entry.endSec - cyclePos)
+      const nextOut = Math.min(winEnd, outCursor + remainingInSeg)
+      const slice = makeSlice(
+        entry.seg,
+        outCursor - winStart,
+        nextOut - winStart,
+        offsetInSeg,
+      )
+      if (slice) out.push(slice)
+      outCursor = nextOut
+    }
+    return out
+  }
+
+  // Non-looped: segment covers output interval [seg.atStart + sync, seg.atEnd + sync].
+  const out: SplitScreenSegment[] = []
+  for (const seg of sorted) {
+    if (out.length >= MAX_SEGMENTS) break
+    const segOutStart = seg.atStart + sync
+    const segOutEnd = seg.atEnd + sync
+    const overlapStart = Math.max(winStart, segOutStart)
+    const overlapEnd = Math.min(winEnd, segOutEnd)
+    if (overlapEnd - overlapStart < MIN_SEGMENT_SEC - EPS) continue
+    const slice = makeSlice(
+      seg,
+      overlapStart - winStart,
+      overlapEnd - winStart,
+      overlapStart - segOutStart,
+    )
+    if (slice) out.push(slice)
+  }
+  return out
+}
+
+export type UnmergeManualRowResult<TRow> =
+  | {
+      ok: true
+      rows: TRow[]
+      mode: "immediate" | "hydrated"
+    }
+  | {
+      ok: false
+      reason: "not_splittable" | "max_ranges"
+      needed?: number
+      available?: number
+    }
+
+function historyMatchesMergedRow<
+  TRow extends {
+    id: string
+    parts: ManualRangePart[]
+    primarySegments?: MediaCutSegment[]
+  },
+>(
+  row: TRow,
+  history: ManualMergeHistoryEntry<TRow> | null | undefined,
+  currentSegments: ReadonlyArray<MediaCutSegment> | null,
+): boolean {
+  if (!history || history.mergedRowId !== row.id) return false
+  if (history.originalRows.length < 2) return false
+  if (row.parts.length !== history.mergedPartIds.length) return false
+  for (let i = 0; i < row.parts.length; i += 1) {
+    if (row.parts[i].id !== history.mergedPartIds[i]) return false
+  }
+  if (currentSegments && currentSegments.length === history.mergedPrimarySegments.length) {
+    for (let i = 0; i < currentSegments.length; i += 1) {
+      const a = currentSegments[i]
+      const b = history.mergedPrimarySegments[i]
+      if (
+        Math.abs(a.startSec - b.startSec) > OVERLAP_TOLERANCE_SEC ||
+        Math.abs(a.endSec - b.endSec) > OVERLAP_TOLERANCE_SEC
+      ) {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+export function unmergeManualRangeRow<
+  TRow extends {
+    id: string
+    start: string
+    end: string
+    parts: ManualRangePart[]
+    title?: string
+    reason?: string
+    hookText?: string
+    primarySegments?: MediaCutSegment[]
+    splitTimeline?: SplitScreenSegment[]
+    splitParts?: SplitPart[] | null
+    panelImages?: ThreePanelImages
+  },
+>(
+  row: TRow,
+  options: {
+    currentRangeCount: number
+    maxRanges?: number
+    history?: ManualMergeHistoryEntry<TRow> | null
+    splitScreen?: SplitScreenConfig | null
+    validationOptions?: ManualRangeValidationOptions
+  },
+): UnmergeManualRowResult<TRow> {
+  const maxRanges = options.maxRanges ?? 10
+  const available = Math.max(0, maxRanges - (options.currentRangeCount - 1))
+  const validation = validateManualRangeParts(row.parts, options.validationOptions)
+  const segments =
+    validation.segments ??
+    (Array.isArray(row.primarySegments) && row.primarySegments.length === row.parts.length
+      ? row.primarySegments
+      : null)
+
+  // Immediate unmerge: restore exact pre-merge snapshot if membership/timing is intact.
+  if (historyMatchesMergedRow(row, options.history, segments)) {
+    const originals = options.history!.originalRows
+    if (originals.length > available) {
+      return { ok: false, reason: "max_ranges", needed: originals.length, available }
+    }
+    return {
+      ok: true,
+      mode: "immediate",
+      rows: originals.map((orig) => ({
+        ...orig,
+        parts: orig.parts.map((part) => ({ ...part })),
+        ...(orig.primarySegments
+          ? { primarySegments: orig.primarySegments.map((seg) => ({ ...seg })) }
+          : {}),
+        ...(orig.splitTimeline
+          ? { splitTimeline: orig.splitTimeline.map((seg) => ({ ...seg })) }
+          : {}),
+        ...(orig.splitParts
+          ? {
+              splitParts: orig.splitParts.map((part) =>
+                part.kind === "broll"
+                  ? {
+                      ...part,
+                      primaryCutIndices: [...part.primaryCutIndices],
+                      splitTimeline: part.splitTimeline.map((seg) => ({ ...seg })),
+                    }
+                  : { ...part, primaryCutIndices: [...part.primaryCutIndices] },
+              ),
+            }
+          : {}),
+      })),
+    }
+  }
+
+  if (row.parts.length < 2) {
+    return { ok: false, reason: "not_splittable" }
+  }
+
+  const splitParts = Array.isArray(row.splitParts) && row.splitParts.length > 0 ? row.splitParts : null
+  const validClips = options.splitScreen?.enabled && options.splitScreen.layout !== "three_panel"
+    ? options.splitScreen.clips.filter(isValidClipSource)
+    : []
+  const globalSync = clampSplitSyncOffset(options.splitScreen?.syncOffsetSec)
+  const globalLoop = Boolean(
+    options.splitScreen?.loopSecondary && validClips.some((c) => c.mediaType !== "image"),
+  )
+
+  // Group cut indices by explicit splitParts ownership when 2+ parts exist; otherwise 1 cut per child.
+  type ChildSpec = {
+    globalIndices: number[]
+    ownedPart: SplitPart | null
+  }
+  const childSpecs: ChildSpec[] = []
+
+  if (splitParts && splitParts.length >= 2) {
+    const covered = new Set<number>()
+    for (const part of splitParts) {
+      const validIndices = part.primaryCutIndices
+        .filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < row.parts.length)
+        .sort((a, b) => a - b)
+      if (validIndices.length === 0) continue
+      validIndices.forEach((idx) => covered.add(idx))
+      childSpecs.push({ globalIndices: validIndices, ownedPart: part })
+    }
+    for (let i = 0; i < row.parts.length; i += 1) {
+      if (!covered.has(i)) {
+        childSpecs.push({ globalIndices: [i], ownedPart: null })
+      }
+    }
+    childSpecs.sort((a, b) => a.globalIndices[0] - b.globalIndices[0])
+  } else {
+    for (let i = 0; i < row.parts.length; i += 1) {
+      childSpecs.push({ globalIndices: [i], ownedPart: null })
+    }
+  }
+
+  if (childSpecs.length < 2) {
+    return { ok: false, reason: "not_splittable" }
+  }
+  if (childSpecs.length > available) {
+    return { ok: false, reason: "max_ranges", needed: childSpecs.length, available }
+  }
+
+  // Precompute cumulative 30fps output windows for each primary cut index.
+  const cutWindows: Array<{ startSec: number; endSec: number }> = []
+  let frameCursor = 0
+  for (let i = 0; i < row.parts.length; i += 1) {
+    const seg = segments?.[i]
+    const frames = seg ? primarySegmentFrames(seg) : 30
+    cutWindows.push({
+      startSec: frameCursor / 30,
+      endSec: (frameCursor + frames) / 30,
+    })
+    frameCursor += frames
+  }
+
+  const singleSharedPart = splitParts && splitParts.length === 1 ? splitParts[0] : null
+  const flatTimeline =
+    !splitParts && Array.isArray(row.splitTimeline) && row.splitTimeline.length > 0
+      ? row.splitTimeline
+      : null
+
+  const seenIds = new Set<string>()
+  const children: TRow[] = childSpecs.map((spec, childIdx) => {
+    const childId =
+      childIdx === 0
+        ? pickUniqueId(row.id, seenIds, () => createManualRangeId("range"), "range")
+        : pickUniqueId(undefined, seenIds, () => createManualRangeId("range"), "range")
+    const childParts = spec.globalIndices.map((idx) => ({ ...row.parts[idx] }))
+    const childSegments = segments
+      ? spec.globalIndices
+          .map((idx) => segments[idx])
+          .filter((seg): seg is MediaCutSegment => Boolean(seg))
+      : null
+    const localIndices = childParts.map((_, idx) => idx)
+
+    let childSplitTimeline: SplitScreenSegment[] | undefined
+    let childSplitParts: SplitPart[] | undefined
+    let childPanelImages: ThreePanelImages | undefined
+
+    if (spec.ownedPart) {
+      if (spec.ownedPart.kind === "empty") {
+        childSplitParts = [{ primaryCutIndices: localIndices, kind: "empty" }]
+      } else if (spec.ownedPart.kind === "banners") {
+        childPanelImages = spec.ownedPart.panelImages
+      } else if (spec.ownedPart.kind === "broll") {
+        const partSync = clampSplitSyncOffset(spec.ownedPart.syncOffsetSec)
+        const partLoop = Boolean(spec.ownedPart.loopSecondary)
+        if (partSync !== globalSync || partLoop !== globalLoop) {
+          childSplitParts = [
+            {
+              ...spec.ownedPart,
+              primaryCutIndices: localIndices,
+              splitTimeline: spec.ownedPart.splitTimeline.map((seg) => ({ ...seg })),
+            },
+          ]
+        } else {
+          childSplitTimeline = spec.ownedPart.splitTimeline.map((seg) => ({ ...seg }))
+        }
+      }
+    } else if (singleSharedPart) {
+      if (singleSharedPart.kind === "empty") {
+        childSplitParts = [{ primaryCutIndices: localIndices, kind: "empty" }]
+      } else if (singleSharedPart.kind === "banners") {
+        childPanelImages = singleSharedPart.panelImages
+      } else if (singleSharedPart.kind === "broll") {
+        const winStart = cutWindows[spec.globalIndices[0]].startSec
+        const winEnd = cutWindows[spec.globalIndices[spec.globalIndices.length - 1]].endSec
+        const sliced = sliceSecondaryTimelineForWindow({
+          timeline: singleSharedPart.splitTimeline,
+          clips: validClips,
+          windowStartSec: winStart,
+          windowEndSec: winEnd,
+          syncOffsetSec: singleSharedPart.syncOffsetSec ?? 0,
+          loopSecondary: Boolean(singleSharedPart.loopSecondary),
+        })
+        if (sliced.length === 0) {
+          childSplitParts = [{ primaryCutIndices: localIndices, kind: "empty" }]
+        } else if (globalSync !== 0 || globalLoop) {
+          childSplitParts = [
+            {
+              primaryCutIndices: localIndices,
+              kind: "broll",
+              splitTimeline: sliced,
+            },
+          ]
+        } else {
+          childSplitTimeline = sliced
+        }
+      }
+    } else if (flatTimeline) {
+      const winStart = cutWindows[spec.globalIndices[0]].startSec
+      const winEnd = cutWindows[spec.globalIndices[spec.globalIndices.length - 1]].endSec
+      const sliced = sliceSecondaryTimelineForWindow({
+        timeline: flatTimeline,
+        clips: validClips,
+        windowStartSec: winStart,
+        windowEndSec: winEnd,
+        syncOffsetSec: globalSync,
+        loopSecondary: globalLoop,
+      })
+      if (sliced.length > 0) {
+        if (globalSync !== 0 || globalLoop) {
+          childSplitParts = [
+            {
+              primaryCutIndices: localIndices,
+              kind: "broll",
+              splitTimeline: sliced,
+            },
+          ]
+        } else {
+          childSplitTimeline = sliced
+        }
+      }
+    } else {
+      childPanelImages = row.panelImages
+    }
+
+    return {
+      ...row,
+      id: childId,
+      start: childParts[0]?.start ?? "",
+      end: childParts[childParts.length - 1]?.end ?? "",
+      parts: childParts,
+      primarySegments: childSegments && childSegments.length >= 2 ? childSegments : undefined,
+      title: childIdx === 0 ? row.title : undefined,
+      reason: childIdx === 0 ? row.reason : undefined,
+      hookText: childIdx === 0 ? row.hookText : undefined,
+      splitTimeline: childSplitTimeline,
+      splitParts: childSplitParts,
+      panelImages: childPanelImages,
+    }
+  })
+
+  return { ok: true, mode: "hydrated", rows: children }
+}
+
+/** Prunes deleted catalog clips from SplitPart[] entries, turning empty broll parts into kind: "empty". */
+export function pruneSplitPartsClips(
+  splitParts: ReadonlyArray<SplitPart> | undefined,
+  clips: ReadonlyArray<SplitScreenClipSource>,
+): { splitParts: SplitPart[] | undefined; changed: boolean } {
+  if (!splitParts?.length) return { splitParts: undefined, changed: false }
+  const clipIds = new Set(clips.filter(isValidClipSource).map((c) => c.id))
+  let changed = false
+  const next: SplitPart[] = splitParts.map((part) => {
+    if (part.kind !== "broll") return part
+    const filtered = part.splitTimeline.filter((seg) => clipIds.has(seg.clipId))
+    if (filtered.length === part.splitTimeline.length) return part
+    changed = true
+    if (filtered.length === 0) {
+      return { primaryCutIndices: [...part.primaryCutIndices], kind: "empty" }
+    }
+    return { ...part, splitTimeline: filtered }
+  })
+  return { splitParts: next, changed }
 }
 
 export interface ReviewMergeMemberInput {

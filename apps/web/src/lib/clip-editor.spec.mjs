@@ -41,9 +41,12 @@ import {
   WORKSPACE_PREVIEW_SOURCE_PATH,
   WORKSPACE_PREVIEW_MAX_SPAN_WEB_SEC,
   WORKSPACE_PREVIEW_MAX_SPAN_DESKTOP_SEC,
+  addEditorBrollClip,
   isWorkspacePreviewSpanExceeded,
   canApplyWorkspaceSplitCut,
+  replaceEditorBrollClip,
   resolveWorkspaceSplitResetState,
+  secondaryClipSourceIdentity,
   areSegmentsCoveredByProxyMap,
   buildEditorProxySegmentMap,
   clusterEditorSourceSegments,
@@ -1428,4 +1431,134 @@ test('layered freeCrop is canonicalized before save and dirty comparison', () =>
   )
   assert.equal(retained.sourceDisplayWidth, 1920)
   assert.equal(retained.sourceDisplayHeight, 1080)
+})
+
+test('resolvedSplitTimeline parity, replaceEditorBrollClip, addEditorBrollClip, and undo/redo integration', () => {
+  const splitScreen = {
+    enabled: true,
+    layout: 'two_panel',
+    clips: [
+      { id: 'c1', kind: 'url', url: 'https://example.com/old.mp4', label: 'Old B1' },
+      { id: 'c2', kind: 'upload', mediaId: 'm2', label: 'B2' },
+    ],
+  }
+  const resolved = [
+    { atStart: 0, atEnd: 5, clipId: 'c1', sourceStartSec: 12, sourceEndSec: 17 },
+    { atStart: 5, atEnd: 10, clipId: 'c2', sourceStartSec: 3 },
+  ]
+  const base = {
+    start: 10,
+    end: 20,
+    hookText: null,
+    hookBanner: false,
+    captions: false,
+    facecam: false,
+    facecamLayout: null,
+    outro: null,
+    splitScreen,
+    resolvedSplitTimeline: resolved,
+  }
+
+  // Untouched resolvedSplitTimeline is preserved on save and not dirty
+  const savedUntouched = prepareEditorSaveSettings(base)
+  assert.deepEqual(savedUntouched.resolvedSplitTimeline, resolved)
+  assert.equal(savedUntouched.splitTimeline, undefined)
+  assert.equal(settingsDiffer(base, { ...base }), false)
+
+  // Replace keeps stable clip.id, resets incompatible old trims only on replaced clip, preserves unrelated slices, and updates sourceIdentity
+  const oldIdentity = secondaryClipSourceIdentity(splitScreen.clips[0])
+  const replaced = replaceEditorBrollClip({
+    splitScreen,
+    splitTimeline: undefined,
+    splitParts: undefined,
+    resolvedSplitTimeline: resolved,
+    targetClipId: 'c1',
+    replacementClip: { id: 'ignored-temp', kind: 'url', url: 'https://example.com/new.mp4', label: 'New B1' },
+  })
+  assert.equal(replaced.splitScreen.clips[0].id, 'c1')
+  assert.equal(replaced.splitScreen.clips[0].url, 'https://example.com/new.mp4')
+  assert.notEqual(secondaryClipSourceIdentity(replaced.splitScreen.clips[0]), oldIdentity)
+  assert.equal(replaced.resolvedSplitTimeline, null)
+  assert.equal(replaced.splitTimeline[0].clipId, 'c1')
+  assert.equal(replaced.splitTimeline[0].sourceStartSec, 0)
+  assert.equal(replaced.splitTimeline[0].sourceEndSec, undefined)
+  assert.equal(replaced.splitTimeline[1].clipId, 'c2')
+  assert.equal(replaced.splitTimeline[1].sourceStartSec, 3)
+
+  // Dirty check detects replacement
+  const afterReplaceSettings = {
+    ...base,
+    splitScreen: replaced.splitScreen,
+    splitTimeline: replaced.splitTimeline,
+    resolvedSplitTimeline: replaced.resolvedSplitTimeline,
+  }
+  assert.equal(settingsDiffer(base, afterReplaceSettings), true)
+
+  // Add appends a fresh clip ID and binds it to the active secondary segment (or empty part)
+  const added = addEditorBrollClip({
+    splitScreen: replaced.splitScreen,
+    splitTimeline: replaced.splitTimeline,
+    splitParts: undefined,
+    resolvedSecondary: replaced.splitTimeline,
+    newClip: { id: 'c3', kind: 'upload', mediaId: 'm3', label: 'New Upload' },
+    activePartIndex: null,
+    activeSegmentIndex: 1,
+    totalOutDurationSec: 10,
+  })
+  assert.equal(added.splitScreen.clips.length, 3)
+  assert.equal(added.splitScreen.clips[2].id, 'c3')
+  assert.equal(added.splitTimeline[1].clipId, 'c3')
+  assert.equal(added.splitTimeline[1].sourceStartSec, 0)
+  assert.equal(added.selectedSegmentIndex, 1)
+
+  // Adding into an empty SplitPart converts it to a broll part immediately
+  const addedIntoEmpty = addEditorBrollClip({
+    splitScreen,
+    splitTimeline: undefined,
+    splitParts: [
+      { primaryCutIndices: [0], kind: 'empty' },
+      { primaryCutIndices: [1], kind: 'broll', splitTimeline: [{ atStart: 0, atEnd: 5, clipId: 'c2', sourceStartSec: 1 }] },
+    ],
+    resolvedSecondary: [],
+    newClip: { id: 'c4', kind: 'upload', mediaId: 'm4', label: 'Fill Empty' },
+    activePartIndex: 0,
+    activePartDurationSec: 4,
+    activeSegmentIndex: -1,
+    totalOutDurationSec: 9,
+  })
+  assert.equal(addedIntoEmpty.splitParts[0].kind, 'broll')
+  assert.equal(addedIntoEmpty.splitParts[0].splitTimeline[0].clipId, 'c4')
+  assert.equal(addedIntoEmpty.splitParts[0].splitTimeline[0].atEnd, 4)
+
+  // Undo/redo tracks splitScreen + resolvedSplitTimeline changes cleanly
+  const snapBefore = {
+    start: 10,
+    end: 20,
+    primarySegments: undefined,
+    splitTimeline: undefined,
+    splitParts: undefined,
+    splitScreen,
+    resolvedSplitTimeline: resolved,
+    captionCueEdits: undefined,
+    motionSegments: undefined,
+    selectedTrack: 'secondary',
+    selectedSegmentIndex: 0,
+    selectedCueId: null,
+    selectedMotionId: null,
+    cursor: 0,
+  }
+  const snapAfter = {
+    ...snapBefore,
+    splitScreen: replaced.splitScreen,
+    splitTimeline: replaced.splitTimeline,
+    resolvedSplitTimeline: null,
+  }
+  const h = pushHistorySnapshot(EMPTY_EDITOR_HISTORY, snapBefore, snapAfter)
+  const undone = undoHistory(h, snapAfter)
+  assert.ok(undone)
+  assert.equal(undone.restored.splitScreen.clips[0].url, 'https://example.com/old.mp4')
+  assert.deepEqual(undone.restored.resolvedSplitTimeline, resolved)
+  const redone = redoHistory(undone.nextState, undone.restored)
+  assert.ok(redone)
+  assert.equal(redone.restored.splitScreen.clips[0].url, 'https://example.com/new.mp4')
 })
