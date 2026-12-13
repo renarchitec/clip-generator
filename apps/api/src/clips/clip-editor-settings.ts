@@ -73,10 +73,30 @@ const freeCropLayerSchema = z.object({
   }
 });
 
-const freeCropSchema = z.union([
-  z.object({ centerX: unit, centerY: unit, scale: z.number().finite().min(1).max(8) }),
-  z.object({ layers: z.array(freeCropLayerSchema).min(1).max(FREE_CROP_MAX_LAYERS) }),
-]);
+const legacyFreeCropSchema = z.object({
+  centerX: unit,
+  centerY: unit,
+  scale: z.number().finite().min(1).max(8),
+});
+const layeredFreeCropSchema = z.object({
+  layers: z.array(freeCropLayerSchema).min(1).max(FREE_CROP_MAX_LAYERS),
+});
+const freeCropSchema = z.unknown().transform((val, ctx) => {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'freeCrop must be an object.' });
+    return z.NEVER;
+  }
+  const raw = val as Record<string, unknown>;
+  const hasLayers = 'layers' in raw && raw.layers !== undefined;
+  const parsed = hasLayers
+    ? layeredFreeCropSchema.safeParse(val)
+    : legacyFreeCropSchema.safeParse(val);
+  if (!parsed.success) {
+    for (const issue of parsed.error.issues) ctx.addIssue(issue);
+    return z.NEVER;
+  }
+  return parsed.data;
+});
 
 const time = z.number().finite().nonnegative();
 function validCuts(windows: [number, number][]) {

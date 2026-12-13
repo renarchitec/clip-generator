@@ -24,6 +24,7 @@ import { useLanguage, useT } from "@/lib/i18n"
 import { getCurrentUser } from "@/lib/auth"
 import { sourceLabel } from "@/lib/format"
 import { WorkspaceLayoutPreview } from "@/components/workspace-layout-preview"
+import { setPanelImage } from "@/lib/panel-images"
 import { resolveWorkspaceLayout } from "@/lib/workspace-layout"
 import { FreeCropSource } from "@/components/free-crop-monitor"
 import {
@@ -188,7 +189,16 @@ function JobDetail() {
   const st=useSplitText()
   const mediaSrc=sourceVideo(snapshot?.primarySource)
   const sourceName=snapshot?.primarySource?.label || (snapshot?.primarySource && snapshot.primarySource.kind!=="url" ?st[snapshot.primarySource.kind]:undefined)
-  const split=snapshot?.splitScreen
+  const split = useMemo(() => {
+    const raw = snapshot?.splitScreen
+    if (!raw?.enabled || raw.layout !== "three_panel") return raw
+    const rangePanels = snapshot?.ranges?.[0]?.panelImages
+    if (!rangePanels) return raw
+    let merged = raw
+    if (rangePanels.top?.mediaId) merged = setPanelImage(merged, "top", rangePanels.top.mediaId, rangePanels.top.label ?? "")
+    if (rangePanels.bottom?.mediaId) merged = setPanelImage(merged, "bottom", rangePanels.bottom.mediaId, rangePanels.bottom.label ?? "")
+    return merged
+  }, [snapshot?.splitScreen, snapshot?.ranges])
   const usesSplitLayeredCrop = Boolean(split?.enabled && isLayeredFreeCropActive(snapshot?.reframe, snapshot?.freeCrop))
   const usesFreeCrop = usesSplitLayeredCrop || (snapshot?.reframe === "free_crop" && !split?.enabled && !snapshot.twoSpeakers && !snapshot.facecam)
   const freeCrop = normalizeFreeCrop(snapshot?.freeCrop) ?? DEFAULT_FREE_CROP
@@ -269,7 +279,7 @@ function JobDetail() {
                     targetHeight={freeCropTarget?.height}
                     crop={freeCrop}
                     renderOutput={
-                      snapshot.splitScreen?.enabled && isLayeredFreeCrop(freeCrop)
+                      split?.enabled && isLayeredFreeCrop(freeCrop)
                         ? (primaryPanel) => (
                             <WorkspaceLayoutPreview
                               layout={resolveWorkspaceLayout({
@@ -277,9 +287,9 @@ function JobDetail() {
                                 reframe: snapshot.reframe,
                                 twoSpeakers: snapshot.twoSpeakers,
                                 facecam: snapshot.facecam,
-                                splitScreen: snapshot.splitScreen!,
+                                splitScreen: split,
                               })}
-                              splitScreen={snapshot.splitScreen!}
+                              splitScreen={split}
                               layeredFreeCrop={freeCrop}
                               primaryPanel={primaryPanel}
                             />

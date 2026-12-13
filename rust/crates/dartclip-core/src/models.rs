@@ -1542,7 +1542,7 @@ fn normalize_unit_range(origin: f64, extent: f64) -> Option<(f64, f64)> {
     if !origin.is_finite() || !extent.is_finite() {
         return None;
     }
-    if !(0.0..=1.0).contains(&origin) || !(extent > 0.0 && extent <= 1.0) {
+    if !(0.0..1.0).contains(&origin) || !(extent > 0.0 && extent <= 1.0) {
         return None;
     }
     let sum = origin + extent;
@@ -3984,6 +3984,10 @@ pub struct EditorSourceResult {
     pub duration_sec: f64,
     pub width: u32,
     pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_display_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_display_height: Option<u32>,
     #[serde(default)]
     pub reached_eof: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4244,6 +4248,7 @@ mod tests {
             json!({"layers": [l1, l2, l3, l4, l1]}),
             json!({"layers": [{"x": 0.6, "y": 0, "width": 0.5, "height": 0.5, "outX": 0, "outY": 0, "outWidth": 1, "outHeight": 1}]}),
             json!({"layers": [{"x": 0, "y": 0, "width": 0, "height": 0.5, "outX": 0, "outY": 0, "outWidth": 1, "outHeight": 1}]}),
+            json!({"layers": [{"x": 1.0, "y": 0, "width": 1e-17, "height": 0.5, "outX": 0, "outY": 0, "outWidth": 1, "outHeight": 1}]}),
             json!({"layers": [], "centerX": 0.5, "centerY": 0.5, "scale": 1.0}),
         ] {
             assert_eq!(FreeCrop::from_value(&bad), None);

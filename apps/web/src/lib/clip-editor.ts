@@ -273,6 +273,8 @@ export type EditorData = {
   sourceUrl?: string | null
   sourceTimelineOffset?: number
   sourceSegmentMap?: EditorSourceSegmentMap[]
+  sourceDisplayWidth?: number
+  sourceDisplayHeight?: number
   sourcePrep?: EditorSourcePrep | null
   secondarySources?: Record<string, SecondarySourcePreview>
   splitTimeline?: SplitScreenSegment[]
@@ -579,7 +581,13 @@ export function originalPreviewReady(input: {
 
 export type EditorSourceFields = Pick<
   EditorData,
-  "sourceUrl" | "sourceTimelineOffset" | "sourceSegmentMap" | "sourcePrep" | "secondarySources"
+  | "sourceUrl"
+  | "sourceTimelineOffset"
+  | "sourceSegmentMap"
+  | "sourceDisplayWidth"
+  | "sourceDisplayHeight"
+  | "sourcePrep"
+  | "secondarySources"
 >
 
 export function retainEditorSourcePreviews(
@@ -598,6 +606,8 @@ export function retainEditorSourcePreviews(
     sourceUrl: primary.sourceUrl,
     sourceTimelineOffset: primary.sourceTimelineOffset,
     ...(primary.sourceSegmentMap ? { sourceSegmentMap: primary.sourceSegmentMap } : {}),
+    ...(primary.sourceDisplayWidth ? { sourceDisplayWidth: primary.sourceDisplayWidth } : {}),
+    ...(primary.sourceDisplayHeight ? { sourceDisplayHeight: primary.sourceDisplayHeight } : {}),
     sourcePrep: primary.sourcePrep,
     secondarySources,
   }

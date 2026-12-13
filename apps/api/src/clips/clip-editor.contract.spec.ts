@@ -11,7 +11,7 @@ import { loadSource } from '../testing/load-source.ts';
 const resolve = createRequire(import.meta.url).resolve;
 const { ClipsController } = loadSource<typeof import('./clips.controller')>(resolve('./clips.controller.ts'));
 const { ClipEditorService, normalizeCompositionAnalysisOrigins } = loadSource<typeof import('./clip-editor.service')>(resolve('./clip-editor.service.ts'));
-const { parseClipEditorRequest } = loadSource<typeof import('./clip-editor-settings')>(resolve('./clip-editor-settings.ts'));
+const { parseClipEditorRequest, parseCompositionPreviewRequest } = loadSource<typeof import('./clip-editor-settings')>(resolve('./clip-editor-settings.ts'));
 const { JobEventsService } = loadSource<typeof import('../queue/job-events.service')>(resolve('../queue/job-events.service.ts'));
 const { computePendingClipsCount } = loadSource<typeof import('../queue/queue.constants')>(resolve('../queue/queue.constants.ts'));
 const { QueueListener } = loadSource<typeof import('../queue/queue.listener')>(resolve('../queue/queue.listener.ts'));
@@ -2530,4 +2530,35 @@ test('clip editor validates layered freeCrop, hashes order/geometry changes, and
     },
   });
   assert.deepEqual(stripped.settings.freeCrop, { layers: [layer1] });
+
+  // Raw layers discriminator beats legacy keys on save & composition preview; origin >= 1 rejected.
+  for (const bad of [
+    { centerX: 0.5, centerY: 0.5, scale: 1, layers: [] },
+    { layers: [{ x: 1, y: 0, width: 1e-17, height: 0.5, outX: 0, outY: 0, outWidth: 1, outHeight: 1 }] },
+  ]) {
+    assert.throws(
+      () => parseClipEditorRequest({
+        mode: 'overwrite',
+        settings: { start: 0, end: 10, reframe: 'free_crop', freeCrop: bad },
+      }),
+      httpStatus(400),
+    );
+    assert.throws(
+      () => parseCompositionPreviewRequest({
+        baseRevision: 0,
+        settings: { start: 0, end: 10, reframe: 'free_crop', freeCrop: bad },
+      }),
+      httpStatus(400),
+    );
+  }
+  const mixedValid = parseClipEditorRequest({
+    mode: 'overwrite',
+    settings: {
+      start: 0,
+      end: 10,
+      reframe: 'free_crop',
+      freeCrop: { centerX: 0.5, centerY: 0.5, scale: 1, layers: [layer1] },
+    },
+  });
+  assert.deepEqual(mixedValid.settings.freeCrop, { layers: [layer1] });
 });

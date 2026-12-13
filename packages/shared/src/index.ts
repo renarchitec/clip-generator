@@ -73,7 +73,7 @@ function normalizeUnitRange(origin: unknown, extent: unknown): [number, number] 
   ) {
     return null;
   }
-  if (!(origin >= 0 && origin <= 1) || !(extent > 0 && extent <= 1)) {
+  if (!(origin >= 0 && origin < 1) || !(extent > 0 && extent <= 1)) {
     return null;
   }
   const sum = origin + extent;
@@ -964,6 +964,8 @@ export interface EditorSourceJobResult {
   durationSec: number;
   width: number;
   height: number;
+  sourceDisplayWidth?: number;
+  sourceDisplayHeight?: number;
   reachedEof?: boolean;
   proxySegments?: EditorSourceSegmentMap[];
 }
@@ -1682,6 +1684,9 @@ export interface ClipEditorResponse {
   sourceTimelineOffset?: number;
   /** Explicit segment-to-proxy mapping when `sourceUrl` is a stitched multi-part preview proxy. */
   sourceSegmentMap?: EditorSourceSegmentMap[];
+  /** Canonical square-pixel display dimensions of the original source (before any preview proxy downscaling). */
+  sourceDisplayWidth?: number;
+  sourceDisplayHeight?: number;
   /** Async original-source preparation for remote URL jobs; null when a direct `sourceUrl` is already served. */
   sourcePrep?: ClipEditorSourcePrep | null;
   secondarySources?: Record<string, { url: string | null; timelineOffset?: number; prep?: ClipEditorSourcePrep | null }>;
@@ -1729,6 +1734,8 @@ export interface WorkspacePreviewSourceResponse {
   sourceUrl: string | null;
   sourceTimelineOffset?: number;
   sourceSegmentMap?: EditorSourceSegmentMap[];
+  sourceDisplayWidth?: number;
+  sourceDisplayHeight?: number;
   sourcePrep?: ClipEditorSourcePrep | null;
   secondarySources?: ClipEditorResponse['secondarySources'];
 }

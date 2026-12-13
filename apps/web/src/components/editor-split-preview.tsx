@@ -229,6 +229,8 @@ export function EditorSplitPreview({
   secondaryVideoRef,
   splitScreen,
   layeredFreeCrop,
+  sourceDisplayWidth,
+  sourceDisplayHeight,
   primaryPanel,
   secondaryClip,
   allClips,
@@ -265,6 +267,8 @@ export function EditorSplitPreview({
   secondaryVideoRef: RefObject<HTMLVideoElement | null>
   splitScreen: SplitScreenConfig
   layeredFreeCrop?: LayeredFreeCrop | null
+  sourceDisplayWidth?: number
+  sourceDisplayHeight?: number
   primaryPanel?: ReactNode
   secondaryClip: SplitScreenClipSource
   allClips?: SplitScreenClipSource[]
@@ -834,6 +838,8 @@ export function EditorSplitPreview({
           layers={layeredFreeCrop.layers}
           targetWidth={panelMetrics.primaryWidth}
           targetHeight={panelMetrics.primaryHeight}
+          sourceWidth={sourceDisplayWidth}
+          sourceHeight={sourceDisplayHeight}
           onClick={onTogglePlay}
           ariaLabel={st.mainVideo}
           className="relative z-10 size-full object-contain"
@@ -1097,6 +1103,8 @@ export function EditorThreePanelPreview({
   primaryOffsetSec,
   primarySegmentMap,
   layeredFreeCrop,
+  sourceDisplayWidth,
+  sourceDisplayHeight,
   primaryPanel,
   onTogglePlay,
   onPrimaryLoadedMetadata,
@@ -1119,6 +1127,8 @@ export function EditorThreePanelPreview({
   primaryOffsetSec: number
   primarySegmentMap?: readonly EditorSourceSegmentMap[] | null
   layeredFreeCrop?: LayeredFreeCrop | null
+  sourceDisplayWidth?: number
+  sourceDisplayHeight?: number
   primaryPanel?: ReactNode
   onTogglePlay: () => void
   onPrimaryLoadedMetadata: (duration: number) => void
@@ -1221,6 +1231,8 @@ export function EditorThreePanelPreview({
             layers={layeredFreeCrop.layers}
             targetWidth={metrics.primaryWidth}
             targetHeight={metrics.primaryHeight}
+            sourceWidth={sourceDisplayWidth}
+            sourceHeight={sourceDisplayHeight}
             onClick={onTogglePlay}
             ariaLabel={st.mainVideo}
             className="relative z-10 size-full object-contain"

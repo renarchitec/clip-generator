@@ -1420,4 +1420,12 @@ test('layered freeCrop is canonicalized before save and dirty comparison', () =>
   assert.deepEqual(prepareEditorSaveSettings({ ...base, freeCrop: { centerX: 0.4, centerY: 0.5, scale: 1.5 } }).freeCrop, { centerX: 0.4, centerY: 0.5, scale: 1.5 })
   assert.equal(prepareEditorSaveSettings({ ...base, freeCrop: { layers: [] } }).freeCrop, null)
   assert.equal('freeCrop' in prepareEditorSaveSettings(base), false)
+
+  // Canonical sourceDisplayWidth/Height survive retainEditorSourcePreviews for Editor & Sync & Cut.
+  const retained = retainEditorSourcePreviews(
+    { sourceUrl: '/api/editor/preview-source/a', sourceTimelineOffset: 0, sourceDisplayWidth: 1920, sourceDisplayHeight: 1080, sourcePrep: null, secondarySources: {} },
+    { sourceUrl: null, sourceTimelineOffset: 0, sourcePrep: { status: 'preparing', rangeKey: '0:10' }, secondarySources: {} },
+  )
+  assert.equal(retained.sourceDisplayWidth, 1920)
+  assert.equal(retained.sourceDisplayHeight, 1080)
 })

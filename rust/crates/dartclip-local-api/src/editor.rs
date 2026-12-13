@@ -957,6 +957,12 @@ async fn view(
         if let Some(seg_map) = resolved.source_segment_map {
             body["sourceSegmentMap"] = json!(seg_map);
         }
+        if let Some(sw) = resolved.source_display_width {
+            body["sourceDisplayWidth"] = json!(sw);
+        }
+        if let Some(sh) = resolved.source_display_height {
+            body["sourceDisplayHeight"] = json!(sh);
+        }
         if let Some(prep) = resolved.source_prep {
             body["sourcePrep"] = prep;
         }
@@ -1258,6 +1264,8 @@ async fn workspace_preview(
             source_url: Some(url),
             source_timeline_offset: Some(0.),
             source_segment_map: None,
+            source_display_width: None,
+            source_display_height: None,
             source_prep: None,
         },
         PreviewSource::Remote { url, range } => {
@@ -1291,6 +1299,8 @@ async fn workspace_preview(
             source_url: Some(url),
             source_timeline_offset: Some(offset),
             source_segment_map: None,
+            source_display_width: None,
+            source_display_height: None,
             source_prep: None,
         },
         PreviewSource::Remote { url, range } => store.resolve(
@@ -1308,6 +1318,12 @@ async fn workspace_preview(
     });
     if let Some(map) = primary.source_segment_map {
         result["sourceSegmentMap"] = json!(map);
+    }
+    if let Some(sw) = primary.source_display_width {
+        result["sourceDisplayWidth"] = json!(sw);
+    }
+    if let Some(sh) = primary.source_display_height {
+        result["sourceDisplayHeight"] = json!(sh);
     }
     if !secondary.is_empty() {
         let mut sources = serde_json::Map::new();

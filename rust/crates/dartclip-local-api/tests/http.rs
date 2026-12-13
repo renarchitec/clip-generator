@@ -4854,6 +4854,28 @@ async fn layered_free_crop_http_parity_and_panel_images() {
     .await;
     assert!(center_tpl["settings"].get("freeCrop").is_none());
 
+    // Stored corrupt workspace preset stays readable on GET and name-only PATCH, while malformed caller preset returns 400
+    {
+        let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+        let now_str = "2026-01-01T00:00:00Z";
+        db.execute(
+            "INSERT INTO workspaces (id,name,color,icon,preset_json,social_account_ids_json,created_at,updated_at) VALUES ('ws-corrupt','Corrupt Preset',NULL,NULL,?1,'[]',?2,?2)",
+            rusqlite::params![json!({"reframe": "free_crop", "freeCrop": {"layers": []}}).to_string(), now_str],
+        )
+        .unwrap();
+    }
+    let listed = ok(api.get("/workspaces")).await;
+    assert!(listed.as_array().unwrap().iter().any(|w| w["id"] == "ws-corrupt"));
+    let renamed = ok(api.patch("/workspaces/ws-corrupt").json(&json!({ "name": "Renamed WS" }))).await;
+    assert_eq!(renamed["name"], "Renamed WS");
+    let bad_patch = api
+        .patch("/workspaces/ws-corrupt")
+        .json(&json!({ "preset": { "reframe": "free_crop", "freeCrop": { "layers": [] } } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_patch.status(), StatusCode::BAD_REQUEST);
+
     // 3. Clip editor exposes read-only panelImages without filePath and rejects malformed layered freeCrop
     let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
     let now_str = "2026-01-01T00:00:00Z";

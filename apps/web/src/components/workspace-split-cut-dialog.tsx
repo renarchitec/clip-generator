@@ -1360,6 +1360,8 @@ function WorkspaceSplitCutSession({
                     secondaryVideoRef={secondaryVideoRef}
                     splitScreen={effectiveSplitScreen}
                     layeredFreeCrop={freeCrop}
+                    sourceDisplayWidth={sourceFields.sourceDisplayWidth}
+                    sourceDisplayHeight={sourceFields.sourceDisplayHeight}
                     secondaryClip={activeSecondaryClip}
                     allClips={validSecondaryClips}
                     primarySegments={resolvedPrimarySegments}

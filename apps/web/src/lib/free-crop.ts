@@ -274,13 +274,13 @@ export function moveFreeCropRect(
   dy: number,
 ): FreeCropLayer {
   if (space === "source") {
-    const [x, width] = clampAxis(layer.x + dx, layer.width)
-    const [y, height] = clampAxis(layer.y + dy, layer.height)
-    return { ...layer, x, y, width, height }
+    const x = roundCoord(Math.min(Math.max(0, 1 - layer.width), Math.max(0, layer.x + dx)))
+    const y = roundCoord(Math.min(Math.max(0, 1 - layer.height), Math.max(0, layer.y + dy)))
+    return { ...layer, x, y }
   }
-  const [outX, outWidth] = clampAxis(layer.outX + dx, layer.outWidth)
-  const [outY, outHeight] = clampAxis(layer.outY + dy, layer.outHeight)
-  return { ...layer, outX, outY, outWidth, outHeight }
+  const outX = roundCoord(Math.min(Math.max(0, 1 - layer.outWidth), Math.max(0, layer.outX + dx)))
+  const outY = roundCoord(Math.min(Math.max(0, 1 - layer.outHeight), Math.max(0, layer.outY + dy)))
+  return { ...layer, outX, outY }
 }
 
 export function resizeFreeCropRect(

@@ -82,6 +82,8 @@ type CacheMeta = {
   keyEndSec?: number;
   keySegments?: MediaCutSegment[];
   proxySegments?: EditorSourceSegmentMap[];
+  sourceDisplayWidth?: number;
+  sourceDisplayHeight?: number;
   durationSec: number;
   reachedEof: boolean;
   eofVerified?: boolean;
@@ -348,6 +350,8 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
       return {
         sourceUrl: streamPathBuilder(cacheFingerprint),
         sourceTimelineOffset: meta.startSec,
+        ...(meta.sourceDisplayWidth ? { sourceDisplayWidth: meta.sourceDisplayWidth } : {}),
+        ...(meta.sourceDisplayHeight ? { sourceDisplayHeight: meta.sourceDisplayHeight } : {}),
         sourcePrep: {
           status: 'ready', rangeKey, coveredStartSec: meta.startSec, coveredEndSec: meta.endSec,
           ...(meta.reachedEof ? { reachedEof: true } : {}),
@@ -519,6 +523,8 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
         return {
           sourceUrl: streamPathBuilder(cacheFingerprint),
           sourceSegmentMap: meta.proxySegments,
+          ...(meta.sourceDisplayWidth ? { sourceDisplayWidth: meta.sourceDisplayWidth } : {}),
+          ...(meta.sourceDisplayHeight ? { sourceDisplayHeight: meta.sourceDisplayHeight } : {}),
           sourcePrep: {
             status: 'ready',
             rangeKey,
@@ -530,6 +536,8 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
       return {
         sourceUrl: streamPathBuilder(cacheFingerprint),
         sourceTimelineOffset: meta.startSec,
+        ...(meta.sourceDisplayWidth ? { sourceDisplayWidth: meta.sourceDisplayWidth } : {}),
+        ...(meta.sourceDisplayHeight ? { sourceDisplayHeight: meta.sourceDisplayHeight } : {}),
         sourcePrep: {
           status: 'ready',
           rangeKey,
@@ -883,6 +891,8 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
             endSec: Math.max(keyStartSec + 0.001, roundSec(lastProxy.sourceEndSec)),
             keySegments: segments.map((s) => ({ startSec: roundSec(s.startSec), endSec: roundSec(s.endSec) })),
             proxySegments: [...result.proxySegments],
+            ...(result.sourceDisplayWidth ? { sourceDisplayWidth: result.sourceDisplayWidth } : {}),
+            ...(result.sourceDisplayHeight ? { sourceDisplayHeight: result.sourceDisplayHeight } : {}),
             durationSec,
             reachedEof,
             eofVerified: true,
@@ -896,6 +906,8 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
             endSec: roundSec(Math.min(endSec, startSec + durationSec)),
             keyStartSec,
             keyEndSec,
+            ...(result.sourceDisplayWidth ? { sourceDisplayWidth: result.sourceDisplayWidth } : {}),
+            ...(result.sourceDisplayHeight ? { sourceDisplayHeight: result.sourceDisplayHeight } : {}),
             durationSec,
             reachedEof,
             eofVerified: true,
@@ -1573,6 +1585,8 @@ type ResolveResult = {
   sourceUrl: string | null;
   sourceTimelineOffset?: number;
   sourceSegmentMap?: EditorSourceSegmentMap[];
+  sourceDisplayWidth?: number;
+  sourceDisplayHeight?: number;
   sourcePrep: ClipEditorSourcePrep | null;
 };
 
@@ -1888,6 +1902,8 @@ function parseCacheMeta(raw: unknown): CacheMeta | null {
     startSec: meta.startSec,
     endSec: effectiveEndSec,
     ...keyBounds,
+    ...(typeof meta.sourceDisplayWidth === 'number' && meta.sourceDisplayWidth > 0 ? { sourceDisplayWidth: meta.sourceDisplayWidth } : {}),
+    ...(typeof meta.sourceDisplayHeight === 'number' && meta.sourceDisplayHeight > 0 ? { sourceDisplayHeight: meta.sourceDisplayHeight } : {}),
     durationSec: meta.durationSec,
     reachedEof: shortUnverified ? false : meta.reachedEof,
     ...(meta.eofVerified === true ? { eofVerified: true } : {}),
@@ -1908,6 +1924,8 @@ function asEditorSourceResult(value: unknown): EditorSourceJobResult | null {
   const durationSec = (value as { durationSec?: unknown }).durationSec;
   const width = (value as { width?: unknown }).width;
   const height = (value as { height?: unknown }).height;
+  const sourceDisplayWidth = (value as { sourceDisplayWidth?: unknown }).sourceDisplayWidth;
+  const sourceDisplayHeight = (value as { sourceDisplayHeight?: unknown }).sourceDisplayHeight;
   const reachedEof = (value as { reachedEof?: unknown }).reachedEof;
   const proxySegments = (value as { proxySegments?: unknown }).proxySegments;
   if (
@@ -1927,6 +1945,8 @@ function asEditorSourceResult(value: unknown): EditorSourceJobResult | null {
     durationSec,
     width,
     height,
+    ...(typeof sourceDisplayWidth === 'number' && Number.isFinite(sourceDisplayWidth) && sourceDisplayWidth > 0 ? { sourceDisplayWidth } : {}),
+    ...(typeof sourceDisplayHeight === 'number' && Number.isFinite(sourceDisplayHeight) && sourceDisplayHeight > 0 ? { sourceDisplayHeight } : {}),
     ...(reachedEof !== undefined ? { reachedEof } : {}),
     ...(proxySegments !== undefined ? { proxySegments: [...(proxySegments as EditorSourceSegmentMap[])] } : {}),
   };

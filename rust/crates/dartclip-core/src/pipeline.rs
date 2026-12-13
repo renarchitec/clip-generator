@@ -3663,6 +3663,8 @@ impl Pipeline {
                     duration_sec: info.duration,
                     width: info.width,
                     height: info.height,
+                    source_display_width: Some(info.display_width),
+                    source_display_height: Some(info.display_height),
                     reached_eof,
                     proxy_segments: None,
                 });
@@ -3852,6 +3854,8 @@ impl Pipeline {
             duration_sec: info.duration,
             width: info.width,
             height: info.height,
+            source_display_width: Some(info.display_width),
+            source_display_height: Some(info.display_height),
             reached_eof,
             proxy_segments: None,
         })
@@ -4224,6 +4228,8 @@ impl Pipeline {
             duration_sec: out_info.duration,
             width: out_info.width,
             height: out_info.height,
+            source_display_width: Some(out_info.display_width),
+            source_display_height: Some(out_info.display_height),
             reached_eof: any_eof,
             proxy_segments: Some(proxy_segments),
         })

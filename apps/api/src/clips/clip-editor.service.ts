@@ -223,6 +223,8 @@ export class ClipEditorService {
       ? 0
       : prepared?.sourceTimelineOffset;
     const sourceSegmentMap = directSourceUrl ? undefined : prepared?.sourceSegmentMap;
+    const sourceDisplayWidth = directSourceUrl ? undefined : prepared?.sourceDisplayWidth;
+    const sourceDisplayHeight = directSourceUrl ? undefined : prepared?.sourceDisplayHeight;
     const sourcePrep = directSourceUrl ? null : prepared?.sourcePrep ?? ((needsOriginal || isMergedMasterSource(source.primarySource))
       ? { status: 'unavailable' as const, rangeKey: prepPlan.rangeKey }
       : null);
@@ -259,6 +261,8 @@ export class ClipEditorService {
       sourceUrl,
       ...(sourceTimelineOffset !== undefined ? { sourceTimelineOffset } : {}),
       ...(sourceSegmentMap ? { sourceSegmentMap } : {}),
+      ...(sourceDisplayWidth ? { sourceDisplayWidth } : {}),
+      ...(sourceDisplayHeight ? { sourceDisplayHeight } : {}),
       ...(sourcePrep ? { sourcePrep } : {}),
       ...(secondarySources ? { secondarySources } : {}),
       ...(settings.splitScreen?.enabled && settings.splitScreen.layout !== 'three_panel' && range?.splitTimeline?.length

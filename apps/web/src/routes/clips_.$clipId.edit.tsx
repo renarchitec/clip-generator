@@ -1213,13 +1213,14 @@ function Editor({ data }: { data: EditorData }) {
     sourceFields.sourcePrep?.status !== "unavailable"
   const rawSourceReady = (previewReady || availableRawSource) && sourceFields.sourceUrl !== brokenRawSource
   const hasPlayableSource = availableRawSource && sourceFields.sourceUrl !== brokenRawSource
-  const canvasEditActive = Boolean(
-    layeredCrop && canvasEditing && rawSourceReady && timelineMode !== "motion",
+  const canvasEditRequested = Boolean(
+    canvasEditing && rawSourceReady && timelineMode !== "motion",
   )
+  const canvasEditActive = Boolean(layeredCrop && canvasEditRequested)
   const blockRenderedFallback =
     !layeredCrop && (Boolean(layout) || showSplitPreview) && !rawSourceReady
   const isCompositionMode = Boolean(
-    !canvasEditActive &&
+    !canvasEditRequested &&
     needsCompositionPreview &&
       compositionPreview?.status === "ready" &&
       compositionPreview.url,
@@ -2692,8 +2693,10 @@ function Editor({ data }: { data: EditorData }) {
   // Standalone layered crop previews from the raw source; ready composition (Motion) keeps priority.
   const showLayeredStandard = Boolean(layeredCrop && !isThreePanelSplit && !showSplitPreview && !isCompositionMode && !isSavedFallbackMode)
   const toggleFreeCanvas = () => {
-    setCanvasEditing(!layeredCrop)
-    if (layeredCrop) {
+    const entering = !layeredCrop
+    if (entering && timelineMode === "motion") setTimelineMode("normal")
+    setCanvasEditing(entering)
+    if (!entering) {
       patch(splitScreen?.enabled ? { freeCrop: null, reframe: "center_crop" } : { freeCrop: DEFAULT_FREE_CROP })
     }
   }
@@ -2737,6 +2740,8 @@ function Editor({ data }: { data: EditorData }) {
           primaryOffsetSec={offset}
           primarySegmentMap={activeSegmentMap}
           layeredFreeCrop={layeredCrop}
+          sourceDisplayWidth={sourceFields.sourceDisplayWidth}
+          sourceDisplayHeight={sourceFields.sourceDisplayHeight}
           primaryPanel={primaryPanel}
           onTogglePlay={togglePlay}
           onPrimaryLoadedMetadata={onSplitPrimaryLoaded}
@@ -2761,6 +2766,8 @@ function Editor({ data }: { data: EditorData }) {
           secondarySegments={resolvedSecondarySegments}
           splitParts={activeSplitParts}
           layeredFreeCrop={layeredCrop}
+          sourceDisplayWidth={sourceFields.sourceDisplayWidth}
+          sourceDisplayHeight={sourceFields.sourceDisplayHeight}
           primaryPanel={primaryPanel}
           primarySrc={sourceVideoSrc}
           primaryBlocked={blockRenderedFallback}
@@ -3423,6 +3430,8 @@ function Editor({ data }: { data: EditorData }) {
                     crop={layeredCrop}
                     targetWidth={freeCropTarget.width}
                     targetHeight={freeCropTarget.height}
+                    sourceWidth={sourceFields.sourceDisplayWidth}
+                    sourceHeight={sourceFields.sourceDisplayHeight}
                     outputAspectRatio={outputAspectRatio}
                     overlay={<WatermarkOverlay {...overlayProps} overCrop motionSample={undefined} />}
                     renderOutput={renderSplitMonitor}
@@ -3525,6 +3534,8 @@ function Editor({ data }: { data: EditorData }) {
                           layers={layeredCrop.layers}
                           targetWidth={freeCropTarget.width}
                           targetHeight={freeCropTarget.height}
+                          sourceWidth={sourceFields.sourceDisplayWidth}
+                          sourceHeight={sourceFields.sourceDisplayHeight}
                           onClick={togglePlay}
                           ariaLabel={t.freeCanvasOutputView}
                           className="absolute inset-0"
@@ -3632,7 +3643,10 @@ function Editor({ data }: { data: EditorData }) {
                               aria-label={canvasEditing ? t.freeCanvasDoneEditing : t.freeCanvasEditMode}
                               aria-pressed={canvasEditing}
                               disabled={!rawSourceReady}
-                              onClick={() => setCanvasEditing((v) => !v)}
+                              onClick={() => {
+                                if (!canvasEditing && timelineMode === "motion") setTimelineMode("normal")
+                                setCanvasEditing((v) => !v)
+                              }}
                               className="size-11 sm:size-8"
                             >
                               <Crop aria-hidden="true" className="size-4" />

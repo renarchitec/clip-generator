@@ -99,10 +99,16 @@ test("layered canvas draws each layer contain-in-slot from ONE video with even-p
     960,
   )
   assert.equal(rtPlacement[0].source.x, 200)
-  // Zoomed 8x legacy crop preserves exact 3.955% width centered at 0.5 without inflating to 8%.
+  // Zoomed 8x legacy crop preserves exact 3.955% width centered at 0.5 without inflating to 8%, and move preserves width.
   const zoomedSeed = seedInitialFreeCropLayer({ legacyCrop: { centerX: 0.5, centerY: 0.5, scale: 8 }, sourceRatio: 16 / 9, targetWidth: 1080, targetHeight: 1920 })
   assert.ok(Math.abs(zoomedSeed.width - (9 / 16) / (16 / 9) / 8) < 0.0005)
   assert.ok(Math.abs((zoomedSeed.x + zoomedSeed.width / 2) - 0.5) < 0.0005)
+  const nudgedZoomed = moveFreeCropRect(zoomedSeed, "source", 0.01, 0)
+  assert.equal(nudgedZoomed.width, zoomedSeed.width)
+  assert.equal(nudgedZoomed.height, zoomedSeed.height)
+  // Canonical 1920x1080 source on 854x480 Editor proxy also produces 234px draw width.
+  const editor480 = drawLayeredFreeCropFrame(proxyCtx, { videoWidth: 854, videoHeight: 480 }, [narrowLayer], 1080, 1920, 540, 960, 1920, 1080)
+  assert.equal(editor480[0].draw.width, 234)
   // Nudge clamps inside [0,1].
   assert.equal(moveFreeCropRect(layers[1], "output", 1, 1).outX + layers[1].outWidth, 1)
 })
