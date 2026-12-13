@@ -75,3 +75,122 @@ test('web review panel sends candidate title, reason, and edited hook text', asy
   assert.match(form, /range-hook-/);
   assert.match(form, /hookText\?\.trim\(\) \? \{ hookText: hookText\.trim\(\) \}/);
 });
+
+test('splitParts validation enforces partitions, bounds, layout, mutual exclusion, and rejects client filePath', async () => {
+  const resolve = createRequire(import.meta.url).resolve;
+  const { splitPartsSchema, validateAndNormalizeSplitParts } = loadSource<typeof import('../clips/clip-editor-settings')>(
+    resolve('../clips/clip-editor-settings.ts'),
+  );
+  const { JobsService } = loadSource<typeof import('./jobs.service')>(resolve('./jobs.service.ts'));
+  const { CreateJobDto } = loadSource<typeof import('./dto/create-job.dto')>(resolve('./dto/create-job.dto.ts'));
+
+  const cuts = [
+    { startSec: 10, endSec: 12 },
+    { startSec: 30, endSec: 33 },
+    { startSec: 50, endSec: 52 },
+  ];
+  const twoPanelSplit = {
+    enabled: true,
+    clips: [
+      { id: 'b1', kind: 'url' as const, url: 'https://example.com/1.mp4', label: 'B1' },
+      { id: 'b2', kind: 'upload' as const, mediaType: 'image' as const, mediaId: 'm2', label: 'Img' },
+    ],
+  };
+
+  // Valid interleaved + empty two-panel splitParts
+  const validParts = [
+    {
+      kind: 'broll' as const,
+      primaryCutIndices: [0, 2],
+      splitTimeline: [{ clipId: 'b1', atStart: 0, atEnd: 4, sourceStartSec: 0 }],
+      syncOffsetSec: 0.5,
+      loopSecondary: true,
+    },
+    { kind: 'empty' as const, primaryCutIndices: [1] },
+  ];
+  assert.equal(splitPartsSchema.safeParse(validParts).success, true);
+  const normalized = validateAndNormalizeSplitParts(validParts, cuts, twoPanelSplit);
+  assert.equal(normalized.length, 2);
+  assert.equal(normalized[0].kind, 'broll');
+  assert.deepEqual(normalized[0].primaryCutIndices, [0, 2]);
+  assert.equal(normalized[1].kind, 'empty');
+
+  // 31 parts rejected
+  const thirtyOne = Array.from({ length: 31 }, (_, i) => ({ kind: 'empty' as const, primaryCutIndices: [i] }));
+  assert.equal(splitPartsSchema.safeParse(thirtyOne).success, false);
+
+  // Duplicate index rejected
+  assert.throws(
+    () => validateAndNormalizeSplitParts(
+      [
+        { kind: 'empty', primaryCutIndices: [0, 1] },
+        { kind: 'empty', primaryCutIndices: [1, 2] },
+      ],
+      cuts,
+      twoPanelSplit,
+    ),
+    /duplicated/,
+  );
+
+  // Missing index rejected
+  assert.throws(
+    () => validateAndNormalizeSplitParts([{ kind: 'empty', primaryCutIndices: [0, 2] }], cuts, twoPanelSplit),
+    /partition all primary cuts/,
+  );
+
+  // Unknown clipId rejected
+  assert.throws(
+    () => validateAndNormalizeSplitParts(
+      [{ kind: 'broll', primaryCutIndices: [0, 1, 2], splitTimeline: [{ clipId: 'missing', atStart: 0, atEnd: 2 }] }],
+      cuts,
+      twoPanelSplit,
+    ),
+    /unknown secondary clipId/,
+  );
+
+  // Layout mismatch rejected (banners on 2-panel, empty on 3-panel)
+  assert.throws(
+    () => validateAndNormalizeSplitParts([{ kind: 'banners', primaryCutIndices: [0, 1, 2] }], cuts, twoPanelSplit),
+    /three-panel/,
+  );
+  assert.throws(
+    () => validateAndNormalizeSplitParts(
+      [{ kind: 'empty', primaryCutIndices: [0, 1, 2] }],
+      cuts,
+      { enabled: true, layout: 'three_panel', clips: [] },
+    ),
+    /only banners/,
+  );
+
+  // Client-supplied filePath inside banners panelImages rejected by strict schema
+  assert.equal(
+    splitPartsSchema.safeParse([{
+      kind: 'banners',
+      primaryCutIndices: [0],
+      panelImages: {
+        top: { kind: 'upload', mediaType: 'image', mediaId: 'm1', filePath: '/etc/passwd' },
+      },
+    }]).success,
+    false,
+  );
+
+  // Null splitParts and mutual exclusion rejected on job create
+  const service = new JobsService(...[
+    { user: { findUnique: async () => null } },
+  ] as unknown as ConstructorParameters<typeof JobsService>);
+  const nullDto = Object.assign(new CreateJobDto(), {
+    mode: 'manual',
+    ranges: [{ start: 0, end: 4, splitParts: null }],
+  });
+  await assert.rejects(service.create(nullDto, 'owner'), { status: 400, message: /splitParts/ });
+
+  const conflictDto = Object.assign(new CreateJobDto(), {
+    mode: 'manual',
+    ranges: [{
+      start: 0, end: 4,
+      splitTimeline: [{ atStart: 0, atEnd: 2, clipId: 'b1' }],
+      splitParts: [{ kind: 'empty', primaryCutIndices: [0] }],
+    }],
+  });
+  await assert.rejects(service.create(conflictDto, 'owner'), { status: 400, message: /splitParts/ });
+});

@@ -2181,3 +2181,156 @@ test('multi-part 6-segment >30m clip wires sourceSegmentMap, filmstrip segmentMa
     sixParts,
   );
 });
+
+test('durable clip snapshot preserves splitParts across later job append, reopen, overwrite, and save as new', async () => {
+  const resolve = createRequire(import.meta.url).resolve;
+  const { buildInitialClipEditorSnapshot, secondaryPrepRange } = loadSource<typeof import('./clip-editor.service')>(
+    resolve('./clip-editor.service.ts'),
+  );
+  const { parseClipEditorRequest } = loadSource<typeof import('./clip-editor-settings')>(
+    resolve('./clip-editor-settings.ts'),
+  );
+  const { EditorPreviewController } = loadSource<typeof import('./editor-preview.controller')>(
+    resolve('./editor-preview.controller.ts'),
+  );
+
+  const range0 = {
+    start: 10,
+    end: 52,
+    primarySegments: [
+      { startSec: 10, endSec: 12 },
+      { startSec: 30, endSec: 33 },
+      { startSec: 50, endSec: 52 },
+    ],
+    splitParts: [
+      {
+        kind: 'broll' as const,
+        primaryCutIndices: [0, 2],
+        splitTimeline: [{ clipId: 'b1', atStart: 0, atEnd: 4, sourceStartSec: 1, sourceEndSec: 5 }],
+        syncOffsetSec: 2,
+        loopSecondary: true,
+      },
+      { kind: 'empty' as const, primaryCutIndices: [1] },
+    ],
+    title: 'Merged Moment',
+  };
+  const job = {
+    id: 'job-1',
+    url: 'https://www.youtube.com/watch?v=12345678901',
+    mode: 'manual',
+    primarySource: null,
+    ranges: [range0],
+    reframe: 'center_crop',
+    freeCrop: null,
+    captions: true,
+    hookBanner: false,
+    hookTemplate: 'editorial',
+    hookMotionEntrance: 'none',
+    hookMotionExit: 'none',
+    hookDisplayMode: null,
+    hookOverlayDuration: null,
+    microPrompt: null,
+    youtubeCategoryId: null,
+    clipGoal: null,
+    shareSaveAction: null,
+    normalizeAudio: true,
+    twoSpeakers: false,
+    facecam: false,
+    aspectRatio: '9:16',
+    captionLanguage: 'auto',
+    transcriptSource: 'youtube',
+    customHashtags: [],
+    captionStyle: null,
+    watermark: null,
+    sourceWatermark: null,
+    outro: null,
+    splitScreen: {
+      enabled: true,
+      ratio: '50:50',
+      swap: false,
+      primaryFit: 'cover',
+      secondaryFit: 'cover',
+      secondaryVolume: 0,
+      matchMode: 'manual',
+      clips: [{ id: 'b1', kind: 'url', url: 'https://example.com/b1.mp4', label: 'B1', filePath: 'secret.mp4' }],
+    },
+  };
+  const snap = buildInitialClipEditorSnapshot(
+    job as unknown as Parameters<typeof buildInitialClipEditorSnapshot>[0],
+    { title: 'Merged Moment', startSec: 10, endSec: 17, hookText: 'Hook', engagement: null },
+    0,
+  );
+  assert.deepEqual(snap.settings.primarySegments, range0.primarySegments);
+  assert.deepEqual(snap.settings.splitParts, range0.splitParts);
+  assert.ok(!JSON.stringify(snap).includes('secret.mp4'));
+
+  // secondaryPrepRange accounts for per-part syncOffsetSec and sourceEndSec
+  const prep = secondaryPrepRange(
+    snap.settings,
+    { id: 'b1', startSec: 0, endSec: 100 },
+    undefined,
+    snap.settings.splitParts,
+  );
+  assert.equal(prep.start, 0);
+  assert.ok(prep.end >= 7 + 17); // duration(7) + margin(2+15)
+
+  // Clip editor request allows explicit null to clear splitParts and rejects mutual exclusion
+  const cleared = parseClipEditorRequest({
+    mode: 'overwrite',
+    settings: { start: 10, end: 15, splitParts: null },
+  });
+  assert.equal(cleared.settings.splitParts, null);
+  assert.throws(
+    () => parseClipEditorRequest({
+      mode: 'overwrite',
+      settings: {
+        start: 10,
+        end: 15,
+        splitTimeline: [{ clipId: 'b1', atStart: 0, atEnd: 2 }],
+        splitParts: [{ kind: 'empty', primaryCutIndices: [0] }],
+      },
+    }),
+    /mutually exclusive/,
+  );
+
+  // Sparse primarySegments on workspace preview source routes to stitched segment prep and returns sourceSegmentMap
+  const expectedMap = [
+    { sourceStartSec: 10, sourceEndSec: 12, proxyStartSec: 0, proxyEndSec: 2 },
+    { sourceStartSec: 1200, sourceEndSec: 1203, proxyStartSec: 2, proxyEndSec: 5 },
+  ];
+  let calledSegments: unknown = null;
+  const previewController = new EditorPreviewController(
+    {
+      resolvePrimarySource: async () => ({
+        url: 'https://www.youtube.com/watch?v=12345678901',
+        primarySource: null,
+      }),
+    } as never,
+    {
+      resolveSegmentsForGet: async (_scope: string, _uid: string, _url: string, segments: unknown) => {
+        calledSegments = segments;
+        return {
+          sourceUrl: '/editor/preview-source/fp-sparse',
+          sourceSegmentMap: expectedMap,
+          sourcePrep: { status: 'ready', rangeKey: 'segments:10:12,1200:1203' },
+        };
+      },
+    } as never,
+    { clipsDir: '/tmp' } as never,
+  );
+  const previewRes = await previewController.preview(
+    {
+      primarySource: { kind: 'url', url: 'https://www.youtube.com/watch?v=12345678901' },
+      start: 10,
+      end: 1203,
+      primarySegments: [
+        { startSec: 10, endSec: 12 },
+        { startSec: 1200, endSec: 1203 },
+      ],
+    },
+    { id: 'owner' },
+  );
+  assert.ok(Array.isArray(calledSegments) && calledSegments.length === 2);
+  assert.deepEqual(previewRes.sourceSegmentMap, expectedMap);
+  assert.equal(previewRes.sourceUrl, '/editor/preview-source/fp-sparse');
+});

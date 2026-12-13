@@ -285,8 +285,9 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     url: string,
     segments: readonly MediaCutSegment[],
     streamPathBuilder?: StreamPathBuilder,
+    retry = false,
   ): Promise<ResolveResult> {
-    return this.resolveSegments(clipId, userId, url, segments, false, streamPathBuilder);
+    return this.resolveSegments(clipId, userId, url, segments, retry, streamPathBuilder);
   }
 
   async retryPrepareSegments(

@@ -1405,6 +1405,17 @@ export interface ThreePanelImages {
   bottom?: ThreePanelImageSource;
 }
 
+export type SplitPart = { primaryCutIndices: number[] } & (
+  | {
+      kind: 'broll';
+      splitTimeline: SplitScreenSegment[];
+      syncOffsetSec?: number;
+      loopSecondary?: boolean;
+    }
+  | { kind: 'empty' }
+  | { kind: 'banners'; panelImages?: ThreePanelImages }
+);
+
 export interface ManualRange extends ClipCandidateEngagement {
   /** detik */
   start: number;
@@ -1421,6 +1432,8 @@ export interface ManualRange extends ClipCandidateEngagement {
   splitTimeline?: SplitScreenSegment[];
   /** Override gambar panel atas/bawah per momen untuk layout three_panel. */
   panelImages?: ThreePanelImages;
+  /** Optional range-local split program partitioned by primary cut indices. */
+  splitParts?: SplitPart[] | null;
   captionCueEdits?: CaptionCueEdit[];
   motionSegments?: MotionSegment[];
 }
@@ -1450,6 +1463,7 @@ export interface ClipEditorSettings extends HookPresentationSettings {
   end: number;
   primarySegments?: MediaCutSegment[] | null;
   splitTimeline?: SplitScreenSegment[] | null;
+  splitParts?: SplitPart[] | null;
   captionCueEdits?: CaptionCueEdit[] | null;
   motionSegments?: MotionSegment[] | null;
   reframe: ReframeMode;
@@ -1528,6 +1542,7 @@ export interface WorkspacePreviewSourceRequest {
   };
   start: number;
   end: number;
+  primarySegments?: MediaCutSegment[];
   secondaryClips?: WorkspacePreviewSourceClipInput[];
   syncOffsetSec?: number;
   splitTimeline?: SplitScreenSegment[];
@@ -1539,6 +1554,7 @@ export interface WorkspacePreviewSourceRequest {
 export interface WorkspacePreviewSourceResponse {
   sourceUrl: string | null;
   sourceTimelineOffset?: number;
+  sourceSegmentMap?: EditorSourceSegmentMap[];
   sourcePrep?: ClipEditorSourcePrep | null;
   secondarySources?: ClipEditorResponse['secondarySources'];
 }
@@ -1750,6 +1766,7 @@ export interface ClipResult extends ClipCandidateEngagement {
   viralScore?: number | null;
   hookText?: string | null;
   microPrompt?: MicroPromptConfig;
+  manualRangeIndex?: number;
   editorCaptionSource?: EditorCaptionSource;
 }
 

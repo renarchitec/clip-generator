@@ -36,6 +36,7 @@ import {
   DEFAULT_REFRAME,
   DEFAULT_TRANSCRIPT_SOURCE,
   LEGACY_HOOK_DISPLAY_MODE,
+  editorEffectiveCuts,
   normalizeCaptionStyle,
   normalizeCustomHashtags,
   normalizeFreeCrop,
@@ -46,7 +47,7 @@ import { BriefHistoryService } from '../briefs/brief-history.service';
 import { ClipEditorService } from '../clips/clip-editor.service';
 import { workspaceScopeId } from '../clips/clip-editor-source.service';
 import { readClipHookSettings } from '../clips/clip-hook-settings';
-import { primarySegmentsSchema, validSecondarySourceEnd } from '../clips/clip-editor-settings';
+import { primarySegmentsSchema, splitPartsSchema, validateAndNormalizeSplitParts, validSecondarySourceEnd } from '../clips/clip-editor-settings';
 import { hookThumbnailFilePath, removeMergedMasterFile, resolveClipPath } from '../clips/clip-path';
 import { CLIP_PUBLICATION_SELECT } from '../clips/clip-publications';
 import { lockDemoAccount } from '../demo/demo-clip-quota';
@@ -180,7 +181,8 @@ export class JobsService {
     const splitScreen = await this.mediaResolver.resolveSplitScreen(userId, dto.splitScreen, {
       aspectRatio, twoSpeakers: dto.twoSpeakers, facecam: dto.facecam, allowPartialThreePanel: dto.mode === 'manual',
     });
-    const ranges = await this.mediaResolver.resolveThreePanelRanges(userId, rawRanges, splitScreen);
+    const validatedRanges = validateRangesSplitParts(rawRanges, splitScreen);
+    const ranges = await this.mediaResolver.resolveThreePanelRanges(userId, validatedRanges, splitScreen);
     const captionLanguage = dto.captionLanguage ?? DEFAULT_CAPTION_LANGUAGE;
     const customHashtags = normalizeCustomHashtags(dto.customHashtags);
     // twoSpeakers hanya berlaku untuk 9:16; dinormalisasi false untuk 1:1/16:9.
@@ -576,7 +578,8 @@ export class JobsService {
         allowPartialThreePanel: dto.mode === 'manual',
       },
     );
-    const ranges = await this.mediaResolver.resolveThreePanelRanges(userId, rawRanges, splitScreen);
+    const validatedRanges = validateRangesSplitParts(rawRanges, splitScreen);
+    const ranges = await this.mediaResolver.resolveThreePanelRanges(userId, validatedRanges, splitScreen);
     const captionLanguage = dto.captionLanguage ?? DEFAULT_CAPTION_LANGUAGE;
     const customHashtags = normalizeCustomHashtags(dto.customHashtags);
     const twoSpeakers =
@@ -862,7 +865,7 @@ export class JobsService {
     dto.customHashtags = old.customHashtags;
     dto.captionStyle = normalizeCaptionStyle(old.captionStyle);
     dto.description = old.description ?? undefined;
-    dto.ranges = (old.ranges as ManualRange[] | null) ?? undefined;
+    dto.ranges = stripStoredRangeFilePaths(old.ranges as ManualRange[] | null);
     dto.liveStreamId = old.liveStreamId;
     // maxSourceSec hanya relevan untuk mode auto; null = durasi penuh.
     dto.maxSourceSec = old.mode === 'auto' ? old.maxSourceSec : null;
@@ -1109,8 +1112,67 @@ function normalizeRanges(dto: CreateJobDto): ManualRange[] {
         };
       }
     }
+    if ((range as { splitParts?: unknown }).splitParts !== undefined) {
+      const rawSplitParts = (range as { splitParts?: unknown }).splitParts;
+      if (rawSplitParts === null) {
+        throw new BadRequestException('splitParts tidak boleh null pada pembuatan job.');
+      }
+      if (normalized.splitTimeline || normalized.panelImages) {
+        throw new BadRequestException('splitParts tidak dapat digabung dengan splitTimeline atau panelImages.');
+      }
+      const parsed = splitPartsSchema.safeParse(rawSplitParts);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        throw new BadRequestException(`splitParts.${issue.path.join('.')}: ${issue.message}`);
+      }
+      normalized.splitParts = parsed.data;
+    }
     return normalized;
   });
+}
+
+function validateRangesSplitParts(
+  ranges: ManualRange[],
+  splitScreen: SplitScreenConfig | null,
+): ManualRange[] {
+  return ranges.map((range) => {
+    if (range.splitParts == null) return range;
+    const cuts = editorEffectiveCuts(range.start, range.end, range.primarySegments);
+    return {
+      ...range,
+      splitParts: validateAndNormalizeSplitParts(range.splitParts, cuts, splitScreen),
+    };
+  });
+}
+
+function stripStoredRangeFilePaths(ranges: ManualRange[] | null): CreateJobDto['ranges'] {
+  if (!ranges) return undefined;
+  const stripImg = (img?: { kind: 'upload'; mediaType: 'image'; mediaId: string; filePath?: string; label?: string }) => {
+    if (!img) return undefined;
+    const { filePath: _path, ...rest } = img;
+    return rest;
+  };
+  return ranges.map(({ splitParts, panelImages, ...range }) => ({
+    ...range,
+    ...(panelImages ? {
+      panelImages: {
+        ...(panelImages.top ? { top: stripImg(panelImages.top) } : {}),
+        ...(panelImages.bottom ? { bottom: stripImg(panelImages.bottom) } : {}),
+      },
+    } : {}),
+    ...(splitParts ? {
+      splitParts: splitParts.map((part) => {
+        if (part.kind !== 'banners' || !part.panelImages) return part;
+        return {
+          ...part,
+          panelImages: {
+            ...(part.panelImages.top ? { top: stripImg(part.panelImages.top) } : {}),
+            ...(part.panelImages.bottom ? { bottom: stripImg(part.panelImages.bottom) } : {}),
+          },
+        };
+      }),
+    } : {}),
+  }));
 }
 
 function sanitizePanelImageSource(

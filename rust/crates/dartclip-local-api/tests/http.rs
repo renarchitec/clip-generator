@@ -4253,3 +4253,170 @@ dur=$(awk "BEGIN {{ printf \"%.3f\", $end - $start }}")
 
     api.stop();
 }
+
+#[tokio::test]
+async fn split_parts_validation_durable_snapshot_and_sparse_workspace_preview() {
+    let dir = TempDir::new().unwrap();
+    let api = Server::new(&dir).await;
+
+    // 1. Validation on POST /api/jobs: null, duplicate/missing indices, layout mismatch, client filePath, mutual exclusion
+    let two_panel_split = json!({
+        "enabled": true,
+        "ratio": "50:50",
+        "swap": false,
+        "primaryFit": "cover",
+        "secondaryFit": "cover",
+        "secondaryVolume": 0,
+        "matchMode": "manual",
+        "clips": [{ "id": "b1", "kind": "url", "url": SOURCE, "label": "B1" }]
+    });
+    let base_job = |ranges: Value, split: Value| {
+        json!({
+            "url": SOURCE,
+            "mode": "manual",
+            "aspectRatio": "9:16",
+            "clipCount": 1,
+            "targetDurationSec": 30,
+            "splitScreen": split,
+            "ranges": ranges,
+        })
+    };
+
+    // Null splitParts rejected
+    response(
+        api.post("/jobs").json(&base_job(
+            json!([{ "start": 0, "end": 10, "splitParts": null }]),
+            two_panel_split.clone(),
+        )),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+
+    // Duplicate index rejected
+    response(
+        api.post("/jobs").json(&base_job(
+            json!([{
+                "start": 0, "end": 20,
+                "primarySegments": [{ "startSec": 0, "endSec": 5 }, { "startSec": 10, "endSec": 20 }],
+                "splitParts": [
+                    { "kind": "empty", "primaryCutIndices": [0, 1] },
+                    { "kind": "empty", "primaryCutIndices": [1] }
+                ]
+            }]),
+            two_panel_split.clone(),
+        )),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+
+    // Banners on 2-panel rejected
+    response(
+        api.post("/jobs").json(&base_job(
+            json!([{
+                "start": 0, "end": 10,
+                "splitParts": [{ "kind": "banners", "primaryCutIndices": [0] }]
+            }]),
+            two_panel_split.clone(),
+        )),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+
+    // Mutual exclusion with splitTimeline rejected
+    response(
+        api.post("/jobs").json(&base_job(
+            json!([{
+                "start": 0, "end": 10,
+                "splitTimeline": [{ "clipId": "b1", "atStart": 0, "atEnd": 5 }],
+                "splitParts": [{ "kind": "empty", "primaryCutIndices": [0] }]
+            }]),
+            two_panel_split.clone(),
+        )),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+
+    // 2. Durable snapshot on first publish survives later job ranges overwrite (existingClips: keep)
+    let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+    let original_parts = json!([
+        {
+            "kind": "broll",
+            "primaryCutIndices": [0, 2],
+            "splitTimeline": [{ "clipId": "b1", "atStart": 0.0, "atEnd": 4.0, "sourceStartSec": 0.0 }],
+            "syncOffsetSec": 1.5,
+            "loopSecondary": true
+        },
+        { "kind": "empty", "primaryCutIndices": [1] }
+    ]);
+    let primary_segs = json!([
+        { "startSec": 10.0, "endSec": 12.0 },
+        { "startSec": 30.0, "endSec": 33.0 },
+        { "startSec": 50.0, "endSec": 52.0 }
+    ]);
+    let initial_ranges = json!([{
+        "start": 10.0,
+        "end": 52.0,
+        "primarySegments": primary_segs,
+        "splitParts": original_parts,
+        "title": "Merged A+B"
+    }]);
+    std::fs::create_dir_all(dir.path().join("clips/job-snap")).unwrap();
+    std::fs::write(dir.path().join("clips/job-snap/clip-1.mp4"), b"dummy").unwrap();
+    db.execute(
+        "INSERT INTO jobs(id,url,mode,reframe,captions,hook_banner,normalize_audio,two_speakers,facecam,aspect_ratio,clip_count,target_duration_sec,ranges_json,split_screen_json,status,progress,created_at,updated_at) VALUES('job-snap',?1,'manual','center_crop',1,0,1,0,0,'9:16',1,30,?2,?3,'done',100,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+        rusqlite::params![SOURCE, initial_ranges.to_string(), two_panel_split.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO clips(id,job_id,title,start_sec,end_sec,file_path,created_at) VALUES('clip-snap','job-snap','Merged A+B',10.0,17.0,'job-snap/clip-1.mp4','2026-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    // Simulate durable snapshot written at publish time
+    let snap_settings = json!({
+        "start": 10.0,
+        "end": 52.0,
+        "primarySegments": primary_segs,
+        "splitParts": original_parts,
+        "splitScreen": two_panel_split,
+        "editorRange": {
+            "primarySegments": primary_segs,
+            "splitParts": original_parts,
+        }
+    });
+    db.execute(
+        "INSERT INTO editor_clips(clip_id, settings) VALUES('clip-snap', ?1)",
+        rusqlite::params![snap_settings.to_string()],
+    )
+    .unwrap();
+    // Later Review append replaces job.ranges_json with a completely different range while keeping clip-snap
+    db.execute(
+        "UPDATE jobs SET ranges_json=?1 WHERE id='job-snap'",
+        rusqlite::params![json!([{ "start": 100.0, "end": 120.0, "title": "Later Append" }]).to_string()],
+    )
+    .unwrap();
+    drop(db);
+
+    let editor_view = ok(api.get("/clips/clip-snap/editor")).await;
+    assert_eq!(editor_view["settings"]["primarySegments"], primary_segs);
+    assert_eq!(editor_view["settings"]["splitParts"], original_parts);
+
+    // 3. Sparse primarySegments on POST /api/editor/preview-source returns preparing/ready for stitched segments
+    let preview_res = ok(api.post("/editor/preview-source").json(&json!({
+        "primarySource": { "kind": "url", "url": SOURCE },
+        "start": 10.0,
+        "end": 1203.0,
+        "primarySegments": [
+            { "startSec": 10.0, "endSec": 12.0 },
+            { "startSec": 1200.0, "endSec": 1203.0 }
+        ]
+    })))
+    .await;
+    assert_eq!(
+        preview_res["sourcePrep"]["rangeKey"].as_str(),
+        Some("10:12,1200:1203"),
+        "expected stitched segments prep rangeKey, got {preview_res}"
+    );
+
+    api.stop();
+}

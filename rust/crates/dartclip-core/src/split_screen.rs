@@ -1,7 +1,7 @@
 use crate::{
-    llm::{BrollCatalogItem, LlmClient},
+    llm::{self, BrollCatalogItem, LlmClient},
     models::{
-        MediaSourceKind, PanelFrame, SplitPanelFit, SplitScreenConfig, SplitScreenRatio,
+        MediaSourceKind, PanelFrame, SplitPanelFit, SplitPart, SplitScreenConfig, SplitScreenRatio,
         SplitScreenSegment,
     },
     pipeline::{BrollDownloadOutcome, Pipeline},
@@ -175,6 +175,30 @@ pub(crate) fn three_panel_graph_from(
     // evaluated this expression on every pixel of every frame.
     filters.push(format!("color=black:s=2x{center_h}:r=30,trim=end_frame=1,format=yuva420p,geq=lum='16':cb='128':cr='128':a='255*0.65*max(0,1-min(Y,H-1-Y)/(H*0.04))',scale=1080:{center_h}:flags=neighbor[shade];[center][shade]overlay=0:0:eof_action=repeat:format=auto[shaded];[top][shaded][bottom]vstack=inputs=3:shortest=1[stacked]"));
     filters
+}
+
+/// Three-panel graph when top and bottom inputs are pre-rendered 30fps 1080xH timed banner tracks.
+pub(crate) fn three_panel_graph_from_timed(
+    primary_input: &str,
+    config: &SplitScreenConfig,
+) -> Vec<String> {
+    let (_top_h, center_h, _bottom_h) = three_panel_dims(config.top_pct, config.bottom_pct);
+    let (_top_fit, center_fit, _bottom_fit) = config.three_panel_fits();
+    vec![
+        format!("{primary_input}setpts=PTS-STARTPTS,fps=30[center_src]"),
+        framed_panel_filter(
+            "[center_src]",
+            1080,
+            center_h,
+            center_fit,
+            PanelFrame::default(),
+            "[center_fit]",
+        ),
+        "[center_fit]format=yuv420p[center]".to_owned(),
+        "[1:v]setpts=PTS-STARTPTS,fps=30,format=yuv420p[top]".to_owned(),
+        "[2:v]setpts=PTS-STARTPTS,fps=30,format=yuv420p[bottom]".to_owned(),
+        format!("color=black:s=2x{center_h}:r=30,trim=end_frame=1,format=yuva420p,geq=lum='16':cb='128':cr='128':a='255*0.65*max(0,1-min(Y,H-1-Y)/(H*0.04))',scale=1080:{center_h}:flags=neighbor[shade];[center][shade]overlay=0:0:eof_action=repeat:format=auto[shaded];[top][shaded][bottom]vstack=inputs=3:shortest=1[stacked]"),
+    ]
 }
 
 pub(crate) fn stack_panels(layout: SplitPanelLayout) -> String {
@@ -1247,6 +1271,372 @@ pub async fn render_broll_track(
         cancel,
     )
     .await?;
+    Ok(())
+}
+
+async fn render_empty_broll_piece(
+    w: u32,
+    h: u32,
+    frames: u64,
+    need_audio: bool,
+    intermediate_audio: bool,
+    out_path: &Path,
+    tools: &ToolPaths,
+    filter_threads: Option<u32>,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let duration = frames as f64 / 30.;
+    let mut cmd = tools::ffmpeg_threaded(&tools.ffmpeg, filter_threads);
+    cmd.args([
+        "-f",
+        "lavfi",
+        "-i",
+        &format!("color=c=black:s={w}x{h}:r=30:d={:.6}", duration + 0.1),
+    ]);
+    let mut graph = format!(
+        "[0:v:0]format=yuv420p,trim=end_frame={frames},setpts=PTS-STARTPTS[v]"
+    );
+    if need_audio {
+        tools::silence(&mut cmd, duration + 0.1);
+        graph.push_str(&format!(
+            ";[1:a:0]aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,atrim=end_sample={}[a]",
+            frames * 1470
+        ));
+    }
+    cmd.args(["-filter_complex", &graph, "-map", "[v]", "-r", "30"]);
+    tools::video_encoder_intermediate(&mut cmd);
+    if need_audio {
+        if intermediate_audio {
+            cmd.args([
+                "-map",
+                "[a]",
+                "-c:a",
+                "pcm_s16le",
+                "-ac",
+                "2",
+                "-ar",
+                "44100",
+            ]);
+        } else {
+            cmd.args(["-map", "[a]", "-c:a", "aac", "-ac", "2", "-ar", "44100"]);
+        }
+    }
+    tools::run(
+        cmd.args(["-t", &format!("{duration:.6}")]).arg(out_path),
+        timeout,
+        cancel,
+    )
+    .await?;
+    Ok(())
+}
+
+fn contiguous_index_runs(indices: &[usize]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < indices.len() {
+        let start = indices[i];
+        let mut len = 1;
+        while i + len < indices.len() && indices[i + len] == start + len {
+            len += 1;
+        }
+        runs.push((start, len));
+        i += len;
+    }
+    runs
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn render_broll_parts_track(
+    parts: &[SplitPart],
+    cut_frames: &[u64],
+    catalog: &[BrollCatalogItem],
+    prepared_map: &HashMap<String, PreparedBrollClip>,
+    w: u32,
+    h: u32,
+    fit: SplitPanelFit,
+    need_audio: bool,
+    out_path: &Path,
+    tools: &ToolPaths,
+    filter_threads: Option<u32>,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    if parts.is_empty() || cut_frames.is_empty() {
+        bail!("invalid splitParts");
+    }
+    let total_frames: u64 = cut_frames.iter().sum();
+    if total_frames == 0 {
+        bail!("empty primary cut frames");
+    }
+    let total_dur = total_frames as f64 / 30.;
+
+    // Single-part shared mode: invoke render_broll_track once directly.
+    if parts.len() == 1 && parts[0].primary_cut_indices().len() == cut_frames.len() {
+        match &parts[0] {
+            SplitPart::Broll {
+                split_timeline,
+                sync_offset_sec,
+                loop_secondary,
+                ..
+            } => {
+                let has_video = split_timeline
+                    .iter()
+                    .any(|seg| prepared_map.get(&seg.clip_id).is_some_and(|c| !c.is_image));
+                let loop_active = loop_secondary.unwrap_or(false) && has_video;
+                let normalized = llm::normalize_split_timeline_for_mode(
+                    split_timeline.clone(),
+                    total_dur,
+                    catalog,
+                    0.2,
+                    true,
+                    loop_active,
+                );
+                return render_broll_track(
+                    &normalized,
+                    prepared_map,
+                    w,
+                    h,
+                    fit,
+                    total_dur,
+                    sync_offset_sec.unwrap_or(0.),
+                    loop_active,
+                    need_audio,
+                    out_path,
+                    tools,
+                    filter_threads,
+                    timeout,
+                    cancel,
+                )
+                .await;
+            }
+            SplitPart::Empty { .. } => {
+                return render_empty_broll_piece(
+                    w,
+                    h,
+                    total_frames,
+                    need_audio,
+                    false,
+                    out_path,
+                    tools,
+                    filter_threads,
+                    timeout,
+                    cancel,
+                )
+                .await;
+            }
+            SplitPart::Banners { .. } => bail!("banners part is invalid for two-panel split"),
+        }
+    }
+
+    let piece_dir =
+        tempfile::tempdir_in(out_path.parent().context("no B-roll output directory")?)?;
+    // (start_cut_idx, piece_filename, duration_sec)
+    let mut ordered_pieces: Vec<(usize, String, f64)> = Vec::new();
+
+    for (p_idx, part) in parts.iter().enumerate() {
+        match part {
+            SplitPart::Empty {
+                primary_cut_indices,
+            } => {
+                for (start_cut, run_len) in contiguous_index_runs(primary_cut_indices) {
+                    let run_frames: u64 = cut_frames[start_cut..start_cut + run_len].iter().sum();
+                    let run_dur = run_frames as f64 / 30.;
+                    let name = format!("run-{start_cut}.mov");
+                    render_empty_broll_piece(
+                        w,
+                        h,
+                        run_frames,
+                        need_audio,
+                        true,
+                        &piece_dir.path().join(&name),
+                        tools,
+                        filter_threads,
+                        timeout,
+                        cancel,
+                    )
+                    .await?;
+                    ordered_pieces.push((start_cut, name, run_dur));
+                }
+            }
+            SplitPart::Broll {
+                primary_cut_indices,
+                split_timeline,
+                sync_offset_sec,
+                loop_secondary,
+            } => {
+                let part_frames: u64 = primary_cut_indices.iter().map(|&idx| cut_frames[idx]).sum();
+                let part_dur = part_frames as f64 / 30.;
+                let has_video = split_timeline
+                    .iter()
+                    .any(|seg| prepared_map.get(&seg.clip_id).is_some_and(|c| !c.is_image));
+                let loop_active = loop_secondary.unwrap_or(false) && has_video;
+                let normalized = llm::normalize_split_timeline_for_mode(
+                    split_timeline.clone(),
+                    part_dur,
+                    catalog,
+                    0.2,
+                    true,
+                    loop_active,
+                );
+                let part_track = piece_dir.path().join(format!("part-{p_idx}.mp4"));
+                render_broll_track(
+                    &normalized,
+                    prepared_map,
+                    w,
+                    h,
+                    fit,
+                    part_dur,
+                    sync_offset_sec.unwrap_or(0.),
+                    loop_active,
+                    need_audio,
+                    &part_track,
+                    tools,
+                    filter_threads,
+                    timeout,
+                    cancel,
+                )
+                .await?;
+
+                let mut frame_cursor = 0_u64;
+                for (start_cut, run_len) in contiguous_index_runs(primary_cut_indices) {
+                    let run_frames: u64 = cut_frames[start_cut..start_cut + run_len].iter().sum();
+                    let f0 = frame_cursor;
+                    let f1 = frame_cursor + run_frames;
+                    frame_cursor = f1;
+                    let run_dur = run_frames as f64 / 30.;
+                    let name = format!("run-{start_cut}.mov");
+                    let mut cmd = tools::ffmpeg_threaded(&tools.ffmpeg, filter_threads);
+                    cmd.arg("-i").arg(&part_track);
+                    let mut graph = format!(
+                        "[0:v:0]trim=start_frame={f0}:end_frame={f1},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration={run_dur:.6},trim=end_frame={run_frames},setpts=PTS-STARTPTS[v]"
+                    );
+                    if need_audio {
+                        graph.push_str(&format!(
+                            ";[0:a:0]aresample=44100,aformat=channel_layouts=stereo,atrim=start_sample={}:end_sample={},asetpts=PTS-STARTPTS,apad=whole_dur={run_dur:.6},atrim=end_sample={}[a]",
+                            f0 * 1470,
+                            f1 * 1470,
+                            run_frames * 1470
+                        ));
+                    }
+                    cmd.args(["-filter_complex", &graph, "-map", "[v]", "-r", "30"]);
+                    tools::video_encoder_intermediate(&mut cmd);
+                    if need_audio {
+                        cmd.args([
+                            "-map",
+                            "[a]",
+                            "-c:a",
+                            "pcm_s16le",
+                            "-ac",
+                            "2",
+                            "-ar",
+                            "44100",
+                        ]);
+                    }
+                    tools::run(
+                        cmd.args(["-t", &format!("{run_dur:.6}")])
+                            .arg(piece_dir.path().join(&name)),
+                        timeout,
+                        cancel,
+                    )
+                    .await?;
+                    ordered_pieces.push((start_cut, name, run_dur));
+                }
+            }
+            SplitPart::Banners { .. } => bail!("banners part is invalid for two-panel split"),
+        }
+    }
+
+    ordered_pieces.sort_by_key(|(start_cut, _, _)| *start_cut);
+    let mut list = String::from("ffconcat version 1.0\n");
+    for (_, name, dur) in &ordered_pieces {
+        list.push_str(&format!("file {name}\nduration {dur:.6}\n"));
+    }
+    let list_path = piece_dir.path().join("pieces.ffconcat");
+    fs::write(&list_path, list)?;
+    let mut cmd = tools::ffmpeg(&tools.ffmpeg);
+    cmd.args(["-f", "concat", "-i"])
+        .arg(list_path)
+        .args(["-map", "0:v:0", "-c:v", "copy"]);
+    if need_audio {
+        cmd.args(["-map", "0:a:0", "-c:a", "aac", "-ac", "2", "-ar", "44100"]);
+    }
+    tools::run(
+        cmd.args(["-t", &format!("{total_dur:.6}")]).arg(out_path),
+        timeout,
+        cancel,
+    )
+    .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn render_three_panel_banner_track(
+    runs: &[(PathBuf, u64)],
+    w: u32,
+    h: u32,
+    fit: SplitPanelFit,
+    frame: PanelFrame,
+    out_path: &Path,
+    tools: &ToolPaths,
+    filter_threads: Option<u32>,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    if runs.is_empty() {
+        bail!("empty banner runs");
+    }
+    let total_frames: u64 = runs.iter().map(|(_, f)| *f).sum();
+    if total_frames == 0 {
+        bail!("empty banner frame budget");
+    }
+    let total_dur = total_frames as f64 / 30.;
+    let piece_dir =
+        tempfile::tempdir_in(out_path.parent().context("no banner output directory")?)?;
+    let mut list = String::from("ffconcat version 1.0\n");
+    let mut encoded: HashMap<(PathBuf, u64), String> = HashMap::new();
+
+    for (i, (img_path, frames)) in runs.iter().enumerate() {
+        if *frames == 0 {
+            continue;
+        }
+        let dur = *frames as f64 / 30.;
+        let key = (img_path.clone(), *frames);
+        let name = if let Some(existing) = encoded.get(&key) {
+            existing.clone()
+        } else {
+            let piece_name = format!("banner-{i}.mov");
+            let mut cmd = tools::ffmpeg_threaded(&tools.ffmpeg, filter_threads);
+            cmd.arg("-i").arg(img_path);
+            let mut graph = "[0:v:0]trim=end_frame=1,setpts=PTS-STARTPTS[norm];".to_owned();
+            graph.push_str(&framed_panel_filter("[norm]", w, h, fit, frame, "[fit]"));
+            graph.push_str(&format!(
+                ";[fit]format=yuv420p,loop=loop={}:size=1:start=0,settb=1/30,setpts=N[v]",
+                frames - 1
+            ));
+            cmd.args(["-filter_complex", &graph, "-map", "[v]", "-r", "30"]);
+            tools::video_encoder_intermediate(&mut cmd);
+            tools::run(
+                cmd.args(["-t", &format!("{dur:.6}")])
+                    .arg(piece_dir.path().join(&piece_name)),
+                timeout,
+                cancel,
+            )
+            .await?;
+            encoded.insert(key, piece_name.clone());
+            piece_name
+        };
+        list.push_str(&format!("file {name}\nduration {dur:.6}\n"));
+    }
+
+    let list_path = piece_dir.path().join("banners.ffconcat");
+    fs::write(&list_path, list)?;
+    let mut cmd = tools::ffmpeg(&tools.ffmpeg);
+    cmd.args(["-f", "concat", "-i"])
+        .arg(list_path)
+        .args(["-map", "0:v:0", "-c:v", "copy", "-t", &format!("{total_dur:.6}")])
+        .arg(out_path);
+    tools::run(&mut cmd, timeout, cancel).await?;
     Ok(())
 }
 
@@ -2696,5 +3086,362 @@ mod tests {
         .unwrap();
         assert!(three.loop_secondary);
         assert!(!three.loop_secondary_active());
+    }
+
+    #[test]
+    fn split_parts_validation_enforces_invariants() {
+        use crate::models::{MediaCutSegment, SplitPart, SplitScreenConfig, ThreePanelImageSource, ThreePanelImages};
+
+        let cuts = vec![
+            MediaCutSegment { start_sec: 10., end_sec: 12. },
+            MediaCutSegment { start_sec: 30., end_sec: 33. },
+            MediaCutSegment { start_sec: 50., end_sec: 52. },
+        ];
+        let two_panel: SplitScreenConfig = serde_json::from_value(json!({
+            "enabled": true,
+            "clips": [
+                {"id": "b1", "kind": "url", "url": "https://example.com/1.mp4", "label": "B1"},
+                {"id": "b2", "kind": "upload", "mediaType": "image", "mediaId": "m2", "label": "Img"}
+            ]
+        }))
+        .unwrap();
+        let three_panel: SplitScreenConfig = serde_json::from_value(json!({
+            "enabled": true,
+            "layout": "three_panel",
+            "clips": [
+                {"id": "panel-top", "kind": "upload", "mediaType": "image", "mediaId": "t1", "label": "Top"},
+                {"id": "panel-bottom", "kind": "upload", "mediaType": "image", "mediaId": "b1", "label": "Bottom"}
+            ]
+        }))
+        .unwrap();
+
+        // Valid interleaved broll + empty
+        let valid = vec![
+            SplitPart::Broll {
+                primary_cut_indices: vec![0, 2],
+                split_timeline: vec![seg("b1", 0., 4., 0., None)],
+                sync_offset_sec: Some(0.5),
+                loop_secondary: Some(true),
+            },
+            SplitPart::Empty { primary_cut_indices: vec![1] },
+        ];
+        let norm = SplitPart::validate_and_normalize(&valid, &cuts, Some(&two_panel), true).unwrap();
+        assert_eq!(norm.len(), 2);
+
+        // 31 parts rejected
+        let too_many: Vec<SplitPart> = (0..31)
+            .map(|i| SplitPart::Empty { primary_cut_indices: vec![i] })
+            .collect();
+        assert!(SplitPart::validate_and_normalize(&too_many, &cuts, Some(&two_panel), true).is_err());
+
+        // Duplicate / missing index rejected
+        let dup = vec![
+            SplitPart::Empty { primary_cut_indices: vec![0, 1] },
+            SplitPart::Empty { primary_cut_indices: vec![1, 2] },
+        ];
+        assert!(SplitPart::validate_and_normalize(&dup, &cuts, Some(&two_panel), true).is_err());
+        let missing = vec![SplitPart::Empty { primary_cut_indices: vec![0, 2] }];
+        assert!(SplitPart::validate_and_normalize(&missing, &cuts, Some(&two_panel), true).is_err());
+
+        // Layout mismatch rejected
+        let bad_banners = vec![SplitPart::Banners { primary_cut_indices: vec![0, 1, 2], panel_images: None }];
+        assert!(SplitPart::validate_and_normalize(&bad_banners, &cuts, Some(&two_panel), true).is_err());
+        let bad_empty = vec![SplitPart::Empty { primary_cut_indices: vec![0, 1, 2] }];
+        assert!(SplitPart::validate_and_normalize(&bad_empty, &cuts, Some(&three_panel), true).is_err());
+
+        // Client filePath rejected when reject_client_file_paths=true
+        let with_fp = vec![SplitPart::Banners {
+            primary_cut_indices: vec![0, 1, 2],
+            panel_images: Some(ThreePanelImages {
+                top: Some(ThreePanelImageSource {
+                    kind: MediaSourceKind::Upload,
+                    media_type: crate::models::MediaType::Image,
+                    media_id: Some("t1".into()),
+                    file_path: Some("/etc/passwd".into()),
+                    label: None,
+                }),
+                bottom: None,
+            }),
+        }];
+        assert!(SplitPart::validate_and_normalize(&with_fp, &cuts, Some(&three_panel), true).is_err());
+        assert!(SplitPart::validate_and_normalize(&with_fp, &cuts, Some(&three_panel), false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn render_broll_parts_track_handles_preserve_interleaved_shared_and_three_panel_banners() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = ToolPaths {
+            ffmpeg: "ffmpeg".into(),
+            ffprobe: "ffprobe".into(),
+            ytdlp: "unused".into(),
+        };
+        if [&tools.ffmpeg, &tools.ffprobe].iter().any(|path| {
+            !std::process::Command::new(path)
+                .arg("-version")
+                .output()
+                .is_ok_and(|output| output.status.success())
+        }) {
+            return;
+        }
+        let cancel = CancellationToken::new();
+        let timeout = Duration::from_secs(30);
+
+        // Synthetic video A: 1s red + 1s lime with 440Hz sine audio (2s total)
+        let vid_a = dir.path().join("a.mov");
+        tools::run(
+            tools::ffmpeg(&tools.ffmpeg)
+                .args([
+                    "-f", "lavfi", "-i", "color=red:s=64x64:r=30:d=1",
+                    "-f", "lavfi", "-i", "color=lime:s=64x64:r=30:d=1",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=2",
+                    "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+                    "-map", "[v]", "-map", "2:a",
+                    "-c:v", "libx264", "-c:a", "pcm_s16le",
+                ])
+                .arg(&vid_a),
+            timeout,
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+        // Synthetic still image B: solid blue PNG
+        let img_b = dir.path().join("b.png");
+        image::RgbImage::from_pixel(64, 64, image::Rgb([0, 0, 255]))
+            .save(&img_b)
+            .unwrap();
+        // Synthetic still image C: solid yellow PNG (for 3-panel changing banners)
+        let img_c = dir.path().join("c.png");
+        image::RgbImage::from_pixel(64, 64, image::Rgb([255, 255, 0]))
+            .save(&img_c)
+            .unwrap();
+
+        let prepared_map = HashMap::from([
+            (
+                "vidA".into(),
+                PreparedBrollClip {
+                    id: "vidA".into(),
+                    label: "Vid A".into(),
+                    description: None,
+                    path: vid_a,
+                    duration_sec: 2.,
+                    source_start_sec: 0.,
+                    fps: 30.,
+                    is_image: false,
+                },
+            ),
+            (
+                "imgB".into(),
+                PreparedBrollClip {
+                    id: "imgB".into(),
+                    label: "Img B".into(),
+                    description: None,
+                    path: img_b.clone(),
+                    duration_sec: 0.,
+                    source_start_sec: 0.,
+                    fps: 30.,
+                    is_image: true,
+                },
+            ),
+        ]);
+        let catalog: Vec<BrollCatalogItem> = prepared_map.values().map(BrollCatalogItem::from).collect();
+
+        let probe_frames = |path: PathBuf| {
+            let ffprobe = tools.ffprobe.clone();
+            let cancel = cancel.clone();
+            async move {
+                let out = tools::run(
+                    tokio::process::Command::new(&ffprobe)
+                        .args([
+                            "-v", "error", "-count_frames", "-select_streams", "v:0",
+                            "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0",
+                        ])
+                        .arg(&path),
+                    Duration::from_secs(20),
+                    &cancel,
+                )
+                .await
+                .unwrap();
+                String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().unwrap()
+            }
+        };
+        let sample_rgb = |path: PathBuf, sec: &str| {
+            let ffmpeg = tools.ffmpeg.clone();
+            let sec = sec.to_owned();
+            let cancel = cancel.clone();
+            async move {
+                let rgb = tools::run(
+                    tools::ffmpeg(&ffmpeg)
+                        .args(["-ss", &sec, "-i"])
+                        .arg(&path)
+                        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]),
+                    Duration::from_secs(20),
+                    &cancel,
+                )
+                .await
+                .unwrap()
+                .stdout;
+                [rgb[0], rgb[1], rgb[2]]
+            }
+        };
+
+        // 1. Preserve-mode: cut 0 (2s, vidA loop+offset 0.5s), cut 1 (1s, empty black+silence), cut 2 (1s, imgB still)
+        let preserve_out = dir.path().join("preserve.mp4");
+        let preserve_parts = vec![
+            SplitPart::Broll {
+                primary_cut_indices: vec![0],
+                split_timeline: vec![seg("vidA", 0., 2., 0., None)],
+                sync_offset_sec: Some(0.5),
+                loop_secondary: Some(true),
+            },
+            SplitPart::Empty { primary_cut_indices: vec![1] },
+            SplitPart::Broll {
+                primary_cut_indices: vec![2],
+                split_timeline: vec![seg("imgB", 0., 1., 0., None)],
+                sync_offset_sec: None,
+                loop_secondary: None,
+            },
+        ];
+        render_broll_parts_track(
+            &preserve_parts,
+            &[60, 30, 30],
+            &catalog,
+            &prepared_map,
+            64,
+            64,
+            SplitPanelFit::Cover,
+            true,
+            &preserve_out,
+            &tools,
+            Some(1),
+            timeout,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(probe_frames(preserve_out.clone()).await, 120);
+        // At 0.25s (hold red due to +0.5s offset), 1.75s (lime), 2.5s (black empty), 3.5s (blue still)
+        let p0 = sample_rgb(preserve_out.clone(), "0.25").await;
+        assert!(p0[0] > 200 && p0[1] < 40, "expected red at 0.25s: {p0:?}");
+        let p1 = sample_rgb(preserve_out.clone(), "1.75").await;
+        assert!(p1[1] > 200 && p1[0] < 40, "expected lime at 1.75s: {p1:?}");
+        let p2 = sample_rgb(preserve_out.clone(), "2.50").await;
+        assert!(p2[0] < 30 && p2[1] < 30 && p2[2] < 30, "expected black empty at 2.5s: {p2:?}");
+        let p3 = sample_rgb(preserve_out.clone(), "3.50").await;
+        assert!(p3[2] > 200 && p3[0] < 40, "expected blue still at 3.5s: {p3:?}");
+
+        // Check audio: audible during part 0 playback (1.0s), silent during empty part 1 (2.4s)
+        let pcm = tools::run(
+            tools::ffmpeg(&tools.ffmpeg)
+                .arg("-i")
+                .arg(&preserve_out)
+                .args(["-map", "0:a", "-ac", "1", "-f", "s16le", "-"]),
+            timeout,
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .stdout;
+        let has_tone = |sec: f64| {
+            let s = (sec * 44100.) as usize * 2;
+            pcm[s..s + 8820]
+                .chunks_exact(2)
+                .any(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs() > 500)
+        };
+        assert!(has_tone(1.0), "part 0 should have audio");
+        assert!(!has_tone(2.4), "empty part 1 should be silent");
+
+        // 2. Interleaved indices: A=[0, 2] (1s + 1s = 2s of vidA: 1s red then 1s lime), B=[1] (1s of imgB: blue)
+        // Output must play: 0..1s red (A[0..1]), 1..2s blue (B[0..1]), 2..3s lime (A[1..2], NO phase reset!)
+        let inter_out = dir.path().join("interleaved.mp4");
+        let inter_parts = vec![
+            SplitPart::Broll {
+                primary_cut_indices: vec![0, 2],
+                split_timeline: vec![seg("vidA", 0., 2., 0., None)],
+                sync_offset_sec: None,
+                loop_secondary: None,
+            },
+            SplitPart::Broll {
+                primary_cut_indices: vec![1],
+                split_timeline: vec![seg("imgB", 0., 1., 0., None)],
+                sync_offset_sec: None,
+                loop_secondary: None,
+            },
+        ];
+        render_broll_parts_track(
+            &inter_parts,
+            &[30, 30, 30],
+            &catalog,
+            &prepared_map,
+            64,
+            64,
+            SplitPanelFit::Cover,
+            true,
+            &inter_out,
+            &tools,
+            Some(1),
+            timeout,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(probe_frames(inter_out.clone()).await, 90);
+        let i0 = sample_rgb(inter_out.clone(), "0.50").await;
+        assert!(i0[0] > 200 && i0[1] < 40, "cut 0 should be red: {i0:?}");
+        let i1 = sample_rgb(inter_out.clone(), "1.50").await;
+        assert!(i1[2] > 200 && i1[0] < 40, "cut 1 should be blue: {i1:?}");
+        let i2 = sample_rgb(inter_out.clone(), "2.50").await;
+        assert!(i2[1] > 200 && i2[0] < 40, "cut 2 should continue to lime without phase reset: {i2:?}");
+
+        // 3. Shared single-part loop covering [0, 1, 2] (90 frames = 3s looping 2s vidA)
+        let shared_out = dir.path().join("shared.mp4");
+        let shared_parts = vec![SplitPart::Broll {
+            primary_cut_indices: vec![0, 1, 2],
+            split_timeline: vec![seg("vidA", 0., 2., 0., None)],
+            sync_offset_sec: None,
+            loop_secondary: Some(true),
+        }];
+        render_broll_parts_track(
+            &shared_parts,
+            &[30, 30, 30],
+            &catalog,
+            &prepared_map,
+            64,
+            64,
+            SplitPanelFit::Cover,
+            false,
+            &shared_out,
+            &tools,
+            Some(1),
+            timeout,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(probe_frames(shared_out.clone()).await, 90);
+        let s2 = sample_rgb(shared_out.clone(), "2.50").await;
+        assert!(s2[0] > 200 && s2[1] < 40, "shared loop should wrap back to red at 2.5s: {s2:?}");
+
+        // 4. Three-panel changing banner track (30 frames blue -> 30 frames yellow)
+        let banner_out = dir.path().join("banner_track.mp4");
+        render_three_panel_banner_track(
+            &[(img_b, 30), (img_c, 30)],
+            64,
+            64,
+            SplitPanelFit::Cover,
+            PanelFrame::default(),
+            &banner_out,
+            &tools,
+            Some(1),
+            timeout,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(probe_frames(banner_out.clone()).await, 60);
+        let b0 = sample_rgb(banner_out.clone(), "0.50").await;
+        assert!(b0[2] > 200 && b0[0] < 40, "banner part 0 should be blue: {b0:?}");
+        let b1 = sample_rgb(banner_out.clone(), "1.50").await;
+        assert!(b1[0] > 200 && b1[1] > 200 && b1[2] < 40, "banner part 1 should be yellow: {b1:?}");
     }
 }

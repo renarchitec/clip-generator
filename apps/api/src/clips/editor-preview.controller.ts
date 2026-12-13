@@ -1,5 +1,12 @@
 import { BadRequestException, Body, Controller, Get, Headers, HttpCode, NotFoundException, Param, Post, Res } from '@nestjs/common';
-import { SPLIT_SCREEN_MAX_CLIPS, SPLIT_SYNC_OFFSET_MAX, SPLIT_SYNC_OFFSET_MIN, normalizeSplitSyncOffset } from '@clipper/shared';
+import {
+  SPLIT_SCREEN_MAX_CLIPS,
+  SPLIT_SYNC_OFFSET_MAX,
+  SPLIT_SYNC_OFFSET_MIN,
+  clusterEditorSourceSegments,
+  normalizeEditorSourceSegments,
+  normalizeSplitSyncOffset,
+} from '@clipper/shared';
 import type { PrimaryMediaSource, WorkspacePreviewSourceResponse } from '@clipper/shared';
 import type { Response } from 'express';
 import { stat } from 'node:fs/promises';
@@ -10,7 +17,8 @@ import { AppConfig } from '../config/app-config.service';
 import { resolveExistingMediaFile } from '../media/media-helpers';
 import { MediaResolverService } from '../media/media-resolver.service';
 import { ClipEditorSourceService, workspaceScopeId, workspaceSourceStreamPath } from './clip-editor-source.service';
-import { validSecondarySourceEnd } from './clip-editor-settings';
+import { primarySegmentsSchema, validSecondarySourceEnd } from './clip-editor-settings';
+import { canonicalizePrimaryCuts } from './clip-editor-nle.helpers';
 import { clampSecondaryRange, secondaryPrepRange } from './clip-editor.service';
 
 const id = z.string().trim().min(1).max(128);
@@ -31,6 +39,7 @@ const secondary = source.extend({
 }).refine(({ startSec, endSec }) => endSec == null || endSec > (startSec ?? 0));
 const requestSchema = window.extend({
   primarySource: source,
+  primarySegments: primarySegmentsSchema.optional(),
   secondaryClips: z.array(secondary).max(SPLIT_SCREEN_MAX_CLIPS).optional(),
   syncOffsetSec: z.number().finite().optional(),
   splitTimeline: z.array(z.object({
@@ -39,7 +48,7 @@ const requestSchema = window.extend({
   secondaryRange: window.extend({ clipId: id }).refine(({ start, end }) => end > start).optional(),
   retry: z.boolean().optional(),
   retrySecondaryClipId: id.optional(),
-}).refine(({ start, end }) => end > start);
+}).refine(({ start, end, primarySegments }) => Boolean(primarySegments?.length) || end > start);
 
 @Controller('editor')
 export class EditorPreviewController {
@@ -54,9 +63,21 @@ export class EditorPreviewController {
   async preview(@Body() body: unknown, @CurrentUser() user: { id: string }): Promise<WorkspacePreviewSourceResponse> {
     const parsed = requestSchema.safeParse(body);
     if (!parsed.success) throw new BadRequestException('Permintaan pratinjau sumber tidak valid.');
-    const { primarySource, start, end, secondaryClips = [], splitTimeline, secondaryRange, retry, retrySecondaryClipId } = parsed.data;
+    const { primarySource, start: rawStart, end: rawEnd, primarySegments: rawPrimarySegments, secondaryClips = [], splitTimeline, secondaryRange, retry, retrySecondaryClipId } = parsed.data;
     if (new Set(secondaryClips.map((clip) => clip.id)).size !== secondaryClips.length) {
       throw new BadRequestException('ID video sekunder harus unik.');
+    }
+    let primarySegments = rawPrimarySegments;
+    let start = rawStart;
+    let end = rawEnd;
+    if (rawPrimarySegments) {
+      const canonical = canonicalizePrimaryCuts(rawPrimarySegments);
+      if (!canonical) {
+        throw new BadRequestException('Potongan sumber utama tidak valid.');
+      }
+      primarySegments = canonical;
+      start = canonical[0].startSec;
+      end = canonical[canonical.length - 1].endSec;
     }
 
     const videos = secondaryClips.filter((clip) => clip.mediaType !== 'image');
@@ -74,21 +95,42 @@ export class EditorPreviewController {
         const resolved = await this.resolve(user.id, clip);
         const bounds = clip.kind !== 'url' ? null : secondaryRange?.clipId === clip.id
           ? clampSecondaryRange(clip, secondaryRange)
-          : secondaryPrepRange({ start, end, splitScreen: { syncOffsetSec } }, clip, splitTimeline);
+          : secondaryPrepRange({ start, end, primarySegments, splitScreen: { syncOffsetSec } }, clip, splitTimeline);
         return { clip, resolved, bounds };
       })),
     ]);
 
-    const prep = (url: string, from: number, to: number, retry: boolean, clipId?: string) => {
-      const scope = workspaceScopeId(user.id);
-      return retry
+    const scope = workspaceScopeId(user.id);
+    const prep = (url: string, from: number, to: number, retryFlag: boolean, clipId?: string) => {
+      return retryFlag
         ? this.editorSource.retryPrepare(scope, user.id, url, from, to, clipId, workspaceSourceStreamPath)
         : this.editorSource.resolveForGet(scope, user.id, url, from, to, clipId, workspaceSourceStreamPath);
     };
+    const prepPrimary = () => {
+      if (primary.direct) {
+        return Promise.resolve({ sourceUrl: primary.url, sourceTimelineOffset: 0, sourcePrep: null });
+      }
+      const retryPrimary = retry === true && !retrySecondaryClipId;
+      if (primarySegments && primarySegments.length >= 2) {
+        const clusters = clusterEditorSourceSegments(primarySegments);
+        if (clusters.length >= 2) {
+          const normalized = normalizeEditorSourceSegments(clusters);
+          if (normalized && normalized.length >= 2) {
+            return this.editorSource.resolveSegmentsForGet(
+              scope,
+              user.id,
+              primary.url,
+              normalized,
+              workspaceSourceStreamPath,
+              retryPrimary,
+            );
+          }
+        }
+      }
+      return prep(primary.url, start, end, retryPrimary);
+    };
     const [result, entries] = await Promise.all([
-      primary.direct
-        ? { sourceUrl: primary.url, sourceTimelineOffset: 0, sourcePrep: null }
-        : prep(primary.url, start, end, retry === true && !retrySecondaryClipId),
+      prepPrimary(),
       Promise.all(secondaries.map(async ({ clip, resolved, bounds }) => {
         if (!bounds) return [clip.id, { url: resolved.url, timelineOffset: clip.startSec ?? 0, prep: null }] as const;
         const result = await prep(resolved.url, bounds.start, bounds.end, retrySecondaryClipId === clip.id, clip.id);

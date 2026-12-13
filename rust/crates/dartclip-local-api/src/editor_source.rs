@@ -719,7 +719,7 @@ impl Store {
         response(None)
     }
 
-    fn resolve_segments(
+    pub(crate) fn resolve_segments(
         &mut self,
         state: &AppState,
         clip_id: &str,

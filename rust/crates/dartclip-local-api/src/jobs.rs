@@ -512,6 +512,13 @@ pub(crate) fn resolve_three_panel_ranges(
         if src["kind"] != "upload" {
             return Err(ApiError::bad("Three-panel images must be uploaded images"));
         }
+        if src
+            .get("filePath")
+            .and_then(Value::as_str)
+            .is_some_and(|p| !p.is_empty())
+        {
+            return Err(ApiError::bad("Client-supplied filePath is not allowed"));
+        }
         let asset = find_media(db, &required_id(src, "mediaId")?)?;
         if !is_image_mime(&asset.mime_type) {
             return Err(ApiError::bad("Three-panel images must be uploaded images"));
@@ -524,6 +531,55 @@ pub(crate) fn resolve_three_panel_ranges(
     let mut out = Vec::with_capacity(list.len());
     for range in list {
         let mut range = range.clone();
+        let has_split_parts = range
+            .get("splitParts")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| !parts.is_empty());
+        if three && has_split_parts {
+            let parts = range["splitParts"].as_array().cloned().unwrap_or_default();
+            let mut resolved_parts = Vec::with_capacity(parts.len());
+            for mut part in parts {
+                if part["kind"] != "banners" {
+                    return Err(ApiError::bad(
+                        "Three-panel layout permits only banners splitParts",
+                    ));
+                }
+                let images = part
+                    .as_object_mut()
+                    .and_then(|o| o.remove("panelImages"))
+                    .unwrap_or(Value::Null);
+                let side = |key: &str| {
+                    (!images[key].is_null())
+                        .then(|| resolve_image(&images[key]))
+                        .transpose()
+                };
+                let (top, bottom) = (side("top")?, side("bottom")?);
+                if !(top.is_some() || has_default("top"))
+                    || !(bottom.is_some() || has_default("bottom"))
+                {
+                    return Err(ApiError::bad(
+                        "Every moment in the three-panel layout needs a top and bottom image",
+                    ));
+                }
+                if top.is_some() || bottom.is_some() {
+                    let mut panel = json!({});
+                    if let Some(t) = top {
+                        panel["top"] = t;
+                    }
+                    if let Some(b) = bottom {
+                        panel["bottom"] = b;
+                    }
+                    part["panelImages"] = panel;
+                }
+                resolved_parts.push(part);
+            }
+            if let Some(obj) = range.as_object_mut() {
+                obj.remove("panelImages");
+            }
+            range["splitParts"] = json!(resolved_parts);
+            out.push(range);
+            continue;
+        }
         let images = range
             .as_object_mut()
             .and_then(|o| o.remove("panelImages"))
@@ -611,32 +667,45 @@ async fn resolve_job_sources(state: &AppState, raw: &mut Value) -> ApiResult<Opt
     Ok(primary_duration)
 }
 
-fn validate_manual_cuts(raw: &Value, primary_duration: Option<f64>) -> ApiResult<()> {
-    use dartclip_core::models::{MediaCutSegment, SplitScreenSegment};
+fn validate_manual_cuts(raw: &mut Value, primary_duration: Option<f64>) -> ApiResult<()> {
+    use dartclip_core::models::{MediaCutSegment, SplitPart, SplitScreenConfig, SplitScreenSegment};
 
-    let split = &raw["splitScreen"];
+    let split = raw["splitScreen"].clone();
+    let split_cfg: Option<SplitScreenConfig> = if split["enabled"] == true {
+        serde_json::from_value(split.clone()).ok()
+    } else {
+        None
+    };
     let ranges = raw["ranges"]
-        .as_array()
+        .as_array_mut()
         .ok_or_else(|| ApiError::bad("Missing manual ranges"))?;
-    for (i, range) in ranges.iter().enumerate() {
+    for (i, range) in ranges.iter_mut().enumerate() {
         if !range.is_object() {
             return Err(ApiError::bad(format!("Invalid ranges[{i}]")));
         }
         let primary = range
             .get("primarySegments")
-            .unwrap_or(&range["primary_segments"]);
+            .unwrap_or(&range["primary_segments"])
+            .clone();
+        let mut parsed_primary: Option<Vec<MediaCutSegment>> = None;
         if !primary.is_null() {
             let invalid = || ApiError::bad(format!("Invalid ranges[{i}].primarySegments"));
             let cuts: Vec<MediaCutSegment> =
-                serde_json::from_value(primary.clone()).map_err(|_| invalid())?;
+                serde_json::from_value(primary).map_err(|_| invalid())?;
             if !MediaCutSegment::valid_for(&cuts, primary_duration) {
                 return Err(invalid());
             }
+            parsed_primary = Some(cuts);
         }
         let timeline = range
             .get("splitTimeline")
-            .unwrap_or(&range["split_timeline"]);
-        if !timeline.is_null() {
+            .unwrap_or(&range["split_timeline"])
+            .clone();
+        let has_timeline = !timeline.is_null();
+        let has_panel_images = range
+            .get("panelImages")
+            .is_some_and(|v| !v.is_null());
+        if has_timeline {
             let invalid = || ApiError::bad(format!("Invalid ranges[{i}].splitTimeline"));
             let cuts: Vec<SplitScreenSegment> =
                 serde_json::from_value(timeline.clone()).map_err(|_| invalid())?;
@@ -655,6 +724,27 @@ fn validate_manual_cuts(raw: &Value, primary_duration: Option<f64>) -> ApiResult
                 return Err(invalid());
             }
         }
+        if let Some(raw_parts) = range.get("splitParts").or_else(|| range.get("split_parts")).cloned() {
+            if raw_parts.is_null() {
+                return Err(ApiError::bad(format!("Invalid ranges[{i}].splitParts: null is not allowed on job create")));
+            }
+            if has_timeline || has_panel_images {
+                return Err(ApiError::bad(format!("Invalid ranges[{i}].splitParts: mutually exclusive with splitTimeline and panelImages")));
+            }
+            let parts: Vec<SplitPart> = serde_json::from_value(raw_parts)
+                .map_err(|_| ApiError::bad(format!("Invalid ranges[{i}].splitParts")))?;
+            let start = range["start"].as_f64().unwrap_or(0.);
+            let end = range["end"].as_f64().unwrap_or(0.);
+            let effective = MediaCutSegment::effective_cuts(start, end, parsed_primary.as_deref());
+            let normalized = SplitPart::validate_and_normalize(
+                &parts,
+                &effective,
+                split_cfg.as_ref(),
+                false,
+            )
+            .map_err(|e| ApiError::bad(format!("Invalid ranges[{i}].splitParts: {e}")))?;
+            range["splitParts"] = json!(normalized);
+        }
     }
     Ok(())
 }
@@ -669,7 +759,7 @@ fn build_job(
     validate_params(&raw)?;
     let source = transcript_source(&raw["transcriptSource"])?;
     if raw["mode"] == "manual" {
-        validate_manual_cuts(&raw, primary_duration)?;
+        validate_manual_cuts(&mut raw, primary_duration)?;
     }
     raw["jobId"] = json!(job_id);
     raw["params"] =
@@ -1005,6 +1095,7 @@ async fn retry(
         ));
     }
     // Re-resolve stored sources so ownership/paths are rechecked against the current library.
+    crate::editor::public(&mut raw["ranges"]);
     let primary_duration = resolve_job_sources(&state, &mut raw).await?;
     let db = state.db();
     let workspace_id: Option<String> = db.query_row(
@@ -1292,6 +1383,17 @@ fn insert_clip(db: &Connection, job: &str, clip: &ClipResult) -> ApiResult<()> {
     let (tags, platforms) = clip_json(clip)?;
     let engagement = db::engagement_json(&json!(clip), db::CLIP_ENGAGEMENT_FIELDS);
     let cap_src = serialized_caption_source(clip);
-    db.execute("INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,caption,hashtags_json,platform_captions_json,transcript,viral_score,hook_text,created_at,workspace_id,engagement_json,editor_caption_source_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,(SELECT workspace_id FROM jobs WHERE id=?2),?14,?15) ON CONFLICT(job_id,file_path) DO UPDATE SET title=excluded.title,caption=excluded.caption,hashtags_json=excluded.hashtags_json,platform_captions_json=excluded.platform_captions_json,transcript=excluded.transcript,viral_score=excluded.viral_score,hook_text=excluded.hook_text,engagement_json=excluded.engagement_json,editor_caption_source_json=COALESCE(excluded.editor_caption_source_json,clips.editor_caption_source_json)", params![id(),job,clip.title,clip.start,clip.end,path,clip.caption,tags,platforms,clip.transcript,clip.viral_score,clip.hook_text,now(),engagement,cap_src])?;
+    let new_id = id();
+    db.execute("INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,caption,hashtags_json,platform_captions_json,transcript,viral_score,hook_text,created_at,workspace_id,engagement_json,editor_caption_source_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,(SELECT workspace_id FROM jobs WHERE id=?2),?14,?15) ON CONFLICT(job_id,file_path) DO UPDATE SET title=excluded.title,caption=excluded.caption,hashtags_json=excluded.hashtags_json,platform_captions_json=excluded.platform_captions_json,transcript=excluded.transcript,viral_score=excluded.viral_score,hook_text=excluded.hook_text,engagement_json=excluded.engagement_json,editor_caption_source_json=COALESCE(excluded.editor_caption_source_json,clips.editor_caption_source_json)", params![new_id,job,clip.title,clip.start,clip.end,path,clip.caption,tags,platforms,clip.transcript,clip.viral_score,clip.hook_text,now(),engagement,cap_src])?;
+    if let Some(clip_id) = db
+        .query_row(
+            "SELECT id FROM clips WHERE job_id=?1 AND file_path=?2",
+            params![job, path],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        let _ = crate::editor::snapshot_initial_clip_settings(db, &clip_id, job, clip);
+    }
     Ok(())
 }
