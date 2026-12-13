@@ -56,7 +56,9 @@ import {
   SOURCE_WATERMARK_STYLES,
   SOURCE_WATERMARK_TEXT_MAX,
   TRANSCRIPT_SOURCES,
+  isLayeredFreeCropInput,
   normalizeCaptionStyle,
+  normalizeFreeCrop,
   normalizeSourceWatermark,
 } from '@clipper/shared';
 import { parseWatermarkList } from '../../watermarks/watermark-helpers';
@@ -267,7 +269,7 @@ export class CreateJobDto extends ClipSelectionDto {
   reframe: ReframeMode = DEFAULT_REFRAME;
 
   @IsOptional()
-  @IsObject()
+  @IsFreeCrop()
   freeCrop?: FreeCrop | null;
 
   /** Apakah subtitle dibakar ke clip; default true untuk kompatibilitas. */
@@ -471,6 +473,29 @@ export function IsSourceWatermark(validationOptions?: ValidationOptions) {
         },
         defaultMessage() {
           return 'sourceWatermark harus null atau objek pengaturan source watermark yang valid.';
+        },
+      },
+    });
+  };
+}
+
+/** Allow null, legacy freeCrop, or valid layered freeCrop (1..=4 layers with unit bounds). */
+export function IsFreeCrop(validationOptions?: ValidationOptions) {
+  return function (object: object, propertyName: string): void {
+    registerDecorator({
+      name: 'isFreeCrop',
+      target: object.constructor,
+      propertyName,
+      options: validationOptions,
+      validator: {
+        validate(value: unknown) {
+          if (value === null || value === undefined) return true;
+          if (typeof value !== 'object' || Array.isArray(value)) return false;
+          if (isLayeredFreeCropInput(value)) return normalizeFreeCrop(value) !== null;
+          return true;
+        },
+        defaultMessage() {
+          return 'freeCrop must be null, a legacy crop, or 1-4 valid normalized layers within [0, 1].';
         },
       },
     });

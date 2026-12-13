@@ -27,17 +27,183 @@ export const REFRAME_MODES = ['center_crop', 'face_tracking', 'black_bars', 'blu
 export type ReframeMode = (typeof REFRAME_MODES)[number];
 export const DEFAULT_REFRAME: ReframeMode = 'center_crop';
 
-export type FreeCrop = { centerX: number; centerY: number; scale: number };
+export type LegacyFreeCrop = { centerX: number; centerY: number; scale: number };
+
+export interface FreeCropLayer {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  outX: number;
+  outY: number;
+  outWidth: number;
+  outHeight: number;
+}
+
+export interface LayeredFreeCrop {
+  layers: FreeCropLayer[];
+}
+
+export type FreeCrop = LegacyFreeCrop | LayeredFreeCrop;
+
+export const FREE_CROP_MAX_LAYERS = 4;
+export const FREE_CROP_BOUNDARY_EPSILON = 1e-6;
+
+export interface EvenPixelRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface FreeCropLayerPlacement {
+  source: EvenPixelRect;
+  slot: EvenPixelRect;
+  draw: EvenPixelRect;
+}
+
+function cleanZero(n: number): number {
+  return n === 0 ? 0 : n;
+}
+
+function normalizeUnitRange(origin: unknown, extent: unknown): [number, number] | null {
+  if (
+    typeof origin !== 'number' || !Number.isFinite(origin) ||
+    typeof extent !== 'number' || !Number.isFinite(extent)
+  ) {
+    return null;
+  }
+  if (!(origin >= 0 && origin <= 1) || !(extent > 0 && extent <= 1)) {
+    return null;
+  }
+  const sum = origin + extent;
+  if (sum > 1 + FREE_CROP_BOUNDARY_EPSILON) {
+    return null;
+  }
+  const clampedExtent = sum > 1 ? 1 - origin : extent;
+  if (!(clampedExtent > 0 && clampedExtent <= 1)) {
+    return null;
+  }
+  return [cleanZero(origin), cleanZero(clampedExtent)];
+}
+
+export function normalizeFreeCropLayer(value: unknown): FreeCropLayer | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  const srcX = normalizeUnitRange(raw.x, raw.width);
+  const srcY = normalizeUnitRange(raw.y, raw.height);
+  const dstX = normalizeUnitRange(raw.outX, raw.outWidth);
+  const dstY = normalizeUnitRange(raw.outY, raw.outHeight);
+  if (!srcX || !srcY || !dstX || !dstY) return null;
+  return {
+    x: srcX[0],
+    y: srcY[0],
+    width: srcX[1],
+    height: srcY[1],
+    outX: dstX[0],
+    outY: dstY[0],
+    outWidth: dstX[1],
+    outHeight: dstY[1],
+  };
+}
+
+export function isLayeredFreeCrop(value: unknown): value is LayeredFreeCrop {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const raw = value as Record<string, unknown>;
+  if (!Array.isArray(raw.layers)) return false;
+  if (raw.layers.length < 1 || raw.layers.length > FREE_CROP_MAX_LAYERS) return false;
+  return raw.layers.every((layer) => normalizeFreeCropLayer(layer) !== null);
+}
+
+export function isLegacyFreeCrop(value: unknown): value is LegacyFreeCrop {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const raw = value as Record<string, unknown>;
+  if ('layers' in raw && raw.layers !== undefined) return false;
+  const { centerX, centerY, scale } = raw;
+  return (
+    typeof centerX === 'number' && Number.isFinite(centerX) && centerX >= 0 && centerX <= 1 &&
+    typeof centerY === 'number' && Number.isFinite(centerY) && centerY >= 0 && centerY <= 1 &&
+    typeof scale === 'number' && Number.isFinite(scale) && scale >= 1 && scale <= 8
+  );
+}
+
+export function isLayeredFreeCropInput(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const raw = value as Record<string, unknown>;
+  return 'layers' in raw && raw.layers !== undefined;
+}
 
 export function normalizeFreeCrop(value: unknown): FreeCrop | null {
-  if (!value || typeof value !== 'object') return null;
-  const { centerX, centerY, scale } = value as Partial<FreeCrop>;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  if ('layers' in raw && raw.layers !== undefined) {
+    if (!Array.isArray(raw.layers)) return null;
+    if (raw.layers.length < 1 || raw.layers.length > FREE_CROP_MAX_LAYERS) return null;
+    const layers: FreeCropLayer[] = [];
+    for (const item of raw.layers) {
+      const normalized = normalizeFreeCropLayer(item);
+      if (!normalized) return null;
+      layers.push(normalized);
+    }
+    return { layers };
+  }
+  const { centerX, centerY, scale } = raw as Partial<LegacyFreeCrop>;
   if (
-    typeof centerX !== 'number' || !(centerX >= 0 && centerX <= 1) ||
-    typeof centerY !== 'number' || !(centerY >= 0 && centerY <= 1) ||
-    typeof scale !== 'number' || !(scale >= 1 && scale <= 8)
+    typeof centerX !== 'number' || !Number.isFinite(centerX) || !(centerX >= 0 && centerX <= 1) ||
+    typeof centerY !== 'number' || !Number.isFinite(centerY) || !(centerY >= 0 && centerY <= 1) ||
+    typeof scale !== 'number' || !Number.isFinite(scale) || !(scale >= 1 && scale <= 8)
   ) return null;
-  return { centerX, centerY, scale };
+  return { centerX: cleanZero(centerX), centerY: cleanZero(centerY), scale: cleanZero(scale) };
+}
+
+export function roundEvenPx(t: number): number {
+  return 2 * Math.floor(t / 2 + 0.5);
+}
+
+export function floorEvenPx(t: number): number {
+  return 2 * Math.floor(t / 2);
+}
+
+export function normalizeEvenDimension(size: number): number {
+  if (!Number.isFinite(size) || size < 2) return 2;
+  return Math.max(2, floorEvenPx(size));
+}
+
+export function snapNormalizedAxisEven(origin: number, extent: number, totalEvenPx: number): [number, number] {
+  const dim = normalizeEvenDimension(totalEvenPx);
+  const a = Math.max(0, Math.min(dim - 2, roundEvenPx(origin * dim)));
+  const b = Math.max(a + 2, Math.min(dim, roundEvenPx((origin + extent) * dim)));
+  return [a, b - a];
+}
+
+export function computeFreeCropLayerPlacement(
+  layer: FreeCropLayer,
+  sourceWidth: number,
+  sourceHeight: number,
+  targetWidth: number,
+  targetHeight: number,
+): FreeCropLayerPlacement {
+  const srcW = normalizeEvenDimension(sourceWidth);
+  const srcH = normalizeEvenDimension(sourceHeight);
+  const dstW = normalizeEvenDimension(targetWidth);
+  const dstH = normalizeEvenDimension(targetHeight);
+
+  const [sx, sw] = snapNormalizedAxisEven(layer.x, layer.width, srcW);
+  const [sy, sh] = snapNormalizedAxisEven(layer.y, layer.height, srcH);
+  const [ax, slotW] = snapNormalizedAxisEven(layer.outX, layer.outWidth, dstW);
+  const [ay, slotH] = snapNormalizedAxisEven(layer.outY, layer.outHeight, dstH);
+
+  const k = Math.min(slotW / sw, slotH / sh);
+  const drawW = Math.max(2, Math.min(slotW, roundEvenPx(sw * k)));
+  const drawH = Math.max(2, Math.min(slotH, roundEvenPx(sh * k)));
+  const dx = ax + floorEvenPx((slotW - drawW) / 2);
+  const dy = ay + floorEvenPx((slotH - drawH) / 2);
+
+  return {
+    source: { x: sx, y: sy, width: sw, height: sh },
+    slot: { x: ax, y: ay, width: slotW, height: slotH },
+    draw: { x: dx, y: dy, width: drawW, height: drawH },
+  };
 }
 
 /** Rasio output klip: 9:16 (default), 1:1, 16:9. */
@@ -1405,6 +1571,13 @@ export interface ThreePanelImages {
   bottom?: ThreePanelImageSource;
 }
 
+export type PublicThreePanelImageSource = Omit<ThreePanelImageSource, 'filePath'>;
+
+export interface PublicThreePanelImages {
+  top?: PublicThreePanelImageSource;
+  bottom?: PublicThreePanelImageSource;
+}
+
 export type SplitPart = { primaryCutIndices: number[] } & (
   | {
       kind: 'broll';
@@ -1513,6 +1686,7 @@ export interface ClipEditorResponse {
   sourcePrep?: ClipEditorSourcePrep | null;
   secondarySources?: Record<string, { url: string | null; timelineOffset?: number; prep?: ClipEditorSourcePrep | null }>;
   splitTimeline?: SplitScreenSegment[];
+  panelImages?: PublicThreePanelImages | null;
   captionCues?: EditorCaptionSource;
   captionSourceStatus?: EditorCaptionSourceStatus;
   filmstrip?: EditorFilmstripSources;

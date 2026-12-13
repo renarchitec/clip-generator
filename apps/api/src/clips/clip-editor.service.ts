@@ -23,7 +23,7 @@ import type {
   ClipActiveRenderSummary, ClipEditorActiveRendersResponse, ClipEditorRenderMode, ClipEditorRenderProgress, ClipEditorRenderStatus, ClipEditorResponse, ClipEditorSettings, ClipResult,
   EditorCaptionSource, EditorCaptionSourceStatus, EditorCompositionAnalysis, EditorCompositionPreview, EditorSourceSegmentMap,
   JobData, JobResult, ManualRange, MediaCutSegment,
-  ClipEditorSourcePrep, SplitPart, SplitScreenClipSource, PrimaryMediaSource, SaveClipEditorRequest, SaveClipEditorResponse, SplitScreenConfig, ThreePanelImageSource, UserRole,
+  ClipEditorSourcePrep, SplitPart, SplitScreenClipSource, PrimaryMediaSource, SaveClipEditorRequest, SaveClipEditorResponse, SplitScreenConfig, ThreePanelImages, ThreePanelImageSource, UserRole,
 } from '@clipper/shared';
 import { AppConfig } from '../config/app-config.service';
 import { DemoService } from '../demo/demo.service';
@@ -263,6 +263,8 @@ export class ClipEditorService {
       ...(secondarySources ? { secondarySources } : {}),
       ...(settings.splitScreen?.enabled && settings.splitScreen.layout !== 'three_panel' && range?.splitTimeline?.length
         ? { splitTimeline: range.splitTimeline } : {}),
+      ...(settings.splitScreen?.enabled && settings.splitScreen.layout === 'three_panel' && publicPanelImages(range?.panelImages)
+        ? { panelImages: publicPanelImages(range?.panelImages) } : {}),
       ...(captionState.captionCues ? { captionCues: captionState.captionCues } : {}),
       captionSourceStatus: captionState.captionSourceStatus,
       ...(filmstrip ? { filmstrip } : {}),
@@ -811,6 +813,7 @@ export class ClipEditorService {
     if (settings.twoSpeakers) settings.facecam = false;
     if (!settings.facecam) settings.facecamLayout = null;
     if (!settings.splitScreen?.enabled) settings.splitScreen = null;
+    settings.freeCrop = settings.reframe === 'free_crop' ? normalizeFreeCrop(settings.freeCrop) : null;
     if (
       changes.primarySegments === undefined &&
       (changes.start !== current.settings.start || changes.end !== current.settings.end)
@@ -1525,6 +1528,7 @@ export class ClipEditorService {
     if (settings.twoSpeakers) settings.facecam = false;
     if (!settings.facecam) settings.facecamLayout = null;
     if (!settings.splitScreen?.enabled) settings.splitScreen = null;
+    settings.freeCrop = settings.reframe === 'free_crop' ? normalizeFreeCrop(settings.freeCrop) : null;
     if (!settings.captions) settings.captionStyle = null;
     settings.hookText = settings.hookText?.trim() || null;
     if (changes.primarySegments === undefined
@@ -1971,6 +1975,7 @@ function snapshot(clip: EditorClip): EditorSnapshot {
       ...persisted,
       settings: {
         ...persisted.settings,
+        freeCrop: normalizeFreeCrop(persisted.settings.freeCrop),
         ...(persisted.settings.primarySegments === undefined && persisted.range?.primarySegments
           ? { primarySegments: persisted.range.primarySegments } : {}),
         ...(persisted.settings.splitTimeline === undefined && persisted.range?.splitTimeline
@@ -2081,6 +2086,17 @@ function publicSplit(split: SplitScreenConfig | null): ClipEditorSettings['split
     ...(loopSecondary ? { loopSecondary: true } : {}),
     clips: clips.map(({ filePath: _path, ...reference }) => reference),
   };
+}
+
+function publicPanelImages(
+  panelImages?: ThreePanelImages | null,
+): ClipEditorResponse['panelImages'] {
+  if (!panelImages) return null;
+  const strip = ({ filePath: _path, ...image }: ThreePanelImageSource) => image;
+  const top = panelImages.top ? strip(panelImages.top) : undefined;
+  const bottom = panelImages.bottom ? strip(panelImages.bottom) : undefined;
+  if (!top && !bottom) return null;
+  return { ...(top ? { top } : {}), ...(bottom ? { bottom } : {}) };
 }
 
 function publicRange(input?: ManualRange): EditorSnapshot['range'] {

@@ -40,6 +40,7 @@ import {
   DEFAULT_TRANSCRIPT_SOURCE,
   LEGACY_HOOK_DISPLAY_MODE,
   editorEffectiveCuts,
+  isLayeredFreeCropInput,
   normalizeCaptionStyle,
   normalizeCustomHashtags,
   normalizeFreeCrop,
@@ -173,7 +174,11 @@ export class JobsService {
     const description =
       dto.mode === 'auto' ? normalizeDescription(dto.description) : null;
     const reframe = dto.reframe ?? DEFAULT_REFRAME;
-    const freeCrop = reframe === "free_crop" ? normalizeFreeCrop(dto.freeCrop) : null;
+    const normalizedFreeCrop = normalizeFreeCrop(dto.freeCrop);
+    if (isLayeredFreeCropInput(dto.freeCrop) && normalizedFreeCrop === null) {
+      throw new BadRequestException('freeCrop layers must contain 1-4 valid normalized rectangles within [0, 1].');
+    }
+    const freeCrop = reframe === "free_crop" ? normalizedFreeCrop : null;
     const captions = dto.captions ?? true;
     const hookBanner = Boolean(dto.hookBanner ?? false);
     const hookMotion = normalizeHookMotion(dto.hookMotion);
@@ -217,7 +222,7 @@ export class JobsService {
         description,
         mode: dto.mode,
         reframe,
-        freeCrop: freeCrop ?? Prisma.DbNull,
+        freeCrop: freeCrop ? (freeCrop as unknown as Prisma.InputJsonValue) : Prisma.DbNull,
         captions,
         twoSpeakers,
         aspectRatio,
@@ -567,7 +572,11 @@ export class JobsService {
     const description =
       dto.mode === 'auto' ? normalizeDescription(dto.description) : null;
     const reframe = dto.reframe ?? DEFAULT_REFRAME;
-    const freeCrop = reframe === "free_crop" ? normalizeFreeCrop(dto.freeCrop) : null;
+    const normalizedFreeCrop = normalizeFreeCrop(dto.freeCrop);
+    if (isLayeredFreeCropInput(dto.freeCrop) && normalizedFreeCrop === null) {
+      throw new BadRequestException('freeCrop layers must contain 1-4 valid normalized rectangles within [0, 1].');
+    }
+    const freeCrop = reframe === "free_crop" ? normalizedFreeCrop : null;
     const captions = dto.captions ?? true;
     const hookBanner = Boolean(dto.hookBanner ?? false);
     const hookTemplate = normalizeHookTemplate(dto.hookTemplate);
@@ -632,7 +641,7 @@ export class JobsService {
         description,
         mode: dto.mode,
         reframe,
-        freeCrop: freeCrop ?? Prisma.DbNull,
+        freeCrop: freeCrop ? (freeCrop as unknown as Prisma.InputJsonValue) : Prisma.DbNull,
         captions,
         twoSpeakers,
         aspectRatio,

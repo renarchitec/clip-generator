@@ -165,6 +165,11 @@ async fn create_frame(
     {
         return Err(ApiError::bad("Invalid frame request"));
     }
+    if dartclip_core::models::FreeCrop::is_layered_input(&raw["freeCrop"])
+        && dartclip_core::models::FreeCrop::from_value(&raw["freeCrop"]).is_none()
+    {
+        return Err(ApiError::bad("Invalid freeCrop layers"));
+    }
     let mut req: FrameRequest = serde_json::from_value(raw).map_err(ApiError::bad)?;
     if req.aspect_ratio != AspectRatio::Portrait {
         req.two_speakers = false;
@@ -190,6 +195,12 @@ async fn create_frame(
             let (pipeline, _llm) = state.pipeline().await?;
             let result = pipeline.run_frame(&req, &state.0.stop).await?;
             let mut data = json!({"width":result.width,"height":result.height});
+            if let Some(sw) = result.source_width {
+                data["sourceWidth"] = json!(sw);
+            }
+            if let Some(sh) = result.source_height {
+                data["sourceHeight"] = json!(sh);
+            }
             if source_preview {
                 data["videoUrl"] = json!(format!("/api/frames/{task_id}/video"));
             } else {

@@ -1468,15 +1468,18 @@ pub enum ReframeMode {
     FreeCrop,
 }
 
+pub const FREE_CROP_MAX_LAYERS: usize = 4;
+pub const FREE_CROP_BOUNDARY_EPSILON: f64 = 1e-6;
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FreeCrop {
+pub struct LegacyFreeCrop {
     pub center_x: f64,
     pub center_y: f64,
     pub scale: f64,
 }
 
-impl Default for FreeCrop {
+impl Default for LegacyFreeCrop {
     fn default() -> Self {
         Self {
             center_x: 0.5,
@@ -1486,13 +1489,211 @@ impl Default for FreeCrop {
     }
 }
 
-impl FreeCrop {
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreeCropLayer {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub out_x: f64,
+    pub out_y: f64,
+    pub out_width: f64,
+    pub out_height: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FreeCrop {
+    Layered { layers: Vec<FreeCropLayer> },
+    Legacy(LegacyFreeCrop),
+}
+
+impl Default for FreeCrop {
+    fn default() -> Self {
+        Self::Legacy(LegacyFreeCrop::default())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvenPixelRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreeCropLayerPlacement {
+    pub source: EvenPixelRect,
+    pub slot: EvenPixelRect,
+    pub draw: EvenPixelRect,
+}
+
+fn clean_zero(n: f64) -> f64 {
+    if n == 0.0 {
+        0.0
+    } else {
+        n
+    }
+}
+
+fn normalize_unit_range(origin: f64, extent: f64) -> Option<(f64, f64)> {
+    if !origin.is_finite() || !extent.is_finite() {
+        return None;
+    }
+    if !(0.0..=1.0).contains(&origin) || !(extent > 0.0 && extent <= 1.0) {
+        return None;
+    }
+    let sum = origin + extent;
+    if sum > 1.0 + FREE_CROP_BOUNDARY_EPSILON {
+        return None;
+    }
+    let clamped_extent = if sum > 1.0 { 1.0 - origin } else { extent };
+    if !(clamped_extent > 0.0 && clamped_extent <= 1.0) {
+        return None;
+    }
+    Some((clean_zero(origin), clean_zero(clamped_extent)))
+}
+
+impl FreeCropLayer {
     pub fn from_value(value: &Value) -> Option<Self> {
-        let crop: Self = serde_json::from_value(value.clone()).ok()?;
-        ((0. ..=1.).contains(&crop.center_x)
-            && (0. ..=1.).contains(&crop.center_y)
-            && (1. ..=8.).contains(&crop.scale))
-        .then_some(crop)
+        let obj = value.as_object()?;
+        let num = |k: &str| obj.get(k)?.as_f64().filter(|n| n.is_finite());
+        let (x, width) = normalize_unit_range(num("x")?, num("width")?)?;
+        let (y, height) = normalize_unit_range(num("y")?, num("height")?)?;
+        let (out_x, out_width) = normalize_unit_range(num("outX")?, num("outWidth")?)?;
+        let (out_y, out_height) = normalize_unit_range(num("outY")?, num("outHeight")?)?;
+        Some(Self {
+            x,
+            y,
+            width,
+            height,
+            out_x,
+            out_y,
+            out_width,
+            out_height,
+        })
+    }
+}
+
+impl FreeCrop {
+    pub fn is_layered_input(value: &Value) -> bool {
+        value
+            .as_object()
+            .is_some_and(|obj| obj.contains_key("layers"))
+    }
+
+    pub fn from_value(value: &Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        if obj.contains_key("layers") {
+            let items = obj.get("layers")?.as_array()?;
+            if items.is_empty() || items.len() > FREE_CROP_MAX_LAYERS {
+                return None;
+            }
+            let layers = items
+                .iter()
+                .map(FreeCropLayer::from_value)
+                .collect::<Option<Vec<_>>>()?;
+            return Some(Self::Layered { layers });
+        }
+        let num = |k: &str| obj.get(k)?.as_f64().filter(|n| n.is_finite());
+        let center_x = num("centerX")?;
+        let center_y = num("centerY")?;
+        let scale = num("scale")?;
+        ((0. ..=1.).contains(&center_x)
+            && (0. ..=1.).contains(&center_y)
+            && (1. ..=8.).contains(&scale))
+        .then_some(Self::Legacy(LegacyFreeCrop {
+            center_x: clean_zero(center_x),
+            center_y: clean_zero(center_y),
+            scale: clean_zero(scale),
+        }))
+    }
+
+    pub fn layers(&self) -> Option<&[FreeCropLayer]> {
+        match self {
+            Self::Layered { layers } => Some(layers.as_slice()),
+            Self::Legacy(_) => None,
+        }
+    }
+
+    pub fn legacy(&self) -> Option<LegacyFreeCrop> {
+        match self {
+            Self::Legacy(crop) => Some(*crop),
+            Self::Layered { .. } => None,
+        }
+    }
+}
+
+pub fn round_even_px(t: f64) -> u32 {
+    if !t.is_finite() || t <= 0.0 {
+        return 0;
+    }
+    (2.0 * (t / 2.0 + 0.5).floor()) as u32
+}
+
+pub fn floor_even_px(t: f64) -> u32 {
+    if !t.is_finite() || t <= 0.0 {
+        return 0;
+    }
+    (2.0 * (t / 2.0).floor()) as u32
+}
+
+pub fn normalize_even_dimension(size: u32) -> u32 {
+    ((size / 2) * 2).max(2)
+}
+
+pub fn snap_normalized_axis_even(origin: f64, extent: f64, total_even_px: u32) -> (u32, u32) {
+    let dim = normalize_even_dimension(total_even_px);
+    let d = dim as f64;
+    let a = round_even_px(origin * d).min(dim - 2);
+    let b = round_even_px((origin + extent) * d).clamp(a + 2, dim);
+    (a, b - a)
+}
+
+pub fn compute_free_crop_layer_placement(
+    layer: &FreeCropLayer,
+    source_width: u32,
+    source_height: u32,
+    target_width: u32,
+    target_height: u32,
+) -> FreeCropLayerPlacement {
+    let src_w = normalize_even_dimension(source_width);
+    let src_h = normalize_even_dimension(source_height);
+    let dst_w = normalize_even_dimension(target_width);
+    let dst_h = normalize_even_dimension(target_height);
+
+    let (sx, sw) = snap_normalized_axis_even(layer.x, layer.width, src_w);
+    let (sy, sh) = snap_normalized_axis_even(layer.y, layer.height, src_h);
+    let (ax, slot_w) = snap_normalized_axis_even(layer.out_x, layer.out_width, dst_w);
+    let (ay, slot_h) = snap_normalized_axis_even(layer.out_y, layer.out_height, dst_h);
+
+    let k = (slot_w as f64 / sw as f64).min(slot_h as f64 / sh as f64);
+    let draw_w = round_even_px(sw as f64 * k).clamp(2, slot_w);
+    let draw_h = round_even_px(sh as f64 * k).clamp(2, slot_h);
+    let dx = ax + floor_even_px((slot_w - draw_w) as f64 / 2.0);
+    let dy = ay + floor_even_px((slot_h - draw_h) as f64 / 2.0);
+
+    FreeCropLayerPlacement {
+        source: EvenPixelRect {
+            x: sx,
+            y: sy,
+            width: sw,
+            height: sh,
+        },
+        slot: EvenPixelRect {
+            x: ax,
+            y: ay,
+            width: slot_w,
+            height: slot_h,
+        },
+        draw: EvenPixelRect {
+            x: dx,
+            y: dy,
+            width: draw_w,
+            height: draw_h,
+        },
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -2417,9 +2618,7 @@ pub enum SplitPart {
         loop_secondary: Option<bool>,
     },
     #[serde(rename_all = "camelCase")]
-    Empty {
-        primary_cut_indices: Vec<usize>,
-    },
+    Empty { primary_cut_indices: Vec<usize> },
     #[serde(rename_all = "camelCase")]
     Banners {
         primary_cut_indices: Vec<usize>,
@@ -2510,11 +2709,18 @@ impl SplitPart {
                         if let Some(imgs) = panel_images {
                             for side in [&imgs.top, &imgs.bottom].into_iter().flatten() {
                                 if side.file_path.as_deref().is_some_and(|p| !p.is_empty()) {
-                                    bail!("splitParts[{i}]: client-supplied filePath is not allowed");
+                                    bail!(
+                                        "splitParts[{i}]: client-supplied filePath is not allowed"
+                                    );
                                 }
                                 if side.kind != MediaSourceKind::Upload
                                     || side.media_type != MediaType::Image
-                                    || side.media_id.as_deref().map(str::trim).unwrap_or("").is_empty()
+                                    || side
+                                        .media_id
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .unwrap_or("")
+                                        .is_empty()
                                 {
                                     bail!("splitParts[{i}]: invalid three-panel image source");
                                 }
@@ -2553,12 +2759,16 @@ impl SplitPart {
                         bail!("splitParts[{i}]: three-panel layout permits only banners entries");
                     }
                     if !(1..=30).contains(&split_timeline.len()) {
-                        bail!("splitParts[{i}]: splitTimeline must contain between 1 and 30 segments");
+                        bail!(
+                            "splitParts[{i}]: splitTimeline must contain between 1 and 30 segments"
+                        );
                     }
                     let norm_offset = match *sync_offset_sec {
                         Some(v) => {
                             if !v.is_finite() || !(-300.0..=300.0).contains(&v) {
-                                bail!("splitParts[{i}]: syncOffsetSec must be between -300 and 300");
+                                bail!(
+                                    "splitParts[{i}]: syncOffsetSec must be between -300 and 300"
+                                );
                             }
                             let rounded = (v * 100.).round() / 100.;
                             (rounded.abs() >= 1e-4).then_some(rounded)
@@ -2587,10 +2797,11 @@ impl SplitPart {
                             || seg.at_end < 0.
                             || seg.at_end - seg.at_start < 0.2 - 1e-9
                         {
-                            bail!("splitParts[{i}].splitTimeline[{seg_idx}]: invalid segment bounds");
+                            bail!(
+                                "splitParts[{i}].splitTimeline[{seg_idx}]: invalid segment bounds"
+                            );
                         }
-                        if seg_idx > 0
-                            && seg.at_start < split_timeline[seg_idx - 1].at_end - 0.001
+                        if seg_idx > 0 && seg.at_start < split_timeline[seg_idx - 1].at_end - 0.001
                         {
                             bail!("splitParts[{i}].splitTimeline[{seg_idx}]: segments must be sorted and non-overlapping");
                         }
@@ -3195,6 +3406,11 @@ impl JobData {
         if facecam_layout.is_some_and(|layout| !layout.is_valid()) {
             bail!("invalid normalized facecamLayout");
         }
+        let raw_free_crop = &v["freeCrop"];
+        let parsed_free_crop = FreeCrop::from_value(raw_free_crop);
+        if FreeCrop::is_layered_input(raw_free_crop) && parsed_free_crop.is_none() {
+            bail!("freeCrop layers tidak valid (harus 1-4 layer dalam rentang 0..=1)");
+        }
         Ok(Self {
             job_id: required(&["jobId", "job_id"])?,
             url: payload_url(&v, false).ok_or_else(|| anyhow!("url wajib diisi"))?,
@@ -3221,7 +3437,7 @@ impl JobData {
             mode,
             reframe,
             free_crop: if reframe == ReframeMode::FreeCrop {
-                FreeCrop::from_value(&v["freeCrop"])
+                parsed_free_crop
             } else {
                 None
             },
@@ -3511,6 +3727,11 @@ tolerant!(FrameRequest, |v: &Value| {
                 .to_owned(),
         ),
     };
+    let raw_free_crop = &v["freeCrop"];
+    let free_crop = FreeCrop::from_value(raw_free_crop);
+    if FreeCrop::is_layered_input(raw_free_crop) && free_crop.is_none() {
+        return None;
+    }
     Some(Self {
         url,
         live_stream_id,
@@ -3520,7 +3741,7 @@ tolerant!(FrameRequest, |v: &Value| {
         out_path,
         source_preview: boolean(&v["sourcePreview"], false),
         aspect_ratio,
-        free_crop: FreeCrop::from_value(&v["freeCrop"]),
+        free_crop,
         reframe: serde_json::from_value(v["reframe"].clone()).unwrap_or_default(),
         two_speakers: truthy(get(&["twoSpeakers", "two_speakers"])),
         facecam: truthy(&v["facecam"]),
@@ -3540,6 +3761,10 @@ pub struct FrameResult {
     pub file: String,
     pub width: u32,
     pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_height: Option<u32>,
     #[serde(alias = "at_sec")]
     pub at_sec: f64,
 }
@@ -3741,7 +3966,9 @@ impl EditorSourceRequest {
                     }
                 })
                 .sum()
-        } else if self.start_sec.is_finite() && self.end_sec.is_finite() && self.end_sec > self.start_sec
+        } else if self.start_sec.is_finite()
+            && self.end_sec.is_finite()
+            && self.end_sec > self.start_sec
         {
             self.end_sec - self.start_sec
         } else {
@@ -3990,6 +4217,91 @@ mod tests {
         raw["freeCrop"] = json!({"centerX": 0.8, "scale": 3});
         assert_eq!(JobData::from_json(raw).unwrap().free_crop, None);
     }
+
+    #[test]
+    fn layered_free_crop_validation_and_snapping_math() {
+        let l1 = json!({"x": 0.0, "y": 0.1, "width": 1.0, "height": 0.8, "outX": 0.0, "outY": 0.0, "outWidth": 1.0, "outHeight": 1.0});
+        let l2 = json!({"x": 0.07, "y": 0.12, "width": 0.28, "height": 0.28, "outX": 0.67, "outY": 0.05, "outWidth": 0.28, "outHeight": 0.24});
+        let l3 = json!({"x": 0.5, "y": 0.5, "width": 0.5000004, "height": 0.5, "outX": 0.0, "outY": 0.5, "outWidth": 0.5, "outHeight": 0.5});
+        let l4 = json!({"x": 0.1, "y": 0.1, "width": 0.2, "height": 0.2, "outX": 0.5, "outY": 0.5, "outWidth": 0.5, "outHeight": 0.5});
+
+        // 1 layer & 4 layers valid, epsilon clamped cleanly
+        let parsed = FreeCrop::from_value(&json!({"layers": [l1, l2, l3, l4]})).unwrap();
+        let layers = parsed.layers().unwrap();
+        assert_eq!(layers.len(), 4);
+        assert_eq!(layers[2].x + layers[2].width, 1.0);
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap()["layers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+
+        // Malformed layered rejected (0, 5, out-of-bounds, sum > 1 + eps, mixed with legacy)
+        for bad in [
+            json!({"layers": []}),
+            json!({"layers": [l1, l2, l3, l4, l1]}),
+            json!({"layers": [{"x": 0.6, "y": 0, "width": 0.5, "height": 0.5, "outX": 0, "outY": 0, "outWidth": 1, "outHeight": 1}]}),
+            json!({"layers": [{"x": 0, "y": 0, "width": 0, "height": 0.5, "outX": 0, "outY": 0, "outWidth": 1, "outHeight": 1}]}),
+            json!({"layers": [], "centerX": 0.5, "centerY": 0.5, "scale": 1.0}),
+        ] {
+            assert_eq!(FreeCrop::from_value(&bad), None);
+            assert!(JobData::from_json(
+                json!({"jobId": "bad", "url": "local", "reframe": "free_crop", "freeCrop": bad})
+            )
+            .is_err());
+            let frame_res: Result<FrameRequest, _> = serde_json::from_value(json!({
+                "url": "https://example.com/v.mp4",
+                "atSec": 1.0,
+                "outPath": ".frames/a.jpg",
+                "aspectRatio": "9:16",
+                "reframe": "free_crop",
+                "freeCrop": bad,
+            }));
+            assert!(frame_res.is_err());
+        }
+
+        // Exact even-pixel snapping math: shared edge & aspect-preserving contain
+        let left = compute_free_crop_layer_placement(
+            &FreeCropLayer {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+                out_x: 0.0,
+                out_y: 0.0,
+                out_width: 0.33,
+                out_height: 1.0,
+            },
+            1920,
+            1080,
+            1080,
+            1920,
+        );
+        let right = compute_free_crop_layer_placement(
+            &FreeCropLayer {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+                out_x: 0.33,
+                out_y: 0.0,
+                out_width: 0.67,
+                out_height: 1.0,
+            },
+            1920,
+            1080,
+            1080,
+            1920,
+        );
+        assert_eq!(left.slot.x + left.slot.width, right.slot.x);
+        assert_eq!(right.slot.x + right.slot.width, 1080);
+        assert_eq!(left.draw.width % 2, 0);
+        assert_eq!(left.draw.height % 2, 0);
+        assert_eq!(left.draw.x % 2, 0);
+        assert_eq!(left.draw.y % 2, 0);
+    }
     #[test]
     fn caption_preset_is_recomputed() {
         let s: CaptionStyle = serde_json::from_value(
@@ -4190,10 +4502,7 @@ mod transcript_source_tests {
             ("cassette_label", HookTemplate::CassetteLabel),
             ("drop_sticker", HookTemplate::DropSticker),
         ];
-        assert_eq!(
-            expected.map(|(_, tpl)| tpl),
-            HookTemplate::ALL
-        );
+        assert_eq!(expected.map(|(_, tpl)| tpl), HookTemplate::ALL);
         for (key, template) in expected {
             assert_eq!(
                 HookTemplate::from_value(&json!(format!("  {}  ", key.to_ascii_uppercase()))),

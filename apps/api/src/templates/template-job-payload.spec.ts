@@ -239,3 +239,24 @@ test('summarizeTemplateSettings names the key settings', () => {
   }
   assert.match(summarizeTemplateSettings(sanitizeTemplateSettings({ captions: false, hookBanner: false })), /captions off · no hook · no watermark · no outro/);
 });
+
+test('template job payload preserves layered freeCrop even when split screen is pruned', () => {
+  const layered = {
+    layers: [{ x: 0, y: 0, width: 1, height: 1, outX: 0, outY: 0, outWidth: 1, outHeight: 1 }],
+  };
+  const withBrokenSplit = sanitizeTemplateSettings({
+    aspectRatio: '9:16',
+    reframe: 'free_crop',
+    freeCrop: layered,
+    splitScreen: {
+      enabled: true,
+      layout: 'three_panel',
+      clips: [{ id: 'panel-top', kind: 'upload', mediaType: 'image', mediaId: 'm1', label: 'Top' }],
+    },
+  });
+  const { payload, skipped } = buildTemplateJobPayload(withBrokenSplit, {}, { isDemo: false });
+  assert.equal(payload.reframe, 'free_crop');
+  assert.deepEqual(payload.freeCrop, layered);
+  assert.equal(payload.splitScreen, null);
+  assert.match(skipped.join('\n'), /three-panel/);
+});

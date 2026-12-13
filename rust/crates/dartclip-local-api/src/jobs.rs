@@ -669,7 +669,9 @@ async fn resolve_job_sources(state: &AppState, raw: &mut Value) -> ApiResult<Opt
 }
 
 fn validate_manual_cuts(raw: &mut Value, primary_duration: Option<f64>) -> ApiResult<()> {
-    use dartclip_core::models::{MediaCutSegment, SplitPart, SplitScreenConfig, SplitScreenSegment};
+    use dartclip_core::models::{
+        MediaCutSegment, SplitPart, SplitScreenConfig, SplitScreenSegment,
+    };
 
     let split = raw["splitScreen"].clone();
     let split_cfg: Option<SplitScreenConfig> = if split["enabled"] == true {
@@ -703,9 +705,7 @@ fn validate_manual_cuts(raw: &mut Value, primary_duration: Option<f64>) -> ApiRe
             .unwrap_or(&range["split_timeline"])
             .clone();
         let has_timeline = !timeline.is_null();
-        let has_panel_images = range
-            .get("panelImages")
-            .is_some_and(|v| !v.is_null());
+        let has_panel_images = range.get("panelImages").is_some_and(|v| !v.is_null());
         if has_timeline {
             let invalid = || ApiError::bad(format!("Invalid ranges[{i}].splitTimeline"));
             let cuts: Vec<SplitScreenSegment> =
@@ -725,9 +725,15 @@ fn validate_manual_cuts(raw: &mut Value, primary_duration: Option<f64>) -> ApiRe
                 return Err(invalid());
             }
         }
-        if let Some(raw_parts) = range.get("splitParts").or_else(|| range.get("split_parts")).cloned() {
+        if let Some(raw_parts) = range
+            .get("splitParts")
+            .or_else(|| range.get("split_parts"))
+            .cloned()
+        {
             if raw_parts.is_null() {
-                return Err(ApiError::bad(format!("Invalid ranges[{i}].splitParts: null is not allowed on job create")));
+                return Err(ApiError::bad(format!(
+                    "Invalid ranges[{i}].splitParts: null is not allowed on job create"
+                )));
             }
             if has_timeline || has_panel_images {
                 return Err(ApiError::bad(format!("Invalid ranges[{i}].splitParts: mutually exclusive with splitTimeline and panelImages")));
@@ -737,13 +743,9 @@ fn validate_manual_cuts(raw: &mut Value, primary_duration: Option<f64>) -> ApiRe
             let start = range["start"].as_f64().unwrap_or(0.);
             let end = range["end"].as_f64().unwrap_or(0.);
             let effective = MediaCutSegment::effective_cuts(start, end, parsed_primary.as_deref());
-            let normalized = SplitPart::validate_and_normalize(
-                &parts,
-                &effective,
-                split_cfg.as_ref(),
-                false,
-            )
-            .map_err(|e| ApiError::bad(format!("Invalid ranges[{i}].splitParts: {e}")))?;
+            let normalized =
+                SplitPart::validate_and_normalize(&parts, &effective, split_cfg.as_ref(), false)
+                    .map_err(|e| ApiError::bad(format!("Invalid ranges[{i}].splitParts: {e}")))?;
             range["splitParts"] = json!(normalized);
         }
     }
@@ -917,7 +919,7 @@ fn enqueue(
     let c = Columns::of(&job)?;
     let v = &c.value;
     let at = now();
-    db.execute("INSERT INTO jobs (id,url,mode,reframe,captions,two_speakers,facecam,aspect_ratio,caption_language,custom_hashtags_json,max_source_sec,description,clip_count,target_duration_sec,ranges_json,caption_style_json,watermark_json,outro_json,hook_banner,normalize_audio,created_at,updated_at,transcript_source,primary_source_json,split_screen_json,source_watermark_json,hook_template,hook_motion_entrance,hook_motion_exit,live_stream_id,run_seq,free_crop_json,workspace_id,engagement_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?21,?22,?23,?24,?25,?26,?27,?28,?29,1,?30,?31,?32)", params![job.job_id, job.url, v["mode"].as_str(), v["reframe"].as_str(), job.captions, job.two_speakers, job.facecam, v["aspectRatio"].as_str(), job.caption_language, v["customHashtags"].to_string(), job.max_source_sec, job.description, job.params.clip_count, job.params.target_duration_sec, c.ranges, c.style, watermark.to_string(), outro.to_string(), job.hook_banner, job.normalize_audio, at, v["transcriptSource"].as_str(), c.primary, c.split, c.source_watermark, v["hookTemplate"].as_str(), job.hook_motion.entrance.as_str(), job.hook_motion.exit.as_str(), job.live_stream_id, job.free_crop.map(|_| v["freeCrop"].to_string()), workspace_id, c.engagement])?;
+    db.execute("INSERT INTO jobs (id,url,mode,reframe,captions,two_speakers,facecam,aspect_ratio,caption_language,custom_hashtags_json,max_source_sec,description,clip_count,target_duration_sec,ranges_json,caption_style_json,watermark_json,outro_json,hook_banner,normalize_audio,created_at,updated_at,transcript_source,primary_source_json,split_screen_json,source_watermark_json,hook_template,hook_motion_entrance,hook_motion_exit,live_stream_id,run_seq,free_crop_json,workspace_id,engagement_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?21,?22,?23,?24,?25,?26,?27,?28,?29,1,?30,?31,?32)", params![job.job_id, job.url, v["mode"].as_str(), v["reframe"].as_str(), job.captions, job.two_speakers, job.facecam, v["aspectRatio"].as_str(), job.caption_language, v["customHashtags"].to_string(), job.max_source_sec, job.description, job.params.clip_count, job.params.target_duration_sec, c.ranges, c.style, watermark.to_string(), outro.to_string(), job.hook_banner, job.normalize_audio, at, v["transcriptSource"].as_str(), c.primary, c.split, c.source_watermark, v["hookTemplate"].as_str(), job.hook_motion.entrance.as_str(), job.hook_motion.exit.as_str(), job.live_stream_id, job.free_crop.as_ref().and_then(|crop| serde_json::to_string(crop).ok()), workspace_id, c.engagement])?;
     db.execute(
         "INSERT INTO editor_jobs(job_id, snapshot) VALUES (?1, ?2)",
         params![job.job_id, v.to_string()],
@@ -1038,7 +1040,7 @@ fn replace_run(
         vec![]
     };
     let tx = db.unchecked_transaction()?;
-    tx.execute("UPDATE jobs SET url=?2,mode=?3,reframe=?4,captions=?5,two_speakers=?6,facecam=?7,aspect_ratio=?8,caption_language=?9,custom_hashtags_json=?10,max_source_sec=?11,description=?12,clip_count=?13,target_duration_sec=?14,ranges_json=?15,caption_style_json=?16,watermark_json=?17,outro_json=?18,hook_banner=?19,normalize_audio=?20,updated_at=?21,transcript_source=?22,primary_source_json=?23,split_screen_json=?24,source_watermark_json=?25,hook_template=?26,hook_motion_entrance=?27,hook_motion_exit=?28,run_seq=?29,live_stream_id=?30,free_crop_json=?31,workspace_id=CASE WHEN ?32 THEN ?33 ELSE workspace_id END,engagement_json=?34,status='queued',stage=NULL,progress=0,message=NULL,error=NULL,started_at=NULL,finished_at=NULL WHERE id=?1", params![id, job.url, v["mode"].as_str(), v["reframe"].as_str(), job.captions, job.two_speakers, job.facecam, v["aspectRatio"].as_str(), job.caption_language, v["customHashtags"].to_string(), job.max_source_sec, job.description, job.params.clip_count, job.params.target_duration_sec, c.ranges, c.style, watermark.to_string(), outro.to_string(), job.hook_banner, job.normalize_audio, now(), v["transcriptSource"].as_str(), c.primary, c.split, c.source_watermark, v["hookTemplate"].as_str(), job.hook_motion.entrance.as_str(), job.hook_motion.exit.as_str(), next, job.live_stream_id, job.free_crop.map(|_| v["freeCrop"].to_string()), workspace_id.is_some(), workspace_id.flatten(), c.engagement])?;
+    tx.execute("UPDATE jobs SET url=?2,mode=?3,reframe=?4,captions=?5,two_speakers=?6,facecam=?7,aspect_ratio=?8,caption_language=?9,custom_hashtags_json=?10,max_source_sec=?11,description=?12,clip_count=?13,target_duration_sec=?14,ranges_json=?15,caption_style_json=?16,watermark_json=?17,outro_json=?18,hook_banner=?19,normalize_audio=?20,updated_at=?21,transcript_source=?22,primary_source_json=?23,split_screen_json=?24,source_watermark_json=?25,hook_template=?26,hook_motion_entrance=?27,hook_motion_exit=?28,run_seq=?29,live_stream_id=?30,free_crop_json=?31,workspace_id=CASE WHEN ?32 THEN ?33 ELSE workspace_id END,engagement_json=?34,status='queued',stage=NULL,progress=0,message=NULL,error=NULL,started_at=NULL,finished_at=NULL WHERE id=?1", params![id, job.url, v["mode"].as_str(), v["reframe"].as_str(), job.captions, job.two_speakers, job.facecam, v["aspectRatio"].as_str(), job.caption_language, v["customHashtags"].to_string(), job.max_source_sec, job.description, job.params.clip_count, job.params.target_duration_sec, c.ranges, c.style, watermark.to_string(), outro.to_string(), job.hook_banner, job.normalize_audio, now(), v["transcriptSource"].as_str(), c.primary, c.split, c.source_watermark, v["hookTemplate"].as_str(), job.hook_motion.entrance.as_str(), job.hook_motion.exit.as_str(), next, job.live_stream_id, job.free_crop.as_ref().and_then(|crop| serde_json::to_string(crop).ok()), workspace_id.is_some(), workspace_id.flatten(), c.engagement])?;
     tx.execute(
         "INSERT INTO editor_jobs(job_id, snapshot) VALUES (?1, ?2) ON CONFLICT(job_id) DO UPDATE SET snapshot=excluded.snapshot",
         params![id, v.to_string()],

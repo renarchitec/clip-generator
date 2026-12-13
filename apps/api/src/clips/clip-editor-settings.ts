@@ -12,6 +12,8 @@ import {
   EDITOR_MAX_PREP_RANGES,
   EDITOR_MAX_PREP_SPAN_SEC,
   EDITOR_MIN_SEGMENT_FRAMES,
+  FREE_CROP_BOUNDARY_EPSILON,
+  FREE_CROP_MAX_LAYERS,
   HOOK_MOTION_PRESETS,
   HOOK_TEMPLATES,
   MOTION_EASINGS,
@@ -23,6 +25,7 @@ import {
   editorSegmentFrames,
   normalizeCaptionStyle,
   normalizeCustomHashtags,
+  normalizeFreeCrop,
   normalizeHookMotion,
   normalizeSplitSyncOffset,
 } from '@clipper/shared';
@@ -41,6 +44,35 @@ const ClipEditorJobFields = PickType(CreateJobDto, ['captionStyle', 'sourceWater
 const unit = z.number().finite().min(0).max(1);
 const rect = z.object({ x: unit, y: unit, w: unit.positive(), h: unit.positive() }).strict()
   .refine(({ x, y, w, h }) => x + w <= 1 + 1e-9 && y + h <= 1 + 1e-9, 'Crop must fit inside the source.');
+
+const freeCropLayerSchema = z.object({
+  x: unit,
+  y: unit,
+  width: unit.gt(0),
+  height: unit.gt(0),
+  outX: unit,
+  outY: unit,
+  outWidth: unit.gt(0),
+  outHeight: unit.gt(0),
+}).strict().superRefine((layer, ctx) => {
+  if (layer.x + layer.width > 1 + FREE_CROP_BOUNDARY_EPSILON) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['width'], message: 'x + width must be <= 1.' });
+  }
+  if (layer.y + layer.height > 1 + FREE_CROP_BOUNDARY_EPSILON) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['height'], message: 'y + height must be <= 1.' });
+  }
+  if (layer.outX + layer.outWidth > 1 + FREE_CROP_BOUNDARY_EPSILON) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['outWidth'], message: 'outX + outWidth must be <= 1.' });
+  }
+  if (layer.outY + layer.outHeight > 1 + FREE_CROP_BOUNDARY_EPSILON) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['outHeight'], message: 'outY + outHeight must be <= 1.' });
+  }
+});
+
+const freeCropSchema = z.union([
+  z.object({ centerX: unit, centerY: unit, scale: z.number().finite().min(1).max(8) }).strict(),
+  z.object({ layers: z.array(freeCropLayerSchema).min(1).max(FREE_CROP_MAX_LAYERS) }).strict(),
+]);
 
 const time = z.number().finite().nonnegative();
 function validCuts(windows: [number, number][]) {
@@ -266,7 +298,7 @@ const settingsSchema = z.object({
   captionCueEdits: z.array(captionCueEditSchema).max(EDITOR_CAPTION_EDIT_MAX).nullable().optional(),
   motionSegments: z.array(motionSegmentSchema).max(EDITOR_MAX_MOTION_SEGMENTS).nullable().optional(),
   reframe: z.enum(REFRAME_MODES).optional(),
-  freeCrop: z.object({ centerX: unit, centerY: unit, scale: z.number().finite().min(1).max(8) }).nullable().optional(),
+  freeCrop: freeCropSchema.nullable().optional(),
   captions: z.boolean().optional(),
   hookBanner: z.boolean().optional(),
   hookDisplayMode: hookDisplayModeSchema.optional(),
@@ -356,6 +388,7 @@ function normalizeValidatedSettings(
 
   return {
     ...rest,
+    ...(rest.freeCrop !== undefined ? { freeCrop: rest.freeCrop === null ? null : normalizeFreeCrop(rest.freeCrop) } : {}),
     ...(normalizedPrimarySegments !== undefined ? { primarySegments: normalizedPrimarySegments } : {}),
     ...(normalizedCaptionCueEdits !== undefined ? { captionCueEdits: normalizedCaptionCueEdits } : {}),
     ...(normalizedMotionSegments !== undefined ? { motionSegments: normalizedMotionSegments } : {}),

@@ -1,4 +1,4 @@
-import { HttpException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { BadRequestException, HttpException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { YtdlpCookiesService } from '../ytdlp-cookies/ytdlp-cookies.service';
 import { InjectQueue } from '@nestjs/bullmq';
 import { randomUUID } from 'node:crypto';
@@ -7,7 +7,7 @@ import { createReadStream } from 'node:fs';
 import type { Response } from 'express';
 import { Queue } from 'bullmq';
 import type { FrameJobData, FrameStatus } from '@clipper/shared';
-import { normalizeCaptionStyle, normalizeFreeCrop } from '@clipper/shared';
+import { isLayeredFreeCropInput, normalizeCaptionStyle, normalizeFreeCrop } from '@clipper/shared';
 import { AppConfig } from '../config/app-config.service';
 import { resolveClipPath } from '../clips/clip-path';
 import { MediaResolverService } from '../media/media-resolver.service';
@@ -42,9 +42,13 @@ export class FramesService {
     const splitScreen = await this.mediaResolver.resolveSplitScreen(userId, dto.splitScreen, {
       aspectRatio, twoSpeakers: dto.twoSpeakers, facecam: dto.facecam,
     });
+    const normalizedFreeCrop = normalizeFreeCrop(dto.freeCrop);
+    if (isLayeredFreeCropInput(dto.freeCrop) && normalizedFreeCrop === null) {
+      throw new BadRequestException('freeCrop layers must contain 1-4 valid normalized rectangles within [0, 1].');
+    }
     const data: FrameJobData = {
       url, primarySource, splitScreen, atSec: dto.atSec, aspectRatio, liveStreamId: dto.liveStreamId,
-      reframe: dto.reframe, freeCrop: normalizeFreeCrop(dto.freeCrop), twoSpeakers, facecam, captions: dto.captions ?? true,
+      reframe: dto.reframe, freeCrop: normalizedFreeCrop, twoSpeakers, facecam, captions: dto.captions ?? true,
       hookBanner: dto.hookBanner ?? false,
       captionSample: 'Sample caption', captionStyle: normalizeCaptionStyle(dto.captionStyle), outPath: `.frames/${id}.jpg`, userId,
     };
@@ -66,6 +70,8 @@ export class FramesService {
       ...(state === 'failed' ? { error: job.failedReason || 'Frame gagal tanpa alasan yang dilaporkan.' } : {}),
       ...(result.width !== undefined ? { width: result.width } : {}),
       ...(result.height !== undefined ? { height: result.height } : {}),
+      ...(result.sourceWidth !== undefined ? { sourceWidth: result.sourceWidth } : {}),
+      ...(result.sourceHeight !== undefined ? { sourceHeight: result.sourceHeight } : {}),
       atSec: job.data.atSec,
       ...(state === 'completed' ? (job.data.sourcePreview
         ? { videoUrl: `/api/frames/${id}/video` }
@@ -103,9 +109,14 @@ export class FramesService {
   }
 }
 function toStatus(state: string): FrameStatus { if (state === 'completed') return 'done'; if (state === 'failed') return 'failed'; if (state === 'active') return 'running'; return 'queued'; }
-function parseResult(value: unknown): { width?: number; height?: number } {
+function parseResult(value: unknown): { width?: number; height?: number; sourceWidth?: number; sourceHeight?: number } {
   if (typeof value === 'string') { try { value = JSON.parse(value); } catch { return {}; } }
   if (!value || typeof value !== 'object') return {};
-  const { width, height } = value as Record<string, unknown>;
-  return { ...(typeof width === 'number' ? { width } : {}), ...(typeof height === 'number' ? { height } : {}) };
+  const { width, height, sourceWidth, sourceHeight } = value as Record<string, unknown>;
+  return {
+    ...(typeof width === 'number' ? { width } : {}),
+    ...(typeof height === 'number' ? { height } : {}),
+    ...(typeof sourceWidth === 'number' ? { sourceWidth } : {}),
+    ...(typeof sourceHeight === 'number' ? { sourceHeight } : {}),
+  };
 }

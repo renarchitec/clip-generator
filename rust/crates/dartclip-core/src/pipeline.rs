@@ -398,9 +398,9 @@ pub fn center_crop(w: u32, h: u32) -> String {
         "crop=w='min(in_w,ih*{ratio:.5})':h='min(in_h,iw/{ratio:.5})':x='(in_w-out_w)/2':y='(in_h-out_h)/2',scale={w}:{h},setsar=1"
     )
 }
-fn free_crop_filter(crop: FreeCrop, w: u32, h: u32) -> String {
+fn free_crop_filter(crop: LegacyFreeCrop, w: u32, h: u32) -> String {
     let ratio = w as f64 / h as f64;
-    let FreeCrop {
+    let LegacyFreeCrop {
         center_x,
         center_y,
         scale,
@@ -408,6 +408,77 @@ fn free_crop_filter(crop: FreeCrop, w: u32, h: u32) -> String {
     format!(
         "crop=w='max(hsub,min(iw,ih*{ratio}/sar)/{scale})':h='max(vsub,min(ih,iw*sar/{ratio})/{scale})':x='clip({center_x}*iw-ow/2,0,iw-ow)':y='clip({center_y}*ih-oh/2,0,ih-oh)',scale={w}:{h},setsar=1"
     )
+}
+pub(crate) fn layered_crop_for(
+    reframe: ReframeMode,
+    free_crop: Option<&FreeCrop>,
+) -> Option<&[FreeCropLayer]> {
+    if reframe == ReframeMode::FreeCrop {
+        free_crop.and_then(FreeCrop::layers)
+    } else {
+        None
+    }
+}
+pub(crate) fn layered_free_crop_graph(
+    input_label: &str,
+    layers: &[FreeCropLayer],
+    target_w: u32,
+    target_h: u32,
+    out_label: &str,
+    namespace: &str,
+) -> Vec<String> {
+    let dst_w = normalize_even_dimension(target_w);
+    let dst_h = normalize_even_dimension(target_h);
+    let n = layers.len();
+    debug_assert!((1..=FREE_CROP_MAX_LAYERS).contains(&n));
+
+    let mut graph = Vec::with_capacity(n * 2 + 2);
+    let split_outs: String = (0..=n).map(|i| format!("[{namespace}s{i}]")).collect();
+    graph.push(format!(
+        "{input_label}scale=w='max(2,2*floor(iw*sar/2))':h='max(2,2*floor(ih/2))',setsar=1,format=yuv420p,split={}{split_outs}",
+        n + 1
+    ));
+    graph.push(format!(
+        "[{namespace}s0]scale={dst_w}:{dst_h},setsar=1,drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill[{namespace}c0]"
+    ));
+
+    for (idx, layer) in layers.iter().enumerate() {
+        let (ax, slot_w) = snap_normalized_axis_even(layer.out_x, layer.out_width, dst_w);
+        let (ay, slot_h) = snap_normalized_axis_even(layer.out_y, layer.out_height, dst_h);
+        let x0 = layer.x;
+        let x1 = (layer.x + layer.width).min(1.0);
+        let y0 = layer.y;
+        let y1 = (layer.y + layer.height).min(1.0);
+
+        let sx_expr = format!("clip(2*floor({x0:.10}*iw/2+0.5),0,iw-2)");
+        let sw_expr = format!("clip(2*floor({x1:.10}*iw/2+0.5),{sx_expr}+2,iw)-({sx_expr})");
+        let sy_expr = format!("clip(2*floor({y0:.10}*ih/2+0.5),0,ih-2)");
+        let sh_expr = format!("clip(2*floor({y1:.10}*ih/2+0.5),{sy_expr}+2,ih)-({sy_expr})");
+
+        let layer_in = format!("[{namespace}s{}]", idx + 1);
+        let layer_scaled = format!("[{namespace}l{idx}]");
+        graph.push(format!(
+            "{layer_in}crop=w='{sw_expr}':h='{sh_expr}':x='{sx_expr}':y='{sy_expr}',\
+             scale=w='clip(2*floor(iw*min({slot_w}/iw,{slot_h}/ih)/2+0.5),2,{slot_w})':\
+             h='clip(2*floor(ih*min({slot_w}/iw,{slot_h}/ih)/2+0.5),2,{slot_h})',\
+             setsar=1{layer_scaled}"
+        ));
+
+        let prev = format!("[{namespace}c{idx}]");
+        let next = if idx + 1 == n {
+            out_label.to_owned()
+        } else {
+            format!("[{namespace}c{}]", idx + 1)
+        };
+        let dx_expr = format!("{ax}+2*floor(({slot_w}-overlay_w)/4)");
+        let dy_expr = format!("{ay}+2*floor(({slot_h}-overlay_h)/4)");
+        let tail = if idx + 1 == n { ",format=yuv420p" } else { "" };
+        graph.push(format!(
+            "{prev}{layer_scaled}overlay=x='{dx_expr}':y='{dy_expr}':shortest=1{tail}{next}"
+        ));
+    }
+
+    graph
 }
 pub fn black_bars(w: u32, h: u32) -> String {
     format!("scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1")
@@ -1096,8 +1167,7 @@ impl Pipeline {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<tools::MediaInfo> {
-        let (mut cmd, _, has_audio) =
-            self.build_primary_stitch_command(segments, Some(canvas))?;
+        let (mut cmd, _, has_audio) = self.build_primary_stitch_command(segments, Some(canvas))?;
         cmd.args(EDITOR_PREVIEW_VIDEO);
         if has_audio {
             cmd.args(["-map", "[a]", "-c:a", "aac", "-b:a", "128k"]);
@@ -1490,6 +1560,7 @@ impl Pipeline {
                     (&path, 0., false),
                     None,
                     &split.config,
+                    layered_crop_for(options.reframe, options.free_crop.as_ref()),
                     None,
                     dest,
                     cancel,
@@ -1506,7 +1577,10 @@ impl Pipeline {
         let mut timed_panel_paths: Option<[PathBuf; 2]> = None;
         if let (Some(split), Some(per_cut_pairs)) = (
             split.filter(|s| s.config.three_panel()),
-            options.panel_part_images.as_deref().filter(|p| !p.is_empty()),
+            options
+                .panel_part_images
+                .as_deref()
+                .filter(|p| !p.is_empty()),
         ) {
             let cut_frames: Vec<u64> = options
                 .primary_segments
@@ -1579,6 +1653,7 @@ impl Pipeline {
                 (paths[0], 0., true),
                 Some(paths[1]),
                 &split.config,
+                layered_crop_for(options.reframe, options.free_crop.as_ref()),
                 None,
                 dest,
                 cancel,
@@ -1673,13 +1748,19 @@ impl Pipeline {
                 prefix.extend(g);
                 (prefix, base, None)
             } else if let Some(split) = split.filter(|_| active_panels.is_some()) {
+                let primary_layers = layered_crop_for(reframe, options.free_crop.as_ref());
                 if timed_panels {
                     prefix.extend(split_screen::three_panel_graph_from_timed(
                         in_v,
                         &split.config,
+                        primary_layers,
                     ));
                 } else {
-                    prefix.extend(split_screen::three_panel_graph_from(in_v, &split.config));
+                    prefix.extend(split_screen::three_panel_graph_from(
+                        in_v,
+                        &split.config,
+                        primary_layers,
+                    ));
                 }
                 (prefix, "[stacked]".into(), None)
             } else if let (Some(split), Some(layout)) = (split, layout) {
@@ -1690,15 +1771,26 @@ impl Pipeline {
                 } else {
                     String::new()
                 };
-                prefix.extend([
-                    format!("{in_v0}setpts=PTS-STARTPTS,fps=30[src]"),
-                    split_screen::fit_panel_filter(
+                prefix.push(format!("{in_v0}setpts=PTS-STARTPTS,fps=30[src]"));
+                if let Some(layers) = layered_crop_for(reframe, options.free_crop.as_ref()) {
+                    prefix.extend(layered_free_crop_graph(
+                        "[src]",
+                        layers,
+                        layout.primary_w,
+                        layout.primary_h,
+                        "[primary]",
+                        "sp_",
+                    ));
+                } else {
+                    prefix.push(split_screen::fit_panel_filter(
                         "[src]",
                         layout.primary_w,
                         layout.primary_h,
                         split.config.primary_fit,
                         "[primary]",
-                    ),
+                    ));
+                }
+                prefix.extend([
                     format!("[1:v:0]setpts=PTS-STARTPTS,fps=30{sec_tail}[secondary]"),
                     split_screen::stack_panels(layout),
                 ]);
@@ -1712,9 +1804,23 @@ impl Pipeline {
                 let (g, base) = facecam_graph_from(in_v, b);
                 prefix.extend(g);
                 (prefix, base, None)
+            } else if let Some(layers) = layered_crop_for(reframe, options.free_crop.as_ref()) {
+                prefix.push(format!("{in_v}setpts=PTS-STARTPTS[fc_src]"));
+                prefix.extend(layered_free_crop_graph(
+                    "[fc_src]", layers, w, h, "[base]", "fc_",
+                ));
+                (prefix, "[base]".into(), None)
             } else {
                 let vf = if reframe == ReframeMode::FreeCrop {
-                    free_crop_filter(options.free_crop.unwrap_or_default(), w, h)
+                    free_crop_filter(
+                        options
+                            .free_crop
+                            .as_ref()
+                            .and_then(FreeCrop::legacy)
+                            .unwrap_or_default(),
+                        w,
+                        h,
+                    )
                 } else if landscape || reframe == ReframeMode::BlurredFill {
                     blurred_fill(w, h)
                 } else if reframe == ReframeMode::BlackBars {
@@ -1734,7 +1840,9 @@ impl Pipeline {
             }
         };
         if let Some(dest) = hook_cover.filter(|_| split.is_none() && !is_comp_prep) {
-            let cover_reframe = if options.reframe == ReframeMode::FreeCrop {
+            let cover_reframe = if options.reframe == ReframeMode::FreeCrop
+                && layered_crop_for(options.reframe, options.free_crop.as_ref()).is_none()
+            {
                 ReframeMode::CenterCrop
             } else {
                 options.reframe
@@ -3130,8 +3238,8 @@ impl Pipeline {
         manual: Option<&[SplitScreenSegment]>,
         cancel: &CancellationToken,
     ) -> Result<Vec<SplitScreenSegment>> {
-        let loop_active = split.config.loop_secondary_active()
-            && split.catalog.iter().any(|item| !item.is_image);
+        let loop_active =
+            split.config.loop_secondary_active() && split.catalog.iter().any(|item| !item.is_image);
         if let Some(segments) = manual.filter(|s| !s.is_empty()) {
             return Ok(llm::normalize_split_timeline_for_mode(
                 segments.to_vec(),
@@ -3757,24 +3865,19 @@ impl Pipeline {
         let started = std::time::Instant::now();
         let raw_segments = request.segments.as_deref().unwrap_or_default();
         let mut requested_sec = request.expected_duration_sec();
-        let make_err = |kind,
-                        stage,
-                        req_sec: f64,
-                        actual_sec,
-                        source_duration_sec,
-                        note|
-         -> anyhow::Error {
-            EditorSourceError {
-                kind,
-                stage,
-                requested_sec: req_sec,
-                actual_sec,
-                source_duration_sec,
-                elapsed_sec: started.elapsed().as_secs_f64(),
-                note,
-            }
-            .into()
-        };
+        let make_err =
+            |kind, stage, req_sec: f64, actual_sec, source_duration_sec, note| -> anyhow::Error {
+                EditorSourceError {
+                    kind,
+                    stage,
+                    requested_sec: req_sec,
+                    actual_sec,
+                    source_duration_sec,
+                    elapsed_sec: started.elapsed().as_secs_f64(),
+                    note,
+                }
+                .into()
+            };
         if cancel.is_cancelled() {
             return Err(make_err(
                 EditorSourceErrorKind::Cancelled,
@@ -3871,7 +3974,8 @@ impl Pipeline {
             )
         })?;
         let render_cache = RenderJobCacheCtx {
-            scope: self.resolve_render_cache_scope_str(request.editor_source_cache_scope.as_deref()),
+            scope: self
+                .resolve_render_cache_scope_str(request.editor_source_cache_scope.as_deref()),
             is_live_dvr: false,
             root: render_source_cache::cache_root_for(&root, &self.config.render_source_cache),
             limits: CacheLimits::from_policy(&self.config.render_source_cache),
@@ -4227,8 +4331,8 @@ impl Pipeline {
         };
 
         let remaining = total_budget.saturating_sub(job_started.elapsed());
-        let fallback_budget =
-            editor_source_attempt_budget(seg_span).min(remaining.saturating_sub(Duration::from_secs(15)));
+        let fallback_budget = editor_source_attempt_budget(seg_span)
+            .min(remaining.saturating_sub(Duration::from_secs(15)));
         if fallback_budget < Duration::from_secs(15) {
             return Err(fail(
                 EditorSourceErrorKind::Timeout,
@@ -4308,36 +4412,43 @@ impl Pipeline {
                         None,
                     ));
                 }
-                self.encode_local_preview(&source, 0., seg_span, fallback_tmp.path(), encode_budget, cancel)
-                    .await
-                    .map_err(|enc_err| {
-                        let (kind, note) = classify_editor_source_err(&enc_err);
-                        fail(
-                            kind,
-                            EditorSourceStage::Fallback,
-                            None,
-                            *known_source_duration,
-                            Some(note),
-                        )
-                    })?
+                self.encode_local_preview(
+                    &source,
+                    0.,
+                    seg_span,
+                    fallback_tmp.path(),
+                    encode_budget,
+                    cancel,
+                )
+                .await
+                .map_err(|enc_err| {
+                    let (kind, note) = classify_editor_source_err(&enc_err);
+                    fail(
+                        kind,
+                        EditorSourceStage::Fallback,
+                        None,
+                        *known_source_duration,
+                        Some(note),
+                    )
+                })?
             }
         };
         if known_source_duration.is_none()
             && info.duration + editor_source_cache::EOF_TOLERANCE_SEC < seg_span
         {
-            *known_source_duration = self
-                .source_duration_secs(url, None, cancel)
-                .await
-                .map_err(|err| {
-                    let (kind, note) = classify_editor_source_err(&err);
-                    fail(
-                        kind,
-                        EditorSourceStage::Fallback,
-                        Some(info.duration),
-                        None,
-                        Some(note),
-                    )
-                })?;
+            *known_source_duration =
+                self.source_duration_secs(url, None, cancel)
+                    .await
+                    .map_err(|err| {
+                        let (kind, note) = classify_editor_source_err(&err);
+                        fail(
+                            kind,
+                            EditorSourceStage::Fallback,
+                            Some(info.duration),
+                            None,
+                            Some(note),
+                        )
+                    })?;
         }
         let reached_eof =
             verify_editor_source_duration(start, end, info.duration, *known_source_duration)
@@ -4791,14 +4902,7 @@ impl Pipeline {
             "0:a:0?"
         };
         let result = self
-            .encode_editor_preview(
-                cmd,
-                audio,
-                end - start,
-                dest,
-                attempt_budget,
-                cancel,
-            )
+            .encode_editor_preview(cmd, audio, end - start, dest, attempt_budget, cancel)
             .await?;
         self.check_preview_starts(dest, result.has_audio, cancel)
             .await?;
@@ -4807,23 +4911,26 @@ impl Pipeline {
         {
             *known_source_duration = self.source_duration_secs(url, None, cancel).await?;
         }
-        let reached_eof =
-            match verify_editor_source_duration(start, end, result.duration, *known_source_duration)
-            {
-                Ok(eof) => eof,
-                Err(kind) => {
-                    return Err(EditorSourceError {
-                        kind,
-                        stage: EditorSourceStage::Direct,
-                        requested_sec,
-                        actual_sec: Some(result.duration),
-                        source_duration_sec: *known_source_duration,
-                        elapsed_sec: started.elapsed().as_secs_f64(),
-                        note: Some("direct_truncated"),
-                    }
-                    .into());
+        let reached_eof = match verify_editor_source_duration(
+            start,
+            end,
+            result.duration,
+            *known_source_duration,
+        ) {
+            Ok(eof) => eof,
+            Err(kind) => {
+                return Err(EditorSourceError {
+                    kind,
+                    stage: EditorSourceStage::Direct,
+                    requested_sec,
+                    actual_sec: Some(result.duration),
+                    source_duration_sec: *known_source_duration,
+                    elapsed_sec: started.elapsed().as_secs_f64(),
+                    note: Some("direct_truncated"),
                 }
-            };
+                .into());
+            }
+        };
         Ok((result, reached_eof))
     }
 
@@ -7400,13 +7507,15 @@ impl Pipeline {
             tools::video_encoder(&mut cmd, &self.config.video_encoder, "28");
             cmd.args(["-movflags", "+faststart"]).arg(tmp.path());
             tools::run(&mut cmd, Duration::from_secs(30), cancel).await?;
-            let info =
+            let proxy_info =
                 tools::probe_media_cancel(&self.config.tools.ffprobe, tmp.path(), cancel).await?;
             tmp.persist(dest)?;
             return Ok(FrameResult {
                 file: relative.to_string_lossy().replace('\\', "/"),
-                width: info.width,
-                height: info.height,
+                width: proxy_info.width,
+                height: proxy_info.height,
+                source_width: Some(info.width),
+                source_height: Some(info.height),
                 at_sec: request.at_sec,
             });
         }
@@ -7443,17 +7552,18 @@ impl Pipeline {
                             .get(&split.catalog[0].id)
                             .context("missing B-roll source")?;
                         let offset = split.config.sync_offset();
-                        let desired_seek = if split.config.loop_secondary_active() && !first.is_image {
-                            let c_frames = (first.duration_sec * 30.).round().max(1.) as i64;
-                            let o_frames = split_screen::quantize_offset_frames(offset);
-                            if o_frames > 0 {
-                                0.
+                        let desired_seek =
+                            if split.config.loop_secondary_active() && !first.is_image {
+                                let c_frames = (first.duration_sec * 30.).round().max(1.) as i64;
+                                let o_frames = split_screen::quantize_offset_frames(offset);
+                                if o_frames > 0 {
+                                    0.
+                                } else {
+                                    (((-o_frames) % c_frames + c_frames) % c_frames) as f64 / 30.
+                                }
                             } else {
-                                (((-o_frames) % c_frames + c_frames) % c_frames) as f64 / 30.
-                            }
-                        } else {
-                            -offset
-                        };
+                                -offset
+                            };
                         let secondary_seek = split_screen::secondary_seek(desired_seek, first);
                         (first.path.clone(), None, secondary_seek, first.is_image)
                     };
@@ -7488,6 +7598,7 @@ impl Pipeline {
                     (&top_panel, secondary_seek, first_is_image),
                     bottom_panel.as_deref(),
                     &split.config,
+                    layered_crop_for(request.reframe, request.free_crop.as_ref()),
                     subtitle.as_deref(),
                     tmp.path(),
                     cancel,
@@ -7501,6 +7612,8 @@ impl Pipeline {
                     file: relative.to_string_lossy().replace('\\', "/"),
                     width,
                     height,
+                    source_width: Some(info.width),
+                    source_height: Some(info.height),
                     at_sec: request.at_sec,
                 });
             }
@@ -7508,7 +7621,7 @@ impl Pipeline {
         let start = (seek - 1.).max(0.);
         let opts = RenderOptions {
             reframe: request.reframe,
-            free_crop: request.free_crop,
+            free_crop: request.free_crop.clone(),
             two_speakers: request.two_speakers,
             facecam: request.facecam,
             captions: request.captions,
@@ -7554,6 +7667,8 @@ impl Pipeline {
             file: relative.to_string_lossy().replace('\\', "/"),
             width,
             height,
+            source_width: Some(info.width),
+            source_height: Some(info.height),
             at_sec: request.at_sec,
         })
     }
@@ -8063,7 +8178,7 @@ impl Pipeline {
         };
         let opts = RenderOptions {
             reframe: job.reframe,
-            free_crop: job.free_crop,
+            free_crop: job.free_crop.clone(),
             aspect_ratio: job.aspect_ratio,
             captions: false,
             two_speakers: job.two_speakers,
@@ -8673,43 +8788,42 @@ impl Pipeline {
         } else {
             None
         };
-        let per_moment_panels =
-            if let Some(split) = prepared_split.as_deref().filter(|s| s.config.three_panel()) {
-                let mut resolved = Vec::with_capacity(moments.len());
-                for i in 0..moments.len() {
-                    if let Some(parts) = per_moment_split_parts
-                        .as_ref()
-                        .and_then(|v| v[i].as_deref())
-                    {
-                        let range = valid_ranges[i].1;
-                        let cut_count = MediaCutSegment::effective_cuts(
-                            range.start,
-                            range.end,
-                            range.primary_segments.as_deref(),
-                        )
-                        .len();
-                        resolved.push(
-                            self.resolve_three_panel_part_images(split, parts, cut_count)?,
-                        );
+        let per_moment_panels = if let Some(split) =
+            prepared_split.as_deref().filter(|s| s.config.three_panel())
+        {
+            let mut resolved = Vec::with_capacity(moments.len());
+            for i in 0..moments.len() {
+                if let Some(parts) = per_moment_split_parts
+                    .as_ref()
+                    .and_then(|v| v[i].as_deref())
+                {
+                    let range = valid_ranges[i].1;
+                    let cut_count = MediaCutSegment::effective_cuts(
+                        range.start,
+                        range.end,
+                        range.primary_segments.as_deref(),
+                    )
+                    .len();
+                    resolved.push(self.resolve_three_panel_part_images(split, parts, cut_count)?);
+                } else {
+                    let overrides = if manual {
+                        valid_ranges[i].1.panel_images.as_ref()
                     } else {
-                        let overrides = if manual {
-                            valid_ranges[i].1.panel_images.as_ref()
-                        } else {
-                            None
-                        };
-                        resolved.push((self.resolve_three_panel_images(split, overrides)?, None));
-                    }
+                        None
+                    };
+                    resolved.push((self.resolve_three_panel_images(split, overrides)?, None));
                 }
-                Some(resolved)
-            } else {
-                None
-            };
+            }
+            Some(resolved)
+        } else {
+            None
+        };
         let (prepared_source_wm, source_duration) =
             self.prepare_source_watermark(job, dir.path(), cancel).await;
         let caption_identity = job_caption_identity(job);
         let mut opts = RenderOptions {
             reframe: job.reframe,
-            free_crop: job.free_crop,
+            free_crop: job.free_crop.clone(),
             aspect_ratio: job.aspect_ratio,
             captions: job.captions,
             two_speakers: job.two_speakers,
@@ -8998,9 +9112,7 @@ impl Pipeline {
             } else {
                 None
             };
-            opts.split_parts = per_moment_split_parts
-                .as_ref()
-                .and_then(|v| v[i].clone());
+            opts.split_parts = per_moment_split_parts.as_ref().and_then(|v| v[i].clone());
             opts.caption_cue_edits = if manual {
                 valid_ranges[i].1.caption_cue_edits.clone()
             } else {
@@ -9012,7 +9124,9 @@ impl Pipeline {
                 None
             };
             opts.panel_images = per_moment_panels.as_ref().map(|panels| panels[i].0.clone());
-            opts.panel_part_images = per_moment_panels.as_ref().and_then(|panels| panels[i].1.clone());
+            opts.panel_part_images = per_moment_panels
+                .as_ref()
+                .and_then(|panels| panels[i].1.clone());
             let match_needs_cues = needs_split_cues
                 && opts.split_timeline.as_ref().is_none_or(Vec::is_empty)
                 && opts.split_parts.as_ref().is_none_or(Vec::is_empty);
@@ -9931,7 +10045,7 @@ esac
             (270, 480, 240, 2)
         );
         let filter = free_crop_filter(
-            FreeCrop {
+            LegacyFreeCrop {
                 center_x: 1.,
                 center_y: 0.,
                 scale: 2.,
@@ -13471,8 +13585,14 @@ printf '%s\n' '{"streams":[{"codec_type":"video","width":640,"height":360,"r_fra
     #[test]
     fn editor_source_deadlines_scale_with_span_and_clamp_bounds() {
         assert_eq!(editor_source_attempt_budget(10.0), Duration::from_secs(180));
-        assert_eq!(editor_source_attempt_budget(120.0), Duration::from_secs(180));
-        assert_eq!(editor_source_attempt_budget(600.0), Duration::from_secs(480));
+        assert_eq!(
+            editor_source_attempt_budget(120.0),
+            Duration::from_secs(180)
+        );
+        assert_eq!(
+            editor_source_attempt_budget(600.0),
+            Duration::from_secs(480)
+        );
         let nine_hundred = editor_source_attempt_budget(900.0);
         assert!(
             nine_hundred >= Duration::from_secs(600),
@@ -13480,7 +13600,10 @@ printf '%s\n' '{"streams":[{"codec_type":"video","width":640,"height":360,"r_fra
         );
         assert_eq!(nine_hundred, Duration::from_secs(690));
         assert_eq!(editor_source_work_budget(900.0), Duration::from_secs(1470));
-        assert_eq!(editor_source_attempt_budget(1800.0), Duration::from_secs(1320));
+        assert_eq!(
+            editor_source_attempt_budget(1800.0),
+            Duration::from_secs(1320)
+        );
     }
 
     #[cfg(unix)]
@@ -13691,5 +13814,227 @@ esac
         assert!(eof_res.reached_eof);
         assert!((eof_res.duration_sec - 251.866_666).abs() < 0.01);
         assert!(dir.path().join("staged/out.mp4").is_file());
+    }
+
+    #[tokio::test]
+    async fn layered_free_crop_ffmpeg_renders_exact_frames_audio_zorder_and_ratios() {
+        let dir = tempfile::tempdir().unwrap();
+        let Ok(tools) = ToolPaths::for_merge(dir.path()) else {
+            return;
+        };
+        let src = dir.path().join("quad.mp4");
+        // 4-quadrant 320x180 synthetic video (TL=red, TR=lime, BL=blue, BR=yellow), 15 frames @ 30fps + sine audio.
+        let status = std::process::Command::new(&tools.ffmpeg)
+            .args([
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=red:s=160x90:r=30:d=0.5",
+                "-f", "lavfi", "-i", "color=c=lime:s=160x90:r=30:d=0.5",
+                "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=30:d=0.5",
+                "-f", "lavfi", "-i", "color=c=yellow:s=160x90:r=30:d=0.5",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=0.5",
+                "-filter_complex", "[0:v][1:v]hstack=inputs=2[top];[2:v][3:v]hstack=inputs=2[bot];[top][bot]vstack=inputs=2,format=yuv420p[v]",
+                "-map", "[v]", "-map", "4:a", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let sample_rgb = |path: &Path, x: u32, y: u32| -> (u8, u8, u8) {
+            let out = std::process::Command::new(&tools.ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-i"])
+                .arg(path)
+                .args([
+                    "-vf",
+                    &format!("format=rgb24,crop=1:1:{x}:{y}"),
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "rawvideo",
+                    "-",
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success() && out.stdout.len() >= 3);
+            (out.stdout[0], out.stdout[1], out.stdout[2])
+        };
+
+        // Two overlapping layers (bottom=red TL in top half, top=lime TR overlapping bottom-right of top half) + black matte gap in bottom half
+        let overlap_layers = vec![
+            FreeCropLayer {
+                x: 0.0,
+                y: 0.0,
+                width: 0.5,
+                height: 0.5,
+                out_x: 0.0,
+                out_y: 0.0,
+                out_width: 1.0,
+                out_height: 0.5,
+            },
+            FreeCropLayer {
+                x: 0.5,
+                y: 0.0,
+                width: 0.5,
+                height: 0.5,
+                out_x: 0.5,
+                out_y: 0.0,
+                out_width: 0.5,
+                out_height: 0.5,
+            },
+        ];
+        for (w, h, tag) in [
+            (1080, 1920, "9_16"),
+            (1080, 1080, "1_1"),
+            (1920, 1080, "16_9"),
+        ] {
+            let out_path = dir.path().join(format!("out_{tag}.mp4"));
+            let graph =
+                layered_free_crop_graph("[0:v]", &overlap_layers, w, h, "[out]", "t_").join(";");
+            let st = std::process::Command::new(&tools.ffmpeg)
+                .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+                .arg(&src)
+                .args([
+                    "-filter_complex",
+                    &graph,
+                    "-map",
+                    "[out]",
+                    "-map",
+                    "0:a",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "copy",
+                ])
+                .arg(&out_path)
+                .status()
+                .unwrap();
+            assert!(st.success(), "ffmpeg failed for {tag}");
+            let info = tools::probe_media(&tools.ffprobe, &out_path).await.unwrap();
+            assert_eq!((info.width, info.height), (w, h));
+            assert!(info.has_audio, "audio must be preserved for {tag}");
+            let probe_frames = std::process::Command::new(&tools.ffprobe)
+                .args([
+                    "-v",
+                    "error",
+                    "-count_frames",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=nb_read_frames",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(&out_path)
+                .output()
+                .unwrap();
+            let frames: u64 = String::from_utf8_lossy(&probe_frames.stdout)
+                .trim()
+                .parse()
+                .unwrap();
+            assert_eq!(frames, 15, "exact frame count for {tag}");
+
+            // Verify z-order overlap (layer 1 lime wins on right side), layer 0 red on left, black matte gap in bottom half
+            let p0 = compute_free_crop_layer_placement(&overlap_layers[0], 320, 180, w, h);
+            let p1 = compute_free_crop_layer_placement(&overlap_layers[1], 320, 180, w, h);
+            let red_px = sample_rgb(
+                &out_path,
+                p0.draw.x + p0.draw.width / 4,
+                p0.draw.y + p0.draw.height / 2,
+            );
+            let lime_px = sample_rgb(
+                &out_path,
+                p1.draw.x + p1.draw.width / 2,
+                p1.draw.y + p1.draw.height / 2,
+            );
+            let black_px = sample_rgb(&out_path, w / 2, h - 20);
+            assert!(
+                red_px.0 > 180 && red_px.1 < 60,
+                "expected red layer 0 in {tag}: {red_px:?}"
+            );
+            assert!(
+                lime_px.1 > 180 && lime_px.0 < 60,
+                "expected lime layer 1 over layer 0 in {tag}: {lime_px:?}"
+            );
+            assert!(
+                black_px.0 < 25 && black_px.1 < 25 && black_px.2 < 25,
+                "expected black matte gap in {tag}: {black_px:?}"
+            );
+        }
+
+        // 4 layers (one per quadrant) in 1080x1080
+        let four_layers = vec![
+            FreeCropLayer {
+                x: 0.0,
+                y: 0.0,
+                width: 0.5,
+                height: 0.5,
+                out_x: 0.0,
+                out_y: 0.0,
+                out_width: 0.5,
+                out_height: 0.5,
+            },
+            FreeCropLayer {
+                x: 0.5,
+                y: 0.0,
+                width: 0.5,
+                height: 0.5,
+                out_x: 0.5,
+                out_y: 0.0,
+                out_width: 0.5,
+                out_height: 0.5,
+            },
+            FreeCropLayer {
+                x: 0.0,
+                y: 0.5,
+                width: 0.5,
+                height: 0.5,
+                out_x: 0.0,
+                out_y: 0.5,
+                out_width: 0.5,
+                out_height: 0.5,
+            },
+            FreeCropLayer {
+                x: 0.5,
+                y: 0.5,
+                width: 0.5,
+                height: 0.5,
+                out_x: 0.5,
+                out_y: 0.5,
+                out_width: 0.5,
+                out_height: 0.5,
+            },
+        ];
+        let out4 = dir.path().join("out_4layers.mp4");
+        let graph4 =
+            layered_free_crop_graph("[0:v]", &four_layers, 1080, 1080, "[out]", "q4_").join(";");
+        let st4 = std::process::Command::new(&tools.ffmpeg)
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&src)
+            .args([
+                "-filter_complex",
+                &graph4,
+                "-map",
+                "[out]",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&out4)
+            .status()
+            .unwrap();
+        assert!(st4.success());
+        let p_br = compute_free_crop_layer_placement(&four_layers[3], 320, 180, 1080, 1080);
+        let yellow_px = sample_rgb(
+            &out4,
+            p_br.draw.x + p_br.draw.width / 2,
+            p_br.draw.y + p_br.draw.height / 2,
+        );
+        assert!(
+            yellow_px.0 > 180 && yellow_px.1 > 180 && yellow_px.2 < 60,
+            "expected yellow 4th layer: {yellow_px:?}"
+        );
     }
 }
