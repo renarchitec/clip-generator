@@ -1269,6 +1269,139 @@ async fn remove(State(state): State<AppState>, Param(id): Param<String>) -> ApiR
 }
 
 const JOB_BULK_MAX: usize = 100;
+const PENDING_DELETE_JOURNAL: &str = ".bulk-delete-pending.json";
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingStagedDelete {
+    job_id: String,
+    orig_path: String,
+    staged_path: String,
+}
+
+fn journal_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn read_pending_journal(root: &Path) -> Vec<PendingStagedDelete> {
+    let path = root.join(PENDING_DELETE_JOURNAL);
+    match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn write_pending_journal(root: &Path, entries: &[PendingStagedDelete]) -> std::io::Result<()> {
+    let target = root.join(PENDING_DELETE_JOURNAL);
+    if entries.is_empty() {
+        match std::fs::remove_file(target) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
+    } else {
+        let tmp = root.join(format!(
+            "{PENDING_DELETE_JOURNAL}.{}.tmp",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let json = serde_json::to_string(entries).map_err(std::io::Error::other)?;
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(tmp, target)
+    }
+}
+
+fn update_pending_journal(
+    root: &Path,
+    updater: impl FnOnce(Vec<PendingStagedDelete>) -> Vec<PendingStagedDelete>,
+) -> std::io::Result<()> {
+    let _guard = journal_lock().lock().unwrap();
+    let next = updater(read_pending_journal(root));
+    write_pending_journal(root, &next)
+}
+
+fn reconcile_pending_job_deletes(root: &Path, db: &rusqlite::Connection) {
+    let entries = {
+        let _guard = journal_lock().lock().unwrap();
+        read_pending_journal(root)
+    };
+    if entries.is_empty() {
+        return;
+    }
+    let Ok(real_root) = root.canonicalize() else {
+        return;
+    };
+    let mut resolved = std::collections::HashSet::new();
+    for entry in &entries {
+        let staged_path = PathBuf::from(&entry.staged_path);
+        let orig_path = PathBuf::from(&entry.orig_path);
+        if staged_path == real_root
+            || orig_path == real_root
+            || !staged_path.starts_with(&real_root)
+            || !orig_path.starts_with(&real_root)
+        {
+            resolved.insert(entry.staged_path.clone());
+            continue;
+        }
+        let exists_in_db = db
+            .query_row(
+                "SELECT 1 FROM jobs WHERE id=?1",
+                [&entry.job_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some();
+        if !exists_in_db {
+            match media::checked_path(&real_root, &staged_path) {
+                Ok(checked) => match std::fs::remove_file(checked) {
+                    Ok(()) => {
+                        resolved.insert(entry.staged_path.clone());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        resolved.insert(entry.staged_path.clone());
+                    }
+                    Err(_) => {}
+                },
+                Err(ApiError(StatusCode::NOT_FOUND, _)) => {
+                    resolved.insert(entry.staged_path.clone());
+                }
+                Err(_) => {}
+            }
+        } else {
+            match media::checked_path(&real_root, &staged_path) {
+                Ok(checked) => {
+                    if orig_path.exists() {
+                        resolved.insert(entry.staged_path.clone());
+                    } else {
+                        match std::fs::rename(checked, &orig_path) {
+                            Ok(()) => {
+                                resolved.insert(entry.staged_path.clone());
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                resolved.insert(entry.staged_path.clone());
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+                Err(ApiError(StatusCode::NOT_FOUND, _)) => {
+                    resolved.insert(entry.staged_path.clone());
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    if !resolved.is_empty() {
+        let _ = update_pending_journal(root, |current| {
+            current
+                .into_iter()
+                .filter(|item| !resolved.contains(&item.staged_path))
+                .collect()
+        });
+    }
+}
 
 /// Validates bulk job IDs with the same whitespace and control-char policy as Cloud.
 fn bulk_job_ids(raw: &Value) -> ApiResult<Vec<&str>> {
@@ -1302,6 +1435,7 @@ async fn bulk_delete(
     let ids = bulk_job_ids(&raw)?;
     let root = &state.0.config.clips_dir;
     let mut db = state.db();
+    reconcile_pending_job_deletes(root, &db);
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut jobs = Vec::new();
     {
@@ -1325,13 +1459,30 @@ async fn bulk_delete(
         }
     }
     let nonce = uuid::Uuid::new_v4().simple().to_string();
-    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let restore = |staged: &[(PathBuf, PathBuf)]| {
-        for (orig, tmp) in staged.iter().rev() {
-            let _ = std::fs::rename(tmp, orig);
+    let mut staged: Vec<PendingStagedDelete> = Vec::new();
+    let restore = |staged: &[PendingStagedDelete]| {
+        let mut restored = std::collections::HashSet::new();
+        for entry in staged.iter().rev() {
+            match std::fs::rename(&entry.staged_path, &entry.orig_path) {
+                Ok(()) => {
+                    restored.insert(entry.staged_path.clone());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    restored.insert(entry.staged_path.clone());
+                }
+                Err(_) => {}
+            }
+        }
+        if !restored.is_empty() {
+            let _ = update_pending_journal(root, |current| {
+                current
+                    .into_iter()
+                    .filter(|item| !restored.contains(&item.staged_path))
+                    .collect()
+            });
         }
     };
-    for (_, _, clips) in &jobs {
+    for (id, _, clips) in &jobs {
         for (_, path) in clips {
             let orig = match media::checked_path(root, path) {
                 Ok(path) => path,
@@ -1345,13 +1496,27 @@ async fn bulk_delete(
             tmp_name.push(format!(".deleting.{nonce}"));
             let tmp = orig.with_file_name(tmp_name);
             match std::fs::rename(&orig, &tmp) {
-                Ok(()) => staged.push((orig, tmp)),
+                Ok(()) => staged.push(PendingStagedDelete {
+                    job_id: (*id).to_string(),
+                    orig_path: orig.to_string_lossy().into_owned(),
+                    staged_path: tmp.to_string_lossy().into_owned(),
+                }),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => {
                     restore(&staged);
                     return Err(err.into());
                 }
             }
+        }
+    }
+    if !staged.is_empty() {
+        let to_record = staged.clone();
+        if let Err(err) = update_pending_journal(root, |mut current| {
+            current.extend(to_record);
+            current
+        }) {
+            restore(&staged);
+            return Err(err.into());
         }
     }
     let delete_res: rusqlite::Result<()> = (|| {
@@ -1367,8 +1532,25 @@ async fn bulk_delete(
         restore(&staged);
         return Err(err.into());
     }
-    for (_, tmp) in staged {
-        let _ = std::fs::remove_file(tmp);
+    let mut cleaned = std::collections::HashSet::new();
+    for entry in &staged {
+        match std::fs::remove_file(&entry.staged_path) {
+            Ok(()) => {
+                cleaned.insert(entry.staged_path.clone());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                cleaned.insert(entry.staged_path.clone());
+            }
+            Err(_) => {}
+        }
+    }
+    if !cleaned.is_empty() {
+        let _ = update_pending_journal(root, |current| {
+            current
+                .into_iter()
+                .filter(|item| !cleaned.contains(&item.staged_path))
+                .collect()
+        });
     }
     let mut job_ids = Vec::new();
     for (id, run_seq, clips) in jobs {

@@ -295,4 +295,74 @@ test('JobsService.bulkDelete: kegagalan DB/izin menjaga MP4 tetap utuh, retry be
   ] as unknown as ConstructorParameters<typeof JobsService>);
   assert.deepEqual(await escapeService.bulkDelete('owner', ['done']), { deletedCount: 1, jobIds: ['done'] });
   assert.equal(await readFile(outsideFile, 'utf8'), 'do-not-delete');
+
+  // 4. Regular-file guard: directory-valued clip filePath must never be renamed or touch another job's clip.
+  const otherJobDir = join(dir, 'other-job');
+  await mkdir(otherJobDir, { recursive: true });
+  await writeFile(join(otherJobDir, 'valid.mp4'), 'other-job-clip');
+  const txDirPath = {
+    $queryRaw: async () => [{ status: 'done' }],
+    clip: { findMany: async () => [{ id: 'c-dir', filePath: 'other-job' }, { id: 'c-root', filePath: '.' }] },
+    job: { delete: async () => undefined },
+  };
+  const dirService = new JobsService(...[
+    { $transaction: async <T>(fn: (db: typeof txDirPath) => Promise<T>) => fn(txDirPath) },
+    { close: () => undefined },
+    { clipsDir: dir },
+  ] as unknown as ConstructorParameters<typeof JobsService>);
+  assert.deepEqual(await dirService.bulkDelete('owner', ['done']), { deletedCount: 1, jobIds: ['done'] });
+  assert.equal(await readFile(join(otherJobDir, 'valid.mp4'), 'utf8'), 'other-job-clip');
+
+  // 5. Post-staging unwritable dir: DB commits, journal keeps staged entry, and next call reconciles once writable.
+  const postDir = join(dir, 'post-stage');
+  await mkdir(postDir, { recursive: true });
+  await writeFile(join(postDir, 'post.mp4'), 'post-stage-mp4');
+  let postDeleted = false;
+  const txPost = {
+    $queryRaw: async () => (postDeleted ? [] : [{ status: 'done' }]),
+    clip: { findMany: async () => [{ id: 'c-post', filePath: 'post-stage/post.mp4' }] },
+    job: {
+      delete: async () => {
+        postDeleted = true;
+        await chmod(postDir, 0o555);
+      },
+    },
+  };
+  const postPrisma = {
+    $transaction: async <T>(fn: (db: typeof txPost) => Promise<T>) => fn(txPost),
+    job: {
+      findUnique: async ({ where }: { where: { id: string } }) =>
+        where.id === 'still-present' ? { id: 'still-present' } : null,
+    },
+  };
+  const postService = new JobsService(...[
+    postPrisma,
+    { close: () => undefined },
+    { clipsDir: dir },
+  ] as unknown as ConstructorParameters<typeof JobsService>);
+  try {
+    assert.deepEqual(await postService.bulkDelete('owner', ['post-job']), { deletedCount: 1, jobIds: ['post-job'] });
+    const stagedFiles = (await readdir(postDir)).filter((f) => f.includes('.deleting.'));
+    assert.equal(stagedFiles.length, 1, 'staged MP4 remains while dir is unwritable');
+    assert.ok((await readdir(dir)).includes('.bulk-delete-pending.json'), 'journal must retain pending cleanup entry');
+  } finally {
+    await chmod(postDir, 0o755);
+  }
+  // Also seed an aborted pre-commit crash entry whose job still exists in DB.
+  const abortedOrig = join(postDir, 'aborted.mp4');
+  const abortedStaged = `${abortedOrig}.deleting.crash`;
+  await writeFile(abortedStaged, 'aborted-mp4');
+  const currentJournal = JSON.parse(await readFile(join(dir, '.bulk-delete-pending.json'), 'utf8'));
+  const realPostDir = await import('node:fs/promises').then((m) => m.realpath(postDir));
+  currentJournal.push({
+    jobId: 'still-present',
+    origPath: join(realPostDir, 'aborted.mp4'),
+    stagedPath: join(realPostDir, 'aborted.mp4.deleting.crash'),
+  });
+  await writeFile(join(dir, '.bulk-delete-pending.json'), JSON.stringify(currentJournal), 'utf8');
+
+  assert.deepEqual(await postService.bulkDelete('owner', ['missing']), { deletedCount: 0, jobIds: [] });
+  assert.deepEqual(await readdir(postDir), ['aborted.mp4'], 'reconcile unlinks committed staged MP4 and restores aborted MP4');
+  assert.equal(await readFile(abortedOrig, 'utf8'), 'aborted-mp4');
+  assert.ok(!(await readdir(dir)).includes('.bulk-delete-pending.json'), 'journal removed once fully reconciled');
 });

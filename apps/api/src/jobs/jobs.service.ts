@@ -13,7 +13,7 @@ import { InjectQueue } from '@nestjs/bullmq';
 import { JobStatus, Prisma, type Job } from '@prisma/client';
 import { Queue } from 'bullmq';
 import { randomUUID } from 'node:crypto';
-import { realpath, rename, rm, unlink } from 'node:fs/promises';
+import { lstat, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import type {
   AspectRatio,
@@ -963,6 +963,8 @@ export class JobsService {
     this.jobEvents.close(id);
   }
 
+  private journalQueue: Promise<unknown> = Promise.resolve();
+
   /** Hapus massal job terminal milik user; job aktif, asing, atau hilang dilewati tanpa membedakan. */
   async bulkDelete(userId: string, jobIds: string[], role?: UserRole): Promise<BulkDeleteJobsResponse> {
     if (!Array.isArray(jobIds) || jobIds.length === 0) {
@@ -980,6 +982,7 @@ export class JobsService {
         ids.push(normalized);
       }
     }
+    await this.reconcilePendingJobDeletes();
     const deleted: string[] = [];
     for (const id of ids) {
       if (await this.removeTerminal(id, userId, role)) deleted.push(id);
@@ -987,12 +990,93 @@ export class JobsService {
     return { deletedCount: deleted.length, jobIds: deleted };
   }
 
+  private withJournalLock<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.journalQueue.then(fn, fn);
+    this.journalQueue = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  private async updatePendingJournal(
+    updater: (entries: PendingStagedDelete[]) => PendingStagedDelete[],
+  ): Promise<void> {
+    await this.withJournalLock(async () => {
+      const current = await readPendingJournal(this.config.clipsDir);
+      const next = updater(current);
+      await writePendingJournal(this.config.clipsDir, next);
+    });
+  }
+
+  /** Reconcile staged MP4 files left behind by post-commit I/O errors or crashes before commit. */
+  async reconcilePendingJobDeletes(): Promise<void> {
+    const entries = await this.withJournalLock(() => readPendingJournal(this.config.clipsDir));
+    if (entries.length === 0) return;
+
+    let realRoot: string;
+    try {
+      realRoot = await realpath(this.config.clipsDir);
+    } catch {
+      return;
+    }
+
+    const resolved = new Set<string>();
+    for (const entry of entries) {
+      if (!isStrictlyUnder(realRoot, entry.stagedPath) || !isStrictlyUnder(realRoot, entry.origPath)) {
+        resolved.add(entry.stagedPath);
+        continue;
+      }
+      const existing = await this.prisma.job.findUnique({ where: { id: entry.jobId }, select: { id: true } });
+      if (!existing) {
+        const filePath = await resolveRealClipPath(this.config.clipsDir, entry.stagedPath, 'file').catch(() => null);
+        if (!filePath) {
+          resolved.add(entry.stagedPath);
+          continue;
+        }
+        try {
+          await unlink(filePath);
+          resolved.add(entry.stagedPath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') resolved.add(entry.stagedPath);
+        }
+      } else {
+        const stagedFile = await resolveRealClipPath(this.config.clipsDir, entry.stagedPath, 'file').catch(() => null);
+        if (!stagedFile) {
+          resolved.add(entry.stagedPath);
+          continue;
+        }
+        const origExists = await lstat(entry.origPath).then(() => true, () => false);
+        if (origExists) {
+          resolved.add(entry.stagedPath);
+          continue;
+        }
+        try {
+          await rename(stagedFile, entry.origPath);
+          resolved.add(entry.stagedPath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') resolved.add(entry.stagedPath);
+        }
+      }
+    }
+
+    if (resolved.size > 0) {
+      await this.updatePendingJournal((current) => current.filter((item) => !resolved.has(item.stagedPath)));
+    }
+  }
+
   /** Satu transaksi per job: kunci baris, cek ulang status terminal, stage MP4 reversibel, commit DB lalu bersihkan file. */
   private async removeTerminal(id: string, userId: string, role?: UserRole): Promise<boolean> {
-    const staged: Array<{ orig: string; staged: string }> = [];
+    const staged: PendingStagedDelete[] = [];
     const restoreStaged = async () => {
+      const restored = new Set<string>();
       for (const entry of [...staged].reverse()) {
-        await rename(entry.staged, entry.orig).catch(() => undefined);
+        try {
+          await rename(entry.stagedPath, entry.origPath);
+          restored.add(entry.stagedPath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') restored.add(entry.stagedPath);
+        }
+      }
+      if (restored.size > 0) {
+        await this.updatePendingJournal((current) => current.filter((item) => !restored.has(item.stagedPath))).catch(() => undefined);
       }
     };
 
@@ -1015,15 +1099,18 @@ export class JobsService {
         const jobClips = await tx.clip.findMany({ where: { jobId: id }, select: { id: true, filePath: true } });
         const nonce = randomUUID();
         for (const clip of jobClips) {
-          const orig = await resolveRealClipPath(this.config.clipsDir, clip.filePath);
+          const orig = await resolveRealClipPath(this.config.clipsDir, clip.filePath, 'file');
           if (!orig) continue;
           const dest = `${orig}.deleting.${nonce}`;
           try {
             await rename(orig, dest);
-            staged.push({ orig, staged: dest });
+            staged.push({ jobId: id, origPath: orig, stagedPath: dest });
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
           }
+        }
+        if (staged.length > 0) {
+          await this.updatePendingJournal((current) => [...current, ...staged]);
         }
         await tx.job.delete({ where: { id } });
         return jobClips;
@@ -1034,14 +1121,27 @@ export class JobsService {
     }
     if (!clips) return false;
 
+    const cleaned = new Set<string>();
     for (const entry of staged) {
-      await unlink(entry.staged).catch(() => undefined);
+      try {
+        await unlink(entry.stagedPath);
+        cleaned.add(entry.stagedPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          cleaned.add(entry.stagedPath);
+        } else {
+          this.logger?.warn?.(`Deferred cleanup for staged clip ${entry.stagedPath}: ${(error as Error).message}`);
+        }
+      }
+    }
+    if (cleaned.size > 0) {
+      await this.updatePendingJournal((current) => current.filter((item) => !cleaned.has(item.stagedPath))).catch(() => undefined);
     }
     await removeMergedMasterFile(this.config.clipsDir, id);
     for (const clip of clips) {
-      const thumbnail = await resolveRealClipPath(this.config.clipsDir, hookThumbnailFilePath(clip.filePath)).catch(() => null);
+      const thumbnail = await resolveRealClipPath(this.config.clipsDir, hookThumbnailFilePath(clip.filePath), 'file').catch(() => null);
       if (thumbnail) await unlink(thumbnail).catch(() => undefined);
-      const coverDir = await resolveRealClipPath(this.config.clipsDir, join('covers', clip.id)).catch(() => null);
+      const coverDir = await resolveRealClipPath(this.config.clipsDir, join('covers', clip.id), 'dir').catch(() => null);
       if (coverDir) await rm(coverDir, { recursive: true, force: true }).catch(() => undefined);
     }
     this.jobEvents.close(id);
@@ -1049,9 +1149,45 @@ export class JobsService {
   }
 }
 
-async function resolveRealClipPath(clipsDir: string, filePath: string): Promise<string | null> {
-  const lexical = resolveClipPath(clipsDir, filePath);
-  if (!lexical) return null;
+type PendingStagedDelete = { jobId: string; origPath: string; stagedPath: string };
+const PENDING_DELETE_JOURNAL = '.bulk-delete-pending.json';
+
+function isStrictlyUnder(realRoot: string, candidate: string): boolean {
+  return candidate.startsWith(realRoot + sep);
+}
+
+async function readPendingJournal(clipsDir: string): Promise<PendingStagedDelete[]> {
+  try {
+    const raw = await readFile(join(clipsDir, PENDING_DELETE_JOURNAL), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is PendingStagedDelete =>
+        Boolean(item) &&
+        typeof item.jobId === 'string' &&
+        typeof item.origPath === 'string' &&
+        typeof item.stagedPath === 'string',
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    return [];
+  }
+}
+
+async function writePendingJournal(clipsDir: string, entries: PendingStagedDelete[]): Promise<void> {
+  const target = join(clipsDir, PENDING_DELETE_JOURNAL);
+  if (entries.length === 0) {
+    await unlink(target).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    return;
+  }
+  const tmp = `${target}.${randomUUID()}.tmp`;
+  await writeFile(tmp, JSON.stringify(entries), 'utf8');
+  await rename(tmp, target);
+}
+
+async function resolveRealClipPath(clipsDir: string, filePath: string, kind: 'file' | 'dir'): Promise<string | null> {
   let realRoot: string;
   try {
     realRoot = await realpath(clipsDir);
@@ -1059,6 +1195,8 @@ async function resolveRealClipPath(clipsDir: string, filePath: string): Promise<
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw error;
   }
+  const lexical = resolveClipPath(clipsDir, filePath) ?? resolveClipPath(realRoot, filePath);
+  if (!lexical) return null;
   let realTarget: string;
   try {
     realTarget = await realpath(lexical);
@@ -1066,7 +1204,15 @@ async function resolveRealClipPath(clipsDir: string, filePath: string): Promise<
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw error;
   }
-  if (realTarget !== realRoot && !realTarget.startsWith(realRoot + sep)) return null;
+  if (!isStrictlyUnder(realRoot, realTarget)) return null;
+  let info;
+  try {
+    info = await lstat(realTarget);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  if (kind === 'file' ? !info.isFile() : !info.isDirectory()) return null;
   return realTarget;
 }
 

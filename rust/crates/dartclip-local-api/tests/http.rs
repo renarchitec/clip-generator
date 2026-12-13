@@ -1963,6 +1963,42 @@ async fn bulk_clip_actions_move_filter_publish_and_delete() {
             json!({"deletedCount":1,"jobIds":["locked-job"]})
         );
         assert!(!locked_mp4.exists(), "retry after restoring perms must remove locked.mp4");
+
+        // Post-staging recovery: journal cleans committed staged MP4 once writable and restores aborted job's staged MP4.
+        let real_locked_dir = locked_dir.canonicalize().unwrap();
+        let committed_staged = real_locked_dir.join("committed.mp4.deleting.test");
+        std::fs::write(&committed_staged, b"committed-staged").unwrap();
+        let aborted_orig = real_locked_dir.join("aborted.mp4");
+        let aborted_staged = real_locked_dir.join("aborted.mp4.deleting.test");
+        std::fs::write(&aborted_staged, b"aborted-staged").unwrap();
+        let journal = root.join(".bulk-delete-pending.json");
+        std::fs::write(
+            &journal,
+            json!([
+                {
+                    "jobId": "already-deleted-job",
+                    "origPath": real_locked_dir.join("committed.mp4"),
+                    "stagedPath": committed_staged,
+                },
+                {
+                    "jobId": "job",
+                    "origPath": aborted_orig,
+                    "stagedPath": aborted_staged,
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let _ = ok(api.post(jobs_delete).json(&json!({"jobIds":["missing"]}))).await;
+        assert!(committed_staged.is_file(), "unwritable dir keeps staged file in journal");
+        assert!(journal.is_file(), "journal stays while cleanup cannot finish");
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = ok(api.post(jobs_delete).json(&json!({"jobIds":["missing"]}))).await;
+        assert!(!committed_staged.exists(), "reconcile removes committed staged MP4 once writable");
+        assert!(aborted_orig.is_file(), "reconcile restores aborted job MP4 to original path");
+        assert!(!aborted_staged.exists());
+        assert!(!journal.exists(), "journal removed once empty");
     }
     response(
         api.post(jobs_delete)
