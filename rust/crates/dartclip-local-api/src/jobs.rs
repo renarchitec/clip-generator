@@ -261,6 +261,11 @@ fn resolve_secondary(
     id: &str,
     original_split: Option<&Value>,
 ) -> ApiResult<Value> {
+    if src.get("filePath").is_some_and(|v| !v.is_null())
+        || src.get("file_path").is_some_and(|v| !v.is_null())
+    {
+        return Err(ApiError::bad("filePath is not allowed in split screen clips"));
+    }
     let (start, end) = (optional_sec(src, "startSec")?, optional_sec(src, "endSec")?);
     if start.zip(end).is_some_and(|(s, e)| e <= s) {
         return Err(ApiError::bad("Invalid split screen clip range"));
@@ -1651,8 +1656,10 @@ async fn run(state: AppState, job: JobData) {
             for clip in result.clips {
                 let (tags, platforms) = clip_json(&clip)?;
                 let cap_src = serialized_caption_source(&clip);
+                let path = clip_path(&id, &clip);
                 // Progress already inserted the clip. A user can delete it before captions finish.
-                tx.execute("UPDATE clips SET caption=?3,hashtags_json=?4,platform_captions_json=?5,editor_caption_source_json=COALESCE(?6,editor_caption_source_json) WHERE job_id=?1 AND file_path=?2", params![id, clip_path(&id, &clip), clip.caption, tags, platforms, cap_src])?;
+                tx.execute("UPDATE clips SET caption=?3,hashtags_json=?4,platform_captions_json=?5,editor_caption_source_json=COALESCE(?6,editor_caption_source_json) WHERE job_id=?1 AND file_path=?2", params![id, path, clip.caption, tags, platforms, cap_src])?;
+                let _ = crate::editor::backfill_resolved_split_timeline(&tx, &id, &path, &clip);
             }
             tx.commit()?;
             publish(&state, &db, &id);

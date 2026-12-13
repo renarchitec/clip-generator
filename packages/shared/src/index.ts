@@ -1606,6 +1606,7 @@ export interface ManualRange extends ClipCandidateEngagement {
   viralScore?: number;
   microPrompt?: MicroPromptConfig;
   splitTimeline?: SplitScreenSegment[];
+  resolvedSplitTimeline?: SplitScreenSegment[];
   /** Override gambar panel atas/bawah per momen untuk layout three_panel. */
   panelImages?: ThreePanelImages;
   /** Optional range-local split program partitioned by primary cut indices. */
@@ -1639,6 +1640,7 @@ export interface ClipEditorSettings extends HookPresentationSettings {
   end: number;
   primarySegments?: MediaCutSegment[] | null;
   splitTimeline?: SplitScreenSegment[] | null;
+  resolvedSplitTimeline?: SplitScreenSegment[] | null;
   splitParts?: SplitPart[] | null;
   captionCueEdits?: CaptionCueEdit[] | null;
   motionSegments?: MotionSegment[] | null;
@@ -1692,6 +1694,7 @@ export interface ClipEditorResponse {
   sourcePrep?: ClipEditorSourcePrep | null;
   secondarySources?: Record<string, { url: string | null; timelineOffset?: number; prep?: ClipEditorSourcePrep | null }>;
   splitTimeline?: SplitScreenSegment[];
+  resolvedSplitTimeline?: SplitScreenSegment[];
   panelImages?: PublicThreePanelImages | null;
   captionCues?: EditorCaptionSource;
   captionSourceStatus?: EditorCaptionSourceStatus;
@@ -1713,19 +1716,21 @@ export interface WorkspacePreviewSourceClipInput {
 }
 
 export interface WorkspacePreviewSourceRequest {
-  primarySource: {
+  primarySource?: {
     kind: 'url' | 'upload' | 'clip';
     url?: string;
     mediaId?: string;
     clipId?: string;
     durationSec?: number | null;
   };
-  start: number;
-  end: number;
+  start?: number;
+  end?: number;
   primarySegments?: MediaCutSegment[];
   secondaryClips?: WorkspacePreviewSourceClipInput[];
   syncOffsetSec?: number;
   splitTimeline?: SplitScreenSegment[];
+  resolvedSplitTimeline?: SplitScreenSegment[];
+  splitParts?: SplitPart[];
   secondaryRange?: { clipId: string; start: number; end: number };
   retry?: boolean;
   retrySecondaryClipId?: string;
@@ -1950,6 +1955,7 @@ export interface ClipResult extends ClipCandidateEngagement {
   microPrompt?: MicroPromptConfig;
   manualRangeIndex?: number;
   editorCaptionSource?: EditorCaptionSource;
+  resolvedSplitTimeline?: SplitScreenSegment[];
 }
 
 /** Payload job BullMQ antrean `captions` (regenerasi caption satu klip). */

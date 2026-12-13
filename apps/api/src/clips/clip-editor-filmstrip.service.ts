@@ -76,6 +76,7 @@ type FilmstripBinding = {
   clipId: string;
   slot: string;
   secondaryClipId?: string;
+  sourceIdentity: string;
   relativePath: string;
   originSec: number;
   durationSec: number;
@@ -221,6 +222,7 @@ export class ClipEditorFilmstripService {
         workspaceId,
         clipId,
         slot,
+        sourceIdentity: `local:${verified.relativePath}`,
         relativePath: verified.relativePath,
         originSec: 0,
         durationSec,
@@ -239,6 +241,7 @@ export class ClipEditorFilmstripService {
         workspaceId,
         clipId,
         slot,
+        sourceIdentity: `local:${local.relativePath}`,
         relativePath: local.relativePath,
         originSec: 0,
         durationSec: local.durationSec,
@@ -250,6 +253,7 @@ export class ClipEditorFilmstripService {
     }
 
     if (source.url) {
+      const primaryIdentity = `url:${source.url}`;
       const cached = prepSegments && prepSegments.length >= 2 && this.editorSource.findCoveringCachedSourceForCuts
         ? await this.editorSource.findCoveringCachedSourceForCuts(userId, source.url, prepSegments)
         : await this.editorSource.findCoveringCachedSource?.(
@@ -267,6 +271,7 @@ export class ClipEditorFilmstripService {
           workspaceId,
           clipId,
           slot,
+          sourceIdentity: primaryIdentity,
           relativePath: cached.relativePath,
           originSec: proxySegments ? 0 : cached.startSec,
           durationSec: cached.durationSec,
@@ -278,7 +283,7 @@ export class ClipEditorFilmstripService {
         });
       }
       if (prepStatus === 'preparing') {
-        const retained = await this.retainPreviousSlotBinding(userId, workspaceId, clipId, slot);
+        const retained = await this.retainPreviousSlotBinding(userId, workspaceId, clipId, slot, primaryIdentity);
         if (retained) return retained;
       }
     }
@@ -304,6 +309,7 @@ export class ClipEditorFilmstripService {
         clipId,
         slot,
         secondaryClipId: sec.id,
+        sourceIdentity: `local:${local.relativePath}`,
         relativePath: local.relativePath,
         originSec: 0,
         durationSec: local.durationSec,
@@ -315,6 +321,7 @@ export class ClipEditorFilmstripService {
     }
 
     if (sec.url) {
+      const secIdentity = `url:${sec.url}`;
       const cached = await this.editorSource.findCoveringCachedSource?.(
         userId,
         sec.url,
@@ -329,6 +336,7 @@ export class ClipEditorFilmstripService {
           clipId,
           slot,
           secondaryClipId: sec.id,
+          sourceIdentity: secIdentity,
           relativePath: cached.relativePath,
           originSec: cached.startSec,
           durationSec: cached.durationSec,
@@ -339,7 +347,7 @@ export class ClipEditorFilmstripService {
         });
       }
       if (prepStatus === 'preparing') {
-        const retained = await this.retainPreviousSlotBinding(userId, workspaceId, clipId, slot);
+        const retained = await this.retainPreviousSlotBinding(userId, workspaceId, clipId, slot, secIdentity);
         if (retained) return retained;
       }
     }
@@ -395,6 +403,7 @@ export class ClipEditorFilmstripService {
     clipId: string;
     slot: string;
     secondaryClipId?: string;
+    sourceIdentity: string;
     relativePath: string;
     originSec: number;
     durationSec: number;
@@ -416,6 +425,8 @@ export class ClipEditorFilmstripService {
       .update('\0')
       .update(input.slot)
       .update('\0')
+      .update(input.sourceIdentity)
+      .update('\0')
       .update(input.relativePath)
       .update('\0')
       .update(generation)
@@ -429,6 +440,7 @@ export class ClipEditorFilmstripService {
       clipId: input.clipId,
       slot: input.slot,
       ...(input.secondaryClipId ? { secondaryClipId: input.secondaryClipId } : {}),
+      sourceIdentity: input.sourceIdentity,
       relativePath: input.relativePath,
       originSec: input.originSec,
       durationSec: input.durationSec,
@@ -449,11 +461,18 @@ export class ClipEditorFilmstripService {
     workspaceId: string | null,
     clipId: string,
     slot: string,
+    sourceIdentity: string,
   ): Promise<EditorFilmstripSource | null> {
     const prevKey = this.slotBindings.get(slotMapKey(userId, clipId, slot));
     if (!prevKey) return null;
     const binding = this.bindings.get(prevKey);
-    if (!binding || binding.userId !== userId || binding.clipId !== clipId || binding.workspaceId !== workspaceId) {
+    if (
+      !binding ||
+      binding.userId !== userId ||
+      binding.clipId !== clipId ||
+      binding.workspaceId !== workspaceId ||
+      binding.sourceIdentity !== sourceIdentity
+    ) {
       return null;
     }
     const verified = await this.verifyFileGeneration(binding);

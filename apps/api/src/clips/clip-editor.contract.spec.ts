@@ -2574,3 +2574,181 @@ test('stitched editor source cache metadata preserves verified sourceDisplayWidt
   assert.match(stitchedBranch, /sourceDisplayWidth/);
   assert.match(stitchedBranch, /sourceDisplayHeight/);
 });
+
+test('resolvedSplitTimeline persists separately from authored timelines, covers prep range, and clears on B-roll changes', async () => {
+  const {
+    buildInitialClipEditorSnapshot,
+    backfillSnapshotResolvedSplitTimeline,
+    secondaryPrepRange,
+    ClipEditorService,
+  } = loadSource<typeof import('./clip-editor.service')>(resolve('./clip-editor.service.ts'));
+  const { EditorPreviewController } = loadSource<typeof import('./editor-preview.controller')>(
+    resolve('./editor-preview.controller.ts'),
+  );
+  const resolvedPlan = [
+    { clipId: 'b1', atStart: 0, atEnd: 10, sourceStartSec: 102.5, sourceEndSec: 112.5 },
+  ];
+  const baseJob = {
+    id: 'job-resolved',
+    url: 'https://www.youtube.com/watch?v=12345678901',
+    mode: 'manual',
+    reframe: 'center',
+    captions: true,
+    hookBanner: false,
+    hookTemplate: 'editorial',
+    hookMotionEntrance: 'none',
+    hookMotionExit: 'none',
+    normalizeAudio: true,
+    twoSpeakers: false,
+    facecam: false,
+    aspectRatio: '9:16',
+    captionLanguage: 'auto',
+    transcriptSource: 'auto',
+    customHashtags: [],
+    captionStyle: null,
+    watermark: null,
+    sourceWatermark: null,
+    outro: null,
+    freeCrop: null,
+    primarySource: null,
+    ranges: [{ start: 10, end: 20 }],
+    splitScreen: {
+      enabled: true,
+      ratio: '50_50',
+      swap: false,
+      primaryFit: 'cover',
+      secondaryFit: 'cover',
+      secondaryVolume: 0,
+      matchMode: 'auto',
+      clips: [{ id: 'b1', kind: 'url', url: 'https://www.youtube.com/watch?v=broll000001', label: 'B1' }],
+    },
+  } as unknown as Parameters<typeof buildInitialClipEditorSnapshot>[0];
+
+  const snap = buildInitialClipEditorSnapshot(
+    baseJob,
+    { title: 'Auto B-roll', startSec: 10, endSec: 20, hookText: null, engagement: null },
+    0,
+    resolvedPlan,
+  );
+  assert.deepEqual(snap.settings.resolvedSplitTimeline, resolvedPlan);
+  assert.deepEqual(snap.range.resolvedSplitTimeline, resolvedPlan);
+  assert.equal(snap.settings.splitTimeline, undefined);
+  assert.equal(snap.settings.splitParts, undefined);
+
+  // Backfill fills missing resolvedSplitTimeline during completion reconciliation without overwriting authored timelines.
+  const withoutResolved = buildInitialClipEditorSnapshot(
+    baseJob,
+    { title: 'Auto B-roll', startSec: 10, endSec: 20, hookText: null, engagement: null },
+    0,
+  );
+  assert.equal(withoutResolved.settings.resolvedSplitTimeline, undefined);
+  const backfilled = backfillSnapshotResolvedSplitTimeline(withoutResolved as never, resolvedPlan);
+  assert.ok(backfilled);
+  assert.deepEqual(backfilled.settings.resolvedSplitTimeline, resolvedPlan);
+  assert.deepEqual(backfilled.range.resolvedSplitTimeline, resolvedPlan);
+  assert.equal(backfillSnapshotResolvedSplitTimeline(backfilled as never, resolvedPlan), null);
+
+  // secondaryPrepRange covers deep sourceStartSec from resolvedSplitTimeline.
+  const prepBounds = secondaryPrepRange(snap.settings, { id: 'b1', startSec: 0 }, resolvedPlan);
+  assert.ok(prepBounds.end >= 112.5 + 15);
+
+  // ClipEditorService.get exposes resolvedSplitTimeline and preserves it on unrelated edits, clearing when B-roll URL changes.
+  const clipRow = {
+    id: 'clip-res-1',
+    jobId: 'job-resolved',
+    title: 'Auto B-roll',
+    startSec: 10,
+    endSec: 20,
+    filePath: 'job-resolved/clip-01.mp4',
+    hookText: null,
+    engagement: null,
+    editorRevision: 0,
+    editorSettings: snap,
+    editorCaptionSource: null,
+    workspaceId: null,
+    job: { ...baseJob, status: 'done', runSeq: 1, userId: 'owner', workspaceContext: null, youtubeCategoryId: null, clipGoal: null },
+  };
+  let requestedSecondaryEnd = 0;
+  const service = new ClipEditorService(
+    { clip: { findFirst: async () => clipRow } } as never,
+    { clipsDir: '/tmp' } as never,
+    {
+      resolvePrimarySource: async (_uid: string, url: string) => ({ url, primarySource: null }),
+      resolveSplitScreen: async (_uid: string, cfg: unknown) => cfg,
+      resolveThreePanelRanges: async (_uid: string, ranges: unknown) => ranges,
+    } as never,
+    { resolveSettings: async () => [] } as never,
+    { resolveSettings: async () => null } as never,
+    {} as never,
+    {
+      resolveForGet: async (_cid: string, _uid: string, _url: string, _s: number, end: number, secId?: string) => {
+        if (secId === 'b1') requestedSecondaryEnd = end;
+        return { sourceUrl: null, sourceTimelineOffset: 0, sourcePrep: { status: 'preparing', rangeKey: '0:127.5' } };
+      },
+    } as never,
+    { add: async () => ({ waitUntilFinished: async () => ({ clips: [] }) }) } as never,
+    { close: async () => undefined } as never,
+    undefined,
+    undefined,
+    { resolveForEditorGet: async () => undefined } as never,
+  );
+  const view = await service.get('clip-res-1', 'owner');
+  assert.deepEqual(view.resolvedSplitTimeline, resolvedPlan);
+  assert.equal(view.splitTimeline, undefined);
+  assert.ok(requestedSecondaryEnd >= 112.5 + 15);
+
+  const prepUnrelated = await (service as unknown as {
+    prepare: (c: unknown, id: string, u: string, r: string, changes: unknown, mode: string) => Promise<{ data: { ranges: Array<{ resolvedSplitTimeline?: unknown }> } }>;
+  }).prepare(clipRow, 'clip-res-1', 'owner', 'user', { start: 10, end: 20, hookText: 'Updated hook' }, 'overwrite');
+  assert.deepEqual(prepUnrelated.data.ranges[0].resolvedSplitTimeline, resolvedPlan);
+
+  const prepReplacedUrl = await (service as unknown as {
+    prepare: (c: unknown, id: string, u: string, r: string, changes: unknown, mode: string) => Promise<{ data: { ranges: Array<{ resolvedSplitTimeline?: unknown }> } }>;
+  }).prepare(clipRow, 'clip-res-1', 'owner', 'user', {
+    start: 10,
+    end: 20,
+    splitScreen: {
+      ...snap.settings.splitScreen,
+      clips: [{ id: 'b1', kind: 'url', url: 'https://www.youtube.com/watch?v=broll000002', label: 'B1 replaced' }],
+    },
+  }, 'overwrite');
+  assert.equal(prepReplacedUrl.data.ranges[0].resolvedSplitTimeline, undefined);
+
+  // Secondary-only POST /editor/preview-source prepares draft replaced/added URL B-roll without primarySource.
+  const seenSecondaryCalls: Array<{ url: string; clipId?: string }> = [];
+  const previewController = new EditorPreviewController(
+    {
+      resolvePrimarySource: async (_uid: string, _fallback: unknown, src: { url?: string }) => ({
+        url: src.url ?? '',
+        primarySource: null,
+      }),
+    } as never,
+    {
+      resolveForGet: async (_scope: string, _uid: string, url: string, _s: number, _e: number, clipId?: string) => {
+        seenSecondaryCalls.push({ url, clipId });
+        return {
+          sourceUrl: `/editor/preview-source/fp-${clipId}`,
+          sourceTimelineOffset: 0,
+          sourcePrep: { status: 'ready', rangeKey: '0:30' },
+        };
+      },
+    } as never,
+    { clipsDir: '/tmp' } as never,
+  );
+  const draftRes = await previewController.preview(
+    {
+      secondaryClips: [
+        { id: 'b1', kind: 'url', url: 'https://www.youtube.com/watch?v=broll000002' },
+        { id: 'b2', kind: 'url', url: 'https://www.youtube.com/watch?v=broll000003' },
+      ],
+    },
+    { id: 'owner' },
+  );
+  assert.equal(draftRes.sourceUrl, null);
+  assert.equal(draftRes.secondarySources?.b1?.url, '/editor/preview-source/fp-b1');
+  assert.equal(draftRes.secondarySources?.b2?.url, '/editor/preview-source/fp-b2');
+  assert.deepEqual(seenSecondaryCalls, [
+    { url: 'https://www.youtube.com/watch?v=broll000002', clipId: 'b1' },
+    { url: 'https://www.youtube.com/watch?v=broll000003', clipId: 'b2' },
+  ]);
+});

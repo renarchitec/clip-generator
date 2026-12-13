@@ -283,6 +283,7 @@ pub struct RenderOptions {
     pub primary_segments: Option<Vec<MediaCutSegment>>,
     pub split_screen: Option<Arc<PreparedSplitScreen>>,
     pub split_timeline: Option<Vec<SplitScreenSegment>>,
+    pub resolved_split_timeline: Option<Vec<SplitScreenSegment>>,
     pub split_parts: Option<Vec<SplitPart>>,
     pub panel_images: Option<[PathBuf; 2]>,
     pub panel_part_images: Option<Vec<[PathBuf; 2]>>,
@@ -319,6 +320,7 @@ impl Default for RenderOptions {
             primary_segments: None,
             split_screen: None,
             split_timeline: None,
+            resolved_split_timeline: None,
             split_parts: None,
             panel_images: None,
             panel_part_images: None,
@@ -1524,7 +1526,8 @@ impl Pipeline {
                     .composition_analysis
                     .as_ref()
                     .and_then(|a| a.split_timeline.as_deref())
-                    .or(options.split_timeline.as_deref());
+                    .or(options.split_timeline.as_deref())
+                    .or(options.resolved_split_timeline.as_deref());
                 let segments = self
                     .split_timeline(
                         split,
@@ -2853,7 +2856,16 @@ fn explicit_manual_broll_ids(
             }
             continue;
         }
-        let timeline = range.split_timeline.as_deref().filter(|t| !t.is_empty())?;
+        let timeline = range
+            .split_timeline
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .or_else(|| {
+                range
+                    .resolved_split_timeline
+                    .as_deref()
+                    .filter(|t| !t.is_empty())
+            })?;
         let mut starts_at_zero = false;
         for seg in timeline {
             if seg.clip_id.is_empty()
@@ -8311,6 +8323,7 @@ impl Pipeline {
             primary_segments: effective_primary_segments,
             split_screen: prepared_split,
             split_timeline: range.split_timeline.clone(),
+            resolved_split_timeline: range.resolved_split_timeline.clone(),
             split_parts: validated_split_parts,
             panel_images,
             panel_part_images,
@@ -8960,6 +8973,7 @@ impl Pipeline {
             primary_segments: None,
             split_screen: prepared_split,
             split_timeline: None,
+            resolved_split_timeline: None,
             split_parts: None,
             panel_images: None,
             panel_part_images: None,
@@ -9231,6 +9245,11 @@ impl Pipeline {
             } else {
                 None
             };
+            opts.resolved_split_timeline = if manual {
+                valid_ranges[i].1.resolved_split_timeline.clone()
+            } else {
+                None
+            };
             opts.split_parts = per_moment_split_parts.as_ref().and_then(|v| v[i].clone());
             opts.caption_cue_edits = if manual {
                 valid_ranges[i].1.caption_cue_edits.clone()
@@ -9248,6 +9267,7 @@ impl Pipeline {
                 .and_then(|panels| panels[i].1.clone());
             let match_needs_cues = needs_split_cues
                 && opts.split_timeline.as_ref().is_none_or(Vec::is_empty)
+                && opts.resolved_split_timeline.as_ref().is_none_or(Vec::is_empty)
                 && opts.split_parts.as_ref().is_none_or(Vec::is_empty);
             let mut window = Moment {
                 start: moment.start - offset,
@@ -9523,7 +9543,7 @@ impl Pipeline {
                 .map(|badge| badge.resolve_text(&job.caption_language, workspace));
             let cover_path = (hook_enabled && !live_overlay)
                 .then(|| dir.path().join(format!("cover-{n:02}.png")));
-            if let Some(b) = self
+            let rendered = self
                 .render_window(
                     video,
                     active_media.timing.verified(),
@@ -9540,11 +9560,20 @@ impl Pipeline {
                     },
                     cancel,
                 )
-                .await?
-                .facebox
-            {
+                .await?;
+            if let Some(b) = rendered.facebox {
                 cached = Some(b);
             }
+            let clip_resolved_split_timeline = if opts.split_parts.as_ref().is_none_or(Vec::is_empty)
+                && opts.split_timeline.as_ref().is_none_or(Vec::is_empty)
+            {
+                rendered
+                    .analysis
+                    .split_timeline
+                    .filter(|segs| !segs.is_empty())
+            } else {
+                None
+            };
             let poster = if live_overlay {
                 let sidecar = hook_thumbnail::poster_path(&clip);
                 match (remove_hook_poster(&sidecar), live_hook) {
@@ -9649,6 +9678,7 @@ impl Pipeline {
                 micro_prompt_badge: badge_override.cloned(),
                 manual_range_index: manual.then(|| valid_ranges[i].0),
                 editor_caption_source: resolved_caption_source,
+                resolved_split_timeline: clip_resolved_split_timeline,
                 ..Default::default()
             };
             clips.push(result.clone());

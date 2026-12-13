@@ -17,7 +17,7 @@ import { AppConfig } from '../config/app-config.service';
 import { resolveExistingMediaFile } from '../media/media-helpers';
 import { MediaResolverService } from '../media/media-resolver.service';
 import { ClipEditorSourceService, workspaceScopeId, workspaceSourceStreamPath } from './clip-editor-source.service';
-import { primarySegmentsSchema, validSecondarySourceEnd } from './clip-editor-settings';
+import { primarySegmentsSchema, splitPartsSchema, validSecondarySourceEnd } from './clip-editor-settings';
 import { canonicalizePrimaryCuts } from './clip-editor-nle.helpers';
 import { clampSecondaryRange, secondaryPrepRange } from './clip-editor.service';
 
@@ -37,18 +37,33 @@ const secondary = source.extend({
   startSec: time.nullish(),
   endSec: time.nullish(),
 }).refine(({ startSec, endSec }) => endSec == null || endSec > (startSec ?? 0));
-const requestSchema = window.extend({
-  primarySource: source,
+const splitSegmentSchema = z.object({
+  clipId: id, atStart: time, atEnd: time, sourceStartSec: time.optional(), sourceEndSec: time.optional(),
+}).refine((cut) => cut.atEnd > cut.atStart && validSecondarySourceEnd(cut));
+
+const requestSchema = z.object({
+  primarySource: source.optional(),
+  start: time.optional(),
+  end: time.optional(),
   primarySegments: primarySegmentsSchema.optional(),
   secondaryClips: z.array(secondary).max(SPLIT_SCREEN_MAX_CLIPS).optional(),
   syncOffsetSec: z.number().finite().optional(),
-  splitTimeline: z.array(z.object({
-    clipId: id, atStart: time, atEnd: time, sourceStartSec: time.optional(), sourceEndSec: time.optional(),
-  }).refine((cut) => cut.atEnd > cut.atStart && validSecondarySourceEnd(cut))).max(30).optional(),
+  splitTimeline: z.array(splitSegmentSchema).max(30).optional(),
+  resolvedSplitTimeline: z.array(splitSegmentSchema).max(30).optional(),
+  splitParts: splitPartsSchema.optional(),
   secondaryRange: window.extend({ clipId: id }).refine(({ start, end }) => end > start).optional(),
   retry: z.boolean().optional(),
   retrySecondaryClipId: id.optional(),
-}).refine(({ start, end, primarySegments }) => Boolean(primarySegments?.length) || end > start);
+}).refine(({ primarySource, start, end, primarySegments, secondaryClips }) => {
+  if (!primarySource) {
+    if (!secondaryClips?.length) return false;
+    if (start !== undefined || end !== undefined) {
+      return start !== undefined && end !== undefined && end > start;
+    }
+    return true;
+  }
+  return Boolean(primarySegments?.length) || (start !== undefined && end !== undefined && end > start);
+});
 
 @Controller('editor')
 export class EditorPreviewController {
@@ -63,13 +78,13 @@ export class EditorPreviewController {
   async preview(@Body() body: unknown, @CurrentUser() user: { id: string }): Promise<WorkspacePreviewSourceResponse> {
     const parsed = requestSchema.safeParse(body);
     if (!parsed.success) throw new BadRequestException('Permintaan pratinjau sumber tidak valid.');
-    const { primarySource, start: rawStart, end: rawEnd, primarySegments: rawPrimarySegments, secondaryClips = [], splitTimeline, secondaryRange, retry, retrySecondaryClipId } = parsed.data;
+    const { primarySource, start: rawStart, end: rawEnd, primarySegments: rawPrimarySegments, secondaryClips = [], splitTimeline, resolvedSplitTimeline, splitParts, secondaryRange, retry, retrySecondaryClipId } = parsed.data;
     if (new Set(secondaryClips.map((clip) => clip.id)).size !== secondaryClips.length) {
       throw new BadRequestException('ID video sekunder harus unik.');
     }
     let primarySegments = rawPrimarySegments;
-    let start = rawStart;
-    let end = rawEnd;
+    let start = rawStart ?? 0;
+    let end = rawEnd ?? 30;
     if (rawPrimarySegments) {
       const canonical = canonicalizePrimaryCuts(rawPrimarySegments);
       if (!canonical) {
@@ -89,13 +104,14 @@ export class EditorPreviewController {
 
     const offset = parsed.data.syncOffsetSec ?? 0;
     const syncOffsetSec = normalizeSplitSyncOffset(Math.max(SPLIT_SYNC_OFFSET_MIN, Math.min(SPLIT_SYNC_OFFSET_MAX, offset)));
+    const effectiveTimeline = splitTimeline?.length ? splitTimeline : resolvedSplitTimeline;
     const [primary, secondaries] = await Promise.all([
-      this.resolve(user.id, primarySource),
+      primarySource ? this.resolve(user.id, primarySource) : Promise.resolve(null),
       Promise.all(videos.map(async (clip) => {
         const resolved = await this.resolve(user.id, clip);
         const bounds = clip.kind !== 'url' ? null : secondaryRange?.clipId === clip.id
           ? clampSecondaryRange(clip, secondaryRange)
-          : secondaryPrepRange({ start, end, primarySegments, splitScreen: { syncOffsetSec } }, clip, splitTimeline);
+          : secondaryPrepRange({ start, end, primarySegments, splitScreen: { syncOffsetSec } }, clip, effectiveTimeline, splitParts);
         return { clip, resolved, bounds };
       })),
     ]);
@@ -107,6 +123,9 @@ export class EditorPreviewController {
         : this.editorSource.resolveForGet(scope, user.id, url, from, to, clipId, workspaceSourceStreamPath);
     };
     const prepPrimary = () => {
+      if (!primary) {
+        return Promise.resolve({ sourceUrl: null, sourcePrep: null });
+      }
       if (primary.direct) {
         return Promise.resolve({ sourceUrl: primary.url, sourceTimelineOffset: 0, sourcePrep: null });
       }

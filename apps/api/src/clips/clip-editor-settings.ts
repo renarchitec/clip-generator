@@ -318,6 +318,7 @@ const settingsSchema = z.object({
   end: z.number().finite().positive(),
   primarySegments: primarySegmentsSchema.nullable().optional(),
   splitTimeline: splitTimelineSchema.nullable().optional(),
+  resolvedSplitTimeline: splitTimelineSchema.nullable().optional(),
   splitParts: splitPartsSchema.nullable().optional(),
   captionCueEdits: z.array(captionCueEditSchema).max(EDITOR_CAPTION_EDIT_MAX).nullable().optional(),
   motionSegments: z.array(motionSegmentSchema).max(EDITOR_MAX_MOTION_SEGMENTS).nullable().optional(),

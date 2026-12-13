@@ -4935,3 +4935,146 @@ async fn layered_free_crop_http_parity_and_panel_images() {
 
     api.stop();
 }
+
+#[tokio::test]
+async fn editor_exposes_resolved_split_timeline_supports_secondary_only_preview_and_rejects_client_filepath() {
+    let dir = TempDir::new().unwrap();
+    let api = Server::new(&dir).await;
+
+    let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+    let now_str = "2026-01-01T00:00:00Z";
+    let split = json!({
+        "enabled": true,
+        "ratio": "50_50",
+        "swap": false,
+        "primaryFit": "cover",
+        "secondaryFit": "cover",
+        "secondaryVolume": 0.0,
+        "matchMode": "auto",
+        "clips": [{
+            "id": "b1",
+            "kind": "url",
+            "url": "https://www.youtube.com/watch?v=broll000001",
+            "label": "B1"
+        }]
+    });
+    let resolved_plan = json!([{
+        "clipId": "b1",
+        "atStart": 0.0,
+        "atEnd": 10.0,
+        "sourceStartSec": 102.5,
+        "sourceEndSec": 112.5
+    }]);
+    db.execute(
+        "INSERT INTO jobs (id,url,mode,reframe,captions,two_speakers,facecam,aspect_ratio,caption_language,custom_hashtags_json,clip_count,target_duration_sec,ranges_json,watermark_json,outro_json,hook_banner,normalize_audio,created_at,updated_at,status,split_screen_json) VALUES (?1,?2,'manual','center',1,0,0,'9:16','auto','[]',1,10,?3,'null','null',0,1,?4,?4,'done',?5)",
+        rusqlite::params![
+            "job-res-1",
+            SOURCE,
+            json!([{"start": 0.0, "end": 10.0}]).to_string(),
+            now_str,
+            split.to_string(),
+        ],
+    )
+    .unwrap();
+    let clip_path = dir.path().join("clips/job-res-1/clip_01.mp4");
+    std::fs::create_dir_all(clip_path.parent().unwrap()).unwrap();
+    std::fs::write(&clip_path, b"fake").unwrap();
+    db.execute(
+        "INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,created_at,editor_revision) VALUES ('clip-res-1','job-res-1','Resolved',0.0,10.0,'job-res-1/clip_01.mp4',?1,0)",
+        [now_str],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO editor_clips (clip_id, settings) VALUES ('clip-res-1', ?1)",
+        [json!({
+            "start": 0.0,
+            "end": 10.0,
+            "reframe": "center",
+            "captions": true,
+            "hookBanner": false,
+            "hookTemplate": "editorial",
+            "hookMotion": {"entrance": "none", "exit": "none"},
+            "hookText": null,
+            "normalizeAudio": true,
+            "twoSpeakers": false,
+            "facecam": false,
+            "facecamLayout": null,
+            "aspectRatio": "9:16",
+            "captionLanguage": "auto",
+            "transcriptSource": "auto",
+            "customHashtags": [],
+            "captionStyle": null,
+            "watermark": null,
+            "sourceWatermark": null,
+            "outro": null,
+            "splitScreen": split,
+            "resolvedSplitTimeline": resolved_plan,
+            "editorRange": {
+                "resolvedSplitTimeline": resolved_plan
+            }
+        })
+        .to_string()],
+    )
+    .unwrap();
+    drop(db);
+
+    let editor = ok(api.get("/clips/clip-res-1/editor")).await;
+    assert_eq!(editor["resolvedSplitTimeline"], resolved_plan);
+    assert!(editor.get("splitTimeline").is_none());
+    let range_key = editor["secondarySources"]["b1"]["prep"]["rangeKey"]
+        .as_str()
+        .unwrap_or_default();
+    let end_sec: f64 = range_key
+        .split(':')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+    assert!(
+        end_sec >= 127.5,
+        "secondary prep range should cover resolvedSplitTimeline deep offset: {range_key}"
+    );
+
+    // Secondary-only POST /editor/preview-source works without primarySource.
+    let draft_preview = ok(api.post("/editor/preview-source").json(&json!({
+        "secondaryClips": [{
+            "id": "b1",
+            "kind": "url",
+            "url": "https://www.youtube.com/watch?v=broll000002"
+        }]
+    })))
+    .await;
+    assert!(draft_preview["sourceUrl"].is_null());
+    assert!(draft_preview["secondarySources"]["b1"]["prep"]["status"].is_string());
+
+    // Client-supplied filePath in splitScreen.clips must be rejected on save.
+    let bad_filepath = api
+        .post("/clips/clip-res-1/editor")
+        .json(&json!({
+            "mode": "overwrite",
+            "settings": {
+                "start": 0.0,
+                "end": 10.0,
+                "splitScreen": {
+                    "enabled": true,
+                    "ratio": "50_50",
+                    "swap": false,
+                    "primaryFit": "cover",
+                    "secondaryFit": "cover",
+                    "secondaryVolume": 0.0,
+                    "matchMode": "auto",
+                    "clips": [{
+                        "id": "b1",
+                        "kind": "upload",
+                        "mediaId": "m-1",
+                        "filePath": "/etc/passwd"
+                    }]
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_filepath.status(), StatusCode::BAD_REQUEST);
+
+    api.stop();
+}

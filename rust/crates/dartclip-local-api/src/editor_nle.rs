@@ -53,6 +53,7 @@ struct FilmstripBinding {
     workspace_id: Option<String>,
     clip_id: String,
     secondary_clip_id: Option<String>,
+    source_identity: String,
     origin_sec: f64,
     duration_sec: f64,
     segment_map: Option<Vec<EditorSourceSegmentMap>>,
@@ -173,6 +174,7 @@ impl NleStore {
         workspace_id: Option<String>,
         slot: &str,
         secondary_clip_id: Option<String>,
+        source_identity: &str,
         origin_sec: f64,
         duration_sec: f64,
         segment_map: Option<Vec<EditorSourceSegmentMap>>,
@@ -191,6 +193,7 @@ impl NleStore {
                 ws.as_bytes(),
                 clip_id.as_bytes(),
                 slot.as_bytes(),
+                source_identity.as_bytes(),
                 file_gen.relative_path.as_bytes(),
                 gen_tag.as_bytes(),
             ],
@@ -200,6 +203,7 @@ impl NleStore {
             workspace_id,
             clip_id: clip_id.to_owned(),
             secondary_clip_id,
+            source_identity: source_identity.to_owned(),
             origin_sec,
             duration_sec,
             segment_map,
@@ -219,13 +223,17 @@ impl NleStore {
         clip_id: &str,
         workspace_id: &Option<String>,
         slot: &str,
+        source_identity: &str,
     ) -> Option<Value> {
         let prev_key = self
             .slot_bindings
             .get(&format!("{clip_id}:{slot}"))?
             .clone();
         let binding = self.filmstrip_bindings.get_mut(&prev_key)?;
-        if binding.clip_id != clip_id || &binding.workspace_id != workspace_id {
+        if binding.clip_id != clip_id
+            || &binding.workspace_id != workspace_id
+            || binding.source_identity != source_identity
+        {
             return None;
         }
         if verify_file_gen(clips_dir, &binding.file_gen).is_none() {
@@ -337,6 +345,7 @@ pub(crate) async fn resolve_filmstrip_for_view(
                             workspace_id.clone(),
                             "primary",
                             None,
+                            &format!("local:{rel}"),
                             0.,
                             dur,
                             None,
@@ -348,6 +357,7 @@ pub(crate) async fn resolve_filmstrip_for_view(
         }
     } else if editor_source::needs_prepared_primary(&ctx.job["primarySource"]) {
         let url = ctx.job["url"].as_str().unwrap_or_default();
+        let primary_identity = format!("url:{url}");
         let covering = state
             .0
             .editor_source
@@ -366,6 +376,7 @@ pub(crate) async fn resolve_filmstrip_for_view(
                         workspace_id.clone(),
                         "primary",
                         None,
+                        &primary_identity,
                         cov.origin_sec,
                         cov.duration_sec,
                         cov.segment_map,
@@ -379,7 +390,13 @@ pub(crate) async fn resolve_filmstrip_for_view(
                 .editor_nle
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .retain_previous_slot(clips_dir, clip_id, &workspace_id, "primary");
+                .retain_previous_slot(
+                    clips_dir,
+                    clip_id,
+                    &workspace_id,
+                    "primary",
+                    &primary_identity,
+                );
             if let Some(desc) = retained {
                 out.insert("primary".into(), desc);
             }
@@ -387,6 +404,7 @@ pub(crate) async fn resolve_filmstrip_for_view(
     }
 
     let mut sec_map = serde_json::Map::new();
+    let effective_timeline = editor::effective_secondary_timeline(&ctx.range, &ctx.settings);
     let sec_clips: Vec<Value> = editor::secondary_videos(&ctx.settings).cloned().collect();
     for sec in sec_clips {
         let Some(sec_id) = sec["id"].as_str() else {
@@ -409,6 +427,7 @@ pub(crate) async fn resolve_filmstrip_for_view(
                 if let Some((abs, gen)) = inspect_file_gen(clips_dir, &rel) {
                     let hint = sec["durationSec"].as_f64();
                     if let Some(dur) = probe_video_duration(state, &abs, hint).await {
+                        let sec_identity = format!("local:{rel}");
                         let desc = state
                             .0
                             .editor_nle
@@ -419,6 +438,7 @@ pub(crate) async fn resolve_filmstrip_for_view(
                                 workspace_id.clone(),
                                 &slot,
                                 Some(sec_id.to_owned()),
+                                &sec_identity,
                                 0.,
                                 dur,
                                 None,
@@ -429,11 +449,10 @@ pub(crate) async fn resolve_filmstrip_for_view(
                 }
             }
         } else if let Some(url) = sec["url"].as_str() {
+            let sec_identity = format!("url:{url}");
             let bounds = match secondary_query.filter(|(q_id, _)| *q_id == sec_id) {
                 Some((_, b)) => Ok(b),
-                None => {
-                    editor::secondary_prep_range(&ctx.settings, &ctx.range["splitTimeline"], &sec)
-                }
+                None => editor::secondary_prep_range(&ctx.settings, effective_timeline, &sec),
             };
             let Ok(bounds) = bounds else {
                 continue;
@@ -456,6 +475,7 @@ pub(crate) async fn resolve_filmstrip_for_view(
                             workspace_id.clone(),
                             &slot,
                             Some(sec_id.to_owned()),
+                            &sec_identity,
                             origin,
                             dur,
                             None,
@@ -473,7 +493,13 @@ pub(crate) async fn resolve_filmstrip_for_view(
                         .editor_nle
                         .write()
                         .unwrap_or_else(|e| e.into_inner())
-                        .retain_previous_slot(clips_dir, clip_id, &workspace_id, &slot);
+                        .retain_previous_slot(
+                            clips_dir,
+                            clip_id,
+                            &workspace_id,
+                            &slot,
+                            &sec_identity,
+                        );
                     if let Some(desc) = retained {
                         sec_map.insert(sec_id.to_owned(), desc);
                     }
@@ -1690,6 +1716,7 @@ fn verify_composition_entry(clips_dir: &Path, entry: &CompositionEntry) -> Optio
     Some(abs)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_composition_signature(
     clip_id: &str,
     revision: i64,
@@ -1697,6 +1724,7 @@ pub(crate) fn compute_composition_signature(
     s: &Value,
     public_split: &Value,
     split_timeline: &Value,
+    resolved_split_timeline: &Value,
     split_parts: &Value,
 ) -> String {
     let payload = json!({
@@ -1711,6 +1739,7 @@ pub(crate) fn compute_composition_signature(
         "facecamLayout": s["facecamLayout"],
         "splitScreen": public_split,
         "splitTimeline": split_timeline,
+        "resolvedSplitTimeline": resolved_split_timeline,
         "splitParts": split_parts,
     });
     keyed_sha256_hex(b"composition-sig-v1", &[payload.to_string().as_bytes()])
@@ -1910,6 +1939,33 @@ async fn build_composition_plan(
 
     let mut public_split = split.clone();
     editor::public(&mut public_split);
+    let same_trim = Some(start) == ctx.settings["start"].as_f64()
+        && Some(end) == ctx.settings["end"].as_f64()
+        && s.get("primarySegments") == ctx.settings.get("primarySegments");
+    let resolved_split_timeline = if split["enabled"] == true
+        && !three_panel
+        && split_parts.is_null()
+        && split_timeline.is_null()
+        && same_trim
+        && editor::broll_program_inputs_unchanged(&ctx.settings["splitScreen"], &public_split)
+    {
+        ctx.range
+            .get("resolvedSplitTimeline")
+            .or_else(|| ctx.settings.get("resolvedSplitTimeline"))
+            .and_then(Value::as_array)
+            .filter(|cuts| {
+                !cuts.is_empty()
+                    && cuts.iter().all(|cut| {
+                        public_split["clips"]
+                            .as_array()
+                            .is_some_and(|clips| clips.iter().any(|c| c["id"] == cut["clipId"]))
+                    })
+            })
+            .map(|cuts| json!(cuts))
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
     let settings_signature = compute_composition_signature(
         clip_id,
         revision,
@@ -1917,6 +1973,7 @@ async fn build_composition_plan(
         s,
         &public_split,
         &split_timeline,
+        &resolved_split_timeline,
         &split_parts,
     );
 
@@ -2036,7 +2093,12 @@ async fn build_composition_plan(
                                 "secondary_source_unavailable",
                             ));
                         };
-                        let bounds = editor::secondary_prep_range(s, &split_timeline, c)?;
+                        let effective_timeline = if !split_timeline.is_null() {
+                            &split_timeline
+                        } else {
+                            &resolved_split_timeline
+                        };
+                        let bounds = editor::secondary_prep_range(s, effective_timeline, c)?;
                         let covering = state.0.editor_source.write().await.find_covering(
                             clips_dir,
                             url,
@@ -2140,6 +2202,29 @@ async fn build_composition_plan(
                     }
                 }
                 ranges[0]["splitTimeline"] = rebased;
+            } else if !resolved_split_timeline.is_null() {
+                let mut rebased = resolved_split_timeline.clone();
+                if !sec_offsets.is_empty() {
+                    if let Some(arr) = rebased.as_array_mut() {
+                        let round3 = |v: f64| (v * 1000.).round() / 1000.;
+                        for seg in arr.iter_mut() {
+                            if let Some(cid) = seg["clipId"].as_str() {
+                                if let Some(&shift) = sec_offsets.get(cid).filter(|&&s| s > 0.) {
+                                    let rs = round3(
+                                        (seg["sourceStartSec"].as_f64().unwrap_or(shift) - shift)
+                                            .max(0.),
+                                    );
+                                    seg["sourceStartSec"] = json!(rs);
+                                    if let Some(re) = seg["sourceEndSec"].as_f64() {
+                                        seg["sourceEndSec"] =
+                                            json!(round3(re - shift).max(rs + 0.05));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ranges[0]["resolvedSplitTimeline"] = rebased;
             }
         }
     }

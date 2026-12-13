@@ -4038,4 +4038,58 @@ mod tests {
             three_panel_graph_from_timed("[0:v]", &three_cfg, Some(&layers)).join(";");
         assert!(timed_graph.contains("tpt_s0") && timed_graph.contains("[center_fit]"));
     }
+
+    #[test]
+    fn clip_result_and_manual_range_roundtrip_resolved_split_timeline() {
+        let segs = vec![SplitScreenSegment {
+            clip_id: "b1".into(),
+            at_start: 0.0,
+            at_end: 8.5,
+            source_start_sec: Some(40.0),
+            source_end_sec: Some(48.5),
+            reason: Some("auto match".into()),
+        }];
+        let clip = crate::models::ClipResult {
+            title: "Resolved".into(),
+            start: 10.0,
+            end: 18.5,
+            file: "clip-01.mp4".into(),
+            resolved_split_timeline: Some(segs.clone()),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&clip).unwrap();
+        assert_eq!(encoded["resolvedSplitTimeline"][0]["clipId"], "b1");
+        assert_eq!(encoded["resolvedSplitTimeline"][0]["sourceStartSec"], 40.0);
+        let decoded: crate::models::ClipResult = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.resolved_split_timeline, Some(segs.clone()));
+
+        let empty = crate::models::ClipResult::default();
+        assert!(serde_json::to_value(&empty)
+            .unwrap()
+            .get("resolvedSplitTimeline")
+            .is_none());
+
+        let job = crate::models::JobData::from_json(serde_json::json!({
+            "jobId": "job-resolved-rt",
+            "url": "https://www.youtube.com/watch?v=12345678901",
+            "mode": "manual",
+            "ranges": [{
+                "start": 10.0,
+                "end": 18.5,
+                "resolvedSplitTimeline": [{
+                    "clipId": "b1",
+                    "atStart": 0.0,
+                    "atEnd": 8.5,
+                    "sourceStartSec": 40.0,
+                    "sourceEndSec": 48.5
+                }]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(job.ranges[0].resolved_split_timeline.as_ref().map(Vec::len), Some(1));
+        assert_eq!(
+            job.ranges[0].resolved_split_timeline.as_ref().unwrap()[0].source_start_sec,
+            Some(40.0)
+        );
+    }
 }

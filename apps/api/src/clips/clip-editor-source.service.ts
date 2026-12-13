@@ -170,30 +170,38 @@ export class ClipEditorSourceService implements OnApplicationShutdown, OnModuleI
     const boundedSpan = secondaryClipId !== undefined;
     const scanned = await this.refreshCacheState();
     if (!scanned) await this.syncCacheIndex(true);
-    const results: VerifiedCachedSource[] = [];
+    const results: Array<{ entry: VerifiedCachedSource; exactSecondary: boolean }> = [];
     for (const [fingerprint, meta] of Array.from(this.cacheIndex.entries())) {
       if (isStitchedCacheMeta(meta)) continue;
       if (!this.matchesScopedMeta(meta, workspaceScope, url, boundedSpan)) continue;
-      if ((meta.secondaryClipId ?? undefined) !== (secondaryClipId ?? undefined)) continue;
+      if (secondaryClipId === undefined && meta.secondaryClipId !== undefined) continue;
       const verified = await this.openValidatedGeneration(fingerprint, false, true);
       if (!verified || isStitchedCacheMeta(verified.meta) || !this.matchesScopedMeta(verified.meta, workspaceScope, url, boundedSpan)) continue;
-      if ((verified.meta.secondaryClipId ?? undefined) !== (secondaryClipId ?? undefined)) continue;
+      if (secondaryClipId === undefined && verified.meta.secondaryClipId !== undefined) continue;
       results.push({
-        fingerprint,
-        relativePath: verified.filePath,
-        absolutePath: verified.absolutePath,
-        startSec: verified.meta.startSec,
-        endSec: verified.meta.endSec,
-        durationSec: verified.meta.durationSec,
-        reachedEof: verified.meta.reachedEof,
-        dev: verified.dev,
-        ino: verified.ino,
-        size: verified.size,
-        mtimeMs: verified.mtimeMs,
+        exactSecondary: (verified.meta.secondaryClipId ?? undefined) === (secondaryClipId ?? undefined),
+        entry: {
+          fingerprint,
+          relativePath: verified.filePath,
+          absolutePath: verified.absolutePath,
+          startSec: verified.meta.startSec,
+          endSec: verified.meta.endSec,
+          durationSec: verified.meta.durationSec,
+          reachedEof: verified.meta.reachedEof,
+          dev: verified.dev,
+          ino: verified.ino,
+          size: verified.size,
+          mtimeMs: verified.mtimeMs,
+        },
       });
     }
-    results.sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec - (b.endSec - b.startSec));
-    return results;
+    results.sort(
+      (a, b) =>
+        Number(b.exactSecondary) - Number(a.exactSecondary) ||
+        a.entry.startSec - b.entry.startSec ||
+        (a.entry.endSec - a.entry.startSec) - (b.entry.endSec - b.entry.startSec),
+    );
+    return results.map((r) => r.entry);
   }
 
   async findCoveringCachedSource(

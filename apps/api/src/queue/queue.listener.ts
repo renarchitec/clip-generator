@@ -21,7 +21,7 @@ import {
 } from '@clipper/shared';
 import { CLIP_PUBLICATION_SELECT } from '../clips/clip-publications';
 import { sanitizeEditorCaptionSource } from '../clips/clip-editor-nle.helpers';
-import { buildInitialClipEditorSnapshot } from '../clips/clip-editor.service';
+import { backfillSnapshotResolvedSplitTimeline, buildInitialClipEditorSnapshot } from '../clips/clip-editor.service';
 import { readClipHookSettings } from '../clips/clip-hook-settings';
 import { demoClipReceipt, lockDemoAccount } from '../demo/demo-clip-quota';
 import { DEMO_CLIP_QUOTA_EXHAUSTED } from '../demo/demo-policy';
@@ -188,6 +188,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
         endSec: clip.end,
         filePath,
         manualRangeIndex: clip.manualRangeIndex,
+        resolvedSplitTimeline: clip.resolvedSplitTimeline,
         ...sanitizeClipSocialMetadata(clip),
         platformCaptions: platformCaptionsJson(sanitizePlatformCaptions(clip.platformCaptions)) ?? Prisma.DbNull,
         ...sanitizeClipRetentionMetadata(clip),
@@ -235,7 +236,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
 
       const existing = await tx.job.findUnique({
         where: { id: jobId },
-        include: { clips: { select: { id: true, filePath: true, deletedAt: true } } },
+        include: { clips: { select: { id: true, filePath: true, deletedAt: true, editorSettings: true } } },
       });
       const byFilePath = new Map(existing?.clips.map((clip) => [clip.filePath, clip]));
       // A demo receipt survives hard deletion, so only update its existing clip.
@@ -243,7 +244,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
         ? clips.slice(0, 1)
         : clips.filter((clip) => clip.filePath === receipt && byFilePath.has(clip.filePath));
 
-      for (const { manualRangeIndex, ...clip } of accepted) {
+      for (const { manualRangeIndex, resolvedSplitTimeline, ...clip } of accepted) {
         const found = byFilePath.get(clip.filePath);
 
         if (!found) {
@@ -258,6 +259,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
                   engagement: (clip.engagement ?? null) as Prisma.JsonValue,
                 },
                 manualRangeIndex,
+                resolvedSplitTimeline,
               )
             : undefined;
           const created = await tx.clip.create({
@@ -272,12 +274,17 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
             id: created.id,
             filePath: clip.filePath,
             deletedAt: null,
+            editorSettings: (initialSnapshot ?? null) as Prisma.JsonValue,
           });
           continue;
         }
 
         if (found.deletedAt) continue; // klip yang dihapus tidak dibangkitkan
 
+        const backfilledSettings = backfillSnapshotResolvedSplitTimeline(
+          found.editorSettings,
+          resolvedSplitTimeline,
+        );
         await tx.clip.update({
           where: { id: found.id },
           data: {
@@ -289,6 +296,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
             hookText: clip.hookText,
             engagement: clip.engagement,
             ...(clip.editorCaptionSource !== undefined ? { editorCaptionSource: clip.editorCaptionSource } : {}),
+            ...(backfilledSettings ? { editorSettings: backfilledSettings as unknown as Prisma.InputJsonValue } : {}),
           },
         });
       }
@@ -377,6 +385,7 @@ export class QueueListener implements OnModuleInit, OnApplicationShutdown {
           engagement: (data.engagement ?? null) as Prisma.JsonValue,
         },
         clip.manualRangeIndex,
+        clip.resolvedSplitTimeline,
       );
       await tx.clip.create({
         data: {
