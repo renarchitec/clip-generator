@@ -1407,3 +1407,25 @@ test('primary-only save retains unchanged B windows, preserves null clear, and q
   assert.ok(redone)
   assert.deepEqual(redone.restored.splitTimeline, bTimeline)
 })
+
+test('layered freeCrop is canonicalized before save and dirty comparison', () => {
+  const base = { start: 1, end: 10, hookText: null, captions: true, watermark: null, sourceWatermark: null, outro: null, facecam: false, facecamLayout: null, reframe: 'free_crop' }
+  const layer = { x: 0.1, y: 0.2, width: 0.5, height: 0.4, outX: 0, outY: 0, outWidth: 1, outHeight: 1 }
+  const a = { ...base, freeCrop: { layers: [layer] } }
+  const b = { ...base, freeCrop: { layers: [{ ...layer, extra: 'ignored' }] } }
+  assert.equal(settingsDiffer(a, b), false)
+  assert.deepEqual(prepareEditorSaveSettings(b).freeCrop, { layers: [layer] })
+  assert.equal(settingsDiffer(a, { ...base, freeCrop: { layers: [layer, { ...layer, outX: 0.5, outWidth: 0.5 }] } }), true)
+  // Legacy crop is preserved untouched; garbage collapses to null.
+  assert.deepEqual(prepareEditorSaveSettings({ ...base, freeCrop: { centerX: 0.4, centerY: 0.5, scale: 1.5 } }).freeCrop, { centerX: 0.4, centerY: 0.5, scale: 1.5 })
+  assert.equal(prepareEditorSaveSettings({ ...base, freeCrop: { layers: [] } }).freeCrop, null)
+  assert.equal('freeCrop' in prepareEditorSaveSettings(base), false)
+
+  // Canonical sourceDisplayWidth/Height survive retainEditorSourcePreviews for Editor & Sync & Cut.
+  const retained = retainEditorSourcePreviews(
+    { sourceUrl: '/api/editor/preview-source/a', sourceTimelineOffset: 0, sourceDisplayWidth: 1920, sourceDisplayHeight: 1080, sourcePrep: null, secondarySources: {} },
+    { sourceUrl: null, sourceTimelineOffset: 0, sourcePrep: { status: 'preparing', rangeKey: '0:10' }, secondarySources: {} },
+  )
+  assert.equal(retained.sourceDisplayWidth, 1920)
+  assert.equal(retained.sourceDisplayHeight, 1080)
+})

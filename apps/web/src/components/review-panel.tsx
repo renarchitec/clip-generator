@@ -105,6 +105,7 @@ import {
   type ReviewMergeMemberInput,
 } from "@/lib/split-cuts"
 import type { JobPreview } from "@/lib/api"
+import type { LayeredFreeCrop } from "@/lib/free-crop"
 import type { useT } from "@/lib/i18n"
 
 type ReviewRange = ReviewMomentRange
@@ -242,6 +243,7 @@ type ReviewPanelProps = {
   primarySource?: PrimaryMediaSource
   sourceUrl?: string
   splitScreen?: SplitScreenConfig
+  freeCrop?: LayeredFreeCrop | null
   onChangeSyncOffset?: (syncOffsetSec: number) => void
   onChangeLoopSecondary?: (loopSecondary: boolean) => void
   attachImage: (key: string, mediaId: string, label: string) => void
@@ -300,6 +302,7 @@ export function ReviewPanel({
   onChangeSyncOffset,
   onChangeLoopSecondary,
   splitScreen,
+  freeCrop,
   preview,
   clipGoal,
   loading,
@@ -3176,6 +3179,7 @@ export function ReviewPanel({
             primarySource={primarySource}
             sourceUrl={sourceUrl}
             splitScreen={splitScreen}
+            freeCrop={freeCrop}
             initialStart={initialStart}
             initialEnd={initialEnd}
             initialPrimarySegments={initialPrimarySegments}

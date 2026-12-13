@@ -108,6 +108,12 @@ struct CacheMeta {
     key_segments: Option<Vec<MediaCutSegment>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proxy_segments: Option<Vec<EditorSourceSegmentMap>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_display_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_display_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    source_display_pre_encode: bool,
     duration_sec: f64,
     reached_eof: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -205,6 +211,8 @@ pub(crate) struct ResolvedSource {
     pub source_url: Option<String>,
     pub source_timeline_offset: Option<f64>,
     pub source_segment_map: Option<Vec<EditorSourceSegmentMap>>,
+    pub source_display_width: Option<u32>,
+    pub source_display_height: Option<u32>,
     pub source_prep: Option<Value>,
 }
 
@@ -591,6 +599,14 @@ impl Store {
                 source_url: Some(stream_path(clip_id, &fingerprint)),
                 source_timeline_offset: Some(offset),
                 source_segment_map: None,
+                source_display_width: meta
+                    .as_ref()
+                    .filter(|m| m.source_display_pre_encode)
+                    .and_then(|m| m.source_display_width),
+                source_display_height: meta
+                    .as_ref()
+                    .filter(|m| m.source_display_pre_encode)
+                    .and_then(|m| m.source_display_height),
                 source_prep: Some(prep),
             };
         }
@@ -599,6 +615,8 @@ impl Store {
             source_url: None,
             source_timeline_offset: Some(start),
             source_segment_map: None,
+            source_display_width: None,
+            source_display_height: None,
             source_prep: Some(match failure {
                 Some((code, error)) => {
                     json!({"status":"failed","rangeKey":range_key,"errorCode":code,"error":error})
@@ -762,6 +780,14 @@ impl Store {
                     source_url: Some(stream_path(clip_id, &fingerprint)),
                     source_timeline_offset: None,
                     source_segment_map: Some(proxy_segs),
+                    source_display_width: meta
+                        .source_display_pre_encode
+                        .then_some(meta.source_display_width)
+                        .flatten(),
+                    source_display_height: meta
+                        .source_display_pre_encode
+                        .then_some(meta.source_display_height)
+                        .flatten(),
                     source_prep: Some(prep),
                 };
             }
@@ -778,6 +804,14 @@ impl Store {
                 source_url: Some(stream_path(clip_id, &fingerprint)),
                 source_timeline_offset: Some(meta.start_sec),
                 source_segment_map: None,
+                source_display_width: meta
+                    .source_display_pre_encode
+                    .then_some(meta.source_display_width)
+                    .flatten(),
+                source_display_height: meta
+                    .source_display_pre_encode
+                    .then_some(meta.source_display_height)
+                    .flatten(),
                 source_prep: Some(prep),
             };
         }
@@ -786,6 +820,8 @@ impl Store {
             source_url: None,
             source_timeline_offset: None,
             source_segment_map: None,
+            source_display_width: None,
+            source_display_height: None,
             source_prep: Some(match failure {
                 Some((code, error)) => {
                     json!({"status":"failed","rangeKey":range_key,"errorCode":code,"error":error})
@@ -1251,6 +1287,17 @@ impl Store {
                 key_end_sec: None,
                 key_segments: Some(req_segs.clone()),
                 proxy_segments: Some(proxy_segments),
+                source_display_width: staged
+                    .source_display_pre_encode
+                    .then_some(staged.source_display_width)
+                    .flatten(),
+                source_display_height: staged
+                    .source_display_pre_encode
+                    .then_some(staged.source_display_height)
+                    .flatten(),
+                source_display_pre_encode: staged.source_display_pre_encode
+                    && staged.source_display_width.is_some()
+                    && staged.source_display_height.is_some(),
                 duration_sec: staged.duration_sec,
                 reached_eof: staged.reached_eof,
                 eof_verified: true,
@@ -1265,6 +1312,17 @@ impl Store {
                 key_end_sec: Some(key_end_sec),
                 key_segments: None,
                 proxy_segments: None,
+                source_display_width: staged
+                    .source_display_pre_encode
+                    .then_some(staged.source_display_width)
+                    .flatten(),
+                source_display_height: staged
+                    .source_display_pre_encode
+                    .then_some(staged.source_display_height)
+                    .flatten(),
+                source_display_pre_encode: staged.source_display_pre_encode
+                    && staged.source_display_width.is_some()
+                    && staged.source_display_height.is_some(),
                 duration_sec: staged.duration_sec,
                 reached_eof: staged.reached_eof,
                 eof_verified: true,
@@ -1555,6 +1613,9 @@ struct StagedSource {
     duration_sec: f64,
     reached_eof: bool,
     proxy_segments: Option<Vec<EditorSourceSegmentMap>>,
+    source_display_width: Option<u32>,
+    source_display_height: Option<u32>,
+    source_display_pre_encode: bool,
     _dir: StagingDir,
 }
 
@@ -1704,6 +1765,9 @@ async fn run_prepare(
         duration_sec: result.duration_sec,
         reached_eof: result.reached_eof,
         proxy_segments: result.proxy_segments,
+        source_display_width: result.source_display_width,
+        source_display_height: result.source_display_height,
+        source_display_pre_encode: result.source_display_pre_encode,
         _dir: dir,
     })
 }
@@ -1769,6 +1833,9 @@ mod tests {
                     key_end_sec: None,
                     key_segments: None,
                     proxy_segments: None,
+                    source_display_width: None,
+                    source_display_height: None,
+                    source_display_pre_encode: false,
                     duration_sec: end - start,
                     reached_eof: false,
                     eof_verified: false,
@@ -1915,6 +1982,9 @@ mod tests {
                     key_end_sec: None,
                     key_segments: None,
                     proxy_segments: None,
+                    source_display_width: None,
+                    source_display_height: None,
+                    source_display_pre_encode: false,
                     duration_sec: 8.0,
                     reached_eof: false,
                     eof_verified: false,
@@ -2036,6 +2106,9 @@ mod tests {
                 key_end_sec: None,
                 key_segments: None,
                 proxy_segments: None,
+                source_display_width: None,
+                source_display_height: None,
+                source_display_pre_encode: false,
                 duration_sec: 251.867,
                 reached_eof: true,
                 eof_verified: false,

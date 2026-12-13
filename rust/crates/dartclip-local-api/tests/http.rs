@@ -2593,7 +2593,10 @@ async fn split_editor_prepares_secondary_and_saves_sync_with_new_upload() {
     let late_copy_id = result_copy["clipId"].as_str().unwrap();
     let late_copy_view = ok(api.get(&format!("/clips/{late_copy_id}/editor"))).await;
     assert_eq!(late_copy_view["settings"]["splitTimeline"], late_b);
-    assert_eq!(late_copy_view["settings"]["splitScreen"]["syncOffsetSec"], -2.0);
+    assert_eq!(
+        late_copy_view["settings"]["splitScreen"]["syncOffsetSec"],
+        -2.0
+    );
 
     // Composition preview with local upload B (zero sec_offsets) must still populate ranges[0].splitTimeline.
     let comp_req = api
@@ -3951,8 +3954,24 @@ async fn merged_clip_editor_master_lifecycle_legacy_adoption_cancel_and_missing_
         let a = format!("sine=frequency=440:sample_rate=48000:duration={sec}");
         let st = std::process::Command::new(&ffmpeg_bin)
             .args([
-                "-y", "-v", "error", "-f", "lavfi", "-i", &v, "-f", "lavfi", "-i", &a, "-c:v",
-                "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &v,
+                "-f",
+                "lavfi",
+                "-i",
+                &a,
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
             ])
             .arg(out)
             .status()
@@ -3965,7 +3984,11 @@ async fn merged_clip_editor_master_lifecycle_legacy_adoption_cancel_and_missing_
     make_clip(&clips_dir.join("seed-job/part-2.mp4"), "green", 1.3);
 
     std::fs::create_dir_all(clips_dir.join("legacy-merge-job")).unwrap();
-    make_clip(&clips_dir.join("legacy-merge-job/legacy-01.mp4"), "blue", 1.7);
+    make_clip(
+        &clips_dir.join("legacy-merge-job/legacy-01.mp4"),
+        "blue",
+        1.7,
+    );
 
     let api = Server::new(&dir).await;
     {
@@ -4240,7 +4263,8 @@ async fn merged_clip_editor_master_lifecycle_legacy_adoption_cancel_and_missing_
 
 #[cfg(unix)]
 #[tokio::test]
-async fn multipart_six_segment_over_30m_clip_prepares_proxy_filmstrip_composition_and_preserves_edl() {
+async fn multipart_six_segment_over_30m_clip_prepares_proxy_filmstrip_composition_and_preserves_edl(
+) {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
@@ -4396,15 +4420,20 @@ dur=$(awk "BEGIN {{ printf \"%.3f\", $end - $start }}")
         "must fetch only the 6 selected parts, never a 30m contiguous envelope: {logged_sections:?}"
     );
     assert!(
-        !logged_sections.iter().any(|s| s.contains("2111") || s.contains("311-3069") || s.contains("311.000-3069")),
+        !logged_sections
+            .iter()
+            .any(|s| s.contains("2111") || s.contains("311-3069") || s.contains("311.000-3069")),
         "unexpected wide contiguous download: {logged_sections:?}"
     );
 
     assert!(
-        ready_view.get("sourceTimelineOffset").is_none() || ready_view["sourceTimelineOffset"].is_null(),
+        ready_view.get("sourceTimelineOffset").is_none()
+            || ready_view["sourceTimelineOffset"].is_null(),
         "stitched multi-part proxy must not expose flat sourceTimelineOffset: {ready_view}"
     );
-    let seg_map = ready_view["sourceSegmentMap"].as_array().expect("sourceSegmentMap");
+    let seg_map = ready_view["sourceSegmentMap"]
+        .as_array()
+        .expect("sourceSegmentMap");
     assert_eq!(seg_map.len(), 6);
     assert_eq!(seg_map[0]["sourceStartSec"], 311.0);
     assert_eq!(seg_map[0]["proxyStartSec"], 0.0);
@@ -4412,7 +4441,10 @@ dur=$(awk "BEGIN {{ printf \"%.3f\", $end - $start }}")
     assert_eq!(seg_map[4]["proxyStartSec"], 4.0);
     assert_eq!(seg_map[5]["sourceStartSec"], 3068.0);
     assert_eq!(seg_map[5]["proxyStartSec"], 5.0);
-    assert_eq!(ready_view["sourcePrep"]["coveredSegments"], ready_view["sourceSegmentMap"]);
+    assert_eq!(
+        ready_view["sourcePrep"]["coveredSegments"],
+        ready_view["sourceSegmentMap"]
+    );
     assert_eq!(
         ready_view["filmstrip"]["primary"]["segmentMap"],
         ready_view["sourceSegmentMap"]
@@ -4437,13 +4469,19 @@ dur=$(awk "BEGIN {{ printf \"%.3f\", $end - $start }}")
     ))
     .await;
     assert_eq!(inward_view["sourcePrep"]["status"], "ready");
-    assert_eq!(inward_view["sourceSegmentMap"], ready_view["sourceSegmentMap"]);
+    assert_eq!(
+        inward_view["sourceSegmentMap"],
+        ready_view["sourceSegmentMap"]
+    );
     let post_inward_count = std::fs::read_to_string(&ytdlp_log)
         .unwrap()
         .lines()
         .filter(|l| !l.trim().is_empty())
         .count();
-    assert_eq!(post_inward_count, 6, "inward trim must reuse covering stitched proxy");
+    assert_eq!(
+        post_inward_count, 6,
+        "inward trim must reuse covering stitched proxy"
+    );
 
     // 3. Composition preview renders against the stitched proxy via primarySegmentMap.
     let comp_start = accepted(
@@ -4506,7 +4544,10 @@ dur=$(awk "BEGIN {{ printf \"%.3f\", $end - $start }}")
     assert_eq!(post_save_view["settings"]["start"], 311.0);
     assert_eq!(post_save_view["settings"]["end"], 3069.0);
     assert_eq!(post_save_view["settings"]["primarySegments"], six_parts);
-    assert_eq!(post_save_view["settings"]["hookText"], "Updated 6-Part Hook");
+    assert_eq!(
+        post_save_view["settings"]["hookText"],
+        "Updated 6-Part Hook"
+    );
 
     // 5. Clearing .editor-source/cache and retrying POST /editor/source/retry with { segments }
     // rebuilds the stitched proxy straight from DesktopLocal .render-source-cache/v1 with 0 yt-dlp calls.
@@ -4538,7 +4579,10 @@ dur=$(awk "BEGIN {{ printf \"%.3f\", $end - $start }}")
     })
     .await
     .unwrap();
-    assert_eq!(rebuilt_view["sourceSegmentMap"].as_array().unwrap().len(), 6);
+    assert_eq!(
+        rebuilt_view["sourceSegmentMap"].as_array().unwrap().len(),
+        6
+    );
     let count_after_retry = std::fs::read_to_string(&ytdlp_log)
         .unwrap()
         .lines()
@@ -4690,7 +4734,9 @@ async fn split_parts_validation_durable_snapshot_and_sparse_workspace_preview() 
     // Later Review append replaces job.ranges_json with a completely different range while keeping clip-snap
     db.execute(
         "UPDATE jobs SET ranges_json=?1 WHERE id='job-snap'",
-        rusqlite::params![json!([{ "start": 100.0, "end": 120.0, "title": "Later Append" }]).to_string()],
+        rusqlite::params![
+            json!([{ "start": 100.0, "end": 120.0, "title": "Later Append" }]).to_string()
+        ],
     )
     .unwrap();
     drop(db);
@@ -4715,6 +4761,177 @@ async fn split_parts_validation_durable_snapshot_and_sparse_workspace_preview() 
         Some("10:12,1200:1203"),
         "expected stitched segments prep rangeKey, got {preview_res}"
     );
+
+    api.stop();
+}
+
+#[tokio::test]
+async fn layered_free_crop_http_parity_and_panel_images() {
+    let dir = TempDir::new().unwrap();
+    let api = Server::new(&dir).await;
+    let layer1 = json!({"x": 0.0, "y": 0.1, "width": 1.0, "height": 0.8, "outX": 0.0, "outY": 0.0, "outWidth": 1.0, "outHeight": 1.0});
+    let layer2 = json!({"x": 0.07, "y": 0.12, "width": 0.28, "height": 0.28, "outX": 0.67, "outY": 0.05, "outWidth": 0.28, "outHeight": 0.24});
+    let layered = json!({"layers": [layer1, layer2]});
+
+    // 1. Job create + GET round-trips canonical layered freeCrop; malformed layered rejected with 400
+    let created_job = created(api.post("/jobs").json(&json!({
+        "url": SOURCE,
+        "mode": "auto",
+        "reframe": "free_crop",
+        "freeCrop": layered,
+    })))
+    .await;
+    let job_id = created_job["id"].as_str().unwrap();
+    let fetched = ok(api.get(&format!("/jobs/{job_id}"))).await;
+    assert_eq!(fetched["freeCrop"], layered);
+
+    for bad in [
+        json!({"layers": []}),
+        json!({"layers": [layer1, layer2, layer1, layer2, layer1]}),
+        json!({"layers": [{"x": 0.8, "y": 0.0, "width": 0.5, "height": 1.0, "outX": 0.0, "outY": 0.0, "outWidth": 1.0, "outHeight": 1.0}]}),
+    ] {
+        let r = api
+            .post("/jobs")
+            .json(&json!({"url": SOURCE, "mode": "auto", "reframe": "free_crop", "freeCrop": bad}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for bad job freeCrop {bad}"
+        );
+
+        let rf = api
+            .post("/frames")
+            .json(&json!({"url": SOURCE, "atSec": 1.0, "aspectRatio": "9:16", "reframe": "free_crop", "freeCrop": bad}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            rf.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for bad frame freeCrop {bad}"
+        );
+    }
+
+    // 2. Template and workspace preset preserve layered freeCrop
+    let tpl = created(api.post("/templates").json(&json!({
+        "name": "Layered Preset",
+        "settings": { "reframe": "free_crop", "freeCrop": layered }
+    })))
+    .await;
+    assert_eq!(tpl["settings"]["freeCrop"], layered);
+
+    let ws = created(api.post("/workspaces").json(&json!({
+        "name": "Layered WS",
+        "preset": { "reframe": "free_crop", "freeCrop": layered }
+    })))
+    .await;
+    assert_eq!(ws["preset"]["freeCrop"], layered);
+
+    // Malformed layered writes rejected on templates & workspaces; non-free_crop omits freeCrop
+    let bad_tpl = api
+        .post("/templates")
+        .json(&json!({ "name": "Bad Tpl", "settings": { "reframe": "free_crop", "freeCrop": { "layers": [] } } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_tpl.status(), StatusCode::BAD_REQUEST);
+
+    let bad_ws = api
+        .post("/workspaces")
+        .json(&json!({ "name": "Bad WS", "preset": { "reframe": "free_crop", "freeCrop": { "layers": [] } } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ws.status(), StatusCode::BAD_REQUEST);
+
+    let center_tpl = created(api.post("/templates").json(&json!({
+        "name": "Center Tpl",
+        "settings": { "reframe": "center_crop", "freeCrop": layered }
+    })))
+    .await;
+    assert!(center_tpl["settings"].get("freeCrop").is_none());
+
+    // Stored corrupt workspace preset stays readable on GET and name-only PATCH, while malformed caller preset returns 400
+    {
+        let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+        let now_str = "2026-01-01T00:00:00Z";
+        db.execute(
+            "INSERT INTO workspaces (id,name,color,icon,preset_json,social_account_ids_json,created_at,updated_at) VALUES ('ws-corrupt','Corrupt Preset',NULL,NULL,?1,'[]',?2,?2)",
+            rusqlite::params![json!({"reframe": "free_crop", "freeCrop": {"layers": []}}).to_string(), now_str],
+        )
+        .unwrap();
+    }
+    let listed = ok(api.get("/workspaces")).await;
+    assert!(listed.as_array().unwrap().iter().any(|w| w["id"] == "ws-corrupt"));
+    let renamed = ok(api.patch("/workspaces/ws-corrupt").json(&json!({ "name": "Renamed WS" }))).await;
+    assert_eq!(renamed["name"], "Renamed WS");
+    let bad_patch = api
+        .patch("/workspaces/ws-corrupt")
+        .json(&json!({ "preset": { "reframe": "free_crop", "freeCrop": { "layers": [] } } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_patch.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Clip editor exposes read-only panelImages without filePath and rejects malformed layered freeCrop
+    let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+    let now_str = "2026-01-01T00:00:00Z";
+    db.execute(
+        "INSERT INTO jobs (id,url,mode,reframe,captions,two_speakers,facecam,aspect_ratio,caption_language,custom_hashtags_json,clip_count,target_duration_sec,ranges_json,watermark_json,outro_json,hook_banner,normalize_audio,created_at,updated_at,status,free_crop_json,split_screen_json) VALUES (?1,?2,'manual','free_crop',1,0,0,'9:16','auto','[]',1,10,?3,'null','null',0,1,?4,?4,'done',?5,?6)",
+        rusqlite::params![
+            "job-tp-lc",
+            SOURCE,
+            json!([{
+                "start": 0.0,
+                "end": 10.0,
+                "panelImages": {
+                    "top": {"kind": "upload", "mediaType": "image", "mediaId": "m-top", "filePath": "uploads/secret-top.png", "label": "Top"},
+                    "bottom": {"kind": "upload", "mediaType": "image", "mediaId": "m-bot", "filePath": "uploads/secret-bot.png", "label": "Bot"}
+                }
+            }]).to_string(),
+            now_str,
+            layered.to_string(),
+            json!({
+                "enabled": true,
+                "layout": "three_panel",
+                "topPct": 25,
+                "bottomPct": 25,
+                "clips": []
+            }).to_string(),
+        ],
+    )
+    .unwrap();
+    let clip_path = dir.path().join("clips/job-tp-lc/clip_01.mp4");
+    std::fs::create_dir_all(clip_path.parent().unwrap()).unwrap();
+    std::fs::write(&clip_path, b"fake").unwrap();
+    db.execute(
+        "INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,created_at,editor_revision) VALUES ('clip-tp-lc','job-tp-lc','Three Panel',0.0,10.0,'job-tp-lc/clip_01.mp4',?1,0)",
+        [now_str],
+    )
+    .unwrap();
+    drop(db);
+
+    let editor = ok(api.get("/clips/clip-tp-lc/editor")).await;
+    assert_eq!(editor["settings"]["freeCrop"], layered);
+    assert_eq!(editor["panelImages"]["top"]["mediaId"], "m-top");
+    assert_eq!(editor["panelImages"]["bottom"]["mediaId"], "m-bot");
+    assert!(editor["panelImages"]["top"].get("filePath").is_none());
+    assert!(editor["panelImages"]["bottom"].get("filePath").is_none());
+
+    // Malformed layered freeCrop rejected on editor save
+    let bad_save = api
+        .post("/clips/clip-tp-lc/editor")
+        .json(&json!({
+            "mode": "overwrite",
+            "settings": { "start": 0.0, "end": 10.0, "reframe": "free_crop", "freeCrop": { "layers": [] } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_save.status(), StatusCode::BAD_REQUEST);
 
     api.stop();
 }

@@ -251,3 +251,31 @@ test('WorkspaceTemplate Prisma schema, migration, module, and controller contrac
   assert.match(service, /WORKSPACE_TEMPLATE_MAX_PER_USER/);
   assert.match(service, /\$transaction/);
 });
+
+test('sanitizeTemplateSettings preserves layered and legacy freeCrop and drops malformed layered', () => {
+  const layered = {
+    layers: [
+      { x: 0, y: 0, width: 1, height: 0.7, outX: 0, outY: 0, outWidth: 1, outHeight: 0.7 },
+      { x: 0.2, y: 0.2, width: 0.4, height: 0.4, outX: 0.5, outY: 0.5, outWidth: 0.4, outHeight: 0.4 },
+    ],
+  };
+  const ok = sanitizeTemplateSettings({ reframe: 'free_crop', freeCrop: layered });
+  assert.deepEqual(ok.freeCrop, layered);
+
+  const legacy = sanitizeTemplateSettings({ reframe: 'free_crop', freeCrop: { centerX: 0.3, centerY: 0.7, scale: 1.5 } });
+  assert.deepEqual(legacy.freeCrop, { centerX: 0.3, centerY: 0.7, scale: 1.5 });
+
+  const bad = sanitizeTemplateSettings({ reframe: 'free_crop', freeCrop: { layers: [] } });
+  assert.equal(bad.freeCrop, null);
+
+  assert.throws(
+    () => sanitizeTemplateSettings({ reframe: 'free_crop', freeCrop: { layers: [] } }, { strictFreeCropWrite: true }),
+    /1 to 4 valid normalized crop layers/,
+  );
+  assert.throws(
+    () => sanitizeTemplateSettings({ reframe: 'center_crop', freeCrop: { layers: [] } }, { strictFreeCropWrite: true }),
+    /1 to 4 valid normalized crop layers/,
+  );
+  const nonFreeCrop = sanitizeTemplateSettings({ reframe: 'center_crop', freeCrop: layered }, { strictFreeCropWrite: true });
+  assert.equal('freeCrop' in nonFreeCrop, false);
+});

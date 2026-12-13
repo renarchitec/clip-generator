@@ -60,4 +60,15 @@ test('validasi DTO frame mengikuti batas create-job', async () => {
   assert.match(dto, /@Max\(36000\)/);
   assert.match(dto, /@IsIn\(ASPECT_RATIOS\)/);
   assert.match(dto, /@IsIn\(REFRAME_MODES\)/);
+  assert.match(dto, /@IsFreeCrop\(\)/);
+});
+
+test('frame DTO and service reject malformed layered freeCrop and forward source dimensions', async () => {
+  const dto = await read('apps/api/src/frames/dto/create-frame.dto.ts');
+  assert.match(dto, /@IsFreeCrop\(\)\s+freeCrop\?:\s*FreeCrop \| null;/);
+
+  const service = await read('apps/api/src/frames/frames.service.ts');
+  assert.match(service, /isLayeredFreeCropInput\(dto\.freeCrop\)/);
+  assert.match(service, /sourceWidth/);
+  assert.match(service, /sourceHeight/);
 });

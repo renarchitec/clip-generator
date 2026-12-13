@@ -240,9 +240,13 @@ fn option<'a>(value: &'a Value, field: &str, allowed: &[&str]) -> ApiResult<Opti
         .ok_or_else(|| ApiError::bad(format!("Invalid workspace {field}")))
 }
 
-fn clean_preset(db: &Connection, mut preset: Value) -> ApiResult<Value> {
+fn clean_preset(db: &Connection, mut preset: Value, strict_write: bool) -> ApiResult<Value> {
     if !preset.is_null() {
-        preset = templates::sanitize_settings(preset)?;
+        preset = if strict_write {
+            templates::sanitize_settings_write(preset)?
+        } else {
+            templates::sanitize_settings(preset)?
+        };
         let engagement = engagement_fields(&preset)?;
         let fields = preset.as_object_mut().unwrap();
         let has_fields = !fields.is_empty();
@@ -317,7 +321,7 @@ fn map_workspace(row: &Row<'_>) -> rusqlite::Result<Value> {
 }
 
 fn view(db: &Connection, mut workspace: Value) -> ApiResult<Value> {
-    let preset = clean_preset(db, workspace["preset"].take())?;
+    let preset = clean_preset(db, workspace["preset"].take(), false)?;
     for (key, value) in engagement_fields(&preset)? {
         workspace[key] = value;
     }
@@ -387,7 +391,7 @@ async fn create(
         }
     }
     set_engagement(&mut preset, engagement)?;
-    let preset = clean_preset(&tx, preset)?;
+    let preset = clean_preset(&tx, preset, true)?;
     let workspace_id = id();
     let inserted = tx.execute(
         "INSERT INTO workspaces (id,name,color,icon,preset_json,social_account_ids_json,created_at,updated_at)
@@ -472,7 +476,7 @@ async fn update(
     let engagement_provided = !patch.is_empty();
     engagement.extend(patch);
     set_engagement(&mut preset, engagement)?;
-    let preset = clean_preset(&tx, preset)?;
+    let preset = clean_preset(&tx, preset, preset_provided)?;
     if name.is_some()
         || color.is_some()
         || icon.is_some()

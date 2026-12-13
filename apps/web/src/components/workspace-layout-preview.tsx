@@ -6,8 +6,11 @@ import {
   GripHorizontal,
   ImageIcon,
   ImagePlus,
+  Layers,
   Minus,
   Move,
+  Pause,
+  Play,
   Plus,
   RotateCcw,
   UserRound,
@@ -15,12 +18,15 @@ import {
   X,
 } from "lucide-react"
 import { BrollImagePreview } from "@/components/broll-image-preview"
+import { LayeredFreeCropCanvas } from "@/components/editor-crop-preview"
 import { apiUrl } from "@/lib/desktop"
+import { splitScreenPanelMetrics, type LayeredFreeCrop } from "@/lib/free-crop"
 import { BrollTools } from "@/components/broll-tools"
 import { MediaSourcePicker, useSplitText } from "@/components/media-source-picker"
 import { PanelImageInput } from "@/components/panel-image-input"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -81,13 +87,92 @@ export type WorkspaceLayoutChoice =
 
 type Props = {
   sourceVideoUrl?: string
+  sourceWidth?: number
+  sourceHeight?: number
   layout: WorkspaceLayoutSpec
   splitScreen: SplitScreenConfig
+  layeredFreeCrop?: LayeredFreeCrop | null
+  primaryPanel?: ReactNode
   targetDurationSec?: number
   onChangeSplitScreen?: (next: SplitScreenConfig) => void
+  onTogglePrimaryFreeCanvas?: () => void
   onSelectPanelImage?: (side: PanelSide, mediaId: string, label: string) => void
   onSelectLayout?: (choice: WorkspaceLayoutChoice) => void
   onFocusSource?: () => void
+}
+
+function WorkspaceLayeredPrimaryVideo({
+  src,
+  layers,
+  targetWidth,
+  targetHeight,
+  sourceWidth,
+  sourceHeight,
+  ariaLabel,
+}: {
+  src: string
+  layers: LayeredFreeCrop["layers"]
+  targetWidth: number
+  targetHeight: number
+  sourceWidth?: number
+  sourceHeight?: number
+  ariaLabel: string
+}) {
+  const t = useT()
+  const videoRef = useRef<HTMLVideoElement>(null)
+  const [playing, setPlaying] = useState(false)
+  const togglePlayback = () => {
+    const media = videoRef.current
+    if (!media) return
+    if (media.paused || media.ended) void media.play().catch(() => {})
+    else media.pause()
+  }
+  return (
+    <div className="absolute inset-0 bg-black">
+      <video
+        ref={videoRef}
+        src={src}
+        muted
+        loop
+        playsInline
+        preload="auto"
+        aria-hidden="true"
+        onPlay={() => setPlaying(true)}
+        onPause={() => setPlaying(false)}
+        onEnded={() => setPlaying(false)}
+        className="pointer-events-none absolute size-0 opacity-0"
+      />
+      <LayeredFreeCropCanvas
+        video={videoRef}
+        mediaSrc={src}
+        layers={layers}
+        targetWidth={targetWidth}
+        targetHeight={targetHeight}
+        sourceWidth={sourceWidth}
+        sourceHeight={sourceHeight}
+        onClick={togglePlayback}
+        ariaLabel={ariaLabel}
+        className="size-full object-contain"
+      />
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <button
+            type="button"
+            data-testid="layered-primary-play-toggle"
+            aria-label={playing ? t.freeCropPause : t.freeCropPlay}
+            aria-pressed={playing}
+            onClick={togglePlayback}
+            className="absolute bottom-1.5 left-1.5 z-[4] grid size-7 place-items-center rounded-full border border-white/25 bg-black/70 text-white shadow-xs backdrop-blur-[2px] outline-none transition-colors hover:border-accent hover:bg-black/85 focus-visible:ring-2 focus-visible:ring-accent max-sm:size-11"
+          >
+            {playing ? <Pause aria-hidden="true" className="size-3.5" /> : <Play aria-hidden="true" className="size-3.5" />}
+          </button>
+        </TooltipTrigger>
+        <TooltipContent side="right">
+          {playing ? t.freeCropPause : t.freeCropPlay}
+        </TooltipContent>
+      </Tooltip>
+    </div>
+  )
 }
 
 export function useWorkspaceLayoutLabel(layout: WorkspaceLayoutSpec): string {
@@ -464,6 +549,9 @@ function TwoPanelSlot({
   onToggleFit,
   onTitleClick,
   brollAction,
+  layeredPrimary,
+  primaryPanel,
+  onToggleFreeCanvas,
 }: {
   title: string
   meta?: string
@@ -475,7 +563,11 @@ function TwoPanelSlot({
   onToggleFit?: () => void
   onTitleClick?: () => void
   brollAction?: { label: string; onClick: () => void }
+  layeredPrimary?: { src?: string; crop: LayeredFreeCrop; width: number; height: number; sourceWidth?: number; sourceHeight?: number } | null
+  primaryPanel?: ReactNode
+  onToggleFreeCanvas?: () => void
 }) {
+  const t = useT()
   const st = useSplitText()
   const fitLabel = fit === "contain_blur" ? st.contain_blur : st.cover
 
@@ -487,6 +579,17 @@ function TwoPanelSlot({
           : "bg-[linear-gradient(160deg,#1c1c21_0%,#111114_100%)]"
       }`}
     >
+      {primaryPanel ?? (layeredPrimary?.src && (
+        <WorkspaceLayeredPrimaryVideo
+          src={layeredPrimary.src}
+          layers={layeredPrimary.crop.layers}
+          targetWidth={layeredPrimary.width}
+          targetHeight={layeredPrimary.height}
+          sourceWidth={layeredPrimary.sourceWidth}
+          sourceHeight={layeredPrimary.sourceHeight}
+          ariaLabel={title}
+        />
+      ))}
       {imageMediaId && (
         <>
           {fit === "contain_blur" ? (
@@ -535,22 +638,47 @@ function TwoPanelSlot({
             {title}
           </span>
         )}
-        {onToggleFit ? (
-          <button
-            type="button"
-            data-testid={fitTestId}
-            title={st.togglePanelFit}
-            aria-label={`${title}: ${fitLabel}. ${st.togglePanelFit}`}
-            onClick={onToggleFit}
-            className="rounded-full border border-white/20 bg-black/45 px-2 py-0.5 font-mono text-[9px] text-zinc-200 shadow-xs backdrop-blur-[2px] outline-none transition-colors hover:border-accent/80 hover:bg-black/70 hover:text-white focus-visible:ring-1 focus-visible:ring-accent"
-          >
-            {meta ? `${meta} · ${fitLabel}` : fitLabel}
-          </button>
-        ) : (
-          <span className="font-mono text-[9px] text-zinc-300/90 drop-shadow-[0_1px_2px_rgba(0,0,0,0.8)]">
-            {meta ? `${meta} · ${fitLabel}` : fitLabel}
-          </span>
-        )}
+        <div className="flex items-center gap-1">
+          {onToggleFit ? (
+            <button
+              type="button"
+              data-testid={fitTestId}
+              title={st.togglePanelFit}
+              aria-label={`${title}: ${fitLabel}. ${st.togglePanelFit}`}
+              onClick={onToggleFit}
+              className="rounded-full border border-white/20 bg-black/45 px-2 py-0.5 font-mono text-[9px] text-zinc-200 shadow-xs backdrop-blur-[2px] outline-none transition-colors hover:border-accent/80 hover:bg-black/70 hover:text-white focus-visible:ring-1 focus-visible:ring-accent"
+            >
+              {meta ? `${meta} · ${fitLabel}` : fitLabel}
+            </button>
+          ) : (
+            <span className="rounded-full border border-white/15 bg-black/55 px-2 py-0.5 font-mono text-[9px] text-zinc-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.8)]">
+              {layeredPrimary ? meta : meta ? `${meta} · ${fitLabel}` : fitLabel}
+            </span>
+          )}
+          {onToggleFreeCanvas && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  data-testid="split-primary-free-canvas-toggle"
+                  aria-label={layeredPrimary ? t.freeCanvasDisable : t.freeCanvasEnable}
+                  aria-pressed={Boolean(layeredPrimary)}
+                  onClick={onToggleFreeCanvas}
+                  className={`grid size-6 place-items-center rounded-full border shadow-xs backdrop-blur-[2px] outline-none transition-colors focus-visible:ring-1 focus-visible:ring-accent max-sm:size-11 ${
+                    layeredPrimary
+                      ? "border-accent bg-accent text-accent-foreground"
+                      : "border-white/20 bg-black/55 text-zinc-200 hover:border-accent/80 hover:text-white"
+                  }`}
+                >
+                  <Layers aria-hidden="true" className="size-3" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">
+                {layeredPrimary ? t.freeCanvasDisable : t.freeCanvasEnable}
+              </TooltipContent>
+            </Tooltip>
+          )}
+        </div>
         {brollAction && (
           <button
             type="button"
@@ -846,10 +974,15 @@ function BrollEditorDialogBody({
 
 export function WorkspaceLayoutPreview({
   sourceVideoUrl,
+  sourceWidth,
+  sourceHeight,
   layout,
   splitScreen,
+  layeredFreeCrop,
+  primaryPanel,
   targetDurationSec = 45,
   onChangeSplitScreen,
+  onTogglePrimaryFreeCanvas,
   onSelectPanelImage,
   onSelectLayout,
   onFocusSource,
@@ -879,6 +1012,8 @@ export function WorkspaceLayoutPreview({
     const editingPct = editingPanelSide === "top" ? topPct : bottomPct
     const editingLabel = editingPanelSide === "top" ? st.topImage : st.bottomImage
     const fitLabelOf = (fit: SplitPanelFit) => (fit === "contain_blur" ? st.contain_blur : st.cover)
+    const panelMetrics = splitScreenPanelMetrics(splitScreen)
+    const threeLayered = Boolean(layeredFreeCrop)
 
     const toggleThreeFit = (which: "topFit" | "primaryFit" | "bottomFit") => {
       if (!onChangeSplitScreen) return
@@ -1075,8 +1210,14 @@ export function WorkspaceLayoutPreview({
           : ""
       }`
 
+      const slotStylePct = threeLayered
+        ? side === "top"
+          ? panelMetrics.topStylePct
+          : panelMetrics.bottomStylePct
+        : pct
+
       return (
-        <div style={{ height: `${pct}%` }} className={slotClass} data-testid={`three-panel-banner-${side}`}>
+        <div style={{ height: `${slotStylePct}%` }} className={slotClass} data-testid={`three-panel-banner-${side}`}>
           {interactive ? (
             <button
               type="button"
@@ -1113,10 +1254,20 @@ export function WorkspaceLayoutPreview({
         >
           {renderImageSlot("top", topImage, st.topImage, topPct, topFit, frames.top)}
           <div
-            style={{ height: `${middlePct}%` }}
+            style={threeLayered ? { height: `${panelMetrics.middleStylePct}%` } : { height: `${middlePct}%` }}
             className="relative flex w-full shrink-0 flex-col items-center justify-start overflow-hidden bg-[linear-gradient(160deg,#27272a_0%,#141418_100%)] px-3 pt-3.5 text-center"
           >
-            {sourceVideoUrl && (
+            {primaryPanel ?? (threeLayered && layeredFreeCrop && sourceVideoUrl ? (
+              <WorkspaceLayeredPrimaryVideo
+                src={sourceVideoUrl}
+                layers={layeredFreeCrop.layers}
+                targetWidth={panelMetrics.primaryWidth}
+                targetHeight={panelMetrics.primaryHeight}
+                sourceWidth={sourceWidth}
+                sourceHeight={sourceHeight}
+                ariaLabel={st.mainVideo}
+              />
+            ) : sourceVideoUrl && (
               <video
                 key={sourceVideoUrl}
                 src={sourceVideoUrl}
@@ -1127,7 +1278,7 @@ export function WorkspaceLayoutPreview({
                 aria-label={st.mainVideo}
                 className={`absolute inset-0 size-full ${centerFit === "contain_blur" ? "object-contain" : "object-cover"}`}
               />
-            )}
+            ))}
             {!sourceVideoUrl && centerFit === "contain_blur" && (
               <div
                 aria-hidden="true"
@@ -1154,22 +1305,47 @@ export function WorkspaceLayoutPreview({
             ) : (
               <span className="relative z-[3] text-[11px] font-semibold text-zinc-100">{st.mainVideo}</span>
             )}
-            {onChangeSplitScreen ? (
-              <button
-                type="button"
-                data-testid="three-panel-fit-center"
-                title={st.togglePanelFit}
-                aria-label={`${st.mainVideo}: ${centerFitLabel}. ${st.togglePanelFit}`}
-                onClick={() => toggleThreeFit("primaryFit")}
-                className="relative z-[3] mt-1 rounded-full border border-white/20 bg-black/45 px-2 py-0.5 font-mono text-[9px] text-zinc-200 shadow-xs backdrop-blur-[2px] outline-none transition-colors hover:border-accent/80 hover:bg-black/70 hover:text-white focus-visible:ring-1 focus-visible:ring-accent"
-              >
-                {middlePct}% · {centerFitLabel}
-              </button>
-            ) : (
-              <span className="relative z-[3] mt-0.5 font-mono text-[9px] text-zinc-400">
-                {middlePct}% · {centerFitLabel}
-              </span>
-            )}
+            <div className="relative z-[3] mt-1 flex items-center gap-1">
+              {onChangeSplitScreen && !threeLayered ? (
+                <button
+                  type="button"
+                  data-testid="three-panel-fit-center"
+                  title={st.togglePanelFit}
+                  aria-label={`${st.mainVideo}: ${centerFitLabel}. ${st.togglePanelFit}`}
+                  onClick={() => toggleThreeFit("primaryFit")}
+                  className="rounded-full border border-white/20 bg-black/45 px-2 py-0.5 font-mono text-[9px] text-zinc-200 shadow-xs backdrop-blur-[2px] outline-none transition-colors hover:border-accent/80 hover:bg-black/70 hover:text-white focus-visible:ring-1 focus-visible:ring-accent"
+                >
+                  {middlePct}% · {centerFitLabel}
+                </button>
+              ) : (
+                <span className="rounded-full border border-white/15 bg-black/55 px-2 py-0.5 font-mono text-[9px] text-zinc-200">
+                  {middlePct}% · {threeLayered && layeredFreeCrop ? t.freeCanvasLayersSummary.replace("{count}", String(layeredFreeCrop.layers.length)) : centerFitLabel}
+                </span>
+              )}
+              {onTogglePrimaryFreeCanvas && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      data-testid="split-primary-free-canvas-toggle"
+                      aria-label={threeLayered ? t.freeCanvasDisable : t.freeCanvasEnable}
+                      aria-pressed={threeLayered}
+                      onClick={onTogglePrimaryFreeCanvas}
+                      className={`grid size-6 place-items-center rounded-full border shadow-xs backdrop-blur-[2px] outline-none transition-colors focus-visible:ring-1 focus-visible:ring-accent max-sm:size-11 ${
+                        threeLayered
+                          ? "border-accent bg-accent text-accent-foreground"
+                          : "border-white/20 bg-black/55 text-zinc-200 hover:border-accent/80 hover:text-white"
+                      }`}
+                    >
+                      <Layers aria-hidden="true" className="size-3" />
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">
+                    {threeLayered ? t.freeCanvasDisable : t.freeCanvasEnable}
+                  </TooltipContent>
+                </Tooltip>
+              )}
+            </div>
           </div>
           {renderImageSlot("bottom", bottomImage, st.bottomImage, bottomPct, bottomFit, frames.bottom)}
 
@@ -1177,7 +1353,7 @@ export function WorkspaceLayoutPreview({
             <>
               <SplitSeamHandle
                 containerRef={containerRef}
-                topStylePct={topPct}
+                topStylePct={threeLayered ? panelMetrics.topStylePct : topPct}
                 valuePct={topPct}
                 minPct={SPLIT_THREE_PANEL_MIN_SIDE_PCT}
                 maxPct={SPLIT_THREE_PANEL_MAX_SIDE_PCT}
@@ -1191,7 +1367,11 @@ export function WorkspaceLayoutPreview({
               />
               <SplitSeamHandle
                 containerRef={containerRef}
-                topStylePct={topPct + middlePct}
+                topStylePct={
+                  threeLayered
+                    ? panelMetrics.topStylePct + panelMetrics.middleStylePct
+                    : topPct + middlePct
+                }
                 valuePct={bottomPct}
                 minPct={SPLIT_THREE_PANEL_MIN_SIDE_PCT}
                 maxPct={SPLIT_THREE_PANEL_MAX_SIDE_PCT}
@@ -1280,6 +1460,22 @@ export function WorkspaceLayoutPreview({
         }
       : undefined
 
+    const panelMetrics = splitScreenPanelMetrics(splitScreen)
+    const twoLayered = Boolean(layeredFreeCrop)
+    const primaryLayeredInfo =
+      twoLayered && layeredFreeCrop
+        ? {
+            src: sourceVideoUrl,
+            crop: layeredFreeCrop,
+            width: panelMetrics.primaryWidth,
+            height: panelMetrics.primaryHeight,
+            sourceWidth,
+            sourceHeight,
+          }
+        : null
+    const topStyleHeight = twoLayered ? panelMetrics.topStylePct : topPct
+    const bottomStyleHeight = twoLayered ? panelMetrics.bottomStylePct : bottomPct
+
     return (
       <>
         <div
@@ -1288,17 +1484,20 @@ export function WorkspaceLayoutPreview({
           data-layout-kind="two_panel"
           className="absolute inset-0 flex flex-col bg-zinc-950 select-none"
         >
-          <div className="relative w-full" style={{ height: `${topPct}%` }}>
+          <div className="relative w-full" style={{ height: `${topStyleHeight}%` }}>
             <TwoPanelSlot
               title={topIsBroll ? st.broll : st.mainVideo}
-              meta={topIsBroll ? brollMeta(topPct) : `${topPct}%`}
+              meta={topIsBroll ? brollMeta(topPct) : twoLayered && layeredFreeCrop ? `${topPct}% · ${t.freeCanvasLayersSummary.replace("{count}", String(layeredFreeCrop.layers.length))}` : `${topPct}%`}
               fit={topIsBroll ? layout.secondaryFit : layout.primaryFit}
               emphasize={!topIsBroll}
               imageMediaId={topIsBroll ? firstBrollImage?.mediaId : undefined}
               imageAlt={topIsBroll ? firstBrollImage?.label : undefined}
               fitTestId={topIsBroll ? "split-fit-secondary" : "split-fit-primary"}
+              layeredPrimary={!topIsBroll ? primaryLayeredInfo : null}
+              primaryPanel={!topIsBroll ? primaryPanel : undefined}
+              onToggleFreeCanvas={!topIsBroll ? onTogglePrimaryFreeCanvas : undefined}
               onToggleFit={
-                onChangeSplitScreen
+                onChangeSplitScreen && (topIsBroll || !twoLayered)
                   ? () => toggleFit(topIsBroll ? "secondaryFit" : "primaryFit")
                   : undefined
               }
@@ -1306,17 +1505,20 @@ export function WorkspaceLayoutPreview({
               brollAction={topIsBroll ? brollAction : undefined}
             />
           </div>
-          <div className="relative w-full flex-1" style={{ height: `${bottomPct}%` }}>
+          <div className="relative w-full flex-1" style={{ height: `${bottomStyleHeight}%` }}>
             <TwoPanelSlot
               title={topIsBroll ? st.mainVideo : st.broll}
-              meta={topIsBroll ? `${bottomPct}%` : brollMeta(bottomPct)}
+              meta={topIsBroll ? (twoLayered && layeredFreeCrop ? `${bottomPct}% · ${t.freeCanvasLayersSummary.replace("{count}", String(layeredFreeCrop.layers.length))}` : `${bottomPct}%`) : brollMeta(bottomPct)}
               fit={topIsBroll ? layout.primaryFit : layout.secondaryFit}
               emphasize={topIsBroll}
               imageMediaId={!topIsBroll ? firstBrollImage?.mediaId : undefined}
               imageAlt={!topIsBroll ? firstBrollImage?.label : undefined}
               fitTestId={topIsBroll ? "split-fit-primary" : "split-fit-secondary"}
+              layeredPrimary={topIsBroll ? primaryLayeredInfo : null}
+              primaryPanel={topIsBroll ? primaryPanel : undefined}
+              onToggleFreeCanvas={topIsBroll ? onTogglePrimaryFreeCanvas : undefined}
               onToggleFit={
-                onChangeSplitScreen
+                onChangeSplitScreen && (!topIsBroll || !twoLayered)
                   ? () => toggleFit(topIsBroll ? "primaryFit" : "secondaryFit")
                   : undefined
               }
@@ -1329,7 +1531,7 @@ export function WorkspaceLayoutPreview({
             <>
               <SplitSeamHandle
                 containerRef={containerRef}
-                topStylePct={topPct}
+                topStylePct={topStyleHeight}
                 valuePct={topPct}
                 minPct={SPLIT_TWO_PANEL_MIN_PCT}
                 maxPct={SPLIT_TWO_PANEL_MAX_PCT}
@@ -1347,7 +1549,7 @@ export function WorkspaceLayoutPreview({
                 data-testid="split-swap-button"
                 title={st.swap}
                 aria-label={st.swap}
-                style={{ top: `${topPct}%` }}
+                style={{ top: `${topStyleHeight}%` }}
                 onClick={() => onChangeSplitScreen({ ...splitScreen, swap: !splitScreen.swap })}
                 className="pointer-events-auto absolute left-1.5 z-[9] grid size-5 -translate-y-1/2 place-items-center rounded-full border border-white/25 bg-zinc-900/90 text-zinc-200 shadow-sm backdrop-blur-[2px] outline-none transition-colors hover:border-accent hover:text-accent focus-visible:ring-1 focus-visible:ring-accent"
               >

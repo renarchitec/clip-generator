@@ -183,3 +183,21 @@ const toPx = (r: { left: number; top: number; width: number; height: number }) =
   [r.left * 10.8, r.top * 4.8, r.width * 10.8, r.height * 4.8].map(Math.round)
 assert.deepEqual(toPx(bannerImageRect(1600, 900, banner, "cover", { zoom: 1.37, panX: 33, panY: -41 })), [-134, -248, 1480, 833])
 assert.deepEqual(toPx(bannerImageRect(900, 900, banner, "contain_blur", { zoom: 1.43, panX: -70, panY: 15 })), [59, -87, 686, 686])
+
+// Layered Free Canvas: Split Screen primary panel size uses even-rounded seam pixels (1080x1920).
+{
+  const { splitScreenPanelMetrics, resolveFreeCropTargetSize } = await import("./free-crop.ts")
+  const two = splitScreenPanelMetrics({ ...defaultSplit, layout: undefined, topPct: 37, swap: false })
+  assert.equal(two.topPx, 710)
+  assert.equal(two.bottomPx, 1210)
+  assert.equal(two.primaryHeight, 710)
+  assert.equal(two.topStylePct, (710 / 1920) * 100)
+  const swapped = splitScreenPanelMetrics({ ...defaultSplit, layout: undefined, topPct: 37, swap: true })
+  assert.equal(swapped.primaryHeight, 1210)
+  assert.equal(swapped.primaryY, 710)
+  const three = splitScreenPanelMetrics({ ...defaultSplit, layout: "three_panel", topPct: 25, bottomPct: 25 })
+  assert.deepEqual([three.topPx, three.middlePx, three.bottomPx, three.primaryY], [480, 960, 480, 480])
+  assert.deepEqual(resolveFreeCropTargetSize("9:16", { ...defaultSplit, enabled: true, layout: "three_panel", topPct: 25, bottomPct: 25 }), { width: 1080, height: 960 })
+  assert.deepEqual(resolveFreeCropTargetSize("9:16", null), { width: 1080, height: 1920 })
+  assert.deepEqual(resolveFreeCropTargetSize("16:9", { ...defaultSplit, enabled: true }), { width: 1920, height: 1080 })
+}

@@ -1,8 +1,8 @@
 use crate::{
     llm::{self, BrollCatalogItem, LlmClient},
     models::{
-        MediaSourceKind, PanelFrame, SplitPanelFit, SplitPart, SplitScreenConfig, SplitScreenRatio,
-        SplitScreenSegment,
+        FreeCropLayer, MediaSourceKind, PanelFrame, SplitPanelFit, SplitPart, SplitScreenConfig,
+        SplitScreenRatio, SplitScreenSegment,
     },
     pipeline::{BrollDownloadOutcome, Pipeline},
     render_source_cache::VerifiedCoverage,
@@ -139,13 +139,15 @@ pub fn framed_panel_filter(
 /// The center video sets the time base. Darken its top and bottom 4% edge strips
 /// with a vertical gradient; unlike an overlay image this survives every encoder.
 /// Top and bottom are still images: fit and blur them once, then repeat the frame.
+#[cfg(test)]
 pub(crate) fn three_panel_graph(config: &SplitScreenConfig) -> Vec<String> {
-    three_panel_graph_from("[0:v]", config)
+    three_panel_graph_from("[0:v]", config, None)
 }
 
 pub(crate) fn three_panel_graph_from(
     primary_input: &str,
     config: &SplitScreenConfig,
+    primary_layers: Option<&[FreeCropLayer]>,
 ) -> Vec<String> {
     let (top_h, center_h, bottom_h) = three_panel_dims(config.top_pct, config.bottom_pct);
     let (top_fit, center_fit, bottom_fit) = config.three_panel_fits();
@@ -168,7 +170,17 @@ pub(crate) fn three_panel_graph_from(
             )
         };
         filters.push(format!("{input_label}{head}{src}"));
-        filters.push(framed_panel_filter(&src, 1080, height, fit, frame, &fitted));
+        if index == 0 {
+            if let Some(layers) = primary_layers {
+                filters.extend(crate::pipeline::layered_free_crop_graph(
+                    &src, layers, 1080, height, &fitted, "tp_",
+                ));
+            } else {
+                filters.push(framed_panel_filter(&src, 1080, height, fit, frame, &fitted));
+            }
+        } else {
+            filters.push(framed_panel_filter(&src, 1080, height, fit, frame, &fitted));
+        }
         filters.push(format!("{fitted}format=yuv420p{tail}[{name}]"));
     }
     // One 2px-wide gradient frame, stretched and held: the old per-pixel blend
@@ -181,24 +193,39 @@ pub(crate) fn three_panel_graph_from(
 pub(crate) fn three_panel_graph_from_timed(
     primary_input: &str,
     config: &SplitScreenConfig,
+    primary_layers: Option<&[FreeCropLayer]>,
 ) -> Vec<String> {
     let (_top_h, center_h, _bottom_h) = three_panel_dims(config.top_pct, config.bottom_pct);
     let (_top_fit, center_fit, _bottom_fit) = config.three_panel_fits();
-    vec![
-        format!("{primary_input}setpts=PTS-STARTPTS,fps=30[center_src]"),
-        framed_panel_filter(
+    let mut filters = vec![format!(
+        "{primary_input}setpts=PTS-STARTPTS,fps=30[center_src]"
+    )];
+    if let Some(layers) = primary_layers {
+        filters.extend(crate::pipeline::layered_free_crop_graph(
+            "[center_src]",
+            layers,
+            1080,
+            center_h,
+            "[center_fit]",
+            "tpt_",
+        ));
+    } else {
+        filters.push(framed_panel_filter(
             "[center_src]",
             1080,
             center_h,
             center_fit,
             PanelFrame::default(),
             "[center_fit]",
-        ),
+        ));
+    }
+    filters.extend([
         "[center_fit]format=yuv420p[center]".to_owned(),
         "[1:v]setpts=PTS-STARTPTS,fps=30,format=yuv420p[top]".to_owned(),
         "[2:v]setpts=PTS-STARTPTS,fps=30,format=yuv420p[bottom]".to_owned(),
         format!("color=black:s=2x{center_h}:r=30,trim=end_frame=1,format=yuva420p,geq=lum='16':cb='128':cr='128':a='255*0.65*max(0,1-min(Y,H-1-Y)/(H*0.04))',scale=1080:{center_h}:flags=neighbor[shade];[center][shade]overlay=0:0:eof_action=repeat:format=auto[shaded];[top][shaded][bottom]vstack=inputs=3:shortest=1[stacked]"),
-    ]
+    ]);
+    filters
 }
 
 pub(crate) fn stack_panels(layout: SplitPanelLayout) -> String {
@@ -1067,13 +1094,10 @@ pub async fn render_broll_track(
                             if let Some(&cached) = audio_cache.get(frag.clip_id) {
                                 cached
                             } else {
-                                let probed = tools::probe_media_cancel(
-                                    &tools.ffprobe,
-                                    &clip.path,
-                                    cancel,
-                                )
-                                .await?
-                                .has_audio;
+                                let probed =
+                                    tools::probe_media_cancel(&tools.ffprobe, &clip.path, cancel)
+                                        .await?
+                                        .has_audio;
                                 audio_cache.insert(frag.clip_id.to_owned(), probed);
                                 probed
                             }
@@ -1294,9 +1318,7 @@ async fn render_empty_broll_piece(
         "-i",
         &format!("color=c=black:s={w}x{h}:r=30:d={:.6}", duration + 0.1),
     ]);
-    let mut graph = format!(
-        "[0:v:0]format=yuv420p,trim=end_frame={frames},setpts=PTS-STARTPTS[v]"
-    );
+    let mut graph = format!("[0:v:0]format=yuv420p,trim=end_frame={frames},setpts=PTS-STARTPTS[v]");
     if need_audio {
         tools::silence(&mut cmd, duration + 0.1);
         graph.push_str(&format!(
@@ -1429,8 +1451,7 @@ pub async fn render_broll_parts_track(
         }
     }
 
-    let piece_dir =
-        tempfile::tempdir_in(out_path.parent().context("no B-roll output directory")?)?;
+    let piece_dir = tempfile::tempdir_in(out_path.parent().context("no B-roll output directory")?)?;
     // (start_cut_idx, piece_filename, duration_sec)
     let mut ordered_pieces: Vec<(usize, String, f64)> = Vec::new();
 
@@ -1591,8 +1612,7 @@ pub async fn render_three_panel_banner_track(
         bail!("empty banner frame budget");
     }
     let total_dur = total_frames as f64 / 30.;
-    let piece_dir =
-        tempfile::tempdir_in(out_path.parent().context("no banner output directory")?)?;
+    let piece_dir = tempfile::tempdir_in(out_path.parent().context("no banner output directory")?)?;
     let mut list = String::from("ffconcat version 1.0\n");
     let mut encoded: HashMap<(PathBuf, u64), String> = HashMap::new();
 
@@ -1634,45 +1654,67 @@ pub async fn render_three_panel_banner_track(
     let mut cmd = tools::ffmpeg(&tools.ffmpeg);
     cmd.args(["-f", "concat", "-i"])
         .arg(list_path)
-        .args(["-map", "0:v:0", "-c:v", "copy", "-t", &format!("{total_dur:.6}")])
+        .args([
+            "-map",
+            "0:v:0",
+            "-c:v",
+            "copy",
+            "-t",
+            &format!("{total_dur:.6}"),
+        ])
         .arg(out_path);
     tools::run(&mut cmd, timeout, cancel).await?;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn extract_split_cover_frame(
     ffmpeg: &Path,
     primary: (&Path, f64),
     secondary: (&Path, f64, bool),
     bottom: Option<&Path>,
     config: &SplitScreenConfig,
+    primary_layers: Option<&[FreeCropLayer]>,
     subtitle_filter: Option<&str>,
     out_path: &Path,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let layout = split_panel_dims_for(config);
-    let mut graph = vec![
-        "[0:v:0]setpts=PTS-STARTPTS[pcover]".to_owned(),
-        "[1:v:0]setpts=PTS-STARTPTS[scover]".to_owned(),
-        fit_panel_filter(
-            "[pcover]",
-            layout.primary_w,
-            layout.primary_h,
-            config.primary_fit,
-            "[primary]",
-        ),
-        fit_panel_filter(
+    let mut graph = if bottom.is_some() {
+        three_panel_graph_from("[0:v]", config, primary_layers)
+    } else {
+        let mut g = vec![
+            "[0:v:0]setpts=PTS-STARTPTS[pcover]".to_owned(),
+            "[1:v:0]setpts=PTS-STARTPTS[scover]".to_owned(),
+        ];
+        if let Some(layers) = primary_layers {
+            g.extend(crate::pipeline::layered_free_crop_graph(
+                "[pcover]",
+                layers,
+                layout.primary_w,
+                layout.primary_h,
+                "[primary]",
+                "cov_",
+            ));
+        } else {
+            g.push(fit_panel_filter(
+                "[pcover]",
+                layout.primary_w,
+                layout.primary_h,
+                config.primary_fit,
+                "[primary]",
+            ));
+        }
+        g.push(fit_panel_filter(
             "[scover]",
             layout.secondary_w,
             layout.secondary_h,
             config.secondary_fit,
             "[secondary]",
-        ),
-        stack_panels(layout),
-    ];
-    if bottom.is_some() {
-        graph = three_panel_graph(config);
-    }
+        ));
+        g.push(stack_panels(layout));
+        g
+    };
     let mut label = "[stacked]";
     if let Some(filter) = subtitle_filter {
         graph.push(format!("[stacked]{filter}[subtitled]"));
@@ -3021,7 +3063,13 @@ mod tests {
         }
     }
 
-    fn seg(id: &str, at_start: f64, at_end: f64, source_start: f64, source_end: Option<f64>) -> SplitScreenSegment {
+    fn seg(
+        id: &str,
+        at_start: f64,
+        at_end: f64,
+        source_start: f64,
+        source_end: Option<f64>,
+    ) -> SplitScreenSegment {
         SplitScreenSegment {
             at_start,
             at_end,
@@ -3042,10 +3090,7 @@ mod tests {
         let mut prepared_map = HashMap::new();
         prepared_map.insert("a".into(), prepared("a", 4.));
         prepared_map.insert("b".into(), prepared("b", 3.));
-        let segments = vec![
-            seg("a", 0., 2., 0., Some(1.)),
-            seg("b", 2., 2.5, 0.5, None),
-        ];
+        let segments = vec![seg("a", 0., 2., 0., Some(1.)), seg("b", 2., 2.5, 0.5, None)];
         let slices = build_loop_base_cycle(&segments, &prepared_map).unwrap();
         assert_eq!(slices[0].frames, 30);
         assert_eq!(slices[1].frames, 15);
@@ -3090,12 +3135,23 @@ mod tests {
 
     #[test]
     fn split_parts_validation_enforces_invariants() {
-        use crate::models::{MediaCutSegment, SplitPart, SplitScreenConfig, ThreePanelImageSource, ThreePanelImages};
+        use crate::models::{
+            MediaCutSegment, SplitPart, SplitScreenConfig, ThreePanelImageSource, ThreePanelImages,
+        };
 
         let cuts = vec![
-            MediaCutSegment { start_sec: 10., end_sec: 12. },
-            MediaCutSegment { start_sec: 30., end_sec: 33. },
-            MediaCutSegment { start_sec: 50., end_sec: 52. },
+            MediaCutSegment {
+                start_sec: 10.,
+                end_sec: 12.,
+            },
+            MediaCutSegment {
+                start_sec: 30.,
+                end_sec: 33.,
+            },
+            MediaCutSegment {
+                start_sec: 50.,
+                end_sec: 52.,
+            },
         ];
         let two_panel: SplitScreenConfig = serde_json::from_value(json!({
             "enabled": true,
@@ -3123,31 +3179,55 @@ mod tests {
                 sync_offset_sec: Some(0.5),
                 loop_secondary: Some(true),
             },
-            SplitPart::Empty { primary_cut_indices: vec![1] },
+            SplitPart::Empty {
+                primary_cut_indices: vec![1],
+            },
         ];
-        let norm = SplitPart::validate_and_normalize(&valid, &cuts, Some(&two_panel), true).unwrap();
+        let norm =
+            SplitPart::validate_and_normalize(&valid, &cuts, Some(&two_panel), true).unwrap();
         assert_eq!(norm.len(), 2);
 
         // 31 parts rejected
         let too_many: Vec<SplitPart> = (0..31)
-            .map(|i| SplitPart::Empty { primary_cut_indices: vec![i] })
+            .map(|i| SplitPart::Empty {
+                primary_cut_indices: vec![i],
+            })
             .collect();
-        assert!(SplitPart::validate_and_normalize(&too_many, &cuts, Some(&two_panel), true).is_err());
+        assert!(
+            SplitPart::validate_and_normalize(&too_many, &cuts, Some(&two_panel), true).is_err()
+        );
 
         // Duplicate / missing index rejected
         let dup = vec![
-            SplitPart::Empty { primary_cut_indices: vec![0, 1] },
-            SplitPart::Empty { primary_cut_indices: vec![1, 2] },
+            SplitPart::Empty {
+                primary_cut_indices: vec![0, 1],
+            },
+            SplitPart::Empty {
+                primary_cut_indices: vec![1, 2],
+            },
         ];
         assert!(SplitPart::validate_and_normalize(&dup, &cuts, Some(&two_panel), true).is_err());
-        let missing = vec![SplitPart::Empty { primary_cut_indices: vec![0, 2] }];
-        assert!(SplitPart::validate_and_normalize(&missing, &cuts, Some(&two_panel), true).is_err());
+        let missing = vec![SplitPart::Empty {
+            primary_cut_indices: vec![0, 2],
+        }];
+        assert!(
+            SplitPart::validate_and_normalize(&missing, &cuts, Some(&two_panel), true).is_err()
+        );
 
         // Layout mismatch rejected
-        let bad_banners = vec![SplitPart::Banners { primary_cut_indices: vec![0, 1, 2], panel_images: None }];
-        assert!(SplitPart::validate_and_normalize(&bad_banners, &cuts, Some(&two_panel), true).is_err());
-        let bad_empty = vec![SplitPart::Empty { primary_cut_indices: vec![0, 1, 2] }];
-        assert!(SplitPart::validate_and_normalize(&bad_empty, &cuts, Some(&three_panel), true).is_err());
+        let bad_banners = vec![SplitPart::Banners {
+            primary_cut_indices: vec![0, 1, 2],
+            panel_images: None,
+        }];
+        assert!(
+            SplitPart::validate_and_normalize(&bad_banners, &cuts, Some(&two_panel), true).is_err()
+        );
+        let bad_empty = vec![SplitPart::Empty {
+            primary_cut_indices: vec![0, 1, 2],
+        }];
+        assert!(
+            SplitPart::validate_and_normalize(&bad_empty, &cuts, Some(&three_panel), true).is_err()
+        );
 
         // Client filePath rejected when reject_client_file_paths=true
         let with_fp = vec![SplitPart::Banners {
@@ -3163,12 +3243,17 @@ mod tests {
                 bottom: None,
             }),
         }];
-        assert!(SplitPart::validate_and_normalize(&with_fp, &cuts, Some(&three_panel), true).is_err());
-        assert!(SplitPart::validate_and_normalize(&with_fp, &cuts, Some(&three_panel), false).is_ok());
+        assert!(
+            SplitPart::validate_and_normalize(&with_fp, &cuts, Some(&three_panel), true).is_err()
+        );
+        assert!(
+            SplitPart::validate_and_normalize(&with_fp, &cuts, Some(&three_panel), false).is_ok()
+        );
     }
 
     #[tokio::test]
-    async fn render_broll_parts_track_handles_preserve_interleaved_shared_and_three_panel_banners() {
+    async fn render_broll_parts_track_handles_preserve_interleaved_shared_and_three_panel_banners()
+    {
         let dir = tempfile::tempdir().unwrap();
         let tools = ToolPaths {
             ffmpeg: "ffmpeg".into(),
@@ -3191,12 +3276,28 @@ mod tests {
         tools::run(
             tools::ffmpeg(&tools.ffmpeg)
                 .args([
-                    "-f", "lavfi", "-i", "color=red:s=64x64:r=30:d=1",
-                    "-f", "lavfi", "-i", "color=lime:s=64x64:r=30:d=1",
-                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=2",
-                    "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
-                    "-map", "[v]", "-map", "2:a",
-                    "-c:v", "libx264", "-c:a", "pcm_s16le",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=red:s=64x64:r=30:d=1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=lime:s=64x64:r=30:d=1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=44100:duration=2",
+                    "-filter_complex",
+                    "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+                    "-map",
+                    "[v]",
+                    "-map",
+                    "2:a",
+                    "-c:v",
+                    "libx264",
+                    "-c:a",
+                    "pcm_s16le",
                 ])
                 .arg(&vid_a),
             timeout,
@@ -3244,7 +3345,8 @@ mod tests {
                 },
             ),
         ]);
-        let catalog: Vec<BrollCatalogItem> = prepared_map.values().map(BrollCatalogItem::from).collect();
+        let catalog: Vec<BrollCatalogItem> =
+            prepared_map.values().map(BrollCatalogItem::from).collect();
 
         let probe_frames = |path: PathBuf| {
             let ffprobe = tools.ffprobe.clone();
@@ -3253,8 +3355,15 @@ mod tests {
                 let out = tools::run(
                     tokio::process::Command::new(&ffprobe)
                         .args([
-                            "-v", "error", "-count_frames", "-select_streams", "v:0",
-                            "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0",
+                            "-v",
+                            "error",
+                            "-count_frames",
+                            "-select_streams",
+                            "v:0",
+                            "-show_entries",
+                            "stream=nb_read_frames",
+                            "-of",
+                            "csv=p=0",
                         ])
                         .arg(&path),
                     Duration::from_secs(20),
@@ -3262,7 +3371,10 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().unwrap()
+                String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap()
             }
         };
         let sample_rgb = |path: PathBuf, sec: &str| {
@@ -3294,7 +3406,9 @@ mod tests {
                 sync_offset_sec: Some(0.5),
                 loop_secondary: Some(true),
             },
-            SplitPart::Empty { primary_cut_indices: vec![1] },
+            SplitPart::Empty {
+                primary_cut_indices: vec![1],
+            },
             SplitPart::Broll {
                 primary_cut_indices: vec![2],
                 split_timeline: vec![seg("imgB", 0., 1., 0., None)],
@@ -3326,9 +3440,15 @@ mod tests {
         let p1 = sample_rgb(preserve_out.clone(), "1.75").await;
         assert!(p1[1] > 200 && p1[0] < 40, "expected lime at 1.75s: {p1:?}");
         let p2 = sample_rgb(preserve_out.clone(), "2.50").await;
-        assert!(p2[0] < 30 && p2[1] < 30 && p2[2] < 30, "expected black empty at 2.5s: {p2:?}");
+        assert!(
+            p2[0] < 30 && p2[1] < 30 && p2[2] < 30,
+            "expected black empty at 2.5s: {p2:?}"
+        );
         let p3 = sample_rgb(preserve_out.clone(), "3.50").await;
-        assert!(p3[2] > 200 && p3[0] < 40, "expected blue still at 3.5s: {p3:?}");
+        assert!(
+            p3[2] > 200 && p3[0] < 40,
+            "expected blue still at 3.5s: {p3:?}"
+        );
 
         // Check audio: audible during part 0 playback (1.0s), silent during empty part 1 (2.4s)
         let pcm = tools::run(
@@ -3391,7 +3511,10 @@ mod tests {
         let i1 = sample_rgb(inter_out.clone(), "1.50").await;
         assert!(i1[2] > 200 && i1[0] < 40, "cut 1 should be blue: {i1:?}");
         let i2 = sample_rgb(inter_out.clone(), "2.50").await;
-        assert!(i2[1] > 200 && i2[0] < 40, "cut 2 should continue to lime without phase reset: {i2:?}");
+        assert!(
+            i2[1] > 200 && i2[0] < 40,
+            "cut 2 should continue to lime without phase reset: {i2:?}"
+        );
 
         // 3. Shared single-part loop covering [0, 1, 2] (90 frames = 3s looping 2s vidA)
         let shared_out = dir.path().join("shared.mp4");
@@ -3420,7 +3543,10 @@ mod tests {
         .unwrap();
         assert_eq!(probe_frames(shared_out.clone()).await, 90);
         let s2 = sample_rgb(shared_out.clone(), "2.50").await;
-        assert!(s2[0] > 200 && s2[1] < 40, "shared loop should wrap back to red at 2.5s: {s2:?}");
+        assert!(
+            s2[0] > 200 && s2[1] < 40,
+            "shared loop should wrap back to red at 2.5s: {s2:?}"
+        );
 
         // 4. Three-panel changing banner track (30 frames blue -> 30 frames yellow)
         let banner_out = dir.path().join("banner_track.mp4");
@@ -3440,9 +3566,15 @@ mod tests {
         .unwrap();
         assert_eq!(probe_frames(banner_out.clone()).await, 60);
         let b0 = sample_rgb(banner_out.clone(), "0.50").await;
-        assert!(b0[2] > 200 && b0[0] < 40, "banner part 0 should be blue: {b0:?}");
+        assert!(
+            b0[2] > 200 && b0[0] < 40,
+            "banner part 0 should be blue: {b0:?}"
+        );
         let b1 = sample_rgb(banner_out.clone(), "1.50").await;
-        assert!(b1[0] > 200 && b1[1] > 200 && b1[2] < 40, "banner part 1 should be yellow: {b1:?}");
+        assert!(
+            b1[0] > 200 && b1[1] > 200 && b1[2] < 40,
+            "banner part 1 should be yellow: {b1:?}"
+        );
     }
 
     #[tokio::test]
@@ -3469,13 +3601,32 @@ mod tests {
         tools::run(
             tools::ffmpeg(&tools.ffmpeg)
                 .args([
-                    "-f", "lavfi", "-i", "color=red:s=64x64:r=30:d=4",
-                    "-f", "lavfi", "-i", "color=lime:s=64x64:r=30:d=3",
-                    "-f", "lavfi", "-i", "color=blue:s=64x64:r=30:d=3",
-                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=10",
-                    "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
-                    "-map", "[v]", "-map", "3:a",
-                    "-c:v", "libx264", "-c:a", "pcm_s16le",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=red:s=64x64:r=30:d=4",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=lime:s=64x64:r=30:d=3",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=blue:s=64x64:r=30:d=3",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=44100:duration=10",
+                    "-filter_complex",
+                    "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+                    "-map",
+                    "[v]",
+                    "-map",
+                    "3:a",
+                    "-c:v",
+                    "libx264",
+                    "-c:a",
+                    "pcm_s16le",
                 ])
                 .arg(&b_path),
             timeout,
@@ -3501,12 +3652,27 @@ mod tests {
         let sample_rgb = |video: &Path, at_sec: &str| -> (u8, u8, u8) {
             let out = std::process::Command::new(&tools.ffmpeg)
                 .args([
-                    "-v", "error", "-ss", at_sec, "-i", video.to_str().unwrap(),
-                    "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+                    "-v",
+                    "error",
+                    "-ss",
+                    at_sec,
+                    "-i",
+                    video.to_str().unwrap(),
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-",
                 ])
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             assert!(out.stdout.len() >= 3);
             (out.stdout[0], out.stdout[1], out.stdout[2])
         };
@@ -3516,51 +3682,106 @@ mod tests {
         let explicit = vec![seg("b1", 0., 10., 0., None)];
         let out_7s = dir.path().join("out_7s.mov");
         render_broll_track(
-            &explicit, &clips, 64, 64, SplitPanelFit::Cover,
-            7., 0., false, true, &out_7s, &tools, None, timeout, &cancel,
+            &explicit,
+            &clips,
+            64,
+            64,
+            SplitPanelFit::Cover,
+            7.,
+            0.,
+            false,
+            true,
+            &out_7s,
+            &tools,
+            None,
+            timeout,
+            &cancel,
         )
         .await
         .unwrap();
         let probe_frames = std::process::Command::new(&tools.ffprobe)
             .args([
-                "-v", "error", "-count_frames", "-select_streams", "v:0",
-                "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0",
+                "-v",
+                "error",
+                "-count_frames",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=nb_read_frames",
+                "-of",
+                "csv=p=0",
                 out_7s.to_str().unwrap(),
             ])
             .output()
             .unwrap();
-        let frames: u64 = String::from_utf8_lossy(&probe_frames.stdout).trim().parse().unwrap();
+        let frames: u64 = String::from_utf8_lossy(&probe_frames.stdout)
+            .trim()
+            .parse()
+            .unwrap();
         assert_eq!(frames, 210);
         let before_join = sample_rgb(&out_7s, "3.8");
         let after_join = sample_rgb(&out_7s, "4.2");
-        assert!(before_join.0 > 180 && before_join.1 < 80, "expected red before join: {before_join:?}");
-        assert!(after_join.1 > 180 && after_join.2 < 80, "expected lime after join: {after_join:?}");
+        assert!(
+            before_join.0 > 180 && before_join.1 < 80,
+            "expected red before join: {before_join:?}"
+        );
+        assert!(
+            after_join.1 > 180 && after_join.2 < 80,
+            "expected lime after join: {after_join:?}"
+        );
 
         // 2. Signed -2s offset on 3s output brings late segment [4,10) (source 7..10 = blue) into [2,3).
-        let late_segs = vec![
-            seg("b1", 0., 4., 0., None),
-            seg("b1", 4., 10., 7., None),
-        ];
+        let late_segs = vec![seg("b1", 0., 4., 0., None), seg("b1", 4., 10., 7., None)];
         let out_neg = dir.path().join("out_neg.mov");
         render_broll_track(
-            &late_segs, &clips, 64, 64, SplitPanelFit::Cover,
-            3., -2., false, true, &out_neg, &tools, None, timeout, &cancel,
+            &late_segs,
+            &clips,
+            64,
+            64,
+            SplitPanelFit::Cover,
+            3.,
+            -2.,
+            false,
+            true,
+            &out_neg,
+            &tools,
+            None,
+            timeout,
+            &cancel,
         )
         .await
         .unwrap();
         let at_2_5 = sample_rgb(&out_neg, "2.5");
-        assert!(at_2_5.2 > 180 && at_2_5.0 < 80, "expected blue late segment at 2.5s: {at_2_5:?}");
+        assert!(
+            at_2_5.2 > 180 && at_2_5.0 < 80,
+            "expected blue late segment at 2.5s: {at_2_5:?}"
+        );
 
         // 3. Preserved 10s loop cycle with -3s offset on 3s output plays source 5.0s (lime) at 2.0s.
         let out_loop = dir.path().join("out_loop.mov");
         render_broll_track(
-            &explicit, &clips, 64, 64, SplitPanelFit::Cover,
-            3., -3., true, false, &out_loop, &tools, None, timeout, &cancel,
+            &explicit,
+            &clips,
+            64,
+            64,
+            SplitPanelFit::Cover,
+            3.,
+            -3.,
+            true,
+            false,
+            &out_loop,
+            &tools,
+            None,
+            timeout,
+            &cancel,
         )
         .await
         .unwrap();
         let loop_at_2 = sample_rgb(&out_loop, "2.0");
-        assert!(loop_at_2.1 > 180 && loop_at_2.0 < 80, "expected lime at 2.0s (source 5.0s): {loop_at_2:?}");
+        assert!(
+            loop_at_2.1 > 180 && loop_at_2.0 < 80,
+            "expected lime at 2.0s (source 5.0s): {loop_at_2:?}"
+        );
 
         // 4. Both swap stack orders place primary/secondary in the expected panel without changing duration.
         let normal_cfg = crate::models::SplitScreenConfig {
@@ -3579,5 +3800,242 @@ mod tests {
         assert!(stack_panels(layout_normal).starts_with("[primary][secondary]"));
         assert!(!layout_swapped.primary_on_top);
         assert!(stack_panels(layout_swapped).starts_with("[secondary][primary]"));
+    }
+
+    #[tokio::test]
+    async fn layered_free_crop_split_screen_two_panel_three_panel_and_cover() {
+        let dir = tempfile::tempdir().unwrap();
+        let Ok(tools) = ToolPaths::for_merge(dir.path()) else {
+            return;
+        };
+        let primary = dir.path().join("primary.mp4");
+        let secondary = dir.path().join("secondary.mp4");
+        let banner_top = dir.path().join("top.png");
+        let banner_bot = dir.path().join("bot.png");
+        // Primary: left=red, right=lime, 320x180, 6 frames @ 30fps
+        assert!(std::process::Command::new(&tools.ffmpeg)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=160x180:r=30:d=0.2",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=lime:s=160x180:r=30:d=0.2",
+                "-filter_complex",
+                "[0:v][1:v]hstack=inputs=2,format=yuv420p[v]",
+                "-map",
+                "[v]",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&primary)
+            .status()
+            .unwrap()
+            .success());
+        // Secondary: solid blue
+        assert!(std::process::Command::new(&tools.ffmpeg)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=320x180:r=30:d=0.2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p"
+            ])
+            .arg(&secondary)
+            .status()
+            .unwrap()
+            .success());
+        // Static banners: yellow top, magenta bottom
+        for (color, path) in [("yellow", &banner_top), ("magenta", &banner_bot)] {
+            assert!(std::process::Command::new(&tools.ffmpeg)
+                .args([
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c={color}:s=128x128:d=0.1"),
+                    "-frames:v",
+                    "1"
+                ])
+                .arg(path)
+                .status()
+                .unwrap()
+                .success());
+        }
+
+        let sample_rgb = |path: &Path, x: u32, y: u32| -> (u8, u8, u8) {
+            let out = std::process::Command::new(&tools.ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-i"])
+                .arg(path)
+                .args([
+                    "-vf",
+                    &format!("format=rgb24,crop=1:1:{x}:{y}"),
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "rawvideo",
+                    "-",
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success() && out.stdout.len() >= 3);
+            (out.stdout[0], out.stdout[1], out.stdout[2])
+        };
+
+        // Layered primary: lime right half placed in top-left of primary panel, red left half in bottom-right
+        let layers = vec![
+            FreeCropLayer {
+                x: 0.5,
+                y: 0.0,
+                width: 0.5,
+                height: 1.0,
+                out_x: 0.0,
+                out_y: 0.0,
+                out_width: 0.5,
+                out_height: 0.5,
+            },
+            FreeCropLayer {
+                x: 0.0,
+                y: 0.0,
+                width: 0.5,
+                height: 1.0,
+                out_x: 0.5,
+                out_y: 0.5,
+                out_width: 0.5,
+                out_height: 0.5,
+            },
+        ];
+        let cancel = CancellationToken::new();
+
+        // 1. Two-panel 50/50 + swapped + 40/60 cover JPEGs with layered primary
+        for (ratio, swap, tag) in [
+            (SplitScreenRatio::FiftyFifty, false, "50_50"),
+            (SplitScreenRatio::FiftyFifty, true, "50_50_swap"),
+            (SplitScreenRatio::SixtyForty, false, "60_40"),
+        ] {
+            let cfg = SplitScreenConfig {
+                enabled: true,
+                ratio,
+                swap,
+                ..Default::default()
+            };
+            let layout = split_panel_dims_for(&cfg);
+            let out = dir.path().join(format!("cover_{tag}.jpg"));
+            extract_split_cover_frame(
+                &tools.ffmpeg,
+                (&primary, 0.0),
+                (&secondary, 0.0, false),
+                None,
+                &cfg,
+                Some(&layers),
+                None,
+                &out,
+                &cancel,
+            )
+            .await
+            .unwrap();
+            let primary_y_off = if layout.primary_on_top {
+                0
+            } else {
+                layout.secondary_h
+            };
+            let sec_y_mid = if layout.primary_on_top {
+                layout.primary_h + layout.secondary_h / 2
+            } else {
+                layout.secondary_h / 2
+            };
+            let p0 = crate::models::compute_free_crop_layer_placement(
+                &layers[0],
+                320,
+                180,
+                layout.primary_w,
+                layout.primary_h,
+            );
+            let lime_px = sample_rgb(
+                &out,
+                p0.draw.x + p0.draw.width / 2,
+                primary_y_off + p0.draw.y + p0.draw.height / 2,
+            );
+            let blue_px = sample_rgb(&out, 540, sec_y_mid);
+            assert!(
+                lime_px.1 > 170 && lime_px.0 < 70,
+                "expected layered lime in primary for {tag}: {lime_px:?}"
+            );
+            assert!(
+                blue_px.2 > 170 && blue_px.0 < 70,
+                "expected blue secondary for {tag}: {blue_px:?}"
+            );
+        }
+
+        // 2. Three-panel static & timed graphs with layered primary
+        let three_cfg = SplitScreenConfig {
+            enabled: true,
+            layout: Some("three_panel".into()),
+            top_pct: Some(25),
+            bottom_pct: Some(25),
+            ..Default::default()
+        };
+        let static_graph = three_panel_graph_from("[0:v]", &three_cfg, Some(&layers)).join(";");
+        let out_static = dir.path().join("three_static.mp4");
+        assert!(std::process::Command::new(&tools.ffmpeg)
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&primary)
+            .args(["-i"])
+            .arg(&banner_top)
+            .args(["-i"])
+            .arg(&banner_bot)
+            .args([
+                "-filter_complex",
+                &static_graph,
+                "-map",
+                "[stacked]",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p"
+            ])
+            .arg(&out_static)
+            .status()
+            .unwrap()
+            .success());
+        let (top_h, center_h, _) = three_panel_dims(three_cfg.top_pct, three_cfg.bottom_pct);
+        let pc =
+            crate::models::compute_free_crop_layer_placement(&layers[0], 320, 180, 1080, center_h);
+        let center_lime = sample_rgb(
+            &out_static,
+            pc.draw.x + pc.draw.width / 2,
+            top_h + pc.draw.y + pc.draw.height / 2,
+        );
+        let top_yellow = sample_rgb(&out_static, 540, top_h / 2);
+        assert!(
+            center_lime.1 > 170 && center_lime.0 < 70,
+            "expected layered lime in 3-panel center: {center_lime:?}"
+        );
+        assert!(
+            top_yellow.0 > 170 && top_yellow.1 > 170 && top_yellow.2 < 70,
+            "expected yellow top banner: {top_yellow:?}"
+        );
+
+        let timed_graph =
+            three_panel_graph_from_timed("[0:v]", &three_cfg, Some(&layers)).join(";");
+        assert!(timed_graph.contains("tpt_s0") && timed_graph.contains("[center_fit]"));
     }
 }

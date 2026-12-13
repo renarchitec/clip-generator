@@ -11,7 +11,7 @@ import { loadSource } from '../testing/load-source.ts';
 const resolve = createRequire(import.meta.url).resolve;
 const { ClipsController } = loadSource<typeof import('./clips.controller')>(resolve('./clips.controller.ts'));
 const { ClipEditorService, normalizeCompositionAnalysisOrigins } = loadSource<typeof import('./clip-editor.service')>(resolve('./clip-editor.service.ts'));
-const { parseClipEditorRequest } = loadSource<typeof import('./clip-editor-settings')>(resolve('./clip-editor-settings.ts'));
+const { parseClipEditorRequest, parseCompositionPreviewRequest } = loadSource<typeof import('./clip-editor-settings')>(resolve('./clip-editor-settings.ts'));
 const { JobEventsService } = loadSource<typeof import('../queue/job-events.service')>(resolve('../queue/job-events.service.ts'));
 const { computePendingClipsCount } = loadSource<typeof import('../queue/queue.constants')>(resolve('../queue/queue.constants.ts'));
 const { QueueListener } = loadSource<typeof import('../queue/queue.listener')>(resolve('../queue/queue.listener.ts'));
@@ -2366,4 +2366,211 @@ test('durable clip snapshot preserves splitParts across later job append, reopen
   assert.ok(Array.isArray(calledSegments) && calledSegments.length === 2);
   assert.deepEqual(previewRes.sourceSegmentMap, expectedMap);
   assert.equal(previewRes.sourceUrl, '/editor/preview-source/fp-sparse');
+});
+
+test('clip editor validates layered freeCrop, hashes order/geometry changes, and exposes read-only panelImages', async () => {
+  const { buildInitialClipEditorSnapshot, ClipEditorService } = loadSource<typeof import('./clip-editor.service')>(
+    resolve('./clip-editor.service.ts'),
+  );
+  const { parseClipEditorRequest } = loadSource<typeof import('./clip-editor-settings')>(
+    resolve('./clip-editor-settings.ts'),
+  );
+  const layer1 = { x: 0, y: 0.1, width: 1, height: 0.8, outX: 0, outY: 0, outWidth: 1, outHeight: 1 };
+  const layer2 = { x: 0.07, y: 0.12, width: 0.28, height: 0.28, outX: 0.67, outY: 0.05, outWidth: 0.28, outHeight: 0.24 };
+
+  const parsed = parseClipEditorRequest({
+    mode: 'overwrite',
+    settings: {
+      start: 10,
+      end: 15,
+      reframe: 'free_crop',
+      freeCrop: {
+        layers: [
+          { outHeight: 1, outWidth: 1, outY: 0, outX: 0, height: 0.8, width: 1, y: 0.1, x: 0 },
+          layer2,
+        ],
+      },
+    },
+  });
+  assert.deepEqual(parsed.settings.freeCrop, { layers: [layer1, layer2] });
+
+  // Malformed layered freeCrop rejected (0 layers, 5 layers, sum > 1)
+  for (const bad of [
+    { layers: [] },
+    { layers: [layer1, layer2, layer1, layer2, layer1] },
+    { layers: [{ ...layer1, x: 0.6, width: 0.5 }] },
+  ]) {
+    assert.throws(() => parseClipEditorRequest({
+      mode: 'overwrite',
+      settings: { start: 10, end: 15, reframe: 'free_crop', freeCrop: bad },
+    }));
+  }
+
+  // Composition signature changes on layer order or geometry and is stable for canonical equivalents
+  const service = new ClipEditorService(
+    {} as never, {} as never, {} as never, {} as never, {} as never, {} as never, {} as never, {} as never, {} as never, {} as never,
+  );
+  const sig = (freeCrop: unknown) =>
+    (service as unknown as { computeCompositionSettingsSignature: (arg: Record<string, unknown>) => string })
+      .computeCompositionSettingsSignature({
+        clipId: 'c1',
+        revision: 1,
+        edlCuts: [{ startSec: 10, endSec: 15 }],
+        aspectRatio: '9:16',
+        reframe: 'free_crop',
+        freeCrop,
+        twoSpeakers: false,
+        facecam: false,
+        facecamLayout: null,
+        splitScreen: null,
+        splitTimeline: null,
+        splitParts: null,
+      });
+  const sigA = sig({ layers: [layer1, layer2] });
+  const sigReordered = sig({ layers: [layer2, layer1] });
+  const sigMoved = sig({ layers: [layer1, { ...layer2, outX: 0.5 }] });
+  assert.notEqual(sigA, sigReordered);
+  assert.notEqual(sigA, sigMoved);
+  assert.equal(sigA, sig(parsed.settings.freeCrop));
+
+  // Initial snapshot preserves layered freeCrop for normal job, clears it for merged master, and strips panelImages.filePath
+  const baseJob = {
+    id: 'job-lc',
+    url: 'https://www.youtube.com/watch?v=12345678901',
+    mode: 'manual',
+    primarySource: null,
+    ranges: [{
+      start: 10,
+      end: 20,
+      panelImages: {
+        top: { kind: 'upload', mediaType: 'image', mediaId: 'm-top', filePath: 'uploads/secret-top.png', label: 'Top' },
+        bottom: { kind: 'upload', mediaType: 'image', mediaId: 'm-bot', filePath: 'uploads/secret-bot.png', label: 'Bottom' },
+      },
+    }],
+    reframe: 'free_crop',
+    freeCrop: { layers: [layer1, layer2] },
+    captions: true,
+    hookBanner: false,
+    hookTemplate: 'editorial',
+    hookMotionEntrance: 'none',
+    hookMotionExit: 'none',
+    hookDisplayMode: null,
+    hookOverlayDuration: null,
+    microPrompt: null,
+    youtubeCategoryId: null,
+    clipGoal: null,
+    shareSaveAction: null,
+    normalizeAudio: true,
+    twoSpeakers: false,
+    facecam: false,
+    aspectRatio: '9:16',
+    captionLanguage: 'auto',
+    transcriptSource: 'youtube',
+    customHashtags: [],
+    captionStyle: null,
+    watermark: null,
+    sourceWatermark: null,
+    outro: null,
+    splitScreen: {
+      enabled: true,
+      layout: 'three_panel',
+      topPct: 25,
+      bottomPct: 25,
+      primaryFit: 'cover',
+      secondaryFit: 'cover',
+      secondaryVolume: 0,
+      matchMode: 'manual',
+      clips: [],
+    },
+  };
+  const snap = buildInitialClipEditorSnapshot(
+    baseJob as unknown as Parameters<typeof buildInitialClipEditorSnapshot>[0],
+    { title: 'Layered Split', startSec: 10, endSec: 20, hookText: null, engagement: null },
+    0,
+  );
+  assert.deepEqual(snap.settings.freeCrop, { layers: [layer1, layer2] });
+  assert.deepEqual(snap.range.panelImages, {
+    top: { kind: 'upload', mediaType: 'image', mediaId: 'm-top', label: 'Top' },
+    bottom: { kind: 'upload', mediaType: 'image', mediaId: 'm-bot', label: 'Bottom' },
+  });
+  assert.ok(!JSON.stringify(snap).includes('secret-top.png'));
+
+  const mergedSnap = buildInitialClipEditorSnapshot(
+    { ...baseJob, primarySource: { kind: 'upload', mediaId: 'm-master', mergedMaster: true, durationSec: 25 } } as unknown as Parameters<typeof buildInitialClipEditorSnapshot>[0],
+    { title: 'Merged', startSec: 0, endSec: 25, hookText: null, engagement: null },
+    0,
+  );
+  assert.equal(mergedSnap.settings.freeCrop, null);
+
+  // Unified layered write contract: reject clamped-zero width and strip unknown extra keys.
+  assert.throws(
+    () => parseClipEditorRequest({
+      mode: 'overwrite',
+      settings: {
+        start: 0,
+        end: 10,
+        reframe: 'free_crop',
+        freeCrop: {
+          layers: [{ x: 1, y: 0, width: 0.0000001, height: 0.5, outX: 0, outY: 0, outWidth: 1, outHeight: 1 }],
+        },
+      },
+    }),
+    httpStatus(400),
+  );
+  const stripped = parseClipEditorRequest({
+    mode: 'overwrite',
+    settings: {
+      start: 0,
+      end: 10,
+      reframe: 'free_crop',
+      freeCrop: {
+        extraRoot: true,
+        layers: [{ ...layer1, name: 'bg' }],
+      },
+    },
+  });
+  assert.deepEqual(stripped.settings.freeCrop, { layers: [layer1] });
+
+  // Raw layers discriminator beats legacy keys on save & composition preview; origin >= 1 rejected.
+  for (const bad of [
+    { centerX: 0.5, centerY: 0.5, scale: 1, layers: [] },
+    { layers: [{ x: 1, y: 0, width: 1e-17, height: 0.5, outX: 0, outY: 0, outWidth: 1, outHeight: 1 }] },
+  ]) {
+    assert.throws(
+      () => parseClipEditorRequest({
+        mode: 'overwrite',
+        settings: { start: 0, end: 10, reframe: 'free_crop', freeCrop: bad },
+      }),
+      httpStatus(400),
+    );
+    assert.throws(
+      () => parseCompositionPreviewRequest({
+        baseRevision: 0,
+        settings: { start: 0, end: 10, reframe: 'free_crop', freeCrop: bad },
+      }),
+      httpStatus(400),
+    );
+  }
+  const mixedValid = parseClipEditorRequest({
+    mode: 'overwrite',
+    settings: {
+      start: 0,
+      end: 10,
+      reframe: 'free_crop',
+      freeCrop: { centerX: 0.5, centerY: 0.5, scale: 1, layers: [layer1] },
+    },
+  });
+  assert.deepEqual(mixedValid.settings.freeCrop, { layers: [layer1] });
+});
+
+test('stitched editor source cache metadata preserves verified sourceDisplayWidth/Height', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const src = await readFile(new URL('./clip-editor-source.service.ts', import.meta.url), 'utf8');
+  const stitchedStart = src.indexOf('if (hasKeySegments)');
+  const stitchedEnd = src.indexOf('let keyBounds:', stitchedStart);
+  assert.ok(stitchedStart > 0 && stitchedEnd > stitchedStart);
+  const stitchedBranch = src.slice(stitchedStart, stitchedEnd);
+  assert.match(stitchedBranch, /sourceDisplayPreEncode === true/);
+  assert.match(stitchedBranch, /sourceDisplayWidth/);
+  assert.match(stitchedBranch, /sourceDisplayHeight/);
 });

@@ -23,8 +23,17 @@ import { PostGenerateFeedback } from "@/components/feedback"
 import { useLanguage, useT } from "@/lib/i18n"
 import { getCurrentUser } from "@/lib/auth"
 import { sourceLabel } from "@/lib/format"
+import { WorkspaceLayoutPreview } from "@/components/workspace-layout-preview"
+import { setPanelImage } from "@/lib/panel-images"
+import { resolveWorkspaceLayout } from "@/lib/workspace-layout"
 import { FreeCropSource } from "@/components/free-crop-monitor"
-import { DEFAULT_FREE_CROP, normalizeFreeCrop } from "@/lib/free-crop"
+import {
+  DEFAULT_FREE_CROP,
+  isLayeredFreeCrop,
+  isLayeredFreeCropActive,
+  normalizeFreeCrop,
+  resolveFreeCropTargetSize,
+} from "@/lib/free-crop"
 import { useFramePreview } from "@/lib/frame-preview"
 import { formatTimeInput } from "@/lib/time-input"
 import { getVideoEmbed } from "@/lib/embed"
@@ -180,9 +189,20 @@ function JobDetail() {
   const st=useSplitText()
   const mediaSrc=sourceVideo(snapshot?.primarySource)
   const sourceName=snapshot?.primarySource?.label || (snapshot?.primarySource && snapshot.primarySource.kind!=="url" ?st[snapshot.primarySource.kind]:undefined)
-  const split=snapshot?.splitScreen
-  const usesFreeCrop = snapshot?.reframe === "free_crop" && !split?.enabled && !snapshot.twoSpeakers && !snapshot.facecam
+  const split = useMemo(() => {
+    const raw = snapshot?.splitScreen
+    if (!raw?.enabled || raw.layout !== "three_panel") return raw
+    const rangePanels = snapshot?.ranges?.[0]?.panelImages
+    if (!rangePanels) return raw
+    let merged = raw
+    if (rangePanels.top?.mediaId) merged = setPanelImage(merged, "top", rangePanels.top.mediaId, rangePanels.top.label ?? "")
+    if (rangePanels.bottom?.mediaId) merged = setPanelImage(merged, "bottom", rangePanels.bottom.mediaId, rangePanels.bottom.label ?? "")
+    return merged
+  }, [snapshot?.splitScreen, snapshot?.ranges])
+  const usesSplitLayeredCrop = Boolean(split?.enabled && isLayeredFreeCropActive(snapshot?.reframe, snapshot?.freeCrop))
+  const usesFreeCrop = usesSplitLayeredCrop || (snapshot?.reframe === "free_crop" && !split?.enabled && !snapshot.twoSpeakers && !snapshot.facecam)
   const freeCrop = normalizeFreeCrop(snapshot?.freeCrop) ?? DEFAULT_FREE_CROP
+  const freeCropTarget = snapshot ? resolveFreeCropTargetSize(snapshot.aspectRatio, split) : undefined
   const cropSourcePreview = useFramePreview({
     url: snapshot?.url ?? "", liveStreamId: snapshot?.liveStreamId, aspectRatio: "16:9", reframe: "free_crop", sourcePreview: true, twoSpeakers: false, facecam: false,
   }, snapshot?.ranges?.[0]?.start ?? 0)
@@ -251,7 +271,32 @@ function JobDetail() {
             <div className="relative flex min-h-0 flex-1 items-center justify-center bg-muted p-4">
               {usesFreeCrop ? (
                 <div className="h-[300px] min-h-0 w-full overflow-hidden rounded-lg border border-border sm:h-[360px] lg:h-full">
-                  <FreeCropSource src={mediaSrc} preview={cropSourcePreview} aspectRatio={snapshot.aspectRatio} crop={freeCrop} />
+                  <FreeCropSource
+                    src={mediaSrc}
+                    preview={cropSourcePreview}
+                    aspectRatio={snapshot.aspectRatio}
+                    targetWidth={freeCropTarget?.width}
+                    targetHeight={freeCropTarget?.height}
+                    crop={freeCrop}
+                    renderOutput={
+                      split?.enabled && isLayeredFreeCrop(freeCrop)
+                        ? (primaryPanel) => (
+                            <WorkspaceLayoutPreview
+                              layout={resolveWorkspaceLayout({
+                                aspectRatio: snapshot.aspectRatio,
+                                reframe: snapshot.reframe,
+                                twoSpeakers: snapshot.twoSpeakers,
+                                facecam: snapshot.facecam,
+                                splitScreen: split,
+                              })}
+                              splitScreen={split}
+                              layeredFreeCrop={freeCrop}
+                              primaryPanel={primaryPanel}
+                            />
+                          )
+                        : undefined
+                    }
+                  />
                 </div>
               ) : (
                 <div className="flex w-full items-center justify-center lg:size-full lg:[container-type:size]">
@@ -337,10 +382,12 @@ function JobDetail() {
                       <span className="block text-sm font-medium leading-5 text-foreground">{{ center_crop: t.centerCrop, free_crop: t.freeCrop, face_tracking: t.faceTracking, blurred_fill: t.blurredFill, black_bars: t.blackBars }[snapshot.reframe]}</span>
                       <span className="block whitespace-normal text-xs leading-4 text-muted-foreground">{{ center_crop: t.centerCropHint, free_crop: t.freeCropHint, face_tracking: t.faceTrackingHint, blurred_fill: t.blurredFillHint, black_bars: t.blackBarsHint }[snapshot.reframe]}</span>
                       {usesFreeCrop && <span className="block text-xs leading-4 text-muted-foreground">
-                        {t.freeCropPosition
-                          .replace("{x}", String(Math.round(freeCrop.centerX * 100)))
-                          .replace("{y}", String(Math.round(freeCrop.centerY * 100)))
-                          .replace("{zoom}", freeCrop.scale.toFixed(1))}
+                        {isLayeredFreeCrop(freeCrop)
+                          ? `${t.freeCanvas} · ${t.freeCanvasLayersSummary.replace("{count}", String(freeCrop.layers.length))}`
+                          : t.freeCropPosition
+                              .replace("{x}", String(Math.round(freeCrop.centerX * 100)))
+                              .replace("{y}", String(Math.round(freeCrop.centerY * 100)))
+                              .replace("{zoom}", freeCrop.scale.toFixed(1))}
                       </span>}
                     </span>
                   </div>

@@ -34,13 +34,13 @@ function captionContextKey(key: string): boolean {
   return key === 'defaultClipGoal' || Object.hasOwn(WORKSPACE_CAPTION_TEXT_LIMITS, key);
 }
 
-function readPreset(raw: unknown) {
+function readPreset(raw: unknown, strictFreeCropWrite = false) {
   const captionContext = normalizeWorkspaceCaptionContext(raw);
   const keys = raw && typeof raw === 'object' && !Array.isArray(raw) ? Object.keys(raw) : undefined;
   const hasRenderSettings = keys && (!keys.length || keys.some((key) =>
     !captionContextKey(key) && !engagementSettingsKeys.some((setting) => setting === key)));
   return {
-    preset: hasRenderSettings ? { ...sanitizeTemplateSettings(raw), ...captionContext } : null,
+    preset: hasRenderSettings ? { ...sanitizeTemplateSettings(raw, { strictFreeCropWrite }), ...captionContext } : null,
     captionContext: Object.keys(captionContext).length ? captionContext : undefined,
   };
 }
@@ -99,7 +99,7 @@ export class WorkspacesService {
 
   async create(userId: string, dto: CreateWorkspaceDto): Promise<WorkspaceResponse> {
     const name = workspaceName(dto.name);
-    const settings = await this.cleanPreset(userId, dto.preset ?? null);
+    const settings = await this.cleanPreset(userId, dto.preset ?? null, true);
     const engagement = engagementWrite(dto);
     const row = await this.prisma.$transaction(async (tx) => {
       // Serialize the cap check across API replicas for the same account.
@@ -129,7 +129,7 @@ export class WorkspacesService {
     const name = dto.name === undefined ? undefined : workspaceName(dto.name);
     const presetKeys = Object.keys(dto.preset ?? {});
     const engagementOnly = presetKeys.length > 0 && presetKeys.every((key) => engagementSettingsKeys.some((setting) => setting === key));
-    const next = dto.preset === undefined || engagementOnly ? undefined : await this.cleanPreset(userId, dto.preset);
+    const next = dto.preset === undefined || engagementOnly ? undefined : await this.cleanPreset(userId, dto.preset, true);
     const args = {
       where: { id, userId },
       data: {
@@ -172,8 +172,8 @@ export class WorkspacesService {
     if (!count) throw new NotFoundException(`Workspace ${id} tidak ditemukan.`);
   }
 
-  private async cleanPreset(userId: string, raw: unknown) {
-    const { preset, captionContext } = readPreset(raw);
+  private async cleanPreset(userId: string, raw: unknown, strictFreeCropWrite = false) {
+    const { preset, captionContext } = readPreset(raw, strictFreeCropWrite);
     if (!preset) return { preset, captionContext };
     const assets = await this.templates.resolveOwnedAssets(userId, [preset]);
     return { preset: { ...pruneTemplateAssets(preset, assets), ...captionContext }, captionContext };

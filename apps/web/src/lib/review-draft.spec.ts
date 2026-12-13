@@ -281,4 +281,18 @@ assert.equal(loadReviewDraft()?.reviewState, undefined)
 saveReviewDraft({ ...mergedDraft, reviewFirst: false })
 assert.equal(loadReviewDraft()?.reviewState, undefined)
 
+// Layered Free Canvas crop round-trips; legacy crop stays legacy; invalid layers drop to null.
+const layeredCrop = {
+  layers: [
+    { x: 0, y: 0, width: 1, height: 1, outX: 0, outY: 0, outWidth: 1, outHeight: 1 },
+    { x: 0.6, y: 0.1, width: 0.3, height: 0.3, outX: 0.62, outY: 0.05, outWidth: 0.33, outHeight: 0.26 },
+  ],
+}
+saveReviewDraft({ ...sample, reframe: "free_crop", freeCrop: layeredCrop })
+assert.deepEqual(loadReviewDraft()?.freeCrop, layeredCrop)
+saveReviewDraft({ ...sample, reframe: "free_crop", freeCrop: { centerX: 0.3, centerY: 0.5, scale: 2 } })
+assert.deepEqual(loadReviewDraft()?.freeCrop, { centerX: 0.3, centerY: 0.5, scale: 2 })
+saveReviewDraft({ ...sample, reframe: "free_crop", freeCrop: { layers: [] } as never })
+assert.equal(loadReviewDraft()?.freeCrop, null)
+
 console.log("review-draft self-check passed")

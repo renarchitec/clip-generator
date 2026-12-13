@@ -1,7 +1,7 @@
 import { apiUrl } from "@/lib/desktop"
 import { useMutation, useQuery } from "@tanstack/react-query"
 import { useEffect, useState } from "react"
-import type { FreeCrop } from "./free-crop"
+import { normalizeFreeCrop, type FreeCrop } from "./free-crop"
 import { api, type AspectRatio, type Reframe } from "@/lib/api"
 import { formatTimeInput, parseTimeInput } from "./time-input"
 
@@ -12,8 +12,8 @@ const FRAME_POLL_MS = 1500
 
 /** Settings that affect the clip frame itself, excluding intro and outro cards. */
 export type FrameParams = import("./api").SourceSettings & { url: string; aspectRatio: AspectRatio; reframe: Reframe; freeCrop?: FreeCrop | null; sourcePreview?: boolean; liveStreamId?: string | null; twoSpeakers: boolean; facecam: boolean }
-export type FrameResponse = { id: string; status: "queued" | "running" | "done" | "failed"; error?: string; width?: number; height?: number; atSec?: number; imageUrl?: string; videoUrl?: string }
-export type RenderedFrame = { id: string; imageUrl: string; width: number; height: number; atSec: number }
+export type FrameResponse = { id: string; status: "queued" | "running" | "done" | "failed"; error?: string; width?: number; height?: number; sourceWidth?: number; sourceHeight?: number; atSec?: number; imageUrl?: string; videoUrl?: string }
+export type RenderedFrame = { id: string; imageUrl: string; width: number; height: number; sourceWidth?: number; sourceHeight?: number; atSec: number }
 export type FrameErrorKind = "busy" | "invalid" | "failed" | "network" | "expired"
 
 /** Accepts "90", "90.5", "1:30" or "1:02:03". Returns null when the text is not a usable time. */
@@ -27,7 +27,7 @@ export function formatFrameTime(seconds: number): string {
 
 const frameKey = (params: FrameParams) => JSON.stringify(
   params.sourcePreview ? [params.url.trim(), params.primarySource, params.liveStreamId, "source"] :
-    [params.url.trim(), params.aspectRatio, params.reframe, params.freeCrop, params.twoSpeakers, params.facecam, params.primarySource, params.splitScreen, params.liveStreamId],
+    [params.url.trim(), params.aspectRatio, params.reframe, normalizeFreeCrop(params.freeCrop), params.twoSpeakers, params.facecam, params.primarySource, params.splitScreen, params.liveStreamId],
 )
 const statusOf = (error: unknown) => (error as { status?: number } | null)?.status
 
@@ -50,7 +50,7 @@ export function useFramePreview(params: FrameParams, suggestedSec: number) {
         splitScreen: variables.params.splitScreen,
         aspectRatio: variables.params.aspectRatio,
         reframe: variables.params.reframe,
-        freeCrop: variables.params.freeCrop,
+        freeCrop: normalizeFreeCrop(variables.params.freeCrop),
         twoSpeakers: variables.params.twoSpeakers,
         facecam: variables.params.facecam,
         sourcePreview: variables.params.sourcePreview,
@@ -79,7 +79,15 @@ export function useFramePreview(params: FrameParams, suggestedSec: number) {
 
   const url = params.sourcePreview ? data?.videoUrl : data?.imageUrl
   const current = request && !stale && data?.status === "done" && url && data.width && data.height
-    ? { id: request.id, url: apiUrl(url), width: data.width, height: data.height, atSec: data.atSec ?? request.atSec }
+    ? {
+        id: request.id,
+        url: apiUrl(url),
+        width: data.width,
+        height: data.height,
+        ...(typeof data.sourceWidth === "number" && data.sourceWidth > 0 ? { sourceWidth: data.sourceWidth } : {}),
+        ...(typeof data.sourceHeight === "number" && data.sourceHeight > 0 ? { sourceHeight: data.sourceHeight } : {}),
+        atSec: data.atSec ?? request.atSec,
+      }
     : null
   useEffect(() => { if (current) setKept({ ...current, key }) }, [current?.id]) // eslint-disable-line react-hooks/exhaustive-deps
   // Keep showing the previous frame while "Another frame" renders, but never one made with different settings.

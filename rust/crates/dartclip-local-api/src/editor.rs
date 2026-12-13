@@ -341,6 +341,19 @@ pub(crate) fn public(v: &mut Value) {
     }
 }
 
+fn public_panel_images(v: &Value) -> Option<Value> {
+    let obj = v.as_object()?;
+    let mut out = serde_json::Map::new();
+    for side in ["top", "bottom"] {
+        if let Some(img) = obj.get(side).filter(|i| i.is_object()) {
+            let mut clean = img.clone();
+            public(&mut clean);
+            out.insert(side.into(), clean);
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
 pub(crate) struct Context {
     pub(crate) clip: Value,
     pub(crate) job: Value,
@@ -608,7 +621,12 @@ pub(crate) fn snapshot_initial_clip_settings(
     if let Some((start, end)) = settings["primarySegments"]
         .as_array()
         .filter(|cuts| !cuts.is_empty())
-        .map(|cuts| (cuts[0]["startSec"].clone(), cuts[cuts.len() - 1]["endSec"].clone()))
+        .map(|cuts| {
+            (
+                cuts[0]["startSec"].clone(),
+                cuts[cuts.len() - 1]["endSec"].clone(),
+            )
+        })
     {
         settings["start"] = start;
         settings["end"] = end;
@@ -939,6 +957,12 @@ async fn view(
         if let Some(seg_map) = resolved.source_segment_map {
             body["sourceSegmentMap"] = json!(seg_map);
         }
+        if let Some(sw) = resolved.source_display_width {
+            body["sourceDisplayWidth"] = json!(sw);
+        }
+        if let Some(sh) = resolved.source_display_height {
+            body["sourceDisplayHeight"] = json!(sh);
+        }
         if let Some(prep) = resolved.source_prep {
             body["sourcePrep"] = prep;
         }
@@ -986,6 +1010,11 @@ async fn view(
             .filter(|s| !s.is_empty())
         {
             body["splitTimeline"] = json!(segments);
+        }
+    }
+    if split["enabled"] == true && split["layout"] == "three_panel" {
+        if let Some(panel_images) = public_panel_images(&ctx.range["panelImages"]) {
+            body["panelImages"] = panel_images;
         }
     }
     let (caption_cues, caption_status) =
@@ -1235,6 +1264,8 @@ async fn workspace_preview(
             source_url: Some(url),
             source_timeline_offset: Some(0.),
             source_segment_map: None,
+            source_display_width: None,
+            source_display_height: None,
             source_prep: None,
         },
         PreviewSource::Remote { url, range } => {
@@ -1268,6 +1299,8 @@ async fn workspace_preview(
             source_url: Some(url),
             source_timeline_offset: Some(offset),
             source_segment_map: None,
+            source_display_width: None,
+            source_display_height: None,
             source_prep: None,
         },
         PreviewSource::Remote { url, range } => store.resolve(
@@ -1285,6 +1318,12 @@ async fn workspace_preview(
     });
     if let Some(map) = primary.source_segment_map {
         result["sourceSegmentMap"] = json!(map);
+    }
+    if let Some(sw) = primary.source_display_width {
+        result["sourceDisplayWidth"] = json!(sw);
+    }
+    if let Some(sh) = primary.source_display_height {
+        result["sourceDisplayHeight"] = json!(sh);
     }
     if !secondary.is_empty() {
         let mut sources = serde_json::Map::new();
@@ -1616,10 +1655,7 @@ pub(crate) fn validate_and_merge_settings_patch(ctx: &Context, patch: &Value) ->
             "captionStyle" | "sourceWatermark" | "outro" | "splitScreen" => {
                 val.is_null() || val.is_object()
             }
-            "primarySegments"
-            | "splitTimeline"
-            | "splitParts"
-            | "captionCueEdits"
+            "primarySegments" | "splitTimeline" | "splitParts" | "captionCueEdits"
             | "motionSegments" => val.is_null() || val.is_array(),
             "watermark" => val.is_null() || val.is_object() || val.is_array(),
             _ => false,
@@ -1627,7 +1663,20 @@ pub(crate) fn validate_and_merge_settings_patch(ctx: &Context, patch: &Value) ->
         if !valid {
             return Err(ApiError::bad(format!("Invalid editor setting: {key}")));
         }
-        s[key] = val.clone();
+        s[key] = if key == "freeCrop" {
+            if val.is_null() {
+                Value::Null
+            } else {
+                json!(dartclip_core::models::FreeCrop::from_value(val).unwrap())
+            }
+        } else {
+            val.clone()
+        };
+    }
+    if s["reframe"].as_str() != Some("free_crop") {
+        s["freeCrop"] = Value::Null;
+    } else if !s["freeCrop"].is_null() {
+        s["freeCrop"] = json!(dartclip_core::models::FreeCrop::from_value(&s["freeCrop"]));
     }
 
     if fields.get("splitParts").is_some_and(|v| !v.is_null())
@@ -1840,7 +1889,11 @@ fn prepare(
     for &key in KEYS {
         if !matches!(
             key,
-            "primarySegments" | "splitTimeline" | "splitParts" | "captionCueEdits" | "motionSegments"
+            "primarySegments"
+                | "splitTimeline"
+                | "splitParts"
+                | "captionCueEdits"
+                | "motionSegments"
         ) {
             raw[key] = s[key].clone()
         }
@@ -1899,13 +1952,9 @@ fn prepare(
         } else {
             let parts: Vec<SplitPart> = serde_json::from_value(patch.clone())
                 .map_err(|_| ApiError::bad("Invalid splitParts"))?;
-            let normalized = SplitPart::validate_and_normalize(
-                &parts,
-                &edl_cuts,
-                split_cfg.as_ref(),
-                true,
-            )
-            .map_err(|e| ApiError::bad(format!("Invalid splitParts: {e}")))?;
+            let normalized =
+                SplitPart::validate_and_normalize(&parts, &edl_cuts, split_cfg.as_ref(), true)
+                    .map_err(|e| ApiError::bad(format!("Invalid splitParts: {e}")))?;
             Some(json!(normalized))
         }
     } else if timeline_patch.is_some_and(|v| !v.is_null()) {
@@ -1917,13 +1966,9 @@ fn prepare(
             .and_then(|_| {
                 let parts: Vec<SplitPart> =
                     serde_json::from_value(ctx.range["splitParts"].clone()).ok()?;
-                let normalized = SplitPart::validate_and_normalize(
-                    &parts,
-                    &edl_cuts,
-                    split_cfg.as_ref(),
-                    false,
-                )
-                .ok()?;
+                let normalized =
+                    SplitPart::validate_and_normalize(&parts, &edl_cuts, split_cfg.as_ref(), false)
+                        .ok()?;
                 Some(json!(normalized))
             })
     } else {

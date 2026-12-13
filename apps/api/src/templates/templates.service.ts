@@ -85,7 +85,7 @@ export class TemplatesService {
       );
     }
 
-    const sanitized = sanitizeTemplateSettings(dto.settings);
+    const sanitized = sanitizeTemplateSettings(dto.settings, { strictFreeCropWrite: true });
     const validAssets = await this.resolveOwnedAssets(userId, [sanitized]);
     const cleanSettings = pruneTemplateAssets(sanitized, validAssets);
     const makeDefault = Boolean(dto.isDefault);
@@ -133,7 +133,7 @@ export class TemplatesService {
 
     let nextSettings: WorkspaceTemplateSettings;
     if (dto.settings !== undefined) {
-      const sanitized = sanitizeTemplateSettings(dto.settings);
+      const sanitized = sanitizeTemplateSettings(dto.settings, { strictFreeCropWrite: true });
       const validAssets = await this.resolveOwnedAssets(userId, [sanitized]);
       nextSettings = pruneTemplateAssets(sanitized, validAssets);
       data.settings = nextSettings as unknown as Prisma.InputJsonValue;

@@ -55,6 +55,7 @@ import {
   type WorkspacePreviewSourceResponse,
 } from "@/lib/clip-editor"
 import { apiUrl } from "@/lib/desktop"
+import type { LayeredFreeCrop } from "@/lib/free-crop"
 import { useT } from "@/lib/i18n"
 import { useRuntime } from "@/lib/use-runtime"
 import {
@@ -95,6 +96,7 @@ export type WorkspaceSplitCutDialogProps = {
   primarySource: PrimaryMediaSource
   sourceUrl: string
   splitScreen: SplitScreenConfig
+  freeCrop?: LayeredFreeCrop | null
   initialStart: number
   initialEnd: number
   initialPrimarySegments?: MediaCutSegment[]
@@ -183,6 +185,7 @@ function WorkspaceSplitCutSession({
   primarySource,
   sourceUrl,
   splitScreen,
+  freeCrop,
   initialStart,
   initialEnd,
   initialPrimarySegments,
@@ -1356,6 +1359,9 @@ function WorkspaceSplitCutSession({
                     primaryVideoRef={primaryVideoRef}
                     secondaryVideoRef={secondaryVideoRef}
                     splitScreen={effectiveSplitScreen}
+                    layeredFreeCrop={freeCrop}
+                    sourceDisplayWidth={sourceFields.sourceDisplayWidth}
+                    sourceDisplayHeight={sourceFields.sourceDisplayHeight}
                     secondaryClip={activeSecondaryClip}
                     allClips={validSecondaryClips}
                     primarySegments={resolvedPrimarySegments}

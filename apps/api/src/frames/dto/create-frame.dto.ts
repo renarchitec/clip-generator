@@ -1,7 +1,7 @@
 import { MediaSourcesDto } from '../../media/media.dto';
 import { IsBoolean, IsIn, IsNumber, IsObject, IsOptional, Matches, Max, Min } from 'class-validator';
 import type { AspectRatio, CaptionStyle, FreeCrop, ReframeMode } from '@clipper/shared';
-import { IsCaptionStyle } from '../../jobs/dto/create-job.dto';
+import { IsCaptionStyle, IsFreeCrop } from '../../jobs/dto/create-job.dto';
 import { ASPECT_RATIOS, DEFAULT_ASPECT, DEFAULT_REFRAME, REFRAME_MODES } from '@clipper/shared';
 
 export class CreateFrameDto extends MediaSourcesDto {
@@ -20,7 +20,7 @@ export class CreateFrameDto extends MediaSourcesDto {
   reframe: ReframeMode = DEFAULT_REFRAME;
 
   @IsOptional()
-  @IsObject()
+  @IsFreeCrop()
   freeCrop?: FreeCrop | null;
 
   @IsOptional()

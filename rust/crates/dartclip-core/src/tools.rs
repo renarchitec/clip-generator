@@ -644,9 +644,72 @@ pub(crate) fn audio_filter(src: &str, dst: &str, dur: f64, fade: &str) -> String
 pub struct MediaInfo {
     pub width: u32,
     pub height: u32,
+    pub display_width: u32,
+    pub display_height: u32,
     pub fps: f64,
     pub duration: f64,
     pub has_audio: bool,
+}
+
+/// Computes canonical even square-pixel presentation dimensions matching FFmpeg's
+/// auto-rotation followed by `scale=w='max(2,2*floor(iw*sar/2))':h='max(2,2*floor(ih/2))'`.
+pub(crate) fn canonical_display_dimensions(
+    coded_w: u32,
+    coded_h: u32,
+    sar_num: f64,
+    sar_den: f64,
+    rotation_deg: i32,
+) -> (u32, u32) {
+    let swapped = rotation_deg.rem_euclid(180) == 90;
+    let (rot_w, rot_h) = if swapped {
+        (coded_h as f64, coded_w as f64)
+    } else {
+        (coded_w as f64, coded_h as f64)
+    };
+    let sar = if sar_num > 0.0 && sar_den > 0.0 {
+        if swapped {
+            sar_den / sar_num
+        } else {
+            sar_num / sar_den
+        }
+    } else {
+        1.0
+    };
+    let dw = (((rot_w * sar) / 2.0).floor() * 2.0).max(2.0) as u32;
+    let dh = ((rot_h / 2.0).floor() * 2.0).max(2.0) as u32;
+    (dw, dh)
+}
+
+fn parse_sar(raw: Option<&str>) -> (f64, f64) {
+    let Some(s) = raw else { return (1.0, 1.0) };
+    let Some((a, b)) = s.split_once(':') else {
+        return (1.0, 1.0);
+    };
+    match (a.parse::<f64>(), b.parse::<f64>()) {
+        (Ok(n), Ok(d)) if n > 0.0 && d > 0.0 => (n, d),
+        _ => (1.0, 1.0),
+    }
+}
+
+fn parse_rotation(video: &Value) -> i32 {
+    if let Some(r) = video["tags"]["rotate"]
+        .as_str()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .or_else(|| video["tags"]["rotate"].as_f64())
+    {
+        return r.round() as i32;
+    }
+    if let Some(list) = video["side_data_list"].as_array() {
+        for item in list {
+            if let Some(r) = item["rotation"]
+                .as_f64()
+                .or_else(|| item["rotation"].as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+            {
+                return r.round() as i32;
+            }
+        }
+    }
+    0
 }
 pub async fn probe_media(program: impl AsRef<Path>, path: impl AsRef<Path>) -> Result<MediaInfo> {
     probe_media_cancel(program.as_ref(), path.as_ref(), &CancellationToken::new()).await
@@ -656,7 +719,28 @@ pub(crate) async fn probe_media_cancel(
     path: &Path,
     cancel: &CancellationToken,
 ) -> Result<MediaInfo> {
-    let output=run(Command::new(program).args(["-v","error","-show_entries","stream=codec_type,width,height,avg_frame_rate,r_frame_rate,duration:format=duration","-of","json"]).arg(path),Duration::from_secs(20),cancel).await?;
+    probe_media_with_headers(program, path, None, cancel).await
+}
+pub(crate) async fn probe_media_with_headers(
+    program: &Path,
+    path: &Path,
+    http_headers: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<MediaInfo> {
+    let mut cmd = Command::new(program);
+    cmd.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "stream=codec_type,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,duration:stream_tags=rotate:stream_side_data=rotation:format=duration",
+        "-of",
+        "json",
+    ]);
+    if let Some(headers) = http_headers.filter(|h| !h.is_empty()) {
+        cmd.args(["-protocol_whitelist", "http,https,tcp,tls", "-headers", headers]);
+    }
+    cmd.arg(path);
+    let output = run(&mut cmd, Duration::from_secs(20), cancel).await?;
     let info: Value = serde_json::from_slice(&output.stdout)?;
     let streams = info["streams"]
         .as_array()
@@ -686,9 +770,17 @@ pub(crate) async fn probe_media_cancel(
         };
         (1. ..=240.).contains(&n).then_some(n)
     };
+    let width = dimension("width")?;
+    let height = dimension("height")?;
+    let (sar_num, sar_den) = parse_sar(video["sample_aspect_ratio"].as_str());
+    let rotation = parse_rotation(video);
+    let (display_width, display_height) =
+        canonical_display_dimensions(width, height, sar_num, sar_den, rotation);
     Ok(MediaInfo {
-        width: dimension("width")?,
-        height: dimension("height")?,
+        width,
+        height,
+        display_width,
+        display_height,
         fps: rate("avg_frame_rate")
             .or_else(|| rate("r_frame_rate"))
             .unwrap_or(30.),

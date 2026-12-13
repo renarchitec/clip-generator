@@ -384,6 +384,7 @@ export function saveReviewDraft(draft: ReviewDraft) {
     const { reviewState: _rawReviewState, ...restDraft } = draft
     const normalized: ReviewDraft = {
       ...restDraft,
+      ...(draft.freeCrop !== undefined ? { freeCrop: normalizeFreeCrop(draft.freeCrop) } : {}),
       ...(draft.watermarks !== undefined
         ? { watermarks: draft.watermarks.slice(0, WATERMARK_MAX_PER_JOB).map(clampWatermark) }
         : {}),

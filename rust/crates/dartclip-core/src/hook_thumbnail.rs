@@ -1643,6 +1643,8 @@ pub async fn prepend_hook_intro(
         tools::MediaInfo {
             width,
             height,
+            display_width: width,
+            display_height: height,
             ..media
         },
         "libx264",

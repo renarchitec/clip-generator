@@ -57,6 +57,7 @@ test('retry: konfigurasi lama disalin lengkap ke DTO create', async () => {
     'clipCount',
     'targetDurationSec',
     'reframe',
+    'freeCrop',
     'captions',
     'twoSpeakers',
     'aspectRatio',
