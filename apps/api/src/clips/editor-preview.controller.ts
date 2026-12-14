@@ -65,6 +65,33 @@ const requestSchema = z.object({
   return Boolean(primarySegments?.length) || (start !== undefined && end !== undefined && end > start);
 });
 
+const DEFAULT_SECONDARY_ONLY_WINDOW_SEC = 30;
+
+function deriveSecondaryOnlyDurationSec(
+  timeline: ReadonlyArray<{ atEnd: number }> | undefined,
+  splitParts: ReadonlyArray<{ kind: string; splitTimeline?: ReadonlyArray<{ atEnd: number }> }> | undefined,
+  clips: ReadonlyArray<{ startSec?: number | null; endSec?: number | null }>,
+): number {
+  let maxEnd = 0;
+  for (const seg of timeline ?? []) {
+    if (seg.atEnd > maxEnd) maxEnd = seg.atEnd;
+  }
+  for (const part of splitParts ?? []) {
+    if (part.kind !== 'broll') continue;
+    for (const seg of part.splitTimeline ?? []) {
+      if (seg.atEnd > maxEnd) maxEnd = seg.atEnd;
+    }
+  }
+  for (const clip of clips) {
+    if (clip.endSec != null) {
+      const span = clip.endSec - (clip.startSec ?? 0);
+      if (span > maxEnd) maxEnd = span;
+    }
+  }
+  // Fallback when a secondary-only draft request supplies neither primary nor timeline/clip bounds.
+  return maxEnd > 0 ? maxEnd : DEFAULT_SECONDARY_ONLY_WINDOW_SEC;
+}
+
 @Controller('editor')
 export class EditorPreviewController {
   constructor(
@@ -82,9 +109,10 @@ export class EditorPreviewController {
     if (new Set(secondaryClips.map((clip) => clip.id)).size !== secondaryClips.length) {
       throw new BadRequestException('ID video sekunder harus unik.');
     }
+    const effectiveTimeline = splitTimeline?.length ? splitTimeline : resolvedSplitTimeline;
     let primarySegments = rawPrimarySegments;
     let start = rawStart ?? 0;
-    let end = rawEnd ?? 30;
+    let end = rawEnd ?? deriveSecondaryOnlyDurationSec(effectiveTimeline, splitParts, secondaryClips);
     if (rawPrimarySegments) {
       const canonical = canonicalizePrimaryCuts(rawPrimarySegments);
       if (!canonical) {
@@ -104,7 +132,6 @@ export class EditorPreviewController {
 
     const offset = parsed.data.syncOffsetSec ?? 0;
     const syncOffsetSec = normalizeSplitSyncOffset(Math.max(SPLIT_SYNC_OFFSET_MIN, Math.min(SPLIT_SYNC_OFFSET_MAX, offset)));
-    const effectiveTimeline = splitTimeline?.length ? splitTimeline : resolvedSplitTimeline;
     const [primary, secondaries] = await Promise.all([
       primarySource ? this.resolve(user.id, primarySource) : Promise.resolve(null),
       Promise.all(videos.map(async (clip) => {

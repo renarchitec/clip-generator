@@ -1659,7 +1659,9 @@ async fn run(state: AppState, job: JobData) {
                 let path = clip_path(&id, &clip);
                 // Progress already inserted the clip. A user can delete it before captions finish.
                 tx.execute("UPDATE clips SET caption=?3,hashtags_json=?4,platform_captions_json=?5,editor_caption_source_json=COALESCE(?6,editor_caption_source_json) WHERE job_id=?1 AND file_path=?2", params![id, path, clip.caption, tags, platforms, cap_src])?;
-                let _ = crate::editor::backfill_resolved_split_timeline(&tx, &id, &path, &clip);
+                if let Err(err) = crate::editor::backfill_resolved_split_timeline(&tx, &id, &path, &clip) {
+                    eprintln!("Failed to backfill resolved split timeline for job {id} clip {path}: {}", err.1);
+                }
             }
             tx.commit()?;
             publish(&state, &db, &id);
