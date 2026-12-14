@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.1.38 - 2026-12-14
+
+### New Features
+
+- Add an icon-first quick actions menu on `/jobs` Card and List views with Edit clip or Edit settings, Regenerate, and guarded Delete with confirmation for terminal jobs.
+  <!-- id: Menambahkan menu aksi cepat berbasis ikon di tampilan Kartu dan Daftar `/jobs` berisi Edit klip atau Edit pengaturan, Buat ulang, serta Hapus dengan konfirmasi yang hanya aktif untuk job berstatus selesai, gagal, atau dibatalkan. -->
+- Add Workspace Manual unmerge/split-back (immediate and hydrated) and in-editor Replace and Add B-roll controls in Clip Editor with draft preview and `sourceIdentity` cache invalidation.
+  <!-- id: Menambahkan pisah kembali (unmerge) pada Workspace Manual (langsung maupun setelah dimuat ulang) serta kontrol Ganti dan Tambah B-roll di Clip Editor dengan pratinjau draf dan invalidasi cache `sourceIdentity`. -->
+
+### Fixes
+
+- Preserve per-row primary and B-roll cuts (`splitParts`) when merging clips in Workspace Manual, and fix Clip Editor bottom B-roll mismatch by persisting `resolvedSplitTimeline` and aligning active-part editing.
+  <!-- id: Mempertahankan potongan jalur utama dan B-roll per baris (`splitParts`) saat menggabungkan klip di Workspace Manual, serta memperbaiki ketidakcocokan B-roll bawah di Clip Editor dengan menyimpan `resolvedSplitTimeline` dan menyelaraskan pengeditan bagian aktif. -->
+
 ## v0.1.37 - 2026-12-13
 
 ### Improvements
