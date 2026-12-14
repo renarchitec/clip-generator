@@ -1,11 +1,13 @@
 import { createFileRoute, Link, redirect } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { ArrowUpRight, Check, CheckCircle2, CirclePlay, Film, LayoutGrid, Link2, List, ListChecks, LoaderCircle, Square, SquareCheck, Trash2, Upload, X } from "lucide-react"
+import { ArrowUpRight, Check, CheckCircle2, CirclePlay, Film, LayoutGrid, Link2, List, ListChecks, LoaderCircle, MoreVertical, Pencil, RefreshCw, Square, SquareCheck, Trash2, Upload, X } from "lucide-react"
 import { useEffect, useId, useRef, useState, type ComponentProps } from "react"
 import { toast } from "sonner"
 import { Alert, AlertDescription } from "@/components/ui/alert"
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { WorkspaceShell } from "@/components/chrome"
@@ -32,9 +34,16 @@ export const Route = createFileRoute("/jobs/")({
 
 const JOBS_VIEW_KEY = "clipper_jobs_view"
 type JobsView = "list" | "card"
+type DeleteTarget = string | string[]
 
 function canDeleteJob(job: Job) {
   return job.status === "done" || job.status === "failed" || job.status === "cancelled"
+}
+
+function jobSource(job: Job, copy: ReturnType<typeof useT>["jobList"]) {
+  const syntheticTitle = job.url === "Merged clips" ? copy.mergedSource : job.url === "Desktop upload" ? copy.desktopSource : null
+  const title = job.primarySource?.label || syntheticTitle || sourceLabel(job.url)
+  return { title, showUrl: !syntheticTitle && title !== job.url }
 }
 
 function JobsIndex() {
@@ -53,10 +62,11 @@ function JobsCollection() {
   const [selectionWorkspace, setSelectionWorkspace] = useState(effectiveWorkspaceId)
   const [selecting, setSelecting] = useState(false)
   const [selection, setSelection] = useState<Set<string>>(() => new Set())
-  const [confirmation, setConfirmation] = useState<string[] | null>(null)
+  const [confirmation, setConfirmation] = useState<DeleteTarget | null>(null)
   const listViewTrigger = useRef<HTMLButtonElement>(null)
   const selectTrigger = useRef<HTMLButtonElement>(null)
   const deleteTrigger = useRef<HTMLButtonElement>(null)
+  const itemTrigger = useRef<HTMLButtonElement | null>(null)
 
   useEffect(() => {
     try {
@@ -91,7 +101,8 @@ function JobsCollection() {
   const eligible = jobs.data?.filter(canDeleteJob) ?? []
   const selected = eligible.filter((job) => selection.has(job.id))
   const selectAll = eligible.slice(0, JOB_BULK_MAX)
-  const confirmed = confirmation ? selected.filter((job) => confirmation.includes(job.id)) : []
+  const currentJob = typeof confirmation === "string" ? jobs.data?.find((job) => job.id === confirmation) : undefined
+  const confirmed = Array.isArray(confirmation) ? selected.filter((job) => confirmation.includes(job.id)) : []
   const confirmedClips = confirmed.reduce((total, job) => total + job.clipsCount, 0)
 
   useEffect(() => {
@@ -116,7 +127,8 @@ function JobsCollection() {
   const prevJobCount = useRef<number>(0)
   useEffect(() => {
     const count = jobs.data?.length ?? 0
-    if (prevJobCount.current > 0 && count === 0 && !selecting) {
+    if (prevJobCount.current > 0 && count === 0) {
+      if (selecting) setSelecting(false)
       if (document.activeElement === document.body || document.activeElement === selectTrigger.current) {
         listViewTrigger.current?.focus()
       }
@@ -150,11 +162,29 @@ function JobsCollection() {
   })
 
   const deleteJobs = useMutation({
-    mutationFn: bulkDeleteJobs,
+    mutationFn: (target: DeleteTarget) => bulkDeleteJobs(Array.isArray(target) ? target : [target]),
     onSuccess: ({ deletedCount, jobIds }, requested) => {
+      if (typeof requested === "string" && !deletedCount) {
+        void client.invalidateQueries({ queryKey: ["jobs"] })
+        toast.error(copy.deleteItemUnavailable)
+        return
+      }
       for (const id of jobIds) {
         client.removeQueries({ queryKey: ["jobs", "detail", id], exact: true })
         client.removeQueries({ queryKey: ["jobs", id], exact: true })
+      }
+      if (typeof requested === "string") {
+        itemTrigger.current = null
+        const removeJob = (rows?: Job[]) => rows?.filter((job) => job.id !== requested)
+        client.setQueryData<Job[]>(["jobs"], removeJob)
+        client.setQueriesData<Job[]>({ queryKey: ["jobs", "list"] }, removeJob)
+        setSelection((current) => {
+          const next = new Set(current)
+          next.delete(requested)
+          return next
+        })
+        toast.success(t.jobDeleted)
+        return
       }
       const skipped = requested.length - jobIds.length
       const deletedLabel = (deletedCount === 1 ? copy.deletedOne : copy.deletedMany).replace("{count}", String(deletedCount))
@@ -165,13 +195,13 @@ function JobsCollection() {
       }
       setSelecting(false)
       setSelection(new Set())
-      setConfirmation(null)
     },
-    onError: () => {
-      toast.error(copy.deleteError)
-      setConfirmation(null)
+    onError: (_, requested) => {
+      toast.error(typeof requested === "string" ? t.jobDeleteFailed : copy.deleteError)
     },
-    onSettled: () => {
+    onSettled: (result, _, requested) => {
+      setConfirmation(null)
+      if (typeof requested === "string" && !result?.deletedCount) return
       void client.invalidateQueries({ queryKey: ["jobs"] })
       void client.invalidateQueries({ queryKey: ["clips"] })
       void client.invalidateQueries({ queryKey: workspacesKey })
@@ -223,6 +253,10 @@ function JobsCollection() {
           return <JobItem key={job.id} job={job} view={view} selecting={selecting} checked={checked} unavailable={unavailable}
             deleting={deleting} stopPending={cancelJob.isPending} stopping={cancelJob.isPending && cancelJob.variables === job.id}
             onStop={() => cancelJob.mutate(job.id)}
+            onDelete={(trigger) => {
+              itemTrigger.current = trigger
+              setConfirmation(job.id)
+            }}
             onSelect={(nextChecked) => setSelection((current) => {
               const next = new Set(current)
               if (nextChecked && next.size < JOB_BULK_MAX) next.add(job.id)
@@ -273,7 +307,45 @@ function JobsCollection() {
       </div>
     )}
 
-    <Dialog open={confirmation !== null} onOpenChange={(open) => { if (!open && !deleting) setConfirmation(null) }}>
+    <AlertDialog open={typeof confirmation === "string"} onOpenChange={(open) => { if (!open && !deleting) setConfirmation(null) }}>
+      <AlertDialogContent className="max-h-[90dvh] overflow-y-auto motion-reduce:animate-none"
+        data-vaul-no-drag={deleting ? "" : undefined}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault()
+          const trigger = itemTrigger.current
+          itemTrigger.current = null
+          if (trigger?.isConnected && !trigger.disabled) trigger.focus()
+          else focusFallbackControl()
+        }}>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{t.deleteJob}?</AlertDialogTitle>
+          <AlertDialogDescription className="wrap-anywhere">
+            {currentJob
+              ? copy.deleteItemDescription.replace("{count}", String(currentJob.clipsCount)).replace("{title}", () => jobSource(currentJob, copy).title)
+              : typeof confirmation === "string" && copy.deleteItemUnavailable}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={deleting} className="min-h-11 focus-visible:ring-ring sm:min-h-11">{t.cancelAction}</AlertDialogCancel>
+          <AlertDialogAction disabled={deleting}
+            className="min-h-11 bg-destructive text-white hover:bg-[#962017] focus-visible:ring-ring sm:min-h-11 dark:bg-[#b42318] dark:hover:bg-[#962017]"
+            onClick={(event) => {
+              event.preventDefault()
+              if (deleting) return
+              if (!currentJob || !canDeleteJob(currentJob)) {
+                setConfirmation(null)
+                toast.error(copy.deleteItemUnavailable)
+                return
+              }
+              deleteJobs.mutate(currentJob.id)
+            }}>
+            {deleting ? t.workspaces.bulkDeleting : t.deleteJob}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+
+    <Dialog open={Array.isArray(confirmation)} onOpenChange={(open) => { if (!open && !deleting) setConfirmation(null) }}>
       <DialogContent role="alertdialog" className="max-w-md"
         onInteractOutside={(event) => event.preventDefault()}
         onCloseAutoFocus={(event) => {
@@ -311,7 +383,51 @@ function JobsIconButton({ label, className, ...props }: ComponentProps<typeof Bu
   </Tooltip>
 }
 
-function JobItem({ job, view, selecting, checked, unavailable, deleting, stopping, stopPending, onSelect, onStop }: {
+function JobActionsMenu({ job, title, deleting, onDelete }: {
+  job: Job
+  title: string
+  deleting: boolean
+  onDelete: (trigger: HTMLButtonElement) => void
+}) {
+  const t = useT()
+  const trigger = useRef<HTMLButtonElement>(null)
+  const openingDialog = useRef(false)
+  const itemClass = "min-h-11 cursor-pointer focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+  return <DropdownMenu>
+    <DropdownMenuTrigger asChild>
+      <JobsIconButton ref={trigger} label={t.moreActions} aria-label={`${t.moreActions}, ${title}`} className="active:bg-muted">
+        <MoreVertical aria-hidden="true" />
+      </JobsIconButton>
+    </DropdownMenuTrigger>
+    <DropdownMenuContent align="end" className="w-48 motion-reduce:animate-none"
+      onCloseAutoFocus={(event) => {
+        if (openingDialog.current) event.preventDefault()
+        openingDialog.current = false
+      }}>
+      <DropdownMenuItem asChild className={itemClass}>
+        {job.previewClip?.id
+          ? <Link to="/clips/$clipId/edit" params={{ clipId: job.previewClip.id }}><Pencil aria-hidden="true" />{t.editClip}</Link>
+          : <Link to="/" search={{ from: job.id }}><Pencil aria-hidden="true" />{t.jobList.editSettings}</Link>}
+      </DropdownMenuItem>
+      <DropdownMenuItem asChild className={itemClass}>
+        <Link to="/" search={{ from: job.id }}><RefreshCw aria-hidden="true" />{t.regenerate}</Link>
+      </DropdownMenuItem>
+      {canDeleteJob(job) && <>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem asChild variant="destructive" disabled={deleting} className={cn(itemClass, "w-full dark:data-[variant=destructive]:focus:text-red-300")}
+          onSelect={() => {
+            if (!trigger.current) return
+            openingDialog.current = true
+            onDelete(trigger.current)
+          }}>
+          <button type="button" disabled={deleting}><Trash2 aria-hidden="true" />{t.deleteJob}</button>
+        </DropdownMenuItem>
+      </>}
+    </DropdownMenuContent>
+  </DropdownMenu>
+}
+
+function JobItem({ job, view, selecting, checked, unavailable, deleting, stopping, stopPending, onSelect, onStop, onDelete }: {
   job: Job
   view: JobsView
   selecting: boolean
@@ -322,6 +438,7 @@ function JobItem({ job, view, selecting, checked, unavailable, deleting, stoppin
   stopPending: boolean
   onSelect: (checked: boolean) => void
   onStop: () => void
+  onDelete: (trigger: HTMLButtonElement) => void
 }) {
   const t = useT()
   const locale = useLanguage().language
@@ -330,18 +447,44 @@ function JobItem({ job, view, selecting, checked, unavailable, deleting, stoppin
   const card = view === "card"
   const active = job.status === "queued" || job.status === "running"
   const progress = Math.max(0, Math.min(100, job.progress))
-  const syntheticTitle = job.url === "Merged clips" ? t.jobList.mergedSource : job.url === "Desktop upload" ? t.jobList.desktopSource : null
-  const title = job.primarySource?.label || syntheticTitle || sourceLabel(job.url)
+  const { title, showUrl } = jobSource(job, t.jobList)
   const mode = job.mode === "auto" ? t.autoMode : job.mode === "manual" ? t.manualMode : null
   const clipSummary = (job.clipsCount === 1 ? t.jobList.clipOne : t.jobList.clipMany).replace("{count}", String(job.clipsCount))
-  const sourceDetail = !syntheticTitle && title !== job.url ? compactSourceDetail(job.url) : null
+  const sourceDetail = showUrl ? compactSourceDetail(job.url) : null
   const selectLabel = t.jobList.selectJob.replace(
     "{title}",
-    [title, sourceDetail, clipSummary, relativeAge(job.createdAt, locale)].filter(Boolean).join(", "),
+    () => [title, sourceDetail, clipSummary, relativeAge(job.createdAt, locale)].filter(Boolean).join(", "),
   )
   const stopLabel = stopping ? t.cancelling : job.clipsCount > 0
     ? t.finishJobWithCount.replace("{count}", String(job.clipsCount)) : t.cancelGenerate
   const StopIcon = stopping ? LoaderCircle : job.clipsCount > 0 ? CheckCircle2 : Square
+  const checkbox = selecting && <>
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <label className={cn("relative grid size-11 shrink-0 place-items-center", unavailable || deleting ? "cursor-not-allowed" : "cursor-pointer")}>
+          <input type="checkbox" className="peer absolute inset-0 size-full cursor-pointer disabled:cursor-not-allowed opacity-0"
+            checked={checked} disabled={Boolean(unavailable) || deleting}
+            aria-label={selectLabel} aria-describedby={unavailable ? hintId : undefined}
+            onChange={(event) => onSelect(event.target.checked)} />
+          <span aria-hidden="true" className="pointer-events-none grid size-5 place-items-center rounded border border-muted-foreground bg-card text-transparent peer-checked:border-primary peer-checked:bg-primary peer-checked:text-primary-foreground peer-disabled:opacity-50 peer-focus-visible:ring-2 peer-focus-visible:ring-ring peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-background">
+            <Check className="size-3.5" />
+          </span>
+        </label>
+      </TooltipTrigger>
+      <TooltipContent sideOffset={3} className="max-w-[min(20rem,90vw)] wrap-anywhere">{unavailable ?? selectLabel}</TooltipContent>
+    </Tooltip>
+    {unavailable && <span id={hintId} className="sr-only">{unavailable}</span>}
+  </>
+  const actions = <>
+    <MoveJobWorkspaceMenu jobId={job.id} workspaceId={job.workspaceId} className="focus-visible:ring-ring sm:size-11" />
+    {active && (
+      <JobsIconButton label={stopLabel} data-testid={`jobs-list-cancel-${job.id}`} disabled={stopPending} onClick={onStop}
+        className={cn(job.clipsCount === 0 && "text-destructive hover:text-destructive dark:hover:text-destructive")}>
+        <StopIcon aria-hidden="true" className={cn(stopping && "motion-safe:animate-spin")} />
+      </JobsIconButton>
+    )}
+    <JobActionsMenu job={job} title={title} deleting={deleting} onDelete={onDelete} />
+  </>
 
   if (card) {
     const workspace = job.workspaceId ? workspacesById.get(job.workspaceId) : undefined
@@ -363,12 +506,11 @@ function JobItem({ job, view, selecting, checked, unavailable, deleting, stoppin
       checked && "border-amber-600 bg-secondary/40 ring-1 ring-amber-600 dark:border-amber-500 dark:ring-amber-500",
     )}>
       <Link to="/jobs/$jobId" params={{ jobId: job.id }} aria-describedby={selecting && unavailable ? hintId : undefined}
-        className="flex min-w-0 flex-col rounded-t-[7px] outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+        className="flex min-w-0 flex-col rounded-t-[7px] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring">
         <span className="relative block aspect-video min-w-0 overflow-hidden rounded-t-[7px] bg-secondary">
           <JobPreview job={job} />
           <span className={cn(
-            "pointer-events-none absolute top-1.5 z-10 inline-flex max-w-[calc(100%-0.75rem)] items-center rounded bg-zinc-950/85 px-1.5 py-0.5 text-[10px] font-semibold leading-tight backdrop-blur-xs",
-            selecting ? "left-9 max-w-[calc(100%-2.625rem)]" : "left-1.5",
+            "pointer-events-none absolute top-1.5 left-1.5 z-10 inline-flex max-w-[calc(100%-0.75rem)] items-center rounded bg-zinc-950/85 px-1.5 py-0.5 text-[10px] font-semibold leading-tight backdrop-blur-xs",
             statusOverlayClass,
           )}>
             <span className="truncate">{statusText}</span>
@@ -381,25 +523,8 @@ function JobItem({ job, view, selecting, checked, unavailable, deleting, stoppin
         <span className="block truncate px-2 pt-1 text-xs font-semibold leading-tight text-foreground">{title}</span>
       </Link>
 
-      {selecting && (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <label className={cn("absolute top-0 left-0 z-20 flex size-8 items-start justify-start p-1.5", unavailable || deleting ? "cursor-not-allowed" : "cursor-pointer")}>
-              <input type="checkbox" className="peer absolute inset-0 size-full cursor-pointer disabled:cursor-not-allowed opacity-0"
-                checked={checked} disabled={Boolean(unavailable) || deleting}
-                aria-label={selectLabel} aria-describedby={unavailable ? hintId : undefined}
-                onChange={(event) => onSelect(event.target.checked)} />
-              <span aria-hidden="true" className="pointer-events-none grid size-4 place-items-center rounded border border-white/70 bg-zinc-950/80 text-transparent backdrop-blur-xs peer-checked:border-amber-500 peer-checked:bg-amber-500 peer-checked:text-zinc-950 peer-disabled:opacity-55 peer-focus-visible:ring-2 peer-focus-visible:ring-white peer-focus-visible:ring-offset-1 peer-focus-visible:ring-offset-zinc-950">
-                <Check className="size-3 stroke-[2.75]" />
-              </span>
-            </label>
-          </TooltipTrigger>
-          <TooltipContent sideOffset={3}>{unavailable ?? selectLabel}</TooltipContent>
-        </Tooltip>
-      )}
-      {selecting && unavailable && <span id={hintId} className="sr-only">{unavailable}</span>}
-
-      <div className="mt-0.5 flex min-w-0 items-center justify-between gap-1 px-2 pb-1.5">
+      <div className={cn("mt-1 flex min-w-0 items-center gap-1 pr-2", !selecting && "pl-2")}>
+        {checkbox}
         <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden text-[11px] leading-tight text-muted-foreground">
           {workspaceDot && <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", workspaceDot)} />}
           <span className="min-w-0 truncate">{workspaceName}</span>
@@ -408,20 +533,8 @@ function JobItem({ job, view, selecting, checked, unavailable, deleting, stoppin
             <time dateTime={job.createdAt} className="shrink-0 whitespace-nowrap">{ageLabel}</time>
           </>}
         </div>
-        <div className="flex shrink-0 items-center gap-1 sm:gap-0.5">
-          <MoveJobWorkspaceMenu jobId={job.id} workspaceId={job.workspaceId}
-            className="size-7 rounded-md p-0 text-muted-foreground hover:text-foreground sm:size-5 [&_svg]:size-3.5 focus-visible:ring-ring" />
-          {active && (
-            <JobsIconButton label={stopLabel} data-testid={`jobs-list-cancel-${job.id}`} disabled={stopPending} onClick={onStop}
-              className={cn(
-                "size-7 rounded-md p-0 sm:size-5 [&_svg]:size-3.5",
-                job.clipsCount === 0 && "text-destructive hover:text-destructive dark:hover:text-destructive",
-              )}>
-              <StopIcon aria-hidden="true" className={cn(stopping && "motion-safe:animate-spin")} />
-            </JobsIconButton>
-          )}
-        </div>
       </div>
+      <div className="mt-1 flex flex-wrap items-center justify-end gap-1 px-0.5 pb-1">{actions}</div>
 
       {active && (
         <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 h-1 overflow-hidden rounded-b-[7px] bg-muted-foreground/20">
@@ -432,25 +545,10 @@ function JobItem({ job, view, selecting, checked, unavailable, deleting, stoppin
   }
 
   return <li className={cn(
-    "grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-x-1 px-1 py-1 sm:gap-x-2 sm:px-2",
+    "grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-1 p-1 sm:gap-x-2 sm:px-2",
     checked && "bg-secondary ring-1 ring-inset ring-ring",
   )}>
-    {selecting && (
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <label className={cn("relative col-start-1 row-start-2 grid size-11 place-items-center sm:row-start-1", unavailable || deleting ? "cursor-not-allowed" : "cursor-pointer")}>
-            <input type="checkbox" className="peer absolute inset-0 size-full cursor-pointer disabled:cursor-not-allowed opacity-0"
-              checked={checked} disabled={Boolean(unavailable) || deleting}
-              aria-label={selectLabel} aria-describedby={unavailable ? hintId : undefined}
-              onChange={(event) => onSelect(event.target.checked)} />
-            <span aria-hidden="true" className="pointer-events-none grid size-5 place-items-center rounded border border-muted-foreground bg-card text-transparent peer-checked:border-primary peer-checked:bg-primary peer-checked:text-primary-foreground peer-disabled:opacity-50 peer-focus-visible:ring-2 peer-focus-visible:ring-ring peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-background">
-              <Check className="size-3.5" />
-            </span>
-          </label>
-        </TooltipTrigger>
-        <TooltipContent sideOffset={3}>{unavailable ?? selectLabel}</TooltipContent>
-      </Tooltip>
-    )}
+    {selecting && <div className="col-start-1 row-start-2 sm:row-start-1">{checkbox}</div>}
     <Link to="/jobs/$jobId" params={{ jobId: job.id }} aria-describedby={selecting && unavailable ? hintId : undefined}
       className={cn(
         "group col-span-full row-start-1 grid min-w-0 gap-2 rounded-lg px-2 py-3 outline-none hover:bg-secondary/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:items-center sm:gap-4 sm:py-4",
@@ -459,7 +557,7 @@ function JobItem({ job, view, selecting, checked, unavailable, deleting, stoppin
       )}>
       <span className="grid min-w-0 gap-1">
         <span className="truncate text-sm font-semibold">{title}</span>
-        {!syntheticTitle && title !== job.url && <span className="truncate text-xs text-muted-foreground">{job.url}</span>}
+        {showUrl && <span className="truncate text-xs text-muted-foreground">{job.url}</span>}
         <WorkspaceBadge workspaceId={job.workspaceId} showUncategorized className="mt-1 min-w-0 justify-self-start" />
       </span>
       <span className="grid min-w-0 gap-1.5">
@@ -468,7 +566,7 @@ function JobItem({ job, view, selecting, checked, unavailable, deleting, stoppin
             job.status === "failed" ? "border-destructive/45 text-destructive" : active ? "border-accent/50 text-accent" : "border-border text-muted-foreground")}>
             {job.status === "running" && job.stage ? t.stages[job.stage] : t.status[job.status]}
           </span>
-          <span className="text-muted-foreground">{(job.clipsCount === 1 ? t.jobList.clipOne : t.jobList.clipMany).replace("{count}", String(job.clipsCount))}</span>
+          <span className="text-muted-foreground">{clipSummary}</span>
           {active && <span className="flex w-24 items-center gap-1.5 text-muted-foreground">
             <span aria-hidden="true" className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted-foreground/25">
               <span className="block h-full bg-accent motion-safe:transition-[width]" style={{ width: `${progress}%` }} />
@@ -484,15 +582,7 @@ function JobItem({ job, view, selecting, checked, unavailable, deleting, stoppin
         </span>
       </span>
     </Link>
-    {selecting && unavailable && <span id={hintId} className="sr-only">{unavailable}</span>}
-    <MoveJobWorkspaceMenu jobId={job.id} workspaceId={job.workspaceId}
-      className="col-start-3 row-start-2 sm:row-start-1 sm:size-11 focus-visible:ring-ring" />
-    {active && (
-      <JobsIconButton label={stopLabel} data-testid={`jobs-list-cancel-${job.id}`} disabled={stopPending} onClick={onStop}
-        className={cn("col-start-4 row-start-2 sm:row-start-1", job.clipsCount === 0 && "text-destructive hover:text-destructive dark:hover:text-destructive")}>
-        <StopIcon aria-hidden="true" className={cn(stopping && "motion-safe:animate-spin")} />
-      </JobsIconButton>
-    )}
+    <div className="col-start-3 row-start-2 flex items-center gap-1 sm:row-start-1">{actions}</div>
   </li>
 }
 
