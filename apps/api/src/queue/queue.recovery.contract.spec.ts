@@ -63,7 +63,7 @@ test('onCompleted upsert per filePath: tidak duplikat, tanpa membangkitkan clip 
   // Clip yang sudah ada (termasuk yang dibuat dari progress) dicocokkan per path.
   assert.match(
     completed,
-    /clips: \{ select: \{ id: true, filePath: true, deletedAt: true \} \}/,
+    /clips: \{ select: \{ id: true, filePath: true, deletedAt: true, editorSettings: true \} \}/,
   );
   assert.match(completed, /new Map\(/);
   assert.match(completed, /byFilePath\.get\(clip\.filePath\)/);

@@ -2161,3 +2161,103 @@ test('multi-part 6-segment >30m clip (311..3110s, 204s total) budgets selected f
   const singleCovering = await service.findCoveringCachedSource('owner', url, 311, 343);
   assert.equal(singleCovering, null);
 });
+
+test('replacing B-roll URL while preserving logical clip ID never reuses stale cache or filmstrip binding', async (t) => {
+  const { rm } = await import('node:fs/promises');
+  const { ClipEditorFilmstripService } = loadSource<typeof import('./clip-editor-filmstrip.service')>(
+    resolve('./clip-editor-filmstrip.service.ts'),
+  );
+  const clipsDir = await mkdtemp(join(tmpdir(), 'broll-replace-cache-'));
+  t.after(() => rm(clipsDir, { recursive: true, force: true }));
+  const scope = workspaceScopeId('owner');
+  const urlA = 'https://youtube.test/broll-a';
+  const urlB = 'https://youtube.test/broll-b';
+
+  const fpA = await writeScopedCacheEntry(clipsDir, {
+    url: urlA,
+    startSec: 0,
+    endSec: 30,
+    secondaryClipId: 'b1',
+    workspaceScope: scope,
+    bytes: 'broll-a-bytes',
+  });
+
+  const service = new ClipEditorSourceService(...[
+    { clipsDir },
+    {
+      add: async () => ({
+        waitUntilFinished: () => new Promise(() => undefined),
+        getState: async () => 'active',
+        remove: async () => undefined,
+      }),
+    },
+    { close: async () => undefined },
+  ] as unknown as ConstructorParameters<typeof ClipEditorSourceService>);
+
+  // urlA hits cache for b1; replacing b1 with urlB must miss cache and never return urlA.
+  const hitA = await service.findCoveringCachedSource('owner', urlA, 0, 20, 'b1');
+  assert.equal(hitA?.fingerprint, fpA);
+  const missB = await service.findCoveringCachedSource('owner', urlB, 0, 20, 'b1');
+  assert.equal(missB, null);
+
+  // Filmstrip binding for b1 with urlA must NOT be retained when b1 is replaced by urlB and urlB is preparing.
+  const filmstrip = new ClipEditorFilmstripService(
+    { clipsDir } as never,
+    {} as never,
+    {} as never,
+    service,
+  );
+  const first = await filmstrip.resolveForEditorGet({
+    clipId: 'clip-1',
+    jobId: 'job-1',
+    userId: 'owner',
+    workspaceId: null,
+    source: { url: '', primarySource: null },
+    settings: {
+      start: 0,
+      end: 20,
+      splitScreen: {
+        enabled: true,
+        ratio: '50_50',
+        swap: false,
+        primaryFit: 'cover',
+        secondaryFit: 'cover',
+        secondaryVolume: 0,
+        matchMode: 'auto',
+        clips: [{ id: 'b1', kind: 'url', url: urlA, label: 'A' }],
+      },
+    } as never,
+    prepRange: { start: 0, end: 20 },
+    sourcePrepStatus: null,
+    secondarySources: { b1: { url: `/api/clips/clip-1/editor/source/${fpA}`, timelineOffset: 0, prep: { status: 'ready', rangeKey: '0:20' } } },
+    secondaryPrepRangeFor: () => ({ start: 0, end: 20 }),
+  });
+  assert.ok(first?.secondary?.b1?.sourceKey);
+
+  const replacedPreparing = await filmstrip.resolveForEditorGet({
+    clipId: 'clip-1',
+    jobId: 'job-1',
+    userId: 'owner',
+    workspaceId: null,
+    source: { url: '', primarySource: null },
+    settings: {
+      start: 0,
+      end: 20,
+      splitScreen: {
+        enabled: true,
+        ratio: '50_50',
+        swap: false,
+        primaryFit: 'cover',
+        secondaryFit: 'cover',
+        secondaryVolume: 0,
+        matchMode: 'auto',
+        clips: [{ id: 'b1', kind: 'url', url: urlB, label: 'B' }],
+      },
+    } as never,
+    prepRange: { start: 0, end: 20 },
+    sourcePrepStatus: null,
+    secondarySources: { b1: { url: null, timelineOffset: 0, prep: { status: 'preparing', rangeKey: '0:20' } } },
+    secondaryPrepRangeFor: () => ({ start: 0, end: 20 }),
+  });
+  assert.equal(replacedPreparing?.secondary?.b1, undefined);
+});

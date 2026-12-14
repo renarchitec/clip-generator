@@ -101,7 +101,7 @@ type EditorSource = Pick<ClipEditorResponse['clip'], 'url' | 'primarySource'>;
 type EditorSnapshot = {
   settings: ClipEditorSettings;
   source: EditorSource;
-  range: Pick<ManualRange, 'panelImages' | 'splitTimeline' | 'splitParts' | 'primarySegments' | 'captionCueEdits' | 'motionSegments'>;
+  range: Pick<ManualRange, 'panelImages' | 'splitTimeline' | 'resolvedSplitTimeline' | 'splitParts' | 'primarySegments' | 'captionCueEdits' | 'motionSegments'>;
 };
 type SecondaryRange = { clipId: string; start: number; end: number };
 type EditorJob = JobData & { watermarks: WatermarkJobPayload[]; watermark: WatermarkJobPayload | null; outro: { filePath: string; durationSec: number } | null };
@@ -228,7 +228,8 @@ export class ClipEditorService {
     const sourcePrep = directSourceUrl ? null : prepared?.sourcePrep ?? ((needsOriginal || isMergedMasterSource(source.primarySource))
       ? { status: 'unavailable' as const, rangeKey: prepPlan.rangeKey }
       : null);
-    const secondarySources = await this.secondarySources(id, userId, settings, range?.splitTimeline, secondaryRange, settings.splitParts ?? range?.splitParts);
+    const effectiveTimeline = effectiveSecondaryTimeline(range, settings);
+    const secondarySources = await this.secondarySources(id, userId, settings, effectiveTimeline, secondaryRange, settings.splitParts ?? range?.splitParts);
     const captionState = this.resolveCaptionStateForGet(clip, userId, directSourceUrl, needsOriginal);
     const filmstrip = await this.filmstripService.resolveForEditorGet({
       clipId: id,
@@ -244,8 +245,19 @@ export class ClipEditorService {
       secondaryPrepRangeFor: (sec) =>
         secondaryRange?.clipId === sec.id
           ? secondaryRange
-          : secondaryPrepRange(settings, sec, range?.splitTimeline, settings.splitParts ?? range?.splitParts),
+          : secondaryPrepRange(settings, sec, effectiveTimeline, settings.splitParts ?? range?.splitParts),
     });
+    const resolvedSplitTimeline =
+      settings.splitScreen?.enabled &&
+      settings.splitScreen.layout !== 'three_panel' &&
+      !range?.splitTimeline?.length &&
+      !(settings.splitParts?.length || range?.splitParts?.length)
+        ? (range?.resolvedSplitTimeline?.length
+            ? range.resolvedSplitTimeline
+            : settings.resolvedSplitTimeline?.length
+              ? settings.resolvedSplitTimeline
+              : undefined)
+        : undefined;
     return {
       clip: {
         id: clip.id,
@@ -267,6 +279,7 @@ export class ClipEditorService {
       ...(secondarySources ? { secondarySources } : {}),
       ...(settings.splitScreen?.enabled && settings.splitScreen.layout !== 'three_panel' && range?.splitTimeline?.length
         ? { splitTimeline: range.splitTimeline } : {}),
+      ...(resolvedSplitTimeline ? { resolvedSplitTimeline } : {}),
       ...(settings.splitScreen?.enabled && settings.splitScreen.layout === 'three_panel' && publicPanelImages(range?.panelImages)
         ? { panelImages: publicPanelImages(range?.panelImages) } : {}),
       ...(captionState.captionCues ? { captionCues: captionState.captionCues } : {}),
@@ -893,6 +906,24 @@ export class ClipEditorService {
         : sameTrim && preserved.splitTimeline?.length && validTimeline(preserved.splitTimeline)
           ? preserved.splitTimeline
           : undefined;
+    const publicNextSplit = publicSplit(splitScreen);
+    const prevResolved = preserved.resolvedSplitTimeline?.length
+      ? preserved.resolvedSplitTimeline
+      : current.settings.resolvedSplitTimeline?.length
+        ? current.settings.resolvedSplitTimeline
+        : undefined;
+    const resolvedSplitTimeline =
+      !splitParts &&
+      !splitTimeline &&
+      changes.splitTimeline === undefined &&
+      changes.splitParts === undefined &&
+      sameTrim &&
+      samePrimaryCuts &&
+      prevResolved?.length &&
+      validTimeline(prevResolved) &&
+      brollProgramInputsUnchanged(current.settings.splitScreen, publicNextSplit)
+        ? prevResolved
+        : undefined;
 
     const generations: Array<{ relativePath: string; dev: number; ino: number; size: number; mtimeMs: number }> = [];
     const inspectRel = async (relativePath: string) => {
@@ -944,6 +975,7 @@ export class ClipEditorService {
 
     let localSplit: SplitScreenConfig | null = null;
     let rebasedSplitTimeline = splitTimeline ? splitTimeline.map((s) => ({ ...s })) : undefined;
+    let rebasedResolvedSplitTimeline = resolvedSplitTimeline ? resolvedSplitTimeline.map((s) => ({ ...s })) : undefined;
     let rebasedSplitParts = splitParts ? splitParts.map((p) => (p.kind === 'broll' ? { ...p, splitTimeline: p.splitTimeline.map((s) => ({ ...s })) } : { ...p })) : undefined;
     let secondaryTrimShifts: Map<string, number> | undefined;
     let resolvedRanges: ManualRange[];
@@ -1001,7 +1033,7 @@ export class ClipEditorService {
             localClips.push(c);
           } else {
             if (!c.url) return { unavailableCode: 'secondary_source_unavailable' };
-            const secRange = secondaryPrepRange(settings, c, splitTimeline, splitParts);
+            const secRange = secondaryPrepRange(settings, c, splitTimeline ?? resolvedSplitTimeline, splitParts);
             const cachedSec = await this.editorSource.findCoveringCachedSource?.(
               userId,
               c.url,
@@ -1036,6 +1068,9 @@ export class ClipEditorService {
         if (rebasedSplitTimeline && secondaryTrimShifts.size > 0) {
           rebasedSplitTimeline = rebaseSplitTimelineForComposition(rebasedSplitTimeline, secondaryTrimShifts);
         }
+        if (rebasedResolvedSplitTimeline && secondaryTrimShifts.size > 0) {
+          rebasedResolvedSplitTimeline = rebaseSplitTimelineForComposition(rebasedResolvedSplitTimeline, secondaryTrimShifts);
+        }
         if (rebasedSplitParts && secondaryTrimShifts.size > 0) {
           rebasedSplitParts = rebasedSplitParts.map((part) =>
             part.kind === 'broll'
@@ -1053,7 +1088,9 @@ export class ClipEditorService {
               ? { splitParts: rebasedSplitParts }
               : rebasedSplitTimeline
                 ? { splitTimeline: rebasedSplitTimeline }
-                : {}),
+                : rebasedResolvedSplitTimeline
+                  ? { resolvedSplitTimeline: rebasedResolvedSplitTimeline }
+                  : {}),
           },
         ];
       }
@@ -1077,8 +1114,9 @@ export class ClipEditorService {
       twoSpeakers: settings.twoSpeakers,
       facecam: settings.facecam,
       facecamLayout: settings.facecamLayout,
-      splitScreen: publicSplit(splitScreen),
+      splitScreen: publicNextSplit,
       splitTimeline: splitTimeline ?? null,
+      resolvedSplitTimeline: resolvedSplitTimeline ?? null,
       splitParts: splitParts ?? null,
     });
 
@@ -1152,6 +1190,7 @@ export class ClipEditorService {
     facecamLayout: ClipEditorSettings['facecamLayout'];
     splitScreen: ClipEditorSettings['splitScreen'];
     splitTimeline: ManualRange['splitTimeline'] | null;
+    resolvedSplitTimeline: ManualRange['resolvedSplitTimeline'] | null;
     splitParts: ManualRange['splitParts'] | null;
   }): string {
     return createHash('sha256').update(JSON.stringify(input)).digest('hex');
@@ -1279,7 +1318,7 @@ export class ClipEditorService {
       if (clip?.kind !== 'url' || !clip.url) throw new NotFoundException('Video sekunder editor tidak tersedia.');
       const { start, end } = range
         ? clampSecondaryRange(clip, range)
-        : secondaryPrepRange(settings, clip, savedRange?.splitTimeline, settings.splitParts ?? savedRange?.splitParts);
+        : secondaryPrepRange(settings, clip, effectiveSecondaryTimeline(savedRange, settings), settings.splitParts ?? savedRange?.splitParts);
       return this.editorSource.retryPrepare(id, userId, clip.url, start, end, clip.id);
     }
     if (!needsPreparedOriginalSource(source)) throw new NotFoundException('Video sumber editor tidak tersedia.');
@@ -1650,7 +1689,26 @@ export class ClipEditorService {
         : sameTrim && preserved.splitTimeline?.length && validTimeline(preserved.splitTimeline)
           ? preserved.splitTimeline
           : undefined;
+    const publicNextSplit = publicSplit(splitScreen);
+    const prevResolved = preserved.resolvedSplitTimeline?.length
+      ? preserved.resolvedSplitTimeline
+      : current.settings.resolvedSplitTimeline?.length
+        ? current.settings.resolvedSplitTimeline
+        : undefined;
+    const resolvedSplitTimeline =
+      !splitParts &&
+      !splitTimeline &&
+      changes.splitTimeline === undefined &&
+      changes.splitParts === undefined &&
+      sameTrim &&
+      samePrimaryCuts &&
+      prevResolved?.length &&
+      validTimeline(prevResolved) &&
+      brollProgramInputsUnchanged(current.settings.splitScreen, publicNextSplit)
+        ? prevResolved
+        : undefined;
     settings.splitTimeline = splitTimeline;
+    settings.resolvedSplitTimeline = resolvedSplitTimeline;
     settings.splitParts = changes.splitParts === null ? null : splitParts;
 
     let lockedAnalysis: EditorCompositionAnalysis | undefined;
@@ -1665,8 +1723,9 @@ export class ClipEditorService {
         twoSpeakers: settings.twoSpeakers,
         facecam: settings.facecam,
         facecamLayout: settings.facecamLayout,
-        splitScreen: publicSplit(splitScreen),
+        splitScreen: publicNextSplit,
         splitTimeline: splitTimeline ?? null,
+        resolvedSplitTimeline: resolvedSplitTimeline ?? null,
         splitParts: splitParts ?? null,
       });
       const compEntry = this.compositions.get(compositionPreviewKey);
@@ -1695,7 +1754,7 @@ export class ClipEditorService {
         ...(settings.hookText ? { hookText: settings.hookText } : {}),
         ...(!splitParts && splitScreen?.layout === 'three_panel' && preserved.panelImages ? { panelImages: preserved.panelImages } : {}),
         ...(settings.primarySegments ? { primarySegments: settings.primarySegments } : {}),
-        ...(splitParts ? { splitParts } : splitTimeline ? { splitTimeline } : {}),
+        ...(splitParts ? { splitParts } : splitTimeline ? { splitTimeline } : resolvedSplitTimeline ? { resolvedSplitTimeline } : {}),
         ...(settings.captionCueEdits?.length ? { captionCueEdits: settings.captionCueEdits } : {}),
         ...(settings.motionSegments?.length ? { motionSegments: settings.motionSegments } : {}),
       }], splitScreen),
@@ -1750,15 +1809,37 @@ export class ClipEditorService {
       const filePath = await this.verifyOutput(renderId, rendered);
       await ensureNotCancelled();
       const preserveSourceTrim = Boolean(settings.primarySegments || isMergedMasterSource(primarySource));
+      const canPersistResolved = Boolean(
+        splitScreen?.enabled &&
+        splitScreen.layout !== 'three_panel' &&
+        !settings.splitTimeline?.length &&
+        !settings.splitParts?.length,
+      );
+      const nextResolved = canPersistResolved && rendered.resolvedSplitTimeline?.length
+        ? rendered.resolvedSplitTimeline
+        : undefined;
+      const persistedSettings: ClipEditorSettings = {
+        ...settings,
+        start: preserveSourceTrim ? settings.start : rendered.start,
+        end: preserveSourceTrim ? settings.end : rendered.end,
+        sourceWatermark,
+        splitScreen: publicSplit(splitScreen),
+      };
+      if (nextResolved) {
+        persistedSettings.resolvedSplitTimeline = nextResolved;
+      } else {
+        delete persistedSettings.resolvedSplitTimeline;
+      }
+      const nextRange = publicRange(ranges[0]);
+      if (nextResolved) {
+        nextRange.resolvedSplitTimeline = nextResolved;
+      } else {
+        delete nextRange.resolvedSplitTimeline;
+      }
       const persisted: EditorSnapshot = {
         source: { url, primarySource: persistedSource(primarySource) },
-        settings: {
-          ...settings,
-          start: preserveSourceTrim ? settings.start : rendered.start,
-          end: preserveSourceTrim ? settings.end : rendered.end,
-          sourceWatermark, splitScreen: publicSplit(splitScreen),
-        },
-        range: publicRange(ranges[0]),
+        settings: persistedSettings,
+        range: nextRange,
       };
       // Never delete a candidate whose database commit outcome is unknown (e.g. connection lost at commit).
       keepOutput = true;
@@ -1984,6 +2065,8 @@ function snapshot(clip: EditorClip): EditorSnapshot {
           ? { primarySegments: persisted.range.primarySegments } : {}),
         ...(persisted.settings.splitTimeline === undefined && persisted.range?.splitTimeline
           ? { splitTimeline: persisted.range.splitTimeline } : {}),
+        ...(persisted.settings.resolvedSplitTimeline === undefined && persisted.range?.resolvedSplitTimeline
+          ? { resolvedSplitTimeline: persisted.range.resolvedSplitTimeline } : {}),
         ...(splitParts !== undefined ? { splitParts } : {}),
         ...(persisted.settings.captionCueEdits === undefined && persisted.range?.captionCueEdits
           ? { captionCueEdits: persisted.range.captionCueEdits } : {}),
@@ -2001,6 +2084,7 @@ export function buildInitialClipEditorSnapshot(
   job: EditorClip['job'],
   clip: Pick<EditorClip, 'title' | 'startSec' | 'endSec' | 'hookText' | 'engagement'>,
   manualRangeIndex?: number,
+  resolvedSplitTimeline?: ManualRange['resolvedSplitTimeline'],
 ): EditorSnapshot {
   const { hookDisplayMode, hookOverlayDuration, microPrompt: jobPrompt } = readEngagementSettings(job);
   const microPrompt = readClipEngagement(clip.engagement).microPrompt ?? jobPrompt;
@@ -2026,6 +2110,18 @@ export function buildInitialClipEditorSnapshot(
   }) ?? sameStart.find((range) => range.title === clip.title)
     ?? (ranges.length === 1 && job.mode === 'manual' ? ranges[0] : undefined));
   const sanitizedRange = publicRange(originalRange);
+  const splitScreen = merged ? null : publicSplit(job.splitScreen as unknown as SplitScreenConfig | null);
+  const initialResolved =
+    splitScreen?.enabled &&
+    splitScreen.layout !== 'three_panel' &&
+    !sanitizedRange.splitParts?.length &&
+    !sanitizedRange.splitTimeline?.length &&
+    resolvedSplitTimeline?.length
+      ? resolvedSplitTimeline
+      : undefined;
+  if (initialResolved) {
+    sanitizedRange.resolvedSplitTimeline = initialResolved;
+  }
   const watermarks = normalizeStoredWatermarks(job.watermark).map(({ filePath: _path, mimeType: _mime, ...settings }) => settings);
   const outro = job.outro as { outroId?: string } | null;
   return {
@@ -2036,6 +2132,7 @@ export function buildInitialClipEditorSnapshot(
       ...(sanitizedRange.primarySegments ? { primarySegments: sanitizedRange.primarySegments } : {}),
       ...(sanitizedRange.splitParts ? { splitParts: sanitizedRange.splitParts } : {}),
       ...(sanitizedRange.splitTimeline ? { splitTimeline: sanitizedRange.splitTimeline } : {}),
+      ...(initialResolved ? { resolvedSplitTimeline: initialResolved } : {}),
       ...(sanitizedRange.captionCueEdits ? { captionCueEdits: sanitizedRange.captionCueEdits } : {}),
       ...(sanitizedRange.motionSegments ? { motionSegments: sanitizedRange.motionSegments } : {}),
       reframe: merged ? 'black_bars' : known(REFRAME_MODES, job.reframe, DEFAULT_REFRAME),
@@ -2055,10 +2152,71 @@ export function buildInitialClipEditorSnapshot(
       customHashtags: job.customHashtags, captionStyle: merged ? null : normalizeCaptionStyle(job.captionStyle),
       watermark: serializeWatermarkValue(watermarks), sourceWatermark: normalizeSourceWatermark(job.sourceWatermark),
       outro: outro?.outroId ? { outroId: outro.outroId } : null,
-      splitScreen: merged ? null : publicSplit(job.splitScreen as unknown as SplitScreenConfig | null),
+      splitScreen,
     },
     range: sanitizedRange,
   };
+}
+
+export function backfillSnapshotResolvedSplitTimeline(
+  editorSettings: Prisma.JsonValue | null | undefined,
+  resolvedSplitTimeline?: ManualRange['resolvedSplitTimeline'],
+): EditorSnapshot | null {
+  if (!editorSettings || typeof editorSettings !== 'object' || Array.isArray(editorSettings)) return null;
+  if (!resolvedSplitTimeline?.length) return null;
+  const current = editorSettings as unknown as EditorSnapshot;
+  const split = current.settings?.splitScreen;
+  if (!split?.enabled || split.layout === 'three_panel') return null;
+  if (
+    current.settings.splitTimeline?.length ||
+    current.settings.splitParts?.length ||
+    current.settings.resolvedSplitTimeline?.length ||
+    current.range?.splitTimeline?.length ||
+    current.range?.splitParts?.length ||
+    current.range?.resolvedSplitTimeline?.length
+  ) {
+    return null;
+  }
+  return {
+    ...current,
+    settings: { ...current.settings, resolvedSplitTimeline },
+    range: { ...(current.range ?? {}), resolvedSplitTimeline },
+  };
+}
+
+function effectiveSecondaryTimeline(
+  range: EditorSnapshot['range'] | undefined,
+  settings: ClipEditorSettings,
+): ManualRange['splitTimeline'] {
+  if (range?.splitTimeline?.length) return range.splitTimeline;
+  if (range?.resolvedSplitTimeline?.length) return range.resolvedSplitTimeline;
+  if (settings.resolvedSplitTimeline?.length) return settings.resolvedSplitTimeline;
+  return undefined;
+}
+
+function brollProgramInputsUnchanged(
+  prev: ClipEditorSettings['splitScreen'],
+  next: ClipEditorSettings['splitScreen'],
+): boolean {
+  if (!prev?.enabled || !next?.enabled) return false;
+  if (prev.layout === 'three_panel' || next.layout === 'three_panel') return false;
+  if (prev.matchMode !== next.matchMode) return false;
+  if (Math.abs((prev.syncOffsetSec ?? 0) - (next.syncOffsetSec ?? 0)) > 1e-6) return false;
+  if (Boolean(prev.loopSecondary) !== Boolean(next.loopSecondary)) return false;
+  if (prev.clips.length !== next.clips.length) return false;
+  return prev.clips.every((a, i) => {
+    const b = next.clips[i];
+    return (
+      a.id === b.id &&
+      a.kind === b.kind &&
+      (a.url ?? null) === (b.url ?? null) &&
+      (a.mediaId ?? null) === (b.mediaId ?? null) &&
+      (a.clipId ?? null) === (b.clipId ?? null) &&
+      (a.mediaType ?? null) === (b.mediaType ?? null) &&
+      (a.startSec ?? null) === (b.startSec ?? null) &&
+      (a.endSec ?? null) === (b.endSec ?? null)
+    );
+  });
 }
 
 function persistedSource(source: PrimaryMediaSource | null): EditorSource['primarySource'] {
@@ -2119,6 +2277,7 @@ function publicRange(input?: ManualRange): EditorSnapshot['range'] {
   return {
     ...(splitParts?.length ? { splitParts } : {}),
     ...(!splitParts?.length && input?.splitTimeline ? { splitTimeline: input.splitTimeline } : {}),
+    ...(!splitParts?.length && !input?.splitTimeline && input?.resolvedSplitTimeline ? { resolvedSplitTimeline: input.resolvedSplitTimeline } : {}),
     ...(input?.primarySegments ? { primarySegments: input.primarySegments } : {}),
     ...(input?.captionCueEdits ? { captionCueEdits: input.captionCueEdits } : {}),
     ...(input?.motionSegments ? { motionSegments: input.motionSegments } : {}),

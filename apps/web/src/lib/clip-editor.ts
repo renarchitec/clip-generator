@@ -108,6 +108,7 @@ export type Settings = Pick<
   splitScreen?: SplitScreenConfig | null
   primarySegments?: MediaCutSegment[] | null
   splitTimeline?: SplitScreenSegment[] | null
+  resolvedSplitTimeline?: SplitScreenSegment[] | null
   splitParts?: SplitPart[] | null
   captionCueEdits?: CaptionCueEdit[] | null
   motionSegments?: MotionSegment[] | null
@@ -278,6 +279,7 @@ export type EditorData = {
   sourcePrep?: EditorSourcePrep | null
   secondarySources?: Record<string, SecondarySourcePreview>
   splitTimeline?: SplitScreenSegment[]
+  resolvedSplitTimeline?: SplitScreenSegment[]
   /** Read-only saved range banners for 3-panel Split Screen preview. */
   panelImages?: PublicThreePanelImages | null
   activeRender?: ActiveRender | null
@@ -1277,11 +1279,28 @@ export function prepareEditorSaveSettings(
   const {
     primarySegments: _rawPrimarySegments,
     splitTimeline: _rawSplitTimeline,
+    resolvedSplitTimeline: _rawResolvedSplitTimeline,
     splitParts: _rawSplitParts,
     captionCueEdits: _rawCaptionCueEdits,
     motionSegments: _rawMotionSegments,
     ...restSettings
   } = settings
+  let resolvedSplitTimeline: SplitScreenSegment[] | null | undefined
+  if (
+    !(Array.isArray(splitParts) && splitParts.length > 0) &&
+    !(Array.isArray(splitTimeline) && splitTimeline.length > 0) &&
+    settings.resolvedSplitTimeline !== undefined
+  ) {
+    const sanitized = sanitizeEditorSplitTimeline(settings.resolvedSplitTimeline)
+    if (sanitized && splitScreen !== undefined) {
+      const clips =
+        splitScreen?.enabled && splitScreen.layout !== "three_panel" ? splitScreen.clips : []
+      const filtered = sanitized.filter((cut) => clips.some((clip) => clip.id === cut.clipId))
+      resolvedSplitTimeline = filtered.length > 0 ? filtered : null
+    } else {
+      resolvedSplitTimeline = sanitized
+    }
+  }
   const start =
     Array.isArray(primarySegments) && primarySegments.length > 0
       ? primarySegments[0].startSec
@@ -1302,6 +1321,7 @@ export function prepareEditorSaveSettings(
     ...(splitScreen !== undefined ? { splitScreen } : {}),
     ...(primarySegments !== undefined ? { primarySegments } : {}),
     ...(splitTimeline !== undefined ? { splitTimeline } : {}),
+    ...(resolvedSplitTimeline !== undefined ? { resolvedSplitTimeline } : {}),
     ...(splitParts !== undefined ? { splitParts } : {}),
     ...(captionCueEdits !== undefined ? { captionCueEdits } : {}),
     ...(motionSegments !== undefined ? { motionSegments } : {}),
@@ -1320,6 +1340,7 @@ export function settingsDiffer(initial: Settings, current: Settings): boolean {
     const {
       primarySegments,
       splitParts,
+      resolvedSplitTimeline,
       captionCueEdits,
       motionSegments,
       ...rest
@@ -1328,11 +1349,210 @@ export function settingsDiffer(initial: Settings, current: Settings): boolean {
       ...rest,
       primarySegments: primarySegments ?? null,
       splitParts: splitParts ?? null,
+      resolvedSplitTimeline: resolvedSplitTimeline ?? null,
       captionCueEdits: captionCueEdits ?? null,
       motionSegments: motionSegments ?? null,
     }
   }
   return JSON.stringify(norm(a)) !== JSON.stringify(norm(b))
+}
+
+/** Stable identity fingerprint for a B-roll source so replacing URL under the same clip.id invalidates caches. */
+export function secondaryClipSourceIdentity(clip: SplitScreenClipSource): string {
+  const loc =
+    clip.kind === "url"
+      ? (clip.url?.trim() ?? "")
+      : clip.kind === "upload"
+        ? (clip.mediaId?.trim() ?? "")
+        : (clip.clipId?.trim() ?? "")
+  return `${clip.kind}:${clip.mediaType ?? "video"}:${loc}:${clip.startSec ?? ""}:${clip.endSec ?? ""}`
+}
+
+function resetTrimsForClipId(
+  segments: ReadonlyArray<SplitScreenSegment>,
+  targetClipId: string,
+): SplitScreenSegment[] {
+  return segments.map((seg) => {
+    if (seg.clipId !== targetClipId) return { ...seg }
+    const { sourceEndSec: _oldEnd, ...rest } = seg
+    return { ...rest, sourceStartSec: 0 }
+  })
+}
+
+/** Replaces a B-roll clip in-place (preserving clip.id and placements, resetting incompatible source trims). */
+export function replaceEditorBrollClip(input: {
+  splitScreen: SplitScreenConfig
+  splitTimeline?: SplitScreenSegment[] | null
+  splitParts?: SplitPart[] | null
+  resolvedSplitTimeline?: SplitScreenSegment[] | null
+  targetClipId: string
+  replacementClip: SplitScreenClipSource
+}): {
+  splitScreen: SplitScreenConfig
+  splitTimeline: SplitScreenSegment[] | null | undefined
+  splitParts: SplitPart[] | null | undefined
+  resolvedSplitTimeline: null
+} {
+  const keptClip: SplitScreenClipSource = {
+    ...input.replacementClip,
+    id: input.targetClipId,
+  }
+  const nextClips = input.splitScreen.clips.map((c) =>
+    c.id === input.targetClipId ? keptClip : c,
+  )
+  const nextSplitScreen: SplitScreenConfig = {
+    ...input.splitScreen,
+    clips: nextClips,
+  }
+  if (Array.isArray(input.splitParts) && input.splitParts.length > 0) {
+    const nextParts: SplitPart[] = input.splitParts.map((part) =>
+      part.kind === "broll"
+        ? { ...part, splitTimeline: resetTrimsForClipId(part.splitTimeline, input.targetClipId) }
+        : part,
+    )
+    return {
+      splitScreen: nextSplitScreen,
+      splitTimeline: undefined,
+      splitParts: nextParts,
+      resolvedSplitTimeline: null,
+    }
+  }
+  const baseTimeline =
+    Array.isArray(input.splitTimeline) && input.splitTimeline.length > 0
+      ? input.splitTimeline
+      : Array.isArray(input.resolvedSplitTimeline) && input.resolvedSplitTimeline.length > 0
+        ? input.resolvedSplitTimeline
+        : null
+  const nextTimeline = baseTimeline
+    ? resetTrimsForClipId(baseTimeline, input.targetClipId)
+    : input.splitTimeline
+  return {
+    splitScreen: nextSplitScreen,
+    splitTimeline: nextTimeline,
+    splitParts: input.splitParts,
+    resolvedSplitTimeline: null,
+  }
+}
+
+/** Appends a new B-roll source and binds it to the active secondary segment (or empty part) so it previews immediately. */
+export function addEditorBrollClip(input: {
+  splitScreen: SplitScreenConfig
+  splitTimeline?: SplitScreenSegment[] | null
+  resolvedSplitTimeline?: SplitScreenSegment[] | null
+  splitParts?: SplitPart[] | null
+  resolvedSecondary: ReadonlyArray<SplitScreenSegment>
+  newClip: SplitScreenClipSource
+  activePartIndex?: number | null
+  activePartDurationSec?: number
+  activeSegmentIndex: number
+  totalOutDurationSec: number
+}): {
+  splitScreen: SplitScreenConfig
+  splitTimeline: SplitScreenSegment[] | null | undefined
+  splitParts: SplitPart[] | null | undefined
+  resolvedSplitTimeline: null
+  selectedSegmentIndex: number
+} {
+  const nextSplitScreen: SplitScreenConfig = {
+    ...input.splitScreen,
+    clips: [...input.splitScreen.clips, input.newClip],
+  }
+  const safeDur = Math.max(0.2, Math.round(input.totalOutDurationSec * 1000) / 1000)
+
+  if (Array.isArray(input.splitParts) && input.splitParts.length > 0) {
+    const pIdx =
+      input.activePartIndex != null &&
+      input.activePartIndex >= 0 &&
+      input.activePartIndex < input.splitParts.length
+        ? input.activePartIndex
+        : 0
+    let nextSelectedIdx = 0
+    const nextParts: SplitPart[] = input.splitParts.map((part, idx) => {
+      if (idx !== pIdx) return part
+      if (part.kind === "empty") {
+        const partDur = Math.max(
+          0.2,
+          Math.round((input.activePartDurationSec ?? safeDur) * 1000) / 1000,
+        )
+        return {
+          primaryCutIndices: [...part.primaryCutIndices],
+          kind: "broll",
+          splitTimeline: [
+            { atStart: 0, atEnd: partDur, clipId: input.newClip.id, sourceStartSec: 0 },
+          ],
+        }
+      }
+      if (part.kind === "broll") {
+        const base =
+          input.resolvedSecondary.length > 0 ? [...input.resolvedSecondary] : [...part.splitTimeline]
+        if (base.length === 0) {
+          const partDur = Math.max(
+            0.2,
+            Math.round((input.activePartDurationSec ?? safeDur) * 1000) / 1000,
+          )
+          return {
+            ...part,
+            splitTimeline: [
+              { atStart: 0, atEnd: partDur, clipId: input.newClip.id, sourceStartSec: 0 },
+            ],
+          }
+        }
+        const segIdx =
+          input.activeSegmentIndex >= 0 && input.activeSegmentIndex < base.length
+            ? input.activeSegmentIndex
+            : 0
+        nextSelectedIdx = segIdx
+        const updated = base.map((seg, sIdx) => {
+          if (sIdx !== segIdx) return { ...seg }
+          const { sourceEndSec: _oldEnd, ...rest } = seg
+          return { ...rest, clipId: input.newClip.id, sourceStartSec: 0 }
+        })
+        return { ...part, splitTimeline: updated }
+      }
+      return part
+    })
+    return {
+      splitScreen: nextSplitScreen,
+      splitTimeline: undefined,
+      splitParts: nextParts,
+      resolvedSplitTimeline: null,
+      selectedSegmentIndex: nextSelectedIdx,
+    }
+  }
+
+  const base =
+    input.resolvedSecondary.length > 0
+      ? [...input.resolvedSecondary]
+      : Array.isArray(input.splitTimeline) && input.splitTimeline.length > 0
+        ? [...input.splitTimeline]
+        : []
+  if (base.length === 0) {
+    return {
+      splitScreen: nextSplitScreen,
+      splitTimeline: [
+        { atStart: 0, atEnd: safeDur, clipId: input.newClip.id, sourceStartSec: 0 },
+      ],
+      splitParts: input.splitParts,
+      resolvedSplitTimeline: null,
+      selectedSegmentIndex: 0,
+    }
+  }
+  const segIdx =
+    input.activeSegmentIndex >= 0 && input.activeSegmentIndex < base.length
+      ? input.activeSegmentIndex
+      : 0
+  const nextTimeline = base.map((seg, idx) => {
+    if (idx !== segIdx) return { ...seg }
+    const { sourceEndSec: _oldEnd, ...rest } = seg
+    return { ...rest, clipId: input.newClip.id, sourceStartSec: 0 }
+  })
+  return {
+    splitScreen: nextSplitScreen,
+    splitTimeline: nextTimeline,
+    splitParts: input.splitParts,
+    resolvedSplitTimeline: null,
+    selectedSegmentIndex: segIdx,
+  }
 }
 
 export type RenderProgress = ClipEditorRenderProgress

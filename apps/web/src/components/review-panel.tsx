@@ -3187,6 +3187,7 @@ export function ReviewPanel({
             initialSyncOffsetSec={initialSyncOffsetSec}
             initialLoopSecondary={initialLoopSecondary}
             isolatedScope={isolatedScope}
+            readOnlyPrimary={splitCutTarget.kind === "group"}
             multiRangeNote={outputClipCount > 1 || candidates.length + cueRanges.length > 1}
             onApply={handleApplySplitCut}
           />

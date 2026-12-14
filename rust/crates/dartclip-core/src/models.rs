@@ -2878,6 +2878,8 @@ pub struct ManualRange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub split_timeline: Option<Vec<SplitScreenSegment>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_split_timeline: Option<Vec<SplitScreenSegment>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub panel_images: Option<ThreePanelImages>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub split_parts: Option<Vec<SplitPart>>,
@@ -2932,6 +2934,10 @@ impl ManualRange {
         };
         let split_timeline: Option<Vec<SplitScreenSegment>> =
             serde_json::from_value(first(v, &["splitTimeline", "split_timeline"]).clone()).ok();
+        let resolved_split_timeline: Option<Vec<SplitScreenSegment>> = serde_json::from_value(
+            first(v, &["resolvedSplitTimeline", "resolved_split_timeline"]).clone(),
+        )
+        .ok();
         let panel_images: Option<ThreePanelImages> =
             serde_json::from_value(first(v, &["panelImages", "panel_images"]).clone()).ok();
         let raw_split_parts = first(v, &["splitParts", "split_parts"]);
@@ -2972,6 +2978,7 @@ impl ManualRange {
             )),
             micro_prompt_badge: MicroPromptBadge::from_payload(v),
             split_timeline,
+            resolved_split_timeline,
             panel_images,
             split_parts,
             caption_cue_edits,
@@ -3658,6 +3665,12 @@ pub struct ClipResult {
         skip_serializing_if = "Option::is_none"
     )]
     pub editor_caption_source: Option<EditorCaptionSource>,
+    #[serde(
+        default,
+        alias = "resolved_split_timeline",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resolved_split_timeline: Option<Vec<SplitScreenSegment>>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobProgress {

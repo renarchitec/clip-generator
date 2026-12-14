@@ -66,6 +66,7 @@ export type ReviewDraftRange = {
   hookText?: string
   primarySegments?: import("./split-screen").MediaCutSegment[]
   splitTimeline?: import("./split-screen").SplitScreenSegment[]
+  splitParts?: import("@clipper/shared").SplitPart[] | null
   panelImages?: import("./split-screen").ThreePanelImages
 }
 
@@ -99,6 +100,7 @@ export type ReviewDraft = import("./api").SourceSettings & {
   activeTemplateId?: string | null
   customHashtags?: string
   ranges: ReviewDraftRange[]
+  manualMergeHistory?: Record<string, import("./split-cuts").ManualMergeHistoryEntry<ReviewDraftRange>>
   reviewFirst: boolean
   previewId: string | null
   reviewJobId?: string | null

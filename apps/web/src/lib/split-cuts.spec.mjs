@@ -17,13 +17,16 @@ import {
   primaryOutputToSource,
   primarySourceToOutput,
   remapSplitPartsAfterPrimaryEdit,
+  resolveActiveSplitPartAtOutputTime,
   resolvePrimarySegments,
   resolveSecondarySegments,
   serializeManualRangeParts,
+  sliceSecondaryTimelineForWindow,
   splitPrimaryAtOutputTime,
   splitSecondaryAtOutputTime,
   trimPrimarySegment,
   trimSecondarySegment,
+  unmergeManualRangeRow,
   validateManualRangeParts,
   validateReviewMergeMembers,
   activeSplitPartBanners,
@@ -1370,4 +1373,221 @@ test('activeSplitPartBanners maps output time to the banners part owning that pr
   assert.equal(activeSplitPartBanners(parts, segs, 5), null)
   assert.equal(activeSplitPartBanners(null, segs, 1), null)
   assert.equal(activeSplitPartBanners([{ kind: 'banners', primaryCutIndices: [0] }], segs, 0), null)
+})
+
+test('combineManualRangeRows preserves per-row splitParts across interleaved & nested merges and clears flat fields atomically', () => {
+  const splitScreen = {
+    enabled: true,
+    layout: 'two_panel',
+    clips: [
+      { id: 'b1', kind: 'upload', mediaId: 'm1', label: 'B1', durationSec: 20 },
+      { id: 'b2', kind: 'upload', mediaId: 'm2', label: 'B2', durationSec: 20 },
+    ],
+    syncOffsetSec: -1,
+    loopSecondary: true,
+  }
+  const rowA = {
+    id: 'row-a',
+    start: '00:10',
+    end: '00:40',
+    parts: [
+      { id: 'pa1', start: '00:10', end: '00:15' },
+      { id: 'pa2', start: '00:35', end: '00:40' },
+    ],
+    title: 'Row A',
+    splitTimeline: [{ atStart: 0, atEnd: 10, clipId: 'b1', sourceStartSec: 2 }],
+  }
+  const rowB = {
+    id: 'row-b',
+    start: '00:20',
+    end: '00:25',
+    parts: [{ id: 'pb1', start: '00:20', end: '00:25' }],
+    title: 'Row B',
+    splitTimeline: [{ atStart: 0, atEnd: 5, clipId: 'b2', sourceStartSec: 4 }],
+  }
+
+  const merged = combineManualRangeRows([rowA, rowB], { splitScreen })
+  assert.equal(merged.ok, true)
+  assert.equal(merged.row.splitTimeline, undefined)
+  assert.equal(merged.row.panelImages, undefined)
+  assert.equal(merged.row.splitParts.length, 2)
+  // Chronological order: 10..15 (A, idx 0), 20..25 (B, idx 1), 35..40 (A, idx 2)
+  assert.deepEqual(merged.row.splitParts[0].primaryCutIndices, [0, 2])
+  assert.equal(merged.row.splitParts[0].kind, 'broll')
+  assert.equal(merged.row.splitParts[0].splitTimeline[0].clipId, 'b1')
+  assert.equal(merged.row.splitParts[0].syncOffsetSec, -1)
+  assert.equal(merged.row.splitParts[0].loopSecondary, true)
+  assert.deepEqual(merged.row.splitParts[1].primaryCutIndices, [1])
+  assert.equal(merged.row.splitParts[1].splitTimeline[0].clipId, 'b2')
+
+  // Nested merge with a third row carrying implicit fallback B-roll
+  const rowC = {
+    id: 'row-c',
+    start: '00:50',
+    end: '00:55',
+    parts: [{ id: 'pc1', start: '00:50', end: '00:55' }],
+    title: 'Row C',
+  }
+  const nested = combineManualRangeRows([merged.row, rowC], { splitScreen })
+  assert.equal(nested.ok, true)
+  assert.equal(nested.row.splitParts.length, 3)
+  assert.deepEqual(nested.row.splitParts[0].primaryCutIndices, [0, 2])
+  assert.deepEqual(nested.row.splitParts[1].primaryCutIndices, [1])
+  assert.deepEqual(nested.row.splitParts[2].primaryCutIndices, [3])
+  assert.equal(nested.row.splitParts[2].kind, 'broll')
+  assert.ok(nested.row.splitParts[2].splitTimeline.length > 0)
+
+  // Three-panel banner overrides are preserved into banners splitParts
+  const threePanel = { enabled: true, layout: 'three_panel', clips: [] }
+  const bRow1 = {
+    id: 'tp1',
+    start: '00:05',
+    end: '00:10',
+    parts: [{ id: 'tp-p1', start: '00:05', end: '00:10' }],
+    panelImages: { top: { kind: 'upload', mediaType: 'image', mediaId: 'img-top-1' } },
+  }
+  const bRow2 = {
+    id: 'tp2',
+    start: '00:15',
+    end: '00:20',
+    parts: [{ id: 'tp-p2', start: '00:15', end: '00:20' }],
+    panelImages: { bottom: { kind: 'upload', mediaType: 'image', mediaId: 'img-bot-2' } },
+  }
+  const tpMerged = combineManualRangeRows([bRow1, bRow2], { splitScreen: threePanel })
+  assert.equal(tpMerged.ok, true)
+  assert.equal(tpMerged.row.panelImages, undefined)
+  assert.equal(tpMerged.row.splitParts.length, 2)
+  assert.equal(tpMerged.row.splitParts[0].kind, 'banners')
+  assert.equal(tpMerged.row.splitParts[0].panelImages.top.mediaId, 'img-top-1')
+  assert.equal(tpMerged.row.splitParts[1].panelImages.bottom.mediaId, 'img-bot-2')
+})
+
+test('unmergeManualRangeRow supports immediate restore, hydrated splitParts & sliced loop/offset, and enforces 10-range cap', () => {
+  const splitScreen = {
+    enabled: true,
+    layout: 'two_panel',
+    clips: [
+      { id: 'v1', kind: 'upload', mediaId: 'm1', label: 'V1', durationSec: 20 },
+      { id: 'v2', kind: 'upload', mediaId: 'm2', label: 'V2', durationSec: 20 },
+    ],
+  }
+  const origA = {
+    id: 'orig-a',
+    start: '00:10',
+    end: '00:15',
+    parts: [{ id: 'p-a', start: '00:10', end: '00:15' }],
+    title: 'First Moment',
+    hookText: 'Hook A',
+    splitTimeline: [{ atStart: 0, atEnd: 5, clipId: 'v1', sourceStartSec: 1 }],
+  }
+  const origB = {
+    id: 'orig-b',
+    start: '00:30',
+    end: '00:35',
+    parts: [{ id: 'p-b', start: '00:30', end: '00:35' }],
+    title: 'Second Moment',
+    hookText: 'Hook B',
+    splitTimeline: [{ atStart: 0, atEnd: 5, clipId: 'v2', sourceStartSec: 3 }],
+  }
+  const merged = combineManualRangeRows([origA, origB], { splitScreen })
+  assert.equal(merged.ok, true)
+
+  // Immediate unmerge restores original rows verbatim in original order
+  const immediate = unmergeManualRangeRow(merged.row, {
+    currentRangeCount: 1,
+    maxRanges: 10,
+    history: merged.historyEntry,
+    splitScreen,
+  })
+  assert.equal(immediate.ok, true)
+  assert.equal(immediate.mode, 'immediate')
+  assert.equal(immediate.rows.length, 2)
+  assert.equal(immediate.rows[0].id, 'orig-a')
+  assert.equal(immediate.rows[0].hookText, 'Hook A')
+  assert.equal(immediate.rows[1].id, 'orig-b')
+  assert.equal(immediate.rows[1].hookText, 'Hook B')
+
+  // Hydrated unmerge (no history) groups by splitParts and remaps indices to 0-based
+  const hydratedParts = unmergeManualRangeRow(merged.row, {
+    currentRangeCount: 1,
+    maxRanges: 10,
+    history: null,
+    splitScreen,
+  })
+  assert.equal(hydratedParts.ok, true)
+  assert.equal(hydratedParts.mode, 'hydrated')
+  assert.equal(hydratedParts.rows.length, 2)
+  assert.equal(hydratedParts.rows[0].splitTimeline[0].clipId, 'v1')
+  assert.equal(hydratedParts.rows[1].splitTimeline[0].clipId, 'v2')
+
+  // Cap rejection preserves all cuts and reports needed/available
+  const capFail = unmergeManualRangeRow(merged.row, {
+    currentRangeCount: 10,
+    maxRanges: 10,
+    history: merged.historyEntry,
+    splitScreen,
+  })
+  assert.equal(capFail.ok, false)
+  assert.equal(capFail.reason, 'max_ranges')
+  assert.equal(capFail.needed, 2)
+  assert.equal(capFail.available, 1)
+
+  // Shared/flat timeline slicing advances source trims across loop wrap, negative offset, and positive pre-roll
+  const loopedSlice = sliceSecondaryTimelineForWindow({
+    timeline: [
+      { atStart: 0, atEnd: 3, clipId: 'v1', sourceStartSec: 0 },
+      { atStart: 3, atEnd: 5, clipId: 'v2', sourceStartSec: 1 },
+    ],
+    clips: splitScreen.clips,
+    windowStartSec: 4,
+    windowEndSec: 8,
+    syncOffsetSec: 0,
+    loopSecondary: true,
+  })
+  // Window [4, 8] in 5s cycle: [4,5] -> v2 from sourceStart 2; [5,8] -> v1 from sourceStart 0
+  assert.equal(loopedSlice.length, 2)
+  assert.equal(loopedSlice[0].clipId, 'v2')
+  assert.equal(loopedSlice[0].atStart, 0)
+  assert.equal(loopedSlice[0].atEnd, 1)
+  assert.equal(loopedSlice[0].sourceStartSec, 2)
+  assert.equal(loopedSlice[1].clipId, 'v1')
+  assert.equal(loopedSlice[1].atStart, 1)
+  assert.equal(loopedSlice[1].atEnd, 4)
+  assert.equal(loopedSlice[1].sourceStartSec, 0)
+
+  // Negative sync offset (-2s) advances sourceStart by +2s
+  const negSyncSlice = sliceSecondaryTimelineForWindow({
+    timeline: [{ atStart: 0, atEnd: 10, clipId: 'v1', sourceStartSec: 1 }],
+    clips: splitScreen.clips,
+    windowStartSec: 3,
+    windowEndSec: 6,
+    syncOffsetSec: -2,
+    loopSecondary: false,
+  })
+  assert.equal(negSyncSlice.length, 1)
+  assert.equal(negSyncSlice[0].sourceStartSec, 6)
+
+  // Positive pre-roll (+2s) starts at 1s inside window [1, 5]
+  const posSyncSlice = sliceSecondaryTimelineForWindow({
+    timeline: [{ atStart: 0, atEnd: 10, clipId: 'v1', sourceStartSec: 0 }],
+    clips: splitScreen.clips,
+    windowStartSec: 1,
+    windowEndSec: 5,
+    syncOffsetSec: 2,
+    loopSecondary: false,
+  })
+  assert.equal(posSyncSlice.length, 1)
+  assert.equal(posSyncSlice[0].atStart, 1)
+  assert.equal(posSyncSlice[0].atEnd, 4)
+  assert.equal(posSyncSlice[0].sourceStartSec, 0)
+
+  // Active split part lookup resolves second part accurately (used by Clip Editor active-part parity)
+  const activePart = resolveActiveSplitPartAtOutputTime(
+    merged.segments,
+    merged.row.splitParts,
+    6.5,
+  )
+  assert.ok(activePart)
+  assert.equal(activePart.partIndex, 1)
+  assert.equal(activePart.partLocalTimeSec, 1.5)
 })

@@ -34,9 +34,13 @@ import {
   formatManualPartTime,
   hydrateManualRangeParts,
   parseManualDvrTime,
+  pruneSplitPartsClips,
+  remapSplitPartsAfterPrimaryEdit,
   resolveSecondarySegments,
   serializeManualRangeParts,
+  unmergeManualRangeRow,
   validateManualRangeParts,
+  type ManualMergeHistoryEntry,
   type ManualRangePart,
   type ManualRangeValidation,
 } from "@/lib/split-cuts"
@@ -74,7 +78,7 @@ import {resolveWorkspaceLayout} from "@/lib/workspace-layout"
 import { createFileRoute, Link, redirect, useNavigate, useSearch } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useForm } from "@tanstack/react-form"
-import { ArrowDown, ArrowUp, ArrowUpRight, AudioLines, BookmarkCheck, CalendarClock, Captions, CheckCircle2, ChevronDown, CircleAlert, Image as ImageIcon, Inbox, Layers, LayoutPanelTop, ListChecks, LoaderCircle, Lock, PanelTop, Pencil, Play, Plus, Radio, RefreshCw, Scan, Scissors, Sparkles, Square, Subtitles, Users, Video, X } from "lucide-react"
+import { ArrowDown, ArrowUp, ArrowUpRight, AudioLines, BookmarkCheck, CalendarClock, Captions, CheckCircle2, ChevronDown, CircleAlert, Image as ImageIcon, Inbox, Layers, LayoutPanelTop, ListChecks, LoaderCircle, Lock, PanelTop, Pencil, Play, Plus, Radio, RefreshCw, Scan, Scissors, Sparkles, Square, Subtitles, Ungroup, Users, Video, X } from "lucide-react"
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { toast } from "sonner"
 import { Alert, AlertDescription } from "@/components/ui/alert"
@@ -449,6 +453,13 @@ function Dashboard() {
       ? hydrateClipRanges(draft.ranges, Boolean(draft.liveStreamId))
       : [createEmptyClipRange()],
   )
+  const [manualMergeHistory, setManualMergeHistory] = useState<
+    Record<string, ManualMergeHistoryEntry<ClipRange>>
+  >(() =>
+    draft?.manualMergeHistory
+      ? (draft.manualMergeHistory as Record<string, ManualMergeHistoryEntry<ClipRange>>)
+      : {},
+  )
   const form = useForm({
     defaultValues: { freeCrop: normalizeFreeCrop(draft?.freeCrop), url: draft?.url ?? "", clipCount: isDemo ? Math.min(3, draft?.clipCount ?? 3) : (draft?.clipCount ?? 3), duration: initialDuration, customMinutes: initialCustomMinutes, ranges: initialRanges },
     validators: { onSubmit: ({ value }): string | undefined => {
@@ -524,9 +535,11 @@ function Dashboard() {
             reason,
             hookText,
             splitTimeline,
+            splitParts,
             panelImages,
             ...engagement
           } = row
+          const hasSplitParts = Array.isArray(splitParts) && splitParts.length > 0
           manualRangesPayload.push({
             ...engagement,
             start: serialized.start,
@@ -535,8 +548,14 @@ function Dashboard() {
             ...(title ? { title } : {}),
             ...(reason ? { reason } : {}),
             ...(hookText?.trim() ? { hookText: hookText.trim() } : {}),
-            ...(splitTimeline?.length ? { splitTimeline } : {}),
-            ...(panelImages && (panelImages.top || panelImages.bottom) ? { panelImages } : {}),
+            ...(hasSplitParts
+              ? { splitParts }
+              : splitTimeline?.length
+                ? { splitTimeline }
+                : {}),
+            ...(!hasSplitParts && panelImages && (panelImages.top || panelImages.bottom)
+              ? { panelImages }
+              : {}),
           })
         }
       }
@@ -760,6 +779,7 @@ function Dashboard() {
     setManualSubmitted(false)
     setActiveManualTimeKey(null)
     setCombineRangesError("")
+    setManualMergeHistory({})
   }, [prefillKey, prefillJobId, editJobId, isDemo, source.data, form])
   const outroDefaults = useOutroDefault()
   const outros = useOutroLibrary()
@@ -1385,6 +1405,7 @@ function Dashboard() {
       activeTemplateId,
       customHashtags: customHashtagsInput,
       ranges: formValues.ranges,
+      ...(Object.keys(manualMergeHistory).length > 0 ? { manualMergeHistory } : {}),
       reviewFirst,
       previewId: reviewFirst ? previewId : null,
       reviewJobId: reviewFirst ? reviewJobId : null,
@@ -1408,6 +1429,7 @@ function Dashboard() {
     formValues.clipCount,
     formValues.duration,
     formValues.ranges,
+    manualMergeHistory,
     mode,
     reframe,
     freeCrop,
@@ -1700,24 +1722,41 @@ function Dashboard() {
       target.focus()
     }
   }, [formValues.ranges])
-  const syncRangeSegments = (row: ClipRange): ClipRange => {
+  const syncRangeSegments = (row: ClipRange, prevRow?: ClipRange): ClipRange => {
     const validation = validateManualRangeParts(row.parts, manualValidationOptions)
     const nextStart = row.parts[0]?.start ?? ""
     const nextEnd = row.parts[row.parts.length - 1]?.end ?? ""
     if (validation.valid && validation.segments && validation.stitchedDurationSec !== null) {
+      let nextSplitParts = row.splitParts
+      if (Array.isArray(row.splitParts) && row.splitParts.length > 0 && prevRow) {
+        const prevVal = validateManualRangeParts(prevRow.parts, manualValidationOptions)
+        if (prevVal.segments?.length) {
+          const remapped = remapSplitPartsAfterPrimaryEdit({
+            previousPrimarySegments: prevVal.segments,
+            nextPrimarySegments: validation.segments,
+            previousSplitParts: row.splitParts,
+            clips: splitScreen.clips,
+          })
+          if (remapped.splitParts.length > 0 && remapped.ambiguousCutIndices.length === 0) {
+            nextSplitParts = remapped.splitParts
+          }
+        }
+      }
       return {
         ...row,
         start: nextStart,
         end: nextEnd,
         primarySegments: validation.segments.length >= 2 ? validation.segments : undefined,
-        ...(row.splitTimeline?.length
-          ? {
-              splitTimeline: clampSplitTimelineToDuration(
-                row.splitTimeline,
-                validation.stitchedDurationSec,
-              ),
-            }
-          : {}),
+        ...(nextSplitParts?.length
+          ? { splitParts: nextSplitParts, splitTimeline: undefined }
+          : row.splitTimeline?.length
+            ? {
+                splitTimeline: clampSplitTimelineToDuration(
+                  row.splitTimeline,
+                  validation.stitchedDurationSec,
+                ),
+              }
+            : {}),
       }
     }
     return {
@@ -1748,7 +1787,7 @@ function Dashboard() {
         const nextParts = item.parts.map((part) =>
           part.id === partId ? { ...part, [field]: value } : part,
         )
-        return syncRangeSegments({ ...item, parts: nextParts })
+        return syncRangeSegments({ ...item, parts: nextParts }, item)
       }),
     )
   }
@@ -1788,7 +1827,7 @@ function Dashboard() {
       form.state.values.ranges.map((item, i) => {
         if (i !== index) return item
         const nextParts = item.parts.filter((part) => part.id !== partId)
-        return syncRangeSegments({ ...item, parts: nextParts })
+        return syncRangeSegments({ ...item, parts: nextParts }, item)
       }),
     )
     const startKey = `${target.id}:${partId}:start`
@@ -1807,7 +1846,10 @@ function Dashboard() {
   const combineRangeCards = () => {
     const ranges = form.state.values.ranges
     if (ranges.length < 2) return
-    const res = combineManualRangeRows(ranges, manualValidationOptions)
+    const res = combineManualRangeRows(ranges, {
+      ...manualValidationOptions,
+      splitScreen,
+    })
     if (!res.ok) {
       if (res.reason === "incomplete" || res.reason === "missing" || res.reason === "empty") {
         setManualSubmitted(true)
@@ -1858,10 +1900,56 @@ function Dashboard() {
       setCombineRangesError(t.combineMomentsIncomplete)
       return
     }
+    setManualMergeHistory((prev) => ({
+      ...prev,
+      [res.row.id]: res.historyEntry,
+    }))
     form.setFieldValue("ranges", [res.row])
     setManualTouched({})
     setManualSubmitted(false)
     setActiveManualTimeKey(null)
+    setCombineRangesError("")
+  }
+  const unmergeRangeCard = (index: number) => {
+    const ranges = form.state.values.ranges
+    const target = ranges[index]
+    if (!target) return
+    const manualLimit = isDemo ? (demoRemainingClips ?? 3) : 10
+    const res = unmergeManualRangeRow(target, {
+      currentRangeCount: ranges.length,
+      maxRanges: manualLimit,
+      history: manualMergeHistory[target.id],
+      splitScreen,
+      validationOptions: manualValidationOptions,
+    })
+    if (!res.ok) {
+      if (res.reason === "max_ranges") {
+        setCombineRangesError(
+          t.unmergeMomentsMaxRanges
+            .replace("{needed}", String(res.needed ?? 0))
+            .replace("{available}", String(res.available ?? 0)),
+        )
+      }
+      return
+    }
+    const nextRanges = [
+      ...ranges.slice(0, index),
+      ...res.rows,
+      ...ranges.slice(index + 1),
+    ]
+    form.setFieldValue("ranges", nextRanges)
+    setManualMergeHistory((prev) => {
+      if (!(target.id in prev)) return prev
+      const next = { ...prev }
+      delete next[target.id]
+      return next
+    })
+    setManualTouched({})
+    setManualSubmitted(false)
+    setActiveManualTimeKey(null)
+    setActiveManualIndex(null)
+    setManualSplitCutIndex(null)
+    setManualClipDialog(null)
     setCombineRangesError("")
   }
   const markManualTouched = (rowId: string, partId: string, field: ManualPartField) =>
@@ -1888,7 +1976,11 @@ function Dashboard() {
       "ranges",
       form.state.values.ranges.map((item, i) =>
         i === index
-          ? { ...item, splitTimeline: nextSegments.length ? nextSegments : undefined }
+          ? {
+              ...item,
+              splitParts: undefined,
+              splitTimeline: nextSegments.length ? nextSegments : undefined,
+            }
           : item,
       ),
     )
@@ -1948,6 +2040,12 @@ function Dashboard() {
     const ranges = form.state.values.ranges
     let changed = false
     const nextRanges = ranges.map((row) => {
+      if (row.splitParts?.length) {
+        const pruned = pruneSplitPartsClips(row.splitParts, splitScreen.clips)
+        if (!pruned.changed) return row
+        changed = true
+        return { ...row, splitParts: pruned.splitParts }
+      }
       if (!row.splitTimeline?.length) return row
       const pruned = pruneSplitTimeline(row.splitTimeline, splitScreen.clips)
       if (pruned.length === row.splitTimeline.length) return row
@@ -2724,7 +2822,13 @@ function Dashboard() {
                       ? rowValidation.stitchedDurationSec
                       : Math.max(1, formValues.duration)
                   const rowTimeline = isTwoPanelSplit
-                    ? pruneSplitTimeline(rangeRow?.splitTimeline, splitScreen.clips)
+                    ? rangeRow?.splitParts?.length
+                      ? rangeRow.splitParts.flatMap((part) =>
+                          part.kind === "broll"
+                            ? pruneSplitTimeline(part.splitTimeline, splitScreen.clips)
+                            : [],
+                        )
+                      : pruneSplitTimeline(rangeRow?.splitTimeline, splitScreen.clips)
                     : []
                   const rowClips: SplitScreenClipSource[] = []
                   if (rowTimeline.length) {
@@ -2751,6 +2855,7 @@ function Dashboard() {
                       ? rowValidation.segments
                       : rangeRow?.primarySegments,
                     rangeRow?.splitTimeline,
+                    rangeRow?.splitParts,
                   )
                   const syncCutSpanExceeded =
                     rowValidation.valid &&
@@ -2800,42 +2905,62 @@ function Dashboard() {
                           </Badge>
                         )}
                       </div>
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <span className="inline-flex">
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon-sm"
-                              aria-label={`${t.removeRange} ${index + 1}`}
-                              disabled={formValues.ranges.length === 1}
-                              onClick={() => {
-                                setCombineRangesError("")
-                                const removedId = rangeRow.id
-                                form.setFieldValue("ranges", form.state.values.ranges.filter((_, i) => i !== index))
-                                setActiveManualTimeKey((current) =>
-                                  current?.startsWith(`${removedId}:`) ? null : current,
-                                )
-                                setManualTouched((current) => {
-                                  const next: Record<string, boolean> = {}
-                                  for (const [key, touched] of Object.entries(current)) {
-                                    if (key.startsWith(`${removedId}:`)) continue
-                                    next[key] = touched
-                                  }
-                                  return next
-                                })
-                                setActiveManualIndex((current) => current === null ? null : current === index ? null : current > index ? current - 1 : current)
-                                setManualSplitCutIndex((current) => current === null ? null : current === index ? null : current > index ? current - 1 : current)
-                                setManualClipDialog((current) => current === null ? null : current.index === index ? null : current.index > index ? { ...current, index: current.index - 1 } : current)
-                              }}
-                              className="size-11 shrink-0 text-muted-foreground hover:text-destructive sm:size-7"
-                            >
-                              <X aria-hidden="true" className="size-4" />
-                            </Button>
-                          </span>
-                        </TooltipTrigger>
-                        <TooltipContent side="left">{t.removeRange}</TooltipContent>
-                      </Tooltip>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {isMultiPart && (
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-sm"
+                                data-testid={`manual-unmerge-range-${index}`}
+                                aria-label={t.unmergeMoment}
+                                onClick={() => unmergeRangeCard(index)}
+                                className="size-11 shrink-0 text-muted-foreground hover:text-foreground sm:size-7"
+                              >
+                                <Ungroup aria-hidden="true" className="size-4" />
+                              </Button>
+                            </TooltipTrigger>
+                            <TooltipContent side="left">{t.unmergeMoment}</TooltipContent>
+                          </Tooltip>
+                        )}
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <span className="inline-flex">
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-sm"
+                                aria-label={`${t.removeRange} ${index + 1}`}
+                                disabled={formValues.ranges.length === 1}
+                                onClick={() => {
+                                  setCombineRangesError("")
+                                  const removedId = rangeRow.id
+                                  form.setFieldValue("ranges", form.state.values.ranges.filter((_, i) => i !== index))
+                                  setActiveManualTimeKey((current) =>
+                                    current?.startsWith(`${removedId}:`) ? null : current,
+                                  )
+                                  setManualTouched((current) => {
+                                    const next: Record<string, boolean> = {}
+                                    for (const [key, touched] of Object.entries(current)) {
+                                      if (key.startsWith(`${removedId}:`)) continue
+                                      next[key] = touched
+                                    }
+                                    return next
+                                  })
+                                  setActiveManualIndex((current) => current === null ? null : current === index ? null : current > index ? current - 1 : current)
+                                  setManualSplitCutIndex((current) => current === null ? null : current === index ? null : current > index ? current - 1 : current)
+                                  setManualClipDialog((current) => current === null ? null : current.index === index ? null : current.index > index ? { ...current, index: current.index - 1 } : current)
+                                }}
+                                className="size-11 shrink-0 text-muted-foreground hover:text-destructive sm:size-7"
+                              >
+                                <X aria-hidden="true" className="size-4" />
+                              </Button>
+                            </span>
+                          </TooltipTrigger>
+                          <TooltipContent side="left">{t.removeRange}</TooltipContent>
+                        </Tooltip>
+                      </div>
                     </div>
 
                     <div className="space-y-2">
@@ -4793,7 +4918,9 @@ function Dashboard() {
           initialStart={startSec}
           initialEnd={endSec}
           initialPrimarySegments={initialPrimary}
-          initialSplitTimeline={target.splitTimeline}
+          initialSplitTimeline={target.splitParts?.length ? undefined : target.splitTimeline}
+          initialSplitParts={target.splitParts ?? undefined}
+          isolatedScope={Boolean(target.splitParts?.length)}
           multiRangeNote={formValues.ranges.length > 1}
           onApply={(result) => {
             const idx = manualSplitCutIndex
@@ -4801,6 +4928,7 @@ function Dashboard() {
               Array.isArray(result.primarySegments) && result.primarySegments.length > 0
                 ? result.primarySegments
                 : [{ startSec: result.start, endSec: result.end }]
+            const hasParts = Array.isArray(result.splitParts) && result.splitParts.length > 0
             form.setFieldValue(
               "ranges",
               form.state.values.ranges.map((item, i) => {
@@ -4816,15 +4944,18 @@ function Dashboard() {
                   end: nextParts[nextParts.length - 1]?.end ?? "",
                   parts: nextParts,
                   primarySegments: returnedSegments.length >= 2 ? returnedSegments : undefined,
-                  splitTimeline: result.splitTimeline,
+                  splitParts: hasParts ? result.splitParts : undefined,
+                  splitTimeline: hasParts ? undefined : result.splitTimeline,
                 }
               }),
             )
-            setSplit((current) => ({
-              ...current,
-              syncOffsetSec: result.syncOffsetSec || undefined,
-              loopSecondary: result.loopSecondary || undefined,
-            }))
+            if (!hasParts) {
+              setSplit((current) => ({
+                ...current,
+                syncOffsetSec: result.syncOffsetSec || undefined,
+                loopSecondary: result.loopSecondary || undefined,
+              }))
+            }
           }}
         />
       )
