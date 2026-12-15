@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { advancePlayback, initialPlayback, type PlaybackAction } from "./review-playback.ts"
 import {
   activeRunMomentKeys,
   effectiveDemoClipsRemaining,
@@ -189,5 +190,78 @@ assert.equal(
   )?.id,
   "c-slot",
 )
+
+const cuts = [
+  { startSec: 10.125, endSec: 12.125 },
+  { startSec: 70, endSec: 70.2 },
+  { startSec: 70.2, endSec: 76.2 },
+]
+let playback = initialPlayback(cuts, 0)
+let now = 0
+function dispatch(action: PlaybackAction, elapsed = 100) {
+  const result = advancePlayback(playback, action, now += elapsed)
+  playback = result.state
+  return result.command
+}
+const sample = (currentTime: number, state = 1, elapsed = 100, op = playback.op) =>
+  dispatch({ type: "state", op, currentTime, state }, elapsed)
+
+assert.deepEqual(dispatch({ type: "ready" }), { type: "load", startSeconds: 10.125, endSeconds: 12.125, op: 1 })
+sample(10.125)
+sample(12.125, 3)
+sample(12.125, 0)
+assert.equal(playback.index, 0)
+sample(10.25)
+assert.deepEqual(sample(12.125, 1, 1900), { type: "load", startSeconds: 70, endSeconds: 70.2, op: 2 })
+sample(12.125, 0)
+sample(76.2)
+sample(70.2, 0)
+assert.equal(playback.index, 1)
+assert.equal(playback.settled, false)
+sample(70)
+assert.equal(sample(70.2, 0, 200)?.type, "load")
+assert.equal(playback.index, 2)
+sample(70.2, 0)
+sample(70.2)
+assert.deepEqual(sample(76.2, 1, 6000), { type: "pause", op: 4 })
+sample(76.2, 0)
+sample(75)
+assert.equal(playback.position, 8.2)
+assert.equal(playback.ended, true)
+assert.equal(playback.playing, false)
+assert.equal(dispatch({ type: "replay" })?.type, "load")
+sample(76.2, 1)
+sample(76.2, 0)
+sample(10.125, 1, 100, 1)
+assert.equal(playback.settled, false)
+assert.equal(playback.position, 0)
+sample(10.125)
+assert.equal(dispatch({ type: "toggle" })?.type, "pause")
+assert.deepEqual(dispatch({ type: "scrub", position: 2 }), { type: "cue", startSeconds: 70, endSeconds: 70.2, op: 7 })
+sample(70.2, 0)
+sample(70, 5)
+assert.equal(playback.playing, false)
+assert.equal(playback.position, 2)
+assert.equal(dispatch({ type: "toggle" })?.type, "load")
+assert.equal(dispatch({ type: "autoplayBlocked", op: playback.op })?.type, "cue")
+assert.equal(playback.playing, false)
+assert.equal(playback.error, null)
+assert.equal(dispatch({ type: "scrub", position: 8.2 })?.type, "pause")
+assert.equal(playback.ended, true)
+assert.equal(dispatch({ type: "edit", segments: cuts.slice() }), undefined)
+assert.equal(dispatch({ type: "edit", segments: [cuts[0]] })?.type, "cue")
+assert.equal(playback.total, 2)
+assert.equal(playback.position, 0)
+dispatch({ type: "replay" })
+sample(76.2)
+dispatch({ type: "timeout", op: playback.op }, 10_000)
+assert.equal(playback.error, "timeout")
+for (const code of [2, 5, 100, 101, 150, 153]) {
+  playback = initialPlayback(cuts, now)
+  dispatch({ type: "ready" })
+  dispatch({ type: "error", code, op: playback.op })
+  assert.equal(playback.error, code)
+  assert.equal(playback.playing, false)
+}
 
 console.log("review-moments self-check passed")

@@ -72,6 +72,21 @@ const round3 = (n: number) => {
   return Object.is(rounded, -0) ? 0 : rounded
 }
 
+// Preview must never synthesize a playable span from a missing or invalid cut.
+export function reviewPreviewSegments(range: {
+  start: number
+  end: number
+  primarySegments?: MediaCutSegment[] | null
+}): MediaCutSegment[] | null {
+  const segments = range.primarySegments?.length
+    ? range.primarySegments
+    : [{ startSec: range.start, endSec: range.end }]
+  return segments.every(({ startSec, endSec }, index) =>
+    Number.isFinite(startSec) && Number.isFinite(endSec) && startSec >= 0 && endSec > startSec &&
+    (!index || startSec >= segments[index - 1].endSec),
+  ) ? segments : null
+}
+
 export function resolvePrimarySegments(
   start: number,
   end: number,

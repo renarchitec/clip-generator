@@ -3,6 +3,9 @@ import { api, mediaFileUrl } from "@/lib/api"
 import { useSplitText } from "./media-source-picker"
 import { PanelImageInput } from "./panel-image-input"
 import { ReviewClipDialog } from "./review-clip-dialog"
+import { ReviewPreviewButton, ReviewPreviewDialog } from "./review-preview-dialog"
+import { getYouTubeVideoId } from "@/lib/embed"
+import { formatTimeInput } from "@/lib/time-input"
 import {
   WorkspaceSplitCutDialog,
   countWorkspaceSplitEdits,
@@ -100,6 +103,7 @@ import {
 } from "@/lib/review-moments"
 import {
   buildReviewSplitParts,
+  reviewPreviewSegments,
   validateReviewMergeMembers,
   type ReviewMergeIssueCode,
   type ReviewMergeMemberInput,
@@ -237,6 +241,14 @@ type PanelPickerState = {
 function formatMomentTime(seconds: number) {
   const total = Math.max(0, Math.round(seconds))
   return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`
+}
+
+function previewRange(range: ReviewRange) {
+  const segments = reviewPreviewSegments(range)
+  if (!segments) return null
+  const name = range.title?.trim() || [range.start, range.end]
+    .map(seconds => formatTimeInput(seconds, { preserveDecimals: true })).join("–")
+  return { name, segments }
 }
 
 type ReviewPanelProps = {
@@ -450,6 +462,8 @@ export function ReviewPanel({
   const [panelErrors, setPanelErrors] = useState<Record<string, string>>({})
   const [panelPicker, setPanelPicker] = useState<PanelPickerState | null>(null)
   const [clipDialog, setClipDialog] = useState<ClipDialogState | null>(null)
+  const [previewTarget, setPreviewTarget] = useState<PanelTarget | null>(null)
+  const previewTrigger = useRef<HTMLButtonElement | null>(null)
   const [splitCutTarget, setSplitCutTarget] = useState<
     | { kind: "candidate"; index: number; title: string; isolated?: boolean }
     | { kind: "cue"; cueKey: string; title: string; isolated?: boolean }
@@ -1411,6 +1425,45 @@ export function ReviewPanel({
     }
   }
 
+  const videoId = preview?.status === "done" && (!preview.primarySource || preview.primarySource.kind === "url")
+    ? getYouTubeVideoId(preview.primarySource?.url?.trim() || preview.url)
+    : null
+  const previewButton = (target: PanelTarget, range: ReviewRange | null, issue?: string, title?: string) => {
+    if (!videoId) return null
+    const moment = range && previewRange(range)
+    if (!moment && !issue) return null
+    return (
+      <ReviewPreviewButton
+        name={title || moment?.name || t.reviewMergedClipBadge}
+        issue={issue}
+        onOpen={trigger => {
+          previewTrigger.current = trigger
+          setPreviewTarget(target)
+        }}
+      />
+    )
+  }
+  const openMoment = (() => {
+    if (!previewTarget || !videoId) return null
+    if (previewTarget.kind === "candidate") {
+      const candidate = candidates[previewTarget.index]
+      return candidate ? previewRange(buildCandidateRange(candidate, previewTarget.index)) : null
+    }
+    if (previewTarget.kind === "cue") {
+      const cue = ungroupedCueRanges.find(range => cueRangeKey(range) === previewTarget.cueKey)
+      return cue ? previewRange(buildCueRange(cue)) : null
+    }
+    const item = activeMergedGroups.find(({ group }) => group.id === previewTarget.groupId)
+    if (!item?.validation.ok) return null
+    return {
+      name: item.group.title.trim() || item.validation.defaultTitle || t.reviewMergedClipBadge,
+      segments: item.validation.primarySegments,
+    }
+  })()
+  useEffect(() => {
+    if (previewTarget && !openMoment) setPreviewTarget(null)
+  }, [previewTarget, openMoment])
+
   const handleMergeSelected = () => {
     setMergeError("")
     const members = ungroupedMemberIds
@@ -2045,6 +2098,7 @@ export function ReviewPanel({
                             </span>
                           </span>
                         </AccordionTrigger>
+                        {previewButton(candPanelTarget, candidateRange)}
                       </div>
                       <AccordionContent className="pb-0">
                         {(selectionReason || showLegacyReason) && (
@@ -2344,7 +2398,8 @@ export function ReviewPanel({
                               </span>
                             </span>
                           </AccordionTrigger>
-                          <div className="flex shrink-0 items-center border-l border-border/50 px-1">
+                          <div className="flex shrink-0 items-center gap-1 border-l border-border/50 px-1">
+                            {previewButton(groupPanelTarget, mergedRange, groupInvalidError, groupTitle)}
                             <Tooltip>
                               <TooltipTrigger asChild>
                                 <Button
@@ -2353,7 +2408,7 @@ export function ReviewPanel({
                                   size="icon-xs"
                                   data-testid={`review-unmerge-${groupIdx}`}
                                   aria-label={t.reviewUnmerge}
-                                  className="size-11 shrink-0 text-muted-foreground hover:text-foreground sm:size-7"
+                                  className="size-11 shrink-0 text-muted-foreground hover:text-foreground md:size-7 pointer-coarse:size-11"
                                   onClick={() => handleUnmergeGroup(group.id)}
                                 >
                                   <Ungroup aria-hidden="true" className="size-3.5" />
@@ -2747,13 +2802,14 @@ export function ReviewPanel({
                         {formatMomentTime(effectiveRange.start)}–{formatMomentTime(effectiveRange.end)}
                       </span>
                     </span>
+                    {previewButton({ kind: "candidate", index }, effectiveRange)}
                     <Button
                       type="button"
                       variant="ghost"
                       size="icon-xs"
                       aria-label={t.removeRange}
                       title={t.removeRange}
-                      className="size-11 shrink-0 text-muted-foreground hover:text-destructive sm:size-7"
+                      className="size-11 shrink-0 text-muted-foreground hover:text-destructive md:size-7 pointer-coarse:size-11"
                       onClick={() =>
                         setSelectedCandidates((current) => current.filter((item) => item !== index))
                       }
@@ -2823,14 +2879,15 @@ export function ReviewPanel({
                               {renderMomentHeaderStatus(cueState, missingMedia, cueMediaGenStatus)}
                             </span>
                           </AccordionTrigger>
-                          <div className="flex shrink-0 items-center border-l border-border/50 px-1">
+                          <div className="flex shrink-0 items-center gap-1 border-l border-border/50 px-1">
+                            {previewButton(cuePanelTarget, cuePayload)}
                             <Button
                               type="button"
                               variant="ghost"
                               size="icon-xs"
                               aria-label={t.removeRange}
                               title={t.removeRange}
-                              className="size-11 shrink-0 text-muted-foreground hover:text-destructive sm:size-7"
+                              className="size-11 shrink-0 text-muted-foreground hover:text-destructive md:size-7 pointer-coarse:size-11"
                               onClick={() =>
                                 setCueRanges((current) =>
                                   current.filter((_, item) => item !== originalCueIndex),
@@ -2933,6 +2990,15 @@ export function ReviewPanel({
           </>
         )}
       </div>
+
+      <ReviewPreviewDialog
+        moment={openMoment && videoId ? { ...openMoment, videoId } : null}
+        onClose={() => setPreviewTarget(null)}
+        restoreFocus={() => {
+          const trigger = previewTrigger.current
+          if (trigger?.isConnected) trigger.focus()
+        }}
+      />
 
       {preview?.status === "done" && (() => {
         const hasInvalidGroup = activeMergedGroups.some((item) => !item.validation.ok)
