@@ -1729,14 +1729,7 @@ export function ReviewPanel({
         )}
         {!loading && !error && preview?.status !== "done" && (
           <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border/80 bg-secondary/20 px-4 py-8 text-center">
-            <span
-              aria-hidden="true"
-              className="mb-3 grid size-10 place-items-center rounded-xl border border-accent/30 bg-accent/10 text-accent"
-            >
-              <ListChecks className="size-5" />
-            </span>
-            <p className="text-sm font-medium text-foreground">{t.reviewMoments}</p>
-            <p className="mt-1.5 max-w-[260px] text-xs leading-relaxed text-muted-foreground">
+            <p className="max-w-[260px] text-xs leading-relaxed text-muted-foreground">
               {t.reviewEmptyHint}
             </p>
             <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
@@ -1745,14 +1738,15 @@ export function ReviewPanel({
                   type="button"
                   size="sm"
                   data-testid="review-panel-start"
+                  variant={isDemo ? "default" : "secondary"}
                   disabled={!hasSource || startReviewDisabled}
                   onClick={onStartReview}
-                  className="gap-1.5"
+                  className="h-auto min-h-11 whitespace-normal focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card data-[variant=secondary]:border-muted-foreground"
                 >
                   {startReviewPending ? (
-                    <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" />
+                    <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin motion-reduce:animate-none" />
                   ) : (
-                    <Sparkles aria-hidden="true" className="size-3.5" />
+                    <ListChecks aria-hidden="true" className="size-3.5" />
                   )}
                   {t.startReview}
                 </Button>
@@ -1763,6 +1757,7 @@ export function ReviewPanel({
                   size="sm"
                   variant="outline"
                   onClick={onFocusSource}
+                  className="h-auto min-h-11 border-muted-foreground whitespace-normal focus-visible:ring-ring dark:border-muted-foreground"
                 >
                   {st.source}
                 </Button>
