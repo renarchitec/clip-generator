@@ -75,7 +75,7 @@ import {
 } from "@/lib/free-crop"
 import {OutputLayoutMenu,WorkspaceLayoutPreview,useWorkspaceLayoutLabel,type WorkspaceLayoutChoice} from "@/components/workspace-layout-preview"
 import {resolveWorkspaceLayout} from "@/lib/workspace-layout"
-import { createFileRoute, Link, redirect, useNavigate, useSearch } from "@tanstack/react-router"
+import { createFileRoute, Link, redirect, useHydrated, useNavigate, useSearch } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useForm } from "@tanstack/react-form"
 import { ArrowDown, ArrowUp, ArrowUpRight, AudioLines, BookmarkCheck, CalendarClock, Captions, CheckCircle2, ChevronDown, CircleAlert, Image as ImageIcon, Inbox, Layers, LayoutPanelTop, ListChecks, LoaderCircle, Lock, PanelTop, Pencil, Play, Plus, Radio, RefreshCw, Scan, Scissors, Sparkles, Square, Subtitles, Ungroup, Users, Video, X } from "lucide-react"
@@ -90,6 +90,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Skeleton } from "@/components/ui/skeleton"
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { api, CAPTION_LANGUAGES, CUSTOM_HASHTAGS_MAX, DEFAULT_TRANSCRIPT_SOURCE, fetchSourceInfo, formatCustomHashtagsInput, isCaptionLanguage, isTranscriptSource, mediaFileUrl, parseCustomHashtags, trackUserEvent, TRANSCRIPT_SOURCES, updateWorkspace, workspacesKey, type ApiError, type CaptionLanguage, type Job, type JobInput, type JobPreview, type JobRangePayload, type JobSnapshot, type MeResponse, type TranscriptSource, type User } from "@/lib/api"
@@ -688,6 +689,11 @@ function Dashboard() {
     setSubmittingMomentKeys([])
     setPreviewExpired(false)
     initializedPreview.current = null
+  }
+  const changeReviewFirst = (checked: boolean) => {
+    if (isDemo) return
+    setReviewFirst(checked)
+    if (!checked) clearReviewSessionState()
   }
   const { from, edit: editJobId, job: selectedJobId } = useSearch({ from: "/" })
   const prefillJobId = editJobId ?? from
@@ -2585,6 +2591,71 @@ function Dashboard() {
     />
   )
   const outputOverlay = renderOutputOverlay(cropEditing)
+  const showNextStep = mode === "auto" && !isDemo && !isEditing && !isLive
+  // Match the server's Review markup until the browser can display the tab's saved choice.
+  const hydrated = useHydrated()
+  const scanFirst = mode === "auto" && (!hydrated || reviewFirst)
+  const SubmitIcon = submitting || blockingJob ? LoaderCircle
+    : showNextStep ? (scanFirst ? ListChecks : Scissors)
+    : isEditing && !scanFirst ? Pencil : ArrowUpRight
+  const submitLabel = updateJob.isPending ? t.savingJob
+    : create.isPending || blockingJob ? t.generatingClips
+    : scanFirst ? t.startReview
+    : isEditing ? t.saveAndRerun
+    : mode === "auto" ? t.generateClips
+    : isLive && formValues.ranges.length === 1 ? t.liveCreateClip
+    : t.generateManualClips.replace("{count}", String(formValues.ranges.length))
+  const submitActions = (
+    <>
+      {error && <Alert variant="destructive"><AlertDescription className="wrap-anywhere">{error}</AlertDescription></Alert>}
+      {blockingJob && (
+        <div role="status" className="flex items-start gap-2 rounded-md border border-accent/30 bg-accent/10 px-3 py-2 text-xs leading-5 text-foreground">
+          <LoaderCircle aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 animate-spin text-accent motion-reduce:animate-none" />
+          <span className="min-w-0">
+            {blockingHint}{" "}
+            {blockingJob.id !== selectedJobId && (
+              <Link to="/" search={(previous) => ({ ...previous, job: blockingJob.id })} className="font-medium text-accent underline-offset-2 hover:underline">
+                {t.viewProgress}
+              </Link>
+            )}
+          </span>
+        </div>
+      )}
+      {needsBroll && (
+        <p role="status" className="text-xs text-muted-foreground">
+          {missingPanel ? st.needPanelImages : hasInvalidBrollClip ? st.invalidBroll : st.need}
+        </p>
+      )}
+      <Button
+        data-guide-submit
+        type="submit"
+        variant={showNextStep && scanFirst ? "secondary" : "default"}
+        className="h-auto min-h-11 w-full rounded-md px-4 py-2 whitespace-normal focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card data-[variant=secondary]:border-muted-foreground"
+        aria-busy={submitting}
+        disabled={locked || Boolean(liveSourceBlock) || (isLive && mode === "auto")}
+      >
+        <SubmitIcon aria-hidden="true" className={submitting || blockingJob ? "size-4 animate-spin motion-reduce:animate-none" : "size-4"} />
+        {submitLabel}
+      </Button>
+      {blockingJob && (
+        <Button
+          type="button"
+          variant={blockingActiveClipsCount > 0 ? "secondary" : "outline"}
+          data-testid="settings-footer-cancel"
+          className="h-auto min-h-11 w-full gap-2 rounded-md px-4 py-2 whitespace-normal focus-visible:ring-ring data-[variant=outline]:border-destructive/35 data-[variant=outline]:text-destructive data-[variant=outline]:hover:bg-destructive/10"
+          disabled={stopResultJob.isPending}
+          onClick={() => stopResultJob.mutate(blockingJob.id)}
+        >
+          {cancellingJobId === blockingJob.id ? <LoaderCircle aria-hidden="true" className="size-4 animate-spin motion-reduce:animate-none" />
+            : blockingActiveClipsCount > 0 ? <CheckCircle2 aria-hidden="true" className="size-4 shrink-0" />
+            : <Square aria-hidden="true" className="size-4 shrink-0" />}
+          {cancellingJobId === blockingJob.id ? t.cancelling
+            : blockingActiveClipsCount > 0 ? t.finishJobWithCount.replace("{count}", String(blockingActiveClipsCount))
+            : t.cancelGenerate}
+        </Button>
+      )}
+    </>
+  )
 
   return <WorkspaceShell user={user}>
     <DesktopToolsBanner />
@@ -2613,7 +2684,7 @@ function Dashboard() {
             </Badge>
           ) : null}
         </div>
-        {mode === "auto" && reviewFirst ? (
+        {scanFirst ? (
           <ReviewPanel
             primarySource={primarySource}
             sourceUrl={formValues.url.trim()}
@@ -2673,31 +2744,7 @@ function Dashboard() {
             startReviewDisabled={locked || momentDetectionUnavailable}
           />
         ) : mode === "auto" ? (
-          <div className="relative flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-4 py-8 text-center">
-            <span
-              aria-hidden="true"
-              className="mb-3 grid size-10 place-items-center rounded-xl border border-border bg-secondary/50 text-muted-foreground"
-            >
-              <Sparkles className="size-5" />
-            </span>
-            <p className="text-sm font-medium text-foreground">{t.autoDirectTitle}</p>
-            <p className="mt-1.5 max-w-[260px] text-xs leading-relaxed text-muted-foreground">
-              {t.autoDirectHint}
-            </p>
-            {!isDemo && (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                data-testid="enable-review-first-btn"
-                className="mt-4 gap-1.5"
-                onClick={() => setReviewFirst(true)}
-              >
-                <ListChecks aria-hidden="true" className="size-3.5" />
-                {t.enableReviewFirst}
-              </Button>
-            )}
-          </div>
+          <p className="px-4 py-3 text-sm leading-relaxed text-muted-foreground">{t.autoDirectHint}</p>
         ) : (
           <>
             <div className="relative min-h-0 flex-1 space-y-3 overflow-y-auto px-3.5 py-3.5">
@@ -3366,7 +3413,7 @@ function Dashboard() {
       </section>
       <section
         data-testid="panel-preview-layout"
-        className="order-1 flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-sm lg:order-none lg:col-start-2 lg:row-start-1 lg:h-full"
+        className={`order-1 flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-sm lg:order-none lg:col-start-2 lg:row-start-1 lg:h-full ${showNextStep ? "lg:overflow-y-auto" : ""}`}
         aria-label={t.sourceMonitor}
       >
         <div className="flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3.5 py-2 text-sm text-muted-foreground">
@@ -3449,6 +3496,32 @@ function Dashboard() {
             </div>
           )}
         </div>
+        {showNextStep && (
+          <div className="flex shrink-0 flex-col gap-2 border-b border-border px-3.5 pt-1.5 pb-3">
+            <RadioGroup
+              aria-label={t.nextStep}
+              value={scanFirst ? "review" : "direct"}
+              onValueChange={(value) => changeReviewFirst(value === "review")}
+              className="flex flex-wrap gap-x-2 gap-y-1"
+            >
+              {(["direct", "review"] as const).map((value) => (
+                <Label
+                  key={value}
+                  htmlFor={`next-step-${value}`}
+                  className="min-h-11 min-w-0 grow rounded-md px-2 py-1.5 leading-snug hover:bg-muted active:bg-muted/80 first:font-semibold last:font-normal"
+                >
+                  <RadioGroupItem
+                    id={`next-step-${value}`}
+                    value={value}
+                    className="border-muted-foreground focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card aria-checked:border-primary aria-checked:bg-primary dark:aria-checked:bg-primary"
+                  />
+                  {value === "direct" ? t.createDirectly : t.reviewMomentsOptional}
+                </Label>
+              ))}
+            </RadioGroup>
+            {submitActions}
+          </div>
+        )}
         <div className="shrink-0 border-b border-border bg-secondary/20 px-3.5 py-2">
           <div className="flex flex-wrap items-center gap-2">
             <label htmlFor="frame-time" className="flex shrink-0 items-center gap-1.5 text-xs font-medium text-muted-foreground">
@@ -3517,7 +3590,7 @@ function Dashboard() {
           )}
           {frameError && <Alert variant="destructive" className="mt-2 px-2.5 py-1.5"><AlertDescription className="text-xs">{frameError}</AlertDescription></Alert>}
         </div>
-        <div className="relative flex min-h-0 flex-1 flex-col bg-muted/50 dark:bg-zinc-950/50">
+        <div className={`relative flex min-h-0 flex-1 flex-col bg-muted/50 dark:bg-zinc-950/50 ${showNextStep ? "lg:min-h-48" : ""}`}>
           {stageView === "source" ? (
             <div data-testid="source-video-pane" className="flex min-h-0 flex-1 flex-col">
               <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-card/40 px-3.5">
@@ -3979,21 +4052,15 @@ function Dashboard() {
                     unavailable: false,
                     onChange: setNormalizeAudio,
                   },
-                  ...(mode === "auto"
+                  ...(mode === "auto" && (isDemo || isEditing)
                     ? [{
                         key: "review-first",
                         icon: ListChecks,
                         label: t.reviewMoments,
                         hint: isDemo ? t.demoReviewRequired : t.reviewMomentsHint,
-                        checked: reviewFirst,
+                        checked: scanFirst,
                         unavailable: isDemo,
-                        onChange: (checked: boolean) => {
-                          if (isDemo) return
-                          setReviewFirst(checked)
-                          if (!checked) {
-                            clearReviewSessionState()
-                          }
-                        },
+                        onChange: changeReviewFirst,
                       }]
                     : []),
                 ].map(({ key, icon: Icon, label, hint, checked, unavailable, onChange }) => (
@@ -4768,9 +4835,21 @@ function Dashboard() {
              </Select>
              <FieldDescription id="scan-clip-goal-hint">{t.scanClipGoalHint}</FieldDescription>
            </Field>
-           {mode === "auto" ? <div className="grid gap-4 sm:grid-cols-2">{!reviewFirst && <Field><FieldLabel htmlFor="clip-count">{t.clipCount}</FieldLabel><Input id="clip-count" type="number" min={1} max={10} step={1} required value={Number.isNaN(formValues.clipCount) ? "" : formValues.clipCount} onChange={(e) => form.setFieldValue("clipCount", e.target.value === "" ? Number.NaN : Number(e.target.value))} className="h-11 rounded-md tabular-nums" /></Field>}<Field className={reviewFirst ? "sm:col-span-2" : undefined}><FieldLabel htmlFor="target-duration">{t.duration}</FieldLabel><div className="relative"><Input id="target-duration" type="number" min={15} max={maxTargetDurationSec} step={1} required value={Number.isNaN(formValues.duration) ? "" : formValues.duration} onChange={(e) => form.setFieldValue("duration", e.target.value === "" ? Number.NaN : Number(e.target.value))} className="h-11 rounded-md pr-14 tabular-nums" /><span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">{t.seconds}</span></div>{isDemo && <FieldDescription>{t.demoDurationHint}</FieldDescription>}</Field><Field className="sm:col-span-2"><div className="flex flex-wrap items-center justify-between gap-2"><FieldLabel htmlFor="clip-description">{t.description}</FieldLabel><div className="flex flex-wrap items-center gap-1.5 sm:gap-2"><span className="text-xs tabular-nums text-muted-foreground">{description.length}/500</span><BriefHistoryMenu brief={description} disabled={locked} onPick={(text) => { setDescription(text.slice(0, 500)); setPreviousBrief(null); setEnhanceError("") }}/><Button type="button" variant="outline" size="sm" className="min-h-9 gap-1 rounded-md px-2 text-xs sm:min-h-7" aria-label={t.enhanceBrief} disabled={description.trim().length < 2 || enhanceBrief.isPending || locked} onClick={() => { setEnhanceError(""); setPreviousBrief(null); enhanceBrief.mutate(description.trim()) }}>{enhanceBrief.isPending ? <LoaderCircle aria-hidden="true" className="size-3 animate-spin motion-reduce:animate-none" /> : <Sparkles aria-hidden="true" className="size-3" />}{enhanceBrief.isPending ? t.enhancingBrief : t.enhanceBrief}</Button></div></div><textarea id="clip-description" maxLength={500} rows={3} value={description} onChange={(e) => { setDescription(e.target.value); setPreviousBrief(null); setEnhanceError("") }} readOnly={enhanceBrief.isPending} placeholder={t.descriptionHint} className="w-full resize-y rounded-md border border-input bg-background px-3 py-2.5 text-sm outline-none transition read-only:opacity-70 focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50" />{previousBrief !== null && <div className="mt-1 flex justify-end"><Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground" onClick={() => { setDescription(previousBrief); setPreviousBrief(null) }}>{t.undoEnhance}</Button></div>}{enhanceError && <FieldDescription role="alert" className="text-destructive">{enhanceError}</FieldDescription>}</Field></div> : <Field><FieldLabel htmlFor="target-duration-manual">{t.duration}</FieldLabel><div className="relative"><Input id="target-duration-manual" type="number" min={15} max={maxTargetDurationSec} step={1} required value={Number.isNaN(formValues.duration) ? "" : formValues.duration} onChange={(e) => form.setFieldValue("duration", e.target.value === "" ? Number.NaN : Number(e.target.value))} className="h-11 rounded-md pr-14 tabular-nums" /><span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">{t.seconds}</span></div>{isDemo && <FieldDescription>{t.demoDurationHint}</FieldDescription>}</Field>}
+           {mode === "auto" ? <div className="grid gap-4 sm:grid-cols-2">{!scanFirst && <Field><FieldLabel htmlFor="clip-count">{t.clipCount}</FieldLabel><Input id="clip-count" type="number" min={1} max={10} step={1} required value={Number.isNaN(formValues.clipCount) ? "" : formValues.clipCount} onChange={(e) => form.setFieldValue("clipCount", e.target.value === "" ? Number.NaN : Number(e.target.value))} className="h-11 rounded-md tabular-nums" /></Field>}<Field className={scanFirst ? "sm:col-span-2" : undefined}><FieldLabel htmlFor="target-duration">{t.duration}</FieldLabel><div className="relative"><Input id="target-duration" type="number" min={15} max={maxTargetDurationSec} step={1} required value={Number.isNaN(formValues.duration) ? "" : formValues.duration} onChange={(e) => form.setFieldValue("duration", e.target.value === "" ? Number.NaN : Number(e.target.value))} className="h-11 rounded-md pr-14 tabular-nums" /><span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">{t.seconds}</span></div>{isDemo && <FieldDescription>{t.demoDurationHint}</FieldDescription>}</Field><Field className="sm:col-span-2"><div className="flex flex-wrap items-center justify-between gap-2"><FieldLabel htmlFor="clip-description">{t.description}</FieldLabel><div className="flex flex-wrap items-center gap-1.5 sm:gap-2"><span className="text-xs tabular-nums text-muted-foreground">{description.length}/500</span><BriefHistoryMenu brief={description} disabled={locked} onPick={(text) => { setDescription(text.slice(0, 500)); setPreviousBrief(null); setEnhanceError("") }}/><Button type="button" variant="outline" size="sm" className="min-h-9 gap-1 rounded-md px-2 text-xs sm:min-h-7" aria-label={t.enhanceBrief} disabled={description.trim().length < 2 || enhanceBrief.isPending || locked} onClick={() => { setEnhanceError(""); setPreviousBrief(null); enhanceBrief.mutate(description.trim()) }}>{enhanceBrief.isPending ? <LoaderCircle aria-hidden="true" className="size-3 animate-spin motion-reduce:animate-none" /> : <Sparkles aria-hidden="true" className="size-3" />}{enhanceBrief.isPending ? t.enhancingBrief : t.enhanceBrief}</Button></div></div><textarea id="clip-description" maxLength={500} rows={3} value={description} onChange={(e) => { setDescription(e.target.value); setPreviousBrief(null); setEnhanceError("") }} readOnly={enhanceBrief.isPending} placeholder={t.descriptionHint} className="w-full resize-y rounded-md border border-input bg-background px-3 py-2.5 text-sm outline-none transition read-only:opacity-70 focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50" />{previousBrief !== null && <div className="mt-1 flex justify-end"><Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground" onClick={() => { setDescription(previousBrief); setPreviousBrief(null) }}>{t.undoEnhance}</Button></div>}{enhanceError && <FieldDescription role="alert" className="text-destructive">{enhanceError}</FieldDescription>}</Field></div> : <Field><FieldLabel htmlFor="target-duration-manual">{t.duration}</FieldLabel><div className="relative"><Input id="target-duration-manual" type="number" min={15} max={maxTargetDurationSec} step={1} required value={Number.isNaN(formValues.duration) ? "" : formValues.duration} onChange={(e) => form.setFieldValue("duration", e.target.value === "" ? Number.NaN : Number(e.target.value))} className="h-11 rounded-md pr-14 tabular-nums" /><span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">{t.seconds}</span></div>{isDemo && <FieldDescription>{t.demoDurationHint}</FieldDescription>}</Field>}
       </div></div>
-        <div className="shrink-0 border-t border-border bg-card/95 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur lg:sticky lg:bottom-0 lg:pb-3 supports-[backdrop-filter]:bg-card/80">{error && <Alert variant="destructive" className="mb-3"><AlertDescription>{error}</AlertDescription></Alert>}<div className="flex flex-col items-stretch gap-3"><div className="min-w-0">{!isLive && <p className="text-xs leading-5 text-muted-foreground">{mode === "auto" ? (reviewFirst ? t.reviewSummary.replace("{duration}", Number.isFinite(formValues.duration) ? String(formValues.duration) : "—").replace("{max}", String(REVIEW_MAX_SELECTABLE)) : t.autoSummary.replace("{count}", String(formValues.clipCount)).replace("{duration}", String(formValues.duration))) : t.manualSummary.replace("{count}", String(formValues.ranges.length))}</p>}{mode === "auto" && <LlmStatus compact prominent jobStatus={jobs.data?.find((job) => ["done", "failed", "cancelled"].includes(job.status))?.status}/>}</div>{blockingJob && <div role="status" className="flex items-start gap-2 rounded-md border border-accent/30 bg-accent/10 px-3 py-2 text-xs leading-5 text-foreground"><LoaderCircle aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 animate-spin text-accent motion-reduce:animate-none"/><span className="min-w-0">{blockingHint}{blockingJob.id !== selectedJobId && <> <Link to="/" search={(previous) => ({ ...previous, job: blockingJob.id })} className="font-medium text-accent underline-offset-2 hover:underline">{t.viewProgress}</Link></>}</span></div>}{needsBroll && <p role="status" className="text-xs text-muted-foreground">{missingPanel ? st.needPanelImages : hasInvalidBrollClip ? st.invalidBroll : st.need}</p>}<Button data-guide-submit type="submit" className="h-11 w-full shrink-0 rounded-md px-4" aria-busy={submitting} disabled={locked || Boolean(liveSourceBlock) || (isLive && mode === "auto")}>{submitting || blockingJob ? <LoaderCircle aria-hidden="true" className="mr-2 size-4 animate-spin motion-reduce:animate-none"/> : isEditing && !(reviewFirst && mode === "auto") ? <Pencil aria-hidden="true" className="mr-2 size-4"/> : <ArrowUpRight className="mr-2 size-4"/>}{updateJob.isPending ? t.savingJob : create.isPending || blockingJob ? t.generatingClips : reviewFirst && mode === "auto" ? t.startReview : isEditing ? t.saveAndRerun : mode === "auto" ? t.generateClips.replace("{count}", String(formValues.clipCount)) : isLive && formValues.ranges.length === 1 ? t.liveCreateClip : t.generateManualClips.replace("{count}", String(formValues.ranges.length))}</Button>{blockingJob && <Button type="button" variant={blockingActiveClipsCount > 0 ? "secondary" : "outline"} data-testid="settings-footer-cancel" className={blockingActiveClipsCount > 0 ? "h-11 w-full shrink-0 gap-2 rounded-md px-4" : "h-11 w-full shrink-0 gap-2 rounded-md border-destructive/35 px-4 text-destructive hover:bg-destructive/10 hover:text-destructive"} disabled={stopResultJob.isPending} onClick={() => stopResultJob.mutate(blockingJob.id)}>{cancellingJobId === blockingJob.id ? <LoaderCircle aria-hidden="true" className="size-4 animate-spin"/> : blockingActiveClipsCount > 0 ? <CheckCircle2 aria-hidden="true" className="size-4 shrink-0"/> : <Square aria-hidden="true" className="size-4 shrink-0"/>}{cancellingJobId === blockingJob.id ? t.cancelling : blockingActiveClipsCount > 0 ? t.finishJobWithCount.replace("{count}", String(blockingActiveClipsCount)) : t.cancelGenerate}</Button>}</div></div>
+        <div className="flex shrink-0 flex-col gap-3 border-t border-border bg-card/95 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur lg:sticky lg:bottom-0 lg:pb-3 supports-[backdrop-filter]:bg-card/80">
+          <div className="min-w-0">
+            {!isLive && (
+              <p className="text-xs leading-5 text-muted-foreground">
+                {mode === "manual" ? t.manualSummary.replace("{count}", String(formValues.ranges.length))
+                  : scanFirst ? t.reviewSummary.replace("{duration}", Number.isFinite(formValues.duration) ? String(formValues.duration) : "—").replace("{max}", String(REVIEW_MAX_SELECTABLE))
+                  : t.autoSummary.replace("{count}", String(formValues.clipCount)).replace("{duration}", String(formValues.duration))}
+              </p>
+            )}
+            {mode === "auto" && <LlmStatus compact prominent jobStatus={jobs.data?.find((job) => ["done", "failed", "cancelled"].includes(job.status))?.status} />}
+          </div>
+          {!showNextStep && submitActions}
+        </div>
       </aside>
     </form>
     <section aria-labelledby="results-heading" className="order-4 mt-0 min-w-0 overflow-hidden rounded-xl border border-border bg-card shadow-sm lg:order-none lg:col-span-3 lg:row-start-2"><div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3"><div><h3 id="results-heading" className="font-display text-lg font-medium">{t.results}</h3></div>{resultJob && <div className="flex flex-wrap items-center gap-2">{isActive(resultJob) && <Button type="button" variant={resultActiveClips.length > 0 ? "secondary" : "outline"} size="sm" data-testid="results-header-cancel" className={resultActiveClips.length > 0 ? "min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" : "min-h-9 gap-1.5 border-destructive/35 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive sm:h-8 sm:min-h-0"} disabled={stopResultJob.isPending} onClick={() => stopResultJob.mutate(resultJob.id)}>{cancellingJobId === resultJob.id ? <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" /> : resultActiveClips.length > 0 ? <CheckCircle2 aria-hidden="true" className="size-3.5" /> : <Square aria-hidden="true" className="size-3.5" />}{cancellingJobId === resultJob.id ? t.cancelling : resultActiveClips.length > 0 ? t.finishJobWithCount.replace("{count}", String(resultActiveClips.length)) : t.cancelGenerate}</Button>}<Button type="button" variant="outline" size="sm" asChild className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0"><Link to="/" search={{ edit: resultJob.id, job: resultJob.id }}><Pencil aria-hidden="true" className="size-3.5" />{t.editJob}</Link></Button><Button type="button" variant="outline" size="sm" asChild className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0"><Link to="/" search={{ from: resultJob.id }}><RefreshCw aria-hidden="true" className="size-3.5" />{t.regenerate}</Link></Button>{publishEnabled && !isDesktop && resultActiveClips.length > 0 && <Button type="button" variant="outline" size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={() => { if (isDemo) { trackUserEvent("locked_feature_clicked", { feature: "batch_schedule", source: "studio_results" }); toast.info(t.demoPublishLocked); return } setBatchScheduleOpen(true) }}>{isDemo ? <Lock aria-hidden="true" className="size-3.5" /> : <CalendarClock aria-hidden="true" className="size-3.5" />}{t.scheduleBatch}</Button>}<Link to="/jobs/$jobId" params={{ jobId: resultJob.id }} className="inline-flex min-h-10 items-center gap-2 text-xs text-muted-foreground hover:text-foreground">{t.openFullJob}<ArrowUpRight className="size-4"/></Link></div>}</div><div className="space-y-4 p-4">
