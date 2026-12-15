@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.1.39 - 2026-12-15
+
+### New Features
+
+- Add an inline YouTube timeline preview player in Review Moments across candidate, transcript cue, merged multi-segment, and selected summary cards that streams directly from YouTube without downloading the source video, auto-stops at segment end (and auto-advances across merged segments), works across Web and Desktop (`?mode=review` loopback bridge with strict SHA-256 CSP), and falls back to `youtu.be/<ID>?t=` when embedded playback is restricted.
+  <!-- id: Menambahkan pemutar pratinjau linimasa YouTube langsung di Tinjau Momen untuk kartu kandidat, baris transkrip, gabungan multi-segmen, dan ringkasan pilihan yang memutar langsung dari YouTube tanpa mengunduh video sumber, berhenti otomatis di akhir segmen (serta lanjut otomatis antar segmen gabungan), berjalan di Web maupun Desktop (jembatan loopback `?mode=review` dengan CSP SHA-256 ketat), dan menyediakan tautan cadangan `youtu.be/<ID>?t=` saat pemutaran tertanam dibatasi. -->
+
+### Improvements
+
+- Place direct clip creation (**Create directly** with primary **Create clips now** button) above the Workspace preview alongside clearly optional **Review moments (optional)** so users can start clipping immediately without extra steps.
+  <!-- id: Menampilkan pembuatan klip langsung (**Langsung buat klip** dengan tombol utama **Buat klip sekarang**) di atas pratinjau Ruang Kerja berdampingan dengan opsi **Tinjau momen (opsional)** yang jelas agar pengguna dapat langsung membuat klip tanpa langkah tambahan. -->
+
 ## v0.1.38 - 2026-12-14
 
 ### New Features
