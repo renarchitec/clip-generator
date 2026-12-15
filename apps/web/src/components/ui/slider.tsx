@@ -8,6 +8,7 @@ function Slider({
   value,
   min = 0,
   max = 100,
+  "aria-valuetext": valueText,
   ...props
 }: React.ComponentProps<typeof SliderPrimitive.Root>) {
   const values = React.useMemo(
@@ -43,6 +44,7 @@ function Slider({
           key={index}
           aria-label={values.length === 1 ? props["aria-label"] : undefined}
           aria-labelledby={values.length === 1 ? props["aria-labelledby"] : undefined}
+          aria-valuetext={values.length === 1 ? valueText : undefined}
           className="block size-4 shrink-0 rounded-full border border-primary bg-background shadow-xs ring-ring/50 transition-[color,box-shadow,transform] hover:ring-4 focus-visible:ring-4 focus-visible:outline-hidden active:scale-105 disabled:pointer-events-none disabled:opacity-50"
         />
       ))}

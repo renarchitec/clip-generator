@@ -19,6 +19,7 @@ import {
   remapSplitPartsAfterPrimaryEdit,
   resolveActiveSplitPartAtOutputTime,
   resolvePrimarySegments,
+  reviewPreviewSegments,
   resolveSecondarySegments,
   serializeManualRangeParts,
   sliceSecondaryTimelineForWindow,
@@ -38,6 +39,17 @@ import {
   primarySegmentFrames,
   sourceToOutputFrame,
 } from './editor-nle.ts'
+
+test('Review preview uses applied raw cuts and rejects invalid ranges instead of making fallback cuts', () => {
+  const range = { start: 1.125, end: 1500 }
+  assert.deepEqual(reviewPreviewSegments(range), [{ startSec: 1.125, endSec: 1500 }])
+  const primarySegments = [{ startSec: 1.2345, endSec: 2.5 }, { startSec: 2.5, endSec: 5 }]
+  assert.equal(reviewPreviewSegments({ ...range, primarySegments }), primarySegments)
+  assert.equal(reviewPreviewSegments({ ...range, primarySegments: primarySegments.slice().reverse() }), null)
+  assert.equal(reviewPreviewSegments({ start: 1, end: 1 }), null)
+  assert.equal(reviewPreviewSegments({ start: NaN, end: 10 }), null)
+  assert.equal(reviewPreviewSegments({ start: -1, end: 2 }), null)
+})
 
 test('primary segment resolution and output/source time mapping handle deleted gaps cleanly', () => {
   const fallback = resolvePrimarySegments(10, 25, null)
