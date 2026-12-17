@@ -114,7 +114,7 @@ import {
 import { DesktopToolsBanner } from "@/components/desktop-tools-banner"
 import { LlmStatus } from "@/components/llm-status"
 import { sourceLabel } from "@/lib/format"
-import { getVideoEmbed } from "@/lib/embed"
+import { getVideoEmbed, getYouTubeVideoId } from "@/lib/embed"
 import { clipCardFromJob, JobAssembly } from "@/components/job-assembly"
 import { ClipCard } from "@/components/clip-card"
 import { ClipCardCarousel } from "@/components/clip-card-carousel"
@@ -122,6 +122,7 @@ import { BatchScheduleDialog } from "@/components/batch-schedule-dialog"
 import { useSaveWatermarkDefault, useWatermarkDefault, WatermarkManager, watermarkKey } from "@/components/watermark-manager"
 import { WatermarkMedia } from "@/components/watermark-media"
 import { ReviewPanel } from "@/components/review-panel"
+import { ReviewPreviewButton, ReviewPreviewDialog } from "@/components/review-preview-dialog"
 import {
   WorkspaceSplitCutDialog,
   countWorkspaceSplitEdits,
@@ -1680,6 +1681,26 @@ function Dashboard() {
     maxParts: MAX_SEGMENTS,
     maxStitchedSec: MANUAL_MAX_STITCHED_SEC,
   }
+  const [manualPreviewRowId, setManualPreviewRowId] = useState<string | null>(null)
+  const manualPreviewTriggerRef = useRef<HTMLButtonElement>(null)
+  const manualYoutubeVideoId = primarySource.kind === "url" && !dvrWindow ? getYouTubeVideoId(formValues.url) : null
+  const manualRows = mode === "manual" ? formValues.ranges.map((rangeRow, index) => {
+    const parts = rangeRow.parts.length ? rangeRow.parts : [{ id: `${rangeRow.id}-0`, start: rangeRow.start, end: rangeRow.end }]
+    return {
+      rangeRow,
+      parts,
+      rowTitle: `${t.clip} ${String(index + 1).padStart(2, "0")}`,
+      rowValidation: validateManualRangeParts(parts, manualValidationOptions),
+    }
+  }) : []
+  const previewRow = manualRows.find(({ rangeRow }) => rangeRow.id === manualPreviewRowId)
+  const manualMoment = manualYoutubeVideoId && previewRow?.rowValidation.valid && previewRow.rowValidation.segments
+    ? { videoId: manualYoutubeVideoId, name: previewRow.rowTitle, segments: previewRow.rowValidation.segments }
+    : null
+  useEffect(() => {
+    if (manualPreviewRowId && !manualMoment) setManualPreviewRowId(null)
+  }, [manualPreviewRowId, manualMoment])
+
   function formatManualIssue(validation: ManualRangeValidation): string {
     switch (validation.issue) {
       case "max_parts":
@@ -2322,7 +2343,8 @@ function Dashboard() {
     const el = sourcePickerRef.current
     if (!el) return
     el.scrollIntoView({ behavior: "smooth", block: "nearest" })
-    el.querySelector<HTMLElement>("input, button")?.focus()
+    const field = el.querySelector<HTMLInputElement>("input:not([type=radio])") ?? el.querySelector("button")
+    field?.focus()
   }
   const selectReframe = (next: Job["reframe"]) => {
     if (next === "free_crop") {
@@ -2595,6 +2617,7 @@ function Dashboard() {
   // Match the server's Review markup until the browser can display the tab's saved choice.
   const hydrated = useHydrated()
   const scanFirst = mode === "auto" && (!hydrated || reviewFirst)
+  const scanInSourceBar = showNextStep && scanFirst
   const SubmitIcon = submitting || blockingJob ? LoaderCircle
     : showNextStep ? (scanFirst ? ListChecks : Scissors)
     : isEditing && !scanFirst ? Pencil : ArrowUpRight
@@ -2605,6 +2628,20 @@ function Dashboard() {
     : mode === "auto" ? t.generateClips
     : isLive && formValues.ranges.length === 1 ? t.liveCreateClip
     : t.generateManualClips.replace("{count}", String(formValues.ranges.length))
+  const submitButton = (
+    <Button
+      data-guide-submit
+      type="submit"
+      className={`h-auto min-h-11 cursor-pointer rounded-md whitespace-normal focus-visible:ring-foreground focus-visible:ring-offset-2 focus-visible:ring-offset-card ${
+        scanInSourceBar ? "max-w-full px-2 py-1 text-xs min-[641px]:min-h-8 @max-[19rem]:max-w-16 @max-[19rem]:px-1 @max-[19rem]:[&_svg]:hidden" : "w-full px-4 py-2"
+      }`}
+      aria-busy={submitting}
+      disabled={locked || Boolean(liveSourceBlock) || (isLive && mode === "auto")}
+    >
+      <SubmitIcon aria-hidden="true" className={submitting || blockingJob ? "size-4 animate-spin motion-reduce:animate-none" : "size-4"} />
+      {submitLabel}
+    </Button>
+  )
   const submitActions = (
     <>
       {error && <Alert variant="destructive"><AlertDescription className="wrap-anywhere">{error}</AlertDescription></Alert>}
@@ -2626,17 +2663,7 @@ function Dashboard() {
           {missingPanel ? st.needPanelImages : hasInvalidBrollClip ? st.invalidBroll : st.need}
         </p>
       )}
-      <Button
-        data-guide-submit
-        type="submit"
-        variant={showNextStep && scanFirst ? "secondary" : "default"}
-        className="h-auto min-h-11 w-full rounded-md px-4 py-2 whitespace-normal focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card data-[variant=secondary]:border-muted-foreground"
-        aria-busy={submitting}
-        disabled={locked || Boolean(liveSourceBlock) || (isLive && mode === "auto")}
-      >
-        <SubmitIcon aria-hidden="true" className={submitting || blockingJob ? "size-4 animate-spin motion-reduce:animate-none" : "size-4"} />
-        {submitLabel}
-      </Button>
+      {!scanInSourceBar && submitButton}
       {blockingJob && (
         <Button
           type="button"
@@ -2738,7 +2765,7 @@ function Dashboard() {
             retry={startReviewScan}
             reviewRef={reviewRef}
             hasSource={hasSource}
-            onStartReview={startReviewScan}
+            onStartReview={showNextStep ? undefined : startReviewScan}
             onFocusSource={focusSourcePicker}
             startReviewPending={createPreview.isPending}
             startReviewDisabled={locked || momentDetectionUnavailable}
@@ -2764,16 +2791,14 @@ function Dashboard() {
                 </div>
               ) : <p className="text-xs leading-relaxed text-muted-foreground">{t.rangeHint}</p>}
               <div className="space-y-2.5">
-                {formValues.ranges.map((rangeRow, index) => {
+                {manualRows.map(({ rangeRow, parts, rowValidation, rowTitle }, index) => {
                   const isTwoPanelSplit = splitScreen.enabled && !threePanel
                   const validBrollClips = splitScreen.clips.filter(isValidClipSource)
                   const showTwoPanelVideoCut =
                     isTwoPanelSplit &&
                     validBrollClips.some((clip) => clip.mediaType !== "image")
-                  const parts = rangeRow.parts.length ? rangeRow.parts : [{ id: `${rangeRow.id}-0`, start: rangeRow.start, end: rangeRow.end }]
                   const isMultiPart = parts.length >= 2
                   const partsAtCap = parts.length >= MAX_SEGMENTS
-                  const rowValidation = validateManualRangeParts(parts, manualValidationOptions)
 
                   const partStates = parts.map((part, partIdx) => {
                     const pVal = rowValidation.parts[partIdx]
@@ -2890,7 +2915,6 @@ function Dashboard() {
                     }
                   }
                   const clipsFull = splitScreen.clips.length >= SPLIT_SCREEN_MAX_CLIPS
-                  const rowTitle = `${t.clip} ${String(index + 1).padStart(2, "0")}`
                   const primaryValid =
                     primarySource.kind === "upload"
                       ? Boolean(primarySource.mediaId)
@@ -2953,6 +2977,16 @@ function Dashboard() {
                         )}
                       </div>
                       <div className="flex shrink-0 items-center gap-1">
+                        {manualYoutubeVideoId && (
+                          <ReviewPreviewButton
+                            name={rowTitle}
+                            issue={rowValidation.valid ? undefined : formatManualIssue(rowValidation)}
+                            onOpen={(trigger) => {
+                              manualPreviewTriggerRef.current = trigger
+                              setManualPreviewRowId(rangeRow.id)
+                            }}
+                          />
+                        )}
                         {isMultiPart && (
                           <Tooltip>
                             <TooltipTrigger asChild>
@@ -3411,9 +3445,67 @@ function Dashboard() {
           </>
         )}
       </section>
+      <div className="order-1 flex min-h-0 min-w-0 flex-col gap-3 lg:order-none lg:col-start-2 lg:row-start-1 lg:h-full lg:overflow-y-auto">
+        <div data-guide-source ref={sourcePickerRef} className="@container shrink-0 space-y-2 rounded-xl border border-border bg-card px-3.5 py-3 shadow-sm max-[641px]:[&_[data-slot=input]]:min-h-11 max-[641px]:[&_[role=group]_button]:min-h-11">
+          <MediaSourcePicker
+            header={<h3 className="text-xs font-medium text-muted-foreground">{st.source}</h3>}
+            value={primarySource.kind === "url" ? { kind: "url", url: formValues.url } : primarySource}
+            onChange={(src) => {
+              if (rawSourceUrl !== (src.url ?? "").trim()) {
+                setKnownLiveSource(null)
+                if (isLive || previousLiveId) {
+                  form.setFieldValue("ranges", [createEmptyClipRange()])
+                  setManualTouched({})
+                  setManualSubmitted(false)
+                  setActiveManualTimeKey(null)
+                }
+              }
+              setPrimary(src)
+              form.setFieldValue("url", src.kind === "url" ? src.url ?? "" : src.mediaId ? "media://" + src.mediaId : src.clipId ? "clip://" + src.clipId : "")
+            }}
+          />
+          {isYoutubeSource && (checkingLiveSource || isLive || liveSourceBlock) && (
+            <div className="flex flex-wrap items-center gap-2">
+              {isLive && <Badge variant="secondary" className="gap-1"><Radio aria-hidden="true" className="size-3" />{t.liveNow}</Badge>}
+              <span role="status" className="text-xs text-muted-foreground">{liveSourceBlock || t.liveManualOnly}</span>
+              {!checkingLiveSource && (
+                <Button type="button" size="sm" variant="ghost" className="min-h-11 min-[641px]:min-h-8"
+                  onClick={() => void sourceInfoQuery.refetch()}>{t.liveRefresh}</Button>
+              )}
+            </div>
+          )}
+          {showNextStep && (
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <RadioGroup
+                aria-label={t.nextStep}
+                value={scanFirst ? "review" : "direct"}
+                onValueChange={(value) => changeReviewFirst(value === "review")}
+                className="mr-auto min-w-0 max-w-max flex-1 basis-44 grid-cols-2 gap-1"
+              >
+                {(["direct", "review"] as const).map((value) => (
+                  <Label
+                    key={value}
+                    htmlFor={`next-step-${value}`}
+                    className="min-h-11 cursor-pointer gap-1.5 rounded-md px-1.5 py-1 text-xs leading-snug hover:bg-muted active:bg-muted/80 min-[641px]:min-h-8"
+                  >
+                    <RadioGroupItem
+                      id={`next-step-${value}`}
+                      value={value}
+                      aria-label={value === "direct" ? t.createDirectly : t.reviewMomentsOptional}
+                      className="cursor-pointer border-muted-foreground focus-visible:ring-foreground focus-visible:ring-offset-2 focus-visible:ring-offset-card aria-checked:border-primary aria-checked:bg-primary dark:aria-checked:bg-primary"
+                    />
+                    {value === "direct" ? t.createDirectly : t.reviewMomentsPanel}
+                  </Label>
+                ))}
+              </RadioGroup>
+              {scanInSourceBar && submitButton}
+            </div>
+          )}
+          {scanInSourceBar && submitActions}
+        </div>
       <section
         data-testid="panel-preview-layout"
-        className={`order-1 flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-sm lg:order-none lg:col-start-2 lg:row-start-1 lg:h-full ${showNextStep ? "lg:overflow-y-auto" : ""}`}
+        className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-sm lg:flex-auto lg:shrink-0"
         aria-label={t.sourceMonitor}
       >
         <div className="flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3.5 py-2 text-sm text-muted-foreground">
@@ -3496,32 +3588,6 @@ function Dashboard() {
             </div>
           )}
         </div>
-        {showNextStep && (
-          <div className="flex shrink-0 flex-col gap-2 border-b border-border px-3.5 pt-1.5 pb-3">
-            <RadioGroup
-              aria-label={t.nextStep}
-              value={scanFirst ? "review" : "direct"}
-              onValueChange={(value) => changeReviewFirst(value === "review")}
-              className="flex flex-wrap gap-x-2 gap-y-1"
-            >
-              {(["direct", "review"] as const).map((value) => (
-                <Label
-                  key={value}
-                  htmlFor={`next-step-${value}`}
-                  className="min-h-11 min-w-0 grow rounded-md px-2 py-1.5 leading-snug hover:bg-muted active:bg-muted/80 first:font-semibold last:font-normal"
-                >
-                  <RadioGroupItem
-                    id={`next-step-${value}`}
-                    value={value}
-                    className="border-muted-foreground focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card aria-checked:border-primary aria-checked:bg-primary dark:aria-checked:bg-primary"
-                  />
-                  {value === "direct" ? t.createDirectly : t.reviewMomentsOptional}
-                </Label>
-              ))}
-            </RadioGroup>
-            {submitActions}
-          </div>
-        )}
         <div className="shrink-0 border-b border-border bg-secondary/20 px-3.5 py-2">
           <div className="flex flex-wrap items-center gap-2">
             <label htmlFor="frame-time" className="flex shrink-0 items-center gap-1.5 text-xs font-medium text-muted-foreground">
@@ -3590,7 +3656,7 @@ function Dashboard() {
           )}
           {frameError && <Alert variant="destructive" className="mt-2 px-2.5 py-1.5"><AlertDescription className="text-xs">{frameError}</AlertDescription></Alert>}
         </div>
-        <div className={`relative flex min-h-0 flex-1 flex-col bg-muted/50 dark:bg-zinc-950/50 ${showNextStep ? "lg:min-h-48" : ""}`}>
+        <div className="relative flex min-h-0 flex-1 flex-col bg-muted/50 lg:min-h-48 dark:bg-zinc-950/50">
           {stageView === "source" ? (
             <div data-testid="source-video-pane" className="flex min-h-0 flex-1 flex-col">
               <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-card/40 px-3.5">
@@ -3713,36 +3779,8 @@ function Dashboard() {
             </div>
           )}
         </div>
-        <div data-guide-source ref={sourcePickerRef} className="max-h-52 shrink-0 overflow-y-auto border-t border-border bg-card px-3.5 py-3">
-          <MediaSourcePicker
-            header={<h3 className="text-xs font-medium text-muted-foreground">{st.source}</h3>}
-            value={primarySource.kind === "url" ? { kind: "url", url: formValues.url } : primarySource}
-            onChange={(src) => {
-              if (rawSourceUrl !== (src.url ?? "").trim()) {
-                setKnownLiveSource(null)
-                if (isLive || previousLiveId) {
-                  form.setFieldValue("ranges", [createEmptyClipRange()])
-                  setManualTouched({})
-                  setManualSubmitted(false)
-                  setActiveManualTimeKey(null)
-                }
-              }
-              setPrimary(src)
-              form.setFieldValue("url", src.kind === "url" ? src.url ?? "" : src.mediaId ? "media://" + src.mediaId : src.clipId ? "clip://" + src.clipId : "")
-            }}
-          />
-          {isYoutubeSource && (checkingLiveSource || isLive || liveSourceBlock) && (
-            <div className="mt-2 flex flex-wrap items-center gap-2">
-              {isLive && <Badge variant="secondary" className="gap-1"><Radio aria-hidden="true" className="size-3" />{t.liveNow}</Badge>}
-              <span role="status" className="text-xs text-muted-foreground">{liveSourceBlock || t.liveManualOnly}</span>
-              {!checkingLiveSource && (
-                <Button type="button" size="sm" variant="ghost" className="min-h-10"
-                  onClick={() => void sourceInfoQuery.refetch()}>{t.liveRefresh}</Button>
-              )}
-            </div>
-          )}
-        </div>
       </section>
+      </div>
       <aside
         data-testid="panel-tools-settings"
         className="order-3 relative min-h-0 min-w-0 overflow-hidden rounded-xl border border-border bg-card shadow-sm lg:order-none lg:col-start-3 lg:row-start-1 lg:flex lg:h-full lg:max-h-full lg:flex-col"
@@ -4848,10 +4886,18 @@ function Dashboard() {
             )}
             {mode === "auto" && <LlmStatus compact prominent jobStatus={jobs.data?.find((job) => ["done", "failed", "cancelled"].includes(job.status))?.status} />}
           </div>
-          {!showNextStep && submitActions}
+          {!scanInSourceBar && submitActions}
         </div>
       </aside>
     </form>
+    <ReviewPreviewDialog
+      moment={manualMoment}
+      onClose={() => setManualPreviewRowId(null)}
+      restoreFocus={() => {
+        const trigger = manualPreviewTriggerRef.current
+        if (trigger?.isConnected) trigger.focus()
+      }}
+    />
     <section aria-labelledby="results-heading" className="order-4 mt-0 min-w-0 overflow-hidden rounded-xl border border-border bg-card shadow-sm lg:order-none lg:col-span-3 lg:row-start-2"><div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3"><div><h3 id="results-heading" className="font-display text-lg font-medium">{t.results}</h3></div>{resultJob && <div className="flex flex-wrap items-center gap-2">{isActive(resultJob) && <Button type="button" variant={resultActiveClips.length > 0 ? "secondary" : "outline"} size="sm" data-testid="results-header-cancel" className={resultActiveClips.length > 0 ? "min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" : "min-h-9 gap-1.5 border-destructive/35 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive sm:h-8 sm:min-h-0"} disabled={stopResultJob.isPending} onClick={() => stopResultJob.mutate(resultJob.id)}>{cancellingJobId === resultJob.id ? <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" /> : resultActiveClips.length > 0 ? <CheckCircle2 aria-hidden="true" className="size-3.5" /> : <Square aria-hidden="true" className="size-3.5" />}{cancellingJobId === resultJob.id ? t.cancelling : resultActiveClips.length > 0 ? t.finishJobWithCount.replace("{count}", String(resultActiveClips.length)) : t.cancelGenerate}</Button>}<Button type="button" variant="outline" size="sm" asChild className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0"><Link to="/" search={{ edit: resultJob.id, job: resultJob.id }}><Pencil aria-hidden="true" className="size-3.5" />{t.editJob}</Link></Button><Button type="button" variant="outline" size="sm" asChild className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0"><Link to="/" search={{ from: resultJob.id }}><RefreshCw aria-hidden="true" className="size-3.5" />{t.regenerate}</Link></Button>{publishEnabled && !isDesktop && resultActiveClips.length > 0 && <Button type="button" variant="outline" size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={() => { if (isDemo) { trackUserEvent("locked_feature_clicked", { feature: "batch_schedule", source: "studio_results" }); toast.info(t.demoPublishLocked); return } setBatchScheduleOpen(true) }}>{isDemo ? <Lock aria-hidden="true" className="size-3.5" /> : <CalendarClock aria-hidden="true" className="size-3.5" />}{t.scheduleBatch}</Button>}<Link to="/jobs/$jobId" params={{ jobId: resultJob.id }} className="inline-flex min-h-10 items-center gap-2 text-xs text-muted-foreground hover:text-foreground">{t.openFullJob}<ArrowUpRight className="size-4"/></Link></div>}</div><div className="space-y-4 p-4">
       <div ref={resultsJobRef}>
       {selectedJobId && selectedJob.isPending ? <div role="status" className="flex items-center gap-3 py-5 text-sm text-muted-foreground"><LoaderCircle className="size-4 animate-spin text-primary"/>{t.loading}</div> : selectedJob.isError ? <Alert variant="destructive"><AlertDescription className="flex flex-wrap items-center justify-between gap-3"><span>{t.apiError}</span><Button variant="outline" onClick={() => selectedJob.refetch()}>{t.retry}</Button></AlertDescription></Alert> : resultJob ? resultJob.status === "failed" || resultJob.status === "cancelled" ? <div className="space-y-4"><div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-destructive/25 bg-destructive/5 p-4"><div className="flex min-w-0 gap-3"><CircleAlert className="mt-0.5 size-5 shrink-0 text-destructive"/><div><p className="font-medium">{t.status[resultJob.status]}</p><p className="mt-1 break-words text-sm text-muted-foreground">{resultJob.error || (resultJob.status === "cancelled" ? t.jobCancelledFallback : t.jobFailedFallback)}</p></div></div><Button className="min-h-11" disabled={retryJob.isPending} onClick={() => retryJob.mutate()}>{retryJob.isPending && <LoaderCircle className="mr-2 size-4 animate-spin"/>}{t.retryJobInline}</Button></div>{resultActiveClips.length > 0 && <ClipCardCarousel aspectRatio={resultJob.aspectRatio} aria-label={t.readyClips}>{resultActiveClips.map((clip, index) => <ClipCard key={clip.id} clip={clipCardFromJob(resultJob, clip)} index={index} meta={`${formatClipTimecode(clip.startSec)}–${formatClipTimecode(clip.endSec)}`}/>)}</ClipCardCarousel>}</div> : <JobAssembly job={resultJob} t={t} layout="carousel"/>
