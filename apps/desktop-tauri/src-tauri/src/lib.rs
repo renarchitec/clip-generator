@@ -313,35 +313,88 @@ fn validate_external_url(url: &str) -> io::Result<()> {
     if address.is_none_or(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
         || url
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || "\"'`\\|;&<>^!()$".contains(c))
-        || (cfg!(target_os = "windows") && url.contains('%'))
-        || !Url::parse(url).is_ok_and(|parsed| parsed.has_host())
+            .any(|c| c.is_whitespace() || c.is_control() || "\"'`\\<>".contains(c))
+        || !Url::parse(url).is_ok_and(|parsed| {
+            matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
+        })
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Expected a valid HTTP(S) URL without shell metacharacters",
+            "Expected a valid HTTP(S) URL",
         ));
     }
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn open_url_windows(url: &str) -> io::Result<()> {
+    use std::{
+        ffi::{c_void, OsStr},
+        os::windows::ffi::OsStrExt,
+        ptr,
+    };
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    const SW_SHOWNORMAL: i32 = 1;
+    let operation: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+    let target: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
+    // Pass the URL directly to ShellExecuteW to avoid cmd.exe shell parsing.
+    let status = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            operation.as_ptr(),
+            target.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if status <= 32 {
+        return Err(io::Error::other(format!(
+            "Failed to open URL via ShellExecuteW (code {status})"
+        )));
+    }
+    Ok(())
+}
+
+fn launch_external_url(url: &str) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(url).spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        open_url_windows(url)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Command::new("xdg-open").arg(url).spawn()?;
+        Ok(())
+    }
+}
+
 #[tauri::command]
 fn open_external_url(url: String) -> NativeResult {
-    validate_external_url(&url)
-        .and_then(|()| {
-            #[cfg(target_os = "macos")]
-            return Command::new("open").arg(&url).spawn();
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                let mut cmd = Command::new("cmd");
-                cmd.creation_flags(0x08000000);
-                return cmd.args(["/C", "start", "", &url]).spawn();
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            Command::new("xdg-open").arg(&url).spawn()
-        })
-        .into()
+    let error = validate_external_url(&url)
+        .and_then(|()| launch_external_url(&url))
+        .err()
+        .map(|err| err.to_string());
+    NativeResult {
+        ok: error.is_none(),
+        error,
+    }
 }
 
 #[cfg(test)]
@@ -409,27 +462,44 @@ mod tests {
     fn validates_external_http_urls() {
         for url in [
             "https://www.youtube.com/watch?v=abc",
+            "https://youtu.be/dQw4w9WgXcQ?t=42",
             "http://127.0.0.1:1234/path#anchor",
+            "https://example.com/?x=1&y=2",
+            "https://example.com/%20",
+            "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&redirect_uri=https%3A%2F%2Fstudio.dartclip.app%2Fapi%2Fsocial%2Fyoutube%2Fcallback&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fyoutube.upload%20openid&state=xyz",
+            "https://www.tiktok.com/v2/auth/authorize/?client_key=abc&scope=user.info.basic%2Cvideo.upload%2Cvideo.publish&response_type=code&redirect_uri=https%3A%2F%2Fstudio.dartclip.app%2Fapi%2Fsocial%2Ftiktok%2Fcallback&state=xyz&disable_auto_auth=1",
+            "https://www.instagram.com/oauth/authorize?client_id=abc&redirect_uri=https%3A%2F%2Fstudio.dartclip.app%2Fapi%2Fsocial%2Finstagram%2Fcallback&response_type=code&scope=instagram_business_basic,instagram_business_content_publish&state=xyz",
+            "https://www.facebook.com/dialog/oauth?client_id=abc&config_id=123&display=popup&override_default_response_type=true&redirect_uri=https%3A%2F%2Fstudio.dartclip.app%2Fapi%2Fsocial%2Finstagram%2Fcallback&response_type=code&state=xyz&prompt=login",
         ] {
             assert!(validate_external_url(url).is_ok(), "{url}");
         }
         for url in [
+            "",
             "file:///tmp/x",
             "javascript:alert(1)",
+            "mailto:test@example.com",
+            "data:text/html,<h1>x</h1>",
             "https://",
             "https:///example.com",
+            "https://?a=1",
+            "https://#frag",
             "https://[invalid]",
             " https://example.com",
+            "https://example.com ",
             "https://example.com/\n",
-            "https://example.com/?x=1&y=2",
-            "https://example.com/|bad",
+            "https://example.com/\r\n",
+            "https://example.com/\0",
+            "https://example.com/\t",
             "https://example.com/\"bad",
+            "https://example.com/'bad",
+            "https://example.com/`bad",
             "https://example.com/\\bad",
+            "https://example.com/<bad>",
         ] {
-            assert!(validate_external_url(url).is_err(), "{url:?}");
+            let err = validate_external_url(url).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{url:?}");
+            assert_eq!(err.to_string(), "Expected a valid HTTP(S) URL", "{url:?}");
         }
-        #[cfg(target_os = "windows")]
-        assert!(validate_external_url("https://example.com/%20").is_err());
     }
 
     #[test]
