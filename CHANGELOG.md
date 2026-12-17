@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.1.41 - 2026-12-17
+
+### New Features
+
+- Choose from 20 new caption styles, bringing the total to **25 presets** plus **Custom**. Web, Desktop, and the Rust ASS renderer share the same presets and use the fonts already included with DartClip.
+  <!-- id: Pilih dari 20 gaya takarir baru. Kini tersedia **25 preset** dan opsi **Kustom**. Versi web, desktop, dan perender ASS di Rust menggunakan preset yang sama dengan font bawaan DartClip. -->
+- Filter presets by **Viral**, **Gaming**, **Podcast**, **Editorial**, or **Aesthetic** in Workspace and Clip Editor. Compare fonts, colors, and word highlights in live previews on each preset tile.
+  <!-- id: Di Ruang Kerja dan Editor Klip, saring preset berdasarkan kategori **Viral**, **Gim**, **Siniar**, **Editorial**, atau **Estetik**. Bandingkan font, warna, dan sorotan kata langsung lewat pratinjau kecil di setiap kartu preset. -->
+
+### Improvements
+
+- Web and desktop previews now show **Studio Paper** and **Mint Cream** without a dark text shadow, keeping captions sharp on light backgrounds just like the ASS export (`Shadow=0`).
+  <!-- id: Pratinjau web dan desktop kini menampilkan **Studio Paper** dan **Mint Cream** tanpa bayangan gelap pada teks. Takarir di atas latar terang tetap tajam seperti pada hasil ekspor ASS (`Shadow=0`). -->
+
+### Fixes
+
+- Fix OAuth links that failed to open when using **+ Add account** or **Reconnect** for YouTube, Instagram, or TikTok in **Settings > Connected accounts**. DartClip Desktop now accepts `&`, `=`, and `%` in OAuth query strings. On Windows, it opens the browser directly with `ShellExecuteW` instead of `cmd /C start`.
+  <!-- id: Memperbaiki tautan OAuth yang gagal terbuka saat memilih **+ Tambah akun** atau **Hubungkan ulang** untuk YouTube, Instagram, atau TikTok di **Pengaturan > Akun terhubung**. DartClip Desktop kini menerima karakter `&`, `=`, dan `%` dalam parameter URL OAuth. Di Windows, DartClip membuka peramban langsung melalui `ShellExecuteW` sebagai pengganti `cmd /C start`. -->
+
 ## v0.1.40 - 2026-12-17
 
 ### New Features
