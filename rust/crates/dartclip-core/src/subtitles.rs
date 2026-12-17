@@ -1390,4 +1390,28 @@ mod tests {
         assert!(ass.contains(r"0:00:08.50,0:00:08.80,Default,,0,0,0,,{\an5\pos(540,1344)}"));
         assert!(ass.contains(r"0:00:08.80,0:00:09.50,Default,,0,0,0,,{\an5\pos(540,960)}"));
     }
+
+    #[test]
+    fn ass_renders_new_caption_presets() {
+        let cues = [Cue {
+            start: 0.5,
+            end: 1.5,
+            text: "Hello world".into(),
+            words: vec![],
+        }];
+        for (preset, style_fragment, expected_text, animated) in [
+            ("comic", "Default,Bangers,96,&H00FFFFFF,&H0015CCFA,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,6,2,2,", "HELLO", true),
+            ("paper", "Default,Plus Jakarta Sans,64,&H00271811,&H002626DC,&H45FFFFFF,&H45FFFFFF,-1,0,0,0,100,100,0,0,3,14,0,2,", "Hello", false),
+            ("mint_cream", "Default,Plus Jakarta Sans,64,&H002A170F,&H00577804,&H45F5FDEC,&H45F5FDEC,-1,0,0,0,100,100,0,0,3,14,0,2,", "Hello", true),
+            ("hyper", "Default,Anton,88,&H00FFFFFF,&H00303BFF,&H00000000,&H80000000,-1,-1,0,0,100,100,0,0,1,6,2,5,", "HELLO", true),
+            ("noir", "Default,Plus Jakarta Sans,62,&H00D8D4D4,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,0,1,2,", "Hello", false),
+            ("whisper", "Default,Montserrat,64,&H00E7E4E4,&H00F9E867,&H000B0909,&H80000000,-1,-1,0,0,100,100,0,0,1,0,1,5,", "Hello", false),
+        ] {
+            let style = CaptionStyle::from_preset(preset);
+            let ass = ass_text(&cues, 1080, 1920, false, Some(&style));
+            assert!(ass.contains(style_fragment), "preset={preset}\n{ass}");
+            assert!(ass.contains(expected_text), "preset={preset}\n{ass}");
+            assert_eq!(ass.contains("fscx110"), animated, "preset={preset}");
+        }
+    }
 }
