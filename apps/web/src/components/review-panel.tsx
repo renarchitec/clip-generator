@@ -1785,7 +1785,7 @@ export function ReviewPanel({
             <p className="max-w-[260px] text-xs leading-relaxed text-muted-foreground">
               {t.reviewEmptyHint}
             </p>
-            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2 empty:hidden">
               {onStartReview && (
                 <Button
                   type="button"
