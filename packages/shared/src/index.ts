@@ -342,7 +342,34 @@ export type CaptionEffect = (typeof CAPTION_EFFECTS)[number];
 export const CAPTION_POSITIONS = ['bottom', 'center', 'top'] as const;
 export type CaptionPosition = (typeof CAPTION_POSITIONS)[number];
 
-export const CAPTION_PRESETS = ['hook', 'beast', 'boxed', 'neon', 'cinema', 'custom'] as const;
+export const CAPTION_PRESETS = [
+  'hook',
+  'beast',
+  'boxed',
+  'neon',
+  'cinema',
+  'comic',
+  'hyper',
+  'volt',
+  'coral',
+  'arcade',
+  'cyber',
+  'boss',
+  'hud',
+  'paper',
+  'slate',
+  'warm_mic',
+  'clean_talk',
+  'breaking',
+  'chronicle',
+  'noir',
+  'headline',
+  'sunset',
+  'mint_cream',
+  'royal_gold',
+  'whisper',
+  'custom',
+] as const;
 export type CaptionPreset = (typeof CAPTION_PRESETS)[number];
 
 export const CAPTION_FONT_SIZE_MIN = 44;
@@ -377,6 +404,26 @@ export const CAPTION_PRESET_STYLES: Record<Exclude<CaptionPreset, 'custom'>, Cap
   boxed: { preset: 'boxed', fontFamily: 'Plus Jakarta Sans', fontSize: 68, primaryColor: '#FFFFFF', highlightColor: '#FACC15', outlineColor: '#000000', effect: 'box', uppercase: false, position: 'bottom', italic: false, animate: false },
   neon: { preset: 'neon', fontFamily: 'Bebas Neue', fontSize: 92, primaryColor: '#FFFFFF', highlightColor: '#5CE1C4', outlineColor: '#09090B', effect: 'shadow', uppercase: true, position: 'bottom', italic: false, animate: false },
   cinema: { preset: 'cinema', fontFamily: 'Oswald', fontSize: 68, primaryColor: '#FEF08A', highlightColor: '#FFFFFF', outlineColor: '#000000', effect: 'shadow', uppercase: false, position: 'bottom', italic: false, animate: false },
+  comic: { preset: 'comic', fontFamily: 'Bangers', fontSize: 96, primaryColor: '#FFFFFF', highlightColor: '#FACC15', outlineColor: '#000000', effect: 'outline', uppercase: true, position: 'bottom', italic: false, animate: true },
+  hyper: { preset: 'hyper', fontFamily: 'Anton', fontSize: 88, primaryColor: '#FFFFFF', highlightColor: '#FF3B30', outlineColor: '#000000', effect: 'outline', uppercase: true, position: 'center', italic: true, animate: true },
+  volt: { preset: 'volt', fontFamily: 'Montserrat', fontSize: 82, primaryColor: '#F8FAFC', highlightColor: '#A3E635', outlineColor: '#14532D', effect: 'outline', uppercase: true, position: 'bottom', italic: false, animate: true },
+  coral: { preset: 'coral', fontFamily: 'Montserrat', fontSize: 80, primaryColor: '#FFF7ED', highlightColor: '#FB7185', outlineColor: '#18181B', effect: 'outline', uppercase: false, position: 'bottom', italic: false, animate: true },
+  arcade: { preset: 'arcade', fontFamily: 'Bangers', fontSize: 92, primaryColor: '#FEF08A', highlightColor: '#38BDF8', outlineColor: '#0F172A', effect: 'outline', uppercase: true, position: 'bottom', italic: false, animate: true },
+  cyber: { preset: 'cyber', fontFamily: 'Bebas Neue', fontSize: 94, primaryColor: '#E0F2FE', highlightColor: '#E879F9', outlineColor: '#1E1B4B', effect: 'shadow', uppercase: true, position: 'bottom', italic: true, animate: true },
+  boss: { preset: 'boss', fontFamily: 'Anton', fontSize: 84, primaryColor: '#FDE68A', highlightColor: '#F97316', outlineColor: '#1C1917', effect: 'outline', uppercase: true, position: 'bottom', italic: false, animate: true },
+  hud: { preset: 'hud', fontFamily: 'Oswald', fontSize: 66, primaryColor: '#E2E8F0', highlightColor: '#34D399', outlineColor: '#0F172A', effect: 'box', uppercase: true, position: 'bottom', italic: false, animate: true },
+  paper: { preset: 'paper', fontFamily: 'Plus Jakarta Sans', fontSize: 64, primaryColor: '#111827', highlightColor: '#DC2626', outlineColor: '#FFFFFF', effect: 'box', uppercase: false, position: 'bottom', italic: false, animate: false },
+  slate: { preset: 'slate', fontFamily: 'Plus Jakarta Sans', fontSize: 66, primaryColor: '#F1F5F9', highlightColor: '#38BDF8', outlineColor: '#1E293B', effect: 'box', uppercase: false, position: 'bottom', italic: false, animate: false },
+  warm_mic: { preset: 'warm_mic', fontFamily: 'Montserrat', fontSize: 68, primaryColor: '#FEF3C7', highlightColor: '#F59E0B', outlineColor: '#292524', effect: 'box', uppercase: false, position: 'bottom', italic: false, animate: true },
+  clean_talk: { preset: 'clean_talk', fontFamily: 'Plus Jakarta Sans', fontSize: 66, primaryColor: '#FFFFFF', highlightColor: '#FDE047', outlineColor: '#000000', effect: 'shadow', uppercase: false, position: 'bottom', italic: false, animate: false },
+  breaking: { preset: 'breaking', fontFamily: 'Oswald', fontSize: 74, primaryColor: '#FFFFFF', highlightColor: '#FEF08A', outlineColor: '#991B1B', effect: 'box', uppercase: true, position: 'bottom', italic: false, animate: false },
+  chronicle: { preset: 'chronicle', fontFamily: 'Oswald', fontSize: 70, primaryColor: '#E7E5E4', highlightColor: '#F59E0B', outlineColor: '#0C0A09', effect: 'shadow', uppercase: false, position: 'bottom', italic: true, animate: false },
+  noir: { preset: 'noir', fontFamily: 'Plus Jakarta Sans', fontSize: 62, primaryColor: '#D4D4D8', highlightColor: '#FFFFFF', outlineColor: '#000000', effect: 'none', uppercase: false, position: 'bottom', italic: false, animate: false },
+  headline: { preset: 'headline', fontFamily: 'Bebas Neue', fontSize: 90, primaryColor: '#F4F4F5', highlightColor: '#F97316', outlineColor: '#18181B', effect: 'outline', uppercase: true, position: 'bottom', italic: false, animate: false },
+  sunset: { preset: 'sunset', fontFamily: 'Montserrat', fontSize: 76, primaryColor: '#FFEDD5', highlightColor: '#FB923C', outlineColor: '#431407', effect: 'shadow', uppercase: false, position: 'center', italic: true, animate: true },
+  mint_cream: { preset: 'mint_cream', fontFamily: 'Plus Jakarta Sans', fontSize: 64, primaryColor: '#0F172A', highlightColor: '#047857', outlineColor: '#ECFDF5', effect: 'box', uppercase: false, position: 'bottom', italic: false, animate: true },
+  royal_gold: { preset: 'royal_gold', fontFamily: 'Bebas Neue', fontSize: 86, primaryColor: '#FEF9C3', highlightColor: '#FACC15', outlineColor: '#1E1B4B', effect: 'box', uppercase: true, position: 'bottom', italic: false, animate: false },
+  whisper: { preset: 'whisper', fontFamily: 'Montserrat', fontSize: 64, primaryColor: '#E4E4E7', highlightColor: '#67E8F9', outlineColor: '#09090B', effect: 'none', uppercase: false, position: 'center', italic: true, animate: false },
 };
 export const DEFAULT_CAPTION_STYLE: CaptionStyle = CAPTION_PRESET_STYLES.hook;
 

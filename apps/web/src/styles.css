@@ -231,6 +231,16 @@
   ::selection { background: color-mix(in oklab, var(--primary) 25%, transparent); }
 }
 
+@media (width < 48rem), (pointer: coarse) {
+  .caption-style-editor :is(button:not([role="switch"]), input:not([type="hidden"])) {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .caption-style-editor [role="switch"]::after {
+    inset: -14px -7px;
+  }
+}
+
 @utility pb-safe {
   padding-bottom: env(safe-area-inset-bottom);
 }

@@ -1,6 +1,8 @@
 import { GripHorizontal } from "lucide-react"
-import { useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react"
+import { useRef, useState, type KeyboardEvent, type PointerEvent } from "react"
 import {
+  captionEffectCss,
+  captionFontCss,
   CAPTION_POSITION_Y_MAX,
   CAPTION_POSITION_Y_MIN,
   resolveCaptionY,
@@ -33,49 +35,6 @@ function positionForY(y: number): CaptionPosition {
   return "center"
 }
 
-function scaledEffectCss(style: CaptionStyle, scale: number): CSSProperties {
-  if (style.effect === "outline") {
-    const px = Math.max(1, Math.round(6 * scale * 10) / 10)
-    const blur = Math.max(2, Math.round(14 * scale * 10) / 10)
-    const dropY = Math.max(1, Math.round(5 * scale * 10) / 10)
-    const stroke = Math.max(0.4, Math.round(2.5 * scale * 10) / 10)
-    return {
-      WebkitTextStroke: `${stroke}px ${style.outlineColor}`,
-      paintOrder: "stroke fill",
-      textShadow: [
-        `-${px}px -${px}px 0 ${style.outlineColor}`,
-        `0 -${px}px 0 ${style.outlineColor}`,
-        `${px}px -${px}px 0 ${style.outlineColor}`,
-        `-${px}px 0 0 ${style.outlineColor}`,
-        `${px}px 0 0 ${style.outlineColor}`,
-        `-${px}px ${px}px 0 ${style.outlineColor}`,
-        `0 ${px}px 0 ${style.outlineColor}`,
-        `${px}px ${px}px 0 ${style.outlineColor}`,
-        `0 ${dropY}px ${blur}px rgb(0 0 0 / 55%)`,
-      ].join(", "),
-    }
-  }
-  if (style.effect === "shadow") {
-    const offY = Math.max(1, Math.round(5 * scale * 10) / 10)
-    const tightBlur = Math.max(1, Math.round(4 * scale * 10) / 10)
-    const softY = Math.max(2, Math.round(12 * scale * 10) / 10)
-    const softBlur = Math.max(4, Math.round(26 * scale * 10) / 10)
-    const stroke = Math.max(0.25, Math.round(1.2 * scale * 10) / 10)
-    return {
-      WebkitTextStroke: `${stroke}px ${style.outlineColor}`,
-      textShadow: `0 ${offY}px ${tightBlur}px ${style.outlineColor}, 0 ${softY}px ${softBlur}px rgb(0 0 0 / 70%)`,
-    }
-  }
-  if (style.effect === "box") {
-    return {
-      textShadow: `0 ${Math.max(1, Math.round(3 * scale))}px ${Math.max(2, Math.round(8 * scale))}px rgb(0 0 0 / 45%)`,
-    }
-  }
-  return {
-    textShadow: `0 ${Math.max(1, Math.round(3 * scale))}px ${Math.max(2, Math.round(8 * scale))}px rgb(0 0 0 / 75%)`,
-  }
-}
-
 export function SubtitleOverlay({
   style,
   twoSpeakers = false,
@@ -92,15 +51,7 @@ export function SubtitleOverlay({
   const y = resolveCaptionY(style, twoSpeakers)
   const scale = frameHeightPx > 0 ? frameHeightPx / 1920 : 0.2
   const fontSize = Math.max(10, Math.round(style.fontSize * scale))
-  const effectCss = scaledEffectCss(style, scale)
-
-  const boxWordStyle: CSSProperties | undefined = style.effect === "box"
-    ? {
-        backgroundColor: `${style.outlineColor}bf`,
-        borderRadius: Math.max(3, Math.round(14 * scale)),
-        padding: `${Math.max(2, Math.round(8 * scale))}px ${Math.max(4, Math.round(14 * scale))}px`,
-      }
-    : undefined
+  const effectCss = captionEffectCss(style, scale)
 
   const sampleParts = t.subtitleOverlaySample.trim().split(/\s+/)
   const firstWord = sampleParts[0] || "Sample"
@@ -211,13 +162,7 @@ export function SubtitleOverlay({
         </span>
         <span
           className="flex flex-wrap items-center justify-center gap-x-[0.26em] gap-y-[0.12em] text-center leading-[1.08]"
-          style={{
-            fontFamily: `"${style.fontFamily}", sans-serif`,
-            fontWeight: 700,
-            fontSize,
-            fontStyle: style.italic ? "italic" : "normal",
-            textTransform: style.uppercase ? "uppercase" : "none",
-          }}
+          style={captionFontCss(style, fontSize)}
         >
           {hasTimedCaptions && activeCaption ? (
             activeCaption.words.map((word, idx) => {
@@ -229,7 +174,6 @@ export function SubtitleOverlay({
                   style={{
                     color: isActive ? style.highlightColor : style.primaryColor,
                     ...effectCss,
-                    ...boxWordStyle,
                   }}
                 >
                   {word}
@@ -238,12 +182,12 @@ export function SubtitleOverlay({
             })
           ) : (
             <>
-              <span style={{ color: style.primaryColor, ...effectCss, ...boxWordStyle }}>
+              <span style={{ color: style.primaryColor, ...effectCss }}>
                 {firstWord}
               </span>
               <span
                 className={`inline-block transition-transform duration-150 ${style.animate ? "scale-105" : ""}`}
-                style={{ color: style.highlightColor, ...effectCss, ...boxWordStyle }}
+                style={{ color: style.highlightColor, ...effectCss }}
               >
                 {highlightWord}
               </span>

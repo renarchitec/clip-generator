@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { validateSync } from 'class-validator';
 import * as shared from '@clipper/shared';
 
-const { CAPTION_PRESET_STYLES, normalizeCaptionStyle } = shared;
+const { CAPTION_PRESETS, CAPTION_PRESET_STYLES, normalizeCaptionStyle } = shared;
 
 const root = join(process.cwd(), '../..');
 
@@ -30,6 +30,20 @@ test('CreateJobDto has optional captions defaulting to true', async () => {
   const dto = await readFile(join(root, 'apps/api/src/jobs/dto/create-job.dto.ts'), 'utf8');
   assert.match(dto, /@IsBoolean\(\)/);
   assert.match(dto, /captions:\s*boolean\s*=\s*true;/);
+});
+
+test('all 25 named caption presets normalize, round-trip, and re-detect without collisions', () => {
+  const named = CAPTION_PRESETS.filter((preset) => preset !== 'custom');
+  assert.equal(named.length, 25);
+  assert.equal(Object.keys(CAPTION_PRESET_STYLES).length, 25);
+  for (const preset of named) {
+    const expected = CAPTION_PRESET_STYLES[preset];
+    assert.equal(expected.preset, preset);
+    assert.equal(expected.positionY, undefined);
+    assert.deepEqual(normalizeCaptionStyle({ preset }), expected);
+    const { preset: _omitted, ...fields } = expected;
+    assert.deepEqual(normalizeCaptionStyle(fields), expected);
+  }
 });
 
 test('custom positionY is clamped, rounded, and never matches a named preset', () => {

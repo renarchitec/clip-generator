@@ -94,7 +94,7 @@ import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { api, CAPTION_LANGUAGES, CUSTOM_HASHTAGS_MAX, DEFAULT_TRANSCRIPT_SOURCE, fetchSourceInfo, formatCustomHashtagsInput, isCaptionLanguage, isTranscriptSource, mediaFileUrl, parseCustomHashtags, trackUserEvent, TRANSCRIPT_SOURCES, updateWorkspace, workspacesKey, type ApiError, type CaptionLanguage, type Job, type JobInput, type JobPreview, type JobRangePayload, type JobSnapshot, type MeResponse, type TranscriptSource, type User } from "@/lib/api"
-import { DEFAULT_CAPTION_STYLE, detectCaptionPreset, normalizeCaptionStyle, type CaptionStyle } from "@/lib/caption-style"
+import { DEFAULT_CAPTION_STYLE, normalizeCaptionStyle, type CaptionStyle } from "@/lib/caption-style"
 import { CaptionStyleEditor } from "@/components/caption-style-editor"
 import { WorkspaceShell } from "@/components/chrome"
 import { PostGenerateFeedback } from "@/components/feedback"
@@ -4256,7 +4256,7 @@ function Dashboard() {
               </div>
             </Field>
            {captions && <Field className="rounded-lg border border-border/80 bg-secondary/20 p-3">
-             <div className="flex items-center justify-between gap-2"><FieldLabel>{t.captionStyle}</FieldLabel><div className="flex items-center gap-1.5"><Badge variant="secondary" className="text-[10px]">{t.captionPresetNames[detectCaptionPreset(captionStyle)]}</Badge>{detectCaptionPreset(captionStyle) !== "hook" && <Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-[10px]" onClick={() => setCaptionStyle({ ...DEFAULT_CAPTION_STYLE })}>{t.captionReset}</Button>}</div></div>
+             <FieldLabel>{t.captionStyle}</FieldLabel>
              <FieldDescription className="mb-3 text-xs">{t.captionStyleHint}</FieldDescription>
              <CaptionStyleEditor value={captionStyle} onChange={setCaptionStyle} twoSpeakers={twoSpeakers} />
            </Field>}
