@@ -2,6 +2,16 @@ import { isDesktopBuild } from "@/lib/desktop"
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react"
 
 export type Language = "en" | "id"
+
+const captionPresetNames = {
+  hook: "Hook", beast: "Beast", boxed: "Boxed", neon: "Neon", cinema: "Cinema",
+  comic: "Comic Pop", hyper: "Hyper Punch", volt: "Volt", coral: "Coral",
+  arcade: "Arcade", cyber: "Cyber", boss: "Boss", hud: "HUD",
+  paper: "Studio Paper", slate: "Slate", warm_mic: "Warm Mic", clean_talk: "Clean Talk",
+  breaking: "Breaking News", chronicle: "Chronicle", noir: "Noir Minimal", headline: "Headline",
+  sunset: "Sunset", mint_cream: "Mint Cream", royal_gold: "Royal Gold", whisper: "Whisper Italic",
+}
+
 const messages = {
   en: {
     desktop: {
@@ -259,8 +269,10 @@ const messages = {
     captionsNote: "YouTube subtitles are required for all supported video links.",
     captionStyle: "Subtitle style",
     captionStyleHint: "Preview and tune how the burned-in subtitles look.",
-    captionPreviewSample: "MAKE MOMENTS POP",
-    captionPresetNames: { hook: "Hook", beast: "Beast", boxed: "Boxed", neon: "Neon", cinema: "Cinema", custom: "Custom" },
+    captionPreviewSample: "Save this clip",
+    captionPresetNames: { ...captionPresetNames, custom: "Custom" },
+    captionCategory: "Subtitle category",
+    captionCategories: { all: "All", viral: "Viral", gaming: "Gaming", podcast: "Podcast", editorial: "Editorial", aesthetic: "Aesthetic" },
     captionCustom: "Custom style",
     captionCustomBadge: "Active",
     captionReset: "Reset",
@@ -2064,8 +2076,10 @@ const messages = {
     captionsNote: "Subtitle YouTube diperlukan untuk semua tautan video yang didukung.",
     captionStyle: "Gaya takarir",
     captionStyleHint: "Lihat dan atur tampilan takarir yang dibakar ke video.",
-    captionPreviewSample: "BUAT MOMEN BERKESAN",
-    captionPresetNames: { hook: "Hook", beast: "Beast", boxed: "Boxed", neon: "Neon", cinema: "Cinema", custom: "Kustom" },
+    captionPreviewSample: "Simpan klip ini",
+    captionPresetNames: { ...captionPresetNames, custom: "Kustom" },
+    captionCategory: "Kategori takarir",
+    captionCategories: { all: "Semua", viral: "Viral", gaming: "Gim", podcast: "Siniar", editorial: "Editorial", aesthetic: "Estetik" },
     captionCustom: "Gaya kustom",
     captionCustomBadge: "Aktif",
     captionReset: "Atur ulang",

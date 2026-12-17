@@ -1,17 +1,20 @@
-import { useState } from "react"
-import { RotateCcw, WandSparkles } from "lucide-react"
+import { useRef, useState } from "react"
+import { RotateCcw, SlidersHorizontal } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
   CAPTION_EFFECTS,
   CAPTION_FONT_SIZE_MAX,
   CAPTION_FONT_SIZE_MIN,
   CAPTION_FONTS,
-  CAPTION_PRESETS,
+  captionEffectCss,
+  captionFontCss,
+  NAMED_CAPTION_PRESETS,
   CAPTION_PRESET_STYLES,
   CAPTION_POSITIONS,
   DEFAULT_CAPTION_STYLE,
@@ -20,7 +23,7 @@ import {
   type CaptionEffect,
   type CaptionFont,
   type CaptionPosition,
-  type CaptionPreset,
+  type NamedCaptionPreset,
   type CaptionStyle,
 } from "@/lib/caption-style"
 import { useT } from "@/lib/i18n"
@@ -33,56 +36,37 @@ const fontSizes = [
 ]
 const swatches = ["#FFFFFF", "#000000", "#FACC15", "#5CE1C4", "#FF5D5D"]
 
-function captionEffect(style: CaptionStyle): React.CSSProperties {
-  if (style.effect === "outline") {
-    return {
-      WebkitTextStroke: "0.4px",
-      paintOrder: "stroke fill",
-      textShadow: `-2px -2px 0 ${style.outlineColor}, 0 -2px 0 ${style.outlineColor}, 2px -2px 0 ${style.outlineColor}, -2px 0 0 ${style.outlineColor}, 2px 0 0 ${style.outlineColor}, -2px 2px 0 ${style.outlineColor}, 0 2px 0 ${style.outlineColor}, 2px 2px 0 ${style.outlineColor}, 0 4px 9px rgb(0 0 0 / 55%)`,
-    }
-  }
-  if (style.effect === "shadow") {
-    return {
-      WebkitTextStroke: `0.3px ${style.outlineColor}`,
-      textShadow: `0 3px 2px ${style.outlineColor}, 0 8px 18px rgb(0 0 0 / 70%)`,
-    }
-  }
-  return { textShadow: style.effect === "none" ? "0 2px 5px rgb(0 0 0 / 80%)" : "0 2px 6px rgb(0 0 0 / 45%)" }
-}
+const categories = {
+  all: NAMED_CAPTION_PRESETS,
+  viral: ["hook", "beast", "comic", "hyper", "volt", "coral"],
+  gaming: ["neon", "arcade", "cyber", "boss", "hud"],
+  podcast: ["boxed", "paper", "slate", "warm_mic", "clean_talk"],
+  editorial: ["cinema", "breaking", "chronicle", "noir", "headline"],
+  aesthetic: ["sunset", "mint_cream", "royal_gold", "whisper"],
+} satisfies Record<string, NamedCaptionPreset[]>
+type Category = keyof typeof categories
 
-function PreviewText({ value, sample, twoSpeakers }: { value: CaptionStyle; sample: string[]; twoSpeakers: boolean }) {
-  const fontSize = Math.max(10, Math.min(22, value.fontSize / 4))
-  const common = captionEffect(value)
-  const resolvedY = resolveCaptionY(value, twoSpeakers)
-  const hasCustomY = value.positionY != null
-  const placement = value.position === "top" ? "items-start pt-3" : value.position === "center" ? "items-center" : "items-end pb-3"
-  return <div className={`absolute inset-0 flex justify-center px-4 ${hasCustomY ? "" : placement}`}>
-    {twoSpeakers && <div aria-hidden="true" className="absolute left-0 right-0 top-1/2 border-t border-dashed border-white/30" />}
-    <p
-      className={`${hasCustomY ? "absolute left-1/2 w-[92%] -translate-x-1/2 -translate-y-1/2" : "relative"} flex max-w-full flex-wrap justify-center gap-x-1.5 gap-y-0.5 text-center leading-none`}
-      style={{
-        ...(hasCustomY ? { top: `${Math.max(18, Math.min(82, resolvedY * 100))}%` } : {}),
-        fontFamily: `"${value.fontFamily}", sans-serif`,
-        fontSize,
-        fontStyle: value.italic ? "italic" : "normal",
-        textTransform: value.uppercase ? "uppercase" : "none",
-      }}
+function PreviewText({ value, sample, mini = false }: { value: CaptionStyle; sample: string[]; mini?: boolean }) {
+  const fontSize = mini ? Math.max(12, value.fontSize / 5.5) : Math.min(22, value.fontSize / 4)
+  const effect = captionEffectCss(value, fontSize / value.fontSize)
+  // Swatches show the palette directly. The monitor composites it over video.
+  if (value.effect === "box") effect.backgroundColor = value.outlineColor
+  return (
+    <span
+      className="flex flex-wrap items-center justify-center gap-x-[0.26em] gap-y-1 text-center leading-[1.08]"
+      style={captionFontCss(value, fontSize)}
     >
       {sample.map((word, index) => (
         <span
-          key={`${word}-${index}`}
-          className={`inline-block transition-transform duration-150 ${value.animate && index === 1 ? "scale-105" : ""}`}
-          style={{
-            color: index === 1 ? value.highlightColor : value.primaryColor,
-            ...common,
-            ...(value.effect === "box" ? { backgroundColor: `${value.outlineColor}bf`, borderRadius: 5, padding: "3px 5px" } : {}),
-          }}
+          key={index}
+          className={value.animate && index === 1 ? "scale-105" : undefined}
+          style={{ ...effect, color: index === 1 ? value.highlightColor : value.primaryColor }}
         >
           {word}
         </span>
       ))}
-    </p>
-  </div>
+    </span>
+  )
 }
 
 function ColorControl({ label, color, onChange, id }: { label: string; color: string; onChange: (value: string) => void; id: string }) {
@@ -90,7 +74,7 @@ function ColorControl({ label, color, onChange, id }: { label: string; color: st
     <label htmlFor={id} className="min-w-0 text-[11px] text-muted-foreground">{label}</label>
     <div className="flex flex-wrap items-center gap-1.5">
       {swatches.map((swatch) => <Button key={swatch} type="button" variant="ghost" size="icon-xs" aria-label={`${label} ${swatch}`} aria-pressed={color.toUpperCase() === swatch} onClick={() => onChange(swatch)} className={`size-7 rounded-full border border-black/15 sm:size-5 transition-transform hover:scale-110 focus-visible:outline-2 focus-visible:outline-ring ${color.toUpperCase() === swatch ? "ring-2 ring-accent ring-offset-1 ring-offset-background" : ""}`} style={{ backgroundColor: swatch }} />)}
-      <input id={id} type="color" value={color} onChange={(event) => onChange(event.target.value.toUpperCase())} className="size-9 cursor-pointer rounded-full sm:size-7 border-0 bg-transparent p-0" aria-label={`${label} custom color`} />
+      <input id={id} type="color" value={color} onChange={(event) => onChange(event.target.value.toUpperCase())} className="size-9 cursor-pointer rounded-full sm:size-7 border-0 bg-transparent p-0" />
     </div>
   </div>
 }
@@ -98,24 +82,30 @@ function ColorControl({ label, color, onChange, id }: { label: string; color: st
 export function CaptionStyleEditor({ value, onChange, twoSpeakers = false }: { value: CaptionStyle; onChange: (style: CaptionStyle) => void; twoSpeakers?: boolean }) {
   const t = useT()
   const [expanded, setExpanded] = useState(value.preset === "custom")
+  const [category, setCategory] = useState<Category>("all")
+  const grid = useRef<HTMLDivElement>(null)
   const update = (patch: Partial<CaptionStyle>) => {
     setExpanded(true)
     onChange(updateCaptionStyle(value, patch))
   }
-  const presetLabel = (preset: Exclude<CaptionPreset, "custom">) => t.captionPresetNames[preset]
   const selectedSize = fontSizes.find((item) => item.size === value.fontSize)?.label ?? ""
   const sample = t.captionPreviewSample.split(" ")
-  const words = sample.length >= 3 ? sample.slice(0, 3) : ["MAKE", "MOMENTS", "POP"]
+  const miniSample = sample.slice(-2)
+  const y = resolveCaptionY(value, twoSpeakers)
+  const position = y === 0.5 ? "center" : value.position
 
   const hasCustomY = value.positionY != null
   const customYPercent = hasCustomY ? Math.round((value.positionY as number) * 100) : null
 
-  return <div className="space-y-3">
-    <div className="relative aspect-[16/7] min-h-[82px] overflow-hidden rounded-md border border-white/10 bg-[radial-gradient(ellipse_at_50%_100%,#334155_0%,#171d27_48%,#0b0f16_100%)] shadow-inner">
-      <div aria-hidden="true" className="absolute inset-0 opacity-[0.12]" style={{ backgroundImage: "linear-gradient(rgb(255 255 255 / 16%) 1px, transparent 1px), linear-gradient(90deg, rgb(255 255 255 / 16%) 1px, transparent 1px)", backgroundSize: "18px 18px", maskImage: "radial-gradient(ellipse at center, black, transparent 80%)" }} />
-      <Badge variant="secondary" className="absolute right-2 top-2 z-10 h-5 bg-black/35 font-mono text-[9px] tabular-nums text-white/85 backdrop-blur">{hasCustomY ? `Y: ${customYPercent}%` : { top: t.captionPositionNames.top, center: t.captionPositionNames.center, bottom: t.captionPositionNames.bottom }[value.position]}</Badge>
-      <PreviewText value={value} sample={words} twoSpeakers={twoSpeakers} />
-      {twoSpeakers && <span className="absolute left-2 top-1/2 -translate-y-1/2 text-[8px] uppercase tracking-widest text-white/35">{t.twoSpeakers}</span>}
+  return <div className="caption-style-editor @container space-y-3">
+    <div className="relative h-24 rounded-md bg-slate-900 text-white">
+      <div className={`absolute inset-x-2 flex justify-between gap-1 text-[11px] ${y < 0.35 ? "bottom-1.5" : "top-1.5"}`}>
+        <span className="font-medium">{t.captionPresetNames[value.preset]}</span>
+        <span className="text-slate-300">{hasCustomY ? `Y: ${customYPercent}%` : t.captionPositionNames[position]}</span>
+      </div>
+      <div className="absolute inset-x-2 -translate-y-1/2" style={{ top: `${Math.max(20, Math.min(80, y * 100))}%` }}>
+        <PreviewText value={value} sample={sample} />
+      </div>
     </div>
     {hasCustomY ? (
       <div className="flex items-center justify-between gap-2 rounded-md border border-accent/30 bg-accent/10 px-2.5 py-1.5">
@@ -138,21 +128,74 @@ export function CaptionStyleEditor({ value, onChange, twoSpeakers = false }: { v
       <p className="text-[11px] leading-relaxed text-muted-foreground">{t.captionDragOnMonitorHint}</p>
     )}
 
-    <div className="grid grid-cols-3 gap-1.5">
-      {CAPTION_PRESETS.filter((preset): preset is Exclude<CaptionPreset, "custom"> => preset !== "custom").map((preset) => {
-        const style = CAPTION_PRESET_STYLES[preset]
-        const active = value.preset === preset
-        return <button key={preset} type="button" aria-pressed={active} onClick={() => { onChange(updateCaptionStyle(value, { preset })); setExpanded(false) }} className={`min-w-0 rounded-md border p-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${active ? "border-accent bg-accent/15" : "border-border/80 bg-background/40 hover:bg-secondary/70"}`}>
-          <span className="block truncate text-center text-[17px] leading-5" style={{ fontFamily: `"${style.fontFamily}", sans-serif`, color: style.highlightColor, textShadow: `0 1px 2px ${style.outlineColor}` }}>Aa</span>
-          <span className="mt-0.5 block truncate text-center text-[10px] font-medium">{presetLabel(preset)}</span>
-        </button>
-      })}
+    <ToggleGroup
+      type="single"
+      aria-label={t.captionCategory}
+      value={category}
+      onValueChange={(next) => { if (next) setCategory(next as Category) }}
+      className="grid w-full grid-cols-2 gap-1 @min-[15rem]:grid-cols-3"
+    >
+      {(Object.keys(categories) as Category[]).map((key) => (
+        <ToggleGroupItem
+          key={key}
+          value={key}
+          className="h-auto min-h-7 min-w-0 rounded-md bg-secondary/60 px-1 py-1 text-xs whitespace-normal transition-none hover:bg-secondary active:bg-muted focus-visible:ring-foreground focus-visible:ring-offset-2 focus-visible:ring-offset-background data-[state=on]:bg-primary data-[state=on]:font-bold data-[state=on]:text-primary-foreground"
+        >
+          {t.captionCategories[key]}{key === "all" && ` (${NAMED_CAPTION_PRESETS.length})`}
+        </ToggleGroupItem>
+      ))}
+    </ToggleGroup>
+
+    <div
+      key={category}
+      ref={grid}
+      role="group"
+      aria-label={t.captionStyle}
+      className="grid max-h-52 grid-cols-[repeat(auto-fill,minmax(min(100%,6.5rem),1fr))] gap-1.5 overflow-y-auto overscroll-contain p-1 [scrollbar-width:thin]"
+    >
+      {categories[category].map((preset) => (
+        <Button
+          key={preset}
+          type="button"
+          variant="ghost"
+          aria-pressed={value.preset === preset}
+          onClick={() => {
+            onChange(updateCaptionStyle(value, { preset }))
+            setExpanded(false)
+          }}
+          className="h-auto min-w-0 flex-col gap-1 rounded-md p-1 text-xs leading-4 whitespace-normal transition-none hover:bg-secondary focus-visible:ring-2 focus-visible:ring-foreground focus-visible:ring-offset-2 focus-visible:ring-offset-background aria-pressed:border-primary aria-pressed:bg-secondary aria-pressed:font-bold aria-pressed:ring-1 aria-pressed:ring-primary"
+        >
+          <span aria-hidden="true" className="flex min-h-8 w-full items-center justify-center rounded-sm bg-slate-900">
+            <PreviewText value={CAPTION_PRESET_STYLES[preset]} sample={miniSample} mini />
+          </span>
+          {t.captionPresetNames[preset]}
+        </Button>
+      ))}
     </div>
 
-    <div className="relative flex items-center justify-between gap-2 rounded-md border border-border/70 bg-background/40 px-2.5 py-1.5">
-      <div className="flex min-w-0 items-center gap-2"><WandSparkles className="size-3.5 shrink-0 text-accent" /><span className="text-xs font-medium">{t.captionCustom}</span>{value.preset === "custom" && <Badge variant="secondary" className="h-5 text-[9px]">{t.captionCustomBadge}</Badge>}</div>
+    <div className="relative flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-background/40 px-2.5 py-1.5">
+      <div className="flex min-w-0 items-center gap-2"><SlidersHorizontal aria-hidden className="size-3.5 shrink-0" /><span className="text-xs font-medium">{t.captionCustom}</span>{value.preset === "custom" && <Badge variant="secondary" className="h-5 text-[9px]">{t.captionCustomBadge}</Badge>}</div>
       <div className="flex items-center gap-1.5">
-        {value.preset !== "hook" && <Button type="button" variant="ghost" size="sm" aria-label={t.captionReset} className="h-7 px-2 text-[10px]" onClick={() => { onChange({ ...DEFAULT_CAPTION_STYLE }); setExpanded(false) }}><RotateCcw className="mr-1 size-3" />{t.captionReset}</Button>}
+        {value.preset !== "hook" && <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label={t.captionReset}
+              className="focus-visible:ring-foreground"
+              onClick={() => {
+                onChange({ ...DEFAULT_CAPTION_STYLE })
+                grid.current?.scrollTo({ top: 0 })
+                setCategory("all")
+                setExpanded(false)
+              }}
+            >
+              <RotateCcw aria-hidden />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>{t.captionReset}</TooltipContent>
+        </Tooltip>}
         <Switch aria-label={t.captionCustom} checked={expanded} onCheckedChange={setExpanded} />
       </div>
     </div>

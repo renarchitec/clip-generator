@@ -1,163 +1,36 @@
-export const CAPTION_FONTS = [
-  "Anton",
-  "Bebas Neue",
-  "Montserrat",
-  "Plus Jakarta Sans",
-  "Oswald",
-  "Bangers",
-] as const
-export type CaptionFont = (typeof CAPTION_FONTS)[number]
+import {
+  CAPTION_POSITION_Y_MAX,
+  CAPTION_POSITION_Y_MIN,
+  CAPTION_PRESETS,
+  CAPTION_PRESET_STYLES,
+  DEFAULT_CAPTION_STYLE,
+  normalizeCaptionStyle as normalizeSharedStyle,
+  type CaptionPreset,
+  type CaptionStyle,
+} from "@clipper/shared"
+import type { CSSProperties } from "react"
 
-export const CAPTION_EFFECTS = ["outline", "shadow", "box", "none"] as const
-export type CaptionEffect = (typeof CAPTION_EFFECTS)[number]
+export {
+  CAPTION_EFFECTS,
+  CAPTION_FONT_SIZE_MAX,
+  CAPTION_FONT_SIZE_MIN,
+  CAPTION_FONTS,
+  CAPTION_POSITIONS,
+  CAPTION_POSITION_Y_MAX,
+  CAPTION_POSITION_Y_MIN,
+  CAPTION_PRESETS,
+  CAPTION_PRESET_STYLES,
+  DEFAULT_CAPTION_FONT_SIZE,
+  DEFAULT_CAPTION_STYLE,
+  type CaptionEffect,
+  type CaptionFont,
+  type CaptionPosition,
+  type CaptionPreset,
+  type CaptionStyle,
+} from "@clipper/shared"
 
-export const CAPTION_POSITIONS = ["bottom", "center", "top"] as const
-export type CaptionPosition = (typeof CAPTION_POSITIONS)[number]
-
-export const CAPTION_PRESETS = [
-  "hook",
-  "beast",
-  "boxed",
-  "neon",
-  "cinema",
-  "custom",
-] as const
-export type CaptionPreset = (typeof CAPTION_PRESETS)[number]
 export type NamedCaptionPreset = Exclude<CaptionPreset, "custom">
-
-export const NAMED_CAPTION_PRESETS: readonly NamedCaptionPreset[] = [
-  "hook",
-  "beast",
-  "boxed",
-  "neon",
-  "cinema",
-] as const
-
-export const CAPTION_FONT_SIZE_MIN = 44
-export const CAPTION_FONT_SIZE_MAX = 120
-export const DEFAULT_CAPTION_FONT_SIZE = 80
-export const CAPTION_POSITION_Y_MIN = 0.05
-export const CAPTION_POSITION_Y_MAX = 0.95
-
-export type CaptionStyle = {
-  preset: CaptionPreset
-  fontFamily: CaptionFont
-  fontSize: number
-  primaryColor: string
-  highlightColor: string
-  outlineColor: string
-  effect: CaptionEffect
-  uppercase: boolean
-  position: CaptionPosition
-  italic: boolean
-  animate: boolean
-  positionY?: number | null
-}
-
-export const CAPTION_PRESET_STYLES: Record<NamedCaptionPreset, CaptionStyle> = {
-  hook: {
-    preset: "hook",
-    fontFamily: "Anton",
-    fontSize: 80,
-    primaryColor: "#FFFFFF",
-    highlightColor: "#FFFF00",
-    outlineColor: "#000000",
-    effect: "outline",
-    uppercase: true,
-    position: "bottom",
-    italic: false,
-    animate: true,
-  },
-  beast: {
-    preset: "beast",
-    fontFamily: "Montserrat",
-    fontSize: 84,
-    primaryColor: "#FFFFFF",
-    highlightColor: "#22C55E",
-    outlineColor: "#000000",
-    effect: "outline",
-    uppercase: true,
-    position: "bottom",
-    italic: false,
-    animate: true,
-  },
-  boxed: {
-    preset: "boxed",
-    fontFamily: "Plus Jakarta Sans",
-    fontSize: 68,
-    primaryColor: "#FFFFFF",
-    highlightColor: "#FACC15",
-    outlineColor: "#000000",
-    effect: "box",
-    uppercase: false,
-    position: "bottom",
-    italic: false,
-    animate: false,
-  },
-  neon: {
-    preset: "neon",
-    fontFamily: "Bebas Neue",
-    fontSize: 92,
-    primaryColor: "#FFFFFF",
-    highlightColor: "#5CE1C4",
-    outlineColor: "#09090B",
-    effect: "shadow",
-    uppercase: true,
-    position: "bottom",
-    italic: false,
-    animate: false,
-  },
-  cinema: {
-    preset: "cinema",
-    fontFamily: "Oswald",
-    fontSize: 68,
-    primaryColor: "#FEF08A",
-    highlightColor: "#FFFFFF",
-    outlineColor: "#000000",
-    effect: "shadow",
-    uppercase: false,
-    position: "bottom",
-    italic: false,
-    animate: false,
-  },
-}
-
-export const DEFAULT_CAPTION_STYLE: CaptionStyle = CAPTION_PRESET_STYLES.hook
-
-const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/
-
-export function isCaptionFont(value: unknown): value is CaptionFont {
-  return typeof value === "string" && (CAPTION_FONTS as readonly string[]).includes(value)
-}
-
-export function isCaptionEffect(value: unknown): value is CaptionEffect {
-  return typeof value === "string" && (CAPTION_EFFECTS as readonly string[]).includes(value)
-}
-
-export function isCaptionPosition(value: unknown): value is CaptionPosition {
-  return typeof value === "string" && (CAPTION_POSITIONS as readonly string[]).includes(value)
-}
-
-export function isNamedCaptionPreset(value: unknown): value is NamedCaptionPreset {
-  return typeof value === "string" && (NAMED_CAPTION_PRESETS as readonly string[]).includes(value)
-}
-
-function normalizeHexColor(value: unknown, fallback: string): string {
-  if (typeof value !== "string") return fallback
-  const trimmed = value.trim()
-  return HEX_COLOR_RE.test(trimmed) ? trimmed.toUpperCase() : fallback
-}
-
-function clampFontSize(value: unknown, fallback: number): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) return fallback
-  return Math.max(CAPTION_FONT_SIZE_MIN, Math.min(CAPTION_FONT_SIZE_MAX, Math.round(value)))
-}
-
-function clampPositionY(value: unknown): number | undefined {
-  if (typeof value !== "number" || !Number.isFinite(value)) return undefined
-  const clamped = Math.max(CAPTION_POSITION_Y_MIN, Math.min(CAPTION_POSITION_Y_MAX, value))
-  return Math.round(clamped * 10000) / 10000
-}
+export const NAMED_CAPTION_PRESETS = CAPTION_PRESETS.filter((preset) => preset !== "custom")
 
 export function resolveCaptionY(style: CaptionStyle, twoSpeakers = false): number {
   if (style.positionY != null && Number.isFinite(style.positionY)) {
@@ -173,57 +46,23 @@ export function resolveCaptionY(style: CaptionStyle, twoSpeakers = false): numbe
 }
 
 export function detectCaptionPreset(fields: Omit<CaptionStyle, "preset">): CaptionPreset {
-  if (fields.positionY != null) return "custom"
-  for (const name of NAMED_CAPTION_PRESETS) {
-    const candidate = CAPTION_PRESET_STYLES[name]
-    if (
-      candidate.fontFamily === fields.fontFamily &&
-      candidate.fontSize === fields.fontSize &&
-      candidate.primaryColor === fields.primaryColor &&
-      candidate.highlightColor === fields.highlightColor &&
-      candidate.outlineColor === fields.outlineColor &&
-      candidate.effect === fields.effect &&
-      candidate.uppercase === fields.uppercase &&
-      candidate.position === fields.position &&
-      candidate.italic === fields.italic &&
-      candidate.animate === fields.animate
-    ) {
-      return name
-    }
-  }
-  return "custom"
+  return normalizeSharedStyle(fields)!.preset
 }
 
 export function normalizeCaptionStyle(raw: unknown): CaptionStyle {
-  if (!raw || typeof raw !== "object") {
-    return { ...DEFAULT_CAPTION_STYLE }
+  // Web drafts may contain pasted hex values with surrounding whitespace.
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const input = { ...raw } as Record<string, unknown>
+    for (const key of ["primaryColor", "highlightColor", "outlineColor"]) {
+      if (typeof input[key] === "string") input[key] = input[key].trim()
+    }
+    return normalizeSharedStyle(input)!
   }
-  const input = raw as Record<string, unknown>
-  const base = isNamedCaptionPreset(input.preset) ? CAPTION_PRESET_STYLES[input.preset] : DEFAULT_CAPTION_STYLE
-  const positionY = clampPositionY(input.positionY)
-
-  const fields: Omit<CaptionStyle, "preset"> = {
-    fontFamily: isCaptionFont(input.fontFamily) ? input.fontFamily : base.fontFamily,
-    fontSize: clampFontSize(input.fontSize, base.fontSize),
-    primaryColor: normalizeHexColor(input.primaryColor, base.primaryColor),
-    highlightColor: normalizeHexColor(input.highlightColor, base.highlightColor),
-    outlineColor: normalizeHexColor(input.outlineColor, base.outlineColor),
-    effect: isCaptionEffect(input.effect) ? input.effect : base.effect,
-    uppercase: typeof input.uppercase === "boolean" ? input.uppercase : base.uppercase,
-    position: isCaptionPosition(input.position) ? input.position : base.position,
-    italic: typeof input.italic === "boolean" ? input.italic : base.italic,
-    animate: typeof input.animate === "boolean" ? input.animate : base.animate,
-    ...(positionY !== undefined ? { positionY } : {}),
-  }
-
-  return {
-    preset: detectCaptionPreset(fields),
-    ...fields,
-  }
+  return { ...DEFAULT_CAPTION_STYLE }
 }
 
 export function updateCaptionStyle(current: CaptionStyle, patch: Partial<CaptionStyle>): CaptionStyle {
-  const base = isNamedCaptionPreset(patch.preset) ? CAPTION_PRESET_STYLES[patch.preset] : current
+  const base = patch.preset && patch.preset !== "custom" ? CAPTION_PRESET_STYLES[patch.preset] : current
   const merged: Record<string, unknown> = { ...base }
   for (const [key, value] of Object.entries(patch)) {
     if (key === "preset") continue
@@ -238,4 +77,59 @@ export function updateCaptionStyle(current: CaptionStyle, patch: Partial<Caption
 
 export function isDefaultCaptionStyle(style: CaptionStyle): boolean {
   return detectCaptionPreset(style) === DEFAULT_CAPTION_STYLE.preset
+}
+
+export function captionFontCss(style: CaptionStyle, fontSize: number): CSSProperties {
+  return {
+    fontFamily: `"${style.fontFamily}", sans-serif`,
+    fontSize,
+    fontWeight: 700,
+    fontStyle: style.italic ? "italic" : "normal",
+    textTransform: style.uppercase ? "uppercase" : "none",
+  }
+}
+
+export function captionEffectCss(style: CaptionStyle, scale: number): CSSProperties {
+  if (style.effect === "outline") {
+    const px = Math.max(1, Math.round(6 * scale * 10) / 10)
+    const blur = Math.max(2, Math.round(14 * scale * 10) / 10)
+    const dropY = Math.max(1, Math.round(5 * scale * 10) / 10)
+    const stroke = Math.max(0.4, Math.round(2.5 * scale * 10) / 10)
+    return {
+      WebkitTextStroke: `${stroke}px ${style.outlineColor}`,
+      paintOrder: "stroke fill",
+      textShadow: [
+        `-${px}px -${px}px 0 ${style.outlineColor}`,
+        `0 -${px}px 0 ${style.outlineColor}`,
+        `${px}px -${px}px 0 ${style.outlineColor}`,
+        `-${px}px 0 0 ${style.outlineColor}`,
+        `${px}px 0 0 ${style.outlineColor}`,
+        `-${px}px ${px}px 0 ${style.outlineColor}`,
+        `0 ${px}px 0 ${style.outlineColor}`,
+        `${px}px ${px}px 0 ${style.outlineColor}`,
+        `0 ${dropY}px ${blur}px rgb(0 0 0 / 55%)`,
+      ].join(", "),
+    }
+  }
+  if (style.effect === "shadow") {
+    const offY = Math.max(1, Math.round(5 * scale * 10) / 10)
+    const tightBlur = Math.max(1, Math.round(4 * scale * 10) / 10)
+    const softY = Math.max(2, Math.round(12 * scale * 10) / 10)
+    const softBlur = Math.max(4, Math.round(26 * scale * 10) / 10)
+    const stroke = Math.max(0.25, Math.round(1.2 * scale * 10) / 10)
+    return {
+      WebkitTextStroke: `${stroke}px ${style.outlineColor}`,
+      textShadow: `0 ${offY}px ${tightBlur}px ${style.outlineColor}, 0 ${softY}px ${softBlur}px rgb(0 0 0 / 70%)`,
+    }
+  }
+  if (style.effect === "box") {
+    // ASS BorderStyle 3 uses inverse alpha 0x45 and no shadow.
+    return {
+      textShadow: "none",
+      backgroundColor: `${style.outlineColor}ba`,
+      borderRadius: Math.max(2, Math.round(14 * scale)),
+      padding: `${Math.max(2, Math.round(8 * scale))}px ${Math.max(3, Math.round(14 * scale))}px`,
+    }
+  }
+  return { textShadow: `0 ${scale}px 0 rgb(0 0 0 / 60%)` }
 }
