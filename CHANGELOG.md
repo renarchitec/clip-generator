@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.1.40 - 2026-12-17
+
+### New Features
+
+- Preview YouTube clips in **Manual moments** without scanning the video first. Press Play on a moment to watch its parts in order, skip gaps and stop at the end of the last part.
+  <!-- id: Putar pratinjau klip YouTube di **Momen manual** tanpa memindai video terlebih dahulu. Tekan Putar pada kartu momen untuk menonton semua bagian secara berurutan. Pemutar melewati jeda dan berhenti di akhir bagian terakhir. -->
+
+### Improvements
+
+- Choose **Create directly** or **Review moments** in the video source bar above the Layout preview. Use **Scan moments** in the same bar to review suggestions, or **Create clips now** at the bottom of **Tools & Settings** for direct creation.
+  <!-- id: Pilih **Langsung buat klip** atau **Tinjau momen** di panel sumber video di atas pratinjau tata letak. Gunakan **Pindai momen** di panel yang sama untuk meninjau saran, atau **Buat klip sekarang** di bagian bawah **Alat & Pengaturan** untuk langsung membuat klip. -->
+
+### Fixes
+
+- Remove the duplicate **Scan moments** button from the empty review panel when scanning is available in the source bar.
+  <!-- id: Menghapus tombol **Pindai momen** kedua dari panel tinjauan yang masih kosong saat tombol tersebut sudah tersedia di panel sumber video. -->
+
 ## v0.1.39 - 2026-12-15
 
 ### New Features
