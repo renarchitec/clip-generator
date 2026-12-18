@@ -45,6 +45,7 @@ type LlmModeColumn = {
 export type LandingCopy = {
   meta: { title: string; description: string }
   nav: {
+    githubStarLabel: string
     brandLabel: string; links: Record<'studio' | 'demo' | 'comparison' | 'download' | 'faq' | 'blog' | 'changelog', string>
     downloadCta: string; webDemoCta: string; menuLabel: string; closeMenuLabel: string
     themeLightLabel: string; themeDarkLabel: string; langToggleLabel: string
@@ -245,6 +246,7 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
   id: {
     meta: seoData.locales.id.meta,
     nav: {
+      githubStarLabel: 'Bintangi DartClip di GitHub',
       brandLabel: 'DartClip', links: { studio: 'Studio', demo: 'Demo', comparison: 'Perbandingan', download: 'Unduh', faq: 'FAQ', blog: 'Blog', changelog: 'Changelog' },
       downloadCta: 'Unduh Gratis', webDemoCta: 'Coba Demo Web', menuLabel: 'Menu', closeMenuLabel: 'Tutup menu',
       themeLightLabel: 'Pakai tema terang', themeDarkLabel: 'Pakai tema gelap', langToggleLabel: 'Switch to English',
@@ -572,6 +574,7 @@ export const TRANSLATIONS: Record<Locale, LandingCopy> = {
   en: {
     meta: seoData.locales.en.meta,
     nav: {
+      githubStarLabel: 'Star DartClip on GitHub',
       brandLabel: 'DartClip', links: { studio: 'Studio', demo: 'Demo', comparison: 'Compare', download: 'Download', faq: 'FAQ', blog: 'Blog', changelog: 'Changelog' },
       downloadCta: 'Download Free', webDemoCta: 'Try Web Demo', menuLabel: 'Menu', closeMenuLabel: 'Close menu',
       themeLightLabel: 'Use light theme', themeDarkLabel: 'Use dark theme', langToggleLabel: 'Ganti ke Bahasa Indonesia',

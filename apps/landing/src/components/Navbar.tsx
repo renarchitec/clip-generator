@@ -4,7 +4,7 @@ import { SITE_CONFIG } from "../data/site-config.ts"
 import type { LandingCopy, Locale } from "../data/translations.ts"
 import type { LandingFeatureFlags } from "../lib/feature-flags.ts"
 import { useHomeSectionNav } from "../lib/site-context.tsx"
-import { CloseIcon, ExternalLinkIcon, GlobeIcon, MenuIcon, MoonIcon, SunIcon } from "./Icons.tsx"
+import { CloseIcon, ExternalLinkIcon, GithubIcon, GlobeIcon, MenuIcon, MoonIcon, StarIcon, SunIcon } from "./Icons.tsx"
 
 export type ThemeMode = "dark" | "light"
 
@@ -20,8 +20,9 @@ export interface NavbarProps {
 const SECTIONS = ["studio", "demo", "comparison", "faq"] as const
 
 const linkClass = "flex min-h-11 items-center rounded-[8px] px-3 text-base font-medium text-[var(--ink)] transition-colors hover:bg-[var(--surface-2)] active:bg-[var(--accent-soft)] lg:min-h-0 lg:whitespace-nowrap lg:px-2.5 lg:py-2 lg:text-sm lg:text-[var(--ink-muted)] lg:hover:text-[var(--ink)] xl:px-3"
-const iconClass = "icon-tooltip icon-tooltip-below icon-tooltip-end inline-flex size-11 items-center justify-center rounded-[8px] text-[var(--ink-subtle)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--ink)] active:bg-[var(--accent-soft)]"
-const ctaClass = "inline-flex min-h-11 items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] bg-[var(--accent-solid)] px-3 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] active:bg-[var(--accent-hover)] lg:ml-1 lg:min-h-9 lg:px-4 lg:py-1.5"
+const iconClass = "icon-tooltip icon-tooltip-below inline-flex size-11 items-center justify-center rounded-[8px] text-[var(--ink-subtle)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--ink)] active:bg-[var(--accent-soft)]"
+const utilityClass = `${iconClass} icon-tooltip-end`
+const ctaClass = "inline-flex min-h-11 items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] bg-[var(--accent-solid)] px-2 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] active:bg-[var(--accent-hover)] min-[390px]:px-3 lg:ml-1 lg:min-h-9 lg:px-4 lg:py-1.5"
 
 export function Navbar({
   copy,
@@ -93,7 +94,7 @@ export function Navbar({
         aria-label={copy.nav.langToggleLabel}
         title={copy.nav.langToggleLabel}
         data-tooltip={copy.nav.langToggleLabel}
-        className={iconClass}
+        className={utilityClass}
       >
         <GlobeIcon size={18} />
       </button>
@@ -103,7 +104,7 @@ export function Navbar({
         aria-label={themeAriaLabel}
         title={themeAriaLabel}
         data-tooltip={themeAriaLabel}
-        className={iconClass}
+        className={utilityClass}
       >
         {theme === "dark" ? <SunIcon size={17} /> : <MoonIcon size={17} />}
       </button>
@@ -147,16 +148,19 @@ export function Navbar({
           <a
             href="/"
             onClick={(event) => navigateToSection(event, "top", closeMenu)}
-            className="inline-flex min-h-[44px] shrink-0 items-center rounded-[6px]"
+            className="inline-flex min-h-11 min-w-11 shrink-0 items-center rounded-[6px]"
             aria-label={copy.nav.brandLabel}
           >
-            <img
-              src={theme === "dark" ? "/logo-horizontal-dark.svg" : "/logo-horizontal.svg"}
-              alt="DartClip"
-              width={124}
-              height={34}
-              className="h-6 w-auto transition-none min-[360px]:h-[30px] sm:h-[34px]"
-            />
+            <picture>
+              {flags.selfHosted && <source media="(width < 360px)" srcSet="/logo.svg" width={24} height={24} />}
+              <img
+                src={theme === "dark" ? "/logo-horizontal-dark.svg" : "/logo-horizontal.svg"}
+                alt="DartClip"
+                width={124}
+                height={34}
+                className={`h-6 w-auto transition-none min-[390px]:h-[30px] sm:h-[34px] ${flags.selfHosted ? "max-[360px]:dark:invert" : ""}`}
+              />
+            </picture>
           </a>
 
           <nav aria-label="Primary" className="hidden items-center gap-1 lg:flex">
@@ -164,6 +168,20 @@ export function Navbar({
           </nav>
 
           <div className="flex items-center gap-2 lg:gap-1.5">
+            {flags.selfHosted && (
+              <a
+                href={SITE_CONFIG.repoUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label={copy.nav.githubStarLabel}
+                data-tooltip={copy.nav.githubStarLabel}
+                data-umami-event="cta_github_star_nav"
+                className={`${iconClass} icon-tooltip-start shrink-0 gap-1`}
+              >
+                <GithubIcon size={20} />
+                <StarIcon size={16} />
+              </a>
+            )}
             <div className="hidden lg:contents">{utilities}</div>
             {primaryAction}
 
