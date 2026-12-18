@@ -18,6 +18,7 @@ import {
   ExternalLinkIcon,
   GithubIcon,
   JournalFrameIcon,
+  StarIcon,
 } from "../components/Icons.tsx"
 
 interface ParsedChangelogState {
@@ -65,7 +66,7 @@ function copyTextFallback(text: string): boolean {
 }
 
 export function ChangelogPage() {
-  const { locale, copy } = useLandingSite()
+  const { locale, copy, flags } = useLandingSite()
   const location = useLocation()
   const changelogCopy = copy.changelog
   const [copiedVersion, setCopiedVersion] = useState<string | null>(null)
@@ -157,6 +158,19 @@ export function ChangelogPage() {
               <p className="mt-4 max-w-2xl text-pretty text-base leading-relaxed text-[var(--ink-muted)] sm:text-[17px]">
                 {changelogCopy.subheading}
               </p>
+
+              {flags.selfHosted && (
+                <a
+                  href={SITE_CONFIG.repoUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-umami-event="cta_github_star_changelog"
+                  className="inline-flex min-h-11 items-center gap-2 rounded-[6px] text-sm font-semibold text-[var(--ink-subtle)] underline underline-offset-4 hover:text-[var(--ink)] active:text-[var(--ink-muted)]"
+                >
+                  <StarIcon size={16} />
+                  {copy.nav.githubStarLabel}
+                </a>
+              )}
 
               <div className="font-mono-spec mt-5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--ink-muted)]">
                 <span>dartclip.app/changelog</span>

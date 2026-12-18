@@ -374,6 +374,25 @@ export function AudioWaveIcon({ className, size = DEFAULT_SIZE }: IconProps) {
   )
 }
 
+export function StarIcon({ className, size = DEFAULT_SIZE }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+      className={className}
+    >
+      <path d="m12 2 3.1 6.4 7 1-5.1 5 1.2 7-6.2-3.3-6.2 3.3 1.2-7-5.1-5 7-1Z" />
+    </svg>
+  )
+}
+
 export function GithubIcon({ className, size = DEFAULT_SIZE }: IconProps) {
   return (
     <svg
