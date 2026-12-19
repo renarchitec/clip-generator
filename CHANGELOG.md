@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.1.42 - 2026-12-19
+
+### New Features
+
+- Reframe and Speaker Focus now work on the main video in **Split Screen**, for both two-panel and three-panel layouts. Choose **Reframe main video** to apply your reframe settings to the main panel.
+  <!-- id: Bingkai ulang dan Fokus Pembicara kini berlaku pada video utama di **Split Screen**, baik untuk tata letak dua panel maupun tiga panel. Pilih **Bingkai ulang video utama** agar pengaturan bingkai ulang dipakai pada panel utama. -->
+- Speaker Focus follows the active speaker in the main panel and falls back to panel fit when no face is detected.
+  <!-- id: Fokus Pembicara mengikuti pembicara yang sedang aktif di panel utama dan kembali ke fit panel jika wajah tidak terdeteksi. -->
+
+### Improvements
+
+- Choose **Use panel fit** to restore the default main panel fit at any time.
+  <!-- id: Pilih **Ikuti pengaturan panel** untuk mengembalikan fit panel utama bawaan kapan saja. -->
+- Frame previews in Review Moments show the reframed result at the start of each moment, using the panel media you picked.
+  <!-- id: Pratinjau frame di Tinjau Momen kini menampilkan hasil pembingkaian pada awal momen, lengkap dengan media panel yang Anda pilih. -->
+- The reframe notice now reads "Two Speakers and Facecam use their own framing", since split layouts no longer ignore reframe.
+  <!-- id: Catatan bingkai ulang kini berbunyi "Dua pembicara dan facecam memakai pembingkaiannya sendiri", karena tata letak terpisah tidak lagi mengabaikan bingkai ulang. -->
+
+### Fixes
+
+- Fix split-screen layouts ignoring Reframe and Speaker Focus. The main panel now follows your choice instead of always using the default fit.
+  <!-- id: Memperbaiki tata letak split-screen yang mengabaikan Bingkai ulang dan Fokus Pembicara. Panel utama kini mengikuti pilihan Anda, bukan selalu memakai fit bawaan. -->
+
 ## v0.1.41 - 2026-12-17
 
 ### New Features
