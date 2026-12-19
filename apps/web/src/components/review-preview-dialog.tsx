@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react"
-import { ExternalLink, Pause, Play, RotateCcw, X } from "lucide-react"
+import { ExternalLink, Image, Pause, Play, RotateCcw, Video, X } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import {
@@ -9,6 +9,7 @@ import { Slider } from "@/components/ui/slider"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { isDesktopBuild, openExternalUrl } from "@/lib/desktop"
 import { getYouTubeTimestampUrl } from "@/lib/embed"
+import { useFramePreview, type FrameParams } from "@/lib/frame-preview"
 import { useT } from "@/lib/i18n"
 import { advancePlayback, initialPlayback, type PlaybackAction } from "@/lib/review-playback"
 import type { MediaCutSegment } from "@/lib/split-screen"
@@ -18,13 +19,16 @@ import { connectReviewPlayer } from "./review-youtube-player"
 const touchTarget = "cursor-pointer max-md:size-11 pointer-coarse:size-11 focus-visible:ring-foreground motion-reduce:transition-none"
 const time = (seconds: number) => formatTimeInput(seconds, { preserveDecimals: true })
 
-export function ReviewPreviewButton({ name, issue, onOpen }: {
+export function ReviewPreviewButton({ name, issue, onOpen, hasSourceVideo = true }: {
   name: string
   issue?: string
   onOpen: (trigger: HTMLButtonElement) => void
+  hasSourceVideo?: boolean
 }) {
   const t = useT()
-  const label = t.reviewPreviewActionNamed.replace("{moment}", name)
+  const action = hasSourceVideo ? t.reviewPreviewAction : t.framePreview
+  const label = hasSourceVideo ? t.reviewPreviewActionNamed.replace("{moment}", name) : `${action} (${name})`
+  const Icon = hasSourceVideo ? Play : Image
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -38,10 +42,10 @@ export function ReviewPreviewButton({ name, issue, onOpen }: {
           className={`${touchTarget} size-7 self-center aria-disabled:cursor-not-allowed aria-disabled:opacity-60`}
           onClick={event => { if (!issue) onOpen(event.currentTarget) }}
         >
-          <Play aria-hidden="true" className="size-3.5" />
+          <Icon aria-hidden="true" className="size-3.5" />
         </Button>
       </TooltipTrigger>
-      <TooltipContent>{issue || t.reviewPreviewAction}</TooltipContent>
+      <TooltipContent>{issue || action}</TooltipContent>
     </Tooltip>
   )
 }
@@ -65,7 +69,7 @@ function Control({ label, icon: Icon, onClick, disabled }: {
   )
 }
 
-type Moment = { videoId: string; name: string; segments: MediaCutSegment[] }
+type Moment = { videoId: string | null; name: string; segments: MediaCutSegment[]; frame?: FrameParams | null }
 
 export function ReviewPreviewDialog({ moment, onClose, restoreFocus }: {
   moment: Moment | null
@@ -92,13 +96,61 @@ export function ReviewPreviewDialog({ moment, onClose, restoreFocus }: {
           </div>
           <Control label={t.closePlayer} icon={X} onClick={onClose} />
         </div>
-        {moment && <Playback key={moment.videoId} {...moment} />}
+        {moment?.frame ? (
+          <MomentFramePreview key={moment.segments[0].startSec} params={moment.frame}
+            atSec={moment.segments[0].startSec} videoId={moment.videoId} segments={moment.segments} />
+        ) : moment?.videoId ? (
+          <Playback key={moment.videoId} videoId={moment.videoId} segments={moment.segments} />
+        ) : null}
       </ResponsiveDialogContent>
     </ResponsiveDialog>
   )
 }
 
-function Playback({ videoId, segments }: Moment) {
+function MomentFramePreview({ params, atSec, videoId, segments }: {
+  params: FrameParams
+  atSec: number
+  videoId: string | null
+  segments: MediaCutSegment[]
+}) {
+  const t = useT()
+  const [showFrame, setShowFrame] = useState(!videoId)
+  const preview = useFramePreview(params, atSec)
+  const frame = preview.frame
+  const error = preview.errorKind && {
+    busy: t.frameBusy, invalid: t.frameInvalid, failed: t.frameFailed,
+    network: t.frameNetwork, expired: t.frameExpired,
+  }[preview.errorKind]
+  const renderFrame = () => {
+    setShowFrame(true)
+    if (!frame) preview.renderAt(atSec)
+  }
+  return (
+    <div className="min-h-0 min-w-0 overflow-y-auto overscroll-contain max-md:px-4">
+      <div className="flex items-center justify-end gap-1 pb-1">
+        {showFrame && videoId && <Control label={t.frameViewVideo} icon={Video} onClick={() => setShowFrame(false)} />}
+        <Control label={t.framePreview} icon={Image} onClick={renderFrame}
+          disabled={showFrame && (preview.running || !!frame)} />
+      </div>
+      {showFrame ? (
+        <div className="mx-auto grid aspect-[9/16] w-full max-w-[min(100%,32svh)] place-items-center overflow-hidden rounded-lg bg-muted text-center text-sm">
+          {frame ? (
+            <img src={frame.imageUrl} width={frame.width} height={frame.height} className="size-full object-contain"
+              alt={t.frameImageAlt.replace("{time}", time(frame.atSec))} onError={() => preview.markImageBroken(frame.id)} />
+          ) : error ? (
+            <p role="alert" className="p-3">{error}</p>
+          ) : preview.running ? (
+            <p role="status" className="p-3">{preview.queued ? t.frameQueued : t.frameRendering}</p>
+          ) : (
+            <p className="p-3">{t.frameTime} {time(atSec)}</p>
+          )}
+        </div>
+      ) : videoId && <Playback videoId={videoId} segments={segments} />}
+    </div>
+  )
+}
+
+function Playback({ videoId, segments }: { videoId: string; segments: MediaCutSegment[] }) {
   const t = useT()
   const host = useRef<HTMLDivElement>(null)
   const player = useRef<ReturnType<typeof connectReviewPlayer> | null>(null)

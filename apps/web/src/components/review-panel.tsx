@@ -5,6 +5,7 @@ import { PanelImageInput } from "./panel-image-input"
 import { ReviewClipDialog } from "./review-clip-dialog"
 import { ReviewPreviewButton, ReviewPreviewDialog } from "./review-preview-dialog"
 import { getYouTubeVideoId } from "@/lib/embed"
+import type { FrameParams } from "@/lib/frame-preview"
 import { formatTimeInput } from "@/lib/time-input"
 import {
   WorkspaceSplitCutDialog,
@@ -17,6 +18,7 @@ import {
   hasCompleteThreePanelImages,
   momentSearchQuery,
   panelImage,
+  setPanelImage,
   threePanelDiscussionPrompt,
   type PanelSide,
 } from "@/lib/panel-images"
@@ -256,6 +258,7 @@ type ReviewPanelProps = {
   sourceUrl?: string
   splitScreen?: SplitScreenConfig
   freeCrop?: LayeredFreeCrop | null
+  splitFraming?: Pick<FrameParams, "reframe" | "freeCrop">
   onChangeSyncOffset?: (syncOffsetSec: number) => void
   onChangeLoopSecondary?: (loopSecondary: boolean) => void
   attachImage: (key: string, mediaId: string, label: string) => void
@@ -315,6 +318,7 @@ export function ReviewPanel({
   onChangeLoopSecondary,
   splitScreen,
   freeCrop,
+  splitFraming,
   preview,
   clipGoal,
   loading,
@@ -1428,14 +1432,42 @@ export function ReviewPanel({
   const videoId = preview?.status === "done" && (!preview.primarySource || preview.primarySource.kind === "url")
     ? getYouTubeVideoId(preview.primarySource?.url?.trim() || preview.url)
     : null
+  const momentFrameParams = (range: ReviewRange): FrameParams | null => {
+    if (!splitScreen?.enabled || !splitFraming) return null
+    let config = splitScreen
+    const firstPart = range.splitParts?.find(part => part.primaryCutIndices.includes(0))
+    if (config.layout === "three_panel") {
+      const overrides = firstPart?.kind === "banners" ? firstPart.panelImages : range.panelImages
+      if (!hasCompleteThreePanelImages(config, [{ panelImages: overrides }])) return null
+      for (const side of ["top", "bottom"] as const) {
+        const image = overrides?.[side]
+        if (image?.mediaId) config = setPanelImage(config, side, image.mediaId, image.label ?? "")
+      }
+    } else {
+      if (firstPart?.kind === "empty") return null
+      const segment = (firstPart?.kind === "broll" ? firstPart.splitTimeline : range.splitTimeline)?.[0]
+      const clip = config.clips.find(item => item.id === segment?.clipId) ?? config.clips[0]
+      if (!clip) return null
+      config = { ...config, clips: [clip] }
+      if (firstPart?.kind === "broll") {
+        config = { ...config, syncOffsetSec: firstPart.syncOffsetSec, loopSecondary: firstPart.loopSecondary }
+      }
+    }
+    return { ...splitFraming, primarySource, url: sourceUrl, splitScreen: config, aspectRatio: "9:16", twoSpeakers: false, facecam: false }
+  }
+  const reviewMoment = (range: ReviewRange) => {
+    const moment = previewRange(range)
+    const frame = momentFrameParams(range)
+    return moment && (videoId || frame) ? { ...moment, videoId, frame } : null
+  }
   const previewButton = (target: PanelTarget, range: ReviewRange | null, issue?: string, title?: string) => {
-    if (!videoId) return null
-    const moment = range && previewRange(range)
-    if (!moment && !issue) return null
+    const moment = range && reviewMoment(range)
+    if (!moment && !(videoId && issue)) return null
     return (
       <ReviewPreviewButton
         name={title || moment?.name || t.reviewMergedClipBadge}
         issue={issue}
+        hasSourceVideo={Boolean(videoId)}
         onOpen={trigger => {
           previewTrigger.current = trigger
           setPreviewTarget(target)
@@ -1444,21 +1476,18 @@ export function ReviewPanel({
     )
   }
   const openMoment = (() => {
-    if (!previewTarget || !videoId) return null
+    if (!previewTarget) return null
     if (previewTarget.kind === "candidate") {
       const candidate = candidates[previewTarget.index]
-      return candidate ? previewRange(buildCandidateRange(candidate, previewTarget.index)) : null
+      return candidate ? reviewMoment(buildCandidateRange(candidate, previewTarget.index)) : null
     }
     if (previewTarget.kind === "cue") {
       const cue = ungroupedCueRanges.find(range => cueRangeKey(range) === previewTarget.cueKey)
-      return cue ? previewRange(buildCueRange(cue)) : null
+      return cue ? reviewMoment(buildCueRange(cue)) : null
     }
     const item = activeMergedGroups.find(({ group }) => group.id === previewTarget.groupId)
-    if (!item?.validation.ok) return null
-    return {
-      name: item.group.title.trim() || item.validation.defaultTitle || t.reviewMergedClipBadge,
-      segments: item.validation.primarySegments,
-    }
+    const range = item && buildMergedGroupRange(item)
+    return range ? reviewMoment(range) : null
   })()
   useEffect(() => {
     if (previewTarget && !openMoment) setPreviewTarget(null)
@@ -2992,7 +3021,7 @@ export function ReviewPanel({
       </div>
 
       <ReviewPreviewDialog
-        moment={openMoment && videoId ? { ...openMoment, videoId } : null}
+        moment={openMoment}
         onClose={() => setPreviewTarget(null)}
         restoreFocus={() => {
           const trigger = previewTrigger.current
