@@ -2346,7 +2346,9 @@ function Dashboard() {
     const field = el.querySelector<HTMLInputElement>("input:not([type=radio])") ?? el.querySelector("button")
     field?.focus()
   }
-  const selectReframe = (next: Job["reframe"]) => {
+  const [splitCanvasEditing, setSplitCanvasEditing] = useState(false)
+  const selectReframe = (next: Job["reframe"], inSplit = splitScreen.enabled) => {
+    setSplitCanvasEditing(inSplit && next === "free_crop")
     if (next === "free_crop") {
       if (reframe !== next) form.setFieldValue("freeCrop", null)
       setStageView("layout")
@@ -2362,7 +2364,7 @@ function Dashboard() {
         setSplit((v) => (v.enabled ? { ...v, enabled: false } : v))
         setTwoSpeakers(false)
         setFacecam(false)
-        selectReframe(choice.reframe)
+        selectReframe(choice.reframe, false)
         return
       case "two_speakers":
         setSplit((v) => (v.enabled ? { ...v, enabled: false } : v))
@@ -2402,7 +2404,6 @@ function Dashboard() {
         return
     }
   }
-  const [splitCanvasEditing, setSplitCanvasEditing] = useState(false)
   const splitLayeredFreeCrop =
     aspectRatio === "9:16" && splitScreen.enabled && isLayeredFreeCropActive(reframe, freeCrop)
       ? freeCrop
@@ -2456,12 +2457,12 @@ function Dashboard() {
     requestedCropSource.current = key
     if (!cropSourcePreview.video) cropSourcePreview.render()
   }, [cropEditing, videoSrc, frameUnavailable, framePreview.running, cropSourcePreview, debouncedSourceUrl, rawSourceUrl, freeCropLiveId])
-  const reframeDisabled = twoSpeakers || facecam || splitScreen.enabled
+  const reframeDisabled = twoSpeakers || facecam
   const freeCropOption = { value: "free_crop", label: t.freeCrop, hint: t.freeCropHint }
   const reframeOptions = aspectRatio === "16:9"
     ? [{ value: "center_crop", label: st.landscape, hint: "" }, freeCropOption]
     : [
-        { value: "center_crop", label: t.centerCrop, hint: t.centerCropHint },
+        { value: "center_crop", label: splitScreen.enabled ? t.reframePanelFit : t.centerCrop, hint: splitScreen.enabled ? "" : t.centerCropHint },
         freeCropOption,
         { value: "blurred_fill", label: t.blurredFill, hint: t.blurredFillHint },
         { value: "black_bars", label: t.blackBars, hint: t.blackBarsHint },
@@ -2727,6 +2728,7 @@ function Dashboard() {
             key={previewId}
             splitScreen={splitScreen}
             freeCrop={splitLayeredFreeCrop}
+            splitFraming={{ reframe, freeCrop }}
             preview={preview.data}
             clipGoal={clipGoal}
             loading={createPreview.isPending || (!!previewId && preview.isPending) || preview.data?.status === "queued" || preview.data?.status === "running"}
@@ -3959,7 +3961,7 @@ function Dashboard() {
           </Field>}
            <Field><FieldLabel id="aspect-ratio-label">{t.outputFormat}</FieldLabel><RadioGroup aria-labelledby="aspect-ratio-label" value={aspectRatio} onValueChange={changeAspectRatio} className="grid grid-cols-3 gap-1.5 rounded-lg bg-secondary p-1">{([{ value: "9:16", shape: "h-5 w-3" }, { value: "1:1", shape: "size-4" }, { value: "16:9", shape: "w-6 h-3.5" }] as const).map(({ value, shape }) => <label key={value} htmlFor={`aspect-${value}`} className="group relative flex min-w-0 cursor-pointer flex-col items-center justify-center gap-1.5 rounded-md border border-transparent px-1 py-2.5 !transition-none has-[:checked]:border-accent/50 has-[:checked]:bg-accent/15 has-[:checked]:shadow-sm hover:bg-card/60"><RadioGroupItem id={`aspect-${value}`} value={value} className="sr-only"/><span aria-hidden="true" className={`block ${shape} rounded-[3px] border-2 border-muted-foreground group-has-[:checked]:border-accent`}/><span className="font-mono text-xs font-semibold tabular-nums text-foreground">{value}</span></label>)}</RadioGroup><p className="mt-2 truncate text-xs text-muted-foreground">{{ "9:16": t.aspectPortrait, "1:1": t.aspectSquare, "16:9": t.aspectLandscape }[aspectRatio]}</p></Field>
             <Field className={reframeDisabled ? "opacity-50" : undefined}>
-              <FieldLabel id="reframe-label">{t.freeCropReframe}</FieldLabel>
+              <FieldLabel id="reframe-label">{splitScreen.enabled ? t.reframePrimaryPanel : t.freeCropReframe}</FieldLabel>
               <RadioGroup
                 disabled={reframeDisabled}
                 aria-labelledby="reframe-label"
@@ -3968,7 +3970,7 @@ function Dashboard() {
                 className="mt-2 grid min-w-0 gap-1.5"
               >
                 {reframeOptions.map((option) => (
-                  <label key={option.value} htmlFor={`reframe-${option.value}`} className="flex min-w-0 cursor-pointer items-start gap-2 rounded-md px-2 py-2 transition-colors has-[:checked]:bg-accent/15 has-[:checked]:ring-1 has-[:checked]:ring-accent/40 hover:bg-secondary/50">
+                  <label key={option.value} htmlFor={`reframe-${option.value}`} className="flex min-h-11 min-w-0 cursor-pointer items-start gap-2 rounded-md px-2 py-2 transition-colors has-[:checked]:bg-accent/15 has-[:checked]:ring-1 has-[:checked]:ring-accent/40 hover:bg-secondary/50 has-[:disabled]:cursor-not-allowed motion-reduce:transition-none">
                     <RadioGroupItem id={`reframe-${option.value}`} value={option.value} className="mt-0.5 shrink-0" />
                     <span className="min-w-0">
                       <span className="block text-sm font-medium leading-5 text-foreground">{option.label}</span>

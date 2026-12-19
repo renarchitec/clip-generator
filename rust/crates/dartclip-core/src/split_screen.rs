@@ -1,10 +1,10 @@
 use crate::{
     llm::{self, BrollCatalogItem, LlmClient},
     models::{
-        FreeCropLayer, MediaSourceKind, PanelFrame, SplitPanelFit, SplitPart, SplitScreenConfig,
-        SplitScreenRatio, SplitScreenSegment,
+        FreeCrop, MediaSourceKind, PanelFrame, ReframeMode, SplitPanelFit, SplitPart,
+        SplitScreenConfig, SplitScreenRatio, SplitScreenSegment,
     },
-    pipeline::{BrollDownloadOutcome, Pipeline},
+    pipeline::{self, BrollDownloadOutcome, Pipeline, SpeakerSegment},
     render_source_cache::VerifiedCoverage,
     tools::{self, ToolPaths},
 };
@@ -104,6 +104,50 @@ pub fn fit_panel_filter(
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PrimaryPanelFraming<'a> {
+    pub reframe: ReframeMode,
+    pub free_crop: Option<&'a FreeCrop>,
+    pub speakers: &'a [SpeakerSegment],
+}
+
+impl PrimaryPanelFraming<'_> {
+    pub(crate) fn graph(
+        self,
+        input: &str,
+        w: u32,
+        h: u32,
+        fit: SplitPanelFit,
+        output: &str,
+    ) -> Vec<String> {
+        let filter = match self.reframe {
+            ReframeMode::FreeCrop => {
+                if let Some(layers) = self.free_crop.and_then(FreeCrop::layers) {
+                    return pipeline::layered_free_crop_graph(
+                        input, layers, w, h, output, "split_crop_",
+                    );
+                }
+                pipeline::free_crop_filter(
+                    self.free_crop.and_then(FreeCrop::legacy).unwrap_or_default(),
+                    w,
+                    h,
+                )
+            }
+            ReframeMode::FaceTracking if !self.speakers.is_empty() => {
+                format!("{},setsar=1", pipeline::cut_crop_filter(self.speakers, w, h))
+            }
+            ReframeMode::BlackBars => pipeline::black_bars(w, h),
+            ReframeMode::BlurredFill => {
+                return vec![fit_panel_filter(
+                    input, w, h, SplitPanelFit::ContainBlur, output,
+                )];
+            }
+            _ => return vec![fit_panel_filter(input, w, h, fit, output)],
+        };
+        vec![format!("{input}{filter}{output}")]
+    }
+}
+
 /// Same placement as the web preview: the fitted image is scaled by `zoom`
 /// around its center, then shifted by `pan` times half of the gap between the
 /// image and the panel on each axis (overflow for fill, free space for fit).
@@ -141,13 +185,13 @@ pub fn framed_panel_filter(
 /// Top and bottom are still images: fit and blur them once, then repeat the frame.
 #[cfg(test)]
 pub(crate) fn three_panel_graph(config: &SplitScreenConfig) -> Vec<String> {
-    three_panel_graph_from("[0:v]", config, None)
+    three_panel_graph_from("[0:v]", config, PrimaryPanelFraming::default())
 }
 
 pub(crate) fn three_panel_graph_from(
     primary_input: &str,
     config: &SplitScreenConfig,
-    primary_layers: Option<&[FreeCropLayer]>,
+    primary_framing: PrimaryPanelFraming<'_>,
 ) -> Vec<String> {
     let (top_h, center_h, bottom_h) = three_panel_dims(config.top_pct, config.bottom_pct);
     let (top_fit, center_fit, bottom_fit) = config.three_panel_fits();
@@ -171,13 +215,7 @@ pub(crate) fn three_panel_graph_from(
         };
         filters.push(format!("{input_label}{head}{src}"));
         if index == 0 {
-            if let Some(layers) = primary_layers {
-                filters.extend(crate::pipeline::layered_free_crop_graph(
-                    &src, layers, 1080, height, &fitted, "tp_",
-                ));
-            } else {
-                filters.push(framed_panel_filter(&src, 1080, height, fit, frame, &fitted));
-            }
+            filters.extend(primary_framing.graph(&src, 1080, height, fit, &fitted));
         } else {
             filters.push(framed_panel_filter(&src, 1080, height, fit, frame, &fitted));
         }
@@ -193,32 +231,14 @@ pub(crate) fn three_panel_graph_from(
 pub(crate) fn three_panel_graph_from_timed(
     primary_input: &str,
     config: &SplitScreenConfig,
-    primary_layers: Option<&[FreeCropLayer]>,
+    primary_framing: PrimaryPanelFraming<'_>,
 ) -> Vec<String> {
     let (_top_h, center_h, _bottom_h) = three_panel_dims(config.top_pct, config.bottom_pct);
     let (_top_fit, center_fit, _bottom_fit) = config.three_panel_fits();
     let mut filters = vec![format!(
         "{primary_input}setpts=PTS-STARTPTS,fps=30[center_src]"
     )];
-    if let Some(layers) = primary_layers {
-        filters.extend(crate::pipeline::layered_free_crop_graph(
-            "[center_src]",
-            layers,
-            1080,
-            center_h,
-            "[center_fit]",
-            "tpt_",
-        ));
-    } else {
-        filters.push(framed_panel_filter(
-            "[center_src]",
-            1080,
-            center_h,
-            center_fit,
-            PanelFrame::default(),
-            "[center_fit]",
-        ));
-    }
+    filters.extend(primary_framing.graph("[center_src]", 1080, center_h, center_fit, "[center_fit]"));
     filters.extend([
         "[center_fit]format=yuv420p[center]".to_owned(),
         "[1:v]setpts=PTS-STARTPTS,fps=30,format=yuv420p[top]".to_owned(),
@@ -1668,43 +1688,32 @@ pub async fn render_three_panel_banner_track(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn extract_split_cover_frame(
+pub(crate) async fn extract_split_cover_frame(
     ffmpeg: &Path,
     primary: (&Path, f64),
     secondary: (&Path, f64, bool),
     bottom: Option<&Path>,
     config: &SplitScreenConfig,
-    primary_layers: Option<&[FreeCropLayer]>,
+    primary_framing: PrimaryPanelFraming<'_>,
     subtitle_filter: Option<&str>,
     out_path: &Path,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let layout = split_panel_dims_for(config);
     let mut graph = if bottom.is_some() {
-        three_panel_graph_from("[0:v]", config, primary_layers)
+        three_panel_graph_from("[0:v]", config, primary_framing)
     } else {
         let mut g = vec![
             "[0:v:0]setpts=PTS-STARTPTS[pcover]".to_owned(),
             "[1:v:0]setpts=PTS-STARTPTS[scover]".to_owned(),
         ];
-        if let Some(layers) = primary_layers {
-            g.extend(crate::pipeline::layered_free_crop_graph(
-                "[pcover]",
-                layers,
-                layout.primary_w,
-                layout.primary_h,
-                "[primary]",
-                "cov_",
-            ));
-        } else {
-            g.push(fit_panel_filter(
-                "[pcover]",
-                layout.primary_w,
-                layout.primary_h,
-                config.primary_fit,
-                "[primary]",
-            ));
-        }
+        g.extend(primary_framing.graph(
+            "[pcover]",
+            layout.primary_w,
+            layout.primary_h,
+            config.primary_fit,
+            "[primary]",
+        ));
         g.push(fit_panel_filter(
             "[scover]",
             layout.secondary_w,
@@ -3902,7 +3911,7 @@ mod tests {
 
         // Layered primary: lime right half placed in top-left of primary panel, red left half in bottom-right
         let layers = vec![
-            FreeCropLayer {
+            crate::models::FreeCropLayer {
                 x: 0.5,
                 y: 0.0,
                 width: 0.5,
@@ -3912,7 +3921,7 @@ mod tests {
                 out_width: 0.5,
                 out_height: 0.5,
             },
-            FreeCropLayer {
+            crate::models::FreeCropLayer {
                 x: 0.0,
                 y: 0.0,
                 width: 0.5,
@@ -3923,6 +3932,13 @@ mod tests {
                 out_height: 0.5,
             },
         ];
+        let crop = FreeCrop::Layered { layers };
+        let layers = crop.layers().unwrap();
+        let framing = PrimaryPanelFraming {
+            reframe: ReframeMode::FreeCrop,
+            free_crop: Some(&crop),
+            ..Default::default()
+        };
         let cancel = CancellationToken::new();
 
         // 1. Two-panel 50/50 + swapped + 40/60 cover JPEGs with layered primary
@@ -3945,7 +3961,7 @@ mod tests {
                 (&secondary, 0.0, false),
                 None,
                 &cfg,
-                Some(&layers),
+                framing,
                 None,
                 &out,
                 &cancel,
@@ -3993,7 +4009,7 @@ mod tests {
             bottom_pct: Some(25),
             ..Default::default()
         };
-        let static_graph = three_panel_graph_from("[0:v]", &three_cfg, Some(&layers)).join(";");
+        let static_graph = three_panel_graph_from("[0:v]", &three_cfg, framing).join(";");
         let out_static = dir.path().join("three_static.mp4");
         assert!(std::process::Command::new(&tools.ffmpeg)
             .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
@@ -4034,9 +4050,8 @@ mod tests {
             "expected yellow top banner: {top_yellow:?}"
         );
 
-        let timed_graph =
-            three_panel_graph_from_timed("[0:v]", &three_cfg, Some(&layers)).join(";");
-        assert!(timed_graph.contains("tpt_s0") && timed_graph.contains("[center_fit]"));
+        let timed_graph = three_panel_graph_from_timed("[0:v]", &three_cfg, framing).join(";");
+        assert!(timed_graph.contains("split_crop_s0") && timed_graph.contains("[center_fit]"));
     }
 
     #[test]

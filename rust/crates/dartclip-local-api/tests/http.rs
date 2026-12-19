@@ -102,6 +102,136 @@ async fn poll_editor_render(api: &Server, clip_id: &str, render_id: &str) -> Val
 }
 
 #[tokio::test]
+async fn split_speaker_focus_reframes_frame_and_finished_job() {
+    use image::GenericImageView;
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let Ok(tools) = dartclip_core::tools::ToolPaths::resolve(dir.path()) else {
+        return;
+    };
+    let api = Server::new(&dir).await;
+    let portrait =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../dartclip-face/tests/fixtures/astronaut.png");
+    let primary = dir.path().join("primary.mp4");
+    let secondary = dir.path().join("secondary.mp4");
+    let render = |filter: &str, path: &Path| {
+        let mut command = Command::new(&tools.ffmpeg);
+        command.args(["-v", "error", "-f", "lavfi", "-i", filter]);
+        if path == primary {
+            command.args(["-i"]).arg(&portrait).args([
+                "-filter_complex",
+                "[1:v]scale=240:240[face];[0:v][face]overlay=0:40",
+            ]);
+        }
+        assert!(command
+            .args(["-t", "3", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(path)
+            .status()
+            .unwrap()
+            .success());
+    };
+    render("color=lime:s=1280x360:r=30", &primary);
+    render("color=blue:s=320x180:r=30", &secondary);
+    let mut assets = Vec::new();
+    for path in [&primary, &secondary] {
+        assets.push(
+            created(
+                api.post("/media").multipart(
+                    Form::new().part(
+                        "file",
+                        Part::bytes(std::fs::read(path).unwrap())
+                            .file_name(path.file_name().unwrap().to_str().unwrap().to_owned())
+                            .mime_str("video/mp4")
+                            .unwrap(),
+                    ),
+                ),
+            )
+            .await,
+        );
+    }
+    let mut payload = json!({
+        "primarySource": {"kind":"upload", "mediaId":assets[0]["id"]},
+        "splitScreen": {"enabled":true, "ratio":"40:60", "swap":true, "matchMode":"sequential",
+            "primaryFit":"cover", "secondaryFit":"cover", "secondaryVolume":0,
+            "clips":[{"id":"b", "kind":"upload", "mediaId":assets[1]["id"]}]},
+        "aspectRatio":"9:16", "reframe":"face_tracking", "captions":false, "atSec":0.2,
+        "mode":"manual", "ranges":[{"start":0, "end":2}], "clipCount":1,
+        "normalizeAudio":false, "hookBanner":false
+    });
+    let assert_panels = |image: image::DynamicImage, tracked: bool| {
+        assert_eq!(image.dimensions(), (1080, 1920));
+        let [r, g, b, _] = image.get_pixel(540, 384).0;
+        assert!(
+            r < 30 && g < 30 && b > 220,
+            "secondary panel: {r}, {g}, {b}"
+        );
+        let [r, g, b, _] = image.get_pixel(240, 1250).0;
+        assert_eq!(
+            r < 30 && g > 220 && b < 30,
+            !tracked,
+            "primary panel: {r}, {g}, {b}"
+        );
+    };
+    for (reframe, tracked) in [("center_crop", false), ("face_tracking", true)] {
+        payload["reframe"] = json!(reframe);
+        let frame = created(api.post("/frames").json(&payload)).await;
+        let id = frame["id"].as_str().unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let frame = ok(api.get(&format!("/frames/{id}"))).await;
+                if frame["status"] == "done" {
+                    break;
+                }
+                assert_ne!(frame["status"], "failed", "{frame}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let jpeg = response(api.get(&format!("/frames/{id}/image")), StatusCode::OK)
+            .await
+            .bytes()
+            .await
+            .unwrap();
+        assert_panels(image::load_from_memory(&jpeg).unwrap(), tracked);
+    }
+    let job = created(api.post("/jobs").json(&payload)).await;
+    let id = job["id"].as_str().unwrap();
+    let job = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let job = ok(api.get(&format!("/jobs/{id}"))).await;
+            if job["status"] == "done" {
+                break job;
+            }
+            assert_ne!(job["status"], "failed", "{job}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let clip_id = job["clips"][0]["id"].as_str().unwrap();
+    let clip = response(api.get(&format!("/clips/{clip_id}/stream")), StatusCode::OK)
+        .await
+        .bytes()
+        .await
+        .unwrap();
+    let output = dir.path().join("result.mp4");
+    std::fs::write(&output, clip).unwrap();
+    let sample = dir.path().join("sample.png");
+    assert!(Command::new(&tools.ffmpeg)
+        .args(["-v", "error", "-ss", "0.2", "-i"])
+        .arg(output)
+        .args(["-frames:v", "1", "-update", "1"])
+        .arg(&sample)
+        .status()
+        .unwrap()
+        .success());
+    assert_panels(image::open(sample).unwrap(), true);
+    api.stop();
+}
+
+#[tokio::test]
 async fn auth_runtime_tool_status_and_cors() {
     let dir = tempfile::tempdir().unwrap();
     let api = Server::new(&dir).await;

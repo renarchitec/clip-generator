@@ -109,6 +109,9 @@ export function useFramePreview(params: FrameParams, suggestedSec: number) {
     create.reset()
     create.mutate({ atSec, params, key })
   }
+  const renderAt = (atSec: number | null) => {
+    if (atSec !== null && atSec >= 0 && atSec <= FRAME_MAX_SEC && hasUrl && !running) start(atSec)
+  }
 
   return {
     timeText,
@@ -123,7 +126,8 @@ export function useFramePreview(params: FrameParams, suggestedSec: number) {
     errorKind,
     errorDetail,
     lastAtSec: request?.atSec ?? null,
-    render: () => { if (parsedSec !== null && hasUrl && !running) start(parsedSec) },
+    render: () => renderAt(parsedSec),
+    renderAt,
     renderAnother: () => {
       if (!hasUrl || running) return
       const next = Math.min(FRAME_MAX_SEC, (request?.atSec ?? parsedSec ?? suggestedSec) + FRAME_STEP_SEC)

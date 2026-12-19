@@ -8,7 +8,7 @@ use crate::{
         RenderSourceCacheScope, RenderSourceRequestKind, RenderSourceRole, VerifiedCoverage,
     },
     source_watermark,
-    split_screen::{self, PreparedBrollClip},
+    split_screen::{self, PreparedBrollClip, PrimaryPanelFraming},
     stt::{self, SttConfig, Transcriber},
     subtitles,
     tools::{self, ToolPaths},
@@ -400,7 +400,7 @@ pub fn center_crop(w: u32, h: u32) -> String {
         "crop=w='min(in_w,ih*{ratio:.5})':h='min(in_h,iw/{ratio:.5})':x='(in_w-out_w)/2':y='(in_h-out_h)/2',scale={w}:{h},setsar=1"
     )
 }
-fn free_crop_filter(crop: LegacyFreeCrop, w: u32, h: u32) -> String {
+pub(crate) fn free_crop_filter(crop: LegacyFreeCrop, w: u32, h: u32) -> String {
     let ratio = w as f64 / h as f64;
     let LegacyFreeCrop {
         center_x,
@@ -520,7 +520,7 @@ pub fn cut_crop_filter(segments: &[SpeakerSegment], w: u32, h: u32) -> String {
         .collect();
     segments.sort_by(|a, b| a.0.total_cmp(&b.0));
     if segments.is_empty() {
-        return portrait_crop_filter(0.5, w, h);
+        return center_crop(w, h);
     }
     let terms = segments
         .iter()
@@ -530,11 +530,12 @@ pub fn cut_crop_filter(segments: &[SpeakerSegment], w: u32, h: u32) -> String {
                 .get(i + 1)
                 .map(|s| format!("*lt(t,{:.3})", s.0))
                 .unwrap_or_default();
+            let start = if i == 0 { 0. } else { start };
             format!("{:.4}*gte(t,{start:.3}){next}", center(cx))
         })
         .collect::<Vec<_>>()
         .join("+");
-    format!("crop=w='ih*{ratio:.5}':h=ih:x='max(0,min(({terms})*in_w-ih*{:.5},in_w-ih*{ratio:.5}))',scale={w}:{h}",ratio/2.)
+    format!("crop=w='min(iw,ih*{ratio:.5}/sar)':h='min(ih,iw*sar/{ratio:.5})':x='clip(({terms})*iw-ow/2,0,iw-ow)':y='(ih-oh)/2',scale={w}:{h}")
 }
 pub fn panel_crop_filter(cx: f64) -> String {
     format!("crop=w='min(ih*1.125,in_w)':h='if(gt(ih*1.125,in_w),in_w*0.88889,ih)':x='max(0,min({:.5}*in_w-out_w/2,in_w-out_w))':y='max(0,(in_h-out_h)/2)',scale=1080:960,setsar=1",center(cx))
@@ -1556,25 +1557,6 @@ impl Pipeline {
                 )
                 .await?;
             }
-            if let Some(dest) = hook_cover.filter(|_| !is_comp_prep) {
-                if split_screen::extract_split_cover_frame(
-                    &self.config.tools.ffmpeg,
-                    (&video, moment.start),
-                    (&path, 0., false),
-                    None,
-                    &split.config,
-                    layered_crop_for(options.reframe, options.free_crop.as_ref()),
-                    None,
-                    dest,
-                    cancel,
-                )
-                .await
-                .is_err()
-                {
-                    let _ = fs::remove_file(dest);
-                }
-                check_cancel(cancel)?;
-            }
             broll = Some((path, vol));
         }
         let mut timed_panel_paths: Option<[PathBuf; 2]> = None;
@@ -1647,22 +1629,6 @@ impl Pipeline {
             .as_ref()
             .map(|[a, b]| [a.as_path(), b.as_path()])
             .or(panels);
-        if let (Some(dest), Some(paths), Some(split)) =
-            (hook_cover.filter(|_| !is_comp_prep), panels, split)
-        {
-            split_screen::extract_split_cover_frame(
-                &self.config.tools.ffmpeg,
-                (&video, moment.start),
-                (paths[0], 0., true),
-                Some(paths[1]),
-                &split.config,
-                layered_crop_for(options.reframe, options.free_crop.as_ref()),
-                None,
-                dest,
-                cancel,
-            )
-            .await?;
-        }
         let require_facecam =
             facecam_layout.is_none() && split.is_none() && portrait && options.facecam && !two;
         let (facebox, centers, segments) = if let Some(locked) = &options.composition_analysis {
@@ -1676,7 +1642,6 @@ impl Pipeline {
             let src = video.clone();
             let (start, end) = (moment.start, moment.end);
             let reframe = options.reframe;
-            let split_inactive = split.is_none();
             tokio::task::spawn_blocking(move || {
                 let facebox = if require_facecam {
                     match faces.detect_facecam_box(&src, start, end, cached) {
@@ -1705,7 +1670,6 @@ impl Pipeline {
                     && !two
                     && facebox.is_none()
                     && !landscape
-                    && split_inactive
                     && reframe == ReframeMode::FaceTracking
                 {
                     faces
@@ -1718,6 +1682,40 @@ impl Pipeline {
             })
             .await?
         };
+        let primary_framing = |reframe| PrimaryPanelFraming {
+            reframe,
+            free_crop: options.free_crop.as_ref(),
+            speakers: &segments,
+        };
+        if let (Some(dest), Some(split)) = (hook_cover.filter(|_| !is_comp_prep), split) {
+            let inputs = panels
+                .map(|[top, bottom]| ((top, 0., true), Some(bottom)))
+                .or_else(|| {
+                    broll
+                        .as_ref()
+                        .map(|(path, _)| ((path.as_path(), 0., false), None))
+                });
+            if let Some((secondary, bottom)) = inputs {
+                let result = split_screen::extract_split_cover_frame(
+                    &self.config.tools.ffmpeg,
+                    (&video, moment.start),
+                    secondary,
+                    bottom,
+                    &split.config,
+                    primary_framing(options.reframe),
+                    None,
+                    dest,
+                    cancel,
+                )
+                .await;
+                if bottom.is_some() {
+                    result?;
+                } else if result.is_err() {
+                    let _ = fs::remove_file(dest);
+                }
+                check_cancel(cancel)?;
+            }
+        }
         let analysis = EditorCompositionAnalysis {
             facecam_box: facebox,
             two_speaker_centers: centers,
@@ -1751,18 +1749,17 @@ impl Pipeline {
                 prefix.extend(g);
                 (prefix, base, None)
             } else if let Some(split) = split.filter(|_| active_panels.is_some()) {
-                let primary_layers = layered_crop_for(reframe, options.free_crop.as_ref());
                 if timed_panels {
                     prefix.extend(split_screen::three_panel_graph_from_timed(
                         in_v,
                         &split.config,
-                        primary_layers,
+                        primary_framing(reframe),
                     ));
                 } else {
                     prefix.extend(split_screen::three_panel_graph_from(
                         in_v,
                         &split.config,
-                        primary_layers,
+                        primary_framing(reframe),
                     ));
                 }
                 (prefix, "[stacked]".into(), None)
@@ -1775,24 +1772,13 @@ impl Pipeline {
                     String::new()
                 };
                 prefix.push(format!("{in_v0}setpts=PTS-STARTPTS,fps=30[src]"));
-                if let Some(layers) = layered_crop_for(reframe, options.free_crop.as_ref()) {
-                    prefix.extend(layered_free_crop_graph(
-                        "[src]",
-                        layers,
-                        layout.primary_w,
-                        layout.primary_h,
-                        "[primary]",
-                        "sp_",
-                    ));
-                } else {
-                    prefix.push(split_screen::fit_panel_filter(
-                        "[src]",
-                        layout.primary_w,
-                        layout.primary_h,
-                        split.config.primary_fit,
-                        "[primary]",
-                    ));
-                }
+                prefix.extend(primary_framing(reframe).graph(
+                    "[src]",
+                    layout.primary_w,
+                    layout.primary_h,
+                    split.config.primary_fit,
+                    "[primary]",
+                ));
                 prefix.extend([
                     format!("[1:v:0]setpts=PTS-STARTPTS,fps=30{sec_tail}[secondary]"),
                     split_screen::stack_panels(layout),
@@ -7723,13 +7709,31 @@ impl Pipeline {
                 } else {
                     None
                 };
+                let speakers = if request.reframe == ReframeMode::FaceTracking {
+                    let faces = self.faces.clone();
+                    let path = source.clone();
+                    let end = (seek + 2.).min(info.duration);
+                    tokio::task::spawn_blocking(move || {
+                        faces
+                            .track_active_speaker(&path, seek, end)
+                            .unwrap_or_default()
+                    })
+                    .await?
+                } else {
+                    Vec::new()
+                };
+                check_cancel(cancel)?;
                 split_screen::extract_split_cover_frame(
                     &self.config.tools.ffmpeg,
                     (&source, seek),
                     (&top_panel, secondary_seek, first_is_image),
                     bottom_panel.as_deref(),
                     &split.config,
-                    layered_crop_for(request.reframe, request.free_crop.as_ref()),
+                    PrimaryPanelFraming {
+                        reframe: request.reframe,
+                        free_crop: request.free_crop.as_ref(),
+                        speakers: &speakers,
+                    },
                     subtitle.as_deref(),
                     tmp.path(),
                     cancel,
