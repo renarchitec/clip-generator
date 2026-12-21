@@ -136,7 +136,7 @@ export class WatermarksService {
       DELETE FROM watermarks WHERE id IN (
         SELECT w.id FROM watermarks w
         WHERE w."userId" = ${userId} AND w.kind = 'text'
-          AND w."createdAt" <= CURRENT_TIMESTAMP - INTERVAL '24 hours'
+          AND w."createdAt" <= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - INTERVAL '24 hours'
           AND NOT EXISTS (SELECT 1 FROM referenced r WHERE r.id = w.id)
           AND w.id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(activeIds)}::jsonb))
         ORDER BY w."createdAt", w.id

@@ -184,7 +184,7 @@ test('text PNG uploads have a separate cap and stay out of the library', async (
       for (const source of ['jobs', 'clips', 'workspace_templates', 'workspaces', 'watermarkDefault']) {
         assert.ok(sql.includes(source), `Protect references from ${source}`);
       }
-      assert.match(sql, /w\."createdAt" <= CURRENT_TIMESTAMP - INTERVAL '24 hours'/);
+      assert.match(sql, /w\."createdAt" <= \(CURRENT_TIMESTAMP AT TIME ZONE 'UTC'\) - INTERVAL '24 hours'/);
       assert.match(sql, /ORDER BY w\."createdAt", w\.id/);
       const [userId, activeJson, limit] = values.slice(-3) as [string, string, number];
       const active: string[] = JSON.parse(activeJson);
