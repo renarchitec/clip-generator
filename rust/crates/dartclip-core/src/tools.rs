@@ -3,11 +3,37 @@ use serde_json::Value;
 use std::{
     env,
     path::{Path, PathBuf},
-    process::{Output, Stdio},
+    process::{ExitStatus, Output, Stdio},
     time::Duration,
 };
-use tokio::process::Command;
+use tokio::{io::AsyncReadExt, process::Command, sync::RwLock};
 use tokio_util::sync::CancellationToken;
+
+static YTDLP_BINARY: RwLock<()> = RwLock::const_new(());
+
+/// Nonblocking publication guard for installers of the managed yt-dlp.
+pub fn try_lock_ytdlp_for_publish() -> Option<tokio::sync::RwLockWriteGuard<'static, ()>> {
+    YTDLP_BINARY.try_write().ok()
+}
+
+pub async fn run_ytdlp(
+    mut cmd: Command,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<Output> {
+    let cancel = cancel.child_token();
+    // Keep the guard in the child-owning task if the caller drops its future.
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    tokio::spawn(async move {
+        let _guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("job cancelled"),
+            guard = YTDLP_BINARY.read() => guard,
+        };
+        run(&mut cmd, timeout, &cancel).await
+    })
+    .await?
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolPaths {
@@ -99,17 +125,15 @@ pub async fn ensure_tool_installed(data_dir: impl AsRef<Path>, tool: &str) -> Re
         _ => bail!("Unknown media tool: {tool}"),
     };
     let p = resolve_tool(data_dir.as_ref(), tool, key)?;
-    let option = if tool == "yt-dlp" {
-        "--version"
+    let mut cmd = Command::new(&p);
+    let cancel = CancellationToken::new();
+    let timeout = Duration::from_secs(10);
+    if tool == "yt-dlp" {
+        cmd.arg("--version");
+        run_ytdlp(cmd, timeout, &cancel).await?;
     } else {
-        "-version"
-    };
-    run(
-        Command::new(&p).arg(option),
-        Duration::from_secs(10),
-        &CancellationToken::new(),
-    )
-    .await?;
+        run(cmd.arg("-version"), timeout, &cancel).await?;
+    }
     Ok(p)
 }
 
@@ -163,43 +187,58 @@ pub(crate) async fn run(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("could not run {name}"))?;
     let pid = child.id();
-    let wait = child.wait_with_output();
-    tokio::pin!(wait);
-    let output = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
-            terminate_process(pid).await;
-            let _ = tokio::time::timeout(Duration::from_secs(5), &mut wait).await;
-            bail!("job cancelled");
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let result = {
+        let wait = async {
+            let (status, _, _) = tokio::try_join!(
+                child.wait(),
+                stdout.read_to_end(&mut out),
+                stderr.read_to_end(&mut err),
+            )?;
+            Ok::<ExitStatus, std::io::Error>(status)
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            res = tokio::time::timeout(timeout, wait) => Some(res),
         }
-        res = tokio::time::timeout(timeout, &mut wait) => match res {
-            Ok(output) => output.with_context(|| format!("could not run {name}"))?,
-            Err(_) => {
-                terminate_process(pid).await;
-                let stderr_tail = match tokio::time::timeout(Duration::from_secs(5), &mut wait).await
-                {
-                    Ok(Ok(output)) => stderr_tail(&output.stderr),
-                    _ => String::new(),
-                };
-                if stderr_tail.is_empty() {
-                    bail!("{name}: timed out after {}s", timeout.as_secs());
-                }
-                bail!(
-                    "{name}: timed out after {}s; stderr: {stderr_tail}",
-                    timeout.as_secs()
-                );
-            }
-        },
     };
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("{name} ({}): {}", output.status, stderr.trim());
+    if !matches!(result, Some(Ok(Ok(_)))) {
+        terminate_process(pid).await;
+        // Windows needs a direct kill. Reap the child before releasing the yt-dlp guard.
+        let _ = child.start_kill();
+        let _ = child.wait().await;
     }
-    Ok(output)
+    let status = match result {
+        None => bail!("job cancelled"),
+        Some(Ok(status)) => status.with_context(|| format!("could not run {name}"))?,
+        Some(Err(_)) => {
+            let _ = tokio::time::timeout(Duration::from_secs(5), stderr.read_to_end(&mut err)).await;
+            let stderr_tail = stderr_tail(&err);
+            if stderr_tail.is_empty() {
+                bail!("{name}: timed out after {}s", timeout.as_secs());
+            }
+            bail!(
+                "{name}: timed out after {}s; stderr: {stderr_tail}",
+                timeout.as_secs()
+            );
+        }
+    };
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&err);
+        bail!("{name} ({status}): {}", stderr.trim());
+    }
+    Ok(Output {
+        status,
+        stdout: out,
+        stderr: err,
+    })
 }
 
 pub(crate) fn allow_http_chunk(info: &Value) -> bool {
@@ -305,7 +344,7 @@ pub(crate) async fn format_allows_http_chunk_with_cookies(
         "--",
         url,
     ]);
-    match run(&mut cmd, Duration::from_secs(20), cancel).await {
+    match run_ytdlp(cmd, Duration::from_secs(20), cancel).await {
         Err(err) if err.to_string().contains("job cancelled") => Err(err),
         Err(_) => Ok(false),
         Ok(output) => match serde_json::from_slice::<Value>(&output.stdout) {
@@ -400,6 +439,42 @@ mod terminate_tests {
             .expect("sleep should exit after group kill")
             .expect("wait sleep");
         assert!(!status.success());
+    }
+
+    #[tokio::test]
+    async fn ytdlp_blocks_publication_until_cancelled_child_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo $$ > \"$1\"; exec sleep 60", "yt-dlp"])
+            .arg(&pid_file);
+        let run = tokio::spawn(async move {
+            run_ytdlp(cmd, Duration::from_secs(60), &CancellationToken::new()).await
+        });
+        let pid: i32 = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+                    if let Ok(pid) = pid.trim().parse() {
+                        break pid;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(try_lock_ytdlp_for_publish().is_none());
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        let _publish = tokio::time::timeout(Duration::from_secs(15), YTDLP_BINARY.write())
+            .await
+            .unwrap();
+        // SAFETY: Signal 0 checks whether the known child PID is still present.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
     }
 }
 pub(crate) fn ffmpeg(program: &Path) -> Command {

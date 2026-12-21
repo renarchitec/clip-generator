@@ -255,17 +255,14 @@ fn optional_sec(v: &Value, key: &str) -> ApiResult<Option<f64>> {
         .ok_or_else(|| ApiError::bad("Invalid split screen clip range"))
 }
 
+/// Builds a split clip from library IDs. A client `filePath` is ignored: stored jobs echo
+/// theirs back on re-run, and paths only come from the database or the stored split config.
 fn resolve_secondary(
     db: &Connection,
     src: &Value,
     id: &str,
     original_split: Option<&Value>,
 ) -> ApiResult<Value> {
-    if src.get("filePath").is_some_and(|v| !v.is_null())
-        || src.get("file_path").is_some_and(|v| !v.is_null())
-    {
-        return Err(ApiError::bad("filePath is not allowed in split screen clips"));
-    }
     let (start, end) = (optional_sec(src, "startSec")?, optional_sec(src, "endSec")?);
     if start.zip(end).is_some_and(|(s, e)| e <= s) {
         return Err(ApiError::bad("Invalid split screen clip range"));
@@ -499,6 +496,15 @@ pub(crate) fn resolve_split(db: &Connection, config: &Value, opts: &SplitOpts) -
     Ok(out)
 }
 
+/// Core also reads snake_case spellings of these keys; accepting them would skip the DB resolution
+/// above and let a client-chosen path reach the renderer.
+fn reject_aliases(v: &Value, keys: &[&str]) -> ApiResult<()> {
+    match keys.iter().find(|k| v.get(**k).is_some()) {
+        Some(key) => Err(ApiError::bad(format!("Unsupported field {key}"))),
+        None => Ok(()),
+    }
+}
+
 /// Rebuilds per-range three-panel images from `media_assets`; strips them for other layouts.
 pub(crate) fn resolve_three_panel_ranges(
     db: &Connection,
@@ -518,13 +524,6 @@ pub(crate) fn resolve_three_panel_ranges(
         if src["kind"] != "upload" {
             return Err(ApiError::bad("Three-panel images must be uploaded images"));
         }
-        if src
-            .get("filePath")
-            .and_then(Value::as_str)
-            .is_some_and(|p| !p.is_empty())
-        {
-            return Err(ApiError::bad("Client-supplied filePath is not allowed"));
-        }
         let asset = find_media(db, &required_id(src, "mediaId")?)?;
         if !is_image_mime(&asset.mime_type) {
             return Err(ApiError::bad("Three-panel images must be uploaded images"));
@@ -536,6 +535,7 @@ pub(crate) fn resolve_three_panel_ranges(
     };
     let mut out = Vec::with_capacity(list.len());
     for range in list {
+        reject_aliases(range, &["panel_images", "split_parts"])?;
         let mut range = range.clone();
         let has_split_parts = range
             .get("splitParts")
@@ -627,6 +627,7 @@ pub(crate) fn resolve_sources(
     raw: &mut Value,
     allow_partial_three_panel: bool,
 ) -> ApiResult<&'static str> {
+    reject_aliases(raw, &["primary_source", "split_screen"])?;
     let (url, primary) = resolve_primary(db, &raw["url"], &raw["primarySource"])?;
     let kind = match primary["kind"].as_str() {
         Some("upload") => "upload",
@@ -780,17 +781,23 @@ fn build_job(
     raw["watermark"] = watermark.clone();
     raw["watermarks"] = Value::Null;
     raw["outro"] = outro.clone();
-    if let Some(obj) = raw.as_object_mut() {
-        for internal in [
+    // Internal editor jobs are built server-side (`JobData::from_json` in editor.rs/editor_nle.rs).
+    // Core reads both spellings and takes render output paths from them, so public ingress refuses both.
+    reject_aliases(
+        &raw,
+        &[
             "editorTimelineVersion",
+            "editor_timeline_version",
             "editorCaptionSource",
+            "editor_caption_source",
             "editorCaptionPrep",
+            "editor_caption_prep",
             "editorCompositionPrep",
+            "editor_composition_prep",
             "editorCompositionAnalysis",
-        ] {
-            obj.remove(internal);
-        }
-    }
+            "editor_composition_analysis",
+        ],
+    )?;
     let mut job = JobData::from_json(raw).map_err(ApiError::bad)?;
     job.transcript_source = source;
     // The run prefix is assigned server-side only (see `update`).

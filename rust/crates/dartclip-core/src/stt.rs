@@ -627,7 +627,7 @@ impl Transcriber {
         ])
         .arg(temp.path().join("audio.%(ext)s"))
         .args(["--", url]);
-        if tools::run(&mut cmd, Duration::from_secs(300), cancel)
+        if tools::run_ytdlp(cmd, Duration::from_secs(300), cancel)
             .await
             .is_err()
         {
