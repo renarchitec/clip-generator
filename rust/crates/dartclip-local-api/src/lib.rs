@@ -151,6 +151,8 @@ impl AppState {
         config.font_dir = self.0.config.fonts_dir.clone();
         // Desktop has the RAM for FFmpeg's automatic filter threading.
         config.filter_threads = dartclip_core::tools::filter_threads_from_env(None);
+        // DartClip's own yt-dlp is always a current release; a user-installed build may not know --js-runtimes.
+        config.ytdlp_js_runtimes = tools_api::is_managed(&self.0.config.data_dir, "yt-dlp");
         config.render_source_cache.scope =
             Some(dartclip_core::render_source_cache::RenderSourceCacheScope::DesktopLocal);
         let stt_config = {

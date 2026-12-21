@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.1.43 - 2026-12-21
+
+### Improvements
+
+- The desktop app now installs the Deno runtime and refreshes yt-dlp automatically once it is a week old, so YouTube downloads keep working without a manual update.
+  <!-- id: Aplikasi desktop kini memasang runtime Deno dan memperbarui yt-dlp secara otomatis setelah berusia seminggu, sehingga unduhan YouTube tetap berjalan tanpa pembaruan manual. -->
+
+### Fixes
+
+- Fix **Save & re-run** and **Regenerate** failing on desktop for split-screen jobs with "filePath is not allowed in split screen clips".
+  <!-- id: Memperbaiki **Simpan & jalankan ulang** dan **Buat ulang** yang gagal di desktop untuk job split-screen dengan pesan "filePath is not allowed in split screen clips". -->
+- Fix intermittent 403 errors when downloading YouTube videos on desktop.
+  <!-- id: Memperbaiki error 403 yang kadang muncul saat mengunduh video YouTube di desktop. -->
+
 ## v0.1.42 - 2026-12-19
 
 ### New Features

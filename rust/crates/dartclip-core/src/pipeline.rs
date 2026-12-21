@@ -83,6 +83,9 @@ pub struct PipelineConfig {
     /// FFmpeg filter threads for multi-frame renders; `None` = FFmpeg auto.
     pub filter_threads: Option<u32>,
     pub render_source_cache: RenderSourceCachePolicy,
+    /// Enables deno, node and bun as yt-dlp JavaScript runtimes. Only for yt-dlp builds that
+    /// accept `--js-runtimes`; older ones abort on the unknown option.
+    pub ytdlp_js_runtimes: bool,
 }
 impl PipelineConfig {
     pub fn new(tools: ToolPaths, clips_dir: impl Into<PathBuf>) -> Self {
@@ -95,6 +98,7 @@ impl PipelineConfig {
             render_timeout: Duration::from_secs(900),
             filter_threads: Some(1),
             render_source_cache: RenderSourceCachePolicy::default(),
+            ytdlp_js_runtimes: false,
         }
     }
 }
@@ -5699,6 +5703,17 @@ impl Pipeline {
     fn ytdlp_with_cookies(&self, cookies_file: Option<&Path>) -> Command {
         let mut cmd = Command::new(&self.config.tools.ytdlp);
         cmd.arg("--ffmpeg-location").arg(&self.config.tools.ffmpeg);
+        if self.config.ytdlp_js_runtimes {
+            // One runtime per flag; deno has priority when several are installed.
+            cmd.args([
+                "--js-runtimes",
+                "deno",
+                "--js-runtimes",
+                "node",
+                "--js-runtimes",
+                "bun",
+            ]);
+        }
         tools::apply_cookies_path(&mut cmd, cookies_file);
         cmd
     }
@@ -10059,6 +10074,41 @@ printf '%s\n' '{"streams":[{"codec_type":"video","width":480,"height":270,"durat
                 .unwrap();
             assert!(!sidecar.exists());
         }
+    }
+
+    #[test]
+    fn js_runtime_flags_are_opt_in() {
+        let mut config = PipelineConfig::new(
+            ToolPaths {
+                ffmpeg: PathBuf::from("ffmpeg"),
+                ffprobe: PathBuf::new(),
+                ytdlp: PathBuf::from("yt-dlp"),
+            },
+            ".",
+        );
+        let args = |config: &PipelineConfig| {
+            Pipeline::new(config.clone())
+                .ytdlp_with_cookies(None)
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(args(&config), ["--ffmpeg-location", "ffmpeg"]);
+        config.ytdlp_js_runtimes = true;
+        assert_eq!(
+            args(&config),
+            [
+                "--ffmpeg-location",
+                "ffmpeg",
+                "--js-runtimes",
+                "deno",
+                "--js-runtimes",
+                "node",
+                "--js-runtimes",
+                "bun",
+            ]
+        );
     }
 
     #[test]

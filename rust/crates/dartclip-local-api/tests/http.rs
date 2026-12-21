@@ -250,7 +250,7 @@ async fn auth_runtime_tool_status_and_cors() {
         json!({"mode":"desktop","isDesktop":true,"publishEnabled":false,"clipsDir":dir.path().join("clips").canonicalize().unwrap(),"dataDir":dir.path().join("data").canonicalize().unwrap(),"platform":std::env::consts::OS})
     );
     let tools = ok(api.get("/system/tools")).await;
-    for tool in ["ffmpeg", "yt-dlp"] {
+    for tool in ["ffmpeg", "yt-dlp", "deno"] {
         let fields = tools[tool].as_object().unwrap();
         let detected = fields["detected"].as_bool().unwrap();
         let source = &fields["source"];
@@ -3357,6 +3357,85 @@ async fn manual_jobs_reject_invalid_cuts_and_count_pending_clips_for_the_current
     );
     created(api.post("/jobs/job/cancel")).await;
     assert_eq!(ok(api.get("/jobs/job")).await["pendingClipsCount"], 0);
+    api.stop();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rerun_ignores_stored_split_file_paths_and_resolves_from_the_library() {
+    let dir = tempfile::tempdir().unwrap();
+    fake_tools(dir.path());
+    let api = Server::new(&dir).await;
+    rusqlite::Connection::open(dir.path().join("data/dartclip.db"))
+        .unwrap()
+        .execute_batch(&format!(
+            "INSERT INTO jobs(id,url,status,mode,captions,normalize_audio,created_at,updated_at)
+             VALUES('job','{SOURCE}','done','manual',0,1,'2026-01-01','2026-01-01');
+             INSERT INTO media_assets(id,name,file_path,mime_type,duration_sec,width,height,size_bytes,created_at) VALUES
+             ('video','Video','media/video.mp4','video/mp4',40,640,360,5,'2026-01-01'),
+             ('top','Top','media/top.png','image/png',0,16,8,1,'2026-01-01'),
+             ('bottom','Bottom','media/bottom.png','image/png',0,16,8,1,'2026-01-01');"
+        ))
+        .unwrap();
+    let rerun = |ranges: Value, split: Value| {
+        json!({
+            "mode":"manual","captions":false,"aspectRatio":"9:16",
+            "primarySource":{"kind":"url","url":SOURCE,"durationSec":40},
+            "ranges":ranges,"splitScreen":split,
+        })
+    };
+    let split = json!({
+        "enabled":true,"ratio":"50:50","swap":false,"primaryFit":"cover","secondaryFit":"cover",
+        "secondaryVolume":0,"matchMode":"sequential",
+        "clips":[{"id":"second","kind":"upload","mediaId":"video",
+            "filePath":"/etc/passwd","file_path":"/etc/shadow"}]
+    });
+    let job = ok(api.patch("/jobs/job").json(&rerun(json!([{"start":0,"end":4}]), split.clone()))).await;
+    assert_eq!(job["runSeq"], 2);
+    assert_eq!(job["splitScreen"]["clips"][0]["filePath"], "media/video.mp4");
+
+    // A stored three-panel job echoes its resolved image paths back on re-run.
+    let image = |mut extra: Value, media_id: &str| {
+        extra["kind"] = json!("upload");
+        extra["mediaType"] = json!("image");
+        extra["mediaId"] = json!(media_id);
+        extra["filePath"] = json!("uploads/secret.png");
+        extra
+    };
+    let three_panel = json!({
+        "enabled":true,"layout":"three_panel","ratio":"50:50","swap":false,
+        "primaryFit":"cover","secondaryFit":"cover","secondaryVolume":0,"matchMode":"sequential",
+        "clips":[image(json!({"id":"panel-top"}), "top"), image(json!({"id":"panel-bottom"}), "bottom")]
+    });
+    let panels = json!({"top":image(json!({}), "top"), "bottom":image(json!({}), "bottom")});
+    for ranges in [
+        json!([{"start":0,"end":4,"panelImages":panels}]),
+        json!([{"start":0,"end":4,
+            "primarySegments":[{"startSec":0,"endSec":4}],
+            "splitParts":[{"kind":"banners","primaryCutIndices":[0],"panelImages":panels}]}]),
+    ] {
+        let job = ok(api.patch("/jobs/job").json(&rerun(ranges, three_panel.clone()))).await;
+        assert_eq!(job["splitScreen"]["clips"][0]["filePath"], "media/top.png");
+        assert_eq!(job["splitScreen"]["clips"][1]["filePath"], "media/bottom.png");
+        let panels = &job["ranges"][0]["splitParts"][0]["panelImages"];
+        let panels = if panels.is_null() {
+            &job["ranges"][0]["panelImages"]
+        } else {
+            panels
+        };
+        assert_eq!(panels["top"]["filePath"], "media/top.png");
+        assert_eq!(panels["bottom"]["filePath"], "media/bottom.png");
+    }
+
+    // Clips are still looked up by ID; the client path is never a fallback.
+    let mut unknown = split.clone();
+    unknown["clips"][0]["mediaId"] = json!("missing");
+    response(
+        api.patch("/jobs/job")
+            .json(&rerun(json!([{"start":0,"end":4}]), unknown)),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
     api.stop();
 }
 

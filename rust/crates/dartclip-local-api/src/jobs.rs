@@ -255,17 +255,14 @@ fn optional_sec(v: &Value, key: &str) -> ApiResult<Option<f64>> {
         .ok_or_else(|| ApiError::bad("Invalid split screen clip range"))
 }
 
+/// Builds a split clip from library IDs. A client `filePath` is ignored: stored jobs echo
+/// theirs back on re-run, and paths only come from the database or the stored split config.
 fn resolve_secondary(
     db: &Connection,
     src: &Value,
     id: &str,
     original_split: Option<&Value>,
 ) -> ApiResult<Value> {
-    if src.get("filePath").is_some_and(|v| !v.is_null())
-        || src.get("file_path").is_some_and(|v| !v.is_null())
-    {
-        return Err(ApiError::bad("filePath is not allowed in split screen clips"));
-    }
     let (start, end) = (optional_sec(src, "startSec")?, optional_sec(src, "endSec")?);
     if start.zip(end).is_some_and(|(s, e)| e <= s) {
         return Err(ApiError::bad("Invalid split screen clip range"));
@@ -517,13 +514,6 @@ pub(crate) fn resolve_three_panel_ranges(
     let resolve_image = |src: &Value| -> ApiResult<Value> {
         if src["kind"] != "upload" {
             return Err(ApiError::bad("Three-panel images must be uploaded images"));
-        }
-        if src
-            .get("filePath")
-            .and_then(Value::as_str)
-            .is_some_and(|p| !p.is_empty())
-        {
-            return Err(ApiError::bad("Client-supplied filePath is not allowed"));
         }
         let asset = find_media(db, &required_id(src, "mediaId")?)?;
         if !is_image_mime(&asset.mime_type) {
