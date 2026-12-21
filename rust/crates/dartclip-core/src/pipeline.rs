@@ -4907,23 +4907,20 @@ impl Pipeline {
     ) -> Result<(tools::MediaInfo, bool, Option<(u32, u32)>)> {
         let started = std::time::Instant::now();
         let requested_sec = end - start;
-        let result = tools::run(
-            self.ytdlp().args([
-                "-j",
-                "--skip-download",
-                "--no-playlist",
-                "--no-warnings",
-                "--socket-timeout",
-                "15",
-                "-f",
-                EDITOR_SECTION_FORMAT,
-                "--",
-                url,
-            ]),
-            Duration::from_secs(30),
-            cancel,
-        )
-        .await?;
+        let mut cmd = self.ytdlp();
+        cmd.args([
+            "-j",
+            "--skip-download",
+            "--no-playlist",
+            "--no-warnings",
+            "--socket-timeout",
+            "15",
+            "-f",
+            EDITOR_SECTION_FORMAT,
+            "--",
+            url,
+        ]);
+        let result = tools::run_ytdlp(cmd, Duration::from_secs(30), cancel).await?;
         let info: serde_json::Value = serde_json::from_slice(&result.stdout)?;
         if let Some(duration) = parse_metadata_duration(&info["duration"]) {
             *known_source_duration = Some(duration);
@@ -5730,7 +5727,7 @@ impl Pipeline {
             .arg(dir.join("source.%(ext)s"))
             .arg("--")
             .arg(url);
-            let _ = tools::run(&mut cmd, Duration::from_secs(180), cancel).await;
+            let _ = tools::run_ytdlp(cmd, Duration::from_secs(180), cancel).await;
             check_cancel(cancel)?;
             let mut files: Vec<_> = read_files(dir)
                 .into_iter()
@@ -5777,7 +5774,7 @@ impl Pipeline {
             "--",
             url,
         ]);
-        let out = tools::run(&mut cmd, Duration::from_secs(60), cancel).await?;
+        let out = tools::run_ytdlp(cmd, Duration::from_secs(60), cancel).await?;
         Ok(serde_json::from_slice(&out.stdout)?)
     }
     #[allow(clippy::too_many_arguments)]
@@ -6343,7 +6340,7 @@ impl Pipeline {
             .arg(dir.join(format!("{prefix}.%(ext)s")))
             .arg("--")
             .arg(url);
-        tools::run(&mut cmd, timeout, cancel).await?;
+        tools::run_ytdlp(cmd, timeout, cancel).await?;
         let path = media_file(dir, prefix)
             .ok_or_else(|| anyhow!("yt-dlp selesai tanpa menghasilkan file video"))?;
         if section.is_some() {
@@ -6377,7 +6374,7 @@ impl Pipeline {
             "--",
             url,
         ]);
-        let output = tools::run(&mut cmd, Duration::from_secs(15), cancel)
+        let output = tools::run_ytdlp(cmd, Duration::from_secs(15), cancel)
             .await
             .ok()?;
         serde_json::from_slice(&output.stdout).ok()
@@ -6403,7 +6400,7 @@ impl Pipeline {
             "--",
             url,
         ]);
-        match tools::run(&mut cmd, Duration::from_secs(60), cancel).await {
+        match tools::run_ytdlp(cmd, Duration::from_secs(60), cancel).await {
             Err(err) if err.to_string().contains("job cancelled") => Err(err),
             Err(_) => Ok(None),
             Ok(output) => Ok(parse_duration_print(&output.stdout)),

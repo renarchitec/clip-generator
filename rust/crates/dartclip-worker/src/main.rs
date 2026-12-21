@@ -20,7 +20,7 @@ use dartclip_core::{
     },
     pipeline::{CancellationToken, MergeClipInput, MergeIntroHook, Pipeline, PipelineConfig},
     stt::SttConfig,
-    tools::ToolPaths,
+    tools::{run_ytdlp, ToolPaths},
 };
 use serde_json::{json, Value};
 use tokio::process::Command;
@@ -349,6 +349,11 @@ async fn check_tool(override_var: &str, fallback: &str, flag: &str) -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    if fallback == "yt-dlp" {
+        return run_ytdlp(command, Duration::from_secs(10), &CancellationToken::new())
+            .await
+            .is_ok();
+    }
     matches!(tokio::time::timeout(Duration::from_secs(10), command.status()).await, Ok(Ok(status)) if status.success())
 }
 

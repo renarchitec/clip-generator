@@ -261,11 +261,6 @@ async fn auth_runtime_tool_status_and_cors() {
                 Some("managed" | "system" | "env")
             ));
             assert!(version.is_null() || version.as_str().is_some_and(|s| !s.is_empty()));
-            response(
-                api.post(&format!("/system/tools/{tool}/download")),
-                StatusCode::NO_CONTENT,
-            )
-            .await;
         } else {
             assert!(source.is_null());
             assert!(version.is_null());
@@ -738,6 +733,7 @@ async fn tool_status_detects_a_managed_deno() {
     assert_eq!(tools["deno"]["detected"], true);
     assert_eq!(tools["deno"]["source"], "managed");
     assert_eq!(tools["deno"]["version"], "deno 2.9.9");
+    response(api.post("/system/tools/deno/download"), StatusCode::NO_CONTENT).await;
     api.stop();
 }
 

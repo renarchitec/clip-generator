@@ -144,7 +144,7 @@ async fn metadata(
         "--",
         url,
     ]);
-    let output = tools::run(&mut cmd, Duration::from_secs(25), cancel).await?;
+    let output = tools::run_ytdlp(cmd, Duration::from_secs(25), cancel).await?;
     let meta: Value = serde_json::from_slice(&output.stdout)?;
     if !meta["id"].as_str().is_some_and(video_id) {
         bail!("YouTube did not return video metadata");

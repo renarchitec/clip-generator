@@ -3302,18 +3302,7 @@ fi
     llm_task.abort();
 
     // Real yt-dlp + local HTTP Range server smoke when a real yt-dlp binary is available.
-    let real_ytdlp = [
-        PathBuf::from("/Users/Ren/DartClip/bin/yt-dlp"),
-        PathBuf::from("yt-dlp"),
-    ]
-    .into_iter()
-    .find(|cand| {
-        Command::new(cand)
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-    });
-    if let Some(real_ytdlp) = real_ytdlp {
+    if let Ok(real_ytdlp) = ensure_tool_installed(&root, "yt-dlp").await {
         let http_bytes = std::sync::Arc::new(std::fs::read(&src_cfr30).unwrap());
         let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_addr = http_listener.local_addr().unwrap();

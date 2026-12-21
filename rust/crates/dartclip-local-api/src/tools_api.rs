@@ -1,5 +1,6 @@
 use super::*;
 use anyhow::{bail, Context};
+use dartclip_core::tools::{run_ytdlp, try_lock_ytdlp_for_publish};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
@@ -218,10 +219,17 @@ async fn probe_version(path: &Path, tool: &str) -> Option<String> {
     .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    let output = tokio::time::timeout(Duration::from_secs(5), cmd.output())
-        .await
-        .ok()?
-        .ok()?;
+    let timeout = Duration::from_secs(5);
+    let output = if tool == "yt-dlp" {
+        run_ytdlp(cmd, timeout, &CancellationToken::new())
+            .await
+            .ok()?
+    } else {
+        tokio::time::timeout(timeout, cmd.output())
+            .await
+            .ok()?
+            .ok()?
+    };
     if !output.status.success() {
         return None;
     }
@@ -355,29 +363,12 @@ async fn lock(state: &AppState) -> Result<tokio::sync::MutexGuard<'_, ()>, Strin
     }
 }
 
-/// yt-dlp runs for jobs and, outside the jobs table, for previews, frames and editor source prep.
-fn ytdlp_busy(state: &AppState, db: &rusqlite::Connection) -> bool {
-    let inner = &state.0;
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM jobs WHERE status IN ('queued','running'))",
-        [],
-        |r| r.get::<_, bool>(0),
-    )
-    .unwrap_or(true)
-        || inner.editor_source_slots.available_permits() < EDITOR_SOURCE_SLOTS
-        || inner.preview_slots.available_permits() < PREVIEW_SLOTS
-        || inner.frame_slots.available_permits() < FRAME_SLOTS
-}
-
 /// Reinstalls a stale DartClip-managed yt-dlp; user-installed or overridden builds are left to
 /// their owner. The age check runs under the installer lock so concurrent installs and refreshes
-/// collapse into one. The download is staged first and only published while no job is queued or
-/// running, under the DB lock that job admission also takes; otherwise the next check retries.
+/// collapse into one. If yt-dlp is in use at publication, the next check retries.
 async fn refresh_ytdlp(state: &AppState) -> Result<(), String> {
     let _guard = lock(state).await?;
-    if !managed_and_older(&state.0.config.data_dir, "yt-dlp", YT_DLP_MAX_AGE)
-        || ytdlp_busy(state, &state.db())
-    {
+    if !managed_and_older(&state.0.config.data_dir, "yt-dlp", YT_DLP_MAX_AGE) {
         return Ok(());
     }
     install_locked(state, "yt-dlp", true, true).await
@@ -668,18 +659,19 @@ async fn install(
             .await
             .context("Downloading the official yt-dlp release failed")?;
         anyhow::ensure!(!state.0.stop.is_cancelled(), "Local API is shutting down");
+        let target = bin.join(filename("yt-dlp"));
         let staged = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             verify_sha256(&bytes, &expected).context("yt-dlp download rejected")?;
             stage_executable(&bin, bytes.as_slice())
         })
         .await??;
-        // No await while the DB guard is held: job admission waits on it, so the swap cannot race a start.
-        let db = state.db();
-        if defer_if_busy && ytdlp_busy(state, &db) {
-            return Ok(());
-        }
-        staged.persist(state.0.config.data_dir.join("bin").canonicalize()?.join(filename("yt-dlp")))?;
-        drop(db);
+        let Some(_publish) = try_lock_ytdlp_for_publish() else {
+            if defer_if_busy {
+                return Ok(());
+            }
+            bail!("yt-dlp is in use; try again when it finishes");
+        };
+        staged.persist(target)?;
     } else if tool == "deno" {
         let (asset, digest) = deno_release_asset(env::consts::OS, env::consts::ARCH).with_context(|| {
             format!(
