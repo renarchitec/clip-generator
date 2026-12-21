@@ -28,10 +28,9 @@ export const initialText: LayerText = {
   align: "center",
 }
 
-const width = 1080
 const even = (n: number) => Math.ceil(n / 2) * 2
 
-export async function drawLayer(text: LayerText) {
+export async function drawLayer(text: LayerText, { width, height: maxHeight }: { width: number; height: number }) {
   const canvas = document.createElement("canvas")
   const ctx = canvas.getContext("2d")
   if (!ctx) throw new Error("Canvas unavailable")
@@ -66,8 +65,8 @@ export async function drawLayer(text: LayerText) {
   const descent = Math.max(size * 0.2, ...metrics.map((m) => m.actualBoundingBoxDescent))
   const spacing = ascent + descent + size * 0.18
   const height = even(spacing * lines.length - size * 0.18 + 2 * padding)
-  if (height > 1920) throw new RangeError()
-  canvas.width = even(Math.max(34, ...metrics.map((m) => m.width + 2 * padding)))
+  if (height > maxHeight) throw new RangeError()
+  canvas.width = even(Math.max(width * 0.03, ...metrics.map((m) => m.width + 2 * padding)))
   canvas.height = height
   ctx.font = font
   ctx.fillStyle = text.bg

@@ -627,7 +627,7 @@ function Editor({ data }: { data: EditorData }) {
   })
 
   const watermarkList = useMemo(() => marks.data ?? [], [marks.data])
-  const watermarkMap = useLayerAssets(watermarkLayers, watermarkList)
+  const { watermarkMap, missingText } = useLayerAssets(watermarkLayers, watermarkList)
 
   const rawSourceUrl =
     clip.url && /^https?:\/\//i.test(clip.url.trim()) ? clip.url.trim() : ""
@@ -795,7 +795,6 @@ function Editor({ data }: { data: EditorData }) {
     [commitWatermarkLayers],
   )
 
-  const layerTools = useLayerTools(watermarkLayers, watermarkLayers.find(l => l.layerId === selectedLayerId) ?? watermarkLayers[0], commitWatermarkLayers, handleDeleteWatermarkAsset)
   const activeRenderId = data.activeRender?.renderId
   const initiatedRenderIdRef = useRef<string | null>(null)
   const settledRenderIdsRef = useRef<Set<string>>(new Set())
@@ -951,6 +950,7 @@ function Editor({ data }: { data: EditorData }) {
       mode: ClipEditorRenderMode
       settingsOverride?: Settings
     }) => {
+      if (missingText && !settingsOverride) throw new Error(t.textLayer.missing)
       const targetSettings = settingsOverride
         ? {
             ...settingsOverride,
@@ -2769,6 +2769,15 @@ function Editor({ data }: { data: EditorData }) {
   const hookCharCount = (s.hookText ?? "").length
   const outputAspectRatio: AspectRatio =
     layout || showSplitPreview ? "9:16" : (s.aspectRatio ?? "9:16")
+
+  const layerTools = useLayerTools(
+    watermarkLayers,
+    watermarkLayers.find(layer => layer.layerId === selectedLayerId) ?? watermarkLayers[0],
+    commitWatermarkLayers,
+    handleDeleteWatermarkAsset,
+    outputAspectRatio,
+    missingText,
+  )
 
   const timelineSettings = useMemo<Settings>(() => {
     if (!s.outro || s.outro.durationSec != null) return s

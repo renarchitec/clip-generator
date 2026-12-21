@@ -464,6 +464,7 @@ function Dashboard() {
   const form = useForm({
     defaultValues: { freeCrop: normalizeFreeCrop(draft?.freeCrop), url: draft?.url ?? "", clipCount: isDemo ? Math.min(3, draft?.clipCount ?? 3) : (draft?.clipCount ?? 3), duration: initialDuration, customMinutes: initialCustomMinutes, ranges: initialRanges },
     validators: { onSubmit: ({ value }): string | undefined => {
+      if (missingText) return t.textLayer.missing
       if (liveSourceBlock) return liveSourceBlock
       if (isLive && mode !== "manual") return t.liveManualOnly
       const invalidSource = sourceError(value.url, mode === "auto" ? { requireGlobalPanels: !reviewFirst } : { ranges: value.ranges })
@@ -812,7 +813,7 @@ function Dashboard() {
   }, [outroId, outros.isSuccess, outros.data])
   const watermarkDefaults = useWatermarkDefault()
   const watermarks = useQuery({ queryKey: watermarkKey, queryFn: () => api<Watermark[]>("/watermarks") })
-  const watermarkMap = useLayerAssets(watermarkLayers, watermarks.data)
+  const { watermarkMap, missingText } = useLayerAssets(watermarkLayers, watermarks.data)
   const watermarkEnabled = watermarkLayers.length > 0
   const activeSelectedLayer = watermarkLayers.find((layer) => layer.layerId === selectedLayerId) ?? watermarkLayers[0] ?? null
   const activeSelectedLayerIndex = activeSelectedLayer ? watermarkLayers.findIndex((layer) => layer.layerId === activeSelectedLayer.layerId) : -1
@@ -926,7 +927,7 @@ function Dashboard() {
     watermarkPrefilled.current = true
     setWatermarkLayers(next)
     setSelectedLayerId(selected)
-  }, handleWatermarkAssetDeleted)
+  }, handleWatermarkAssetDeleted, aspectRatio, missingText)
   const watermarkRef = useRef<WatermarkDefaultValue>(serializedWatermark)
   watermarkRef.current = serializedWatermark
   const watermarkPrefilled = useRef(!prefillJobId && draft?.watermarks !== undefined)
@@ -1604,6 +1605,7 @@ function Dashboard() {
       keys: string[]
       targetJobId: string | null
     }) => {
+      if (missingText) throw new Error(t.textLayer.missing)
       const body = buildManualJobInput(ranges)
       if (body.sourceWatermark?.format === "custom" && !body.sourceWatermark.text?.trim()) {
         throw new Error(t.sourceWatermarkCustomRequired)
@@ -4484,7 +4486,7 @@ function Dashboard() {
                    variant="outline"
                    size="sm"
                    className="flex-auto rounded-md"
-                   disabled={saveWatermarkDefault.isPending || !serializedWatermark}
+                   disabled={saveWatermarkDefault.isPending || !serializedWatermark || !!missingText}
                    onClick={() => persistWatermarkDefault(serializedWatermark)}
                  >
                    {saveWatermarkDefault.isPending && <LoaderCircle aria-hidden="true" className="mr-1.5 size-3.5 animate-spin motion-reduce:animate-none"/>}

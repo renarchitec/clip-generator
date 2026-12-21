@@ -110,6 +110,7 @@ export function WatermarkOverlay({
   const t = useT()
   const frameRef = useRef<HTMLDivElement>(null)
   const drag = useRef<{ layerId: string; pointerId: number; offsetX: number; offsetY: number; resize?: { x: number; y: number; scale: number } } | null>(null)
+  const [focusedLayerId, setFocusedLayerId] = useState<string | null>(null)
   const [draggingLayerId, setDraggingLayerId] = useState<string | null>(null)
   const [frameSizePx, setFrameSizePx] = useState({ width: 0, height: 0 })
   const frameWidthPx = frameSizePx.width
@@ -119,7 +120,8 @@ export function WatermarkOverlay({
   const multiLayer = layers.length > 1
   const showSubtitle = Boolean(captions && captionStyle && onCaptionStyleChange)
   const showSourceWatermark = Boolean(sourceWatermark && sourceWatermarkText && onSourceWatermarkChange)
-  const safeZoneVisible = Boolean((showSafeZone || layers.some(({ layer }) => layer.layerId === selectedLayerId)) && aspectRatio === "9:16")
+  const activeLayerId = draggingLayerId ?? focusedLayerId
+  const safeZoneVisible = aspectRatio === "9:16" && (showSafeZone || layers.some(({ layer }) => layer.layerId === activeLayerId))
   const ratio = frame ? frame.width / frame.height : null
 
   const getLayerSize = (watermark: Watermark, scale: number) => {
@@ -219,6 +221,7 @@ export function WatermarkOverlay({
   }
 
   const handleKeyDown = (item: WatermarkOverlayLayer) => (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (event.key === "Escape") event.currentTarget.blur()
     if (event.key === "Enter" && item.layer.text && onEditText) {
       event.preventDefault()
       onEditText(item.layer)
@@ -344,7 +347,8 @@ export function WatermarkOverlay({
           const { width, height } = getLayerSize(watermark, layer.scale)
           const leftFrac = clamp(layer.x - width / 2, 0, 1 - width)
           const topFrac = clamp(layer.y - height / 2, 0, 1 - height)
-          const isSelected = selectedLayerId === layer.layerId
+          if (!watermark.url) return null
+          const isSelected = selectedLayerId === layer.layerId && activeLayerId === layer.layerId
           const isDragging = draggingLayerId === layer.layerId
           const badgeInside = topFrac < 0.08
           const layerNumber = index + 1
@@ -364,9 +368,13 @@ export function WatermarkOverlay({
               onPointerMove={handlePointerMove(item)}
               onPointerUp={handlePointerEnd(layer.layerId)}
               onPointerCancel={handlePointerEnd(layer.layerId)}
-              onFocus={() => onSelectLayer?.(layer.layerId)}
+              onFocus={() => {
+                setFocusedLayerId(layer.layerId)
+                onSelectLayer?.(layer.layerId)
+              }}
+              onBlur={() => setFocusedLayerId(null)}
               onKeyDown={handleKeyDown(item)}
-              className={`group/wm pointer-events-auto absolute grid touch-none place-items-center rounded-[2px] outline-none ring-offset-0 transition-shadow focus-visible:ring-2 focus-visible:ring-accent/90 ${
+              className={`group/wm pointer-events-auto absolute z-10 grid touch-none place-items-center rounded-[2px] outline-none ring-offset-0 transition-shadow focus-visible:ring-2 focus-visible:ring-accent/90 ${
                 isDragging
                   ? "cursor-grabbing ring-2 ring-accent/90"
                   : isSelected
@@ -406,6 +414,7 @@ export function WatermarkOverlay({
               <span className="block size-full" style={{ opacity: layer.opacity }}>
                 <WatermarkMedia
                   watermark={watermark}
+                  dropShadow={!frame}
                   chromaKey={layer.chromaKey}
                   className="size-full"
                 />
