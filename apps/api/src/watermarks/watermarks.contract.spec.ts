@@ -14,6 +14,7 @@ import 'reflect-metadata';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import ts from 'typescript';
+import { DEMO_LIMITS, type UserRole } from '@clipper/shared';
 import * as watermarkHelpers from './watermark-helpers.ts';
 const {
   normalizeStoredWatermarks,
@@ -124,12 +125,17 @@ test('serialization preserves legacy objects; stored layer normalization filters
   assert.deepEqual(normalizeStoredWatermarks([null, logo, ...layers]), layers.slice(0, 10));
 });
 
-type WatermarksServiceConstructor = new (prisma: object, config: { clipsDir: string }) => {
+type WatermarksServiceConstructor = new (
+  prisma: object,
+  config: { clipsDir: string },
+  demo?: { watermarkLimitForRole(role: UserRole | undefined, defaultLimit: number): number },
+) => {
   remove(id: string, userId: string): Promise<void>;
   getDefault(userId: string): Promise<unknown>;
   setDefault(value: unknown, userId: string): Promise<unknown>;
   resolveSettings(value: unknown, userId: string): Promise<unknown>;
-  upload(file: { originalname: string; buffer: Buffer; size: number }, name: string, userId: string, role?: undefined, kind?: string): Promise<{ id: string; kind: string }>;
+  retainForRender(settings: unknown): () => void;
+  upload(file: { originalname: string; buffer: Buffer; size: number }, name: string, userId: string, role?: UserRole, kind?: string): Promise<{ id: string; kind: string }>;
   list(userId: string): Promise<{ id: string; kind: string }[]>;
 };
 
@@ -153,7 +159,9 @@ test('text PNG uploads have a separate cap and stay out of the library', async (
   t.after(() => rm(clipsDir, { recursive: true, force: true }));
   const WatermarksService = await loadWatermarksService();
   type Bucket = { userId: string; kind: string };
-  const rows = Array.from({ length: 20 }, (_, i) => ({ id: `image-${i}`, userId: 'owner', kind: 'image', mimeType: 'image/png' }));
+  const rows = Array.from({ length: 20 }, (_, i) => ({
+    id: `image-${i}`, userId: 'owner', kind: 'image', mimeType: 'image/png', filePath: `watermarks/owner/image-${i}.png`,
+  }));
   const matching = ({ userId, kind }: Bucket) => rows.filter(row => row.userId === userId && row.kind === kind);
   const watermark = {
     count: async ({ where }: { where: Bucket }) => matching(where).length,
@@ -165,10 +173,27 @@ test('text PNG uploads have a separate cap and stay out of the library', async (
     findFirst: async ({ where }: { where: { id: string; userId: string } }) =>
       rows.find(row => row.id === where.id && row.userId === where.userId),
   };
-  const tx = { $queryRaw: async () => undefined, watermark };
+  const references = new Set<string>();
+  const tx = {
+    watermark,
+    $queryRaw: async (parts: TemplateStringsArray, ...values: unknown[]) => {
+      const sql = parts.join('?');
+      if (!sql.includes('DELETE FROM watermarks')) return [];
+      for (const source of ['jobs', 'clips', 'workspace_templates', 'workspaces', 'watermarkDefault']) {
+        assert.ok(sql.includes(source), `Protect references from ${source}`);
+      }
+      assert.match(sql, /ORDER BY w\."createdAt", w\.id/);
+      const [userId, activeJson, limit] = values.slice(-3) as [string, string, number];
+      const active: string[] = JSON.parse(activeJson);
+      const reclaimed = matching({ userId, kind: 'text' })
+        .filter(row => !references.has(row.id) && !active.includes(row.id)).slice(0, limit);
+      for (const row of reclaimed) rows.splice(rows.indexOf(row), 1);
+      return reclaimed;
+    },
+  };
   const service = new WatermarksService({
     watermark, $transaction: async (callback: (client: typeof tx) => Promise<unknown>) => callback(tx),
-  }, { clipsDir });
+  }, { clipsDir }, { watermarkLimitForRole: (role, defaultLimit) => role === 'demo' ? DEMO_LIMITS.maxWatermarks : defaultLimit });
   const buffer = Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001', 'hex');
   const file = { originalname: 'text.png', size: buffer.length, buffer };
   const upload = (kind?: string) => service.upload(file, 'Layer', 'owner', undefined, kind);
@@ -184,8 +209,36 @@ test('text PNG uploads have a separate cap and stay out of the library', async (
   assert.deepEqual(await service.resolveSettings(layer, 'owner'), [{
     ...layer, filePath: `watermarks/owner/${text.id}.png`, mimeType: 'image/png',
   }]);
-  for (let i = 1; i < 200; i++) rows.push({ id: `text-${i}`, userId: 'owner', kind: 'text', mimeType: 'image/png' });
+  const older = await upload('text');
+  for (let i = 2; i < 200; i++) rows.push({
+    id: `text-${i}`, userId: 'owner', kind: 'text', mimeType: 'image/png', filePath: `watermarks/owner/text-${i}.png`,
+  });
+  matching({ userId: 'owner', kind: 'text' }).forEach(row => references.add(row.id));
   await assert.rejects(upload('text'), /Maksimal 200/);
+  references.delete(text.id);
+  references.delete(older.id);
+  const release = service.retainForRender(layer);
+  const replacement = await upload('text');
+  assert.notEqual(replacement.id, older.id);
+  await readFile(join(clipsDir, `watermarks/owner/${text.id}.png`));
+  await assert.rejects(readFile(join(clipsDir, `watermarks/owner/${older.id}.png`)), { code: 'ENOENT' });
+  assert.equal(matching({ userId: 'owner', kind: 'text' }).length, 200);
+  release();
+  await assert.rejects(service.resolveSettings({ ...layer, watermarkId: older.id }, 'owner'), NotFoundException);
+  const demoIds: string[] = [];
+  for (let i = 0; i < DEMO_LIMITS.maxWatermarks; i++) {
+    const asset = await service.upload(file, 'Demo layer', 'demo-user', 'demo', 'text');
+    demoIds.push(asset.id);
+    references.add(asset.id);
+  }
+  await assert.rejects(
+    service.upload(file, 'Demo layer', 'demo-user', 'demo', 'text'),
+    /Mode demo maksimal menyimpan 2 aset teks/,
+  );
+  references.delete(demoIds[0]);
+  await service.upload(file, 'Demo layer', 'demo-user', 'demo', 'text');
+  assert.equal(matching({ userId: 'demo-user', kind: 'text' }).length, 2);
+  assert.equal((await service.upload(file, 'Demo image', 'demo-user', 'demo')).kind, 'image');
 });
 
 test('remove deletes only matching default layers and uses DbNull when none remain', async () => {

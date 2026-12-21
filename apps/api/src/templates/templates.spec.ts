@@ -7,14 +7,12 @@ import {
   WORKSPACE_TEMPLATE_MAX_PER_USER,
   WORKSPACE_TEMPLATE_NAME_MAX,
 } from '../../../../packages/shared/src/index.ts';
-import {
-  collectTemplateAssetRefs,
-  pruneTemplateAssets,
-  sanitizeTemplateName,
-  sanitizeTemplateSettings,
-} from './template-helpers.ts';
+import { loadSource } from '../testing/load-source.ts';
+import { buildTemplateJobPayload } from './template-job-payload.ts';
 
 const root = join(process.cwd(), '../..');
+const { collectTemplateAssetRefs, pruneTemplateAssets, sanitizeTemplateName, sanitizeTemplateSettings } =
+  loadSource<typeof import('./template-helpers')>(join(root, 'apps/api/src/templates/template-helpers.ts'));
 
 test('sanitizeTemplateName trims, collapses whitespace, rejects blank, and caps length', () => {
   assert.equal(sanitizeTemplateName('   '), null);
@@ -22,6 +20,20 @@ test('sanitizeTemplateName trims, collapses whitespace, rejects blank, and caps 
   assert.equal(sanitizeTemplateName('  Gaming   Facecam  '), 'Gaming Facecam');
   const longName = 'x'.repeat(WORKSPACE_TEMPLATE_NAME_MAX + 25);
   assert.equal(sanitizeTemplateName(longName)?.length, WORKSPACE_TEMPLATE_NAME_MAX);
+});
+
+test('template settings and job payloads keep ten overlays and only valid text metadata', () => {
+  const text = { content: 'Title', font: 'Anton', size: 0.06, color: '#fff', bg: null, stroke: '#000', strokeWidth: 0.004, align: 'center' };
+  const layers = Array.from({ length: 11 }, (_, index) => ({
+    watermarkId: `wm-${index}`,
+    text: index === 0 ? { ...text, font: 'unknown' } : text,
+  }));
+  const settings = sanitizeTemplateSettings({ watermarks: layers });
+  assert.deepEqual(settings.watermarks.map(layer => layer.watermarkId), layers.slice(0, 10).map(layer => layer.watermarkId));
+  assert.equal(settings.watermarks[0].text, undefined);
+  assert.deepEqual(settings.watermarks[9].text, text);
+  const { payload } = buildTemplateJobPayload(settings, {}, { isDemo: false });
+  assert.deepEqual(payload.watermark, settings.watermarks);
 });
 
 test('sanitizeTemplateSettings normalizes every workspace option and enforces exclusivity', () => {

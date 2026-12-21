@@ -283,11 +283,18 @@ async fn upload(
     } else {
         tx.query_row("SELECT count(*) FROM outros", [], |r| r.get(0))?
     };
-    if kind == "text" && count >= WATERMARK_TEXT_LIMIT {
-        return Err(ApiError::bad(format!(
-            "Text assets are limited to {WATERMARK_TEXT_LIMIT} items"
-        )));
-    }
+    let reclaimed = if kind == "text" && count >= WATERMARK_TEXT_LIMIT {
+        let needed = count - WATERMARK_TEXT_LIMIT + 1;
+        let paths = reclaim_text_assets(&tx, needed)?;
+        if paths.len() < needed as usize {
+            return Err(ApiError::bad(format!(
+                "Text assets are limited to {WATERMARK_TEXT_LIMIT} items"
+            )));
+        }
+        paths
+    } else {
+        Vec::new()
+    };
     if kind == "image" && count >= 20 {
         return Err(ApiError::bad("The media library is limited to 20 items"));
     }
@@ -327,7 +334,37 @@ async fn upload(
         let _ = media::remove_file(root, &asset.path);
         return Err(e.into());
     }
+    for path in reclaimed {
+        if let Err(error) = media::remove_file(root, &path) {
+            eprintln!("Could not remove reclaimed watermark {path}: {}", error.1);
+        }
+    }
     Ok((StatusCode::CREATED, Json(asset.view(root, library))))
+}
+
+fn reclaim_text_assets(db: &Connection, count: u32) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = db.prepare(
+        "WITH saved(settings) AS (
+            SELECT value_json FROM kv_settings WHERE key = 'watermark_default'
+            UNION ALL SELECT watermark_json FROM jobs
+            UNION ALL SELECT settings_json FROM workspace_templates
+            UNION ALL SELECT preset_json FROM workspaces
+            UNION ALL SELECT snapshot FROM editor_jobs
+            UNION ALL SELECT settings FROM editor_clips
+            UNION ALL SELECT pending_settings_json FROM editor_renders
+        ), referenced AS (
+            SELECT DISTINCT ref.atom AS id
+            FROM saved, json_tree(saved.settings) AS ref WHERE ref.key = 'watermarkId'
+        )
+        DELETE FROM watermarks WHERE id IN (
+            SELECT w.id FROM watermarks w
+            WHERE w.kind = 'text' AND NOT EXISTS (SELECT 1 FROM referenced r WHERE r.id = w.id)
+            ORDER BY w.created_at, w.rowid
+            LIMIT ?1
+        ) RETURNING file_path",
+    )?;
+    let rows = stmt.query_map([count], |row| row.get(0))?;
+    rows.collect()
 }
 
 async fn file(
@@ -367,7 +404,7 @@ fn asset_id<'a>(value: &'a Value, key: &str) -> ApiResult<&'a str> {
         .filter(|v| !v.trim().is_empty())
         .ok_or_else(|| ApiError::bad(format!("Missing {key}")))
 }
-fn valid_watermark_text(text: &Value) -> bool {
+pub(crate) fn valid_watermark_text(text: &Value) -> bool {
     let Some(fields) = text.as_object() else {
         return false;
     };

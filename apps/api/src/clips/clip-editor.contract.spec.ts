@@ -114,7 +114,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
       resolveSplitScreen: async () => null,
       resolveThreePanelRanges: async (_user: string, ranges: unknown) => ranges,
     },
-    { resolveSettings: async (settings: { watermarkId: string }, owner: string) => {
+    { retainForRender: () => () => undefined, resolveSettings: async (settings: { watermarkId: string }, owner: string) => {
       assert.equal(owner, 'owner');
       assert.equal(settings.watermarkId, 'wm');
       assert.ok(!('filePath' in settings));
@@ -1690,7 +1690,7 @@ test('merged clip master persists on merge, streams owner-scoped Range 206, surv
         resolveSplitScreen: async () => null,
         resolveThreePanelRanges: async (_u: string, ranges: unknown) => ranges,
       },
-      { resolveSettings: async () => [] },
+      { retainForRender: () => () => undefined, resolveSettings: async () => [] },
       { resolveSettings: async () => null },
       { assertJobAllowed: async () => undefined },
       {
@@ -2677,7 +2677,7 @@ test('resolvedSplitTimeline persists separately from authored timelines, covers 
       resolveSplitScreen: async (_uid: string, cfg: unknown) => cfg,
       resolveThreePanelRanges: async (_uid: string, ranges: unknown) => ranges,
     } as never,
-    { resolveSettings: async () => [] } as never,
+    { retainForRender: () => () => undefined, resolveSettings: async () => [] } as never,
     { resolveSettings: async () => null } as never,
     {} as never,
     {

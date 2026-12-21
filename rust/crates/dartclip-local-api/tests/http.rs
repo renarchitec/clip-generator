@@ -539,6 +539,14 @@ async fn media_templates_and_source_info_match_the_web_contract() {
         &b"\x89PNG\r\n\x1a\n"[..]
     );
 
+    let text_asset = created(
+        api.post("/watermarks").multipart(png_form("Title", &png()).text("kind", "text")),
+    )
+    .await;
+    let text = json!({"content":"Title","font":"Anton","size":0.06,"color":"#fff","bg":null,"stroke":"#000","strokeWidth":0.004,"align":"center"});
+    let layer = json!({"watermarkId":text_asset["id"],"x":0.5,"y":0.3,"scale":0.6,"opacity":1,"text":text});
+    let mut layers = vec![layer; 11];
+    layers[0]["text"]["filePath"] = json!("ignored");
     let template = created(api.post("/templates").json(&json!({
         "name": "  Three   panel  ",
         "isDefault": true,
@@ -551,7 +559,7 @@ async fn media_templates_and_source_info_match_the_web_contract() {
                 ]
             },
             "sourceWatermark":{"format":"custom","resolvedText":"ignored"},
-            "watermarks":[]
+            "watermarks":layers
         }
     })))
     .await;
@@ -571,6 +579,10 @@ async fn media_templates_and_source_info_match_the_web_contract() {
     assert!(template["settings"]["sourceWatermark"]
         .get("resolvedText")
         .is_none());
+    let saved_layers = template["settings"]["watermarks"].as_array().unwrap();
+    assert_eq!(saved_layers.len(), 10);
+    assert!(saved_layers[0].get("text").is_none());
+    assert_eq!(saved_layers[9]["text"], text);
 
     let updated = ok(api
         .patch(&format!("/templates/{template_id}"))
@@ -578,6 +590,14 @@ async fn media_templates_and_source_info_match_the_web_contract() {
     .await;
     assert_eq!(updated["name"], "Renamed");
     assert_eq!(updated["isDefault"], false);
+    assert_eq!(
+        updated["settings"]["watermarks"],
+        template["settings"]["watermarks"]
+    );
+    assert_eq!(
+        ok(api.get("/templates")).await[0]["settings"]["watermarks"],
+        template["settings"]["watermarks"]
+    );
 
     let source = ok(api.get("/jobs/source-info?url=https%3A%2F%2Finstagram.com%2Fcreator")).await;
     assert_eq!(source["channelName"], "@creator");
@@ -712,9 +732,31 @@ async fn watermark_range_and_multi_layer_default_pruning() {
     db.execute_batch(
         "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 198)
          INSERT INTO watermarks (id,name,file_path,mime_type,width,height,created_at,kind)
-         SELECT 'text-'||i,'Text','watermarks/text.png','image/png',16,8,'2026-01-01','text' FROM n",
+         SELECT 'text-'||i,'Text','watermarks/text-'||i||'.png','image/png',16,8,'2026-01-01','text' FROM n;
+         INSERT INTO jobs (id,url,status,created_at,updated_at,watermark_json)
+         SELECT id,'https://example.com','done','2026-01-01','2026-01-01',json_object('watermarkId',id)
+         FROM watermarks WHERE kind = 'text';",
     ).unwrap();
     response(upload_kind("text"), StatusCode::BAD_REQUEST).await;
+    db.execute("DELETE FROM jobs WHERE id IN ('text-1', 'text-2', 'text-3')", []).unwrap();
+    created(api.post("/templates").json(&json!({
+        "name": "Title", "settings": {"watermarks": [{"watermarkId":"text-1"}]}
+    }))).await;
+    let saved = dir.path().join("clips/watermarks/text-1.png");
+    let oldest_unused = dir.path().join("clips/watermarks/text-2.png");
+    let later_unused = dir.path().join("clips/watermarks/text-3.png");
+    for path in [&saved, &oldest_unused, &later_unused] {
+        std::fs::write(path, &bytes).unwrap();
+    }
+    let replacement = created(upload_kind("text")).await;
+    assert_eq!(replacement["kind"], "text");
+    assert!(saved.is_file() && later_unused.is_file());
+    assert!(!oldest_unused.exists());
+    response(api.get("/watermarks/text-2/file"), StatusCode::NOT_FOUND).await;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM watermarks WHERE kind = 'text'", [], |r| r.get::<_, u32>(0)).unwrap(),
+        200
+    );
     api.stop();
 }
 

@@ -96,7 +96,8 @@ function usableSplitScreen(split: SplitScreenConfig | null): { split: SplitScree
 
 /** `clampWatermark` web: watermark gambar kehilangan chromaKey, video mempertahankannya. */
 function toJobWatermark(wm: WorkspaceTemplateWatermark, kind: TemplateWatermarkKind | undefined) {
-  const base = { watermarkId: wm.watermarkId, x: wm.x, y: wm.y, scale: wm.scale, opacity: wm.opacity };
+  const { watermarkId, x, y, scale, opacity, text } = wm;
+  const base = { watermarkId, x, y, scale, opacity, ...(text ? { text } : {}) };
   if (kind !== 'video' || wm.chromaKey === undefined) return base;
   return { ...base, chromaKey: wm.chromaKey };
 }

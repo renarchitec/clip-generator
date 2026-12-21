@@ -4,6 +4,7 @@
  * dites langsung dengan `node --experimental-strip-types`.
  */
 import { z } from 'zod';
+import { WATERMARK_TEXT_FONTS } from '@clipper/shared';
 
 export const WATERMARK_MAX_BYTES = 2 * 1024 * 1024;
 export const WATERMARK_IMAGE_MAX_BYTES = WATERMARK_MAX_BYTES;
@@ -40,7 +41,7 @@ const watermarkTextSchema = z.object({
   content: z.string().refine((content) => content.length <= 1_000 && Array.from(content).length <= 500, {
     message: 'Isi teks maksimal 500 karakter.',
   }),
-  font: z.enum(['Anton', 'Bangers', 'BebasNeue', 'Montserrat-Bold', 'Oswald-Bold', 'PlusJakartaSans-Bold']),
+  font: z.enum(WATERMARK_TEXT_FONTS),
   size: z.number().finite().min(0).max(1),
   color: textColorSchema,
   bg: textColorSchema,
