@@ -17,6 +17,7 @@ export const WATERMARK_CHROMA_BLEND_MIN = 0;
 export const WATERMARK_CHROMA_BLEND_MAX = 0.5;
 export const WATERMARK_MAX_PER_USER = 20;
 export const WATERMARK_TEXT_MAX_PER_USER = 200;
+export const WATERMARK_TEXT_MAX_PER_DEMO_USER = 20;
 export const WATERMARK_MAX_PER_JOB = 10;
 export const WATERMARK_NAME_MAX = 80;
 

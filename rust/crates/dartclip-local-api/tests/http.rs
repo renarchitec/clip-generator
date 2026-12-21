@@ -732,12 +732,18 @@ async fn watermark_range_and_multi_layer_default_pruning() {
     db.execute_batch(
         "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 198)
          INSERT INTO watermarks (id,name,file_path,mime_type,width,height,created_at,kind)
-         SELECT 'text-'||i,'Text','watermarks/text-'||i||'.png','image/png',16,8,'2026-01-01','text' FROM n;
+         SELECT 'text-'||i,'Text','watermarks/text-'||i||'.png','image/png',16,8,'1970-01-01','text' FROM n;
          INSERT INTO jobs (id,url,status,created_at,updated_at,watermark_json)
          SELECT id,'https://example.com','done','2026-01-01','2026-01-01',json_object('watermarkId',id)
          FROM watermarks WHERE kind = 'text';",
     ).unwrap();
+    db.execute(
+        "DELETE FROM jobs WHERE id = ?1",
+        [text["id"].as_str().unwrap()],
+    )
+    .unwrap();
     response(upload_kind("text"), StatusCode::BAD_REQUEST).await;
+    response(api.get(&text_path), StatusCode::OK).await;
     db.execute("DELETE FROM jobs WHERE id IN ('text-1', 'text-2', 'text-3')", []).unwrap();
     created(api.post("/templates").json(&json!({
         "name": "Title", "settings": {"watermarks": [{"watermarkId":"text-1"}]}
@@ -752,6 +758,7 @@ async fn watermark_range_and_multi_layer_default_pruning() {
     assert_eq!(replacement["kind"], "text");
     assert!(saved.is_file() && later_unused.is_file());
     assert!(!oldest_unused.exists());
+    response(api.get(&text_path), StatusCode::OK).await;
     response(api.get("/watermarks/text-2/file"), StatusCode::NOT_FOUND).await;
     assert_eq!(
         db.query_row("SELECT count(*) FROM watermarks WHERE kind = 'text'", [], |r| r.get::<_, u32>(0)).unwrap(),

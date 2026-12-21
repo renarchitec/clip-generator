@@ -17,6 +17,7 @@ import {
   WATERMARK_EXT,
   WATERMARK_IMAGE_MAX_BYTES,
   WATERMARK_MAX_PER_USER,
+  WATERMARK_TEXT_MAX_PER_DEMO_USER,
   WATERMARK_TEXT_MAX_PER_USER,
   WATERMARK_VIDEO_MAX_BYTES,
   WATERMARK_VIDEO_MAX_DURATION_SEC,
@@ -65,8 +66,10 @@ export class WatermarksService {
       throw new BadRequestException('Durasi video watermark harus antara 0,2 dan 30 detik.');
     }
 
-    const defaultLimit = assetKind === 'text' ? WATERMARK_TEXT_MAX_PER_USER : WATERMARK_MAX_PER_USER;
-    const maxWatermarks = this.demo?.watermarkLimitForRole(role, defaultLimit) ?? defaultLimit;
+    const textLimit = role === 'demo' ? WATERMARK_TEXT_MAX_PER_DEMO_USER : WATERMARK_TEXT_MAX_PER_USER;
+    const maxWatermarks = assetKind === 'text'
+      ? textLimit
+      : this.demo?.watermarkLimitForRole(role, WATERMARK_MAX_PER_USER) ?? WATERMARK_MAX_PER_USER;
     const id = randomUUID();
     const filePath = `watermarks/${userId}/${id}.${WATERMARK_EXT[mimeType]}`;
     const absolutePath = this.absolutePath(filePath);
@@ -133,6 +136,7 @@ export class WatermarksService {
       DELETE FROM watermarks WHERE id IN (
         SELECT w.id FROM watermarks w
         WHERE w."userId" = ${userId} AND w.kind = 'text'
+          AND w."createdAt" <= CURRENT_TIMESTAMP - INTERVAL '24 hours'
           AND NOT EXISTS (SELECT 1 FROM referenced r WHERE r.id = w.id)
           AND w.id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(activeIds)}::jsonb))
         ORDER BY w."createdAt", w.id

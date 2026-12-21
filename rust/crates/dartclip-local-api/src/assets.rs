@@ -358,7 +358,9 @@ fn reclaim_text_assets(db: &Connection, count: u32) -> rusqlite::Result<Vec<Stri
         )
         DELETE FROM watermarks WHERE id IN (
             SELECT w.id FROM watermarks w
-            WHERE w.kind = 'text' AND NOT EXISTS (SELECT 1 FROM referenced r WHERE r.id = w.id)
+            WHERE w.kind = 'text'
+              AND julianday(w.created_at) <= julianday('now', '-24 hours')
+              AND NOT EXISTS (SELECT 1 FROM referenced r WHERE r.id = w.id)
             ORDER BY w.created_at, w.rowid
             LIMIT ?1
         ) RETURNING file_path",

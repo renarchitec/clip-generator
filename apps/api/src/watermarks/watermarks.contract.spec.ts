@@ -161,14 +161,16 @@ test('text PNG uploads have a separate cap and stay out of the library', async (
   type Bucket = { userId: string; kind: string };
   const rows = Array.from({ length: 20 }, (_, i) => ({
     id: `image-${i}`, userId: 'owner', kind: 'image', mimeType: 'image/png', filePath: `watermarks/owner/image-${i}.png`,
+    createdAt: new Date(),
   }));
   const matching = ({ userId, kind }: Bucket) => rows.filter(row => row.userId === userId && row.kind === kind);
   const watermark = {
     count: async ({ where }: { where: Bucket }) => matching(where).length,
     findMany: async ({ where }: { where: Bucket }) => matching(where),
-    create: async ({ data }: { data: typeof rows[number] }) => {
-      rows.push(data);
-      return data;
+    create: async ({ data }: { data: Omit<typeof rows[number], 'createdAt'> }) => {
+      const row = { ...data, createdAt: new Date() };
+      rows.push(row);
+      return row;
     },
     findFirst: async ({ where }: { where: { id: string; userId: string } }) =>
       rows.find(row => row.id === where.id && row.userId === where.userId),
@@ -182,11 +184,15 @@ test('text PNG uploads have a separate cap and stay out of the library', async (
       for (const source of ['jobs', 'clips', 'workspace_templates', 'workspaces', 'watermarkDefault']) {
         assert.ok(sql.includes(source), `Protect references from ${source}`);
       }
+      assert.match(sql, /w\."createdAt" <= CURRENT_TIMESTAMP - INTERVAL '24 hours'/);
       assert.match(sql, /ORDER BY w\."createdAt", w\.id/);
       const [userId, activeJson, limit] = values.slice(-3) as [string, string, number];
       const active: string[] = JSON.parse(activeJson);
+      const cutoff = Date.now() - 24 * 60 * 60 * 1_000;
       const reclaimed = matching({ userId, kind: 'text' })
-        .filter(row => !references.has(row.id) && !active.includes(row.id)).slice(0, limit);
+        .filter(row => row.createdAt.getTime() <= cutoff && !references.has(row.id) && !active.includes(row.id))
+        .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id))
+        .slice(0, limit);
       for (const row of reclaimed) rows.splice(rows.indexOf(row), 1);
       return reclaimed;
     },
@@ -209,35 +215,35 @@ test('text PNG uploads have a separate cap and stay out of the library', async (
   assert.deepEqual(await service.resolveSettings(layer, 'owner'), [{
     ...layer, filePath: `watermarks/owner/${text.id}.png`, mimeType: 'image/png',
   }]);
-  const older = await upload('text');
-  for (let i = 2; i < 200; i++) rows.push({
-    id: `text-${i}`, userId: 'owner', kind: 'text', mimeType: 'image/png', filePath: `watermarks/owner/text-${i}.png`,
-  });
-  matching({ userId: 'owner', kind: 'text' }).forEach(row => references.add(row.id));
+  const orphan = await upload('text');
+  const inFlight = await upload('text');
+  const ageAsset = (id: string) => { rows.find(row => row.id === id)!.createdAt = new Date(0); };
+  ageAsset(inFlight.id);
+  const release = service.retainForRender({ ...layer, watermarkId: inFlight.id });
+  for (let i = 3; i < 200; i++) {
+    const id = `text-${i}`;
+    rows.push({ id, userId: 'owner', kind: 'text', mimeType: 'image/png', filePath: `watermarks/owner/${id}.png`, createdAt: new Date(0) });
+    references.add(id);
+  }
   await assert.rejects(upload('text'), /Maksimal 200/);
-  references.delete(text.id);
-  references.delete(older.id);
-  const release = service.retainForRender(layer);
+  ageAsset(orphan.id);
   const replacement = await upload('text');
-  assert.notEqual(replacement.id, older.id);
+  assert.notEqual(replacement.id, orphan.id);
   await readFile(join(clipsDir, `watermarks/owner/${text.id}.png`));
-  await assert.rejects(readFile(join(clipsDir, `watermarks/owner/${older.id}.png`)), { code: 'ENOENT' });
+  await readFile(join(clipsDir, `watermarks/owner/${inFlight.id}.png`));
+  await assert.rejects(readFile(join(clipsDir, `watermarks/owner/${orphan.id}.png`)), { code: 'ENOENT' });
   assert.equal(matching({ userId: 'owner', kind: 'text' }).length, 200);
   release();
-  await assert.rejects(service.resolveSettings({ ...layer, watermarkId: older.id }, 'owner'), NotFoundException);
-  const demoIds: string[] = [];
-  for (let i = 0; i < DEMO_LIMITS.maxWatermarks; i++) {
-    const asset = await service.upload(file, 'Demo layer', 'demo-user', 'demo', 'text');
-    demoIds.push(asset.id);
-    references.add(asset.id);
+  await assert.rejects(service.resolveSettings({ ...layer, watermarkId: orphan.id }, 'owner'), NotFoundException);
+  const uploadDemo = () => service.upload(file, 'Demo layer', 'demo-user', 'demo', 'text');
+  const firstDemo = await uploadDemo();
+  for (let i = 1; i < 20; i++) {
+    await uploadDemo();
   }
-  await assert.rejects(
-    service.upload(file, 'Demo layer', 'demo-user', 'demo', 'text'),
-    /Mode demo maksimal menyimpan 2 aset teks/,
-  );
-  references.delete(demoIds[0]);
-  await service.upload(file, 'Demo layer', 'demo-user', 'demo', 'text');
-  assert.equal(matching({ userId: 'demo-user', kind: 'text' }).length, 2);
+  await assert.rejects(uploadDemo(), /Mode demo maksimal menyimpan 20 aset teks/);
+  ageAsset(firstDemo.id);
+  await uploadDemo();
+  assert.equal(matching({ userId: 'demo-user', kind: 'text' }).length, 20);
   assert.equal((await service.upload(file, 'Demo image', 'demo-user', 'demo')).kind, 'image');
 });
 
