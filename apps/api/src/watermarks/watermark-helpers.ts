@@ -15,7 +15,8 @@ export const WATERMARK_CHROMA_SIMILARITY_MAX = 0.5;
 export const WATERMARK_CHROMA_BLEND_MIN = 0;
 export const WATERMARK_CHROMA_BLEND_MAX = 0.5;
 export const WATERMARK_MAX_PER_USER = 20;
-export const WATERMARK_MAX_PER_JOB = 5;
+export const WATERMARK_TEXT_MAX_PER_USER = 200;
+export const WATERMARK_MAX_PER_JOB = 10;
 export const WATERMARK_NAME_MAX = 80;
 
 export const WATERMARK_SCALE_MIN = 0.03;
@@ -34,6 +35,22 @@ export const watermarkChromaKeySchema = z
 
 export type WatermarkChromaKey = z.infer<typeof watermarkChromaKeySchema>;
 
+const textColorSchema = z.string().regex(/^#(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i).nullable();
+const watermarkTextSchema = z.object({
+  content: z.string().refine((content) => content.length <= 1_000 && Array.from(content).length <= 500, {
+    message: 'Isi teks maksimal 500 karakter.',
+  }),
+  font: z.enum(['Anton', 'Bangers', 'BebasNeue', 'Montserrat-Bold', 'Oswald-Bold', 'PlusJakartaSans-Bold']),
+  size: z.number().finite().min(0).max(1),
+  color: textColorSchema,
+  bg: textColorSchema,
+  stroke: textColorSchema,
+  strokeWidth: z.number().finite().min(0).max(1),
+  align: z.enum(['left', 'center', 'right']),
+}).strict();
+
+export type WatermarkText = z.infer<typeof watermarkTextSchema>;
+
 /** Pengaturan watermark per job / default user. x,y = titik tengah (0..1 dari frame output). */
 export const watermarkSettingsSchema = z
   .object({
@@ -47,6 +64,7 @@ export const watermarkSettingsSchema = z
       .min(WATERMARK_OPACITY_MIN)
       .max(WATERMARK_OPACITY_MAX),
     chromaKey: watermarkChromaKeySchema.nullable().optional(),
+    text: watermarkTextSchema.optional(),
   })
   .strict();
 

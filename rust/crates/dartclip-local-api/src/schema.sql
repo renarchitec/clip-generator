@@ -104,6 +104,7 @@ CREATE TABLE IF NOT EXISTS watermarks (
   name TEXT NOT NULL,
   file_path TEXT NOT NULL,
   mime_type TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'image',
   width INTEGER NOT NULL,
   height INTEGER NOT NULL,
   duration_sec REAL,

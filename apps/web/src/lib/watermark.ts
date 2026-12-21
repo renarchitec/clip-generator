@@ -16,7 +16,7 @@ export type JobWatermark = WatermarkSettings & { filePath: string | null; mimeTy
 export type WatermarkDefaultValue = WatermarkSettings | WatermarkSettings[] | null
 export type JobWatermarkValue = JobWatermark | JobWatermark[] | null
 
-export const WATERMARK_MAX_PER_JOB = 5
+export const WATERMARK_MAX_PER_JOB = 10
 export const WATERMARK_SCALE_MIN = 0.03
 export const WATERMARK_SCALE_MAX = 1
 export const WATERMARK_OPACITY_MIN = 0.1

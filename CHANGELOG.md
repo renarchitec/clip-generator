@@ -2,6 +2,11 @@
 
 ## v0.1.43 - 2026-12-21
 
+### New Features
+
+- Add up to 10 text and image layers to a clip. Move, resize, and reorder them directly on the Clip Editor canvas.
+  <!-- id: Tambahkan hingga 10 lapisan teks dan gambar pada klip. Pindahkan, ubah ukuran, dan atur urutannya langsung di kanvas Editor Klip. -->
+
 ### Improvements
 
 - The desktop app now installs the Deno runtime and refreshes yt-dlp automatically once it is a week old, so YouTube downloads keep working without a manual update.

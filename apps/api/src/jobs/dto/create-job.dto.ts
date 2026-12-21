@@ -61,7 +61,7 @@ import {
   normalizeFreeCrop,
   normalizeSourceWatermark,
 } from '@clipper/shared';
-import { parseWatermarkList } from '../../watermarks/watermark-helpers';
+import { parseWatermarkList, type WatermarkText } from '../../watermarks/watermark-helpers';
 
 class MediaCutSegmentDto {
   @IsNumber()
@@ -184,6 +184,9 @@ export class WatermarkSettingsDto {
 
   @IsOptional()
   chromaKey?: WatermarkChromaKeyDto | null;
+
+  @IsOptional()
+  text?: WatermarkText;
 }
 
 /** Pengaturan source watermark (kredit channel/URL sumber); prop didefinisikan untuk whitelist ValidationPipe. */

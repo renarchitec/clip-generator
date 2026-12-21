@@ -10220,7 +10220,7 @@ esac
         assert!(g[2].contains("scale=1080:1080"));
     }
     #[test]
-    fn watermark_layers_are_clamped_to_five_and_chroma_is_selected_by_color() {
+    fn watermark_layers_are_clamped_to_ten_and_chroma_is_selected_by_color() {
         let key = |color: &str| WatermarkChromaKey {
             enabled: true,
             color: color.into(),
@@ -10239,30 +10239,31 @@ esac
             vec!["[0:v]null[base]".into()],
             "[base]",
             1080,
-            &vec![wm; 6],
+            &vec![wm; 11],
             1,
         );
         assert_eq!(label, "[wmout]");
-        assert_eq!(graph.len(), 11);
+        assert_eq!(graph.len(), 21);
         assert!(
             graph[1].contains("[1:v]setpts=PTS-STARTPTS,scale=w=272:h=-2,chromakey=color=0x00FF00")
         );
         assert!(graph[1]
             .contains("despill=type=green,format=rgba,colorchannelmixer=aa=1.000,format=yuva420p"));
-        assert!(graph[10].starts_with("[wmout3][wm4]overlay"));
-        assert!(graph[10].contains("main_h*0.8000-overlay_h/2"));
+        assert!(graph[19].starts_with("[10:v]"));
+        assert!(graph[20].starts_with("[wmout8][wm9]overlay"));
+        assert!(graph[20].contains("main_h*0.8000-overlay_h/2"));
 
         let sw = SourceWatermark {
             x: 0.5,
             y: 0.16,
             ..Default::default()
         };
-        let (graph_with_src, src_label) = with_source_watermark(graph, &label, &sw, 1 + 5);
+        let (graph_with_src, src_label) = with_source_watermark(graph, &label, &sw, 11);
         assert_eq!(src_label, "[srcwmout]");
         assert!(graph_with_src
             .last()
             .unwrap()
-            .starts_with("[wmout][6:v]overlay="));
+            .starts_with("[wmout][11:v]overlay="));
         assert!(graph_with_src
             .last()
             .unwrap()

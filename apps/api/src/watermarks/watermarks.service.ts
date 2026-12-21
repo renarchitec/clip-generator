@@ -17,6 +17,7 @@ import {
   WATERMARK_EXT,
   WATERMARK_IMAGE_MAX_BYTES,
   WATERMARK_MAX_PER_USER,
+  WATERMARK_TEXT_MAX_PER_USER,
   WATERMARK_VIDEO_MAX_BYTES,
   WATERMARK_VIDEO_MAX_DURATION_SEC,
   WATERMARK_VIDEO_MIN_DURATION_SEC,
@@ -37,10 +38,18 @@ export class WatermarksService {
     @Optional() private readonly demo?: DemoService,
   ) {}
 
-  async upload(file: { buffer: Buffer; originalname: string; size: number } | undefined, rawName: unknown, userId: string, role?: UserRole) {
+  async upload(
+    file: { buffer: Buffer; originalname: string; size: number } | undefined,
+    rawName: unknown,
+    userId: string,
+    role?: UserRole,
+    assetKind: unknown = 'image',
+  ) {
     if (!file) throw new BadRequestException('Field file wajib diisi.');
+    if (assetKind !== 'image' && assetKind !== 'text') throw new BadRequestException('Jenis watermark tidak valid.');
     const mimeType = sniffWatermarkMime(file.buffer);
     if (!mimeType) throw new BadRequestException('File harus berupa gambar (PNG, JPEG, WebP) atau video (MP4, WebM, MOV) yang valid.');
+    if (assetKind === 'text' && mimeType !== 'image/png') throw new BadRequestException('Layer teks harus berupa PNG.');
     const kind = watermarkKind(mimeType);
     const maxBytes = kind === 'video' ? WATERMARK_VIDEO_MAX_BYTES : WATERMARK_IMAGE_MAX_BYTES;
     if (file.size > maxBytes) {
@@ -56,15 +65,6 @@ export class WatermarksService {
     const maxWatermarks = this.demo
       ? this.demo.watermarkLimitForRole(role, WATERMARK_MAX_PER_USER)
       : WATERMARK_MAX_PER_USER;
-    const count = await this.prisma.watermark.count({ where: { userId } });
-    if (count >= maxWatermarks) {
-      throw new BadRequestException(
-        role === 'demo'
-          ? `Mode demo maksimal menyimpan ${maxWatermarks} watermark.`
-          : `Maksimal ${WATERMARK_MAX_PER_USER} watermark per pengguna.`,
-      );
-    }
-
     const id = randomUUID();
     const filePath = `watermarks/${userId}/${id}.${WATERMARK_EXT[mimeType]}`;
     const absolutePath = this.absolutePath(filePath);
@@ -73,17 +73,32 @@ export class WatermarksService {
     await writeFile(absolutePath, file.buffer, { flag: 'wx' });
 
     try {
-      const watermark = await this.prisma.watermark.create({
-        data: {
-          id,
-          userId,
-          name: sanitizeWatermarkName(rawName, path.parse(file.originalname).name || 'Watermark'),
-          filePath,
-          mimeType,
-          width: info.width,
-          height: info.height,
-          durationSec: info.durationSec,
-        },
+      const watermark = await this.prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "users" WHERE id = ${userId} FOR UPDATE`;
+        const count = await tx.watermark.count({ where: { userId, kind: assetKind } });
+        if (assetKind === 'text' && count >= WATERMARK_TEXT_MAX_PER_USER) {
+          throw new BadRequestException(`Maksimal ${WATERMARK_TEXT_MAX_PER_USER} aset teks per pengguna.`);
+        }
+        if (assetKind === 'image' && count >= maxWatermarks) {
+          throw new BadRequestException(
+            role === 'demo'
+              ? `Mode demo maksimal menyimpan ${maxWatermarks} watermark.`
+              : `Maksimal ${WATERMARK_MAX_PER_USER} watermark per pengguna.`,
+          );
+        }
+        return tx.watermark.create({
+          data: {
+            id,
+            userId,
+            name: sanitizeWatermarkName(rawName, path.parse(file.originalname).name || 'Watermark'),
+            filePath,
+            mimeType,
+            kind: assetKind,
+            width: info.width,
+            height: info.height,
+            durationSec: info.durationSec,
+          },
+        });
       });
       return this.toResponse(watermark);
     } catch (error) {
@@ -93,7 +108,7 @@ export class WatermarksService {
   }
 
   async list(userId: string) {
-    const watermarks = await this.prisma.watermark.findMany({ where: { userId }, orderBy: { createdAt: 'desc' } });
+    const watermarks = await this.prisma.watermark.findMany({ where: { userId, kind: 'image' }, orderBy: { createdAt: 'desc' } });
     return watermarks.map((watermark) => this.toResponse(watermark));
   }
 
@@ -195,10 +210,10 @@ export class WatermarksService {
     return target !== root && target.startsWith(root + path.sep) ? target : null;
   }
 
-  private toResponse(watermark: { id: string; name: string; width: number; height: number; mimeType: string; durationSec: number | null; createdAt: Date }) {
+  private toResponse(watermark: { id: string; name: string; width: number; height: number; mimeType: string; kind: string; durationSec: number | null; createdAt: Date }) {
     return {
       ...watermark,
-      kind: watermarkKind(watermark.mimeType),
+      kind: watermark.kind === 'text' ? 'text' : watermarkKind(watermark.mimeType),
       durationSec: watermark.durationSec ?? null,
       url: watermarkUrl(watermark.id),
     };

@@ -703,7 +703,7 @@ async fn manual_range_renders_original_source_with_hook_and_custom_facecam() {
 }
 
 #[tokio::test]
-async fn portrait_render_burns_positioned_word_pop_and_both_watermarks_with_loudnorm() {
+async fn portrait_render_burns_positioned_word_pop_and_ten_watermarks_with_loudnorm() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();
     let t = tools(p).await;
@@ -727,7 +727,7 @@ async fn portrait_render_burns_positioned_word_pop_and_both_watermarks_with_loud
     let mut config = PipelineConfig::new(t.clone(), p);
     config.font_dir = Some(fonts());
     let pipeline = Pipeline::new(config);
-    let options = RenderOptions {
+    let mut options = RenderOptions {
         reframe: ReframeMode::BlackBars,
         caption_style: Some(style),
         watermarks: vec![
@@ -739,7 +739,7 @@ async fn portrait_render_burns_positioned_word_pop_and_both_watermarks_with_loud
                     scale: 0.14,
                     ..Default::default()
                 },
-                logo,
+                logo.clone(),
             ),
             (
                 Watermark {
@@ -759,6 +759,18 @@ async fn portrait_render_burns_positioned_word_pop_and_both_watermarks_with_loud
         normalize_audio: true,
         ..Default::default()
     };
+    options.watermarks.extend((1..=8).map(|index| {
+        (
+            Watermark {
+                file_path: "logo.png".into(),
+                x: index as f64 / 9.,
+                y: 0.9,
+                scale: 0.05,
+                ..Default::default()
+            },
+            logo.clone(),
+        )
+    }));
     let out = p.join("portrait.mp4");
     let moment = Moment {
         start: 0.,
@@ -787,6 +799,9 @@ async fn portrait_render_burns_positioned_word_pop_and_both_watermarks_with_loud
         assert_rgb(f, 216, 230, [235, 30, 15]);
         assert_rgb(f, 864, 230, [255, 0, 255]);
         assert_rgb(f, 807, 172, [0, 0, 0]);
+        for index in 1..=8 {
+            assert_rgb(f, index * 120, 1728, [235, 30, 15]);
+        }
     }
     let yellow_center = |f: &RgbImage| {
         let points: Vec<_> = f

@@ -1767,7 +1767,7 @@ export class ClipEditorService {
     ]);
     const workspaceContext = normalizeWorkspaceCaptionContext(clip.job.workspaceContext ?? workspace?.preset);
     const renderId = `clip-editor-${randomUUID()}`;
-    const layers = watermarks.map(({ watermarkId: _id, ...layer }) => layer);
+    const layers = watermarks.map(({ watermarkId: _id, text: _text, ...layer }) => layer);
     const data: EditorJob = {
       jobId: renderId, editorSourceCacheScope: workspaceScopeId(userId), url, primarySource: workerPrimarySource(primarySource), splitScreen, mode: 'manual',
       reframe: settings.reframe, freeCrop: settings.freeCrop, captions: settings.captions, captionStyle: settings.captionStyle,

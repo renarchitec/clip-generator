@@ -893,9 +893,10 @@ export class JobsService {
     dto.maxSourceSec = old.mode === 'auto' ? old.maxSourceSec : null;
     // Strip snapshot-only fields; create rechecks ownership and resolves the current path/MIME.
     const oldWatermarks = normalizeStoredWatermarks(old.watermark);
-    dto.watermark = serializeWatermarkValue(oldWatermarks.map(({ watermarkId, x, y, scale, opacity, chromaKey }) => ({
+    dto.watermark = serializeWatermarkValue(oldWatermarks.map(({ watermarkId, x, y, scale, opacity, chromaKey, text }) => ({
       watermarkId, x, y, scale, opacity,
       ...(chromaKey !== undefined ? { chromaKey } : {}),
+      ...(text !== undefined ? { text } : {}),
     })));
     const existingSourceWatermark: SourceWatermarkConfig | null = normalizeSourceWatermark(
       old.sourceWatermark,

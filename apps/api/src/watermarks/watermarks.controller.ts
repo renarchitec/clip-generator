@@ -30,7 +30,7 @@ interface UploadedImage {
 export class WatermarksController {
   constructor(private readonly watermarks: WatermarksService) {}
 
-  /** Unggah gambar watermark (multipart `file`, opsional `name`); png/jpeg/webp, maks 2 MB. */
+  /** Unggah watermark dengan multipart `file`, serta `name` dan `kind` opsional. */
   @Post()
   @UseInterceptors(
     FileInterceptor('file', {
@@ -40,10 +40,10 @@ export class WatermarksController {
   )
   upload(
     @UploadedFile() file: UploadedImage | undefined,
-    @Body() body: { name?: string },
+    @Body() body: { name?: string; kind?: string },
     @CurrentUser() user: AuthUser,
   ) {
-    return this.watermarks.upload(file, body?.name, user.id, user.role);
+    return this.watermarks.upload(file, body?.name, user.id, user.role, body?.kind);
   }
 
   @Get()
