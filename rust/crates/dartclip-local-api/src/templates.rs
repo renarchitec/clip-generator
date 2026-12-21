@@ -1,5 +1,6 @@
 use super::*;
 use axum::extract::{rejection::JsonRejection, Path as Param};
+use dartclip_core::models::WATERMARK_MAX_PER_JOB;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 pub(crate) fn routes() -> Router<AppState> {
@@ -110,6 +111,18 @@ pub(crate) fn sanitize_settings(mut value: Value) -> ApiResult<Value> {
     if !value.is_object() {
         return Err(ApiError::bad("Template settings must be an object"));
     }
+    if let Some(layers) = value.get_mut("watermarks").and_then(Value::as_array_mut) {
+        for layer in layers.iter_mut().take(WATERMARK_MAX_PER_JOB) {
+            if let Some(fields) = layer.as_object_mut() {
+                if fields
+                    .get("text")
+                    .is_some_and(|text| !assets::valid_watermark_text(text))
+                {
+                    fields.remove("text");
+                }
+            }
+        }
+    }
     strip_server_fields(&mut value);
     let is_free_crop = value.get("reframe").and_then(Value::as_str) == Some("free_crop");
     if !is_free_crop {
@@ -137,8 +150,8 @@ fn exists(db: &Connection, table: &str, id: &str) -> ApiResult<bool> {
 
 pub(crate) fn prune_assets(db: &Connection, settings: &mut Value) -> ApiResult<()> {
     if let Some(watermarks) = settings.get_mut("watermarks").and_then(Value::as_array_mut) {
-        let mut kept = Vec::with_capacity(watermarks.len().min(5));
-        for watermark in watermarks.drain(..).take(5) {
+        let mut kept = Vec::with_capacity(watermarks.len().min(WATERMARK_MAX_PER_JOB));
+        for watermark in watermarks.drain(..).take(WATERMARK_MAX_PER_JOB) {
             let valid = match watermark["watermarkId"].as_str() {
                 Some(id) => exists(db, "watermarks", id)?,
                 None => false,

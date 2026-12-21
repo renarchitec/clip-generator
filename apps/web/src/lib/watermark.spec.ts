@@ -32,7 +32,7 @@ const makeJobWatermark = (id: string, overrides: Partial<JobWatermark> = {}): Jo
 })
 
 // 1. Constant check
-assert.equal(WATERMARK_MAX_PER_JOB, 5)
+assert.equal(WATERMARK_MAX_PER_JOB, 10)
 
 // 2. normalizeWatermarkSettingsList
 assert.deepEqual(normalizeWatermarkSettingsList(null), [])
@@ -50,12 +50,12 @@ assert.deepEqual(singleNormalized[0], {
   opacity: WATERMARK_OPACITY_MIN,
 })
 
-const sevenSettings = Array.from({ length: 7 }, (_, i) => makeSettings(`wm-${i + 1}`, { scale: 2 }))
-const cappedSettings = normalizeWatermarkSettingsList(sevenSettings)
+const overflowSettings = Array.from({ length: WATERMARK_MAX_PER_JOB + 1 }, (_, i) => makeSettings(`wm-${i + 1}`, { scale: 2 }))
+const cappedSettings = normalizeWatermarkSettingsList(overflowSettings)
 assert.equal(cappedSettings.length, WATERMARK_MAX_PER_JOB)
 assert.equal(cappedSettings[0].watermarkId, "wm-1")
-assert.equal(cappedSettings[4].watermarkId, "wm-5")
-assert.equal(cappedSettings[4].scale, WATERMARK_SCALE_MAX)
+assert.equal(cappedSettings[9].watermarkId, "wm-10")
+assert.equal(cappedSettings[9].scale, WATERMARK_SCALE_MAX)
 
 // 3. normalizeJobWatermarks
 assert.deepEqual(normalizeJobWatermarks(null), [])
@@ -64,11 +64,11 @@ assert.deepEqual(normalizeJobWatermarks(undefined), [])
 const singleJob = makeJobWatermark("wm-job-1")
 assert.deepEqual(normalizeJobWatermarks(singleJob), [singleJob])
 
-const sevenJobWatermarks = Array.from({ length: 7 }, (_, i) => makeJobWatermark(`wm-job-${i + 1}`))
-const cappedJob = normalizeJobWatermarks(sevenJobWatermarks)
+const overflowJobWatermarks = Array.from({ length: WATERMARK_MAX_PER_JOB + 1 }, (_, i) => makeJobWatermark(`wm-job-${i + 1}`))
+const cappedJob = normalizeJobWatermarks(overflowJobWatermarks)
 assert.equal(cappedJob.length, WATERMARK_MAX_PER_JOB)
 assert.equal(cappedJob[0].watermarkId, "wm-job-1")
-assert.equal(cappedJob[4].watermarkId, "wm-job-5")
+assert.equal(cappedJob[9].watermarkId, "wm-job-10")
 
 // 4. toWatermarkLayer & stripLayerId
 const layerA = toWatermarkLayer(makeSettings("wm-dup"))
@@ -91,7 +91,7 @@ assert.deepEqual(stripped, {
   opacity: 0.85,
 })
 
-// 5. serializeWatermarkList (0, 1, 2..5, >5 cap, strips layerId)
+// 5. serializeWatermarkList (0, 1, multiple, cap, strips layerId)
 assert.equal(serializeWatermarkList([]), null)
 
 const serializedSingle = serializeWatermarkList([explicitLayer])
@@ -113,12 +113,12 @@ if (Array.isArray(serializedTwo)) {
   assert.equal(serializedTwo[1].watermarkId, "wm-2")
 }
 
-const sixLayers = Array.from({ length: 6 }, (_, i) => toWatermarkLayer(makeSettings(`wm-${i + 1}`), `l-${i + 1}`))
-const serializedCapped = serializeWatermarkList(sixLayers)
+const overflowLayers = Array.from({ length: WATERMARK_MAX_PER_JOB + 1 }, (_, i) => toWatermarkLayer(makeSettings(`wm-${i + 1}`), `l-${i + 1}`))
+const serializedCapped = serializeWatermarkList(overflowLayers)
 assert.equal(Array.isArray(serializedCapped), true)
 assert.equal(Array.isArray(serializedCapped) ? serializedCapped.length : 0, WATERMARK_MAX_PER_JOB)
 if (Array.isArray(serializedCapped)) {
-  assert.equal(serializedCapped[4].watermarkId, "wm-5")
+  assert.equal(serializedCapped[9].watermarkId, "wm-10")
   for (const item of serializedCapped) {
     assert.equal("layerId" in item, false)
   }

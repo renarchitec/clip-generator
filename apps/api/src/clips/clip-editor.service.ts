@@ -1503,6 +1503,7 @@ export class ClipEditorService {
       });
     }
     const release = this.lock(id);
+    const releaseWatermarks = this.watermarks.retainForRender(changes.watermark);
     let started = false;
     try {
       const prepared = await this.prepare(clip, id, userId, role, changes, mode, compositionPreviewKey);
@@ -1527,10 +1528,16 @@ export class ClipEditorService {
           this.setRender(renderId, { status: 'failed', error: error instanceof HttpException ? error.message : GENERIC_FAILURE });
         })
         .catch((error: unknown) => this.logger.error(`Render ${renderId}: ${String(error)}`))
-        .finally(release);
+        .finally(() => {
+          releaseWatermarks();
+          release();
+        });
       return { renderId, status: 'rendering' };
     } finally {
-      if (!started) release();
+      if (!started) {
+        releaseWatermarks();
+        release();
+      }
     }
   }
 
@@ -1767,7 +1774,7 @@ export class ClipEditorService {
     ]);
     const workspaceContext = normalizeWorkspaceCaptionContext(clip.job.workspaceContext ?? workspace?.preset);
     const renderId = `clip-editor-${randomUUID()}`;
-    const layers = watermarks.map(({ watermarkId: _id, ...layer }) => layer);
+    const layers = watermarks.map(({ watermarkId: _id, text: _text, ...layer }) => layer);
     const data: EditorJob = {
       jobId: renderId, editorSourceCacheScope: workspaceScopeId(userId), url, primarySource: workerPrimarySource(primarySource), splitScreen, mode: 'manual',
       reframe: settings.reframe, freeCrop: settings.freeCrop, captions: settings.captions, captionStyle: settings.captionStyle,

@@ -56,6 +56,17 @@ pub(crate) fn open(dir: &Path) -> anyhow::Result<Connection> {
     let mut db = Connection::open(db_path)?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
     db.execute_batch(include_str!("schema.sql"))?;
+    let has_watermark_kind: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('watermarks') WHERE name='kind')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_watermark_kind {
+        db.execute(
+            "ALTER TABLE watermarks ADD COLUMN kind TEXT NOT NULL DEFAULT 'image'",
+            [],
+        )?;
+    }
     let has_social_account_ids: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('workspaces') WHERE name='social_account_ids_json')",
         [],

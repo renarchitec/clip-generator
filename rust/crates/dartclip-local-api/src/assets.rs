@@ -7,10 +7,11 @@ use dartclip_core::{
     models::{WatermarkChromaKey, WATERMARK_MAX_PER_JOB},
     tools::probe_media,
 };
-use rusqlite::{params, Connection, Row};
+use rusqlite::{params_from_iter, Connection, Row, ToSql, TransactionBehavior};
 use std::io::{Cursor, Write};
 
 const MIB: usize = 1024 * 1024;
+const WATERMARK_TEXT_LIMIT: u32 = 200;
 const WATERMARK_DEFAULT: &str = "watermark_default";
 const OUTRO_DEFAULT: &str = "outro_default";
 
@@ -69,18 +70,20 @@ struct Asset {
     name: String,
     path: String,
     mime: String,
+    is_text: bool,
     width: u32,
     height: u32,
     duration: Option<f64>,
     created: String,
 }
 impl Asset {
-    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+    fn read(row: &Row<'_>, library: Library) -> rusqlite::Result<Self> {
         Ok(Self {
             id: row.get("id")?,
             name: row.get("name")?,
             path: row.get("file_path")?,
             mime: row.get("mime_type")?,
+            is_text: library == Library::Watermarks && row.get::<_, String>("kind")? == "text",
             width: row.get("width")?,
             height: row.get("height")?,
             duration: row.get("duration_sec")?,
@@ -90,7 +93,9 @@ impl Asset {
     fn view(&self, root: &Path, library: Library) -> Value {
         let mut value = json!({"id":self.id,"name":self.name,"mimeType":self.mime,"width":self.width,"height":self.height,"durationSec":self.duration,"createdAt":self.created});
         if library == Library::Watermarks {
-            value["kind"] = json!(if self.mime.starts_with("video/") {
+            value["kind"] = json!(if self.is_text {
+                "text"
+            } else if self.mime.starts_with("video/") {
                 "video"
             } else {
                 "image"
@@ -107,7 +112,7 @@ fn lookup(db: &Connection, library: Library, id: &str) -> ApiResult<Asset> {
     Ok(db.query_row(
         &format!("SELECT * FROM {} WHERE id=?", library.name()),
         [id],
-        Asset::read,
+        |row| Asset::read(row, library),
     )?)
 }
 async fn list(
@@ -115,12 +120,13 @@ async fn list(
     axum::Extension(library): axum::Extension<Library>,
 ) -> ApiResult<Json<Vec<Value>>> {
     let db = state.db();
-    let mut stmt = db.prepare(&format!(
-        "SELECT * FROM {} ORDER BY created_at DESC, rowid DESC",
-        library.name()
-    ))?;
+    let mut stmt = db.prepare(if library == Library::Watermarks {
+        "SELECT * FROM watermarks WHERE kind = 'image' ORDER BY created_at DESC, rowid DESC"
+    } else {
+        "SELECT * FROM outros ORDER BY created_at DESC, rowid DESC"
+    })?;
     let rows = stmt
-        .query_map([], Asset::read)?
+        .query_map([], |row| Asset::read(row, library))?
         .map(|item| item.map(|a| a.view(&state.0.config.clips_dir, library)))
         .collect::<rusqlite::Result<_>>()?;
     Ok(Json(rows))
@@ -163,6 +169,7 @@ async fn upload(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let mut multipart = body.map_err(ApiError::bad)?;
     let mut name = None;
+    let mut kind = None;
     let mut file = None;
     let mut original = String::new();
     while let Some(mut field) = multipart.next_field().await.map_err(ApiError::bad)? {
@@ -194,12 +201,23 @@ async fn upload(
                 }
                 file = Some(bytes);
             }
-            _ => return Err(ApiError::bad("Expected one file and an optional name")),
+            Some("kind") if library == Library::Watermarks && kind.is_none() => {
+                kind = Some(match field.bytes().await.map_err(ApiError::bad)?.as_ref() {
+                    b"image" => "image",
+                    b"text" => "text",
+                    _ => return Err(ApiError::bad("Invalid watermark kind")),
+                });
+            }
+            _ => return Err(ApiError::bad("Unexpected multipart field")),
         }
     }
     let bytes = file.ok_or_else(|| ApiError::bad("Missing multipart file"))?;
     let (mime, ext, image_format) =
         format(&bytes, library).ok_or_else(|| ApiError::bad("Unsupported media format"))?;
+    let kind = kind.unwrap_or("image");
+    if kind == "text" && mime != "image/png" {
+        return Err(ApiError::bad("Text layers require a PNG"));
+    }
     let fallback = Path::new(&original)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -254,13 +272,30 @@ async fn upload(
     };
     let id = id();
     let path = format!("{}/{id}.{ext}", library.name());
-    let db = state.db();
-    let count: u32 = db.query_row(
-        &format!("SELECT count(*) FROM {}", library.name()),
-        [],
-        |r| r.get(0),
-    )?;
-    if count >= 20 {
+    let mut db = state.db();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let count: u32 = if library == Library::Watermarks {
+        tx.query_row(
+            "SELECT count(*) FROM watermarks WHERE kind = ?",
+            [kind],
+            |r| r.get(0),
+        )?
+    } else {
+        tx.query_row("SELECT count(*) FROM outros", [], |r| r.get(0))?
+    };
+    let reclaimed = if kind == "text" && count >= WATERMARK_TEXT_LIMIT {
+        let needed = count - WATERMARK_TEXT_LIMIT + 1;
+        let paths = reclaim_text_assets(&tx, needed)?;
+        if paths.len() < needed as usize {
+            return Err(ApiError::bad(format!(
+                "Text assets are limited to {WATERMARK_TEXT_LIMIT} items"
+            )));
+        }
+        paths
+    } else {
+        Vec::new()
+    };
+    if kind == "image" && count >= 20 {
         return Err(ApiError::bad("The media library is limited to 20 items"));
     }
     let asset = Asset {
@@ -268,6 +303,7 @@ async fn upload(
         name,
         path,
         mime: mime.into(),
+        is_text: kind == "text",
         width,
         height,
         duration,
@@ -275,11 +311,62 @@ async fn upload(
     };
     temp.persist_noclobber(root.join(&asset.path))
         .map_err(anyhow::Error::from)?;
-    if let Err(e) = db.execute(&format!("INSERT INTO {} (id,name,file_path,mime_type,width,height,duration_sec,created_at) VALUES (?,?,?,?,?,?,?,?)",library.name()), params![asset.id,asset.name,asset.path,asset.mime,asset.width,asset.height,asset.duration,asset.created]) {
-        let _ = media::remove_file(root,&asset.path);
+    let mut values: Vec<&dyn ToSql> = vec![
+        &asset.id,
+        &asset.name,
+        &asset.path,
+        &asset.mime,
+        &asset.width,
+        &asset.height,
+        &asset.duration,
+        &asset.created,
+    ];
+    let insert = if library == Library::Watermarks {
+        values.push(&kind);
+        "INSERT INTO watermarks (id,name,file_path,mime_type,width,height,duration_sec,created_at,kind) VALUES (?,?,?,?,?,?,?,?,?)"
+    } else {
+        "INSERT INTO outros (id,name,file_path,mime_type,width,height,duration_sec,created_at) VALUES (?,?,?,?,?,?,?,?)"
+    };
+    if let Err(e) = tx
+        .execute(insert, params_from_iter(values))
+        .and_then(|_| tx.commit())
+    {
+        let _ = media::remove_file(root, &asset.path);
         return Err(e.into());
     }
+    for path in reclaimed {
+        if let Err(error) = media::remove_file(root, &path) {
+            eprintln!("Could not remove reclaimed watermark {path}: {}", error.1);
+        }
+    }
     Ok((StatusCode::CREATED, Json(asset.view(root, library))))
+}
+
+fn reclaim_text_assets(db: &Connection, count: u32) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = db.prepare(
+        "WITH saved(settings) AS (
+            SELECT value_json FROM kv_settings WHERE key = 'watermark_default'
+            UNION ALL SELECT watermark_json FROM jobs
+            UNION ALL SELECT settings_json FROM workspace_templates
+            UNION ALL SELECT preset_json FROM workspaces
+            UNION ALL SELECT snapshot FROM editor_jobs
+            UNION ALL SELECT settings FROM editor_clips
+            UNION ALL SELECT pending_settings_json FROM editor_renders
+        ), referenced AS (
+            SELECT DISTINCT ref.atom AS id
+            FROM saved, json_tree(saved.settings) AS ref WHERE ref.key = 'watermarkId'
+        )
+        DELETE FROM watermarks WHERE id IN (
+            SELECT w.id FROM watermarks w
+            WHERE w.kind = 'text'
+              AND julianday(w.created_at) <= julianday('now', '-24 hours')
+              AND NOT EXISTS (SELECT 1 FROM referenced r WHERE r.id = w.id)
+            ORDER BY w.created_at, w.rowid
+            LIMIT ?1
+        ) RETURNING file_path",
+    )?;
+    let rows = stmt.query_map([count], |row| row.get(0))?;
+    rows.collect()
 }
 
 async fn file(
@@ -319,10 +406,49 @@ fn asset_id<'a>(value: &'a Value, key: &str) -> ApiResult<&'a str> {
         .filter(|v| !v.trim().is_empty())
         .ok_or_else(|| ApiError::bad(format!("Missing {key}")))
 }
+pub(crate) fn valid_watermark_text(text: &Value) -> bool {
+    let Some(fields) = text.as_object() else {
+        return false;
+    };
+    let unit_number = |key: &str| text[key].as_f64().is_some_and(|n| (0.0..=1.0).contains(&n));
+    let valid_color = |key: &str| {
+        fields.get(key).is_some_and(|color| {
+            color.is_null()
+                || color
+                    .as_str()
+                    .and_then(|s| s.strip_prefix('#'))
+                    .is_some_and(|hex| {
+                        matches!(hex.len(), 3 | 6 | 8)
+                            && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+        })
+    };
+    fields.len() == 8
+        && text["content"]
+            .as_str()
+            .is_some_and(|s| s.chars().take(501).count() <= 500)
+        && matches!(
+            text["font"].as_str(),
+            Some(
+                "Anton"
+                    | "Bangers"
+                    | "BebasNeue"
+                    | "Montserrat-Bold"
+                    | "Oswald-Bold"
+                    | "PlusJakartaSans-Bold"
+            )
+        )
+        && unit_number("size")
+        && unit_number("strokeWidth")
+        && ["color", "bg", "stroke"].into_iter().all(valid_color)
+        && matches!(text["align"].as_str(), Some("left" | "center" | "right"))
+}
 fn validate_watermarks(db: &Connection, raw: &Value, snapshot: bool) -> ApiResult<Vec<Value>> {
     let layers = layers(raw);
     if layers.len() > WATERMARK_MAX_PER_JOB {
-        return Err(ApiError::bad("At most five watermark layers are allowed"));
+        return Err(ApiError::bad(format!(
+            "At most {WATERMARK_MAX_PER_JOB} watermark layers are allowed"
+        )));
     }
     layers.iter().map(|item| {
         let id = asset_id(item,"watermarkId")?;
@@ -332,6 +458,12 @@ fn validate_watermarks(db: &Connection, raw: &Value, snapshot: bool) -> ApiResul
             v => v.as_f64().map(|n| n.clamp(min,1.)).ok_or_else(|| ApiError::bad(format!("Invalid {key}"))),
         };
         let mut value = json!({"watermarkId":id,"x":f("x",0.5,0.)?,"y":f("y",0.5,0.)?,"scale":f("scale",0.18,0.03)?,"opacity":f("opacity",0.8,0.1)?});
+        if let Some(text) = item.get("text") {
+            if !valid_watermark_text(text) {
+                return Err(ApiError::bad("Invalid watermark text"));
+            }
+            value["text"] = text.clone();
+        }
         for key in ["startOffsetSec", "fromEndSec"] {
             if !item[key].is_null() {
                 let seconds = item[key].as_f64().filter(|n| *n >= 0.)

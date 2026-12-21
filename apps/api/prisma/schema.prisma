@@ -207,6 +207,7 @@ model Watermark {
   /// relatif terhadap CLIPS_DIR, mis. watermarks/<userId>/<id>.png
   filePath    String
   mimeType    String
+  kind        String   @default("image")
   width       Int
   height      Int
   durationSec Float?

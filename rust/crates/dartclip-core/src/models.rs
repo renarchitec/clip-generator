@@ -1414,7 +1414,7 @@ impl SplitScreenConfig {
     }
 }
 
-pub const WATERMARK_MAX_PER_JOB: usize = 5;
+pub const WATERMARK_MAX_PER_JOB: usize = 10;
 pub const CUSTOM_HASHTAGS_MAX: usize = 15;
 pub const CUSTOM_HASHTAG_MAX_LENGTH: usize = 50;
 pub const CAPTION_FONT_SIZE_MIN: u32 = 44;
@@ -4418,6 +4418,12 @@ mod tests {
         assert_eq!((wm.x, wm.opacity), (1., 1.));
         assert_eq!(wm.chroma_key.as_ref().unwrap().similarity, 0.01);
         assert_eq!(wm.chroma_key.as_ref().unwrap().blend, 0.5);
+
+        let raw = json!({"filePath": "text.png", "x": 0.2, "text": {"content": "Hello"}});
+        let overlay = Watermark::from_value(&raw).unwrap();
+        assert_eq!(overlay.file_path, "text.png");
+        assert_eq!(overlay.x, 0.2);
+        assert!(serde_json::to_value(overlay).unwrap().get("text").is_none());
     }
     #[test]
     fn editor_fields_require_single_manual_range_and_valid_layout() {

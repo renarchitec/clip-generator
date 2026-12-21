@@ -2707,6 +2707,7 @@ export interface AdminUsersResponse {
 
 export const WORKSPACE_TEMPLATE_NAME_MAX = 60;
 export const WORKSPACE_TEMPLATE_MAX_PER_USER = 30;
+export const WATERMARK_TEXT_FONTS = ['Anton', 'Bangers', 'BebasNeue', 'Montserrat-Bold', 'Oswald-Bold', 'PlusJakartaSans-Bold'] as const;
 
 export interface WorkspaceTemplateWatermarkChromaKey {
   enabled: boolean;
@@ -2722,6 +2723,16 @@ export interface WorkspaceTemplateWatermark {
   scale: number;
   opacity: number;
   chromaKey?: WorkspaceTemplateWatermarkChromaKey | null;
+  text?: {
+    content: string;
+    font: (typeof WATERMARK_TEXT_FONTS)[number];
+    size: number;
+    color: string | null;
+    bg: string | null;
+    stroke: string | null;
+    strokeWidth: number;
+    align: 'left' | 'center' | 'right';
+  };
 }
 
 export interface WorkspaceTemplateSettings extends WorkspaceEngagementSettings {

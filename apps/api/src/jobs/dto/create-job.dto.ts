@@ -61,7 +61,7 @@ import {
   normalizeFreeCrop,
   normalizeSourceWatermark,
 } from '@clipper/shared';
-import { parseWatermarkList } from '../../watermarks/watermark-helpers';
+import { parseWatermarkList, WATERMARK_MAX_PER_JOB, type WatermarkText } from '../../watermarks/watermark-helpers';
 
 class MediaCutSegmentDto {
   @IsNumber()
@@ -184,6 +184,9 @@ export class WatermarkSettingsDto {
 
   @IsOptional()
   chromaKey?: WatermarkChromaKeyDto | null;
+
+  @IsOptional()
+  text?: WatermarkText;
 }
 
 /** Pengaturan source watermark (kredit channel/URL sumber); prop didefinisikan untuk whitelist ValidationPipe. */
@@ -342,7 +345,7 @@ export class CreateJobDto extends ClipSelectionDto {
   /** Watermark dari pustaka pengguna; null = tanpa watermark. Divalidasi lewat zod. */
   @IsOptional()
   @IsWatermarkSettings()
-  @ApiPropertyOptional({ type: Object, nullable: true, description: 'Single watermark settings object or array of up to 5 layers; null for none.' })
+  @ApiPropertyOptional({ type: Object, nullable: true, description: `Single watermark settings object or array of up to ${WATERMARK_MAX_PER_JOB} layers. Use null for none.` })
   watermark?: WatermarkSettingsDto | WatermarkSettingsDto[] | null;
 
   /** Watermark kredit sumber channel/URL; null = tidak aktif. */

@@ -51,12 +51,15 @@ import {
   type WorkspaceTemplateWatermark,
   type WorkspaceTemplateWatermarkChromaKey,
 } from '@clipper/shared';
+import {
+  WATERMARK_MAX_PER_JOB,
+  WATERMARK_OPACITY_MAX,
+  WATERMARK_OPACITY_MIN,
+  WATERMARK_SCALE_MAX,
+  WATERMARK_SCALE_MIN,
+  watermarkSettingsSchema,
+} from '../watermarks/watermark-helpers';
 
-const WATERMARK_MAX_PER_JOB = 5;
-const WATERMARK_SCALE_MIN = 0.03;
-const WATERMARK_SCALE_MAX = 1;
-const WATERMARK_OPACITY_MIN = 0.1;
-const WATERMARK_OPACITY_MAX = 1;
 const CHROMA_SIMILARITY_MIN = 0.01;
 const CHROMA_SIMILARITY_MAX = 0.5;
 const CHROMA_BLEND_MIN = 0;
@@ -128,6 +131,7 @@ export function sanitizeTemplateWatermarks(raw: unknown): WorkspaceTemplateWater
         ? clamp(obj.opacity, WATERMARK_OPACITY_MIN, WATERMARK_OPACITY_MAX)
         : 0.8;
     const chromaKey = sanitizeChromaKey(obj.chromaKey);
+    const text = watermarkSettingsSchema.shape.text.safeParse(obj.text);
     result.push({
       watermarkId,
       x,
@@ -135,6 +139,7 @@ export function sanitizeTemplateWatermarks(raw: unknown): WorkspaceTemplateWater
       scale,
       opacity,
       ...(chromaKey !== undefined ? { chromaKey } : {}),
+      ...(text.success && text.data ? { text: text.data } : {}),
     });
   }
   return result;

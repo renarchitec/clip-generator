@@ -486,20 +486,19 @@ fn png() -> Vec<u8> {
     png.into_inner()
 }
 async fn upload_png(api: &Server, name: &str, bytes: &[u8]) -> Value {
-    created(
-        api.post("/watermarks").multipart(
-            Form::new()
-                .part(
-                    "file",
-                    Part::bytes(bytes.to_vec())
-                        .file_name("logo.png")
-                        .mime_str("image/png")
-                        .unwrap(),
-                )
-                .text("name", name.to_owned()),
-        ),
-    )
-    .await
+    created(api.post("/watermarks").multipart(png_form(name, bytes))).await
+}
+
+fn png_form(name: &str, bytes: &[u8]) -> Form {
+    Form::new()
+        .part(
+            "file",
+            Part::bytes(bytes.to_vec())
+                .file_name("logo.png")
+                .mime_str("image/png")
+                .unwrap(),
+        )
+        .text("name", name.to_owned())
 }
 
 #[tokio::test]
@@ -540,6 +539,14 @@ async fn media_templates_and_source_info_match_the_web_contract() {
         &b"\x89PNG\r\n\x1a\n"[..]
     );
 
+    let text_asset = created(
+        api.post("/watermarks").multipart(png_form("Title", &png()).text("kind", "text")),
+    )
+    .await;
+    let text = json!({"content":"Title","font":"Anton","size":0.06,"color":"#fff","bg":null,"stroke":"#000","strokeWidth":0.004,"align":"center"});
+    let layer = json!({"watermarkId":text_asset["id"],"x":0.5,"y":0.3,"scale":0.6,"opacity":1,"text":text});
+    let mut layers = vec![layer; 11];
+    layers[0]["text"]["filePath"] = json!("ignored");
     let template = created(api.post("/templates").json(&json!({
         "name": "  Three   panel  ",
         "isDefault": true,
@@ -552,7 +559,7 @@ async fn media_templates_and_source_info_match_the_web_contract() {
                 ]
             },
             "sourceWatermark":{"format":"custom","resolvedText":"ignored"},
-            "watermarks":[]
+            "watermarks":layers
         }
     })))
     .await;
@@ -572,6 +579,10 @@ async fn media_templates_and_source_info_match_the_web_contract() {
     assert!(template["settings"]["sourceWatermark"]
         .get("resolvedText")
         .is_none());
+    let saved_layers = template["settings"]["watermarks"].as_array().unwrap();
+    assert_eq!(saved_layers.len(), 10);
+    assert!(saved_layers[0].get("text").is_none());
+    assert_eq!(saved_layers[9]["text"], text);
 
     let updated = ok(api
         .patch(&format!("/templates/{template_id}"))
@@ -579,6 +590,14 @@ async fn media_templates_and_source_info_match_the_web_contract() {
     .await;
     assert_eq!(updated["name"], "Renamed");
     assert_eq!(updated["isDefault"], false);
+    assert_eq!(
+        updated["settings"]["watermarks"],
+        template["settings"]["watermarks"]
+    );
+    assert_eq!(
+        ok(api.get("/templates")).await[0]["settings"]["watermarks"],
+        template["settings"]["watermarks"]
+    );
 
     let source = ok(api.get("/jobs/source-info?url=https%3A%2F%2Finstagram.com%2Fcreator")).await;
     assert_eq!(source["channelName"], "@creator");
@@ -683,6 +702,68 @@ async fn watermark_range_and_multi_layer_default_pruning() {
         .path()
         .join(format!("clips/watermarks/{first_id}.png"))
         .exists());
+    let upload_kind = |kind: &'static str| {
+        api.post("/watermarks")
+            .multipart(png_form("Layer", &bytes).text("kind", kind))
+    };
+    response(upload_kind("video"), StatusCode::BAD_REQUEST).await;
+    let text = created(upload_kind("text")).await;
+    assert_eq!(text["kind"], "text");
+    assert_eq!(ok(api.get("/watermarks")).await, json!([second]));
+    let text_path = format!("/watermarks/{}/file", text["id"].as_str().unwrap());
+    assert_eq!(
+        response(api.get(&text_path), StatusCode::OK)
+            .await
+            .bytes()
+            .await
+            .unwrap(),
+        bytes
+    );
+    for _ in 1..20 {
+        created(upload_kind("image")).await;
+    }
+    response(upload_kind("image"), StatusCode::BAD_REQUEST).await;
+    created(upload_kind("text")).await;
+    assert_eq!(
+        ok(api.get("/watermarks")).await.as_array().unwrap().len(),
+        20
+    );
+    let db = rusqlite::Connection::open(dir.path().join("data/dartclip.db")).unwrap();
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 198)
+         INSERT INTO watermarks (id,name,file_path,mime_type,width,height,created_at,kind)
+         SELECT 'text-'||i,'Text','watermarks/text-'||i||'.png','image/png',16,8,'1970-01-01','text' FROM n;
+         INSERT INTO jobs (id,url,status,created_at,updated_at,watermark_json)
+         SELECT id,'https://example.com','done','2026-01-01','2026-01-01',json_object('watermarkId',id)
+         FROM watermarks WHERE kind = 'text';",
+    ).unwrap();
+    db.execute(
+        "DELETE FROM jobs WHERE id = ?1",
+        [text["id"].as_str().unwrap()],
+    )
+    .unwrap();
+    response(upload_kind("text"), StatusCode::BAD_REQUEST).await;
+    response(api.get(&text_path), StatusCode::OK).await;
+    db.execute("DELETE FROM jobs WHERE id IN ('text-1', 'text-2', 'text-3')", []).unwrap();
+    created(api.post("/templates").json(&json!({
+        "name": "Title", "settings": {"watermarks": [{"watermarkId":"text-1"}]}
+    }))).await;
+    let saved = dir.path().join("clips/watermarks/text-1.png");
+    let oldest_unused = dir.path().join("clips/watermarks/text-2.png");
+    let later_unused = dir.path().join("clips/watermarks/text-3.png");
+    for path in [&saved, &oldest_unused, &later_unused] {
+        std::fs::write(path, &bytes).unwrap();
+    }
+    let replacement = created(upload_kind("text")).await;
+    assert_eq!(replacement["kind"], "text");
+    assert!(saved.is_file() && later_unused.is_file());
+    assert!(!oldest_unused.exists());
+    response(api.get(&text_path), StatusCode::OK).await;
+    response(api.get("/watermarks/text-2/file"), StatusCode::NOT_FOUND).await;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM watermarks WHERE kind = 'text'", [], |r| r.get::<_, u32>(0)).unwrap(),
+        200
+    );
     api.stop();
 }
 
@@ -935,6 +1016,7 @@ async fn existing_local_database_migrates_transcript_source_and_backfills_clip_w
         "  remote_clip_id TEXT,\n",
         "  remote_api_base_url TEXT,\n",
         "  editor_revision INTEGER NOT NULL DEFAULT 0,\n",
+        "  kind TEXT NOT NULL DEFAULT 'image',\n",
     ]
     .into_iter()
     .fold(schema_without_clip_workspace, |schema, column| {
@@ -950,10 +1032,12 @@ async fn existing_local_database_migrates_transcript_source_and_backfills_clip_w
     assert!(db.prepare("SELECT transcript_source FROM jobs").is_err());
     assert!(db.prepare("SELECT workspace_id FROM clips").is_err());
     assert!(db.prepare("SELECT editor_revision FROM clips").is_err());
+    db.execute("INSERT INTO watermarks (id,name,file_path,mime_type,width,height,created_at) VALUES ('old-logo','Logo','watermarks/logo.png','image/png',16,8,'2026-01-01')", []).unwrap();
     db.execute("INSERT INTO clips (id,job_id,title,start_sec,end_sec,file_path,created_at) VALUES ('clip','old','Legacy',0,1,'clip.mp4','2026-01-01')", []).unwrap();
     drop(db);
 
     let api = Server::new(&dir).await;
+    assert_eq!(ok(api.get("/watermarks")).await[0]["kind"], "image");
     let old = ok(api.get("/jobs/old")).await;
     assert_eq!(old["status"], "done");
     assert_eq!(old["transcriptSource"], "youtube");
@@ -1164,8 +1248,20 @@ async fn job_creation_sse_cancellation_retry_and_delete() {
     let dir = tempfile::tempdir().unwrap();
     fake_tools(dir.path());
     let api = Server::new(&dir).await;
-    let logo = upload_png(&api, "Logo", &png()).await;
-    let job = created(api.post("/jobs").json(&json!({"url":SOURCE,"mode":"auto","description":"Game highlights","clipCount":2,"targetDurationSec":30,"customHashtags":"#Goal #GOAL #Cup","hookMotion":{"entrance":"fade","exit":"slide"},"watermark":{"watermarkId":logo["id"],"filePath":"ignored"}}))).await;
+    let logo = created(
+        api.post("/watermarks")
+            .multipart(png_form("Layer", &png()).text("kind", "text")),
+    )
+    .await;
+    let text = json!({"content":"Hello","font":"Anton","size":0.06,"color":"#fff","bg":"#000000aa","stroke":null,"strokeWidth":0.004,"align":"center"});
+    let layer = json!({"watermarkId":logo["id"],"filePath":"ignored","text":text});
+    let mut body = json!({"url":SOURCE,"mode":"auto","description":"Game highlights","clipCount":2,"targetDurationSec":30,"customHashtags":"#Goal #GOAL #Cup","hookMotion":{"entrance":"fade","exit":"slide"},"watermark":layer});
+    body["watermark"]["text"]["font"] = json!("System");
+    response(api.post("/jobs").json(&body), StatusCode::BAD_REQUEST).await;
+    body["watermark"] = json!(vec![layer.clone(); 11]);
+    response(api.post("/jobs").json(&body), StatusCode::BAD_REQUEST).await;
+    body["watermark"] = json!(vec![layer; 10]);
+    let job = created(api.post("/jobs").json(&body)).await;
     let id = job["id"].as_str().unwrap();
     let path = format!("/jobs/{id}");
     assert_eq!(job["status"], "queued");
@@ -1178,11 +1274,19 @@ async fn job_creation_sse_cancellation_retry_and_delete() {
         job["hookMotion"],
         json!({"entrance": "fade", "exit": "slide"})
     );
-    assert_eq!(job["watermark"]["watermarkId"], logo["id"]);
+    assert_eq!(job["watermark"].as_array().unwrap().len(), 10);
+    assert_eq!(job["watermark"][0]["watermarkId"], logo["id"]);
+    assert_eq!(job["watermark"][0]["text"], text);
     assert_eq!(
-        job["watermark"]["filePath"],
+        job["watermark"][0]["filePath"],
         format!("watermarks/{}.png", logo["id"].as_str().unwrap())
     );
+    assert_eq!(ok(api.get(&path)).await["watermark"], job["watermark"]);
+    body["watermark"][0]["text"]["content"] = json!("Updated");
+    let updated = ok(api.patch(&path).json(&body)).await;
+    assert_eq!(updated["watermark"][0]["text"]["content"], "Updated");
+    assert_eq!(updated["watermark"][1]["text"], text);
+    assert_eq!(ok(api.get(&path)).await["watermark"], updated["watermark"]);
     assert_eq!(
         ok(api.get("/briefs/history")).await[0]["text"],
         "Game highlights"
@@ -1210,7 +1314,12 @@ async fn job_creation_sse_cancellation_retry_and_delete() {
     assert_ne!(retry["id"], id);
     assert_eq!(retry["description"], job["description"]);
     assert_eq!(retry["hookMotion"], job["hookMotion"]);
-    assert_eq!(retry["watermark"], job["watermark"]);
+    assert_eq!(retry["watermark"], updated["watermark"]);
+    let retry_path = format!("/jobs/{}", retry["id"].as_str().unwrap());
+    assert_eq!(
+        ok(api.get(&retry_path)).await["watermark"],
+        updated["watermark"]
+    );
     response(
         api.delete(&format!("/jobs/{}", retry["id"].as_str().unwrap())),
         StatusCode::NO_CONTENT,

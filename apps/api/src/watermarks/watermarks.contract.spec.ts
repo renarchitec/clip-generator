@@ -5,7 +5,8 @@
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { runInThisContext } from 'node:vm';
@@ -13,6 +14,7 @@ import 'reflect-metadata';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import ts from 'typescript';
+import { DEMO_LIMITS, type UserRole } from '@clipper/shared';
 import * as watermarkHelpers from './watermark-helpers.ts';
 const {
   normalizeStoredWatermarks,
@@ -40,6 +42,8 @@ test('schema dan migrasi watermark sesuai kontrak', async () => {
   assert.match(schema, /model Watermark \{[^}]*durationSec\s+Float\?[^}]*@@map\("watermarks"\)/);
   const videoMigration = await read('apps/api/prisma/migrations/20260201000000_video_watermarks/migration.sql');
   assert.equal(videoMigration.trim(), 'ALTER TABLE "watermarks" ADD COLUMN "durationSec" DOUBLE PRECISION;');
+  const kindMigration = await read('apps/api/prisma/migrations/20261221000000_watermark_kind/migration.sql');
+  assert.equal(kindMigration.trim(), 'ALTER TABLE "watermarks" ADD COLUMN "kind" TEXT NOT NULL DEFAULT \'image\';');
   assert.match(schema, /userId\s+String[\s\S]*?onDelete: Cascade/);
   assert.match(schema, /@@index\(\[userId\]\)/);
   assert.match(schema, /watermarkDefault\s+Json\?/);
@@ -73,7 +77,7 @@ test('endpoint watermarks terdaftar, owner-scoped, dan default tidak tertangkap 
   assert.match(service, /orderBy: \{ createdAt: 'desc' \}/);
   assert.match(service, /Cache-Control/);
   assert.match(service, /private/);
-  assert.match(service, /watermark\.count\(\{ where: \{ userId \} \}\)/);
+  assert.match(service, /watermark\.count\(\{ where: \{ userId, kind: assetKind \} \}\)/);
 });
 
 test('hapus watermark mengosongkan default bila sama, tapi tidak menyentuh job', async () => {
@@ -92,15 +96,15 @@ const video = {
   chromaKey: { enabled: true, color: '#00FF00', similarity: 0.1, blend: 0.2 },
 };
 
-test('parseWatermarkList accepts single settings and 0–5 layers, reporting limit or element path', () => {
+test('parseWatermarkList accepts single settings and 0–10 layers, reporting limit or element path', () => {
   assert.deepEqual(parseWatermarkList(logo), { ok: true, value: [logo] });
   for (let count = 0; count <= WATERMARK_MAX_PER_JOB; count++) {
     const value = Array.from({ length: count }, (_, index) => ({ ...logo, watermarkId: `${index}` }));
     assert.deepEqual(parseWatermarkList(value), { ok: true, value });
   }
-  const overLimit = parseWatermarkList(Array(6).fill(logo));
+  const overLimit = parseWatermarkList(Array(11).fill(logo));
   assert.equal(overLimit.ok, false);
-  if (!overLimit.ok) assert.match(overLimit.message, /maksimal 5/i);
+  if (!overLimit.ok) assert.match(overLimit.message, /maksimal 10/i);
   const invalid = parseWatermarkList([logo, { ...video, chromaKey: { ...video.chromaKey, color: 'green' } }]);
   assert.equal(invalid.ok, false);
   if (!invalid.ok) assert.match(invalid.message, /watermark\[1\]\.chromaKey\.color/);
@@ -117,15 +121,22 @@ test('serialization preserves legacy objects; stored layer normalization filters
   for (const invalid of [null, undefined, '', 5, logo, { ...stored, watermarkId: 5 }]) {
     assert.deepEqual(normalizeStoredWatermarks(invalid), []);
   }
-  const layers = Array.from({ length: 6 }, (_, index) => ({ ...stored, watermarkId: `${index}` }));
-  assert.deepEqual(normalizeStoredWatermarks([null, logo, ...layers]), layers.slice(0, 5));
+  const layers = Array.from({ length: 11 }, (_, index) => ({ ...stored, watermarkId: `${index}` }));
+  assert.deepEqual(normalizeStoredWatermarks([null, logo, ...layers]), layers.slice(0, 10));
 });
 
-type WatermarksServiceConstructor = new (prisma: object, config: { clipsDir: string }) => {
+type WatermarksServiceConstructor = new (
+  prisma: object,
+  config: { clipsDir: string },
+  demo?: { watermarkLimitForRole(role: UserRole | undefined, defaultLimit: number): number },
+) => {
   remove(id: string, userId: string): Promise<void>;
   getDefault(userId: string): Promise<unknown>;
   setDefault(value: unknown, userId: string): Promise<unknown>;
   resolveSettings(value: unknown, userId: string): Promise<unknown>;
+  retainForRender(settings: unknown): () => void;
+  upload(file: { originalname: string; buffer: Buffer; size: number }, name: string, userId: string, role?: UserRole, kind?: string): Promise<{ id: string; kind: string }>;
+  list(userId: string): Promise<{ id: string; kind: string }[]>;
 };
 
 async function loadWatermarksService(): Promise<WatermarksServiceConstructor> {
@@ -142,6 +153,99 @@ async function loadWatermarksService(): Promise<WatermarksServiceConstructor> {
   load(exports, (id: string) => id === './watermark-helpers' ? watermarkHelpers : require(id));
   return exports.WatermarksService as WatermarksServiceConstructor;
 }
+
+test('text PNG uploads have a separate cap and stay out of the library', async (t) => {
+  const clipsDir = await mkdtemp(join(tmpdir(), 'dartclip-watermark-'));
+  t.after(() => rm(clipsDir, { recursive: true, force: true }));
+  const WatermarksService = await loadWatermarksService();
+  type Bucket = { userId: string; kind: string };
+  const rows = Array.from({ length: 20 }, (_, i) => ({
+    id: `image-${i}`, userId: 'owner', kind: 'image', mimeType: 'image/png', filePath: `watermarks/owner/image-${i}.png`,
+    createdAt: new Date(),
+  }));
+  const matching = ({ userId, kind }: Bucket) => rows.filter(row => row.userId === userId && row.kind === kind);
+  const watermark = {
+    count: async ({ where }: { where: Bucket }) => matching(where).length,
+    findMany: async ({ where }: { where: Bucket }) => matching(where),
+    create: async ({ data }: { data: Omit<typeof rows[number], 'createdAt'> }) => {
+      const row = { ...data, createdAt: new Date() };
+      rows.push(row);
+      return row;
+    },
+    findFirst: async ({ where }: { where: { id: string; userId: string } }) =>
+      rows.find(row => row.id === where.id && row.userId === where.userId),
+  };
+  const references = new Set<string>();
+  const tx = {
+    watermark,
+    $queryRaw: async (parts: TemplateStringsArray, ...values: unknown[]) => {
+      const sql = parts.join('?');
+      if (!sql.includes('DELETE FROM watermarks')) return [];
+      for (const source of ['jobs', 'clips', 'workspace_templates', 'workspaces', 'watermarkDefault']) {
+        assert.ok(sql.includes(source), `Protect references from ${source}`);
+      }
+      assert.match(sql, /w\."createdAt" <= \(CURRENT_TIMESTAMP AT TIME ZONE 'UTC'\) - INTERVAL '24 hours'/);
+      assert.match(sql, /ORDER BY w\."createdAt", w\.id/);
+      const [userId, activeJson, limit] = values.slice(-3) as [string, string, number];
+      const active: string[] = JSON.parse(activeJson);
+      const cutoff = Date.now() - 24 * 60 * 60 * 1_000;
+      const reclaimed = matching({ userId, kind: 'text' })
+        .filter(row => row.createdAt.getTime() <= cutoff && !references.has(row.id) && !active.includes(row.id))
+        .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id))
+        .slice(0, limit);
+      for (const row of reclaimed) rows.splice(rows.indexOf(row), 1);
+      return reclaimed;
+    },
+  };
+  const service = new WatermarksService({
+    watermark, $transaction: async (callback: (client: typeof tx) => Promise<unknown>) => callback(tx),
+  }, { clipsDir }, { watermarkLimitForRole: (role, defaultLimit) => role === 'demo' ? DEMO_LIMITS.maxWatermarks : defaultLimit });
+  const buffer = Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001', 'hex');
+  const file = { originalname: 'text.png', size: buffer.length, buffer };
+  const upload = (kind?: string) => service.upload(file, 'Layer', 'owner', undefined, kind);
+  await assert.rejects(upload(), /Maksimal 20/);
+  await assert.rejects(upload('video'), BadRequestException);
+  await assert.rejects(service.upload({ ...file, size: WATERMARK_IMAGE_MAX_BYTES + 1 }, 'Layer', 'owner', undefined, 'text'), /2 MB/);
+  const text = await upload('text');
+  assert.equal(text.kind, 'text');
+  assert.equal(matching({ userId: 'owner', kind: 'text' }).length, 1);
+  assert.deepEqual((await service.list('owner')).map(row => row.kind), Array(20).fill('image'));
+  const layer = { ...logo, watermarkId: text.id };
+  await assert.rejects(service.resolveSettings(layer, 'other-user'), NotFoundException);
+  assert.deepEqual(await service.resolveSettings(layer, 'owner'), [{
+    ...layer, filePath: `watermarks/owner/${text.id}.png`, mimeType: 'image/png',
+  }]);
+  const orphan = await upload('text');
+  const inFlight = await upload('text');
+  const ageAsset = (id: string) => { rows.find(row => row.id === id)!.createdAt = new Date(0); };
+  ageAsset(inFlight.id);
+  const release = service.retainForRender({ ...layer, watermarkId: inFlight.id });
+  for (let i = 3; i < 200; i++) {
+    const id = `text-${i}`;
+    rows.push({ id, userId: 'owner', kind: 'text', mimeType: 'image/png', filePath: `watermarks/owner/${id}.png`, createdAt: new Date(0) });
+    references.add(id);
+  }
+  await assert.rejects(upload('text'), /Maksimal 200/);
+  ageAsset(orphan.id);
+  const replacement = await upload('text');
+  assert.notEqual(replacement.id, orphan.id);
+  await readFile(join(clipsDir, `watermarks/owner/${text.id}.png`));
+  await readFile(join(clipsDir, `watermarks/owner/${inFlight.id}.png`));
+  await assert.rejects(readFile(join(clipsDir, `watermarks/owner/${orphan.id}.png`)), { code: 'ENOENT' });
+  assert.equal(matching({ userId: 'owner', kind: 'text' }).length, 200);
+  release();
+  await assert.rejects(service.resolveSettings({ ...layer, watermarkId: orphan.id }, 'owner'), NotFoundException);
+  const uploadDemo = () => service.upload(file, 'Demo layer', 'demo-user', 'demo', 'text');
+  const firstDemo = await uploadDemo();
+  for (let i = 1; i < 20; i++) {
+    await uploadDemo();
+  }
+  await assert.rejects(uploadDemo(), /Mode demo maksimal menyimpan 20 aset teks/);
+  ageAsset(firstDemo.id);
+  await uploadDemo();
+  assert.equal(matching({ userId: 'demo-user', kind: 'text' }).length, 20);
+  assert.equal((await service.upload(file, 'Demo image', 'demo-user', 'demo')).kind, 'image');
+});
 
 test('remove deletes only matching default layers and uses DbNull when none remain', async () => {
   const WatermarksService = await loadWatermarksService();
@@ -369,7 +473,7 @@ test('upload applies per-kind byte limits and video duration limits and responds
   assert.match(service, /file\.size > maxBytes/);
   assert.match(service, /info\.durationSec !== null &&\s*\(info\.durationSec < WATERMARK_VIDEO_MIN_DURATION_SEC \|\| info\.durationSec > WATERMARK_VIDEO_MAX_DURATION_SEC\)/);
   assert.match(service, /durationSec: info\.durationSec/);
-  assert.match(service, /kind: watermarkKind\(watermark\.mimeType\)/);
+  assert.match(service, /kind: watermark\.kind === 'text' \? 'text' : watermarkKind\(watermark\.mimeType\)/);
   assert.match(service, /durationSec: watermark\.durationSec \?\? null/);
   assert.equal(WATERMARK_IMAGE_MAX_BYTES, WATERMARK_MAX_BYTES);
   assert.equal(WATERMARK_IMAGE_MAX_BYTES, 2 * 1024 * 1024);

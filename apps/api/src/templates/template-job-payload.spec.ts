@@ -5,6 +5,7 @@
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { resolve } from 'node:path';
 import { DEFAULT_CAPTION_STYLE, type WorkspaceTemplateSettings } from '../../../../packages/shared/src/index.ts';
 import { resolveTemplateForWorkspace } from '../../../web/src/lib/workspace-templates.ts';
 import { serializeWatermarkList } from '../../../web/src/lib/watermark.ts';
@@ -15,7 +16,10 @@ import {
   summarizeTemplateSettings,
   type TemplateWatermarkKind,
 } from './template-job-payload.ts';
-import { sanitizeTemplateSettings } from './template-helpers.ts';
+import { loadSource } from '../testing/load-source.ts';
+
+const { sanitizeTemplateSettings } =
+  loadSource<typeof import('./template-helpers')>(resolve('src/templates/template-helpers.ts'));
 
 const SOURCE_PRESETS = [600, 1200, 1800, 3600, 5400, 7200];
 

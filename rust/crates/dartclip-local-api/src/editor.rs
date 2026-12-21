@@ -2351,7 +2351,7 @@ async fn save(
         .to_str()
         .unwrap()
         .to_owned();
-    let (ctx, settings, job) = {
+    let (db, ctx, settings, job) = {
         let db = state.db();
         let ctx = load(&state, &db, &original)?;
         if ctx.job["status"].as_str() != Some("done") {
@@ -2375,7 +2375,7 @@ async fn save(
             composition_preview_key,
             &render_id,
         )?;
-        (ctx, s, job)
+        (db, ctx, s, job)
     };
 
     let mut pending_settings = settings.clone();
@@ -2386,7 +2386,6 @@ async fn save(
     public(&mut pending_settings);
     let cancel = state.0.stop.child_token();
     {
-        let db = state.db();
         let mut store = state
             .0
             .editor_renders
@@ -2426,6 +2425,7 @@ async fn save(
         }
     }
 
+    drop(db);
     let bg_state = state.clone();
     let bg_original = original.clone();
     let bg_render_id = render_id.clone();
