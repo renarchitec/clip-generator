@@ -182,6 +182,7 @@ export function WatermarkMedia({ watermark, chromaKey, className = "", compact =
 
   const shadowClass = dropShadow ? "drop-shadow-[0_1px_3px_rgba(0,0,0,.8)]" : ""
 
+  if (!watermark.url) return null
   if (!video) {
     return (
       <img

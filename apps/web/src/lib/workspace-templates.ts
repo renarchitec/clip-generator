@@ -221,7 +221,7 @@ export function resolveTemplateForWorkspace(
   let watermarks = base.watermarks
   let skippedWatermarks = 0
   if (options.watermarkIds) {
-    watermarks = base.watermarks.filter((wm) => options.watermarkIds!.has(wm.watermarkId))
+    watermarks = base.watermarks.filter((wm) => wm.text || options.watermarkIds!.has(wm.watermarkId))
     skippedWatermarks = base.watermarks.length - watermarks.length
   }
 

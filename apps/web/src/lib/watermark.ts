@@ -1,7 +1,8 @@
 import { apiUrl } from "./desktop.ts"
 import type { AspectRatio } from "@/lib/api"
+import type { LayerText } from "./text-layer"
 
-export type WatermarkKind = "image" | "video"
+export type WatermarkKind = "image" | "video" | "text"
 export type WatermarkChromaKey = { enabled: boolean; color: string; similarity: number; blend: number }
 export const DEFAULT_CHROMA_KEY: WatermarkChromaKey = { enabled: false, color: "#00FF00", similarity: 0.18, blend: 0.08 }
 export const WATERMARK_CHROMA_SIMILARITY_MIN = 0.01
@@ -10,7 +11,7 @@ export const WATERMARK_CHROMA_BLEND_MIN = 0
 export const WATERMARK_CHROMA_BLEND_MAX = 0.5
 
 export type Watermark = { id: string; name: string; width: number; height: number; mimeType: string; kind?: WatermarkKind; durationSec?: number | null; createdAt: string; url: string }
-export type WatermarkSettings = { watermarkId: string; x: number; y: number; scale: number; opacity: number; chromaKey?: WatermarkChromaKey | null }
+export type WatermarkSettings = { text?: LayerText; watermarkId: string; x: number; y: number; scale: number; opacity: number; chromaKey?: WatermarkChromaKey | null }
 export type WatermarkLayer = WatermarkSettings & { layerId: string }
 export type JobWatermark = WatermarkSettings & { filePath: string | null; mimeType?: string }
 export type WatermarkDefaultValue = WatermarkSettings | WatermarkSettings[] | null
@@ -55,6 +56,7 @@ export function clampChromaKey(chromaKey: WatermarkChromaKey): WatermarkChromaKe
 export function clampWatermark(settings: WatermarkSettings): WatermarkSettings {
   const clamped: WatermarkSettings = {
     watermarkId: settings.watermarkId,
+    ...(settings.text ? { text: settings.text } : {}),
     x: clamp(settings.x, 0, 1),
     y: clamp(settings.y, 0, 1),
     scale: clamp(settings.scale, WATERMARK_SCALE_MIN, WATERMARK_SCALE_MAX),
@@ -164,10 +166,11 @@ function isVideoUploadFile(file: File): boolean {
   return file.type === "video/mp4" || file.type === "video/webm" || file.type === "video/quicktime" || file.type.startsWith("video/") || VIDEO_EXT_RE.test(file.name)
 }
 
-export async function uploadWatermark(file: File, name?: string): Promise<Watermark> {
+export async function uploadWatermark(file: File, name?: string, kind?: "text"): Promise<Watermark> {
   // The shared api() helper forces JSON content-type; FormData must set its own boundary.
   const body = new FormData()
-  const prepared = !isVideoUploadFile(file) && (file.type === "image/png" || file.type === "image/webp")
+  if (kind) body.append("kind", kind)
+  const prepared = !kind && !isVideoUploadFile(file) && (file.type === "image/png" || file.type === "image/webp")
     ? await trimTransparentPadding(file)
     : file
   body.append("file", prepared)

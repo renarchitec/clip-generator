@@ -1,3 +1,4 @@
+import { useLayerAssets, useLayerTools } from "@/components/layer-tools"
 import { CLIP_GOALS, DEMO_LIMITS, isClipGoal, LEGACY_HOOK_DISPLAY_MODE, resolveMicroPromptText, type ClipGoal, type ClipSelectionInput } from "@clipper/shared"
 import { HookMotionControls, useHookMotion } from "@/components/hook-motion"
 import {
@@ -155,7 +156,6 @@ import {
   isVideoWatermark,
   normalizeJobWatermarks,
   serializeWatermarkList,
-  staggerWatermarkPosition,
   stripLayerId,
   toWatermarkLayer,
   WATERMARK_CHROMA_BLEND_MAX,
@@ -165,7 +165,6 @@ import {
   WATERMARK_MAX_PER_JOB,
   WATERMARK_SCALE_MAX,
   WATERMARK_SCALE_MIN,
-  WATERMARK_STAGGER_POSITIONS,
   type Watermark,
   type WatermarkChromaKey,
   type WatermarkDefaultValue,
@@ -465,6 +464,7 @@ function Dashboard() {
   const form = useForm({
     defaultValues: { freeCrop: normalizeFreeCrop(draft?.freeCrop), url: draft?.url ?? "", clipCount: isDemo ? Math.min(3, draft?.clipCount ?? 3) : (draft?.clipCount ?? 3), duration: initialDuration, customMinutes: initialCustomMinutes, ranges: initialRanges },
     validators: { onSubmit: ({ value }): string | undefined => {
+      if (missingText) return t.textLayer.missing
       if (liveSourceBlock) return liveSourceBlock
       if (isLive && mode !== "manual") return t.liveManualOnly
       const invalidSource = sourceError(value.url, mode === "auto" ? { requireGlobalPanels: !reviewFirst } : { ranges: value.ranges })
@@ -763,6 +763,7 @@ function Dashboard() {
     const restoredWatermarks = normalizeJobWatermarks(job.watermark).map((wm) =>
       toWatermarkLayer({
         watermarkId: wm.watermarkId,
+        text: wm.text,
         x: wm.x,
         y: wm.y,
         scale: wm.scale,
@@ -812,7 +813,7 @@ function Dashboard() {
   }, [outroId, outros.isSuccess, outros.data])
   const watermarkDefaults = useWatermarkDefault()
   const watermarks = useQuery({ queryKey: watermarkKey, queryFn: () => api<Watermark[]>("/watermarks") })
-  const watermarkMap = useMemo(() => new Map((watermarks.data ?? []).map((item) => [item.id, item])), [watermarks.data])
+  const { watermarkMap, missingText } = useLayerAssets(watermarkLayers, watermarks.data)
   const watermarkEnabled = watermarkLayers.length > 0
   const activeSelectedLayer = watermarkLayers.find((layer) => layer.layerId === selectedLayerId) ?? watermarkLayers[0] ?? null
   const activeSelectedLayerIndex = activeSelectedLayer ? watermarkLayers.findIndex((layer) => layer.layerId === activeSelectedLayer.layerId) : -1
@@ -827,6 +828,7 @@ function Dashboard() {
           ? clampWatermark(layer)
           : clampWatermark({
               watermarkId: layer.watermarkId,
+              text: layer.text,
               x: layer.x,
               y: layer.y,
               scale: layer.scale,
@@ -863,7 +865,7 @@ function Dashboard() {
       setSelectedLayerId(null)
       return
     }
-    const validDefaults = (watermarkDefaults.data?.defaults ?? []).filter((settings) => watermarkMap.has(settings.watermarkId))
+    const validDefaults = (watermarkDefaults.data?.defaults ?? []).filter((settings) => settings.text || watermarkMap.has(settings.watermarkId))
     if (validDefaults.length > 0) {
       const restored = validDefaults.map((settings) => toWatermarkLayer(settings))
       setWatermarkLayers(restored)
@@ -873,20 +875,6 @@ function Dashboard() {
     const initial = toWatermarkLayer(defaultWatermarkSettings(watermarks.data?.[0]?.id ?? "", 0))
     setWatermarkLayers([initial])
     setSelectedLayerId(initial.layerId)
-  }
-  const addWatermarkLayer = () => {
-    const library = watermarks.data ?? []
-    if (watermarkLayers.length >= WATERMARK_MAX_PER_JOB || library.length === 0) return
-    watermarkPrefilled.current = true
-    const usedIds = new Set(watermarkLayers.map((layer) => layer.watermarkId))
-    const nextAsset = library.find((item) => !usedIds.has(item.id)) ?? library[0]
-    const nextPos =
-      WATERMARK_STAGGER_POSITIONS.find(
-        (pos) => !watermarkLayers.some((layer) => Math.hypot(layer.x - pos.x, layer.y - pos.y) < 0.08),
-      ) ?? staggerWatermarkPosition(watermarkLayers.length)
-    const created = toWatermarkLayer({ ...defaultWatermarkSettings(nextAsset.id), x: nextPos.x, y: nextPos.y })
-    setWatermarkLayers((current) => (current.length >= WATERMARK_MAX_PER_JOB ? current : [...current, created]))
-    setSelectedLayerId(created.layerId)
   }
   const moveWatermarkLayer = (layerId: string, direction: -1 | 1) => {
     watermarkPrefilled.current = true
@@ -935,6 +923,11 @@ function Dashboard() {
       return next
     })
   }
+  const layerTools = useLayerTools(watermarkLayers, activeSelectedLayer, (next, selected) => {
+    watermarkPrefilled.current = true
+    setWatermarkLayers(next)
+    setSelectedLayerId(selected)
+  }, handleWatermarkAssetDeleted, aspectRatio, missingText)
   const watermarkRef = useRef<WatermarkDefaultValue>(serializedWatermark)
   watermarkRef.current = serializedWatermark
   const watermarkPrefilled = useRef(!prefillJobId && draft?.watermarks !== undefined)
@@ -942,7 +935,7 @@ function Dashboard() {
     if (prefillJobId || watermarkPrefilled.current || !watermarkDefaults.isSuccess || !watermarks.isSuccess) return
     watermarkPrefilled.current = true
     const validDefaults = watermarkDefaults.data.defaults.filter((settings) =>
-      watermarks.data.some((item) => item.id === settings.watermarkId),
+      settings.text || watermarks.data.some((item) => item.id === settings.watermarkId),
     )
     if (validDefaults.length === 0) return
     defaultsAppliedInRenderRef.current = true
@@ -967,7 +960,7 @@ function Dashboard() {
         if (!fallbackAsset) return current
         return [{ ...current[0], watermarkId: fallbackAsset.id }]
       }
-      const hasMissing = current.some((layer) => layer.watermarkId !== "" && !libraryIds.has(layer.watermarkId))
+      const hasMissing = current.some((layer) => !layer.text && layer.watermarkId !== "" && !libraryIds.has(layer.watermarkId))
       if (!hasMissing) return current
       if (current.length === 1 && fallbackAsset) {
         const only = current[0]
@@ -982,7 +975,7 @@ function Dashboard() {
           },
         ]
       }
-      const next = current.filter((layer) => layer.watermarkId === "" || libraryIds.has(layer.watermarkId))
+      const next = current.filter((layer) => layer.text || layer.watermarkId === "" || libraryIds.has(layer.watermarkId))
       setSelectedLayerId((prev) => (prev && next.some((layer) => layer.layerId === prev) ? prev : (next[0]?.layerId ?? null)))
       return next
     })
@@ -1612,6 +1605,7 @@ function Dashboard() {
       keys: string[]
       targetJobId: string | null
     }) => {
+      if (missingText) throw new Error(t.textLayer.missing)
       const body = buildManualJobInput(ranges)
       if (body.sourceWatermark?.format === "custom" && !body.sourceWatermark.text?.trim()) {
         throw new Error(t.sourceWatermarkCustomRequired)
@@ -2553,6 +2547,7 @@ function Dashboard() {
       overCrop={overCrop}
       aspectRatio={aspectRatio}
       layers={appliedWatermarkLayers}
+      onEditText={layerTools.edit}
       selectedLayerId={activeSelectedLayer?.layerId ?? null}
       onSelectLayer={setSelectedLayerId}
       onChangeLayer={(layerId, next) => updateWatermarkLayer(layerId, () => next)}
@@ -2693,6 +2688,7 @@ function Dashboard() {
       className="grid min-w-0 grid-cols-1 items-start gap-3 lg:grid-cols-[minmax(250px,300px)_minmax(280px,1fr)_minmax(280px,330px)] lg:grid-rows-[minmax(580px,calc(100vh-92px))_auto] xl:gap-3.5 xl:grid-cols-[minmax(280px,330px)_minmax(340px,1fr)_minmax(310px,360px)] 2xl:grid-cols-[minmax(310px,370px)_minmax(400px,1fr)_minmax(340px,390px)]"
     >
     <form noValidate onSubmit={submit} className="contents">
+      {layerTools.dialog}
       <section
         data-testid="panel-review-moments"
         aria-labelledby="review-heading"
@@ -4265,19 +4261,20 @@ function Dashboard() {
            <Field className="relative rounded-lg border border-border/80 bg-secondary/20 p-3">
              <div className="relative flex items-center justify-between gap-2">
                <div className="flex min-w-0 items-center gap-2">
-                 <FieldLabel htmlFor="watermark-enabled">{t.watermark}</FieldLabel>
+                 <FieldLabel htmlFor="watermark-enabled">{t.overlayLayers}</FieldLabel>
                  {watermarkEnabled && (
                    <Badge variant="secondary" className="h-5 px-1.5 font-mono text-[10px] tabular-nums">
                      {watermarkLayers.length} / {WATERMARK_MAX_PER_JOB}
                    </Badge>
                  )}
                </div>
-               <Switch id="watermark-enabled" aria-label={t.watermark} checked={watermarkEnabled} onCheckedChange={toggleWatermarkEnabled}/>
+               <Switch id="watermark-enabled" aria-label={t.overlayLayers} checked={watermarkEnabled} onCheckedChange={toggleWatermarkEnabled}/>
              </div>
              <FieldDescription>{t.watermarkHint}</FieldDescription>
+             <div className="mt-2">{layerTools.controls}</div>
              {watermarkEnabled && activeSelectedLayer && <div className="mt-3 space-y-3">
                <div className="space-y-1.5">
-                 <div className="space-y-1" role="list" aria-label={t.watermark}>
+                 <div className="space-y-1" role="list" aria-label={t.overlayLayers}>
                    {watermarkLayers.map((layer, index) => {
                      const wm = watermarkMap.get(layer.watermarkId)
                      const isSelected = layer.layerId === activeSelectedLayer.layerId
@@ -4371,17 +4368,6 @@ function Dashboard() {
                      {t.watermarkStackHint.replace("{count}", String(watermarkLayers.length))}
                    </p>
                  )}
-                 <Button
-                   type="button"
-                   variant="outline"
-                   size="sm"
-                   className="h-8 w-full justify-center gap-1.5 rounded-md border-dashed text-xs"
-                   disabled={watermarkLayers.length >= WATERMARK_MAX_PER_JOB || !(watermarks.data?.length)}
-                   onClick={addWatermarkLayer}
-                 >
-                   <Plus aria-hidden="true" className="size-3.5"/>
-                   {watermarkLayers.length >= WATERMARK_MAX_PER_JOB ? t.watermarkLimitReached : t.watermarkAddLayer}
-                 </Button>
                </div>
 
                {watermarkLayers.length > 1 && (
@@ -4396,7 +4382,7 @@ function Dashboard() {
                  </div>
                )}
 
-               <WatermarkManager
+               {!activeSelectedLayer.text && <WatermarkManager
                  compact
                  selectedId={activeSelectedLayer.watermarkId}
                  onDeleted={handleWatermarkAssetDeleted}
@@ -4408,7 +4394,7 @@ function Dashboard() {
                      ...(isVideoWatermark(watermark) ? {} : { chromaKey: undefined }),
                    }))
                  }}
-               />
+               />}
                <div className="space-y-2"><div className="flex items-center justify-between gap-2"><FieldLabel htmlFor="watermark-size" className="text-xs font-normal text-muted-foreground">{t.watermarkSize}</FieldLabel><span className="font-mono text-xs tabular-nums text-foreground">{Math.round(activeSelectedLayer.scale * 100)}%</span></div><input id="watermark-size" type="range" min={WATERMARK_SCALE_MIN} max={WATERMARK_SCALE_MAX} step={0.01} value={activeSelectedLayer.scale} onChange={(event) => updateWatermarkLayer(activeSelectedLayer.layerId, (layer) => ({ ...stripLayerId(layer), scale: clamp(Number(event.target.value), WATERMARK_SCALE_MIN, WATERMARK_SCALE_MAX) }))} className="h-8 w-full cursor-pointer accent-accent sm:h-5"/></div>
                <div className="space-y-2"><div className="flex items-center justify-between gap-2"><FieldLabel htmlFor="watermark-opacity" className="text-xs font-normal text-muted-foreground">{t.watermarkOpacity}</FieldLabel><span className="font-mono text-xs tabular-nums text-foreground">{Math.round(activeSelectedLayer.opacity * 100)}%</span></div><input id="watermark-opacity" type="range" min={0.1} max={1} step={0.05} value={activeSelectedLayer.opacity} onChange={(event) => updateWatermarkLayer(activeSelectedLayer.layerId, (layer) => ({ ...stripLayerId(layer), opacity: clamp(Number(event.target.value), 0.1, 1) }))} className="h-8 w-full cursor-pointer accent-accent sm:h-5"/></div>
                <p className="text-xs leading-relaxed text-muted-foreground">{t.watermarkPositionHint}</p>
@@ -4500,7 +4486,7 @@ function Dashboard() {
                    variant="outline"
                    size="sm"
                    className="flex-auto rounded-md"
-                   disabled={saveWatermarkDefault.isPending || !serializedWatermark}
+                   disabled={saveWatermarkDefault.isPending || !serializedWatermark || !!missingText}
                    onClick={() => persistWatermarkDefault(serializedWatermark)}
                  >
                    {saveWatermarkDefault.isPending && <LoaderCircle aria-hidden="true" className="mr-1.5 size-3.5 animate-spin motion-reduce:animate-none"/>}
