@@ -3427,6 +3427,25 @@ async fn rerun_ignores_stored_split_file_paths_and_resolves_from_the_library() {
         assert_eq!(panels["bottom"]["filePath"], "media/bottom.png");
     }
 
+    // snake_case spellings are read by core without DB resolution, so they are refused.
+    for (key, value) in [
+        ("split_screen", split.clone()),
+        ("primary_source", json!({"kind":"upload","mediaId":"video","filePath":"/etc/passwd"})),
+    ] {
+        let mut body = rerun(json!([{"start":0,"end":4}]), split.clone());
+        body[key] = value;
+        response(api.patch("/jobs/job").json(&body), StatusCode::BAD_REQUEST).await;
+    }
+    for key in ["panel_images", "split_parts"] {
+        let mut range = json!({"start":0,"end":4});
+        range[key] = json!({"top":{"kind":"upload","mediaType":"image","filePath":"/etc/passwd"}});
+        response(
+            api.patch("/jobs/job").json(&rerun(json!([range]), three_panel.clone())),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+
     // Clips are still looked up by ID; the client path is never a fallback.
     let mut unknown = split.clone();
     unknown["clips"][0]["mediaId"] = json!("missing");

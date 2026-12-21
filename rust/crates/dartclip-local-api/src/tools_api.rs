@@ -9,6 +9,10 @@ use std::{
 
 const MAX_DOWNLOAD_BYTES: usize = 260 * 1024 * 1024;
 const TOOLS: [&str; 3] = ["ffmpeg", "yt-dlp", "deno"];
+/// Pinned Deno release; digests come from the official `*.zip.sha256sum` release assets.
+const DENO_VERSION: &str = "2.9.9";
+/// Oldest Deno that yt-dlp's EJS challenge solver supports.
+const DENO_MIN_VERSION: (u32, u32, u32) = (2, 0, 0);
 /// YouTube drops old clients often, so the managed yt-dlp is reinstalled weekly.
 const YT_DLP_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -74,7 +78,6 @@ fn resolve_tool(dir: &Path, tool: &str) -> Option<(PathBuf, Source)> {
         "ffmpeg" => "FFMPEG_BIN",
         "ffprobe" => "FFPROBE_BIN",
         "yt-dlp" => "YTDLP_BIN",
-        "deno" => "DENO_BIN",
         _ => return None,
     };
     let path = env::var_os("PATH")
@@ -121,12 +124,8 @@ pub(crate) fn find_tool(dir: &Path, tool: &str) -> Option<PathBuf> {
     resolve_tool(dir, tool).map(|(path, _)| path)
 }
 
-pub(crate) fn is_managed(dir: &Path, tool: &str) -> bool {
-    resolve_tool(dir, tool).is_some_and(|(_, source)| source == Source::Managed)
-}
-
 fn managed_and_older(dir: &Path, tool: &str, max_age: Duration) -> bool {
-    is_managed(dir, tool)
+    resolve_tool(dir, tool).is_some_and(|(_, source)| source == Source::Managed)
         && find_tool(dir, tool)
             .and_then(|path| path.metadata().ok()?.modified().ok())
             .and_then(|modified| modified.elapsed().ok())
@@ -151,6 +150,20 @@ fn detected(dir: &Path, tool: &str) -> bool {
     resolve_group(dir, tool).is_some()
 }
 
+/// Whether the tool needs no install. An existing Deno must also be new enough for yt-dlp.
+async fn satisfied(state: &AppState, tool: &str) -> bool {
+    let dir = &state.0.config.data_dir;
+    if tool != "deno" {
+        return detected(dir, tool);
+    }
+    match find_tool(dir, tool) {
+        Some(path) => version(state, path, tool)
+            .await
+            .is_some_and(|v| deno_supported(&v)),
+        None => false,
+    }
+}
+
 fn parse_ffmpeg_version(output: &str) -> Option<&str> {
     let version = output
         .lines()
@@ -169,6 +182,17 @@ fn parse_ytdlp_version(output: &str) -> Option<&str> {
 }
 
 /// `deno 2.9.9 (stable, release, aarch64-apple-darwin)` up to the build channel.
+fn deno_supported(version: &str) -> bool {
+    let mut parts = version
+        .trim_start_matches("deno ")
+        .split(['.', '-'])
+        .map(|p| p.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten(), parts.next().flatten()) {
+        (Some(a), Some(b), Some(c)) => (a, b, c) >= DENO_MIN_VERSION,
+        _ => false,
+    }
+}
+
 fn parse_deno_version(output: &str) -> Option<&str> {
     let line = output.lines().next()?;
     let end = line.find(" (")?;
@@ -281,7 +305,7 @@ pub(crate) async fn download(
     if !TOOLS.contains(&tool.as_str()) {
         return Err(ApiError::missing());
     }
-    if !query.force && detected(&state.0.config.data_dir, &tool) {
+    if !query.force && satisfied(&state, &tool).await {
         return Ok(StatusCode::NO_CONTENT);
     }
     // Keep the operation and its status alive if the requesting client disconnects.
@@ -299,13 +323,14 @@ pub(crate) async fn auto_install_missing(state: AppState) {
             if state.0.stop.is_cancelled() {
                 break;
             }
-            if !detected(&state.0.config.data_dir, tool) {
-                let _ = install_tool(&state, tool, false).await;
+            if !satisfied(&state, tool).await {
+                if let Err(e) = install_tool(&state, tool, false).await {
+                    eprintln!("{e}");
+                }
             }
         }
-        // User-installed or overridden builds are left to their owner.
-        if managed_and_older(&state.0.config.data_dir, "yt-dlp", YT_DLP_MAX_AGE) {
-            let _ = install_tool(&state, "yt-dlp", true).await;
+        if let Err(e) = refresh_ytdlp(&state).await {
+            eprintln!("{e}");
         }
         tokio::select! {
             _ = state.0.stop.cancelled() => break,
@@ -314,16 +339,45 @@ pub(crate) async fn auto_install_missing(state: AppState) {
     }
 }
 
-async fn install_tool(state: &AppState, tool: &str, force: bool) -> Result<(), String> {
-    let shutdown = || "Local API is shutting down".to_owned();
-    let _guard = tokio::select! {
+async fn lock(state: &AppState) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+    tokio::select! {
         biased;
-        _ = state.0.stop.cancelled() => return Err(shutdown()),
-        guard = state.0.install_lock.lock() => guard,
-    };
-    if !force && detected(&state.0.config.data_dir, tool) {
+        _ = state.0.stop.cancelled() => Err("Local API is shutting down".to_owned()),
+        guard = state.0.install_lock.lock() => Ok(guard),
+    }
+}
+
+/// Reinstalls a stale DartClip-managed yt-dlp; user-installed or overridden builds are left to
+/// their owner. Age and job checks run under the installer lock so concurrent installs and
+/// refreshes collapse into one, and a queued or running job defers the swap to the next check.
+async fn refresh_ytdlp(state: &AppState) -> Result<(), String> {
+    let _guard = lock(state).await?;
+    if !managed_and_older(&state.0.config.data_dir, "yt-dlp", YT_DLP_MAX_AGE) {
         return Ok(());
     }
+    let busy = state
+        .db()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE status IN ('queued','running'))",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(true);
+    if busy {
+        return Ok(());
+    }
+    install_locked(state, "yt-dlp", true).await
+}
+
+async fn install_tool(state: &AppState, tool: &str, force: bool) -> Result<(), String> {
+    let _guard = lock(state).await?;
+    if !force && satisfied(state, tool).await {
+        return Ok(());
+    }
+    install_locked(state, tool, force).await
+}
+
+async fn install_locked(state: &AppState, tool: &str, force: bool) -> Result<(), String> {
     runtime(state).downloads.insert(
         tool.to_owned(),
         DownloadStatus {
@@ -475,16 +529,37 @@ fn ffmpeg_download_plan(os: &str, arch: &str) -> Option<FfmpegDownloadPlan> {
     }
 }
 
-/// Official `denoland/deno` zip assets; each holds one executable at its root.
-fn deno_release_asset(os: &str, arch: &str) -> Option<&'static str> {
+/// Official `denoland/deno` zip assets with their SHA-256 digests; each holds one executable.
+fn deno_release_asset(os: &str, arch: &str) -> Option<(&'static str, &'static str)> {
     Some(match (os, arch) {
-        ("macos", "aarch64") => "deno-aarch64-apple-darwin.zip",
-        ("macos", "x86_64") => "deno-x86_64-apple-darwin.zip",
-        ("windows", "aarch64") => "deno-aarch64-pc-windows-msvc.zip",
-        ("windows", "x86_64") => "deno-x86_64-pc-windows-msvc.zip",
-        ("linux", "aarch64") => "deno-aarch64-unknown-linux-gnu.zip",
-        ("linux", "x86_64") => "deno-x86_64-unknown-linux-gnu.zip",
+        ("macos", "aarch64") => ("deno-aarch64-apple-darwin.zip", "09a92f9c78ae8f6215631156dd5585f038aa81f9e20d185d6f8a7dcfe925e17f"),
+        ("macos", "x86_64") => ("deno-x86_64-apple-darwin.zip", "a9b39ef1fb1839eb3a5c37573f3967ce43be4ea0cc0592cacec7a924b2f9e6cb"),
+        ("windows", "aarch64") => ("deno-aarch64-pc-windows-msvc.zip", "ff26a561821d20dde72a982a69d5db2dfc70cec75abdfdf620666f4f076d9d41"),
+        ("windows", "x86_64") => ("deno-x86_64-pc-windows-msvc.zip", "efdeb5d780faba02b4af2dddaaae6b360c188f97f0e43774df56e0240b7aeade"),
+        ("linux", "aarch64") => ("deno-aarch64-unknown-linux-gnu.zip", "038787cef2029b4c8260abfea17bbfd7b7af2d62e023d4d629d0006848c36df1"),
+        ("linux", "x86_64") => ("deno-x86_64-unknown-linux-gnu.zip", "96d071a7efe3104f3aab665ea4cfd7be8268a9b0e1ecdb4648b0108da91dd909"),
         _ => return None,
+    })
+}
+
+fn verify_sha256(bytes: &[u8], expected: &str) -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    let actual = Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    anyhow::ensure!(
+        actual.eq_ignore_ascii_case(expected),
+        "Checksum mismatch: expected {expected}, got {actual}"
+    );
+    Ok(())
+}
+
+/// Digest of `asset` in a yt-dlp `SHA2-256SUMS` file (`<hex>  <name>` per line).
+fn checksum_for<'a>(sums: &'a str, asset: &str) -> Option<&'a str> {
+    sums.lines().find_map(|line| {
+        let (hash, name) = line.split_once(char::is_whitespace)?;
+        (name.trim().trim_start_matches('*') == asset).then_some(hash)
     })
 }
 
@@ -526,23 +601,26 @@ async fn install(state: &AppState, tool: &str, force: bool) -> anyhow::Result<()
             ("linux", "x86_64") => "yt-dlp_linux",
             _ => "yt-dlp",
         };
-        let bytes = download_bytes(
-            state,
-            tool,
-            &http,
-            &format!("https://github.com/yt-dlp/yt-dlp/releases/latest/download/{asset}"),
-            (0, 100),
-        )
-        .await
-        .context("Downloading the official yt-dlp release failed")?;
+        // shortcut: checksums only, not the GPG signature of SHA2-256SUMS; verify it when a trusted key is bundled.
+        let base = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
+        let sums = download_bytes(state, tool, &http, &format!("{base}/SHA2-256SUMS"), (0, 5))
+            .await
+            .context("Downloading the yt-dlp checksums failed")?;
+        let expected = checksum_for(&String::from_utf8_lossy(&sums), asset)
+            .map(str::to_owned)
+            .with_context(|| format!("No checksum published for {asset}"))?;
+        let bytes = download_bytes(state, tool, &http, &format!("{base}/{asset}"), (5, 100))
+            .await
+            .context("Downloading the official yt-dlp release failed")?;
         anyhow::ensure!(!state.0.stop.is_cancelled(), "Local API is shutting down");
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            verify_sha256(&bytes, &expected).context("yt-dlp download rejected")?;
             stage_executable(&bin, bytes.as_slice())?.persist(bin.join(filename("yt-dlp")))?;
             Ok(())
         })
         .await??;
     } else if tool == "deno" {
-        let asset = deno_release_asset(env::consts::OS, env::consts::ARCH).with_context(|| {
+        let (asset, digest) = deno_release_asset(env::consts::OS, env::consts::ARCH).with_context(|| {
             format!(
                 "Automatic deno installation is not available for {} {}; install deno on PATH",
                 env::consts::OS,
@@ -553,15 +631,18 @@ async fn install(state: &AppState, tool: &str, force: bool) -> anyhow::Result<()
             state,
             tool,
             &http,
-            &format!("https://github.com/denoland/deno/releases/latest/download/{asset}"),
+            &format!("https://github.com/denoland/deno/releases/download/v{DENO_VERSION}/{asset}"),
             (0, 100),
         )
         .await
         .context("Downloading the official deno release failed")?;
         anyhow::ensure!(!state.0.stop.is_cancelled(), "Local API is shutting down");
         let target = filename("deno");
-        tokio::task::spawn_blocking(move || extract_zip_executables(&bytes, &[&target], &bin))
-            .await??;
+        tokio::task::spawn_blocking(move || {
+            verify_sha256(&bytes, digest).context("deno download rejected")?;
+            extract_zip_executables(&bytes, &[&target], &bin)
+        })
+        .await??;
     } else {
         match ffmpeg_download_plan(env::consts::OS, env::consts::ARCH) {
             Some(FfmpegDownloadPlan::Separate([ffmpeg, ffprobe])) => {
@@ -587,7 +668,7 @@ async fn install(state: &AppState, tool: &str, force: bool) -> anyhow::Result<()
         }
     }
     anyhow::ensure!(
-        force || detected(dir, tool),
+        force || satisfied(state, tool).await,
         "Tool is still unavailable; check executable paths and environment overrides"
     );
     Ok(())
@@ -674,9 +755,25 @@ mod tests {
             ("windows", "aarch64", "deno-aarch64-pc-windows-msvc.zip"),
             ("linux", "x86_64", "deno-x86_64-unknown-linux-gnu.zip"),
         ] {
-            assert_eq!(deno_release_asset(os, arch), Some(asset));
+            let (name, digest) = deno_release_asset(os, arch).unwrap();
+            assert_eq!(name, asset);
+            assert_eq!(digest.len(), 64);
         }
         assert_eq!(deno_release_asset("windows", "x86"), None);
+    }
+
+    #[test]
+    fn verifies_checksums_and_deno_versions() {
+        let digest = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        verify_sha256(b"hello", digest).unwrap();
+        assert!(verify_sha256(b"hellO", digest).is_err());
+        let sums = format!("{digest}  yt-dlp_macos\nabc  yt-dlp_macos.zip\n");
+        assert_eq!(checksum_for(&sums, "yt-dlp_macos"), Some(digest));
+        assert_eq!(checksum_for(&sums, "yt-dlp_linux"), None);
+        assert!(deno_supported("deno 2.9.9"));
+        assert!(deno_supported("2.0.0"));
+        assert!(!deno_supported("deno 1.46.3"));
+        assert!(!deno_supported("garbage"));
     }
 
     #[cfg(unix)]

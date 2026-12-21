@@ -496,6 +496,15 @@ pub(crate) fn resolve_split(db: &Connection, config: &Value, opts: &SplitOpts) -
     Ok(out)
 }
 
+/// Core also reads snake_case spellings of these keys; accepting them would skip the DB resolution
+/// above and let a client-chosen path reach the renderer.
+fn reject_aliases(v: &Value, keys: &[&str]) -> ApiResult<()> {
+    match keys.iter().find(|k| v.get(**k).is_some()) {
+        Some(key) => Err(ApiError::bad(format!("Unsupported field {key}"))),
+        None => Ok(()),
+    }
+}
+
 /// Rebuilds per-range three-panel images from `media_assets`; strips them for other layouts.
 pub(crate) fn resolve_three_panel_ranges(
     db: &Connection,
@@ -526,6 +535,7 @@ pub(crate) fn resolve_three_panel_ranges(
     };
     let mut out = Vec::with_capacity(list.len());
     for range in list {
+        reject_aliases(range, &["panel_images", "split_parts"])?;
         let mut range = range.clone();
         let has_split_parts = range
             .get("splitParts")
@@ -617,6 +627,7 @@ pub(crate) fn resolve_sources(
     raw: &mut Value,
     allow_partial_three_panel: bool,
 ) -> ApiResult<&'static str> {
+    reject_aliases(raw, &["primary_source", "split_screen"])?;
     let (url, primary) = resolve_primary(db, &raw["url"], &raw["primarySource"])?;
     let kind = match primary["kind"].as_str() {
         Some("upload") => "upload",
