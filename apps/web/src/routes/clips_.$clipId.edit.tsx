@@ -1,3 +1,4 @@
+import { useLayerAssets, useLayerTools } from "@/components/layer-tools"
 import { resolveMicroPromptText } from "@clipper/shared"
 import {
   DEFAULT_FREE_CROP,
@@ -226,7 +227,6 @@ import {
   type SplitScreenSegment,
 } from "@/lib/split-screen"
 import {
-  WATERMARK_MAX_PER_JOB,
   defaultWatermarkSettings,
   isVideoWatermark,
   normalizeWatermarkSettingsList,
@@ -627,10 +627,7 @@ function Editor({ data }: { data: EditorData }) {
   })
 
   const watermarkList = useMemo(() => marks.data ?? [], [marks.data])
-  const watermarkMap = useMemo(
-    () => new Map(watermarkList.map((w) => [w.id, w])),
-    [watermarkList],
-  )
+  const watermarkMap = useLayerAssets(watermarkLayers, watermarkList)
 
   const rawSourceUrl =
     clip.url && /^https?:\/\//i.test(clip.url.trim()) ? clip.url.trim() : ""
@@ -719,16 +716,6 @@ function Editor({ data }: { data: EditorData }) {
     [commitWatermarkLayers, watermarkList],
   )
 
-  const handleAddWatermarkLayer = useCallback(() => {
-    const firstAsset = watermarkList[0]
-    const current = watermarkLayersRef.current
-    if (!firstAsset || current.length >= WATERMARK_MAX_PER_JOB) return
-    const created = toWatermarkLayer(
-      defaultWatermarkSettings(firstAsset.id, current.length),
-    )
-    commitWatermarkLayers([...current, created], created.layerId)
-  }, [commitWatermarkLayers, watermarkList])
-
   const handleUpdateWatermarkLayer = useCallback(
     (
       layerId: string,
@@ -808,6 +795,7 @@ function Editor({ data }: { data: EditorData }) {
     [commitWatermarkLayers],
   )
 
+  const layerTools = useLayerTools(watermarkLayers, watermarkLayers.find(l => l.layerId === selectedLayerId) ?? watermarkLayers[0], commitWatermarkLayers, handleDeleteWatermarkAsset)
   const activeRenderId = data.activeRender?.renderId
   const initiatedRenderIdRef = useRef<string | null>(null)
   const settledRenderIdsRef = useRef<Set<string>>(new Set())
@@ -2999,6 +2987,7 @@ function Editor({ data }: { data: EditorData }) {
     embedded: true,
     aspectRatio: outputAspectRatio,
     layers: overlayLayers,
+    onEditText: layerTools.edit,
     selectedLayerId,
     onSelectLayer: (layerId: string) => {
       setSelectedLayerId(layerId)
@@ -3177,6 +3166,7 @@ function Editor({ data }: { data: EditorData }) {
 
   return (
     <div className="flex min-w-0 flex-col gap-3 pb-20 lg:h-[calc(100dvh-86px)] lg:min-h-[600px] lg:pb-0">
+      {layerTools.dialog}
       {/* Studio Top Toolbar */}
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-3 py-2">
         <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -4844,13 +4834,13 @@ function Editor({ data }: { data: EditorData }) {
 
             {tab === "brand" && (
               <EditorBrandPanel
-                watermarks={watermarkList}
+                watermarks={Array.from(watermarkMap.values())}
                 watermarksError={Boolean(marks.error)}
                 watermarkLayers={watermarkLayers}
                 selectedLayerId={selectedLayerId}
                 onSelectLayer={setSelectedLayerId}
                 onToggleWatermark={handleToggleWatermark}
-                onAddLayer={handleAddWatermarkLayer}
+                layerControls={layerTools.controls}
                 onSelectWatermarkAsset={handleSelectWatermarkAsset}
                 onDeleteWatermarkAsset={handleDeleteWatermarkAsset}
                 onUpdateLayer={handleUpdateWatermarkLayer}

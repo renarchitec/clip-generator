@@ -40,7 +40,7 @@ import type { ClipActiveRenderSummary } from "./clip-editor"
 export type SourceSettings = { hookTemplate?: import("./hook-template").HookTemplate; primarySource?: PrimaryMediaSource | null; splitScreen?: SplitScreenConfig | null }
 import type { CaptionStyle } from "@/lib/caption-style"
 import type { SourceChannelInfo, SourceWatermarkConfig } from "@/lib/source-watermark"
-import type { JobWatermarkValue, WatermarkChromaKey, WatermarkDefaultValue } from "@/lib/watermark"
+import type { JobWatermarkValue, WatermarkDefaultValue } from "@/lib/watermark"
 
 export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled"
 export type Reframe = "center_crop" | "face_tracking" | "blurred_fill" | "black_bars" | "free_crop"
@@ -293,7 +293,7 @@ export interface AdminUsersResponse {
 }
 
 export type JobOutro = { outroId: string; filePath: string | null; durationSec: number }
-export type JobWatermark = { watermarkId: string; x: number; y: number; scale: number; opacity: number; filePath: string | null; mimeType?: string; chromaKey?: WatermarkChromaKey | null }
+export type { JobWatermark } from "@/lib/watermark"
 
 export type ApiError = Error & { status: number; serverMessage?: string; body?: unknown; code?: string }
 

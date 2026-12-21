@@ -3,7 +3,6 @@ import {
   ArrowUp,
   CircleAlert,
   LoaderCircle,
-  Plus,
   RotateCcw,
   Stamp,
   X,
@@ -91,7 +90,7 @@ type Props = {
   selectedLayerId: string | null
   onSelectLayer: (layerId: string) => void
   onToggleWatermark: (enabled: boolean) => void
-  onAddLayer: () => void
+  layerControls: React.ReactNode
   onSelectWatermarkAsset: (watermark: Watermark) => void
   onDeleteWatermarkAsset: (deletedId: string) => void
   onUpdateLayer: (
@@ -117,7 +116,7 @@ export function EditorBrandPanel({
   selectedLayerId,
   onSelectLayer,
   onToggleWatermark,
-  onAddLayer,
+  layerControls,
   onSelectWatermarkAsset,
   onDeleteWatermarkAsset,
   onUpdateLayer,
@@ -186,7 +185,7 @@ export function EditorBrandPanel({
               htmlFor="editor-watermark-enabled"
               className="text-sm font-medium text-foreground"
             >
-              {t.clipEditorWatermarkLabel}
+              {t.overlayLayers}
             </label>
             {watermarkEnabled && (
               <Badge
@@ -199,7 +198,7 @@ export function EditorBrandPanel({
           </div>
           <Switch
             id="editor-watermark-enabled"
-            aria-label={t.clipEditorWatermarkLabel}
+            aria-label={t.overlayLayers}
             checked={watermarkEnabled}
             disabled={!watermarkEnabled && watermarks.length === 0}
             onCheckedChange={onToggleWatermark}
@@ -210,6 +209,7 @@ export function EditorBrandPanel({
           {t.watermarkHint}
         </p>
 
+        {layerControls}
         {!watermarkEnabled && watermarks.length === 0 && (
           <WatermarkManager
             compact
@@ -226,7 +226,7 @@ export function EditorBrandPanel({
               <div
                 className="space-y-1"
                 role="list"
-                aria-label={t.clipEditorWatermarkLabel}
+                aria-label={t.overlayLayers}
               >
                 {watermarkLayers.map((layer, index) => {
                   const wm = watermarkMap.get(layer.watermarkId)
@@ -384,22 +384,6 @@ export function EditorBrandPanel({
                 </p>
               )}
 
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-8 w-full justify-center gap-1.5 border-dashed text-xs"
-                disabled={
-                  watermarkLayers.length >= WATERMARK_MAX_PER_JOB ||
-                  watermarks.length === 0
-                }
-                onClick={onAddLayer}
-              >
-                <Plus className="size-3.5" aria-hidden="true" />
-                {watermarkLayers.length >= WATERMARK_MAX_PER_JOB
-                  ? t.watermarkLimitReached
-                  : t.watermarkAddLayer}
-              </Button>
             </div>
 
             {/* Active Layer Position Header */}
@@ -438,12 +422,12 @@ export function EditorBrandPanel({
             </div>
 
             {/* Compact Asset Picker / Uploader */}
-            <WatermarkManager
+            {!activeLayer.text && <WatermarkManager
               compact
               selectedId={activeLayer.watermarkId}
               onDeleted={onDeleteWatermarkAsset}
               onSelect={onSelectWatermarkAsset}
-            />
+            />}
 
             {/* Size & Opacity Sliders */}
             <div className="space-y-3">

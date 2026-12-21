@@ -1,3 +1,4 @@
+import { initialText } from "./text-layer.ts"
 import assert from "node:assert/strict"
 import {
   defaultWatermarkSettings,
@@ -123,6 +124,10 @@ if (Array.isArray(serializedCapped)) {
     assert.equal("layerId" in item, false)
   }
 }
+
+const textSettings = makeSettings("text-png", { text: { ...initialText, content: "Line one\nLine two" } })
+const restored = normalizeWatermarkSettingsList(textSettings).map(settings => toWatermarkLayer(settings))
+assert.deepEqual(serializeWatermarkList(restored), textSettings)
 
 // 6. Stagger positions for layers 1..5 are distinct
 const positions = [0, 1, 2, 3, 4].map((idx) => staggerWatermarkPosition(idx))

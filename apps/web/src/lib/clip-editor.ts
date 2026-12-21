@@ -63,12 +63,13 @@ import {
   type SplitScreenClipSource,
   type SplitScreenConfig,
 } from "./split-screen.ts"
-import type {
-  JobWatermarkValue,
-  WatermarkChromaKey,
-  WatermarkDefaultValue,
-  WatermarkSettings,
-} from "./watermark"
+import {
+  WATERMARK_MAX_PER_JOB,
+  type JobWatermarkValue,
+  type WatermarkChromaKey,
+  type WatermarkDefaultValue,
+  type WatermarkSettings,
+} from "./watermark.ts"
 
 export type Crop = { x: number; y: number; w: number; h: number }
 export type Layout = {
@@ -843,7 +844,6 @@ export function timeFromPercent(
   return Math.round((min + clamp01(percent / 100, 0, 1) * span) * 10) / 10
 }
 
-const WM_MAX_LAYERS = 5
 const WM_SCALE_MIN = 0.03
 const WM_SCALE_MAX = 1
 const WM_OPACITY_MIN = 0.1
@@ -893,7 +893,7 @@ export function sanitizeEditorWatermarks(
   const list = Array.isArray(raw) ? raw : [raw]
   const clean: WatermarkSettings[] = []
   for (const item of list) {
-    if (clean.length >= WM_MAX_LAYERS) break
+    if (clean.length >= WATERMARK_MAX_PER_JOB) break
     if (!item || typeof item !== "object" || Array.isArray(item)) continue
     const id = typeof item.watermarkId === "string" ? item.watermarkId.trim() : ""
     if (!id) continue
@@ -920,6 +920,7 @@ export function sanitizeEditorWatermarks(
     const chromaKey = sanitizeChromaKey(item.chromaKey)
     clean.push({
       watermarkId: id,
+      ...(item.text ? { text: item.text } : {}),
       x,
       y,
       scale,
