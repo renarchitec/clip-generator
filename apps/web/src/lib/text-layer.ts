@@ -1,3 +1,7 @@
+import type { WorkspaceTemplateWatermark } from "@clipper/shared"
+
+export type LayerText = NonNullable<WorkspaceTemplateWatermark["text"]>
+
 export const layerFonts = {
   Anton: "Anton",
   Bangers: "Bangers",
@@ -5,19 +9,9 @@ export const layerFonts = {
   "Montserrat-Bold": "Montserrat",
   "Oswald-Bold": "Oswald",
   "PlusJakartaSans-Bold": "Plus Jakarta Sans",
-} as const
-export type LayerText = {
-  content: string
-  font: keyof typeof layerFonts
-  size: number
-  color: string
-  bg: string
-  stroke: string
-  strokeWidth: number
-  align: "left" | "center" | "right"
-}
+} satisfies Record<LayerText["font"], string>
 
-export const initialText: LayerText = {
+export const initialText = {
   content: "",
   font: "Anton",
   size: 0.06,
@@ -26,7 +20,7 @@ export const initialText: LayerText = {
   stroke: "#000000",
   strokeWidth: 0.004,
   align: "center",
-}
+} satisfies LayerText
 
 const even = (n: number) => Math.ceil(n / 2) * 2
 
@@ -38,7 +32,7 @@ export async function drawLayer(text: LayerText, { width, height: maxHeight }: {
   const font = `${size}px "${layerFonts[text.font]}"`
   if (!(await document.fonts.load(font)).length) throw new Error("Font unavailable")
   ctx.font = font
-  const stroke = text.strokeWidth * width
+  const stroke = text.stroke ? text.strokeWidth * width : 0
   const padding = Math.ceil(size * 0.15 + stroke)
   const max = width - padding * 2
   const lines: string[] = []
@@ -69,18 +63,22 @@ export async function drawLayer(text: LayerText, { width, height: maxHeight }: {
   canvas.width = even(Math.max(width * 0.03, ...metrics.map((m) => m.width + 2 * padding)))
   canvas.height = height
   ctx.font = font
-  ctx.fillStyle = text.bg
-  ctx.fillRect(0, 0, canvas.width, height)
-  ctx.fillStyle = text.color
-  ctx.strokeStyle = text.stroke
-  ctx.lineWidth = 2 * stroke
+  if (text.bg) {
+    ctx.fillStyle = text.bg
+    ctx.fillRect(0, 0, canvas.width, height)
+  }
+  if (text.color) ctx.fillStyle = text.color
+  if (text.stroke && stroke) {
+    ctx.strokeStyle = text.stroke
+    ctx.lineWidth = 2 * stroke
+  }
   ctx.lineJoin = "round"
   ctx.textAlign = text.align
   const x = text.align === "center" ? canvas.width / 2 : text.align === "left" ? padding : canvas.width - padding
   lines.forEach((line, i) => {
     const y = padding + ascent + spacing * i
     if (stroke) ctx.strokeText(line, x, y)
-    ctx.fillText(line, x, y)
+    if (text.color) ctx.fillText(line, x, y)
   })
   return { canvas, scale: canvas.width / width }
 }

@@ -219,12 +219,22 @@ function TextInspector({
   const t = useT()
   const labels = t.textLayer
   const frame = useMemo(() => outputDimensionsForAspect(aspect), [aspect])
+  const defaultValues = useMemo(
+    () => ({
+      ...initial,
+      color: initial.color && paint(initial.color, initialText.color),
+      bg: paint(initial.bg, initialText.bg),
+      stroke: paint(initial.stroke, initialText.stroke),
+      strokeWidth: initial.stroke ? initial.strokeWidth : 0,
+    }),
+    [initial],
+  )
   const [resize, setResize] = useState<number | null>(layerScale ? null : 1)
   // Reconstruct the original normalized width even if the saved PNG is missing or from another aspect.
   useEffect(() => {
     if (!layerScale) return
     let active = true
-    drawLayer(initial, frame)
+    drawLayer(defaultValues, frame)
       .then(({ scale }) => {
         if (active) setResize(layerScale / scale)
       })
@@ -234,17 +244,11 @@ function TextInspector({
     return () => {
       active = false
     }
-  }, [frame, initial, layerScale])
+  }, [frame, defaultValues, layerScale])
   const [error, setError] = useState("")
   const [preview, setPreview] = useState<{ url: string; canvas: HTMLCanvasElement; scale: number } | null>(null)
   const form = useForm({
-    defaultValues: {
-      ...initial,
-      color: paint(initial.color, initialText.color),
-      bg: paint(initial.bg, initialText.bg),
-      stroke: paint(initial.stroke, initialText.stroke),
-      strokeWidth: initial.stroke ? initial.strokeWidth : 0,
-    },
+    defaultValues,
     onSubmit: async ({ value }) => {
       if (!preview || resize === null) return
       setSaving(true)
@@ -358,7 +362,7 @@ function TextInspector({
               <input
                 className="h-9 w-full cursor-pointer rounded border"
                 type="color"
-                value={value[key].slice(0, 7)}
+                value={(value[key] ?? initialText[key]).slice(0, 7)}
                 onChange={(e) =>
                   field(
                     key,
