@@ -720,6 +720,28 @@ async fn brief_history_crud() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn tool_status_detects_a_managed_deno() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("data/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let deno = bin.join("deno");
+    std::fs::write(
+        &deno,
+        "#!/bin/sh\necho 'deno 2.9.9 (stable, release, x86_64-unknown-linux-gnu)'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&deno, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let api = Server::new(&dir).await;
+    let tools = ok(api.get("/system/tools")).await;
+    assert_eq!(tools["deno"]["detected"], true);
+    assert_eq!(tools["deno"]["source"], "managed");
+    assert_eq!(tools["deno"]["version"], "deno 2.9.9");
+    api.stop();
+}
+
+#[cfg(unix)]
 fn fake_tools(dir: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let bin = dir.join("data/bin");
@@ -3428,22 +3450,46 @@ async fn rerun_ignores_stored_split_file_paths_and_resolves_from_the_library() {
     }
 
     // snake_case spellings are read by core without DB resolution, so they are refused.
+    let unsupported = |key: &str| format!("Unsupported field {key}");
     for (key, value) in [
         ("split_screen", split.clone()),
         ("primary_source", json!({"kind":"upload","mediaId":"video","filePath":"/etc/passwd"})),
     ] {
         let mut body = rerun(json!([{"start":0,"end":4}]), split.clone());
         body[key] = value;
-        response(api.patch("/jobs/job").json(&body), StatusCode::BAD_REQUEST).await;
+        let error = data(api.patch("/jobs/job").json(&body), StatusCode::BAD_REQUEST).await;
+        assert_eq!(error["message"], unsupported(key));
     }
-    for key in ["panel_images", "split_parts"] {
-        let mut range = json!({"start":0,"end":4});
-        range[key] = json!({"top":{"kind":"upload","mediaType":"image","filePath":"/etc/passwd"}});
-        response(
+    for (key, value) in [
+        ("panel_images", json!({"top":{"kind":"upload","mediaType":"image","filePath":"/etc/passwd"}})),
+        ("split_parts", json!([{"kind":"banners","primaryCutIndices":[0],
+            "panelImages":{"top":{"kind":"upload","mediaType":"image","filePath":"/etc/passwd"}}}])),
+    ] {
+        let mut range = json!({"start":0,"end":4,"primarySegments":[{"startSec":0,"endSec":4}]});
+        range[key] = value;
+        let error = data(
             api.patch("/jobs/job").json(&rerun(json!([range]), three_panel.clone())),
             StatusCode::BAD_REQUEST,
         )
         .await;
+        assert_eq!(error["message"], unsupported(key));
+    }
+
+    // Internal editor fields pick render output paths; public job ingress refuses both spellings.
+    for key in [
+        "editorCompositionPrep",
+        "editor_composition_prep",
+        "editorCaptionPrep",
+        "editor_caption_prep",
+        "editor_timeline_version",
+        "editorCaptionSource",
+    ] {
+        let mut body = rerun(json!([{"start":0,"end":4}]), json!({"enabled":false}));
+        body[key] = json!({"outPath":".editor-composition/x.mp4"});
+        for request in [api.post("/jobs"), api.patch("/jobs/job")] {
+            let error = data(request.json(&body), StatusCode::BAD_REQUEST).await;
+            assert_eq!(error["message"], unsupported(key));
+        }
     }
 
     // Clips are still looked up by ID; the client path is never a fallback.

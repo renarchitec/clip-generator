@@ -11,10 +11,13 @@ const MAX_DOWNLOAD_BYTES: usize = 260 * 1024 * 1024;
 const TOOLS: [&str; 3] = ["ffmpeg", "yt-dlp", "deno"];
 /// Pinned Deno release; digests come from the official `*.zip.sha256sum` release assets.
 const DENO_VERSION: &str = "2.9.9";
-/// Oldest Deno that yt-dlp's EJS challenge solver supports.
-const DENO_MIN_VERSION: (u32, u32, u32) = (2, 0, 0);
+/// Oldest Deno yt-dlp accepts (`MIN_SUPPORTED_VERSION` in `yt_dlp/jsc/_jsruntime.py`, 2026.11.23 and 2026.12.12).
+const DENO_MIN_VERSION: (u32, u32, u32) = (2, 3, 0);
 /// YouTube drops old clients often, so the managed yt-dlp is reinstalled weekly.
 const YT_DLP_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+pub(crate) const EDITOR_SOURCE_SLOTS: usize = 4;
+pub(crate) const PREVIEW_SLOTS: usize = 2;
+pub(crate) const FRAME_SLOTS: usize = 1;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 type VersionKey = (PathBuf, Option<SystemTime>);
 type VersionProbe = Arc<tokio::sync::OnceCell<Option<String>>>;
@@ -74,16 +77,21 @@ fn filename(tool: &str) -> String {
 }
 
 fn resolve_tool(dir: &Path, tool: &str) -> Option<(PathBuf, Source)> {
+    // Deno has no override: yt-dlp finds it on PATH, where the managed bin dir comes first.
     let key = match tool {
-        "ffmpeg" => "FFMPEG_BIN",
-        "ffprobe" => "FFPROBE_BIN",
-        "yt-dlp" => "YTDLP_BIN",
+        "ffmpeg" => Some("FFMPEG_BIN"),
+        "ffprobe" => Some("FFPROBE_BIN"),
+        "yt-dlp" => Some("YTDLP_BIN"),
+        "deno" => None,
         _ => return None,
     };
     let path = env::var_os("PATH")
         .map(|p| env::split_paths(&p).collect::<Vec<_>>())
         .unwrap_or_default();
-    if let Some(value) = env::var_os(key).filter(|s| !s.is_empty()) {
+    if let Some(value) = key
+        .and_then(env::var_os)
+        .filter(|s| !s.is_empty())
+    {
         let p = PathBuf::from(value);
         let resolved = if executable(&p) {
             p.canonicalize().ok()
@@ -181,7 +189,6 @@ fn parse_ytdlp_version(output: &str) -> Option<&str> {
     (!version.is_empty()).then_some(version)
 }
 
-/// `deno 2.9.9 (stable, release, aarch64-apple-darwin)` up to the build channel.
 fn deno_supported(version: &str) -> bool {
     let mut parts = version
         .trim_start_matches("deno ")
@@ -193,6 +200,7 @@ fn deno_supported(version: &str) -> bool {
     }
 }
 
+/// `deno 2.9.9 (stable, release, aarch64-apple-darwin)` up to the build channel.
 fn parse_deno_version(output: &str) -> Option<&str> {
     let line = output.lines().next()?;
     let end = line.find(" (")?;
@@ -347,26 +355,32 @@ async fn lock(state: &AppState) -> Result<tokio::sync::MutexGuard<'_, ()>, Strin
     }
 }
 
+/// yt-dlp runs for jobs and, outside the jobs table, for previews, frames and editor source prep.
+fn ytdlp_busy(state: &AppState, db: &rusqlite::Connection) -> bool {
+    let inner = &state.0;
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM jobs WHERE status IN ('queued','running'))",
+        [],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(true)
+        || inner.editor_source_slots.available_permits() < EDITOR_SOURCE_SLOTS
+        || inner.preview_slots.available_permits() < PREVIEW_SLOTS
+        || inner.frame_slots.available_permits() < FRAME_SLOTS
+}
+
 /// Reinstalls a stale DartClip-managed yt-dlp; user-installed or overridden builds are left to
-/// their owner. Age and job checks run under the installer lock so concurrent installs and
-/// refreshes collapse into one, and a queued or running job defers the swap to the next check.
+/// their owner. The age check runs under the installer lock so concurrent installs and refreshes
+/// collapse into one. The download is staged first and only published while no job is queued or
+/// running, under the DB lock that job admission also takes; otherwise the next check retries.
 async fn refresh_ytdlp(state: &AppState) -> Result<(), String> {
     let _guard = lock(state).await?;
-    if !managed_and_older(&state.0.config.data_dir, "yt-dlp", YT_DLP_MAX_AGE) {
+    if !managed_and_older(&state.0.config.data_dir, "yt-dlp", YT_DLP_MAX_AGE)
+        || ytdlp_busy(state, &state.db())
+    {
         return Ok(());
     }
-    let busy = state
-        .db()
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM jobs WHERE status IN ('queued','running'))",
-            [],
-            |r| r.get::<_, bool>(0),
-        )
-        .unwrap_or(true);
-    if busy {
-        return Ok(());
-    }
-    install_locked(state, "yt-dlp", true).await
+    install_locked(state, "yt-dlp", true, true).await
 }
 
 async fn install_tool(state: &AppState, tool: &str, force: bool) -> Result<(), String> {
@@ -374,10 +388,15 @@ async fn install_tool(state: &AppState, tool: &str, force: bool) -> Result<(), S
     if !force && satisfied(state, tool).await {
         return Ok(());
     }
-    install_locked(state, tool, force).await
+    install_locked(state, tool, force, false).await
 }
 
-async fn install_locked(state: &AppState, tool: &str, force: bool) -> Result<(), String> {
+async fn install_locked(
+    state: &AppState,
+    tool: &str,
+    force: bool,
+    defer_if_busy: bool,
+) -> Result<(), String> {
     runtime(state).downloads.insert(
         tool.to_owned(),
         DownloadStatus {
@@ -386,7 +405,7 @@ async fn install_locked(state: &AppState, tool: &str, force: bool) -> Result<(),
             error: None,
         },
     );
-    let result = install(state, tool, force)
+    let result = install(state, tool, force, defer_if_busy)
         .await
         .map_err(|e| format!("Could not install {tool}: {e:#}"));
     let mut runtime = runtime(state);
@@ -563,6 +582,35 @@ fn checksum_for<'a>(sums: &'a str, asset: &str) -> Option<&'a str> {
     })
 }
 
+/// Tag of the latest yt-dlp release, from the `releases/latest` redirect.
+async fn latest_ytdlp_tag() -> anyhow::Result<String> {
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("DartClip/0.1")
+        .build()?;
+    let response = http
+        .get("https://github.com/yt-dlp/yt-dlp/releases/latest")
+        .send()
+        .await
+        .context("Resolving the latest yt-dlp release failed")?;
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    parse_release_tag(location)
+        .map(str::to_owned)
+        .context("Could not resolve the latest yt-dlp release tag")
+}
+
+fn parse_release_tag(location: &str) -> Option<&str> {
+    let tag = location.rsplit_once("/releases/tag/")?.1;
+    (!tag.is_empty() && tag.chars().all(|c| c.is_ascii_digit() || c == '.')).then_some(tag)
+}
+
 async fn download_archive(
     state: &AppState,
     http: &reqwest::Client,
@@ -580,7 +628,12 @@ async fn download_archive(
     Ok(())
 }
 
-async fn install(state: &AppState, tool: &str, force: bool) -> anyhow::Result<()> {
+async fn install(
+    state: &AppState,
+    tool: &str,
+    force: bool,
+    defer_if_busy: bool,
+) -> anyhow::Result<()> {
     let dir = &state.0.config.data_dir;
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin)?;
@@ -601,8 +654,10 @@ async fn install(state: &AppState, tool: &str, force: bool) -> anyhow::Result<()
             ("linux", "x86_64") => "yt-dlp_linux",
             _ => "yt-dlp",
         };
+        // Resolve one release tag so the binary and its checksums come from the same release.
         // shortcut: checksums only, not the GPG signature of SHA2-256SUMS; verify it when a trusted key is bundled.
-        let base = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
+        let tag = latest_ytdlp_tag().await?;
+        let base = format!("https://github.com/yt-dlp/yt-dlp/releases/download/{tag}");
         let sums = download_bytes(state, tool, &http, &format!("{base}/SHA2-256SUMS"), (0, 5))
             .await
             .context("Downloading the yt-dlp checksums failed")?;
@@ -613,12 +668,18 @@ async fn install(state: &AppState, tool: &str, force: bool) -> anyhow::Result<()
             .await
             .context("Downloading the official yt-dlp release failed")?;
         anyhow::ensure!(!state.0.stop.is_cancelled(), "Local API is shutting down");
-        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let staged = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             verify_sha256(&bytes, &expected).context("yt-dlp download rejected")?;
-            stage_executable(&bin, bytes.as_slice())?.persist(bin.join(filename("yt-dlp")))?;
-            Ok(())
+            stage_executable(&bin, bytes.as_slice())
         })
         .await??;
+        // No await while the DB guard is held: job admission waits on it, so the swap cannot race a start.
+        let db = state.db();
+        if defer_if_busy && ytdlp_busy(state, &db) {
+            return Ok(());
+        }
+        staged.persist(state.0.config.data_dir.join("bin").canonicalize()?.join(filename("yt-dlp")))?;
+        drop(db);
     } else if tool == "deno" {
         let (asset, digest) = deno_release_asset(env::consts::OS, env::consts::ARCH).with_context(|| {
             format!(
@@ -770,8 +831,15 @@ mod tests {
         let sums = format!("{digest}  yt-dlp_macos\nabc  yt-dlp_macos.zip\n");
         assert_eq!(checksum_for(&sums, "yt-dlp_macos"), Some(digest));
         assert_eq!(checksum_for(&sums, "yt-dlp_linux"), None);
+        assert_eq!(
+            parse_release_tag("https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12"),
+            Some("2026.12.12")
+        );
+        assert_eq!(parse_release_tag("https://example.com/x"), None);
+        assert_eq!(parse_release_tag("/yt-dlp/yt-dlp/releases/tag/../evil"), None);
         assert!(deno_supported("deno 2.9.9"));
-        assert!(deno_supported("2.0.0"));
+        assert!(deno_supported("deno 2.3.0"));
+        assert!(!deno_supported("deno 2.2.12"));
         assert!(!deno_supported("deno 1.46.3"));
         assert!(!deno_supported("garbage"));
     }

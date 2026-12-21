@@ -781,17 +781,23 @@ fn build_job(
     raw["watermark"] = watermark.clone();
     raw["watermarks"] = Value::Null;
     raw["outro"] = outro.clone();
-    if let Some(obj) = raw.as_object_mut() {
-        for internal in [
+    // Internal editor jobs are built server-side (`JobData::from_json` in editor.rs/editor_nle.rs).
+    // Core reads both spellings and takes render output paths from them, so public ingress refuses both.
+    reject_aliases(
+        &raw,
+        &[
             "editorTimelineVersion",
+            "editor_timeline_version",
             "editorCaptionSource",
+            "editor_caption_source",
             "editorCaptionPrep",
+            "editor_caption_prep",
             "editorCompositionPrep",
+            "editor_composition_prep",
             "editorCompositionAnalysis",
-        ] {
-            obj.remove(internal);
-        }
-    }
+            "editor_composition_analysis",
+        ],
+    )?;
     let mut job = JobData::from_json(raw).map_err(ApiError::bad)?;
     job.transcript_source = source;
     // The run prefix is assigned server-side only (see `update`).
