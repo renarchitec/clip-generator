@@ -454,7 +454,7 @@ Seluruh aplikasi di-deploy pada VPS tunggal di bawah project Dokploy `clipper`.
 
 | Service | Tipe | Image / Build | Volume Mount | Domain / Routing | Catatan |
 | --- | --- | --- | --- | --- | --- |
-| `clipper-api` | Application | Dockerfile `apps/api` | Bind `/srv/storage/clips` → `/data/clips` | `https://studio.dartclip.app/api/*` (proksi utama via Studio; host langsung lama `https://api-clipper.rencraft.site` hanya untuk klien desktop lama bila masih dipakai) | Menjalankan `prisma migrate deploy` saat boot |
+| `clipper-api` | Application | Dockerfile `apps/api` | Bind `/srv/storage/clips` → `/data/clips` | `https://studio.dartclip.app/api/*` (proksi utama via Studio) | Menjalankan `prisma migrate deploy` saat boot |
 | `clipper-web` | Application | Dockerfile `apps/web` | — | `https://studio.dartclip.app` | Server srvx TanStack Start, reverse proxy `/api/*` |
 | `clipper-landing` | Application | Dockerfile `apps/landing/Dockerfile` (build context `.` root repo) | — | `https://dartclip.app` | SPA Vite + server Node 22 `server.mjs`; tahap `builder` menyalin `CHANGELOG.md` dari root repo |
 | `clipper-worker` | Application | Image Rust dari `worker-rust/Dockerfile` | Bind `/srv/storage/clips` → `/data/clips` | Tanpa domain eksternal | CLI Rust + bridge BullMQ; perlu untuk Split Screen/media lokal |

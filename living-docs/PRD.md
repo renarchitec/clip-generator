@@ -344,7 +344,7 @@ Semua endpoint berawalan `/api`. Sesi diautentikasi lewat cookie `clipper_sessio
 ## 12. Batasan dan Dependensi Eksternal
 
 - **Dokploy & Docker:** Lingkungan orkestrasi kontainer di VPS tunggal dengan database PostgreSQL dan Redis terkelola.
-- **Cloudflare Tunnel:** Menyediakan akses publik HTTPS yang aman ke domain `studio.dartclip.app` (Web) dengan rute API utama `studio.dartclip.app/api/*` (serta host langsung lama `api-clipper.rencraft.site` hanya bila masih dipakai klien lama).
+- **Cloudflare Tunnel:** Menyediakan akses publik HTTPS yang aman ke domain `studio.dartclip.app` (Web) dengan rute API utama `studio.dartclip.app/api/*`.
 - **yt-dlp dan STT:** yt-dlp mengambil media URL dan subtitle yang tersedia. Sumber lokal dan audio potongan live dapat ditranskripsi melalui layanan STT yang kompatibel dengan API OpenAI. Klip live memerlukan format DVR YouTube yang dapat dijangkau. Setelah tayang ulang tersedia, URL replay dapat dipakai sebagai sumber biasa. Retry job live memakai posisi DVR yang sama selama rentang itu masih tersedia pada siaran tersebut.
 - **OpenAI-compatible LLM:** Wajib terhubung ke penyedia LLM untuk menjalankan mode otomatis.
 - **YuNet:** Worker Rust memakai deteksi wajah YuNet untuk mode berbasis wajah, termasuk `face_tracking`.

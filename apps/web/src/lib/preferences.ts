@@ -2,7 +2,7 @@ import { createServerFn } from "@tanstack/react-start"
 import { getRequestHeader } from "@tanstack/react-start/server"
 import { SIDEBAR_COOKIE_KEY } from "@/lib/sidebar"
 
-const DEFAULT_UMAMI_SCRIPT_URL = "https://stats.rencraft.site/script.js"
+const DEFAULT_UMAMI_SCRIPT_URL = "https://stats.rencraft.tech/script.js"
 
 export const getPreferences = createServerFn({ method: "GET" }).handler(() => {
   const cookie = getRequestHeader("cookie") ?? ""
