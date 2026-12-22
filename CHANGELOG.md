@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Improvements
+
+- Updated the remaining `rencraft.site` addresses (Wikimedia contact info, Umami analytics default, legal-page intro, and Dokploy deploy workflow) to `rencraft.tech`. The desktop app needs a release to pick up these bundled defaults.
+  <!-- id: Memperbarui sisa alamat `rencraft.site` (info kontak Wikimedia, default analitik Umami, intro halaman legal, dan workflow deploy Dokploy) ke `rencraft.tech`. Aplikasi desktop perlu rilis baru untuk mengambil default bawaan ini. -->
+
 ## v0.1.43 - 2026-12-21
 
 ### New Features

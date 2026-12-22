@@ -1204,7 +1204,7 @@ const messages = {
     legal: {
       privacy: {
         title: "Privacy Policy",
-        intro: "DartClip is a personal tool made by Rizky Alfiansyah (rencraft.site). This page explains what DartClip stores and how it is used.",
+        intro: "DartClip is a personal tool made by Rizky Alfiansyah (rencraft.tech). This page explains what DartClip stores and how it is used.",
         sections: [
           { heading: "What we store", body: ["Your account email, name, and sign-in method (email/password or Google Sign-In profile ID and avatar).", "Optional signup details you choose to share (such as content category) and campaign referral parameters (like src or UTM tags).", "The clips you generate, plus the job settings and basic product usage events (such as previews created, jobs started, clip downloads, and locked demo feature clicks) used to enforce demo quotas and improve the product.", "Access tokens for the social accounts you connect, such as a YouTube channel. Tokens are stored encrypted."] },
           { heading: "How we use it", body: ["Your email and name let you sign in to your workspace.", "Signup details and basic usage events are used to enforce demo quotas, prevent abuse, and understand which features creators need most.", "Connected account tokens are used only to upload videos you choose to publish. DartClip never posts on its own."] },
@@ -1216,7 +1216,7 @@ const messages = {
       },
       terms: {
         title: "Terms of Service",
-        intro: "DartClip is a personal tool made by Rizky Alfiansyah (rencraft.site). By using it, you agree to these terms.",
+        intro: "DartClip is a personal tool made by Rizky Alfiansyah (rencraft.tech). By using it, you agree to these terms.",
         sections: [
           { heading: "Using DartClip", body: ["DartClip turns longer videos into short clips and can upload them to accounts you connect.", "Only process videos you own or have permission to use. You are responsible for what you publish."] },
           { heading: "Connected accounts", body: ["When you connect YouTube, you also agree to the YouTube Terms of Service (https://www.youtube.com/t/terms) and the Google Privacy Policy (https://policies.google.com/privacy).", "DartClip uploads a clip only when you press Publish. You can disconnect in Settings or at https://myaccount.google.com/permissions."] },
@@ -3032,7 +3032,7 @@ const messages = {
     legal: {
       privacy: {
         title: "Kebijakan Privasi",
-        intro: "DartClip adalah alat pribadi buatan Rizky Alfiansyah (rencraft.site). Halaman ini menjelaskan data apa yang disimpan DartClip dan cara memakainya.",
+        intro: "DartClip adalah alat pribadi buatan Rizky Alfiansyah (rencraft.tech). Halaman ini menjelaskan data apa yang disimpan DartClip dan cara memakainya.",
         sections: [
           { heading: "Data yang disimpan", body: ["Email, nama akun, serta metode masukmu (email/kata sandi atau ID profil dan foto Google Sign-In).", "Detail opsional yang kamu pilih saat mendaftar (seperti kategori konten) serta parameter rujukan kampanye (seperti src atau tag UTM).", "Klip yang kamu buat, pengaturan pekerjaan, serta catatan aktivitas produk dasar (seperti pembuatan pratinjau, mulai job, unduhan klip, dan klik fitur demo terkunci) untuk menjaga kuota demo dan meningkatkan produk.", "Token akses akun media sosial yang kamu hubungkan, misalnya kanal YouTube. Token disimpan dalam bentuk terenkripsi."] },
           { heading: "Cara data dipakai", body: ["Email dan nama dipakai agar kamu bisa masuk ke ruang kerjamu.", "Detail pendaftaran dan aktivitas dasar dipakai untuk menerapkan batas kuota demo, mencegah penyalahgunaan, serta memahami fitur yang paling dibutuhkan kreator.", "Token akun terhubung hanya dipakai untuk mengunggah video yang kamu pilih untuk dipublikasikan. DartClip tidak pernah memposting sendiri."] },
@@ -3044,7 +3044,7 @@ const messages = {
       },
       terms: {
         title: "Ketentuan Layanan",
-        intro: "DartClip adalah alat pribadi buatan Rizky Alfiansyah (rencraft.site). Dengan memakainya, kamu menyetujui ketentuan ini.",
+        intro: "DartClip adalah alat pribadi buatan Rizky Alfiansyah (rencraft.tech). Dengan memakainya, kamu menyetujui ketentuan ini.",
         sections: [
           { heading: "Memakai DartClip", body: ["DartClip mengubah video panjang menjadi klip pendek dan bisa mengunggahnya ke akun yang kamu hubungkan.", "Proses hanya video milikmu atau yang boleh kamu pakai. Kamu bertanggung jawab atas apa yang kamu publikasikan."] },
           { heading: "Akun terhubung", body: ["Saat menghubungkan YouTube, kamu juga menyetujui Persyaratan Layanan YouTube (https://www.youtube.com/t/terms) dan Kebijakan Privasi Google (https://policies.google.com/privacy).", "DartClip hanya mengunggah klip saat kamu menekan Publikasikan. Kamu bisa memutuskan akun di Pengaturan atau di https://myaccount.google.com/permissions."] },

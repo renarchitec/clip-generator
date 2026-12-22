@@ -59,6 +59,7 @@ export function parseChangelog(markdown: string): ChangelogRelease[] {
   let currentGroup: ChangelogGroup | null = null
   let seenCategories = new Set<ChangelogCategory>()
   let lastBullet: ChangelogBullet | null = null
+  let inUnreleased = false
 
   for (let index = 0; index < lines.length; index += 1) {
     const lineNo = index + 1
@@ -72,6 +73,14 @@ export function parseChangelog(markdown: string): ChangelogRelease[] {
     }
 
     if (trimmed.startsWith('## ')) {
+      if (trimmed === '## Unreleased') {
+        currentRelease = null
+        currentGroup = null
+        lastBullet = null
+        inUnreleased = true
+        continue
+      }
+      inUnreleased = false
       const match = RELEASE_HEADING_RE.exec(trimmed)
       if (!match) {
         throw new Error(`Malformed release heading at line ${lineNo}: "${trimmed}"`)
@@ -101,6 +110,7 @@ export function parseChangelog(markdown: string): ChangelogRelease[] {
     }
 
     if (!currentRelease) {
+      if (inUnreleased) continue
       throw new Error(`Unexpected content before first release heading at line ${lineNo}`)
     }
 

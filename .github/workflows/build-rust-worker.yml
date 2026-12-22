@@ -90,7 +90,7 @@ jobs:
       group: deploy-clipper-worker
       cancel-in-progress: false
     env:
-      DOKPLOY_URL: https://dokploy.rencraft.site
+      DOKPLOY_URL: https://dokploy.rencraft.tech
       DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
       APPLICATION_ID: hMdYmztOJGA-tSAsInOL1
     steps:

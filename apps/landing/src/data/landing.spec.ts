@@ -443,7 +443,7 @@ test('blog search validation, CMS URL guards, Lexical fallback, and article SEO 
   )
 
   assert.equal(isSafeUrl('https://dartclip.app/blog', true), true)
-  assert.equal(isSafeUrl('mailto:team@rencraft.site', true), true)
+  assert.equal(isSafeUrl('mailto:team@example.com', true), true)
   assert.equal(isSafeUrl('#section', true), true)
   assert.equal(isSafeUrl('/blog/intro', true), true)
   assert.equal(isSafeUrl('//evil.example/payload', true), false)

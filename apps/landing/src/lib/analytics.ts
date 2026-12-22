@@ -1,6 +1,6 @@
 import { getRuntimeLandingConfig } from "./runtime-config.ts"
 
-const DEFAULT_UMAMI_SCRIPT_URL = "https://stats.rencraft.site/script.js"
+const DEFAULT_UMAMI_SCRIPT_URL = "https://stats.rencraft.tech/script.js"
 
 export function initAnalytics(): void {
   if (typeof document === "undefined" || typeof window === "undefined") return
