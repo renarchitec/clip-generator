@@ -442,7 +442,7 @@ Aplikasi web berada di `apps/web`:
 
 ## Keteramatan Status LLM
 
-`LlmClient::request` dan relay provider Desktop mengirim `x-9router-token-saver: off` pada permintaan chat. Core mencatat alasan kegagalan pembuatan atau regenerasi caption. Jika jawaban tersedia, log menyertakan pratinjau hingga sekitar 300 karakter dengan baris baru di-escape. API lokal juga mencatat galat regenerasi dari tiap provider sebelum mengembalikan `caption_unavailable` jika semua provider gagal.
+`LlmClient::request` dan relay provider Desktop mengirim `x-9router-token-saver: off` pada permintaan chat. Core mencatat alasan kegagalan pembuatan atau regenerasi caption ke `stderr`. Jika jawaban tersedia, log menyertakan pratinjau hingga sekitar 300 karakter dengan baris baru di-escape. API lokal juga mencatat galat regenerasi dari tiap provider ke `stderr` sebelum mengembalikan `caption_unavailable` jika semua provider gagal. Paket Desktop tidak mengarahkan `stderr` ke file log aplikasi.
 
 Worker memantau konfigurasi dan status LLM melalui Redis:
 - Setiap 30 detik (dan setiap kali panggilan inferensi selesai), worker menulis payload status ke Redis key `worker:status:llm` dengan TTL 90 detik.

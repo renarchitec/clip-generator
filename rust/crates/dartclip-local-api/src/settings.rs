@@ -626,9 +626,11 @@ pub(crate) async fn caption(
         match client.regenerate_caption(req).await {
             Ok(result) => return Ok(result),
             Err(err) => {
-                let reason = err
-                    .to_string()
-                    .replace(p.endpoint.api_key.trim(), "[redacted]");
+                let key = p.endpoint.api_key.trim();
+                let mut reason = err.to_string();
+                if !key.is_empty() {
+                    reason = reason.replace(key, "[redacted]");
+                }
                 eprintln!("Caption regeneration failed: {reason:?}");
             }
         }
