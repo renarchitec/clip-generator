@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- Restored platform captions and publishing metadata when an AI reply is missing a closing brace. Complete repairs avoid a second regeneration request. If the reply is still malformed, DartClip can recover a complete main caption and readable hashtags. The JSON parser also accepts extra text after a complete answer.
+  <!-- id: Memulihkan caption per platform dan metadata publikasi saat jawaban AI kehilangan kurung kurawal penutup. Regenerasi yang berhasil dipulihkan sepenuhnya selesai tanpa permintaan kedua. Jika jawaban masih rusak, DartClip dapat memulihkan caption utama yang utuh dan hashtag yang terbaca. Parser JSON juga menerima teks tambahan setelah jawaban lengkap. -->
+
 ## v0.1.44 - 2026-12-26
 
 ### New Features
