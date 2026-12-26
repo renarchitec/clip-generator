@@ -9,6 +9,11 @@
 - Workspace shows errors only for the job you open. You can still retry any failed job from Jobs.
   <!-- id: Workspace hanya menampilkan galat untuk job yang sedang dibuka. Semua job gagal tetap bisa dicoba ulang di halaman Jobs. -->
 
+### Fixes
+
+- Opted out of 9router Token Saver for caption requests and added diagnostics for failed caption generation.
+  <!-- id: Permintaan caption menonaktifkan Token Saver 9router. Kegagalan pembuatan caption dicatat untuk diagnosis. -->
+
 ## v0.1.43 - 2026-12-21
 
 ### New Features

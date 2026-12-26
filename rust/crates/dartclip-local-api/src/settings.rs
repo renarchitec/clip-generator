@@ -623,8 +623,14 @@ pub(crate) async fn caption(
     for p in providers {
         let client = p.client(REQUEST_TIMEOUT)?;
         state.settings().tracker = Some(client.status_tracker());
-        if let Ok(result) = client.regenerate_caption(req).await {
-            return Ok(result);
+        match client.regenerate_caption(req).await {
+            Ok(result) => return Ok(result),
+            Err(err) => {
+                let reason = err
+                    .to_string()
+                    .replace(p.endpoint.api_key.trim(), "[redacted]");
+                eprintln!("Caption regeneration failed: {reason:?}");
+            }
         }
     }
     Err(ApiError::unavailable("caption_unavailable"))
@@ -719,6 +725,7 @@ impl PipelineLlm {
                                 .post(url)
                                 .bearer_auth(p.endpoint.api_key)
                                 .header(reqwest::header::ACCEPT, "application/json")
+                                .header("x-9router-token-saver", "off")
                                 .json(&body)
                                 .send()
                                 .await
