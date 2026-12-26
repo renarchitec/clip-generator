@@ -186,6 +186,15 @@ impl HookDisplayMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookOverlayPosition {
+    #[default]
+    Top,
+    Middle,
+    Bottom,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HookOverlayDuration {
     Seconds(f64),
@@ -3401,6 +3410,8 @@ pub struct JobData {
     pub hook_display_mode: Option<HookDisplayMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hook_overlay_duration: Option<HookOverlayDuration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hook_overlay_position: Option<HookOverlayPosition>,
     #[serde(rename = "microPrompt", skip_serializing_if = "Option::is_none")]
     pub micro_prompt_badge: Option<MicroPromptBadge>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3459,6 +3470,7 @@ impl Default for JobData {
             hook_motion: HookMotion::default(),
             hook_display_mode: Some(HookDisplayMode::LiveOverlay),
             hook_overlay_duration: None,
+            hook_overlay_position: None,
             micro_prompt_badge: None,
             youtube_category_id: None,
             hook_text_override: None,
@@ -3748,6 +3760,10 @@ impl JobData {
                 "hookOverlayDuration",
                 "hook_overlay_duration",
             ])),
+            hook_overlay_position: serde_json::from_value(
+                get(&["hookOverlayPosition", "hook_overlay_position"]).clone(),
+            )
+            .context("invalid hookOverlayPosition")?,
             micro_prompt_badge: MicroPromptBadge::from_payload(&v),
             youtube_category_id: youtube_category(get(&[
                 "youtubeCategoryId",

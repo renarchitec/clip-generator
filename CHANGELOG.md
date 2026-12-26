@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### New Features
+
+- Added Top, Middle, and Bottom positions for live hook overlays in Workspace and Clip Editor. Preview and export use the saved position on Web and Desktop.
+  <!-- id: Menambahkan posisi Atas, Tengah, dan Bawah untuk overlay hook langsung di Workspace dan Editor Klip. Pratinjau dan ekspor memakai posisi tersimpan di Web dan Desktop. -->
+
 ### Improvements
 
 - Updated the remaining `rencraft.site` addresses (Wikimedia contact info, Umami analytics default, legal-page intro, and Dokploy deploy workflow) to `rencraft.tech`. The desktop app needs a release to pick up these bundled defaults.

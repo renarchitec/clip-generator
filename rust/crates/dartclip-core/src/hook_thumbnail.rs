@@ -1,5 +1,5 @@
 use crate::{
-    models::{cut, HookMotion, HookMotionPreset, HookTemplate},
+    models::{cut, CaptionStyle, HookMotion, HookMotionPreset, HookOverlayPosition, HookTemplate},
     tools,
 };
 use ab_glyph::{point, Font, FontRef, Glyph, PxScale, PxScaleFont, ScaleFont};
@@ -23,6 +23,7 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 pub const HOOK_INTRO_DURATION_SEC: f64 = 0.9;
+const LIVE_HOOK_HEIGHT_FRACTION: f64 = 0.13;
 const HOOK_ENTRANCE_SEC: f64 = 0.45;
 const HOOK_EXIT_SEC: f64 = 0.26;
 const HOOK_SETTLE_BUFFER_MS: u64 = 50;
@@ -1056,7 +1057,7 @@ pub(crate) fn render_live_banner(
         bail!("empty live hook text");
     }
     let cropped = imageops::crop_imm(&layer, left, top, right - left, bottom - top).to_image();
-    let max_h = (f64::from(height) * 0.13) as u32;
+    let max_h = (f64::from(height) * LIVE_HOOK_HEIGHT_FRACTION) as u32;
     let scale = (f64::from(max_h - 4) / f64::from(cropped.height()))
         .min(f64::from(width) * 0.86 / f64::from(cropped.width()))
         .min(1.);
@@ -1767,12 +1768,59 @@ impl MotionLayer {
 
 /// Live banner over the clip from t=0 to `end`. `banner_h` is the PNG height,
 /// used to keep a zooming banner centered on its resting row.
+// Keep this clearance calculation in sync with liveHookCenter in @clipper/shared.
+pub(crate) fn live_hook_center(
+    position: HookOverlayPosition,
+    caption: Option<&CaptionStyle>,
+    two_speakers: bool,
+    badge: bool,
+    seam: Option<f64>,
+) -> Option<f64> {
+    match position {
+        HookOverlayPosition::Top => return None,
+        HookOverlayPosition::Middle => return Some(0.5),
+        HookOverlayPosition::Bottom => {}
+    }
+
+    let mut blocked: Vec<(f64, f64)> = Vec::new();
+    if badge {
+        blocked.push((0.66, 0.86));
+    }
+    if let Some(seam) = seam {
+        blocked.push((seam - 0.01, seam + 0.01));
+    }
+    if let Some(style) = caption {
+        let height = 2.6 * f64::from(style.font_size) / 1920. + 0.015;
+        let center = style.position_y.or_else(|| {
+            (style.position == "center"
+                || (two_speakers && style.preset != "custom" && style.position == "bottom"))
+                .then_some(0.5)
+        });
+        blocked.push(match center {
+            Some(y) => (y - height / 2., y + height / 2.),
+            None if style.position == "top" => (0.12, 0.12 + height),
+            None => (0.82 - height, 0.82),
+        });
+    }
+
+    let clearance = LIVE_HOOK_HEIGHT_FRACTION / 2. + 0.01;
+    let mut center = 0.75;
+    blocked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (start, end) in blocked {
+        if center + clearance > start && center - clearance < end {
+            center = start - clearance;
+        }
+    }
+    Some(center.max(clearance))
+}
+
 pub(crate) fn live_banner_filter(
     input: usize,
     base: &str,
     duration: f64,
     end: f64,
     banner_h: u32,
+    center: Option<f64>,
     mut motion: HookMotion,
 ) -> [String; 2] {
     let exit_len = HOOK_EXIT_SEC.min(end / 2.).max(0.001);
@@ -1784,11 +1832,13 @@ pub(crate) fn live_banner_filter(
     let overlay = |x: &str, y: &str| {
         format!("{base}[livehook]overlay=x='(main_w-overlay_w)/2{x}':y='{y}':format=auto:enable='between(t,0,{end:.3})'[livehookout]")
     };
+    let anchored_y = center.map(|center| format!("main_h*{center:.6}-overlay_h/2"));
+    let resting_y = anchored_y.as_deref().unwrap_or("main_h*0.15");
     if motion.is_none() && !exit {
         // A single still frame; overlay repeats it until `enable` turns it off.
         return [
             format!("[{input}:v]format=yuva420p[livehook]"),
-            overlay("", "main_h*0.15"),
+            overlay("", resting_y),
         ];
     }
     let entrance = HOOK_ENTRANCE_SEC.min(exit_start).max(0.001);
@@ -1797,10 +1847,11 @@ pub(crate) fn live_banner_filter(
     let window = if exit { end } else { entrance + 1. / 30. };
     // One extra frame on exit so the frame held at t=end is fully faded out.
     let frames = (window * 30.).ceil().max(1.) as u32 + u32::from(exit);
-    let y = if m.zoom {
-        format!("main_h*0.15+({banner_h}-overlay_h)/2")
+    let legacy_zoom_y = format!("main_h*0.15+({banner_h}-overlay_h)/2");
+    let y = if m.zoom && center.is_none() {
+        &legacy_zoom_y
     } else {
-        "main_h*0.15".into()
+        resting_y
     };
     [
         format!(
@@ -1808,7 +1859,7 @@ pub(crate) fn live_banner_filter(
             frames - 1,
             m.filters
         ),
-        overlay(&m.x, &y),
+        overlay(&m.x, y),
     ]
 }
 
@@ -5003,7 +5054,7 @@ mod tests {
     #[test]
     fn live_banner_filter_honors_the_duration_and_does_not_extend_the_clip() {
         let filter =
-            live_banner_filter(1, "[base]", 10., 3.2, 250, HookMotion::default()).join(";");
+            live_banner_filter(1, "[base]", 10., 3.2, 250, None, HookMotion::default()).join(";");
         assert!(filter.contains("y='main_h*0.15'"));
         assert!(filter.contains("enable='between(t,0,3.200)'"));
         assert!(filter.contains("fade=t=out:st=2.9400:d=0.2600:alpha=1"));
@@ -5014,7 +5065,7 @@ mod tests {
         ] {
             assert!(!filter.contains(forbidden), "{forbidden}");
         }
-        let full = live_banner_filter(1, "[base]", 10., 10., 250, HookMotion::default()).join(";");
+        let full = live_banner_filter(1, "[base]", 10., 10., 250, None, HookMotion::default()).join(";");
         assert!(full.contains("enable='between(t,0,10.000)'"));
         assert!(!full.contains("fade=t=out"));
         // A still banner is one decoded frame held by the overlay.
@@ -5032,7 +5083,7 @@ mod tests {
         for entrance in [Still, Fade, Slide, Zoom] {
             for exit in [Still, Fade, Slide, Zoom] {
                 let motion = HookMotion { entrance, exit };
-                let [layer, overlay] = live_banner_filter(2, "[b]", 10., 3.2, 251, motion);
+                let [layer, overlay] = live_banner_filter(2, "[b]", 10., 3.2, 251, None, motion);
                 assert!(
                     !layer.contains("geq") && !layer.contains("premultiply"),
                     "{motion:?}"
@@ -5066,6 +5117,7 @@ mod tests {
             10.,
             10.,
             250,
+            Some(0.65),
             HookMotion {
                 entrance: Zoom,
                 exit: Zoom,
@@ -5075,6 +5127,7 @@ mod tests {
         // Full-clip banner: exit is ignored and only the 0.45s entrance gets timed frames.
         assert!(zoom.contains("loop=loop=14:size=1"));
         assert!(zoom.contains(&format!("(1-0.12*({enter}+0))")));
+        assert!(zoom.contains("y='main_h*0.650000-overlay_h/2'"));
         assert!(!zoom.contains("fade=t=out"));
     }
 

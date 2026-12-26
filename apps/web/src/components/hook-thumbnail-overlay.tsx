@@ -1,4 +1,5 @@
-import { useMemo } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
+import { LIVE_HOOK_HEIGHT_FRACTION } from "@clipper/shared"
 import type { AspectRatio } from "@/lib/api"
 import {
   DEFAULT_HOOK_OVERLAY_DURATION,
@@ -21,10 +22,11 @@ type Props = {
   hasFrame?: boolean
   /** Entrance/exit motion for the headline block only; the frame and scrim stay still. */
   motion?: HookTextMotion
-  /** Display mode: live_overlay renders in the upper-third safe zone (15-28% from top) over live video; intro_card is the legacy 0.9s full-frame intro. */
+  /** Intro card occupies the full frame. Live overlay sits over the clip. */
   displayMode?: HookDisplayMode
   /** Duration for live_overlay badge label (seconds or "full_clip"). */
   overlayDuration?: HookOverlayDuration
+  positionCenter?: number
   /** False once live_overlay passes its fade-out window during preview playback. */
   visible?: boolean
   /** Optional resolved micro-prompt badge text previewed above the collapsed 14% bottom safe zone. */
@@ -248,12 +250,26 @@ export function HookThumbnailOverlay({
   motion,
   displayMode = LEGACY_HOOK_DISPLAY_MODE,
   overlayDuration = DEFAULT_HOOK_OVERLAY_DURATION,
+  positionCenter,
   visible = true,
   microPromptText,
   compact = false,
 }: Props) {
   const t = useT()
   const isLiveOverlay = displayMode === "live_overlay"
+  const center = isLiveOverlay ? positionCenter : undefined
+  const headlineRef = useRef<HTMLDivElement>(null)
+  const [headlineHeight, setHeadlineHeight] = useState(0)
+  useEffect(() => {
+    const headline = headlineRef.current
+    if (!headline || center === undefined) return
+    const measure = () => setHeadlineHeight(headline.offsetHeight)
+    measure()
+    if (typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(measure)
+    observer.observe(headline)
+    return () => observer.disconnect()
+  }, [center, visible, text])
   const isTactile = isTactileHookTemplate(template)
   const normalizedText = useMemo(() => normalizeHookText(text), [text])
   const spec = useMemo(() => {
@@ -275,6 +291,9 @@ export function HookThumbnailOverlay({
 
   const effectiveWidth = frameWidthPx > 0 ? frameWidthPx : spec.refW * 0.25
   const effectiveHeight = frameHeightPx > 0 ? frameHeightPx : spec.refH * 0.25
+  const fitScale = center !== undefined && headlineHeight > 0
+    ? Math.min(1, effectiveHeight * LIVE_HOOK_HEIGHT_FRACTION / headlineHeight)
+    : 1
   const scale = compact ? effectiveWidth / 1500 : effectiveWidth / spec.refW
   const shortSide = Math.min(effectiveWidth, effectiveHeight)
   const tactileMetrics = compact
@@ -330,6 +349,11 @@ export function HookThumbnailOverlay({
     : t.hookPreviewBadge
   const effectiveOpacity = !visible ? 0 : (motion?.opacity ?? 1)
   const trimmedMicroPrompt = microPromptText?.trim() || ""
+  const scrim = center === undefined ? LIVE_OVERLAY_SCRIM
+    : `linear-gradient(to bottom, transparent ${(center - 0.18) * 100}%, rgba(5, 8, 17, 0.44) ${center * 100}%, transparent ${(center + 0.18) * 100}%)`
+  const headlineTop = center !== undefined ? `${center * 100}%` : !isLiveOverlay ? "50%"
+    : compact ? "44%" : isTactile ? "15.5%" : "21.5%"
+  const motionX = Math.round((motion?.offsetX ?? 0) * effectiveWidth * 10) / 10
 
   return (
     <div
@@ -337,13 +361,12 @@ export function HookThumbnailOverlay({
       data-hook-display-mode={displayMode}
       data-testid={compact ? "hook-template-inline-overlay" : "hook-thumbnail-overlay"}
       aria-hidden="true"
-      className={`pointer-events-none absolute inset-0 z-[12] select-none overflow-hidden ${!isLiveOverlay && !hasFrame ? "bg-zinc-950/60" : ""}`}
+      className={`pointer-events-none absolute inset-0 select-none overflow-hidden ${isLiveOverlay ? "z-[21]" : "z-[12]"} ${!isLiveOverlay && !hasFrame ? "bg-zinc-950/60" : ""}`}
     >
-      {/* Scrim: subtle upper-third gradient for live_overlay; full cinematic scrim for intro_card */}
       <div
         className="absolute inset-0"
         style={{
-          backgroundImage: isLiveOverlay ? LIVE_OVERLAY_SCRIM : SCRIM_BACKGROUNDS,
+          backgroundImage: isLiveOverlay ? scrim : SCRIM_BACKGROUNDS,
           ...(isLiveOverlay ? { opacity: effectiveOpacity } : {}),
         }}
       />
@@ -354,27 +377,21 @@ export function HookThumbnailOverlay({
         </span>
       )}
 
-      {/* Headline positioned in upper-third safe zone (~15-28% from top) for live_overlay, centered for intro_card */}
       {visible && (isTactile ? normalizedText.length > 0 : lines.length > 0) && (
         <div
+          ref={headlineRef}
           data-testid="hook-headline-block"
           className="absolute inset-x-0 flex flex-col items-center text-center"
           style={{
-            top: compact
-              ? isLiveOverlay
-                ? "44%"
-                : "50%"
-              : isLiveOverlay
-                ? isTactile
-                  ? "15.5%"
-                  : "21.5%"
-                : "50%",
-            transform: !compact && isLiveOverlay && isTactile ? "translateY(0)" : "translateY(-50%)",
+            top: headlineTop,
+            ...(center !== undefined ? { translate: `${motionX}px -50%` } : {
+              transform: !compact && isLiveOverlay && isTactile ? "translateY(0)" : "translateY(-50%)",
+              ...(motion ? { translate: `${motionX}px 0` } : {}),
+            }),
+            ...(motion || fitScale !== 1 ? { scale: String((motion?.scale ?? 1) * fitScale) } : {}),
             // Rule and headline move together; individual properties stack on the vertical anchor transform.
             ...(motion && {
               opacity: motion.opacity,
-              scale: String(motion.scale),
-              translate: `${Math.round(motion.offsetX * effectiveWidth * 10) / 10}px 0`,
               willChange: "opacity, scale, translate",
             }),
           }}

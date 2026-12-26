@@ -1,6 +1,6 @@
 import { useLayerAssets, useLayerTools } from "@/components/layer-tools"
-import { CLIP_GOALS, DEMO_LIMITS, isClipGoal, LEGACY_HOOK_DISPLAY_MODE, resolveMicroPromptText, type ClipGoal, type ClipSelectionInput } from "@clipper/shared"
-import { HookMotionControls, useHookMotion } from "@/components/hook-motion"
+import { CLIP_GOALS, DEMO_LIMITS, isClipGoal, LEGACY_HOOK_DISPLAY_MODE, liveHookCenter, resolveMicroPromptText, type ClipGoal, type ClipSelectionInput, type HookOverlayPosition } from "@clipper/shared"
+import { HookMotionControls, HookOverlayPositionControl, useHookMotion } from "@/components/hook-motion"
 import {
   DEFAULT_HOOK_DISPLAY_MODE,
   extractWorkspaceEngagement,
@@ -330,6 +330,7 @@ function Dashboard() {
   const [hookOverlayDuration, setHookOverlayDuration] = useState<HookOverlayDuration>(() =>
     normalizeHookOverlayDuration(draft?.hookOverlayDuration),
   )
+  const [hookOverlayPosition, setHookOverlayPosition] = useState<HookOverlayPosition>(draft?.hookOverlayPosition ?? "top")
   const [microPrompt, setMicroPrompt] = useState<MicroPromptConfig | undefined>(() =>
     normalizeMicroPrompt(draft?.microPrompt),
   )
@@ -741,6 +742,7 @@ function Dashboard() {
     setHookMotionPair(parseHookMotion(job.hookMotion))
     setHookDisplayMode(normalizeHookDisplayMode(job.hookDisplayMode, editJobId ? LEGACY_HOOK_DISPLAY_MODE : DEFAULT_HOOK_DISPLAY_MODE))
     setHookOverlayDuration(normalizeHookOverlayDuration(job.hookOverlayDuration))
+    setHookOverlayPosition(job.hookOverlayPosition ?? "top")
     setMicroPrompt(normalizeMicroPrompt(job.microPrompt))
     if (isClipGoal(job.clipGoal)) {
       clipGoalTouchedRef.current = true
@@ -1086,7 +1088,7 @@ function Dashboard() {
     const { niche, brandVoice, channelHandle } = workspace?.captionContext ?? workspace?.preset ?? {}
     return {
       workspaceId, clipGoal, niche, brandVoice, channelHandle,
-      hookDisplayMode, hookOverlayDuration, microPrompt,
+      hookDisplayMode, hookOverlayDuration, hookOverlayPosition, microPrompt,
       youtubeCategoryId: extractWorkspaceEngagement(workspace).youtubeCategoryId,
     }
   }
@@ -1381,6 +1383,7 @@ function Dashboard() {
       hookMotion: hookMotionPair,
       hookDisplayMode,
       hookOverlayDuration,
+      hookOverlayPosition,
       ...(microPrompt ? { microPrompt } : {}),
       clipGoal,
       normalizeAudio,
@@ -1420,6 +1423,7 @@ function Dashboard() {
     hookMotionPair,
     hookDisplayMode,
     hookOverlayDuration,
+    hookOverlayPosition,
     microPrompt,
     clipGoal,
     primarySource,
@@ -2538,6 +2542,16 @@ function Dashboard() {
     setError("")
   }
 
+  const hookCaptionStyle = splitScreen.enabled && !threePanel && captionStyle.positionY == null
+    ? { ...captionStyle, positionY: seam } : captionStyle
+  const autoFacecam = aspectRatio === "9:16" && facecam && !twoSpeakers && !splitScreen.enabled
+  const { center: hookPositionCenter, overlapsCaptions } = liveHookCenter(
+    hookOverlayPosition,
+    captions ? hookCaptionStyle : undefined,
+    aspectRatio === "9:16" && twoSpeakers && !splitScreen.enabled,
+    Boolean(microPrompt?.enabled && hookOverlayDuration === "full_clip"),
+    autoFacecam ? 840 / 1920 : undefined,
+  )
   const renderOutputOverlay = (overCrop: boolean) => (
     <WatermarkOverlay
       embedded
@@ -2556,6 +2570,7 @@ function Dashboard() {
       showHookPreview={showHookPreview && hookBanner}
       hookDisplayMode={hookDisplayMode}
       hookOverlayDuration={hookOverlayDuration}
+      hookPositionCenter={hookPositionCenter}
       hookVisible={hookMotion.overlayVisible}
       microPromptText={microPromptPreviewText}
       hookTemplate={hookTemplate}
@@ -4122,6 +4137,7 @@ function Dashboard() {
                           text={effectiveHookPreviewText}
                           displayMode={hookDisplayMode}
                           overlayDuration={hookOverlayDuration}
+                          positionCenter={hookPositionCenter}
                           motion={showHookPreview ? hookMotion.style : undefined}
                           visible={showHookPreview ? hookMotion.overlayVisible : true}
                           hasMotion={!isNoHookMotion(hookMotion.pair)}
@@ -4229,6 +4245,17 @@ function Dashboard() {
                               </ToggleGroupItem>
                             </ToggleGroup>
                           </div>
+                        )}
+                        {hookDisplayMode === "live_overlay" && (
+                          <HookOverlayPositionControl
+                            value={hookOverlayPosition}
+                            center={hookPositionCenter}
+                            overlapsCaptions={overlapsCaptions}
+                            onChange={(position) => {
+                              setHookOverlayPosition(position)
+                              setShowHookPreview(true)
+                            }}
+                          />
                         )}
                         <HookMotionControls
                           motion={hookMotion}

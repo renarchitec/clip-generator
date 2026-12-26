@@ -2093,7 +2093,7 @@ export function buildInitialClipEditorSnapshot(
   manualRangeIndex?: number,
   resolvedSplitTimeline?: ManualRange['resolvedSplitTimeline'],
 ): EditorSnapshot {
-  const { hookDisplayMode, hookOverlayDuration, microPrompt: jobPrompt } = readEngagementSettings(job);
+  const { hookDisplayMode, hookOverlayDuration, hookOverlayPosition, microPrompt: jobPrompt } = readEngagementSettings(job);
   const microPrompt = readClipEngagement(clip.engagement).microPrompt ?? jobPrompt;
   const rawPrimary = job.primarySource as unknown as PrimaryMediaSource | null;
   const merged = isMergedMasterSource(rawPrimary);
@@ -2147,6 +2147,7 @@ export function buildInitialClipEditorSnapshot(
       captions: merged ? false : job.captions, hookBanner: merged ? false : job.hookBanner, hookTemplate: normalizeHookTemplate(job.hookTemplate),
       ...(hookDisplayMode ? { hookDisplayMode } : {}),
       ...(hookOverlayDuration !== undefined ? { hookOverlayDuration } : {}),
+      ...(hookOverlayPosition !== undefined ? { hookOverlayPosition } : {}),
       ...(microPrompt ? { microPrompt } : {}),
       hookMotion: normalizeHookMotion({
         entrance: job.hookMotionEntrance,

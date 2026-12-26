@@ -341,6 +341,7 @@ struct LiveHook<'a> {
     template: HookTemplate,
     motion: HookMotion,
     duration: HookOverlayDuration,
+    position: HookOverlayPosition,
 }
 
 impl LiveHook<'_> {
@@ -2044,12 +2045,30 @@ impl Pipeline {
                 idx
             };
             if let Some((hook, end)) = overlays.hook.zip(hook_end) {
+                let seam = facecam_layout
+                    .map(|layout| {
+                        if layout.swap {
+                            1. - layout.ratio
+                        } else {
+                            layout.ratio
+                        }
+                    })
+                    .or(require_facecam.then_some(840. / 1920.));
+                let default_style = CaptionStyle::default();
+                let center = hook_thumbnail::live_hook_center(
+                    hook.position,
+                    options.captions.then(|| style.as_ref().unwrap_or(&default_style)),
+                    two,
+                    overlays.badge.is_some() && matches!(hook.duration, HookOverlayDuration::FullClip),
+                    seam,
+                );
                 chain.extend(hook_thumbnail::live_banner_filter(
                     image_input(&hook_path),
                     &label,
                     duration,
                     end,
                     banner_h,
+                    center,
                     hook.motion,
                 ));
                 label = "[livehookout]".into();
@@ -9532,6 +9551,7 @@ impl Pipeline {
                     template: job.hook_template,
                     motion: job.hook_motion,
                     duration: job.hook_overlay_duration.unwrap_or_default(),
+                    position: job.hook_overlay_position.unwrap_or_default(),
                 });
             let workspace = job.caption_options.workspace_context.as_ref();
             let badge_override = manual

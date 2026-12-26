@@ -112,6 +112,7 @@ function persistEngagement(settings: ReturnType<typeof readJobEngagement>) {
   return {
     hookDisplayMode: settings.hookDisplayMode ?? null,
     hookOverlayDuration: settings.hookOverlayDuration ?? Prisma.DbNull,
+    hookOverlayPosition: settings.hookOverlayPosition ?? null,
     microPrompt: settings.microPrompt ? { ...settings.microPrompt } : Prisma.DbNull,
     clipGoal: settings.clipGoal ?? null,
     workspaceContext: { ...settings.workspaceContext },
@@ -154,6 +155,7 @@ export class JobsService {
         hookDisplayMode: dto.hookDisplayMode ?? defaults.hookDisplayMode ??
           (retryOf ? LEGACY_HOOK_DISPLAY_MODE : DEFAULT_HOOK_DISPLAY_MODE),
         hookOverlayDuration: dto.hookOverlayDuration ?? defaults.hookOverlayDuration ?? DEFAULT_HOOK_OVERLAY_DURATION,
+        hookOverlayPosition: dto.hookOverlayPosition === undefined ? retryOf?.hookOverlayPosition : dto.hookOverlayPosition,
         microPrompt: dto.microPrompt === undefined ? defaults.microPrompt : dto.microPrompt,
         youtubeCategoryId: dto.youtubeCategoryId === undefined ? defaults.youtubeCategoryId : dto.youtubeCategoryId,
       }),
@@ -549,6 +551,7 @@ export class JobsService {
       ...readEngagementSettings({
         hookDisplayMode: dto.hookDisplayMode ?? old.hookDisplayMode,
         hookOverlayDuration: dto.hookOverlayDuration ?? old.hookOverlayDuration,
+        hookOverlayPosition: dto.hookOverlayPosition === undefined ? old.hookOverlayPosition : dto.hookOverlayPosition,
         microPrompt: dto.microPrompt === undefined ? old.microPrompt : dto.microPrompt,
         youtubeCategoryId: dto.youtubeCategoryId === undefined ? old.youtubeCategoryId : dto.youtubeCategoryId,
       }),

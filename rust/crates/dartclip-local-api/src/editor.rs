@@ -5,8 +5,8 @@ use axum::{
 };
 use dartclip_core::models::{
     valid_editor_id, CaptionCueEdit, ClipGoal, ClipResult, EditorCaptionSource, HookDisplayMode,
-    HookOverlayDuration, HookTemplate, JobProgress, MediaCutSegment, MicroPromptBadge,
-    MotionSegment, ShareSaveAction, SplitPart, SplitScreenConfig, SplitScreenSegment,
+    HookOverlayDuration, HookOverlayPosition, HookTemplate, JobProgress, MediaCutSegment,
+    MicroPromptBadge, MotionSegment, ShareSaveAction, SplitPart, SplitScreenConfig, SplitScreenSegment,
     EDITOR_MIN_SEGMENT_FRAMES,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -302,6 +302,7 @@ const KEYS: &[&str] = &[
     "hookMotion",
     "hookDisplayMode",
     "hookOverlayDuration",
+    "hookOverlayPosition",
     "microPrompt",
     "youtubeCategoryId",
     "clipGoal",
@@ -1799,6 +1800,9 @@ pub(crate) fn validate_and_merge_settings_patch(ctx: &Context, patch: &Value) ->
             "hookDisplayMode" => val.is_null() || HookDisplayMode::from_value(val).is_some(),
             "hookOverlayDuration" => {
                 val.is_null() || HookOverlayDuration::from_value(val).is_some()
+            }
+            "hookOverlayPosition" => {
+                serde_json::from_value::<Option<HookOverlayPosition>>(val.clone()).is_ok()
             }
             "microPrompt" => val.is_null() || MicroPromptBadge::from_value(val).is_some(),
             "youtubeCategoryId" => val.is_null() || val.as_str().is_some_and(|id| id.len() <= 32),

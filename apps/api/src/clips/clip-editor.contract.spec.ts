@@ -522,6 +522,12 @@ test('validates absolute trim, normalized crops, mode and asset reference shape'
       settings: { ...request().settings, hookTemplate },
     }).settings.hookTemplate, hookTemplate);
   }
+  for (const hookOverlayPosition of ['top', 'middle', 'bottom', null]) {
+    assert.equal(parseClipEditorRequest({
+      ...request(),
+      settings: { ...request().settings, hookOverlayPosition },
+    }).settings.hookOverlayPosition, hookOverlayPosition);
+  }
   for (const body of [
     { ...request(), mode: 'replace' },
     { ...request(), settings: { start: 22, end: 12 } },
@@ -533,6 +539,7 @@ test('validates absolute trim, normalized crops, mode and asset reference shape'
     { ...request(), settings: { ...request().settings, splitScreen: { enabled: true, ratio: '50:50', swap: false, primaryFit: 'cover', secondaryFit: 'cover', secondaryVolume: 0, matchMode: 'sequential', clips: [{ kind: 'upload', mediaId: 'm', filePath: 'fake' }] } } },
     { ...request(), settings: { ...request().settings, hookMotion: { entrance: 'spin', exit: 'fade' } } },
     { ...request(), settings: { ...request().settings, hookTemplate: 'unknown_hook_template' } },
+    { ...request(), settings: { ...request().settings, hookOverlayPosition: 'left' } },
   ]) assert.throws(() => parseClipEditorRequest(body), httpStatus(400));
 });
 
@@ -543,7 +550,7 @@ test('overwrite waits for successful staged output and commits only the target c
     assert.equal(await readFile(join(f.clipsDir, f.originalPath), 'utf8'), 'before');
     return result;
   });
-  const body = { ...request(), settings: { ...request().settings, facecamLayout } };
+  const body = { ...request(), settings: { ...request().settings, facecamLayout, hookOverlayPosition: 'bottom' } };
   const status = await saveAndWait(f, body);
   assert.equal(status.status, 'done');
   assert.equal(status.mode, 'overwrite');
@@ -554,6 +561,7 @@ test('overwrite waits for successful staged output and commits only the target c
   assert.equal(job.mode, 'manual');
   assert.deepEqual(job.ranges.map(({ start, end }) => [start, end]), [[12, 22]]);
   assert.equal(job.hookText, 'New hook');
+  assert.equal(job.hookOverlayPosition, 'bottom');
   assert.deepEqual(job.workspaceContext, { channelHandle: '@editlab', defaultClipGoal: 'follow_series' });
   assert.deepEqual(job.facecamLayout, facecamLayout);
   assert.equal(job.primarySource?.filePath, 'resolved/source.mp4');
@@ -567,6 +575,7 @@ test('overwrite waits for successful staged output and commits only the target c
   assert.ok(!JSON.stringify(f.original.editorSettings).includes('filePath'));
   const view = await f.service.get('source-clip', 'owner');
   assert.equal(view.clip.editorRevision, 1);
+  assert.equal(view.settings.hookOverlayPosition, 'bottom');
   assert.deepEqual(view.settings.facecamLayout, facecamLayout);
 });
 

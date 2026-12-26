@@ -8,6 +8,7 @@ pub(crate) const JOB_ENGAGEMENT_FIELDS: &[&str] = &[
     "shareSaveAction",
     "hookDisplayMode",
     "hookOverlayDuration",
+    "hookOverlayPosition",
     "microPrompt",
     "youtubeCategoryId",
 ];

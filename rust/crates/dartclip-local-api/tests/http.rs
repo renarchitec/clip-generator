@@ -942,9 +942,16 @@ async fn transcript_source_is_validated_and_preserved() {
         json!({"niche":"futsal","brandVoice":"dry","channelHandle":"@taktik"})
     );
 
+    let invalid_position = data(
+        api.post("/jobs")
+            .json(&json!({"url":SOURCE,"hookOverlayPosition":"left"})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(invalid_position.to_string().contains("hookOverlayPosition"));
     let job = created(
         api.post("/jobs")
-            .json(&json!({"url":SOURCE,"transcriptSource":"live_chat_stt","workspaceId":workspace["id"],"clipGoal":"debate_comment","hookOverlayDuration":2.5})),
+            .json(&json!({"url":SOURCE,"transcriptSource":"live_chat_stt","workspaceId":workspace["id"],"clipGoal":"debate_comment","hookOverlayDuration":2.5,"hookOverlayPosition":"bottom"})),
     )
     .await;
     let id = job["id"].as_str().unwrap();
@@ -953,6 +960,7 @@ async fn transcript_source_is_validated_and_preserved() {
     assert_eq!(job["clipGoal"], "debate_comment");
     assert_eq!(job["hookDisplayMode"], "live_overlay");
     assert_eq!(job["hookOverlayDuration"], 2.5);
+    assert_eq!(job["hookOverlayPosition"], "bottom");
     assert_eq!(job["youtubeCategoryId"], "17");
     assert_eq!(job["microPrompt"], badge);
     assert_eq!(
@@ -975,6 +983,7 @@ async fn transcript_source_is_validated_and_preserved() {
         "clipGoal",
         "hookDisplayMode",
         "hookOverlayDuration",
+        "hookOverlayPosition",
         "microPrompt",
         "youtubeCategoryId",
     ] {

@@ -1480,6 +1480,138 @@ async fn hook_intro_and_outro_stream_copy_the_clip_or_fall_back_to_a_re_encode()
 }
 
 #[tokio::test]
+async fn live_hook_positions_clear_subtitles_and_facecam_in_portrait() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut tools = tools(root).await;
+    let source = root.join("source.mp4");
+    execute(
+        ffmpeg(&tools.ffmpeg)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "color=green:size=320x180:rate=30:duration=8",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=8",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&source),
+    );
+    std::fs::write(
+        source.with_extension("vtt"),
+        "WEBVTT\n\n00:00.000 --> 00:01.900\nExample subtitle\n\n00:05.000 --> 00:07.900\nExample subtitle\n",
+    )
+    .unwrap();
+    tools.ytdlp = ytdlp_fixture_cp(root, &source);
+    let mut config = PipelineConfig::new(tools.clone(), root);
+    config.font_dir = Some(fonts());
+    config.filter_threads = Some(1);
+    let pipeline = Pipeline::new(config);
+    let cases = [
+        ("top", "top", false, false, false, 0.15),
+        ("middle", "middle", false, false, false, 0.5),
+        ("bottom", "bottom", false, false, false, 0.6216667),
+        ("facecam", "bottom", true, false, false, 0.535),
+        ("zoom", "bottom", false, true, false, 0.6216667),
+        ("timed-badge", "bottom", false, false, true, 0.6216667),
+        ("full-badge", "bottom", false, false, true, 0.585),
+    ];
+    for (id, position, facecam, zoom, badge, expected) in cases {
+        let mut payload = serde_json::json!({
+            "jobId":id, "url":"https://example.test/source.mp4", "mode":"manual",
+            "aspectRatio":"9:16", "captions":true, "transcriptSource":"youtube",
+            "captionStyle":{"primaryColor":"#FF00FF","highlightColor":"#FF00FF","animate":false},
+            "hookBanner":true, "hookDisplayMode":"live_overlay",
+            "hookOverlayPosition":position, "hookOverlayDuration":"full_clip", "normalizeAudio":false,
+            "ranges":[{"start":0,"end":2,"hookText":"WATCH"}],
+        });
+        if facecam {
+            payload["facecamLayout"] = serde_json::json!({
+                "facecam":{"x":0.05,"y":0.1,"w":0.3,"h":0.4},
+                "content":{"x":0.55,"y":0.4,"w":0.35,"h":0.5},
+                "ratio":0.62,"swap":false,
+            });
+        }
+        if zoom {
+            payload["hookMotion"] = serde_json::json!({"entrance":"zoom","exit":"none"});
+        }
+        if badge {
+            payload["microPrompt"] = serde_json::json!({"presetId":"rating","enabled":true});
+            payload["ranges"][0]["end"] = serde_json::json!(8);
+        }
+        if id == "timed-badge" {
+            payload["hookOverlayDuration"] = serde_json::json!(3.2);
+        }
+        let job = JobData::from_json(payload).unwrap();
+        let result = pipeline
+            .run_job(&job, &CancellationToken::new(), |_| async {})
+            .await
+            .unwrap();
+        let output = root.join(id).join(&result.clips[0].file);
+        let timestamps = if zoom {
+            &["0.10", "0.60"][..]
+        } else if id == "full-badge" {
+            &["0.60", "5.60"][..]
+        } else {
+            &["0.60"][..]
+        };
+        for &time in timestamps {
+            let img = frame(&tools, &output, time);
+            assert_eq!(img.dimensions(), (1080, 1920));
+            let rows = |matches: fn(&Rgb<u8>) -> bool, range: std::ops::Range<u32>| {
+                let mut bounds: Option<(u32, u32)> = None;
+                for (_, y, _) in img
+                    .enumerate_pixels()
+                    .filter(|(_, y, p)| range.contains(y) && matches(p))
+                {
+                    bounds = Some((bounds.map_or(y, |(first, _)| first), y));
+                }
+                bounds.unwrap_or_else(|| panic!("missing layer in {id} at {time}s"))
+            };
+            let anchor = 1920. * expected;
+            let (hook_lower, hook_upper) = if time == "5.60" {
+                (998, 1250)
+            } else {
+                (anchor as u32 - 165, anchor as u32 + if position == "top" { 260 } else { 165 })
+            };
+            let hook = rows(
+                |p| p[0] > 70 && p[1] > 70 || p[1] < 65 && p[2] < 120,
+                hook_lower..hook_upper,
+            );
+            let caption = rows(|p| p[0] > 150 && p[1] < 75 && p[2] > 150, 0..1920);
+            let measured = if position == "top" {
+                f64::from(hook.0)
+            } else {
+                f64::from(hook.0 + hook.1) / 2.
+            };
+            eprintln!("{id} at {time}s: headline rows {}..{}, caption rows {}..{}, anchor {measured:.1}/{anchor:.1}px", hook.0, hook.1, caption.0, caption.1);
+            if position == "top" {
+                assert!((anchor..anchor + 40.).contains(&measured));
+            } else {
+                assert!((measured - anchor).abs() < 18.);
+            }
+            assert!(hook.1 < caption.0 || caption.1 < hook.0);
+            assert!(hook.1 < 1651);
+            if facecam {
+                assert!(hook.1 < 1190);
+            }
+        }
+        if id == "timed-badge" {
+            let late = frame(&tools, &output, "5.60");
+            assert!(late.enumerate_pixels().any(|(_, y, p)| (1260..1382).contains(&y) && p.0.iter().all(|&v| v > 150)));
+            assert!(!late.enumerate_pixels().any(|(_, y, p)| (1070..1250).contains(&y) && p[0] > 70 && p[1] > 70));
+        }
+    }
+}
+
+#[tokio::test]
 async fn live_banner_zoom_entrance_and_slide_exit_animate_then_settle() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

@@ -1,4 +1,4 @@
-import { isClipGoal, type ClipGoal } from "@clipper/shared"
+import { isClipGoal, isHookOverlayPosition, type ClipGoal, type HookOverlayPosition } from "@clipper/shared"
 import {
   isHookDisplayMode,
   normalizeHookOverlayDuration,
@@ -81,6 +81,7 @@ export type ReviewDraft = import("./api").SourceSettings & {
   hookMotion?: import("./hook-motion").HookMotionPair
   hookDisplayMode?: HookDisplayMode
   hookOverlayDuration?: HookOverlayDuration
+  hookOverlayPosition?: HookOverlayPosition
   microPrompt?: MicroPromptConfig
   clipGoal?: ClipGoal
   normalizeAudio?: boolean
@@ -290,6 +291,7 @@ export function loadReviewDraft(): ReviewDraft | null {
     if (!raw) return null
     const {
       liveStreamId,
+      hookOverlayPosition,
       watermarks: rawWatermarks,
       outroId: rawOutroId,
       activeTemplateId: rawActiveTemplateId,
@@ -346,6 +348,7 @@ export function loadReviewDraft(): ReviewDraft | null {
       hookMotion: parseHookMotion(d.hookMotion),
       ...(isHookDisplayMode(d.hookDisplayMode) ? { hookDisplayMode: d.hookDisplayMode } : {}),
       ...(d.hookOverlayDuration !== undefined ? { hookOverlayDuration: normalizeHookOverlayDuration(d.hookOverlayDuration) } : {}),
+      ...(isHookOverlayPosition(hookOverlayPosition) ? { hookOverlayPosition } : {}),
       ...(normalizeMicroPrompt(d.microPrompt) ? { microPrompt: normalizeMicroPrompt(d.microPrompt) } : {}),
       ...(isClipGoal(d.clipGoal) ? { clipGoal: d.clipGoal } : {}),
       ...(typeof d.normalizeAudio === "boolean" ? { normalizeAudio: d.normalizeAudio } : {}),
