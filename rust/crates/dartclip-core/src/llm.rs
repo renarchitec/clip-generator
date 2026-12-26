@@ -1313,7 +1313,16 @@ Transkrip:
             }
         };
         let parsed = parse_list_answer(&raw, MOMENT_LIST_KEYS, false);
-        if let Ok((items, _)) = &parsed {
+        let repair = parsed
+            .is_err()
+            .then(|| repair_caption_answer(&raw, Some(moments.len())))
+            .flatten();
+        let items = parsed
+            .as_ref()
+            .ok()
+            .map(|(items, _)| items)
+            .or_else(|| repair.as_ref().map(|(items, _)| items));
+        if let Some(items) = items {
             for item in items {
                 let Some(i) = index(&item["index"], moments.len()).filter(|i| wanted.contains(i))
                 else {
@@ -1324,8 +1333,13 @@ Transkrip:
                 }
             }
         }
+        let braces_added = if results.iter().any(Option::is_some) {
+            repair.as_ref().map_or(0, |(_, braces)| *braces)
+        } else {
+            0
+        };
         let mut recovered = false;
-        if parsed.is_err() {
+        if parsed.is_err() && braces_added == 0 {
             for (i, item) in recover_indexed_captions(&raw, moments.len()) {
                 if wanted.contains(&i) && results[i].is_none() {
                     results[i] = caption_item(&item, &moments[i].title, &tags, options);
@@ -1335,7 +1349,7 @@ Transkrip:
         }
         let has_caption = results.iter().any(Option::is_some);
         if recovered || !has_caption || !matches!(parsed, Ok((_, false))) {
-            self.log_caption_answer("Caption generation", &raw, recovered);
+            self.log_caption_answer("Caption generation", &raw, recovered, braces_added);
         }
         if has_caption {
             self.status.record(None);
@@ -1413,16 +1427,37 @@ Transkrip:
             if let Some((items, prefix)) = parsed {
                 if let Some(c) = items.iter().find_map(validate) {
                     if prefix {
-                        self.log_caption_answer(&context, &raw, false);
+                        self.log_caption_answer(&context, &raw, false, 0);
                     }
                     self.status.record(None);
                     return Ok(c);
                 }
             }
+            if let Some((items, braces_added)) = repair_caption_answer(&raw, None) {
+                if let [item] = items.as_slice() {
+                    if let Some(caption) = validate(item) {
+                        self.log_caption_answer(&context, &raw, false, braces_added);
+                        let platforms = first(
+                            item,
+                            &["platforms", "platformCaptions", "platform_captions"],
+                        );
+                        if ["youtube", "tiktok", "instagram"].iter().all(|key| {
+                            platforms[*key]["caption"]
+                                .as_str()
+                                .is_some_and(|text| !text.trim().is_empty())
+                        }) {
+                            self.status.record(None);
+                            return Ok(caption);
+                        }
+                        recovered = Some(caption);
+                        continue;
+                    }
+                }
+            }
             let salvage = recover_caption_items(&raw)
                 .into_iter()
                 .find_map(|item| validate(&item));
-            self.log_caption_answer(&context, &raw, salvage.is_some());
+            self.log_caption_answer(&context, &raw, salvage.is_some(), 0);
             recovered = recovered.or(salvage);
         }
         if let Some(c) = recovered {
@@ -1449,7 +1484,7 @@ Transkrip:
         redacted
     }
 
-    fn log_caption_answer(&self, context: &str, raw: &str, recovered: bool) {
+    fn log_caption_answer(&self, context: &str, raw: &str, recovered: bool, braces_added: usize) {
         let source = caption_container(raw).map_or(raw, |(source, _)| source);
         let error = serde_json::from_str::<Value>(source).err();
         let (category, line, column, offset) = error.as_ref().map_or_else(
@@ -1481,7 +1516,7 @@ Transkrip:
             .skip(redacted.chars().count().saturating_sub(120))
             .collect();
         eprintln!(
-            "{context}: recovered={recovered} answer_chars={} serde_category={category:?} line={line} column={column} near_error={near:?} tail={tail:?}",
+            "{context}: recovered={recovered} braces_added={braces_added} answer_chars={} serde_category={category:?} line={line} column={column} near_error={near:?} tail={tail:?}",
             raw.chars().count(),
         );
     }
@@ -1722,6 +1757,95 @@ fn caption_container(raw: &str) -> Option<(&str, Option<Value>)> {
                 || matches!(object_list(value, MOMENT_LIST_KEYS, false), Some(Ok(_)))
         })
     })
+}
+
+fn repair_caption_answer(raw: &str, batch_size: Option<usize>) -> Option<(Vec<Value>, usize)> {
+    let (source, None) = caption_container(raw)? else {
+        return None;
+    };
+    let source = source.trim_end().strip_suffix("```").unwrap_or(source);
+    let wrapper = if let Some(body) = source.strip_prefix('{') {
+        let (key, value) = json_field(body.trim_start())?;
+        if !MOMENT_LIST_KEYS.contains(&key.as_str()) || !value.starts_with('[') {
+            return None;
+        }
+        Some(key)
+    } else {
+        None
+    };
+    let list_depth = if wrapper.is_some() { 2 } else { 1 };
+    let mut stack = Vec::new();
+    let mut repaired = String::with_capacity(source.len());
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut seen_index = false;
+    let mut braces_added = 0;
+    for (i, ch) in source.char_indices() {
+        if quoted {
+            if ch == '"' && !escaped {
+                quoted = false;
+            }
+            escaped = !escaped && ch == '\\';
+        } else {
+            let in_item = stack.len() == list_depth + 1 && stack.ends_with(&['[', '{']);
+            let at_clip_separator = batch_size.is_some()
+                && in_item
+                && ch == ','
+                && source[i + 1..].trim_start().starts_with('{');
+            if at_clip_separator || (ch == ']' && stack.ends_with(&['[', '{'])) {
+                stack.pop();
+                repaired.push('}');
+                braces_added += 1;
+            }
+            match ch {
+                '{' | '[' => {
+                    if ch == '{' && stack.len() == list_depth && stack.last() == Some(&'[') {
+                        seen_index = false;
+                    }
+                    stack.push(ch);
+                }
+                '}' if stack.pop() != Some('{') => return None,
+                ']' if stack.pop() != Some('[') => return None,
+                '"' => {
+                    // Reject ambiguous index fields before serde can collapse duplicate keys.
+                    if batch_size.is_some()
+                        && json_field(&source[i..]).is_some_and(|(key, _)| key == "index")
+                    {
+                        if !in_item || seen_index {
+                            return None;
+                        }
+                        seen_index = true;
+                    }
+                    quoted = true;
+                }
+                _ => {}
+            }
+        }
+        repaired.push(ch);
+    }
+    if quoted || !stack.is_empty() || braces_added == 0 {
+        return None;
+    }
+    let mut value: Value = serde_json::from_str(&repaired).ok()?;
+    if let Some(key) = wrapper {
+        value = value.get_mut(key)?.take();
+    }
+    let Value::Array(items) = value else {
+        return None;
+    };
+    if items.is_empty() || items.iter().any(|item| !item.is_object()) {
+        return None;
+    }
+    if let Some(count) = batch_size {
+        let mut indexes = HashSet::new();
+        if items
+            .iter()
+            .any(|item| !index(&item["index"], count).is_some_and(|i| indexes.insert(i)))
+        {
+            return None;
+        }
+    }
+    Some((items, braces_added))
 }
 
 fn recover_caption_items(raw: &str) -> Vec<Value> {
@@ -3316,16 +3440,22 @@ mod tests {
     }
 
     async fn mock_caption_answers<const N: usize>(
-        answers: [&'static str; N],
+        answers: [&str; N],
     ) -> (LlmClient, tokio::task::JoinHandle<Vec<bool>>) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let answers = answers.map(str::to_owned);
         let server = tokio::spawn(async move {
             let mut token_saver_headers = Vec::new();
             for answer in answers {
-                let (socket, _) = listener.accept().await.unwrap();
+                let Ok(connection) =
+                    tokio::time::timeout(Duration::from_secs(1), listener.accept()).await
+                else {
+                    break;
+                };
+                let (socket, _) = connection.unwrap();
                 let mut socket = BufReader::new(socket);
                 let mut token_saver_off = false;
                 loop {
@@ -3401,6 +3531,98 @@ mod tests {
                 youtube
             );
             assert_eq!(server.await.unwrap(), [true, true]);
+        }
+    }
+
+    #[tokio::test]
+    async fn regeneration_repairs_the_reported_tail_and_keeps_all_platform_fields_on_first_call() {
+        let malformed = r#"[{"index":0,"caption":"The derby starts now.","hashtags":["derby"],"platforms":{
+            "youtube":{"title":"Derby kickoff","caption":"The captain starts on YouTube.","ctaLine":"Pick your opener before kickoff.","pinnedComment":"Captain or academy striker?","tags":["derby kickoff","academy striker"],"hashtags":["derby"]},
+            "tiktok":{"title":"Kickoff on TikTok","caption":"The academy striker starts on TikTok.","ctaLine":"Send this to your derby rival.","pinnedComment":"Captain or academy striker?","hashtags":["kickoff"]},
+            "instagram":{"title":"Derby day on Instagram","caption":"The captain walks out on Instagram.","ctaLine":"Save the derby lineup.","pinnedComment":"Captain or academy striker?","hashtags":["lineup"]}}]"#;
+        assert!(malformed.ends_with("]}}]"));
+        assert!(serde_json::from_str::<Value>(malformed).is_err());
+        let complete = format!("{}}}]", malformed.strip_suffix(']').unwrap());
+        let items: Vec<Value> = serde_json::from_str(&complete).unwrap();
+        let request = CaptionRequest::from_value(&json!({"title": "Derby kickoff"}));
+        let expected =
+            caption_item(&items[0], &request.title, &[], &request.caption_options).unwrap();
+        let (client, server) =
+            mock_caption_answers([malformed, r#"[{"caption":"The second half starts now."}]"#])
+                .await;
+        let result = client.regenerate_caption(&request).await.unwrap();
+        assert_eq!(result, expected);
+        assert_eq!(server.await.unwrap(), [true]);
+    }
+
+    #[tokio::test]
+    async fn batch_repairs_missing_braces_in_first_middle_and_last_clips() {
+        let indexes = [2, 0, 1];
+        let clips = indexes.map(|i| {
+            json!({
+                "index": i,
+                "caption": format!("Caption {i} with literal \"}}, {{\" and ] brackets."),
+                "platforms": {"youtube": {"caption": format!("YouTube caption {i}.")}},
+            })
+        });
+        let malformed = format!(
+            "[{}]",
+            clips
+                .iter()
+                .map(|clip| {
+                    let text = clip.to_string();
+                    text.strip_suffix('}').unwrap().to_owned()
+                })
+                .collect::<Vec<_>>()
+                .join(",\n")
+        );
+        let (repaired, braces_added) = repair_caption_answer(&malformed, Some(3)).unwrap();
+        assert_eq!(braces_added, 3);
+        assert_eq!(repaired, clips);
+
+        let moments = [0, 1, 2].map(|i| Moment {
+            title: format!("Derby clip {i}"),
+            ..Moment::default()
+        });
+        let (client, server) = mock_caption_answers([&malformed]).await;
+        let results = client
+            .generate_captions(&moments, &[], "auto", &[], None, &CaptionOptions::default())
+            .await;
+        for (i, result) in results.into_iter().enumerate() {
+            let result = result.unwrap();
+            assert_eq!(
+                result.caption,
+                format!("Caption {i} with literal \"}}, {{\" and ] brackets.")
+            );
+            assert_eq!(
+                result.platform_captions.unwrap().youtube.unwrap().caption,
+                format!("YouTube caption {i}.")
+            );
+        }
+        assert_eq!(server.await.unwrap(), [true]);
+    }
+
+    #[test]
+    fn brace_repair_rejects_truncation_and_ambiguous_batch_indexes() {
+        let cut_inside = r#"[{"index":0,"caption":"They wrote ]}}]"#;
+        let cut_after = r#"[{"index":0,"caption":"Caption is complete.","hashtags":["derby"]"#;
+        for raw in [cut_inside, cut_after] {
+            assert!(repair_caption_answer(raw, None).is_none());
+            assert!(repair_caption_answer(raw, Some(2)).is_none());
+        }
+        assert!(recover_caption_items(cut_inside)[0]["caption"].is_null());
+        assert_eq!(
+            recover_caption_items(cut_after)[0]["caption"],
+            "Caption is complete."
+        );
+        for raw in [
+            r#"[{"index":0,"caption":"First.",{"caption":"Missing index."}]"#,
+            r#"[{"index":0,"caption":"First.",{"index":0,"caption":"Duplicate index."}]"#,
+            r#"[{"index":0,"caption":"First.",{"index":2,"caption":"Out of range."}]"#,
+            r#"[{"index":0,"caption":"First.",{"index":0,"index":1,"caption":"Repeated field."}]"#,
+            r#"[{"index":0,"caption":"First.","nested":{"index":1,"caption":"Nested."}]"#,
+        ] {
+            assert!(repair_caption_answer(raw, Some(2)).is_none(), "{raw}");
         }
     }
 
