@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- Rescued complete social captions and hashtags from malformed AI replies, and accepted extra text after a complete JSON answer.
+  <!-- id: Memulihkan caption sosial dan hashtag yang utuh dari jawaban AI yang rusak, serta menerima teks tambahan setelah jawaban JSON yang lengkap. -->
+
 ## v0.1.44 - 2026-12-26
 
 ### New Features
