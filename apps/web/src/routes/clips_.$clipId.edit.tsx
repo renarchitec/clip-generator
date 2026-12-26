@@ -2999,11 +2999,11 @@ function Editor({ data }: { data: EditorData }) {
     : editorCaptionStyle
   const autoFacecam = outputAspectRatio === "9:16" && s.facecam && !s.twoSpeakers && !splitScreen?.enabled
   const facecamSeam = layout ? (layout.swap ? 1 - layout.ratio : layout.ratio) : autoFacecam ? 840 / 1920 : undefined
-  const hookPositionCenter = liveHookCenter(
+  const { center: hookPositionCenter, overlapsCaptions } = liveHookCenter(
     hookOverlayPosition,
     s.captions ? hookCaptionStyle : undefined,
     Boolean(outputAspectRatio === "9:16" && s.twoSpeakers && !splitScreen?.enabled && !layout),
-    Boolean(s.microPrompt?.enabled),
+    Boolean(s.microPrompt?.enabled && hookOverlayDuration === "full_clip"),
     facecamSeam,
   )
   const overlayProps = {
@@ -4817,6 +4817,8 @@ function Editor({ data }: { data: EditorData }) {
                       {hookDisplayMode === "live_overlay" && (
                         <HookOverlayPositionControl
                           value={hookOverlayPosition}
+                          center={hookPositionCenter}
+                          overlapsCaptions={overlapsCaptions}
                           onChange={(position) => {
                             patch({ hookOverlayPosition: position })
                             setShowHookPreview(true)

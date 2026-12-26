@@ -2059,7 +2059,7 @@ impl Pipeline {
                     hook.position,
                     options.captions.then(|| style.as_ref().unwrap_or(&default_style)),
                     two,
-                    overlays.badge.is_some(),
+                    overlays.badge.is_some() && matches!(hook.duration, HookOverlayDuration::FullClip),
                     seam,
                 );
                 chain.extend(hook_thumbnail::live_banner_filter(

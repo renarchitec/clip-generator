@@ -2548,11 +2548,11 @@ function Dashboard() {
   const hookCaptionStyle = splitScreen.enabled && !threePanel && captionStyle.positionY == null
     ? { ...captionStyle, positionY: seam } : captionStyle
   const autoFacecam = aspectRatio === "9:16" && facecam && !twoSpeakers && !splitScreen.enabled
-  const hookPositionCenter = liveHookCenter(
+  const { center: hookPositionCenter, overlapsCaptions } = liveHookCenter(
     hookOverlayPosition,
     captions ? hookCaptionStyle : undefined,
     aspectRatio === "9:16" && twoSpeakers && !splitScreen.enabled,
-    Boolean(microPrompt?.enabled),
+    Boolean(microPrompt?.enabled && hookOverlayDuration === "full_clip"),
     autoFacecam ? 840 / 1920 : undefined,
   )
   const renderOutputOverlay = (overCrop: boolean) => (
@@ -4252,6 +4252,8 @@ function Dashboard() {
                         {hookDisplayMode === "live_overlay" && (
                           <HookOverlayPositionControl
                             value={hookOverlayPosition}
+                            center={hookPositionCenter}
+                            overlapsCaptions={overlapsCaptions}
                             onChange={(position) => {
                               setHookOverlayPosition(position)
                               setShowHookPreview(true)

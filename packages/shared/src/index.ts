@@ -545,34 +545,42 @@ export function liveHookCenter(
   twoSpeakers = false,
   badge = false,
   seam?: number,
-): number | undefined {
-  if (position === 'middle') return 0.5;
-  if (position !== 'bottom') return undefined;
-
-  const blocked: [start: number, end: number][] = [];
-  if (badge) blocked.push([0.66, 0.86]);
-  if (seam !== undefined) blocked.push([seam - 0.01, seam + 0.01]);
+): { center?: number; overlapsCaptions: boolean } {
+  const halfBanner = LIVE_HOOK_HEIGHT_FRACTION / 2;
+  let captionBand: [start: number, end: number] | undefined;
+  let badgeCaptionBand: [start: number, end: number] | undefined;
   if (captionStyle) {
-    // Reserve two caption lines plus effects, including the centered badge-time layout.
+    // Reserve two caption lines plus effects. Captions that shift for the badge only inform the hint.
     const height = 2.6 * captionStyle.fontSize / 1920 + 0.015;
-    const center = captionStyle.positionY ??
+    const y = captionStyle.positionY ??
       (captionStyle.position === 'center' ||
         (twoSpeakers && captionStyle.preset !== 'custom' && captionStyle.position === 'bottom') ? 0.5 : undefined);
-    if (center !== undefined) blocked.push([center - height / 2, center + height / 2]);
-    else if (captionStyle.position === 'top') blocked.push([0.12, 0.12 + height]);
-    else blocked.push([0.82 - height, 0.82]);
-    if (badge && (center === undefined ? captionStyle.position === 'bottom' : center >= 0.55 && center <= 0.83)) {
-      blocked.push([0.5 - height / 2, 0.5 + height / 2]);
+    if (y !== undefined) captionBand = [y - height / 2, y + height / 2];
+    else if (captionStyle.position === 'top') captionBand = [0.12, 0.12 + height];
+    else captionBand = [0.82 - height, 0.82];
+    if (badge && (y === undefined ? captionStyle.position === 'bottom' : y >= 0.55 && y <= 0.83)) {
+      badgeCaptionBand = [0.5 - height / 2, 0.5 + height / 2];
     }
   }
 
-  const clearance = LIVE_HOOK_HEIGHT_FRACTION / 2 + 0.01;
-  let center = 0.75;
-  blocked.sort(([a], [b]) => b - a);
-  for (const [start, end] of blocked) {
-    if (center + clearance > start && center - clearance < end) center = start - clearance;
+  let center = position === 'middle' ? 0.5 : undefined;
+  if (position === 'bottom') {
+    const blocked: [start: number, end: number][] = [];
+    if (badge) blocked.push([0.66, 0.86]);
+    if (seam !== undefined) blocked.push([seam - 0.01, seam + 0.01]);
+    if (captionBand) blocked.push(captionBand);
+    const clearance = halfBanner + 0.01;
+    center = 0.75;
+    blocked.sort(([a], [b]) => b - a);
+    for (const [start, end] of blocked) {
+      if (center + clearance > start && center - clearance < end) center = start - clearance;
+    }
+    center = Math.max(clearance, center);
   }
-  return Math.max(clearance, center);
+  const headlineY = center ?? 0.15 + halfBanner;
+  const overlaps = (band: [number, number] | undefined) =>
+    Boolean(band && headlineY + halfBanner > band[0] && headlineY - halfBanner < band[1]);
+  return { center, overlapsCaptions: overlaps(captionBand) || overlaps(badgeCaptionBand) };
 }
 
 export interface HookPresentationSettings {

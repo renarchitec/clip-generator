@@ -170,11 +170,17 @@ const hookPositionIcons = { top: PanelTop, middle: AlignVerticalJustifyCenter, b
 export function HookOverlayPositionControl({
   value,
   onChange,
+  center,
+  overlapsCaptions,
 }: {
   value: HookOverlayPosition
   onChange: (value: HookOverlayPosition) => void
+  center?: number
+  overlapsCaptions: boolean
 }) {
   const t = useT()
+  const hint = value === "bottom" && center !== undefined && center <= 0.5
+    ? t.hookOverlayBottomRaised : overlapsCaptions ? t.hookOverlayCaptionOverlap : ""
   return (
     <div className="space-y-1.5">
       <span className="block text-xs font-medium text-foreground">{t.hookOverlayPositionLabel}</span>
@@ -206,6 +212,7 @@ export function HookOverlayPositionControl({
           )
         })}
       </ToggleGroup>
+      <p role="status" className={hint ? "text-xs text-foreground" : "sr-only"}>{hint}</p>
     </div>
   )
 }

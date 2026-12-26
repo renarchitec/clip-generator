@@ -17,13 +17,23 @@ import {
 
 test("live hook placement keeps the legacy top and clears caption, badge and seam bands", () => {
   const caption = CAPTION_PRESET_STYLES.hook
-  assert.equal(liveHookCenter(null), undefined)
-  assert.equal(liveHookCenter("top"), undefined)
-  assert.equal(liveHookCenter("middle"), 0.5)
-  assert.equal(liveHookCenter("bottom"), 0.75)
-  assert.ok(Math.abs(liveHookCenter("bottom", caption)! - 0.6216667) < 1e-6)
-  assert.ok(Math.abs(liveHookCenter("bottom", caption, false, false, 0.62)! - 0.535) < 1e-6)
-  assert.ok(liveHookCenter("bottom", caption, false, true)! + 0.065 < 0.66)
+  assert.equal(liveHookCenter(null).center, undefined)
+  assert.equal(liveHookCenter("top").center, undefined)
+  assert.equal(liveHookCenter("middle").center, 0.5)
+  assert.equal(liveHookCenter("bottom").center, 0.75)
+  assert.ok(Math.abs(liveHookCenter("bottom", caption).center! - 0.6216667) < 1e-6)
+  assert.ok(Math.abs(liveHookCenter("bottom", caption, false, false, 0.62).center! - 0.535) < 1e-6)
+  assert.equal(liveHookCenter("middle", caption, true).overlapsCaptions, true)
+  assert.equal(liveHookCenter("middle", caption).overlapsCaptions, false)
+  assert.equal(liveHookCenter("top", { ...caption, position: "top" }).overlapsCaptions, true)
+
+  const timedBadge = liveHookCenter("bottom", caption, false, false)
+  assert.ok(Math.abs(timedBadge.center! - 0.6216667) < 1e-6)
+  assert.equal(timedBadge.overlapsCaptions, false)
+  const fullClipBadge = liveHookCenter("bottom", caption, false, true)
+  assert.ok(Math.abs(fullClipBadge.center! - 0.585) < 1e-6)
+  assert.equal(fullClipBadge.overlapsCaptions, true)
+  assert.ok(liveHookCenter("bottom", caption, true, true).center! < 0.5)
 })
 
 test("sortReviewCandidates orders by goal, debate, share/save, and viral with graceful legacy fallback", () => {

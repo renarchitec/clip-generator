@@ -361,7 +361,7 @@ export function HookThumbnailOverlay({
       data-hook-display-mode={displayMode}
       data-testid={compact ? "hook-template-inline-overlay" : "hook-thumbnail-overlay"}
       aria-hidden="true"
-      className={`pointer-events-none absolute inset-0 z-[12] select-none overflow-hidden ${!isLiveOverlay && !hasFrame ? "bg-zinc-950/60" : ""}`}
+      className={`pointer-events-none absolute inset-0 select-none overflow-hidden ${isLiveOverlay ? "z-[21]" : "z-[12]"} ${!isLiveOverlay && !hasFrame ? "bg-zinc-950/60" : ""}`}
     >
       <div
         className="absolute inset-0"

@@ -1801,9 +1801,6 @@ pub(crate) fn live_hook_center(
             None if style.position == "top" => (0.12, 0.12 + height),
             None => (0.82 - height, 0.82),
         });
-        if badge && center.map_or(style.position == "bottom", |y| (0.55..=0.83).contains(&y)) {
-            blocked.push((0.5 - height / 2., 0.5 + height / 2.));
-        }
     }
 
     let clearance = LIVE_HOOK_HEIGHT_FRACTION / 2. + 0.01;
