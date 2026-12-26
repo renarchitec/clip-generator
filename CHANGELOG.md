@@ -6,6 +6,8 @@
 
 - Updated the remaining `rencraft.site` addresses (Wikimedia contact info, Umami analytics default, legal-page intro, and Dokploy deploy workflow) to `rencraft.tech`. The desktop app needs a release to pick up these bundled defaults.
   <!-- id: Memperbarui sisa alamat `rencraft.site` (info kontak Wikimedia, default analitik Umami, intro halaman legal, dan workflow deploy Dokploy) ke `rencraft.tech`. Aplikasi desktop perlu rilis baru untuk mengambil default bawaan ini. -->
+- Workspace shows errors only for the job you open. You can still retry any failed job from Jobs.
+  <!-- id: Workspace hanya menampilkan galat untuk job yang sedang dibuka. Semua job gagal tetap bisa dicoba ulang di halaman Jobs. -->
 
 ## v0.1.43 - 2026-12-21
 
