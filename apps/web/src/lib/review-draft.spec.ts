@@ -35,11 +35,14 @@ const sample: ReviewDraft = {
   selectedCueStart: 1,
   selectedCueEnd: 4,
   hookMotion: { entrance: "none", exit: "none" },
+  hookOverlayPosition: "middle",
 }
 
 // 1. Save and load
 saveReviewDraft(sample)
 assert.deepEqual(loadReviewDraft(), sample)
+store.set("clipper-review-draft", JSON.stringify({ ...sample, hookOverlayPosition: "left" }))
+assert.equal(loadReviewDraft()?.hookOverlayPosition, undefined)
 
 const centerCropSample: ReviewDraft = { ...sample, reframe: "center_crop" }
 saveReviewDraft(centerCropSample)

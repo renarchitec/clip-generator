@@ -90,6 +90,7 @@ export type Settings = Pick<
   | "hookMotion"
   | "hookDisplayMode"
   | "hookOverlayDuration"
+  | "hookOverlayPosition"
   | "microPrompt"
   | "captions"
   | "captionStyle"

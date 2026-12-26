@@ -59,6 +59,7 @@ type Props = {
   showHookPreview?: boolean
   hookDisplayMode?: HookDisplayMode
   hookOverlayDuration?: HookOverlayDuration
+  hookPositionCenter?: number
   hookVisible?: boolean
   microPromptText?: string | null
   hookTemplate?: import("@/lib/hook-template").HookTemplate
@@ -97,6 +98,7 @@ export function WatermarkOverlay({
   showHookPreview = false,
   hookDisplayMode = "intro_card",
   hookOverlayDuration,
+  hookPositionCenter,
   hookVisible = true,
   microPromptText = null,
   hookTemplate,
@@ -308,6 +310,7 @@ export function WatermarkOverlay({
               motion={hookMotion}
               displayMode={hookDisplayMode}
               overlayDuration={hookOverlayDuration}
+              positionCenter={hookPositionCenter}
               visible={hookVisible}
               microPromptText={microPromptText}
             />

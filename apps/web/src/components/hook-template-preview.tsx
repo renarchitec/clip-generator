@@ -19,6 +19,7 @@ type Props = {
   text: string
   displayMode?: HookDisplayMode
   overlayDuration?: HookOverlayDuration
+  positionCenter?: number
   motion?: HookTextMotion
   visible?: boolean
   hasMotion?: boolean
@@ -31,6 +32,7 @@ export function HookTemplatePreview({
   text,
   displayMode = DEFAULT_HOOK_DISPLAY_MODE,
   overlayDuration = DEFAULT_HOOK_OVERLAY_DURATION,
+  positionCenter,
   motion,
   visible = true,
   hasMotion = false,
@@ -102,6 +104,7 @@ export function HookTemplatePreview({
         hasFrame
         displayMode={displayMode}
         overlayDuration={overlayDuration}
+        positionCenter={positionCenter}
         motion={motion}
         visible={visible}
       />

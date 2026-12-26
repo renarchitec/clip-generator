@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { resolveMicroPromptText } from "@clipper/shared"
+import { CAPTION_PRESET_STYLES, liveHookCenter, resolveMicroPromptText } from "@clipper/shared"
 import {
   clipEngagementBucket,
   extractWorkspaceEngagement,
@@ -14,6 +14,17 @@ import {
   resolveLiveOverlayMotion,
   sortReviewCandidates,
 } from "./engagement.ts"
+
+test("live hook placement keeps the legacy top and clears caption, badge and seam bands", () => {
+  const caption = CAPTION_PRESET_STYLES.hook
+  assert.equal(liveHookCenter(null), undefined)
+  assert.equal(liveHookCenter("top"), undefined)
+  assert.equal(liveHookCenter("middle"), 0.5)
+  assert.equal(liveHookCenter("bottom"), 0.75)
+  assert.ok(Math.abs(liveHookCenter("bottom", caption)! - 0.6216667) < 1e-6)
+  assert.ok(Math.abs(liveHookCenter("bottom", caption, false, false, 0.62)! - 0.535) < 1e-6)
+  assert.ok(liveHookCenter("bottom", caption, false, true)! + 0.065 < 0.66)
+})
 
 test("sortReviewCandidates orders by goal, debate, share/save, and viral with graceful legacy fallback", () => {
   const candidates = [

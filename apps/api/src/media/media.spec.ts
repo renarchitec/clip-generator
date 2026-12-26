@@ -397,9 +397,14 @@ test('workspace selection defaults survive retries and legacy retries keep intro
   const meta = { type: 'body' as const, metatype: CreateJobDto };
   await assert.rejects(pipe.transform({ ...create, hookOverlayDuration: '3.2' }, meta), BadRequestException);
   await assert.rejects(pipe.transform({ ...create, hookOverlayDuration: 3 }, meta), BadRequestException);
-  const dto = await pipe.transform({ ...create, microPrompt: { presetId: 'debate', enabled: false } }, meta);
+  await assert.rejects(pipe.transform({ ...create, hookOverlayPosition: 'left' }, meta), BadRequestException);
+  const dto = await pipe.transform({
+    ...create, hookOverlayPosition: 'bottom', microPrompt: { presetId: 'debate', enabled: false },
+  }, meta);
   await jobs.create(dto, userId);
   assert.equal(queued.hookOverlayDuration, 'full_clip');
+  assert.equal(queued.hookOverlayPosition, 'bottom');
+  assert.equal(saved.hookOverlayPosition, 'bottom');
   assert.equal(queued.youtubeCategoryId, '20');
   assert.equal(queued.clipGoal, 'debate_comment');
   assert.deepEqual(queued.microPrompt, { presetId: 'debate', enabled: false });
@@ -411,10 +416,12 @@ test('workspace selection defaults survive retries and legacy retries keep intro
   assert.deepEqual(queued.workspaceContext, context);
   assert.equal(queued.clipGoal, 'debate_comment');
   assert.equal(queued.hookOverlayDuration, 'full_clip');
+  assert.equal(queued.hookOverlayPosition, 'bottom');
 
-  saved = { ...saved, hookDisplayMode: null, hookOverlayDuration: null, microPrompt: null, youtubeCategoryId: null, workspaceContext: null, clipGoal: null };
+  saved = { ...saved, hookDisplayMode: null, hookOverlayDuration: null, hookOverlayPosition: null, microPrompt: null, youtubeCategoryId: null, workspaceContext: null, clipGoal: null };
   await jobs.retry('job-id', userId);
   assert.equal(queued.hookDisplayMode, 'intro_card');
+  assert.equal(queued.hookOverlayPosition, null);
   assert.equal(queued.microPrompt, undefined);
   assert.equal(queued.youtubeCategoryId, undefined);
 });

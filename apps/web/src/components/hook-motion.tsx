@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react"
-import { RotateCcw } from "lucide-react"
+import { AlignVerticalJustifyCenter, PanelBottom, PanelTop, RotateCcw } from "lucide-react"
+import { HOOK_OVERLAY_POSITIONS, isHookOverlayPosition, type HookOverlayPosition } from "@clipper/shared"
 import { Button } from "@/components/ui/button"
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useT } from "@/lib/i18n"
 import {
   clampMs,
@@ -160,6 +163,51 @@ type HookMotionControlsProps = {
   motion: ReturnType<typeof useHookMotion>
   show: () => void
   hint?: string
+}
+
+const hookPositionIcons = { top: PanelTop, middle: AlignVerticalJustifyCenter, bottom: PanelBottom }
+
+export function HookOverlayPositionControl({
+  value,
+  onChange,
+}: {
+  value: HookOverlayPosition
+  onChange: (value: HookOverlayPosition) => void
+}) {
+  const t = useT()
+  return (
+    <div className="space-y-1.5">
+      <span className="block text-xs font-medium text-foreground">{t.hookOverlayPositionLabel}</span>
+      <ToggleGroup
+        aria-label={t.hookOverlayPositionLabel}
+        type="single"
+        value={value}
+        onValueChange={(next) => { if (isHookOverlayPosition(next)) onChange(next) }}
+        spacing={1}
+        className="grid w-full grid-cols-3 rounded-lg border border-border bg-background p-0.5"
+      >
+        {HOOK_OVERLAY_POSITIONS.map((position) => {
+          const Icon = hookPositionIcons[position]
+          const label = t.hookOverlayPositions[position]
+          return (
+            <Tooltip key={position}>
+              <TooltipTrigger asChild>
+                <ToggleGroupItem
+                  value={position}
+                  aria-label={label}
+                  size="sm"
+                  className="min-h-[44px] cursor-pointer rounded-md aria-checked:bg-accent aria-checked:text-accent-foreground sm:min-h-8"
+                >
+                  <Icon aria-hidden="true" />
+                </ToggleGroupItem>
+              </TooltipTrigger>
+              <TooltipContent>{label}</TooltipContent>
+            </Tooltip>
+          )
+        })}
+      </ToggleGroup>
+    </div>
+  )
 }
 
 export function HookMotionControls({ motion, show, hint }: HookMotionControlsProps) {

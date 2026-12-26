@@ -529,10 +529,57 @@ export function resolveMicroPromptText(
     .trim();
 }
 
+export const HOOK_OVERLAY_POSITIONS = ['top', 'middle', 'bottom'] as const;
+export type HookOverlayPosition = (typeof HOOK_OVERLAY_POSITIONS)[number];
+
+export function isHookOverlayPosition(value: unknown): value is HookOverlayPosition {
+  return HOOK_OVERLAY_POSITIONS.some((position) => position === value);
+}
+
+export const LIVE_HOOK_HEIGHT_FRACTION = 0.13;
+
+// Keep this clearance calculation in sync with hook_thumbnail::live_hook_center.
+export function liveHookCenter(
+  position: HookOverlayPosition | null | undefined,
+  captionStyle?: CaptionStyle,
+  twoSpeakers = false,
+  badge = false,
+  seam?: number,
+): number | undefined {
+  if (position === 'middle') return 0.5;
+  if (position !== 'bottom') return undefined;
+
+  const blocked: [start: number, end: number][] = [];
+  if (badge) blocked.push([0.66, 0.86]);
+  if (seam !== undefined) blocked.push([seam - 0.01, seam + 0.01]);
+  if (captionStyle) {
+    // Reserve two caption lines plus effects, including the centered badge-time layout.
+    const height = 2.6 * captionStyle.fontSize / 1920 + 0.015;
+    const center = captionStyle.positionY ??
+      (captionStyle.position === 'center' ||
+        (twoSpeakers && captionStyle.preset !== 'custom' && captionStyle.position === 'bottom') ? 0.5 : undefined);
+    if (center !== undefined) blocked.push([center - height / 2, center + height / 2]);
+    else if (captionStyle.position === 'top') blocked.push([0.12, 0.12 + height]);
+    else blocked.push([0.82 - height, 0.82]);
+    if (badge && (center === undefined ? captionStyle.position === 'bottom' : center >= 0.55 && center <= 0.83)) {
+      blocked.push([0.5 - height / 2, 0.5 + height / 2]);
+    }
+  }
+
+  const clearance = LIVE_HOOK_HEIGHT_FRACTION / 2 + 0.01;
+  let center = 0.75;
+  blocked.sort(([a], [b]) => b - a);
+  for (const [start, end] of blocked) {
+    if (center + clearance > start && center - clearance < end) center = start - clearance;
+  }
+  return Math.max(clearance, center);
+}
+
 export interface HookPresentationSettings {
   /** Absent on legacy records, which use intro_card. */
   hookDisplayMode?: HookDisplayMode;
   hookOverlayDuration?: HookOverlayDuration;
+  hookOverlayPosition?: HookOverlayPosition | null;
   microPrompt?: MicroPromptConfig;
 }
 

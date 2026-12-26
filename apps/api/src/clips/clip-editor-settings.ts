@@ -33,7 +33,7 @@ import {
 import type { ClipEditorSettings, MediaCutSegment, SaveClipEditorRequest, SplitPart, SplitScreenConfig } from '@clipper/shared';
 import { CreateJobDto } from '../jobs/dto/create-job.dto';
 import { watermarkListSchema, watermarkSettingsSchema } from '../watermarks/watermark-helpers';
-import { hookDisplayModeSchema, hookOverlayDurationSchema, microPromptSchema } from '../workspaces/engagement-settings';
+import { hookDisplayModeSchema, hookOverlayDurationSchema, hookOverlayPositionSchema, microPromptSchema } from '../workspaces/engagement-settings';
 import {
   canonicalizePrimaryCuts,
   normalizeCaptionCueEditsSyntax,
@@ -328,6 +328,7 @@ const settingsSchema = z.object({
   hookBanner: z.boolean().optional(),
   hookDisplayMode: hookDisplayModeSchema.optional(),
   hookOverlayDuration: hookOverlayDurationSchema.optional(),
+  hookOverlayPosition: hookOverlayPositionSchema.optional(),
   microPrompt: microPromptSchema.optional(),
   hookTemplate: z.enum(HOOK_TEMPLATES).optional(),
   hookMotion: z.object({

@@ -1,6 +1,7 @@
 import {
   HOOK_DISPLAY_MODES,
   HOOK_OVERLAY_DURATION_PRESETS,
+  HOOK_OVERLAY_POSITIONS,
   CLIP_GOALS,
   MICRO_PROMPT_PRESET_IDS,
   isClipGoal,
@@ -14,6 +15,7 @@ import {
 import { z } from 'zod';
 
 export const hookDisplayModeSchema = z.enum(HOOK_DISPLAY_MODES);
+export const hookOverlayPositionSchema = z.enum(HOOK_OVERLAY_POSITIONS).nullable();
 export const hookOverlayDurationSchema = z.custom<HookOverlayDuration>(
   (value) => value === 'full_clip' || HOOK_OVERLAY_DURATION_PRESETS.some((seconds) => value === seconds),
 );
@@ -55,11 +57,13 @@ export const engagementSettingsKeys = [
 export function readEngagementSettings(raw: Partial<Record<keyof WorkspaceEngagementSettings, unknown>>): WorkspaceEngagementSettings {
   const mode = hookDisplayModeSchema.safeParse(raw.hookDisplayMode);
   const duration = hookOverlayDurationSchema.safeParse(raw.hookOverlayDuration);
+  const position = hookOverlayPositionSchema.safeParse(raw.hookOverlayPosition);
   const prompt = microPromptSchema.safeParse(raw.microPrompt);
   const youtubeCategoryId = normalizeYoutubeCategoryId(raw.youtubeCategoryId);
   return {
     ...(mode.success ? { hookDisplayMode: mode.data } : {}),
     ...(duration.success ? { hookOverlayDuration: duration.data } : {}),
+    ...(position.success ? { hookOverlayPosition: position.data } : {}),
     ...(prompt.success ? { microPrompt: prompt.data } : {}),
     ...(youtubeCategoryId ? { youtubeCategoryId } : {}),
   };

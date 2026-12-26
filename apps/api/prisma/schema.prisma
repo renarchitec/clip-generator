@@ -152,6 +152,7 @@ model Job {
   hookMotionExit     String   @default("none")
   hookDisplayMode     String?
   hookOverlayDuration Json?
+  hookOverlayPosition String?
   microPrompt         Json?
   clipGoal            String?
   workspaceContext    Json?

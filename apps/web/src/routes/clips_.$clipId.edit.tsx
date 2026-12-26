@@ -1,5 +1,5 @@
 import { useLayerAssets, useLayerTools } from "@/components/layer-tools"
-import { resolveMicroPromptText } from "@clipper/shared"
+import { liveHookCenter, resolveMicroPromptText, resolveTwoPanelPcts } from "@clipper/shared"
 import {
   DEFAULT_FREE_CROP,
   freeCropWindow,
@@ -11,7 +11,7 @@ import {
   seedInitialFreeCropLayer,
   createAddedFreeCropLayer,
 } from "@/lib/free-crop"
-import { HookMotionControls, useHookMotion } from "@/components/hook-motion"
+import { HookMotionControls, HookOverlayPositionControl, useHookMotion } from "@/components/hook-motion"
 import { isNoHookMotion, parseHookMotion } from "@/lib/hook-motion"
 import {
   HOOK_DISPLAY_MODES,
@@ -1412,6 +1412,7 @@ function Editor({ data }: { data: EditorData }) {
   )
   const hookDisplayMode = resolveEditorHookDisplayMode(s.hookDisplayMode)
   const hookOverlayDuration = normalizeHookOverlayDuration(s.hookOverlayDuration)
+  const hookOverlayPosition = s.hookOverlayPosition ?? "top"
   const [hookPlaybackMs, setHookPlaybackMs] = useState(0)
   useEffect(() => {
     if (!showHookPreview || !playing) return
@@ -2992,6 +2993,19 @@ function Editor({ data }: { data: EditorData }) {
     ],
   )
 
+  const editorCaptionStyle = s.captionStyle ?? DEFAULT_CAPTION_STYLE
+  const hookCaptionStyle = isTwoPanelSplit && splitScreen && !layout && editorCaptionStyle.positionY == null
+    ? { ...editorCaptionStyle, positionY: resolveTwoPanelPcts(splitScreen).topPct / 100 }
+    : editorCaptionStyle
+  const autoFacecam = outputAspectRatio === "9:16" && s.facecam && !s.twoSpeakers && !splitScreen?.enabled
+  const facecamSeam = layout ? (layout.swap ? 1 - layout.ratio : layout.ratio) : autoFacecam ? 840 / 1920 : undefined
+  const hookPositionCenter = liveHookCenter(
+    hookOverlayPosition,
+    s.captions ? hookCaptionStyle : undefined,
+    Boolean(outputAspectRatio === "9:16" && s.twoSpeakers && !splitScreen?.enabled && !layout),
+    Boolean(s.microPrompt?.enabled),
+    facecamSeam,
+  )
   const overlayProps = {
     embedded: true,
     aspectRatio: outputAspectRatio,
@@ -3005,7 +3019,7 @@ function Editor({ data }: { data: EditorData }) {
       handleUpdateWatermarkLayer(layerId, () => next)
     },
     captions: s.captions,
-    captionStyle: s.captionStyle ?? DEFAULT_CAPTION_STYLE,
+    captionStyle: editorCaptionStyle,
     activeCaption,
     hasTimedCaptions: Boolean(captionSource),
     motionSample: activeMotionSample,
@@ -3017,6 +3031,7 @@ function Editor({ data }: { data: EditorData }) {
     showHookPreview: showHookPreview && Boolean(s.hookBanner),
     hookDisplayMode,
     hookOverlayDuration,
+    hookPositionCenter,
     hookVisible: hookMotion.overlayVisible,
     microPromptText: microPromptPreviewText,
     hookTemplate: parseHookTemplate(s.hookTemplate),
@@ -4686,6 +4701,7 @@ function Editor({ data }: { data: EditorData }) {
                         text={s.hookText?.trim() || clip.title || t.hookPreviewSample}
                         displayMode={hookDisplayMode}
                         overlayDuration={hookOverlayDuration}
+                        positionCenter={hookPositionCenter}
                         motion={showHookPreview ? hookMotion.style : undefined}
                         visible={showHookPreview ? hookMotion.overlayVisible : true}
                         hasMotion={!isNoHookMotion(hookMotion.pair)}
@@ -4798,6 +4814,15 @@ function Editor({ data }: { data: EditorData }) {
                         </div>
                       )}
 
+                      {hookDisplayMode === "live_overlay" && (
+                        <HookOverlayPositionControl
+                          value={hookOverlayPosition}
+                          onChange={(position) => {
+                            patch({ hookOverlayPosition: position })
+                            setShowHookPreview(true)
+                          }}
+                        />
+                      )}
                       <HookMotionControls
                         motion={hookMotion}
                         show={() => { video.current?.pause(); setShowHookPreview(true) }}
