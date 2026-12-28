@@ -76,7 +76,7 @@ import {
 } from "@/lib/free-crop"
 import {OutputLayoutMenu,WorkspaceLayoutPreview,useWorkspaceLayoutLabel,type WorkspaceLayoutChoice} from "@/components/workspace-layout-preview"
 import {resolveWorkspaceLayout} from "@/lib/workspace-layout"
-import { createFileRoute, Link, redirect, useHydrated, useNavigate, useSearch } from "@tanstack/react-router"
+import { ClientOnly, createFileRoute, Link, redirect, useNavigate, useSearch } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useForm } from "@tanstack/react-form"
 import { ArrowDown, ArrowUp, ArrowUpRight, AudioLines, BookmarkCheck, CalendarClock, Captions, CheckCircle2, ChevronDown, CircleAlert, Image as ImageIcon, Inbox, Layers, LayoutPanelTop, ListChecks, LoaderCircle, Lock, PanelTop, Pencil, Play, Plus, Radio, RefreshCw, Scan, Scissors, Sparkles, Square, Subtitles, Ungroup, Users, Video, X } from "lucide-react"
@@ -299,6 +299,15 @@ import { FirstClipGuide } from '@/components/first-clip-guide'
 
 function Dashboard() {
   const { user } = Route.useRouteContext() as { user: User }
+  const t = useT()
+  return <WorkspaceShell user={user} viewport="panels">
+    <ClientOnly fallback={<Skeleton role="status" aria-label={t.loading} className="h-full min-h-96 w-full rounded-xl" />}>
+      <WorkspaceComposer user={user} />
+    </ClientOnly>
+  </WorkspaceShell>
+}
+
+function WorkspaceComposer({ user }: { user: User }) {
   const isDemo = user.role === "demo"
   const maxTargetDurationSec = isDemo ? 60 : 180
   const maxCustomMinutes = isDemo ? 120 : 600
@@ -2623,8 +2632,7 @@ function Dashboard() {
   const outputOverlay = renderOutputOverlay(cropEditing)
   const showNextStep = mode === "auto" && !isDemo && !isEditing && !isLive
   // Match the server's Review markup until the browser can display the tab's saved choice.
-  const hydrated = useHydrated()
-  const scanFirst = mode === "auto" && (!hydrated || reviewFirst)
+  const scanFirst = mode === "auto" && reviewFirst
   const scanInSourceBar = showNextStep && scanFirst
   const SubmitIcon = submitting || blockingJob ? LoaderCircle
     : showNextStep ? (scanFirst ? ListChecks : Scissors)
@@ -2692,7 +2700,7 @@ function Dashboard() {
     </>
   )
 
-  return <WorkspaceShell user={user} viewport="panels">
+  return <>
     <div className="lg:flex lg:min-h-full lg:flex-col">
       <DesktopToolsBanner />
       <FirstClipGuide key={user.id} account={user.id} />
@@ -5099,5 +5107,5 @@ function Dashboard() {
         />
       )
     })()}
-  </WorkspaceShell>
+  </>
 }
