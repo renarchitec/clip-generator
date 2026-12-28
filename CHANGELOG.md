@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.1.46 - 2026-12-28
+
+### Improvements
+
+- Navigation now sits in the sidebar on desktop. The source form is at the top of Workspace with a paste-link button, and the preview is larger.
+  <!-- id: Navigasi kini berada di sidebar pada desktop. Formulir sumber ada di bagian atas Workspace dengan tombol tempel tautan, dan pratinjau lebih besar. -->
+
+### Fixes
+
+- Merging clips with a new hook no longer leaves old title intro cards in the result, and existing clips do not need to be re-rendered.
+  <!-- id: Menggabungkan klip dengan hook baru tidak lagi menyisakan kartu intro judul lama di hasil, dan klip yang sudah ada tidak perlu dirender ulang. -->
+
 ## v0.1.45 - 2026-12-26
 
 ### Fixes
