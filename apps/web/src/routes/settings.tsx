@@ -1,7 +1,7 @@
 import { DesktopSettings } from "@/components/desktop-settings"
 import { ImageGenSettings } from "@/components/image-gen-settings"
 import { useRuntime } from "@/lib/use-runtime"
-import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router"
+import { ClientOnly, createFileRoute, redirect, useNavigate } from "@tanstack/react-router"
 import { useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 import { WorkspaceShell } from "@/components/chrome"
@@ -80,7 +80,7 @@ function SettingsPage() {
       </header>
       <div className="lg:grid lg:grid-cols-[11rem_minmax(0,1fr)] lg:gap-10 xl:grid-cols-[13rem_minmax(0,1fr)] xl:gap-12">
         <nav aria-label={t.settingsSectionsNav} className="hidden lg:block">
-          <ul className="sticky top-24 space-y-0.5 border-l border-border">
+          <ul className="sticky top-3 space-y-0.5 border-l border-border">
             {sections.map((section) => <li key={section.id}>
               <a href={`#${section.id}`} aria-current={active === section.id ? "location" : undefined} onClick={(event) => {
                 // Hash links collide with the desktop build's hash router, so scroll by hand.
@@ -90,7 +90,7 @@ function SettingsPage() {
             </li>)}
           </ul>
         </nav>
-        <div className="min-w-0 space-y-10">
+        <div className="min-w-0 space-y-10 md:[&>*]:scroll-mt-3">
           {isDesktop && <div id="desktop" className="scroll-mt-24"><DesktopSettings /></div>}
           {!isDesktop && <div id="image-gen" className="scroll-mt-24"><ImageGenSettings /></div>}
           {!isDesktop && user.role !== "demo" && <div id="ytdlp-cookies" className="scroll-mt-24 rounded-xl border border-border bg-card p-4 sm:p-5"><YtdlpCookies /></div>}
@@ -141,7 +141,7 @@ function SettingsPage() {
               <p className="mt-1 max-w-2xl text-sm text-muted-foreground">{t.apiTokens.intro}</p>
             </div>
             <div className="rounded-xl border border-border bg-card p-4 sm:p-5">
-              <ApiTokens />
+              <ClientOnly><ApiTokens /></ClientOnly>
             </div>
           </section>
         </div>
@@ -150,7 +150,6 @@ function SettingsPage() {
   </WorkspaceShell>
 }
 
-/** Tracks which settings section sits under the sticky header, for the section nav. */
 function useActiveSection(ids: string[]) {
   const [active, setActive] = useState(ids[0] ?? "")
   const key = ids.join(",")
@@ -162,7 +161,7 @@ function useActiveSection(ids: string[]) {
       for (const entry of entries) visible.set(entry.target.id, entry.isIntersecting)
       const first = targets.find((node) => visible.get(node.id))
       if (first) setActive(first.id)
-    }, { rootMargin: "-96px 0px -55% 0px" })
+    }, { rootMargin: "-12px 0px -55% 0px" })
     for (const node of targets) observer.observe(node)
     return () => observer.disconnect()
   }, [key])

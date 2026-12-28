@@ -280,7 +280,7 @@ function EditorPage() {
     : clipId
 
   return (
-    <WorkspaceShell user={user}>
+    <WorkspaceShell user={user} viewport="editor">
       {query.data ? (
         <Editor key={editorKey} data={query.data} />
       ) : query.error ? (
@@ -3189,7 +3189,7 @@ function Editor({ data }: { data: EditorData }) {
   })
 
   return (
-    <div className="flex min-w-0 flex-col gap-3 pb-20 lg:h-[calc(100dvh-86px)] lg:min-h-[600px] lg:pb-0">
+    <div className="flex min-w-0 flex-col gap-3 pb-20 lg:h-full lg:pb-0">
       {layerTools.dialog}
       {/* Studio Top Toolbar */}
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-3 py-2">
@@ -3208,12 +3208,12 @@ function Editor({ data }: { data: EditorData }) {
           <Separator orientation="vertical" className="hidden h-5 sm:block" />
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
-              <h1
+              <h2
                 title={clip.title}
                 className="truncate font-display text-sm font-semibold tracking-tight text-foreground sm:text-base"
               >
                 {clip.title}
-              </h1>
+              </h2>
               <Badge
                 variant="secondary"
                 className="hidden shrink-0 rounded-md font-mono text-[10px] font-medium sm:inline-flex"

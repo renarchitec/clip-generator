@@ -193,6 +193,8 @@
   "invalidBroll": "Finish or remove the incomplete B-roll clip.",
   "allBrollDefault": "All B-roll (default)",
   "allBrollDefaultHint": "Uses all B-roll clips automatically until you customize this moment.",
+  "pasteLink": "Paste link",
+  "pasteLinkFailed": "Couldn’t read a link. Paste it into the field.",
   "pasteImage": "Paste image",
   "pasteImageEmpty": "No image found in clipboard.",
   "pasteImageDenied": "Clipboard access was blocked. Press Cmd+V or Ctrl+V to paste.",
