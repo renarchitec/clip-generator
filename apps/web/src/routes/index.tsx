@@ -2692,15 +2692,73 @@ function Dashboard() {
     </>
   )
 
-  return <WorkspaceShell user={user}>
-    <DesktopToolsBanner />
-    <FirstClipGuide key={user.id} account={user.id} />
+  return <WorkspaceShell user={user} viewport="panels">
+    <div className="lg:flex lg:min-h-full lg:flex-col">
+      <DesktopToolsBanner />
+      <FirstClipGuide key={user.id} account={user.id} />
+      <form noValidate onSubmit={submit} className="flex min-w-0 flex-col gap-3 lg:flex-[1_0_0px] xl:gap-3.5">
+        {layerTools.dialog}
+        <div data-guide-source ref={sourcePickerRef} className="@container flex min-w-0 shrink-0 flex-wrap items-center gap-2 rounded-xl border border-border bg-card px-3 py-2 shadow-sm max-md:[&_[data-slot=input]]:min-h-11 max-md:[&_button:not([role=radio])]:min-h-11 max-md:[&_label]:min-h-11">
+          <MediaSourcePicker
+            inline
+            value={primarySource.kind === "url" ? { kind: "url", url: formValues.url } : primarySource}
+            onChange={(src) => {
+              if (rawSourceUrl !== (src.url ?? "").trim()) {
+                setKnownLiveSource(null)
+                if (isLive || previousLiveId) {
+                  form.setFieldValue("ranges", [createEmptyClipRange()])
+                  setManualTouched({})
+                  setManualSubmitted(false)
+                  setActiveManualTimeKey(null)
+                }
+              }
+              setPrimary(src)
+              form.setFieldValue("url", src.kind === "url" ? src.url ?? "" : src.mediaId ? "media://" + src.mediaId : src.clipId ? "clip://" + src.clipId : "")
+            }}
+          />
+          {showNextStep && (
+            <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
+              <RadioGroup
+                aria-label={t.nextStep}
+                value={scanFirst ? "review" : "direct"}
+                onValueChange={(value) => changeReviewFirst(value === "review")}
+                className="mr-auto w-fit min-w-0 grid-cols-[auto_auto] gap-1"
+              >
+                {(["direct", "review"] as const).map((value) => (
+                  <Label
+                    key={value}
+                    htmlFor={`next-step-${value}`}
+                    className="min-h-11 cursor-pointer gap-1.5 rounded-md px-1.5 py-1 text-xs leading-snug hover:bg-muted active:bg-muted/80 min-[641px]:min-h-8"
+                  >
+                    <RadioGroupItem
+                      id={`next-step-${value}`}
+                      value={value}
+                      aria-label={value === "direct" ? t.createDirectly : t.reviewMomentsOptional}
+                      className="cursor-pointer border-muted-foreground focus-visible:ring-foreground focus-visible:ring-offset-2 focus-visible:ring-offset-card aria-checked:border-primary aria-checked:bg-primary dark:aria-checked:bg-primary"
+                    />
+                    {value === "direct" ? t.createDirectly : t.reviewMomentsPanel}
+                  </Label>
+                ))}
+              </RadioGroup>
+              {scanInSourceBar && submitButton}
+            </div>
+          )}
+          {isYoutubeSource && (checkingLiveSource || isLive || liveSourceBlock) && (
+            <div className="flex w-full flex-wrap items-center gap-2">
+              {isLive && <Badge variant="secondary" className="gap-1"><Radio aria-hidden="true" className="size-3" />{t.liveNow}</Badge>}
+              <span role="status" className="text-xs text-muted-foreground">{liveSourceBlock || t.liveManualOnly}</span>
+              {!checkingLiveSource && (
+                <Button type="button" size="sm" variant="ghost" className="min-h-11 min-[641px]:min-h-8"
+                  onClick={() => void sourceInfoQuery.refetch()}>{t.liveRefresh}</Button>
+              )}
+            </div>
+          )}
+          {scanInSourceBar && <div className="w-full space-y-2 empty:hidden">{submitActions}</div>}
+        </div>
     <div
       data-testid="workspace-three-panel"
-      className="grid min-w-0 grid-cols-1 items-start gap-3 lg:grid-cols-[minmax(250px,300px)_minmax(280px,1fr)_minmax(280px,330px)] lg:grid-rows-[minmax(580px,calc(100vh-92px))_auto] xl:gap-3.5 xl:grid-cols-[minmax(280px,330px)_minmax(340px,1fr)_minmax(310px,360px)] 2xl:grid-cols-[minmax(310px,370px)_minmax(400px,1fr)_minmax(340px,390px)]"
+      className="grid min-w-0 grid-cols-1 items-start gap-3 lg:grid-cols-[minmax(250px,300px)_minmax(280px,1fr)_minmax(280px,330px)] lg:min-h-[420px] lg:flex-[1_0_0px] lg:grid-rows-1 xl:gap-3.5 xl:grid-cols-[minmax(280px,330px)_minmax(340px,1fr)_minmax(310px,360px)] 2xl:grid-cols-[minmax(310px,370px)_minmax(400px,1fr)_minmax(340px,390px)]"
     >
-    <form noValidate onSubmit={submit} className="contents">
-      {layerTools.dialog}
       <section
         data-testid="panel-review-moments"
         aria-labelledby="review-heading"
@@ -3456,63 +3514,6 @@ function Dashboard() {
         )}
       </section>
       <div className="order-1 flex min-h-0 min-w-0 flex-col gap-3 lg:order-none lg:col-start-2 lg:row-start-1 lg:h-full lg:overflow-y-auto">
-        <div data-guide-source ref={sourcePickerRef} className="@container shrink-0 space-y-2 rounded-xl border border-border bg-card px-3.5 py-3 shadow-sm max-[641px]:[&_[data-slot=input]]:min-h-11 max-[641px]:[&_[role=group]_button]:min-h-11">
-          <MediaSourcePicker
-            header={<h3 className="text-xs font-medium text-muted-foreground">{st.source}</h3>}
-            value={primarySource.kind === "url" ? { kind: "url", url: formValues.url } : primarySource}
-            onChange={(src) => {
-              if (rawSourceUrl !== (src.url ?? "").trim()) {
-                setKnownLiveSource(null)
-                if (isLive || previousLiveId) {
-                  form.setFieldValue("ranges", [createEmptyClipRange()])
-                  setManualTouched({})
-                  setManualSubmitted(false)
-                  setActiveManualTimeKey(null)
-                }
-              }
-              setPrimary(src)
-              form.setFieldValue("url", src.kind === "url" ? src.url ?? "" : src.mediaId ? "media://" + src.mediaId : src.clipId ? "clip://" + src.clipId : "")
-            }}
-          />
-          {isYoutubeSource && (checkingLiveSource || isLive || liveSourceBlock) && (
-            <div className="flex flex-wrap items-center gap-2">
-              {isLive && <Badge variant="secondary" className="gap-1"><Radio aria-hidden="true" className="size-3" />{t.liveNow}</Badge>}
-              <span role="status" className="text-xs text-muted-foreground">{liveSourceBlock || t.liveManualOnly}</span>
-              {!checkingLiveSource && (
-                <Button type="button" size="sm" variant="ghost" className="min-h-11 min-[641px]:min-h-8"
-                  onClick={() => void sourceInfoQuery.refetch()}>{t.liveRefresh}</Button>
-              )}
-            </div>
-          )}
-          {showNextStep && (
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              <RadioGroup
-                aria-label={t.nextStep}
-                value={scanFirst ? "review" : "direct"}
-                onValueChange={(value) => changeReviewFirst(value === "review")}
-                className="mr-auto min-w-0 max-w-max flex-1 basis-44 grid-cols-2 gap-1"
-              >
-                {(["direct", "review"] as const).map((value) => (
-                  <Label
-                    key={value}
-                    htmlFor={`next-step-${value}`}
-                    className="min-h-11 cursor-pointer gap-1.5 rounded-md px-1.5 py-1 text-xs leading-snug hover:bg-muted active:bg-muted/80 min-[641px]:min-h-8"
-                  >
-                    <RadioGroupItem
-                      id={`next-step-${value}`}
-                      value={value}
-                      aria-label={value === "direct" ? t.createDirectly : t.reviewMomentsOptional}
-                      className="cursor-pointer border-muted-foreground focus-visible:ring-foreground focus-visible:ring-offset-2 focus-visible:ring-offset-card aria-checked:border-primary aria-checked:bg-primary dark:aria-checked:bg-primary"
-                    />
-                    {value === "direct" ? t.createDirectly : t.reviewMomentsPanel}
-                  </Label>
-                ))}
-              </RadioGroup>
-              {scanInSourceBar && submitButton}
-            </div>
-          )}
-          {scanInSourceBar && submitActions}
-        </div>
       <section
         data-testid="panel-preview-layout"
         className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-sm lg:flex-auto lg:shrink-0"
@@ -4901,7 +4902,9 @@ function Dashboard() {
           {!scanInSourceBar && submitActions}
         </div>
       </aside>
-    </form>
+    </div>
+      </form>
+    </div>
     <ReviewPreviewDialog
       moment={manualMoment}
       onClose={() => setManualPreviewRowId(null)}
@@ -4910,7 +4913,7 @@ function Dashboard() {
         if (trigger?.isConnected) trigger.focus()
       }}
     />
-    <section aria-labelledby="results-heading" className="order-4 mt-0 min-w-0 overflow-hidden rounded-xl border border-border bg-card shadow-sm lg:order-none lg:col-span-3 lg:row-start-2"><div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3"><div><h3 id="results-heading" className="font-display text-lg font-medium">{t.results}</h3></div>{resultJob && <div className="flex flex-wrap items-center gap-2">{isActive(resultJob) && <Button type="button" variant={resultActiveClips.length > 0 ? "secondary" : "outline"} size="sm" data-testid="results-header-cancel" className={resultActiveClips.length > 0 ? "min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" : "min-h-9 gap-1.5 border-destructive/35 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive sm:h-8 sm:min-h-0"} disabled={stopResultJob.isPending} onClick={() => stopResultJob.mutate(resultJob.id)}>{cancellingJobId === resultJob.id ? <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" /> : resultActiveClips.length > 0 ? <CheckCircle2 aria-hidden="true" className="size-3.5" /> : <Square aria-hidden="true" className="size-3.5" />}{cancellingJobId === resultJob.id ? t.cancelling : resultActiveClips.length > 0 ? t.finishJobWithCount.replace("{count}", String(resultActiveClips.length)) : t.cancelGenerate}</Button>}<Button type="button" variant="outline" size="sm" asChild className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0"><Link to="/" search={{ edit: resultJob.id, job: resultJob.id }}><Pencil aria-hidden="true" className="size-3.5" />{t.editJob}</Link></Button><Button type="button" variant="outline" size="sm" asChild className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0"><Link to="/" search={{ from: resultJob.id }}><RefreshCw aria-hidden="true" className="size-3.5" />{t.regenerate}</Link></Button>{publishEnabled && !isDesktop && resultActiveClips.length > 0 && <Button type="button" variant="outline" size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={() => { if (isDemo) { trackUserEvent("locked_feature_clicked", { feature: "batch_schedule", source: "studio_results" }); toast.info(t.demoPublishLocked); return } setBatchScheduleOpen(true) }}>{isDemo ? <Lock aria-hidden="true" className="size-3.5" /> : <CalendarClock aria-hidden="true" className="size-3.5" />}{t.scheduleBatch}</Button>}<Link to="/jobs/$jobId" params={{ jobId: resultJob.id }} className="inline-flex min-h-10 items-center gap-2 text-xs text-muted-foreground hover:text-foreground">{t.openFullJob}<ArrowUpRight className="size-4"/></Link></div>}</div><div className="space-y-4 p-4">
+    <section aria-labelledby="results-heading" className="mt-3 min-w-0 overflow-hidden rounded-xl border border-border bg-card shadow-sm xl:mt-3.5"><div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3"><div><h3 id="results-heading" className="font-display text-lg font-medium">{t.results}</h3></div>{resultJob && <div className="flex flex-wrap items-center gap-2">{isActive(resultJob) && <Button type="button" variant={resultActiveClips.length > 0 ? "secondary" : "outline"} size="sm" data-testid="results-header-cancel" className={resultActiveClips.length > 0 ? "min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" : "min-h-9 gap-1.5 border-destructive/35 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive sm:h-8 sm:min-h-0"} disabled={stopResultJob.isPending} onClick={() => stopResultJob.mutate(resultJob.id)}>{cancellingJobId === resultJob.id ? <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" /> : resultActiveClips.length > 0 ? <CheckCircle2 aria-hidden="true" className="size-3.5" /> : <Square aria-hidden="true" className="size-3.5" />}{cancellingJobId === resultJob.id ? t.cancelling : resultActiveClips.length > 0 ? t.finishJobWithCount.replace("{count}", String(resultActiveClips.length)) : t.cancelGenerate}</Button>}<Button type="button" variant="outline" size="sm" asChild className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0"><Link to="/" search={{ edit: resultJob.id, job: resultJob.id }}><Pencil aria-hidden="true" className="size-3.5" />{t.editJob}</Link></Button><Button type="button" variant="outline" size="sm" asChild className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0"><Link to="/" search={{ from: resultJob.id }}><RefreshCw aria-hidden="true" className="size-3.5" />{t.regenerate}</Link></Button>{publishEnabled && !isDesktop && resultActiveClips.length > 0 && <Button type="button" variant="outline" size="sm" className="min-h-9 gap-1.5 text-xs sm:h-8 sm:min-h-0" onClick={() => { if (isDemo) { trackUserEvent("locked_feature_clicked", { feature: "batch_schedule", source: "studio_results" }); toast.info(t.demoPublishLocked); return } setBatchScheduleOpen(true) }}>{isDemo ? <Lock aria-hidden="true" className="size-3.5" /> : <CalendarClock aria-hidden="true" className="size-3.5" />}{t.scheduleBatch}</Button>}<Link to="/jobs/$jobId" params={{ jobId: resultJob.id }} className="inline-flex min-h-10 items-center gap-2 text-xs text-muted-foreground hover:text-foreground">{t.openFullJob}<ArrowUpRight className="size-4"/></Link></div>}</div><div className="space-y-4 p-4">
       <div ref={resultsJobRef}>
       {selectedJobId && selectedJob.isPending ? <div role="status" className="flex items-center gap-3 py-5 text-sm text-muted-foreground"><LoaderCircle className="size-4 animate-spin text-primary"/>{t.loading}</div> : selectedJob.isError ? <Alert variant="destructive"><AlertDescription className="flex flex-wrap items-center justify-between gap-3"><span>{t.apiError}</span><Button variant="outline" onClick={() => selectedJob.refetch()}>{t.retry}</Button></AlertDescription></Alert> : resultJob ? resultJob.status === "failed" || resultJob.status === "cancelled" ? <div className="space-y-4"><div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-destructive/25 bg-destructive/5 p-4"><div className="flex min-w-0 gap-3"><CircleAlert className="mt-0.5 size-5 shrink-0 text-destructive"/><div><p className="font-medium">{t.status[resultJob.status]}</p><p className="mt-1 break-words text-sm text-muted-foreground">{resultJob.error || (resultJob.status === "cancelled" ? t.jobCancelledFallback : t.jobFailedFallback)}</p></div></div><Button className="min-h-11" disabled={retryJob.isPending} onClick={() => retryJob.mutate()}>{retryJob.isPending && <LoaderCircle className="mr-2 size-4 animate-spin"/>}{t.retryJobInline}</Button></div>{resultActiveClips.length > 0 && <ClipCardCarousel aspectRatio={resultJob.aspectRatio} aria-label={t.readyClips}>{resultActiveClips.map((clip, index) => <ClipCard key={clip.id} clip={clipCardFromJob(resultJob, clip)} index={index} meta={`${formatClipTimecode(clip.startSec)}–${formatClipTimecode(clip.endSec)}`}/>)}</ClipCardCarousel>}</div> : <JobAssembly job={resultJob} t={t} layout="carousel"/>
       : visibleActiveJobs.length ? <div className="grid gap-3 md:grid-cols-2">{visibleActiveJobs.map((job) => { const stopping = cancellingJobId === job.id; return <div key={job.id} className="flex min-w-0 flex-col gap-2.5 rounded-lg border border-border p-3 transition-colors hover:bg-secondary/30"><Link to="/" search={(previous) => ({ ...previous, job: job.id })} className="block min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><div className="flex items-center justify-between gap-2"><span className="truncate text-sm font-medium">{job.primarySource?.label || sourceLabel(job.url)}</span><span className="shrink-0 text-xs text-muted-foreground">{job.status === "running" && job.stage ? t.stages[job.stage] : t.status[job.status]}</span></div>{activeWorkspaceId === "all" && job.workspaceId && <div className="mt-1.5"><WorkspaceBadge workspaceId={job.workspaceId} /></div>}<div className="mt-3 h-1 overflow-hidden rounded-full bg-secondary"><span className="block h-full bg-accent" style={{ width: `${Math.max(0, Math.min(100, job.progress))}%` }}/></div></Link><div className="flex justify-end"><Button type="button" size="sm" variant={job.clipsCount > 0 ? "secondary" : "outline"} data-testid={`active-job-cancel-${job.id}`} disabled={stopResultJob.isPending} onClick={() => stopResultJob.mutate(job.id)} className={job.clipsCount > 0 ? "h-8 gap-1.5 text-xs" : "h-8 gap-1.5 border-destructive/35 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"}>{stopping ? <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" /> : job.clipsCount > 0 ? <CheckCircle2 aria-hidden="true" className="size-3.5" /> : <Square aria-hidden="true" className="size-3.5" />}{stopping ? t.cancelling : job.clipsCount > 0 ? t.finishJobWithCount.replace("{count}", String(job.clipsCount)) : t.cancelGenerate}</Button></div></div> })}</div> : <div className="grid min-h-28 place-items-center rounded-lg border border-dashed border-border text-sm text-muted-foreground">{t.generatedAppear}</div>}
@@ -4924,7 +4927,6 @@ function Dashboard() {
       )}
       {!isDesktopBuild() && resultJob?.status === "done" && resultActiveClips.length > 0 && <p className="text-sm text-muted-foreground">{t.supportClipNote} <a href="https://saweria.co/rizkyalfnsyh" target="_blank" rel="noopener noreferrer" className="underline underline-offset-4 hover:text-foreground">{t.supportClipLink}</a></p>}
       </div></section>
-    </div>
     {publishEnabled && !isDesktop && resultJob && resultActiveClips.length > 0 && (
       <BatchScheduleDialog
         jobId={resultJob.id}

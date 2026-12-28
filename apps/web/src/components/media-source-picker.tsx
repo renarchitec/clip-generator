@@ -1,5 +1,6 @@
 import { SplitChoice } from "./split-choice"
-import { useState, type ClipboardEvent, type ReactNode } from "react"
+import { ClipboardPaste } from "lucide-react"
+import { useRef, useState, type ClipboardEvent } from "react"
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query"
 import { Button } from "./ui/button"
 import { Input } from "./ui/input"
@@ -35,16 +36,17 @@ export function useSplitText() {
 export function MediaSourcePicker({
   value,
   allowImages = false,
-  header,
+  inline = false,
   onChange,
 }: {
   allowImages?: boolean
-  header?: ReactNode
+  inline?: boolean
   value: PrimaryMediaSource
   onChange: (source: PrimaryMediaSource) => void
 }) {
   const t = useSplitText(),
     client = useQueryClient()
+  const urlInput = useRef<HTMLInputElement>(null)
   const [search, setSearch] = useState(""),
     [pct, setPct] = useState(0),
     [fileError, setFileError] = useState(""),
@@ -170,53 +172,73 @@ export function MediaSourcePicker({
     }
   }
 
+  async function pasteLink() {
+    const input = urlInput.current
+    if (!input) return
+    input.focus()
+    setFileError("")
+    try {
+      const url = (await navigator.clipboard.readText()).trim()
+      if (!input.isConnected) return
+      if (url) onChange({ kind: "url", url })
+      else setFileError(t.pasteLinkFailed)
+    } catch {
+      if (input.isConnected) setFileError(t.pasteLinkFailed)
+    }
+  }
+
   return (
     <div
       tabIndex={allowImages ? -1 : undefined}
-      className="min-w-0 space-y-2 outline-none"
+      className={inline ? "contents" : "min-w-0 space-y-2 outline-none"}
       onPaste={allowImages ? handlePaste : undefined}
     >
-      <div className={header || allowImages ? "flex flex-wrap items-center justify-between gap-2" : ""}>
-        {header}
-        <div className="flex flex-wrap items-center gap-1">
-          <div role="group" aria-label={t.source} className="flex flex-wrap gap-1">
-            {(["url", "upload", "clip"] as const).map((kind) => (
-              <SplitChoice
-                selected={kind === value.kind}
-                key={kind}
-                disabled={busy}
-                className="min-h-11 px-2.5 text-xs sm:min-h-8"
-                onClick={() => {
-                  setFileError("")
-                  if (kind !== value.kind) onChange({ kind })
-                }}
-              >
-                {t[kind]}
-              </SplitChoice>
-            ))}
-          </div>
-          {allowImages && (
-            <PasteImageButton
-              label={t.pasteImage}
-              busy={pasting}
+      <div className="flex flex-wrap items-center gap-1">
+        <div role="group" aria-label={t.source} className="flex flex-wrap gap-1">
+          {(["url", "upload", "clip"] as const).map((kind) => (
+            <SplitChoice
+              selected={kind === value.kind}
+              key={kind}
               disabled={busy}
-              onClick={() => void handlePasteClick()}
-              className="size-11 sm:size-8"
-              iconClassName="size-3.5"
-            />
-          )}
+              className="min-h-11 px-2.5 text-xs sm:min-h-8"
+              onClick={() => {
+                setFileError("")
+                if (kind !== value.kind) onChange({ kind })
+              }}
+            >
+              {t[kind]}
+            </SplitChoice>
+          ))}
         </div>
+        {inline && value.kind === "url" && (
+          <Button type="button" variant="ghost" size="icon" className="size-11 md:size-9"
+            aria-label={t.pasteLink} title={t.pasteLink} onClick={pasteLink}>
+            <ClipboardPaste className="size-4" aria-hidden="true" />
+          </Button>
+        )}
+        {allowImages && (
+          <PasteImageButton
+            label={t.pasteImage}
+            busy={pasting}
+            disabled={busy}
+            onClick={() => void handlePasteClick()}
+            className="size-11 sm:size-8"
+            iconClassName="size-3.5"
+          />
+        )}
       </div>
       {value.kind === "url" ? (
         <Input
+          ref={urlInput}
+          className={inline ? "min-w-0 flex-1 basis-48" : undefined}
           aria-label={t.link}
           placeholder={t.link}
           type="url"
           value={value.url ?? ""}
-          onChange={(e) => onChange({ kind: "url", url: e.target.value })}
+          onChange={(e) => { setFileError(""); onChange({ kind: "url", url: e.target.value }) }}
         />
       ) : (
-        <>
+        <div className={inline ? "order-last w-full min-w-0 space-y-2" : "contents"}>
           {value.label && (
             <Badge variant="secondary" className="max-w-full truncate">
               {value.label}
@@ -308,11 +330,11 @@ export function MediaSourcePicker({
               </p>
             )
           )}
-        </>
+        </div>
       )}
       {upload.isPending && <Progress value={pct} aria-label={t.upload} />}
       {(fileError || upload.isError || remove.isError) && (
-        <p role="alert" className="text-xs text-destructive">
+        <p role="alert" className="order-last w-full text-xs text-destructive">
           {fileError
             ? fileError
             : upload.isError

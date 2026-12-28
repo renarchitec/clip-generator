@@ -193,6 +193,8 @@
   "invalidBroll": "Lengkapi atau hapus klip B-roll yang belum lengkap.",
   "allBrollDefault": "Semua B-roll (bawaan)",
   "allBrollDefaultHint": "Memakai semua klip B-roll secara otomatis sampai momen ini disesuaikan.",
+  "pasteLink": "Tempel tautan",
+  "pasteLinkFailed": "Tautan tidak terbaca. Tempel langsung di kolom tautan.",
   "pasteImage": "Tempel gambar",
   "pasteImageEmpty": "Tidak ada gambar di clipboard.",
   "pasteImageDenied": "Akses clipboard diblokir. Tekan Cmd+V atau Ctrl+V untuk menempel.",

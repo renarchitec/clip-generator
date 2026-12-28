@@ -227,8 +227,7 @@ function JobDetail() {
   )
 
   return (
-    <WorkspaceShell user={user}>
-      <h1 className="sr-only">{t.jobDetails}</h1>
+    <WorkspaceShell user={user} viewport="panels">
       <div className="mb-4 flex min-w-0 flex-wrap items-center gap-2 md:flex-nowrap md:gap-3">
         <Link to="/jobs" className="mr-auto inline-flex min-h-11 shrink-0 items-center gap-2 text-sm text-muted-foreground transition-colors hover:text-foreground">
           <ArrowLeft aria-hidden="true" className="size-4" />{t.back}
@@ -242,11 +241,13 @@ function JobDetail() {
       </div>
 
       {job.isPending ? (
-        <div className="grid min-w-0 grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(360px,400px)] lg:grid-rows-[minmax(520px,calc(100dvh-160px))_auto]" aria-label={t.loading}>
+        <>
+        <div className="grid min-w-0 grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(360px,400px)] lg:h-[calc(100%-3.75rem)] lg:min-h-[520px] lg:grid-rows-1" aria-label={t.loading}>
           <Skeleton className="h-96 w-full rounded-xl lg:col-start-1 lg:row-start-1 lg:h-full" />
           <Skeleton className="h-96 w-full rounded-xl lg:col-start-2 lg:row-start-1 lg:h-full" />
-          <Skeleton className="h-40 w-full rounded-xl lg:col-span-2 lg:row-start-2" />
         </div>
+        <Skeleton className="mt-4 h-40 w-full rounded-xl" />
+        </>
       ) : job.isError ? (
         (job.error as Error & { status?: number }).status === 404 ? (
           <div className="rounded-xl border border-dashed border-border bg-card/40 px-6 py-12 text-center">
@@ -262,7 +263,8 @@ function JobDetail() {
           </Alert>
         )
       ) : snapshot ? (
-        <div className="grid min-w-0 grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(360px,400px)] lg:grid-rows-[minmax(520px,calc(100dvh-160px))_auto]">
+        <>
+        <div className="grid min-w-0 grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(360px,400px)] lg:h-[calc(100%-3.75rem)] lg:min-h-[520px] lg:grid-rows-1">
           <section className="flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-sm lg:col-start-1 lg:row-start-1 lg:h-full" aria-label={t.sourceMonitor}>
             <div className="flex min-h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-4 text-sm text-muted-foreground">
               <span className="min-w-0 truncate">{sourceName??sourceLabel(snapshot.url)}</span>
@@ -648,7 +650,8 @@ function JobDetail() {
             </div>
           </aside>
 
-          <section aria-labelledby="results-heading" className="mt-0 min-w-0 overflow-hidden rounded-xl border border-border bg-card lg:col-span-2 lg:row-start-2">
+        </div>
+          <section aria-labelledby="results-heading" className="mt-4 min-w-0 overflow-hidden rounded-xl border border-border bg-card">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3">
               <h2 id="results-heading" className="font-display text-lg font-medium">{t.results}</h2>
               <div className="flex flex-wrap items-center gap-2">
@@ -743,7 +746,7 @@ function JobDetail() {
               )}
             </div>
           </section>
-        </div>
+        </>
       ) : null}
       {publishEnabled && !isDesktop && snapshot && activeClips.length > 0 && (
         <BatchScheduleDialog
