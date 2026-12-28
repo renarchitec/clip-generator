@@ -90,7 +90,7 @@ const SHORT_TRIM_GUARD_SEC = 1.0
 function hasIntroCardHook(clip: MergeClipItem): boolean {
   return Boolean(
     clip.hookBanner &&
-      clip.hookText?.trim() &&
+      (clip.hookText?.trim() || clip.hookText == null) &&
       (clip.hookDisplayMode ?? "intro_card") === "intro_card",
   )
 }
