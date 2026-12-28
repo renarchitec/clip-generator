@@ -192,14 +192,7 @@ fn trim_hook_text(text: &str) -> &str {
 }
 
 fn source_hook(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<SourceHook>> {
-    let text: Option<String> = row.get("hook_text")?;
-    let Some(text) = text
-        .as_deref()
-        .map(trim_hook_text)
-        .filter(|text| !text.is_empty())
-    else {
-        return Ok(None);
-    };
+    let raw_text: Option<String> = row.get("hook_text")?;
     let editor = db::json_field(row, "clip_editor_settings", Value::Null)?;
     let job_hooks = media::job_hook_settings(row)?;
     let mut hooks = json!({});
@@ -222,6 +215,21 @@ fn source_hook(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<SourceHook>> 
         return Ok(None);
     }
     let mode = HookDisplayMode::from_value(&hooks["hookDisplayMode"]).unwrap_or_default();
+    let text = match raw_text.as_deref().map(trim_hook_text) {
+        Some(text) if !text.is_empty() => text.to_owned(),
+        // Empty string is an explicit editor override that suppresses the title fallback.
+        Some(_) => return Ok(None),
+        // NULL text means the renderer used the clip title for the intro card.
+        None if mode == HookDisplayMode::IntroCard => {
+            let title: String = row.get("title")?;
+            let title = title.trim();
+            if title.is_empty() {
+                return Ok(None);
+            }
+            title.to_owned()
+        }
+        None => return Ok(None),
+    };
     let overlay_duration =
         HookOverlayDuration::from_value(&hooks["hookOverlayDuration"]).unwrap_or_default();
     let job_template: Option<String> = row.get("hook_template")?;
@@ -234,7 +242,7 @@ fn source_hook(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<SourceHook>> 
     let motion = HookMotion::from_value(&hooks["hookMotion"]);
     Ok(Some(SourceHook {
         style: MergeIntroHook {
-            text: text.to_owned(),
+            text,
             template,
             motion,
         },
@@ -336,7 +344,7 @@ fn prepare(state: &AppState, raw: Value) -> ApiResult<MergeRequest> {
     let (sources, workspace_id) = {
         let db = state.db();
         let mut query = db.prepare(
-            "SELECT c.file_path,c.workspace_id,c.hook_text,j.url AS job_url,j.hook_banner,j.hook_template,
+            "SELECT c.file_path,c.workspace_id,c.title,c.hook_text,j.url AS job_url,j.hook_banner,j.hook_template,
              j.hook_motion_entrance,j.hook_motion_exit,j.engagement_json AS job_engagement,
              e.settings AS clip_editor_settings FROM clips c JOIN jobs j ON j.id=c.job_id
              LEFT JOIN editor_clips e ON e.clip_id=c.id
@@ -373,10 +381,7 @@ fn prepare(state: &AppState, raw: Value) -> ApiResult<MergeRequest> {
         if path.metadata()?.len() == 0 {
             return Err(ApiError::missing());
         }
-        let trim_intro = hook
-            .as_ref()
-            .is_some_and(|hook| hook.mode == HookDisplayMode::IntroCard)
-            && (new_hook.is_some() || !keep_first || index > 0);
+        let trim_intro = should_trim_intro(hook.as_ref(), new_hook.is_some(), keep_first, index);
         inputs.push(MergeClipInput {
             path,
             trim_start_sec: if trim_intro {
@@ -400,6 +405,16 @@ fn prepare(state: &AppState, raw: Value) -> ApiResult<MergeRequest> {
         first_hook,
         copy_poster_from,
     })
+}
+
+fn should_trim_intro(
+    hook: Option<&SourceHook>,
+    has_new_hook: bool,
+    keep_first: bool,
+    index: usize,
+) -> bool {
+    hook.is_some_and(|hook| hook.mode == HookDisplayMode::IntroCard)
+        && (has_new_hook || !keep_first || index > 0)
 }
 
 fn prune(merges: &mut HashMap<String, MergeTask>) {
@@ -562,4 +577,75 @@ fn save(
     clip["hookTemplate"] = template;
     tx.commit()?;
     Ok(clip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hook_row(
+        title: &str,
+        hook_text: Option<&str>,
+        hook_banner: bool,
+        editor: Option<&str>,
+        engagement: &str,
+    ) -> Option<SourceHook> {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE t(title TEXT, hook_text TEXT, clip_editor_settings TEXT,
+             job_url TEXT, hook_banner BOOLEAN, hook_template TEXT,
+             hook_motion_entrance TEXT, hook_motion_exit TEXT, job_engagement TEXT);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO t VALUES (?1,?2,?3,?4,?5,'editorial','none','none',?6)",
+            rusqlite::params![
+                title,
+                hook_text,
+                editor,
+                "https://example.com",
+                hook_banner,
+                engagement
+            ],
+        )
+        .unwrap();
+        db.query_row("SELECT * FROM t", [], source_hook).unwrap()
+    }
+
+    #[test]
+    fn title_fallback_is_intro_card_and_trimmed_by_merge_mode() {
+        let hook = hook_row(
+            "Fallback title",
+            None,
+            true,
+            None,
+            r#"{"hookDisplayMode":"intro_card","hookOverlayDuration":3.2}"#,
+        )
+        .expect("title fallback hook");
+        assert_eq!(hook.style.text, "Fallback title");
+        assert_eq!(hook.mode, HookDisplayMode::IntroCard);
+        assert!(should_trim_intro(Some(&hook), true, false, 0));
+        assert!(should_trim_intro(Some(&hook), false, false, 0));
+        assert!(should_trim_intro(Some(&hook), false, true, 1));
+        assert!(!should_trim_intro(Some(&hook), false, true, 0));
+    }
+
+    #[test]
+    fn empty_override_banner_off_and_live_overlay_are_not_intro_cards() {
+        let intro = r#"{"hookDisplayMode":"intro_card"}"#;
+        assert!(hook_row("Title", Some(""), true, None, intro).is_none());
+        assert!(hook_row("Title", Some("   "), true, None, intro).is_none());
+        assert!(hook_row("Title", None, false, None, intro).is_none());
+        assert!(hook_row(
+            "Title",
+            None,
+            true,
+            None,
+            r#"{"hookDisplayMode":"live_overlay"}"#
+        )
+        .is_none());
+        let explicit = hook_row("Title", Some("Real hook"), true, None, intro).unwrap();
+        assert_eq!(explicit.style.text, "Real hook");
+        assert!(should_trim_intro(Some(&explicit), true, true, 0));
+    }
 }

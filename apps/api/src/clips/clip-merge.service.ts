@@ -84,7 +84,7 @@ export class ClipMergeService {
     const sources = await this.prisma.clip.findMany({
       where: { id: { in: clipIds }, deletedAt: null, job: { userId, status: 'done' } },
       select: {
-        id: true, workspaceId: true, filePath: true, hookText: true, editorSettings: true,
+        id: true, title: true, workspaceId: true, filePath: true, hookText: true, editorSettings: true,
         job: { select: {
           url: true, hookBanner: true, hookDisplayMode: true, hookTemplate: true, hookMotionEntrance: true,
           hookMotionExit: true, hookOverlayDuration: true,
@@ -122,7 +122,12 @@ export class ClipMergeService {
       if (retainsBakedMergeHook) {
         settings = readClipHookSettings(null, source.job);
       }
-      const text = source.hookText?.trim();
+      const explicitText = source.hookText?.trim();
+      // NULL hook text rendered the title fallback; empty string is an explicit editor override that suppresses it.
+      const fallbackText = source.hookText === null && settings.hookDisplayMode === 'intro_card'
+        ? (source.title ?? '').trim()
+        : '';
+      const text = explicitText || fallbackText;
       const templateSource = retainsBakedMergeHook ? source.job.hookTemplate : (rawEditor?.settings?.hookTemplate ?? source.job.hookTemplate);
       const hook: OutputHook | undefined = settings.hookBanner && text ? {
         text, template: normalizeHookTemplate(templateSource),

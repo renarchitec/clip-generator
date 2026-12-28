@@ -2761,3 +2761,125 @@ test('resolvedSplitTimeline persists separately from authored timelines, covers 
     { url: 'https://www.youtube.com/watch?v=broll000003', clipId: 'b2' },
   ]);
 });
+
+test('clip merge trims title fallback intro cards, skips empty override and banner off, and keeps first hook data', async (t) => {
+  const { ClipMergeService } = loadSource<typeof import('./clip-merge.service')>(
+    resolve('./clip-merge.service.ts'),
+  );
+  const f = await fixture(t);
+  const sourceClips: Record<string, unknown>[] = [];
+  const createdJobs = new Map<string, Record<string, unknown>>();
+  const createdClips = new Map<string, Record<string, unknown>>();
+  const queued: { inputs: { path: string; trimStartSec: number }[]; newHook?: unknown }[] = [];
+  const mergePrisma = {
+    clip: {
+      findMany: async ({ where }: { where: { id: { in: string[] } } }) =>
+        sourceClips.filter((clip) => where.id.in.includes(String(clip.id))),
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        const jobRow = createdJobs.get(String(data.jobId))!;
+        const row = {
+          id: data.id, jobId: data.jobId, workspaceId: data.workspaceId ?? null, title: data.title,
+          startSec: data.startSec, endSec: data.endSec, filePath: data.filePath,
+          hookText: data.hookText ?? null, caption: null, hashtags: [], platformCaptions: null,
+          transcript: null, viralScore: null, engagement: null, editorRevision: 0,
+          editorSettings: null, editorCaptionSource: null, createdAt: new Date('2026-06-01T00:00:00.000Z'),
+          downloadedAt: null, deletedAt: null, publications: [], job: jobRow,
+        };
+        createdClips.set(String(data.id), row);
+        return row;
+      },
+    },
+    job: {
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        const row = { runSeq: 1, watermark: null, sourceWatermark: null, outro: null, splitScreen: null,
+          freeCrop: null, captionStyle: null, captionLanguage: 'auto', transcriptSource: 'youtube',
+          customHashtags: [], twoSpeakers: false, facecam: false, ...data };
+        createdJobs.set(String(data.id), row);
+        return row;
+      },
+    },
+    $transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn(mergePrisma),
+  };
+  const mergeService = new ClipMergeService(...([
+    mergePrisma,
+    { clipsDir: f.clipsDir },
+    {
+      client: Promise.resolve({}),
+      add: async (_name: string, data: { output: string; inputs: { path: string; trimStartSec: number }[]; newHook?: unknown }) => {
+        queued.push({ inputs: data.inputs, newHook: data.newHook });
+        return {
+          id: 'merge-bull-test', data, getState: async () => 'completed',
+          waitUntilFinished: async () => {
+            const outAbs = join(f.clipsDir, data.output);
+            await mkdir(join(outAbs, '..'), { recursive: true });
+            await writeFile(outAbs, 'merged');
+            return { filePath: data.output, durationSec: 10, width: 1080, height: 1920, aspectRatio: '9:16', firstTrimmed: false };
+          },
+        };
+      },
+    },
+    {},
+  ] as unknown as ConstructorParameters<typeof ClipMergeService>));
+
+  const job = (hookBanner: boolean, hookDisplayMode = 'intro_card') => ({
+    url: 'https://www.youtube.com/watch?v=12345678901', hookBanner, hookDisplayMode,
+    hookTemplate: 'paper_cut', hookMotionEntrance: 'fade', hookMotionExit: 'none', hookOverlayDuration: null,
+  });
+  const source = (id: string, title: string, hookText: string | null, hookBanner: boolean, index: number) => {
+    const filePath = `src-job/${id}.mp4`;
+    sourceClips.push({
+      id, title, workspaceId: 'ws-1', filePath, hookText, editorSettings: null, job: job(hookBanner),
+    });
+    return filePath;
+  };
+  source('fallback-1', 'Fallback One', null, true, 1);
+  source('empty-2', 'Empty Override', '', true, 2);
+  source('off-3', 'Banner Off', null, false, 3);
+  source('fallback-4', 'Fallback Four', null, true, 4);
+
+  const runMerge = async (clipIds: string[], body: Record<string, unknown>) => {
+    const before = queued.length;
+    const started = await mergeService.start('owner', 'member', {
+      clipIds, title: 'Merged', ...body,
+    });
+    let status = mergeService.status('owner', started.mergeId);
+    for (let i = 0; i < 50 && status.status === 'merging'; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+      status = mergeService.status('owner', started.mergeId);
+    }
+    assert.equal(status.status, 'done');
+    if (status.status !== 'done') throw new Error('merge failed');
+    return { status, job: queued[before] };
+  };
+
+  for (const clip of sourceClips) {
+    const filePath = String(clip.filePath);
+    await mkdir(join(f.clipsDir, filePath, '..'), { recursive: true });
+    await writeFile(join(f.clipsDir, filePath), 'video');
+  }
+
+  const strip = await runMerge(
+    ['fallback-1', 'empty-2', 'off-3'],
+    { introHookMode: 'strip_all', hookText: 'New Hook' },
+  );
+  assert.deepEqual(strip.job?.inputs.map((input) => input.trimStartSec), [0.9, 0, 0]);
+  assert.equal(createdClips.get(strip.status.clipId)?.hookText, 'New Hook');
+
+  const stripAll = await runMerge(
+    ['fallback-1', 'fallback-4'],
+    { introHookMode: 'strip_all' },
+  );
+  assert.deepEqual(stripAll.job?.inputs.map((input) => input.trimStartSec), [0.9, 0.9]);
+
+  const keepFirst = await runMerge(
+    ['fallback-1', 'fallback-4'],
+    { introHookMode: 'keep_first' },
+  );
+  assert.deepEqual(keepFirst.job?.inputs.map((input) => input.trimStartSec), [0, 0.9]);
+  assert.equal(createdClips.get(keepFirst.status.clipId)?.hookText, 'Fallback One');
+  const mergedJob = createdJobs.get(keepFirst.status.jobId)!;
+  assert.equal(mergedJob.hookBanner, true);
+  assert.equal(mergedJob.hookDisplayMode, 'intro_card');
+  assert.equal(mergedJob.hookTemplate, 'paper_cut');
+  assert.equal(mergedJob.hookMotionEntrance, 'fade');
+});

@@ -2017,7 +2017,7 @@ export class ClipEditorService {
       ...sanitizeClipSocialMetadata(rendered),
       platformCaptions: platformCaptionsJson(sanitizePlatformCaptions(rendered.platformCaptions)) ?? Prisma.DbNull,
       transcript: sanitizeClipTranscript(rendered.transcript),
-      viralScore: clip.viralScore, hookText: persisted.settings.hookText,
+      viralScore: clip.viralScore, hookText: rendered.hookText ?? persisted.settings.hookText,
       engagement: clip.engagement ?? Prisma.DbNull,
       editorSettings: persisted as unknown as Prisma.InputJsonValue,
       ...(editorCaptionSource ? { editorCaptionSource: editorCaptionSource as unknown as Prisma.InputJsonValue } : {}),
